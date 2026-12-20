@@ -2830,3 +2830,831 @@ describe("createDriverPushSessionCoordinator: Codex2 review round-3 regressions 
     ]);
   });
 });
+
+describe("createDriverPushSessionCoordinator: Codex2 review round-4 regressions (R4-1–R4-4)", () => {
+  const createDeferredPermission = () =>
+    createDeferred<
+      Awaited<ReturnType<DriverPushRegistrationSDK["hasPermission"]>>
+    >();
+
+  it("R4-1: prevents getToken() from overlapping a newly inserted pending deleteToken() on the same native instance", async () => {
+    // Subcase A: back-to-back loadA.resolve(sdk) and grantB.resolve(AUTHORIZED).
+    {
+      const sdk = createFakeSdk();
+      sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(true);
+      const loadA = createDeferred<DriverPushRegistrationSDK>();
+      const grantB = createDeferredPermission();
+      const deleteDeferred = createDeferred<void>();
+      let loadCount = 0;
+      const loadSDK = vi.fn(() => {
+        loadCount += 1;
+        return loadCount === 1 ? loadA.promise : Promise.resolve(sdk);
+      });
+      let currentToken = "v1";
+      const events: string[] = [];
+      sdk.getToken.mockImplementation(async () => {
+        events.push("B.getToken");
+        return currentToken;
+      });
+      sdk.deleteToken.mockImplementation(() => {
+        events.push("delete-start");
+        return deleteDeferred.promise.then(() => {
+          currentToken = "v2";
+          events.push("delete-end");
+        });
+      });
+      sdk.requestPermission.mockReturnValueOnce(grantB.promise);
+
+      const { coordinator } = createCoordinator({ platform: "ios", loadSDK });
+      const reportA = vi.fn(async () => undefined);
+      const reportB = vi.fn(async () => undefined);
+
+      const syncA = coordinator.syncSession({
+        driverId: "driver-a",
+        sessionEpoch: 1,
+        reportToken: reportA,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const logout = coordinator.syncSession(null);
+
+      const syncB = coordinator.syncSession({
+        driverId: "driver-b",
+        sessionEpoch: 2,
+        reportToken: reportB,
+      });
+      await flush();
+      await flush();
+      expect(sdk.requestPermission).toHaveBeenCalledTimes(1);
+
+      // No await between resolving loadA and granting B's permission.
+      loadA.resolve(sdk);
+      grantB.resolve(AuthorizationStatus.AUTHORIZED);
+      await flush();
+
+      if (sdk.deleteToken.mock.calls.length > 0) {
+        deleteDeferred.resolve(undefined);
+      }
+
+      await expect(syncA).resolves.toEqual({ status: "superseded" });
+      await expect(logout).resolves.toEqual({ status: "signed_out" });
+      await expect(syncB).resolves.toEqual({ status: "reported" });
+
+      expect(reportA).not.toHaveBeenCalled();
+      const deleteStartIdx = events.indexOf("delete-start");
+      const getTokenIdx = events.indexOf("B.getToken");
+      const deleteEndIdx = events.indexOf("delete-end");
+      expect(getTokenIdx).toBeGreaterThanOrEqual(0);
+      if (deleteStartIdx >= 0) {
+        expect(deleteEndIdx).toBeGreaterThan(deleteStartIdx);
+        expect(getTokenIdx).toBeGreaterThan(deleteEndIdx);
+        expect(currentToken).toBe("v2");
+      } else {
+        expect(currentToken).toBe("v1");
+      }
+      expect(reportB).toHaveBeenCalledTimes(1);
+      expect(reportB).toHaveBeenCalledWith({
+        driverId: "driver-b",
+        token: currentToken,
+        source: "register",
+      });
+    }
+
+    // Subcase B: waits for a second deleteToken() inserted while B is awaiting the first one.
+    {
+      const sdk = createFakeSdk();
+      sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(true);
+      const loadA1 = createDeferred<DriverPushRegistrationSDK>();
+      const loadA2 = createDeferred<DriverPushRegistrationSDK>();
+      const grantB = createDeferredPermission();
+      const delete1 = createDeferred<void>();
+      const delete2 = createDeferred<void>();
+      let loadCount = 0;
+      const loadSDK = vi.fn(() => {
+        loadCount += 1;
+        if (loadCount === 1) return loadA1.promise;
+        if (loadCount === 2) return loadA2.promise;
+        return Promise.resolve(sdk);
+      });
+      let currentToken = "v1";
+      const events: string[] = [];
+      sdk.getToken.mockImplementation(async () => {
+        events.push("B.getToken");
+        return currentToken;
+      });
+      sdk.deleteToken
+        .mockImplementationOnce(() => {
+          events.push("delete1-start");
+          return delete1.promise.then(() => {
+            currentToken = "v1-after-del1";
+            events.push("delete1-end");
+          });
+        })
+        .mockImplementationOnce(() => {
+          events.push("delete2-start");
+          return delete2.promise.then(() => {
+            currentToken = "v2";
+            events.push("delete2-end");
+          });
+        });
+      sdk.requestPermission.mockReturnValueOnce(grantB.promise);
+
+      const { coordinator } = createCoordinator({ platform: "ios", loadSDK });
+      const reportB = vi.fn(async () => undefined);
+
+      const syncA1 = coordinator.syncSession({
+        driverId: "driver-a1",
+        sessionEpoch: 1,
+        reportToken: vi.fn(async () => undefined),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      const logout1 = coordinator.syncSession(null);
+
+      const syncA2 = coordinator.syncSession({
+        driverId: "driver-a2",
+        sessionEpoch: 2,
+        reportToken: vi.fn(async () => undefined),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      const logout2 = coordinator.syncSession(null);
+
+      const syncB = coordinator.syncSession({
+        driverId: "driver-b",
+        sessionEpoch: 3,
+        reportToken: reportB,
+      });
+      await flush();
+      await flush();
+
+      loadA1.resolve(sdk);
+      await flush();
+      expect(events).toEqual(["delete1-start"]);
+
+      grantB.resolve(AuthorizationStatus.AUTHORIZED);
+      await flush();
+      expect(events).toEqual(["delete1-start"]);
+
+      loadA2.resolve(sdk);
+      await flush();
+      expect(events).toEqual(["delete1-start", "delete2-start"]);
+
+      delete1.resolve(undefined);
+      await flush();
+      expect(events).toEqual(["delete1-start", "delete2-start", "delete1-end"]);
+
+      delete2.resolve(undefined);
+      await expect(syncA1).resolves.toEqual({ status: "superseded" });
+      await expect(syncA2).resolves.toEqual({ status: "superseded" });
+      await expect(logout1).resolves.toEqual({ status: "signed_out" });
+      await expect(logout2).resolves.toEqual({ status: "signed_out" });
+      await expect(syncB).resolves.toEqual({ status: "reported" });
+
+      expect(events).toEqual([
+        "delete1-start",
+        "delete2-start",
+        "delete1-end",
+        "delete2-end",
+        "B.getToken",
+      ]);
+      expect(reportB).toHaveBeenCalledWith({
+        driverId: "driver-b",
+        token: "v2",
+        source: "register",
+      });
+    }
+
+    // Subcase C (control): loadA resolves and flushes before grantB -> B waits and reports v2.
+    {
+      const sdk = createFakeSdk();
+      sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(true);
+      const loadA = createDeferred<DriverPushRegistrationSDK>();
+      const grantB = createDeferredPermission();
+      const deleteDeferred = createDeferred<void>();
+      let loadCount = 0;
+      const loadSDK = vi.fn(() => {
+        loadCount += 1;
+        return loadCount === 1 ? loadA.promise : Promise.resolve(sdk);
+      });
+      let currentToken = "v1";
+      const events: string[] = [];
+      sdk.getToken.mockImplementation(async () => {
+        events.push("B.getToken");
+        return currentToken;
+      });
+      sdk.deleteToken.mockImplementation(() => {
+        events.push("delete-start");
+        return deleteDeferred.promise.then(() => {
+          currentToken = "v2";
+          events.push("delete-end");
+        });
+      });
+      sdk.requestPermission.mockReturnValueOnce(grantB.promise);
+
+      const { coordinator } = createCoordinator({ platform: "ios", loadSDK });
+      const reportB = vi.fn(async () => undefined);
+      const sessionB = {
+        driverId: "driver-b",
+        sessionEpoch: 2,
+        reportToken: reportB,
+      };
+
+      const syncA = coordinator.syncSession({
+        driverId: "driver-a",
+        sessionEpoch: 1,
+        reportToken: vi.fn(async () => undefined),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      const logout = coordinator.syncSession(null);
+      const syncB = coordinator.syncSession(sessionB);
+      await flush();
+
+      loadA.resolve(sdk);
+      await flush();
+      expect(events).toEqual(["delete-start"]);
+
+      grantB.resolve(AuthorizationStatus.AUTHORIZED);
+      await flush();
+      expect(events).toEqual(["delete-start"]);
+
+      deleteDeferred.resolve(undefined);
+      await expect(syncA).resolves.toEqual({ status: "superseded" });
+      await expect(logout).resolves.toEqual({ status: "signed_out" });
+      await expect(syncB).resolves.toEqual({ status: "reported" });
+      expect(events).toEqual(["delete-start", "delete-end", "B.getToken"]);
+      expect(reportB).toHaveBeenCalledWith({
+        driverId: "driver-b",
+        token: "v2",
+        source: "register",
+      });
+      await expect(coordinator.syncSession(sessionB)).resolves.toEqual({
+        status: "already_reported",
+      });
+    }
+
+    // Subcase D (control): grantB resolves and flushes before loadA -> old cleanup skips deleteToken.
+    {
+      const sdk = createFakeSdk();
+      sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(true);
+      const loadA = createDeferred<DriverPushRegistrationSDK>();
+      const grantB = createDeferredPermission();
+      let loadCount = 0;
+      const loadSDK = vi.fn(() => {
+        loadCount += 1;
+        return loadCount === 1 ? loadA.promise : Promise.resolve(sdk);
+      });
+      sdk.getToken.mockResolvedValue("v1");
+      sdk.requestPermission.mockReturnValueOnce(grantB.promise);
+
+      const { coordinator } = createCoordinator({ platform: "ios", loadSDK });
+      const reportB = vi.fn(async () => undefined);
+
+      const syncA = coordinator.syncSession({
+        driverId: "driver-a",
+        sessionEpoch: 1,
+        reportToken: vi.fn(async () => undefined),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      const logout = coordinator.syncSession(null);
+      const syncB = coordinator.syncSession({
+        driverId: "driver-b",
+        sessionEpoch: 2,
+        reportToken: reportB,
+      });
+      await flush();
+
+      grantB.resolve(AuthorizationStatus.AUTHORIZED);
+      await flush();
+      loadA.resolve(sdk);
+      await flush();
+
+      await expect(syncA).resolves.toEqual({ status: "superseded" });
+      await expect(logout).resolves.toEqual({ status: "signed_out" });
+      await expect(syncB).resolves.toEqual({ status: "reported" });
+      expect(sdk.deleteToken).not.toHaveBeenCalled();
+      expect(reportB).toHaveBeenCalledWith({
+        driverId: "driver-b",
+        token: "v1",
+        source: "register",
+      });
+    }
+
+    // Subcase E: native onTokenRefresh waits for every pending deleteToken before calling getToken().
+    {
+      const sdk = createFakeSdk();
+      const loadA1 = createDeferred<DriverPushRegistrationSDK>();
+      const loadA2 = createDeferred<DriverPushRegistrationSDK>();
+      const delete1 = createDeferred<void>();
+      const delete2 = createDeferred<void>();
+      let loadCount = 0;
+      const loadSDK = vi.fn(() => {
+        loadCount += 1;
+        if (loadCount === 1) return loadA1.promise;
+        if (loadCount === 2) return loadA2.promise;
+        return Promise.resolve(sdk);
+      });
+      const events: string[] = [];
+      let currentToken = "v1";
+      sdk.getToken.mockImplementation(async () => {
+        events.push("refresh.getToken");
+        return currentToken;
+      });
+      sdk.deleteToken
+        .mockImplementationOnce(() => {
+          events.push("del1-start");
+          return delete1.promise.then(() => {
+            events.push("del1-end");
+          });
+        })
+        .mockImplementationOnce(() => {
+          events.push("del2-start");
+          return delete2.promise.then(() => {
+            currentToken = "v2";
+            events.push("del2-end");
+          });
+        });
+
+      const registration = createDriverPushRegistration({
+        platform: "ios",
+        nativeConfigured: true,
+        loadSDK,
+      });
+      const listener = vi.fn();
+
+      registration.onTokenChanged(vi.fn());
+      await Promise.resolve();
+      const unreg1 = registration.unregister();
+      registration.onTokenChanged(vi.fn());
+      await Promise.resolve();
+      const unreg2 = registration.unregister();
+
+      registration.onTokenChanged(listener);
+      await flush();
+
+      loadA1.resolve(sdk);
+      await flush();
+      expect(events).toEqual(["del1-start"]);
+
+      const refresh =
+        sdk.onTokenRefresh.mock.calls[
+          sdk.onTokenRefresh.mock.calls.length - 1
+        ][1];
+      refresh("v2");
+      await flush();
+      expect(events).toEqual(["del1-start"]);
+
+      loadA2.resolve(sdk);
+      await flush();
+      expect(events).toEqual(["del1-start", "del2-start"]);
+
+      delete1.resolve(undefined);
+      await flush();
+      expect(events).toEqual(["del1-start", "del2-start", "del1-end"]);
+
+      delete2.resolve(undefined);
+      await unreg1;
+      await unreg2;
+      await flush();
+
+      expect(events).toEqual([
+        "del1-start",
+        "del2-start",
+        "del1-end",
+        "del2-end",
+        "refresh.getToken",
+      ]);
+      expect(listener).toHaveBeenCalledWith("v2");
+    }
+  });
+
+  it("R4-2: checks effective permission before calling iOS registerDeviceForRemoteMessages", async () => {
+    // Subcase A: back-to-back resolve old requestPermission(AUTHORIZED) and call getStatus() -> DENIED.
+    {
+      const sdk = createFakeSdk();
+      sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(false);
+      const reqDeferred = createDeferredPermission();
+      sdk.requestPermission.mockReturnValueOnce(reqDeferred.promise);
+      sdk.hasPermission.mockResolvedValue(AuthorizationStatus.DENIED);
+
+      const { registration, coordinator } = createCoordinator({
+        platform: "ios",
+        sdk,
+      });
+      const reportToken = vi.fn(async () => undefined);
+      const events: string[] = [];
+      let newerStatusPromise: Promise<string> | undefined;
+      const stopHook = promiseHooks.onSettled((promise) => {
+        if (promise === newerStatusPromise) {
+          events.push("getStatus:settled");
+        }
+      });
+
+      sdk.registerDeviceForRemoteMessages.mockImplementation(async () => {
+        events.push("registerDeviceForRemoteMessages");
+      });
+
+      try {
+        const syncA = coordinator.syncSession({
+          driverId: "driver-a",
+          sessionEpoch: 1,
+          reportToken,
+        });
+        await flush();
+        expect(sdk.requestPermission).toHaveBeenCalledTimes(1);
+        expect(sdk.registerDeviceForRemoteMessages).not.toHaveBeenCalled();
+
+        // No await between resolving the old requestPermission and invoking getStatus().
+        reqDeferred.resolve(AuthorizationStatus.AUTHORIZED);
+        newerStatusPromise = registration.permission.getStatus();
+
+        await expect(newerStatusPromise).resolves.toBe("denied");
+        await expect(syncA).resolves.toEqual({ status: "registration_failed" });
+        expect(sdk.registerDeviceForRemoteMessages).not.toHaveBeenCalled();
+        expect(sdk.getToken).not.toHaveBeenCalled();
+        expect(reportToken).not.toHaveBeenCalled();
+        expect(events).toEqual(["getStatus:settled"]);
+      } finally {
+        stopHook();
+      }
+    }
+
+    // Subcase B (control): getStatus() resolves DENIED first, then old requestPermission resolves AUTHORIZED.
+    {
+      const sdk = createFakeSdk();
+      sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(false);
+      const reqDeferred = createDeferredPermission();
+      sdk.requestPermission.mockReturnValueOnce(reqDeferred.promise);
+      sdk.hasPermission.mockResolvedValue(AuthorizationStatus.DENIED);
+
+      const { registration, coordinator } = createCoordinator({
+        platform: "ios",
+        sdk,
+      });
+      const reportToken = vi.fn(async () => undefined);
+
+      const syncA = coordinator.syncSession({
+        driverId: "driver-a",
+        sessionEpoch: 1,
+        reportToken,
+      });
+      await flush();
+
+      await expect(registration.permission.getStatus()).resolves.toBe("denied");
+      reqDeferred.resolve(AuthorizationStatus.AUTHORIZED);
+
+      await expect(syncA).resolves.toEqual({ status: "registration_failed" });
+      expect(sdk.registerDeviceForRemoteMessages).not.toHaveBeenCalled();
+      expect(sdk.getToken).not.toHaveBeenCalled();
+      expect(reportToken).not.toHaveBeenCalled();
+    }
+
+    // Subcase C (control): continuous authorization registers device and reports once.
+    {
+      const sdk = createFakeSdk();
+      sdk.isDeviceRegisteredForRemoteMessages.mockReturnValue(false);
+      const { coordinator } = createCoordinator({ platform: "ios", sdk });
+      const reportToken = vi.fn(async () => undefined);
+
+      sdk.getToken.mockResolvedValueOnce("v1");
+      await expect(
+        coordinator.syncSession({
+          driverId: "driver-a",
+          sessionEpoch: 1,
+          reportToken,
+        }),
+      ).resolves.toEqual({ status: "reported" });
+
+      expect(sdk.registerDeviceForRemoteMessages).toHaveBeenCalledTimes(1);
+      expect(sdk.getToken).toHaveBeenCalledTimes(1);
+      expect(reportToken).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("R4-3: updates permission gate on foreground same-session sync even when inFlightSync is active", async () => {
+    // Subcase A: iOS initial sync paused at registerDeviceForRemoteMessages, OS flips DENIED, foreground sync runs.
+    {
+      const sdk = createFakeSdk();
+      const deviceRegDeferred = createDeferred<void>();
+      sdk.isDeviceRegisteredForRemoteMessages
+        .mockReturnValueOnce(false)
+        .mockReturnValue(true);
+      sdk.registerDeviceForRemoteMessages.mockReturnValueOnce(
+        deviceRegDeferred.promise,
+      );
+      const { coordinator } = createCoordinator({ platform: "ios", sdk });
+      const reportToken = vi.fn(async () => undefined);
+      const session = {
+        driverId: "driver-a",
+        sessionEpoch: 1,
+        reportToken,
+      };
+
+      const sync1 = coordinator.syncSession(session);
+      await flush();
+      expect(sdk.registerDeviceForRemoteMessages).toHaveBeenCalledTimes(1);
+
+      sdk.hasPermission.mockResolvedValue(AuthorizationStatus.DENIED);
+      sdk.requestPermission.mockResolvedValue(AuthorizationStatus.DENIED);
+      const sync2 = coordinator.syncSession(session);
+      await flush();
+
+      deviceRegDeferred.resolve(undefined);
+      await expect(sync2).resolves.toEqual({ status: "permission_denied" });
+      await expect(sync1).resolves.toEqual({ status: "permission_denied" });
+      expect(sdk.getToken).not.toHaveBeenCalled();
+      expect(sdk.onTokenRefresh).not.toHaveBeenCalled();
+      expect(reportToken).not.toHaveBeenCalled();
+
+      // Recovery: restoring permission allows next syncSession to report v1 once with a single subscription.
+      sdk.hasPermission.mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+      sdk.requestPermission.mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+      sdk.getToken.mockResolvedValueOnce("v1");
+      await expect(coordinator.syncSession(session)).resolves.toEqual({
+        status: "reported",
+      });
+      expect(sdk.onTokenRefresh).toHaveBeenCalledTimes(1);
+      expect(reportToken).toHaveBeenCalledTimes(1);
+    }
+
+    // Subcase A control: continuous AUTHORIZED while paused at registerDeviceForRemoteMessages reports once.
+    {
+      const sdk = createFakeSdk();
+      const deviceRegDeferred = createDeferred<void>();
+      sdk.isDeviceRegisteredForRemoteMessages
+        .mockReturnValueOnce(false)
+        .mockReturnValue(true);
+      sdk.registerDeviceForRemoteMessages.mockReturnValueOnce(
+        deviceRegDeferred.promise,
+      );
+      const { coordinator } = createCoordinator({ platform: "ios", sdk });
+      const reportToken = vi.fn(async () => undefined);
+      const session = {
+        driverId: "driver-a",
+        sessionEpoch: 1,
+        reportToken,
+      };
+
+      sdk.getToken.mockResolvedValueOnce("v1");
+      const sync1 = coordinator.syncSession(session);
+      await flush();
+      const sync2 = coordinator.syncSession(session);
+      await flush();
+
+      deviceRegDeferred.resolve(undefined);
+      await expect(sync1).resolves.toEqual({ status: "reported" });
+      await expect(sync2).resolves.toEqual({ status: "reported" });
+      expect(sdk.registerDeviceForRemoteMessages).toHaveBeenCalledTimes(1);
+      expect(sdk.getToken).toHaveBeenCalledTimes(1);
+      expect(sdk.onTokenRefresh).toHaveBeenCalledTimes(1);
+      expect(reportToken).toHaveBeenCalledTimes(1);
+    }
+
+    // Subcase B: both iOS and Android API 33, sync #1 waits on in-flight refresh permission, OS flips DENIED, sync #2 runs.
+    for (const platform of ["ios", "android"] as const) {
+      if (platform === "android") {
+        platformState.Version = 33;
+        permissionsAndroidCheck.mockResolvedValue(true);
+        permissionsAndroidRequest.mockResolvedValue("granted");
+      }
+
+      const sdk = createFakeSdk();
+      const { coordinator } = createCoordinator({ platform, sdk });
+      const reportToken = vi.fn(async () => undefined);
+      const session = {
+        driverId: "driver-a",
+        sessionEpoch: 1,
+        reportToken,
+      };
+
+      sdk.getToken.mockResolvedValueOnce("v1");
+      await expect(coordinator.syncSession(session)).resolves.toEqual({
+        status: "reported",
+      });
+      expect(reportToken).toHaveBeenCalledTimes(1);
+      await flush();
+
+      const pausedRefreshIos = createDeferredPermission();
+      const pausedRefreshAndroid = createDeferred<boolean>();
+      sdk.getToken.mockClear();
+      sdk.hasPermission.mockClear();
+      permissionsAndroidCheck.mockClear();
+
+      if (platform === "android") {
+        permissionsAndroidCheck
+          .mockReturnValueOnce(pausedRefreshAndroid.promise)
+          .mockResolvedValueOnce(true);
+      } else {
+        sdk.hasPermission
+          .mockReturnValueOnce(pausedRefreshIos.promise)
+          .mockResolvedValueOnce(AuthorizationStatus.AUTHORIZED);
+      }
+
+      const refresh = sdk.onTokenRefresh.mock.calls[0][1];
+      sdk.getToken.mockResolvedValueOnce("v2");
+      refresh("v2");
+      await flush();
+
+      // Foreground sync #1 reads granted and waits on the in-flight refresh.
+      const fgSync1 = coordinator.syncSession(session);
+      await flush();
+
+      // Now OS flips to DENIED, and foreground sync #2 runs while sync #1 is still waiting.
+      if (platform === "android") {
+        permissionsAndroidCheck.mockResolvedValue(false);
+        permissionsAndroidRequest.mockResolvedValue("denied");
+      } else {
+        sdk.hasPermission.mockResolvedValue(AuthorizationStatus.DENIED);
+        sdk.requestPermission.mockResolvedValue(AuthorizationStatus.DENIED);
+      }
+      const fgSync2 = coordinator.syncSession(session);
+      await flush();
+
+      if (platform === "android") {
+        pausedRefreshAndroid.resolve(true);
+      } else {
+        pausedRefreshIos.resolve(AuthorizationStatus.AUTHORIZED);
+      }
+
+      await expect(fgSync2).resolves.toEqual({ status: "permission_denied" });
+      await expect(fgSync1).resolves.toEqual({ status: "permission_denied" });
+      if (platform === "android") {
+        expect(sdk.hasPermission).not.toHaveBeenCalled();
+      }
+      expect(sdk.getToken).not.toHaveBeenCalled();
+      expect(sdk.onTokenRefresh).toHaveBeenCalledTimes(1);
+      expect(reportToken).toHaveBeenCalledTimes(1);
+
+      // Recovery: restore permission and confirm v2 is reported once.
+      if (platform === "android") {
+        permissionsAndroidCheck.mockResolvedValue(true);
+        permissionsAndroidRequest.mockResolvedValue("granted");
+      } else {
+        sdk.hasPermission.mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+        sdk.requestPermission.mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+      }
+      sdk.getToken.mockResolvedValueOnce("v2");
+      await expect(coordinator.syncSession(session)).resolves.toEqual({
+        status: "reported",
+      });
+      expect(sdk.onTokenRefresh).toHaveBeenCalledTimes(1);
+      expect(reportToken).toHaveBeenCalledTimes(2);
+    }
+
+    // Subcase B control: continuous authorization with sync #1 and sync #2 while refresh perm paused reports v2 once.
+    {
+      const sdk = createFakeSdk();
+      const { coordinator } = createCoordinator({ platform: "ios", sdk });
+      const reportToken = vi.fn(async () => undefined);
+      const session = {
+        driverId: "driver-a",
+        sessionEpoch: 1,
+        reportToken,
+      };
+
+      sdk.getToken.mockResolvedValueOnce("v1");
+      await expect(coordinator.syncSession(session)).resolves.toEqual({
+        status: "reported",
+      });
+      await flush();
+
+      const pausedRefreshPerm = createDeferredPermission();
+      sdk.getToken.mockClear();
+      sdk.hasPermission.mockClear();
+      sdk.hasPermission
+        .mockReturnValueOnce(pausedRefreshPerm.promise)
+        .mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+
+      sdk.getToken.mockResolvedValueOnce("v2");
+      sdk.onTokenRefresh.mock.calls[0][1]("v2");
+      await flush();
+
+      const fgSync1 = coordinator.syncSession(session);
+      await flush();
+      const fgSync2 = coordinator.syncSession(session);
+      await flush();
+
+      pausedRefreshPerm.resolve(AuthorizationStatus.AUTHORIZED);
+      await expect(fgSync1).resolves.toEqual({ status: "reported" });
+      await expect(fgSync2).resolves.toEqual({ status: "reported" });
+      expect(sdk.getToken).toHaveBeenCalledTimes(1);
+      expect(sdk.onTokenRefresh).toHaveBeenCalledTimes(1);
+      expect(reportToken).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("R4-4: does not call native requestPermission/PermissionsAndroid.request after aborting between register()'s context() awaits", async () => {
+    for (const platform of ["ios", "android"] as const) {
+      if (platform === "android") {
+        platformState.Version = 33;
+      }
+      const getRequestMock = (sdk: ReturnType<typeof createFakeSdk>) =>
+        platform === "android"
+          ? permissionsAndroidRequest
+          : sdk.requestPermission;
+
+      for (const action of ["dispose", "logout", "switch"] as const) {
+        permissionsAndroidCheck.mockResolvedValue(true);
+        permissionsAndroidRequest.mockResolvedValue("granted");
+        const sdk = createFakeSdk();
+        const { registration, coordinator } = createCoordinator({
+          platform,
+          sdk,
+        });
+        const reportA = vi.fn(async () => undefined);
+        const reportB = vi.fn(async () => undefined);
+
+        // Pre-warm SDK context so context() resolves on a single microtask.
+        await registration.permission.getStatus();
+        const requestMock = getRequestMock(sdk);
+        requestMock.mockClear();
+
+        const syncA = coordinator.syncSession({
+          driverId: "driver-a",
+          sessionEpoch: 1,
+          reportToken: reportA,
+        });
+        // Exactly one microtask: register() has passed its first await context(),
+        // but requestPermission() has not yet invoked the native prompt.
+        await Promise.resolve();
+        expect(requestMock).not.toHaveBeenCalled();
+
+        if (action === "dispose") {
+          await coordinator.dispose();
+          await expect(syncA).resolves.toEqual({ status: "superseded" });
+          expect(requestMock).not.toHaveBeenCalled();
+          expect(sdk.deleteToken).not.toHaveBeenCalled();
+          expect(reportA).not.toHaveBeenCalled();
+        } else if (action === "logout") {
+          const logout = coordinator.syncSession(null);
+          await expect(logout).resolves.toEqual({ status: "signed_out" });
+          await expect(syncA).resolves.toEqual({ status: "superseded" });
+          expect(requestMock).not.toHaveBeenCalled();
+          expect(reportA).not.toHaveBeenCalled();
+        } else {
+          sdk.getToken.mockResolvedValueOnce("v-b");
+          const syncB = coordinator.syncSession({
+            driverId: "driver-b",
+            sessionEpoch: 2,
+            reportToken: reportB,
+          });
+          await expect(syncA).resolves.toEqual({ status: "superseded" });
+          await expect(syncB).resolves.toEqual({ status: "reported" });
+          expect(requestMock).toHaveBeenCalledTimes(1);
+          expect(reportA).not.toHaveBeenCalled();
+          expect(reportB).toHaveBeenCalledTimes(1);
+        }
+      }
+
+      // Control: normal login calls request once and reports once.
+      {
+        permissionsAndroidCheck.mockResolvedValue(true);
+        permissionsAndroidRequest.mockResolvedValue("granted");
+        const sdk = createFakeSdk();
+        const { registration, coordinator } = createCoordinator({
+          platform,
+          sdk,
+        });
+        const reportA = vi.fn(async () => undefined);
+        await registration.permission.getStatus();
+        const requestMock = getRequestMock(sdk);
+        requestMock.mockClear();
+
+        await expect(
+          coordinator.syncSession({
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: reportA,
+          }),
+        ).resolves.toEqual({ status: "reported" });
+        expect(requestMock).toHaveBeenCalledTimes(1);
+        expect(reportA).toHaveBeenCalledTimes(1);
+      }
+
+      // Control: immediate dispose (0 awaits) calls request 0 times and deleteToken 0 times.
+      {
+        const sdk = createFakeSdk();
+        const { registration, coordinator } = createCoordinator({
+          platform,
+          sdk,
+        });
+        await registration.permission.getStatus();
+        const requestMock = getRequestMock(sdk);
+        requestMock.mockClear();
+
+        const syncA = coordinator.syncSession({
+          driverId: "driver-a",
+          sessionEpoch: 1,
+          reportToken: vi.fn(async () => undefined),
+        });
+        await coordinator.dispose();
+        await expect(syncA).resolves.toEqual({ status: "superseded" });
+        expect(requestMock).not.toHaveBeenCalled();
+        expect(sdk.deleteToken).not.toHaveBeenCalled();
+      }
+    }
+  });
+});

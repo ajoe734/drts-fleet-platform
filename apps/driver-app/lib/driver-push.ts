@@ -68,6 +68,7 @@ type RegisterCallMeta = {
 type DriverPushRegistrationInternals = {
   getAuthSequence(): number;
   getSubscriptionEpoch(): number;
+  isPermissionDenied(): boolean;
   resolveEffectivePermissionStatus(
     raw: DriverPushPermissionStatus,
     callSeq: number,
@@ -172,12 +173,6 @@ export function createDriverPushRegistration(
    * started one, so a fast-finishing later cleanup can never make an earlier, still-pending
    * cleanup's delete invisible to a subsequent token fetch. */
   const pendingDeletes = new Set<Promise<void>>();
-
-  async function awaitPendingDelete(): Promise<void> {
-    while (pendingDeletes.size > 0) {
-      await Promise.all(pendingDeletes);
-    }
-  }
 
   /** A plain function call (not an inline comparison) so TypeScript's control-flow narrowing
    * cannot treat an earlier `authorized === false` check in the same function body as having
@@ -321,41 +316,54 @@ export function createDriverPushRegistration(
           markTokenFetchActivity(expectedGeneration);
           return sdk.getToken(messaging);
         };
-        const refreshPromise = awaitPendingDelete()
-          .then(() => {
-            if (listenerToken !== activeListenerToken) return undefined;
-            if (expectedGeneration !== generation) return undefined;
-            if (authorized === false) {
-              markFailedRefresh(expectedGeneration);
-              return undefined;
+        const refreshPromise = (async (): Promise<void> => {
+          try {
+            while (pendingDeletes.size > 0) {
+              await Promise.all(pendingDeletes);
+              if (listenerToken !== activeListenerToken) return;
+              if (expectedGeneration !== generation) return;
+              if (isDenied()) {
+                markFailedRefresh(expectedGeneration);
+                return;
+              }
             }
             if (shouldVerifyPermission) {
               const permSeq = ++authSequence;
               const permEpoch = subscriptionEpoch;
-              return readPermissionWithMeta(permSeq, permEpoch).then(
-                (rawPerm) => {
-                  if (listenerToken !== activeListenerToken) return undefined;
-                  if (expectedGeneration !== generation) return undefined;
-                  const effectivePerm = resolveEffectivePermissionStatus(
+              const rawPerm = await readPermissionWithMeta(permSeq, permEpoch);
+              if (listenerToken !== activeListenerToken) return;
+              if (expectedGeneration !== generation) return;
+              if (
+                resolveEffectivePermissionStatus(
+                  rawPerm,
+                  permSeq,
+                  permEpoch,
+                ) !== "granted"
+              ) {
+                markFailedRefresh(expectedGeneration);
+                return;
+              }
+              while (pendingDeletes.size > 0) {
+                await Promise.all(pendingDeletes);
+                if (listenerToken !== activeListenerToken) return;
+                if (expectedGeneration !== generation) return;
+                if (
+                  resolveEffectivePermissionStatus(
                     rawPerm,
                     permSeq,
                     permEpoch,
-                  );
-                  if (effectivePerm !== "granted") {
-                    markFailedRefresh(expectedGeneration);
-                    return undefined;
-                  }
-                  return beginFetch();
-                },
-              );
+                  ) !== "granted"
+                ) {
+                  markFailedRefresh(expectedGeneration);
+                  return;
+                }
+              }
             }
-            return beginFetch();
-          })
-          .then((token) => {
+            const token = await beginFetch();
             if (token === undefined) return;
             if (listenerToken !== activeListenerToken) return;
             if (expectedGeneration !== generation) return;
-            if (authorized === false) {
+            if (isDenied()) {
               if (fetchSeq > 0) {
                 markFailedRefresh(expectedGeneration, fetchSeq);
               }
@@ -367,8 +375,7 @@ export function createDriverPushRegistration(
             for (const [id, entry] of tokenListeners) {
               if (recipients.has(id)) entry.listener(token);
             }
-          })
-          .catch(() => {
+          } catch {
             if (
               listenerToken === activeListenerToken &&
               expectedGeneration === generation
@@ -376,7 +383,8 @@ export function createDriverPushRegistration(
               markFailedRefresh(expectedGeneration, fetchSeq);
             }
             /* The existing lifecycle re-requests the token on its own next read. */
-          });
+          }
+        })();
         const tracked = {
           generation: expectedGeneration,
           listenerToken,
@@ -428,10 +436,10 @@ export function createDriverPushRegistration(
   ): boolean {
     if (startedEpoch !== subscriptionEpoch) return false;
     if (seq <= lastAppliedAuthSeq) return false;
+    if (status === "undetermined") return true;
     lastAppliedAuthSeq = seq;
     lastAppliedPermissionStatus = status;
-    if (status === "granted") authorized = true;
-    else if (status === "denied") authorized = false;
+    authorized = status === "granted";
     return true;
   }
 
@@ -465,12 +473,15 @@ export function createDriverPushRegistration(
   async function requestPermission(
     seq: number,
     startedEpoch: number,
-    isCancelled?: () => boolean,
+    isAborted?: () => boolean,
   ): Promise<{
     status: DriverPushPermissionStatus;
     applied: boolean;
   }> {
     const { sdk, messaging } = await context();
+    if (isAborted?.()) {
+      return { status: "denied", applied: false };
+    }
     let status: DriverPushPermissionStatus;
     if (platform === "android" && Number(Platform.Version) >= 33) {
       const result = await PermissionsAndroid.request(
@@ -482,7 +493,7 @@ export function createDriverPushRegistration(
     } else {
       status = permissionStatus(await sdk.requestPermission(messaging), sdk);
     }
-    if (isCancelled?.()) {
+    if (isAborted?.()) {
       return { status, applied: false };
     }
     /** A request (unlike a read-only getStatus() check) that comes back anything other than
@@ -554,33 +565,56 @@ export function createDriverPushRegistration(
           const permission = await requestPermission(
             authSeq,
             startedEpoch,
-            () => meta.cancelled,
+            isAborted,
           );
-          if (isAborted() || !permission.applied) {
+          if (isAborted()) {
             return { status: "registration_failed" };
           }
           if (permission.status !== "granted") {
-            return { status: "permission_denied" };
+            return permission.applied
+              ? { status: "permission_denied" }
+              : { status: "registration_failed" };
+          }
+          if (
+            resolveEffectivePermissionStatus(
+              permission.status,
+              authSeq,
+              startedEpoch,
+            ) !== "granted"
+          ) {
+            return { status: "registration_failed" };
           }
           if (
             platform === "ios" &&
             !sdk.isDeviceRegisteredForRemoteMessages(messaging)
           ) {
             await sdk.registerDeviceForRemoteMessages(messaging);
-            if (isAborted() || isDenied()) {
+            if (
+              isAborted() ||
+              resolveEffectivePermissionStatus(
+                permission.status,
+                authSeq,
+                startedEpoch,
+              ) !== "granted"
+            ) {
               return { status: "registration_failed" };
             }
           }
-          /** Re-checked unconditionally right before the fetch, not only after the iOS device-
-           * registration branch above, so a platform/path that skips that branch (Android, or iOS
-           * already registered) still catches an authorization flip that happened while this
-           * call's permission check was itself still resolving. */
-          if (isAborted() || isDenied()) {
-            return { status: "registration_failed" };
-          }
-          await awaitPendingDelete();
-          if (isAborted() || isDenied()) {
-            return { status: "registration_failed" };
+          /** Drain every pending deleteToken() with no await between observing an empty set and
+           * marking fetch activity + starting getToken(), so an older deferred unregister() cannot
+           * slip a new deleteToken() into the gap after the barrier check. */
+          while (pendingDeletes.size > 0) {
+            await Promise.all(pendingDeletes);
+            if (
+              isAborted() ||
+              resolveEffectivePermissionStatus(
+                permission.status,
+                authSeq,
+                startedEpoch,
+              ) !== "granted"
+            ) {
+              return { status: "registration_failed" };
+            }
           }
           meta.fetchSeq = ++tokenFetchSequence;
           markTokenFetchActivity(startedGeneration);
@@ -650,6 +684,7 @@ export function createDriverPushRegistration(
   registrationInternals.set(registration, {
     getAuthSequence: () => authSequence,
     getSubscriptionEpoch: () => subscriptionEpoch,
+    isPermissionDenied: isDenied,
     resolveEffectivePermissionStatus,
     isFetchSuperseded: (fetchSeq) =>
       fetchSeq > 0 && lastDeliveredTokenFetchSeq > fetchSeq,
@@ -1081,6 +1116,12 @@ export function createDriverPushSessionCoordinator(
         return { status: "permission_denied" };
       case "registration_failed":
         state.needsTokenSync = true;
+        if (
+          state.permissionBlocked &&
+          (internals?.isPermissionDenied() ?? true)
+        ) {
+          return { status: "permission_denied" };
+        }
         return { status: "registration_failed" };
       case "registered": {
         const token = regResult.token.trim();
@@ -1145,10 +1186,9 @@ export function createDriverPushSessionCoordinator(
         if (registration.status === "unavailable") {
           return { status: "unavailable" };
         }
-        if (current.inFlightSync !== null && current.inFlightReport === null) {
-          return current.inFlightSync;
-        }
-        const startedTrackedSync = current.inFlightReport === null;
+        const existingSync = current.inFlightSync;
+        const startedTrackedSync =
+          existingSync === null && current.inFlightReport === null;
         const runForegroundCheck =
           async (): Promise<DriverPushSessionSyncResult> => {
             const permRead = startPermissionRead();
@@ -1174,6 +1214,15 @@ export function createDriverPushSessionCoordinator(
             }
             if (permStatus === "granted") {
               current.permissionBlocked = false;
+            }
+            if (
+              existingSync !== null &&
+              current.inFlightSync === existingSync &&
+              current.inFlightReport === null
+            ) {
+              return existingSync;
+            }
+            if (permStatus === "granted") {
               const hasActiveListener =
                 current.unsubscribe !== null &&
                 (internals ? internals.hasActiveNativeListener() : true);
