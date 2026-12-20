@@ -1103,6 +1103,15 @@ export class ForwarderService implements OnModuleInit {
     }
 
     this.assertAcceptMirrorWriteAcknowledged(forwardedOrder);
+    if (forwardedOrder.status === "accept_pending") {
+      // The first read (including a retry) may already be pending. Never
+      // let the controller synthesize a receipt for an unbound accept.
+      this.assertPendingAcceptReceipt(
+        forwardedOrder,
+        driverId,
+        effectiveAcceptEpoch,
+      );
+    }
     return this.buildForwardedDriverActionResponse(
       "accept",
       this.resolveForwardedOutcomeFromStatus(forwardedOrder.status),
@@ -3296,6 +3305,39 @@ export class ForwarderService implements OnModuleInit {
     return relay?.offerEpoch === offerEpoch ? relay.promise : undefined;
   }
 
+  private assertPendingAcceptReceipt(
+    order: ForwardedOrderRecord,
+    driverId: string,
+    offerEpoch: number,
+  ): void {
+    const receipt = order.driverActionAudits?.find(
+      (entry) =>
+        entry.action === "accept" &&
+        entry.driverId === driverId &&
+        entry.offerEpoch === offerEpoch,
+    );
+    if (
+      order.acceptedDriverId !== driverId ||
+      this.resolveRestoredOfferEpoch(order) !== offerEpoch ||
+      receipt?.actionName !== "relay_driver_accept" ||
+      typeof receipt.auditId !== "string" ||
+      !receipt.auditId.trim() ||
+      typeof receipt.requestId !== "string" ||
+      !receipt.requestId.trim()
+    ) {
+      throw this.acceptRequiresBroadcast(order);
+    }
+  }
+
+  private acceptRequiresBroadcast(order: ForwardedOrderRecord) {
+    return new ApiRequestError(
+      HttpStatus.CONFLICT,
+      "FORWARDED_ORDER_NOT_BROADCASTED",
+      "Forwarded order must be broadcasted before local accept relay.",
+      { orderId: order.mirrorOrderId, status: order.status },
+    );
+  }
+
   private async relayDriverAcceptForOffer(
     source: "driver_accept" | "direct",
     orderId: string,
@@ -3327,26 +3369,15 @@ export class ForwarderService implements OnModuleInit {
       );
       if (existing) return existing;
     }
-    const samePendingAccept =
-      source === "driver_accept" &&
-      forwardedOrder.status === "accept_pending" &&
-      forwardedOrder.acceptedDriverId === command.driverId &&
-      this.resolveRestoredOfferEpoch(forwardedOrder) === currentOfferEpoch;
-
     if (
-      samePendingAccept &&
-      forwardedOrder.driverActionAudits?.some(
-        (entry) =>
-          entry.action === "accept" &&
-          entry.actionName === "relay_driver_accept" &&
-          entry.driverId === command.driverId &&
-          entry.offerEpoch === currentOfferEpoch &&
-          typeof entry.auditId === "string" &&
-          entry.auditId.trim().length > 0 &&
-          typeof entry.requestId === "string" &&
-          entry.requestId.trim().length > 0,
-      )
+      source === "driver_accept" &&
+      forwardedOrder.status === "accept_pending"
     ) {
+      this.assertPendingAcceptReceipt(
+        forwardedOrder,
+        command.driverId,
+        currentOfferEpoch,
+      );
       // The writer has already cleaned up its promise. The caller still
       // re-reads the order and checks the epoch, driver and durable ACK.
       return {
@@ -3355,15 +3386,7 @@ export class ForwarderService implements OnModuleInit {
       };
     }
     if (forwardedOrder.status !== "broadcasted") {
-      throw new ApiRequestError(
-        HttpStatus.CONFLICT,
-        "FORWARDED_ORDER_NOT_BROADCASTED",
-        "Forwarded order must be broadcasted before local accept relay.",
-        {
-          orderId,
-          status: forwardedOrder.status,
-        },
-      );
+      throw this.acceptRequiresBroadcast(forwardedOrder);
     }
 
     const effectiveRequestId = requestId?.trim() || randomUUID();
