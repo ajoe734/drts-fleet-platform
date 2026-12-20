@@ -643,6 +643,19 @@ function checkPresenceResponse(
   if (atDisplay || relatedWrite) {
     if (bindings.includes("not_bound")) return "OPS_RESOURCE_MISMATCH";
     if (
+      !suppressionStatus &&
+      container !== "readback" &&
+      !("data" in obj) &&
+      (aliases(obj, "accountId").some(
+        (value) => typeof value !== "string" || value.trim() === "",
+      ) ||
+        aliases(obj, "maskedAccountId").some(
+          (value) => typeof value !== "string" || value.trim() === "",
+        ))
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+    if (
       aliases(obj, "driverSelfServiceBinding").some((flag) => flag !== true)
     ) {
       return "OPS_ACTION_NOT_ENABLED";
@@ -685,7 +698,7 @@ function checkPresenceResponse(
       for (const value of aliases(obj, key)) {
         if (
           typeof value !== "string" &&
-          !(key !== "bindingState" && value === null)
+          !(key === "bindingEpoch" && value === null)
         ) {
           return "OPS_RESOURCE_MISMATCH";
         }
@@ -695,14 +708,60 @@ function checkPresenceResponse(
         binding.set(key, value);
       }
     }
+    for (const value of aliases(obj, "eligibility")) {
+      if (value !== "eligible" && value !== "ineligible" && value !== "pending") {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+      if (
+        timeline.offlineEligibility !== undefined &&
+        timeline.offlineEligibility !== value
+      ) {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+      timeline.offlineEligibility = value;
+    }
+    for (const value of aliases(obj, "reauthRequired")) {
+      if (typeof value !== "boolean") {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+      if (
+        timeline.offlineReauthRequired !== undefined &&
+        timeline.offlineReauthRequired !== value
+      ) {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+      timeline.offlineReauthRequired = value;
+    }
   }
   // buildAvailableActions for a bound offline presence can offer go_online
   // (possibly disabled) and unbind. Redaction may omit either or both.
-  // Any non-bound_offline binding state disables go_online.
+  // Any non-bound_offline binding state, ineligible status, or reauthRequired
+  // disables go_online and must agree with computeBindingState.
   const recordedBinding = timeline.offlineBinding?.get("bindingState");
+  if (
+    (timeline.offlineEligibility === "ineligible" &&
+      recordedBinding !== undefined &&
+      recordedBinding !== "suspended" &&
+      recordedBinding !== "incident_hold") ||
+    (timeline.offlineEligibility !== undefined &&
+      timeline.offlineEligibility !== "ineligible" &&
+      (recordedBinding === "suspended" ||
+        recordedBinding === "incident_hold")) ||
+    (timeline.offlineReauthRequired === true &&
+      recordedBinding !== undefined &&
+      recordedBinding !== "reauth_required" &&
+      recordedBinding !== "suspended" &&
+      recordedBinding !== "incident_hold") ||
+    (timeline.offlineReauthRequired === false &&
+      recordedBinding === "reauth_required")
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
   const blocksGoOnline =
     bindings.some((state) => state !== "bound_offline") ||
-    (recordedBinding !== undefined && recordedBinding !== "bound_offline");
+    (recordedBinding !== undefined && recordedBinding !== "bound_offline") ||
+    timeline.offlineEligibility === "ineligible" ||
+    timeline.offlineReauthRequired === true;
   if (!isInstructionObj) {
     for (const actions of aliases(obj, "availableActions")) {
       if (
@@ -840,6 +899,8 @@ interface OpsTimeline {
     "accountId" | "maskedAccountId" | "bindingEpoch" | "bindingState",
     string | null
   >;
+  offlineEligibility?: "eligible" | "ineligible" | "pending";
+  offlineReauthRequired?: boolean;
   offlineGoOnlineEnabled?: boolean;
   lastIncompleteAt?: bigint;
 }
