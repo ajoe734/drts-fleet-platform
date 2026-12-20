@@ -37,6 +37,7 @@ const result = analyzeBidirectionalCall(packets, {
 - 每包 `payload` 必須是恰好 160 bytes 的 `Uint8Array` 或 Node.js `Buffer`，可用較大緩衝區中的 160-byte 視圖。`prepareTrack` 不再重複檢查 `profile.samplesPerPacket`，改由 `validateProfileContract`（經 `validateTrackProfile` 或 `mergeProfile`）統一拒絕，但保留去重前的逐包驗證：型別不符拋出 `invalid_payload_bytes`，原生視圖大小非 160 bytes 拋出 `invalid_payload_sample_count`。任一方向驗證失敗，整次呼叫拋錯，不回傳分軌 WAV。
 - 序號（16 位）與 timestamp（32 位）皆以回繞感知（wrap-aware）展開；展開後以「序號差 × 160 樣本」反推期望 timestamp 並逐包核對，任何不一致（外來或毀損封包）直接拒絕（`timestamp_inconsistent_with_sequence_at_arrival_index_*`）。
 - 統計以展開後序號去重計數：`receivedPacketCount` 僅計相異序號、`duplicatePacketCount` 計同序號重複到達、`reorderedPacketCount` 計到達時小於當時已知最大序號的「新」序號、`lostPacketCount = expectedPacketCount - receivedPacketCount`。三者互不誤記（見下方對照）。
+- `analyzeTrackPackets(packets).packetLossRate` 與 `analyzeBidirectionalCall(packets).tracks[role].analysis.packetLossRate` 回傳各方向的遺失比例 `lostPacketCount / expectedPacketCount`，保留原始數值，不乘 100 或四捨五入。分母為展開後的 `maxSequence - minSequence + 1`，含首尾，不推估擷取範圍外的遺失。空軌會被拒絕，單包或無遺失時比例為 0。例如收到 `65534, 65535, 1` 時缺少 `0`，比例為 `1 / 4`。補靜音或重複收包不改變比例，若擷取內稍後收到 `0`，比例回到 0。
 - `jitterMs` 採 RFC 3550 §6.4.1 平滑估計，僅在相異序號的到達序列上累加，重複到達略過不參與估計。
 - `reconstructTrackPcm` 以展開後序號的最小/最大值建立定長時間軸，缺口填 PCMU 靜音位元組 `0xff`；回傳的 `receivedFrameCount`／`filledFrameCount` 明確分離「實收」與「補值」，補值永不計入 `receivedFrameCount`，呼叫端不得把補值當實收。
 - `buildTrackWav`／`describeTrackWav` 重用 `audio-synth.mjs` 的 `ulawToPcm16Le`/`encodeWavPcm16`/`decodeWavPcm16`，往返不落地檔案；`describeTrackWav` 僅由解析出的 WAV PCM 重新推導時長、每 20 ms 分幀靜音、μ-law 飽和碼削波（`isMulawClipByte`／解碼後量值 `±32124`）與內容 SHA-256，可供任何人以同一組 bytes 重跑驗證。
@@ -292,3 +293,29 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 ```
 
 本輪未啟動任何服務、開發伺服器、容器或 E2E 瀏覽器測試；離線合成證據不得計入原卡 `VOICE-E2E-RTP-001` 的真實 SIP／C05 驗收。
+
+## VOICE-E2E-RTP-001-DEV-12 分軌遺失率
+
+`analyzeTrackPackets` 沿用 `prepareTrack` 的 `firstArrivalIndexBySeq.size` 計算實收數。雙向入口按方向分開分析，WAV 重建不參與遺失率計算。`track-evidence.mjs`、`playback-cutoff.mjs` 與 `../ci/media-receipt.mjs` 仍讀取原有計數，媒體收據格式不變。
+
+### 離線重現與驗收
+
+使用 Node.js `v22.23.2`。基準為 `1a431b516468e8340c2732307011b8ef2925116b`，只加回歸測試的版本為 `4aa233a4bf3858e97cbf56e2d9bf2aee4928a367`，實作版本為 `f8deccd7af97cefc7f7e47e9efc840ef4e8902e4`。以下測試只用合成封包與離線檔案，沒有略過或取消的案例。
+
+| 驗收項               | 依據與重現結果                                                                                                                                                                                                                                             | 驗證與限制                                                                    |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| 單包、缺口與延遲補到 | `loss-rate-validation.test.mjs` 從兩個正式入口重現欄位為 `undefined`，4 項失敗（退出 1）。修正後單包為 0，跨回繞缺口為 1/4，重排加重複仍為 1/4，補到後為 0。                                                                                               | 新增測試 4/4 通過（退出 0）。                                                 |
+| 雙向與多次回繞       | caller 與 callee 各實收 3 包，分別遺失 1/4、2/5，補 1、2 幀靜音。`long-track-validation.test.mjs` 覆蓋 65,537 與 150,000 包無遺失，以及跨兩次回繞時重複、重排各一次且遺失 1/150,000。`track-analysis.test.mjs` 同時檢查混合情境下的 4.6923828125 ms 抖動。 | 三檔合計 41/41 通過，媒體收據 14/14、播放截止量測 6/6 通過（各退出 0）。      |
+| 完整回傳物件         | 基準的三個既有驗證檔 41/41 通過（退出 0）。實作後 `frame-profile-validation.test.mjs:192`、`profile-validation.test.mjs:35` 與 `payload-validation.test.mjs:129` 的預期物件缺少 `packetLossRate`，實際分別為 0、0、1/5。                                   | RTP 全套 253 通過、3 失敗（退出 1）。待協調三檔寫入範圍後補齊精確斷言並重跑。 |
+
+```bash
+d=tests/e2e/voice-audio/rtp
+timeout 30s node --test --test-reporter=spec "$d"/loss-rate-validation.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/{frame-profile,profile,payload}-validation.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/{loss-rate-validation,track-analysis,long-track-validation}.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/../ci/media-receipt.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+```
+
+待 Codex2 獨審新候選並核對同版 CI 與 dev 合併結果。原卡 `VOICE-E2E-RTP-001` 仍需以授權 hosted UA 的雙向擷取呼叫 `analyzeBidirectionalCall`，核對同一通話的來源與回程音訊。共用入口由 `VOICE-E2E-COMPOSE-001` 接線，以上離線結果不涵蓋 C05 真實通話驗收。
