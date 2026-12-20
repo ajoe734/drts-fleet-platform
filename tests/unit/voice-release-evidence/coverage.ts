@@ -584,13 +584,14 @@ function effectGaps(
     !observations(effects?.tool_calls_observed, observedTool)
   )
     gaps.push("observed_effects.tool_calls_observed");
-  // Confirmation and reconnect require receipts on D2 itself. Use the
-  // fixture's critical keys for timing and state recovery obligations.
+  // A formal domain invocation requires a receipt even when the caller
+  // audit has no named tools. Keep the independent D1 audit separate.
   const keys = spec.critical_evidence_keys;
   const needsReceipt =
     db ||
     (provider &&
-      (keys.includes("restored_snapshot_and_receipts") ||
+      (keys.includes("domain_service_invocation_proof") ||
+        keys.includes("restored_snapshot_and_receipts") ||
         (expected_proposal_effects.length > 0 &&
           expected_tools.includes("respond_to_confirmation"))));
   // A hosted migration rehearsal is itself the DB scenario. Its label
@@ -609,7 +610,9 @@ function effectGaps(
       // A zero receipt is absent. A zero count (e.g. no duplicates) can
       // still be a valid observation.
       (entry) =>
-        !/^(?:receipt\s*[:=]\s*)?0$/i.test(entry) &&
+        !/^(?:(?:receipt|domain_service_invocation_proof)\s*[:=]\s*)?0$/i.test(
+          entry,
+        ) &&
         (observed(entry) || ownerAdjudicatesOutcome(spec, entry)),
     )
   )
