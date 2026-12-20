@@ -56,7 +56,7 @@ test("swapping booking confirmation and dispatch readback preserves counts but b
   });
 });
 
-test("a second handoff check cannot replace teardown even when step 1 covers it", () => {
+test("a duplicate handoff check cannot replace teardown even when step 1 covers it", () => {
   const input = loadCaseMap();
   const { checks } = input.smoke[6];
   checks[checks.indexOf("clean_teardown")] = checks[0];
@@ -79,3 +79,31 @@ test("a valid receipt reference cannot replace a required step 4 check", () => {
     message: "missing_checks:barge_in",
   });
 });
+
+for (const [message, mutate] of [
+  [
+    "unexpected_variant:barge_in",
+    (steps) => {
+      steps[3].d2_variants = steps[8].d2_variants;
+    },
+  ],
+  [
+    "invalid_case_coverage:barge_in",
+    (steps) => {
+      steps[3].d2_case_ids = [];
+    },
+  ],
+  [
+    "missing_checks:provider_api_fault",
+    (steps) => {
+      steps[8].checks.pop();
+    },
+  ],
+]) {
+  test(`an omission in step 4 does not mask ${message}`, () => {
+    const input = loadCaseMap();
+    input.smoke[3].checks.pop();
+    mutate(input.smoke);
+    assert.throws(() => buildSmokePlan(input), { message });
+  });
+}

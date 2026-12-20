@@ -217,14 +217,12 @@ const REQUIRED_CHECKS = orderedSteps(loadCaseMap().smoke).map(({ checks }) =>
   Object.freeze(checks),
 );
 
-function requireStepChecks(plan) {
-  for (const step of plan) {
-    const required = REQUIRED_CHECKS[step.order - 1];
-    requireValue(
-      required.every((check) => step.checks.includes(check)),
-      `missing_checks:${step.id}`,
-    );
-  }
+function requireStepChecks(step) {
+  const required = REQUIRED_CHECKS[step.order - 1];
+  requireValue(
+    required.every((check) => step.checks.includes(check)),
+    `missing_checks:${step.id}`,
+  );
 }
 
 function stepsByCheck(plan, check) {
@@ -548,6 +546,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
   );
 
   // Step 9 also forbids duplicate checks, including any additional checks.
+  requireStepChecks(fault);
   requireValue(
     new Set(fault.checks).size === fault.checks.length,
     `missing_checks:${PROVIDER_API_FAULT_STEP}`,
@@ -631,14 +630,18 @@ export function buildSmokePlan(caseMap) {
     byId,
     caseMap.d2_profile?.evidence_class,
   );
-  // Keep the more specific tool, receipt and fault errors above.
-  requireStepChecks(plan);
   requireCaseCoverage(plan, byId);
   for (const row of byId.values()) {
     requireValue(
       hasValidSmokeOrders(row.smoke_orders),
       `invalid_smoke_orders:${row.case_id}`,
     );
+  }
+
+  // Preserve existing diagnostics when a missing check accompanies another
+  // error. Step 9 was already checked with its provider fault bindings.
+  for (const step of plan) {
+    if (step.id !== PROVIDER_API_FAULT_STEP) requireStepChecks(step);
   }
 
   return plan;
