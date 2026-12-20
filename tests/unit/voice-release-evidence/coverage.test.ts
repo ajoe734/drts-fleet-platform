@@ -1996,6 +1996,7 @@ it.each([
   ["tool_calls_observed", ["not_run"]],
   ["tool_calls_observed", ["simulated"]],
   ["tool_calls_observed", ["resolve_location(query=x)=mock"]],
+  ["tool_calls_observed", ["resolve_location(query=x)=succeeded"]],
   ["tool_calls_observed", ["run_id=123"]],
   ["domain_receipts_verified", []],
   ["domain_receipts_verified", ["receipt=not_run"]],

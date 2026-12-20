@@ -652,13 +652,23 @@ function effectGaps(
 ) {
   const db = level === "D1_real_db";
   const provider = level === "D2_formal_composition_live_provider";
+  // Both D3 measurements share the cohort's tool trace and sample receipts.
+  // LangGeoQA still decides strata, audio provenance, consent and ratings.
+  const cohort =
+    level.startsWith("D3_") &&
+    spec.stratification.language_stratum === "multi_stratum_cohort";
   const { expected_tools, expected_proposal_effects } =
     spec.reproducible_inputs;
   const gaps: string[] = [];
+  const tools = effects?.tool_calls_observed;
   if (
-    (db || provider) &&
+    (db || provider || cohort) &&
     expected_tools.length &&
-    !observations(effects?.tool_calls_observed, observedTool)
+    (!observations(tools, observedTool) ||
+      (cohort &&
+        !expected_tools.every((name) =>
+          tools?.some((entry) => entry.split(/[(:=]/, 1)[0]!.trim() === name),
+        )))
   )
     gaps.push("observed_effects.tool_calls_observed");
   // A formal domain invocation requires a receipt even when the caller
@@ -666,6 +676,7 @@ function effectGaps(
   const keys = spec.critical_evidence_keys;
   const needsReceipt =
     db ||
+    cohort ||
     (provider &&
       (keys.includes("domain_service_invocation_proof") ||
         keys.includes("restored_snapshot_and_receipts") ||
