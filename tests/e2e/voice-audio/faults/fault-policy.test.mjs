@@ -689,7 +689,17 @@ test("all seven resource counts must be observed zero after recovery and before 
 
 function activeCall(kind, on, fault, recovery, eventChanges) {
   const event = { ...accepted, type: on, ...eventChanges };
-  const [trigger] = scheduleFaults({ ...plan, faults: [kind] }, [event], 72);
+  const [trigger] = scheduleFaults(
+    {
+      ...plan,
+      faults: [kind],
+      // Reorder's final packet (1004) has nominal RTP time 80, even when
+      // received early at 60; recovery cannot be asserted at 69 from it.
+      ...(kind === "rtp_reorder" ? { recoveryTimeoutMs: 70 } : {}),
+    },
+    [event],
+    72,
+  );
   const data = observations();
   delete data.closed;
   delete data.replay;
@@ -706,7 +716,7 @@ function activeCall(kind, on, fault, recovery, eventChanges) {
   return {
     trigger,
     data,
-    check: () => assessRecovery(trigger, data, 72, readback),
+    check: (nowMs = 72) => assessRecovery(trigger, data, nowMs, readback),
   };
 }
 
@@ -823,23 +833,29 @@ for (const [kind, selfReported] of [
         { direction: "caller", channelIdHash: "4".repeat(64) },
       );
       data.mediaCapture = rtpCaptureForPolicy(kind);
-      assert.equal(check().ok, true);
+      if (kind === "rtp_reorder") {
+        data.recovery.atMs = 80;
+        data.cleanup.atMs = 85;
+      }
+      const checkAtCaptureCutoff = () =>
+        check(kind === "rtp_reorder" ? 89 : 72);
+      assert.equal(checkAtCaptureCutoff().ok, true);
 
       data.recovery.echoAssessment = "echo";
-      assert.equal(check().firstFailedStage, "recovery");
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "recovery");
       data.recovery.echoAssessment = "checked_non_echo";
 
       const originalCapture = data.mediaCapture;
       // Missing capture with hand-filled positive counters must fail at fault
       delete data.mediaCapture;
-      assert.equal(check().firstFailedStage, "fault");
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "fault");
       // Clean capture with hand-filled positive counters must fail at fault
       data.mediaCapture = rtpCaptureForPolicy("clean");
-      assert.equal(check().firstFailedStage, "fault");
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "fault");
       // Wrong direction must fail at fault
       data.mediaCapture = originalCapture;
       data.fault.direction = "callee";
-      assert.equal(check().firstFailedStage, "fault");
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "fault");
       data.fault.direction = "caller";
       // Silent recovery audio fails at recovery
       const silentCapture = structuredClone(originalCapture);
@@ -849,7 +865,7 @@ for (const [kind, selfReported] of [
         }
       }
       data.mediaCapture = silentCapture;
-      assert.equal(check().firstFailedStage, "recovery");
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "recovery");
     },
   );
 }
