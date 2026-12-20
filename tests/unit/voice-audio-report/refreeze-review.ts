@@ -1,9 +1,6 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import {
-  runCoverage,
-  type ReleaseReport,
-} from "../voice-release-evidence/run-coverage";
+import { runCoverage } from "../voice-release-evidence/run-coverage";
 import { compareD2Scopes, type AudioCase } from "./scope-consistency";
 
 type Result = { status: number; stdout: string; stderr: string };
@@ -93,10 +90,10 @@ function candidateHistory() {
 // Use the release reader's validated merge, never the PR head or a SHA
 // copied from the audio run. Unmet QA obligations are not a freeze verdict.
 function readFreeze(directory?: string) {
-  const result = runCoverage([directory ?? "--initial"]);
-  const release = result.stdout
-    ? (JSON.parse(result.stdout) as ReleaseReport)
-    : null;
+  const result = runCoverage([directory ?? "--initial"], { forReview: true });
+  // Only this read's projection retains the private attempt bindings.
+  // Input errors can still produce a partial report with a valid merge.
+  const release = result.status === 2 ? null : (result.release ?? null);
   const merge = release?.merge_sha ?? null;
   let history;
   try {
@@ -106,7 +103,7 @@ function readFreeze(directory?: string) {
   }
   const gaps: string[] = [];
   if (!history) gaps.push("candidate_history_unavailable");
-  if (result.status === 2) gaps.push("release_input_error");
+  if (!release) gaps.push("release_input_error");
   if (!merge) gaps.push("missing_or_invalid_freeze");
   else if (history && merge !== history.active)
     gaps.push(
@@ -120,7 +117,7 @@ function readFreeze(directory?: string) {
     merge,
     pr: release?.pr_candidate_sha ?? null,
     gaps,
-    inputError: result.status === 2,
+    inputError: !release,
   };
 }
 

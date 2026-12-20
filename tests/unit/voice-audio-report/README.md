@@ -147,6 +147,45 @@ jq '.refreezeReview.scopeConsistency.cases[] | select(.stageStatus == "mismatch"
 - [compareGroup](./scope-consistency.ts) 綁定同組唯一且同序的 run。[compareBoundStages](./stage-consistency.ts) 要求時間一致且嚴格遞增。缺欄、未列於 [STAGES](../../e2e/voice-audio/evidence/format.mjs) 的值、不合法的空值組合或綁定不完整，該組只回 `unknown`。差異只列組內從 0 起算的 `index` 及 `audio`、`release` 兩側的階段欄位，省去追蹤內容、雜湊、關聯識別與診斷文字。
 - 任一組有差異，逐案 `stageStatus` 為 `mismatch`。有歷史且每組相符才為 `matched`。其餘 D2 案為 `unknown`，無 D2 義務的 9 案為 `not_applicable`。原歷史、歸因、驗收、重凍結判決與退出碼維持不變。
 
+### D2 逐次核對執行與通話身分
+
+`VOICE-E2E-REPORT-001-DEV-15` 合併後，由原卡 `VOICE-E2E-REPORT-001` 的 `triage_retest_and_signoff` 接回。即使歷史、歸因與階段都相符，仍可能是不同執行。用同一份審查結果找出差異。
+
+```sh
+jq '.refreezeReview.scopeConsistency.cases[] | select(.executionStatus == "mismatch") | {caseId, groups: [.groups[] | select(.execution.status == "mismatch") | .execution.differences]}' "$REVIEW_JSON"
+```
+
+- [compareGroup](./scope-consistency.ts) 先綁定候選、profile、scope、案例與唯一同序的 run。[compareBoundExecutions](./correlation-consistency.ts) 要求兩側時間相同且嚴格遞增，只比對 [projectAttemptCorrelation](./attempt-correlation.mjs) 在正式驗證後投影的四欄。差異只列組內從 0 起算的 `index` 和 `fields` 類別（`attempt`、`call`、`channel`、`worker_session`）。
+- [readFreeze](./refreeze-review.ts) 用 [runCoverage](../voice-release-evidence/run-coverage.ts) 的 `forReview` 取得同次讀取的發布投影。WeakMap 只以該次投影的 attempt 物件為鍵。公開發布 JSON 不含這些身分值，重新解析也無法還原關聯。若發布輸入錯誤或缺投影，審查捨棄發布側資料，保留獨立音訊報告與 `release_input_error`。
+- 逐組 `execution.status` 只在完整相符時給 `matched`。可比的身分有差異為 `mismatch`，兩側全程明確沒有執行為 `not_applicable`。缺欄、拒收、歷史未綁定或只剩公開 JSON 為 `unknown`。混有未執行者不給整組相符。逐案 `executionStatus` 優先列確定差異，所有組相符才給相符。無 D2 義務或所有組皆未執行為 `not_applicable`，其餘含無歷史的 D2 案為 `unknown`。診斷不改變歷史、階段、歸因、重測或驗收信用。
+
+### DEV-15 交付核對
+
+起始 `origin/dev` 為 `5d5b7100411007d43bef08ce72c73b5ab17dc8ad`。從已推送的 `d819a0904` 接續，合入 `f3efa90b9e392d2a50b265c765e41639b8528a5c`，兩個報告目錄在該基準與 #4209 合併版 `59cd91010dc5d5c312fbd4b28b74c3d11f18aa95` 相同。沿用正式核對器。修正前為 `1af45f2422319b3dba8126bd22b065c5f23ac82b`，補測版為 `386d40baa6b6ac2b4510f4d01b266a0d34bc58c2`，程式及測試版為 `18d97d92892e093b6a33636444b63663507d2dc3`。本輪工作樹的 `.local/VOICE-E2E-REPORT-001-DEV-15/<短 SHA>/results.log` 記錄完整 SHA、命令與退出碼。最終候選見 handoff。
+
+| 驗收情境               | 正式依據與修正前後結果                                                                                                                                                                                                                                   | 證據及限制                                                                                                                                                    |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 同 run 不同執行        | [入口測試](./refreeze-review.test.ts) 固定 B04 的時間、結果、階段與分組，逐欄換身分，同步重算觀測、交付證明、案例、評審與 run 引用。兩份快照均獲接受。原審查輸出完全相同，修後同身分相符，四種差異各自只報對應類別。公開發布輸出逐字相同，差異不含關聯值 | 前輪 `c0a33dca4` 4 敗。本輪 `1af45f242/probe.log` 退出 1，4 敗、31 未選。`18d97d928/probe.log` 退出 0，4 過、32 未選。合成 WAV、觀測及收據，未替換讀取器      |
+| 跨次調換、缺證與未執行 | 原入口重讀 stdout，遺失綁定。改用同次投影後，L03 先兩次失敗再成功，交換前兩次身分只報位置 0、1。缺 channel 的組為未知，明確未執行為不適用。拒收重複 run 不採信剩餘歷史。空歷史保留 86 案，77 未知、9 不適用                                              | 前輪 `b403535ce` 兩目錄 545 過、7 敗。本輪 `1af45f242/entry.log` 退出 1，28 過、7 敗。`18d97d928/entry.log` 退出 0，36 過，含先前七項及新增錯誤案例           |
+| 輸入錯誤、CLI 與隱私   | 收據未映射時發布仍有有效 merge，原審查沿用該值，修後退出 2 且不採用投影。CLI 可分別指出 L03 階段差異與 B04 通話差異。[投影測試](./correlation-consistency.test.ts) 另驗損壞、錯序、時間漂移及公開欄位注入                                                | `386d40baa/additional.log` 退出 1，2 敗、34 未選。`18d97d928/additional.log` 退出 0，2 過、34 未選。同版 `projection.log` 退出 0，14 過。損壞投影僅在單測合成 |
+| 限時離線回歸           | Vitest 4.1.4 兩目錄 553 過（含入口及投影），Node 22.23.2 音訊 246 過，工作流守門 4 過，各套 0 敗、0 略過。TypeScript 5.9.3、lint、格式、trailers 與差異檢查皆退出 0                                                                                      | `18d97d928/results.log` 與分項紀錄。Pi 同版獨審、完整 CI 與合併 dev 由候選流程追蹤。未部署、通話或代行原卡實際 86 案、人評與簽核                              |
+
+重現及回歸命令如下。Node、兩目錄 Vitest、工作流守門及型別檢查沿用 DEV-11 命令區塊的相應四行。
+
+```sh
+D=tests/unit/voice-audio-report
+R=tests/unit/voice-release-evidence
+base=f3efa90b9e392d2a50b265c765e41639b8528a5c
+timeout 60 node_modules/.bin/vitest run "$D/refreeze-review.test.ts" -t fixed-execution --maxWorkers=1 --reporter=verbose
+timeout 60 node_modules/.bin/vitest run "$D/refreeze-review.test.ts" -t 'partial release|CLI boundary' --maxWorkers=1 --reporter=verbose
+timeout 60 node_modules/.bin/vitest run "$D/refreeze-review.test.ts" --maxWorkers=1 --reporter=verbose
+timeout 60 node_modules/.bin/vitest run "$D/correlation-consistency.test.ts" --maxWorkers=1 --reporter=verbose
+timeout 60 node_modules/.bin/eslint --max-warnings=0 "$D"/*.ts "$R"/*.ts
+timeout 30 node_modules/.bin/prettier --check "$D"/*.ts "$R/coverage.ts" "$R/run-coverage.ts" "$D/README.md"
+timeout 15 python3 -B tools/ci/git/check_commit_trailers.py --base "$base" --head HEAD
+git diff --check "$base" HEAD
+```
+
 ### DEV-14 交付核對
 
 首次交審。起始 `origin/dev` 為 `09afe396717c1e8d9f26724678457b87ab38fe30`，包含 #4203 `118a01b690d485f15ec32239cd0623a06e1c4013`，兩個報告目錄與該合併版相同。未改動核對器或舊草稿。重現版為 `9a17497c52ac9084bdac2cbdb17498329b791970`，修正初版為 `942b916670d6bcd7fea2f4f6e01b61cc2a988ec0`，程式與測試版為 `b288d3e208d5edcb274d0d5a7a0dadbe56d28143`。本卡工作樹 `.local/VOICE-E2E-REPORT-001-DEV-14/<短 SHA>/results.log` 記錄命令、完整版本與退出碼，分項結果在同目錄。最終候選見 handoff。
