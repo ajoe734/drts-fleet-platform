@@ -592,6 +592,64 @@ function checkOfflineInstructionHealth(
   return null;
 }
 
+type PresenceBindingKey =
+  | "accountId"
+  | "maskedAccountId"
+  | "bindingEpoch"
+  | "bindingState";
+type PresenceBindingMap = Map<PresenceBindingKey, string | null>;
+
+function mergePresenceBindingFields(
+  obj: Json,
+  binding: PresenceBindingMap,
+): string | null {
+  for (const key of [
+    "accountId",
+    "maskedAccountId",
+    "bindingEpoch",
+    "bindingState",
+  ] as const) {
+    for (const value of aliases(obj, key)) {
+      if (
+        typeof value !== "string" &&
+        !(key === "bindingEpoch" && value === null)
+      ) {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+      const normalized =
+        value === null
+          ? null
+          : key === "accountId" || key === "bindingEpoch"
+            ? (value as string).trim()
+            : (value as string);
+      if (normalized === "") {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+      if (binding.has(key) && binding.get(key) !== normalized) {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+      binding.set(key, normalized);
+    }
+  }
+  return null;
+}
+
+function checkSummaryPresenceBinding(
+  obj: Json,
+  presenceSummary: Json | undefined,
+  timeline: OpsTimeline,
+): string | null {
+  let summaryBinding: PresenceBindingMap;
+  if (presenceSummary) {
+    const summaries = (timeline.summaryBindings ??= new Map());
+    summaryBinding = summaries.get(presenceSummary) ?? new Map();
+    summaries.set(presenceSummary, summaryBinding);
+  } else {
+    summaryBinding = new Map();
+  }
+  return mergePresenceBindingFields(obj, summaryBinding);
+}
+
 function checkPresenceInstructionConsistency(
   obj: Json,
   presenceSummary: Json | undefined,
@@ -709,6 +767,12 @@ function checkPresenceResponse(
       parseUtc,
     );
     if (issue) return issue;
+    const bindingIssue = checkSummaryPresenceBinding(
+      obj,
+      presenceSummary,
+      timeline,
+    );
+    if (bindingIssue) return bindingIssue;
   } else if (
     !relatedWrite &&
     directResourceObj &&
@@ -789,6 +853,14 @@ function checkPresenceResponse(
     if (contradictsAction(obj, "go_offline")) {
       return "OPS_ACTION_NOT_ENABLED";
     }
+    if (!sameVersionInstruction && directResourceObj) {
+      const bindingIssue = checkSummaryPresenceBinding(
+        obj,
+        presenceSummary,
+        timeline,
+      );
+      if (bindingIssue) return bindingIssue;
+    }
     return presenceSummary
       ? checkOfflineInstructionHealth(
           presenceSummary,
@@ -811,34 +883,8 @@ function checkPresenceResponse(
   // confirmation fields (expectedAccountId / expectedBindingEpoch).
   const binding = (timeline.offlineBinding ??= new Map());
   if (directWriteResource) {
-    for (const key of [
-      "accountId",
-      "maskedAccountId",
-      "bindingEpoch",
-      "bindingState",
-    ] as const) {
-      for (const value of aliases(obj, key)) {
-        if (
-          typeof value !== "string" &&
-          !(key === "bindingEpoch" && value === null)
-        ) {
-          return "OPS_RESOURCE_MISMATCH";
-        }
-        const normalized =
-          value === null
-            ? null
-            : key === "accountId" || key === "bindingEpoch"
-              ? (value as string).trim()
-              : (value as string);
-        if (normalized === "") {
-          return "OPS_RESOURCE_MISMATCH";
-        }
-        if (binding.has(key) && binding.get(key) !== normalized) {
-          return "OPS_RESOURCE_MISMATCH";
-        }
-        binding.set(key, normalized);
-      }
-    }
+    const bindingIssue = mergePresenceBindingFields(obj, binding);
+    if (bindingIssue) return bindingIssue;
     for (const value of aliases(obj, "eligibility")) {
       if (
         value !== "eligible" &&
@@ -1053,10 +1099,8 @@ interface OpsTimeline {
   offlineAt?: bigint;
   offlineUpdatedAt?: bigint;
   offlineLastOnlineAt?: bigint | null;
-  offlineBinding?: Map<
-    "accountId" | "maskedAccountId" | "bindingEpoch" | "bindingState",
-    string | null
-  >;
+  offlineBinding?: PresenceBindingMap;
+  summaryBindings?: Map<Json, PresenceBindingMap>;
   offlineEligibility?: "eligible" | "ineligible" | "pending";
   offlineReauthRequired?: boolean;
   offlineGoOnlineEnabled?: boolean;
@@ -1185,7 +1229,33 @@ function checkProofResponse(
     (obj === layer.source || layer.container === "readback") &&
     !taskIds.length &&
     !orderIds.length;
-  if (!sameTask && !captureOrigin) return null;
+  const isInstructionObj =
+    "kind" in obj && aliases(obj, "instructionId").length > 0;
+  if (!sameTask && !captureOrigin) {
+    const carriesThisInstruction =
+      !relatedWrite &&
+      !isInstructionObj &&
+      layer.container !== "readback" &&
+      !("data" in obj) &&
+      (includesInstructionVersion(obj, instruction, parseUtc) ||
+        (queried === timeline.shown && includesInstruction(obj, instruction)));
+    if (
+      carriesThisInstruction &&
+      (taskIds.some((id) => id !== instruction.taskId) ||
+        orderIds.some((id) => id !== instruction.orderId) ||
+        aliases(obj, "driverId").some((id) => id !== instruction.driverId) ||
+        aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
+        aliases(obj, "sourcePlatform").some(
+          (code) => code !== null && code !== "drts",
+        ) ||
+        aliases(obj, "platformCode").some(
+          (code) => code !== null && code !== "drts",
+        ))
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+    return null;
+  }
 
   // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have
   // a null sourcePlatform. A forwarded mirror cannot execute complete.
@@ -1231,8 +1301,6 @@ function checkProofResponse(
   // deriveDriverOpsInstructions emits proof_required only when the task is
   // proof_pending; any other same-response status (e.g. on_trip or completed)
   // or a completed write cannot carry this task's proof_required instruction.
-  const isInstructionObj =
-    "kind" in obj && aliases(obj, "instructionId").length > 0;
   const completedResponse =
     statuses.includes("completed") ||
     (relatedWrite &&

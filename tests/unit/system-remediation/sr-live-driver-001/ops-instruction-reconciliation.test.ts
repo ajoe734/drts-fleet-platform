@@ -2447,7 +2447,11 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         [basePresence, { ...basePresence, binding_state: "reauth_required" }],
         [
           basePresence,
-          { ...basePresence, bindingEpoch: "TEST-EPOCH-A", binding_epoch: "TEST-EPOCH-B" },
+          {
+            ...basePresence,
+            bindingEpoch: "TEST-EPOCH-A",
+            binding_epoch: "TEST-EPOCH-B",
+          },
         ],
         [basePresence, { ...basePresence, bindingEpoch: "" }],
         [basePresence, { ...basePresence, bindingEpoch: "   " }],
@@ -2481,10 +2485,14 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
 
       // Positive controls
       expect(
-        checkPair(basePresence, { ...basePresence }, {
-          requestId: "REQ-READ-01",
-          timestamp: midOffline,
-        }),
+        checkPair(
+          basePresence,
+          { ...basePresence },
+          {
+            requestId: "REQ-READ-01",
+            timestamp: midOffline,
+          },
+        ),
       ).toBeNull();
       expect(
         checkPair(
@@ -2503,10 +2511,14 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         }),
       ).toBeNull();
       expect(
-        checkPair(omittedBinding, { ...omittedBinding }, {
-          requestId: "REQ-READ-01",
-          timestamp: midOffline,
-        }),
+        checkPair(
+          omittedBinding,
+          { ...omittedBinding },
+          {
+            requestId: "REQ-READ-01",
+            timestamp: midOffline,
+          },
+        ),
       ).toBeNull();
       // Different platform in the same summary
       expect(

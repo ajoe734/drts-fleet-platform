@@ -7289,17 +7289,15 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               // Exact Codex reproductions at :27 and :27.5
               for (const timestamp of [(at: string) => at, between]) {
                 expectRejected(
-                  runProofHistory(
-                    (inst, id) => makeOwned(inst.value, id),
-                    { timestamp },
-                  ),
+                  runProofHistory((inst, id) => makeOwned(inst.value, id), {
+                    timestamp,
+                  }),
                   "OPS_RESOURCE_MISMATCH",
                 );
                 expectRejected(
-                  runProofHistory(
-                    (inst) => makeView(inst.value),
-                    { timestamp },
-                  ),
+                  runProofHistory((inst) => makeView(inst.value), {
+                    timestamp,
+                  }),
                   "OPS_RESOURCE_MISMATCH",
                 );
                 expectRejected(
@@ -7340,17 +7338,17 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
               // Bare object, camel envelope, omitted taskId with wrong orderId, wrong driverId
               expectRejected(
-                runProofHistory(
-                  (inst, id) => makeOwned(inst.value, id),
-                  { timestamp: between, bare: true },
-                ),
+                runProofHistory((inst, id) => makeOwned(inst.value, id), {
+                  timestamp: between,
+                  bare: true,
+                }),
                 "OPS_RESOURCE_MISMATCH",
               );
               expectRejected(
-                runProofHistory(
-                  (inst) => makeView(inst.value),
-                  { timestamp: between, snake: false },
-                ),
+                runProofHistory((inst) => makeView(inst.value), {
+                  timestamp: between,
+                  snake: false,
+                }),
                 "OPS_RESOURCE_MISMATCH",
               );
               expectRejected(
@@ -7387,8 +7385,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               );
               expectAllowed(
                 runProofHistory(
-                  (inst) =>
-                    makeView(inst.value, { taskId: inst.value.taskId }),
+                  (inst) => makeView(inst.value, { taskId: inst.value.taskId }),
                   { timestamp: between },
                 ),
               );
@@ -7514,16 +7511,17 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               };
 
               // Exact Codex reproductions at :27 and :27.5
-              for (const ts of [
-                (at: string) => at,
-                between,
-              ]) {
+              for (const ts of [(at: string) => at, between]) {
                 for (const snake of [true, false]) {
                   const epochResult = runPresenceHistory((inst, id, p) => {
                     const A = makePresence(inst.value, id, p);
-                    const D = makeSummary(inst.value, id, p, [A], [
-                      { ...A, bindingEpoch: "TEST-EPOCH-B" },
-                    ]);
+                    const D = makeSummary(
+                      inst.value,
+                      id,
+                      p,
+                      [A],
+                      [{ ...A, bindingEpoch: "TEST-EPOCH-B" }],
+                    );
                     return [
                       snake
                         ? toSnakeCaseApiEnvelope(
@@ -7546,9 +7544,13 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
                 const accountResult = runPresenceHistory((inst, id, p) => {
                   const A = makePresence(inst.value, id, p);
-                  const D = makeSummary(inst.value, id, p, [A], [
-                    { ...A, accountId: "TEST-ACCOUNT-B" },
-                  ]);
+                  const D = makeSummary(
+                    inst.value,
+                    id,
+                    p,
+                    [A],
+                    [{ ...A, accountId: "TEST-ACCOUNT-B" }],
+                  );
                   return [
                     toSnakeCaseApiEnvelope(
                       D,
@@ -7594,9 +7596,13 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     const A = makePresence(inst.value, id, p, {
                       maskedAccountId: "acct***A",
                     });
-                    const D = makeSummary(inst.value, id, p, [A], [
-                      { ...A, ...conflict },
-                    ]);
+                    const D = makeSummary(
+                      inst.value,
+                      id,
+                      p,
+                      [A],
+                      [{ ...A, ...conflict }],
+                    );
                     return [
                       toSnakeCaseApiEnvelope(
                         D,
@@ -7612,9 +7618,13 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 runPresenceHistory((inst, id, p) => {
                   const A = makePresence(inst.value, id, p);
                   return [
-                    makeSummary(inst.value, id, p, [A], [
-                      { ...A, bindingEpoch: "TEST-EPOCH-B" },
-                    ]),
+                    makeSummary(
+                      inst.value,
+                      id,
+                      p,
+                      [A],
+                      [{ ...A, bindingEpoch: "TEST-EPOCH-B" }],
+                    ),
                   ];
                 }),
                 "OPS_RESOURCE_MISMATCH",
@@ -7651,11 +7661,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     false,
                   );
                   return [
-                    toSnakeCaseApiEnvelope(
-                      D,
-                      "REQ-READ-01",
-                      inst.observedAt,
-                    ),
+                    toSnakeCaseApiEnvelope(D, "REQ-READ-01", inst.observedAt),
                   ];
                 }),
                 "OPS_RESOURCE_MISMATCH",
@@ -7729,10 +7735,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   ];
                 }),
               );
-              for (const secondTs of [
-                (at: string) => at,
-                between,
-              ]) {
+              for (const secondTs of [(at: string) => at, between]) {
                 expectAllowed(
                   runPresenceHistory((inst, id, p) => {
                     const A = makePresence(inst.value, id, p);
