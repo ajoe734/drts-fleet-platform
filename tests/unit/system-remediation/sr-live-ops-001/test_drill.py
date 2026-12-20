@@ -791,6 +791,14 @@ class RestoreDrillTest(unittest.TestCase):
         result = live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")
         self.assertEqual(result["capacity"], "not_evaluated")
         self.assertEqual(result["scheduled_restart"], "not_evaluated")
+        # Only the sweep receipt's full, well-formed base differs. All run,
+        # target, candidate and readback fields remain valid and unchanged.
+        sweep_file = self.root / "sweep.json"
+        original_sweep = json.loads(sweep_file.read_text())
+        drill.write(sweep_file, dict(original_sweep, base_sha="0" * 40))
+        with self.assertRaisesRegex(drill.DrillError, "base_mismatch"):
+            live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")
+        drill.write(sweep_file, original_sweep)
         restore["clone_readback"]["tables"][0]["row_count"] += 1
         drill.write(self.output, restore)
         with self.assertRaises(drill.DrillError):
