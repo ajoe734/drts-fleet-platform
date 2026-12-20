@@ -1938,7 +1938,7 @@ describe("ForwarderService", () => {
     }
 
     const driverId = "driver-001";
-    async function setup(failWrites = false) {
+    async function setup(writes: "ok" | "fallback only" | "both fail" = "ok") {
       let row: ForwardedOrderRecord | null = null;
       const pendingVisible = gate();
       const writeAck = gate();
@@ -1967,13 +1967,13 @@ describe("ForwarderService", () => {
         async ({ forwardedOrders }) => {
           if (!forwardedOrders?.[0]) return;
           const next = forwardedOrders[0];
-          if (failWrites && next.status === "sync_failed")
+          if (writes === "both fail" && next.status === "sync_failed")
             throw new Error("fallback failed");
           row = structuredClone(next);
           if (row.status === "accept_pending") {
             pendingVisible.release();
             await writeAck.promise;
-            if (failWrites) throw new Error("write ACK lost");
+            if (writes !== "ok") throw new Error("write ACK lost");
           }
         },
       );
@@ -1998,9 +1998,15 @@ describe("ForwarderService", () => {
       };
     }
 
-    it.each(["in flight", "committed", "missing both write ACKs"])(
-      "rejoins the same round with the first relay %s",
-      async (timing) => {
+    it.each([
+      ["in flight", "ok"],
+      ["committed", "ok"],
+      ["in flight", "both fail"],
+      ["delayed snapshot", "both fail"],
+      ["delayed snapshot", "fallback only"],
+    ] as const)(
+      "rejoins the same round with the first relay %s and writes %s",
+      async (timing, writes) => {
         const {
           service,
           adapter,
@@ -2009,7 +2015,7 @@ describe("ForwarderService", () => {
           pendingVisible,
           writeAck,
           read,
-        } = await setup(timing === "missing both write ACKs");
+        } = await setup(writes);
         const entered = gate();
         const dispatch = gate();
         vi.mocked(adapter.accept).mockImplementationOnce(
@@ -2043,12 +2049,17 @@ describe("ForwarderService", () => {
             }
             const pending = read();
             snapshots.push(pending.status);
+            if (timing === "delayed snapshot") {
+              // The query saw the pending row, but returns after relay cleanup.
+              writeAck.release();
+              await Promise.allSettled([first]);
+            }
             return pending;
           });
         const second = service.acceptForwardedOrder(id, driverId, "second", 1);
         const results = Promise.allSettled([first, second]);
         let settledBeforeAck = false;
-        if (timing !== "committed") {
+        if (timing === "in flight") {
           await pendingVisible.promise;
           // Drain the read's continuations while the writer still awaits its ACK.
           const settled = vi.fn();
@@ -2061,11 +2072,25 @@ describe("ForwarderService", () => {
         expect(snapshots).toEqual(["broadcasted", "accept_pending"]);
         expect(settledBeforeAck).toBe(false);
         expect(adapter.accept).toHaveBeenCalledTimes(1);
-        if (timing === "missing both write ACKs") {
+        if (writes === "both fail") {
           for (const result of [first, second]) {
             await expect(result).rejects.toMatchObject({
+              status: 502,
               code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
               response: { error: { details: { persisted: false } } },
+            });
+          }
+          expect(service.getOrder(id)).toMatchObject({
+            status: "sync_failed",
+            lastSyncError: { payload: { mirrorWriteAckUncertain: true } },
+          });
+          return;
+        }
+        if (writes === "fallback only") {
+          expect(read().status).toBe("sync_failed");
+          for (const result of [first, second]) {
+            await expect(result).resolves.toMatchObject({
+              outcome: "sync_failed",
             });
           }
           return;
