@@ -89,7 +89,6 @@ const STALE_REJECTION_CODES = new Set([
   REJECTIONS.STALE_GENERATION,
   REJECTIONS.EXPIRED_PROPOSAL,
   REJECTIONS.RECEIPT_WITHOUT_CONFIRMATION,
-  REJECTIONS.CALL_ALREADY_ENDED,
 ]);
 
 const HANDOFF_REJECTION_CODES = new Set([
@@ -243,24 +242,40 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     // source event. Advance the replayed state to that *observed execution*
     // time, but never invent a business event or report the tick as evidence.
     const executionAtMs = executionResult?.state?.atMs;
-    if (
+    const executionAdvanced =
       replayable.length > 0 &&
       Number.isSafeInteger(executionAtMs) &&
-      executionAtMs > replayed.state.atMs
-    ) {
-      replayed.state = runTimeline(
-        [{ type: "tick", atMs: executionAtMs }],
-        replayed.state,
-      ).state;
-    }
+      executionAtMs > replayed.state.atMs;
+    // A tap sees input *before* executeCase's deadline guard. An observation
+    // carrying an earlier atMs can be discarded at delivery time; replaying
+    // the tap alone would accept it. Use the executor's actual state/rejections
+    // when its clock advanced beyond the recorded timestamps. For independent
+    // offline post-hoc input (no executor, or later appended observations),
+    // keep replay as the source of truth.
+    if (executionAdvanced) replayed.state = executionResult.state;
     const acceptedEvents = replayed.outcomes
       .filter(
         (outcome) =>
           outcome.accepted &&
-          (!callIdHash || outcome.event.callIdHash === callIdHash),
+          (!callIdHash || outcome.event.callIdHash === callIdHash) &&
+          (!executionAdvanced ||
+            !["tool_call_started", "tool_call_completed"].includes(
+              outcome.event.type,
+            ) ||
+            (executionResult.state.calls[outcome.event.callIdHash]?.tools?.[
+              outcome.event.toolCallIdHash
+            ]?.status === "completed" &&
+              (outcome.event.type !== "tool_call_completed" ||
+                executionResult.state.calls[outcome.event.callIdHash].tools[
+                  outcome.event.toolCallIdHash
+                ].outcome === outcome.event.outcome))),
       )
       .map((outcome) => outcome.event);
-    const callRejections = replayed.rejections.filter(
+    const callRejections = (
+      executionAdvanced
+        ? (executionResult.rejections ?? [])
+        : replayed.rejections
+    ).filter(
       (rejection) => !callIdHash || rejection.event?.callIdHash === callIdHash,
     );
     return {
@@ -405,7 +420,7 @@ export function compareExpectedTools({
     if (tool.outcome === "pending") {
       return !effectiveAllowedErrors.has(tool.errorCode ?? "OPERATION_PENDING");
     }
-    return false;
+    return !["succeeded", "committed", "replayed"].includes(tool.outcome);
   });
 
   const rejectedToolEvents = timeline.callRejections.filter(
@@ -503,7 +518,11 @@ function classifyConfirmationStage(call, activeProposal, acceptedEvents) {
   return "corrected_without_final_decision";
 }
 
-function hasCausalBookingToolSequence(observedTools, activeProposal) {
+function hasCausalBookingToolSequence(
+  observedTools,
+  activeProposal,
+  mode = "confirm",
+) {
   const resolves = observedTools.filter(
     (t) => t.name === "resolve_location" && t.outcome === "succeeded",
   );
@@ -516,7 +535,9 @@ function hasCausalBookingToolSequence(observedTools, activeProposal) {
   const respond = observedTools.find(
     (t) =>
       t.name === "respond_to_confirmation" &&
-      (t.outcome === "committed" || t.outcome === "succeeded"),
+      (mode === "reject"
+        ? t.outcome === "succeeded"
+        : t.outcome === "committed"),
   );
   if (resolves.length === 0 || !prepare || !present || !respond) {
     return false;
@@ -574,6 +595,9 @@ export function verifyConfirmationStopPoint({
     activeProposal,
     timeline.acceptedEvents,
   );
+  const decisionEvent = timeline.acceptedEvents?.find(
+    (event) => event.type === "confirmation_decided" && event.decision === mode,
+  );
 
   const stoppedBeforeConfirmation =
     mode === CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL
@@ -596,6 +620,13 @@ export function verifyConfirmationStopPoint({
   }
 
   if (mode !== CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL) {
+    if (
+      decisionEvent &&
+      activeProposal &&
+      decisionEvent.atMs <= activeProposal.presentedAtMs
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    }
     if (stoppedBeforeConfirmation) {
       reasons.push(VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE);
       if (!activeProposal) {
@@ -638,6 +669,23 @@ export function verifyConfirmationStopPoint({
     } else if (matchingReceipts.length > 1) {
       reasons.push(VERIFICATION_REASONS.MULTIPLE_COMMITTED_RECEIPTS);
     }
+    // A receipt for the proposal is not enough: the committing tool must
+    // carry that exact operation, not a different successful operation.
+    const committingTools = observedTools.filter(
+      (tool) =>
+        tool.name === "respond_to_confirmation" &&
+        ["committed", "replayed"].includes(tool.outcome),
+    );
+    if (
+      (requireBookingTools || committingTools.length > 0) &&
+      !committingTools.some(
+        (tool) =>
+          tool.outcome === "committed" &&
+          tool.operationIdHash === matchingReceipts[0]?.operationIdHash,
+      )
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    }
     if (
       sideEffects?.orderCount !== 1 &&
       (sideEffects || requireDispatchReadback)
@@ -661,6 +709,29 @@ export function verifyConfirmationStopPoint({
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
     }
   } else if (mode === CONFIRMATION_MODES.REJECT) {
+    if (
+      requireBookingTools &&
+      (!activeProposal ||
+        !hasCausalBookingToolSequence(observedTools, activeProposal, "reject"))
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    }
+    if (
+      requireDispatchReadback &&
+      (!sideEffects ||
+        sideEffects.orderCount !== 0 ||
+        sideEffects.dispatchCount !== 0 ||
+        sideEffects.driverTaskCount !== 0)
+    ) {
+      reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
+    }
+    if (
+      observedTools.some((tool) =>
+        ["committed", "replayed"].includes(tool.outcome),
+      )
+    ) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
     if (stageReached === "confirmation_confirmed") {
       reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
     }
@@ -832,11 +903,25 @@ export function verifyProposalLifecycle({
   );
 
   const staleAttemptsBlocked = timeline.callRejections.filter((rejection) => {
-    if (!STALE_REJECTION_CODES.has(rejection.code)) return false;
-    if (!targetProposalId) return true;
-    return (
-      !rejection.event?.proposalIdHash ||
-      rejection.event.proposalIdHash === targetProposalId
+    const event = rejection.event;
+    if (
+      !STALE_REJECTION_CODES.has(rejection.code) ||
+      !["confirmation_decided", "receipt_committed"].includes(event?.type) ||
+      !targetProposalId ||
+      event.proposalIdHash !== targetProposalId
+    )
+      return false;
+    return presentedVersions.some(
+      (version) =>
+        version.proposalIdHash === event.proposalIdHash &&
+        event.proposalVersion === version.proposalVersion &&
+        (event.proposalVersion < (finalProposal?.lastVersion ?? 0) ||
+          (rejection.code === REJECTIONS.EXPIRED_PROPOSAL &&
+            event.atMs >= version.expiresMs) ||
+          (event.type === "confirmation_decided" &&
+            (event.playbackIdHash !== version.playbackIdHash ||
+              (version.playbackGeneration !== null &&
+                event.playbackGeneration !== version.playbackGeneration)))),
     );
   });
 
@@ -1165,39 +1250,39 @@ export function verifyScenarioRun({
     tools === false
       ? null
       : compareExpectedTools({
+          ...tools,
+          fixtureRow,
           caseId,
           callIdHash,
           events,
           executionResult,
-          fixtureRow,
-          ...tools,
         });
 
   const confirmationResult = confirmation
     ? verifyConfirmationStopPoint({
+        ...confirmation,
         caseId,
         callIdHash,
         events,
         executionResult,
-        ...confirmation,
       })
     : null;
 
   const proposalResult = proposal
     ? verifyProposalLifecycle({
+        ...proposal,
         callIdHash,
         events,
         executionResult,
-        ...proposal,
       })
     : null;
 
   const handoffResult = handoff
     ? verifyHandoffLifecycle({
+        ...handoff,
         callIdHash,
         events,
         executionResult,
-        ...handoff,
       })
     : null;
 
@@ -1267,11 +1352,11 @@ export async function executeAndVerifyCase(
   });
 
   const verification = verifyScenarioRun({
+    ...verificationOptions,
     caseId: executionOptions.caseId,
     callIdHash: executionOptions.callIdHash,
     events: recordedEvents,
     executionResult: execution,
-    ...verificationOptions,
   });
 
   return {

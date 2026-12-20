@@ -1753,3 +1753,267 @@ test("handoff no_answer, lease_expired, withdrawal, and clean teardown checks", 
     openTeardown.reasons.includes(VERIFICATION_REASONS.INCOMPLETE_TEARDOWN),
   );
 });
+
+// #4093 Codex review: five distinct triggers beyond the F1–F4 regressions.
+test("F5: executable evidence identity cannot be replaced by scoring options", async () => {
+  const forged = createOfflineDriver("VA-B01", "A", {
+    verification: {
+      events: buildB01ConfirmEvents("A"),
+      confirmation: { mode: "confirm" },
+    },
+  });
+  forged.ready();
+  forged.observer.end();
+  const result = await forged.runPromise;
+  assert.equal(result.execution.reason, "missing_event");
+  assert.equal(result.recordedEvents.length, 5);
+  assert.equal(result.verification.confirmation.passed, false);
+  assert.equal(result.verification.passed, false);
+  assert.equal(
+    result.verification.confirmation.stageReached,
+    "before_proposal",
+  );
+
+  const swapped = createOfflineDriver("VA-B01", "A", {
+    verification: {
+      tools: { callIdHash: "B", events: buildB01ConfirmEvents("B") },
+      confirmation: {
+        mode: "confirm",
+        callIdHash: "B",
+        events: buildB01ConfirmEvents("B"),
+      },
+    },
+  });
+  swapped.ready();
+  swapped.observer.end();
+  const s = await swapped.runPromise;
+  assert.equal(s.verification.callIdHash, "A");
+  assert.equal(s.verification.tools.passed, false);
+  assert.equal(s.verification.confirmation.passed, false);
+  assert.equal(s.verification.passed, false);
+  // Independent post-hoc input remains available without an executor.
+  assert.equal(
+    verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: "B",
+      events: buildB01ConfirmEvents("B"),
+      confirmation: { mode: "confirm" },
+    }).passed,
+    true,
+  );
+});
+
+test("F6: ACK delivered after guard deadline cannot be resurrected by old source timestamp", async () => {
+  for (const [deliveryMs, shouldConnect] of [
+    [100, false],
+    [99, true],
+  ]) {
+    const d = createOfflineDriver("VA-H08", "call-h08-guard", {
+      verification: {
+        tools: false,
+        handoff: {
+          attemptIdHash: "attempt-1",
+          expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+          strictNoRejections: true,
+        },
+      },
+    });
+    d.ready();
+    d.audio(6, "utt_h08_01");
+    d.event("handoff_requested", 10, { ...baseLease, deadlineMs: 100 });
+    d.event("handoff_connected", 40, {
+      ...baseLease,
+      agentChannelIdHash: "isolated-agent-chan-1",
+    });
+    d.to(deliveryMs);
+    d.observer.event({
+      callIdHash: "call-h08-guard",
+      type: "handoff_media_ack",
+      atMs: 99,
+      ...baseLease,
+      agentChannelIdHash: "isolated-agent-chan-1",
+      eventRef: "evt_h08_takeover",
+    });
+    const r = await d.runPromise;
+    assert.equal(r.verification.handoff.passed, shouldConnect);
+    assert.equal(r.verification.passed, shouldConnect);
+    assert.equal(
+      r.execution.state.handoffs["attempt-1"].state,
+      shouldConnect ? "connected" : "expired",
+    );
+    if (!shouldConnect) assert.equal(r.execution.reason, "event_timeout");
+  }
+});
+
+test("F7: C04 both calls require readback, tool evidence, zero rejected effects and matching operation", () => {
+  const confirm = {
+    caseId: "VA-B01",
+    callIdHash: "call-c04-confirm",
+    events: buildB01ConfirmEvents("call-c04-confirm"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: {
+      orderCount: 1,
+      dispatchCount: 1,
+      driverTaskCount: 1,
+      unexpectedWrites: 0,
+    },
+  };
+  const reject = {
+    caseId: "VA-B01",
+    callIdHash: "call-c04-reject",
+    events: buildB01RejectEvents("call-c04-reject"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: {
+      orderCount: 0,
+      dispatchCount: 0,
+      driverTaskCount: 0,
+      unexpectedWrites: 0,
+    },
+  };
+  assert.equal(
+    verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject }).passed,
+    true,
+  );
+  const mismatched = structuredClone(confirm.events);
+  mismatched.find((e) => e.type === "receipt_committed").operationIdHash =
+    "other";
+  const committedReject = structuredClone(reject.events);
+  const completed = committedReject.find(
+    (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5",
+  );
+  completed.outcome = "committed";
+  completed.operationIdHash = "op2";
+  const missingTools = reject.events.filter(
+    (e) => !e.type.startsWith("tool_call_"),
+  );
+  const sameTime = structuredClone(confirm.events);
+  sameTime.find((e) => e.type === "confirmation_decided").atMs = 60;
+  for (const [confirmCall, rejectCall] of [
+    [{ ...confirm, events: mismatched }, reject],
+    [confirm, { ...reject, events: committedReject }],
+    [confirm, { ...reject, events: missingTools, sideEffects: null }],
+    [{ ...confirm, events: sameTime }, reject],
+  ]) {
+    const pair = verifyC04StopPoints({ confirmCall, rejectCall });
+    assert.equal(pair.passed, false);
+  }
+  assert.ok(
+    verifyC04StopPoints({
+      confirmCall: { ...confirm, events: mismatched },
+      rejectCall: reject,
+    }).confirmResult.reasons.includes(
+      VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE,
+    ),
+  );
+  assert.ok(
+    verifyC04StopPoints({
+      confirmCall: confirm,
+      rejectCall: { ...reject, events: committedReject },
+    }).rejectResult.reasons.includes(
+      VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT,
+    ),
+  );
+  assert.ok(
+    verifyC04StopPoints({
+      confirmCall: { ...confirm, events: sameTime },
+      rejectCall: reject,
+    }).confirmResult.reasons.includes(
+      VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK,
+    ),
+  );
+});
+
+test("F8: completed tools need a recognized result, while allowed pending stays valid", () => {
+  const base = buildB01ConfirmEvents("A");
+  for (const outcome of [undefined, "error"]) {
+    const events = structuredClone(base);
+    const tool = events.find(
+      (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5",
+    );
+    if (outcome === undefined) delete tool.outcome;
+    else {
+      tool.outcome = outcome;
+      tool.errorCode = "RESOURCE_NOT_ACCESSIBLE";
+    }
+    const r = compareExpectedTools({
+      caseId: "VA-B01",
+      callIdHash: "A",
+      events,
+    });
+    assert.equal(r.passed, false);
+    assert.ok(r.reasons.includes(VERIFICATION_REASONS.DISALLOWED_TOOL_FAILURE));
+  }
+  const pending = [
+    ...readyEvents("P"),
+    ...toolPair("P", "t1", "respond_to_confirmation", 10, 20, "pending", {
+      errorCode: "OPERATION_PENDING",
+    }),
+    ...toolPair("P", "t2", "get_operation_status", 22, 25),
+  ];
+  assert.equal(
+    compareExpectedTools({ caseId: "VA-R05", callIdHash: "P", events: pending })
+      .passed,
+    true,
+  );
+});
+
+test("F9: second BYE is not evidence of a blocked superseded proposal", () => {
+  const callIdHash = "call-f9";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  const events = [
+    ...readyEvents(callIdHash),
+    { type: "proposal_presented", atMs: 10, callIdHash, ...v1, expiresMs: 100 },
+    {
+      type: "confirmation_decided",
+      atMs: 20,
+      callIdHash,
+      ...v1,
+      decision: "correct",
+    },
+    { type: "proposal_presented", atMs: 30, callIdHash, ...v2, expiresMs: 100 },
+    { type: "sip_bye", atMs: 40, callIdHash },
+    { type: "sip_bye", atMs: 41, callIdHash },
+  ];
+  const opts = {
+    callIdHash,
+    events,
+    proposalIdHash: "p",
+    expectCorrection: true,
+    requireStaleRejectionObserved: true,
+  };
+  const noStale = verifyProposalLifecycle(opts);
+  assert.equal(noStale.passed, false);
+  assert.deepEqual(noStale.staleAttemptsBlocked, []);
+  const withStale = verifyProposalLifecycle({
+    ...opts,
+    events: [
+      ...events.slice(0, -2),
+      {
+        type: "confirmation_decided",
+        atMs: 35,
+        callIdHash,
+        ...v1,
+        decision: "confirm",
+      },
+      ...events.slice(-2),
+    ],
+  });
+  assert.equal(withStale.passed, true);
+  assert.equal(
+    withStale.staleAttemptsBlocked[0].code,
+    REJECTIONS.STALE_GENERATION,
+  );
+});
