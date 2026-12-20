@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fixtureFor } from "../evidence/format.mjs";
+import { executeCase } from "./execution.mjs";
 import {
   REJECTIONS,
   compileCase,
@@ -66,7 +67,7 @@ function createOfflineDriver(caseId, callIdHash = "call-1", options = {}) {
       return live;
     },
   };
-  const runPromise = executeAndVerifyCase(
+  const runPromise = (options.direct ? executeCase : executeAndVerifyCase)(
     {
       caseId,
       playbackIndex: options.index ?? testIndex(caseId),
@@ -3528,4 +3529,93 @@ test("C04 reject cannot return an operation for a no-effect response", () => {
       VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT,
     ),
   );
+});
+
+test("initial-state timeline rejects cannot become accepted C04 or H08 evidence", () => {
+  const confirm = {
+    callIdHash: "c04-initial-confirm",
+    events: buildB01ConfirmEvents("c04-initial-confirm"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+  };
+  const reject = {
+    callIdHash: "c04-initial-reject",
+    events: buildB01RejectEvents("c04-initial-reject"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 },
+  };
+  assert.equal(verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject }).passed, true);
+  for (const side of ["confirm", "reject"]) {
+    const original = side === "confirm" ? confirm : reject;
+    const initial = runTimeline([
+      ...readyEvents(original.callIdHash),
+      { type: "sip_bye", atMs: 6, callIdHash: original.callIdHash },
+    ]).state;
+    const executionResult = runTimeline(original.events, initial);
+    const changed = { ...original, events: undefined, executionResult };
+    const result = verifyC04StopPoints({
+      confirmCall: side === "confirm" ? changed : confirm,
+      rejectCall: side === "reject" ? changed : reject,
+    });
+    assert.equal(result.passed, false, side);
+    assert.equal(result[`${side}Result`].stoppedBeforeConfirmation, true);
+    assert.ok(result[`${side}Result`].reasons.includes(VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE));
+  }
+  const handoffEvents = [
+    ...readyEvents("A"),
+    { type: "handoff_requested", atMs: 10, callIdHash: "A", ...baseLease, deadlineMs: 200, callerChannelIdHash: "caller" },
+    { type: "handoff_connected", atMs: 40, callIdHash: "A", ...baseLease, agentChannelIdHash: "agent" },
+    { type: "handoff_media_ack", atMs: 80, callIdHash: "A", ...baseLease, agentChannelIdHash: "agent" },
+  ];
+  assert.equal(verifyHandoffLifecycle({ callIdHash: "A", events: handoffEvents, attemptIdHash: "attempt-1", expectedOutcome: "connected", strictNoRejections: true }).passed, true);
+  const initial = runTimeline([{ type: "tick", atMs: 90 }]).state;
+  const result = verifyHandoffLifecycle({ callIdHash: "A", executionResult: runTimeline(handoffEvents, initial), attemptIdHash: "attempt-1", expectedOutcome: "connected", strictNoRejections: true });
+  assert.equal(result.passed, false);
+  assert.notEqual(result.observedState, "connected");
+  assert.ok(result.reasons.includes(VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE));
+});
+
+test("bare executeCase snapshot cannot prove tools or connected handoff without a source witness", async () => {
+  const b = createOfflineDriver("VA-B01", "A", { direct: true });
+  b.ready();
+  for (const e of buildB01ConfirmEvents("A").filter((item) => item.type.startsWith("tool_call_")))
+    b.event(e.type, e.atMs, e.type === "tool_call_started" && e.toolCallIdHash === "t5" ? { ...e, forcedByHarness: true } : e);
+  b.observer.end();
+  const executionResult = await b.runPromise;
+  assert.equal(executionResult.state.calls.A.tools.t5.status, "completed");
+  const scored = verifyScenarioRun({ caseId: "VA-B01", callIdHash: "A", executionResult });
+  assert.equal(scored.passed, false);
+  assert.ok(scored.reasons.includes(VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE));
+  assert.equal(scored.tools.passed, false);
+
+  const h = createOfflineDriver("VA-H08", "A", { direct: true });
+  h.ready();
+  h.audio(6, "utt_h08_01");
+  h.event("handoff_requested", 10, { ...baseLease, deadlineMs: 200, callerChannelIdHash: "caller" });
+  h.event("handoff_connected", 40, { ...baseLease, agentChannelIdHash: "agent" });
+  h.event("handoff_media_ack", 80, { ...baseLease, agentChannelIdHash: "agent", eventRef: "evt_h08_takeover", syntheticSuccess: true });
+  const execution = await h.runPromise;
+  assert.equal(execution.state.waits.at(-1).lastObserved.syntheticSuccess, true);
+  const result = verifyScenarioRun({ caseId: "VA-H08", callIdHash: "A", executionResult: execution, tools: false, handoff: { attemptIdHash: "attempt-1", callerChannelIdHash: "caller", expectedOutcome: "connected", strictNoRejections: true } });
+  assert.equal(result.passed, false);
+  assert.equal(result.handoff.passed, false);
+  assert.ok(result.handoff.reasons.includes(VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE));
+});
+
+test("recorded caller channel cannot be hidden by omitted or contradictory hint", () => {
+  const events = [
+    ...readyEvents("A"),
+    { type: "handoff_requested", callIdHash: "A", atMs: 10, ...baseLease, deadlineMs: 200, callerChannelIdHash: "agent" },
+    { type: "handoff_connected", callIdHash: "A", atMs: 40, ...baseLease, agentChannelIdHash: "agent" },
+    { type: "handoff_media_ack", callIdHash: "A", atMs: 80, ...baseLease, agentChannelIdHash: "agent" },
+  ];
+  for (const callerChannelIdHash of [undefined, "caller", "agent"]) {
+    const result = verifyHandoffLifecycle({ callIdHash: "A", events, attemptIdHash: "attempt-1", expectedOutcome: "connected", strictNoRejections: true, callerChannelIdHash });
+    assert.equal(result.passed, false);
+    assert.ok(result.reasons.includes(VERIFICATION_REASONS.NON_ISOLATED_AGENT_CHANNEL));
+  }
+  const isolated = events.map((event) => event.type === "handoff_requested" ? { ...event, callerChannelIdHash: "caller" } : event);
+  assert.equal(verifyHandoffLifecycle({ callIdHash: "A", events: isolated, attemptIdHash: "attempt-1", expectedOutcome: "connected", strictNoRejections: true }).passed, true);
 });
