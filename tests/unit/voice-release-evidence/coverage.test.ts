@@ -2131,14 +2131,24 @@ it.each([
 });
 
 const jobUrl =
-  "https://github.com/ajoe734/drts-fleet-platform/actions/runs/123/job/456";
+  "https://github.com/ajoe734/drts-fleet-platform/actions/runs/48190712412/job/147919748304";
+const jobLink = "[`147919748304`](" + jobUrl + ")";
 
 it.each([
   ["VA-R01", d2, "tool_calls_observed", [jobUrl]],
   ["VA-R01", d2, "negative_assertions_checked", [jobUrl]],
   ["VA-R05", d2, "media_and_handoff_verified", jobUrl],
+  ["VA-R01", d2, "tool_calls_observed", [jobLink]],
+  ["VA-R01", d2, "negative_assertions_checked", [jobLink]],
+  ["VA-R05", d2, "media_and_handoff_verified", jobLink],
   ...[
     jobUrl,
+    jobLink,
+    "<" + jobUrl + ">",
+    "proof=123/456",
+    "proof: " + jobLink,
+    "proof=<" + jobUrl + ">",
+    "proof=`123/456`",
     "hosted_pg_run_and_job_ref=" + jobUrl,
     "evidence=" + jobUrl,
     "proof: " + jobUrl,
@@ -2425,4 +2435,172 @@ it("leaves workflow links inside tool arguments to the owning QA", () => {
     "search_service_knowledge(query=" + jobUrl + ")=no_match",
   ];
   expect(item(input, row.case_id, d2).verified).toBe(true);
+});
+
+function measurement(r: LevelReceipt) {
+  return [
+    "level=" + r.level,
+    "evidence_class=" + r.evidence_class,
+    "run_id=" + r.run_id,
+    "environment=" + r.environment,
+    "artifact.sha256=" + r.artifact.sha256,
+    "artifact.immutable_ref=" + r.artifact.immutable_ref,
+  ];
+}
+
+it.each(["level", "evidence_class", "both", "ref", "digest"])(
+  "rejects conflicting D3 primary assignments by %s on both affected layers",
+  (field) => {
+    const id = "VA-C06";
+    const input = example(id);
+    const t = input.receipts.find((r) => r.level === phone)!;
+    const h = input.receipts.find((r) => r.level === human)!;
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    effects.domain_receipts_verified = [
+      "snapshot",
+      ...measurement(t),
+      ...measurement(h),
+    ];
+    expect(reconcileReleaseCoverage(input).verified).toBe(4);
+    const mixed = structuredClone(t);
+    if (field === "both" || field === "level") mixed.level = h.level;
+    if (field === "both" || field === "evidence_class")
+      mixed.evidence_class = h.evidence_class;
+    if (field === "ref")
+      mixed.artifact.immutable_ref = h.artifact.immutable_ref;
+    if (field === "digest") mixed.artifact.sha256 = h.artifact.sha256;
+    effects.domain_receipts_verified = ["snapshot", ...measurement(mixed)];
+    expect(item(input, id, phone).verified).toBe(false);
+    expect(item(input, id, human).verified).toBe(false);
+    expect(reconcileReleaseCoverage(input).verified).toBe(2);
+  },
+);
+
+it.each(["VA-C06", "VA-L01"])(
+  "binds the declared deployment to the matching primary for %s",
+  (id) => {
+    const input = example(id);
+    const t = input.receipts.find((r) => r.level === phone)!;
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    const claims = [
+      "snapshot",
+      ...measurement(t),
+      "deployment.run_id=987",
+      "deployed_sha=" + "c".repeat(40),
+    ];
+    effects.domain_receipts_verified = claims;
+    expect(reconcileReleaseCoverage(input).verified).toBe(4);
+    for (const conflict of [
+      "deployment.run_id=888",
+      "deployed_sha=" + "e".repeat(40),
+      "deployment_run_id=123",
+      "deployment.deployed_sha=" + t.candidate_sha,
+    ]) {
+      effects.domain_receipts_verified = [...claims, conflict];
+      expect(item(input, id, phone).verified).toBe(false);
+      expect(reconcileReleaseCoverage(input).verified).toBe(3);
+    }
+  },
+);
+
+it.each(["domain_receipts_verified", "tool_calls_observed"] as const)(
+  "attributes grouped %s to the declared layer only",
+  (field) => {
+    const id = "VA-R06";
+    const input = example(id);
+    const d = input.receipts.find((r) => r.level === db)!;
+    const p = input.receipts.find((r) => r.level === d2)!;
+    p.run_id = "456";
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    const group = (r: LevelReceipt) => [
+      "level=" + r.level,
+      "run_id=" + r.run_id,
+      "artifact.sha256=" + r.artifact.sha256,
+    ];
+    const claims = [...group(d), "db_receipt=verified", ...group(p)];
+    effects[field] = [...claims, "restored_snapshot_and_receipts=verified"];
+    expect(reconcileReleaseCoverage(input).verified).toBe(3);
+    for (const extra of [[], ["restored_snapshot_and_receipts=not_run"]]) {
+      effects[field] = [...claims, ...extra];
+      expect(item(input, id, d2).gaps).toEqual(["observed_effects." + field]);
+      expect(item(input, id, db).verified).toBe(true);
+      expect(reconcileReleaseCoverage(input).verified).toBe(2);
+    }
+    effects[field] = ["shared_observation", ...claims];
+    expect(reconcileReleaseCoverage(input).verified).toBe(3);
+  },
+);
+
+it.each([
+  [
+    "VA-H05",
+    [
+      "queue_cas_result=succeeded",
+      "owner_transition_order=true",
+      "change_booking_receipt=succeeded",
+    ],
+  ],
+  [
+    "VA-H06",
+    [
+      "race_sequence_log=true",
+      "attempt_and_lease_epoch=true",
+      "both_sides_final_outcome=cancel_handoff=succeeded,takeover=failed",
+    ],
+  ],
+  [
+    "VA-H11",
+    [
+      "coordinated_transaction_race_log=true",
+      "callback_receipt_or_rejection=scheduled",
+      "handoff_attempt_final_state=cancelled",
+    ],
+  ],
+] as const)(
+  "preserves the telephony owner's cancelled handoff for %s",
+  (id, domain) => {
+    const { input, row, call } = phoneCase(id, "cancelled", [...domain]);
+    const effects = row.observed_effects!;
+    effects.dialogue_summary = "handoff cancelled after CAS";
+    Object.assign(call, {
+      bridgeEstablished: false,
+      ackBeforeBidirectionalMedia: false,
+      bidirectionalMediaConfirmed: false,
+    });
+    const result = reconcileReleaseCoverage(input);
+    expect(result.cases.find((c) => c.case_id === id)!.ownerGaps).toEqual([]);
+    expect(result.verified).toBe(4);
+    effects.media_and_handoff_verified = "workflow_conclusion=cancelled";
+    expect(item(input, id, phone).verified).toBe(false);
+    if (id !== "VA-H05") {
+      effects.media_and_handoff_verified = "status=connecting";
+      expect(reconcileReleaseCoverage(input).verified).toBe(0);
+    }
+  },
+);
+
+it("separates class-only measurements without merging their runs", () => {
+  const id = "VA-L01";
+  const input = example(id);
+  const d = input.receipts.find((r) => r.level === db)!;
+  const t = input.receipts.find((r) => r.level === phone)!;
+  t.run_id = "456";
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  effects.domain_receipts_verified = [
+    "snapshot",
+    ...measurement(d).slice(1, -1),
+    ...measurement(t).slice(1, -1),
+  ];
+  expect(reconcileReleaseCoverage(input).verified).toBe(4);
+  effects.domain_receipts_verified.push("run_id=123");
+  expect(item(input, id, phone).gaps).toEqual(["run_id"]);
+  expect(reconcileReleaseCoverage(input).verified).toBe(3);
 });
