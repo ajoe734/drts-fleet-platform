@@ -178,6 +178,35 @@ def _is_draft_checkpoint_check(check: Any) -> bool:
     return isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
 
 
+def _normalize_check_name_for_draft_match(name: Any) -> str:
+    if not isinstance(name, str):
+        return ""
+    return " ".join(name.split()).casefold()
+
+
+_DRAFT_CHECKPOINT_CANONICAL = _normalize_check_name_for_draft_match(
+    DRAFT_CHECKPOINT_CHECK_NAME
+)
+_FULL_CI_CANONICAL = _normalize_check_name_for_draft_match(FULL_CI_CHECK_NAME)
+
+
+def _is_draft_checkpoint_name_variant(name: Any) -> bool:
+    """True when name is the draft checkpoint name (exact or whitespace/case variant)."""
+    return _normalize_check_name_for_draft_match(name) == _DRAFT_CHECKPOINT_CANONICAL
+
+
+def _is_ambiguous_draft_or_full_ci_name(name: Any) -> bool:
+    """True when name is a non-exact whitespace/case variant of draft or full ci-integ."""
+    if not isinstance(name, str):
+        return False
+    norm = _normalize_check_name_for_draft_match(name)
+    if norm == _DRAFT_CHECKPOINT_CANONICAL and name != DRAFT_CHECKPOINT_CHECK_NAME:
+        return True
+    if norm == _FULL_CI_CANONICAL and name != FULL_CI_CHECK_NAME:
+        return True
+    return False
+
+
 def _status_check_rollup_malformed(checks: Any) -> bool:
     """Mirror github_bus._status_check_rollup_malformed."""
     if not checks:
@@ -537,7 +566,7 @@ def _has_sibling_check_conflict(
                     if other_jid == job_id:
                         if (
                             _non_empty_str(other.get("workflowName")) != workflow_name
-                            or _non_empty_str(other.get("name")) != check_name
+                            or other.get("name") != check_name
                         ):
                             return "source_conflict_sibling_check"
                         if _norm_upper(other.get("conclusion")) != check_conclusion:
@@ -579,7 +608,7 @@ def _has_sibling_check_conflict(
                         continue
         other_workflow = _non_empty_str(other.get("workflowName")) or ""
         other_name = _non_empty_str(other.get("name")) or ""
-        if other_workflow != workflow_name or other_name != check_name:
+        if other_workflow != workflow_name or other_name != (_non_empty_str(check_name) or ""):
             continue
         if (
             other_run_id is not None
@@ -982,17 +1011,42 @@ def _validate_observed_action_links_and_known_runs(
     ] = {}
     superseded_checks_by_run_id: dict[int, list[dict[str, Any]]] = {}
     seen_job_run_ids: dict[int, int] = {}
-    draft_job_links: list[tuple[str | None, int | None, int]] = []
+    draft_action_links: list[tuple[str | None, int | None, int | None, Any]] = []
+    draft_non_draft_checks_by_run_id: dict[int, list[dict[str, Any]]] = {}
     for chk_idx, check in enumerate(checks):
         if _is_draft_checkpoint_check(check):
             raw_url = check.get("detailsUrl")
             if isinstance(raw_url, str) and raw_url.strip():
                 parsed = _parse_github_actions_check_url(raw_url.strip())
-                if parsed is not None and parsed["job_id"] is not None:
-                    draft_job_links.append(
-                        (parsed["repo"], parsed["run_id"], parsed["job_id"])
+                if parsed is not None:
+                    if parsed["repo"] is None:
+                        return "invalid_job_details_url", {}
+                    if parsed["repo"] != repo_slug:
+                        return "identity_mismatch_repo", {}
+                    if parsed["attempt"] is not None and parsed["run_id"] is not None:
+                        linked_run = runs_by_id.get(parsed["run_id"])
+                        if linked_run is not None:
+                            linked_attempt = linked_run.get("run_attempt")
+                            if _is_positive_int(linked_attempt) and parsed["attempt"] != linked_attempt:
+                                return "identity_mismatch_attempt", {}
+                    if not parsed["bus_valid"] or parsed["bus_run_id"] is None:
+                        return "invalid_job_details_url", {}
+                    draft_action_links.append(
+                        (
+                            parsed["repo"],
+                            parsed["bus_run_id"],
+                            parsed["job_id"],
+                            check.get("workflowName"),
+                        )
                     )
             continue
+        raw_chk_name = check.get("name")
+        if _is_ambiguous_draft_or_full_ci_name(raw_chk_name):
+            return (
+                "draft_checkpoint_run"
+                if _is_draft_checkpoint_name_variant(raw_chk_name)
+                else "identity_mismatch_name"
+            ), {}
         raw_url = check.get("detailsUrl")
         if not isinstance(raw_url, str) or not raw_url.strip():
             continue
@@ -1009,12 +1063,24 @@ def _validate_observed_action_links_and_known_runs(
             and parsed.get("bus_valid")
             and (parsed["bus_run_id"] in draft_run_ids or parsed["bus_run_id"] in superseded_run_ids)
         ):
+            if parsed["attempt"] is not None:
+                linked_run = runs_by_id.get(parsed["bus_run_id"])
+                if linked_run is not None:
+                    linked_attempt = linked_run.get("run_attempt")
+                    if _is_positive_int(linked_attempt) and parsed["attempt"] != linked_attempt:
+                        return "identity_mismatch_attempt", {}
             if parsed["run_id"] is not None and parsed["job_id"] is not None:
                 c_job_id = parsed["job_id"]
                 prev_run_id = seen_job_run_ids.get(c_job_id)
                 if prev_run_id is not None and prev_run_id != parsed["run_id"]:
                     return "attempt_job_identity_mismatch", {}
                 seen_job_run_ids[c_job_id] = parsed["run_id"]
+            if parsed["bus_run_id"] in draft_run_ids:
+                if not isinstance(raw_chk_name, str) or not raw_chk_name.strip():
+                    return "missing_check_identity", {}
+                draft_non_draft_checks_by_run_id.setdefault(
+                    parsed["bus_run_id"], []
+                ).append(check)
             if (
                 parsed["bus_run_id"] in superseded_run_ids
                 and parsed["bus_run_id"] not in draft_run_ids
@@ -1045,23 +1111,43 @@ def _validate_observed_action_links_and_known_runs(
             )
 
     seen_draft_job_runs: dict[int, tuple[str | None, int | None]] = {}
-    for d_repo, d_run_id, d_job_id in draft_job_links:
-        if d_job_id in seen_job_run_ids:
-            if d_repo is not None and d_repo != repo_slug:
-                return "identity_mismatch_repo", {}
-            if d_run_id != seen_job_run_ids[d_job_id]:
-                return "attempt_job_identity_mismatch", {}
+    for d_repo, d_run_id, d_job_id, d_wf_raw in draft_action_links:
+        if d_job_id is not None:
+            if d_job_id in seen_job_run_ids:
+                if d_repo is not None and d_repo != repo_slug:
+                    return "identity_mismatch_repo", {}
+                if d_run_id != seen_job_run_ids[d_job_id]:
+                    return "attempt_job_identity_mismatch", {}
+                return "source_conflict_sibling_check", {}
+            if d_job_id in seen_draft_job_runs:
+                prev_d_repo, prev_d_run_id = seen_draft_job_runs[d_job_id]
+                if d_repo is not None and d_repo != repo_slug:
+                    return "identity_mismatch_repo", {}
+                if prev_d_repo is not None and prev_d_repo != repo_slug:
+                    return "identity_mismatch_repo", {}
+                if d_run_id != prev_d_run_id:
+                    return "attempt_job_identity_mismatch", {}
+            else:
+                seen_draft_job_runs[d_job_id] = (d_repo, d_run_id)
+        if d_run_id is None:
+            return "invalid_job_details_url", {}
+        d_run = runs_by_id.get(d_run_id)
+        if d_run is None:
+            return "missing_workflow_run", {}
+        if d_run.get("head_sha") != head_sha:
+            return "identity_mismatch_sha", {}
+        if d_run.get("head_branch") != head_branch:
+            return "identity_mismatch_branch", {}
+        d_run_name = _non_empty_str(d_run.get("name"))
+        if d_run_name is None:
+            return "identity_mismatch_workflow", {}
+        if d_wf_raw is not None and not isinstance(d_wf_raw, str):
+            return "identity_mismatch_workflow", {}
+        d_wf = _non_empty_str(d_wf_raw)
+        if d_wf is None or d_wf != d_run_name:
+            return "identity_mismatch_workflow", {}
+        if d_run_id not in draft_run_ids:
             return "source_conflict_sibling_check", {}
-        if d_job_id in seen_draft_job_runs:
-            prev_d_repo, prev_d_run_id = seen_draft_job_runs[d_job_id]
-            if d_repo is not None and d_repo != repo_slug:
-                return "identity_mismatch_repo", {}
-            if prev_d_repo is not None and prev_d_repo != repo_slug:
-                return "identity_mismatch_repo", {}
-            if d_run_id != prev_d_run_id:
-                return "attempt_job_identity_mismatch", {}
-        else:
-            seen_draft_job_runs[d_job_id] = (d_repo, d_run_id)
 
     known_repo_ids: set[int] = set()
     known_pr_ids: dict[int, int] = {}
@@ -1074,27 +1160,6 @@ def _validate_observed_action_links_and_known_runs(
         if rid == target_run_id:
             continue
         if run.get("head_sha") != head_sha or run.get("head_branch") != head_branch:
-            continue
-        if rid in draft_run_ids:
-            d_node_id = _non_empty_str(run.get("node_id"))
-            if d_node_id is not None:
-                if d_node_id in known_run_node_ids and known_run_node_ids[d_node_id] != rid:
-                    return "identity_mismatch_run", {}
-                known_run_node_ids[d_node_id] = rid
-            d_prs = run.get("pull_requests")
-            if isinstance(d_prs, list):
-                for d_pr in d_prs:
-                    if not isinstance(d_pr, dict):
-                        continue
-                    d_num = d_pr.get("number")
-                    d_pid = d_pr.get("id")
-                    if _is_positive_int(d_num) and _is_positive_int(d_pid):
-                        if d_num in known_pr_ids and known_pr_ids[d_num] != d_pid:
-                            return "identity_mismatch_pull_requests", {}
-                        if d_pid in known_pr_numbers_by_id and known_pr_numbers_by_id[d_pid] != d_num:
-                            return "identity_mismatch_pull_requests", {}
-                        known_pr_ids[d_num] = d_pid
-                        known_pr_numbers_by_id[d_pid] = d_num
             continue
 
         run_err, run_meta = _validate_run_identity(
@@ -1130,6 +1195,18 @@ def _validate_observed_action_links_and_known_runs(
             if r_node_id in known_run_node_ids and known_run_node_ids[r_node_id] != rid:
                 return "identity_mismatch_run", {}
             known_run_node_ids[r_node_id] = rid
+
+        if rid in draft_run_ids:
+            d_run_name = _non_empty_str(run.get("name"))
+            for chk in draft_non_draft_checks_by_run_id.get(rid, ()):
+                chk_wf_raw = chk.get("workflowName")
+                if chk_wf_raw is not None:
+                    if not isinstance(chk_wf_raw, str):
+                        return "identity_mismatch_workflow", {}
+                    chk_wf = chk_wf_raw.strip()
+                    if chk_wf and d_run_name is not None and chk_wf != d_run_name:
+                        return "identity_mismatch_workflow", {}
+            continue
 
         if rid in surviving_run_ids:
             surv_event = _non_empty_str(run.get("event"))
@@ -1198,10 +1275,17 @@ def _validate_observed_action_links_and_known_runs(
                         return "source_conflict_timestamp", {}
                     if surv_completed and surv_updated is not None and ts > surv_updated:
                         return "source_conflict_timestamp", {}
+                raw_chk_name = chk.get("name")
+                if not isinstance(raw_chk_name, str) or not raw_chk_name.strip():
+                    return "missing_check_identity", {}
+                if _is_draft_checkpoint_name_variant(raw_chk_name):
+                    return "draft_checkpoint_run", {}
+                if _is_ambiguous_draft_or_full_ci_name(raw_chk_name):
+                    return "identity_mismatch_name", {}
                 row = (
                     chk_idx,
                     chk_job_id,
-                    _non_empty_str(chk.get("name")),
+                    raw_chk_name,
                     _non_empty_str(chk_wf_raw),
                     _norm_upper(chk.get("status")),
                     _norm_upper(chk.get("conclusion")),
@@ -1447,7 +1531,14 @@ def _validate_target_run_sibling_checks(
         ):
             continue
         c_job_id = parsed["job_id"]
-        chk_name = _non_empty_str(check.get("name"))
+        raw_chk_name = check.get("name")
+        if not isinstance(raw_chk_name, str) or not raw_chk_name.strip():
+            return "missing_check_identity", set(), set()
+        if _is_draft_checkpoint_name_variant(raw_chk_name):
+            return "draft_checkpoint_run", set(), set()
+        if _is_ambiguous_draft_or_full_ci_name(raw_chk_name):
+            return "identity_mismatch_name", set(), set()
+        chk_name = raw_chk_name
         chk_wf = _non_empty_str(check.get("workflowName"))
         chk_started: datetime | None = None
         chk_started_raw = check.get("startedAt")
@@ -1966,7 +2057,16 @@ def _validate_job_payload(
         return None, {}, "identity_mismatch_branch"
     if _non_empty_str(job.get("workflow_name")) != workflow_name:
         return None, {}, "identity_mismatch_workflow"
-    if _non_empty_str(job.get("name")) != check_name:
+    raw_job_name = job.get("name")
+    if (
+        not isinstance(raw_job_name, str)
+        or not raw_job_name.strip()
+        or raw_job_name != check_name
+    ):
+        return None, {}, "identity_mismatch_name"
+    if _is_draft_checkpoint_name_variant(raw_job_name):
+        return None, {}, "draft_checkpoint_run"
+    if _is_ambiguous_draft_or_full_ci_name(raw_job_name):
         return None, {}, "identity_mismatch_name"
 
     job_node_id: str | None = None
@@ -2083,7 +2183,7 @@ def _validate_job_payload(
             "head_sha": job["head_sha"],
             "head_branch": job["head_branch"],
             "workflow_name": job["workflow_name"].strip(),
-            "name": job["name"].strip(),
+            "name": raw_job_name,
             "html_url": job["html_url"].strip(),
             "status": job_status,
             "conclusion": job_conclusion,
@@ -2145,6 +2245,7 @@ def _validate_attempt_other_jobs(
     run_attempt: int,
     job_id: int,
     target_started_at: datetime,
+    target_created_at: datetime | None = None,
     target_node_id: str | None = None,
     run_created_at: datetime | None = None,
     run_started_at: datetime | None = None,
@@ -2194,7 +2295,7 @@ def _validate_attempt_other_jobs(
 
     for rc in rollup_by_job_id.get(job_id, ()):
         if (
-            _non_empty_str(rc.get("name")) != target_job_norm["name"]
+            rc.get("name") != target_job_norm["name"]
             or _non_empty_str(rc.get("workflowName")) != target_job_norm["workflow_name"]
         ):
             return "attempt_job_identity_mismatch"
@@ -2221,6 +2322,8 @@ def _validate_attempt_other_jobs(
     seen_node_ids: set[str] = {target_node_id} if target_node_id is not None else set()
     seen_job_names: set[str] = {check_name}
     attempt_start_bounds: list[datetime] = [target_started_at]
+    if target_created_at is not None:
+        attempt_start_bounds.append(target_created_at)
     if run_started_at is not None:
         attempt_start_bounds.append(run_started_at)
     for other in attempt_jobs:
@@ -2245,9 +2348,14 @@ def _validate_attempt_other_jobs(
             or _non_empty_str(other.get("workflow_name")) != workflow_name
         ):
             return "attempt_job_identity_mismatch"
-        other_name = _non_empty_str(other.get("name"))
-        if not other_name:
+        other_raw_name = other.get("name")
+        if not isinstance(other_raw_name, str) or not other_raw_name.strip():
             return "attempt_job_identity_mismatch"
+        if _is_draft_checkpoint_name_variant(other_raw_name):
+            return "draft_checkpoint_run"
+        if _is_ambiguous_draft_or_full_ci_name(other_raw_name):
+            return "identity_mismatch_name"
+        other_name = other_raw_name
         if other_name in seen_job_names:
             return "source_conflict_sibling_check"
         seen_job_names.add(other_name)
@@ -2322,6 +2430,7 @@ def _validate_attempt_other_jobs(
                 return "source_conflict_attempt_sibling_job"
             if any(other_completed > upd for upd in run_updated_ats):
                 return "source_conflict_attempt_sibling_job"
+        other_created: datetime | None = None
         other_raw_created = other.get("created_at")
         if other_raw_created is not None:
             other_created = _parse_iso_utc(other_raw_created)
@@ -2336,6 +2445,8 @@ def _validate_attempt_other_jobs(
             if any(other_created > upd for upd in run_updated_ats):
                 return "source_conflict_attempt_sibling_job"
 
+        if other_created is not None:
+            attempt_start_bounds.append(other_created)
         if other_started is not None:
             attempt_start_bounds.append(other_started)
         elif other_completed is not None:
@@ -2350,7 +2461,7 @@ def _validate_attempt_other_jobs(
 
         for rc in rollup_by_job_id.get(other_id, ()):
             if (
-                _non_empty_str(rc.get("name")) != other_name
+                rc.get("name") != other_name
                 or _non_empty_str(rc.get("workflowName")) != workflow_name
             ):
                 return "attempt_job_identity_mismatch"
@@ -2584,7 +2695,12 @@ def reconcile_contradictory_action_checks(
         raw_status = str(check.get("status") or "").strip()
         check_status = raw_status.upper()
         check_conclusion = _norm_upper(check.get("conclusion"))
-        check_name = _non_empty_str(check.get("name")) or ""
+        raw_check_name = check.get("name")
+        check_name = (
+            raw_check_name
+            if isinstance(raw_check_name, str) and raw_check_name.strip()
+            else ""
+        )
         workflow_name = _non_empty_str(check.get("workflowName")) or ""
         url_parts = _extract_job_url_parts(check.get("detailsUrl"))
         run_id: int | None = url_parts[1] if url_parts else None
@@ -2613,6 +2729,13 @@ def reconcile_contradictory_action_checks(
 
         if not check_name or not workflow_name:
             _reject("missing_check_identity")
+            continue
+
+        if _is_draft_checkpoint_name_variant(check_name):
+            _reject("draft_checkpoint_run")
+            continue
+        if _is_ambiguous_draft_or_full_ci_name(check_name):
+            _reject("identity_mismatch_name")
             continue
 
         if url_parts is None:
@@ -3209,6 +3332,11 @@ def reconcile_contradictory_action_checks(
             run_attempt=obs_run_attempt,
             job_id=job_id,
             target_started_at=job_norm["started_at"],
+            target_created_at=(
+                job_opt_meta.get("created_at")
+                if job_opt_meta.get("created_at") is not None
+                else attempt_job_opt_meta.get("created_at")
+            ),
             target_node_id=(
                 job_opt_meta.get("node_id")
                 if job_opt_meta.get("node_id") is not None
