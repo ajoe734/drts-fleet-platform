@@ -94,7 +94,12 @@ export type Freeze = Versions & {
   manifest_ref: string;
 };
 
-type Deployment = {
+type Deployment = Partial<
+  Pick<
+    Freeze,
+    "pr_candidate_sha" | "merge_sha" | "manifest_ref" | "product_sha256"
+  >
+> & {
   run_id: string;
   deployed_sha: string;
   deployed_product_sha256: string;
@@ -734,11 +739,27 @@ function effectGaps(
   return gaps;
 }
 
+// The deploy commit may differ from F for identical product bytes. Any
+// separately reported build and freeze identities must still agree with F.
+function deploymentMatchesFreeze(source: Deployment, frozen: Freeze) {
+  return (
+    source.deployed_product_sha256 === frozen.product_sha256 &&
+    (source.product_sha256 === undefined ||
+      source.product_sha256 === frozen.product_sha256) &&
+    (source.merge_sha === undefined || source.merge_sha === frozen.merge_sha) &&
+    (source.pr_candidate_sha === undefined ||
+      source.pr_candidate_sha === frozen.pr_candidate_sha) &&
+    (source.manifest_ref === undefined ||
+      source.manifest_ref === frozen.manifest_ref)
+  );
+}
+
 function checkDeployment(
   input: CoverageInput,
   receipt: LevelReceipt | NonPass,
 ) {
   const { level, environment, deployment } = receipt;
+  const { frozen } = input;
   if (environment !== "deployed")
     return (
       !deployment &&
@@ -751,7 +772,8 @@ function checkDeployment(
     !deployment ||
     !run(deployment.run_id) ||
     !commit(deployment.deployed_sha) ||
-    deployment.deployed_product_sha256 !== input.frozen?.product_sha256
+    !frozen ||
+    !deploymentMatchesFreeze(deployment, frozen)
   )
     return false;
   const matches = input.deployments?.filter(
@@ -761,12 +783,11 @@ function checkDeployment(
   const readback = matches?.length === 1 ? matches[0] : undefined;
   if (
     !readback ||
-    !input.frozen ||
-    readback.candidate_sha !== input.frozen.merge_sha ||
+    !deploymentMatchesFreeze(readback, frozen) ||
+    readback.candidate_sha !== frozen.merge_sha ||
     readback.deployed_sha !== deployment.deployed_sha ||
-    !sameVersions(
-      { ...readback, product_sha256: readback.deployed_product_sha256 },
-      input.frozen,
+    versionKeys.some(
+      (key) => key !== "product_sha256" && readback[key] !== frozen[key],
     )
   )
     return false;

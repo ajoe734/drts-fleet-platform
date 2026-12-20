@@ -908,6 +908,7 @@ function phoneCase(
   const b = artifact("controlled_audio_recording", base + "other");
   input.frozen.manifest_ref = input.ledger.frozen_candidate_f_manifest_ref =
     "manifest://frozen-f4-20261215";
+  input.deployments[0]!.manifest_ref = input.frozen.manifest_ref;
   const audit = artifact(
     "static_audit_report",
     input.frozen.manifest_ref + "/" + id,
@@ -2194,6 +2195,9 @@ it.each([
       gaps: ["deployment"],
     });
     expect(reconcileReleaseCoverage(input).verified).toBe(3);
+    readback[key] = input.frozen[key];
+    input.receipts.find((r) => r.level === phone)!.deployment![key] = value;
+    expect(item(input, "VA-L01", phone).gaps).toEqual(["deployment"]);
   },
 );
 
