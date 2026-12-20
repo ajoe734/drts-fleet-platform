@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { measureInterruptCutoff } from "./interrupt-cutoff.mjs";
+import { measurePlaybackCutoff } from "./playback-cutoff.mjs";
 import {
   PCMU_SILENCE_BYTE,
   PCMU_TRACK_PROFILE,
@@ -25,6 +27,76 @@ const CALLER_PCM_SHA256 =
 
 const invalidCount = { message: "invalid_payload_sample_count" };
 const inconsistent = { message: "inconsistent_packetization_profile" };
+const unsupportedOverride = { message: "unsupported_profile_override" };
+
+function idHash(label) {
+  return Buffer.from(label, "utf8")
+    .toString("hex")
+    .padEnd(64, "0")
+    .slice(0, 64);
+}
+
+const CALL_ID = idHash("call-frame-profile");
+const OLD_PLAYBACK_ID = idHash("pb-old");
+const NEW_PLAYBACK_ID = idHash("pb-new");
+const CUTOFF_SELECTOR = Object.freeze({
+  callIdHash: CALL_ID,
+  oldPlaybackGeneration: 1,
+  oldPlaybackIdHash: OLD_PLAYBACK_ID,
+  newPlaybackGeneration: 2,
+  newPlaybackIdHash: NEW_PLAYBACK_ID,
+});
+
+function cutoffCapture() {
+  return [
+    {
+      direction: "caller",
+      ssrc: 1111,
+      callIdHash: CALL_ID,
+      payloadType: 0,
+      sequenceNumber: 2000,
+      timestamp: 900000,
+      arrivalMs: 0,
+      payload: new Uint8Array(160).fill(0x3c),
+      attribution: null,
+      speech: {
+        speechCandidate: true,
+        likelyEcho: false,
+        echoChecked: true,
+      },
+    },
+    {
+      direction: "callee",
+      ssrc: 2222,
+      callIdHash: CALL_ID,
+      payloadType: 0,
+      sequenceNumber: 1000,
+      timestamp: 500000,
+      arrivalMs: 0,
+      payload: new Uint8Array(160).fill(0x3c),
+      attribution: {
+        callIdHash: CALL_ID,
+        playbackIdHash: OLD_PLAYBACK_ID,
+        playbackGeneration: 1,
+      },
+    },
+    {
+      direction: "callee",
+      ssrc: 2222,
+      callIdHash: CALL_ID,
+      payloadType: 0,
+      sequenceNumber: 1001,
+      timestamp: 500160,
+      arrivalMs: 20,
+      payload: new Uint8Array(160).fill(0x3c),
+      attribution: {
+        callIdHash: CALL_ID,
+        playbackIdHash: NEW_PLAYBACK_ID,
+        playbackGeneration: 2,
+      },
+    },
+  ];
+}
 
 function capture() {
   return [
@@ -152,7 +224,7 @@ test("ratio-matching non-contract framing is rejected across all profile consume
     const options = { profile: override };
     assert.throws(
       () => validateTrackProfile({ ...PCMU_TRACK_PROFILE, ...override }),
-      invalidCount,
+      unsupportedOverride,
     );
     assert.throws(
       () => analyzeTrackPackets(singleTrack, options),
@@ -184,7 +256,7 @@ test("ratio-matching non-contract framing is rejected across all profile consume
     const options = { profile: override };
     assert.throws(
       () => validateTrackProfile({ ...PCMU_TRACK_PROFILE, ...override }),
-      invalidCount,
+      unsupportedOverride,
     );
     assert.throws(
       () => analyzeTrackPackets(singleTrack, options),
@@ -380,4 +452,136 @@ test("validateTrackProfile reads framing fields once, describeTrackWav validates
       ),
     invalidCount,
   );
+});
+
+test("measurePlaybackCutoff and measureInterruptCutoff preserve unsupported_profile_override for framing-only overrides alongside valid, ratio-mismatch, wrong-type, and PT cases", () => {
+  const packets = cutoffCapture();
+  const explicit = { packetizationMs: 20, samplesPerPacket: 160 };
+
+  const playbackBaseline = measurePlaybackCutoff(packets, CUTOFF_SELECTOR);
+  const playbackExplicit = measurePlaybackCutoff(packets, CUTOFF_SELECTOR, {
+    profile: explicit,
+  });
+  assert.deepEqual(playbackExplicit, playbackBaseline);
+  assert.equal(playbackBaseline.determinable, true);
+  assert.equal(playbackBaseline.precisionMs, 20);
+  assert.equal(playbackBaseline.bargeInCutoffMs, 20);
+  assert.deepEqual(playbackBaseline.reasons, []);
+
+  const interruptBaseline = measureInterruptCutoff(packets, {
+    ...CUTOFF_SELECTOR,
+    cutoffDeadlineMs: 20,
+  });
+  const interruptExplicit = measureInterruptCutoff(packets, {
+    ...CUTOFF_SELECTOR,
+    cutoffDeadlineMs: 20,
+    profile: explicit,
+  });
+  assert.deepEqual(interruptExplicit, interruptBaseline);
+  assert.equal(interruptBaseline.determinable, true);
+  assert.equal(interruptBaseline.verdict, "pass");
+  assert.equal(interruptBaseline.bargeInCutoffMs, 20);
+  assert.deepEqual(interruptBaseline.reasons, []);
+
+  // Early profile validation on empty packet arrays.
+  const tenMs = { packetizationMs: 10, samplesPerPacket: 80 };
+  assert.throws(
+    () => measurePlaybackCutoff([], {}, { profile: tenMs }),
+    unsupportedOverride,
+  );
+  assert.throws(
+    () =>
+      measureInterruptCutoff([], { cutoffDeadlineMs: 20, profile: tenMs }),
+    unsupportedOverride,
+  );
+
+  // Ratio-matching framing-only overrides retain unsupported_profile_override.
+  for (const override of [
+    { packetizationMs: 10, samplesPerPacket: 80 },
+    { packetizationMs: 40, samplesPerPacket: 320 },
+    { packetizationMs: 0, samplesPerPacket: 0 },
+    { packetizationMs: -0, samplesPerPacket: -0 },
+    { packetizationMs: -20, samplesPerPacket: -160 },
+    { packetizationMs: 5, samplesPerPacket: 40 },
+    { packetizationMs: 0.125, samplesPerPacket: 1 },
+  ]) {
+    assert.throws(
+      () =>
+        measurePlaybackCutoff(packets, CUTOFF_SELECTOR, { profile: override }),
+      unsupportedOverride,
+    );
+    assert.throws(
+      () =>
+        measureInterruptCutoff(packets, {
+          ...CUTOFF_SELECTOR,
+          cutoffDeadlineMs: 20,
+          profile: override,
+        }),
+      unsupportedOverride,
+    );
+  }
+
+  // Ratio-mismatched, non-finite, and wrong-type framing fail with inconsistent_packetization_profile.
+  for (const override of [
+    { packetizationMs: 10, samplesPerPacket: 160 },
+    { packetizationMs: 20, samplesPerPacket: 320 },
+    { packetizationMs: 20, samplesPerPacket: 80 },
+    { packetizationMs: "20", samplesPerPacket: 160 },
+    { packetizationMs: 20, samplesPerPacket: "160" },
+    { packetizationMs: NaN, samplesPerPacket: NaN },
+    { packetizationMs: Infinity, samplesPerPacket: Infinity },
+    { packetizationMs: 20n, samplesPerPacket: 160 },
+    { packetizationMs: null, samplesPerPacket: 0 },
+    { packetizationMs: false, samplesPerPacket: 0 },
+    { packetizationMs: "", samplesPerPacket: 0 },
+  ]) {
+    assert.throws(
+      () =>
+        measurePlaybackCutoff(packets, CUTOFF_SELECTOR, { profile: override }),
+      inconsistent,
+    );
+    assert.throws(
+      () =>
+        measureInterruptCutoff(packets, {
+          ...CUTOFF_SELECTOR,
+          cutoffDeadlineMs: 20,
+          profile: override,
+        }),
+      inconsistent,
+    );
+  }
+
+  // PT, sample rate, and channel counterexamples preserve their existing codes.
+  for (const [override, expected] of [
+    [{ payloadType: 8 }, unsupportedOverride],
+    [
+      {
+        payloadType: 8,
+        sampleRateHz: 16000,
+        packetizationMs: 10,
+        samplesPerPacket: 160,
+      },
+      unsupportedOverride,
+    ],
+    [
+      { sampleRateHz: 16000 },
+      { message: "unsupported_sample_rate_for_pcmu_payload_type" },
+    ],
+    [{ channels: 2 }, { message: "unsupported_channel_count" }],
+  ]) {
+    assert.throws(
+      () =>
+        measurePlaybackCutoff(packets, CUTOFF_SELECTOR, { profile: override }),
+      expected,
+    );
+    assert.throws(
+      () =>
+        measureInterruptCutoff(packets, {
+          ...CUTOFF_SELECTOR,
+          cutoffDeadlineMs: 20,
+          profile: override,
+        }),
+      expected,
+    );
+  }
 });
