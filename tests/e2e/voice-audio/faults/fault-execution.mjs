@@ -181,6 +181,18 @@ function expireUndispatched(record, settledAtMs, confirmedAtMs = settledAtMs) {
     confirmedAtMs < record.cleanupDeadlineMs ? "clean" : "timeout";
 }
 
+// Without a store clock or commit stamp the stop itself is known, but only
+// a subsequent clock reading can bound when the consistent read completed.
+function observeStopCleanup(record, nowMs) {
+  if (
+    record.cleanup === "pending" &&
+    record.status !== "pending" &&
+    record.status !== "unknown" &&
+    nowMs >= record.registeredAtMs
+  )
+    record.cleanup = nowMs < record.cleanupDeadlineMs ? "clean" : "timeout";
+}
+
 // Shared by sweepFaultLedger (bulk) and awaitFaultSettlement (single record).
 // A late boundary result cannot overwrite the original deadline verdict.
 function markTimedOutIfPending(record, nowMs) {
@@ -188,6 +200,7 @@ function markTimedOutIfPending(record, nowMs) {
   // caller may still hold any earlier unknown reply, even after a later
   // query succeeded. Retain only those awaiting cleanup until that cutoff.
   const attempt = attempts.get(record);
+  observeStopCleanup(record, nowMs);
   if (nowMs >= record.cleanupDeadlineMs && attempt?.superseded.size) {
     for (const earlier of attempt.superseded) earlier.cleanup = "timeout";
     attempt.superseded.clear();
@@ -346,7 +359,10 @@ function restore(record, row, nowMs, store) {
 }
 
 function cancelRecord(record, cancellation, confirmedAtMs) {
-  if (cancellation.atMs < record.cleanupDeadlineMs)
+  if (
+    confirmedAtMs !== undefined &&
+    cancellation.atMs < record.cleanupDeadlineMs
+  )
     markTimedOutIfPending(record, confirmedAtMs);
   if (record.cleanup === "timeout") {
     record.lateResult = {
@@ -360,8 +376,8 @@ function cancelRecord(record, cancellation, confirmedAtMs) {
   record.ok = false;
   record.reason = cancellation.reason;
   record.settledAtMs = cancellation.atMs;
-  record.cleanup =
-    cancellation.atMs < record.cleanupDeadlineMs ? "clean" : "timeout";
+  if (cancellation.atMs >= record.cleanupDeadlineMs) record.cleanup = "timeout";
+  else if (confirmedAtMs !== undefined) record.cleanup = "clean";
 }
 
 // Read first so a restarted worker only queries an existing occurrence.
@@ -374,7 +390,7 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
   let lastMs = record.registeredAtMs;
   const time = () => {
     const current = Math.max(
-      readClock(now),
+      now ? readClock(now) : lastMs,
       attempt.cancel?.atMs ?? 0,
       record.cleanup === "timeout" ? trigger.cleanupDeadlineMs : 0,
     );
@@ -403,7 +419,7 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
       : atMs >= trigger.recoveryDeadlineMs
         ? "ineligible"
         : "dispatch";
-    const claim = newClaim(key, trigger, atMs, action);
+    const claim = newClaim(key, trigger, attempt.cancel?.atMs ?? atMs, action);
     let acquired = store.claim(claim);
     if (fn(acquired?.then)) acquired = await acquired;
     if (typeof acquired !== "boolean") throw new Error("invalid_claim_result");
@@ -416,7 +432,11 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     if (!matchesFaultClaim(row, claim, dispatchAtMs))
       throw new Error("claim_mismatch");
     if (action === "cancelled") {
-      cancelRecord(record, attempt.cancel, dispatchAtMs);
+      cancelRecord(
+        record,
+        attempt.cancel,
+        now ? dispatchAtMs : row.committedAtMs,
+      );
       return record;
     }
     if (action === "ineligible") {
@@ -498,6 +518,7 @@ export function executeFault(
 
   const key = executionKey(runIdHash, snapshot);
   const existing = ledger.byKey.get(key);
+  if (existing) observeStopCleanup(existing, nowMs);
   if (
     existing &&
     (existing.status !== "unknown" ||
@@ -650,7 +671,9 @@ export function cancelFault(ledger, runIdHash, trigger, nowMs, reason) {
   if (!existing) {
     ledger.byKey.set(key, record);
     record.lastSuccessfulStage = null;
-    record.promise = runAttempt(stores.get(ledger), record, () => nowMs);
+    const store = stores.get(ledger);
+    attempt.unclocked = !store.now;
+    record.promise = runAttempt(store, record, store.now);
   }
   return record;
 }

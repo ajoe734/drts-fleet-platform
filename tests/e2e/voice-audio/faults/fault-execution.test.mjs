@@ -446,7 +446,7 @@ test("a boundary-signalled cancellation is distinguishable from an ordinary fail
 });
 
 test("cancelling before any dispatch permanently blocks that occurrence", () => {
-  const ledger = freshLedger();
+  const ledger = createLedger({ ...createOfflineFaultStore(), now: () => 35 });
   const boundary = countingBoundary();
   const trigger = triggeredFor("api_timeout", 20, 40);
 

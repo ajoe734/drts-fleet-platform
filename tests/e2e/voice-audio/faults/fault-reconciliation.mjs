@@ -18,6 +18,7 @@ export function bindFaultStore(store, readback) {
     read: store.read.bind(store),
     claim: store.claim.bind(store),
     finish: store.finish.bind(store),
+    now: typeof store.now === "function" ? store.now.bind(store) : undefined,
     readback,
   });
 }
@@ -96,10 +97,18 @@ export function reconcileFault(row, expected, nowMs, readback) {
   });
   // The decision can precede the write by an arbitrary amount. A consistent
   // read is an upper bound on commit time if the store has no timestamp.
-  const stop = (status, atMs, committedAtMs = nowMs, sent = null) => {
+  const stop = (status, atMs, committedAtMs, sent = null) => {
     if (!validCommitTime(committedAtMs, atMs, nowMs))
       return unknown("commit_time_mismatch");
-    return stopped(status, atMs, trigger, committedAtMs, sent);
+    const result = stopped(status, atMs, trigger, committedAtMs ?? nowMs, sent);
+    // A standalone cancellation may know only when it was requested.
+    if (
+      expected.unclocked &&
+      committedAtMs === undefined &&
+      nowMs < trigger.cleanupDeadlineMs
+    )
+      result.cleanup = "pending";
+    return result;
   };
   if (
     !scheduledSnapshot(trigger) ||
@@ -232,6 +241,7 @@ export function createOfflineFaultStore(now) {
   };
   return {
     rows,
+    now,
     claim(row) {
       if (rows.has(row.key)) return false;
       rows.set(
