@@ -8,6 +8,7 @@ import {
 import { validateBundle } from "../../e2e/voice-audio/evidence/validate.mjs";
 import { verifyBundleArtifacts } from "../../e2e/voice-audio/evidence/store.mjs";
 import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
+import { projectAttemptCorrelation } from "./attempt-correlation.mjs";
 import { buildRetestIndex, remediationFulfilled } from "./retest-history.mjs";
 
 // Harness-facing outcomes are strictly derived from the canonical `status`
@@ -107,16 +108,6 @@ export function deriveFormalStatus(record, requiresD2Report) {
 
 function caseRequiresD2Report(caseEntry) {
   return caseEntry.required_evidence_levels.includes(D2_FORMAL_LEVEL);
-}
-
-function correlationGaps(record) {
-  if (!record.execution) return [];
-  const { correlation } = record.execution;
-  const missing = [];
-  if (!correlation?.callIdHash) missing.push("call_id");
-  if (!correlation?.channelIdHash) missing.push("channel_id");
-  if (!correlation?.workerSessionIdHash) missing.push("worker_session_id");
-  return missing;
 }
 
 // Remediation claims are only accepted when they are actually scoped to the
@@ -477,6 +468,8 @@ function recordAttempt(attempt, path, state) {
     );
 
     const record = bundle.cases[caseIndex];
+    const { runIdHash, correlation, missingCorrelation } =
+      projectAttemptCorrelation(record);
     const harnessOutcome = deriveHarnessOutcome(record);
     const requiresD2Report = caseRequiresD2Report(caseEntry);
     const formalStatus = deriveFormalStatus(record, requiresD2Report);
@@ -491,7 +484,7 @@ function recordAttempt(attempt, path, state) {
     let hasValidRemediation = null;
     let remediationClaim = null;
     if (record.status === "fail" || record.status === "blocked") {
-      if (correlationGaps(record).length > 0) {
+      if (missingCorrelation) {
         gaps.push("missing_deidentified_correlation");
       }
       const caseRemediation = remediation?.[caseId];
@@ -513,6 +506,8 @@ function recordAttempt(attempt, path, state) {
         candidateSha,
         profile,
         scopeSha256,
+        runIdHash,
+        correlation,
         attemptedAt,
         underlyingStatus: record.status,
         formalStatus,
