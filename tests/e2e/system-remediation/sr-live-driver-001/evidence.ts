@@ -5121,6 +5121,7 @@ function collectOpsLayers(
     parent: OpsResponseLayer["meta"];
     container: NonNullable<OpsResponseLayer["container"]>;
     presenceSummary?: Record<string, unknown>;
+    taskSummary?: Record<string, unknown>;
     enclosingCaptureConflict?: boolean;
     observedAtUs: bigint | null;
   }> = [{ value: root, parent: null, container: "other", observedAtUs: null }];
@@ -5198,6 +5199,7 @@ function collectOpsLayers(
         ...(current.presenceSummary && {
           presenceSummary: current.presenceSummary,
         }),
+        ...(current.taskSummary && { taskSummary: current.taskSummary }),
         container: obj === attachmentReadback ? "readback" : container,
         observedAtUs,
       });
@@ -5233,6 +5235,8 @@ function collectOpsLayers(
           ...((key === "presences" ||
             key === "bindablePlatforms" ||
             key === "bindable_platforms") && { presenceSummary: obj }),
+          // Only direct task views can explain an instruction on this list.
+          ...((key === "items" || key === "tasks") && { taskSummary: obj }),
           enclosingCaptureConflict,
           observedAtUs,
         });

@@ -277,6 +277,7 @@ export function checkOpsDetail(
 export interface OpsResponseLayer {
   source?: Json;
   presenceSummary?: Json;
+  taskSummary?: Json;
   enclosingCaptureConflict?: boolean;
   obj: Json;
   meta: Json | null;
@@ -407,11 +408,36 @@ interface ResponseContext {
   queried: bigint | null | undefined;
 }
 
+function includesInstruction(summary: Json | undefined, instruction: Instruction): boolean {
+  if (!summary) return false;
+  return aliases(summary, "opsInstructions").some(
+    (list) =>
+      Array.isArray(list) &&
+      list.some(
+        (item: unknown) =>
+          !!item &&
+          typeof item === "object" &&
+          aliases(item as Json, "instructionId").includes(instruction.instructionId),
+      ),
+  );
+}
+
+function conflictsWithInstructionVersion(
+  resource: Json,
+  instruction: Instruction,
+  parseUtc: ParseUtc,
+): boolean {
+  return aliases(resource, "updatedAt").some(
+    (at) => parseUtc(at) !== parseUtc(instruction.effectiveAt),
+  );
+}
+
 // deriveDriverOpsInstructions accepts either a degraded binding or a
 // degraded/down adapter. Both projections must be present to rule out both
 // causes. Never borrow health from a different summary at the same time.
 function checkOfflineInstructionHealth(
   summary: Json,
+  presence: Json,
   bindings: unknown[],
   instruction: Instruction,
   parseUtc: ParseUtc,
@@ -434,14 +460,17 @@ function checkOfflineInstructionHealth(
       ) {
         return "OPS_RESOURCE_MISMATCH";
       }
-      // A non-null lastSyncAt takes precedence over the presence timestamp.
-      if (
-        aliases(adapter, "lastSyncAt").some(
-          (at) =>
-            at != null && parseUtc(at) !== parseUtc(instruction.effectiveAt),
-        )
-      ) {
-        return "INVALID_OPS_TIMELINE";
+      // deriveDriverOpsInstructions falls back only on a known null sync.
+      // A redacted sync time could still take precedence over updatedAt.
+      for (const at of aliases(adapter, "lastSyncAt")) {
+        if (
+          at === null
+            ? includesInstruction(summary, instruction) &&
+              conflictsWithInstructionVersion(presence, instruction, parseUtc)
+            : parseUtc(at) !== parseUtc(instruction.effectiveAt)
+        ) {
+          return "INVALID_OPS_TIMELINE";
+        }
       }
     }
   }
@@ -512,6 +541,7 @@ function checkPresenceResponse(
     return presenceSummary
       ? checkOfflineInstructionHealth(
           presenceSummary,
+          obj,
           bindings,
           instruction,
           parseUtc,
@@ -664,12 +694,18 @@ function checkProofResponse(
   }
   if (!sameTask) return null;
 
-  if (
-    !relatedWrite &&
-    queried === timeline.shown &&
-    contradictsAction(obj, "complete")
-  ) {
-    return "OPS_ACTION_NOT_ENABLED";
+  if (!relatedWrite && queried === timeline.shown) {
+    if (contradictsAction(obj, "complete")) return "OPS_ACTION_NOT_ENABLED";
+    // A UnifiedDriverTaskView derives proof_required from localStatus and
+    // updatedAt. Owned task records use status and startedAt/acceptedAt.
+    if (
+      aliases(obj, "localStatus").includes("proof_pending") &&
+      (includesInstruction(obj, instruction) ||
+        includesInstruction(layer.taskSummary, instruction)) &&
+      conflictsWithInstructionVersion(obj, instruction, parseUtc)
+    ) {
+      return "INVALID_OPS_TIMELINE";
+    }
   }
 
   const statuses = taskStatuses(layer);
