@@ -257,6 +257,75 @@ test("checks both playback identities, generation ordering, deadline and profile
   }
 });
 
+for (const kind of ["non-enumerable property", "class getter"]) {
+  test(`the meter and evidence agree on a profile from a ${kind}`, () => {
+    for (const payloadType of [0, 8]) {
+      const input = fixture();
+      const profile = { payloadType };
+      if (kind === "class getter") {
+        class Selector {
+          get profile() {
+            return profile;
+          }
+        }
+        input.interruptSelector = Object.assign(
+          new Selector(),
+          input.interruptSelector,
+        );
+      } else {
+        Object.defineProperty(input.interruptSelector, "profile", {
+          value: profile,
+        });
+      }
+      const measure = () =>
+        measureInterruptCutoff(input.packets, input.interruptSelector);
+      const build = () => buildTrackEvidence(input);
+      for (const claimed of [false, true]) {
+        if (claimed) input.media.bargeInCutoffMs = 20;
+        if (payloadType === 8) {
+          assert.throws(measure, /unsupported_profile_override/);
+          assert.throws(build, /unsupported_profile_override/);
+        } else {
+          assert.equal(measure().verdict, "pass");
+          assert.equal(build().bargeInCutoffMs, 20);
+        }
+      }
+    }
+  });
+}
+
+test("the selector deadline is read once even when inherited", () => {
+  const input = fixture();
+  let reads = 0;
+  input.interruptSelector = Object.create(input.interruptSelector, {
+    cutoffDeadlineMs: { get: () => (++reads === 1 ? 19 : 60) },
+  });
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "interrupt_cutoff_fail",
+    reasons: ["residual_audible_playback_after_cutoff_deadline"],
+  });
+  assert.equal(reads, 1);
+});
+
+test("a non-enumerable cutoff claim still requires a matching measurement", () => {
+  for (const value of [0, 20, 9999]) {
+    const input = fixture();
+    Object.defineProperty(input.media, "bargeInCutoffMs", { value });
+    assert.throws(
+      () => buildTrackEvidence({ ...input, interruptSelector: undefined }),
+      /missing_interrupt_selector/,
+    );
+    if (value === 20) {
+      assert.equal(buildTrackEvidence(input).bargeInCutoffMs, value);
+    } else {
+      assert.throws(
+        () => buildTrackEvidence(input),
+        /interrupt_cutoff_mismatch/,
+      );
+    }
+  }
+});
+
 test("a previous pass cannot replace caller speech or missing playback attribution", () => {
   const input = fixture();
   input.media.bargeInCutoffMs = 20;
