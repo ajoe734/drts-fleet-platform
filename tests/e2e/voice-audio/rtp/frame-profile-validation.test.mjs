@@ -490,8 +490,7 @@ test("measurePlaybackCutoff and measureInterruptCutoff preserve unsupported_prof
     unsupportedOverride,
   );
   assert.throws(
-    () =>
-      measureInterruptCutoff([], { cutoffDeadlineMs: 20, profile: tenMs }),
+    () => measureInterruptCutoff([], { cutoffDeadlineMs: 20, profile: tenMs }),
     unsupportedOverride,
   );
 
