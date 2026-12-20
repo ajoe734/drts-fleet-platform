@@ -10,6 +10,7 @@ import { verifyBundleArtifacts } from "../../e2e/voice-audio/evidence/store.mjs"
 import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 import { projectAttemptCorrelation } from "./attempt-correlation.mjs";
 import { projectRunCost } from "./cost-review.mjs";
+import { projectFailureTrace } from "./failure-trace.mjs";
 import { buildRetestIndex, remediationFulfilled } from "./retest-history.mjs";
 import { projectSemanticReview } from "./semantic-review.mjs";
 
@@ -70,7 +71,11 @@ function plainObject(value) {
 }
 
 export function deriveHarnessOutcome(record) {
-  switch (record.status) {
+  return harnessOutcomeFor(record.status, record.failure?.firstFailedStage);
+}
+
+function harnessOutcomeFor(status, stage) {
+  switch (status) {
     case "pass":
       return "success";
     case "not_run":
@@ -78,7 +83,6 @@ export function deriveHarnessOutcome(record) {
     case "blocked":
       return "blocked";
     case "fail": {
-      const stage = record.failure?.firstFailedStage;
       if (stage === "SIP_SIGNALING") return "no_answer";
       if (stage === "RTP_INGRESS" || stage === "OUTPUT_AUDIO") {
         return "no_audio";
@@ -485,7 +489,11 @@ function recordAttempt(attempt, path, state, diagnostic) {
     const record = bundle.cases[caseIndex];
     const { runIdHash, correlation, missingCorrelation } =
       projectAttemptCorrelation(record);
-    const harnessOutcome = deriveHarnessOutcome(record);
+    const failureTrace = projectFailureTrace(record);
+    const harnessOutcome = harnessOutcomeFor(
+      record.status,
+      failureTrace.firstFailedStage,
+    );
     const requiresD2Report = caseRequiresD2Report(caseEntry);
     const formalStatus = deriveFormalStatus(record, requiresD2Report);
     const gaps = [];
@@ -527,8 +535,7 @@ function recordAttempt(attempt, path, state, diagnostic) {
         underlyingStatus: record.status,
         formalStatus,
         harnessOutcome,
-        firstFailedStage: record.failure?.firstFailedStage ?? null,
-        lastSuccessfulStage: record.failure?.lastSuccessfulStage ?? null,
+        ...failureTrace,
         blockerReason: record.blocker?.reason ?? null,
         blockerStage: record.blocker?.stage ?? null,
         evidenceLabel: record.evidenceLabel ?? null,
@@ -743,7 +750,10 @@ function scopeReports(cases, runCostsByScope) {
  * by their exact scope. Each entry in attempts and byScope[].attempts carries
  * its validated runIdHash. Its correlation is null without execution, or
  * contains attemptIdHash and only the call, channel and worker session hashes
- * supplied for that execution. semanticReview retains the plan minimum and
+ * supplied for that execution. firstFailedTraceSha256 and
+ * lastSuccessfulTraceSha256 identify the first failure and its preceding
+ * success. Each digest is null when its stage is absent.
+ * semanticReview retains the plan minimum and
  * source verdicts, even on failures. No reviews means zero raters and an
  * empty list. Only artifactsVerified reports byte verification.
  * scopeReports[].runCosts lists each accepted run once in time order.
