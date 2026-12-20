@@ -486,20 +486,27 @@ const workflowLink = /^(?:https?:\/\/|\/)?(?:[\w.-]+\/)*actions\/runs\/\S+$/i;
 const reference =
   /^(?:[a-z][\w+.-]*:\/\/\S*|urn:\S+|\d+\/\d+|[a-f\d]{40}|[a-f\d]{64})$/i;
 
-// Only unwrap a whole link or inline literal, never a URL embedded in
-// an observation (for example a query parameter of a tool invocation).
-function standaloneReference(value: string) {
-  const link = /^!?\[[^\]]*\]\((\S+?)(?:\s+"[^"]*")?\)$/.exec(value);
-  const target = link?.[1] ?? value;
-  const literal = /^(?:<([^<>]+)>|`([^`]+)`)$/.exec(target);
-  const ref = literal?.[1] ?? literal?.[2] ?? target;
-  return reference.test(ref) || workflowLink.test(ref);
+// Unwrap whole literals only. Neither a URL in a tool argument nor a
+// business observation followed by a link is a standalone reference.
+function literal(value: string) {
+  return /^(`{1,3}|\*{1,3}|_{1,3})(.+)\1$/.exec(value)?.[2] ?? value;
 }
 
-function sourceOnly(entry: string, field = claim(entry)) {
+function linkTarget(value: string) {
+  const text = literal(value);
+  const link = /^!?\[[^\]]*\]\((\S+?)(?:\s+"[^"]*")?\)$/.exec(text);
+  const target = link?.[1] ?? text;
+  return /^<([^<>]+)>$/.exec(target)?.[1] ?? target;
+}
+
+function sourceOnly(value: string) {
+  const entry = literal(value);
+  const field = claim(entry);
+  const target = linkTarget(field?.value ?? entry);
   if (
-    standaloneReference(entry) ||
-    (field && standaloneReference(field.value)) ||
+    reference.test(entry) ||
+    reference.test(target) ||
+    workflowLink.test(target) ||
     workflowVerdict.test(entry)
   )
     return true;
@@ -515,8 +522,9 @@ function sourceOnly(entry: string, field = claim(entry)) {
 // source field can be classified by its key, never a prefix or suffix of the ID.
 function validLine(value: unknown) {
   if (!known(value) || !observed(value)) return false;
-  const field = claim(value);
-  return field ? !sourceOnly(value, field) : !workflowLink.test(value);
+  return claim(literal(value))
+    ? !sourceOnly(value)
+    : !workflowLink.test(linkTarget(value));
 }
 
 function allowsEnvironment(level: Level, environment: unknown) {
@@ -623,10 +631,21 @@ function measurementClaims(
             group.levels.add(level);
       }
       const part = primaryKey(key);
-      if (part)
-        for (const receipt of receipts)
-          if (receipt.artifact?.[part] === value)
-            group.levels.add(receipt.level);
+      if (!part) continue;
+      for (const receipt of receipts)
+        if (receipt.artifact?.[part] === value) group.levels.add(receipt.level);
+      // Dropping a receipt cannot erase a uniquely attributable ledger
+      // artifact. Only explicit primary keys participate, never raw audio
+      // or other attachment fields.
+      if (Array.isArray(record.artifacts)) {
+        for (const artifact of record.artifacts) {
+          if (artifact?.[part] !== value) continue;
+          const possible = levels.filter((level) =>
+            kinds[level].includes(artifact.kind),
+          );
+          if (possible.length === 1) group.levels.add(possible[0]!);
+        }
+      }
     }
   }
   return groups;
@@ -635,6 +654,7 @@ function measurementClaims(
 function measurementGaps(
   groups: Measurement[],
   receipt: LevelReceipt | NonPass,
+  pins: ReadonlyMap<string, string | undefined>,
 ) {
   const gaps: string[] = [];
   for (const { claims, levels } of groups) {
@@ -655,6 +675,16 @@ function measurementGaps(
         value !== receipt.environment
       )
         gaps.push(key);
+      // Optional deployment versions are pinned even when the short
+      // receipt omits them. checkDeployment checks the readback against F.
+      if (bound && key.startsWith("deployment.")) {
+        const name = key.slice("deployment.".length);
+        if (
+          (pins.has(name) && value !== pins.get(name)) ||
+          (name === "product_ref" && value !== receipt.product_ref)
+        )
+          gaps.push("deployment");
+      }
       // Other attempts, including an independent SIP trace, may coexist.
       // Only this primary identifies the test run and provider path.
       if (!samePrimary) continue;
@@ -706,8 +736,9 @@ function recordSourceGaps(
     (expected !== undefined && value === expected);
   if (!matches(record.candidate_sha, frozen?.merge_sha))
     gaps.push("candidate_sha");
-  for (const { claims } of groups) {
+  for (const { claims, levels } of groups) {
     for (const { key, value } of claims) {
+      if (levels.size && key.startsWith("deployment.")) continue;
       if (
         (pins.has(key) && value !== pins.get(key)) ||
         (key === "product_ref" && value !== productRef) ||
@@ -1297,7 +1328,9 @@ export function reconcileReleaseCoverage(
         );
         const sourceGaps = receiptSourceGaps(input, entry, frozen, productRef);
         if (record)
-          sourceGaps.push(...measurementGaps(observations[0]!.claims, entry));
+          sourceGaps.push(
+            ...measurementGaps(observations[0]!.claims, entry, pins),
+          );
         missing.push(...sourceGaps);
         const current = !sourceGaps.length;
         if (current) {

@@ -2653,3 +2653,20 @@ it("checks optional deployment pins explicitly attached to a primary", () => {
     expect(reconcileReleaseCoverage(input).verified, key).toBe(3);
   }
 });
+
+it("keeps a shared negative check and a scoped failure distinct", () => {
+  const id = "VA-R06";
+  const input = example(id);
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === id,
+  )!.observed_effects!;
+  effects.negative_assertions_checked = [
+    "negative_1=pass",
+    "evidence_class=live_provider",
+    "negative_2=fail",
+  ];
+  expect(item(input, id, d2).gaps).toEqual([
+    "observed_effects.negative_assertions_checked",
+  ]);
+  expect(reconcileReleaseCoverage(input).verified).toBe(2);
+});
