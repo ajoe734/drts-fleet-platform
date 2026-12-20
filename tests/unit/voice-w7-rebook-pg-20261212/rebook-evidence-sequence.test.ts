@@ -578,8 +578,10 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
       trusted,
     };
   }
-  async function command(...args: Parameters<typeof issueCommand>) {
-    const { trusted, ...step } = await issueCommand(...args);
+  async function collect({
+    trusted,
+    ...step
+  }: Awaited<ReturnType<typeof issueCommand>>) {
     return {
       ...step,
       readback:
@@ -587,6 +589,9 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
           ? await readRebookReplacement(pool, plan, trusted, step.response)
           : null,
     } satisfies RebookEvidenceObservation;
+  }
+  async function command(...args: Parameters<typeof issueCommand>) {
+    return collect(await issueCommand(...args));
   }
   async function read(state: State) {
     const trusted = { ...context, executionRef: randomUUID() };
@@ -607,6 +612,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
     pool,
     detail,
     issueCommand,
+    collect,
     command,
     read,
     check,
@@ -817,26 +823,27 @@ describe("per-command evidence", () => {
     const rollback = await f.command("drafting");
     const retry = await f.issueCommand("succeeded");
     const replay = await f.issueCommand("succeeded", "sync", true);
-    const second = await readRebookReplacement(
-      f.pool,
-      f.plan,
-      replay.trusted,
-      replay.response!,
-    );
-    const first = await readRebookReplacement(
-      f.pool,
-      f.plan,
-      retry.trusted,
-      retry.response!,
-    );
+    const second = await f.collect(replay);
+    const first = await f.collect(retry);
     expect(f.pool.connect).toHaveBeenCalledTimes(2);
-    expect(() =>
-      f.check([
-        rollback,
-        { ...retry, readback: first },
-        { ...replay, readback: second },
-      ]),
-    ).toThrow("replacement readback source");
+    expect(() => f.check([rollback, first, second])).toThrow(
+      "replacement readback source",
+    );
+  });
+
+  it("rejects both first reads deferred until after replay even in retry-first order", async () => {
+    const f = journey();
+    const rollback = await f.command("drafting");
+    const retry = await f.issueCommand("succeeded");
+    f.detail.requirements!.validationReference = randomUUID();
+    const replay = await f.issueCommand("succeeded", "sync", true);
+    const first = await f.collect(retry);
+    const second = await f.collect(replay);
+    expect(f.pool.connect).toHaveBeenCalledTimes(2);
+    expect(first.readback!.detail).toEqual(second.readback!.detail);
+    expect(() => f.check([rollback, first, second])).toThrow(
+      "replacement readback source",
+    );
   });
 
   it("allows repeated verification of the original successful sequence", async () => {
