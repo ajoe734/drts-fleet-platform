@@ -155,6 +155,7 @@ test("accepts the three mapped runners and preserves native identities and missi
   assert.equal(result.expected, 5);
   assert.equal(result.executed, 5);
   assert.equal(result.passed, 5);
+  assert.equal(result.todo, 0);
   assert.equal(result.notFound, 0);
   assert.deepEqual(result.missing, {
     modules: ["SCENARIO"],
@@ -346,6 +347,7 @@ test("separates missing, skipped, failed and passed cases without shrinking the 
   assert.equal(result.passed, 2);
   assert.equal(result.failed, 1);
   assert.equal(result.skipped, 1);
+  assert.equal(result.todo, 0);
   assert.equal(result.notFound, 1);
   assert.deepEqual(result.missing.tests, [
     { file: pythonFile, namePath: ["pkg.sample.Call.test_rate 1..5"] },
@@ -384,27 +386,85 @@ test("dropped or repeated files and repeated cases remain visible to discovery",
 });
 
 test("skip, todo, cancellation, missing file summary or failed run alone blocks a pass", () => {
-  for (const change of [
-    ({ node }) => {
-      node.events[2].data.skip = "";
-    },
-    ({ node }) => {
-      node.events[2].data.todo = "";
-    },
-    ({ vitest }) => {
-      vitest.modules = [vitestModule(["passed", "pending"])];
-    },
-    ({ node }) => {
-      node.events.pop();
-    },
-    (_, meta) => {
-      meta.status = "failed";
-    },
+  for (const [label, change, expectedCounts] of [
+    [
+      "node skip",
+      ({ node }) => {
+        node.events[2].data.skip = "";
+      },
+      {
+        executed: 4,
+        passed: 4,
+        failed: 0,
+        skipped: 1,
+        todo: 0,
+        cancelled: 0,
+      },
+    ],
+    [
+      "node todo",
+      ({ node }) => {
+        node.events[2].data.todo = "";
+      },
+      {
+        executed: 4,
+        passed: 4,
+        failed: 0,
+        skipped: 0,
+        todo: 1,
+        cancelled: 0,
+      },
+    ],
+    [
+      "vitest pending",
+      ({ vitest }) => {
+        vitest.modules = [vitestModule(["passed", "pending"])];
+      },
+      {
+        executed: 4,
+        passed: 4,
+        failed: 0,
+        skipped: 0,
+        todo: 0,
+        cancelled: 1,
+      },
+    ],
+    [
+      "node missing file summary",
+      ({ node }) => {
+        node.events.pop();
+      },
+      {
+        executed: 5,
+        passed: 5,
+        failed: 0,
+        skipped: 0,
+        todo: 0,
+        cancelled: 0,
+      },
+    ],
+    [
+      "run failed",
+      (_, meta) => {
+        meta.status = "failed";
+      },
+      {
+        executed: 5,
+        passed: 5,
+        failed: 0,
+        skipped: 0,
+        todo: 0,
+        cancelled: 0,
+      },
+    ],
   ]) {
     const result = verify(change);
-    assert.equal(result.offlinePassed, false);
-    assert.equal(result.expected, 5);
-    assert.equal(result.notFound, 0);
+    assert.equal(result.offlinePassed, false, label);
+    assert.equal(result.expected, 5, label);
+    assert.equal(result.notFound, 0, label);
+    for (const [key, value] of Object.entries(expectedCounts)) {
+      assert.equal(result[key], value, `${label}.${key}`);
+    }
   }
 });
 
