@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { projectHarnessOutcome } from "../voice-audio-report/outcome-consistency";
 import { reconcileReleaseCoverage, type CoverageInput } from "./coverage";
 
 type ObjectRow = Record<string, unknown>;
@@ -255,12 +256,8 @@ function report(input?: CoverageInput) {
           fullyAccepted: scope.fullyAccepted,
           gaps: scope.gaps,
           attempts: scope.attempts.map((attempt) => ({
-            // coverage.ts only declares the fields its own checks need.
-            // byScope also carries the validated, case-bound run hash.
-            runIdHash:
-              "runIdHash" in attempt
-                ? identifier(attempt.runIdHash, digest)
-                : null,
+            runIdHash: identifier(attempt.runIdHash, digest),
+            ...projectHarnessOutcome(attempt.harnessOutcome),
             attemptedAt: attempt.attemptedAt,
             formalStatus: attempt.formalStatus,
             gaps: attempt.gaps,

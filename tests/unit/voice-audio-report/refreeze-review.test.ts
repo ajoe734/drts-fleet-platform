@@ -643,10 +643,52 @@ it.each([
   });
   const published = runCoverage([after]);
   expect(published.status).toBe(1);
-  expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
-  expect(published).toEqual(runCoverage([before]));
-  expect(changed.review).toEqual(same.review);
+  const result = JSON.parse(published.stdout);
+  expect(result.audioRejected).toEqual([]);
+  const item = result.cases
+    .find((c: { case_id: string }) => c.case_id === caseId)
+    .items.find(
+      (i: { level: string }) =>
+        i.level === "D2_formal_composition_live_provider",
+    );
+  expect(item.audioScopes[0].attempts[0]).toEqual({
+    runIdHash: source.runIdHash,
+    attemptedAt: source.attemptedAt,
+    formalStatus: "failed",
+    harnessOutcome: outcome,
+    gaps: ["pending_remediation_verification"],
+  });
+  const sameRow = same.review.scopeConsistency.cases.find(
+    (c: { caseId: string }) => c.caseId === caseId,
+  );
+  expect(sameRow.outcomeStatus).toBe("matched");
+  expect(row.groups[0].acceptance).toEqual(sameRow.groups[0].acceptance);
   expect(row.outcomeStatus).toBe("mismatch");
+  expect(row.groups[0].outcome).toEqual({
+    status: "mismatch",
+    differences: [{ index: 0, audio: "no_answer", release: outcome }],
+  });
+  for (const marker of [
+    profile,
+    stage,
+    "SIP_SIGNALING",
+    source.correlation.callIdHash,
+    source.firstFailedTraceSha256,
+    fixTaskId,
+    audio,
+    after,
+  ])
+    expect(published.stdout).not.toContain(marker);
+  for (const marker of [
+    stage,
+    source.runIdHash,
+    source.attemptedAt,
+    source.correlation.callIdHash,
+    source.firstFailedTraceSha256,
+  ])
+    expect(JSON.stringify(changed.review.scopeConsistency)).not.toContain(
+      marker,
+    );
 });
 
 it("diagnoses fixed-history artifact gaps even when neither side fully accepts", async () => {
