@@ -1531,3 +1531,45 @@ it.each([
     expect(item(input, id, level).gaps).toContain("scope");
   },
 );
+
+it("matches the queued raw audio reference and the verified digest on one primary", () => {
+  const { input, row, receipt, b, call } = queuedCall();
+  row.artifacts.push(b);
+  receipt.artifact = b;
+  call.expectedRecordingSha256 = b.sha256;
+  expect(item(input, row.case_id, phone).gaps).toContain("artifact_binding");
+  row.observed_effects!.domain_receipts_verified[1] =
+    "raw_audio_ref=voice-evidence://controlled/sha256/" + b.sha256;
+  expect(item(input, row.case_id, phone).verified).toBe(true);
+});
+
+it("does not count an earlier formal non-run as a current skipped execution", () => {
+  const { input, receipt } = audioExample("not_run");
+  const later = audioExample("fail", "2026-12-15T00:00:00.000Z");
+  input.audioAttempts.push(...later.input.audioAttempts);
+  receipt.audio = later.receipt.audio!;
+  expect(item(input, "VA-R01", d2)).toMatchObject({
+    status: "failed",
+    audioStatus: "failed",
+    audioStatuses: ["not_run", "failed"],
+    unexecuted: false,
+    verified: false,
+  });
+});
+
+it("does not assign a multi-layer case failure to a layer without a verdict", () => {
+  const input = example("VA-R01");
+  const record = input.ledger.records.find((r) => r.case_id === "VA-R01")!;
+  record.status = "failed";
+  record.reviewer!.verdict = "rejected";
+  record.full_service_still_unverified = true;
+  record.observed_effects!.discrepancies = ["provider response timeout"];
+  input.receipts = input.receipts.filter((r) => r.level === d2);
+  input.receipts[0]!.status = "failed";
+  expect(item(input, record.case_id, contract)).toMatchObject({
+    verified: false,
+    status: "unknown",
+    gaps: expect.arrayContaining(["status.failed", "missing_receipt"]),
+  });
+  expect(item(input, record.case_id, d2).status).toBe("failed");
+});

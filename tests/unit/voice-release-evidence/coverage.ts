@@ -263,7 +263,7 @@ function ownerChecks(input: CoverageInput, frozen: Freeze | null) {
   const reader = input.langGeo;
   const geo = reconcileLangGeoEvidence(
     ledger,
-    pins && reader
+    pins && typeof reader?.resolveArtifact === "function"
       ? {
           ...reader,
           ...pins,
@@ -393,6 +393,17 @@ function validArtifact(a: EvidenceArtifact, store: CoverageInput["store"]) {
   );
 }
 
+// The telephony receipt channel uses exact key=value entries. Keep all
+// claims for fixed identifiers and the last value for append-only updates.
+function receiptValues(record: Partial<EvidenceRecord>, key: string): string[] {
+  const entries = record.observed_effects?.domain_receipts_verified;
+  if (!Array.isArray(entries)) return [];
+  const prefix = key + "=";
+  return entries
+    .filter((entry) => typeof entry === "string" && entry.startsWith(prefix))
+    .map((entry) => entry.slice(prefix.length));
+}
+
 function recordSourceGaps(
   record: Partial<EvidenceRecord>,
   frozen: Freeze | null,
@@ -415,16 +426,9 @@ function recordSourceGaps(
     (expected !== undefined && value === expected);
   if (!matches(record.candidate_sha, frozen?.merge_sha))
     gaps.push("candidate_sha");
-  // Fixed identifiers cannot be superseded by a later matching entry.
-  // Only the receipt channel carries candidate_version assertions.
-  const domain = record.observed_effects?.domain_receipts_verified;
   if (
-    Array.isArray(domain) &&
-    domain.some(
-      (entry) =>
-        typeof entry === "string" &&
-        entry.startsWith("candidate_version=") &&
-        entry.slice("candidate_version=".length) !== frozen?.merge_sha,
+    receiptValues(record, "candidate_version").some(
+      (value) => value !== frozen?.merge_sha,
     )
   )
     gaps.push("candidate_version");
@@ -671,10 +675,22 @@ function phonePrimary(
 ) {
   if (record.full_acceptance_owner === "VCS-LANGGEOQA-001")
     return member.kind === "media_handoff_proof";
-  const call =
-    record.full_acceptance_owner === TELEPHONY_OWNER_TASK_ID
-      ? calls?.[record.case_id]
-      : undefined;
+  const telephony = record.full_acceptance_owner === TELEPHONY_OWNER_TASK_ID;
+  // A bridge may have its own bidirectional recording. Before that,
+  // the retained raw recording is the one named by the queue evidence.
+  const call = telephony ? calls?.[record.case_id] : undefined;
+  if (telephony) {
+    const ref =
+      receiptValues(record, "bidirectional_audio_recording_ref").at(-1) ??
+      receiptValues(record, "raw_audio_ref").at(-1);
+    if (
+      ref !== undefined &&
+      (member.kind !== "controlled_audio_recording" ||
+        (ref !== member.immutable_ref &&
+          ref !== "voice-evidence://controlled/sha256/" + member.sha256))
+    )
+      return false;
+  }
   if (call)
     return (
       member.kind === "controlled_audio_recording" &&
