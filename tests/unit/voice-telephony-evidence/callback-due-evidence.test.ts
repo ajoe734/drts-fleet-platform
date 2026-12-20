@@ -339,6 +339,71 @@ it("will not take task identity from tool logs or ignore earlier contradictory r
   );
 });
 
+it.each([
+  ["VA-H10", null],
+  ["VA-H10", deadline],
+  ["VA-H11", null],
+  ["VA-H11", deadline],
+] as const)("checks every callback_ref for %s due %s", (id, dueAt) => {
+  const { record, check } = fixture(dueAt, id);
+  const receipts = record.observed_effects!.domain_receipts_verified;
+  expect(check()).toEqual([]);
+  receipts.push("callback_ref=" + taskId);
+  expect(check()).toEqual([]);
+  receipts.push("callback_ref=" + otherId);
+  expect.soft(check()).toContain("CALLBACK_TASK_MISMATCH");
+  receipts.push("callback_ref=" + taskId);
+  expect(check()).toContain("CALLBACK_TASK_MISMATCH");
+});
+
+it("requires callback_task_id even with a valid callback_ref and rejects malformed refs", () => {
+  const { record, check } = fixture();
+  const receipts = record.observed_effects!.domain_receipts_verified;
+  receipts.splice(1, 1, "callback_ref=" + taskId);
+  expect(check()).toContain("CALLBACK_TASK_MISMATCH");
+  receipts.push("callback_task_id=" + taskId);
+  for (const ref of ["callback_ref", "callback_ref=", "callback_ref=invalid"]) {
+    receipts.push(ref);
+    expect.soft(check(), ref).toContain("CALLBACK_TASK_MISMATCH");
+    receipts.pop();
+  }
+});
+
+it.each(["VA-H10", "VA-H11"])(
+  "matches %s UUID values across receipts, PG, API, both pages and SLA",
+  (id) => {
+    const { expected, evidence, record, check } = fixture(null, id);
+    const receipts = record.observed_effects!.domain_receipts_verified;
+    const upper = taskId.toUpperCase();
+    receipts.push("callback_ref=" + upper);
+    expect(check()).toEqual([]);
+    receipts.push("callback_task_id=" + upper);
+    expect.soft(check(), "callback_task_id").toEqual([]);
+    receipts.pop();
+    for (const layer of [
+      "persisted",
+      "api",
+      "voiceCallbacks",
+      "callcenter",
+      "serviceSla",
+      "callcenterSla",
+    ] as const) {
+      const source = evidence[layer];
+      const key =
+        "task_id" in source
+          ? "task_id"
+          : "callbackTaskId" in source
+            ? "callbackTaskId"
+            : "taskId";
+      Object.assign(source, { [key]: upper });
+      expect.soft(check(), layer).toEqual([]);
+      Object.assign(source, { [key]: taskId });
+    }
+    expected.taskId = upper;
+    expect(check()).toEqual([]);
+  },
+);
+
 it.each(["VA-H10", "VA-H11"])(
   "checks the DB snapshot itself even with a valid %s audit report",
   (id) => {
@@ -375,6 +440,36 @@ it.each([
   expect(check()).toContain("CALLBACK_NOT_COMMITTED");
   receipts.push(key + "=" + win);
   expect(check()).toContain("CALLBACK_NOT_COMMITTED");
+});
+
+it.each(["connecting", "connected", "connected_handoff", "succeeded"])(
+  "rejects an H11 handoff win of %s before or after withdrawal",
+  (state) => {
+    const { record, check } = fixture(null, "VA-H11");
+    const receipts = record.observed_effects!.domain_receipts_verified;
+    const win = "handoff_attempt_final_state=" + state;
+    receipts.unshift(win);
+    expect.soft(check(), "before").toContain("CALLBACK_RACE_AMBIGUOUS");
+    receipts.shift();
+    receipts.push(win);
+    expect(check(), "after").toContain("CALLBACK_RACE_AMBIGUOUS");
+  },
+);
+
+it("accepts all H11 withdrawal outcomes and requires one for a callback win", () => {
+  const { record, check } = fixture(deadline, "VA-H11");
+  const receipts = record.observed_effects!.domain_receipts_verified;
+  receipts.pop();
+  expect(check()).toContain("CALLBACK_RACE_AMBIGUOUS");
+  for (const state of [
+    "cancelled",
+    "cancelled_handoff",
+    "rejected",
+    "rejected_handoff",
+  ]) {
+    receipts.push("handoff_attempt_final_state=" + state);
+    expect(check()).toEqual([]);
+  }
 });
 
 it("rejects an H11 handoff win as callback evidence", () => {
