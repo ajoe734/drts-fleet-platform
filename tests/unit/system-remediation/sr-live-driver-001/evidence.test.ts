@@ -8231,6 +8231,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   );
 
                   it("rejects degraded bindingState and enabled go_online split across copies in either order", () => {
+                    const offlineWithoutBinding = Object.fromEntries(
+                      Object.entries(offline).filter(
+                        ([k]) => k !== "bindingState",
+                      ),
+                    );
                     for (const reverse of [false, true]) {
                       const a = { bindingState: "degraded" };
                       const b = { availableActions: enabledGoOnline };
@@ -8244,10 +8249,17 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                           >;
                           const { actionReceipt } =
                             server.ops_action as OpsReadback;
-                          retainWrite(payload, { ...offline, ...first });
+                          retainWrite(payload, {
+                            ...offlineWithoutBinding,
+                            ...first,
+                          });
                           payload.history = [
                             envelope(
-                              { ...offline, actionReceipt, ...second },
+                              {
+                                ...offlineWithoutBinding,
+                                actionReceipt,
+                                ...second,
+                              },
                               actionReceipt.requestId,
                               actionReceipt.createdAt,
                             ),
