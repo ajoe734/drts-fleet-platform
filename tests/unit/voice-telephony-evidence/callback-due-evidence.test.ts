@@ -350,6 +350,7 @@ it.each([
   expect(check()).toEqual([]);
   receipts.push("callback_ref=" + taskId);
   expect(check()).toEqual([]);
+  receipts.pop();
   receipts.push("callback_ref=" + otherId);
   expect.soft(check()).toContain("CALLBACK_TASK_MISMATCH");
   receipts.push("callback_ref=" + taskId);
@@ -380,25 +381,21 @@ it.each(["VA-H10", "VA-H11"])(
     receipts.push("callback_task_id=" + upper);
     expect.soft(check(), "callback_task_id").toEqual([]);
     receipts.pop();
-    for (const layer of [
-      "persisted",
-      "api",
-      "voiceCallbacks",
-      "callcenter",
-      "serviceSla",
-      "callcenterSla",
-    ] as const) {
-      const source = evidence[layer];
-      const key =
-        "task_id" in source
-          ? "task_id"
-          : "callbackTaskId" in source
-            ? "callbackTaskId"
-            : "taskId";
-      Object.assign(source, { [key]: upper });
-      expect.soft(check(), layer).toEqual([]);
-      Object.assign(source, { [key]: taskId });
+    for (const change of [
+      { persisted: { ...evidence.persisted, task_id: upper } },
+      { api: { ...evidence.api, taskId: upper } },
+      { voiceCallbacks: { ...evidence.voiceCallbacks, taskId: upper } },
+      { callcenter: { ...evidence.callcenter, callbackTaskId: upper } },
+      { serviceSla: { ...evidence.serviceSla, taskId: upper } },
+      { callcenterSla: { ...evidence.callcenterSla, taskId: upper } },
+    ]) {
+      expect
+        .soft(check({ ...evidence, ...change }), Object.keys(change)[0])
+        .toEqual([]);
     }
+    evidence.voiceCallbacks.order[1]!.taskId = upper;
+    evidence.voiceCallbacks.taskId = upper;
+    expect(check()).toEqual([]);
     expected.taskId = upper;
     expect(check()).toEqual([]);
   },

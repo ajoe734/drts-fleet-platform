@@ -277,6 +277,24 @@ export function validateCallbackDueEvidence(
     )
   ) {
     report("CALLBACK_NOT_COMMITTED", "A durable callback must have won");
+  } else if (
+    cid === "VA-H11" &&
+    // reconcile.ts reads the last state. A single race cannot have an
+    // earlier takeover win hidden by a later withdrawal receipt.
+    !confirms("handoff_attempt_final_state", (value) =>
+      [
+        "cancelled",
+        "cancelled_handoff",
+        "rejected",
+        "rejected_handoff",
+      ].includes(value),
+    ) &&
+    !violations.some((v) => v.code === "CALLBACK_RACE_AMBIGUOUS")
+  ) {
+    report(
+      "CALLBACK_RACE_AMBIGUOUS",
+      "Every VA-H11 handoff final state must confirm withdrawal for a callback win",
+    );
   }
 
   const deadline = due(expected.dueAt);
