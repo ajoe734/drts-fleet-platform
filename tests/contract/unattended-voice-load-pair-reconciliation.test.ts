@@ -309,6 +309,7 @@ function fixture(
     env,
     args,
     output,
+    report,
     result: JSON.parse(readFileSync(output, "utf8")),
   };
 }
@@ -420,9 +421,15 @@ describe("UV-EXEC-028-DEV-2 pair CLI", () => {
       expect(p.samples).toHaveLength(30);
       expect(p.n).toMatchObject({
         sample_count: 30,
+        reported_sample_counts: {
+          first_audio_ms: 30,
+          barge_in_ms: 0,
+          reconnect_ms: 0,
+        },
         missing_sources: ["gcp", "human"],
       });
       expect(p.burst.sample_count).toBe(30);
+      expect(p.burst.reported_sample_counts.first_audio_ms).toBe(29);
       expect(p.samples[0]).toEqual({
         scenario_id: "UV-HOLD-001",
         input_audio_sha256: "match",
@@ -643,6 +650,25 @@ describe("UV-EXEC-028-DEV-2 saved output and source boundaries", () => {
       reason: "verification_failed",
       status: "unverified",
     });
+  });
+
+  it("does not count a re-signed incomplete profile from a previously valid run", () => {
+    const keys = signers();
+    const n = fixture(keys, 1);
+    const burst = fixture(keys, 1.5);
+    burst.report.profiles[1]!.cases.pop();
+    const file = burst.args[burst.args.indexOf("--hosted-evidence") + 1]!;
+    writeFileSync(
+      file,
+      JSON.stringify(envelope(burst.report, keys.executor.privateKey)),
+    );
+    const output = check(n, burst);
+    expect(output.runs[1].reason).toBe("verification_failed");
+    expect(output.profiles[0]).toMatchObject({
+      status: "unknown",
+      burst: null,
+    });
+    expect(output.profiles[0].samples[0].burst_reported).toBeNull();
   });
 
   it("keeps a missing registry or single missing source explicit", () => {

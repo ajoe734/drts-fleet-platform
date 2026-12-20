@@ -13,7 +13,10 @@
  * UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY_BURST to the respective registries.
  * Each saved v2 verification or reconciliation output must agree with a
  * fresh offline check. Only the latter's source bindings can establish
- * sample coverage. Missing receipts leave the pair unverified.
+ * sample coverage. Missing carrier/provider receipts leave it unverified.
+ * Require distinct run IDs (attempts alone do not suffice) at the same
+ * workflow revision. Batch and call IDs are scoped to each registry, so
+ * join across runs on approved profile and scenario/audio, never call ID.
  *
  * stdout only. Exit 0 means comparable offline inputs. Neither the declared
  * multiplier nor the presence of reported timings proves actual concurrency,
@@ -43,6 +46,7 @@ const allowed = new Set([
   "--gcp-records",
   "--human-records",
 ]);
+const timingFields = ["first_audio_ms", "barge_in_ms", "reconnect_ms"];
 const shared = [
   "schema_version",
   "candidate_sha",
@@ -284,6 +288,12 @@ function readProfiles(options, result, registry) {
         ...approved,
         measurement_sha256: batch.measurement_sha256,
         sample_count: cases.size,
+        reported_sample_counts: Object.fromEntries(
+          timingFields.map((field) => [
+            field,
+            measured.cases.filter((c) => c[field] !== null).length,
+          ]),
+        ),
         missing_sources: Object.keys(sources).filter(
           (role) => sources[role].status === "missing",
         ),
@@ -304,9 +314,7 @@ function union(a, b) {
 
 function reported(entry) {
   if (!entry) return null;
-  return ["first_audio_ms", "barge_in_ms", "reconnect_ms"].filter(
-    (field) => entry[field] !== null,
-  );
+  return timingFields.filter((field) => entry[field] !== null);
 }
 
 function compareProfile(id, n, burst) {
