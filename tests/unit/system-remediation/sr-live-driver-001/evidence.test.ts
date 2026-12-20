@@ -8790,6 +8790,554 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               },
             );
           });
+          describe("round-25 write requestId consistency, provable completion write response, and HTTP body error correlation", () => {
+            const retryableError = {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "retry",
+              retryable: true,
+              trace_id: "TEST-TRACE-01",
+            };
+            const expectNoErrorEcho = (
+              result: ReturnType<typeof runRound9Case>,
+            ) => {
+              for (const diagnostic of [
+                JSON.stringify(result.errors),
+                JSON.stringify(result.unverifiedItems),
+                formatEvaluationFailureSummary(result),
+              ]) {
+                expect(diagnostic).not.toMatch(
+                  /PROOF_REQUIRED|TASK_ALREADY_COMPLETED|MIN_PHOTO_COUNT_NOT_MET|UPSTREAM_UNAVAILABLE|TEST-TRACE-01|proof required|retry/,
+                );
+              }
+            };
+            const runHistoryForIndex = (
+              index: 2 | 6,
+              buildHistory: (
+                receipt: OpsReadback["actionReceipt"],
+                data: Record<string, unknown>,
+                envelope: Record<string, unknown>,
+              ) => unknown[],
+            ) =>
+              runRound9Case(
+                index === 6 ? captureProof : undefined,
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  const server = payload.server_readback as {
+                    ops_action: OpsReadback;
+                  };
+                  const receipt = server.ops_action.actionReceipt;
+                  const data =
+                    index === 6
+                      ? completedTask
+                      : {
+                          driverId: loginPayload.driverId,
+                          platformCode: OFFLINE_PLATFORM,
+                          status: "offline",
+                          bindingState: "bound_offline",
+                          canReceiveOrders: false,
+                        };
+                  const envelope = {
+                    ...toSnakeCaseApiEnvelope(
+                      { ...data, actionReceipt: receipt },
+                      receipt.requestId,
+                      receipt.createdAt,
+                    ),
+                    status_code: 200,
+                  };
+                  payload.history = buildHistory(receipt, data, envelope);
+                  return true;
+                },
+              );
+            const makePriorFailure = (R: OpsReadback["actionReceipt"]) => ({
+              status_code: 503,
+              request_id: R.requestId,
+              observed_at_utc: "2026-12-13T10:13:28.5Z",
+              error: retryableError,
+            });
+
+            describe.each([2, 6] as const)(
+              "Finding 1: same successful write requestId consistency at scenario index %i",
+              (index) => {
+                it("rejects contradictory flat/data requestId aliases on a matched successful write", () => {
+                  const negatives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    (_, __, E) => [{ ...E, request_id: "REQ-OTHER-01" }],
+                    (_, __, E) => [{ ...E, requestId: "REQ-OTHER-01" }],
+                    (_, __, E) => [{ ...E, request_id: "" }],
+                    (_, __, E) => [{ ...E, request_id: null }],
+                    (_, __, E) => [
+                      {
+                        ...E,
+                        data: {
+                          ...(E.data as Record<string, unknown>),
+                          request_id: "REQ-OTHER-01",
+                        },
+                      },
+                    ],
+                    (R, D) => [
+                      {
+                        ...D,
+                        request_id: "REQ-OTHER-01",
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: R,
+                      },
+                    ],
+                    (R, D) => [
+                      {
+                        ...D,
+                        requestId: "REQ-OTHER-01",
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: R,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        ...E,
+                        request_id: R.requestId,
+                        requestId: "REQ-OTHER-01",
+                      },
+                    ],
+                  ];
+
+                  for (const build of negatives) {
+                    const res = runHistoryForIndex(index, build);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expect(res.canAutoRecordAcceptance).toBe(false);
+                  }
+                  if (index === 6) {
+                    const res = runHistoryForIndex(6, (R, __, E) => [
+                      makePriorFailure(R),
+                      { ...E, request_id: "REQ-OTHER-01" },
+                    ]);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expect(res.canAutoRecordAcceptance).toBe(false);
+                  }
+                });
+
+                it("preserves matching flat requestId, omitted flat requestId, and independent outer failures", () => {
+                  const positives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    (R, __, E) => [{ ...E, request_id: R.requestId }],
+                    (R, __, E) => [{ ...E, requestId: R.requestId }],
+                    (R, __, E) => [
+                      {
+                        ...E,
+                        request_id: R.requestId,
+                        requestId: R.requestId,
+                      },
+                    ],
+                    (_, __, E) => [E],
+                    (R, D) => [
+                      {
+                        ...D,
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: R,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                  ];
+
+                  for (const build of positives) {
+                    expectAllowed(runHistoryForIndex(index, build));
+                  }
+                });
+              },
+            );
+
+            describe("Finding 2: provable successful write response and flat timestamp validation (idx=6)", () => {
+              it("rejects non-envelope or receipt-less copies as proof of retry success and rejects invalid flat timestamps", () => {
+                const receiptMismatchCases: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R) => [makePriorFailure(R), R],
+                  (R) => [
+                    makePriorFailure(R),
+                    { action_receipt: deepToSnake(R) },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    {
+                      ...E,
+                      data: null,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        action_receipt: deepToSnake(R),
+                      },
+                    },
+                  ],
+                  (R, D, E) => [
+                    makePriorFailure(R),
+                    {
+                      ...E,
+                      data: deepToSnake(D),
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        action_receipt: deepToSnake(R),
+                      },
+                    },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, data: deepToSnake(R) },
+                  ],
+                  (R, D) => [
+                    makePriorFailure(R),
+                    {
+                      ...D,
+                      request_id: R.requestId,
+                      status_code: 200,
+                      timestamp: R.createdAt,
+                      actionReceipt: R,
+                    },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, data: JSON.stringify(E.data) },
+                  ],
+                ];
+
+                for (const build of receiptMismatchCases) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                }
+
+                const timelineMismatchCases: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, D) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      F,
+                      {
+                        ...D,
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: F.observed_at_utc,
+                        actionReceipt: R,
+                      },
+                    ];
+                  },
+                  (R, D) => [
+                    {
+                      ...D,
+                      request_id: R.requestId,
+                      status_code: 200,
+                      timestamp: "2026-12-13T10:13:28.5Z",
+                      actionReceipt: R,
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      ...D,
+                      request_id: R.requestId,
+                      status_code: 200,
+                      timestamp: "2026-12-13T10:13:31Z",
+                      actionReceipt: R,
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      ...D,
+                      request_id: R.requestId,
+                      status_code: 200,
+                      timestamp: "not-a-timestamp",
+                      actionReceipt: R,
+                    },
+                  ],
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [F, { ...E, timestamp: F.observed_at_utc }];
+                  },
+                ];
+
+                for (const build of timelineMismatchCases) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "INVALID_OPS_READBACK_TIMELINE");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                }
+              });
+
+              it("allows legitimate retries in both orders (object/string envelope, camelCase) and ordinary historical copies without prior failure", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [makePriorFailure(R), E],
+                  (R, __, E) => [E, makePriorFailure(R)],
+                  (R, __, E) => [makePriorFailure(R), JSON.stringify(E)],
+                  (R, __, E) => [JSON.stringify(E), makePriorFailure(R)],
+                  (R, D) => [
+                    makePriorFailure(R),
+                    {
+                      data: { ...D, actionReceipt: R },
+                      meta: {
+                        requestId: R.requestId,
+                        timestamp: R.createdAt,
+                      },
+                    },
+                  ],
+                  (R) => [R],
+                  (R) => [{ action_receipt: deepToSnake(R) }],
+                  (R, __, E) => [
+                    {
+                      ...E,
+                      data: null,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        action_receipt: deepToSnake(R),
+                      },
+                    },
+                  ],
+                  (R, D, E) => [
+                    {
+                      ...E,
+                      data: deepToSnake(D),
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        action_receipt: deepToSnake(R),
+                      },
+                    },
+                  ],
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+            });
+
+            describe("Finding 3: HTTP response body terminal error correlation (idx=6)", () => {
+              const terminalError = {
+                code: "PROOF_REQUIRED",
+                message: "proof required",
+                retryable: false,
+                trace_id: "TEST-TRACE-01",
+              };
+
+              it("rejects terminal or non-retryable errors hidden in object/string HTTP bodies without echoing details", () => {
+                const negatives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: terminalError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: JSON.stringify({ error: terminalError }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: { ...terminalError, retryable: true } },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: JSON.stringify({
+                        error: { ...terminalError, retryable: true },
+                      }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: { ...retryableError, retryable: false } },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: JSON.stringify({
+                        error: { ...retryableError, retryable: false },
+                      }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                      body: { error: terminalError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      response_body: { error: terminalError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      rawBody: JSON.stringify({ error: terminalError }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      response: { body: { error: terminalError } },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      status_code: 200,
+                      body: { error: retryableError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: retryableError, status_code: 403 },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { action_receipt: deepToSnake(R) },
+                    },
+                    E,
+                  ],
+                ];
+
+                for (const build of negatives) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("allows retryable non-terminal body errors, bodyless/plain-text 503, and independent outer requests", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: retryableError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: JSON.stringify({ error: retryableError }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    { ...makePriorFailure(R), error: undefined },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    { ...makePriorFailure(R), error: undefined, body: null },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    { ...makePriorFailure(R), error: undefined, body: "" },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: "Service Unavailable",
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: "REQ-OTHER-01",
+                      timestamp: R.createdAt,
+                      body: { error: terminalError },
+                      retry_success: E,
+                    },
+                  ],
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+            });
+          });
           describe.each([true, false])("API snake_case=%s", (snake) => {
             function envelope(
               data: unknown,

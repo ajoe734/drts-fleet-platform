@@ -7,6 +7,7 @@ import {
   checkOpsDetail,
   checkOpsReadback,
   getSingleExplicitRequestId,
+  hasApiEnvelopeError,
   isRetryableApiEnvelopeError,
   type OpsDetail,
   type OpsReadback,
@@ -2957,6 +2958,233 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         ).toBeNull();
         expect(getSingleExplicitRequestId({ request_id: "" })).toBeNull();
         expect(getSingleExplicitRequestId({ status_code: 503 })).toBeNull();
+      });
+    });
+
+    describe("round-25 requestId consistency, provable success writes, and HTTP body error inspection", () => {
+      const retryableError = {
+        code: "UPSTREAM_UNAVAILABLE",
+        message: "retry",
+        retryable: true,
+        trace_id: "TEST-TRACE-01",
+      };
+      const terminalError = {
+        code: "PROOF_REQUIRED",
+        message: "proof required",
+        retryable: false,
+        trace_id: "TEST-TRACE-01",
+      };
+
+      it("inspects object and JSON-string HTTP bodies in hasApiEnvelopeError and isRetryableApiEnvelopeError", () => {
+        expect(
+          hasApiEnvelopeError({
+            status_code: 200,
+            body: { error: retryableError },
+          }),
+        ).toBe(true);
+        expect(
+          hasApiEnvelopeError({
+            status_code: 200,
+            body: JSON.stringify({ error: terminalError }),
+          }),
+        ).toBe(true);
+        expect(
+          hasApiEnvelopeError({
+            status_code: 200,
+            body: "plain text ok",
+          }),
+        ).toBe(false);
+
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: { error: terminalError },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: JSON.stringify({ error: terminalError }),
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: { error: { ...terminalError, retryable: true } },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: { error: { ...retryableError, retryable: false } },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            rawBody: JSON.stringify({ error: terminalError }),
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            response_body: { error: terminalError },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: { error: retryableError, status_code: 403 },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: { error: retryableError },
+          }),
+        ).toBe(true);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: JSON.stringify({ error: retryableError }),
+          }),
+        ).toBe(true);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: "Service Unavailable",
+          }),
+        ).toBe(true);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            body: "",
+          }),
+        ).toBe(true);
+      });
+
+      it("rejects conflicting flat requestId and requires envelope data actionReceipt to satisfy prior retryable attempts", () => {
+        const sample = proofCase();
+        const { readback, observedAt } = sample;
+        const receipt = readback.actionReceipt;
+        const checkLayers = (layers: Parameters<typeof checkOpsReadback>[4]) =>
+          checkOpsReadback(
+            sample.row.ops_detail,
+            readback,
+            parseUtcTimestampUs(observedAt),
+            parseUtcTimestampUs,
+            layers,
+          );
+        const flatPrior = {
+          obj: {
+            status_code: 503,
+            request_id: receipt.requestId,
+            observed_at_utc: "2026-12-13T10:13:02.5Z",
+            error: retryableError,
+          },
+          meta: null,
+        };
+
+        // Finding 1: flat request_id / requestId contradiction
+        expect(
+          checkLayers([
+            {
+              obj: {
+                actionReceipt: receipt,
+                request_id: "REQ-OTHER-01",
+                status_code: 200,
+              },
+              meta: {
+                requestId: receipt.requestId,
+                timestamp: receipt.createdAt,
+              },
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            {
+              obj: {
+                actionReceipt: receipt,
+                requestId: "REQ-OTHER-01",
+                status_code: 200,
+                timestamp: receipt.createdAt,
+              },
+              meta: null,
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+
+        // Finding 2: bare receipt, meta-only receipt, and non-envelope data do not prove retry success
+        expect(
+          checkLayers([flatPrior, { obj: { ...receipt }, meta: null }]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            flatPrior,
+            {
+              obj: { data: null },
+              meta: {
+                requestId: receipt.requestId,
+                timestamp: receipt.createdAt,
+                actionReceipt: receipt,
+              },
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            flatPrior,
+            {
+              obj: { actionReceipt: receipt, status_code: 200 },
+              meta: {
+                requestId: receipt.requestId,
+                timestamp: receipt.createdAt,
+              },
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+
+        // Finding 2: flat timestamp validation
+        expect(
+          checkLayers([
+            {
+              obj: {
+                actionReceipt: receipt,
+                request_id: receipt.requestId,
+                status_code: 200,
+                timestamp: "2026-12-13T10:13:02.5Z",
+              },
+              meta: null,
+            },
+          ]),
+        ).toBe("INVALID_OPS_READBACK_TIMELINE");
+        expect(
+          checkLayers([
+            {
+              obj: {
+                actionReceipt: receipt,
+                request_id: receipt.requestId,
+                status_code: 200,
+                timestamp: "2026-12-13T10:13:05Z",
+              },
+              meta: null,
+            },
+          ]),
+        ).toBe("INVALID_OPS_READBACK_TIMELINE");
+        expect(
+          checkLayers([
+            {
+              obj: {
+                actionReceipt: receipt,
+                request_id: receipt.requestId,
+                status_code: 200,
+                timestamp: "invalid",
+              },
+              meta: null,
+            },
+          ]),
+        ).toBe("INVALID_OPS_READBACK_TIMELINE");
       });
     });
   });
