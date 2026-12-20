@@ -237,6 +237,35 @@ for (const [caseId, orders, error] of [
   });
 }
 
+test("step 9 preserves each role's formal approvals in any order", () => {
+  const input = structuredClone(caseMap);
+  const live = input.cases.find((row) => row.case_id === "VA-R06")
+    .unverified_approvals.d2;
+  const support = input.cases.find((row) => row.case_id === "VA-R04")
+    .unverified_approvals.d1;
+  const timeout = input.smoke[8].d2_variants[0].unverified_approvals;
+  for (const keys of [live, support, timeout]) keys.reverse();
+  const fault = buildSmokePlan(input)[8];
+  assert.deepEqual(fault.cases[0].pending_approvals, live);
+  assert.deepEqual(fault.support_cases[0].pending_approvals, support);
+  assert.deepEqual(fault.variants[0].pending_approvals, timeout);
+});
+
+for (const [caseId, layer, key, error] of [
+  ["VA-R06", "d2", "isolated_dispatch_outbox_only", invalidD2],
+  ["VA-R04", "d1", "live_provider_budget", /d1_scope_drift:VA-R04/],
+  ["VA-R04", "d1", "audio_provenance", /d1_scope_drift:VA-R04/],
+  ["VA-R06", "d2", "carrier_pstn", invalidD2],
+]) {
+  test(`rejects cross-layer approval ${key} on ${caseId} ${layer}`, () => {
+    const input = structuredClone(caseMap);
+    input.cases
+      .find((row) => row.case_id === caseId)
+      .unverified_approvals[layer].push(key);
+    assert.throws(() => buildSmokePlan(input), error);
+  });
+}
+
 /** @type {Array<[name: string, mutate: (input: typeof caseMap) => void, error: RegExp]>} */
 const rejectionCases = [
   // Brief's three explicit baseline counterexamples
@@ -703,6 +732,13 @@ const rejectionCases = [
       input.smoke[8].d2_variants[0].unverified_approvals.push(
         "isolated_dispatch_outbox_only",
       );
+    },
+    /invalid_variant:provider_api_fault:d2_api_timeout_fault_variant/,
+  ],
+  [
+    "step 9 variant injects pilot_cutover approval",
+    (input) => {
+      input.smoke[8].d2_variants[0].unverified_approvals.push("pilot_cutover");
     },
     /invalid_variant:provider_api_fault:d2_api_timeout_fault_variant/,
   ],

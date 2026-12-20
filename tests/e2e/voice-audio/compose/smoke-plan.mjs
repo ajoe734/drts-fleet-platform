@@ -240,16 +240,18 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function hasAllUniqueApprovals(approvals, requiredApprovals) {
-  if (!Array.isArray(approvals)) return false;
-  const seen = new Set();
-  for (let index = 0; index < approvals.length; index += 1) {
-    if (!Object.hasOwn(approvals, index)) return false;
-    const key = approvals[index];
-    if (typeof key !== "string" || seen.has(key)) return false;
-    seen.add(key);
-  }
-  return requiredApprovals.every((key) => seen.has(key));
+// requireKnownApprovals already checked the catalog. Step 9 also needs
+// each role's own set, with every required key present exactly once.
+function requireRoleApprovals(approvals, required, path, scopeError) {
+  requireValue(
+    approvals.every((key) => required.includes(key)),
+    scopeError,
+  );
+  requireValue(
+    approvals.length === required.length &&
+      required.every((key) => approvals.includes(key)),
+    `missing_approval:${path}`,
+  );
 }
 
 function hasValidSmokeOrders(orders) {
@@ -434,8 +436,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     !support.required_evidence_levels.includes(D2_LIVE) &&
       supportRow?.prerequisites?.d2 === null &&
       Array.isArray(supportRow?.unverified_approvals?.d2) &&
-      supportRow.unverified_approvals.d2.length === 0 &&
-      !support.pending_approvals.includes(DISPATCH_POOL),
+      supportRow.unverified_approvals.d2.length === 0,
     `d1_scope_drift:${support.case_id}`,
   );
   requireValue(
@@ -449,12 +450,11 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
       isPlainObject(supportRow?.prerequisites?.d1_dispatch_outbox),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
   );
-  requireValue(
-    hasAllUniqueApprovals(
-      support.pending_approvals,
-      PROVIDER_FAULT_D1_SUPPORT_APPROVALS,
-    ),
-    `missing_approval:${support.case_id}:d1`,
+  requireRoleApprovals(
+    support.pending_approvals,
+    PROVIDER_FAULT_D1_SUPPORT_APPROVALS,
+    `${support.case_id}:d1`,
+    `d1_scope_drift:${support.case_id}`,
   );
 
   // 2. Unique required D2 live-provider disconnect case (VA-R06)
@@ -472,7 +472,6 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
       !requiredCase.required_evidence_levels.includes(D4_PILOT) &&
       isPlainObject(requiredRow?.prerequisites?.d2) &&
       requiredRow.prerequisites.d2.profile === expectedD2Profile &&
-      !requiredCase.pending_approvals.includes(DISPATCH_POOL) &&
       sameCaseIdSet(
         [requiredCase.case_id],
         formalD2CaseIdsForOrder(byId, fault.order),
@@ -486,12 +485,11 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     ),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
   );
-  requireValue(
-    hasAllUniqueApprovals(
-      requiredCase.pending_approvals,
-      LIVE_EXECUTION_APPROVALS,
-    ),
-    `missing_approval:${requiredCase.case_id}:d2`,
+  requireRoleApprovals(
+    requiredCase.pending_approvals,
+    LIVE_EXECUTION_APPROVALS,
+    `${requiredCase.case_id}:d2`,
+    `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
   );
 
   // 3. Unique selectable API-timeout D2 variant bound to VA-R04 (not VA-R06)
@@ -511,17 +509,14 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     `invalid_receipt_binding:${variant.id}`,
   );
   requireValue(
-    typeof variant.profile === "string" &&
-      variant.profile === expectedD2Profile &&
-      !variant.pending_approvals.includes(DISPATCH_OUTBOX_ONLY),
+    variant.profile === expectedD2Profile,
     `invalid_variant:${PROVIDER_API_FAULT_STEP}:${variant.id}`,
   );
-  requireValue(
-    hasAllUniqueApprovals(
-      variant.pending_approvals,
-      PROVIDER_FAULT_VARIANT_APPROVALS,
-    ),
-    `missing_approval:${variant.id}`,
+  requireRoleApprovals(
+    variant.pending_approvals,
+    PROVIDER_FAULT_VARIANT_APPROVALS,
+    variant.id,
+    `invalid_variant:${PROVIDER_API_FAULT_STEP}:${variant.id}`,
   );
 
   // 4. Step 9 required checks binding disconnect, timeout variant, and side-effect guard
