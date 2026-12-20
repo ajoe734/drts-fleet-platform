@@ -186,6 +186,61 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       },
     );
 
+    describe("proof completion chronology", () => {
+      const meta = {
+        requestId: actionReceipt.requestId,
+        timestamp: row.ops_detail.screen.displayedAt,
+      };
+      it.each([null, "invalid", "2026-12-13T10:13:03.000001Z"])(
+        "rejects invalid or post-audit completedAt %s even when the response is later",
+        (completedAt) => {
+          expect(check({ actionReceipt, completedAt }, meta)).toBe(
+            "INVALID_TASK_STATUS_TRANSITION",
+          );
+        },
+      );
+      it("accepts completion at submission but checks both aliases", () => {
+        const completedAt = row.ops_detail.screen.submittedAt;
+        expect(check({ actionReceipt, completedAt }, meta)).toBeNull();
+        expect(
+          check(
+            {
+              actionReceipt,
+              completedAt,
+              completed_at: actionReceipt.createdAt,
+            },
+            meta,
+          ),
+        ).toBe("INCONSISTENT_TASK_COMPLETED_AT");
+      });
+      it("orders earlier task queries by explicit completion independently of list order", () => {
+        const layers = [
+          {
+            obj: {
+              actionReceipt,
+              completed_at: row.ops_detail.screen.submittedAt,
+            },
+            meta,
+          },
+          {
+            obj: { task_id: actionReceipt.resourceId, status: "on_trip" },
+            meta: { request_id: "REQ-02", timestamp: "2026-12-13T10:13:02.5Z" },
+          },
+        ];
+        for (const history of [layers, [...layers].reverse()]) {
+          expect(
+            checkOpsReadback(
+              row.ops_detail,
+              readback,
+              parseUtcTimestampUs(observedAt),
+              parseUtcTimestampUs,
+              history,
+            ),
+          ).toBe("INVALID_TASK_STATUS_TRANSITION");
+        }
+      });
+    });
+
     it("allows an independent query and a distinct write but rejects shared audit identity", () => {
       const meta = { requestId: "REQ-02" };
       const other = {
