@@ -1866,7 +1866,27 @@ function readbackProjectionMatches(
   timingMode = "on_demand",
   decisions = [],
 ) {
+  // Only the last successful completion before this accepted readback can
+  // produce its active playback. A previous present's request/preparation
+  // cannot be combined with a later present's playback (even at the same ms).
+  // Pure proposal recordings without tools remain valid.
+  const latestPresent = tools.findLast(
+    (tool) =>
+      tool.name === "present_confirmation" &&
+      tool.outcome === "succeeded" &&
+      !successfulToolContradictsApi(tool) &&
+      tool.sourceIndex < readback.sourceIndex &&
+      (tool.completedAtMs ?? tool.atMs) <= readback.atMs,
+  );
+  if (
+    latestPresent &&
+    (!presentMatchesReadback(latestPresent, readback) ||
+      (readback.presentRequestIdHash !== undefined &&
+        latestPresent.requestIdHash !== readback.presentRequestIdHash))
+  )
+    return false;
   if (readback.presentRequestIdHash === undefined) return true;
+  if (!latestPresent) return false;
   const correction =
     prior &&
     decisions.find(
@@ -1875,29 +1895,23 @@ function readbackProjectionMatches(
         decision.sourceIndex > prior.sourceIndex &&
         decision.sourceIndex < readback.sourceIndex,
     );
-  const matched = tools.some(
-    (present) =>
-      presentMatchesReadback(present, readback) &&
-      present.requestIdHash === readback.presentRequestIdHash &&
-      present.sourceIndex < readback.sourceIndex &&
-      (present.completedAtMs ?? present.atMs) <= readback.atMs &&
-      (!prior ||
-        (present.startedSourceIndex > prior.sourceIndex &&
-          present.startedAtMs >= prior.atMs)) &&
-      tools.some(
-        (prepare) =>
-          prepareMatchesReadback(
-            prepare,
-            readback,
-            operationIdHash,
-            timingMode,
-          ) &&
-          prepare.sourceIndex < present.startedSourceIndex &&
-          (prepare.completedAtMs ?? prepare.atMs) <= present.startedAtMs &&
-          (!prior || (correction && toolFollowsEvent(prepare, correction))),
-      ),
+  return (
+    (!prior ||
+      (latestPresent.startedSourceIndex > prior.sourceIndex &&
+        latestPresent.startedAtMs >= prior.atMs)) &&
+    tools.some(
+      (prepare) =>
+        prepareMatchesReadback(
+          prepare,
+          readback,
+          operationIdHash,
+          timingMode,
+        ) &&
+        prepare.sourceIndex < latestPresent.startedSourceIndex &&
+        (prepare.completedAtMs ?? prepare.atMs) <= latestPresent.startedAtMs &&
+        (!prior || (correction && toolFollowsEvent(prepare, correction))),
+    )
   );
-  return matched;
 }
 
 // A case/round reference is optional in independent D1 recordings, but a
