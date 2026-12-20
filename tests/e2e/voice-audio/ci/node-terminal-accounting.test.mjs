@@ -200,6 +200,7 @@ async function collectFromDeclarations(dir, declarations) {
 }
 
 function runRealNodeFiles(dir, fileSources, runOptions = {}) {
+  const { abortTimeoutMs, ...serializableOptions } = runOptions;
   const files = Object.keys(fileSources);
   for (const [relFile, source] of Object.entries(fileSources)) {
     const absPath = join(dir, relFile);
@@ -210,12 +211,16 @@ function runRealNodeFiles(dir, fileSources, runOptions = {}) {
     dir,
     `collect-${Math.random().toString(36).slice(2)}.mjs`,
   );
+  const signalOption =
+    abortTimeoutMs != null
+      ? `, signal: AbortSignal.timeout(${JSON.stringify(abortTimeoutMs)})`
+      : "";
   writeFileSync(
     collector,
     `
 import { run } from "node:test";
 const events = [];
-for await (const event of run({ files: ${JSON.stringify(files)}, ...${JSON.stringify(runOptions)} })) events.push(event);
+for await (const event of run({ files: ${JSON.stringify(files)}, ...${JSON.stringify(serializableOptions)}${signalOption} })) events.push(event);
 process.stdout.write(JSON.stringify(events));
 `,
   );
@@ -1431,4 +1436,510 @@ test("post-summary wrapper testTimeoutFailure stays file-level without duplicati
     () => mapNodeTestResults(duplicatedWrapperFail, [f], { cwd: dir }),
     { name: "EvidenceError", code: "unpaired_terminal_event" },
   );
+});
+
+test("conflicting source locations or suite/leaf types are rejected while line/column-less legal inputs remain accepted", async (t) => {
+  const dir = createFixtureDir(t);
+
+  // Scenario 1A: suite "A" on line 2 and leaf "A" on line 3.
+  const body1A = `describe("A", () => it("B", () => {}));\ntest("A", () => {});`;
+  const source1A = `import { describe, it, test } from "node:test";\n${body1A}\n`;
+  const plan1A = await collectFromDeclarations(dir, body1A);
+  const events1A = runRealNodeFile(dir, source1A);
+
+  const normal1AMapped = mapNodeTestResults(events1A, [nodeFile], { cwd: dir });
+  assert.deepEqual(normal1AMapped.tests, [
+    { file: nodeFile, namePath: ["A", "B"], status: "passed" },
+    { file: nodeFile, namePath: ["A"], status: "passed" },
+  ]);
+  const normal1AVerdict = verifyReport(plan1A.snapshot, normal1AMapped);
+  assert.equal(normal1AVerdict.offlinePassed, true);
+  assert.equal(normal1AVerdict.passed, 2);
+  assert.deepEqual(normal1AVerdict.issues, []);
+  const normal1AReceipt = buildReceiptPair({
+    nodeEvents: events1A,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: plan1A.collected,
+  });
+  const normal1AReceiptResult = normal1AReceipt.verify(
+    normal1AReceipt.encode(),
+  );
+  assert.equal(normal1AReceiptResult.offlinePassed, true);
+  assert.equal(normal1AReceiptResult.passed, 4);
+
+  const suiteAPass = events1A.find(
+    (event) =>
+      event.type === "test:pass" &&
+      event.data?.name === "A" &&
+      event.data?.details?.type === "suite",
+  );
+  const leafAStart = events1A.find(
+    (event) =>
+      event.type === "test:start" &&
+      event.data?.name === "A" &&
+      event.data?.line === 3,
+  );
+  assert.ok(suiteAPass && leafAStart);
+  const forged1A = events1A.filter(
+    (event) => event !== suiteAPass && event !== leafAStart,
+  );
+  assert.equal(
+    forged1A.filter(
+      (event) => event.type === "test:complete" && event.data?.name === "A",
+    ).length,
+    2,
+  );
+  assert.throws(() => mapNodeTestResults(forged1A, [nodeFile], { cwd: dir }), {
+    name: "EvidenceError",
+    code: "unpaired_terminal_event",
+  });
+  const forged1AReceipt = buildReceiptPair({
+    nodeEvents: forged1A,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: plan1A.collected,
+  });
+  assert.throws(() => forged1AReceipt.encode(), {
+    name: "EvidenceError",
+    code: "unpaired_terminal_event",
+  });
+
+  // Scenario 1A same-line helper variant: identical line/column still rejects suite->leaf mismatch.
+  const helperSource = [
+    `import { describe, it, test } from "node:test";`,
+    `const mk = (fn, n, cb) => fn(n, cb);`,
+    `mk(describe, "A", () => it("B", () => {}));`,
+    `mk(test, "A", () => {});`,
+  ].join("\n");
+  const helperEvents = runRealNodeFile(dir, `${helperSource}\n`);
+  const helperStartsA = helperEvents.filter(
+    (event) => event.type === "test:start" && event.data?.name === "A",
+  );
+  assert.equal(helperStartsA.length, 2);
+  assert.equal(helperStartsA[0].data.line, helperStartsA[1].data.line);
+  assert.equal(helperStartsA[0].data.column, helperStartsA[1].data.column);
+  const helperNormal = mapNodeTestResults(helperEvents, [nodeFile], {
+    cwd: dir,
+  });
+  assert.equal(verifyReport(plan1A.snapshot, helperNormal).passed, 2);
+  const helperSuitePass = helperEvents.find(
+    (event) =>
+      event.type === "test:pass" &&
+      event.data?.name === "A" &&
+      event.data?.details?.type === "suite",
+  );
+  assert.ok(helperSuitePass);
+  const forgedHelper = helperEvents.filter(
+    (event) => event !== helperSuitePass && event !== helperStartsA[1],
+  );
+  assert.throws(
+    () => mapNodeTestResults(forgedHelper, [nodeFile], { cwd: dir }),
+    { name: "EvidenceError", code: "unpaired_terminal_event" },
+  );
+
+  // Scenario 1B: left>A start at line 2 paired with cloned right>A pass at line 3.
+  const body1B = `describe("left", () => it("A", () => {}));\ndescribe("right", () => it("A", () => {}));`;
+  const source1B = `import { describe, it } from "node:test";\n${body1B}\n`;
+  const plan1B = await collectFromDeclarations(dir, body1B);
+  const events1B = runRealNodeFile(dir, source1B);
+  const [leftAStart] = events1B.filter(
+    (event) => event.type === "test:start" && event.data?.name === "A",
+  );
+  const [leftAPass, rightAPass] = events1B.filter(
+    (event) => event.type === "test:pass" && event.data?.name === "A",
+  );
+  assert.ok(leftAStart && leftAPass && rightAPass);
+  assert.equal(leftAStart.data.line, 2);
+  assert.equal(rightAPass.data.line, 3);
+  const forged1B = events1B.map((event) =>
+    event === leftAPass ? structuredClone(rightAPass) : event,
+  );
+  assert.throws(() => mapNodeTestResults(forged1B, [nodeFile], { cwd: dir }), {
+    name: "EvidenceError",
+    code: "unpaired_terminal_event",
+  });
+  const forged1BReceipt = buildReceiptPair({
+    nodeEvents: forged1B,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: plan1B.collected,
+  });
+  assert.throws(() => forged1BReceipt.encode(), {
+    name: "EvidenceError",
+    code: "unpaired_terminal_event",
+  });
+
+  // Positive controls: line/column-less legal inputs (with and without test:enqueue).
+  const noLocationWithEnqueue = baseCaseEvents({ name: "A" });
+  assert.deepEqual(
+    mapNodeTestResults(noLocationWithEnqueue, [nodeFile], { cwd }).tests,
+    [{ file: nodeFile, namePath: ["A"], status: "passed" }],
+  );
+  const noLocationWithoutEnqueue = noLocationWithEnqueue.filter(
+    (event) => event.type !== "test:enqueue",
+  );
+  assert.deepEqual(
+    mapNodeTestResults(noLocationWithoutEnqueue, [nodeFile], { cwd }).tests,
+    [{ file: nodeFile, namePath: ["A"], status: "passed" }],
+  );
+});
+
+test("post-summary events never manufacture leaf credit on empty hook-only or empty files", (t) => {
+  const dir = createFixtureDir(t);
+  const absF = join(dir, nodeFile);
+  const emptySource = `import { after } from "node:test";\nafter(() => {});\n`;
+  const emptyEvents = runRealNodeFile(dir, emptySource);
+  const singleEmptyPlan = buildSingleNodePlan(nodeFile, {
+    file: nodeFile,
+    planCwd: dir,
+  });
+
+  const summary = emptyEvents.find(
+    (event) => event.type === "test:summary" && event.data?.file === absF,
+  );
+  assert.ok(summary);
+  assert.equal(summary.data.success, true);
+  assert.equal(summary.data.counts?.tests, 0);
+  assert.ok(
+    emptyEvents.some(
+      (event) => event.type === "test:complete" && event.data?.file === absF,
+    ),
+  );
+
+  // Repro 2A: duplicate wrapper [test:start, test:pass] after the first wrapper pass.
+  const w = emptyEvents.filter((event) =>
+    ["test:start", "test:pass"].includes(event.type),
+  );
+  assert.deepEqual(
+    w.map((event) => event.type),
+    ["test:start", "test:pass"],
+  );
+  const duplicatedWrapper = emptyEvents.flatMap((event) =>
+    event === w[1] ? [event, ...structuredClone(w)] : [event],
+  );
+  assert.throws(
+    () => mapNodeTestResults(duplicatedWrapper, [nodeFile], { cwd: dir }),
+    { name: "EvidenceError", code: "post_summary_test_event" },
+  );
+  const dupWrapperReceipt = buildReceiptPair({
+    nodeEvents: duplicatedWrapper,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: singleEmptyPlan.collected,
+  });
+  assert.throws(() => dupWrapperReceipt.encode(), {
+    name: "EvidenceError",
+    code: "post_summary_test_event",
+  });
+
+  // Repro 2B: remove original wrapper test:enqueue from empty hook-only file.
+  const noEnqueue = emptyEvents.filter(
+    (event) => event.type !== "test:enqueue",
+  );
+  assert.throws(() => mapNodeTestResults(noEnqueue, [nodeFile], { cwd: dir }), {
+    name: "EvidenceError",
+    code: "post_summary_test_event",
+  });
+  const noEnqueueReceipt = buildReceiptPair({
+    nodeEvents: noEnqueue,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: singleEmptyPlan.collected,
+  });
+  assert.throws(() => noEnqueueReceipt.encode(), {
+    name: "EvidenceError",
+    code: "post_summary_test_event",
+  });
+
+  // Completely empty file (no per-file test:summary) with duplicated wrapper pair.
+  const bareEmptyEvents = runRealNodeFile(dir, "");
+  assert.equal(
+    bareEmptyEvents.some(
+      (event) => event.type === "test:summary" && event.data?.file === absF,
+    ),
+    false,
+  );
+  const bareW = bareEmptyEvents.filter((event) =>
+    ["test:start", "test:pass"].includes(event.type),
+  );
+  assert.deepEqual(
+    bareW.map((event) => event.type),
+    ["test:start", "test:pass"],
+  );
+  const dupBareWrapper = bareEmptyEvents.flatMap((event) =>
+    event === bareW[1] ? [event, ...structuredClone(bareW)] : [event],
+  );
+  assert.throws(
+    () => mapNodeTestResults(dupBareWrapper, [nodeFile], { cwd: dir }),
+    { name: "EvidenceError", code: "post_summary_test_event" },
+  );
+
+  // Positive controls: normal empty file throws no_node_cases, pre-summary real 1:1 passes,
+  // and unpaired post-summary terminal-only event throws unpaired_terminal_event.
+  assert.throws(
+    () => mapNodeTestResults(emptyEvents, [nodeFile], { cwd: dir }),
+    { name: "EvidenceError", code: "no_node_cases" },
+  );
+  const realEvents = runRealNodeFile(
+    dir,
+    `test(${JSON.stringify(nodeFile)}, () => {});\nimport { test } from "node:test";\n`,
+  );
+  const realMapped = mapNodeTestResults(realEvents, [nodeFile], { cwd: dir });
+  assert.deepEqual(realMapped.tests, [
+    { file: nodeFile, namePath: [nodeFile], status: "passed" },
+  ]);
+  assert.equal(
+    verifyReport(singleEmptyPlan.snapshot, realMapped).offlinePassed,
+    true,
+  );
+  assert.throws(
+    () =>
+      mapNodeTestResults([...emptyEvents, structuredClone(w[1])], [nodeFile], {
+        cwd: dir,
+      }),
+    { name: "EvidenceError", code: "unpaired_terminal_event" },
+  );
+});
+
+test("post-summary wrapper cannot consume a pre-summary real 1:1 test start across summary boundary", (t) => {
+  const dir = createFixtureDir(t);
+  const f = nodeFile;
+  const absF = join(dir, f);
+  const collected = collectNodeTestIdentities(
+    [
+      {
+        file: absF,
+        children: [
+          { type: "test", name: f },
+          { type: "test", name: "A" },
+        ],
+      },
+    ],
+    [f],
+    { cwd: dir },
+  );
+  const snapshot = buildOfflinePlan({
+    candidateSha,
+    files: discoverOfflineFiles([f]),
+    tests: collected,
+    missingModules: [],
+  });
+  const events = runRealNodeFiles(
+    dir,
+    {
+      [f]: `test(${JSON.stringify(f)}, () => { throw Error("fail"); });\nimport { test } from "node:test";\ntest("A", () => {});\nprocess.once("beforeExit", () => setTimeout(() => {}, 1500));\n`,
+    },
+    { timeout: 600 },
+  );
+  const summaryIdx = events.findIndex(
+    (event) => event.type === "test:summary" && event.data?.file === absF,
+  );
+  assert.ok(summaryIdx !== -1);
+  const preSummaryFail = events
+    .slice(0, summaryIdx)
+    .find(
+      (event) =>
+        event.type === "test:fail" &&
+        event.data?.file === absF &&
+        event.data?.name === f &&
+        event.data?.line === 1 &&
+        event.data?.column === 1,
+    );
+  const postSummaryStart = events
+    .slice(summaryIdx + 1)
+    .find(
+      (event) =>
+        event.type === "test:start" &&
+        event.data?.file === absF &&
+        event.data?.name === f &&
+        event.data?.line === 1 &&
+        event.data?.column === 1,
+    );
+  const postSummaryFail = events
+    .slice(summaryIdx + 1)
+    .find(
+      (event) =>
+        event.type === "test:fail" &&
+        event.data?.file === absF &&
+        event.data?.name === f &&
+        event.data?.details?.error?.failureType === "testTimeoutFailure",
+    );
+  assert.ok(preSummaryFail && postSummaryStart && postSummaryFail);
+
+  // Subcase 3A: removing only pre-summary test:fail preserves f failed and A passed.
+  const withoutPreFail = events.filter((event) => event !== preSummaryFail);
+  const mapped3A = mapNodeTestResults(withoutPreFail, [f], { cwd: dir });
+  assert.deepEqual(mapped3A.tests, [
+    { file: f, namePath: [f], status: "failed" },
+    { file: f, namePath: ["A"], status: "passed" },
+  ]);
+  assert.deepEqual(mapped3A.files, [{ file: f, status: "failed" }]);
+  const verdict3A = verifyReport(snapshot, mapped3A, "failed");
+  assert.equal(verdict3A.failed, 1);
+  assert.equal(verdict3A.passed, 1);
+  assert.deepEqual(verdict3A.missing.tests, []);
+  const receipt3APair = buildReceiptPair({
+    nodeEvents: withoutPreFail,
+    nodeFiles: [f],
+    nodeCwd: dir,
+    nodeCollected: collected,
+  });
+  const receipt3A = receipt3APair.verify(receipt3APair.encode());
+  assert.equal(receipt3A.failed, 1);
+  assert.equal(receipt3A.passed, 3);
+  assert.ok(!receipt3A.issues.includes("missing_test"));
+
+  // Subcase 3B: also removing post-summary wrapper test:start must reject unpaired fail, not steal real start.
+  const withoutPreFailAndPostStart = events.filter(
+    (event) => event !== preSummaryFail && event !== postSummaryStart,
+  );
+  assert.throws(
+    () => mapNodeTestResults(withoutPreFailAndPostStart, [f], { cwd: dir }),
+    { name: "EvidenceError", code: "unpaired_terminal_event" },
+  );
+  const receipt3BPair = buildReceiptPair({
+    nodeEvents: withoutPreFailAndPostStart,
+    nodeFiles: [f],
+    nodeCwd: dir,
+    nodeCollected: collected,
+  });
+  assert.throws(() => receipt3BPair.encode(), {
+    name: "EvidenceError",
+    code: "unpaired_terminal_event",
+  });
+});
+
+test("native AbortSignal post-summary testAborted wrapper stays file-level without duplicating or hiding real leaf aborts", (t) => {
+  const dir = createFixtureDir(t);
+  const f = nodeFile;
+  const absF = join(dir, f);
+  const soloPlan = buildSingleNodePlan(f, { file: f, planCwd: dir });
+
+  // Subcase 4A: unmodified native run({ signal: AbortSignal.timeout(600) }) after failing 1:1 leaf + beforeExit hang.
+  const abortEvents = runRealNodeFiles(
+    dir,
+    {
+      [f]: `test(${JSON.stringify(f)}, () => { throw Error("fail"); });\nimport { test } from "node:test";\nprocess.once("beforeExit", () => setTimeout(() => {}, 1500));\n`,
+    },
+    { abortTimeoutMs: 600 },
+  );
+  const summary = abortEvents.find(
+    (event) => event.type === "test:summary" && event.data?.file === absF,
+  );
+  assert.ok(summary);
+  assert.equal(summary.data.success, false);
+  assert.equal(summary.data.counts?.tests, 1);
+  const postSummaryWrapper = abortEvents
+    .slice(abortEvents.indexOf(summary) + 1)
+    .filter(
+      (event) =>
+        event.data?.file === absF &&
+        event.data?.name === f &&
+        event.data?.nesting === 0 &&
+        event.data?.line === 1 &&
+        event.data?.column === 1,
+    );
+  assert.deepEqual(
+    postSummaryWrapper.map((event) => event.type),
+    ["test:complete", "test:start", "test:fail"],
+  );
+  const [wrapperComplete, wrapperStart, wrapperFail] = postSummaryWrapper;
+  assert.ok(wrapperComplete && wrapperStart && wrapperFail);
+  assert.equal(wrapperFail.data.details?.error?.failureType, "testAborted");
+  assert.equal(wrapperFail.data.details?.error?.exitCode, undefined);
+  assert.equal(wrapperFail.data.details?.error?.signal, undefined);
+
+  const mapped4A = mapNodeTestResults(abortEvents, [f], { cwd: dir });
+  assert.deepEqual(mapped4A.tests, [
+    { file: f, namePath: [f], status: "failed" },
+  ]);
+  assert.deepEqual(mapped4A.files, [{ file: f, status: "failed" }]);
+  const verdict4A = verifyReport(soloPlan.snapshot, mapped4A, "failed");
+  assert.equal(verdict4A.offlinePassed, false);
+  assert.equal(verdict4A.expected, 1);
+  assert.equal(verdict4A.executed, 1);
+  assert.equal(verdict4A.passed, 0);
+  assert.equal(verdict4A.failed, 1);
+  assert.ok(!verdict4A.issues.includes("duplicate_test"));
+
+  const receipt4APair = buildReceiptPair({
+    nodeEvents: abortEvents,
+    nodeFiles: [f],
+    nodeCwd: dir,
+    nodeCollected: soloPlan.collected,
+  });
+  const receipt4A = receipt4APair.verify(receipt4APair.encode());
+  assert.equal(receipt4A.offlinePassed, false);
+  assert.equal(receipt4A.expected, 3);
+  assert.equal(receipt4A.executed, 3);
+  assert.equal(receipt4A.passed, 2);
+  assert.equal(receipt4A.failed, 1);
+  assert.ok(!receipt4A.issues.includes("duplicate_test"));
+
+  // Subcase 4B: passing 1:1 leaf + beforeExit hang + AbortSignal -> contradictory_file_outcome.
+  const passAbortEvents = runRealNodeFiles(
+    dir,
+    {
+      [f]: `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nprocess.once("beforeExit", () => setTimeout(() => {}, 1500));\n`,
+    },
+    { abortTimeoutMs: 600 },
+  );
+  const passSummary = passAbortEvents.find(
+    (event) => event.type === "test:summary" && event.data?.file === absF,
+  );
+  assert.ok(passSummary);
+  assert.equal(passSummary.data.success, true);
+  assert.throws(() => mapNodeTestResults(passAbortEvents, [f], { cwd: dir }), {
+    name: "EvidenceError",
+    code: "contradictory_file_outcome",
+  });
+  const passAbortReceipt = buildReceiptPair({
+    nodeEvents: passAbortEvents,
+    nodeFiles: [f],
+    nodeCwd: dir,
+    nodeCollected: soloPlan.collected,
+  });
+  assert.throws(() => passAbortReceipt.encode(), {
+    name: "EvidenceError",
+    code: "contradictory_file_outcome",
+  });
+
+  // Subcase 4C: real 1:1 leaf aborted with signal in both default and isolation: "none".
+  const leafAbortSource = `test(${JSON.stringify(f)}, { signal: AbortSignal.timeout(80) }, () => new Promise((r) => setTimeout(r, 1500)));\nimport { test } from "node:test";\n`;
+  for (const runOpts of [{}, { isolation: "none" }]) {
+    const realLeafAbortEvents = runRealNodeFiles(
+      dir,
+      { [f]: leafAbortSource },
+      runOpts,
+    );
+    const mapped4C = mapNodeTestResults(realLeafAbortEvents, [f], {
+      cwd: dir,
+      ...runOpts,
+    });
+    assert.deepEqual(mapped4C.tests, [
+      { file: f, namePath: [f], status: "failed" },
+    ]);
+    assert.deepEqual(mapped4C.files, [{ file: f, status: "failed" }]);
+    const verdict4C = verifyReport(soloPlan.snapshot, mapped4C, "failed");
+    assert.equal(verdict4C.failed, 1);
+    assert.ok(!verdict4C.issues.includes("duplicate_test"));
+  }
+
+  // Subcase 4D: unpaired post-summary testAborted throws unpaired_terminal_event;
+  // duplicated post-summary [test:start, test:fail] throws post_summary_test_event.
+  const unpairedAbort = abortEvents.filter((event) => event !== wrapperStart);
+  assert.throws(() => mapNodeTestResults(unpairedAbort, [f], { cwd: dir }), {
+    name: "EvidenceError",
+    code: "unpaired_terminal_event",
+  });
+  const duplicatedAbort = abortEvents.flatMap((event) =>
+    event === wrapperFail
+      ? [event, structuredClone(wrapperStart), structuredClone(wrapperFail)]
+      : [event],
+  );
+  assert.throws(() => mapNodeTestResults(duplicatedAbort, [f], { cwd: dir }), {
+    name: "EvidenceError",
+    code: "post_summary_test_event",
+  });
 });
