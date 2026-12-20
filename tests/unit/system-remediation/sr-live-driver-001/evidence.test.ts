@@ -181,15 +181,18 @@ function opsCapture(row: DriverScenarioRecordInput) {
   };
 }
 
+const OFFLINE_PLATFORM = "forwarder_sandbox";
+
 function makeOpsDetail(
   row: DriverScenarioRecordInput,
   driverId: string,
+  platformCode = OFFLINE_PLATFORM,
 ): OpsDetail {
   const proof = row.scenario === "proof_photo_capture_and_readback";
   const taskId = row.platform === "ANDROID" ? "TASK-AND-001" : "TASK-IOS-001";
   const instructionId = proof
     ? `inst:task:${taskId}:proof_required`
-    : `inst:platform:${driverId}:uber:go_offline_required`;
+    : `inst:platform:${driverId}:${platformCode}:go_offline_required`;
   const action = proof ? "complete" : "go_offline";
   const actionId = `REQ-${row.platform}-${action}`;
   const time = row.UTC_start.slice(0, 17);
@@ -206,7 +209,7 @@ function makeOpsDetail(
               taskId,
               orderId: row.synthetic_task_event_ref,
             }
-          : { kind: "go_offline_required", platformCode: "uber" }),
+          : { kind: "go_offline_required", platformCode }),
         severity: "warning",
         effectiveAt: time + "01Z",
         availableActions: [{ action, enabled: true, riskLevel: "medium" }],
@@ -219,7 +222,7 @@ function makeOpsDetail(
       action,
       surface: proof ? "trip" : "platform-presence",
       resourceType: proof ? "driver_task" : "platform_presence",
-      resourceId: proof ? taskId : `${driverId}:uber`,
+      resourceId: proof ? taskId : `${driverId}:${platformCode}`,
       submittedAt: time + "28Z",
       displayedAt: time + "30Z",
       requestId: actionId,
@@ -6179,6 +6182,22 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         expect(result.canAutoRecordAcceptance).toBe(false);
       });
 
+      it.each(["uber", "indriver", "grab", "grab_taiwan", "line-taxi"])(
+        "rejects unsupported driver self-service on %s even with matching receipts",
+        (platformCode) => {
+          const result = runRound9Case(({ scenarios }) => {
+            for (const row of scenarios.slice(2, 4)) {
+              row.ops_detail = makeOpsDetail(
+                row,
+                row.ops_detail!.screen.driverId,
+                platformCode,
+              );
+            }
+          });
+          expectRejected(result, "OPS_RESOURCE_MISMATCH");
+        },
+      );
+
       describe("retained operations responses", () => {
         it.each([
           ["observed_server_or_recipient", { status: "accepted" }],
@@ -6394,7 +6413,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             const identity = { taskId, orderId, driverId };
             const offline = {
               driverId,
-              platformCode: "uber",
+              platformCode: OFFLINE_PLATFORM,
               status: "offline",
               bindingState: "bound_offline",
               canReceiveOrders: false,
@@ -6463,7 +6482,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                           driverId,
                           presences: [{ ...offline, status }],
                           adapterStatuses: [
-                            { platformCode: "uber", status: "degraded" },
+                            {
+                              platformCode: OFFLINE_PLATFORM,
+                              status: "degraded",
+                            },
                           ],
                         },
                         "REQ-READ-01",
@@ -6601,6 +6623,139 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 });
               });
 
+              describe("offline instruction health", () => {
+                function health(
+                  bindingState: string | undefined,
+                  status: string | undefined,
+                  platformCode = OFFLINE_PLATFORM,
+                  timestamp?: string,
+                ) {
+                  return historyCase(
+                    (_, __, { value, observedAt }) =>
+                      envelope(
+                        {
+                          driverId,
+                          presences: [
+                            {
+                              driverId,
+                              platformCode: OFFLINE_PLATFORM,
+                              status: "online",
+                              bindingState,
+                              driverSelfServiceBinding: true,
+                              availableActions: value.availableActions,
+                            },
+                          ],
+                          adapterStatuses: status
+                            ? [
+                                {
+                                  platformCode,
+                                  status,
+                                  lastSyncAt: value.effectiveAt,
+                                },
+                              ]
+                            : undefined,
+                          opsInstructions: [value],
+                        },
+                        "REQ-READ-01",
+                        timestamp ?? observedAt,
+                      ),
+                    2,
+                  );
+                }
+                it.each(["healthy", "unknown"])(
+                  "rejects bound_online with a %s adapter",
+                  (status) => {
+                    expectRejected(
+                      health("bound_online", status),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  },
+                );
+                it.each([
+                  ["degraded", "degraded"],
+                  ["suspended", "down"],
+                  ["degraded", "unknown"],
+                  ["bound_online", undefined],
+                  [undefined, "healthy"],
+                ] as const)(
+                  "keeps possible or redacted health %s / %s",
+                  (binding, status) => {
+                    expectAllowed(health(binding, status));
+                  },
+                );
+                it("ignores an unrelated platform's healthy adapter", () => {
+                  expectAllowed(health("bound_online", "healthy", "uber"));
+                });
+                it("ignores a prior healthy reading", () => {
+                  expectAllowed(
+                    health(
+                      "bound_online",
+                      "healthy",
+                      OFFLINE_PLATFORM,
+                      "2026-12-13T10:11:26.999999Z",
+                    ),
+                  );
+                });
+              });
+
+              describe("proof action projection", () => {
+                const enabled = [
+                  { action: "complete", enabled: true, riskLevel: "medium" },
+                ];
+                function view(
+                  fields: Record<string, unknown>,
+                  timestamp?: string,
+                ) {
+                  return historyCase((_, __, { value, observedAt }) =>
+                    envelope(
+                      {
+                        items: [
+                          {
+                            taskId,
+                            orderId,
+                            orderDomain: "owned",
+                            sourcePlatform: "drts",
+                            localStatus: "proof_pending",
+                            ...fields,
+                          },
+                          {
+                            taskId: "TASK-OTHER-01",
+                            orderId: "TEST-ORDER-OTHER-01",
+                            allowedActions: [],
+                          },
+                        ],
+                        opsInstructions: [value],
+                      },
+                      "REQ-READ-01",
+                      timestamp ?? observedAt,
+                    ),
+                  );
+                }
+                it.each([
+                  { allowedActions: [] },
+                  { allowedActions: ["depart"] },
+                  { allowedActions: [], availableActions: enabled },
+                  { allowedActions: ["complete"], availableActions: [] },
+                ])("rejects blocked completion %j", (fields) => {
+                  expectRejected(view(fields), "OPS_ACTION_NOT_ENABLED");
+                });
+                it.each([
+                  {},
+                  { allowedActions: ["complete"] },
+                  { allowedActions: ["depart"], availableActions: enabled },
+                ])(
+                  "allows completion with %j and an unrelated blocked sibling",
+                  (fields) => {
+                    expectAllowed(view(fields));
+                  },
+                );
+                it("allows an earlier blocked view", () => {
+                  expectAllowed(
+                    view({ allowedActions: [] }, "2026-12-13T10:13:26.999999Z"),
+                  );
+                });
+              });
+
               describe("presence at instruction time", () => {
                 function presence(status: string, timestamp?: string) {
                   return historyCase(
@@ -6609,7 +6764,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                         {
                           driverId,
                           presences: [
-                            { driverId, platformCode: "uber", status },
+                            {
+                              driverId,
+                              platformCode: OFFLINE_PLATFORM,
+                              status,
+                            },
                           ],
                         },
                         "REQ-READ-01",
@@ -6630,9 +6789,14 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                       envelope(
                         {
                           driverId,
-                          presences: [{ platformCode: "uber", ...fields }],
+                          presences: [
+                            { platformCode: OFFLINE_PLATFORM, ...fields },
+                          ],
                           adapterStatuses: [
-                            { platformCode: "uber", status: "degraded" },
+                            {
+                              platformCode: OFFLINE_PLATFORM,
+                              status: "degraded",
+                            },
                           ],
                         },
                         "REQ-READ-01",
@@ -6679,7 +6843,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     summary({
                       driverId,
                       status: "busy",
-                      instructionId: `inst:platform:${driverId}:uber:go_offline_required`,
+                      instructionId: `inst:platform:${driverId}:${OFFLINE_PLATFORM}:go_offline_required`,
                     }),
                     "OPS_RESOURCE_MISMATCH",
                   );
@@ -6691,39 +6855,85 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 });
               });
 
-              describe("offline write timestamp", () => {
-                function setOffline(lastOfflineAt: string | null) {
-                  return runRound9Case(undefined, (idx, payload) => {
-                    if (idx !== 2) return false;
-                    const data = { ...offline, lastOfflineAt };
-                    if (snake) return retainWrite(payload, data);
-                    const server = payload.server_readback as Record<
-                      string,
-                      unknown
-                    >;
-                    const { actionReceipt } = server.ops_action as OpsReadback;
-                    Object.assign(
-                      server,
-                      envelope(
-                        { ...data, actionReceipt },
-                        actionReceipt.requestId,
-                        actionReceipt.createdAt,
-                      ),
+              function setOffline(fields: Record<string, unknown>) {
+                return runRound9Case(undefined, (idx, payload) => {
+                  if (idx !== 2) return false;
+                  const data = { ...offline, ...fields };
+                  if (snake) return retainWrite(payload, data);
+                  const server = payload.server_readback as Record<
+                    string,
+                    unknown
+                  >;
+                  const { actionReceipt } = server.ops_action as OpsReadback;
+                  Object.assign(
+                    server,
+                    envelope(
+                      { ...data, actionReceipt },
+                      actionReceipt.requestId,
+                      actionReceipt.createdAt,
+                    ),
+                  );
+                  return true;
+                });
+              }
+
+              describe("driver self-service write", () => {
+                it("rejects disabled self-service on the write", () => {
+                  expectRejected(
+                    setOffline({ driverSelfServiceBinding: false }),
+                    "OPS_ACTION_NOT_ENABLED",
+                  );
+                });
+                it("rejects an unbound write", () => {
+                  expectRejected(
+                    setOffline({ bindingState: "not_bound" }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it.each(["bound_offline", "degraded"])(
+                  "keeps a redacted %s write without account identifiers",
+                  (bindingState) => {
+                    expectAllowed(
+                      setOffline({
+                        bindingState,
+                        driverSelfServiceBinding: true,
+                      }),
                     );
-                    return true;
-                  });
-                }
+                  },
+                );
+                it("allows a later independent unbound query", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, observed) =>
+                        envelope(
+                          {
+                            ...offline,
+                            bindingState: "not_bound",
+                            driverSelfServiceBinding: false,
+                          },
+                          "REQ-READ-01",
+                          observed,
+                        ),
+                      2,
+                    ),
+                  );
+                });
+              });
+
+              describe("offline write timestamp", () => {
                 it.each(["2026-12-13T10:11:25Z", "2026-12-13T10:11:44Z", null])(
                   "rejects lastOfflineAt %s",
                   (value) => {
                     expectRejected(
-                      setOffline(value),
+                      setOffline({ lastOfflineAt: value }),
                       "INVALID_OPS_READBACK_TIMELINE",
                     );
                   },
                 );
                 it("allows an offline write between submission and audit", () => {
-                  expectAllowed(setOffline("2026-12-13T10:11:28.5Z"));
+                  expectAllowed(
+                    setOffline({ lastOfflineAt: "2026-12-13T10:11:28.5Z" }),
+                  );
                 });
                 it("checks aliases against audit time even when the response is later", () => {
                   expectRejected(
@@ -6748,7 +6958,9 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 });
                 it("keeps the inclusive endpoints", () => {
                   for (const sec of ["28", "29"]) {
-                    expectAllowed(setOffline(`2026-12-13T10:11:${sec}Z`));
+                    expectAllowed(
+                      setOffline({ lastOfflineAt: `2026-12-13T10:11:${sec}Z` }),
+                    );
                   }
                 });
                 it("does not constrain an earlier independent offline query", () => {
@@ -6962,7 +7174,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               it("still rejects an online snapshot for the same platform", () => {
                 expectRejected(
                   presence({
-                    platformCode: "uber",
+                    platformCode: OFFLINE_PLATFORM,
                     status: "online",
                     bindingState: "bound_online",
                     canReceiveOrders: true,
@@ -7146,7 +7358,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   {
                     data: {
                       driverId,
-                      platformCode: "uber",
+                      platformCode: OFFLINE_PLATFORM,
                       canReceiveOrders: true,
                     },
                     meta: { requestId: "REQ-READ-01", timestamp },
@@ -7171,7 +7383,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 toSnakeCaseApiEnvelope(
                   {
                     driverId: loginPayload.driverId,
-                    platformCode: "uber",
+                    platformCode: OFFLINE_PLATFORM,
                     ...fields,
                   },
                   "REQ-READ-01",
@@ -7423,7 +7635,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   payload,
                   {
                     driverId: loginPayload.driverId,
-                    platformCode: "uber",
+                    platformCode: OFFLINE_PLATFORM,
                     ...fields,
                   },
                   { timestamp: "2026-12-13T10:11:30Z" },
@@ -7467,7 +7679,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               };
               server.data = {
                 driverId: loginPayload.driverId,
-                platformCode: "uber",
+                platformCode: OFFLINE_PLATFORM,
                 canReceiveOrders: true,
               };
               return true;
@@ -7501,7 +7713,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               Object.assign(
                 payload.server_readback as Record<string, unknown>,
                 toSnakeCaseApiEnvelope(
-                  { ...loginPayload, platformCode: "uber", status: "offline" },
+                  {
+                    ...loginPayload,
+                    platformCode: OFFLINE_PLATFORM,
+                    status: "offline",
+                  },
                   "REQ-LOOKUP-01",
                   "2026-12-13T10:11:40Z",
                 ),
@@ -7607,7 +7823,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 idx === 2 &&
                 retainWrite(
                   payload,
-                  { ...loginPayload, platformCode: "uber" },
+                  { ...loginPayload, platformCode: OFFLINE_PLATFORM },
                   { timestamp: "2026-12-13T10:11:30.000001Z" },
                 ),
             );
@@ -7741,7 +7957,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           },
         );
 
-        it("allows owned and uber writes alongside a later independent proof query", () => {
+        it("allows owned and sandbox writes alongside a later independent proof query", () => {
           const result = runRound9Case(
             (bundle) => {
               captureProofAndOffline(bundle);
@@ -7764,7 +7980,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                       orderDomain: "owned",
                       sourcePlatform: "drts",
                     }
-                  : { ...loginPayload, platformCode: "uber" },
+                  : { ...loginPayload, platformCode: OFFLINE_PLATFORM },
               );
             },
           );
