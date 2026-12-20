@@ -188,7 +188,7 @@ function fixture(dueAt: string | null = null, case_id = "VA-H10") {
       (v) => v.code,
     );
   }
-  return { record, evidence, expected, check };
+  return { record, evidence, expected, binding, check };
 }
 
 it.each(["VA-H10", "VA-H11"])(
@@ -422,18 +422,17 @@ it.each([
 ] as const)(
   "checks explicit bindings on target and peer in %s order",
   (page, code) => {
-    const { evidence, check } = fixture();
-    const queue = evidence[page];
+    const { evidence, binding, check } = fixture();
     const conflict = {
       candidate_sha: "c".repeat(40),
-      manifest_ref: queue.manifest_ref + "-other",
+      manifest_ref: binding.manifest_ref + "-other",
       case_id: "VA-H11",
     };
-    for (const row of queue.order) {
+    for (const row of evidence[page].order) {
       for (const key of ["candidate_sha", "manifest_ref", "case_id"] as const) {
         row[key] = conflict[key];
         expect.soft(check(), key).toEqual([code]);
-        row[key] = queue[key];
+        row[key] = binding[key];
         expect(check()).toEqual([]);
       }
     }
