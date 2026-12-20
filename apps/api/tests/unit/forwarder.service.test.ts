@@ -8,6 +8,7 @@ import type {
 import type { PersistForwarderChanges } from "../../src/modules/forwarder/forwarder.repository";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
+import { ForwarderController } from "../../src/modules/forwarder/forwarder.controller";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import {
   GRAB_TAIWAN_PLATFORM_CODE,
@@ -117,6 +118,7 @@ function createForwarderRepositoryMock() {
 }
 
 function createService(options?: {
+  auditService?: AuditNotificationService;
   adapter?: ForwarderAdapterInterface;
   eligibleDriverIds?: string[];
   eligibleCandidatesResolver?: (serviceBucket: string) => Array<{
@@ -149,7 +151,7 @@ function createService(options?: {
       (vehicleId: string) => DEFAULT_VEHICLE_LICENSE_TYPES[vehicleId] ?? null,
     ),
   };
-  const auditNotificationService = {
+  const auditNotificationService = options?.auditService ?? {
     recordAuditLog: vi.fn(),
   };
   const adapter = options?.adapter ?? createAdapter();
@@ -1938,10 +1940,47 @@ describe("ForwarderService", () => {
     }
 
     const driverId = "driver-001";
-    async function setup(writes: "ok" | "fallback only" | "both fail" = "ok") {
+    function accept(
+      controller: ForwarderController,
+      id: string,
+      requestId: string,
+    ) {
+      return controller.acceptForwardedOrder(
+        id,
+        {
+          authMode: "bootstrap_headers",
+          actorType: "driver_user",
+          actorId: driverId,
+          realm: "driver",
+          tenantId: null,
+          roleFamilies: ["driver"],
+          roles: ["driver"],
+          scopes: ["driver:write"],
+          requestId: null,
+        },
+        { expectedOfferEpoch: 1 },
+        requestId,
+      );
+    }
+
+    const uncertain = {
+      status: 502,
+      code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+      response: { error: { details: { persisted: false } } },
+    };
+
+    async function setup(
+      writes:
+        | "ok"
+        | "fallback only"
+        | "both fail"
+        | "visible fallback fails" = "ok",
+    ) {
       let row: ForwardedOrderRecord | null = null;
       const pendingVisible = gate();
       const writeAck = gate();
+      const fallbackVisible = gate();
+      const fallbackAck = gate();
       const repository = {
         ...createForwarderRepositoryMock(),
         isEnabled: () => true,
@@ -1970,6 +2009,14 @@ describe("ForwarderService", () => {
           if (writes === "both fail" && next.status === "sync_failed")
             throw new Error("fallback failed");
           row = structuredClone(next);
+          if (
+            row.status === "sync_failed" &&
+            writes === "visible fallback fails"
+          ) {
+            fallbackVisible.release();
+            await fallbackAck.promise;
+            throw new Error("fallback ACK lost");
+          }
           if (row.status === "accept_pending") {
             pendingVisible.release();
             await writeAck.promise;
@@ -1977,10 +2024,22 @@ describe("ForwarderService", () => {
           }
         },
       );
-      const { service, adapter } = createService({
-        eligibleDriverIds: [driverId],
-        forwarderRepository: repository,
-      });
+      const adapter = createAdapter();
+      function instance() {
+        const auditService = new AuditNotificationService();
+        const { service } = createService({
+          adapter,
+          auditService,
+          eligibleDriverIds: [driverId],
+          forwarderRepository: repository,
+        });
+        return {
+          service,
+          auditService,
+          controller: new ForwarderController(service, auditService),
+        };
+      }
+      const { service, auditService, controller } = instance();
       const { mirrorOrderId: id } = await service.ingestExternalOrder({
         platformCode: GRAB_TAIWAN_PLATFORM_CODE,
         externalOrderId: "second-read",
@@ -1989,6 +2048,11 @@ describe("ForwarderService", () => {
       await service.broadcastOrder(id, { candidateDriverIds: [driverId] });
       return {
         service,
+        auditService,
+        controller,
+        instance,
+        fallbackVisible,
+        fallbackAck,
         adapter,
         repository,
         id,
@@ -1998,8 +2062,102 @@ describe("ForwarderService", () => {
       };
     }
 
+    async function startRelay(
+      controller: ForwarderController,
+      adapter: ForwarderAdapterInterface,
+      id: string,
+    ) {
+      const entered = gate();
+      const dispatch = gate();
+      vi.mocked(adapter.accept).mockImplementationOnce(
+        async ({ externalOrderId }) => {
+          entered.release();
+          await dispatch.promise;
+          return {
+            acknowledged: true,
+            platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+            externalOrderId,
+            detail: "ok",
+          };
+        },
+      );
+      const first = accept(controller, id, "first");
+      await entered.promise;
+      return { first, dispatch };
+    }
+
+    it.each([
+      ["first", "pending", false],
+      ["first", "pending", true],
+      ["first", "fallback", false],
+      ["second", "fallback", false],
+      ["second", "fallback", true],
+    ] as const)(
+      "waits for ACK when the %s service read sees %s (intervening GET %s)",
+      async (readNumber, phase, interveningGet) => {
+        const {
+          controller,
+          service,
+          adapter,
+          repository,
+          id,
+          read,
+          pendingVisible,
+          writeAck,
+          fallbackVisible,
+          fallbackAck,
+        } = await setup(
+          phase === "pending" ? "both fail" : "visible fallback fails",
+        );
+        const { first, dispatch } = await startRelay(controller, adapter, id);
+        const find = repository.findOrderByIdentity;
+        find.mockImplementationOnce(async () => read()); // controller visibility
+        if (readNumber === "second")
+          find.mockImplementationOnce(async () => read());
+        find.mockImplementationOnce(async () => {
+          const broadcast = read();
+          dispatch.release();
+          await pendingVisible.promise;
+          const pending = read();
+          if (phase === "fallback") {
+            writeAck.release();
+            await fallbackVisible.promise;
+          }
+          if (interveningGet) {
+            await service.getDriverTaskViewForRead(driverId, id);
+            return phase === "pending" ? broadcast : pending;
+          }
+          return read();
+        });
+
+        const second = accept(controller, id, "second");
+        const results = Promise.allSettled([first, second]);
+        const settled = vi.fn();
+        void second.then(settled, settled);
+        await (phase === "pending" ? pendingVisible : fallbackVisible).promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const earlyResponse = settled.mock.calls.length > 0;
+        writeAck.release();
+        fallbackAck.release();
+        await results;
+
+        expect(earlyResponse).toBe(false);
+        await expect(first).rejects.toMatchObject(uncertain);
+        await expect(second).rejects.toMatchObject(uncertain);
+        await expect(accept(controller, id, "retry")).rejects.toMatchObject(
+          uncertain,
+        );
+        expect(service.getOrder(id)).toMatchObject({
+          status: "sync_failed",
+          lastSyncError: { payload: { mirrorWriteAckUncertain: true } },
+        });
+        expect(adapter.accept).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it.each([
       ["in flight", "ok"],
+      ["in flight", "fallback only"],
       ["committed", "ok"],
       ["in flight", "both fail"],
       ["delayed snapshot", "both fail"],
@@ -2009,6 +2167,9 @@ describe("ForwarderService", () => {
       async (timing, writes) => {
         const {
           service,
+          controller,
+          auditService,
+          instance,
           adapter,
           repository,
           id,
@@ -2016,24 +2177,10 @@ describe("ForwarderService", () => {
           writeAck,
           read,
         } = await setup(writes);
-        const entered = gate();
-        const dispatch = gate();
-        vi.mocked(adapter.accept).mockImplementationOnce(
-          async ({ externalOrderId }) => {
-            entered.release();
-            await dispatch.promise;
-            return {
-              acknowledged: true,
-              platformCode: GRAB_TAIWAN_PLATFORM_CODE,
-              externalOrderId,
-              detail: "ok",
-            };
-          },
-        );
-        const first = service.acceptForwardedOrder(id, driverId, "first", 1);
-        await entered.promise;
+        const { first, dispatch } = await startRelay(controller, adapter, id);
         const snapshots: string[] = [];
         repository.findOrderByIdentity
+          .mockImplementationOnce(async () => read()) // controller visibility
           .mockImplementationOnce(async () => {
             const broadcast = read();
             snapshots.push(broadcast.status);
@@ -2056,7 +2203,7 @@ describe("ForwarderService", () => {
             }
             return pending;
           });
-        const second = service.acceptForwardedOrder(id, driverId, "second", 1);
+        const second = accept(controller, id, "second");
         const results = Promise.allSettled([first, second]);
         let settledBeforeAck = false;
         if (timing === "in flight") {
@@ -2073,11 +2220,6 @@ describe("ForwarderService", () => {
         expect(settledBeforeAck).toBe(false);
         expect(adapter.accept).toHaveBeenCalledTimes(1);
         if (writes === "both fail") {
-          const uncertain = {
-            status: 502,
-            code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
-            response: { error: { details: { persisted: false } } },
-          };
           for (const result of [first, second]) {
             await expect(result).rejects.toMatchObject(uncertain);
           }
@@ -2085,34 +2227,45 @@ describe("ForwarderService", () => {
             status: "sync_failed",
             lastSyncError: { payload: { mirrorWriteAckUncertain: true } },
           });
-          await expect(
-            service.acceptForwardedOrder(id, driverId, "retry", 1),
-          ).rejects.toMatchObject(uncertain);
+          await expect(accept(controller, id, "retry")).rejects.toMatchObject(
+            uncertain,
+          );
           expect(adapter.accept).toHaveBeenCalledTimes(1);
           return;
         }
-        if (writes === "fallback only") {
-          expect(read().status).toBe("sync_failed");
-          for (const result of [first, second]) {
-            await expect(result).resolves.toMatchObject({
-              outcome: "sync_failed",
-            });
-          }
-          return;
-        }
-        for (const result of [first, second]) {
-          await expect(result).resolves.toMatchObject({
-            outcome: "accept_pending",
+        const outcome = writes === "ok" ? "accept_pending" : "sync_failed";
+        const persisted = await repository.findOrderByMirrorId();
+        expect(persisted?.status).toBe(outcome);
+        expect(persisted?.driverActionAudits).toEqual([
+          expect.objectContaining({
+            driverId,
+            offerEpoch: 1,
+            action: "accept",
+            actionName: "relay_driver_accept",
+            requestId: "first",
+            auditId: expect.any(String),
+          }),
+        ]);
+        const auditId = persisted!.driverActionAudits![0]!.auditId;
+        const hot = await accept(controller, id, "retry");
+        const cold = await accept(instance().controller, id, "cold");
+        for (const response of [await first, await second, hot, cold]) {
+          expect(response.data).toMatchObject({
+            outcome,
+            actionReceipt: { auditId, requestId: "first" },
           });
         }
-        const audit = service.getDriverActionAudit(id, driverId, "accept", 1);
-        expect(audit).toMatchObject({
-          requestId: "first",
-          auditId: expect.any(String),
-        });
-        expect(read().driverActionAudits).toEqual([
-          expect.objectContaining({ ...audit, action: "accept" }),
-        ]);
+        if (writes === "fallback only") {
+          expect(auditService.getAuditLogsSnapshot()).toContainEqual(
+            expect.objectContaining({
+              actionName: "mark_forwarder_sync_failed",
+              auditId: expect.not.stringMatching(auditId),
+              requestId: "first",
+              resourceId: id,
+            }),
+          );
+        }
+        expect(adapter.accept).toHaveBeenCalledTimes(1);
         expect(service.getCanonicalAcceptRequestId(id, driverId, 1)).toBe(
           "first",
         );
