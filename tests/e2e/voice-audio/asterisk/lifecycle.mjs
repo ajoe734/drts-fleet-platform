@@ -71,22 +71,28 @@ function isPlainObject(value) {
   );
 }
 
-// Keep the verifier's observations private across awaits. structuredClone
-// alone can turn a rejected class instance into a plain record or drop a
-// non-enumerable field checked with Object.hasOwn. Preserve those distinctions
-// and read each field once, without retaining an adapter's live getters.
+// Evidence consists of data records, arrays and scalars. structuredClone can
+// erase a non-enumerable field checked with Object.hasOwn or turn a rejected
+// class instance into a plain record. Keep invalid leaves invalid (null is
+// rejected, undefined means missing), and never pass executable hooks along.
 function captureEvidence(value, seen = new Map()) {
+  if (typeof value === "function") return null;
   if (value === null || typeof value !== "object") return value;
   if (seen.has(value)) return seen.get(value);
-  const copy = Array.isArray(value)
-    ? []
+  const array = Array.isArray(value);
+  if (!array && !isPlainObject(value)) return null;
+  const copy = array
+    ? new Array(value.length)
     : Object.create(Object.getPrototypeOf(value));
   seen.set(value, copy);
   for (const [key, descriptor] of Object.entries(
     Object.getOwnPropertyDescriptors(value),
   )) {
+    if (array && key === "length") continue;
     Object.defineProperty(copy, key, {
       enumerable: descriptor.enumerable,
+      configurable: true,
+      writable: true,
       value: captureEvidence(value[key], seen),
     });
   }
@@ -824,7 +830,7 @@ export async function runAsteriskLifecycle(request) {
           callSession = await ua.startCall({
             runNamespaceHash,
             candidateSha,
-            preStart: structuredClone(capturedPreStart),
+            preStart: captureEvidence(capturedPreStart),
             signal,
           });
         } catch (error) {
@@ -843,7 +849,7 @@ export async function runAsteriskLifecycle(request) {
 
         if (errors.length === 0) {
           try {
-            inCall = captureEvidence(await probes.probeInCall(baseCtx));
+            inCall = captureEvidence(await probes.probeInCall({ ...baseCtx }));
           } catch (error) {
             errors.push({
               code: "probe_in_call_failed",
@@ -856,7 +862,7 @@ export async function runAsteriskLifecycle(request) {
               await onCallActive({
                 ...baseCtx,
                 // Only observation data is copied. The UA handle stays live.
-                inCall: structuredClone(inCall),
+                inCall: captureEvidence(inCall),
                 inspectRuntime: () => inspectRuntime(runNamespaceHash),
               });
             } catch (error) {
@@ -875,7 +881,7 @@ export async function runAsteriskLifecycle(request) {
                   ...baseCtx,
                   reason: signal?.reason ?? errors[0]?.code ?? "aborted",
                 })
-              : await ua.hangupCall(baseCtx);
+              : await ua.hangupCall({ ...baseCtx });
             sip = captureEvidence(uaResult?.sip);
           } catch (error) {
             errors.push({
@@ -887,10 +893,10 @@ export async function runAsteriskLifecycle(request) {
           callOutcome = "interrupted";
         }
 
-        const postCtx = { ...baseCtx, callOutcome };
+        const postContext = () => ({ ...baseCtx, callOutcome });
         if (probes.teardownCall) {
           try {
-            await probes.teardownCall(postCtx);
+            await probes.teardownCall(postContext());
           } catch (error) {
             errors.push({
               code: "teardown_call_failed",
@@ -899,7 +905,7 @@ export async function runAsteriskLifecycle(request) {
           }
         }
         try {
-          rtp = captureEvidence(await probes.probeRtpCounters(postCtx));
+          rtp = captureEvidence(await probes.probeRtpCounters(postContext()));
         } catch (error) {
           errors.push({
             code: "probe_rtp_failed",
@@ -907,7 +913,7 @@ export async function runAsteriskLifecycle(request) {
           });
         }
         try {
-          hangup = captureEvidence(await probes.probeHangup(postCtx));
+          hangup = captureEvidence(await probes.probeHangup(postContext()));
         } catch (error) {
           errors.push({
             code: "probe_hangup_failed",
@@ -915,7 +921,9 @@ export async function runAsteriskLifecycle(request) {
           });
         }
         try {
-          postHangup = captureEvidence(await probes.probePostHangup(postCtx));
+          postHangup = captureEvidence(
+            await probes.probePostHangup(postContext()),
+          );
         } catch (error) {
           errors.push({
             code: "probe_post_hangup_failed",

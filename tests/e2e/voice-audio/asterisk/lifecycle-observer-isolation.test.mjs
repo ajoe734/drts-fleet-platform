@@ -409,3 +409,64 @@ test("retained SIP, RTP, hangup and cleanup results cannot be repaired during st
     "hangup_ari_call_id_mismatch",
   ]);
 });
+
+test("the observer sees the same single read of an own, non-enumerable ARI identity", async () => {
+  const { request, events, inCall } = createHarness();
+  let reads = 0;
+  Object.defineProperty(inCall.ari, "callIdHash", {
+    enumerable: false,
+    get: () => (++reads === 1 ? otherCallIdHash : callIdHash),
+  });
+  let observedId;
+  request.onCallActive = ({ inCall: snapshot }) => {
+    observedId = snapshot.ari.callIdHash;
+    snapshot.ari.callIdHash = callIdHash;
+  };
+  const result = await runAsteriskLifecycle(request);
+  assert.equal(observedId, otherCallIdHash);
+  assert.equal(reads, 1);
+  assertCleanup(result, events);
+  assertCorrelation(result, false);
+});
+
+test("a non-data call ID fails evidence validation without blaming the observer", async () => {
+  const { request, inCall, events } = createHarness();
+  inCall.ari.callIdHash = () => callIdHash;
+  request.onCallActive = (ctx) => {
+    ctx.inCall.ari.callIdHash = callIdHash;
+  };
+  const result = await runAsteriskLifecycle(request);
+  assert.equal(result.reason, "in_call_rejected");
+  assert.deepEqual(result.phases.inCall.reasons, [
+    "lifecycle.inCall.ari.callIdHash: invalid_format",
+  ]);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(events, ["hangup", "teardown:completed", "SIGTERM"]);
+});
+
+test("replacing context fields cannot redirect later adapters to a different UA handle", async () => {
+  const { request, events, handle } = createHarness();
+  let retained;
+  const probe = request.probes.probeInCall;
+  request.probes.probeInCall = (ctx) => {
+    retained = ctx;
+    return probe(ctx);
+  };
+  request.onCallActive = (ctx) => {
+    assert.equal(ctx.handle, handle);
+    retained.handle = ctx.handle = {};
+  };
+  const teardown = request.probes.teardownCall;
+  request.probes.teardownCall = (ctx) => {
+    teardown(ctx);
+    ctx.handle = {};
+  };
+  const counters = request.probes.probeRtpCounters;
+  request.probes.probeRtpCounters = (ctx) => {
+    assert.equal(ctx.handle, handle);
+    return counters(ctx);
+  };
+  const result = await runAsteriskLifecycle(request);
+  assertCleanup(result, events);
+  assertCorrelation(result, true);
+});
