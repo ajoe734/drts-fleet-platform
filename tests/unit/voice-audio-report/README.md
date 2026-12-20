@@ -93,6 +93,47 @@ timeout 60s pnpm exec tsx tests/unit/voice-audio-report/refreeze-review.ts "$PRI
 
 `pendingHumanReview` 保留嚴重度、修復是否納入該版本、影響範圍、獨立覆核與簽核。原卡需人工判定 P0／P1、重凍結及重驗義務，核實執行時間與凍結先後、控制端來源和實際證據。入口不推定合併內容或授權，不寫入 manifest、帳本或驗收。維持 `liveAuthorized=false`、`livePasses=0`、`full_acceptance_pass_credit=false`。
 
+### D2 音訊歷史與發布證據
+
+`VOICE-E2E-REPORT-001-DEV-11` 接回原卡 `VOICE-E2E-REPORT-001` 的 `triage_retest_and_signoff`。覆核人使用上方同一命令，另讀 `refreezeReview.scopeConsistency`。**退出 0 和版本 aligned 只回答重測版本問題。** 同一凍結版本仍可能少了失敗紀錄，或使用不同的 profile。以下命令列出有單側或雙側歷史、尚未核對一致的案例。沒有歷史的案例仍須查完整報告。
+
+```sh
+jq '.refreezeReview.scopeConsistency | {gaps, releaseRejected, differences: [.cases[] | select(.status != "matched" and (.groups | length) > 0)]}' "$REVIEW_JSON"
+```
+
+[compareD2Scopes](./scope-consistency.ts) 逐案讀取 [byScope](./reconcile.mjs) 與 [audioScopes](../voice-release-evidence/coverage.ts)，保留 86 案。77 案有 D2 義務，其餘 9 案為 `not_applicable`，含 D4 專屬的 A07、A08。分組鍵是 `caseId`、`candidateSha`、`profileSha256`、`scopeSha256`。兩側只用正式讀取器已綁定的 profile，按 UTF-8 原值計算 SHA-256。發布端另外投影核實格式的 run 雜湊和時間，跨報告差異不列逐次識別、時間、收據內容或檔案位置。
+
+- `groups[].audio` 與 `release` 各列次數、依時序的正式狀態、最新判決和原始 `fullyAccepted`。少一側為 null，缺口指出方向。兩側都有唯一分組時，核對數量、歷史、最新判決、時間及逐次 `runIdHash`。只有相同順序的唯一雜湊才能讓 `runBinding` 成為 `matched`。相同狀態或時間無法識別 run。
+- 逐案 `matched` 表示有歷史且每組都對上。已辨識差異為 `mismatch`。單側缺組、無歷史、重複或無法唯一綁定時保留 `unknown`，逐組看 `gaps`。讀取錯誤或遭拒的嘗試可能無法歸案，整份核對暫停給予一致判定，保留已讀歷史及 `releaseRejected` 的索引與原因碼。
+- `audioStatus` 保留原音訊報告的逐案判決。`releaseD2` 另列發布項目的路徑、判決、收據狀態、音訊判決、核實與未執行旗標。比對可以核實兩側保存的歷史，即使尚未提交 D2 收據。歷史相符不補發收據，也不證明來源真實、成品一致或已取得驗收。獨立 `formal_composition` 路徑仍由發布讀取器判決。維持原 owner、未決覆核與簽核限制。
+
+### DEV-11 交付核對
+
+首次交審。起始 `origin/dev` 為 `a16316f1ea3149898feb359a96a7edc73d48cd65`。兩個目錄分別與 #4182 `3accb446bfee18e5678f9ad5cdc938701cab4cd9`、#4168 `5d5b8a8e4ba3c7856f51903d0865d83ec8644f7a` 相同。沿用正式核對器，未套用舊草稿。下表對應 [入口測試](./refreeze-review.test.ts)、[分組測試](./scope-consistency.test.ts) 與程式版 `1aea3bbea975b4b8787f164f8177f2a1a56aacde`。機器證據在本卡工作樹 `.local/VOICE-E2E-REPORT-001-DEV-11/`，候選完整 SHA 由 handoff 記錄，各版結果在短 SHA 子目錄。
+
+| 驗收情境                     | 依據與實際結果                                                                                                                                                                                                           | 證據及限制                                                                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| 固定凍結與音訊，只換發布快照 | `runRefreezeReview` 呼叫兩個正式讀取器。重現版 `c764b86d7d4b89f151fddc9c0c11377a032e0a09` 兩例均缺診斷。修正後 L03 從失敗、通過變成只剩通過，顯示次數與歷史差異。B04 換 profile 顯示雙向缺組。兩例保留原版本判決與 86 案 | 基準見 `baseline.log`。`repro.log` 退出 1，2 敗、13 未選。修正後 `entry3.log` 退出 0，27 過。快照、WAV 和收據為合成資料 |
+| 身分、順序與缺件             | `runCoverage` 限定欄位，`compareGroup` 分辨同狀態不同 run、次序、最新判決與時間。缺件、重複、過期收據及無法唯一綁定時保留未知與原判決                                                                                    | 同上。正式入口測試含拒收與 CLI。缺雜湊、重複分組及單鍵變化另以投影層測試核對                                            |
+| 獨立路徑與驗收界線           | R01 無音訊歷史時，非 SIP 的 D2 仍核實。A07、A08 保留 D4。發布端未執行與音訊正式狀態並列，不回顯受控資料                                                                                                                  | 同上。未執行真通話、真人評審、部署、外部驗收或簽核，不寫帳本                                                            |
+| 限時回歸及交審               | Node 22.23.2 音訊 246 過，Vitest 4.1.4 兩目錄 481 過，工作流守門 4 過，均 0 敗、0 略過。TypeScript 5.9.3、lint、格式、trailers 與差異檢查退出 0                                                                          | `1aea3bbea/results.log` 與同目錄分項紀錄。Gemini 同 SHA 獨審、完整 CI 與合併 dev 由候選流程追蹤                         |
+
+```sh
+D=tests/unit/voice-audio-report
+R=tests/unit/voice-release-evidence
+base=a16316f1ea3149898feb359a96a7edc73d48cd65
+timeout 60 node_modules/.bin/vitest run "$D/refreeze-review.test.ts" -t 'fixed-freeze' --maxWorkers=1
+timeout 60 node_modules/.bin/vitest run "$D"/*.test.ts --maxWorkers=1
+timeout 90 node --test "$D"/*.test.mjs tests/e2e/voice-audio/evidence/evidence.test.mjs tests/e2e/voice-audio/ci/upload-summary.test.mjs tests/d2/voice-customer-service/budget-and-privacy.test.mjs
+timeout 180 node_modules/.bin/vitest run "$D"/*.test.ts "$R" --maxWorkers=1
+timeout 60 python3 -B -m unittest tools/ci/test_voice_audio_pr_checks.py
+timeout 90 node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --resolveJsonModule --esModuleInterop --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --isolatedModules --types node "$D"/*.ts "$R"/*.ts
+timeout 60 node_modules/.bin/eslint --max-warnings=0 "$D"/*.ts "$R/run-coverage.ts"
+timeout 30 node_modules/.bin/prettier --check "$D"/*.ts "$R/run-coverage.ts" "$D/README.md"
+timeout 15 python3 -B tools/ci/git/check_commit_trailers.py --base "$base" --head HEAD
+git diff --check "$base" HEAD
+```
+
 ### DEV-10 交付核對
 
 本次 fetch 的 `origin/dev` 為 `cc65d9ce6be134159b83718cfbc42700289e25aa`，音訊報告與 #4176（`40f4d4fcc92708df896be0dd06c7ad7f755a3a85`）相同。指定工作樹起始乾淨，無未提交的 reconcile 草稿。比對原專用分支留存的草稿 `24d381983`（與 `dd5b3ac8f` 同 blob）、#4024 與 #4176，舊版 `withRetestVerification(history, requiresD2Report)` 已由現行分組索引、歸屬和成品核驗取代。本卡只讀現行結果，未覆蓋核對器或發布工具。

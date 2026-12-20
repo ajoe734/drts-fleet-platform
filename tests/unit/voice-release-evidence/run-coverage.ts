@@ -189,6 +189,11 @@ function identifier(value: unknown, pattern: RegExp) {
   return typeof value === "string" && pattern.test(value) ? value : null;
 }
 
+// Only call on profiles already bound to the validated bundle by recordAttempt.
+export function profileSha256(profile: string) {
+  return createHash("sha256").update(profile).digest("hex");
+}
+
 // Owner diagnostics can include validator prose, dynamic source keys and
 // per-session identifiers. Retain the finding without those details.
 function gapCode(code: string) {
@@ -198,14 +203,26 @@ function gapCode(code: string) {
     .replace(/\.[a-f0-9]{64}.*$/, "");
 }
 
+export type ReleaseReport = ReturnType<typeof report>;
+
 function report(input?: CoverageInput) {
   const result = reconcileReleaseCoverage(input);
   const merges = new Map<string, (string | null)[]>();
+  const paths = new Map<string, string | null>();
   for (const receipt of input?.receipts ?? []) {
     const key = receipt.case_id + "/" + receipt.level;
     const values = merges.get(key) ?? [];
     values.push(identifier(receipt.merge_sha, commit));
     merges.set(key, values);
+    const path = receipt.provider_path;
+    if (receipt.level === "D2_formal_composition_live_provider")
+      paths.set(
+        key,
+        values.length === 1 &&
+          (path === "formal_composition" || path === "audio_sip")
+          ? path
+          : null,
+      );
   }
   return {
     ...result,
@@ -221,6 +238,7 @@ function report(input?: CoverageInput) {
         ...item,
         gaps: item.gaps.map(gapCode),
         receipt_merge_shas: merges.get(item.id) ?? [],
+        providerPath: paths.get(item.id) ?? null,
         pr_candidate_sha: identifier(item.pr_candidate_sha, commit),
         candidate_sha: identifier(item.candidate_sha, commit),
         checkout_sha: identifier(item.checkout_sha, commit),
@@ -231,13 +249,21 @@ function report(input?: CoverageInput) {
         // Never spread raw attempt details (correlation, remediation, etc.).
         audioScopes: item.audioScopes.map((scope) => ({
           candidateSha: scope.candidateSha,
+          profileSha256: profileSha256(scope.profile),
           scopeSha256: scope.scopeSha256,
           latestFormalStatus: scope.latestFormalStatus,
           fullyAccepted: scope.fullyAccepted,
           gaps: scope.gaps,
-          attempts: scope.attempts.map(({ formalStatus, gaps }) => ({
-            formalStatus,
-            gaps,
+          attempts: scope.attempts.map((attempt) => ({
+            // coverage.ts only declares the fields its own checks need.
+            // byScope also carries the validated, case-bound run hash.
+            runIdHash:
+              "runIdHash" in attempt
+                ? identifier(attempt.runIdHash, digest)
+                : null,
+            attemptedAt: attempt.attemptedAt,
+            formalStatus: attempt.formalStatus,
+            gaps: attempt.gaps,
           })),
         })),
       })),
