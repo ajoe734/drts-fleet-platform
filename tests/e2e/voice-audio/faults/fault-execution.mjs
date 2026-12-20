@@ -177,8 +177,14 @@ function expireUndispatched(record, nowMs) {
 // Shared by sweepFaultLedger (bulk) and awaitFaultSettlement (single record).
 // A late boundary result cannot overwrite the original deadline verdict.
 function markTimedOutIfPending(record, nowMs) {
-  if (record.status !== "pending" || nowMs < record.cleanupDeadlineMs)
-    return false;
+  if (nowMs < record.cleanupDeadlineMs) return;
+  // A reply can settle the promise without settling cleanup. Keep its
+  // diagnostic and dispatch evidence when the deadline signal arrives.
+  if (record.status === "unknown" && record.cleanup === "pending") {
+    record.cleanup = "timeout";
+    return;
+  }
+  if (record.status !== "pending") return;
   // Until ownership is confirmed another worker may already have dispatched,
   // even if our own first read was empty or hasn't started yet.
   const attempt = attempts.get(record);
@@ -187,14 +193,13 @@ function markTimedOutIfPending(record, nowMs) {
       record,
       pendingReconciliation("reconciliation_timeout", nowMs, attempt.trigger),
     );
-    return true;
+    return;
   }
   record.status = "unknown";
   record.ok = false;
   record.cleanup = "timeout";
   record.firstFailedStage ??= "boundary";
   record.reason ??= "cleanup_deadline_exceeded";
-  return true;
 }
 
 function finish(store, record, status, settledAtMs) {
@@ -620,19 +625,12 @@ export function sweepFaultLedger(ledger, nowMs) {
   if (!nat(nowMs)) throw new TypeError("invalid_now");
   const report = { clean: [], timedOut: [], unknown: [], pending: [] };
   for (const record of ledger.byKey.values()) {
-    if (record.status === "pending") {
-      if (markTimedOutIfPending(record, nowMs)) {
-        (record.status === "unknown" ? report.unknown : report.timedOut).push(
-          record.key,
-        );
-      } else {
-        report.pending.push(record.key);
-      }
-      continue;
-    }
-    if (record.status === "unknown" && record.cleanup === "pending") {
-      if (nowMs >= record.cleanupDeadlineMs) record.cleanup = "timeout";
-      report.unknown.push(record.key);
+    if (
+      record.status === "pending" ||
+      (record.status === "unknown" && record.cleanup === "pending")
+    ) {
+      markTimedOutIfPending(record, nowMs);
+      report[record.status].push(record.key);
       continue;
     }
     if (record.cleanup === "pending")
