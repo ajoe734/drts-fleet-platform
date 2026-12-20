@@ -67,7 +67,11 @@ function stopped(status, atMs, trigger, dispatchedAtMs = null) {
 // Never pass a deserialized schedule to assessRecovery as a trusted trigger.
 export function reconcileFault(row, expected, nowMs, readback) {
   const { key, trigger, claimId, dispatchedAtMs } = expected;
-  const unknown = (reason) => pendingReconciliation(reason, nowMs, trigger);
+  let dispatch;
+  const unknown = (reason) => ({
+    ...pendingReconciliation(reason, nowMs, trigger),
+    ...dispatch,
+  });
   if (
     !scheduledSnapshot(trigger) ||
     row?.key !== key ||
@@ -118,6 +122,13 @@ export function reconcileFault(row, expected, nowMs, readback) {
       return stopped(status, end, trigger, sent);
     if (!["succeeded", "unknown"].includes(status) || sent === null)
       return unknown("completion_mismatch");
+    dispatch = {
+      dispatched: true,
+      dispatchedAtMs: sent,
+      lastSuccessfulStage: "dispatched",
+    };
+    if (end >= trigger.cleanupDeadlineMs)
+      return unknown("cleanup_deadline_exceeded");
   }
 
   if (receipt == null) return unknown("receipt_pending");
@@ -153,5 +164,30 @@ export function reconcileFault(row, expected, nowMs, readback) {
     settledAtMs: end,
     cleanup: "clean",
     outcome: assessment,
+  };
+}
+
+// Offline fixture only. Share one instance across fresh ledgers. Clone rows
+// so no live references cross the simulated restart. COMPOSE supplies the
+// transactional adapter shared by all workers.
+export function createOfflineFaultStore() {
+  const rows = new Map();
+  return {
+    rows,
+    claim(row) {
+      if (rows.has(row.key)) return false;
+      rows.set(row.key, structuredClone(row));
+      return true;
+    },
+    finish(key, completion) {
+      const row = rows.get(key);
+      if (!row || row.claimId !== completion.claimId || row.completion)
+        return false;
+      row.completion = structuredClone(completion);
+      return true;
+    },
+    read(key) {
+      return structuredClone(rows.get(key) ?? null);
+    },
   };
 }

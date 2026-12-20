@@ -194,6 +194,8 @@ function boundaryStatus(outcome, rejected, error) {
   if (error instanceof FaultExecutionUnknown) return "unknown";
   if (rejected)
     return error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
+  if (outcome?.status === "cancelled") return "cancelled";
+  if (outcome?.status === "failed") return "failed";
   if (outcome?.ok === false || ["unknown", "pending"].includes(outcome?.status))
     return "unknown";
   return "succeeded";
@@ -295,6 +297,8 @@ function restore(record, row, nowMs, store) {
   if (record.status !== "pending") return record;
   const expected = attempts.get(record);
   const result = reconcileFault(row, expected, nowMs, store.readback);
+  if (result.reason !== "claim_mismatch") expected.claimId ??= row.claimId;
+  if (result.dispatched) expected.dispatchedAtMs ??= result.dispatchedAtMs;
   Object.assign(record, result);
   if (result.ok) rememberSuccess(record, structuredClone(row.receipt.booking));
   return record;
@@ -340,15 +344,16 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
       Math.max(atMs, record.settledAtMs ?? 0),
       action,
     );
+    attempt.claimId = claim.claimId;
     let acquired = store.claim(claim);
     if (fn(acquired?.then)) acquired = await acquired;
     if (typeof acquired !== "boolean") throw new Error("invalid_claim_result");
+    if (!acquired) attempt.claimId = null;
     row = store.read(key);
     if (fn(row?.then)) row = await row;
     const dispatchAtMs = time();
     if (!acquired) return restore(record, row, dispatchAtMs, store);
     if (!isDeepStrictEqual(row, claim)) throw new Error("claim_mismatch");
-    attempt.claimId = claim.claimId;
     if (action === "cancelled") {
       cancelRecord(record, attempt.cancel);
       return record;

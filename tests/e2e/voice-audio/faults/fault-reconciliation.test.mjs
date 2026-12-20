@@ -9,30 +9,7 @@ import {
   sweepFaultLedger,
 } from "./fault-execution.mjs";
 import { scheduleFaults } from "./fault-policy.mjs";
-
-// One isolated store survives replacement of every ledger. Clone at the
-// adapter boundary so neither object identity nor promises survive a restart.
-function isolatedStore() {
-  const rows = new Map();
-  return {
-    rows,
-    claim(row) {
-      if (rows.has(row.key)) return false;
-      rows.set(row.key, structuredClone(row));
-      return true;
-    },
-    finish(key, completion) {
-      const row = rows.get(key);
-      if (!row || row.claimId !== completion.claimId || row.completion)
-        return false;
-      row.completion = structuredClone(completion);
-      return true;
-    },
-    read(key) {
-      return structuredClone(rows.get(key) ?? null);
-    },
-  };
-}
+import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 
 function schedule(overrides = {}) {
   const scope = {
@@ -59,7 +36,7 @@ function schedule(overrides = {}) {
 }
 
 test("restart with two fresh ledgers and one store dispatches the same run and trigger once", async () => {
-  const store = isolatedStore();
+  const store = createOfflineFaultStore();
   const injections = [];
   const send = () =>
     executeFault(
@@ -77,7 +54,7 @@ test("restart with two fresh ledgers and one store dispatches the same run and t
   assert.equal(store.rows.size, 1);
 });
 
-function harness(store = isolatedStore()) {
+function harness(store = createOfflineFaultStore()) {
   const calls = [];
   let atMs = 20;
   const restart = () => createFaultExecutionLedger(store);
@@ -107,7 +84,7 @@ test("no ledger or old Map-only path can skip the store", () => {
     undefined,
     {},
     new Map(),
-    { ...isolatedStore(), claim: null },
+    { ...createOfflineFaultStore(), claim: null },
   ])
     assert.throws(
       () => createFaultExecutionLedger(store),
@@ -122,7 +99,7 @@ test("no ledger or old Map-only path can skip the store", () => {
 });
 
 test("all contenders read absent before one atomic insert wins, including an in-flight restart", async () => {
-  const store = isolatedStore();
+  const store = createOfflineFaultStore();
   const { read, claim } = store;
   const start = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -174,7 +151,7 @@ test("all contenders read absent before one atomic insert wins, including an in-
 
 test("interruption before insert can recover, a lost claim acknowledgement never authorizes dispatch", async () => {
   for (const committed of [false, true]) {
-    const store = isolatedStore();
+    const store = createOfflineFaultStore();
     const { claim } = store;
     store.claim = async (row) => {
       if (committed) claim(row);
@@ -214,7 +191,7 @@ test("unavailable reads, malformed grants and a mismatched claim fail closed", a
       },
     },
   ]) {
-    const h = harness(Object.assign(isolatedStore(), change));
+    const h = harness(Object.assign(createOfflineFaultStore(), change));
     const outcome = await h.send().promise;
     assert.equal(outcome.status, "unknown");
     assert.equal(outcome.ok, false);
@@ -246,7 +223,7 @@ test("durable cancellation and expiry fence fresh and widened schedules, even af
 
 test("cancel, sweep or expiry during asynchronous claim cannot leak a dispatch", async () => {
   for (const cutoff of [25, 70, 80]) {
-    const store = isolatedStore();
+    const store = createOfflineFaultStore();
     const { claim } = store;
     const release = Promise.withResolvers();
     store.claim = async (row) => {
@@ -278,7 +255,7 @@ test("unknown reply and lost completion acknowledgement stay read-only across re
     "finish",
     "finish-after-write",
   ]) {
-    const store = isolatedStore();
+    const store = createOfflineFaultStore();
     const { finish } = store;
     if (mode.startsWith("finish"))
       store.finish = async (key, completion) => {
@@ -311,7 +288,10 @@ test("unknown reply and lost completion acknowledgement stay read-only across re
 
 test("an unacknowledged finish cannot expose success or overwrite the bounded timeout", async () => {
   const ack = Promise.withResolvers();
-  const h = harness({ ...isolatedStore(), finish: () => ack.promise });
+  const h = harness({
+    ...createOfflineFaultStore(),
+    finish: () => ack.promise,
+  });
   const record = h.send();
   await new Promise(setImmediate);
   assert.equal(record.status, "pending");

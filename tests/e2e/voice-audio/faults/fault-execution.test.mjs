@@ -18,33 +18,10 @@ import {
   getFaultRecord,
   sweepFaultLedger,
 } from "./fault-execution.mjs";
+import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 
-// One isolated store survives replacement of every ledger. Clone at the
-// adapter boundary so neither object identity nor promises survive a restart.
-function isolatedStore() {
-  const rows = new Map();
-  return {
-    rows,
-    claim(row) {
-      if (rows.has(row.key)) return false;
-      rows.set(row.key, structuredClone(row));
-      return true;
-    },
-    finish(key, completion) {
-      const row = rows.get(key);
-      if (!row || row.claimId !== completion.claimId || row.completion)
-        return false;
-      row.completion = structuredClone(completion);
-      return true;
-    },
-    read(key) {
-      return structuredClone(rows.get(key) ?? null);
-    },
-  };
-}
-
-function createFaultExecutionLedger() {
-  return createLedger(isolatedStore(), readback);
+function freshLedger() {
+  return createLedger(createOfflineFaultStore(), readback);
 }
 
 const runIdHash = "f".repeat(64);
@@ -180,7 +157,7 @@ function mutableClock(initial) {
 }
 
 test("a normal trigger dispatches its boundary exactly once and settles", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary({ injected: "sip_bye" });
   const trigger = triggeredFor("hangup", 20, 40);
 
@@ -214,7 +191,7 @@ test("a normal trigger dispatches its boundary exactly once and settles", async 
 });
 
 test("waiting and timeout triggers never reach the boundary", () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary();
 
   const waiting = scheduleOne(
@@ -268,7 +245,7 @@ test("a new occurrence is refused once the recovery deadline has passed, but an 
   assert.equal(onTime.recoveryDeadlineMs, 70);
   assert.equal(onTime.cleanupDeadlineMs, 80);
 
-  const justBefore = createFaultExecutionLedger();
+  const justBefore = freshLedger();
   const boundaryOk = countingBoundary();
   const okRecord = executeFault(
     justBefore,
@@ -282,7 +259,7 @@ test("a new occurrence is refused once the recovery deadline has passed, but an 
   assert.equal(boundaryOk.calls, 1);
 
   for (const lateNowMs of [70, 80, 85]) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const boundary = countingBoundary();
     const late = triggeredFor("hangup", 20, lateNowMs);
     const record = executeFault(
@@ -305,7 +282,7 @@ test("a new occurrence is refused once the recovery deadline has passed, but an 
 });
 
 test("sequential replay of the same trigger after settlement returns the same record", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary();
   const trigger = triggeredFor("worker_restart", 20, 40);
 
@@ -335,7 +312,7 @@ test("sequential replay of the same trigger after settlement returns the same re
 });
 
 test("a second send before the first boundary call completes still dispatches once", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const gate = deferred();
   let calls = 0;
   const boundary = () => {
@@ -386,7 +363,7 @@ test("a second send before the first boundary call completes still dispatches on
 });
 
 test("a missing boundary throws without registering the trigger", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const trigger = triggeredFor("echo", 20, 40);
 
   assert.throws(() => executeFault(ledger, runIdHash, trigger, {}, 40), {
@@ -409,7 +386,7 @@ test("a missing boundary throws without registering the trigger", async () => {
 });
 
 test("a rejecting boundary is recorded as failed and is never resent", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   let calls = 0;
   const boundary = () => {
     calls += 1;
@@ -443,7 +420,7 @@ test("a rejecting boundary is recorded as failed and is never resent", async () 
 });
 
 test("a boundary-signalled cancellation is distinguishable from an ordinary failure", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   let calls = 0;
   const boundary = () => {
     calls += 1;
@@ -469,7 +446,7 @@ test("a boundary-signalled cancellation is distinguishable from an ordinary fail
 });
 
 test("cancelling before any dispatch permanently blocks that occurrence", () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary();
   const trigger = triggeredFor("api_timeout", 20, 40);
 
@@ -498,7 +475,7 @@ test("cancelling before any dispatch permanently blocks that occurrence", () => 
 });
 
 test("a tombstone created past the cleanup deadline is recorded as timed out, not clean", () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const trigger = triggeredFor("api_timeout", 20, 40);
   assert.equal(trigger.cleanupDeadlineMs, 80);
 
@@ -512,7 +489,7 @@ test("a tombstone created past the cleanup deadline is recorded as timed out, no
 });
 
 test("cancelling in the gap between registration and dispatch leaves a tombstone and the boundary is never called", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary();
   const trigger = triggeredFor("hangup", 20, 40);
 
@@ -554,7 +531,7 @@ test("cancelling in the gap between registration and dispatch leaves a tombstone
 });
 
 test("cancelling after the boundary call has truly started cannot retract it", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const gate = deferred();
   let calls = 0;
   const boundary = () => {
@@ -599,7 +576,7 @@ test("cancelling after the boundary call has truly started cannot retract it", a
 });
 
 test("cancelling after dispatch cannot retract an in-flight or settled call", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary({ ready: true });
   const trigger = triggeredFor("hangup", 20, 40);
 
@@ -623,7 +600,7 @@ test("cancelling after dispatch cannot retract an in-flight or settled call", as
 });
 
 test("two different calls for the same fault kind never share state", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const succeedingBoundary = countingBoundary({ side: "a" });
   let bCalls = 0;
   const failingBoundary = () => {
@@ -670,7 +647,7 @@ test("two different calls for the same fault kind never share state", async () =
 });
 
 test("a sweep past the cleanup deadline marks a still-pending call unknown with a recorded first failure, not resendable", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const gate = deferred();
   let calls = 0;
   const boundary = () => {
@@ -719,7 +696,7 @@ test("a sweep past the cleanup deadline marks a still-pending call unknown with 
 });
 
 test("awaitFaultSettlement returns within the caller's own deadline when the boundary hangs, and a later real settlement still lands on the same record", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const gate = deferred();
   const boundary = () => gate.promise;
   const trigger = triggeredFor("provider_disconnect", 20, 40);
@@ -764,7 +741,7 @@ test("cleanup can time out even when the boundary call itself succeeded, based o
   assert.equal(trigger.cleanupDeadlineMs, 80);
 
   const record = executeFault(
-    createFaultExecutionLedger(),
+    freshLedger(),
     runIdHash,
     trigger,
     { rtp_reorder: late },
@@ -785,14 +762,14 @@ test("cleanup can time out even when the boundary call itself succeeded, based o
 });
 
 function createFaultExecutionLedgerWith(record) {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   ledger.byKey.set(record.key, record);
   return ledger;
 }
 
 test("settledAtMs reflects the caller's clock at the actual settlement moment, not the dispatch-time snapshot", async () => {
   for (const variant of ["succeeded", "failed", "cancelled"]) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const clock = mutableClock(40);
     const gate = deferred();
     const boundary = () => gate.promise;
@@ -846,7 +823,7 @@ test("settledAtMs reflects the caller's clock at the actual settlement moment, n
 });
 
 test("dispatch uses the trigger snapshot captured at registration, immune to later mutation of the same object", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const seenGenerations = [];
   const boundary = (observedTrigger) => {
     seenGenerations.push(observedTrigger.generation);
@@ -919,7 +896,7 @@ test("dispatch uses the trigger snapshot captured at registration, immune to lat
 });
 
 test("the dedupe key cannot collide when a field value embeds the key's own separator", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary();
   const NUL = "\u0000";
 
@@ -965,7 +942,8 @@ test("the dedupe key cannot collide when a field value embeds the key's own sepa
 
 test("all nine fault kinds route to their own boundary exactly once", async () => {
   assert.equal(FAULT_KINDS.length, 9);
-  const ledger = createFaultExecutionLedger();
+  const store = createOfflineFaultStore();
+  const ledger = createLedger(store, readback);
   const calls = [];
   const boundaries = Object.fromEntries(
     FAULT_KINDS.map((kind) => [
@@ -982,6 +960,16 @@ test("all nine fault kinds route to their own boundary exactly once", async () =
     const record = executeFault(ledger, runIdHash, trigger, boundaries, 40);
     await record.promise;
     assert.equal(record.status, "succeeded");
+    const replay = executeFault(
+      createLedger(store, readback),
+      runIdHash,
+      triggeredFor(kind, 20, 40),
+      boundaries,
+      40,
+    );
+    await replay.promise;
+    assert.equal(replay.status, "unknown");
+    assert.equal(replay.reason, "receipt_pending");
   }
 
   assert.deepEqual(calls.sort(), [...FAULT_KINDS].sort());
@@ -1137,7 +1125,7 @@ function hangupObservations() {
 }
 
 test("a single executed trigger still composes with the official recovery assessment", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary({ injected: "sip_bye" });
   // Dispatch happens on time (well before recoveryDeadlineMs 70); the
   // recovery assessment is only computed later (72), once enough
@@ -1186,7 +1174,7 @@ test("README integration uses separate integer scheduling and assessment times",
   const run = async (events, scheduleMs, executeMs, assessmentMs) => {
     // Each example starts an independent run. A clock cannot roll back from
     // a persisted expiry at 72 to a new dispatch at 20 in the same store.
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const schedule = scheduleFaults(hangupPlan, events, scheduleMs);
     const records = schedule.map((trigger) =>
       executeFaultWithClock(
@@ -1239,7 +1227,7 @@ test("official readback rejects fault evidence predating the first real boundary
     [40, 40, false],
     [20, 20, true],
   ]) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const gate = deferred();
     const clock = mutableClock(registeredAt);
     let calls = 0;
@@ -1360,7 +1348,7 @@ test("executed assessment pins the original trigger across mutation, replay and 
     )[0],
   ];
   for (const other of alternatives) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const original = structuredClone(other);
     const calls = [];
     const record = executeFault(
@@ -1401,7 +1389,7 @@ test("executed assessment pins the original trigger across mutation, replay and 
     { recoveryTimeoutMs: 49 },
     { cleanupTimeoutMs: 1 },
   ]) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const plan = { ...hangupPlan, ...overrides };
     const trigger = scheduleFaults(plan, [hangupAccepted], 20)[0];
     const gate = deferred();
@@ -1475,7 +1463,7 @@ test("executed assessment pins the original trigger across mutation, replay and 
     assert.equal(assessment.reason, "execution_trigger_mismatch");
     assert.equal(calls, 1);
   }
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 20)[0];
   const record = executeFault(
     ledger,
@@ -1505,7 +1493,7 @@ test("native Promise first reaction records on-time settlement before a competin
     "late",
   ]) {
     const clock = mutableClock(40);
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 40)[0];
     const gate = deferred();
     const deadline = deferred();
@@ -1580,7 +1568,7 @@ test("native Promise first reaction records on-time settlement before a competin
 });
 
 test("README settlement credits an on-time native Promise at later reassessment", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const gate = deferred();
   const deadline = deferred();
   const clock = mutableClock(20);
@@ -1636,7 +1624,7 @@ test("mismatched execution trigger keeps its official fault category ahead of mi
     { recoveryTimeoutMs: 49 },
     { cleanupTimeoutMs: 1 },
   ]) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const trigger = scheduleFaults(
       { ...hangupPlan, ...overrides },
       [hangupAccepted],
@@ -1686,7 +1674,7 @@ test("mismatched execution trigger keeps its official fault category ahead of mi
     }
   }
   const record = executeFault(
-    createFaultExecutionLedger(),
+    freshLedger(),
     runIdHash,
     scheduleFaults(hangupPlan, [hangupAccepted], 20)[0],
     { hangup: () => "ok" },
@@ -1712,7 +1700,7 @@ test("mismatched execution trigger keeps its official fault category ahead of mi
 });
 
 test("earliest fault timing failure survives downstream receipt, handoff, recovery and cleanup failures", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 20)[0];
   const clock = mutableClock(20);
   const record = executeFaultWithClock(
@@ -1792,7 +1780,7 @@ test("thenables read then exactly once, preserve receiver and settle like native
       },
     };
     const record = executeFault(
-      createFaultExecutionLedger(),
+      freshLedger(),
       runIdHash,
       triggeredFor("hangup", 20, 20),
       { hangup: () => thenable },
@@ -1806,7 +1794,7 @@ test("thenables read then exactly once, preserve receiver and settle like native
   }
   for (const failure of [new Error(), new Error(""), undefined]) {
     const record = executeFault(
-      createFaultExecutionLedger(),
+      freshLedger(),
       runIdHash,
       triggeredFor("hangup", 20, 20),
       { hangup: () => Promise.reject(failure) },
@@ -1820,7 +1808,7 @@ test("thenables read then exactly once, preserve receiver and settle like native
   let getterReads = 0;
   const getterError = new Error("getter_refused");
   const getterRecord = executeFault(
-    createFaultExecutionLedger(),
+    freshLedger(),
     runIdHash,
     triggeredFor("hangup", 20, 20),
     {
@@ -1842,7 +1830,7 @@ test("thenables read then exactly once, preserve receiver and settle like native
 test("queued dispatch rechecks recovery deadline and respects pre-dispatch sweep", async () => {
   for (const dispatchNow of [69, 70, 80, 85]) {
     const clock = mutableClock(69);
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const trigger = triggeredFor("hangup", 20, 69);
     const boundary = countingBoundary();
     const record = executeFaultWithClock(
@@ -1874,7 +1862,7 @@ test("registered but never dispatched expiry is dispatch failure, not an unknown
   for (const atMs of [70, 80, 85]) {
     for (const sweep of [false, true]) {
       const clock = mutableClock(69);
-      const ledger = createFaultExecutionLedger();
+      const ledger = freshLedger();
       const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 69)[0];
       let calls = 0;
       const record = executeFaultWithClock(
@@ -1917,7 +1905,7 @@ test("registered but never dispatched expiry is dispatch failure, not an unknown
     }
   }
   const clock = mutableClock(69);
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 69)[0];
   const gate = deferred();
   const record = executeFaultWithClock(
@@ -1942,7 +1930,7 @@ test("numeric clocks cannot claim asynchronous settlement timestamps", () => {
   assert.throws(
     () =>
       executeFaultWithClock(
-        createFaultExecutionLedger(),
+        freshLedger(),
         runIdHash,
         trigger,
         { hangup: countingBoundary() },
@@ -1970,7 +1958,7 @@ test("falsy rejection reasons never become successful settlements", async () => 
       },
     ],
   ]) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const clock = mutableClock(40);
     const trigger = scheduleFaults(hangupPlan, [hangupAccepted], 40)[0];
     let calls = 0;
@@ -2011,7 +1999,7 @@ test("falsy rejection reasons never become successful settlements", async () => 
   }
   for (const boundary of [() => Promise.resolve(undefined), () => null]) {
     const record = executeFaultWithClock(
-      createFaultExecutionLedger(),
+      freshLedger(),
       runIdHash,
       scheduleFaults(hangupPlan, [hangupAccepted], 40)[0],
       { hangup: boundary },
@@ -2021,7 +2009,7 @@ test("falsy rejection reasons never become successful settlements", async () => 
     assert.equal(record.status, "succeeded");
   }
   for (const path of ["sweep", "single", "settlement"]) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const clock = mutableClock(40);
     const gate = deferred();
     const record = executeFaultWithClock(
@@ -2066,7 +2054,7 @@ test("synchronous return records the time of return before another boundary move
     );
     const gate = deferred();
     const clock = mutableClock(40);
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const records = scheduled.map((trigger) =>
       executeFaultWithClock(
         ledger,
@@ -2104,7 +2092,7 @@ test("late outcomes preserve the deadline failure and stage across both deadline
   for (const deadlinePath of ["sweep", "single", "settlement"]) {
     for (const variant of ["succeeded", "failed", "cancelled"]) {
       const clock = mutableClock(40);
-      const ledger = createFaultExecutionLedger();
+      const ledger = freshLedger();
       const gate = deferred();
       let calls = 0;
       const trigger = triggeredFor("hangup", 20, 40);
@@ -2149,7 +2137,7 @@ test("late outcomes preserve the deadline failure and stage across both deadline
 test("deadline and boundary in the same turn cannot hide timeout; on-time late sweep stays clean", async () => {
   for (const when of [41, 80, 90]) {
     const clock = mutableClock(40);
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     const gate = deferred();
     const trigger = triggeredFor("hangup", 20, 40);
     const record = executeFaultWithClock(
@@ -2177,7 +2165,7 @@ test("synchronous boundary throws settle, remain bounded and never retry", async
     new Error("sync_problem"),
     new FaultExecutionCancelled("sync_cancel"),
   ]) {
-    const ledger = createFaultExecutionLedger();
+    const ledger = freshLedger();
     let calls = 0;
     const trigger = triggeredFor("hangup", 20, 40);
     const record = executeFaultWithClock(
@@ -2227,7 +2215,7 @@ test("nested handoff is pinned at registration for the boundary", async () => {
   const trigger = scheduleFaults(plan, [hangupAccepted], 40)[0];
   const seen = [];
   const record = executeFaultWithClock(
-    createFaultExecutionLedger(),
+    freshLedger(),
     runIdHash,
     trigger,
     {
@@ -2248,7 +2236,7 @@ test("nested handoff is pinned at registration for the boundary", async () => {
 });
 
 test("C06 lookup, cancellation and dispatch reject a spliced or incomplete schedule before touching the ledger", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary();
   const schedule = () => scheduleFaults(hangupPlan, [hangupAccepted], 20)[0];
   const original = schedule();
@@ -2333,7 +2321,7 @@ test("C06 lookup, cancellation and dispatch reject a spliced or incomplete sched
 });
 
 test("C06 interleaved tasks cancel and replay only their own scheduled tool call", async () => {
-  const ledger = createFaultExecutionLedger();
+  const ledger = freshLedger();
   const boundary = countingBoundary();
   const second = {
     turnId: "second",
@@ -2377,7 +2365,7 @@ test("C06 interleaved tasks cancel and replay only their own scheduled tool call
 // Model only the external boundary and independent store. Schedule again
 // on each restart, so the serialized claim cannot supply a trusted trigger.
 async function lostHangup() {
-  const store = isolatedStore();
+  const store = createOfflineFaultStore();
   const restart = () => createLedger(store, readback);
   const initial = restart();
   let injections = 0;
@@ -2430,7 +2418,9 @@ test("lost reply reconciles only through the original receipt and formal API-DB 
   const h = await lostHangup();
   const { receipt } = h.row;
   delete h.row.receipt;
-  assert.equal((await h.replay(h.initial)).reason, "receipt_pending");
+  const pending = await h.replay(h.initial);
+  assert.equal(pending.reason, "receipt_pending");
+  assert.equal(pending.dispatchedAtMs, 20);
   assert.equal((await h.replay()).status, "unknown");
   h.row.receipt = receipt;
   assert.equal(
@@ -2459,6 +2449,26 @@ test("lost reply reconciles only through the original receipt and formal API-DB 
   }
   assert.equal(h.calls(), 1);
   assert.equal(h.first.status, "unknown");
+});
+
+test("restart between boundary commit and local completion reads the receipt without an acknowledgement", async () => {
+  const h = await lostHangup();
+  delete h.row.completion;
+  const { receipt } = h.row;
+  delete h.row.receipt;
+  const ledger = createLedger(h.store, readback);
+  assert.equal((await h.replay(ledger)).reason, "receipt_pending");
+  h.row.receipt = receipt;
+  // The same ledger already saw this occurrence. It cannot switch even if
+  // the claim and the new receipt are replaced together.
+  const id = h.row.claimId;
+  h.row.claimId = h.row.receipt.claimId = "different";
+  assert.equal((await h.replay(ledger)).reason, "claim_mismatch");
+  h.row.claimId = h.row.receipt.claimId = id;
+  assert.equal((await h.replay(ledger)).ok, true);
+  assert.equal((await h.replay()).ok, true);
+  assert.equal(h.calls(), 1);
+  assert.equal(h.row.completion, undefined);
 });
 
 test("durable receipt rejects spliced authority, stale confirmation, wrong order and late evidence", async () => {
@@ -2499,6 +2509,7 @@ test("durable receipt rejects spliced authority, stale confirmation, wrong order
     lateFault: (row) => (row.receipt.observed.fault.atMs = 70),
     lateRecovery: (row) => (row.receipt.observed.recovery.atMs = 70),
     lateSettlement: (row) => (row.receipt.settledAtMs = 80),
+    lateCompletion: (row) => (row.completion.settledAtMs = 80),
     lateCleanup: (row) => (row.receipt.observed.cleanup.atMs = 80),
     mismatch: (row) => (row.completion.claimId = "other"),
     pending: (row) => (row.receipt.status = "pending"),
@@ -2521,7 +2532,7 @@ test("durable receipt rejects spliced authority, stale confirmation, wrong order
 });
 
 test("a durable claim pins the tool source while distinct runs and authorities remain independent", async () => {
-  const store = isolatedStore();
+  const store = createOfflineFaultStore();
   const calls = [];
   const send = (run, override) => {
     const [trigger] = scheduleFaults(
