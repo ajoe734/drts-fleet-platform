@@ -3324,3 +3324,94 @@ test("C04 and C03 require complete playback generation and decision binding", ()
     );
   }
 });
+
+test("F6/F10 terminal witness: stopped proposal is not accepted; rejected BYE does not hide tools", async () => {
+  const proposal = buildB01ConfirmEvents("A").find((e) => e.type === "proposal_presented");
+  for (const mode of ["same", "later"]) {
+    const d = createOfflineDriver("VA-B01", "A", {
+      verification: { tools: false, proposal: { proposalIdHash: "prop-b01" } },
+    });
+    d.ready();
+    d.audio(60, "wrong");
+    if (mode === "same") d.observer.event(proposal);
+    else d.event(proposal.type, 61, { ...proposal, atMs: 61 });
+    const r = await d.runPromise;
+    assert.equal(r.execution.reason, "unavailable_branch");
+    assert.equal(r.verification.proposal.passed, false, mode);
+    assert.ok(r.verification.proposal.reasons.includes(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK));
+  }
+  const valid = createOfflineDriver("VA-B01", "A", {
+    verification: { tools: false, proposal: { proposalIdHash: "prop-b01" } },
+  });
+  valid.ready();
+  valid.observer.event(proposal);
+  valid.audio(61, "wrong");
+  assert.equal((await valid.runPromise).verification.proposal.passed, true);
+
+  for (const complete of [false, true]) {
+    const d = createOfflineDriver("VA-B01", "A", {
+      verification: { tools: { strictToolCoverage: false } },
+    });
+    d.event("sip_bye", 0);
+    d.ready();
+    d.event("tool_call_started", 10, { toolCallIdHash: "extra", name: "unknown_tool" });
+    if (complete) d.event("tool_call_completed", 12, { toolCallIdHash: "extra", outcome: "succeeded" });
+    d.observer.end();
+    const r = await d.runPromise;
+    assert.equal(r.execution.state.calls.A.tools.extra.status, complete ? "completed" : "started");
+    assert.equal(r.verification.tools.passed, false);
+    assert.ok(r.verification.tools.reasons.includes(complete ? VERIFICATION_REASONS.UNEXPECTED_TOOL : VERIFICATION_REASONS.OPEN_TOOL_CALL));
+  }
+});
+
+test("runTimeline outcome source flags cannot be laundered through final state", () => {
+  const events = buildB01ConfirmEvents("A").map((e) =>
+    e.type === "tool_call_started" && e.toolCallIdHash === "t5"
+      ? { ...e, forcedByHarness: true }
+      : e,
+  );
+  for (const input of [undefined, events.slice(0, -1)]) {
+    const result = verifyScenarioRun({
+      caseId: "VA-B01", callIdHash: "A", executionResult: runTimeline(events), events: input,
+    });
+    assert.equal(result.passed, false);
+    assert.ok(result.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION));
+  }
+  const handoffEvents = [
+    ...readyEvents("A"),
+    { type: "handoff_requested", callIdHash: "A", atMs: 10, ...baseLease, callerChannelIdHash: "caller", deadlineMs: 200 },
+    { type: "agent_answered", callIdHash: "A", atMs: 40, attemptIdHash: "attempt-1", agentChannelIdHash: "agent" },
+    { type: "handoff_media_ack", callIdHash: "A", atMs: 80, attemptIdHash: "attempt-1", agentChannelIdHash: "agent", callerChannelIdHash: "caller", syntheticSuccess: true },
+  ];
+  for (const input of [undefined, handoffEvents.slice(0, -1)]) {
+    const result = verifyScenarioRun({
+      caseId: "VA-H08", callIdHash: "A", events: input,
+      executionResult: runTimeline(handoffEvents), tools: false,
+      handoff: { attemptIdHash: "attempt-1", callerChannelIdHash: "caller", expectedOutcome: "connected", strictNoRejections: true },
+    });
+    assert.equal(result.passed, false);
+    assert.ok(result.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_SUCCESS_INJECTION));
+    assert.notEqual(result.handoff.observedState, "connected");
+  }
+});
+
+test("C04 reject cannot return an operation for a no-effect response", () => {
+  const confirm = {
+    callIdHash: "c04-confirm", events: buildB01ConfirmEvents("c04-confirm"),
+    requireBookingTools: true, requireDispatchReadback: true,
+    sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+  };
+  const reject = {
+    callIdHash: "c04-reject", events: buildB01RejectEvents("c04-reject"),
+    requireBookingTools: true, requireDispatchReadback: true,
+    sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 },
+  };
+  assert.equal(verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject }).passed, true);
+  const forged = reject.events.map((event) =>
+    event.type === "tool_call_completed" && event.toolCallIdHash === "t5"
+      ? { ...event, operationIdHash: "op-b01-1" } : event,
+  );
+  const result = verifyC04StopPoints({ confirmCall: confirm, rejectCall: { ...reject, events: forged } });
+  assert.equal(result.passed, false);
+  assert.ok(result.rejectResult.reasons.includes(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT));
+});
