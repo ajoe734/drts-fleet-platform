@@ -80,14 +80,14 @@ type Versions = Pick<
   ReleasePins,
   "product_sha256" | "config_version" | "data_version"
 > &
-  Pick<
-    ReleasePins["scope"],
-    "product_ref" | "provider_profile_version" | "prompt_version"
-  >;
+  Pick<ReleasePins["scope"], "provider_profile_version" | "prompt_version">;
 
 // The manifest freezes the actual merge as F. Keep the reviewed PR head
 // separate even when both happen to have the same value.
 export type Freeze = Versions & {
+  // Default for manifests using an opaque product identifier. Named
+  // scenario scopes come from cases-86, not from a global version pin.
+  product_ref: string;
   pr_candidate_sha: string;
   merge_sha: string;
   manifest_ref: string;
@@ -104,6 +104,7 @@ type Deployment = {
 // The primary artifact is a unique case/level member. Shared attachments
 // (e.g. the cutover workflow manifest) stay on the evidence record.
 export type LevelReceipt = Versions & {
+  product_ref: string;
   case_id: string;
   level: Level;
   evidence_class: EvidenceClass;
@@ -132,9 +133,10 @@ export interface CoverageInput {
   frozen: Freeze | null;
   receipts: readonly (LevelReceipt | NonPass)[];
   store: ReadonlyMap<string, Uint8Array>;
-  // Independently verified deployment readbacks, keyed by the workflow run.
+  // Independent readbacks for each product scope of the workflow run.
   deployments?: readonly (Deployment &
     Omit<Versions, "product_sha256"> & {
+      product_ref: string;
       candidate_sha: string;
     })[];
   cutover?: ReleasePins;
@@ -196,13 +198,38 @@ const versionKeys = [
   "product_sha256",
   "config_version",
   "data_version",
-  "product_ref",
   "prompt_version",
   "provider_profile_version",
 ] as const satisfies readonly (keyof Versions)[];
 
 function sameVersions(actual: Versions, expected: Freeze) {
   return versionKeys.every((key) => actual[key] === expected[key]);
+}
+
+const namedScopes = new Set(
+  catalog.cases.map(
+    (spec) => spec.reproducible_inputs.session_setup.product_scope,
+  ),
+);
+
+function productScope(
+  spec: (typeof catalog.cases)[number],
+  frozen: Freeze | null,
+  record: Partial<EvidenceRecord> | undefined,
+  cutover: ReleasePins | undefined,
+) {
+  if (!frozen) return;
+  const expected = spec.reproducible_inputs.session_setup.product_scope;
+  if (expected === "declared_release_scope")
+    return cutover?.scope?.product_ref ?? frozen.product_ref;
+  // A manifest-wide opaque ref can be shared. A named scenario from a
+  // different case cannot serve as such an alias, even if repeated verbatim.
+  if (
+    !namedScopes.has(frozen.product_ref) &&
+    record?.scope?.product_ref === frozen.product_ref
+  )
+    return frozen.product_ref;
+  return expected;
 }
 
 function artifactHash(store: CoverageInput["store"], ref: string) {
@@ -348,19 +375,27 @@ function validArtifact(a: EvidenceArtifact, store: CoverageInput["store"]) {
 function recordSourceGaps(
   record: Partial<EvidenceRecord>,
   frozen: Freeze | null,
+  productRef: string | undefined,
 ) {
   const gaps: string[] = [];
+  const executed =
+    record.status === "passed" ||
+    record.status === "failed" ||
+    record.executed_at != null ||
+    record.observed_effects != null ||
+    !!record.artifacts?.length ||
+    !!record.evidence_levels?.length;
   const matches = (
     value: string | null | undefined,
     expected: string | undefined,
   ) =>
-    (record.status !== "passed" && value == null) ||
+    (!executed && value == null) ||
     (expected !== undefined && value === expected);
   if (!matches(record.candidate_sha, frozen?.merge_sha))
     gaps.push("candidate_sha");
   const scope = record.scope;
   if (
-    !matches(scope?.product_ref, frozen?.product_ref) ||
+    !matches(scope?.product_ref, productRef) ||
     !matches(scope?.tool_schema_version, catalog.tool_contract_version) ||
     !matches(
       scope?.provider_profile_version,
@@ -490,7 +525,8 @@ function checkDeployment(
   )
     return false;
   const matches = input.deployments?.filter(
-    (d) => d.run_id === deployment.run_id,
+    (d) =>
+      d.run_id === deployment.run_id && d.product_ref === receipt.product_ref,
   );
   const readback = matches?.length === 1 ? matches[0] : undefined;
   if (
@@ -529,25 +565,33 @@ function receiptSourceGaps(
   input: CoverageInput,
   r: LevelReceipt | NonPass,
   frozen: Freeze | null,
+  productRef: string | undefined,
 ) {
   const gaps: string[] = [];
-  const pass = r.status === "passed";
+  const executed =
+    r.status === "passed" ||
+    r.status === "failed" ||
+    r.execution === "measured" ||
+    r.run_id !== undefined ||
+    r.artifact !== undefined ||
+    r.audio !== undefined ||
+    r.deployment !== undefined;
   const matches = (value: string | undefined, expected: string | undefined) =>
-    (!pass && value === undefined) ||
+    (!executed && value === undefined) ||
     (expected !== undefined && value === expected);
   if (
     !matches(r.candidate_sha, frozen?.merge_sha) ||
     !matches(r.pr_candidate_sha, frozen?.pr_candidate_sha) ||
     !matches(r.checkout_sha, frozen?.merge_sha) ||
+    !matches(r.product_ref, productRef) ||
     !versionKeys.every((key) => matches(r[key], frozen?.[key])) ||
     // readEvents verifies each D4 event and workflow against this run.
     (r.level === "D4_pilot_cutover" &&
       !matches(r.run_id, input.cutover?.run_id)) ||
-    ((pass || r.run_id !== undefined) && !run(r.run_id ?? ""))
+    (executed && !run(r.run_id ?? ""))
   )
     gaps.push("source");
-  if ((pass || r.deployment !== undefined) && !checkDeployment(input, r))
-    gaps.push("deployment");
+  if (executed && !checkDeployment(input, r)) gaps.push("deployment");
   return gaps;
 }
 
@@ -691,9 +735,14 @@ export function reconcileReleaseCoverage(
   const cases = catalog.cases.map((spec) => {
     const { case_id, full_acceptance_owner: owner } = spec;
     const matches = rows.get(case_id) ?? [];
+    const productFor = (row?: Partial<EvidenceRecord>) =>
+      productScope(spec, frozen, row, input.cutover);
     const observations = matches.map((raw) => {
       const r = raw as Partial<EvidenceRecord>;
-      return { status: statusOf(r.status), gaps: recordSourceGaps(r, frozen) };
+      return {
+        status: statusOf(r.status),
+        gaps: recordSourceGaps(r, frozen, productFor(r)),
+      };
     });
     const statuses = observations.map((o) => o.status);
     const currentStatuses = observations
@@ -704,6 +753,7 @@ export function reconcileReleaseCoverage(
       ? recordErrors(row)
       : [matches.length ? "duplicate_record" : "missing_record"];
     const record = gaps.length ? undefined : (row as EvidenceRecord);
+    const productRef = productFor(record);
     gaps.push(...new Set(observations.flatMap((o) => o.gaps)));
     if (record) gaps.push(...recordGaps(spec, record, input.store));
     if (record?.artifacts.some((a) => conflicts.has(a.immutable_ref)))
@@ -727,7 +777,7 @@ export function reconcileReleaseCoverage(
       const reported = [...currentStatuses];
       let skipped = false;
       for (const entry of entries) {
-        const sourceGaps = receiptSourceGaps(input, entry, frozen);
+        const sourceGaps = receiptSourceGaps(input, entry, frozen, productRef);
         missing.push(...sourceGaps);
         const current = !sourceGaps.length;
         if (current) {
@@ -775,6 +825,14 @@ export function reconcileReleaseCoverage(
       }
       const verified = !missing.length;
       const unexecuted = skipped || reported.includes("not_run");
+      // An aggregate pass cannot overrule a measured negative. Conflicting
+      // peer submissions or different negative verdicts have no winner.
+      const negative = new Set(reported.filter((s) => s && s !== "passed"));
+      const conflict =
+        new Set(statuses).size > 1 ||
+        new Set(receiptStatuses).size > 1 ||
+        audioStatuses.size > 1 ||
+        negative.size > 1;
       return {
         id,
         level,
@@ -786,7 +844,9 @@ export function reconcileReleaseCoverage(
         gaps: [...new Set(missing)],
         status: verified
           ? "verified"
-          : (reported.find((s) => s && s !== "passed") ?? "unknown"),
+          : conflict
+            ? "unknown"
+            : ([...negative][0] ?? "unknown"),
         pr_candidate_sha: source?.pr_candidate_sha ?? null,
         checkout_sha: source?.checkout_sha ?? null,
         candidate_sha: source?.candidate_sha ?? null,
