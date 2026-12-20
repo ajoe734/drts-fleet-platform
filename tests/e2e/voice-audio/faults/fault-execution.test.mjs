@@ -108,9 +108,12 @@ function triggeredFor(kind, atMs, nowMs, planOverrides = {}) {
     }),
     eventId: `${kind}-${atMs}`,
     type: onEventFor[kind],
+    ...((onEventFor[kind] === "rtp_frame" ||
+      onEventFor[kind] === "assistant_audio_started") && {
+      channelIdHash: planOverrides.channelIdHash ?? "4".repeat(64),
+    }),
     ...(onEventFor[kind] === "rtp_frame" && {
       direction: planOverrides.direction ?? "caller",
-      channelIdHash: planOverrides.channelIdHash ?? "4".repeat(64),
     }),
     operationRef: "operation",
     atMs,
@@ -3693,3 +3696,309 @@ test("PR #4133 round-3 #1/#2/#3: assessExecutedRecovery enforces window isolatio
     }
   }
 });
+
+function buildConversationDispatchFixture(kind, dispatchAtMs = 45) {
+  const channelIdHash = "4".repeat(64);
+  const oldId = scope.playbackIdHash;
+  const oldGen = scope.playbackGeneration;
+  const newId = "9".repeat(64);
+  const newGen = oldGen + 1;
+  const [trigger] = scheduleFaults(
+    {
+      ...scope,
+      channelIdHash,
+      seed: `conv-exec-${kind}-${dispatchAtMs}`,
+      startedAtMs: 10,
+      triggerTimeoutMs: 20,
+      recoveryTimeoutMs: 120,
+      cleanupTimeoutMs: 20,
+      faults: [kind],
+      handoff: null,
+    },
+    [
+      {
+        ...scope,
+        type: "assistant_audio_started",
+        eventId: `conv-${kind}`,
+        channelIdHash,
+        atMs: 20,
+      },
+    ],
+    20,
+  );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const tone = (byte) => new Uint8Array(160).fill(byte);
+  const mk = (direction, ssrc, seqOffset, arrivalMs, payload, extra = {}) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash: scope.callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: (direction === "caller" ? 2000 : 1000) + seqOffset,
+    timestamp: (direction === "caller" ? 800000 : 500000) + seqOffset * 160,
+    arrivalMs,
+    payload,
+    ...extra,
+  });
+  const times = [0, 20, 40, 60, 80, 100];
+  const makeCapture = ({ faultEventMs = 60, recoverySpeechMs = 100 } = {}) => {
+    const callee = times.map((ms, idx) =>
+      mk(
+        "callee",
+        2222,
+        idx,
+        ms,
+        tone(
+          kind === "barge_in" && ms > faultEventMs ? 0xa0 + idx : 0x60 + idx,
+        ),
+        {
+          attribution: {
+            callIdHash: scope.callIdHash,
+            playbackIdHash:
+              kind === "barge_in" && ms > faultEventMs ? newId : oldId,
+            playbackGeneration:
+              kind === "barge_in" && ms > faultEventMs ? newGen : oldGen,
+          },
+        },
+      ),
+    );
+    const caller = times.map((ms, idx) => {
+      if (ms === faultEventMs) {
+        return mk("caller", 1111, idx, ms, tone(0x31), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: kind === "echo",
+          },
+        });
+      }
+      if (kind === "echo" && ms === recoverySpeechMs) {
+        return mk("caller", 1111, idx, ms, tone(0x35), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: false,
+          },
+        });
+      }
+      return mk("caller", 1111, idx, ms, silence(), {
+        speech: {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        },
+      });
+    });
+    return {
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      packets: [...caller, ...callee].sort(
+        (a, b) =>
+          a.arrivalMs - b.arrivalMs ||
+          (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+      ),
+    };
+  };
+  const makeObserved = (
+    capture,
+    {
+      faultAtMs = 65,
+      recoveryAtMs = 100,
+      cleanupAtMs = 110,
+      recoveryExtra = {},
+    } = {},
+  ) => {
+    const base = hangupObservations();
+    delete base.closed;
+    delete base.replay;
+    return {
+      ...base,
+      ...(capture !== undefined ? { mediaCapture: capture } : {}),
+      fault: {
+        callIdHash: scope.callIdHash,
+        sessionIdHash: scope.sessionIdHash,
+        generation: scope.generation,
+        atMs: faultAtMs,
+        triggerId: trigger.triggerId,
+        ...(kind === "barge_in"
+          ? { type: "barge_in", assistantPlaying: true, outputCleared: true }
+          : { type: "echo_observed", echoFiltered: true }),
+      },
+      recovery: {
+        ...base.recovery,
+        type: "audio_resumed",
+        triggerId: trigger.triggerId,
+        atMs: recoveryAtMs,
+        echoAssessment: "checked_non_echo",
+        receivedFrameCount: 2,
+        ...(kind === "barge_in"
+          ? { playbackIdHash: newId, playbackGeneration: newGen }
+          : {}),
+        booking: structuredClone(base.before.booking),
+        ...recoveryExtra,
+      },
+      cleanup: { ...base.cleanup, atMs: cleanupAtMs },
+    };
+  };
+  return { trigger, oldId, oldGen, newId, newGen, makeCapture, makeObserved };
+}
+
+for (const kind of ["barge_in", "echo"]) {
+  test(`assessExecutedRecovery enforces bidirectional capture and dispatchedAtMs lower bound for ${kind}`, async () => {
+    const fx = buildConversationDispatchFixture(kind, 45);
+    const ledger = freshLedger();
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      fx.trigger,
+      { [kind]: () => ++calls },
+      () => 45,
+    );
+    await record.promise;
+    assert.equal(record.status, "succeeded");
+    assert.equal(record.dispatchedAtMs, 45);
+    assert.equal(calls, 1);
+
+    const validCapture = fx.makeCapture({ faultEventMs: 60 });
+    const validObs = fx.makeObserved(validCapture);
+    const pass = assessExecutedRecovery(
+      record,
+      fx.trigger,
+      validObs,
+      120,
+      readback,
+    );
+    assert.equal(pass.ok, true);
+    assert.equal(pass.recoveryMs, 80);
+    assert.equal(pass.cleanup, "clean");
+    assert.deepEqual(
+      assessExecutedRecovery(record, fx.trigger, validObs, 120, readback),
+      pass,
+    );
+
+    // Self-reported only (no mediaCapture) fails at fault/OUTPUT_AUDIO
+    const noCap = assessExecutedRecovery(
+      record,
+      fx.trigger,
+      fx.makeObserved(undefined),
+      120,
+      readback,
+    );
+    assert.equal(noCap.ok, false);
+    assert.equal(noCap.firstFailedStage, "fault");
+    assert.equal(noCap.failureCategory, "OUTPUT_AUDIO");
+
+    // Plain RTP capture without speech observations fails at fault
+    const plainCap = structuredClone(validCapture);
+    for (const p of plainCap.packets) {
+      if (p.direction === "caller") delete p.speech;
+    }
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        fx.trigger,
+        fx.makeObserved(plainCap),
+        120,
+        readback,
+      ).firstFailedStage,
+      "fault",
+    );
+
+    // Pre-dispatch fault.atMs < dispatchedAtMs fails with fault_before_dispatch
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        fx.trigger,
+        fx.makeObserved(validCapture, { faultAtMs: 44 }),
+        120,
+        readback,
+      ).reason,
+      "fault_before_dispatch",
+    );
+
+    // Measured barge-in / echo before dispatchedAtMs fails with fault_before_dispatch
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        fx.trigger,
+        fx.makeObserved(fx.makeCapture({ faultEventMs: 40 }), {
+          faultAtMs: 65,
+        }),
+        120,
+        readback,
+      ).reason,
+      "fault_before_dispatch",
+    );
+
+    // Silent recovery fails at recovery while keeping cleanup clean
+    const silentCap = structuredClone(validCapture);
+    for (const p of silentCap.packets) {
+      if (p.direction === "callee" && p.arrivalMs > 65) p.payload.fill(0xff);
+    }
+    const silentRes = assessExecutedRecovery(
+      record,
+      fx.trigger,
+      fx.makeObserved(silentCap),
+      120,
+      readback,
+    );
+    assert.equal(silentRes.ok, false);
+    assert.equal(silentRes.firstFailedStage, "recovery");
+    assert.equal(silentRes.cleanup, "clean");
+
+    // Cross-call splice fails at fault
+    const crossCap = structuredClone(validCapture);
+    crossCap.packets[0].callIdHash = "9".repeat(64);
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        fx.trigger,
+        fx.makeObserved(crossCap),
+        120,
+        readback,
+      ).firstFailedStage,
+      "fault",
+    );
+
+    // Residual echo in recovery fails at recovery
+    const resEchoCap = structuredClone(validCapture);
+    const recCaller = resEchoCap.packets.find(
+      (p) => p.direction === "caller" && p.arrivalMs === 80,
+    );
+    recCaller.payload.fill(0x33);
+    recCaller.speech = {
+      speechCandidate: true,
+      echoChecked: true,
+      likelyEcho: true,
+    };
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        fx.trigger,
+        fx.makeObserved(resEchoCap),
+        120,
+        readback,
+      ).firstFailedStage,
+      "recovery",
+    );
+
+    // Expired recovery fails with recovery_timeout
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        fx.trigger,
+        fx.makeObserved(validCapture, { recoveryAtMs: 140, cleanupAtMs: 145 }),
+        150,
+        readback,
+      ).reason,
+      "recovery_timeout",
+    );
+    assert.equal(calls, 1);
+  });
+}

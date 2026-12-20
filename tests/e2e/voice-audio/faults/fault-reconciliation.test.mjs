@@ -3165,3 +3165,317 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
     }
   }
 });
+
+function buildRestartConversationHarness(kind, sentAtMs = 45) {
+  const scope = {
+    callIdHash: "a".repeat(64),
+    sessionIdHash: "b".repeat(64),
+    generation: 3,
+    operationRef: "operation",
+  };
+  const channelIdHash = "4".repeat(64);
+  const oldId = "3".repeat(64);
+  const oldGen = 7;
+  const newId = "9".repeat(64);
+  const newGen = 8;
+  const trigger = scheduleFaults(
+    {
+      ...scope,
+      channelIdHash,
+      seed: `restart-conv-${kind}-${sentAtMs}`,
+      startedAtMs: 10,
+      triggerTimeoutMs: 20,
+      recoveryTimeoutMs: 120,
+      cleanupTimeoutMs: 20,
+      faults: [kind],
+      handoff: null,
+    },
+    [
+      {
+        ...scope,
+        type: "assistant_audio_started",
+        eventId: `conv-${kind}`,
+        channelIdHash,
+        playbackIdHash: oldId,
+        playbackGeneration: oldGen,
+        atMs: 20,
+      },
+    ],
+    20,
+  )[0];
+  let atMs = sentAtMs;
+  const store = createOfflineFaultStore(() => atMs);
+  const calls = [];
+  const send = (inject) => {
+    const ledger = createFaultExecutionLedger(store);
+    const boundary = (snapshot, claim) => {
+      calls.push(claim);
+      return inject ? inject(snapshot, claim) : "ack";
+    };
+    return executeFault(
+      ledger,
+      "run",
+      trigger,
+      { [kind]: boundary },
+      () => atMs,
+    );
+  };
+  const booking = {
+    action: "create_owned_order",
+    intentId: "intent",
+    operationRef: trigger.operationRef,
+    confirmationId: "confirmation",
+    proposalVersion: 2,
+    draftVersion: 1,
+    receiptId: "receipt",
+    receiptVersion: 1,
+    orderId: "order",
+    orderVersion: 1,
+    dispatchWorkId: "dispatch",
+    qualificationSha256: "3".repeat(64),
+    requirementsSha256: "4".repeat(64),
+    callState: "awaiting_dispatch",
+    hangup: null,
+  };
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const tone = (byte) => new Uint8Array(160).fill(byte);
+  const mk = (direction, ssrc, seqOffset, arrivalMs, payload, extra = {}) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash: scope.callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: (direction === "caller" ? 2000 : 1000) + seqOffset,
+    timestamp: (direction === "caller" ? 800000 : 500000) + seqOffset * 160,
+    arrivalMs,
+    payload,
+    ...extra,
+  });
+  const times = [0, 20, 40, 60, 80, 100];
+  const makeCapture = ({ faultEventMs = 60, recoverySpeechMs = 100 } = {}) => {
+    const callee = times.map((ms, idx) =>
+      mk(
+        "callee",
+        2222,
+        idx,
+        ms,
+        tone(
+          kind === "barge_in" && ms > faultEventMs ? 0xa0 + idx : 0x60 + idx,
+        ),
+        {
+          attribution: {
+            callIdHash: scope.callIdHash,
+            playbackIdHash:
+              kind === "barge_in" && ms > faultEventMs ? newId : oldId,
+            playbackGeneration:
+              kind === "barge_in" && ms > faultEventMs ? newGen : oldGen,
+          },
+        },
+      ),
+    );
+    const caller = times.map((ms, idx) => {
+      if (ms === faultEventMs) {
+        return mk("caller", 1111, idx, ms, tone(0x31), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: kind === "echo",
+          },
+        });
+      }
+      if (kind === "echo" && ms === recoverySpeechMs) {
+        return mk("caller", 1111, idx, ms, tone(0x35), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: false,
+          },
+        });
+      }
+      return mk("caller", 1111, idx, ms, silence(), {
+        speech: {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        },
+      });
+    });
+    return {
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      packets: [...caller, ...callee].sort(
+        (a, b) =>
+          a.arrivalMs - b.arrivalMs ||
+          (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+      ),
+    };
+  };
+  const makeObserved = (
+    capture,
+    { faultAtMs = 65, recoveryAtMs = 100, cleanupAtMs = 110 } = {},
+  ) => ({
+    confirmation: {
+      ...scope,
+      confirmationId: booking.confirmationId,
+      proposalVersion: booking.proposalVersion,
+      decision: "confirm",
+      playbackGeneration: oldGen,
+      atMs: 13,
+      expiresMs: 19,
+    },
+    before: { ...scope, atMs: 20, playbackGeneration: oldGen, booking },
+    fault: {
+      ...scope,
+      atMs: faultAtMs,
+      triggerId: trigger.triggerId,
+      ...(kind === "barge_in"
+        ? { type: "barge_in", assistantPlaying: true, outputCleared: true }
+        : { type: "echo_observed", echoFiltered: true }),
+    },
+    recovery: {
+      ...scope,
+      type: "audio_resumed",
+      triggerId: trigger.triggerId,
+      atMs: recoveryAtMs,
+      echoAssessment: "checked_non_echo",
+      receivedFrameCount: 2,
+      ...(kind === "barge_in"
+        ? { playbackIdHash: newId, playbackGeneration: newGen }
+        : {}),
+      booking: structuredClone(booking),
+      commands: [
+        {
+          callIdHash: scope.callIdHash,
+          commandId: booking.receiptId,
+          intentId: booking.intentId,
+          action: booking.action,
+          status: "succeeded",
+          orderId: booking.orderId,
+          resultVersion: booking.receiptVersion,
+        },
+      ],
+      durableCommitCount: 1,
+      unexpectedWrites: 0,
+      handoff: null,
+    },
+    cleanup: {
+      callIdHash: scope.callIdHash,
+      atMs: cleanupAtMs,
+      openChannels: 0,
+      openBridges: 0,
+      openExternalMedia: 0,
+      openProviderSessions: 0,
+      orphanedFixtures: 0,
+      orphanedOffers: 0,
+      orphanedRecordings: 0,
+    },
+    ...(capture !== undefined ? { mediaCapture: capture } : {}),
+  });
+  return {
+    trigger,
+    store,
+    calls,
+    send,
+    booking,
+    makeCapture,
+    makeObserved,
+    advance: (now) => {
+      atMs = now;
+    },
+  };
+}
+
+for (const kind of ["barge_in", "echo"]) {
+  test(`restart reconciliation enforces bidirectional capture and sent dispatchedAtMs lower bound for ${kind}`, async () => {
+    const h = buildRestartConversationHarness(kind, 45);
+    const first = h.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = h.store.rows.get(first.key);
+    const setReceipt = (observed, nowMs = 120) => {
+      h.advance(nowMs);
+      row.receipt = {
+        status: "succeeded",
+        key: first.key,
+        claimId: row.claimId,
+        trigger: h.trigger,
+        dispatchedAtMs: 45,
+        settledAtMs: nowMs,
+        booking: h.booking,
+        observed,
+      };
+    };
+
+    const validCapture = h.makeCapture({ faultEventMs: 60 });
+
+    // Hand-filled receipt without mediaCapture stays unknown
+    setReceipt(h.makeObserved(undefined));
+    assert.equal((await h.send().promise).ok, false);
+
+    // Missing echo/speech observations stay unknown
+    const plainCapture = structuredClone(validCapture);
+    for (const p of plainCapture.packets) {
+      if (p.direction === "caller") delete p.speech;
+    }
+    setReceipt(h.makeObserved(plainCapture));
+    assert.equal((await h.send().promise).ok, false);
+
+    // Measured barge-in / echo before sent dispatchedAtMs stays unknown
+    setReceipt(
+      h.makeObserved(h.makeCapture({ faultEventMs: 40 }), { faultAtMs: 65 }),
+    );
+    assert.equal((await h.send().promise).ok, false);
+
+    // fault.atMs before sent dispatchedAtMs stays unknown
+    setReceipt(h.makeObserved(validCapture, { faultAtMs: 44 }));
+    assert.equal((await h.send().promise).ok, false);
+
+    // Silent recovery stays unknown
+    const silentCap = structuredClone(validCapture);
+    for (const p of silentCap.packets) {
+      if (p.direction === "callee" && p.arrivalMs > 65) p.payload.fill(0xff);
+    }
+    setReceipt(h.makeObserved(silentCap));
+    assert.equal((await h.send().promise).ok, false);
+
+    // Residual echo in recovery stays unknown
+    const echoCap = structuredClone(validCapture);
+    const recCaller = echoCap.packets.find(
+      (p) => p.direction === "caller" && p.arrivalMs === 80,
+    );
+    recCaller.payload.fill(0x33);
+    recCaller.speech = {
+      speechCandidate: true,
+      echoChecked: true,
+      likelyEcho: true,
+    };
+    setReceipt(h.makeObserved(echoCap));
+    assert.equal((await h.send().promise).ok, false);
+
+    // Cross-call splice stays unknown
+    const crossCap = structuredClone(validCapture);
+    crossCap.packets[0].callIdHash = "c".repeat(64);
+    setReceipt(h.makeObserved(crossCap));
+    assert.equal((await h.send().promise).ok, false);
+
+    // Expired recovery stays unknown
+    setReceipt(
+      h.makeObserved(validCapture, { recoveryAtMs: 140, cleanupAtMs: 145 }),
+      150,
+    );
+    assert.equal((await h.send().promise).ok, false);
+
+    // Valid bidirectional capture succeeds after restart without redispatch
+    setReceipt(h.makeObserved(validCapture), 120);
+    const reconciled = await h.send().promise;
+    assert.equal(reconciled.ok, true);
+    assert.equal(reconciled.status, "succeeded");
+    assert.equal(h.calls.length, 1);
+  });
+}

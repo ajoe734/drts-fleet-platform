@@ -299,9 +299,11 @@ test("seed fixes media positions and same-time priority across all nine faults",
   ].map((type, index) => ({
     ...accepted,
     type,
+    ...((type === "rtp_frame" || type === "assistant_audio_started") && {
+      channelIdHash: "4".repeat(64),
+    }),
     ...(type === "rtp_frame" && {
       direction: "caller",
-      channelIdHash: "4".repeat(64),
     }),
     atMs: 10 + index,
     eventId: String(index),
@@ -779,6 +781,143 @@ function rtpCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
   };
 }
 
+function conversationCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
+  const oldId = scope.playbackIdHash;
+  const oldGen = scope.playbackGeneration;
+  const newId = "9".repeat(64);
+  const newGen = oldGen + 1;
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const tone = (byte) => new Uint8Array(160).fill(byte);
+  const mk = (direction, ssrc, seqOffset, arrivalMs, payload, extra = {}) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash: scope.callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: (direction === "caller" ? 2000 : 1000) + seqOffset,
+    timestamp: (direction === "caller" ? 800000 : 500000) + seqOffset * 160,
+    arrivalMs,
+    payload,
+    ...extra,
+  });
+  const times = [0, 20, 40, 60];
+  let callee;
+  let caller;
+  if (kind === "barge_in") {
+    callee = times.map((ms, idx) =>
+      mk("callee", 2222, idx, ms, tone(ms >= 40 ? 0xa5 + idx : 0x60 + idx), {
+        attribution: {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: ms >= 40 ? newId : oldId,
+          playbackGeneration: ms >= 40 ? newGen : oldGen,
+        },
+      }),
+    );
+    caller = times.map((ms, idx) =>
+      mk("caller", 1111, idx, ms, ms === 20 ? tone(0x30) : silence(), {
+        speech:
+          ms === 20
+            ? { speechCandidate: true, echoChecked: true, likelyEcho: false }
+            : { speechCandidate: false, echoChecked: false, likelyEcho: false },
+      }),
+    );
+  } else {
+    callee = times.map((ms, idx) =>
+      mk("callee", 2222, idx, ms, tone(0x60 + idx), {
+        attribution: {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: oldId,
+          playbackGeneration: oldGen,
+        },
+      }),
+    );
+    caller = times.map((ms, idx) => {
+      if (ms === 20) {
+        return mk("caller", 1111, idx, ms, tone(0x61), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          },
+        });
+      }
+      if (ms === 40) {
+        return mk("caller", 1111, idx, ms, tone(0x32), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: false,
+          },
+        });
+      }
+      return mk("caller", 1111, idx, ms, silence(), {
+        speech: {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        },
+      });
+    });
+  }
+  const packets = [...caller, ...callee].sort(
+    (a, b) =>
+      a.arrivalMs - b.arrivalMs ||
+      (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+  );
+  return {
+    capture: {
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      packets,
+    },
+    newId,
+    newGen,
+  };
+}
+
+test("scheduleFaults rejects assistant_audio_started missing channel, playback ID, or positive generation", () => {
+  const baseEvent = {
+    ...accepted,
+    type: "assistant_audio_started",
+    channelIdHash: "4".repeat(64),
+  };
+  const convPlan = {
+    ...plan,
+    faults: ["barge_in", "echo"],
+    channelIdHash: "4".repeat(64),
+  };
+  assert.equal(
+    scheduleFaults(convPlan, [baseEvent], 20).every(
+      (item) =>
+        item.status === "triggered" &&
+        item.channelIdHash === "4".repeat(64) &&
+        item.playbackIdHash === scope.playbackIdHash &&
+        item.playbackGeneration === scope.playbackGeneration,
+    ),
+    true,
+  );
+  for (const override of [
+    { channelIdHash: undefined },
+    { channelIdHash: "5".repeat(64) },
+    { playbackIdHash: undefined },
+    { playbackIdHash: "bad" },
+    { playbackGeneration: 0 },
+    { playbackGeneration: -1 },
+    { playbackGeneration: undefined },
+  ]) {
+    const res = scheduleFaults(convPlan, [{ ...baseEvent, ...override }], 30);
+    assert.equal(
+      res.every((item) => item.status === "timeout"),
+      true,
+    );
+  }
+});
+
 for (const [kind, on, fault] of [
   [
     "barge_in",
@@ -789,25 +928,106 @@ for (const [kind, on, fault] of [
 ]) {
   test(
     kind +
-      " requires its own observed fault and non-echo audio received afterwards",
+      " requires verified bidirectional media capture and rejects self-reported substitutes, splices, pre-dispatch, and expiry",
     () => {
-      const { data, check } = activeCall(kind, on, fault, {
-        type: "audio_resumed",
-        receivedFrameCount: 4,
-        echoAssessment: "checked_non_echo",
+      const { capture, newId, newGen } = conversationCaptureForPolicy(kind);
+      const { data, check } = activeCall(
+        kind,
+        on,
+        fault,
+        {
+          type: "audio_resumed",
+          receivedFrameCount: 2,
+          echoAssessment: "checked_non_echo",
+          ...(kind === "barge_in"
+            ? { playbackIdHash: newId, playbackGeneration: newGen }
+            : {}),
+        },
+        { channelIdHash: "4".repeat(64) },
+      );
+      data.mediaCapture = capture;
+      data.fault.atMs = 25;
+      data.recovery.atMs = 65;
+      const original = structuredClone(data);
+      const passed = check();
+      assert.equal(passed.ok, true);
+      assert.equal(passed.lastSuccessfulStage, "cleanup");
+      assert.equal(passed.recoveryMs, 45);
+      assert.equal(passed.cleanup, "clean");
+      // Replay determinism and non-mutation
+      assert.deepEqual(check(), passed);
+      assert.deepEqual(data, original);
+
+      // Removing mediaCapture (old self-reported positive case) now fails at fault/OUTPUT_AUDIO
+      delete data.mediaCapture;
+      const selfReported = check();
+      assert.equal(selfReported.ok, false);
+      assert.equal(selfReported.firstFailedStage, "fault");
+      assert.equal(selfReported.failureCategory, "OUTPUT_AUDIO");
+      assert.equal(selfReported.reason, "invalid_fault");
+      assert.equal(selfReported.recoveryMs, null);
+      assert.equal(selfReported.cleanup, "clean");
+
+      // Pre-dispatch options.dispatchedAtMs rejects measured fault before dispatch and preserves cleanup
+      data.mediaCapture = capture;
+      data.cleanup.openChannels = 1;
+      const [trigger] = scheduleFaults(
+        { ...plan, faults: [kind], channelIdHash: "4".repeat(64) },
+        [
+          {
+            ...accepted,
+            type: on,
+            channelIdHash: "4".repeat(64),
+          },
+        ],
+        72,
+      );
+      const preDispatch = assessRecovery(trigger, data, 72, readback, {
+        dispatchedAtMs: 22,
       });
-      assert.equal(check().ok, true);
+      assert.equal(preDispatch.ok, false);
+      assert.equal(preDispatch.firstFailedStage, "fault");
+      assert.equal(preDispatch.reason, "fault_before_dispatch");
+      assert.equal(preDispatch.cleanup, "leaked");
+      data.cleanup.openChannels = 0;
+
+      // Cross-call / cross-generation splice fails at fault
+      const crossCallCap = structuredClone(capture);
+      crossCallCap.packets[0].callIdHash = "c".repeat(64);
+      data.mediaCapture = crossCallCap;
+      assert.equal(check().firstFailedStage, "fault");
+
+      const crossGenCap = structuredClone(capture);
+      crossGenCap.packets[0].generation = scope.generation + 1;
+      data.mediaCapture = crossGenCap;
+      assert.equal(check().firstFailedStage, "fault");
+
+      // Silence-filled recovery claiming receivedFrameCount fails at recovery
+      data.mediaCapture = capture;
       data.recovery.echoAssessment = "echo";
       assert.equal(check().firstFailedStage, "recovery");
       data.recovery.echoAssessment = "checked_non_echo";
       data.recovery.receivedFrameCount = 0;
       data.recovery.filledFrameCount = 5;
       assert.equal(check().firstFailedStage, "recovery");
+      data.recovery.receivedFrameCount = 2;
+      delete data.recovery.filledFrameCount;
+
+      // Contradictory fault fields fail at fault
       for (const key of Object.keys(fault)) {
         data.fault[key] = 0;
         assert.equal(check().firstFailedStage, "fault");
         data.fault[key] = fault[key];
       }
+
+      // Expired recovery fails with recovery_timeout while preserving cleanup
+      data.recovery.atMs = 70;
+      data.cleanup.atMs = 71;
+      const expired = check();
+      assert.equal(expired.ok, false);
+      assert.equal(expired.firstFailedStage, "recovery");
+      assert.equal(expired.reason, "recovery_timeout");
+      assert.equal(expired.cleanup, "clean");
     },
   );
 }

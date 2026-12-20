@@ -10,6 +10,10 @@ import {
   validAuthority,
 } from "./fault-authority.mjs";
 import {
+  assessConversationFaultMedia,
+  isConversationMediaFault,
+} from "./fault-conversation-media.mjs";
+import {
   assessRtpFaultMedia,
   isRtpDigest,
   isRtpDirection,
@@ -187,6 +191,13 @@ export function scheduleFaults(plan, events, nowMs) {
       )
         continue;
     }
+    if (event.type === "assistant_audio_started") {
+      if (!isRtpDigest(event.channelIdHash)) continue;
+      if (!isRtpDigest(event.playbackIdHash)) continue;
+      if (!positive(event.playbackGeneration)) continue;
+      if (channelIdHash !== undefined && event.channelIdHash !== channelIdHash)
+        continue;
+    }
     if (!candidates.has(event.type)) candidates.set(event.type, []);
     candidates.get(event.type).push(event);
   }
@@ -225,6 +236,11 @@ export function scheduleFaults(plan, events, nowMs) {
           ...(event?.sequenceNumber !== undefined && {
             sequenceNumber: event.sequenceNumber,
           }),
+        }),
+        ...(isConversationMediaFault(kind) && {
+          channelIdHash: event?.channelIdHash ?? channelIdHash ?? null,
+          playbackIdHash: event?.playbackIdHash ?? null,
+          playbackGeneration: event?.playbackGeneration ?? null,
         }),
         kind,
         on,
@@ -436,8 +452,6 @@ function acknowledged(expected, actual, byMs) {
 
 function observedFault(kind, fault) {
   switch (kind) {
-    case "barge_in":
-      return fault.assistantPlaying === true && fault.outputCleared === true;
     case "worker_restart":
       return id(fault.workerIdHash);
     default:
@@ -446,11 +460,6 @@ function observedFault(kind, fault) {
 }
 
 function observedRecovery(trigger, fault, recovery, booking) {
-  if (recovery.type === "audio_resumed")
-    return (
-      positive(recovery.receivedFrameCount) &&
-      recovery.echoAssessment === "checked_non_echo"
-    );
   if (!authorizedRecovery(trigger, fault, recovery, booking)) return false;
   return (
     trigger.kind !== "worker_restart" ||
@@ -546,6 +555,7 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
       return fail("fault", "fault_before_dispatch");
   }
   let rtpMedia = null;
+  let conversationMedia = null;
   if (isRtpFault(trigger.kind)) {
     rtpMedia = assessRtpFaultMedia({
       trigger,
@@ -561,6 +571,24 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
       return fail(
         "fault",
         rtpMedia.reason === "fault_before_dispatch"
+          ? "fault_before_dispatch"
+          : "invalid_fault",
+      );
+  } else if (isConversationMediaFault(trigger.kind)) {
+    conversationMedia = assessConversationFaultMedia({
+      trigger,
+      fault,
+      recovery,
+      capture: mediaCapture,
+      nowMs,
+      ...(options?.dispatchedAtMs !== undefined && {
+        dispatchedAtMs: options.dispatchedAtMs,
+      }),
+    });
+    if (!conversationMedia.faultVerified)
+      return fail(
+        "fault",
+        conversationMedia.reason === "fault_before_dispatch"
           ? "fault_before_dispatch"
           : "invalid_fault",
       );
@@ -585,6 +613,9 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
     return fail("recovery", "recovery_timeout");
   if (isRtpFault(trigger.kind)) {
     if (!rtpMedia?.recoveryVerified)
+      return fail("recovery", "missing_recovery_proof");
+  } else if (isConversationMediaFault(trigger.kind)) {
+    if (!conversationMedia?.recoveryVerified)
       return fail("recovery", "missing_recovery_proof");
   } else if (!observedRecovery(trigger, fault, recovery, before.booking)) {
     return fail("recovery", "missing_recovery_proof");
