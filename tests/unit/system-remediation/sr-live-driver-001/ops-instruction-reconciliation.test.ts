@@ -223,7 +223,7 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
             meta,
           },
           {
-            obj: { task_id: actionReceipt.resourceId, status: "on_trip" },
+            obj: { task_id: actionReceipt.resourceId, status: "proof_pending" },
             meta: { request_id: "REQ-02", timestamp: "2026-12-13T10:13:02.5Z" },
           },
         ];
@@ -238,6 +238,74 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
             ),
           ).toBe("INVALID_TASK_STATUS_TRANSITION");
         }
+      });
+    });
+
+    describe("retained instruction version", () => {
+      const { observedAt: timestamp, value } = row.ops_detail.instruction;
+      const meta = { requestId: "REQ-READ", timestamp };
+      const enabled = value.availableActions[0]!;
+      it.each([
+        [
+          { expires_at: row.ops_detail.screen.submittedAt },
+          "INVALID_OPS_TIMELINE",
+        ],
+        [
+          { effective_at: "2026-12-13T10:13:01.000001Z" },
+          "INVALID_OPS_TIMELINE",
+        ],
+        [{ available_actions: [] }, "OPS_ACTION_NOT_ENABLED"],
+        [
+          { availableActions: [{ ...enabled, requires_reason: true }] },
+          "OPS_ACTION_NOT_ENABLED",
+        ],
+        [
+          { availableActions: [{ ...enabled, risk_level: "high" }] },
+          "OPS_ACTION_NOT_ENABLED",
+        ],
+        [
+          { instruction_id: "inst:task:OTHER:proof_required" },
+          "OPS_RESOURCE_MISMATCH",
+        ],
+        [{ taskId: "OTHER" }, "OPS_RESOURCE_MISMATCH"],
+      ] as const)("checks conflicting fields %j", (fields, expected) => {
+        expect(check({ ...value, ...fields }, meta)).toBe(expected);
+      });
+      it("matches equivalent UTC instants even without query metadata", () => {
+        expect(
+          check(
+            {
+              ...value,
+              effectiveAt: "2026-12-13T10:12:59.000000Z",
+              availableActions: [],
+            },
+            null,
+          ),
+        ).toBe("OPS_ACTION_NOT_ENABLED");
+      });
+      it("keeps another instruction for the same task separate", () => {
+        expect(
+          check(
+            {
+              ...value,
+              instructionId: "inst:task:TASK-01:contact_ops",
+              kind: "contact_ops",
+              availableActions: [],
+            },
+            meta,
+          ),
+        ).toBeNull();
+      });
+      it("checks the task descriptor at display only", () => {
+        const item = {
+          taskId: value.taskId,
+          localStatus: "proof_pending",
+          availableActions: [{ ...enabled, enabled: false }],
+        };
+        expect(check(item, meta)).toBe("OPS_ACTION_NOT_ENABLED");
+        expect(
+          check(item, { ...meta, timestamp: "2026-12-13T10:13:00Z" }),
+        ).toBeNull();
       });
     });
 
