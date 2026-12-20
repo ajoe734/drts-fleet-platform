@@ -368,6 +368,82 @@ const latePlayback = { generations: [1, 1, 1, 1, 2], deadline: 20 };
 
 for (const claimed of [false, true]) {
   const mode = claimed ? "claimed" : "derived";
+  for (const change of ["reference getters", "in-place replacement"]) {
+    test(`${mode} cutoff stays with the passing WAV and trace despite ${change}`, () => {
+      // Same silence count and cutoff, but only the first recording has
+      // silence in the old frame that extends beyond the deadline.
+      const passing = fixture({ ...latePlayback, silentIndex: 3 });
+      const failing = fixture({ ...latePlayback, silentIndex: 1 });
+      const other = buildTrackEvidence({
+        ...failing,
+        interruptSelector: undefined,
+      });
+      if (claimed) {
+        passing.media.bargeInCutoffMs = 40;
+        failing.media.bargeInCutoffMs = 40;
+      }
+      const expected = buildTrackEvidence(passing);
+      assert.equal(expected.bargeInCutoffMs, 40);
+      assert.equal(expected.assistant.silencePpm, other.assistant.silencePpm);
+      assert.notDeepEqual(expected.assistant.wav, other.assistant.wav);
+      assert.throws(() => buildTrackEvidence(failing), {
+        code: "interrupt_cutoff_fail",
+        reasons: ["residual_audible_playback_after_cutoff_deadline"],
+        bargeInCutoffMs: 40,
+      });
+
+      const { assistant } = passing.media;
+      const { wav, trace } = assistant;
+      if (change === "reference getters") {
+        let wavReads = 0;
+        let traceReads = 0;
+        Object.defineProperties(assistant, {
+          wav: { get: () => (++wavReads <= 3 ? wav : other.assistant.wav) },
+          trace: {
+            get: () => (++traceReads <= 2 ? trace : other.assistant.trace),
+          },
+        });
+      } else {
+        Object.defineProperty(passing.interruptSelector, "profile", {
+          get() {
+            Object.assign(wav, other.assistant.wav);
+            Object.assign(trace, other.assistant.trace);
+            return { payloadType: 0 };
+          },
+        });
+      }
+      assert.deepEqual(buildTrackEvidence(passing), expected);
+    });
+  }
+
+  for (const key of ["callerCaptureStartedMs", "endedMs"]) {
+    test(`${mode} cutoff cannot gain 20 ms by rereading ${key}`, () => {
+      const input = fixture({
+        ...latePlayback,
+        silentIndex: 3,
+        callerCaptureStartedMs: 880,
+      });
+      if (claimed) input.media.bargeInCutoffMs = 40;
+      const reject = () =>
+        assert.throws(() => buildTrackEvidence(input), {
+          code: "interrupt_window_exceeds_sip_window",
+        });
+      reject();
+      let reads = 0;
+      if (key === "endedMs") {
+        Object.defineProperty(input.sip, key, {
+          get: () => (++reads > 2 && reads <= 7 ? 920 : 900),
+        });
+      } else {
+        Object.defineProperty(input.media, key, {
+          get: () => (++reads <= 2 ? 880 : 860),
+        });
+      }
+      reject();
+      assert.equal(reads, 1);
+    });
+  }
+
   test(`${mode} cutoff accepts real trailing silence in both byte views`, () => {
     const input = fixture({ ...latePlayback, silentIndex: 3 });
     if (claimed) input.media.bargeInCutoffMs = 40;
@@ -416,6 +492,33 @@ for (const claimed of [false, true]) {
       if (change === "payload getter") assert.equal(reads, 1);
     });
   }
+}
+
+for (const interrupt of [false, true]) {
+  test(`correlation, lifecycle and media fields are sampled once ${interrupt ? "with" : "without"} interruption`, () => {
+    const input = fixture();
+    if (!interrupt) delete input.interruptSelector;
+    const expected = buildTrackEvidence(input);
+    const rereads = [];
+    function watch(record, path) {
+      for (const [field, value] of Object.entries(record)) {
+        const name = `${path}.${field}`;
+        if (typeof value === "object") watch(value, name);
+        let reads = 0;
+        Object.defineProperty(record, field, {
+          get() {
+            if (++reads > 1) rereads.push(name);
+            return value;
+          },
+        });
+      }
+    }
+    for (const name of ["correlation", "sip", "ari", "rtp", "media"]) {
+      watch(input[name], name);
+    }
+    assert.deepEqual(buildTrackEvidence(input), expected);
+    assert.deepEqual(rereads, []);
+  });
 }
 
 test("arrival, speech and playback tags retain their first observed values", () => {
