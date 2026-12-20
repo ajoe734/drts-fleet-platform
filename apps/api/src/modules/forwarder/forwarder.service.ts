@@ -56,11 +56,16 @@ import {
   type ForwarderAdapterInterface,
 } from "./forwarder-adapter.interface";
 import {
+  blocksOwnedAcceptance,
   ForwardedOrderWriteConflictError,
   ForwarderRepository,
   resolveEffectiveForwardedOfferEpoch,
   type PersistForwarderChanges,
 } from "./forwarder.repository";
+import {
+  lockAndCheckOwnedTrip,
+  lockDriverAcceptance,
+} from "../driver-settings/driver-acceptance-lock";
 import { GRAB_TAIWAN_PLATFORM_CODE } from "./grab-taiwan.adapter";
 import { FORWARDER_SANDBOX_PLATFORM_CODE } from "./sandbox.fixtures";
 
@@ -215,6 +220,35 @@ export class ForwarderService implements OnModuleInit {
       getDriverPlatformPresenceSnapshotSync?: ForwarderPlatformPresenceSyncSnapshotProvider;
     },
   ) {}
+
+  private ownedTripReader?: Pick<OwnedMobilityService, "hasOccupiedOwnedTask">;
+
+  registerOwnedTripReader(
+    reader: Pick<OwnedMobilityService, "hasOccupiedOwnedTask">,
+  ) {
+    this.ownedTripReader = reader;
+  }
+
+  hasForwardedAcceptance(driverId: string) {
+    return this.forwardedOrders.some((order) =>
+      blocksOwnedAcceptance(order, driverId),
+    );
+  }
+
+  private assertNoOwnedTrip(
+    driverId: string,
+    occupied: boolean = (
+      this.ownedMobilityService ?? this.ownedTripReader
+    )?.hasOccupiedOwnedTask?.(driverId) ?? false,
+  ) {
+    if (occupied)
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "DRIVER_ALREADY_ACCEPTED",
+        "Driver already accepted an owned trip.",
+        { driverId },
+      );
+  }
 
   registerPlatformPresenceProvider(
     provider: ForwarderPlatformPresenceProvider,
@@ -3582,6 +3616,10 @@ export class ForwarderService implements OnModuleInit {
               "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
               [command.driverId],
             );
+            this.assertNoOwnedTrip(
+              command.driverId,
+              await lockAndCheckOwnedTrip(executor, command.driverId),
+            );
             await this.getDriverPlatformPresence(
               command.driverId,
               forwardedOrder.platformCode,
@@ -3809,6 +3847,7 @@ export class ForwarderService implements OnModuleInit {
               finalOrderState = mergedBeforeChecks;
               noAdapterFound = true;
             } else {
+              this.assertNoOwnedTrip(command.driverId);
               const dispatchedOrder =
                 await this.forwarderRepository.markAcceptRelayDispatched({
                   mirrorOrderId: orderId,
@@ -3910,6 +3949,7 @@ export class ForwarderService implements OnModuleInit {
           if (!this.findAdapter(latest.platformCode)) {
             return { kind: "noAdapter" as const, order: latest };
           }
+          this.assertNoOwnedTrip(command.driverId);
           const draft = this.cloneOrder(latest);
           const dispatchedAt = new Date().toISOString();
           draft.acceptRelayClaims = {
@@ -4117,6 +4157,8 @@ export class ForwarderService implements OnModuleInit {
             };
           }
 
+          if (!this.isRepositoryReadbackEnabled())
+            this.assertNoOwnedTrip(command.driverId);
           const draft = this.cloneOrder(current);
           if (!shouldRecordCompetingAcceptPendingAudit) {
             draft.status = "accept_pending";
@@ -4413,6 +4455,53 @@ export class ForwarderService implements OnModuleInit {
     });
   }
 
+  private nativeOrderDrivers(order: ForwardedOrderRecord) {
+    const drivers = new Set<string>();
+    if (order.acceptedDriverId) drivers.add(order.acceptedDriverId);
+    // A provisional claim can become dispatched while we wait for its
+    // driver's lock. Include both claim formats, but never trust a webhook
+    // payload on its own to select a driver.
+    for (const claim of [
+      order.acceptRelayClaim,
+      ...Object.values(order.acceptRelayClaims ?? {}),
+    ]) {
+      if (claim?.driverId) drivers.add(claim.driverId);
+    }
+    return drivers;
+  }
+
+  private async lockNativeOrder(
+    canonical: ForwardedOrderRecord,
+    executor: Pick<DatabaseService, "query">,
+  ) {
+    // Match pre-send and ACK lock order. The upsert may only re-enter a
+    // driver lock we already own once the mirror is locked.
+    const locked = this.nativeOrderDrivers(canonical);
+    for (const driverId of [...locked].sort()) {
+      await lockDriverAcceptance(executor, driverId);
+    }
+    const row = await this.forwarderRepository!.findOrderByMirrorId(
+      canonical.mirrorOrderId,
+      executor,
+      true,
+    );
+    if (!row) return canonical;
+    const current = this.mergePersistedOrderState(
+      this.cloneOrder(canonical),
+      row,
+    );
+    for (const driverId of this.nativeOrderDrivers(current)) {
+      if (!locked.has(driverId)) {
+        // Throw to roll back the transaction (or ambient savepoint), then
+        // retry from readback before any draft, audit or health write.
+        throw new ForwardedOrderWriteConflictError(
+          "Forwarded order driver changed before the mirror was locked",
+        );
+      }
+    }
+    return current;
+  }
+
   async syncNativeStatus(
     orderId: string,
     command: SyncForwardedOrderStatusCommand,
@@ -4594,18 +4683,10 @@ export class ForwarderService implements OnModuleInit {
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
               async (executor) => {
-                const txRow =
-                  await this.forwarderRepository!.findOrderByMirrorId(
-                    orderId,
-                    executor,
-                    true,
-                  );
-                const effectiveCanonical = txRow
-                  ? this.mergePersistedOrderState(
-                      this.cloneOrder(canonical),
-                      txRow,
-                    )
-                  : canonical;
+                const effectiveCanonical = await this.lockNativeOrder(
+                  canonical,
+                  executor,
+                );
                 const built = buildSyncDraft(effectiveCanonical);
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
                 txDraft = built.draft;
@@ -4635,6 +4716,7 @@ export class ForwarderService implements OnModuleInit {
               error instanceof ForwardedOrderWriteConflictError &&
               attempt < 3
             ) {
+              if (!txPersistAttempted) continue;
               const progressed = await this.readLatestConflictingOrder(
                 orderId,
                 canonical,
@@ -4913,18 +4995,10 @@ export class ForwarderService implements OnModuleInit {
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
               async (executor) => {
-                const txRow =
-                  await this.forwarderRepository!.findOrderByMirrorId(
-                    orderId,
-                    executor,
-                    true,
-                  );
-                const effectiveCanonical = txRow
-                  ? this.mergePersistedOrderState(
-                      this.cloneOrder(canonical),
-                      txRow,
-                    )
-                  : canonical;
+                const effectiveCanonical = await this.lockNativeOrder(
+                  canonical,
+                  executor,
+                );
                 const built = buildReconciliationDraft(effectiveCanonical);
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
                 txDraft = built.draft;
@@ -4954,6 +5028,7 @@ export class ForwarderService implements OnModuleInit {
               error instanceof ForwardedOrderWriteConflictError &&
               attempt < 3
             ) {
+              if (!txPersistAttempted) continue;
               const progressed = await this.readLatestConflictingOrder(
                 orderId,
                 canonical,
