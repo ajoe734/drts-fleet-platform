@@ -10,6 +10,7 @@ import { DriverSettingsController } from "../../src/modules/driver-settings/driv
 import { DriverSettingsRepository } from "../../src/modules/driver-settings/driver-settings.repository";
 import type { DatabaseService } from "../../src/common/db";
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
+import { ForwarderRepository } from "../../src/modules/forwarder/forwarder.repository";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
 import { SandboxAdapter } from "../../src/modules/forwarder/sandbox.adapter";
 import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
@@ -998,6 +999,82 @@ describe("cancellation while matching", () => {
           .listAuditLogs()
           .filter((log) => log.actionName === "auto_accept_task"),
       ).toEqual([]);
+    },
+  );
+});
+
+describe("native forwarder lock order", () => {
+  it.each(["sync", "reconciliation"] as const)(
+    "restarts %s before writing for a driver revealed by the locked mirror",
+    async (operation) => {
+      const { forwarder, registry, audit, adapter } = await fixture();
+      const { mirrorOrderId } = await forwarder.ingestExternalOrder({
+        platformCode: adapter.platformCode,
+        externalOrderId: "native-lock-order",
+        payload: { serviceBucket: "standard_taxi" },
+      });
+      const order = await forwarder.engageManualFallback(mirrorOrderId, {
+        reason: "awaiting platform confirmation",
+      });
+      const peer = "drv-demo-004";
+      const stale = { ...order, acceptedDriverId: peer };
+      const current = {
+        ...order,
+        acceptedDriverId: driverId,
+        updatedAt: new Date(Date.parse(order.updatedAt) + 1).toISOString(),
+      };
+
+      // Only the DB boundary is simulated. A peer changes the driver between
+      // readback and FOR UPDATE. Record actual transaction and query order.
+      const events: string[] = [];
+      let changed = false;
+      const query = async (sql: string, args: unknown[] = []) => {
+        if (sql.includes("FOR UPDATE")) {
+          changed = true;
+          events.push("mirror");
+        } else if (sql.includes("INSERT INTO ops.phase1_forwarded_orders")) {
+          events.push(`write:${JSON.parse(String(args[6])).acceptedDriverId}`);
+        } else if (sql.includes("pg_advisory_xact_lock")) {
+          events.push(String(args[0]));
+        } else if (["BEGIN", "ROLLBACK", "COMMIT"].includes(sql)) {
+          events.push(sql);
+        }
+        return { rows: [{ record: changed ? current : stale }], rowCount: 1 };
+      };
+      const repository = new ForwarderRepository({
+        isEnabled: () => true,
+        query,
+        connect: async () => ({ query, release: () => undefined }),
+      } as unknown as DatabaseService);
+      const service = new ForwarderService(
+        registry,
+        audit,
+        [adapter],
+        repository,
+      );
+      const result =
+        operation === "sync"
+          ? await service.syncNativeStatus(mirrorOrderId, {
+              nativeStatus: "lost_race",
+            })
+          : await service.completeReconciliation(mirrorOrderId, {
+              nativeStatus: "completed",
+              mismatchCount: 0,
+            });
+      expect(result.status).toBe(
+        operation === "sync" ? "lost_race" : "completed_synced",
+      );
+      expect(events).toEqual([
+        "BEGIN",
+        `dispatch-driver-acceptance:${peer}`,
+        "mirror",
+        "ROLLBACK",
+        "BEGIN",
+        `dispatch-driver-acceptance:${driverId}`,
+        "mirror",
+        `write:${driverId}`,
+        "COMMIT",
+      ]);
     },
   );
 });
