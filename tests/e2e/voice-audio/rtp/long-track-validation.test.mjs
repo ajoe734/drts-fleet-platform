@@ -102,6 +102,15 @@ test("a late first frame can lower a short track's minimum below zero", () => {
   assertFrame(track.ulawBytes, 1, AUDIO);
 });
 
+test("single-frame bounds preserve the sequence index's canonical zero", () => {
+  const packets = [{ ...packet(0), sequenceNumber: -0 }];
+  for (const run of [analyzeTrackPackets, reconstructTrackPcm]) {
+    const track = run(packets);
+    assert.equal(track.minSequence, 0);
+    assert.equal(track.maxSequence, 0);
+  }
+});
+
 test("a duplicate at a wrap still requires a consistent timestamp", () => {
   const packets = [packet(WRAP - 1, 0), packet(WRAP, 1), packet(WRAP, 2)];
   packets[2].timestamp += 160;
