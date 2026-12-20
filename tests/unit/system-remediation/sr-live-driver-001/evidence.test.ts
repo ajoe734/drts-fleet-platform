@@ -9525,10 +9525,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     E: Record<string, unknown>,
                   ) => unknown[]
                 > = [
-                  (R, __, E) => [
-                    makePriorFailure(R),
-                    { ...E, data: [E.data] },
-                  ],
+                  (R, __, E) => [makePriorFailure(R), { ...E, data: [E.data] }],
                   (R, __, E) => [
                     makePriorFailure(R),
                     JSON.stringify({ ...E, data: [E.data] }),

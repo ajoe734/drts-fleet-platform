@@ -285,6 +285,9 @@ export interface OpsResponseLayer {
   envelopeErrorRequestId?: string | null;
   envelopeErrorRetryable?: boolean;
   fromEnvelopeData?: boolean;
+  enclosingRequestIds?: unknown[];
+  enclosingResponseTimestamps?: unknown[];
+  enclosingBodylessHttpStatus?: boolean;
   obj: Json;
   meta: Json | null;
   container?:
@@ -342,6 +345,27 @@ export function hasErrorHttpStatusCode(obj: Record<string, unknown>): boolean {
   return false;
 }
 
+const BODYLESS_SUCCESS_HTTP_STATUS_CODES = new Set<number>([204, 205]);
+
+export function hasBodylessSuccessHttpStatus(
+  obj: Record<string, unknown>,
+  meta?: Record<string, unknown> | null,
+): boolean {
+  const targets: Record<string, unknown>[] = meta ? [obj, meta] : [obj];
+  for (const target of targets) {
+    for (const statusKey of ERROR_HTTP_STATUS_KEYS) {
+      if (!(statusKey in target) || target[statusKey] === undefined) {
+        continue;
+      }
+      const parsed = parseHttpStatusInteger(target[statusKey]);
+      if (parsed !== null && BODYLESS_SUCCESS_HTTP_STATUS_CODES.has(parsed)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function hasExplicitApiError(obj: Record<string, unknown>): boolean {
   return (
     "error" in obj &&
@@ -357,6 +381,13 @@ const HTTP_BODY_KEYS = [
   "raw_body",
   "responseBody",
   "response_body",
+] as const;
+
+export const HTTP_RESPONSE_CONTAINER_KEYS = [
+  "response",
+  "httpResponse",
+  "http_response",
+  ...HTTP_BODY_KEYS,
 ] as const;
 
 function extractJsonRecordsFromString(raw: string): Json[] {
@@ -414,7 +445,7 @@ function extractJsonRecordsFromString(raw: string): Json[] {
 
 function extractHttpBodyRecords(
   obj: Record<string, unknown>,
-  maxDepth = 4,
+  maxDepth = 6,
 ): Json[] {
   const records: Json[] = [];
   const visited = new Set<object>([obj]);
@@ -424,7 +455,7 @@ function extractHttpBodyRecords(
   while (queue.length > 0) {
     const { rec, depth } = queue.shift()!;
     if (depth >= maxDepth) continue;
-    for (const key of HTTP_BODY_KEYS) {
+    for (const key of HTTP_RESPONSE_CONTAINER_KEYS) {
       if (!(key in rec)) continue;
       const value = rec[key];
       const candidates = isRecord(value)
@@ -1926,7 +1957,8 @@ function checkPriorRetryableCompletionAttempt(
   ) {
     return "OPS_RECEIPT_MISMATCH";
   }
-  for (const bodyRec of extractHttpBodyRecords(obj)) {
+  const bodyRecords = extractHttpBodyRecords(obj);
+  for (const bodyRec of bodyRecords) {
     if (
       aliases(bodyRec, "actionReceipt").length > 0 ||
       aliases(bodyRec, "actionId").length > 0 ||
@@ -1951,7 +1983,17 @@ function checkPriorRetryableCompletionAttempt(
   }
   const metaRequests = meta ? aliases(meta, "requestId") : [];
   const objRequests = aliases(obj, "requestId");
-  const allRequests = [...metaRequests, ...objRequests];
+  const enclosingRequests = layer.enclosingRequestIds ?? [];
+  const bodyRequests = bodyRecords.flatMap((bodyRec) => [
+    ...aliases(bodyRec, "requestId"),
+    ...(isRecord(bodyRec.meta) ? aliases(bodyRec.meta, "requestId") : []),
+  ]);
+  const allRequests = [
+    ...metaRequests,
+    ...objRequests,
+    ...enclosingRequests,
+    ...bodyRequests,
+  ];
   const scopedEnvelopeRequest =
     allRequests.length === 0 &&
     layer.envelopeErrorRequestId === detail.screen.requestId;
@@ -1988,9 +2030,28 @@ function checkPriorRetryableCompletionAttempt(
     return "OPS_RECEIPT_MISMATCH";
   }
   const objObservedRaw = aliases(obj, "observedAtUtc");
-  const objTsRaw = "timestamp" in obj ? [obj.timestamp] : [];
+  const objTsRaw =
+    "timestamp" in obj && obj.timestamp !== undefined ? [obj.timestamp] : [];
   const metaObservedRaw = meta ? aliases(meta, "observedAtUtc") : [];
-  const metaTsRaw = meta && "timestamp" in meta ? [meta.timestamp] : [];
+  const metaTsRaw =
+    meta && "timestamp" in meta && meta.timestamp !== undefined
+      ? [meta.timestamp]
+      : [];
+  const enclosingTsRaw = layer.enclosingResponseTimestamps ?? [];
+  const bodyObservedRaw = bodyRecords.flatMap((bodyRec) => [
+    ...aliases(bodyRec, "observedAtUtc"),
+    ...(isRecord(bodyRec.meta) ? aliases(bodyRec.meta, "observedAtUtc") : []),
+  ]);
+  const bodyTsRaw = bodyRecords.flatMap((bodyRec) => [
+    ...("timestamp" in bodyRec && bodyRec.timestamp !== undefined
+      ? [bodyRec.timestamp]
+      : []),
+    ...(isRecord(bodyRec.meta) &&
+    "timestamp" in bodyRec.meta &&
+    bodyRec.meta.timestamp !== undefined
+      ? [bodyRec.meta.timestamp]
+      : []),
+  ]);
   const parseAll = (raws: unknown[]): bigint[] | null => {
     const out: bigint[] = [];
     for (const raw of raws) {
@@ -2004,13 +2065,20 @@ function checkPriorRetryableCompletionAttempt(
   const parsedObjTs = parseAll(objTsRaw);
   const parsedMetaObserved = parseAll(metaObservedRaw);
   const parsedMetaTs = parseAll(metaTsRaw);
+  const parsedEnclosingTs = parseAll(enclosingTsRaw);
+  const parsedBodyObserved = parseAll(bodyObservedRaw);
+  const parsedBodyTs = parseAll(bodyTsRaw);
   if (
     parsedObjObserved === null ||
     parsedObjTs === null ||
     parsedMetaObserved === null ||
     parsedMetaTs === null ||
+    parsedEnclosingTs === null ||
+    parsedBodyObserved === null ||
+    parsedBodyTs === null ||
     (parsedObjObserved.length > 1 && new Set(parsedObjObserved).size !== 1) ||
-    (parsedMetaObserved.length > 1 && new Set(parsedMetaObserved).size !== 1)
+    (parsedMetaObserved.length > 1 && new Set(parsedMetaObserved).size !== 1) ||
+    (parsedBodyObserved.length > 1 && new Set(parsedBodyObserved).size !== 1)
   ) {
     return "OPS_RECEIPT_MISMATCH";
   }
@@ -2020,6 +2088,9 @@ function checkPriorRetryableCompletionAttempt(
     ...parsedObjTs,
     ...parsedMetaObserved,
     ...parsedMetaTs,
+    ...parsedEnclosingTs,
+    ...parsedBodyObserved,
+    ...parsedBodyTs,
   ];
   if (explicitTimes.length > 0) {
     for (const ts of explicitTimes) {
@@ -2065,7 +2136,12 @@ function checkRetainedResponse(
     instruction.kind === "proof_required" ? "completed" : "offline";
   const metaRequests = meta ? aliases(meta, "requestId") : [];
   const objRequests = aliases(obj, "requestId");
-  const allLayerRequests = [...metaRequests, ...objRequests];
+  const enclosingRequests = layer.enclosingRequestIds ?? [];
+  const allLayerRequests = [
+    ...metaRequests,
+    ...objRequests,
+    ...enclosingRequests,
+  ];
   if (
     allLayerRequests.includes(detail.screen.requestId) &&
     allLayerRequests.some((request) => request !== detail.screen.requestId)
@@ -2116,7 +2192,7 @@ function checkRetainedResponse(
       continue;
     }
     const fields = raw as Json;
-    const requests = meta ? aliases(meta, "requestId") : [];
+    const requests = allLayerRequests;
     // A separate write (e.g. accepting the task) can appear in the same
     // capture. Any shared request, action or audit ID binds this copy.
     const actions = aliases(fields, "actionId");
@@ -2141,7 +2217,7 @@ function checkRetainedResponse(
       }
     }
     if (
-      (meta && requests.length === 0) ||
+      (meta && metaRequests.length === 0) ||
       requests.some((request) => request !== receipt.requestId)
     ) {
       return "OPS_RECEIPT_MISMATCH";
@@ -2177,7 +2253,8 @@ function checkRetainedResponse(
     }
     if (
       objRequests.some((request) => request !== receipt.requestId) ||
-      metaRequests.some((request) => request !== receipt.requestId)
+      metaRequests.some((request) => request !== receipt.requestId) ||
+      enclosingRequests.some((request) => request !== receipt.requestId)
     ) {
       return "OPS_RECEIPT_MISMATCH";
     }
@@ -2194,6 +2271,7 @@ function checkRetainedResponse(
     hasEnvelopeError &&
     (relatedWrite ||
       objRequests.includes(detail.screen.requestId) ||
+      enclosingRequests.includes(detail.screen.requestId) ||
       layer.envelopeErrorRequestId === detail.screen.requestId)
   ) {
     const retryIssue = checkPriorRetryableCompletionAttempt(
@@ -2251,6 +2329,11 @@ function checkRetainedResponse(
     if (flatResponded === null) return "INVALID_OPS_READBACK_TIMELINE";
     responseTimestamps.push(flatResponded);
   }
+  for (const rawTs of layer.enclosingResponseTimestamps ?? []) {
+    const enclosingResponded = parseUtc(rawTs);
+    if (enclosingResponded === null) return "INVALID_OPS_READBACK_TIMELINE";
+    responseTimestamps.push(enclosingResponded);
+  }
   const timesToCheck =
     responseTimestamps.length > 0 ? responseTimestamps : [created];
   for (const responded of timesToCheck) {
@@ -2266,6 +2349,8 @@ function checkRetainedResponse(
   if (
     !ui &&
     layer.fromEnvelopeData === true &&
+    layer.enclosingBodylessHttpStatus !== true &&
+    !hasBodylessSuccessHttpStatus(obj, meta) &&
     matchedObjReceiptCopy &&
     hasMeta &&
     matchesOpsRequest(meta, detail.screen.requestId)

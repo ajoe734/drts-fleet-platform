@@ -8,6 +8,7 @@ import {
   checkOpsReadback,
   getSingleExplicitRequestId,
   hasApiEnvelopeError,
+  hasBodylessSuccessHttpStatus,
   isRetryableApiEnvelopeError,
   type OpsDetail,
   type OpsReadback,
@@ -3319,6 +3320,94 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
             },
           }),
         ).toBe(true);
+      });
+
+      it("classifies bodyless 204/205 responses and enforces enclosing requestId/timestamp constraints", () => {
+        expect(hasBodylessSuccessHttpStatus({ status_code: 204 })).toBe(true);
+        expect(hasBodylessSuccessHttpStatus({ status_code: 205 })).toBe(true);
+        expect(hasBodylessSuccessHttpStatus({ statusCode: "204" })).toBe(true);
+        expect(hasBodylessSuccessHttpStatus({}, { http_status: "205" })).toBe(
+          true,
+        );
+        expect(hasBodylessSuccessHttpStatus({ status_code: 200 })).toBe(false);
+        expect(hasBodylessSuccessHttpStatus({ status_code: 201 })).toBe(false);
+        expect(hasBodylessSuccessHttpStatus({ status_code: 202 })).toBe(false);
+        expect(hasBodylessSuccessHttpStatus({ status_code: null })).toBe(false);
+        expect(hasBodylessSuccessHttpStatus({})).toBe(false);
+
+        const sample = proofCase();
+        const { readback, observedAt } = sample;
+        const receipt = readback.actionReceipt;
+        const checkLayers = (layers: Parameters<typeof checkOpsReadback>[4]) =>
+          checkOpsReadback(
+            sample.row.ops_detail,
+            readback,
+            parseUtcTimestampUs(observedAt),
+            parseUtcTimestampUs,
+            layers,
+          );
+        const flatPrior = {
+          obj: {
+            status_code: 503,
+            request_id: receipt.requestId,
+            observed_at_utc: "2026-12-13T10:13:02.5Z",
+            error: retryableError,
+          },
+          meta: null,
+        };
+        const baseSuccess = {
+          container: "resource" as const,
+          fromEnvelopeData: true,
+          obj: { actionReceipt: receipt, status_code: 200 },
+          meta: { requestId: receipt.requestId, timestamp: receipt.createdAt },
+        };
+
+        expect(
+          checkLayers([
+            flatPrior,
+            { ...baseSuccess, enclosingBodylessHttpStatus: true },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            flatPrior,
+            {
+              ...baseSuccess,
+              obj: { actionReceipt: receipt, status_code: 204 },
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            flatPrior,
+            {
+              ...baseSuccess,
+              obj: { actionReceipt: receipt, status_code: 205 },
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            { ...baseSuccess, enclosingRequestIds: ["REQ-OTHER-01"] },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            {
+              ...baseSuccess,
+              enclosingResponseTimestamps: ["2026-12-13T10:13:02.5Z"],
+            },
+          ]),
+        ).toBe("INVALID_OPS_READBACK_TIMELINE");
+        expect(
+          checkLayers([
+            {
+              ...baseSuccess,
+              enclosingRequestIds: [receipt.requestId],
+              enclosingResponseTimestamps: [receipt.createdAt],
+            },
+          ]),
+        ).toBeNull();
       });
     });
   });

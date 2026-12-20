@@ -9,7 +9,9 @@ import {
   conflictsWithOpsCapture,
   getSingleExplicitRequestId,
   hasApiEnvelopeError,
+  hasBodylessSuccessHttpStatus,
   hasErrorHttpStatusCode,
+  HTTP_RESPONSE_CONTAINER_KEYS,
   isPlatformPresenceResult,
   isRetryableApiEnvelopeError,
   matchesOpsRequest,
@@ -5068,6 +5070,11 @@ function collectStructuredPayloadContainers(
 // in a retained response, including a list or an earlier event's history.
 // Keep each nested envelope's metadata with its own data. A bare projection
 // has no envelope (null), while data without metadata cannot borrow a request.
+const SAME_HTTP_RESPONSE_CHILD_KEYS = new Set<string>([
+  ...HTTP_RESPONSE_CONTAINER_KEYS,
+  "data",
+]);
+
 function collectOpsLayers(
   layers: OpsResponseLayer[],
   source: Record<string, unknown>,
@@ -5089,8 +5096,21 @@ function collectOpsLayers(
     envelopeErrorRequestId?: string | null;
     envelopeErrorRetryable?: boolean;
     fromEnvelopeData?: boolean;
+    sameHttpResponse?: boolean;
+    enclosingRequestIds: unknown[];
+    enclosingResponseTimestamps: unknown[];
+    enclosingBodylessHttpStatus?: boolean;
     observedAtUs: bigint | null;
-  }> = [{ value: root, parent: null, container: "other", observedAtUs: null }];
+  }> = [
+    {
+      value: root,
+      parent: null,
+      container: "other",
+      enclosingRequestIds: [],
+      enclosingResponseTimestamps: [],
+      observedAtUs: null,
+    },
+  ];
   while (pending.length) {
     const current = pending.pop()!;
     const { value, parent, container } = current;
@@ -5109,7 +5129,9 @@ function collectOpsLayers(
     if (!value || typeof value !== "object" || visited.has(value)) continue;
     visited.add(value);
     if (Array.isArray(value)) {
-      for (const item of value) pending.push({ ...current, value: item });
+      for (const item of value) {
+        pending.push({ ...current, value: item, fromEnvelopeData: false });
+      }
       continue;
     }
     const obj = value as Record<string, unknown>;
@@ -5118,13 +5140,46 @@ function collectOpsLayers(
     const ownMeta = isRecord(obj.meta) ? obj.meta : null;
     const meta = ownMeta ?? ("data" in obj ? {} : parent);
     const ownRequestId = getSingleExplicitRequestId(obj, ownMeta);
+    const ownRequestValues: unknown[] = [
+      ...("requestId" in obj ? [obj.requestId] : []),
+      ...("request_id" in obj ? [obj.request_id] : []),
+      ...(ownMeta
+        ? [
+            ...("requestId" in ownMeta ? [ownMeta.requestId] : []),
+            ...("request_id" in ownMeta ? [ownMeta.request_id] : []),
+          ]
+        : []),
+    ];
+    if (ownMeta !== null && ownRequestValues.length === 0) {
+      ownRequestValues.push(undefined);
+    }
+    const ownResponseTimestamps: unknown[] = [
+      ...("timestamp" in obj && obj.timestamp !== undefined
+        ? [obj.timestamp]
+        : []),
+      ...(ownMeta && "timestamp" in ownMeta && ownMeta.timestamp !== undefined
+        ? [ownMeta.timestamp]
+        : []),
+    ];
+    const nextEnclosingRequestIds = [
+      ...current.enclosingRequestIds,
+      ...ownRequestValues,
+    ];
+    const nextEnclosingResponseTimestamps = [
+      ...current.enclosingResponseTimestamps,
+      ...ownResponseTimestamps,
+    ];
+    const bodylessHttpStatus =
+      current.enclosingBodylessHttpStatus === true ||
+      hasBodylessSuccessHttpStatus(obj, ownMeta);
     const inheritedEnvelopeError =
       current.envelopeError === true &&
-      !(
-        current.envelopeErrorRequestId != null &&
-        ownRequestId !== null &&
-        ownRequestId !== current.envelopeErrorRequestId
-      );
+      (current.sameHttpResponse === true ||
+        !(
+          current.envelopeErrorRequestId != null &&
+          ownRequestId !== null &&
+          ownRequestId !== current.envelopeErrorRequestId
+        ));
     const ownEnvelopeError = hasApiEnvelopeError(obj, ownMeta);
     const envelopeError = inheritedEnvelopeError || ownEnvelopeError;
     let envelopeErrorRequestId: string | null = null;
@@ -5188,6 +5243,7 @@ function collectOpsLayers(
       (envelopeError &&
         ("requestId" in obj ||
           "request_id" in obj ||
+          current.enclosingRequestIds.length > 0 ||
           (!envelopeErrorRetryable && envelopeErrorRequestId != null))) ||
       (meta &&
         ("requestId" in meta ||
@@ -5206,6 +5262,13 @@ function collectOpsLayers(
         ...(envelopeError &&
           envelopeErrorRetryable && { envelopeErrorRetryable }),
         ...(current.fromEnvelopeData && { fromEnvelopeData: true }),
+        ...(current.enclosingRequestIds.length > 0 && {
+          enclosingRequestIds: current.enclosingRequestIds,
+        }),
+        ...(current.enclosingResponseTimestamps.length > 0 && {
+          enclosingResponseTimestamps: current.enclosingResponseTimestamps,
+        }),
+        ...(bodylessHttpStatus && { enclosingBodylessHttpStatus: true }),
         ...(current.opsDetail && { opsDetail: current.opsDetail }),
         ...(current.presenceSummary && {
           presenceSummary: current.presenceSummary,
@@ -5237,6 +5300,7 @@ function collectOpsLayers(
         (typeof child === "string" &&
           (child.includes("{") || child.includes("[")))
       ) {
+        const isSameHttpResponseChild = SAME_HTTP_RESPONSE_CHILD_KEYS.has(key);
         pending.push({
           value: child,
           parent: key === "server_readback" ? null : meta,
@@ -5268,7 +5332,21 @@ function collectOpsLayers(
             key === "server_readback" ? null : envelopeErrorRequestId,
           envelopeErrorRetryable:
             key === "server_readback" ? false : envelopeErrorRetryable,
-          fromEnvelopeData: key === "data" && ownMeta !== null,
+          fromEnvelopeData:
+            key === "data" &&
+            ownMeta !== null &&
+            isRecord(child) &&
+            !bodylessHttpStatus,
+          sameHttpResponse: isSameHttpResponseChild,
+          enclosingRequestIds: isSameHttpResponseChild
+            ? nextEnclosingRequestIds
+            : [],
+          enclosingResponseTimestamps: isSameHttpResponseChild
+            ? nextEnclosingResponseTimestamps
+            : [],
+          enclosingBodylessHttpStatus: isSameHttpResponseChild
+            ? bodylessHttpStatus
+            : false,
           observedAtUs,
         });
       }
