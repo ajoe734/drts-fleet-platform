@@ -32,17 +32,19 @@ function nonEmpty(value: unknown): value is string {
 
 function matchesAndroidApp(contents: string, packageName?: string) {
   const { project_info, client } = JSON.parse(contents);
+  // The Google Services task uses the first matching package in a multi-client file.
+  const selected = Array.isArray(client)
+    ? client.find(
+        (entry) =>
+          entry?.client_info?.android_client_info?.package_name === packageName,
+      )
+    : undefined;
   return (
     nonEmpty(packageName) &&
     nonEmpty(project_info?.project_id) &&
     nonEmpty(project_info?.project_number) &&
-    Array.isArray(client) &&
-    client.some(
-      (entry) =>
-        entry?.client_info?.android_client_info?.package_name === packageName &&
-        nonEmpty(entry.client_info.mobilesdk_app_id) &&
-        nonEmpty(entry.api_key?.[0]?.current_key),
-    )
+    nonEmpty(selected?.client_info?.mobilesdk_app_id) &&
+    nonEmpty(selected?.api_key?.[0]?.current_key)
   );
 }
 

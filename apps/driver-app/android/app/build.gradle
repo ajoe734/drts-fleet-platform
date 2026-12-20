@@ -4,6 +4,25 @@ apply plugin: "com.facebook.react"
 
 def projectRoot = rootDir.getAbsoluteFile().getParentFile().getAbsolutePath()
 
+// EAS builds this checked-in project. Resolve the same validated input as Expo
+// without running prebuild or copying a credential into the source tree.
+def driverGoogleServicesFile = providers.exec {
+    workingDir(projectRoot)
+    commandLine("node", "--print", "require('expo/config').getConfig(process.cwd(), { skipPlugins: true }).exp.android.googleServicesFile || ''")
+}.standardOutput.asText.get().trim()
+
+if (driverGoogleServicesFile) {
+    apply plugin: 'com.google.gms.google-services'
+    def servicesJson = new File(projectRoot).toPath().resolve(driverGoogleServicesFile).normalize().toFile()
+    // Register after the plugin's onVariants action so its default search paths
+    // cannot supersede the selected file (including stale variant-local files).
+    androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+        tasks.named("process${variant.name.capitalize()}GoogleServices") {
+            googleServicesJsonFiles.set([servicesJson])
+        }
+    }
+}
+
 /**
  * This is the configuration block to customize your React Native Android app.
  * By default you don't need to apply any configuration, just uncomment the lines you need.
@@ -95,6 +114,9 @@ android {
         versionCode 1
         versionName "0.1.0"
 
+        if (!driverGoogleServicesFile) {
+            manifestPlaceholders.firebaseJsonAutoInitEnabled = "false"
+        }
         resValue "string", "driver_google_maps_key", providers.environmentVariable("GOOGLE_MAPS_ANDROID_KEY").getOrElse("").trim()
         buildConfigField "String", "REACT_NATIVE_RELEASE_LEVEL", "\"${findProperty('reactNativeReleaseLevel') ?: 'stable'}\""
     }

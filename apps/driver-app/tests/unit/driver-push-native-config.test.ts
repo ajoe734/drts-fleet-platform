@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { getConfig, type ExpoConfig } from "expo/config";
@@ -9,6 +10,21 @@ import driverAppConfig from "../../app.config";
 
 const appRoot = resolve(__dirname, "../..");
 const messaging = "@react-native-firebase/messaging";
+const source = (file: string) => readFileSync(join(appRoot, file), "utf8");
+
+// Run the Node lookup from the committed project, without invoking Gradle.
+function androidBuildInput() {
+  const gradle = source("android/app/build.gradle");
+  const script = gradle.match(
+    /commandLine\("node", "--print", "([^"]+googleServicesFile[^"]+)"\)/,
+  )?.[1];
+  expect(script).toBeDefined();
+  return execFileSync(process.execPath, ["--print", script!], {
+    cwd: appRoot,
+    encoding: "utf8",
+    timeout: 15_000,
+  }).trim();
+}
 
 describe("driver native push configuration", () => {
   let directory: string;
@@ -77,7 +93,45 @@ describe("driver native push configuration", () => {
       .toContain("remote-notification");
     expect(JSON.stringify(config.extra)).not.toContain("fixture-");
     expect(JSON.stringify(config.extra)).not.toContain(directory);
+    expect
+      .soft(source("android/build.gradle"))
+      .toContain("com.google.gms:google-services:4.4.4");
+    expect
+      .soft(source("ios/Podfile"))
+      .toContain("$RNFirebaseAsStaticFramework = true");
+    expect
+      .soft(source("ios/DRTSDriverApp/AppDelegate.swift"))
+      .toContain("FirebaseApp.configure()");
+    expect
+      .soft(source("ios/DRTSDriverApp.xcodeproj/project.pbxproj"))
+      .toContain("DRTSDriverPush");
+    expect(androidBuildInput()).toBe(androidFile);
   });
+
+  it("selects only the first matching client for the committed Android variants", () => {
+    const gradle = source("android/app/build.gradle");
+    expect(gradle).toMatch(
+      /if \(driverGoogleServicesFile\) \{\s+apply plugin: 'com.google.gms.google-services'/,
+    );
+    expect(gradle).toContain("googleServicesJsonFiles.set([servicesJson])");
+    expect(gradle).toContain('firebaseJsonAutoInitEnabled = "false"');
+    expect(androidBuildInput()).toBe("");
+    const json = relative(appRoot, androidFile);
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", json);
+    const data = JSON.parse(readFileSync(androidFile, "utf8"));
+    data.client.unshift({
+      client_info: { android_client_info: { package_name: "test.other" } },
+    });
+    writeFileSync(androidFile, JSON.stringify(data));
+    expect(androidBuildInput()).toBe(json);
+    data.client[0].client_info.android_client_info.package_name =
+      data.client[1].client_info.android_client_info.package_name;
+    writeFileSync(androidFile, JSON.stringify(data));
+    expect(androidBuildInput()).toBe("");
+    expect(
+      driverAppConfig().extra?.driverNativeNotifications.androidConfigured,
+    ).toBe(false);
+  }, 30_000);
 
   it.each([
     { android: false, ios: false },
