@@ -123,7 +123,6 @@ export interface EvaluateUrgentDriverOpsInstructionOptions {
 export interface SendDriverUrgentInstructionCommand {
   driverId: string;
   instruction: DriverOpsInstruction;
-  presences?: readonly PlatformPresenceRecord[];
   eventId?: string;
   resolveLatestInstruction?: (
     query: DriverPushInstructionStateQuery,
@@ -288,7 +287,10 @@ function resolveUrgentInstructionResource(
   orderId: string | null,
 ): { resourceType: DriverUrgentPushResourceType; resourceId: string } {
   if (taskId) {
-    return { resourceType: "driver_task", resourceId: toSafeResourceId(taskId) };
+    return {
+      resourceType: "driver_task",
+      resourceId: toSafeResourceId(taskId),
+    };
   }
   if (orderId) {
     return { resourceType: "order", resourceId: toSafeResourceId(orderId) };
@@ -348,7 +350,9 @@ function emptyDeliveryResult(
  */
 export function evaluateUrgentDriverOpsInstruction(
   instruction: DriverOpsInstruction | null | undefined,
-  optionsOrNowMs: number | EvaluateUrgentDriverOpsInstructionOptions = Date.now(),
+  optionsOrNowMs:
+    | number
+    | EvaluateUrgentDriverOpsInstructionOptions = Date.now(),
   defaultTtlSecondsArg?: number,
 ): UrgentInstructionEvaluation {
   const options: EvaluateUrgentDriverOpsInstructionOptions =
@@ -362,7 +366,9 @@ export function evaluateUrgentDriverOpsInstruction(
       : optionsOrNowMs;
   const nowMs = options.nowMs ?? Date.now();
   const defaultTtlSeconds =
-    options.defaultTtlSeconds ?? defaultTtlSecondsArg ?? DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS;
+    options.defaultTtlSeconds ??
+    defaultTtlSecondsArg ??
+    DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS;
 
   if (!instruction || typeof instruction !== "object") {
     return { eligible: false, reason: "instruction_not_eligible" };
@@ -543,9 +549,9 @@ export class DriverPushService {
   private hasDeviceAuthority(): boolean {
     return Boolean(
       this.driverProfileService &&
-        this.targetResolver &&
-        typeof this.targetResolver.resolveActiveTargets === "function" &&
-        typeof this.targetResolver.findTargetForValidation === "function",
+      this.targetResolver &&
+      typeof this.targetResolver.resolveActiveTargets === "function" &&
+      typeof this.targetResolver.findTargetForValidation === "function",
     );
   }
 
@@ -556,7 +562,7 @@ export class DriverPushService {
       (this.instructionResolver &&
         typeof this.instructionResolver.resolveCurrentInstructionState ===
           "function") ||
-        typeof command.resolveLatestInstruction === "function",
+      typeof command.resolveLatestInstruction === "function",
     );
   }
 
@@ -577,7 +583,10 @@ export class DriverPushService {
           signal,
         );
       signal?.throwIfAborted();
-      if (!serverSnapshot || !matchesInstructionQuery(serverSnapshot.instruction, query)) {
+      if (
+        !serverSnapshot ||
+        !matchesInstructionQuery(serverSnapshot.instruction, query)
+      ) {
         return null;
       }
     }
@@ -677,25 +686,6 @@ export class DriverPushService {
       return result;
     }
 
-    if (
-      hintKind === "reauth_required" &&
-      command.presences !== undefined &&
-      !hasOnlinePresenceForReauth(
-        driverId,
-        readNonBlankString(command.instruction.platformCode),
-        command.presences,
-      )
-    ) {
-      const result = emptyDeliveryResult(
-        "rejected",
-        "instruction_not_eligible",
-        driverId,
-        rawInstructionId,
-      );
-      this.recordAudit(result, command?.requestId);
-      return result;
-    }
-
     if (!this.hasDeviceAuthority()) {
       const result = emptyDeliveryResult(
         "blocked",
@@ -747,7 +737,7 @@ export class DriverPushService {
       {
         nowMs: Date.now(),
         defaultTtlSeconds: command.defaultTtlSeconds,
-        presences: initialSnapshot.presences ?? command.presences,
+        presences: initialSnapshot.presences,
         eventId: command.eventId,
       },
     );
@@ -883,11 +873,12 @@ export class DriverPushService {
           if (!this.isEnabled()) {
             return false;
           }
-          const latestSnapshot = await this.resolveAuthoritativeInstructionState(
-            query,
-            command,
-            signal,
-          );
+          const latestSnapshot =
+            await this.resolveAuthoritativeInstructionState(
+              query,
+              command,
+              signal,
+            );
           signal.throwIfAborted();
           if (!latestSnapshot?.instruction) {
             return false;
@@ -907,8 +898,18 @@ export class DriverPushService {
             }
             return false;
           }
+          const wireExpiresAtMs = Date.parse(wireMessage.data.expires_at);
+          if (latestEvaluation.expiresAtMs <= Date.now()) {
+            expiredDuringValidation = true;
+            return false;
+          }
           if (
             latestEvaluation.message.data.event !== wireMessage.data.event ||
+            latestEvaluation.message.data.severity !==
+              wireMessage.data.severity ||
+            latestEvaluation.message.data.effective_at !==
+              wireMessage.data.effective_at ||
+            latestEvaluation.expiresAtMs < wireExpiresAtMs ||
             latestEvaluation.message.data.resource_type !==
               wireMessage.data.resource_type ||
             latestEvaluation.message.data.resource_id !==

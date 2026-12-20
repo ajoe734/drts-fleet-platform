@@ -2,41 +2,24 @@ import { createHash } from "node:crypto";
 import { Injectable } from "@nestjs/common";
 import type { DriverOpsInstructionKind } from "@drts/contracts";
 import type { GoogleCloudTokens } from "../../common/google-cloud/google-cloud-object-client";
+import { GoogleMetadataTokens } from "../../common/google-cloud/google-cloud-object-client";
 import {
-  GoogleMetadataTokens,
-  readCloudBody,
-  withCloudDeadline,
-} from "../../common/google-cloud/google-cloud-object-client";
+  DEFAULT_FCM_V1_DEADLINE_MS,
+  isValidFcmProjectId,
+  sendFcmV1Message,
+  type FcmV1DeliveryResult,
+  type FcmV1LateValidation,
+} from "../../common/google-cloud/fcm-v1-transport";
 
 export const DRIVER_PUSH_FCM_ENABLED_ENV = "DRIVER_PUSH_FCM_ENABLED";
 export const DRIVER_PUSH_FCM_ENABLED_DEFAULT = false as const;
 export const DRIVER_PUSH_FCM_PROJECT_ID_ENV = "DRIVER_PUSH_FCM_PROJECT_ID";
 export const DRIVER_PUSH_PROVIDER = Symbol("DRIVER_PUSH_PROVIDER");
-export const DRIVER_PUSH_CLOUD_DEADLINE_MS = 10_000;
+export const DRIVER_PUSH_CLOUD_DEADLINE_MS = DEFAULT_FCM_V1_DEADLINE_MS;
 
-const MAX_RESPONSE_BYTES = 16 * 1024;
 const MAX_DEVICE_TOKEN_LENGTH = 4096;
 const MAX_COLLAPSE_ID_LENGTH = 64;
-const FCM_ERROR_TYPE = "type.googleapis.com/google.firebase.fcm.v1.FcmError";
-const BAD_REQUEST_TYPE = "type.googleapis.com/google.rpc.BadRequest";
 const DEVICE_TOKEN_PATTERN = /^[\x21-\x7e]+$/;
-const PROJECT_ID_PATTERN = /^[a-zA-Z0-9-]+$/;
-const FCM_MESSAGE_NAME_PATTERN =
-  /^projects\/[A-Za-z0-9-]+\/messages\/[A-Za-z0-9%_:.-]+$/;
-
-const SAFE_CODES = new Set([
-  "UNREGISTERED",
-  "INVALID_ARGUMENT",
-  "SENDER_ID_MISMATCH",
-  "THIRD_PARTY_AUTH_ERROR",
-  "QUOTA_EXCEEDED",
-  "UNAVAILABLE",
-  "INTERNAL",
-  "UNAUTHENTICATED",
-  "PERMISSION_DENIED",
-  "NOT_FOUND",
-  "RESOURCE_EXHAUSTED",
-]);
 
 export type DriverUrgentInstructionKind = Exclude<
   DriverOpsInstructionKind,
@@ -121,19 +104,9 @@ export interface DriverPushProviderTarget {
  * posting to FCM. Returning false skips this device without throwing; domain
  * or persistence failures propagate unchanged across the provider catch.
  */
-export type DriverPushLateValidation = (
-  signal: AbortSignal,
-) => Promise<boolean>;
+export type DriverPushLateValidation = FcmV1LateValidation;
 
-export type DriverPushProviderResult =
-  | { kind: "accepted"; messageId: string }
-  | { kind: "invalid"; errorCode?: string }
-  | { kind: "transient"; retryAfterSeconds?: number; errorCode?: string }
-  | { kind: "credential_rejected"; errorCode?: string }
-  | { kind: "configuration_blocked"; errorCode?: string }
-  | { kind: "internal_error" }
-  | { kind: "ineligible" }
-  | { kind: "expired" };
+export type DriverPushProviderResult = FcmV1DeliveryResult;
 
 export interface DriverPushProvider {
   isConfigured(): boolean;
@@ -142,14 +115,6 @@ export interface DriverPushProvider {
     target: DriverPushProviderTarget,
     validateBeforeSend: DriverPushLateValidation,
   ): Promise<DriverPushProviderResult>;
-}
-
-// Only errors from the trusted application validator cross the provider's
-// network-error boundary unchanged.
-class LateValidationFailure extends Error {
-  constructor(readonly failure: unknown) {
-    super("Driver push late validation failed");
-  }
 }
 
 function readNonBlankString(value: unknown): string | null {
@@ -265,7 +230,8 @@ function buildAllowlistedData(
 /**
  * Default-off FCM v1 provider dedicated to driver urgent ops instructions.
  * Isolated from passenger push flags (`PASSENGER_PUSH_*`) and passenger event
- * names; reuses shared Google Cloud token, deadline, and bounded body helpers.
+ * names; delegates transport, deadline, ACK, and error classification to the
+ * shared `sendFcmV1Message` helper.
  */
 @Injectable()
 export class FcmDriverPushProvider implements DriverPushProvider {
@@ -278,7 +244,7 @@ export class FcmDriverPushProvider implements DriverPushProvider {
   isConfigured(): boolean {
     return (
       process.env[DRIVER_PUSH_FCM_ENABLED_ENV] === "true" &&
-      PROJECT_ID_PATTERN.test(process.env[DRIVER_PUSH_FCM_PROJECT_ID_ENV] ?? "")
+      isValidFcmProjectId(process.env[DRIVER_PUSH_FCM_PROJECT_ID_ENV])
     );
   }
 
@@ -328,167 +294,36 @@ export class FcmDriverPushProvider implements DriverPushProvider {
     const collapseId = buildCollapseId(instructionId);
     const allowlistedData = buildAllowlistedData(data);
 
-    try {
-      return await withCloudDeadline(this.deadlineMs, async (signal) => {
-        if (expiresAtMs <= Date.now()) {
-          return { kind: "expired" };
-        }
-        const accessToken = await this.tokens.accessToken(signal);
-        signal.throwIfAborted();
-        let eligible: boolean;
-        try {
-          eligible = await validateBeforeSend(signal);
-        } catch (error) {
-          throw new LateValidationFailure(error);
-        }
-        // A deadline can expire while DB/authority validation is in flight.
-        signal.throwIfAborted();
-        if (!eligible) {
-          return { kind: "ineligible" };
-        }
-        // Credential acquisition and validation consume the same TTL budget.
-        const ttl = Math.floor((expiresAtMs - Date.now()) / 1000);
-        if (ttl <= 0) {
-          return { kind: "expired" };
-        }
-        const payload = {
-          message: {
-            token: target.token,
-            notification: {
-              title: notification.title,
-              body: notification.body,
-            },
-            data: allowlistedData,
-            android: {
-              priority: "high",
-              ttl: `${ttl}s`,
-              collapse_key: collapseId,
-            },
-            apns: {
-              headers: {
-                "apns-priority": "10",
-                "apns-expiration": String(Math.floor(expiresAtMs / 1000)),
-                "apns-collapse-id": collapseId,
-              },
-            },
+    return sendFcmV1Message({
+      projectId,
+      deviceToken: target.token,
+      expiresAtMs,
+      validateBeforeSend,
+      tokens: this.tokens,
+      fetchImpl: this.fetchImpl,
+      deadlineMs: this.deadlineMs,
+      buildPayload: ({ ttlSeconds, expiresAtEpochSeconds }) => ({
+        message: {
+          token: target.token,
+          notification: {
+            title: notification.title,
+            body: notification.body,
           },
-        };
-        const response = await this.fetchImpl(
-          `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
-          {
-            method: "POST",
+          data: allowlistedData,
+          android: {
+            priority: "high",
+            ttl: `${ttlSeconds}s`,
+            collapse_key: collapseId,
+          },
+          apns: {
             headers: {
-              Authorization: `Bearer ${accessToken}`,
-              "Content-Type": "application/json",
+              "apns-priority": "10",
+              "apns-expiration": String(expiresAtEpochSeconds),
+              "apns-collapse-id": collapseId,
             },
-            body: JSON.stringify(payload),
-            signal,
-            redirect: "error",
           },
-        );
-        const body = await readCloudBody(response, MAX_RESPONSE_BYTES, signal)
-          .then((bytes) => JSON.parse(bytes.toString("utf8")) as unknown)
-          .catch(() => null);
-        const parsedBody =
-          body && typeof body === "object" && !Array.isArray(body)
-            ? (body as Record<string, unknown>)
-            : null;
-        if (response.status === 200) {
-          const name = parsedBody?.name;
-          return typeof name === "string" &&
-            name.length <= 1024 &&
-            !name.includes(target.token) &&
-            !name.includes(accessToken) &&
-            FCM_MESSAGE_NAME_PATTERN.test(name)
-            ? { kind: "accepted", messageId: name }
-            : { kind: "internal_error" };
-        }
-        const rawError = parsedBody?.error;
-        const errorRecord =
-          rawError && typeof rawError === "object" && !Array.isArray(rawError)
-            ? (rawError as Record<string, unknown>)
-            : null;
-        const details: Record<string, unknown>[] = Array.isArray(
-          errorRecord?.details,
-        )
-          ? errorRecord.details.filter(
-              (entry): entry is Record<string, unknown> =>
-                Boolean(entry) &&
-                typeof entry === "object" &&
-                !Array.isArray(entry),
-            )
-          : [];
-        const fcmDetail = details.find(
-          (entry) => entry["@type"] === FCM_ERROR_TYPE,
-        );
-        const fcmCode =
-          typeof fcmDetail?.errorCode === "string"
-            ? fcmDetail.errorCode
-            : undefined;
-        const statusCode =
-          typeof errorRecord?.status === "string"
-            ? errorRecord.status
-            : undefined;
-        const rawCode = fcmCode ?? statusCode;
-        // Never persist provider text, arbitrary error codes, or echoed tokens.
-        const errorCode =
-          rawCode && SAFE_CODES.has(rawCode)
-            ? rawCode
-            : `HTTP_${response.status}`;
-        const fields = details
-          .filter((entry) => entry["@type"] === BAD_REQUEST_TYPE)
-          .flatMap((entry) =>
-            Array.isArray(entry.fieldViolations) ? entry.fieldViolations : [],
-          );
-        const payloadError = fields.some(
-          (field) =>
-            (field as { field?: unknown } | null)?.field !== "message.token",
-        );
-        const tokenError = fields.length > 0 && !payloadError;
-        if (
-          fcmCode === "UNREGISTERED" ||
-          fcmCode === "SENDER_ID_MISMATCH" ||
-          (response.status === 404 && statusCode === "UNREGISTERED") ||
-          (response.status === 400 &&
-            !payloadError &&
-            (fcmCode === "INVALID_ARGUMENT" || tokenError))
-        ) {
-          return { kind: "invalid", errorCode };
-        }
-        if (
-          response.status === 401 ||
-          response.status === 403 ||
-          fcmCode === "THIRD_PARTY_AUTH_ERROR"
-        ) {
-          return { kind: "credential_rejected", errorCode };
-        }
-        if (response.status === 400 || response.status === 404) {
-          return { kind: "configuration_blocked", errorCode };
-        }
-        const retryAfterHeader = response.headers.get("Retry-After");
-        let retryAfterSeconds: number | undefined;
-        if (retryAfterHeader) {
-          const delay = /^\d+$/.test(retryAfterHeader)
-            ? Number(retryAfterHeader)
-            : Math.ceil((Date.parse(retryAfterHeader) - Date.now()) / 1000);
-          if (Number.isFinite(delay) && delay >= 0) {
-            retryAfterSeconds = delay;
-          }
-        }
-        if (response.status === 429) {
-          retryAfterSeconds = Math.max(60, retryAfterSeconds ?? 0);
-        }
-        return {
-          kind: "transient",
-          errorCode,
-          ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
-        };
-      });
-    } catch (error) {
-      if (error instanceof LateValidationFailure) {
-        throw error.failure;
-      }
-      return { kind: "transient", errorCode: "TRANSPORT_ERROR" };
-    }
+        },
+      }),
+    });
   }
 }
