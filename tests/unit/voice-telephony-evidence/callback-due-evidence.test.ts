@@ -12,7 +12,7 @@ import {
   type CallbackDueEvidence,
 } from "./callback-due-evidence";
 
-const taskId = "00000000-0000-4000-8000-000000000002";
+const taskId = "a0000000-0000-4000-8000-000000000002";
 const created = "2026-12-20T00:00:00.000Z";
 const deadline = "2026-12-20T06:00:00.000Z";
 
@@ -50,7 +50,7 @@ async function project(due_at: Date | null) {
   return task;
 }
 
-const otherId = "00000000-0000-4000-8000-000000000003";
+const otherId = "b0000000-0000-4000-8000-000000000003";
 const context = {
   frozenCandidateSha: "a".repeat(40),
   frozenCandidateManifestRef: "manifest://synthetic-c11",
@@ -339,6 +339,37 @@ it("will not take task identity from tool logs or ignore earlier contradictory r
   );
 });
 
+it.each(["VA-H10", "VA-H11"])(
+  "checks the DB snapshot itself even with a valid %s audit report",
+  (id) => {
+    const { record, check } = fixture(null, id);
+    const db = record.artifacts[0]!;
+    const manifest = context.frozenCandidateManifestRef;
+    const other = id === "VA-H10" ? "VA-H11" : "VA-H10";
+    db.immutable_ref = manifest + "/" + id + "/db_receipt_snapshot";
+    expect(check()).toEqual([]);
+    db.immutable_ref = "voice-evidence://controlled/sha256/" + db.sha256;
+    expect(check()).toEqual([]);
+    db.immutable_ref = manifest + "/" + other + "/db_receipt_snapshot";
+    expect(check()).toContain("CROSS_CASE_ARTIFACT_REF");
+  },
+);
+
+it.each([
+  ["VA-H10", "callback_receipt_or_rejection", "received", "rejected"],
+  ["VA-H11", "db_durable_callback_receipt", "succeeded", "failed"],
+] as const)("checks optional outcome receipts for %s", (id, key, win, loss) => {
+  const { record, check } = fixture(null, id);
+  const receipts = record.observed_effects!.domain_receipts_verified;
+  receipts.push(key + "=" + win);
+  expect(check()).toEqual([]);
+  receipts.pop();
+  receipts.push(key + "=" + loss);
+  expect(check()).toContain("CALLBACK_NOT_COMMITTED");
+  receipts.push(key + "=" + win);
+  expect(check()).toContain("CALLBACK_NOT_COMMITTED");
+});
+
 it("rejects an H11 handoff win as callback evidence", () => {
   const { record, check } = fixture(null, "VA-H11");
   record.observed_effects!.domain_receipts_verified.splice(
@@ -377,6 +408,46 @@ it.each([
     expect(check()).toContain("CALLBACK_TASK_MISMATCH");
   },
 );
+
+it.each(["voiceCallbacks", "callcenter"] as const)(
+  "checks explicit bindings on both target and peer in %s order",
+  (page) => {
+    const { evidence, check } = fixture();
+    const { case_id, candidate_sha, manifest_ref } = evidence[page];
+    for (const row of evidence[page].order) {
+      Object.assign(row, { case_id, candidate_sha, manifest_ref });
+      expect(check()).toEqual([]);
+      for (const conflict of [
+        { case_id: "VA-H11" },
+        { candidate_sha: "c".repeat(40) },
+        { manifest_ref: manifest_ref + "-other" },
+      ]) {
+        Object.assign(row, { case_id, candidate_sha, manifest_ref }, conflict);
+        expect(check()).toContain("INVALID_" + (page === "callcenter" ? "CALLCENTER" : "VOICE_CALLBACKS") + "_ORDER");
+      }
+      Object.assign(row, { case_id, candidate_sha, manifest_ref });
+    }
+  },
+);
+
+it("rejects a voice peer that repeats the target UUID in uppercase", () => {
+  const { evidence, check } = fixture();
+  evidence.voiceCallbacks.order[0]!.taskId = taskId.toUpperCase();
+  expect(check()).toEqual(["INVALID_VOICE_CALLBACKS_ORDER"]);
+});
+
+it("distinguishes opaque callcenter IDs but rejects duplicate UUIDs", () => {
+  const { evidence, check } = fixture();
+  const [peer, target] = evidence.callcenter.order;
+  evidence.callcenter.order = [
+    { ...peer!, callbackTaskId: "Desk" },
+    { ...peer!, callbackTaskId: "desk" },
+    target!,
+  ];
+  expect(check()).toEqual([]);
+  evidence.callcenter.order = [{ ...peer!, callbackTaskId: taskId.toUpperCase() }, target!];
+  expect(check()).toEqual(["INVALID_CALLCENTER_ORDER"]);
+});
 
 it("respects voice priority before nulls-last and the separate callcenter deadline sort", () => {
   const { evidence: e, check } = fixture();
@@ -431,6 +502,27 @@ it("rejects trivial, duplicate, missing-target and changed-target orders", () =>
     e.callcenter.order = rows;
     expect(check()).toEqual(["INVALID_CALLCENTER_ORDER"]);
   }
+});
+
+it.each(["serviceSla", "callcenterSla", "callcenter"] as const)(
+  "rejects %s observations before callback creation even with no deadline",
+  (layer) => {
+    const { evidence, check } = fixture();
+    const early = "2025-12-20T00:00Z";
+    if (layer === "callcenter") evidence.callcenter.observedAt = early;
+    else evidence[layer].checkedAt = early;
+    expect(check()).toEqual(["OBSERVATION_BEFORE_CREATION"]);
+  },
+);
+
+it("allows independent observation times at or after creation, including offset equivalents", () => {
+  const { evidence, check } = fixture(deadline);
+  evidence.serviceSla.checkedAt = "2026-12-20T08:00+08:00";
+  evidence.callcenterSla.checkedAt = "2026-12-20T06:01Z";
+  evidence.callcenterSla.breached = true;
+  evidence.callcenter.observedAt = "2026-12-20T05:59Z";
+  evidence.callcenter.display = { kind: "dueIn", minutes: 1 };
+  expect(check()).toEqual([]);
 });
 
 it("rejects changed SLA inputs even if the decision happens to match", () => {
