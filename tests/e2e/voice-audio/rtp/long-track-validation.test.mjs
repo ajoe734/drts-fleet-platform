@@ -36,6 +36,7 @@ for (const count of [65_537, 150_000]) {
     assert.equal(analysis.expectedPacketCount, count);
     assert.equal(analysis.receivedPacketCount, count);
     assert.equal(analysis.lostPacketCount, 0);
+    assert.equal(analysis.packetLossRate, 0);
     assert.equal(analysis.duplicatePacketCount, 0);
     assert.equal(analysis.reorderedPacketCount, 0);
   });
@@ -67,6 +68,7 @@ test("keeps the first duplicate payload, fills the gap and orders the next wrap"
   assert.equal(analysis.expectedPacketCount, 150_000);
   assert.equal(analysis.receivedPacketCount, 149_999);
   assert.equal(analysis.lostPacketCount, 1);
+  assert.equal(analysis.packetLossRate, 1 / 150_000);
   assert.equal(analysis.duplicatePacketCount, 1);
   assert.equal(analysis.reorderedPacketCount, 1);
 
@@ -91,6 +93,7 @@ test("a late first frame can lower a short track's minimum below zero", () => {
     expectedPacketCount: 2,
     receivedPacketCount: 2,
     lostPacketCount: 0,
+    packetLossRate: 0,
     duplicatePacketCount: 0,
     reorderedPacketCount: 1,
     jitterMs: 2.5,

@@ -240,9 +240,9 @@ function prepareTrack(packets, profile) {
 }
 
 /**
- * Analyzes one single-SSRC directional packet array: loss, duplicate,
- * reorder and arrival-jitter counts, computed from sequence/timestamp
- * unwrapping rather than assumed strict contiguity.
+ * Analyzes loss, duplicates, reordering and jitter for one SSRC and direction.
+ * packetLossRate is the fraction of missing positions in the inclusive
+ * unwrapped sequence range. The range contains at least one received packet.
  */
 export function analyzeTrackPackets(packets, options = {}) {
   const profile = mergeProfile(options);
@@ -288,6 +288,7 @@ export function analyzeTrackPackets(packets, options = {}) {
     duplicatePacketCount: prepared.duplicatePacketCount,
     reorderedPacketCount: prepared.reorderedPacketCount,
     lostPacketCount,
+    packetLossRate: lostPacketCount / expectedPacketCount,
     jitterMs,
   };
 }
@@ -395,6 +396,7 @@ export function isMulawClipByte(byte) {
  * `direction` label (default roles: "caller" and "callee"), `ssrc`,
  * `payloadType`, `sequenceNumber`, `timestamp`, `arrivalMs` and `payload`
  * (a 160-byte Uint8Array or Buffer, even on duplicates).
+ * Each tracks[role].analysis includes its own packetLossRate.
  * No socket, UA or codec state is created here --
  * this operates purely on the packet array already captured elsewhere.
  */

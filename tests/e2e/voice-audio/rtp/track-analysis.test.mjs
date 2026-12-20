@@ -57,6 +57,7 @@ test("baseline: clean 10-packet track has zero loss/duplicate/reorder/jitter and
     duplicatePacketCount: 0,
     reorderedPacketCount: 0,
     lostPacketCount: 0,
+    packetLossRate: 0,
     jitterMs: 0,
   });
 
@@ -138,6 +139,7 @@ test("a lost packet leaves a silence-filled gap that is never counted as receive
   assert.equal(analysis.expectedPacketCount, 6);
   assert.equal(analysis.receivedPacketCount, 5);
   assert.equal(analysis.lostPacketCount, 1);
+  assert.equal(analysis.packetLossRate, 1 / 6);
 
   const reconstruction = reconstructTrackPcm(packets);
   assert.equal(reconstruction.totalFrameCount, 6);
@@ -165,6 +167,7 @@ test("reorder, duplicate and loss are each counted independently in one capture"
   assert.equal(analysis.duplicatePacketCount, 1);
   assert.equal(analysis.reorderedPacketCount, 1);
   assert.equal(analysis.lostPacketCount, 1); // pos 3
+  assert.equal(analysis.packetLossRate, 1 / 5);
   // Unique arrivals at 0, 20, 40, 80 ms have absolute spacing errors
   // of 20, 40, 20 ms. The duplicate at 60 ms must not reset the clock.
   assert.equal(analysis.jitterMs, 4.6923828125);
@@ -316,6 +319,8 @@ test("analyzeBidirectionalCall isolates two directions sharing an overlapping se
   assert.equal(result.tracks.callee.analysis.ssrc, 2222);
   assert.equal(result.tracks.caller.analysis.lostPacketCount, 0);
   assert.equal(result.tracks.callee.analysis.lostPacketCount, 0);
+  assert.equal(result.tracks.caller.analysis.packetLossRate, 0);
+  assert.equal(result.tracks.callee.analysis.packetLossRate, 0);
   assert.notEqual(result.tracks.caller.description.sha256, result.tracks.callee.description.sha256);
 });
 
