@@ -204,19 +204,35 @@ export function validateCallbackDueEvidence(
   }
   if (record.status !== "passed")
     report("CALLBACK_RECORD_NOT_PASSED", "Record has not passed");
-  if (
-    !Array.isArray(record.artifacts) ||
-    !record.artifacts.some((a) => a?.kind === "db_receipt_snapshot")
-  )
+  const snapshots = Array.isArray(record.artifacts)
+    ? record.artifacts.filter((a) => a?.kind === "db_receipt_snapshot")
+    : [];
+  if (!snapshots.length)
     report("MISSING_DB_SNAPSHOT", "Missing durable callback snapshot");
+  // Any artifact can bind the record to F. Check each DB reference separately
+  // when it names a case or manifest. Content-addressed refs carry neither.
+  for (const { immutable_ref: ref } of snapshots) {
+    if (typeof ref !== "string") continue; // reported by validateEvidenceRecord
+    const manifest = context.frozenCandidateManifestRef;
+    if (
+      ref.startsWith("manifest://") &&
+      manifest &&
+      ref !== manifest &&
+      !ref.startsWith(manifest + "/")
+    )
+      report("MANIFEST_REF_MISMATCH", "DB snapshot names another manifest");
+    const segments = ref.split(/[/?#]/);
+    if (segments.some((s) => /^VA-[A-Z]\d{2}$/.test(s) && s !== cid))
+      report("CROSS_CASE_ARTIFACT_REF", "DB snapshot names another case");
+  }
   const receipts = record.observed_effects?.domain_receipts_verified;
-  function confirms(key: string, values: string[]) {
+  function confirms(key: string, values: string[], required = true) {
     if (!Array.isArray(receipts)) return false;
     const entries = receipts.filter(
       (r) => typeof r === "string" && (r === key || r.startsWith(key + "=")),
     );
     return (
-      entries.length > 0 &&
+      (!required || entries.length > 0) &&
       entries.every((r) => values.some((v) => r === key + "=" + v))
     );
   }
@@ -229,14 +245,15 @@ export function validateCallbackDueEvidence(
       "Missing or conflicting callback_task_id receipt",
     );
   }
+  // Each case requires its own outcome. If both are present they must
+  // agree on the same callback winning, regardless of receipt order.
   if (
-    cid === "VA-H10"
-      ? !confirms("db_durable_callback_receipt", ["succeeded"])
-      : !confirms("callback_receipt_or_rejection", [
-          "received",
-          "scheduled",
-          "succeeded",
-        ])
+    !confirms("db_durable_callback_receipt", ["succeeded"], cid === "VA-H10") ||
+    !confirms(
+      "callback_receipt_or_rejection",
+      ["received", "scheduled", "succeeded"],
+      cid === "VA-H11",
+    )
   ) {
     report("CALLBACK_NOT_COMMITTED", "A durable callback must have won");
   }

@@ -352,6 +352,13 @@ it.each(["VA-H10", "VA-H11"])(
     expect(check()).toEqual([]);
     db.immutable_ref = manifest + "/" + other + "/db_receipt_snapshot";
     expect(check()).toContain("CROSS_CASE_ARTIFACT_REF");
+    record.artifacts.push({
+      ...db,
+      immutable_ref: manifest + "/" + id + "/db",
+    });
+    expect(check()).toContain("CROSS_CASE_ARTIFACT_REF");
+    db.immutable_ref = manifest + "-other/" + id + "/db";
+    expect(check()).toContain("MANIFEST_REF_MISMATCH");
   },
 );
 
