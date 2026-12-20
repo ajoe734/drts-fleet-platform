@@ -103,11 +103,12 @@ async function primeLocale(page: Page, locale: "en" | "zh", baseURL: string) {
 }
 
 async function gotoAndSettle(page: Page, route: string) {
+  const [label] = route.split(/[?#]/, 1);
   await navigateWithDiagnostics(page, route, async (response) => {
-    expect(response?.ok() ?? response?.status() === 304, route).toBeTruthy();
+    expect(response?.ok() ?? response?.status() === 304, label).toBeTruthy();
     await expect(page.locator("main").first()).toBeVisible();
-    await expect(page.locator("html#__next_error__"), route).toHaveCount(0);
-    await expect(page.locator("body"), route).not.toContainText(
+    await expect(page.locator("html#__next_error__"), label).toHaveCount(0);
+    await expect(page.locator("body"), label).not.toContainText(
       /Application error|500 Internal Server Error/i,
     );
   });

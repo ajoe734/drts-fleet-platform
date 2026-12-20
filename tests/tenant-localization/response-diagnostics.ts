@@ -22,37 +22,37 @@ function byteCount(value: number | undefined) {
     : "unknown";
 }
 
-async function metadata(response: Response | null) {
-  const status = response?.status();
-  const headers = response?.headers();
-  const length = headers?.["content-length"]?.trim();
-  const fields = {
-    status: status ?? "unknown",
-    mediaType: mediaType(headers?.["content-type"]),
-    contentLength: byteCount(
-      length && /^\d+$/.test(length) ? Number(length) : undefined,
-    ),
-    responseBodySize: byteCount(undefined),
-  };
-  if (!response) return fields;
-
-  // Encoded bytes reported by Playwright, independent of the declared length.
-  // Pending/failed requests must never hold up the original failure.
+// Playwright reports encoded bytes separately from the declared length. An
+// unfinished transfer must not delay the original failure indefinitely.
+async function encodedSize(response: Response) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const sizes = await Promise.race([
       response.request().sizes(),
       new Promise<undefined>((resolve) => {
-        timer = setTimeout(resolve, 250);
+        timer = setTimeout(() => resolve(undefined), 250);
       }),
     ]);
-    fields.responseBodySize = byteCount(sizes?.responseBodySize);
+    return byteCount(sizes?.responseBodySize);
   } catch {
-    // A closed page or failed transfer may have no sizes.
+    return "unknown";
   } finally {
     clearTimeout(timer);
   }
-  return fields;
+}
+
+async function metadata(response: Response | null) {
+  const status = response?.status();
+  const headers = response?.headers();
+  const length = headers?.["content-length"]?.trim();
+  return {
+    status: status ?? "unknown",
+    mediaType: mediaType(headers?.["content-type"]),
+    contentLength: byteCount(
+      length && /^\d+$/.test(length) ? Number(length) : undefined,
+    ),
+    responseBodySize: response ? await encodedSize(response) : "unknown",
+  };
 }
 
 function isJsonEnd(error: unknown) {
@@ -69,14 +69,21 @@ export async function navigateWithDiagnostics(
 ) {
   let document: Response | null = null;
   const requests: Response[] = [];
-  let jsonUnexpectedEnd = false;
+  let jsonUnexpectedEndObserved = false;
   let phase = "navigation";
   const onError = (error: Error) => {
-    jsonUnexpectedEnd ||= isJsonEnd(error);
+    jsonUnexpectedEndObserved ||= isJsonEnd(error);
   };
   const onResponse = (response: Response) => {
     const kind = response.request().resourceType();
-    if (kind === "document") document = response;
+    if (kind === "document" && phase === "navigation") {
+      // goto can reject after the main document headers have arrived.
+      try {
+        if (response.frame() === page.mainFrame()) document = response;
+      } catch {
+        // Playwright may not have an associated frame yet.
+      }
+    }
     if (kind === "fetch" || kind === "xhr") {
       requests.push(response);
       if (requests.length > 8) requests.shift();
@@ -99,7 +106,8 @@ export async function navigateWithDiagnostics(
       );
       const report = {
         phase,
-        jsonUnexpectedEnd: jsonUnexpectedEnd || isJsonEnd(error),
+        jsonUnexpectedEndObserved:
+          jsonUnexpectedEndObserved || isJsonEnd(error),
         document: main,
         requests: recent,
       };
