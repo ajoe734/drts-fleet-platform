@@ -53,6 +53,7 @@ export const VERIFICATION_REASONS = Object.freeze({
   INVALID_SIDE_EFFECT_COUNT: "invalid_side_effect_count",
   MISSING_BOOKING_TOOL_SEQUENCE: "missing_booking_tool_sequence",
   REUSED_CALL_ID_ACROSS_C04_RUNS: "reused_call_id_across_c04_runs",
+  REUSED_SESSION_ACROSS_C04_RUNS: "reused_session_across_c04_runs",
   MISSING_CORRECTION: "missing_correction",
   OLD_PROPOSAL_NOT_INVALIDATED: "old_proposal_not_invalidated",
   STALE_PROPOSAL_RECEIPT: "stale_proposal_receipt",
@@ -571,6 +572,7 @@ function extractToolsForCall(timeline, callIdHash) {
         completedAtMs: event.atMs,
         operationIdHash: event.operationIdHash ?? null,
         requestIdHash: event.requestIdHash,
+        workerSessionIdHash: event.workerSessionIdHash,
         playbackIdHash: event.playbackIdHash,
         playbackGeneration: event.playbackGeneration,
         presentedProposal: event.presentedProposal,
@@ -851,8 +853,31 @@ function recordedResponseMatches(tool, decisions, readbacks) {
 
 // Optional D1 projections must agree whenever present; a receipt at the
 // start millisecond still cannot predate the accepted tool start occurrence.
-function committedReceiptMatches(decision, committed, receipt) {
+function committedReceiptMatches(
+  decision,
+  committed,
+  receipt,
+  effectTools = [committed],
+  timingMode = null,
+) {
+  const requests = effectTools.map((tool) => tool.requestIdHash);
   return (
+    (receipt.entityKind === undefined || receipt.entityKind === "order") &&
+    (receipt.durableCommitCount === undefined ||
+      receipt.durableCommitCount === 1) &&
+    (receipt.orderTimingMode === undefined ||
+      receipt.orderTimingMode === timingMode) &&
+    (receipt.requestIdHashes === undefined ||
+      (Array.isArray(receipt.requestIdHashes) &&
+        receipt.requestIdHashes.length === requests.length &&
+        requests.every(
+          (request) =>
+            typeof request === "string" &&
+            receipt.requestIdHashes.filter((id) => id === request).length === 1,
+        ))) &&
+    (!receipt.originatingRequestIdHash ||
+      !committed.requestIdHash ||
+      receipt.originatingRequestIdHash === committed.requestIdHash) &&
     (!decision?.operationIdHash ||
       decision.operationIdHash === committed.operationIdHash) &&
     (!decision?.requestIdHash ||
@@ -1034,7 +1059,23 @@ export function verifyConfirmationStopPoint({
       !validPlayback(presentedEvent) ||
       !validPlayback(decisionEvent) ||
       decisionEvent.playbackIdHash !== presentedEvent.playbackIdHash ||
-      decisionEvent.playbackGeneration !== presentedEvent.playbackGeneration
+      decisionEvent.playbackGeneration !== presentedEvent.playbackGeneration ||
+      (decisionEvent?.utterancePlaybackIdHash !== undefined &&
+        decisionEvent.utterancePlaybackIdHash !==
+          presentedEvent.playbackIdHash) ||
+      (decisionEvent?.utterancePlaybackGeneration !== undefined &&
+        decisionEvent.utterancePlaybackGeneration !==
+          presentedEvent.playbackGeneration) ||
+      (decisionEvent?.workerSessionIdHash !== undefined &&
+        decisionEvent.workerSessionIdHash !== call?.sessionIdHash) ||
+      (decisionEvent?.playbackEndedMs !== undefined &&
+        (decisionEvent.playbackEndedMs < presentedEvent.atMs ||
+          decisionEvent.playbackEndedMs >= decisionEvent.utteranceStartedMs)) ||
+      (decisionEvent?.utteranceStartedMs !== undefined &&
+        decisionEvent.utteranceStartedMs <= presentedEvent.atMs) ||
+      (decisionEvent?.utteranceEndedMs !== undefined &&
+        (decisionEvent.utteranceEndedMs < decisionEvent.utteranceStartedMs ||
+          decisionEvent.utteranceEndedMs > decisionEvent.atMs))
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
     }
@@ -1134,7 +1175,13 @@ export function verifyConfirmationStopPoint({
     if (
       observedTools.some(
         (tool) =>
-          !recordedResponseMatches(tool, acceptedDecisions, acceptedReadbacks),
+          !recordedResponseMatches(
+            tool,
+            acceptedDecisions,
+            acceptedReadbacks,
+          ) ||
+          (tool.workerSessionIdHash !== undefined &&
+            tool.workerSessionIdHash !== call?.sessionIdHash),
       )
     )
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
@@ -1232,6 +1279,8 @@ export function verifyConfirmationStopPoint({
               decisionEvent,
               committingTool,
               receiptEvent,
+              effectTools,
+              ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
             ))) ||
         (requireBookingTools && !receiptEvents))
     ) {
@@ -1335,9 +1384,13 @@ export function verifyConfirmationStopPoint({
     ) {
       reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
     }
-    if (expectedBargeInOffsetMs !== null) {
+    {
+      const bargeInOffsetMs =
+        caseId === "VA-C04" ? 1150 : expectedBargeInOffsetMs;
       const matchedBargeIn = (executionResult?.commands ?? []).some(
         (cmd) =>
+          (expectedBargeInOffsetMs === null ||
+            expectedBargeInOffsetMs === bargeInOffsetMs) &&
           cmd.type === "play" &&
           cmd.case_id === (caseId ?? "VA-C04") &&
           cmd.callIdHash === callIdHash &&
@@ -1348,12 +1401,17 @@ export function verifyConfirmationStopPoint({
           cmd.playbackGeneration > 0 &&
           Number.isSafeInteger(cmd.atMs) &&
           timeline.acceptedEvents?.some(
-            (event) => event.type === "session_ready" && event.atMs <= cmd.atMs,
+            (event) =>
+              event.type === "session_ready" &&
+              event.atMs <= cmd.atMs &&
+              (bargeInOffsetMs === null ||
+                cmd.atMs - event.atMs >= bargeInOffsetMs),
           ) &&
           !timeline.acceptedEvents?.some(
             (event) => event.type === "sip_bye" && event.atMs <= cmd.atMs,
           ) &&
-          cmd.media?.barge_in_offset_ms === expectedBargeInOffsetMs,
+          (bargeInOffsetMs === null ||
+            cmd.media?.barge_in_offset_ms === bargeInOffsetMs),
       );
       if (!matchedBargeIn) {
         reasons.push(VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE);
@@ -1386,18 +1444,53 @@ export function verifyConfirmationStopPoint({
 export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
   // The paired C04 contract is a complete two-call verdict. A caller needing
   // partial D1 observations can use verifyConfirmationStopPoint directly.
-  const confirmResult = verifyConfirmationStopPoint({
-    ...confirmCall,
-    mode: CONFIRMATION_MODES.CONFIRM,
-    requireBookingTools: true,
-    requireDispatchReadback: true,
-  });
-  const rejectResult = verifyConfirmationStopPoint({
-    ...rejectCall,
-    mode: CONFIRMATION_MODES.REJECT,
-    requireBookingTools: true,
-    requireDispatchReadback: true,
-  });
+  const verifySide = (side, mode) => {
+    const result = verifyConfirmationStopPoint({
+      ...side,
+      mode,
+      requireBookingTools: true,
+      requireDispatchReadback: true,
+    });
+    const toolResult = compareExpectedTools({
+      caseId: "VA-B01",
+      callIdHash: side?.callIdHash,
+      events: side?.events,
+      executionResult: side?.executionResult,
+    });
+    const timeline = resolveTimeline({
+      callIdHash: side?.callIdHash,
+      events: side?.events,
+      executionResult: side?.executionResult,
+    });
+    const mismatchedCase =
+      side?.caseId !== undefined && side.caseId !== "VA-B01";
+    const mismatchedReadback = timeline.acceptedEvents?.some(
+      (event) =>
+        event.type === "proposal_presented" && event.eventRef !== "evt_b01_rb",
+    );
+    return makeOutcome(
+      [
+        ...result.reasons,
+        ...toolResult.reasons,
+        ...(mismatchedCase || mismatchedReadback
+          ? [VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK]
+          : []),
+      ],
+      {
+        mode: result.mode,
+        caseId: result.caseId,
+        callIdHash: result.callIdHash,
+        stageReached: result.stageReached,
+        stoppedBeforeConfirmation: result.stoppedBeforeConfirmation,
+        activeProposal: result.activeProposal,
+        receipts: result.receipts,
+        sideEffectsSummary: result.sideEffectsSummary,
+        toolResult,
+      },
+    );
+  };
+  const confirmResult = verifySide(confirmCall, CONFIRMATION_MODES.CONFIRM);
+  const rejectResult = verifySide(rejectCall, CONFIRMATION_MODES.REJECT);
 
   const reasons = [...confirmResult.reasons, ...rejectResult.reasons];
   if (
@@ -1408,6 +1501,14 @@ export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
     reasons.push(VERIFICATION_REASONS.REUSED_CALL_ID_ACROSS_C04_RUNS);
   }
 
+  const sessionFor = (side) =>
+    resolveTimeline(side ?? {}).acceptedEvents?.find(
+      (event) => event.type === "session_ready",
+    )?.sessionIdHash;
+  const confirmSession = sessionFor(confirmCall);
+  if (confirmSession && confirmSession === sessionFor(rejectCall)) {
+    reasons.push(VERIFICATION_REASONS.REUSED_SESSION_ACROSS_C04_RUNS);
+  }
   return makeOutcome(reasons, {
     confirmResult,
     rejectResult,
@@ -1817,6 +1918,8 @@ export function verifyProposalLifecycle({
           acceptedDecisions.findLast((d) => d.decision === "confirm"),
           { ...committedEffects[0], completedAtMs: committedEffects[0].atMs },
           finalReceiptEvent,
+          effectTools,
+          ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
         ))) ||
     (hasToolRecording &&
       presentedVersions.some((version) => {
