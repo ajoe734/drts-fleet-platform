@@ -1,0 +1,357 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  artifactRef,
+  digestBytes,
+  manifestBytes,
+} from "../evidence/format.mjs";
+import { createCorrelationHasher } from "../evidence/validate.mjs";
+import { measureInterruptCutoff } from "./interrupt-cutoff.mjs";
+import { analyzeBidirectionalCall } from "./track-analysis.mjs";
+import { buildTrackEvidence } from "./track-evidence.mjs";
+
+const runKey = Buffer.alloc(32, 23);
+const id = createCorrelationHasher(runKey);
+const hash = (label) => id("fixture", label);
+const ref = (bytes) => artifactRef(digestBytes(bytes));
+const trace = (label) => ref(Buffer.from(label));
+const callIdHash = hash("call");
+const channelIdHash = hash("channel");
+const runNamespaceHash = hash("namespace");
+const externalMediaIdHash = hash("external");
+const playback = (generation) => hash(`playback-${generation}`);
+
+// Synthetic speech and playback labels. Build real WAVs and matching track
+// traces even for reordered arrivals, so projection cannot mask meter errors.
+function fixture({
+  generations = [1, 1, 1, 2, 2],
+  arrivals = [0, 20, 40, 60, 80],
+  sequences = [0, 1, 2, 3, 4],
+  deadline = 60,
+  silentIndex,
+} = {}) {
+  const caller = {
+    direction: "caller",
+    source: "ua_to_pbx_rtp",
+    callIdHash,
+    channelIdHash,
+    ssrc: 101,
+    payloadType: 0,
+    sequenceNumber: 0,
+    timestamp: 0,
+    arrivalMs: 40,
+    payload: Buffer.alloc(160, 0x20),
+    speech: { speechCandidate: true, likelyEcho: false, echoChecked: true },
+  };
+  const callee = generations.map((generation, i) => ({
+    direction: "callee",
+    source: "pbx_to_ua_rtp",
+    callIdHash,
+    channelIdHash,
+    ssrc: 202,
+    payloadType: 0,
+    sequenceNumber: sequences[i],
+    timestamp: sequences[i] * 160,
+    arrivalMs: arrivals[i],
+    payload: Buffer.alloc(160, i === silentIndex ? 0xff : 0x3c),
+    attribution: {
+      callIdHash,
+      playbackIdHash: playback(generation),
+      playbackGeneration: generation,
+    },
+  }));
+  const packets = [caller, ...callee].sort((a, b) => a.arrivalMs - b.arrivalMs);
+  const { tracks } = analyzeBidirectionalCall(packets);
+  const scope = {
+    runNamespaceHash,
+    callIdHash,
+    channelIdHash,
+    externalMediaIdHash,
+  };
+  const rtp = { ...scope, trace: trace("rtp") };
+  function track(leg, { analysis, wavBytes }, source, captureStartedMs) {
+    const wav = ref(wavBytes);
+    const counters = {
+      packets: analysis.receivedPacketCount,
+      payloadBytes: analysis.receivedPacketCount * 160,
+      lostPackets: analysis.lostPacketCount,
+      jitterUs: Math.round(analysis.jitterMs * 1000),
+      ssrcHash: id("ssrc", String(analysis.ssrc)),
+    };
+    rtp[leg] = counters;
+    return {
+      source,
+      wav,
+      trace: ref(
+        manifestBytes({
+          ...scope,
+          rtpTraceSha256: rtp.trace.sha256,
+          source,
+          captureStartedMs,
+          ...counters,
+          firstSequence: 0,
+          lastSequence: analysis.maxSequence,
+          firstTimestamp: 0,
+          lastTimestamp: analysis.maxSequence * 160,
+          wavSha256: wav.sha256,
+        }),
+      ),
+    };
+  }
+  return {
+    runKey,
+    runNamespaceHash,
+    packets,
+    correlation: { callIdHash, channelIdHash },
+    interruptSelector: {
+      callIdHash,
+      oldPlaybackIdHash: playback(1),
+      oldPlaybackGeneration: 1,
+      newPlaybackIdHash: playback(2),
+      newPlaybackGeneration: 2,
+      cutoffDeadlineMs: deadline,
+    },
+    sip: {
+      callIdHash,
+      source: "sip_ua",
+      inviteMs: 0,
+      answeredMs: 10,
+      answerStatus: 200,
+      endedMs: 900,
+      hangupCause: 16,
+      trace: trace("sip"),
+    },
+    ari: {
+      callIdHash,
+      channelIdHash,
+      bridgeIdHash: hash("bridge"),
+      externalMediaIdHash,
+      source: "asterisk_ari",
+      channelStartedMs: 5,
+      bridgeJoinedMs: 12,
+      externalMediaStartedMs: 11,
+      channelEndedMs: 910,
+      timeline: trace("ari"),
+    },
+    rtp,
+    media: {
+      callIdHash,
+      inputs: [
+        {
+          source: "synthetic_tts",
+          wav: trace("input"),
+          transcoded: trace("pcmu"),
+          encoding: "PCMU_8000_MONO_20MS",
+          provenance: trace("provenance"),
+          transcodeProfileSha256: hash("profile"),
+        },
+      ],
+      caller: track("uaToPbx", tracks.caller, caller.source, 60),
+      assistant: track("pbxToUa", tracks.callee, callee[0].source, 20),
+      callerCaptureStartedMs: 60,
+      assistantCaptureStartedMs: 20,
+      firstAssistantAudioMs: 10,
+      turnLatenciesMs: [10],
+      assistantOutput: {
+        providerSessionIdHash: hash("provider"),
+        responseIdHash: hash("response"),
+        firstCapturedMs: 20,
+        captureEndedMs: 40,
+        pcmSha256: digestBytes(tracks.callee.wavBytes.subarray(44, 364)),
+        echoAssessment: "checked_non_echo",
+        trace: trace("alignment"),
+      },
+    },
+  };
+}
+
+test("the selector derives the cutoff, and only the measured number enters media", () => {
+  const input = fixture();
+  const ordinary = buildTrackEvidence({
+    ...input,
+    interruptSelector: undefined,
+  });
+  assert.ok(!Object.hasOwn(ordinary, "bargeInCutoffMs"));
+  const expected = { ...ordinary, bargeInCutoffMs: 20 };
+  assert.deepEqual(buildTrackEvidence(input), expected);
+  assert.ok(!Object.hasOwn(input.media, "bargeInCutoffMs"));
+  input.media.bargeInCutoffMs = 20;
+  for (const packet of input.packets) packet.arrivalMs += 10000;
+  assert.deepEqual(buildTrackEvidence(input), expected);
+});
+
+test("zero requires an observed clean cutover and a valid natural number", () => {
+  const input = fixture({ generations: [1, 1, 2, 2, 2] });
+  input.media.bargeInCutoffMs = 0;
+  assert.equal(buildTrackEvidence(input).bargeInCutoffMs, 0);
+  for (const invalid of [-0, -1, 0.5, null, "0", undefined]) {
+    input.media.bargeInCutoffMs = invalid;
+    assert.throws(() => buildTrackEvidence(input), /invalid_integer/);
+  }
+});
+
+test("a claimed zero, in-call mismatch or impossible duration cannot override 20 ms", () => {
+  const input = fixture();
+  for (const value of [0, 19, 9999]) {
+    input.media.bargeInCutoffMs = value;
+    assert.throws(() => buildTrackEvidence(input), /interrupt_cutoff_mismatch/);
+  }
+});
+
+test("rejects foreign selectors, packets and nested playback attribution", () => {
+  const input = fixture();
+  const foreign = hash("other-call");
+  input.interruptSelector.callIdHash = foreign;
+  assert.throws(() => buildTrackEvidence(input), /cross_call_packet/);
+  input.interruptSelector.callIdHash = callIdHash;
+  input.packets[0].callIdHash = foreign;
+  assert.throws(() => buildTrackEvidence(input), /packet_correlation_mismatch/);
+  input.packets[0].callIdHash = callIdHash;
+  input.packets[0].attribution.callIdHash = foreign;
+  assert.throws(
+    () => buildTrackEvidence(input),
+    /cross_call_attribution_packet/,
+  );
+});
+
+test("checks both playback identities, generation ordering, deadline and profile", () => {
+  const input = fixture();
+  for (const [changes, reason] of [
+    [{ oldPlaybackIdHash: hash("retry") }, /interrupt_cutoff_blocked/],
+    [{ newPlaybackIdHash: hash("retry") }, /interrupt_cutoff_blocked/],
+    [{ newPlaybackGeneration: 3 }, /interrupt_cutoff_blocked/],
+    [{ oldPlaybackGeneration: 2 }, /invalid_selector/],
+    [{ cutoffDeadlineMs: undefined }, /invalid_integer/],
+    [{ cutoffDeadlineMs: 1_000_001 }, /cutoff_deadline_too_large/],
+    [{ profile: { payloadType: 8 } }, /unsupported_profile_override/],
+  ]) {
+    const interruptSelector = { ...input.interruptSelector, ...changes };
+    assert.throws(
+      () => buildTrackEvidence({ ...input, interruptSelector }),
+      reason,
+    );
+  }
+});
+
+test("a previous pass cannot replace caller speech or missing playback attribution", () => {
+  const input = fixture();
+  input.media.bargeInCutoffMs = 20;
+  const prior = measureInterruptCutoff(input.packets, input.interruptSelector);
+  assert.equal(prior.verdict, "pass");
+  const caller = input.packets.find((packet) => packet.direction === "caller");
+  const speech = caller.speech;
+  delete caller.speech;
+  assert.throws(
+    () => buildTrackEvidence({ ...input, interruptSelector: prior }),
+    /invalid_caller_speech_evidence/,
+  );
+  assert.throws(
+    () =>
+      buildTrackEvidence({
+        ...input,
+        interruptSelector: undefined,
+        measurement: prior,
+      }),
+    /missing_interrupt_selector/,
+  );
+  caller.speech = speech;
+  delete input.packets[0].attribution;
+  assert.throws(
+    () => buildTrackEvidence({ ...input, measurement: prior }),
+    /interrupt_cutoff_blocked/,
+  );
+});
+
+test("a duplicate beyond the deadline cannot extend a truncated capture", () => {
+  const input = fixture({ deadline: 61 });
+  input.packets.push({ ...input.packets.at(-1), arrivalMs: 120 });
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "interrupt_cutoff_blocked",
+    reasons: ["no_callee_observation_through_cutoff_deadline"],
+  });
+});
+
+test("a silent trailing old frame can pass even when the cutoff exceeds the deadline", () => {
+  const input = fixture({
+    generations: [1, 1, 1, 1, 2],
+    silentIndex: 3,
+    deadline: 20,
+  });
+  input.media.bargeInCutoffMs = 40;
+  assert.equal(buildTrackEvidence(input).bargeInCutoffMs, 40);
+});
+
+for (const [scenario, options, verdict, reason, cutoff] of [
+  [
+    "missing tail",
+    { deadline: 61 },
+    "blocked",
+    "no_callee_observation_through_cutoff_deadline",
+    20,
+  ],
+  [
+    "reordered tail",
+    { sequences: [0, 1, 2, 4, 3] },
+    "blocked",
+    "reordered_packets_present",
+    20,
+  ],
+  [
+    "late audible playback",
+    { deadline: 19 },
+    "fail",
+    "residual_audible_playback_after_cutoff_deadline",
+    20,
+  ],
+  [
+    "stale old frame within deadline",
+    { generations: [1, 1, 2, 1, 2] },
+    "fail",
+    "stale_old_generation_frame_after_new_generation_started",
+    40,
+  ],
+]) {
+  test(`${scenario} retains ${verdict} even with the exact diagnostic number`, () => {
+    const input = fixture(options);
+    const measured = measureInterruptCutoff(
+      input.packets,
+      input.interruptSelector,
+    );
+    assert.equal(measured.verdict, verdict);
+    assert.equal(measured.bargeInCutoffMs, cutoff);
+    input.media.bargeInCutoffMs = cutoff;
+    assert.throws(() => buildTrackEvidence(input), {
+      code: `interrupt_cutoff_${verdict}`,
+      verdict,
+      reasons: [reason],
+      ...(verdict === "fail" ? { bargeInCutoffMs: cutoff } : {}),
+    });
+  });
+}
+
+for (const [boundary, deadline, cutoff] of [
+  ["playout", 20, 861],
+  ["deadline", 861, 20],
+]) {
+  test(`a passing ${boundary} must fit the remaining SIP span after onset`, () => {
+    const input = fixture({
+      generations: [1, 1, 1, cutoff === 861 ? 1 : 2, 2],
+      arrivals: [0, 20, 40, 881, 890],
+      silentIndex: 3,
+      deadline,
+    });
+    const measured = measureInterruptCutoff(
+      input.packets,
+      input.interruptSelector,
+    );
+    assert.equal(measured.verdict, "pass");
+    assert.equal(measured.bargeInCutoffMs, cutoff);
+    input.media.bargeInCutoffMs = cutoff;
+    assert.throws(
+      () => buildTrackEvidence(input),
+      /interrupt_window_exceeds_sip_window/,
+    );
+    input.sip.endedMs = 901;
+    assert.equal(buildTrackEvidence(input).bargeInCutoffMs, cutoff);
+  });
+}

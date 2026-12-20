@@ -82,7 +82,12 @@ function bindInterruptCutoff(result, packets, selector, sip) {
 
   // The meter checks both playback ID/generation pairs against per-frame
   // attribution and the call ID against every packet, including duplicates.
-  const measured = measureInterruptCutoff(packets, selector);
+  const measured = measureInterruptCutoff(packets, { ...selector });
+  check(
+    measured.callIdHash === result.callIdHash,
+    path,
+    "capture_correlation_mismatch",
+  );
   const { verdict, reasons, bargeInCutoffMs, bargeInStartMs } = measured;
   if (!measured.determinable || verdict !== "pass") {
     // The media schema has no verdict field. A diagnostic number alone
