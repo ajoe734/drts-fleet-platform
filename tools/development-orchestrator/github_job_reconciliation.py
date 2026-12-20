@@ -233,6 +233,7 @@ def _parse_github_actions_check_url(url_text: str) -> dict[str, Any] | None:
                 "job_id": None,
                 "attempt": None,
                 "canonical": False,
+                "bus_valid": False,
                 "bus_run_id": None,
             }
         return None
@@ -248,48 +249,51 @@ def _parse_github_actions_check_url(url_text: str) -> dict[str, Any] | None:
         return None
 
     repo = actions_match.group("repo")
+    try:
+        port = parts.port
+        port_ok = True
+    except ValueError:
+        port = None
+        port_ok = False
     is_https_web = (
-        parts.scheme.lower() == "https"
-        and host == "github.com"
-        and parts.port is None
+        url_text.startswith("https://github.com/")
+        and parts.scheme == "https"
+        and parts.netloc == "github.com"
+        and port_ok
+        and port is None
         and parts.username is None
         and parts.password is None
+        and not parts.fragment
+        and "#" not in url_text
     )
     job_match = _ACTIONS_JOB_PATH_RE.fullmatch(parts.path)
     if job_match:
         run_id = _parse_positive_int_str(job_match.group("run_id"))
         job_id = _parse_positive_int_str(job_match.group("job_id"))
-        canonical = bool(is_https_web and not parts.fragment and run_id is not None and job_id is not None)
-        bus_run_id = run_id if (is_https_web and not parts.fragment and run_id is not None) else None
+        canonical = bool(is_https_web and run_id is not None and job_id is not None)
         return {
             "repo": repo,
             "run_id": run_id,
             "job_id": job_id,
             "attempt": None,
             "canonical": canonical,
-            "bus_run_id": bus_run_id,
+            "bus_valid": canonical,
+            "bus_run_id": run_id if canonical else None,
         }
     run_match = _ACTIONS_RUN_PATH_RE.fullmatch(parts.path)
     if run_match:
         run_id = _parse_positive_int_str(run_match.group("run_id"))
         raw_attempt = run_match.group("attempt")
         attempt = _parse_positive_int_str(raw_attempt) if raw_attempt is not None else None
-        canonical = bool(
-            is_https_web
-            and not parts.fragment
-            and run_id is not None
-            and (raw_attempt is None or attempt is not None)
-        )
-        bus_run_id = (
-            run_id if (is_https_web and not parts.fragment and raw_attempt is None and run_id is not None) else None
-        )
+        bus_valid = bool(is_https_web and raw_attempt is None and run_id is not None)
         return {
             "repo": repo,
             "run_id": run_id,
             "job_id": None,
             "attempt": attempt,
-            "canonical": canonical,
-            "bus_run_id": bus_run_id,
+            "canonical": False,
+            "bus_valid": bus_valid,
+            "bus_run_id": run_id if bus_valid else None,
         }
     return {
         "repo": repo,
@@ -297,6 +301,7 @@ def _parse_github_actions_check_url(url_text: str) -> dict[str, Any] | None:
         "job_id": None,
         "attempt": None,
         "canonical": False,
+        "bus_valid": False,
         "bus_run_id": None,
     }
 
@@ -502,17 +507,16 @@ def _has_sibling_check_conflict(
         other_url = other.get("detailsUrl")
         other_run_id: int | None = None
         if isinstance(other_url, str):
-            url_match = _ANY_RUN_URL_RE.fullmatch(other_url.strip())
-            if url_match:
-                parsed_run_id = _parse_positive_int_str(url_match.group("run_id"))
+            other_parsed = _parse_github_actions_check_url(other_url.strip())
+            if other_parsed is not None:
+                parsed_run_id = other_parsed["run_id"]
                 other_run_id = parsed_run_id
                 if parsed_run_id == run_id:
-                    other_repo = url_match.group("repo")
-                    raw_jid = url_match.group("job_id")
-                    other_jid = _parse_positive_int_str(raw_jid) if raw_jid is not None else None
+                    other_repo = other_parsed["repo"]
+                    other_jid = other_parsed["job_id"]
                     if other_repo != repo_slug:
                         return "identity_mismatch_repo"
-                    if other_jid is None:
+                    if not other_parsed["canonical"] or other_jid is None:
                         return "attempt_job_identity_mismatch"
                     if other_jid == job_id:
                         if (
@@ -799,11 +803,7 @@ def _has_later_rerun_conflict(
         ):
             is_later_rerun = True
         elif other_updated is not None:
-            is_later_rerun = (
-                any(other_updated > upd for upd in target_updated_ats)
-                if target_updated_ats
-                else (other_updated >= target_effective_start)
-            )
+            is_later_rerun = other_updated >= target_effective_start
         else:
             is_later_rerun = True
 
@@ -927,7 +927,8 @@ def _validate_observed_action_links_and_known_runs(
     draft_run_ids: set[int],
 ) -> tuple[str | None, set[int]]:
     """Verify repo, identity, and timestamps for adopted Actions links and known same-head runs."""
-    retained_checks_by_run_id: dict[int, list[tuple[dict[str, Any], int | None]]] = {}
+    retained_checks_by_run_id: dict[int, list[tuple[dict[str, Any], int, int | None]]] = {}
+    seen_job_run_ids: dict[int, int] = {}
     for check in checks:
         if _is_draft_checkpoint_check(check):
             continue
@@ -938,24 +939,38 @@ def _validate_observed_action_links_and_known_runs(
         parsed = _parse_github_actions_check_url(url_text)
         if parsed is None:
             continue
-        if parsed["repo"] != repo_slug:
+        if parsed["repo"] is not None and parsed["repo"] != repo_slug:
             return "identity_mismatch_repo", set()
+        if parsed["repo"] is None:
+            return "invalid_job_details_url", set()
         if (
             parsed["bus_run_id"] is not None
-            and parsed["canonical"]
+            and parsed.get("bus_valid")
             and (parsed["bus_run_id"] in draft_run_ids or parsed["bus_run_id"] in superseded_run_ids)
         ):
             continue
-        if not parsed["canonical"]:
-            return "invalid_job_details_url", set()
         c_run_id = parsed["run_id"]
+        if parsed["attempt"] is not None and c_run_id is not None:
+            linked_run = runs_by_id.get(c_run_id)
+            if linked_run is not None:
+                linked_attempt = linked_run.get("run_attempt")
+                if _is_positive_int(linked_attempt) and parsed["attempt"] != linked_attempt:
+                    return "identity_mismatch_attempt", set()
+        if not parsed["canonical"] or c_run_id is None or parsed["job_id"] is None:
+            return "invalid_job_details_url", set()
+        c_job_id = parsed["job_id"]
+        prev_run_id = seen_job_run_ids.get(c_job_id)
+        if prev_run_id is not None and prev_run_id != c_run_id:
+            return "attempt_job_identity_mismatch", set()
+        seen_job_run_ids[c_job_id] = c_run_id
         if (
-            c_run_id is not None
-            and c_run_id in surviving_run_ids
+            c_run_id in surviving_run_ids
             and c_run_id != target_run_id
             and c_run_id not in draft_run_ids
         ):
-            retained_checks_by_run_id.setdefault(c_run_id, []).append((check, parsed["attempt"]))
+            retained_checks_by_run_id.setdefault(c_run_id, []).append(
+                (check, c_job_id, parsed["attempt"])
+            )
 
     known_repo_ids: set[int] = set()
     for rid, run in runs_by_id.items():
@@ -983,6 +998,15 @@ def _validate_observed_action_links_and_known_runs(
                 return "identity_mismatch_repo", set()
 
         if rid in surviving_run_ids:
+            surv_event = _non_empty_str(run.get("event"))
+            surv_pr_numbers = _extract_pr_numbers(run.get("pull_requests"))
+            if surv_event is None or surv_pr_numbers is None:
+                return "incomplete_workflow_context", set()
+            if surv_event in _PR_EVENT_NAMES:
+                if not surv_pr_numbers or (pr_number is not None and pr_number not in surv_pr_numbers):
+                    return "identity_mismatch_pull_requests", set()
+            elif pr_number is not None and surv_pr_numbers and pr_number not in surv_pr_numbers:
+                return "identity_mismatch_pull_requests", set()
             raw_run_name = run.get("name")
             surv_run_name = _non_empty_str(raw_run_name)
             if raw_run_name is not None and surv_run_name is None:
@@ -994,7 +1018,14 @@ def _validate_observed_action_links_and_known_runs(
             if ts_err is not None:
                 return ts_err, set()
             surv_completed = _norm_upper(run.get("status")) == "COMPLETED"
-            for chk, url_attempt in retained_checks_by_run_id.get(rid, ()):
+            parsed_retained: list[
+                tuple[int, str | None, str | None, str, str, datetime | None, datetime | None]
+            ] = []
+            by_job_id: dict[
+                int,
+                list[tuple[int, str | None, str | None, str, str, datetime | None, datetime | None]],
+            ] = {}
+            for chk, chk_job_id, url_attempt in retained_checks_by_run_id.get(rid, ()):
                 if (
                     url_attempt is not None
                     and run_meta.get("run_attempt") is not None
@@ -1031,10 +1062,61 @@ def _validate_observed_action_links_and_known_runs(
                         continue
                     if surv_created is not None and ts < surv_created:
                         return "source_conflict_timestamp", set()
-                    if surv_started is not None and ts < surv_started:
-                        return "source_conflict_timestamp", set()
                     if surv_completed and surv_updated is not None and ts > surv_updated:
                         return "source_conflict_timestamp", set()
+                row = (
+                    chk_job_id,
+                    _non_empty_str(chk.get("name")),
+                    _non_empty_str(chk_wf_raw),
+                    _norm_upper(chk.get("status")),
+                    _norm_upper(chk.get("conclusion")),
+                    chk_started,
+                    chk_completed,
+                )
+                parsed_retained.append(row)
+                by_job_id.setdefault(chk_job_id, []).append(row)
+
+            for rows in by_job_id.values():
+                if len(rows) <= 1:
+                    continue
+                names = {r[1] for r in rows}
+                wf_names = {r[2] for r in rows}
+                statuses = {r[3] for r in rows}
+                conclusions = {r[4] for r in rows}
+                started_set = {r[5] for r in rows if r[5] is not None}
+                completed_set = {r[6] for r in rows if r[6] is not None}
+                if (
+                    len(names) > 1
+                    or len(wf_names) > 1
+                    or len(statuses) > 1
+                    or len(conclusions) > 1
+                    or len(started_set) > 1
+                    or len(completed_set) > 1
+                ):
+                    return "source_conflict_sibling_check", set()
+
+            if surv_started is not None:
+                surv_attempt = run_meta.get("run_attempt")
+                for chk_job_id, chk_name, chk_wf, _, _, chk_started, chk_completed in parsed_retained:
+                    is_prev_attempt_job = (
+                        _is_positive_int(surv_attempt)
+                        and surv_attempt >= 2
+                        and chk_started is not None
+                        and any(
+                            o_job_id != chk_job_id
+                            and (o_wf or "") == (chk_wf or "")
+                            and (o_name or "") == (chk_name or "")
+                            and o_started is not None
+                            and o_started > chk_started
+                            and o_started >= surv_started
+                            for (o_job_id, o_name, o_wf, _, _, o_started, _) in parsed_retained
+                        )
+                    )
+                    if is_prev_attempt_job:
+                        continue
+                    for ts in (chk_started, chk_completed):
+                        if ts is not None and ts < surv_started:
+                            return "source_conflict_timestamp", set()
 
     return None, known_repo_ids
 
@@ -1603,17 +1685,18 @@ def _validate_attempt_other_jobs(
         rc_url = rc.get("detailsUrl")
         if not isinstance(rc_url, str):
             continue
-        rc_match = _ANY_RUN_URL_RE.fullmatch(rc_url.strip())
-        if not rc_match:
+        rc_parsed = _parse_github_actions_check_url(rc_url.strip())
+        if rc_parsed is None:
             continue
-        rc_repo = rc_match.group("repo")
-        rc_run_id = _parse_positive_int_str(rc_match.group("run_id"))
-        raw_jid = rc_match.group("job_id")
-        rc_job_id = _parse_positive_int_str(raw_jid) if raw_jid is not None else None
+        rc_repo = rc_parsed["repo"]
+        rc_run_id = rc_parsed["run_id"]
+        rc_job_id = rc_parsed["job_id"]
         if rc_run_id == run_id:
             if rc_repo != repo_slug:
                 return "identity_mismatch_repo"
-            if rc_job_id is None:
+            if rc_parsed["attempt"] is not None and rc_parsed["attempt"] != run_attempt:
+                return "identity_mismatch_attempt"
+            if not rc_parsed["canonical"] or rc_job_id is None:
                 return "attempt_job_identity_mismatch"
             rollup_by_job_id.setdefault(rc_job_id, []).append(rc)
         elif rc_job_id is not None and rc_job_id in attempt_by_id:
