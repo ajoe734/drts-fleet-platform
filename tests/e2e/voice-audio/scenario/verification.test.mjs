@@ -4125,3 +4125,150 @@ test("H08 snapshot cannot supply a missing ACK and connected requires caller-cha
     true,
   );
 });
+
+// Codex #4093 a1b5a6e: replay only accepted occurrences; do not infer
+// causality from a later reducer clock or from a different proposal round.
+function c04Pair() {
+  const confirm = {
+    callIdHash: "c04-confirm",
+    events: buildB01ConfirmEvents("c04-confirm"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+  };
+  const reject = {
+    callIdHash: "c04-reject",
+    events: buildB01RejectEvents("c04-reject"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 },
+  };
+  return { confirm, reject };
+}
+function correctedC04(original, fresh = true) {
+  const p = original.events.find((e) => e.type === "proposal_presented");
+  const d = original.events.find((e) => e.type === "confirmation_decided");
+  const events = original.events.map((e) =>
+    e.proposalVersion === 1
+      ? { ...e, proposalVersion: 2, ...(fresh && ["proposal_presented", "confirmation_decided"].includes(e.type) ? { playbackIdHash: "new-pb", playbackGeneration: 2 } : {}) }
+      : e,
+  );
+  events.splice(events.findIndex((e) => e.type === "proposal_presented"), 0,
+    { ...p, atMs: 56 }, { ...d, atMs: 57, decision: "correct" });
+  return { ...original, events };
+}
+
+test("C04 correction rounds, tool version and final reject sequence", () => {
+  const { confirm, reject } = c04Pair();
+  const check = (c, r) => verifyC04StopPoints({ confirmCall: c, rejectCall: r });
+  assert.equal(check(confirm, reject).passed, true);
+  for (const mode of ["confirm", "reject"]) {
+    const original = mode === "confirm" ? confirm : reject;
+    const pair = (candidate) => mode === "confirm" ? check(candidate, reject) : check(confirm, candidate);
+    const fresh = correctedC04(original);
+    assert.equal(pair(fresh).passed, true);
+    const wrongTool = structuredClone(fresh);
+    Object.assign(wrongTool.events.find((e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t5"),
+      { proposalIdHash: original.events.find((e) => e.type === "proposal_presented").proposalIdHash, proposalVersion: 1 });
+    assert.equal(pair(wrongTool).passed, false);
+    for (const atMs of [56, 60]) {
+      const wrongOrder = structuredClone(fresh);
+      wrongOrder.events.find((e) => e.decision === "correct").atMs = atMs;
+      assert.equal(pair(wrongOrder).passed, false);
+    }
+    const reused = correctedC04(original, false);
+    for (const e of reused.events.filter((e) => e.proposalVersion === 1)) e.proposalIdHash = "orig";
+    assert.equal(pair(reused).passed, false);
+  }
+  const early = correctedC04(reject);
+  early.events.splice(15, 0, ...toolPair(early.callIdHash, "x", "respond_to_confirmation", 58, 59, "succeeded", { proposalIdHash: "prop-b01-rej", proposalVersion: 1 }));
+  assert.equal(check(confirm, early).passed, true);
+  const extra = correctedC04(reject);
+  extra.events.splice(15, 0, ...toolPair(extra.callIdHash, "x", "respond_to_confirmation", 57, 58), ...toolPair(extra.callIdHash, "y", "prepare_booking", 58, 59), ...toolPair(extra.callIdHash, "z", "present_confirmation", 59, 60));
+  assert.equal(check(confirm, extra).passed, true);
+  const noFinal = structuredClone(early);
+  noFinal.events = noFinal.events.filter((e) => e.toolCallIdHash !== "t5");
+  assert.equal(check(confirm, noFinal).passed, false);
+});
+
+test("late snapshot never erases rejected recorded events", () => {
+  const events = [ ...readyEvents("A"),
+    { type: "handoff_requested", callIdHash: "A", atMs: 10, ...baseLease, deadlineMs: 200, callerChannelIdHash: "caller" },
+    { type: "handoff_connected", callIdHash: "A", atMs: 40, ...baseLease, agentChannelIdHash: "agent" },
+    { type: "handoff_media_ack", callIdHash: "A", atMs: 80, ...baseLease, agentChannelIdHash: "agent" } ];
+  const opts = { callIdHash: "A", attemptIdHash: "attempt-1", expectedOutcome: "connected", strictNoRejections: true };
+  const seq = events.toSpliced(-1, 0, { ...events.at(-1), atMs: 50, leaseIdHash: "bad" });
+  const reduced = runTimeline(seq);
+  const tick = applyEvent(reduced.state, { type: "tick", atMs: 90 });
+  assert.equal(verifyHandoffLifecycle({ ...opts, events: seq }).passed, false);
+  assert.equal(verifyHandoffLifecycle({ ...opts, events: seq, executionResult: reduced }).passed, false);
+  for (const executionResult of [tick, { state: tick.state }])
+    assert.equal(verifyHandoffLifecycle({ ...opts, events: seq, executionResult }).passed, false);
+  const b01 = buildB01ConfirmEvents("A");
+  b01.splice(7, 0, { ...b01[6], atMs: 21 });
+  const bTick = applyEvent(runTimeline(b01).state, { type: "tick", atMs: 130 });
+  const options = { caseId: "VA-B01", callIdHash: "A", events: b01, confirmation: { mode: "confirm", requireBookingTools: true, requireDispatchReadback: true, sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 } } };
+  assert.equal(verifyScenarioRun(options).passed, false);
+  assert.equal(verifyScenarioRun({ ...options, executionResult: bTick }).passed, false);
+});
+
+test("C03 recorded effect requires one committed tool and receipt inside its window", () => {
+  const callIdHash = "c03-window";
+  const v1 = { proposalIdHash: "p", proposalVersion: 1, playbackIdHash: "pb1", playbackGeneration: 1 };
+  const v2 = { ...v1, proposalVersion: 2, playbackIdHash: "pb2", playbackGeneration: 2 };
+  const opts = { callIdHash, proposalIdHash: "p", expectCorrection: true, expectedFinalDecision: "confirm" };
+  const first = [...readyEvents(callIdHash),
+    ...toolPair(callIdHash, "t1", "resolve_location", 6, 6),
+    ...toolPair(callIdHash, "t2", "prepare_booking", 7, 7),
+    ...toolPair(callIdHash, "t3", "present_confirmation", 8, 9),
+    { type: "proposal_presented", callIdHash, atMs: 10, ...v1, expiresMs: 100 },
+    { type: "confirmation_decided", callIdHash, atMs: 20, ...v1, decision: "correct" }];
+  const t4 = toolPair(callIdHash, "t4", "respond_to_confirmation", 21, 22);
+  const second = [...toolPair(callIdHash, "t5", "prepare_booking", 23, 24),
+    ...toolPair(callIdHash, "t6", "present_confirmation", 25, 26),
+    { type: "proposal_presented", callIdHash, atMs: 30, ...v2, expiresMs: 100 },
+    { type: "confirmation_decided", callIdHash, atMs: 40, ...v2, decision: "confirm" },
+    ...toolPair(callIdHash, "t7", "respond_to_confirmation", 40, 41, "committed", { operationIdHash: "op", proposalIdHash: "p", proposalVersion: 2 }),
+    { type: "receipt_committed", callIdHash, atMs: 41, proposalIdHash: "p", proposalVersion: 2, operationIdHash: "op", receiptIdHash: "rc" },
+    { type: "sip_bye", callIdHash, atMs: 42 }, { type: "teardown_complete", callIdHash, atMs: 43 }];
+  const check = (events) => {
+    const lifecycle = verifyProposalLifecycle({ ...opts, events });
+    const aggregate = verifyScenarioRun({ caseId: "VA-C03", callIdHash, events, proposal: opts, requireCleanTeardown: true });
+    assert.equal(aggregate.passed, lifecycle.passed);
+    return lifecycle.passed;
+  };
+  const original = [...first, ...t4, ...second];
+  assert.equal(check(original), true);
+  const replayOnly = structuredClone(original);
+  replayOnly.find((e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed").outcome = "replayed";
+  assert.equal(check(replayOnly), false);
+  const earlyCommit = structuredClone(original);
+  earlyCommit.find((e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed").atMs = 40;
+  assert.equal(check(earlyCommit), false);
+  const wrongCorrection = structuredClone(original);
+  Object.assign(wrongCorrection.find((e) => e.toolCallIdHash === "t4" && e.type === "tool_call_completed"), { operationIdHash: "old-op", proposalVersion: 1 });
+  assert.equal(check(wrongCorrection), false);
+  const replay = structuredClone(original);
+  replay.splice(replay.findIndex((e) => e.type === "sip_bye"), 0, ...toolPair(callIdHash, "t8", "respond_to_confirmation", 41, 41, "replayed", { operationIdHash: "op", proposalIdHash: "p", proposalVersion: 2 }));
+  assert.equal(check(replay), true);
+});
+
+test("F9 rejected stale receipt must occur after accepted correction in recording order", () => {
+  const callIdHash = "f9-ordered";
+  const v1 = { proposalIdHash: "p", proposalVersion: 1, playbackIdHash: "pb1", playbackGeneration: 1 };
+  const v2 = { ...v1, proposalVersion: 2, playbackIdHash: "pb2", playbackGeneration: 2 };
+  const events = [...readyEvents(callIdHash),
+    { type: "proposal_presented", callIdHash, atMs: 10, ...v1, expiresMs: 100 },
+    { type: "confirmation_decided", callIdHash, atMs: 20, ...v1, decision: "correct" },
+    { type: "proposal_presented", callIdHash, atMs: 30, ...v2, expiresMs: 100 }];
+  const afterCorrect = { type: "receipt_committed", callIdHash, atMs: 25, proposalIdHash: "p", proposalVersion: 1, operationIdHash: "op", receiptIdHash: "rc" };
+  const opts = { callIdHash, proposalIdHash: "p", expectCorrection: true, requireStaleRejectionObserved: true };
+  for (const i of [5, 6, 7]) {
+    const seq = events.toSpliced(i, 0, afterCorrect);
+    for (const input of [{ events: seq }, { executionResult: runTimeline(seq) }]) {
+      const result = verifyProposalLifecycle({ ...opts, ...input });
+      assert.equal(result.staleAttemptsBlocked.length, i === 7 ? 1 : 0, String(i));
+      assert.equal(result.passed, i === 7, String(i));
+    }
+  }
+});
