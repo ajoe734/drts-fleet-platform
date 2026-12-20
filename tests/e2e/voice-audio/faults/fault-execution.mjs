@@ -176,6 +176,15 @@ function expireUndispatched(record, nowMs) {
 function markTimedOutIfPending(record, nowMs) {
   if (record.status !== "pending" || nowMs < record.cleanupDeadlineMs)
     return false;
+  // A stalled read cannot prove that an earlier worker never dispatched.
+  const attempt = attempts.get(record);
+  if (attempt?.reconciling) {
+    Object.assign(
+      record,
+      pendingReconciliation("reconciliation_timeout", nowMs, attempt.trigger),
+    );
+    return true;
+  }
   if (!record.dispatched) return expireUndispatched(record, nowMs);
   record.status = "unknown";
   record.ok = false;
@@ -194,9 +203,11 @@ function boundaryStatus(outcome, rejected, error) {
   if (error instanceof FaultExecutionUnknown) return "unknown";
   if (rejected)
     return error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
-  if (outcome?.status === "cancelled") return "cancelled";
-  if (outcome?.status === "failed") return "failed";
-  if (outcome?.ok === false || ["unknown", "pending"].includes(outcome?.status))
+  const status = outcome?.status;
+  if (status === "cancelled" || status === "failed") return status;
+  // Plain return values still acknowledge the call. An explicit status
+  // must confirm success, even if the transport resolved its promise.
+  if (outcome?.ok === false || (status !== undefined && status !== "succeeded"))
     return "unknown";
   return "succeeded";
 }
@@ -328,10 +339,13 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     return current;
   };
   try {
+    attempt.reconciling = true;
     let row = store.read(key);
     if (fn(row?.then)) row = await row;
+    if (record.status === "unknown") return record;
     if (readOnly || row !== null) return restore(record, row, time(), store);
 
+    attempt.reconciling = false;
     const atMs = time();
     const action = attempt.cancel
       ? "cancelled"
@@ -348,7 +362,10 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     let acquired = store.claim(claim);
     if (fn(acquired?.then)) acquired = await acquired;
     if (typeof acquired !== "boolean") throw new Error("invalid_claim_result");
-    if (!acquired) attempt.claimId = null;
+    if (!acquired) {
+      attempt.claimId = null;
+      attempt.reconciling = true;
+    }
     row = store.read(key);
     if (fn(row?.then)) row = await row;
     const dispatchAtMs = time();
@@ -376,6 +393,11 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
   } catch (error) {
     record.error = error;
     if (record.cleanup !== "timeout") {
+      try {
+        time();
+      } catch {
+        // A failing clock cannot advance the last trusted observation.
+      }
       Object.assign(
         record,
         pendingReconciliation("store_unconfirmed", lastMs, trigger),
@@ -423,7 +445,15 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
     return existing;
 
   const record = pendingRecord(key, snapshot, nowMs);
-  if (existing) Object.assign(attempts.get(record), attempts.get(existing));
+  if (existing) {
+    const previous = attempts.get(existing);
+    Object.assign(attempts.get(record), previous, { reconciling: true });
+    if (previous.dispatchedAtMs !== null) {
+      record.dispatched = true;
+      record.dispatchedAtMs = previous.dispatchedAtMs;
+      record.lastSuccessfulStage = "dispatched";
+    }
+  }
   ledger.byKey.set(key, record);
   record.promise = Promise.resolve().then(() =>
     runAttempt(stores.get(ledger), record, now, boundary, Boolean(existing)),

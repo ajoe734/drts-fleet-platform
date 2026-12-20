@@ -361,7 +361,10 @@ test("bounded reconciliation preserves a known dispatch while a store read stall
 
 test("a rejected finish uses the failure time for cleanup even without a sweep", async () => {
   const ack = Promise.withResolvers();
-  const h = harness({ ...createOfflineFaultStore(), finish: () => ack.promise });
+  const h = harness({
+    ...createOfflineFaultStore(),
+    finish: () => ack.promise,
+  });
   const first = h.send();
   await new Promise(setImmediate);
   h.advance(80);
