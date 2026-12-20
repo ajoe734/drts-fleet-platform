@@ -3,6 +3,7 @@ import type {
   BookingQualification,
   BookingRequirements,
   VoiceResolvedLocation,
+  VoiceToolExecutionResult,
 } from "@drts/contracts";
 import { describe, expect, it } from "vitest";
 import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
@@ -24,9 +25,13 @@ import {
 import type { RebookRows } from "../../integration/voice-customer-service/w7-rebook/operation-readback";
 import {
   assertReplacementRequirements,
-  captureReplacementPlan,
   type ReplacementObservation,
 } from "../../integration/voice-customer-service/w7-rebook/replacement-requirements";
+import {
+  assertRebookEvidenceSequence,
+  captureRebookEvidencePlan,
+  type RebookEvidenceObservation,
+} from "../../integration/voice-customer-service/w7-rebook/rebook-evidence-sequence";
 import {
   bookingRef,
   context,
@@ -357,7 +362,12 @@ function operations(keys: RebookConfirmationKeys, state: State): RebookRows {
         operation_ref,
         receipt_status: state,
         ...(state === "failed"
-          ? { error_code: "ORDER_VERSION_CHANGED" }
+          ? {
+              error_code: "ORDER_VERSION_CHANGED",
+              original_booking_ref: bookingRef,
+              original_status: "cancelled",
+              cancellation_operation_ref: keys.cancellation.operationRef,
+            }
           : {
               booking_ref: created,
               status: "created",
@@ -396,7 +406,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
     leaseEpoch: context.leaseEpoch,
   };
   const { proposal, detail } = prepare(keys);
-  const plan = captureReplacementPlan(keys, proposal, caller);
+  const plan = captureRebookEvidencePlan(keys, proposal, caller);
   const { pair, armed, snapshot } = confirmations(keys, proposal);
   const versions = { [bookingRef]: String(keys.originalVersion) };
   const preflight = {
@@ -493,20 +503,76 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
             : { state },
     };
   }
-  async function command(state: State) {
-    return { ...(await observe(state)), confirmationRows: snapshot(state) };
+  async function command(
+    state: State,
+    entry: "sync" | "lost_ack" = "sync",
+    replay = false,
+  ) {
+    const observation = await observe(state, entry);
+    const { executionRef } = observation;
+    const response: VoiceToolExecutionResult | null =
+      state === "drafting"
+        ? null
+        : {
+            tool: "respond_to_confirmation",
+            correlation_ref: executionRef,
+            ...(state === "failed"
+              ? {
+                  outcome: "rejected",
+                  error_code: "ORDER_VERSION_CHANGED",
+                  data: {
+                    effect: "create_booking",
+                    operation_ref: keys.replacement.operationRef,
+                    receipt_status: "failed",
+                    error_code: "ORDER_VERSION_CHANGED",
+                    original_booking_ref: bookingRef,
+                    original_status: "cancelled",
+                    cancellation_operation_ref: keys.cancellation.operationRef,
+                  },
+                }
+              : {
+                  outcome: "ok",
+                  data: {
+                    effect: "create_booking",
+                    task_ref: taskRef,
+                    operation_ref: keys.replacement.operationRef,
+                    receipt_status: "succeeded",
+                    booking_ref: created,
+                    ...(replay
+                      ? { status: "succeeded", idempotent_replay: true }
+                      : { status: "created" }),
+                  },
+                }),
+          };
+    return {
+      ...observation,
+      entry,
+      confirmationRows: snapshot(state),
+      response,
+      readback:
+        state === "succeeded"
+          ? {
+              executionRef,
+              rows: operations(keys, state),
+              detail: structuredClone(detail),
+            }
+          : null,
+    } satisfies RebookEvidenceObservation;
   }
-  async function success() {
-    return { ...(await command("succeeded")), detail: structuredClone(detail) };
+  async function read(state: State) {
+    return { ...(await observe(state, "read")), entry: "read" as const };
   }
-  return { keys, plan, pair, armed, command, success, observe };
+  function check(steps: readonly RebookEvidenceObservation[]) {
+    assertRebookEvidenceSequence(plan, pair, armed, steps);
+  }
+  return { keys, proposal, plan, pair, armed, command, read, check };
 }
 
 async function sequence(task?: string, attempt?: string) {
   const f = journey(task, attempt);
   const rollback = await f.command("drafting");
-  const retry = await f.success();
-  const replay = await f.success();
+  const retry = await f.command("succeeded");
+  const replay = await f.command("succeeded", "sync", true);
   return { ...f, rollback, retry, replay, steps: [rollback, retry, replay] };
 }
 
@@ -520,12 +586,18 @@ function separate(confirmation: Sequence, tracking: Sequence, order: Sequence) {
     confirmation.steps,
   );
   assertRebookFollowupSequence(tracking.keys, tracking.steps);
-  assertReplacementRequirements(order.plan, [order.retry, order.replay]);
+  assertReplacementRequirements(
+    order.plan,
+    [order.retry, order.replay].map((step) => ({
+      ...step,
+      detail: step.readback!.detail,
+    })),
+  );
 }
 
 describe("VA-B11 chronological rebook evidence", () => {
   it.each(["confirmation", "tracking", "replacement"])(
-    "separate assertions accept a foreign %s sequence",
+    "rejects a foreign %s sequence accepted by separate assertions",
     async (group) => {
       const a = await sequence();
       const b = await sequence("task_rebook_2", "rebook_2");
@@ -538,6 +610,17 @@ describe("VA-B11 chronological rebook evidence", () => {
           group === "replacement" ? b : a,
         ),
       ).not.toThrow();
+      a.check(a.steps);
+      b.check(b.steps);
+      const mixed = a.steps.map((step, index) => {
+        const other = b.steps[index]!;
+        if (group === "confirmation")
+          return { ...step, confirmationRows: other.confirmationRows };
+        if (group === "tracking")
+          return { ...step, followups: other.followups, result: other.result };
+        return { ...step, readback: other.readback };
+      });
+      expect(() => a.check(mixed)).toThrow();
     },
   );
 });
