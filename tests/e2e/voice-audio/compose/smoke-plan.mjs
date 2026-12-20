@@ -50,11 +50,6 @@ const PROVIDER_FAULT_VARIANT_APPROVALS = Object.freeze([
   ...LIVE_EXECUTION_APPROVALS,
   DISPATCH_POOL,
 ]);
-const PROVIDER_FAULT_REQUIRED_CHECKS = Object.freeze([
-  "live_provider_disconnect_and_recovery",
-  API_TIMEOUT_FAULT_VARIANT_ID,
-  "no_duplicate_side_effect",
-]);
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(message);
@@ -214,6 +209,22 @@ function orderedSteps(smoke) {
     ordered.push(step);
   }
   return ordered;
+}
+
+// Keep the formal requirements independent of the caller's mutable case map.
+// Both lists pass through orderedSteps, which binds each order to its step ID.
+const REQUIRED_CHECKS = orderedSteps(loadCaseMap().smoke).map(({ checks }) =>
+  Object.freeze(checks),
+);
+
+function requireStepChecks(plan) {
+  for (const step of plan) {
+    const required = REQUIRED_CHECKS[step.order - 1];
+    requireValue(
+      required.every((check) => step.checks.includes(check)),
+      `missing_checks:${step.id}`,
+    );
+  }
 }
 
 function stepsByCheck(plan, check) {
@@ -536,11 +547,9 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     `invalid_variant:${PROVIDER_API_FAULT_STEP}:${variant.id}`,
   );
 
-  // 4. Step 9 required checks binding disconnect, timeout variant, and side-effect guard
+  // Step 9 also forbids duplicate checks, including any additional checks.
   requireValue(
-    PROVIDER_FAULT_REQUIRED_CHECKS.every((check) =>
-      fault.checks.includes(check),
-    ) && new Set(fault.checks).size === fault.checks.length,
+    new Set(fault.checks).size === fault.checks.length,
     `missing_checks:${PROVIDER_API_FAULT_STEP}`,
   );
 }
@@ -622,6 +631,8 @@ export function buildSmokePlan(caseMap) {
     byId,
     caseMap.d2_profile?.evidence_class,
   );
+  // Keep the more specific tool, receipt and fault errors above.
+  requireStepChecks(plan);
   requireCaseCoverage(plan, byId);
   for (const row of byId.values()) {
     requireValue(
