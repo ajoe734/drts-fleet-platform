@@ -29,6 +29,8 @@ function fixture({
   sequences = [0, 1, 2, 3, 4],
   deadline = 60,
   silentIndex,
+  callerCaptureStartedMs = 60,
+  callerLeadIn = [],
 } = {}) {
   const caller = {
     direction: "caller",
@@ -37,8 +39,8 @@ function fixture({
     channelIdHash,
     ssrc: 101,
     payloadType: 0,
-    sequenceNumber: 0,
-    timestamp: 0,
+    sequenceNumber: callerLeadIn.length,
+    timestamp: callerLeadIn.length * 160,
     arrivalMs: 40,
     payload: Buffer.alloc(160, 0x20),
     speech: { speechCandidate: true, likelyEcho: false, echoChecked: true },
@@ -60,7 +62,17 @@ function fixture({
       playbackGeneration: generation,
     },
   }));
-  const packets = [caller, ...callee].sort((a, b) => a.arrivalMs - b.arrivalMs);
+  const leadIn = callerLeadIn.map((arrivalMs, i) => ({
+    ...caller,
+    sequenceNumber: i,
+    timestamp: i * 160,
+    arrivalMs,
+    payload: Buffer.alloc(160, 0xff),
+    speech: { speechCandidate: false, likelyEcho: false, echoChecked: false },
+  }));
+  const packets = [...leadIn, caller, ...callee].sort(
+    (a, b) => a.arrivalMs - b.arrivalMs,
+  );
   const { tracks } = analyzeBidirectionalCall(packets);
   const scope = {
     runNamespaceHash,
@@ -146,9 +158,14 @@ function fixture({
           transcodeProfileSha256: hash("profile"),
         },
       ],
-      caller: track("uaToPbx", tracks.caller, caller.source, 60),
+      caller: track(
+        "uaToPbx",
+        tracks.caller,
+        caller.source,
+        callerCaptureStartedMs,
+      ),
       assistant: track("pbxToUa", tracks.callee, callee[0].source, 20),
-      callerCaptureStartedMs: 60,
+      callerCaptureStartedMs,
       assistantCaptureStartedMs: 20,
       firstAssistantAudioMs: 10,
       turnLatenciesMs: [10],
@@ -335,6 +352,7 @@ for (const [boundary, deadline, cutoff] of [
 ]) {
   test(`a passing ${boundary} must fit the remaining SIP span after onset`, () => {
     const input = fixture({
+      callerCaptureStartedMs: 30,
       generations: [1, 1, 1, cutoff === 861 ? 1 : 2, 2],
       arrivals: [0, 20, 40, 881, 890],
       silentIndex: 3,
@@ -355,3 +373,63 @@ for (const [boundary, deadline, cutoff] of [
     assert.equal(buildTrackEvidence(input).bargeInCutoffMs, cutoff);
   });
 }
+
+test("a passing 850 ms cutoff cannot fit between caller sample zero at 60 and hangup at 900", () => {
+  const input = fixture({
+    generations: [1, 1, 1, 1, 2],
+    arrivals: [0, 20, 40, 870, 890],
+    deadline: 850,
+  });
+  input.media.bargeInCutoffMs = 850;
+  assert.equal(
+    measureInterruptCutoff(input.packets, input.interruptSelector).verdict,
+    "pass",
+  );
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "interrupt_window_exceeds_sip_window",
+  });
+});
+
+for (const [boundary, deadline, cutoff] of [
+  ["playout", 20, 40],
+  ["deadline", 40, 20],
+]) {
+  for (const claimed of [false, true]) {
+    test(`${claimed ? "claimed" : "derived"} ${boundary} must fit from the caller frame to hangup`, () => {
+      for (const callerCaptureStartedMs of [860, 861, 880]) {
+        const input = fixture({
+          callerCaptureStartedMs,
+          generations: [1, 1, 1, cutoff === 40 ? 1 : 2, 2],
+          silentIndex: 3,
+          deadline,
+        });
+        if (claimed) input.media.bargeInCutoffMs = cutoff;
+        for (const shift of [0, 10000]) {
+          for (const packet of input.packets) packet.arrivalMs += shift;
+          if (callerCaptureStartedMs === 860) {
+            assert.equal(buildTrackEvidence(input).bargeInCutoffMs, cutoff);
+          } else {
+            assert.throws(() => buildTrackEvidence(input), {
+              code: "interrupt_window_exceeds_sip_window",
+            });
+          }
+        }
+      }
+    });
+  }
+}
+
+test("caller speech starts after the silent WAV prefix even with tied arrivals and duplicates", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 840,
+    callerLeadIn: [40],
+    deadline: 40,
+  });
+  const first = input.packets.find((packet) => packet.direction === "caller");
+  input.packets.splice(input.packets.indexOf(first), 0, { ...first });
+  assert.equal(buildTrackEvidence(input).bargeInCutoffMs, 20);
+  input.sip.endedMs = 899;
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "interrupt_window_exceeds_sip_window",
+  });
+});
