@@ -20,7 +20,48 @@ import {
 
 const runIdHash = "f".repeat(64);
 const callIdHash = "a".repeat(64);
-const scope = { callIdHash, sessionIdHash: "b".repeat(64), generation: 3 };
+const scope = {
+  callIdHash,
+  sessionIdHash: "b".repeat(64),
+  generation: 3,
+  connectionIdHash: "c".repeat(64),
+  turnId: "utt_r09_02",
+  playbackIdHash: "3".repeat(64),
+  providerTurnIdHash: "d".repeat(64),
+  apiTurnIdHash: "e".repeat(64),
+  itemIdHash: "1".repeat(64),
+  toolCallIdHash: "2".repeat(64),
+  taskRef: "task",
+  operationRef: "operation",
+  receiptId: "receipt",
+  confirmationId: "confirmation",
+  proposalVersion: 2,
+  playbackGeneration: 7,
+};
+
+function acceptedAt(atMs, overrides = {}) {
+  const binding = { ...scope, ...overrides };
+  const toolName = "respond_to_confirmation";
+  return {
+    ...binding,
+    eventId: "accepted",
+    type: "operation_accepted",
+    atMs,
+    toolEvents: [
+      { ...binding, type: "argument_delta", sequence: 1 },
+      { ...binding, type: "arguments_complete", sequence: 2, toolName },
+      { ...binding, type: "tool_dispatched", toolName },
+      {
+        ...binding,
+        type: "tool_execution",
+        toolName,
+        statusCode: 201,
+        outcome: "ok",
+      },
+      { ...binding, type: "tool_result_sent", sequence: 3, toolName },
+    ],
+  };
+}
 
 const onEventFor = {
   hangup: "operation_accepted",
@@ -55,13 +96,10 @@ function scheduleOne(kind, events, nowMs, planOverrides = {}) {
 
 function triggeredFor(kind, atMs, nowMs, planOverrides = {}) {
   const event = {
-    ...scope,
-    ...(planOverrides.callIdHash || planOverrides.sessionIdHash
-      ? {
-          callIdHash: planOverrides.callIdHash ?? scope.callIdHash,
-          sessionIdHash: planOverrides.sessionIdHash ?? scope.sessionIdHash,
-        }
-      : {}),
+    ...acceptedAt(atMs, {
+      callIdHash: planOverrides.callIdHash ?? scope.callIdHash,
+      sessionIdHash: planOverrides.sessionIdHash ?? scope.sessionIdHash,
+    }),
     eventId: `${kind}-${atMs}`,
     type: onEventFor[kind],
     operationRef: "operation",
@@ -797,8 +835,7 @@ test("dispatch uses the trigger snapshot captured at registration, immune to lat
 
   // A genuinely new generation-4 occurrence, scheduled independently.
   const nextGenerationEvent = {
-    ...scope,
-    generation: 4,
+    ...acceptedAt(20, { generation: 4, connectionIdHash: "8".repeat(64) }),
     eventId: "worker_restart-generation-4",
     type: "operation_accepted",
     operationRef: "operation",
@@ -806,6 +843,7 @@ test("dispatch uses the trigger snapshot captured at registration, immune to lat
   };
   const nextGenerationPlan = {
     ...scope,
+    connectionIdHash: "8".repeat(64),
     generation: 4,
     seed: "exec",
     operationRef: "operation",
@@ -854,35 +892,16 @@ test("the dedupe key cannot collide when a field value embeds the key's own sepa
   const boundary = countingBoundary();
   const NUL = "\u0000";
 
-  const base = {
-    kind: "hangup",
-    on: "operation_accepted",
-    status: "triggered",
-    callIdHash,
-    sessionIdHash: "b".repeat(64),
-    generation: 3,
-    operationRef: "operation",
-    handoff: null,
-    priority: 0,
-    startedAtMs: 10,
-    triggerDeadlineMs: 30,
-    triggeredAtMs: 20,
-    recoveryDeadlineMs: 70,
-    cleanupDeadlineMs: 80,
-  };
-  // Two distinct (operationRef, triggerId) pairs that would join to the
-  // identical string under a plain separator-joined key, because the
-  // separator itself appears inside one field's value.
-  const triggerA = {
-    ...base,
-    operationRef: "operation",
-    triggerId: `A${NUL}hangup${NUL}B`,
-  };
-  const triggerB = {
-    ...base,
-    operationRef: `operation${NUL}hangup${NUL}A`,
-    triggerId: "B",
-  };
+  // Embedded delimiters must not collapse two independently scheduled keys.
+  const schedule = (operationRef, eventId) =>
+    scheduleOne(
+      "hangup",
+      [{ ...acceptedAt(20, { operationRef }), eventId }],
+      40,
+      { operationRef },
+    );
+  const triggerA = schedule("operation", `A${NUL}hangup${NUL}B`);
+  const triggerB = schedule(`operation${NUL}hangup${NUL}A`, "B");
 
   const recordA = executeFault(
     ledger,
@@ -987,13 +1006,7 @@ const hangupPlan = {
   faults: ["hangup"],
   handoff: null,
 };
-const hangupAccepted = {
-  ...scope,
-  eventId: "accepted",
-  type: "operation_accepted",
-  operationRef: "operation",
-  atMs: 20,
-};
+const hangupAccepted = acceptedAt(20);
 
 function hangupObservations() {
   const booking = {
@@ -1059,6 +1072,7 @@ function hangupObservations() {
     recovery: {
       ...scope,
       type: "receipt_reconciled",
+      dispatches: [],
       triggerId: "accepted",
       atMs: 69,
       booking: structuredClone(closed),
@@ -1283,22 +1297,22 @@ test("executed assessment pins the original trigger across mutation, replay and 
   const alternatives = [
     scheduleFaults(
       { ...hangupPlan, generation: 4 },
-      [{ ...hangupAccepted, generation: 4 }],
+      [acceptedAt(20, { generation: 4 })],
       20,
     )[0],
     scheduleFaults(
       { ...hangupPlan, callIdHash: "c".repeat(64) },
-      [{ ...hangupAccepted, callIdHash: "c".repeat(64) }],
+      [acceptedAt(20, { callIdHash: "c".repeat(64) })],
       20,
     )[0],
     scheduleFaults(
       { ...hangupPlan, sessionIdHash: "d".repeat(64) },
-      [{ ...hangupAccepted, sessionIdHash: "d".repeat(64) }],
+      [acceptedAt(20, { sessionIdHash: "d".repeat(64) })],
       20,
     )[0],
     scheduleFaults(
       { ...hangupPlan, operationRef: "other" },
-      [{ ...hangupAccepted, operationRef: "other" }],
+      [acceptedAt(20, { operationRef: "other" })],
       20,
     )[0],
     scheduleFaults(
@@ -2198,4 +2212,131 @@ test("nested handoff is pinned at registration for the boundary", async () => {
   });
   await record.promise;
   assert.deepEqual(seen, [{ handoffId: "h1", lease: 2, mediaAckVersion: 3 }]);
+});
+
+test("C06 lookup, cancellation and dispatch reject a spliced or incomplete schedule before touching the ledger", async () => {
+  const ledger = createFaultExecutionLedger();
+  const boundary = countingBoundary();
+  const schedule = () => scheduleFaults(hangupPlan, [hangupAccepted], 20)[0];
+  const original = schedule();
+  const record = executeFault(
+    ledger,
+    runIdHash,
+    original,
+    { hangup: boundary },
+    20,
+  );
+  for (const field of Object.keys(scope)) {
+    for (const value of [undefined, "9".repeat(64)]) {
+      const changed = schedule();
+      changed[field] = value;
+      assert.equal(getFaultRecord(ledger, runIdHash, changed), null);
+      assert.throws(
+        () => cancelFault(ledger, runIdHash, changed, 20),
+        /invalid_trigger/,
+      );
+      assert.throws(
+        () =>
+          executeFault(ledger, runIdHash, changed, { hangup: boundary }, 20),
+        /invalid_trigger/,
+      );
+    }
+  }
+  const fake = { ...original };
+  assert.throws(
+    () => executeFault(ledger, runIdHash, fake, { hangup: boundary }, 20),
+    /invalid_trigger/,
+  );
+  assert.throws(
+    () => cancelFault(ledger, runIdHash, fake, 20),
+    /invalid_trigger/,
+  );
+  assert.equal(ledger.byKey.size, 1);
+  assert.equal(getFaultRecord(ledger, runIdHash, schedule()), record);
+  await record.promise;
+  assert.equal(boundary.calls, 1);
+  assert.equal(
+    assessExecutedRecovery(record, original, hangupObservations(), 72, readback)
+      .ok,
+    true,
+  );
+  for (const field of [
+    "connectionIdHash",
+    "turnId",
+    "providerTurnIdHash",
+    "apiTurnIdHash",
+    "itemIdHash",
+    "toolCallIdHash",
+  ]) {
+    const observations = hangupObservations();
+    observations.replay[field] = "9".repeat(64);
+    assert.equal(
+      assessExecutedRecovery(record, original, observations, 72, readback)
+        .reason,
+      "replay_mismatch",
+    );
+    assert.equal(
+      assessExecutedRecovery(
+        record,
+        { ...original, [field]: undefined },
+        observations,
+        72,
+        readback,
+      ).reason,
+      "execution_trigger_mismatch",
+    );
+  }
+  assert.throws(
+    () =>
+      assessExecutedRecovery(
+        { ...record, triggerSnapshot: record.triggerSnapshot },
+        original,
+        hangupObservations(),
+        72,
+        readback,
+      ),
+    /invalid_record/,
+  );
+});
+
+test("C06 interleaved tasks cancel and replay only their own scheduled tool call", async () => {
+  const ledger = createFaultExecutionLedger();
+  const boundary = countingBoundary();
+  const second = {
+    turnId: "second",
+    providerTurnIdHash: "4".repeat(64),
+    apiTurnIdHash: "5".repeat(64),
+    itemIdHash: "6".repeat(64),
+    toolCallIdHash: "7".repeat(64),
+    taskRef: "two",
+    operationRef: "operation-two",
+    confirmationId: "confirmation-two",
+    receiptId: "receipt-two",
+  };
+  const schedule = (overrides) =>
+    scheduleFaults(
+      { ...hangupPlan, ...overrides },
+      [acceptedAt(20, overrides)],
+      20,
+    )[0];
+  const first = executeFault(
+    ledger,
+    runIdHash,
+    schedule({}),
+    { hangup: boundary },
+    20,
+  );
+  const cancelled = cancelFault(ledger, runIdHash, schedule(second), 20);
+  assert.equal(
+    executeFault(ledger, runIdHash, schedule(second), { hangup: boundary }, 20),
+    cancelled,
+  );
+  assert.equal(
+    executeFault(ledger, runIdHash, schedule({}), { hangup: boundary }, 20),
+    first,
+  );
+  await Promise.all([first.promise, cancelled.promise]);
+  assert.equal(first.status, "succeeded");
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(boundary.calls, 1);
 });
