@@ -13,6 +13,7 @@ import {
 } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { newVoiceOrderDefaults } from "../../../apps/api/src/modules/owned-mobility/voice-order-preparation";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import { assertRebookOperationProjections } from "../../integration/voice-customer-service/w7-rebook/operation-projection";
 import type {
   RebookKeys,
   RebookRows,
@@ -441,4 +442,191 @@ describe("replacement readback on the independent pg boundary", () => {
     expect(query).toHaveBeenCalledTimes(2);
     expect(release).toHaveBeenCalledWith(true);
   });
+});
+
+describe("exact replacement order, product and qualification", () => {
+  it("catches #4191's different but unrequested product even with matching operation views", async () => {
+    const input = await observe();
+    input.rows.orders.find((o) => o.order_id === "new")!.service_product_code =
+      "enterprise_dispatch";
+    assertRebookOperationProjections(keys, input);
+    expect(() => assertReplacementRequirements(plan, [input])).toThrow(
+      "operation product",
+    );
+  });
+
+  it("checks the preflight product even when every stored product agrees on another code", async () => {
+    const input = await observe();
+    input.rows.orders.find((o) => o.order_id === "new")!.service_product_code =
+      "enterprise_dispatch";
+    Object.assign(input.detail, {
+      service_product_code: "enterprise_dispatch",
+      record_product: "enterprise_dispatch",
+    });
+    Object.assign(input.detail.qualification!, {
+      serviceProductCode: "enterprise_dispatch",
+    });
+    expect(() => assertReplacementRequirements(plan, [input])).toThrow(
+      "operation product",
+    );
+  });
+
+  it.each([
+    ["order_id", "old", "replacement order"],
+    ["record_order_id", "old", "record order"],
+    ["call_id", "another", "replacement call"],
+    ["voice_intent_id", keys.original.intentId, "replacement intent"],
+    ["record_session_id", "another", "record session"],
+    ["record_brand_id", "another", "record brand"],
+    ["record_scope_id", "another", "record scope"],
+    ["service_product_code", "enterprise_dispatch", "replacement product"],
+    ["record_product", "enterprise_dispatch", "record product"],
+    ["runtime_profile_code", null, "profile"],
+    ["record_timing", "on_demand", "record timing"],
+    ["qualification", null, "missing bookingQualification"],
+    ["requirements", null, "invalid bookingRequirements"],
+  ] as const)("rejects a single corrupt %s", async (field, value, reason) => {
+    const input = await observe();
+    Object.assign(input.detail, { [field]: value });
+    expect(() => assertReplacementRequirements(plan, [input])).toThrow(reason);
+  });
+
+  it.each([
+    ["serviceProductCode", "taxi_realtime", "qualified product"],
+    ["resourceScopeId", "other", "qualified scope"],
+    ["scopeVersion", 1, "scope version"],
+    ["runtimeProfileCode", "multi_taxi_direct", "profile"],
+    ["timingMode", "on_demand", "timing"],
+    ["validUntil", at, "expired qualification"],
+    ["validatedAt", null, "qualification timestamp"],
+    ["requestedAt", "2026-12-12T05:00:00.000Z", "qualification changed"],
+    ["pickup", dropoff, "qualification changed"],
+    [
+      "serviceArea",
+      { ...area, decision: "manual_review" },
+      "qualification changed",
+    ],
+  ] as const)(
+    "rejects changed bookingQualification.%s",
+    async (field, value, reason) => {
+      const input = await observe();
+      Object.assign(input.detail.qualification!, { [field]: value });
+      expect(() => assertReplacementRequirements(plan, [input])).toThrow(
+        reason,
+      );
+    },
+  );
+
+  it.each([
+    ["passengerCount", 5, "passenger count"],
+    ["passengerCount", 7, "passenger count"],
+    ["passengerCount", "6", "invalid bookingRequirements"],
+    ["requiredCapabilities", [], "required capabilities"],
+    ["requiredCapabilities", ["child_seat"], "required capabilities"],
+    [
+      "requiredCapabilities",
+      ["wheelchair", "child_seat"],
+      "required capabilities",
+    ],
+    ["requiredCapabilities", undefined, "invalid bookingRequirements"],
+    ["requiredCapabilities", "wheelchair", "invalid bookingRequirements"],
+    ["policyVersion", "stale", "policy version"],
+    ["validationReference", "", "invalid bookingRequirements"],
+    ["luggageCount", 0, "qualification changed"],
+  ] as const)(
+    "rejects changed bookingRequirements.%s (%#)",
+    async (field, value, reason) => {
+      const input = await observe();
+      Object.assign(input.detail.requirements!, { [field]: value });
+      expect(() => assertReplacementRequirements(plan, [input])).toThrow(
+        reason,
+      );
+    },
+  );
+
+  it("refuses a valid replacement when the public response names the original", async () => {
+    const input = await observe();
+    input.expected = { state: "succeeded", orderId: "old" };
+    expect(() => assertReplacementRequirements(plan, [input])).toThrow(
+      "unexpected operation outcome",
+    );
+  });
+
+  it("refuses an original receipt substituted for the new one", async () => {
+    const input = await observe();
+    input.replacement!.resourceRef = "old";
+    expect(() => assertReplacementRequirements(plan, [input])).toThrow(
+      "resourceRef",
+    );
+  });
+
+  it("does not accept two copies of the same product", async () => {
+    const input = await observe();
+    input.rows.orders.find((o) => o.order_id === "old")!.service_product_code =
+      "taxi_reservation";
+    expect(() => assertReplacementRequirements(plan, [input])).toThrow(
+      "not cross-product",
+    );
+  });
+});
+
+describe("durable replacement after replay", () => {
+  it("permits independently read, reordered SQL rows and JSON object keys", async () => {
+    const first = await observe();
+    const replay = await observe();
+    for (const rows of Object.values(replay.rows)) rows.reverse();
+    const requirements = replay.detail.requirements!;
+    replay.detail.requirements = { ...requirements };
+    delete (replay.detail.requirements as Partial<BookingRequirements>)
+      .passengerCount;
+    replay.detail.requirements.passengerCount = 6;
+    assertReplacementRequirements(plan, [first, replay, await observe()]);
+  });
+
+  it("requires a fresh operation snapshot and detail for each observation", async () => {
+    const first = await observe();
+    const replay = await observe();
+    expect(() => assertReplacementRequirements(plan, [])).toThrow(
+      "missing replacement observation",
+    );
+    expect(() => assertReplacementRequirements(plan, [first, first])).toThrow(
+      "reused snapshot",
+    );
+    replay.detail = first.detail;
+    expect(() => assertReplacementRequirements(plan, [first, replay])).toThrow(
+      "reused replacement detail",
+    );
+  });
+
+  it.each([{ passengerCount: 5 }, { requiredCapabilities: [] }])(
+    "catches replay-only drift in %o despite identical operations",
+    async (change) => {
+      const first = await observe();
+      const replay = await observe();
+      Object.assign(replay.detail.requirements!, change);
+      assertRebookOperationProjections(keys, [first, replay]);
+      expect(() =>
+        assertReplacementRequirements(plan, [first, replay]),
+      ).toThrow(/passenger count|required capabilities/);
+    },
+  );
+
+  it.each(["validationReference", "validatedAt", "evaluatedAt"] as const)(
+    "freezes even a refreshed %s once persisted",
+    async (field) => {
+      const first = await observe();
+      const replay = await observe();
+      const later = "2026-12-12T01:00:02.000Z";
+      if (field === "validationReference")
+        replay.detail.requirements!.validationReference =
+          "22222222-2222-4222-8222-222222222222";
+      else if (field === "evaluatedAt")
+        replay.detail.qualification!.serviceArea.evaluatedAt = later;
+      else replay.detail.qualification!.validatedAt = later;
+      assertReplacementRequirements(plan, [replay]);
+      expect(() =>
+        assertReplacementRequirements(plan, [first, replay]),
+      ).toThrow("replacement changed on replay");
+    },
+  );
 });
