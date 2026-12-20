@@ -1,4 +1,5 @@
 import {
+  DRIVER_TASK_TRANSITIONS,
   PLATFORM_CODES,
   type ActionReceipt,
   type DriverOpsInstruction,
@@ -388,6 +389,12 @@ function taskStatuses({ obj, container }: OpsResponseLayer): unknown[] {
   return statuses;
 }
 
+const unsuccessfulTerminalStatuses = new Set<unknown>(
+  Object.entries(DRIVER_TASK_TRANSITIONS)
+    .filter(([status, next]) => status !== "completed" && !next.length)
+    .map(([status]) => status),
+);
+
 interface OpsTimeline {
   shown: bigint;
   submitted: bigint;
@@ -460,6 +467,21 @@ function checkProofResponse(
   // out of order. Compare the latest incomplete snapshot after collecting
   // all explicit completion times, even if they come from another response.
   if (!relatedWrite && statuses.length) {
+    // deriveDriverOpsInstructions emits proof_required only in proof_pending.
+    // Once shown, the only path to this receipt is proof_pending → completed.
+    // A cancelled or rejected task cannot enter that path at any time.
+    if (
+      statuses.some(
+        (status) =>
+          unsuccessfulTerminalStatuses.has(status) ||
+          (queried != null &&
+            queried >= timeline.shown &&
+            status !== "proof_pending" &&
+            status !== "completed"),
+      )
+    ) {
+      return "INVALID_TASK_STATUS_TRANSITION";
+    }
     if (
       (meta && "timestamp" in meta && queried === null) ||
       (queried != null &&
