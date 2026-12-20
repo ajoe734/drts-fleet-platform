@@ -13,12 +13,12 @@
 // Endpoint coverage (DH-FLP-BE-CLIENT): dashboard, drivers, vehicles, trips,
 // quality-metrics, statements (+ revenue, derived from the latest statement),
 // documents (pending supply-submission documents), and cases (+ detail and
-// timeline). Training has no fleet-partner endpoint yet, so it returns an
-// explicit unintegrated/empty state.
+// timeline). Dashboard and driver training metrics use the same Academy
+// summary and required-course roster as the training page.
 //
 // Field gaps: the portal contracts intentionally do not yet surface every
 // decorative column the design fixtures carry (e.g. per-driver document /
-// training / 30-day-trip / rating metrics, vehicle model / year / inspection,
+// 30-day-trip / rating metrics, vehicle model / year / inspection,
 // per-trip fleet commission). Those fields are mapped to neutral defaults and
 // noted inline; they are follow-up work for the backend, not fabricated here.
 
@@ -45,7 +45,12 @@ import {
 } from "./fleet-portal-statement-actions";
 export type { FleetStatement } from "./fleet-portal-fixtures";
 
-import { getServerFleetPartnerClient } from "./api-client.server";
+import { CONTROL_PLANE_REQUEST_AUTH_HEADER } from "@drts/control-plane-auth";
+import { getServerFleetTrainingClient } from "./academy-api.server";
+import {
+  getServerFleetPartnerClient,
+  type ServerFleetPartnerClient,
+} from "./api-client.server";
 export type ServiceKey =
   | "realtime"
   | "business"
@@ -123,14 +128,6 @@ export type FleetQuality = {
   v: string;
   tone: "success" | "warn" | "neutral";
   delta: string;
-};
-
-export type FleetTraining = {
-  course: string;
-  en: string;
-  completed: number;
-  total: number;
-  pct: number;
 };
 
 export type FleetDashboardSupplemental = {
@@ -229,7 +226,77 @@ export interface DriversView {
   trainingAvailable?: boolean;
 }
 
-function mapDriver(record: FleetPartnerPortalDriverRecord): FleetDriver {
+async function readAcademyMetrics(
+  portal: ServerFleetPartnerClient,
+  includeRoster: boolean,
+) {
+  try {
+    const academy = await getServerFleetTrainingClient();
+    // The adapters have different cookie precedence. Never combine two sessions,
+    // even when both have access to the same fleet.
+    const headers = academy.client.defaultHeaders;
+    const authorization =
+      headers[CONTROL_PLANE_REQUEST_AUTH_HEADER] ?? headers.authorization;
+    if (
+      !authorization ||
+      authorization !== portal.client.defaultHeaders.authorization ||
+      !portal.fleetPartnerId ||
+      academy.fleetPartnerId !== portal.fleetPartnerId ||
+      academy.queryFleetPartnerId !== portal.fleetPartnerId
+    )
+      return null;
+
+    const [summary, roster] = await Promise.all([
+      academy.getFleetTrainingSummary(),
+      includeRoster ? academy.listFleetDriverRoster() : null,
+    ]);
+    if (
+      summary.source !== "authoritative" ||
+      summary.fleetPartnerId !== portal.fleetPartnerId
+    ) {
+      return null;
+    }
+
+    const byDriver = new Map<string, FleetDriver["training"]>();
+    if (roster && roster.pageInfo.totalItems === roster.items.length) {
+      // Academy emits the required course code in summary.rows[].en. A single
+      // passed course cannot establish completion when another row is missing.
+      const required = new Set(summary.rows.map((row) => row.en));
+      const courses = new Map<string, Map<string, boolean>>();
+      for (const item of roster.items) {
+        const results =
+          courses.get(item.driverId) ?? new Map<string, boolean>();
+        results.set(
+          item.courseCode,
+          item.status === "passed" && item.isOverdue === false,
+        );
+        courses.set(item.driverId, results);
+      }
+      for (const [driverId, results] of courses) {
+        if (
+          !required.size ||
+          results.size !== required.size ||
+          [...required].some((code) => !results.has(code))
+        )
+          continue;
+        byDriver.set(
+          driverId,
+          [...results.values()].every(Boolean) ? "complete" : "pending",
+        );
+      }
+    }
+    return { completionPct: summary.summary.completionPct, byDriver };
+  } catch (err) {
+    if (isFleetSessionRedirect(err) || isConfigError(err)) throw err;
+    // A denied or unavailable Academy read leaves ordinary Fleet data usable.
+    return null;
+  }
+}
+
+function mapDriver(
+  record: FleetPartnerPortalDriverRecord,
+  training: FleetDriver["training"],
+): FleetDriver {
   return {
     id: record.driverId,
     name: record.name,
@@ -238,13 +305,13 @@ function mapDriver(record: FleetPartnerPortalDriverRecord): FleetDriver {
     license: record.licensesValid ? "valid" : "expires_30d",
     // Not surfaced by /api/fleet-partner/drivers — mark unavailable explicitly.
     docs: "unavailable",
-    training: "unavailable",
+    training,
     trips30: 0,
     rating: 0,
     svc: mapServiceBuckets(record.supportedServiceBuckets),
     dispatchEligible: Boolean(record.dispatchEligible),
     docsAvailable: false,
-    trainingAvailable: false,
+    trainingAvailable: training !== "unavailable",
   };
 }
 
@@ -256,17 +323,34 @@ function isConfigError(err: unknown): boolean {
 }
 
 export async function loadDrivers(): Promise<DriversView> {
+  return loadDriverRows(true);
+}
+
+async function loadDriverRows(includeTraining: boolean): Promise<DriversView> {
   try {
-    const { client } = await getServerFleetPartnerClient();
-    const records = await client.listFleetPortalDrivers();
+    const portal = await getServerFleetPartnerClient();
+    const records = await portal.client.listFleetPortalDrivers();
+    const metrics =
+      includeTraining && records.length
+        ? await readAcademyMetrics(portal, true)
+        : null;
+    const rows = records.map((record) =>
+      mapDriver(
+        record,
+        record.fleetPartnerId === portal.fleetPartnerId
+          ? (metrics?.byDriver.get(record.driverId) ?? "unavailable")
+          : "unavailable",
+      ),
+    );
     // An empty list from a reachable endpoint is legitimate zero data, not a
     // failure — render the live (empty) result rather than demo fixtures.
     return {
-      rows: records.map(mapDriver),
+      rows,
       source: "live",
       error: null,
       docsAvailable: false,
-      trainingAvailable: false,
+      trainingAvailable:
+        rows.length > 0 && rows.every((row) => row.trainingAvailable),
     };
   } catch (err) {
     if (isFleetSessionRedirect(err)) throw err;
@@ -362,14 +446,11 @@ export function filterDriversForTab(
         // Unknown document review data is not filtered as complete.
       }
     }
-    if (activeTabKey === "trainingIncomplete") {
-      if (trainingAvailable) {
-        if (r.training === "complete") {
-          return false;
-        }
-      } else {
-        // Unknown training data is not filtered as complete.
-      }
+    if (
+      activeTabKey === "trainingIncomplete" &&
+      (trainingAvailable || r.trainingAvailable)
+    ) {
+      return r.training !== "complete";
     }
     return true;
   });
@@ -381,12 +462,12 @@ export function getDriverNoticeBody(
 ): string {
   if (locale === "zh") {
     if (key === "trainingIncomplete") {
-      return "駕駛教育訓練資料尚未串接後端 API，目前欄位標記為未串接，不以假資料篩選排除人員。";
+      return "部分或全部駕駛的教育訓練資料暫時無法取得，清單保留訓練狀態不明的駕駛。";
     }
     return "駕駛文件審查資料尚未串接後端 API，目前欄位標記為未串接，不以假資料篩選排除人員。";
   }
   if (key === "trainingIncomplete") {
-    return "Driver training status is not yet integrated with the fleet API. Showing drivers without assuming completed training.";
+    return "Some or all training records are unavailable. Drivers with unknown training status remain in the list.";
   }
   return "Driver document review is not yet integrated with the fleet API. Showing drivers without assuming complete documents.";
 }
@@ -917,14 +998,9 @@ export async function loadDashboard(
   const dataTimestamp = new Date().toISOString();
 
   // Load client to ensure configuration is valid
-  let client: {
-    listFleetPortalDashboard: (
-      periodMonth?: string,
-    ) => Promise<FleetPartnerPortalDashboardRecord>;
-  } | null = null;
+  let portal: ServerFleetPartnerClient | null = null;
   try {
-    const res = await getServerFleetPartnerClient();
-    client = res.client;
+    portal = await getServerFleetPartnerClient();
   } catch (err) {
     if (isFleetSessionRedirect(err)) throw err;
     if (isConfigError(err)) {
@@ -933,9 +1009,10 @@ export async function loadDashboard(
   }
 
   // Load authoritative lists concurrently to keep dashboard and lists strictly in sync
-  const [driversView, tripsView] = await Promise.all([
-    loadDrivers(),
+  const [driversView, tripsView, training] = await Promise.all([
+    loadDriverRows(false),
     loadTrips(currentPeriod),
+    portal ? readAcademyMetrics(portal, false) : null,
   ]);
 
   const activeDriverCount = driversView.rows.length;
@@ -957,9 +1034,10 @@ export async function loadDashboard(
 
   let dashboardRecord: FleetPartnerPortalDashboardRecord | null = null;
   let aggregateError: string | null = null;
-  if (client) {
+  if (portal) {
     try {
-      dashboardRecord = await client.listFleetPortalDashboard(currentPeriod);
+      dashboardRecord =
+        await portal.client.listFleetPortalDashboard(currentPeriod);
     } catch (err) {
       aggregateError =
         err instanceof Error ? err.message : "AGGREGATE_READ_FAILED";
@@ -1028,7 +1106,7 @@ export async function loadDashboard(
     missingDocsDrivers:
       missingDocsDrivers !== null ? String(missingDocsDrivers) : "—",
     openCases: "—", // cases endpoint not yet integrated
-    trainingCompletion: "—", // training endpoint not yet integrated
+    trainingCompletion: training?.completionPct ?? "—",
   };
 
   const attention: FleetAttentionBanner[] = [];
@@ -1440,32 +1518,6 @@ export async function loadDocuments(): Promise<DocumentsView> {
   }
 }
 
-export interface TrainingView {
-  rows: FleetTraining[];
-  summary: {
-    completionPct: string;
-    pendingHeadcount: string;
-    overdueIncomplete: string;
-  };
-  source: DataSource;
-  connected?: boolean;
-}
-
-export async function loadTraining(): Promise<TrainingView> {
-  // No /api/fleet-partner/training endpoint in DH-FLP-BE-CLIENT yet.
-  // Explicitly mark as unintegrated without injecting fake fixture records.
-  return {
-    rows: [],
-    summary: {
-      completionPct: "—",
-      pendingHeadcount: "—",
-      overdueIncomplete: "—",
-    },
-    source: "fallback",
-    connected: false,
-  };
-}
-
 // --- shell nav badges -------------------------------------------------------
 
 // Counts shown as nav badges in the global shell. Each is derived from the
@@ -1480,7 +1532,7 @@ export interface NavBadges {
 
 export async function loadNavBadges(): Promise<NavBadges> {
   const [drivers, documents, cases] = await Promise.all([
-    loadDrivers(),
+    loadDriverRows(false),
     loadDocuments(),
     loadCases(),
   ]);

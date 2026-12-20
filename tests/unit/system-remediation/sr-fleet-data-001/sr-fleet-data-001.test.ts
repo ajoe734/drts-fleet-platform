@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { markFleetSessionRedirect } from "../../../../apps/fleet-partner-portal-web/lib/fleet-session-redirect";
 
 // Mock server-only
 vi.mock("server-only", () => ({}));
@@ -17,12 +18,19 @@ const mockDrivers = vi.fn();
 const mockVehicles = vi.fn();
 const mockTrips = vi.fn();
 const mockDashboard = vi.fn();
+const mockAcademy = vi.fn();
+
+vi.mock(
+  "../../../../apps/fleet-partner-portal-web/lib/academy-api.server",
+  () => ({ getServerFleetTrainingClient: () => mockAcademy() }),
+);
 
 vi.mock(
   "../../../../apps/fleet-partner-portal-web/lib/api-client.server",
   () => ({
     getServerFleetPartnerClient: vi.fn(async () => ({
       client: {
+        defaultHeaders: { authorization: "Bearer fleet-session" },
         listFleetPortalDrivers: mockDrivers,
         listFleetPortalVehicles: mockVehicles,
         listFleetPortalTrips: mockTrips,
@@ -43,7 +51,6 @@ import {
   loadCases,
   loadDashboard,
   loadDrivers,
-  loadTraining,
   loadTrips,
   loadVehicles,
   scopeDriverRows,
@@ -59,6 +66,7 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
   beforeEach(() => {
     process.env.DRTS_FLEET_PARTNER_ID = "fp-test-001";
     vi.clearAllMocks();
+    mockAcademy.mockRejectedValue(new Error("AUTH_SCOPE_DENIED"));
   });
 
   afterEach(() => {
@@ -191,21 +199,165 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
     });
   });
 
-  describe("Requirement 2: training and cases unintegrated without fixture stuffing", () => {
+  describe("P03: training metrics from the authorized Academy client", () => {
+    const fleetPartnerId = "fp-test-001";
+    const driver = (driverId: string) => ({
+      fleetPartnerId,
+      driverId,
+      name: "同名駕駛",
+      workState: "available",
+      licensesValid: true,
+      supportedServiceBuckets: ["standard_taxi"],
+    });
+    const summary = {
+      fleetPartnerId,
+      source: "authoritative",
+      rows: ["safety", "service"].map((en) => ({ en })),
+      summary: { completionPct: "33%" },
+    };
+    const roster = ["passed", "expired", "not_started"].flatMap(
+      (status, index) => [
+        {
+          driverId: String(index),
+          courseCode: "safety",
+          status,
+          isOverdue: status === "expired",
+        },
+        {
+          driverId: String(index),
+          courseCode: "service",
+          status: "passed",
+          isOverdue: false,
+        },
+      ],
+    );
+    const academy = {
+      fleetPartnerId,
+      queryFleetPartnerId: fleetPartnerId,
+      client: { defaultHeaders: { authorization: "Bearer fleet-session" } },
+      getFleetTrainingSummary: vi.fn(),
+      listFleetDriverRoster: vi.fn(),
+    };
+
+    beforeEach(() => {
+      mockDrivers.mockResolvedValue(["0", "1", "2"].map(driver));
+      mockTrips.mockResolvedValue([]);
+      mockDashboard.mockResolvedValue(null);
+      mockAcademy.mockResolvedValue(academy);
+      academy.getFleetTrainingSummary.mockResolvedValue(summary);
+      academy.listFleetDriverRoster.mockResolvedValue({
+        items: roster,
+        pageInfo: { totalItems: roster.length },
+      });
+    });
+
+    it("uses the fleet summary and groups required courses by driver ID, including expired courses", async () => {
+      const dashboard = await loadDashboard();
+      expect(dashboard.supplemental.trainingCompletion).toBe("33%");
+      expect(academy.listFleetDriverRoster).not.toHaveBeenCalled();
+      const view = await loadDrivers();
+      expect(view.trainingAvailable).toBe(true);
+      expect(view.rows.map((row) => row.training)).toEqual([
+        "complete",
+        "pending",
+        "pending",
+      ]);
+      expect(computeDriverTabCounts(view.rows, view).trainingIncomplete).toBe(
+        2,
+      );
+      expect(
+        filterDriversForTab(view.rows, "trainingIncomplete", view).map(
+          (row) => row.id,
+        ),
+      ).toEqual(["1", "2"]);
+    });
+
+    it.each([
+      { fleetPartnerId: "other" },
+      { queryFleetPartnerId: null },
+      { queryFleetPartnerId: "other" },
+      { client: { defaultHeaders: { authorization: "Bearer other-session" } } },
+    ])(
+      "does not join a different principal or missing/mismatched selector (%#)",
+      async (change) => {
+        mockAcademy.mockResolvedValue({ ...academy, ...change });
+        expect((await loadDashboard()).supplemental.trainingCompletion).toBe(
+          "—",
+        );
+        expect((await loadDrivers()).trainingAvailable).toBe(false);
+        expect(academy.getFleetTrainingSummary).not.toHaveBeenCalled();
+        expect(academy.listFleetDriverRoster).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects a cross-fleet summary and never joins an affiliation by driver ID alone", async () => {
+      academy.getFleetTrainingSummary.mockResolvedValue({
+        ...summary,
+        fleetPartnerId: "other",
+      });
+      expect((await loadDashboard()).supplemental.trainingCompletion).toBe("—");
+      expect((await loadDrivers()).trainingAvailable).toBe(false);
+      academy.getFleetTrainingSummary.mockResolvedValue(summary);
+      mockDrivers.mockResolvedValue([
+        { ...driver("0"), fleetPartnerId: "other" },
+      ]);
+      expect((await loadDrivers()).rows[0]?.training).toBe("unavailable");
+    });
+
+    it("keeps unknown drivers visible and the count unavailable for partial or empty rosters", async () => {
+      for (const items of [roster.slice(0, 3), []]) {
+        academy.listFleetDriverRoster.mockResolvedValue({
+          items,
+          pageInfo: { totalItems: items.length },
+        });
+        const view = await loadDrivers();
+        expect(view.trainingAvailable).toBe(false);
+        expect(view.rows[1]?.training).toBe("unavailable");
+        expect(computeDriverTabCounts(view.rows, view).trainingIncomplete).toBe(
+          "—",
+        );
+        expect(
+          filterDriversForTab(view.rows, "trainingIncomplete", view).map(
+            (row) => row.id,
+          ),
+        ).toEqual(items.length ? ["1", "2"] : ["0", "1", "2"]);
+      }
+    });
+
+    it("distinguishes a live zero from denial or a failed roster without losing driver data", async () => {
+      academy.getFleetTrainingSummary.mockResolvedValue({
+        ...summary,
+        summary: { completionPct: "0%" },
+      });
+      expect((await loadDashboard()).supplemental.trainingCompletion).toBe(
+        "0%",
+      );
+      academy.listFleetDriverRoster.mockRejectedValue(new Error("READ_FAILED"));
+      const view = await loadDrivers();
+      expect(view.source).toBe("live");
+      expect(view.rows).toHaveLength(3);
+      expect(view.trainingAvailable).toBe(false);
+      academy.getFleetTrainingSummary.mockRejectedValue(
+        new Error("403 AUTH_SCOPE_DENIED"),
+      );
+      expect((await loadDashboard()).supplemental.trainingCompletion).toBe("—");
+      expect((await loadDrivers()).rows[0]?.training).toBe("unavailable");
+    });
+
+    it("preserves session redirects", async () => {
+      const redirect = markFleetSessionRedirect(new Error("expired"));
+      mockAcademy.mockRejectedValue(redirect);
+      await expect(loadDrivers()).rejects.toBe(redirect);
+      await expect(loadDashboard()).rejects.toBe(redirect);
+    });
+  });
+
+  describe("Requirement 2: fallback without fixture stuffing", () => {
     it("loadCases returns empty rows and connected: false", async () => {
       const casesView = await loadCases();
       expect(casesView.rows).toEqual([]);
       expect(casesView.connected).toBe(false);
       expect(casesView.source).toBe("fallback");
-    });
-
-    it("loadTraining returns empty rows, neutral summary and connected: false", async () => {
-      const trainingView = await loadTraining();
-      expect(trainingView.rows).toEqual([]);
-      expect(trainingView.connected).toBe(false);
-      expect(trainingView.summary.completionPct).toBe("—");
-      expect(trainingView.summary.pendingHeadcount).toBe("—");
-      expect(trainingView.summary.overdueIncomplete).toBe("—");
     });
 
     it("dashboard supplemental indicators explicitly mark unintegrated status", async () => {
@@ -1174,10 +1326,10 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
 
       it("getDriverNoticeBody returns authoritative bilingual copy without violating i18n guard", () => {
         expect(getDriverNoticeBody("trainingIncomplete", "zh")).toContain(
-          "駕駛教育訓練資料尚未串接後端 API",
+          "清單保留訓練狀態不明的駕駛",
         );
         expect(getDriverNoticeBody("trainingIncomplete", "en")).toContain(
-          "Driver training status is not yet integrated",
+          "Drivers with unknown training status remain in the list",
         );
         expect(getDriverNoticeBody("missingDocs", "zh")).toContain(
           "駕駛文件審查資料尚未串接後端 API",
