@@ -23,7 +23,10 @@ const pem = (key: KeyObject) =>
 const fingerprint = (key: KeyObject) =>
   sha(key.export({ type: "spki", format: "der" }));
 function envelope(value: unknown, key: KeyObject) {
-  const raw = Buffer.from(JSON.stringify(value));
+  return signJson(JSON.stringify(value), key);
+}
+function signJson(json: string, key: KeyObject) {
+  const raw = Buffer.from(json);
   return {
     payload: raw.toString("base64url"),
     signature: sign(null, raw, key).toString("base64url"),
@@ -382,11 +385,17 @@ function scenario(
     ...envelope(events[stage], keys[stage].privateKey),
   });
   function check(
-    items = stages.map(signed),
+    items: ReturnType<typeof signed>[] | string = stages.map(signed),
     extra: string[] = [],
     exitCode = 1,
   ) {
-    const file = write("observations", { schema_version: 1, events: items });
+    const file = join(scratch, "observations");
+    writeFileSync(
+      file,
+      typeof items === "string"
+        ? items
+        : JSON.stringify({ schema_version: 1, events: items }),
+    );
     const run = f.invoke(cli, [...f.args, "--observations", file, ...extra]);
     expect(run.stderr).toBe("");
     expect(run.status, run.stdout).toBe(exitCode);
@@ -559,6 +568,68 @@ describe("independently signed, de-identified operation projections", () => {
     f.events.operation.receivedEventId = "asterisk-dtmf:" + sha("another");
     f.check();
   });
+  it.each(["events", "ev\\u0065nts"])(
+    "rejects duplicate observation keys (%s)",
+    (key) => {
+      const f = scenario();
+      const events = JSON.stringify(stages.map(f.signed));
+      const json = `{"schema_version":1,"${key}":${events},"events":${events}}`;
+      expect(f.check(json).sent).toBe("unverified");
+    },
+  );
+
+  it("rejects duplicate fields inside an observation envelope", () => {
+    const f = scenario();
+    const json = JSON.stringify({
+      schema_version: 1,
+      events: stages.map(f.signed),
+    });
+    expect(
+      f.check(json.replace('"stage":', '"stage":"operation","stage":')).sent,
+    ).toBe("unverified");
+  });
+
+  it.each([
+    ["call_id", "{", '{"call_id":"call-1",'],
+    ["escaped call_id", "{", '{"call\\u005fid":"call-1",'],
+    ["nested run_id", '"run":{', '"run":{"run_id":"999",'],
+    ["hidden field", "{", '{"sessionId":"synthetic-phone\\\":{}",'],
+  ])(
+    "rejects duplicate signed fields (%s) after signature verification",
+    (_, match, replacement) => {
+      const f = scenario();
+      const raw = JSON.stringify(f.events.received).replace(match, replacement);
+      expect(JSON.parse(raw)).toEqual(f.events.received);
+      const receipt = {
+        stage: "received",
+        ...signJson(raw, f.keys.received.privateKey),
+      };
+      expect(
+        f.check([f.signed("sent"), receipt, f.signed("operation")]),
+      ).toMatchObject({
+        sent: "observed",
+        received: "unverified",
+        operation: "unverified",
+      });
+    },
+  );
+
+  it("accepts unique escaped keys and repeated field names in separate objects", () => {
+    const f = scenario();
+    const raw = JSON.stringify(f.events.received, null, 2).replace(
+      '"call_id"',
+      '"call\\u005fid"',
+    );
+    const receipt = {
+      stage: "received",
+      ...signJson(raw, f.keys.received.privateKey),
+    };
+    expect(
+      f.check([f.signed("sent"), receipt, f.signed("operation")], [], 0)
+        .operation,
+    ).toBe("matched");
+  });
+
   it("refuses duplicate stages even when event IDs differ", () => {
     const f = scenario();
     const first = f.signed("sent");

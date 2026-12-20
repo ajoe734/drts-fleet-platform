@@ -47,7 +47,27 @@ function requireEvidence(valid) {
   if (!valid) throw new Error("Unverified evidence");
 }
 
-function readJson(path) {
+// Each object member in valid JSON contributes one colon outside strings.
+// JSON.parse collapses duplicate decoded keys within each object, so the
+// surviving member count must equal the original count, including nested runs.
+function parseObservation(text) {
+  let members = 0;
+  const parsed = JSON.parse(text, (_, value) => {
+    if (value && typeof value === "object" && !Array.isArray(value))
+      members += Object.keys(value).length;
+    return value;
+  });
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    if (quoted && text[i] === "\\") i++;
+    else if (text[i] === '"') quoted = !quoted;
+    else if (!quoted && text[i] === ":") members--;
+  }
+  requireEvidence(members === 0);
+  return parsed;
+}
+
+function readJson(path, parse = JSON.parse) {
   const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd);
@@ -62,7 +82,7 @@ function readJson(path) {
       offset += count;
     }
     requireEvidence(offset === stat.size);
-    return JSON.parse(bytes.toString("utf8", 0, offset));
+    return parse(bytes.toString("utf8", 0, offset));
   } finally {
     fs.closeSync(fd);
   }
@@ -168,7 +188,7 @@ function fingerprint(key) {
 }
 
 function eventReader({ observations, registry, env, report }) {
-  const bundle = readJson(observations);
+  const bundle = readJson(observations, parseObservation);
   requireEvidence(
     fields(bundle, ["schema_version", "events"]) &&
       bundle.schema_version === 1 &&
@@ -213,7 +233,7 @@ function eventReader({ observations, registry, env, report }) {
         signature.length === 64 &&
         verify(null, raw, key, signature),
     );
-    const event = JSON.parse(raw.toString("utf8"));
+    const event = parseObservation(raw.toString("utf8"));
     requireEvidence(
       fields(event, [...common, ...requiredFields]) &&
         event.stage === stage &&
