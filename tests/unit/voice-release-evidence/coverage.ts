@@ -156,6 +156,20 @@ function known(value: unknown): value is string {
   );
 }
 
+// Compare the original reference verbatim. Parsing only establishes that
+// it names a target, without fetching or normalizing a store key.
+function hasTarget(ref: string) {
+  if (!known(ref) || /\s/.test(ref) || !URL.canParse(ref)) return false;
+  const uri = new URL(ref);
+  if (uri.protocol === "voice-evidence:")
+    return /^voice-evidence:\/\/controlled\/sha256\/[a-f0-9]{64}$/.test(ref);
+  if (uri.protocol === "urn:")
+    return /^[a-z0-9][a-z0-9-]*:[^/]/i.test(uri.pathname);
+  if (ref.slice(uri.protocol.length).startsWith("//"))
+    return !!uri.hostname && !ref.slice(uri.protocol.length).startsWith("///");
+  return /[^/]/.test(uri.pathname);
+}
+
 function matchesFreeze(
   ledger: Ledger,
   frozen: Freeze | null,
@@ -165,7 +179,7 @@ function matchesFreeze(
     commit(frozen.pr_candidate_sha) &&
     commit(frozen.merge_sha) &&
     frozen.merge_sha === ledger.frozen_candidate_f_sha &&
-    known(frozen.manifest_ref) &&
+    hasTarget(frozen.manifest_ref) &&
     frozen.manifest_ref === ledger.frozen_candidate_f_manifest_ref &&
     digest(frozen.product_sha256) &&
     [
@@ -320,7 +334,7 @@ function audioChecks(attempts: readonly unknown[]) {
 function validArtifact(a: EvidenceArtifact, store: CoverageInput["store"]) {
   const ref = a.immutable_ref;
   return (
-    /^[a-z][a-z0-9+.-]*:\S+$/i.test(ref) &&
+    hasTarget(ref) &&
     (!ref.startsWith("voice-evidence://") ||
       ref === "voice-evidence://controlled/sha256/" + a.sha256) &&
     (a.storage_tier !== "repo_redacted_summary" || a.pii_redacted) &&
@@ -380,6 +394,34 @@ function recordGaps(
     record.artifacts.some((a) => !validArtifact(a, store))
   )
     gaps.push("artifacts");
+  return gaps;
+}
+
+// The schema allows empty arrays on e.g. a cleanup audit. Require actual
+// observations on the layer exercising the tool or checking its effects.
+function effectGaps(
+  spec: (typeof catalog.cases)[number],
+  level: Level,
+  effects: EvidenceRecord["observed_effects"],
+) {
+  const db = level === "D1_real_db";
+  const provider = level === "D2_formal_composition_live_provider";
+  const { expected_tools, expected_proposal_effects } =
+    spec.reproducible_inputs;
+  const gaps: string[] = [];
+  if (
+    (db || provider) &&
+    expected_tools.length &&
+    !effects?.tool_calls_observed.some(known)
+  )
+    gaps.push("observed_effects.tool_calls_observed");
+  // Some confirmations (e.g. R05) owe a receipt on D2 itself.
+  const confirmation =
+    provider &&
+    expected_proposal_effects.length > 0 &&
+    expected_tools.includes("respond_to_confirmation");
+  if ((db || confirmation) && !effects?.domain_receipts_verified.some(known))
+    gaps.push("observed_effects.domain_receipts_verified");
   return gaps;
 }
 
@@ -521,10 +563,11 @@ export function reconcileReleaseCoverage(
   );
   // A shared workflow attachment is legitimate only with one digest.
   // A conflicting claim invalidates both records regardless of input order.
-  const attachments = indexBy(
-    valid.flatMap((r) => r.artifacts),
-    (a) => a.immutable_ref,
-  );
+  const artifacts = valid.flatMap((r) => r.artifacts);
+  const attachments = indexBy(artifacts, (a) => a.immutable_ref);
+  // Only a primary must be unique. Index the ledger independently so
+  // omitting a receipt cannot free its bytes for a different obligation.
+  const ledgerHashes = indexBy(artifacts, (a) => a.sha256);
   const conflicts = new Set<string>();
   for (const [ref, group] of attachments)
     if (ref && new Set(group.map((a) => a.sha256)).size > 1) conflicts.add(ref);
@@ -561,6 +604,8 @@ export function reconcileReleaseCoverage(
       const receiptStatuses = entries.map((e) => statusOf(e.status));
       const source = entries.length === 1 ? entries[0] : undefined;
       const missing = [...gaps, ...ownerGaps];
+      if (record?.status === "passed")
+        missing.push(...effectGaps(spec, level, record.observed_effects));
       if (!record?.evidence_levels.includes(level))
         missing.push("missing_level");
       let audioStatus: EvidenceStatus | null = null;
@@ -572,7 +617,8 @@ export function reconcileReleaseCoverage(
         missing.push(...receiptGaps(input, source, record));
         if (
           refs.get(source.artifact?.immutable_ref)?.length !== 1 ||
-          hashes.get(source.artifact?.sha256)?.length !== 1
+          hashes.get(source.artifact?.sha256)?.length !== 1 ||
+          (ledgerHashes.get(source.artifact?.sha256)?.length ?? 0) > 1
         )
           missing.push("reused_artifact");
         if (level === "D2_formal_composition_live_provider") {

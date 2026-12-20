@@ -568,6 +568,7 @@ it.each([
 
 it.each([
   ["VA-R02", db, "domain_receipts_verified"],
+  ["VA-R05", d2, "domain_receipts_verified"],
   ["VA-R02", db, "tool_calls_observed"],
   ["VA-R01", d2, "tool_calls_observed"],
 ] as const)(
