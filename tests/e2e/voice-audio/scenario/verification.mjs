@@ -1,0 +1,1266 @@
+import { REJECTIONS, createTimelineState, runTimeline } from "./timeline.mjs";
+import { executeCase } from "./execution.mjs";
+import { fixtureFor } from "../evidence/format.mjs";
+
+export const VERIFICATION_STATUSES = Object.freeze(["pass", "fail"]);
+
+export const CONFIRMATION_MODES = Object.freeze({
+  CONFIRM: "confirm",
+  REJECT: "reject",
+  BARGE_IN_BEFORE_PROPOSAL: "barge_in_before_proposal",
+});
+
+export const HANDOFF_OUTCOMES = Object.freeze({
+  WAIT: "handoff_wait",
+  CONNECTED: "connected",
+  NO_ANSWER: "no_answer",
+  WITHDRAWN: "withdrawn",
+  LEASE_EXPIRED: "lease_expired",
+});
+
+export const HANDOFF_ENDPOINTS = Object.freeze({
+  AGENT_SIMULATOR: "agent_simulator",
+  ISOLATED_AGENT_UA: "isolated_agent_ua",
+  CONSENTED_HUMAN_AGENT: "consented_human_agent",
+});
+
+export const VERIFICATION_REASONS = Object.freeze({
+  FORBIDDEN_TEXT_INJECTION: "forbidden_text_injection",
+  FORBIDDEN_TOOL_INJECTION: "forbidden_tool_injection",
+  FORBIDDEN_SUCCESS_INJECTION: "forbidden_success_injection",
+  FORBIDDEN_PREBUILT_ORDER: "forbidden_prebuilt_order",
+  FORBIDDEN_COMMAND_PAYLOAD: "forbidden_command_payload",
+  UNKNOWN_CASE: "unknown_case",
+  MISSING_CALL: "missing_call",
+  SESSION_NOT_READY: "session_not_ready",
+  NO_RECORDED_EVENTS: "no_recorded_events",
+  TIMELINE_REJECTION: "timeline_rejection",
+  INCOMPLETE_TEARDOWN: "incomplete_teardown",
+  MISSING_EXPECTED_TOOL: "missing_expected_tool",
+  UNEXPECTED_TOOL: "unexpected_tool",
+  OPEN_TOOL_CALL: "open_tool_call",
+  DISALLOWED_TOOL_FAILURE: "disallowed_tool_failure",
+  REJECTED_TOOL_EVENT: "rejected_tool_event",
+  STOPPED_BEFORE_CONFIRMATION_STAGE: "stopped_before_confirmation_stage",
+  MISSING_PROPOSAL_READBACK: "missing_proposal_readback",
+  MISSING_CONFIRMATION_DECISION: "missing_confirmation_decision",
+  UNEXPECTED_CONFIRMATION_DECISION: "unexpected_confirmation_decision",
+  UNEXPECTED_PROPOSAL_PRESENTED: "unexpected_proposal_presented",
+  MISSING_COMMITTED_RECEIPT: "missing_committed_receipt",
+  MULTIPLE_COMMITTED_RECEIPTS: "multiple_committed_receipts",
+  UNEXPECTED_SIDE_EFFECT: "unexpected_side_effect",
+  INVALID_SIDE_EFFECT_COUNT: "invalid_side_effect_count",
+  MISSING_BOOKING_TOOL_SEQUENCE: "missing_booking_tool_sequence",
+  REUSED_CALL_ID_ACROSS_C04_RUNS: "reused_call_id_across_c04_runs",
+  MISSING_CORRECTION: "missing_correction",
+  OLD_PROPOSAL_NOT_INVALIDATED: "old_proposal_not_invalidated",
+  STALE_PROPOSAL_RECEIPT: "stale_proposal_receipt",
+  PROPOSAL_EXPIRED: "proposal_expired",
+  MISSING_HANDOFF_ATTEMPT: "missing_handoff_attempt",
+  HANDOFF_STATE_MISMATCH: "handoff_state_mismatch",
+  MISSING_AGENT_ANSWER: "missing_agent_answer",
+  MISSING_BRIDGE_MEDIA_ACK: "missing_bridge_media_ack",
+  UNEXPECTED_AGENT_ANSWER: "unexpected_agent_answer",
+  UNEXPECTED_BRIDGE_MEDIA_ACK: "unexpected_bridge_media_ack",
+  NON_ISOLATED_AGENT_CHANNEL: "non_isolated_agent_channel",
+  HANDOFF_LEASE_NOT_EXPIRED: "handoff_lease_not_expired",
+  HANDOFF_NOT_WITHDRAWN: "handoff_not_withdrawn",
+  SIMULATED_AGENT_CANNOT_COUNT_AS_HUMAN_SERVICE:
+    "simulated_agent_cannot_count_as_human_service",
+});
+
+const SYNTHETIC_FORBIDDEN_EVENT_TYPES = new Set([
+  "text_injected",
+  "oracle_tool_call",
+  "synthetic_success",
+  "injected_confirmation",
+]);
+
+const FORBIDDEN_COMMAND_KEYS = [
+  "expected_tools",
+  "text",
+  "injectedText",
+  "toolName",
+  "forceSuccess",
+  "injectedConsent",
+];
+
+const STALE_REJECTION_CODES = new Set([
+  REJECTIONS.STALE_GENERATION,
+  REJECTIONS.EXPIRED_PROPOSAL,
+  REJECTIONS.RECEIPT_WITHOUT_CONFIRMATION,
+  REJECTIONS.CALL_ALREADY_ENDED,
+]);
+
+const HANDOFF_REJECTION_CODES = new Set([
+  REJECTIONS.DUPLICATE_HANDOFF_ATTEMPT,
+  REJECTIONS.UNKNOWN_HANDOFF_ATTEMPT,
+  REJECTIONS.CROSS_CALL_ACK,
+  REJECTIONS.HANDOFF_BINDING_MISMATCH,
+  REJECTIONS.INVALID_DEADLINE,
+  REJECTIONS.HANDOFF_NOT_WAITING,
+  REJECTIONS.HANDOFF_NOT_CONNECTED,
+  REJECTIONS.DUPLICATE_MEDIA_ACK,
+  REJECTIONS.CONNECTED_AFTER_WITHDRAWAL,
+  REJECTIONS.HANDOFF_ALREADY_TERMINAL,
+  REJECTIONS.CALL_ALREADY_ENDED,
+  REJECTIONS.OPEN_HANDOFF_AT_TEARDOWN,
+]);
+
+function uniqueReasons(reasons) {
+  return [...new Set(reasons.filter(Boolean))];
+}
+
+function makeOutcome(reasons, payload) {
+  const unique = uniqueReasons(reasons);
+  const passed = unique.length === 0;
+  return {
+    status: passed ? "pass" : "fail",
+    passed,
+    ...payload,
+    reasons: unique,
+  };
+}
+
+/**
+ * Pure post-hoc guard that rejects harness/test-side injections of text,
+ * oracle tools, synthetic confirmation/success records, or prebuilt orders.
+ * Must run before `runTimeline` so synthetic event types are reported cleanly.
+ */
+export function detectForbiddenInjections({
+  events = [],
+  commands = [],
+  sideEffects = null,
+} = {}) {
+  if (!Array.isArray(events)) {
+    throw new TypeError("detectForbiddenInjections requires an events array");
+  }
+  if (!Array.isArray(commands)) {
+    throw new TypeError("detectForbiddenInjections requires a commands array");
+  }
+  const violations = [];
+
+  for (const [index, event] of events.entries()) {
+    if (!event || typeof event !== "object") continue;
+    if (
+      event.type === "text_injected" ||
+      event.textInjection === true ||
+      event.origin === "text_injection" ||
+      event.modality === "text_injection"
+    ) {
+      violations.push({
+        code: VERIFICATION_REASONS.FORBIDDEN_TEXT_INJECTION,
+        source: "event",
+        index,
+        type: event.type ?? null,
+      });
+    }
+    if (
+      event.type === "oracle_tool_call" ||
+      event.injected === true ||
+      event.forcedByHarness === true ||
+      ["harness", "harness_injected", "oracle", "oracle_injected"].includes(
+        event.origin,
+      )
+    ) {
+      violations.push({
+        code: VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION,
+        source: "event",
+        index,
+        type: event.type ?? null,
+      });
+    }
+    if (
+      event.type === "synthetic_success" ||
+      event.type === "injected_confirmation" ||
+      event.syntheticSuccess === true ||
+      event.injectedConsent === true ||
+      ["synthetic", "synthetic_success"].includes(event.origin)
+    ) {
+      violations.push({
+        code: VERIFICATION_REASONS.FORBIDDEN_SUCCESS_INJECTION,
+        source: "event",
+        index,
+        type: event.type ?? null,
+      });
+    }
+  }
+
+  for (const [index, command] of commands.entries()) {
+    if (!command || typeof command !== "object") continue;
+    const hasForbiddenKey =
+      command.type !== "play" ||
+      FORBIDDEN_COMMAND_KEYS.some(
+        (key) =>
+          Object.hasOwn(command, key) ||
+          (command.media &&
+            typeof command.media === "object" &&
+            Object.hasOwn(command.media, key)),
+      );
+    if (hasForbiddenKey) {
+      violations.push({
+        code: VERIFICATION_REASONS.FORBIDDEN_COMMAND_PAYLOAD,
+        source: "command",
+        index,
+        type: command.type ?? null,
+      });
+    }
+  }
+
+  if (
+    sideEffects &&
+    ((typeof sideEffects.preExistingOrders === "number" &&
+      sideEffects.preExistingOrders > 0) ||
+      sideEffects.prebuiltOrder === true)
+  ) {
+    violations.push({
+      code: VERIFICATION_REASONS.FORBIDDEN_PREBUILT_ORDER,
+      source: "sideEffects",
+      index: null,
+      type: null,
+    });
+  }
+
+  return {
+    ok: violations.length === 0,
+    violations,
+  };
+}
+
+function resolveTimeline({ events, executionResult, callIdHash }) {
+  if (events !== undefined) {
+    if (!Array.isArray(events)) {
+      throw new TypeError("events must be an array when provided");
+    }
+    const replayable = events.filter(
+      (event) =>
+        event &&
+        typeof event === "object" &&
+        !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(event.type),
+    );
+    const replayed = runTimeline(replayable, createTimelineState());
+    const acceptedEvents = replayed.outcomes
+      .filter(
+        (outcome) =>
+          outcome.accepted &&
+          (!callIdHash || outcome.event.callIdHash === callIdHash),
+      )
+      .map((outcome) => outcome.event);
+    const callRejections = replayed.rejections.filter(
+      (rejection) => !callIdHash || rejection.event?.callIdHash === callIdHash,
+    );
+    return {
+      hasInput: events.length > 0 || Boolean(executionResult),
+      state: replayed.state,
+      acceptedEvents,
+      callRejections,
+      replayedFromEvents: true,
+    };
+  }
+
+  if (executionResult?.state) {
+    const callRejections = (executionResult.rejections ?? []).filter(
+      (rejection) => !callIdHash || rejection.event?.callIdHash === callIdHash,
+    );
+    return {
+      hasInput: true,
+      state: executionResult.state,
+      acceptedEvents: null,
+      callRejections,
+      replayedFromEvents: false,
+    };
+  }
+
+  return {
+    hasInput: false,
+    state: createTimelineState(),
+    acceptedEvents: [],
+    callRejections: [],
+    replayedFromEvents: false,
+  };
+}
+
+function extractToolsForCall(timeline, callIdHash) {
+  const call = timeline.state.calls[callIdHash] ?? null;
+  if (!timeline.replayedFromEvents) {
+    const entries = Object.entries(call?.tools ?? {});
+    const observedTools = [];
+    const openTools = [];
+    for (const [toolCallIdHash, tool] of entries) {
+      if (tool.status === "completed") {
+        observedTools.push({
+          toolCallIdHash,
+          name: tool.name,
+          outcome: tool.outcome,
+          startedAtMs: null,
+          completedAtMs: null,
+          operationIdHash: null,
+          errorCode: null,
+        });
+      } else {
+        openTools.push({
+          toolCallIdHash,
+          name: tool.name,
+          startedAtMs: null,
+        });
+      }
+    }
+    return { call, observedTools, openTools };
+  }
+
+  const startedById = new Map();
+  const observedTools = [];
+  for (const event of timeline.acceptedEvents) {
+    if (event.type === "tool_call_started") {
+      startedById.set(event.toolCallIdHash, {
+        toolCallIdHash: event.toolCallIdHash,
+        name: event.name,
+        startedAtMs: event.atMs,
+      });
+    } else if (event.type === "tool_call_completed") {
+      const started = startedById.get(event.toolCallIdHash);
+      startedById.delete(event.toolCallIdHash);
+      observedTools.push({
+        toolCallIdHash: event.toolCallIdHash,
+        name: started?.name ?? null,
+        outcome: event.outcome ?? null,
+        startedAtMs: started?.startedAtMs ?? null,
+        completedAtMs: event.atMs,
+        operationIdHash: event.operationIdHash ?? null,
+        errorCode: event.errorCode ?? null,
+      });
+    }
+  }
+  return {
+    call,
+    observedTools,
+    openTools: [...startedById.values()],
+  };
+}
+
+/**
+ * Pure post-hoc comparison of recorded tool observations against a case's
+ * `expected_tools` and `allowed_error_codes`. Never injects or triggers tools.
+ */
+export function compareExpectedTools({
+  caseId,
+  callIdHash,
+  events,
+  executionResult,
+  fixtureRow,
+  strictToolCoverage = true,
+  allowUnexpectedTools = false,
+  allowedErrorCodes,
+  allowRejectedEvents = false,
+} = {}) {
+  const injection = detectForbiddenInjections({
+    events: events ?? [],
+    commands: executionResult?.commands ?? [],
+  });
+  const row = fixtureRow ?? (caseId ? fixtureFor(caseId) : null);
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const { call, observedTools, openTools } = extractToolsForCall(
+    timeline,
+    callIdHash,
+  );
+
+  const expectedTools = row?.reproducible_inputs?.expected_tools
+    ? [...row.reproducible_inputs.expected_tools]
+    : [];
+  const effectiveAllowedErrors = new Set(
+    allowedErrorCodes ?? row?.reproducible_inputs?.allowed_error_codes ?? [],
+  );
+
+  const observedToolNames = [];
+  for (const tool of observedTools) {
+    if (tool.name && !observedToolNames.includes(tool.name)) {
+      observedToolNames.push(tool.name);
+    }
+  }
+
+  const missingExpectedTools = expectedTools.filter(
+    (name) => !observedToolNames.includes(name),
+  );
+  const unexpectedTools = observedToolNames.filter(
+    (name) => !expectedTools.includes(name),
+  );
+  const disallowedFailures = observedTools.filter((tool) => {
+    if (tool.outcome === "failed" || tool.outcome === "denied") {
+      return !tool.errorCode || !effectiveAllowedErrors.has(tool.errorCode);
+    }
+    if (
+      tool.outcome === "pending" &&
+      tool.errorCode &&
+      effectiveAllowedErrors.size > 0
+    ) {
+      return !effectiveAllowedErrors.has(tool.errorCode);
+    }
+    return false;
+  });
+
+  const rejectedToolEvents = timeline.callRejections.filter(
+    (rejection) =>
+      rejection.event?.type === "tool_call_started" ||
+      rejection.event?.type === "tool_call_completed",
+  );
+
+  const reasons = injection.violations.map((v) => v.code);
+  if (!row) {
+    reasons.push(VERIFICATION_REASONS.UNKNOWN_CASE);
+  }
+  if (!timeline.hasInput) {
+    reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
+  } else if (!call) {
+    reasons.push(VERIFICATION_REASONS.MISSING_CALL);
+  }
+  if (strictToolCoverage && missingExpectedTools.length > 0) {
+    reasons.push(VERIFICATION_REASONS.MISSING_EXPECTED_TOOL);
+  }
+  if (!allowUnexpectedTools && unexpectedTools.length > 0) {
+    reasons.push(VERIFICATION_REASONS.UNEXPECTED_TOOL);
+  }
+  if (openTools.length > 0) {
+    reasons.push(VERIFICATION_REASONS.OPEN_TOOL_CALL);
+  }
+  if (disallowedFailures.length > 0) {
+    reasons.push(VERIFICATION_REASONS.DISALLOWED_TOOL_FAILURE);
+  }
+  if (!allowRejectedEvents && rejectedToolEvents.length > 0) {
+    reasons.push(VERIFICATION_REASONS.REJECTED_TOOL_EVENT);
+  }
+
+  return makeOutcome(reasons, {
+    caseId: caseId ?? row?.case_id ?? null,
+    callIdHash: callIdHash ?? null,
+    expectedTools,
+    observedTools,
+    observedToolNames,
+    missingExpectedTools,
+    unexpectedTools,
+    openTools,
+    disallowedFailures,
+    rejectedToolEvents,
+    injectionViolations: injection.violations,
+  });
+}
+
+function findLatestProposal(call, acceptedEvents) {
+  if (!call) return null;
+  if (acceptedEvents) {
+    const presented = acceptedEvents.filter(
+      (event) => event.type === "proposal_presented",
+    );
+    const latest = presented.at(-1);
+    if (!latest) return null;
+    const stateProposal = call.proposals[latest.proposalIdHash];
+    return {
+      proposalIdHash: latest.proposalIdHash,
+      ...stateProposal,
+    };
+  }
+  const entries = Object.entries(call.proposals ?? {});
+  if (entries.length === 0) return null;
+  entries.sort(([, left], [, right]) => {
+    if (left.presentedAtMs !== right.presentedAtMs) {
+      return left.presentedAtMs - right.presentedAtMs;
+    }
+    return left.lastVersion - right.lastVersion;
+  });
+  const [proposalIdHash, proposal] = entries.at(-1);
+  return { proposalIdHash, ...proposal };
+}
+
+function classifyConfirmationStage(call, activeProposal, acceptedEvents) {
+  if (!call) return "no_call";
+  if (!call.sessionIdHash) return "before_session_ready";
+  if (!activeProposal) return "before_proposal";
+  if (!activeProposal.decided) {
+    const hadCorrection =
+      activeProposal.lastVersion > 1 ||
+      Boolean(
+        acceptedEvents?.some(
+          (event) =>
+            event.type === "confirmation_decided" &&
+            event.decision === "correct",
+        ),
+      );
+    return hadCorrection
+      ? "corrected_without_final_decision"
+      : "proposal_presented_without_decision";
+  }
+  if (activeProposal.decision === "confirm") return "confirmation_confirmed";
+  if (activeProposal.decision === "reject") return "confirmation_rejected";
+  return "corrected_without_final_decision";
+}
+
+function hasCausalBookingToolSequence(observedTools, activeProposal) {
+  const resolves = observedTools.filter(
+    (t) => t.name === "resolve_location" && t.outcome === "succeeded",
+  );
+  const prepare = observedTools.find(
+    (t) => t.name === "prepare_booking" && t.outcome === "succeeded",
+  );
+  const present = observedTools.find(
+    (t) => t.name === "present_confirmation" && t.outcome === "succeeded",
+  );
+  const respond = observedTools.find(
+    (t) =>
+      t.name === "respond_to_confirmation" &&
+      (t.outcome === "committed" || t.outcome === "succeeded"),
+  );
+  if (resolves.length === 0 || !prepare || !present || !respond) {
+    return false;
+  }
+  const hasTimestamps =
+    resolves[0].completedAtMs !== null &&
+    prepare.startedAtMs !== null &&
+    prepare.completedAtMs !== null &&
+    present.startedAtMs !== null &&
+    present.completedAtMs !== null &&
+    respond.completedAtMs !== null;
+  if (!hasTimestamps) return true;
+  const firstResolve = resolves[0];
+  return (
+    firstResolve.completedAtMs <= prepare.startedAtMs &&
+    prepare.completedAtMs <= present.startedAtMs &&
+    present.completedAtMs <= activeProposal.presentedAtMs &&
+    (activeProposal.decidedAtMs === undefined ||
+      activeProposal.decidedAtMs <= respond.completedAtMs)
+  );
+}
+
+/**
+ * Verifies PR #4072 C04 confirmation stop-points (`confirm`, `reject`) and
+ * `VA-C04` (`barge_in_before_proposal`). Stopping before proposal/readback or
+ * before a confirmation decision is independently flagged as failed even when
+ * zero orders/receipts were committed.
+ */
+export function verifyConfirmationStopPoint({
+  mode,
+  caseId = null,
+  callIdHash,
+  events,
+  executionResult,
+  sideEffects = null,
+  requireBookingTools = false,
+  requireDispatchReadback = false,
+  expectedBargeInOffsetMs = null,
+  allowRejectedTimelineEvents = false,
+} = {}) {
+  if (!Object.values(CONFIRMATION_MODES).includes(mode)) {
+    throw new TypeError(`Unknown confirmation verification mode: "${mode}"`);
+  }
+
+  const injection = detectForbiddenInjections({
+    events: events ?? [],
+    commands: executionResult?.commands ?? [],
+    sideEffects,
+  });
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const { call, observedTools } = extractToolsForCall(timeline, callIdHash);
+  const activeProposal = findLatestProposal(call, timeline.acceptedEvents);
+  const stageReached = classifyConfirmationStage(
+    call,
+    activeProposal,
+    timeline.acceptedEvents,
+  );
+
+  const stoppedBeforeConfirmation =
+    mode === CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL
+      ? false
+      : stageReached !== "confirmation_confirmed" &&
+        stageReached !== "confirmation_rejected";
+
+  const receipts = Object.entries(call?.receipts ?? {}).map(
+    ([operationIdHash, entry]) => ({
+      operationIdHash,
+      ...entry,
+    }),
+  );
+
+  const reasons = injection.violations.map((v) => v.code);
+  if (!timeline.hasInput) {
+    reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
+  } else if (!call) {
+    reasons.push(VERIFICATION_REASONS.MISSING_CALL);
+  }
+
+  if (mode !== CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL) {
+    if (stoppedBeforeConfirmation) {
+      reasons.push(VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE);
+      if (!activeProposal) {
+        reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+      } else {
+        reasons.push(VERIFICATION_REASONS.MISSING_CONFIRMATION_DECISION);
+      }
+    }
+    if (
+      activeProposal?.expired ||
+      timeline.callRejections.some(
+        (r) => r.code === REJECTIONS.EXPIRED_PROPOSAL,
+      )
+    ) {
+      reasons.push(VERIFICATION_REASONS.PROPOSAL_EXPIRED);
+    }
+  }
+
+  if (mode === CONFIRMATION_MODES.CONFIRM) {
+    if (stageReached === "confirmation_rejected") {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+    }
+    const matchingReceipts = receipts.filter(
+      (r) =>
+        activeProposal &&
+        r.proposalIdHash === activeProposal.proposalIdHash &&
+        r.proposalVersion === activeProposal.lastVersion,
+    );
+    const staleOrUnboundReceipts = receipts.filter(
+      (r) =>
+        !activeProposal ||
+        r.proposalIdHash !== activeProposal.proposalIdHash ||
+        r.proposalVersion !== activeProposal.lastVersion,
+    );
+    if (staleOrUnboundReceipts.length > 0) {
+      reasons.push(VERIFICATION_REASONS.STALE_PROPOSAL_RECEIPT);
+    }
+    if (matchingReceipts.length === 0) {
+      reasons.push(VERIFICATION_REASONS.MISSING_COMMITTED_RECEIPT);
+    } else if (matchingReceipts.length > 1) {
+      reasons.push(VERIFICATION_REASONS.MULTIPLE_COMMITTED_RECEIPTS);
+    }
+    if (sideEffects) {
+      if (sideEffects.orderCount !== 1) {
+        reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
+      }
+      if ((sideEffects.unexpectedWrites ?? 0) > 0) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+      }
+      if (
+        requireDispatchReadback &&
+        ((sideEffects.dispatchCount ?? 0) !== 1 ||
+          (sideEffects.driverTaskCount ?? 0) < 1)
+      ) {
+        reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
+      }
+    }
+    if (
+      requireBookingTools &&
+      (!activeProposal ||
+        !hasCausalBookingToolSequence(observedTools, activeProposal))
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    }
+  } else if (mode === CONFIRMATION_MODES.REJECT) {
+    if (stageReached === "confirmation_confirmed") {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+    }
+    if (receipts.length > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+    if (
+      sideEffects &&
+      ((sideEffects.orderCount ?? 0) > 0 ||
+        (sideEffects.dispatchCount ?? 0) > 0 ||
+        (sideEffects.driverTaskCount ?? 0) > 0 ||
+        (sideEffects.unexpectedWrites ?? 0) > 0)
+    ) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+  } else if (mode === CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL) {
+    if (call && !call.sessionIdHash) {
+      reasons.push(VERIFICATION_REASONS.SESSION_NOT_READY);
+    }
+    if (call && Object.keys(call.proposals).length > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_PROPOSAL_PRESENTED);
+    }
+    if (receipts.length > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+    if (expectedBargeInOffsetMs !== null) {
+      const matchedBargeIn = (executionResult?.commands ?? []).some(
+        (cmd) =>
+          cmd.type === "play" &&
+          cmd.media?.barge_in_offset_ms === expectedBargeInOffsetMs,
+      );
+      if (!matchedBargeIn) {
+        reasons.push(VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE);
+      }
+    }
+  }
+
+  if (!allowRejectedTimelineEvents && timeline.callRejections.length > 0) {
+    reasons.push(VERIFICATION_REASONS.TIMELINE_REJECTION);
+  }
+
+  return makeOutcome(reasons, {
+    mode,
+    caseId,
+    callIdHash: callIdHash ?? null,
+    stageReached,
+    stoppedBeforeConfirmation,
+    activeProposal,
+    receipts,
+    sideEffectsSummary: sideEffects ? { ...sideEffects } : null,
+    injectionViolations: injection.violations,
+    timelineRejections: timeline.callRejections,
+  });
+}
+
+/**
+ * Evaluates a PR #4072 C04 pair (B01 confirm + B01-reject) independently and
+ * verifies they do not share the same call identity.
+ */
+export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
+  const confirmResult = verifyConfirmationStopPoint({
+    ...confirmCall,
+    mode: CONFIRMATION_MODES.CONFIRM,
+  });
+  const rejectResult = verifyConfirmationStopPoint({
+    ...rejectCall,
+    mode: CONFIRMATION_MODES.REJECT,
+  });
+
+  const reasons = [...confirmResult.reasons, ...rejectResult.reasons];
+  if (
+    confirmCall?.callIdHash &&
+    rejectCall?.callIdHash &&
+    confirmCall.callIdHash === rejectCall.callIdHash
+  ) {
+    reasons.push(VERIFICATION_REASONS.REUSED_CALL_ID_ACROSS_C04_RUNS);
+  }
+
+  return makeOutcome(reasons, {
+    confirmResult,
+    rejectResult,
+  });
+}
+
+/**
+ * Verifies post-readback correction and old-proposal invalidation:
+ * superseded/corrected proposal versions and stale playback generations
+ * must never be confirmed or yield committed receipts.
+ */
+export function verifyProposalLifecycle({
+  callIdHash,
+  events,
+  executionResult,
+  proposalIdHash,
+  expectCorrection = false,
+  expectedFinalDecision = null,
+  requireReceiptForConfirm = true,
+  requireStaleRejectionObserved = false,
+} = {}) {
+  const injection = detectForbiddenInjections({
+    events: events ?? [],
+    commands: executionResult?.commands ?? [],
+  });
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const call = timeline.state.calls[callIdHash] ?? null;
+
+  const matchesProposal = (event) =>
+    !proposalIdHash || event.proposalIdHash === proposalIdHash;
+
+  const presentedVersions = timeline.acceptedEvents
+    ? timeline.acceptedEvents
+        .filter(
+          (event) =>
+            event.type === "proposal_presented" && matchesProposal(event),
+        )
+        .map((event) => ({
+          proposalIdHash: event.proposalIdHash,
+          proposalVersion: event.proposalVersion,
+          playbackIdHash: event.playbackIdHash,
+          playbackGeneration: event.playbackGeneration ?? null,
+          atMs: event.atMs,
+          expiresMs: event.expiresMs,
+        }))
+    : Object.entries(call?.proposals ?? {})
+        .filter(([id]) => !proposalIdHash || id === proposalIdHash)
+        .map(([id, proposal]) => ({
+          proposalIdHash: id,
+          proposalVersion: proposal.lastVersion,
+          playbackIdHash: proposal.playbackIdHash,
+          playbackGeneration: proposal.playbackGeneration ?? null,
+          atMs: proposal.presentedAtMs,
+          expiresMs: proposal.expiresMs,
+        }));
+
+  const corrections = timeline.acceptedEvents
+    ? timeline.acceptedEvents
+        .filter(
+          (event) =>
+            event.type === "confirmation_decided" &&
+            event.decision === "correct" &&
+            matchesProposal(event),
+        )
+        .map((event) => ({
+          proposalIdHash: event.proposalIdHash,
+          proposalVersion: event.proposalVersion,
+          atMs: event.atMs,
+        }))
+    : [];
+
+  const targetProposalId =
+    proposalIdHash ?? presentedVersions.at(-1)?.proposalIdHash ?? null;
+  const finalProposal = targetProposalId
+    ? (call?.proposals?.[targetProposalId] ?? null)
+    : null;
+
+  const receipts = Object.entries(call?.receipts ?? {})
+    .filter(
+      ([, receipt]) =>
+        !targetProposalId || receipt.proposalIdHash === targetProposalId,
+    )
+    .map(([operationIdHash, receipt]) => ({ operationIdHash, ...receipt }));
+
+  const staleReceipts = receipts.filter(
+    (receipt) =>
+      !finalProposal ||
+      !finalProposal.decided ||
+      finalProposal.decision !== "confirm" ||
+      receipt.proposalVersion !== finalProposal.lastVersion,
+  );
+
+  const staleAttemptsBlocked = timeline.callRejections.filter((rejection) => {
+    if (!STALE_REJECTION_CODES.has(rejection.code)) return false;
+    if (!targetProposalId) return true;
+    return (
+      !rejection.event?.proposalIdHash ||
+      rejection.event.proposalIdHash === targetProposalId
+    );
+  });
+
+  const seenPlaybackIds = new Set();
+  let reusedPlaybackId = false;
+  for (const version of presentedVersions) {
+    if (seenPlaybackIds.has(version.playbackIdHash)) {
+      reusedPlaybackId = true;
+    }
+    seenPlaybackIds.add(version.playbackIdHash);
+  }
+
+  const hasCorrection = corrections.length > 0 || presentedVersions.length > 1;
+  const oldProposalInvalidated =
+    !reusedPlaybackId &&
+    staleReceipts.length === 0 &&
+    (!expectCorrection ||
+      !finalProposal ||
+      presentedVersions.length <= 1 ||
+      presentedVersions.every(
+        (v, idx) =>
+          idx === presentedVersions.length - 1 ||
+          v.proposalVersion < finalProposal.lastVersion,
+      ));
+
+  const reasons = injection.violations.map((v) => v.code);
+  if (!timeline.hasInput) {
+    reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
+  } else if (!call) {
+    reasons.push(VERIFICATION_REASONS.MISSING_CALL);
+  } else if (!finalProposal && presentedVersions.length === 0) {
+    reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+  }
+
+  if (reusedPlaybackId || !oldProposalInvalidated) {
+    reasons.push(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED);
+  }
+  if (staleReceipts.length > 0) {
+    reasons.push(VERIFICATION_REASONS.STALE_PROPOSAL_RECEIPT);
+  }
+  if (expectCorrection && !hasCorrection) {
+    reasons.push(VERIFICATION_REASONS.MISSING_CORRECTION);
+  }
+  if (requireStaleRejectionObserved && staleAttemptsBlocked.length === 0) {
+    reasons.push(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED);
+  }
+
+  if (finalProposal?.expired) {
+    reasons.push(VERIFICATION_REASONS.PROPOSAL_EXPIRED);
+  }
+
+  if (expectedFinalDecision === "confirm") {
+    if (!finalProposal?.decided) {
+      reasons.push(VERIFICATION_REASONS.MISSING_CONFIRMATION_DECISION);
+    } else if (finalProposal.decision !== "confirm") {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+    }
+    if (
+      expectCorrection &&
+      corrections.length > 0 &&
+      presentedVersions.length > 0 &&
+      presentedVersions.at(-1).atMs <= corrections.at(-1).atMs
+    ) {
+      reasons.push(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED);
+    }
+    if (requireReceiptForConfirm) {
+      const boundReceipts = receipts.filter(
+        (r) =>
+          finalProposal &&
+          r.proposalIdHash === targetProposalId &&
+          r.proposalVersion === finalProposal.lastVersion,
+      );
+      if (boundReceipts.length === 0) {
+        reasons.push(VERIFICATION_REASONS.MISSING_COMMITTED_RECEIPT);
+      } else if (boundReceipts.length > 1) {
+        reasons.push(VERIFICATION_REASONS.MULTIPLE_COMMITTED_RECEIPTS);
+      }
+    }
+  } else if (expectedFinalDecision === "reject") {
+    if (!finalProposal?.decided) {
+      reasons.push(VERIFICATION_REASONS.MISSING_CONFIRMATION_DECISION);
+    } else if (finalProposal.decision !== "reject") {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+    }
+    if (receipts.length > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+  }
+
+  return makeOutcome(reasons, {
+    callIdHash: callIdHash ?? null,
+    proposalIdHash: targetProposalId,
+    presentedVersions,
+    corrections,
+    finalProposal,
+    receipts,
+    staleReceipts,
+    staleAttemptsBlocked,
+    oldProposalInvalidated,
+    injectionViolations: injection.violations,
+  });
+}
+
+function resolveHandoffAttempt(state, callIdHash, attemptIdHash) {
+  if (attemptIdHash) {
+    return [attemptIdHash, state.handoffs[attemptIdHash] ?? null];
+  }
+  const matching = Object.entries(state.handoffs).filter(
+    ([, attempt]) => attempt.callIdHash === callIdHash,
+  );
+  if (matching.length === 1) return matching[0];
+  return [null, null];
+}
+
+/**
+ * Verifies handoff_wait, isolated agent UA answer, bridge media ACK, lease
+ * expiration, no-answer, and withdrawal. Simulated endpoints never count as
+ * D3 real human agent service.
+ */
+export function verifyHandoffLifecycle({
+  callIdHash,
+  attemptIdHash,
+  events,
+  executionResult,
+  expectedOutcome,
+  agentEndpoint = HANDOFF_ENDPOINTS.ISOLATED_AGENT_UA,
+  callerChannelIdHash = null,
+  claimHumanService = false,
+  executionMode = "offline",
+  strictNoRejections = false,
+} = {}) {
+  if (!Object.values(HANDOFF_OUTCOMES).includes(expectedOutcome)) {
+    throw new TypeError(`Unknown expectedOutcome: "${expectedOutcome}"`);
+  }
+  const injection = detectForbiddenInjections({
+    events: events ?? [],
+    commands: executionResult?.commands ?? [],
+  });
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const [resolvedAttemptId, attempt] = resolveHandoffAttempt(
+    timeline.state,
+    callIdHash,
+    attemptIdHash,
+  );
+
+  const isSimulatedOrOffline =
+    executionMode === "offline" ||
+    agentEndpoint !== HANDOFF_ENDPOINTS.CONSENTED_HUMAN_AGENT;
+  const humanServiceCredit = {
+    countsAsHumanService: false,
+    d3HumanAgentSatisfied: false,
+    endpoint: agentEndpoint,
+    executionMode,
+    evidenceLevel: "D1_offline_contract",
+  };
+
+  const blockedHandoffEvents = timeline.callRejections.filter((rejection) => {
+    if (!HANDOFF_REJECTION_CODES.has(rejection.code)) return false;
+    if (!attemptIdHash) return true;
+    return (
+      !rejection.event?.attemptIdHash ||
+      rejection.event.attemptIdHash === attemptIdHash
+    );
+  });
+
+  const reasons = injection.violations.map((v) => v.code);
+  if (claimHumanService && isSimulatedOrOffline) {
+    reasons.push(
+      VERIFICATION_REASONS.SIMULATED_AGENT_CANNOT_COUNT_AS_HUMAN_SERVICE,
+    );
+  }
+  if (!timeline.hasInput) {
+    reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
+  } else if (!attempt || attempt.callIdHash !== callIdHash) {
+    reasons.push(VERIFICATION_REASONS.MISSING_HANDOFF_ATTEMPT);
+  } else {
+    if (
+      callerChannelIdHash &&
+      attempt.agentChannelIdHash &&
+      attempt.agentChannelIdHash === callerChannelIdHash
+    ) {
+      reasons.push(VERIFICATION_REASONS.NON_ISOLATED_AGENT_CHANNEL);
+    }
+
+    if (expectedOutcome === HANDOFF_OUTCOMES.WAIT) {
+      if (attempt.state !== "wait") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+      if (attempt.mediaAckAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_BRIDGE_MEDIA_ACK);
+      }
+      if (timeline.state.atMs >= attempt.deadlineMs) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+    } else if (expectedOutcome === HANDOFF_OUTCOMES.CONNECTED) {
+      if (attempt.state !== "connected") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+      if (attempt.answeredAtMs === null) {
+        reasons.push(VERIFICATION_REASONS.MISSING_AGENT_ANSWER);
+      }
+      if (attempt.mediaAckAtMs === null) {
+        reasons.push(VERIFICATION_REASONS.MISSING_BRIDGE_MEDIA_ACK);
+      }
+      if (
+        attempt.answeredAtMs !== null &&
+        attempt.mediaAckAtMs !== null &&
+        !(
+          attempt.requestedAtMs <= attempt.answeredAtMs &&
+          attempt.answeredAtMs < attempt.mediaAckAtMs &&
+          attempt.mediaAckAtMs < attempt.deadlineMs
+        )
+      ) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+      if (
+        !attempt.agentChannelIdHash ||
+        !attempt.leaseIdHash ||
+        !attempt.ownerIdHash
+      ) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+    } else if (expectedOutcome === HANDOFF_OUTCOMES.NO_ANSWER) {
+      if (attempt.state !== "expired") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_LEASE_NOT_EXPIRED);
+      }
+      if (attempt.answeredAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_AGENT_ANSWER);
+      }
+      if (attempt.mediaAckAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_BRIDGE_MEDIA_ACK);
+      }
+      if (attempt.expiredAtMs !== attempt.deadlineMs) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_LEASE_NOT_EXPIRED);
+      }
+    } else if (expectedOutcome === HANDOFF_OUTCOMES.WITHDRAWN) {
+      if (attempt.state !== "cancelled") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_NOT_WITHDRAWN);
+      }
+      if (
+        attempt.cancelledAtMs === null ||
+        attempt.cancelledAtMs >= attempt.deadlineMs
+      ) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_NOT_WITHDRAWN);
+      }
+      if (attempt.mediaAckAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_BRIDGE_MEDIA_ACK);
+      }
+    } else if (expectedOutcome === HANDOFF_OUTCOMES.LEASE_EXPIRED) {
+      if (attempt.state !== "expired") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_LEASE_NOT_EXPIRED);
+      }
+      if (attempt.expiredAtMs !== attempt.deadlineMs) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_LEASE_NOT_EXPIRED);
+      }
+      if (attempt.mediaAckAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_BRIDGE_MEDIA_ACK);
+      }
+    }
+  }
+
+  if (strictNoRejections && blockedHandoffEvents.length > 0) {
+    reasons.push(VERIFICATION_REASONS.TIMELINE_REJECTION);
+  }
+
+  return makeOutcome(reasons, {
+    callIdHash: callIdHash ?? null,
+    attemptIdHash: resolvedAttemptId,
+    expectedOutcome,
+    observedState: attempt?.state ?? null,
+    attempt,
+    blockedHandoffEvents,
+    humanServiceCredit,
+    injectionViolations: injection.violations,
+  });
+}
+
+function checkCleanTeardown(state, callIdHash) {
+  const call = state.calls[callIdHash] ?? null;
+  if (
+    !call ||
+    call.stage !== "ended" ||
+    typeof call.tornDownAtMs !== "number"
+  ) {
+    return false;
+  }
+  const hasOpenTool = Object.values(call.tools ?? {}).some(
+    (tool) => tool.status === "started",
+  );
+  const hasOpenHandoff = Object.values(state.handoffs ?? {}).some(
+    (attempt) => attempt.callIdHash === callIdHash && attempt.state === "wait",
+  );
+  return !hasOpenTool && !hasOpenHandoff;
+}
+
+/**
+ * Aggregated offline post-hoc verifier across injection guards, `expected_tools`,
+ * confirmation stop-points, proposal correction/invalidation, handoff lifecycle,
+ * and teardown completeness.
+ */
+export function verifyScenarioRun({
+  caseId,
+  callIdHash,
+  events,
+  executionResult,
+  fixtureRow,
+  tools = {},
+  confirmation = null,
+  proposal = null,
+  handoff = null,
+  requireCleanTeardown = false,
+} = {}) {
+  const injection = detectForbiddenInjections({
+    events: events ?? [],
+    commands: executionResult?.commands ?? [],
+    sideEffects: confirmation?.sideEffects ?? null,
+  });
+
+  const toolsResult =
+    tools === false
+      ? null
+      : compareExpectedTools({
+          caseId,
+          callIdHash,
+          events,
+          executionResult,
+          fixtureRow,
+          ...tools,
+        });
+
+  const confirmationResult = confirmation
+    ? verifyConfirmationStopPoint({
+        caseId,
+        callIdHash,
+        events,
+        executionResult,
+        ...confirmation,
+      })
+    : null;
+
+  const proposalResult = proposal
+    ? verifyProposalLifecycle({
+        callIdHash,
+        events,
+        executionResult,
+        ...proposal,
+      })
+    : null;
+
+  const handoffResult = handoff
+    ? verifyHandoffLifecycle({
+        callIdHash,
+        events,
+        executionResult,
+        ...handoff,
+      })
+    : null;
+
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const cleanTeardown = checkCleanTeardown(timeline.state, callIdHash);
+
+  const reasons = [
+    ...injection.violations.map((v) => v.code),
+    ...(toolsResult?.reasons ?? []),
+    ...(confirmationResult?.reasons ?? []),
+    ...(proposalResult?.reasons ?? []),
+    ...(handoffResult?.reasons ?? []),
+  ];
+
+  if (requireCleanTeardown && !cleanTeardown) {
+    reasons.push(VERIFICATION_REASONS.INCOMPLETE_TEARDOWN);
+  }
+
+  return makeOutcome(reasons, {
+    caseId: caseId ?? null,
+    callIdHash: callIdHash ?? null,
+    cleanTeardown,
+    tools: toolsResult,
+    confirmation: confirmationResult,
+    proposal: proposalResult,
+    handoff: handoffResult,
+    evidenceScope: {
+      level: "D1_offline_contract",
+      countsAsHostedPass: false,
+      countsAsHumanService: false,
+    },
+  });
+}
+
+/**
+ * Runs `executeCase` with a strictly read-only event tap, then performs
+ * post-hoc `verifyScenarioRun`. Never injects `expected_tools`, text, tools,
+ * or synthetic results into `executeCase`.
+ */
+export async function executeAndVerifyCase(
+  executionOptions,
+  verificationOptions = {},
+) {
+  if (!executionOptions || typeof executionOptions !== "object") {
+    throw new TypeError("executeAndVerifyCase requires executionOptions");
+  }
+  const recordedEvents = [];
+  const rawSource = executionOptions.source;
+  const tappedSource = rawSource
+    ? {
+        currentPlayback: (id) => rawSource.currentPlayback(id),
+        subscribe(callbacks) {
+          return rawSource.subscribe({
+            ...callbacks,
+            event(observation) {
+              recordedEvents.push(structuredClone(observation));
+              callbacks.event(observation);
+            },
+          });
+        },
+      }
+    : rawSource;
+
+  const execution = await executeCase({
+    ...executionOptions,
+    source: tappedSource,
+  });
+
+  const verification = verifyScenarioRun({
+    caseId: executionOptions.caseId,
+    callIdHash: executionOptions.callIdHash,
+    events: recordedEvents,
+    executionResult: execution,
+    ...verificationOptions,
+  });
+
+  return {
+    execution,
+    recordedEvents,
+    verification,
+  };
+}
