@@ -158,8 +158,14 @@ const matrixModule = (await import(matrixHelperPath)) as {
 };
 
 type LoginBehavior =
-  | { kind: "http"; status: number }
-  | { kind: "no-response"; errorMessage: string };
+  | {
+      kind: "http";
+      status: number;
+      clickRejectAfterResponse?: boolean;
+      contextCloseRejectMessage?: string;
+    }
+  | { kind: "no-response"; errorMessage: string }
+  | { kind: "password-fill-throws-value" };
 
 type ObservedCalls = {
   loginSubmitCount: Record<"viewer" | "exporter", number>;
@@ -454,7 +460,13 @@ function createOfflineBrowser(
             };
           }
           if (selector === 'input[type="password"]') {
-            return { fill: async () => {} };
+            return {
+              fill: async (value: string) => {
+                if (loginBehavior.kind === "password-fill-throws-value") {
+                  throw new Error(value);
+                }
+              },
+            };
           }
           if (selector === 'button[type="submit"]') {
             return {
@@ -472,6 +484,12 @@ function createOfflineBrowser(
                       entry.resolve(res);
                     }
                   }
+                  if (loginBehavior.clickRejectAfterResponse) {
+                    await new Promise<void>((resolveTick) =>
+                      setImmediate(resolveTick),
+                    );
+                    throw new Error("submit-click-rejected-after-response");
+                  }
                 }
               },
             };
@@ -481,6 +499,12 @@ function createOfflineBrowser(
       }),
       close: async () => {
         observed.contextClosed[roleKey] = true;
+        if (
+          loginBehavior.kind === "http" &&
+          loginBehavior.contextCloseRejectMessage
+        ) {
+          throw new Error(loginBehavior.contextCloseRejectMessage);
+        }
       },
     };
     return context;
@@ -1025,6 +1049,353 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
         delete process.env.OPS_DEV_AGENCY_VIEWER_PASSWORD;
       else process.env.OPS_DEV_AGENCY_VIEWER_PASSWORD = savedPassword;
     }
+  });
+
+  it("never leaks exception messages thrown by password fill(value) across both entrypoints", async () => {
+    const trip = await replayEntrypoint("trip-record", {
+      kind: "password-fill-throws-value",
+    });
+    const locale = await replayEntrypoint("locale", {
+      kind: "password-fill-throws-value",
+    });
+
+    expect(trip.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(locale.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(trip.report.status).toBe("fail");
+    expect(locale.report.status).toBe("fail");
+
+    for (const role of ["viewer", "exporter"] as const) {
+      const expected = {
+        role,
+        step: "password-login",
+        httpStatus: null,
+        hasHttpResponse: false,
+        failureClass: "login-step-failed",
+        reason: "native-browser-or-contract-check-failed",
+        status: "fail",
+      };
+      expect(
+        trip.report.checks.find((c) => c.check === `${role}:normal-ui-login`),
+      ).toEqual({
+        check: `${role}:normal-ui-login`,
+        ...expected,
+      });
+      expect(
+        locale.report.checks.find(
+          (c) => c.check === `${role}:locale-normal-ui-login`,
+        ),
+      ).toEqual({
+        check: `${role}:locale-normal-ui-login`,
+        ...expected,
+      });
+    }
+
+    for (const [entrypoint, result] of [
+      ["trip-record", trip],
+      ["locale", locale],
+    ] as const) {
+      expect(result.raw).not.toContain(SYNTH_VIEWER_PASSWORD);
+      expect(result.raw).not.toContain(SYNTH_EXPORTER_PASSWORD);
+      expect(result.raw).not.toContain(SYNTH_EMAIL);
+      expect(result.observed.loginSubmitCount).toEqual({
+        viewer: 0,
+        exporter: 0,
+      });
+      expect(result.observed.contextClosed).toEqual({
+        viewer: true,
+        exporter: true,
+      });
+      expect(result.observed.protectedOps).toEqual([]);
+      expect(result.observed.waitForUrlCalls).toEqual([]);
+      expect(result.observed.forbiddenResponseReads).toEqual([]);
+      assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+    }
+  });
+
+  it("ignores arbitrary alphanumeric-hyphen reason inputs and derives reason strictly from trusted fields", () => {
+    const cases: Array<{
+      input: Record<string, unknown>;
+      expected: LoginFailureReceipt;
+    }> = [
+      {
+        input: {
+          role: "viewer",
+          step: "password-login",
+          httpStatus: 403,
+          failureClass: "http-403",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "password-login",
+          httpStatus: 403,
+          hasHttpResponse: true,
+          failureClass: "http-403",
+          reason: "normal-password-login-http-403",
+        },
+      },
+      {
+        input: {
+          role: "exporter",
+          step: "password-login",
+          httpStatus: null,
+          failureClass: "no-http-response",
+          reason: SYNTH_EXPORTER_PASSWORD,
+        },
+        expected: {
+          role: "exporter",
+          step: "password-login",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "no-http-response",
+          reason: "normal-password-login-no-http-response",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "credentials",
+          httpStatus: null,
+          failureClass: "credentials-missing",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "credentials",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "credentials-missing",
+          reason: "existing-role-credentials-missing",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "password-login",
+          httpStatus: null,
+          failureClass: "login-step-failed",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "password-login",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "session-check",
+          httpStatus: 503,
+          failureClass: "login-step-failed",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "session-check",
+          httpStatus: 503,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "http-503-expected-200",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "password-login",
+          httpStatus: null,
+          failureClass: "http-403",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "password-login",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+    ];
+
+    for (const { input, expected } of cases) {
+      const built = tripModule.buildDeidentifiedLoginFailureReceipt(input);
+      const extracted = tripModule.extractSafeLoginFailureReceipt({
+        loginFailureReceipt: input,
+      });
+      expect(built).toEqual(expected);
+      expect(extracted).toEqual(expected);
+      for (const serialized of [
+        JSON.stringify(built),
+        JSON.stringify(extracted),
+      ]) {
+        expect(serialized).not.toContain(SYNTH_VIEWER_PASSWORD);
+        expect(serialized).not.toContain(SYNTH_EXPORTER_PASSWORD);
+      }
+    }
+  });
+
+  it("retains HTTP 403 evidence when waitForResponse resolves before submit click() rejects", async () => {
+    const trip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 403,
+      clickRejectAfterResponse: true,
+    });
+    const locale = await replayEntrypoint("locale", {
+      kind: "http",
+      status: 403,
+      clickRejectAfterResponse: true,
+    });
+
+    expect(trip.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(locale.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(trip.report.status).toBe("fail");
+    expect(locale.report.status).toBe("fail");
+
+    for (const role of ["viewer", "exporter"] as const) {
+      const expected = {
+        role,
+        step: "password-login",
+        httpStatus: 403,
+        hasHttpResponse: true,
+        failureClass: "http-403",
+        reason: "normal-password-login-http-403",
+        status: "fail",
+      };
+      expect(
+        trip.report.checks.find((c) => c.check === `${role}:normal-ui-login`),
+      ).toEqual({
+        check: `${role}:normal-ui-login`,
+        ...expected,
+      });
+      expect(
+        locale.report.checks.find(
+          (c) => c.check === `${role}:locale-normal-ui-login`,
+        ),
+      ).toEqual({
+        check: `${role}:locale-normal-ui-login`,
+        ...expected,
+      });
+    }
+
+    for (const [entrypoint, result] of [
+      ["trip-record", trip],
+      ["locale", locale],
+    ] as const) {
+      expect(result.observed.loginSubmitCount).toEqual({
+        viewer: 1,
+        exporter: 1,
+      });
+      expect(result.observed.contextClosed).toEqual({
+        viewer: true,
+        exporter: true,
+      });
+      expect(result.observed.protectedOps).toEqual([]);
+      expect(result.observed.waitForUrlCalls).toEqual([]);
+      expect(result.observed.forbiddenResponseReads).toEqual([]);
+      assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+    }
+  });
+
+  it("preserves original HTTP 403 receipt when context.close() rejects during cleanup", async () => {
+    const trip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 403,
+      contextCloseRejectMessage: SYNTH_VIEWER_PASSWORD,
+    });
+    const locale = await replayEntrypoint("locale", {
+      kind: "http",
+      status: 403,
+      contextCloseRejectMessage: SYNTH_EXPORTER_PASSWORD,
+    });
+
+    expect(trip.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(locale.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(trip.report.status).toBe("fail");
+    expect(locale.report.status).toBe("fail");
+
+    for (const role of ["viewer", "exporter"] as const) {
+      const expected = {
+        role,
+        step: "password-login",
+        httpStatus: 403,
+        hasHttpResponse: true,
+        failureClass: "http-403",
+        reason: "normal-password-login-http-403",
+        status: "fail",
+      };
+      expect(
+        trip.report.checks.find((c) => c.check === `${role}:normal-ui-login`),
+      ).toEqual({
+        check: `${role}:normal-ui-login`,
+        ...expected,
+      });
+      expect(
+        locale.report.checks.find(
+          (c) => c.check === `${role}:locale-normal-ui-login`,
+        ),
+      ).toEqual({
+        check: `${role}:locale-normal-ui-login`,
+        ...expected,
+      });
+    }
+
+    for (const [entrypoint, result] of [
+      ["trip-record", trip],
+      ["locale", locale],
+    ] as const) {
+      expect(result.observed.loginSubmitCount).toEqual({
+        viewer: 1,
+        exporter: 1,
+      });
+      expect(result.observed.contextClosed).toEqual({
+        viewer: true,
+        exporter: true,
+      });
+      expect(result.observed.protectedOps).toEqual([]);
+      expect(result.observed.waitForUrlCalls).toEqual([]);
+      expect(result.observed.forbiddenResponseReads).toEqual([]);
+      assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+    }
+  });
+
+  it("still fails and skips protected ops when HTTP 200 arrives but submit click() rejects", async () => {
+    const trip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 200,
+      clickRejectAfterResponse: true,
+    });
+
+    expect(trip.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(trip.report.status).toBe("fail");
+
+    for (const role of ["viewer", "exporter"] as const) {
+      expect(
+        trip.report.checks.find((c) => c.check === `${role}:normal-ui-login`),
+      ).toEqual({
+        check: `${role}:normal-ui-login`,
+        role,
+        step: "password-login",
+        httpStatus: 200,
+        hasHttpResponse: true,
+        failureClass: "login-step-failed",
+        reason: "native-browser-or-contract-check-failed",
+        status: "fail",
+      });
+    }
+
+    expect(trip.observed.loginSubmitCount).toEqual({ viewer: 1, exporter: 1 });
+    expect(trip.observed.contextClosed).toEqual({
+      viewer: true,
+      exporter: true,
+    });
+    expect(trip.observed.protectedOps).toEqual([]);
+    expect(trip.observed.waitForUrlCalls).toEqual([]);
+    expect(trip.observed.forbiddenResponseReads).toEqual([]);
+    assertNoSensitiveStrings(trip.raw, trip.report, "trip-record");
   });
 
   it("removes the old status-losing failure check and routes locale through recordNormalRoleLogin", () => {

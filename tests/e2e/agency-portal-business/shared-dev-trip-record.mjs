@@ -527,9 +527,6 @@ const ALLOWED_LOGIN_STEPS = new Set([
   "session-binding",
   "open-role",
 ]);
-const ALLOWED_LOGIN_FAILURE_CLASSES = new Set(
-  Object.values(LOGIN_FAILURE_CLASSES),
-);
 const SAFE_REASON_RE = /^[a-zA-Z0-9-]{1,100}$/;
 
 export function normalizeHttpStatus(status) {
@@ -603,25 +600,79 @@ export function buildDeidentifiedLoginFailureReceipt({
   step,
   httpStatus = null,
   failureClass = LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
-  reason,
 } = {}) {
   const safeRole = ALLOWED_LOGIN_ROLES.has(role) ? role : "unknown";
   const safeStep = ALLOWED_LOGIN_STEPS.has(step) ? step : "open-role";
-  const safeHttpStatus = normalizeHttpStatus(httpStatus);
-  const safeFailureClass = ALLOWED_LOGIN_FAILURE_CLASSES.has(failureClass)
-    ? failureClass
-    : LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED;
-  const safeReason =
-    typeof reason === "string" && SAFE_REASON_RE.test(reason)
-      ? reason
-      : "native-browser-or-contract-check-failed";
+  const rawHttpStatus = normalizeHttpStatus(httpStatus);
+
+  if (safeStep === "credentials") {
+    return Object.freeze({
+      role: safeRole,
+      step: "credentials",
+      httpStatus: null,
+      hasHttpResponse: false,
+      failureClass: LOGIN_FAILURE_CLASSES.CREDENTIALS_MISSING,
+      reason: "existing-role-credentials-missing",
+    });
+  }
+
+  if (safeStep === "password-login") {
+    if (rawHttpStatus !== null && rawHttpStatus !== 200) {
+      const classified = classifyNormalPasswordLoginStatus(rawHttpStatus);
+      return Object.freeze({
+        role: safeRole,
+        step: "password-login",
+        httpStatus: classified.httpStatus,
+        hasHttpResponse: true,
+        failureClass: classified.failureClass,
+        reason: classified.reason,
+      });
+    }
+    if (
+      rawHttpStatus === null &&
+      failureClass === LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE
+    ) {
+      return Object.freeze({
+        role: safeRole,
+        step: "password-login",
+        httpStatus: null,
+        hasHttpResponse: false,
+        failureClass: LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE,
+        reason: "normal-password-login-no-http-response",
+      });
+    }
+    return Object.freeze({
+      role: safeRole,
+      step: "password-login",
+      httpStatus: rawHttpStatus,
+      hasHttpResponse: rawHttpStatus !== null,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: "native-browser-or-contract-check-failed",
+    });
+  }
+
+  if (
+    safeStep === "session-check" &&
+    rawHttpStatus !== null &&
+    rawHttpStatus !== 200
+  ) {
+    return Object.freeze({
+      role: safeRole,
+      step: "session-check",
+      httpStatus: rawHttpStatus,
+      hasHttpResponse: true,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: `http-${rawHttpStatus}-expected-200`,
+    });
+  }
+
   return Object.freeze({
     role: safeRole,
     step: safeStep,
-    httpStatus: safeHttpStatus,
-    hasHttpResponse: safeHttpStatus !== null,
-    failureClass: safeFailureClass,
-    reason: safeReason,
+    httpStatus: rawHttpStatus,
+    hasHttpResponse: rawHttpStatus !== null,
+    failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+    reason: "native-browser-or-contract-check-failed",
   });
 }
 
@@ -659,15 +710,16 @@ export async function openRole(browser, role, cfg) {
       step: "credentials",
       httpStatus: null,
       failureClass: LOGIN_FAILURE_CLASSES.CREDENTIALS_MISSING,
-      reason: "existing-role-credentials-missing",
     });
   }
   const email =
     role === "exporter" ? baseEmail.replace("@", "+exporter@") : baseEmail;
-  const context = await openContext(browser, cfg);
-  let step = "visit-login";
+  let context = null;
+  let step = "open-role";
   let stepHttpStatus = null;
   try {
+    context = await openContext(browser, cfg);
+    step = "visit-login";
     const page = await context.newPage();
     await visit(page, "/login", cfg);
     if ((await page.locator("html").getAttribute("lang")) !== "en") {
@@ -681,35 +733,60 @@ export async function openRole(browser, role, cfg) {
         .waitFor();
     }
     step = "password-login";
+    stepHttpStatus = null;
     await page.locator('input[type="email"]').fill(email);
     await page.locator('input[type="password"]').fill(password);
-    let login = null;
+    let observedLoginStatus = null;
+    const recordObservedLoginResponse = (res) => {
+      if (!res || typeof res.status !== "function") return;
+      try {
+        const status = normalizeHttpStatus(res.status());
+        if (status !== null) {
+          observedLoginStatus = status;
+          stepHttpStatus = status;
+        }
+      } catch {
+        // Keep any already-observed HTTP status intact.
+      }
+    };
+    const responsePromise = page.waitForResponse((res) => {
+      try {
+        const matched =
+          new URL(res.url()).pathname === "/api/auth/agency/password-login" &&
+          res.request().method() === "POST";
+        if (matched) {
+          recordObservedLoginResponse(res);
+        }
+        return matched;
+      } catch {
+        return false;
+      }
+    });
+    responsePromise.then(recordObservedLoginResponse).catch(() => {});
+    let submitError = null;
     try {
-      [login] = await Promise.all([
-        page.waitForResponse((res) => {
-          try {
-            return (
-              new URL(res.url()).pathname ===
-                "/api/auth/agency/password-login" &&
-              res.request().method() === "POST"
-            );
-          } catch {
-            return false;
-          }
-        }),
+      await Promise.all([
+        responsePromise,
         page.locator('button[type="submit"]').click(),
       ]);
-    } catch {
-      login = null;
+    } catch (error) {
+      submitError = error;
     }
-    const loginOutcome = classifyNormalPasswordLoginResponse(login);
+    const loginOutcome = classifyNormalPasswordLoginStatus(observedLoginStatus);
     if (!loginOutcome.ok) {
       throw createRoleLoginFailureError({
         role: safeRole,
         step: "password-login",
         httpStatus: loginOutcome.httpStatus,
         failureClass: loginOutcome.failureClass,
-        reason: loginOutcome.reason,
+      });
+    }
+    if (submitError) {
+      throw createRoleLoginFailureError({
+        role: safeRole,
+        step: "password-login",
+        httpStatus: loginOutcome.httpStatus,
+        failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
       });
     }
     stepHttpStatus = 200;
@@ -750,17 +827,23 @@ export async function openRole(browser, role, cfg) {
       httpStatus: 200,
     };
   } catch (error) {
-    await context.close();
-    if (error?.loginFailureReceipt) {
-      throw error;
+    const existingReceipt = extractSafeLoginFailureReceipt(error);
+    const failureError = createRoleLoginFailureError(
+      existingReceipt ?? {
+        role: safeRole,
+        step,
+        httpStatus: stepHttpStatus,
+        failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      },
+    );
+    if (context && typeof context.close === "function") {
+      try {
+        await context.close();
+      } catch {
+        // Preserve the original login failure receipt when context cleanup fails.
+      }
     }
-    throw createRoleLoginFailureError({
-      role: safeRole,
-      step,
-      httpStatus: stepHttpStatus,
-      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
-      reason: error?.message,
-    });
+    throw failureError;
   }
 }
 
@@ -2506,7 +2589,6 @@ export async function selfTest() {
         step: "password-login",
         httpStatus: classified.httpStatus,
         failureClass: classified.failureClass,
-        reason: classified.reason,
       }),
     );
   }
@@ -2524,8 +2606,27 @@ export async function selfTest() {
       step: "password-login",
       httpStatus: missingResp.httpStatus,
       failureClass: missingResp.failureClass,
-      reason: missingResp.reason,
     }),
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "password-login",
+      httpStatus: 403,
+      failureClass: LOGIN_FAILURE_CLASSES.HTTP_403,
+      reason: "synth-viewer-secret-value",
+    }).reason,
+    "normal-password-login-http-403",
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "password-login",
+      httpStatus: null,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: "synth-viewer-secret-value",
+    }).reason,
+    "native-browser-or-contract-check-failed",
   );
   console.log(
     "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination and null/zero controls",
