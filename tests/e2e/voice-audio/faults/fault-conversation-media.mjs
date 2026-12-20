@@ -964,12 +964,12 @@ function verifyRecoveryCalleeSequenceCompleteness({
     );
     if (
       gapFrames.length > 0 &&
-      hasCalleeReplayingCallerContradiction(
-        gapFrames,
-        upToRecoveryCallerEntries,
-        [...upToRecoveryCalleeEntries, ...gapFrames],
+      assessCalleeReplayingCaller({
+        calleeTargetEntries: gapFrames,
+        allCallerEntries: upToRecoveryCallerEntries,
+        allCalleeEntries: [...upToRecoveryCalleeEntries, ...gapFrames],
         profile,
-      )
+      }).status === "contradiction"
     ) {
       return makeFail(
         "recovery",
@@ -984,12 +984,14 @@ function verifyRecoveryCalleeSequenceCompleteness({
   return null;
 }
 
-function hasCalleeReplayingCallerContradiction(
+function assessCalleeReplayingCaller({
   calleeTargetEntries,
+  requiredIndependentCalleeEntries = [],
   allCallerEntries,
   allCalleeEntries,
   profile,
-) {
+}) {
+  const targetCalleeSeqs = new Set(calleeTargetEntries.map((c) => c.seq));
   const attributedCallee = allCalleeEntries
     .filter((c) => c.packet.attribution)
     .map((c) => ({
@@ -997,62 +999,138 @@ function hasCalleeReplayingCallerContradiction(
       audible: isAudibleFrame(c.packet, profile),
       pcm: pcmKey(c.packet),
     }));
+  const establishedCallee = attributedCallee.filter(
+    (c) => !targetCalleeSeqs.has(c.seq),
+  );
+
+  const candidateCallers = allCallerEntries
+    .filter(
+      (entry) =>
+        !entry.packet.speech.likelyEcho &&
+        isAudibleFrame(entry.packet, profile),
+    )
+    .sort((a, b) => a.arrivalMs - b.arrivalMs || a.seq - b.seq);
+  const sortedTargetCallee = [...calleeTargetEntries].sort(
+    (a, b) => a.arrivalMs - b.arrivalMs || a.seq - b.seq,
+  );
+  const timestamps = [
+    ...new Set([
+      ...candidateCallers.map((c) => c.arrivalMs),
+      ...sortedTargetCallee.map((d) => d.arrivalMs),
+    ]),
+  ].sort((a, b) => a - b);
 
   const nonEchoCaller = [];
-  for (const entry of allCallerEntries) {
-    const speech = entry.packet.speech;
-    if (speech.likelyEcho || !isAudibleFrame(entry.packet, profile)) {
-      continue;
-    }
-    const pcm = pcmKey(entry.packet);
-    const priorCallee = attributedCallee.filter(
-      (c) => c.arrivalMs <= entry.arrivalMs,
-    );
-    if (priorCallee.some((c) => c.audible && c.pcm === pcm)) continue;
-    if (priorCallee.some((c) => c.audible)) {
-      const orderedPriorCallee = [...priorCallee].sort((a, b) => a.seq - b.seq);
-      const forwardRefs = splitContiguousSequenceRuns(orderedPriorCallee).map(
-        (run) => {
-          const ref = new ConfirmationEchoReference();
-          for (const item of run) ref.recordSent(item.packet.payload);
-          return ref;
-        },
+  const verdictByCalleeSeq = new Map();
+  let callerIdx = 0;
+  let targetIdx = 0;
+
+  for (const ts of timestamps) {
+    while (
+      callerIdx < candidateCallers.length &&
+      candidateCallers[callerIdx].arrivalMs === ts
+    ) {
+      const entry = candidateCallers[callerIdx];
+      callerIdx += 1;
+      const pcm = pcmKey(entry.packet);
+      // Simultaneous target callee frames whose origin is unestablished cannot
+      // act as independent prior callee source for this caller frame.
+      const priorCallee = establishedCallee.filter(
+        (c) =>
+          c.arrivalMs < ts ||
+          (c.arrivalMs === ts && !targetCalleeSeqs.has(c.seq)),
       );
-      if (
-        evaluateRefList(forwardRefs, muLawToPcm16(entry.packet.payload)) ===
-        true
-      ) {
+      if (priorCallee.some((c) => c.audible && c.pcm === pcm)) continue;
+      if (priorCallee.some((c) => c.audible)) {
+        const orderedPriorCallee = [...priorCallee].sort(
+          (a, b) => a.seq - b.seq,
+        );
+        const forwardRefs = splitContiguousSequenceRuns(orderedPriorCallee).map(
+          (run) => {
+            const ref = new ConfirmationEchoReference();
+            for (const item of run) ref.recordSent(item.packet.payload);
+            return ref;
+          },
+        );
+        if (
+          evaluateRefList(forwardRefs, muLawToPcm16(entry.packet.payload)) ===
+          true
+        ) {
+          continue;
+        }
+      }
+      nonEchoCaller.push({ ...entry, pcm });
+    }
+
+    const establishedAtTs = [];
+    while (
+      targetIdx < sortedTargetCallee.length &&
+      sortedTargetCallee[targetIdx].arrivalMs === ts
+    ) {
+      const dEntry = sortedTargetCallee[targetIdx];
+      targetIdx += 1;
+      const dAudible = isAudibleFrame(dEntry.packet, profile);
+      if (!dAudible) {
+        if (dEntry.packet.attribution) {
+          establishedAtTs.push({
+            ...dEntry,
+            audible: false,
+            pcm: pcmKey(dEntry.packet),
+          });
+        }
         continue;
       }
+      const dPcm = pcmKey(dEntry.packet);
+      let verdict;
+      if (nonEchoCaller.length === 0) {
+        verdict = false;
+      } else if (nonEchoCaller.some((c) => c.pcm === dPcm)) {
+        verdict = true;
+      } else {
+        const orderedCaller = [...nonEchoCaller].sort((a, b) => a.seq - b.seq);
+        const reverseRefs = splitContiguousSequenceRuns(orderedCaller).map(
+          (run) => {
+            const ref = new ConfirmationEchoReference();
+            for (const item of run) ref.recordSent(item.packet.payload);
+            return ref;
+          },
+        );
+        verdict = evaluateRefList(
+          reverseRefs,
+          muLawToPcm16(dEntry.packet.payload),
+        );
+      }
+      verdictByCalleeSeq.set(dEntry.seq, verdict);
+      if (verdict === true) {
+        return { status: "contradiction", verdictByCalleeSeq };
+      }
+      // Only provably independent target callee frames (verdict === false)
+      // become established callee source for strictly later caller frames.
+      if (verdict === false && dEntry.packet.attribution) {
+        establishedAtTs.push({ ...dEntry, audible: true, pcm: dPcm });
+      }
     }
-    nonEchoCaller.push({ ...entry, pcm });
-  }
-  if (nonEchoCaller.length === 0) return false;
-
-  for (const dEntry of calleeTargetEntries) {
-    if (!isAudibleFrame(dEntry.packet, profile)) continue;
-    const dPcm = pcmKey(dEntry.packet);
-    const priorCaller = nonEchoCaller.filter(
-      (c) => c.arrivalMs <= dEntry.arrivalMs,
-    );
-    if (priorCaller.length === 0) continue;
-    if (priorCaller.some((c) => c.pcm === dPcm)) return true;
-
-    const orderedCaller = [...priorCaller].sort((a, b) => a.seq - b.seq);
-    const reverseRefs = splitContiguousSequenceRuns(orderedCaller).map(
-      (run) => {
-        const ref = new ConfirmationEchoReference();
-        for (const item of run) ref.recordSent(item.packet.payload);
-        return ref;
-      },
-    );
-    if (
-      evaluateRefList(reverseRefs, muLawToPcm16(dEntry.packet.payload)) === true
-    ) {
-      return true;
+    if (establishedAtTs.length > 0) {
+      establishedCallee.push(...establishedAtTs);
     }
   }
-  return false;
+
+  if (requiredIndependentCalleeEntries.length > 0) {
+    const audibleRequired = requiredIndependentCalleeEntries.filter((entry) =>
+      isAudibleFrame(entry.packet, profile),
+    );
+    const hasReliableIndependent = audibleRequired.some(
+      (entry) => verdictByCalleeSeq.get(entry.seq) === false,
+    );
+    const hasUnreliable = audibleRequired.some(
+      (entry) => verdictByCalleeSeq.get(entry.seq) === undefined,
+    );
+    if (!hasReliableIndependent && hasUnreliable) {
+      return { status: "inconclusive", verdictByCalleeSeq };
+    }
+  }
+
+  return { status: "clean", verdictByCalleeSeq };
 }
 
 function isValidNewPlayback(idHash, generation, oldIdHash, oldGeneration) {
@@ -2213,19 +2291,31 @@ function assessBargeInMedia({
         recovery.playbackGeneration,
       ),
   );
-  if (
-    hasCalleeReplayingCallerContradiction(
-      recoveryContradictionCalleeEntries,
-      upToRecoveryCallerEntries,
-      upToRecoveryCalleeEntries,
-      profile,
-    )
-  ) {
+  const replayAssessment = assessCalleeReplayingCaller({
+    calleeTargetEntries: recoveryContradictionCalleeEntries,
+    requiredIndependentCalleeEntries: recoveryCalleeEntries,
+    allCallerEntries: upToRecoveryCallerEntries,
+    allCalleeEntries: upToRecoveryCalleeEntries,
+    profile,
+  });
+  if (replayAssessment.status === "contradiction") {
     return makeFail(
       "recovery",
       "contradictory_echo_observation",
       true,
       [],
+      measured,
+    );
+  }
+  if (replayAssessment.status === "inconclusive") {
+    return makeFail(
+      "recovery",
+      "unreliable_echo_observation",
+      true,
+      [
+        "reliable_echo_reference_observation",
+        "reliable_independent_recovery_audio",
+      ],
       measured,
     );
   }
@@ -3203,13 +3293,15 @@ function assessEchoMedia({
         playbackGeneration: latestRaw.packet.attribution.playbackGeneration,
       };
 
-  const hasAudibleTargetRecovery = calleeRecoveryEntries.some(
-    (entry) =>
-      samePlayback(
-        entry.packet.attribution,
-        targetRecoveryPlayback.playbackIdHash,
-        targetRecoveryPlayback.playbackGeneration,
-      ) && isAudibleFrame(entry.packet, profile),
+  const targetRecoveryCalleeEntries = calleeRecoveryEntries.filter((entry) =>
+    samePlayback(
+      entry.packet.attribution,
+      targetRecoveryPlayback.playbackIdHash,
+      targetRecoveryPlayback.playbackGeneration,
+    ),
+  );
+  const hasAudibleTargetRecovery = targetRecoveryCalleeEntries.some((entry) =>
+    isAudibleFrame(entry.packet, profile),
   );
   if (!hasAudibleTargetRecovery) {
     return makeFail("recovery", "silent_recovery_audio", true, [], measured);
@@ -3235,19 +3327,31 @@ function assessEchoMedia({
     );
   }
 
-  if (
-    hasCalleeReplayingCallerContradiction(
-      allRecoveryWindowCalleeEntries,
-      upToRecoveryCallerEntries,
-      upToRecoveryCalleeEntries,
-      profile,
-    )
-  ) {
+  const replayAssessment = assessCalleeReplayingCaller({
+    calleeTargetEntries: allRecoveryWindowCalleeEntries,
+    requiredIndependentCalleeEntries: targetRecoveryCalleeEntries,
+    allCallerEntries: upToRecoveryCallerEntries,
+    allCalleeEntries: upToRecoveryCalleeEntries,
+    profile,
+  });
+  if (replayAssessment.status === "contradiction") {
     return makeFail(
       "recovery",
       "contradictory_echo_observation",
       true,
       [],
+      measured,
+    );
+  }
+  if (replayAssessment.status === "inconclusive") {
+    return makeFail(
+      "recovery",
+      "unreliable_echo_observation",
+      true,
+      [
+        "reliable_echo_reference_observation",
+        "reliable_independent_recovery_audio",
+      ],
       measured,
     );
   }

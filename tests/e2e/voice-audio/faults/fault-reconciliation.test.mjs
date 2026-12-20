@@ -5015,3 +5015,229 @@ test("PR #4193 round-7 #1: all three entry points reject callee replay of sub-VA
     }
   }
 });
+
+test("PR #4193 round-8 #1 & #2: lost-reply restart reconcileFault blocks same-ms self-bootstrapping and inconclusive recovery verdicts", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const runCase = async (label, kind, mutateCap, withCount) => {
+    const execH = buildRestartConversationHarness(kind, 45);
+    const execRecord = await execH.send().promise;
+    assert.equal(execRecord.status, "succeeded", label);
+    assert.equal(execH.calls.length, 1, label);
+
+    const restartH = buildRestartConversationHarness(kind, 45);
+    const first = restartH.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = restartH.store.rows.get(first.key);
+
+    const cap = execH.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    const observed = execH.makeObserved(cap, {
+      faultAtMs: 65,
+      recoveryAtMs: 100,
+      cleanupAtMs: 110,
+    });
+    if (!withCount) {
+      delete observed.recovery.receivedFrameCount;
+    }
+
+    const rPolicy = assessRecovery(
+      execH.trigger,
+      observed,
+      120,
+      {},
+      { dispatchedAtMs: 45 },
+    );
+    const rExec = assessExecutedRecovery(
+      execRecord,
+      execH.trigger,
+      observed,
+      120,
+      {},
+    );
+    restartH.advance(120);
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger: restartH.trigger,
+      dispatchedAtMs: 45,
+      settledAtMs: 120,
+      booking: execH.booking,
+      observed,
+    };
+    const rRestart = await restartH.send(() =>
+      Promise.reject(new Error("must_not_redispatch")),
+    ).promise;
+    assert.equal(restartH.calls.length, 1, label);
+    return { rPolicy, rExec, rRestart };
+  };
+  const assertReject = (res, label) => {
+    for (const r of [res.rPolicy, res.rExec]) {
+      assert.equal(r.ok, false, label);
+      assert.equal(r.lastSuccessfulStage, "fault", label);
+      assert.equal(r.firstFailedStage, "recovery", label);
+      assert.equal(r.reason, "missing_recovery_proof", label);
+      assert.equal(r.recoveryMs, 80, label);
+      assert.equal(r.cleanup, "clean", label);
+    }
+    assert.equal(res.rRestart.status, "unknown", label);
+    assert.equal(res.rRestart.ok, false, label);
+  };
+  const assertPass = (res, label) => {
+    assert.equal(res.rPolicy.ok, true, label);
+    assert.equal(res.rExec.ok, true, label);
+    assert.equal(res.rRestart.status, "succeeded", label);
+  };
+
+  for (const kind of ["barge_in", "echo"]) {
+    for (const withCount of [true, false]) {
+      for (const [offset, hz, amp, swap] of [
+        [0, 900, 500, true],
+        [0, 900, 10000, true],
+        [0, 900, 500, false],
+        [-1, 900, 50, false],
+        [-1, 938, 10000, false],
+        [0, 660, 10000, true],
+        [-1, 660, 10000, false],
+      ]) {
+        const tag = `${kind}_${withCount}_${offset}_${hz}_${amp}_${swap}`;
+        const res = await runCase(
+          tag,
+          kind,
+          (cap) => {
+            const c = byDir(cap, "caller");
+            const d = byDir(cap, "callee");
+            const b = c[4];
+            const a = d[4];
+            b.arrivalMs += offset;
+            b.payload = sineMuLawPayload(900, 0, 500);
+            b.speech = {
+              speechCandidate: false,
+              echoChecked: false,
+              likelyEcho: false,
+            };
+            for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+            a.payload = sineMuLawPayload(hz, 0, amp);
+            sortPkts(cap.packets);
+            if (swap) {
+              const ix = cap.packets.indexOf(a);
+              cap.packets.splice(ix, 2, b, a);
+            }
+          },
+          withCount,
+        );
+        if (hz === 660) assertPass(res, tag);
+        else assertReject(res, tag);
+      }
+
+      assertPass(
+        await runCase(
+          `ctrl_earlier_${kind}_${withCount}`,
+          kind,
+          (cap) => {
+            const c = byDir(cap, "caller");
+            const d = byDir(cap, "callee");
+            c[4].payload = sineMuLawPayload(440, 4 * 160, 500);
+            c[4].speech = {
+              speechCandidate: false,
+              echoChecked: false,
+              likelyEcho: false,
+            };
+            for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+            d[4].payload = sineMuLawPayload(440, 4 * 160, 10000);
+            sortPkts(cap.packets);
+          },
+          withCount,
+        ),
+        `ctrl_earlier_${kind}_${withCount}`,
+      );
+
+      assertPass(
+        await runCase(
+          `ctrl_silence_${kind}_${withCount}`,
+          kind,
+          (cap) => {
+            const c = byDir(cap, "caller");
+            const d = byDir(cap, "callee");
+            c[4].payload = silence();
+            c[4].speech = {
+              speechCandidate: false,
+              echoChecked: false,
+              likelyEcho: false,
+            };
+            for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+            d[4].payload = sineMuLawPayload(660, 0, 10000);
+            sortPkts(cap.packets);
+          },
+          withCount,
+        ),
+        `ctrl_silence_${kind}_${withCount}`,
+      );
+
+      for (const [hz, amp] of [
+        [900, 50],
+        [938, 10000],
+      ]) {
+        assertPass(
+          await runCase(
+            `ctrl_with_independent_${kind}_${withCount}_${hz}_${amp}`,
+            kind,
+            (cap) => {
+              const c = byDir(cap, "caller");
+              const d = byDir(cap, "callee");
+              c[4].arrivalMs -= 1;
+              c[4].payload = sineMuLawPayload(900, 0, 500);
+              c[4].speech = {
+                speechCandidate: false,
+                echoChecked: false,
+                likelyEcho: false,
+              };
+              for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+              d[4].payload = sineMuLawPayload(hz, 0, amp);
+              d[5].payload = sineMuLawPayload(660, 0, 10000);
+              sortPkts(cap.packets);
+            },
+            withCount,
+          ),
+          `ctrl_with_independent_${kind}_${withCount}_${hz}_${amp}`,
+        );
+      }
+    }
+  }
+
+  for (const [kind, hz, amp] of [
+    ["echo", 900, 50],
+    ["barge_in", 938, 10000],
+  ]) {
+    assertPass(
+      await runCase(
+        `ctrl_no_suspicious_${kind}_${hz}_${amp}`,
+        kind,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c[4].payload = silence();
+          c[4].speech = {
+            speechCandidate: false,
+            echoChecked: false,
+            likelyEcho: false,
+          };
+          for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+          d[4].payload = sineMuLawPayload(hz, 0, amp);
+          sortPkts(cap.packets);
+        },
+        true,
+      ),
+      `ctrl_no_suspicious_${kind}_${hz}_${amp}`,
+    );
+  }
+});

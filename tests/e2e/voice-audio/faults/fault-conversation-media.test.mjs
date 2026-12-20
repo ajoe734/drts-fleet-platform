@@ -3109,3 +3109,233 @@ test("PR #4193 round-7 #1: sub-VAD audible caller frames cannot be replayed as n
     }
   }
 });
+
+test("PR #4193 round-8 #1 & #2: same-ms target callee cannot self-bootstrap prior source and inconclusive reverse echo verdicts fail closed", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+
+  const runDirect = (fx, withCount) => {
+    if (!withCount) {
+      delete fx.recovery.receivedFrameCount;
+    }
+    const r1 = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+    const r2 = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+    assert.deepEqual(r1, r2);
+    return r1;
+  };
+
+  for (const kind of ["barge_in", "echo"]) {
+    const buildFx = () =>
+      kind === "barge_in" ? buildBargeInFixture() : buildEchoFixture();
+
+    for (const withCount of [true, false]) {
+      // #1: same-ms (offset 0) copy & gain in BOTH [caller, callee] and [callee, caller] orders
+      for (const order of ["caller_first", "callee_first"]) {
+        for (const [hz, amp] of [
+          [900, 500],
+          [900, 10000],
+        ]) {
+          const fx = buildFx();
+          const c = byDir(fx, "caller");
+          const d = byDir(fx, "callee");
+          const b = c[3];
+          const a = d[3];
+          b.payload = sineMuLawPayload(900, 0, 500);
+          const prior = buildEchoRef(d.slice(0, 3).map((p) => p.payload));
+          b.speech = assessCallerSpeech(b.payload, prior);
+          assert.equal(prior.isLikelyEcho(muLawToPcm16(b.payload)), false);
+          for (let j = 3; j <= 5; j += 1) d[j].payload = silencePayload();
+          a.payload = sineMuLawPayload(hz, 0, amp);
+          fx.capture.packets = sortPackets(fx.capture.packets);
+          if (order === "caller_first") {
+            const ix = fx.capture.packets.indexOf(a);
+            assert.equal(fx.capture.packets[ix + 1], b);
+            fx.capture.packets.splice(ix, 2, b, a);
+          }
+          const r = runDirect(fx, withCount);
+          const tag = `r8_1:${kind}:${withCount}:${order}:${hz}:${amp}`;
+          assert.equal(r.ok, false, tag);
+          assert.equal(r.faultVerified, true, tag);
+          assert.equal(r.recoveryVerified, false, tag);
+          assert.equal(r.stage, "recovery", tag);
+          assert.equal(r.reason, "contradictory_echo_observation", tag);
+        }
+      }
+
+      // #2: inconclusive (undefined) reverse verdict as sole audible recovery frame
+      for (const offset of [-1, 0]) {
+        for (const [hz, amp] of [
+          [900, 50],
+          [938, 10000],
+        ]) {
+          const fx = buildFx();
+          const c = byDir(fx, "caller");
+          const d = byDir(fx, "callee");
+          const b = c[3];
+          const a = d[3];
+          b.arrivalMs += offset;
+          b.payload = sineMuLawPayload(900, 0, 500);
+          const prior = buildEchoRef(d.slice(0, 3).map((p) => p.payload));
+          b.speech = assessCallerSpeech(b.payload, prior);
+          for (let j = 3; j <= 5; j += 1) d[j].payload = silencePayload();
+          a.payload = sineMuLawPayload(hz, 0, amp);
+          fx.capture.packets = sortPackets(fx.capture.packets);
+          const source =
+            kind === "barge_in" ? [c[2].payload, b.payload] : [b.payload];
+          assert.equal(
+            buildEchoRef(source).isLikelyEcho(muLawToPcm16(a.payload)),
+            undefined,
+          );
+          const r = runDirect(fx, withCount);
+          const tag = `r8_2:${kind}:${withCount}:${offset}:${hz}:${amp}`;
+          assert.equal(r.ok, false, tag);
+          assert.equal(r.faultVerified, true, tag);
+          assert.equal(r.recoveryVerified, false, tag);
+          assert.equal(r.stage, "recovery", tag);
+          assert.equal(r.reason, "unreliable_echo_observation", tag);
+          assert.ok(
+            r.missingObservations.includes(
+              "reliable_echo_reference_observation",
+            ),
+            tag,
+          );
+          assert.ok(
+            r.missingObservations.includes(
+              "reliable_independent_recovery_audio",
+            ),
+            tag,
+          );
+        }
+      }
+
+      // Control: same-ms provably earlier callee 440Hz origin
+      {
+        const fx = buildFx();
+        const c = byDir(fx, "caller");
+        const d = byDir(fx, "callee");
+        const b = c[3];
+        const a = d[3];
+        b.payload = sineMuLawPayload(440, 3 * 160, 500);
+        const prior = buildEchoRef(d.slice(0, 3).map((p) => p.payload));
+        b.speech = assessCallerSpeech(b.payload, prior);
+        assert.equal(prior.isLikelyEcho(muLawToPcm16(b.payload)), true);
+        for (let j = 3; j <= 5; j += 1) d[j].payload = silencePayload();
+        a.payload = sineMuLawPayload(440, 3 * 160, 10000);
+        fx.capture.packets = sortPackets(fx.capture.packets);
+        assert.equal(
+          runDirect(fx, withCount).ok,
+          true,
+          `ctrl_earlier_callee:${kind}:${withCount}`,
+        );
+      }
+
+      // Control: same-ms independent 660Hz and true silence
+      for (const variant of ["independent", "silence"]) {
+        const fx = buildFx();
+        const c = byDir(fx, "caller");
+        const d = byDir(fx, "callee");
+        const b = c[3];
+        const a = d[3];
+        b.payload =
+          variant === "silence"
+            ? silencePayload()
+            : sineMuLawPayload(900, 0, 500);
+        const prior = buildEchoRef(d.slice(0, 3).map((p) => p.payload));
+        b.speech = assessCallerSpeech(b.payload, prior);
+        for (let j = 3; j <= 5; j += 1) d[j].payload = silencePayload();
+        a.payload = sineMuLawPayload(660, 0, 10000);
+        fx.capture.packets = sortPackets(fx.capture.packets);
+        assert.equal(
+          runDirect(fx, withCount).ok,
+          true,
+          `ctrl_same_ms_${variant}:${kind}:${withCount}`,
+        );
+      }
+
+      // Control: reliable independent 660Hz alongside inconclusive frame on same target playback
+      for (const [hz, amp] of [
+        [900, 50],
+        [938, 10000],
+      ]) {
+        const fx = buildFx();
+        const c = byDir(fx, "caller");
+        const d = byDir(fx, "callee");
+        const b = c[3];
+        b.arrivalMs -= 1;
+        b.payload = sineMuLawPayload(900, 0, 500);
+        const prior = buildEchoRef(d.slice(0, 3).map((p) => p.payload));
+        b.speech = assessCallerSpeech(b.payload, prior);
+        for (let j = 3; j <= 5; j += 1) d[j].payload = silencePayload();
+        d[3].payload = sineMuLawPayload(hz, 0, amp);
+        d[4].payload = sineMuLawPayload(660, 0, 10000);
+        fx.capture.packets = sortPackets(fx.capture.packets);
+        assert.equal(
+          runDirect(fx, withCount).ok,
+          true,
+          `ctrl_with_independent:${kind}:${withCount}:${hz}:${amp}`,
+        );
+      }
+    }
+  }
+
+  // Control: no suspicious caller speech before inconclusive-shaped callee
+  for (const [kind, hz, amp] of [
+    ["echo", 900, 50],
+    ["barge_in", 938, 10000],
+  ]) {
+    const fx = kind === "barge_in" ? buildBargeInFixture() : buildEchoFixture();
+    const c = byDir(fx, "caller");
+    const d = byDir(fx, "callee");
+    c[3].payload = silencePayload();
+    c[3].speech = assessCallerSpeech(
+      c[3].payload,
+      buildEchoRef(d.slice(0, 3).map((p) => p.payload)),
+    );
+    for (let j = 3; j <= 5; j += 1) d[j].payload = silencePayload();
+    d[3].payload = sineMuLawPayload(hz, 0, amp);
+    fx.capture.packets = sortPackets(fx.capture.packets);
+    assert.equal(
+      runDirect(fx, true).ok,
+      true,
+      `ctrl_no_suspicious_caller:${kind}:${hz}:${amp}`,
+    );
+  }
+
+  // Negative control (barge_in): trailing old-playback 440Hz frame in recovery window
+  // cannot satisfy reliable independent proof when the sole audible new-playback frame is undefined
+  for (const [hz, amp] of [
+    [900, 50],
+    [938, 10000],
+  ]) {
+    const fx = buildBargeInFixture({ newStartAtMs: 80 });
+    const c = byDir(fx, "caller");
+    const d = byDir(fx, "callee");
+    // d[3] at 60ms stays old playback (440Hz, in recovery window > fault.atMs=45)
+    d[3].payload = sineMuLawPayload(440, 3 * 160, 10000);
+    d[3].attribution = buildAttr(OLD_PLAYBACK_ID, OLD_PLAYBACK_GEN);
+    c[4].arrivalMs -= 1; // 79ms
+    c[4].payload = sineMuLawPayload(900, 0, 500);
+    const prior = buildEchoRef(d.slice(0, 4).map((p) => p.payload));
+    c[4].speech = assessCallerSpeech(c[4].payload, prior);
+    d[4].payload = sineMuLawPayload(hz, 0, amp); // 80ms, sole audible new playback
+    d[5].payload = silencePayload(); // 100ms, silent new playback
+    fx.recovery.receivedFrameCount = 2;
+    fx.capture.packets = sortPackets(fx.capture.packets);
+    const r = runDirect(fx, true);
+    const tag = `neg_trailing_old_cannot_qualify:${hz}:${amp}`;
+    assert.equal(r.ok, false, tag);
+    assert.equal(r.faultVerified, true, tag);
+    assert.equal(r.recoveryVerified, false, tag);
+    assert.equal(r.stage, "recovery", tag);
+    assert.equal(r.reason, "unreliable_echo_observation", tag);
+    assert.ok(r.missingObservations.length > 0, tag);
+    assert.ok(
+      r.missingObservations.includes("reliable_echo_reference_observation"),
+      tag,
+    );
+    assert.ok(
+      r.missingObservations.includes("reliable_independent_recovery_audio"),
+      tag,
+    );
+  }
+});

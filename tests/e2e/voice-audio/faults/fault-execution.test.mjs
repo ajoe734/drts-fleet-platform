@@ -5293,3 +5293,183 @@ test("PR #4193 round-7 #1: assessExecutedRecovery rejects callee replay of sub-V
     }
   }
 });
+
+test("PR #4193 round-8 #1 & #2: assessExecutedRecovery blocks same-ms self-bootstrapping and inconclusive recovery verdicts", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const runExec = async (kind, mutateCap, withCount) => {
+    const fx = buildConversationDispatchFixture(kind, 45);
+    const ledger = freshLedger();
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      fx.trigger,
+      { [kind]: () => ++calls },
+      () => 45,
+    );
+    await record.promise;
+    const cap = fx.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    const obs = fx.makeObserved(cap);
+    if (!withCount) {
+      delete obs.recovery.receivedFrameCount;
+    }
+    const res = assessExecutedRecovery(record, fx.trigger, obs, 120, readback);
+    assert.deepEqual(
+      assessExecutedRecovery(record, fx.trigger, obs, 120, readback),
+      res,
+    );
+    assert.equal(record.dispatchedAtMs, 45);
+    assert.equal(calls, 1);
+    return res;
+  };
+  const assertReject = (r, label) => {
+    assert.equal(r.ok, false, label);
+    assert.equal(r.lastSuccessfulStage, "fault", label);
+    assert.equal(r.firstFailedStage, "recovery", label);
+    assert.equal(r.reason, "missing_recovery_proof", label);
+    assert.equal(r.recoveryMs, 80, label);
+    assert.equal(r.cleanup, "clean", label);
+  };
+
+  for (const kind of ["barge_in", "echo"]) {
+    for (const withCount of [true, false]) {
+      for (const [offset, hz, amp, swap] of [
+        [0, 900, 500, true],
+        [0, 900, 10000, true],
+        [0, 900, 500, false],
+        [-1, 900, 50, false],
+        [-1, 938, 10000, false],
+        [0, 660, 10000, true],
+        [-1, 660, 10000, false],
+      ]) {
+        const r = await runExec(
+          kind,
+          (cap) => {
+            const c = byDir(cap, "caller");
+            const d = byDir(cap, "callee");
+            const b = c[4];
+            const a = d[4];
+            b.arrivalMs += offset;
+            b.payload = sineMuLawPayload(900, 0, 500);
+            b.speech = {
+              speechCandidate: false,
+              echoChecked: false,
+              likelyEcho: false,
+            };
+            for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+            a.payload = sineMuLawPayload(hz, 0, amp);
+            sortPkts(cap.packets);
+            if (swap) {
+              const ix = cap.packets.indexOf(a);
+              cap.packets.splice(ix, 2, b, a);
+            }
+          },
+          withCount,
+        );
+        const tag = `${kind}:${withCount}:${offset}:${hz}:${amp}:${swap}`;
+        if (hz === 660) assert.equal(r.ok, true, tag);
+        else assertReject(r, tag);
+      }
+
+      const rEarlier = await runExec(
+        kind,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c[4].payload = sineMuLawPayload(440, 4 * 160, 500);
+          c[4].speech = {
+            speechCandidate: false,
+            echoChecked: false,
+            likelyEcho: false,
+          };
+          for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+          d[4].payload = sineMuLawPayload(440, 4 * 160, 10000);
+          sortPkts(cap.packets);
+        },
+        withCount,
+      );
+      assert.equal(rEarlier.ok, true, `ctrl_earlier:${kind}:${withCount}`);
+
+      const rSil = await runExec(
+        kind,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c[4].payload = silence();
+          c[4].speech = {
+            speechCandidate: false,
+            echoChecked: false,
+            likelyEcho: false,
+          };
+          for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+          d[4].payload = sineMuLawPayload(660, 0, 10000);
+          sortPkts(cap.packets);
+        },
+        withCount,
+      );
+      assert.equal(rSil.ok, true, `ctrl_silence:${kind}:${withCount}`);
+
+      for (const [hz, amp] of [
+        [900, 50],
+        [938, 10000],
+      ]) {
+        const rInd = await runExec(
+          kind,
+          (cap) => {
+            const c = byDir(cap, "caller");
+            const d = byDir(cap, "callee");
+            c[4].arrivalMs -= 1;
+            c[4].payload = sineMuLawPayload(900, 0, 500);
+            c[4].speech = {
+              speechCandidate: false,
+              echoChecked: false,
+              likelyEcho: false,
+            };
+            for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+            d[4].payload = sineMuLawPayload(hz, 0, amp);
+            d[5].payload = sineMuLawPayload(660, 0, 10000);
+            sortPkts(cap.packets);
+          },
+          withCount,
+        );
+        assert.equal(
+          rInd.ok,
+          true,
+          `ctrl_with_independent:${kind}:${withCount}:${hz}:${amp}`,
+        );
+      }
+    }
+  }
+
+  for (const [kind, hz, amp] of [
+    ["echo", 900, 50],
+    ["barge_in", 938, 10000],
+  ]) {
+    const rNoSusp = await runExec(
+      kind,
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const d = byDir(cap, "callee");
+        c[4].payload = silence();
+        c[4].speech = {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        };
+        for (let j = 4; j <= 5; j += 1) d[j].payload = silence();
+        d[4].payload = sineMuLawPayload(hz, 0, amp);
+        sortPkts(cap.packets);
+      },
+      true,
+    );
+    assert.equal(rNoSusp.ok, true, `ctrl_no_suspicious:${kind}:${hz}:${amp}`);
+  }
+});
