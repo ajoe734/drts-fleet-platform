@@ -6282,6 +6282,200 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           return true;
         }
 
+        describe("proof write result", () => {
+          it.each(["accepted", "on_trip", "proof_pending"])(
+            "rejects a completed receipt paired with task status %s",
+            (status) => {
+              const result = runRound9Case(
+                captureProof,
+                (idx, payload) =>
+                  idx === 6 &&
+                  retainWrite(payload, { ...completedTask, status }),
+              );
+              expectRejected(result, "OPS_RESOURCE_MISMATCH");
+            },
+          );
+
+          function retainHistory(
+            snake: boolean,
+            fields: Record<string, unknown>,
+          ) {
+            return runRound9Case(captureProof, (idx, payload) => {
+              if (idx !== 6) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              const { actionReceipt } = server.ops_action as OpsReadback;
+              const { requestId, createdAt: timestamp } = actionReceipt;
+              const data = {
+                ...completedTask,
+                driverId: loginPayload.driverId,
+                actionReceipt,
+                ...fields,
+              };
+              payload.history = [
+                snake
+                  ? toSnakeCaseApiEnvelope(data, requestId, timestamp)
+                  : { data, meta: { requestId, timestamp } },
+              ];
+              return true;
+            });
+          }
+
+          describe.each([true, false])("history snake_case=%s", (snake) => {
+            it.each([
+              { taskId: "TASK-AND-999" },
+              { orderId: "TEST-ORDER-AND-999" },
+              { driverId: "TEST-DRIVER-99" },
+              { status: "on_trip" },
+            ])("rejects conflicting mutation data %j", (fields) => {
+              expectRejected(
+                retainHistory(snake, fields),
+                "OPS_RESOURCE_MISMATCH",
+              );
+            });
+
+            it("accepts the same task, order, driver and completed status", () => {
+              const result = retainHistory(snake, {});
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+            });
+          });
+
+          it("keeps an earlier acceptance under a different request", () => {
+            const result = runRound9Case(captureProof, (idx, payload) => {
+              if (idx !== 6) return false;
+              payload.history = [
+                toSnakeCaseApiEnvelope(
+                  {
+                    taskId: completedTask.taskId,
+                    orderId: completedTask.orderId,
+                    status: "accepted",
+                  },
+                  "REQ-ACCEPT-01",
+                  "2026-12-13T10:12:35Z",
+                ),
+              ];
+              return retainWrite(payload, completedTask);
+            });
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+        });
+
+        describe("receipt observation bounds", () => {
+          it.each(["server", "root", "row"])(
+            "rejects an identical receipt in the earlier order %s before creation",
+            (where) => {
+              let receipt: OpsReadback["actionReceipt"];
+              const result = runRound9Case(
+                (bundle) => {
+                  receipt = makeOpsReadback(captureProof(bundle)).actionReceipt;
+                  if (where === "row")
+                    Object.assign(bundle.scenarios[4]!, {
+                      actionReceipt: receipt,
+                    });
+                },
+                (idx, payload) => {
+                  if (idx !== 4 || where === "row") return false;
+                  const server = payload.server_readback as Record<
+                    string,
+                    unknown
+                  >;
+                  if (where === "server")
+                    server.action_receipt = deepToSnake(receipt);
+                  else payload.actionReceipt = receipt;
+                  return true;
+                },
+              );
+              expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+            },
+          );
+
+          it("keeps the identical server copy on a later readback", () => {
+            let receipt: OpsReadback["actionReceipt"];
+            const result = runRound9Case(
+              (bundle) => {
+                receipt = makeOpsReadback(captureProof(bundle)).actionReceipt;
+              },
+              (idx, payload) => {
+                if (idx !== 10) return false;
+                const server = payload.server_readback as Record<
+                  string,
+                  unknown
+                >;
+                server.action_receipt = deepToSnake(receipt);
+                return true;
+              },
+            );
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+        });
+
+        describe("offline readback query", () => {
+          function query(fields: Record<string, unknown>) {
+            return runRound9Case(undefined, (idx, payload) => {
+              if (idx !== 2) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              Object.assign(
+                server,
+                toSnakeCaseApiEnvelope(
+                  {
+                    driverId: loginPayload.driverId,
+                    platformCode: "uber",
+                    ...fields,
+                  },
+                  "REQ-READ-01",
+                  String(server.observed_at_utc),
+                ),
+              );
+              return true;
+            });
+          }
+
+          it.each([
+            { bindingState: "bound_online", canReceiveOrders: true },
+            { bindingState: "bound_online" },
+            { canReceiveOrders: true },
+          ])(
+            "rejects contradictory simultaneous platform state %j",
+            (fields) => {
+              expectRejected(query(fields), "OPS_RESOURCE_MISMATCH");
+            },
+          );
+
+          it.each([
+            { bindingState: "bound_offline", canReceiveOrders: false },
+            {
+              platformCode: "grab",
+              bindingState: "bound_online",
+              canReceiveOrders: true,
+            },
+          ])(
+            "allows a consistent or independent platform record %j",
+            (fields) => {
+              const result = query(fields);
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+            },
+          );
+        });
+
+        describe("unverified operations readback", () => {
+          it.each([2, 4])(
+            "rejects a failed duplicate on scenario row %i",
+            (index) => {
+              const result = runRound9Case((bundle) => {
+                const copy = makeOpsReadback(bundle.scenarios[2]!);
+                copy.actionReceipt.status = "failed";
+                Object.assign(bundle.scenarios[index]!, {
+                  server_readback: { ops_action: copy },
+                });
+              });
+              expectRejected(result, "UNEXPECTED_OPS_READBACK");
+            },
+          );
+        });
+
         describe("bundle receipt identity", () => {
           it.each([
             [2, 4, "root"],
