@@ -164,6 +164,28 @@ Step 3 must reuse step 2's booking receipt and still include
 rejects duplicate checks and exclusively selects the API-timeout variant.
 VA-R06 remains the D2 case and VA-R04 provides D1 support.
 
+## Required evidence levels for selected cases
+
+Each `required` and `d1_support` entry must retain its case's full
+`required_evidence_levels` from the [formal map](../case-map/case-map.mjs).
+Selecting a D2 case preserves its D1 and D3 obligations under
+[acceptance §3.2](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md#32-77-個-d2-義務與其餘-9-案).
+For example, VA-G01 needs stratified human audio while VA-B01 needs real
+DB evidence. Exchanging those two levels would keep the counts but lose
+both requirements.
+
+[`buildSmokePlan`](./smoke-plan.mjs) uses the same private `formalCases`
+as the approval checks. `matchesRequiredEvidenceLevels` compares each
+selection to its frozen list by case ID. Each level must appear exactly
+once. `referenceEntry` preserves the supplied order in a fresh array,
+including separate copies for steps 2 and 3. Sparse lists and duplicate
+levels raise `invalid_evidence_levels:<case-id>`.
+
+Receipt, provider fault and case coverage checks still diagnose a lost D2
+level first. Step 9 keeps its dedicated errors for adding D4 to VA-R06,
+changing VA-R04's two D1 levels or promoting VA-R04 to D2. Other changes
+to the required set raise `invalid_evidence_levels:<case-id>`.
+
 ## Pending approvals for selected cases
 
 At the same selection point, `buildSmokePlan(caseMap)` checks each D2 case
@@ -211,6 +233,57 @@ remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
 composition module and its interface.
 
 ## Offline verification
+
+### Evidence levels by case (`VOICE-E2E-COMPOSE-001-DEV-16`)
+
+The [regression tests](./smoke-evidence-level-coverage.test.mjs) change
+one row per fresh copy of `loadCaseMap()` and call `buildSmokePlan`.
+The starting `origin/dev` was `44b8658d0`, including #4199 (`15312b324`).
+With Node v22.23.2 the test-only commit `d887857f2` passed 46 and failed
+117 (exit 1). The fix at `773fe9f36` passed all 163 (exit 0). Neither run
+skipped any tests.
+
+Each cell counts **invalid inputs accepted per case** before → after.
+Deletion and replacement each try every level once. A replacement uses
+a different real level at the same array length. VA-B01 counts once.
+
+| Step                     | Cases                  | D2 alone | Add D4 | Delete one | Replace one |
+| ------------------------ | ---------------------- | -------- | ------ | ---------- | ----------- |
+| 2 and 3                  | VA-B01                 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 4                        | VA-C04                 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 5                        | VA-G01, VA-G04, VA-G05 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 6                        | VA-M01, VA-M02         | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 7                        | VA-H01, VA-H04, VA-H08 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 8                        | VA-R09                 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 9                        | VA-R06                 | 1 → 0    | 0 → 0  | 2 → 0      | 2 → 0       |
+| 10                       | VA-B02, VA-B03, VA-B04 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| Total across 15 D2 cases |                        | 15 → 0   | 14 → 0 | 44 → 0     | 44 → 0      |
+
+Both versions kept all ten steps, cases, support and variants at `not_run`
+with reordered levels. Both rejected removal or substitution of either
+VA-R04 level, promotion to D2, duplicates and sparse lists. Removing a
+VA-C04 level alongside a missing D2 on VA-B01 or VA-R06 preserved the
+receipt or provider fault error respectively.
+
+```sh
+d=tests/e2e/voice-audio
+timeout 30s node --test --test-reporter=tap "$d/compose/smoke-evidence-level-coverage.test.mjs"
+for file in "$d"/compose/smoke*.test.mjs; do timeout 30s node --test "$file" || exit 1; done
+timeout 30s node --test "$d"/compose/smoke*.test.mjs
+timeout 30s node --test "$d"/compose/*.test.mjs
+timeout 30s node --test "$d/case-map/case-map.test.mjs" "$d/ci/hosted-plan.test.mjs"
+```
+
+All eight existing smoke files passed (394 tests). Approval coverage had
+89, case coverage 57, formal case coverage 15, plan 21, provider fault
+binding 97, receipt binding 52, required checks 35 and variant ownership 28.
+All smoke files passed 557/557, COMPOSE including smoke passed 627/627,
+and case-map plus offline hosted-plan passed 40/40 (exit 0, zero skipped).
+
+After Codex review and CI on the same candidate and merge to `dev`,
+`VOICE-E2E-COMPOSE-001` picks up the check in its existing `run.mjs`
+selection stage through `loadSmokePlan()` or `buildSmokePlan(caseMap)`.
+Hosted execution and acceptance remain with the parent task.
 
 ### D2 approval coverage (`VOICE-E2E-COMPOSE-001-DEV-14`)
 

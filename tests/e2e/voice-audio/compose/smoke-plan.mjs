@@ -25,8 +25,6 @@ const BOOKING_HAPPY_PATH_STEP = "booking_happy_path";
 const DISPATCH_READBACK_STEP = "dispatch_readback";
 const RECEIPT_REUSE_CANDIDATE_PATTERN = /same_booking_receipt/i;
 const RECEIPT_REUSE_PATTERN = /^same_booking_receipt_as_step_([1-9]\d*)$/;
-const D1_CONTRACT = "D1_contract_unit";
-const D1_DB = "D1_real_db";
 const D2_LIVE = "D2_formal_composition_live_provider";
 const D4_PILOT = "D4_pilot_cutover";
 const D2_PROFILE_EVIDENCE_CLASS = "D2_sip_audio_live_provider";
@@ -36,7 +34,6 @@ const PROVIDER_API_FAULT_STEP = "provider_api_fault";
 const PROVIDER_FAULT_D2_CASE_ID = "VA-R06";
 const PROVIDER_FAULT_D1_SUPPORT_CASE_ID = "VA-R04";
 const API_TIMEOUT_FAULT_VARIANT_ID = "d2_api_timeout_fault_variant";
-const PROVIDER_FAULT_D1_EVIDENCE_LEVELS = Object.freeze([D1_CONTRACT, D1_DB]);
 const PROVIDER_FAULT_D1_SUPPORT_APPROVALS = Object.freeze([
   "isolated_hosted_runner",
   DISPATCH_OUTBOX_ONLY,
@@ -209,16 +206,19 @@ function orderedSteps(smoke) {
 }
 
 // Keep the formal requirements independent of the caller's mutable case map.
-// Checks and selections belong to a step, while D2 approvals follow each case.
+// Checks and selections belong to a step. Levels and approvals follow each case.
 const { smoke: formalSmoke, cases: formalCases } = loadCaseMap();
 const REQUIRED_STEPS = orderedSteps(formalSmoke).map((step) => ({
   checks: Object.freeze(step.checks),
   d2: Object.freeze(step.d2_case_ids),
 }));
-const REQUIRED_D2_APPROVALS = new Map(
+const REQUIRED_CASES = new Map(
   formalCases.map((row) => [
     row.case_id,
-    Object.freeze(approvalsFor(row, "d2")),
+    {
+      evidenceLevels: Object.freeze(row.required_evidence_levels),
+      d2Approvals: Object.freeze(approvalsFor(row, "d2")),
+    },
   ]),
 );
 
@@ -268,7 +268,7 @@ function requireRoleApprovals(approvals, required, path, scopeError) {
 }
 
 function requireD2Approvals(entry, scopeError) {
-  const required = REQUIRED_D2_APPROVALS.get(entry.case_id);
+  const required = REQUIRED_CASES.get(entry.case_id)?.d2Approvals;
   const path = `${entry.case_id}:d2`;
   const missing = `missing_approval:${path}`;
   requireValue(required?.length > 0, missing);
@@ -326,17 +326,24 @@ function reverseCaseIdsForOrder(byId, order) {
   return { d2, support };
 }
 
-function sameCaseIdSet(actualIds, expectedIds) {
-  if (expectedIds.length === 0 || actualIds.length !== expectedIds.length) {
+function sameNonEmptySet(actual, expected) {
+  if (!expected?.length || actual.length !== expected.length) {
     return false;
   }
-  const remaining = new Set(expectedIds);
-  if (remaining.size !== expectedIds.length) return false;
-  for (const id of actualIds) {
-    // Each expected ID can satisfy only one slot, even at equal lengths.
-    if (!remaining.delete(id)) return false;
+  const remaining = new Set(expected);
+  if (remaining.size !== expected.length) return false;
+  for (const value of actual) {
+    // Each expected value can satisfy only one slot, even at equal lengths.
+    if (!remaining.delete(value)) return false;
   }
   return true;
+}
+
+function matchesRequiredEvidenceLevels(entry) {
+  return sameNonEmptySet(
+    entry.required_evidence_levels,
+    REQUIRED_CASES.get(entry.case_id)?.evidenceLevels,
+  );
 }
 
 // Both directions can agree after the same case is removed or replaced.
@@ -351,7 +358,8 @@ function matchesRequiredD2Cases(order, selectedIds, reverseIds) {
     );
   }
   return (
-    sameCaseIdSet(selectedIds, required) && sameCaseIdSet(reverseIds, required)
+    sameNonEmptySet(selectedIds, required) &&
+    sameNonEmptySet(reverseIds, required)
   );
 }
 
@@ -503,10 +511,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
   requireValue(
     support.case_id === PROVIDER_FAULT_D1_SUPPORT_CASE_ID &&
       supportRow.smoke_orders?.length === 1 &&
-      sameCaseIdSet(
-        support.required_evidence_levels,
-        PROVIDER_FAULT_D1_EVIDENCE_LEVELS,
-      ) &&
+      matchesRequiredEvidenceLevels(support) &&
       supportRow?.prerequisites?.d1_real_db === true &&
       isPlainObject(supportRow?.prerequisites?.d1_dispatch_outbox),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
@@ -538,7 +543,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
   );
   requireValue(
-    sameCaseIdSet([support.case_id], reverse.support),
+    sameNonEmptySet([support.case_id], reverse.support),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
   );
   requireD2Approvals(
@@ -676,6 +681,17 @@ export function buildSmokePlan(caseMap) {
   for (const step of plan) {
     if (step.id === PROVIDER_API_FAULT_STEP) continue;
     for (const entry of step.cases) requireD2Approvals(entry);
+  }
+
+  // Check all D2 selections, including VA-R06, after the specific diagnostics.
+  // Step 9 checked its D1 support against the same source with its own error.
+  for (const step of plan) {
+    for (const entry of step.cases) {
+      requireValue(
+        matchesRequiredEvidenceLevels(entry),
+        `invalid_evidence_levels:${entry.case_id}`,
+      );
+    }
   }
 
   return plan;
