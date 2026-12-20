@@ -597,8 +597,22 @@ function measurementGaps(groups: Claim[][], receipt: LevelReceipt | NonPass) {
         ((key === "artifact.immutable_ref" || key === "artifact_ref") &&
           value === receipt.artifact?.immutable_ref),
     );
-    if (!samePrimary) continue;
+    const sameLevel =
+      required.get(receipt.case_id)!.length === 1 ||
+      group.some(
+        ({ key, value }) =>
+          (key === "level" && value === receipt.level) ||
+          (key === "evidence_class" && value === classes[receipt.level]),
+      );
     for (const { key, value } of group) {
+      if (
+        key === "environment" &&
+        (sameLevel || samePrimary) &&
+        receipt.environment !== undefined &&
+        value !== receipt.environment
+      )
+        gaps.push(key);
+      if (!samePrimary) continue;
       if (
         key === "provider_path" &&
         receipt.level === "D2_formal_composition_live_provider" &&

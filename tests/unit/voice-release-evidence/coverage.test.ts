@@ -2289,6 +2289,9 @@ it("permits measured case claims from different required levels and runs", () =>
     "environment=deployed",
   );
   expect(reconcileReleaseCoverage(input).verified).toBe(4);
+  effects.domain_receipts_verified[4] = "environment=deployed";
+  expect(item(input, "VA-L01", db).gaps).toEqual(["environment"]);
+  expect(reconcileReleaseCoverage(input).verified).toBe(3);
 });
 
 it.each([
