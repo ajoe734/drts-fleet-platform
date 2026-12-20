@@ -217,64 +217,79 @@ testId}`，不帶 `status`；由於只讀 `testCase.options`／`.id`／`.name` �
 
 ### Python `unittest`
 
-`collectPythonTestIdentities(file, testIds)` 吃獨立取得的 `testIds`（來自
-`TestLoader` 的收集階段，執行前就該拿到）。`mapPythonTestResults(file, testIds,
-outcome, processOutcome)` 的 `tests` 輸出**直接由 `outcome` 自己的各個分類清單逐筆
-轉換而來**，不依 `testIds` 過濾、也不對同一個 id 去重；`testIds` 只用來驗證呼叫端
-確實先獨立收集過某些東西（非空陣列），缺席的 id（`outcome` 任何分類都沒提到的）就是
-單純沒有那一列，留給 `buildOfflinePlan`／`verifyOfflineReport` 既有的
-`missing_test` 偵測去擋，而不是這裡自己猜一個狀態。基底 `unittest.TestResult`
-完全沒有 `successes` 屬性，只追蹤 `failures`／`errors`／`skipped`／
-`expectedFailures`／`unexpectedSuccesses` 和 `testsRun` 計數，所以
-`outcome.successes` 必須來自呼叫端自己的 `TestResult` 子類別覆寫 `addSuccess`
-另外收集：
+先用 `TestLoader` 獨立預收 `TestCase.id()`。將 `collectPythonTestIdentities(file, testIds)`
+回傳的 `{file, namePath}` 交給 `buildOfflinePlan`。執行後呼叫
+`mapPythonTestResults(file, testIds, outcome, processOutcome)`，再將 `{files, tests}`
+交給 `verifyOfflineReport`。[收據入口](offline-receipt.mjs) 的 `encodeOfflineReceipt`
+逐檔原樣傳入這四個參數。程序終態必填，測試列只取自執行結果。預收清單不參與
+父子關係判定，也不會過濾非預期案例。
 
-```python
-class OfflineResult(unittest.TestResult):
-    def __init__(self):
-        super().__init__()
-        self.successes = []
-    def addSuccess(self, test):
-        super().addSuccess(test)
-        self.successes.append(test.id())
+**直接案例**的字串是完整 ID。收集和執行都只按 `.` 拆成 `namePath`，保留模組、
+類別、方法及所有空白。`setattr` 可註冊 `test_a extra`，也能註冊看起來和子測試
+完全相同的 `test_a extra (pair=(1, (2, 3)))`。不可從空白、括號或最長前綴猜測歸屬。
+同一 ID 實跑兩次就保留兩列。漏跑由核對端報 `missing_test`，同一案例重跑則報
+`duplicate_test`。
+
+| `outcome` 欄位                            | 原生來源與列格式                                                      | 結果                       |
+| ----------------------------------------- | --------------------------------------------------------------------- | -------------------------- |
+| `successes`                               | 自訂 `TestResult.addSuccess` 逐次附加 `test.id()`                     | `passed`                   |
+| `failures`、`errors`                      | 直接 ID 或下述執行事件                                                | `failed`                   |
+| `skipped`                                 | 直接 ID 或下述執行事件                                                | `skipped`                  |
+| `expectedFailures`、`unexpectedSuccesses` | 各自的直接 ID                                                         | 依序為 `todo`、`failed`    |
+| `started`                                 | `startTest(test)` 依呼叫順序記錄的 `test.id()` 陣列，有執行事件時必填 | 只供核對，不能當成通過證據 |
+
+**執行事件**只在 `failures`、`errors`、`skipped` 使用。Python 3.12.3 的完整採集例
+見 [python-case-identity.test.mjs](python-case-identity.test.mjs) 的 `Result`。
+在 `startTest` 記住各清單的長度，`stopTest` 只處理本次增加的原生物件。
+
+- 本案的直接錯誤或跳過可記成 `{id, run}`。`run` 是本次 `startTest` 在 `started`
+  的零起算位置，只用於關聯同一次執行的多筆事件。即使重跑同一個物件，也要分別記錄。
+- 遇到 `unittest.case._SubTest`，先核實 `item.test_case is test`，再記成
+  `{id: item.id(), parentId: item.test_case.id(), run}`。不可只送子測試的顯示字串。
+  轉換端核對 `started[run]` 與原生父 ID，並驗證顯示 ID 以該完整父 ID 和空白開頭。
+  訊息、巢狀參數及其括號不參與解析。父關係缺失或矛盾時拒絕該事件。
+- 同次執行若同時有子測試跳過及其他失敗，合成一列 `failed`。有 `started` 時，
+  所有輸出列的 ID 及重複次數必須與它吻合。`testsRun`、`wasSuccessful()`、成功的
+  子測試都不能替代 `addSuccess`。
+- 類別或模組的 fixture 可能在開始案例之前或結束之後失敗。將 `errors` 或 `skipped`
+  中的 `unittest.suite._ErrorHolder` 送為 `{fixtureId: item.id()}`，整檔強制
+  `failed`，不新增案例。若完全沒有案例結果，仍拒絕為 `no_python_results`。
+
+#### VOICE-E2E-CI-001-DEV-11 驗證紀錄
+
+原始基準 `9a8bb30747fac7815b3fc916050d6d2adac74d11` 已含 #4155
+（`7e16eeaac65b84868dec99353d71e68c4c916972`）。重現版
+`06ebe0902d61fe7270e51aec3c20c47ddf9da5ad` 只加測試，初次修正及新增回歸見
+`a0cc838ce17e661b3c51fd7f45bee79939e1b099`。從已推送的
+`42bdda44cbd844743b94da7c4950112b11dbc96c` 重現既有探針失敗後，合併
+`origin/dev` 的 `8af22fb3666c05851536366e6dca23717ebca70c`，探針修正見
+`6fee863f6a25bcc2143aad77256f09a42fb77f9f`。
+
+Node 22.23.2 透過不同的 `python3 -B -c` 程序分開預收及執行 Python 3.12.3 的
+真實 `unittest`。測試檔路徑與候選欄位為離線樣本，使用正式轉換、建計畫與核對函式。
+從 repo 根目錄執行下列命令。工作樹證據在 `.local/VOICE-E2E-CI-001-DEV-11/`，
+各版以 SHA 前九碼分目錄，退出碼見 `exit.log`。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+timeout 30s node --test "$ci/python-case-identity.test.mjs"
+timeout 45s node --test "$ci/offline-results.test.mjs"
+timeout 90s node --test "$ci"/*.test.mjs
 ```
 
-實際對 Python 3.12.3 用這個子類別驗證過的行為（細節見下方「本輪四項退修」第 1 列）：
+| 觸發情境                   | 正式路徑與結果                                                                                                                                                                                                        | 證據與限制                                                                                              |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| 預收短名只跑長名           | 舊 `pythonSubtestParentId` 把 `test_a extra` 改成 `test_a`，誤報 1/1 通過。`pythonExecutionRows` 保留長名後，短名列入缺案，回報 `missing_test` 和 `unexpected_test`，執行與通過均為 0                                 | `9a8bb3074/before.tap` 第 1 案，退出 1。修正後 `6fee863f6/focused.tap` 第 1 案，退出 0                  |
+| 分別實跑、同前綴與反序     | 舊版單跑長名即錯。`collectPythonTestIdentities`、`mapPythonTestResults`、`buildOfflinePlan`、`verifyOfflineReport` 串接後，單跑各 1/1，兩種順序皆 2/2                                                                 | 同上兩份 TAP 第 2 案                                                                                    |
+| 原生歸屬與歧義             | 顯示 ID 與直接案例相同仍能歸回含空白父案例。巢狀參數、訊息、跳過與清理失敗按次合併，父 ID、執行序號或開始清單矛盾時拒絕                                                                                               | `6fee863f6/focused.tap` 第 3–5、8 案。交審版第 8 案另驗移除父 ID 後拒絕                                 |
+| 重複與 fixture             | 直接案例或帶子測試的父案例重跑均保留兩列且不給分。`tearDownClass` 失敗只降級檔案                                                                                                                                      | 同上第 6–7 案。共 8 過、0 敗、0 略過                                                                    |
+| 既有探針的跳過與失敗子測試 | `offline-results.test.mjs` 的 `runPythonProbe` 原只傳 `t.id()`，跳過的父案例缺席，巢狀參數變成方法名。改以 `startTest`、`stopTest` 核實原生父物件，傳入 `started`、`run`、`parentId` 後分別得到 `skipped` 與 `failed` | `42bdda44c/ci.tap` 第 107–108 案失敗，`6fee863f6/probe.tap` 第 33–34 案通過                             |
+| 既有探針的 fixture 錯誤    | `_ErrorHolder` 原被算為第 2 案。依型別傳入 `{fixtureId}` 並核對原始事件，只留下 1 案通過，檔案失敗。未知程序終態仍拒絕                                                                                                | `42bdda44c/ci.tap` 第 109 案失敗，`6fee863f6/probe.tap` 第 35–36 案通過。共 41 過、0 敗、0 略過，退出 0 |
+| 離線整體回歸               | 舊探針 143 過、3 敗、0 略過。遷移後 146 過、0 敗、0 略過                                                                                                                                                              | `42bdda44c/ci.tap` 退出 1，`6fee863f6/ci.tap` 退出 0。交審 SHA 及同版重跑紀錄見任務 handoff             |
 
-- `TestSuite([test_a, test_a])`（同一個 `TestCase` 實例被排進同一個 suite 兩次）
-  讓 `result.successes` 真的帶兩筆 `test_a` 的 id；這裡逐筆保留，輸出兩列
-  `passed`，而不是靠任何 `Map`／集合去重成一列——重複執行是真實發生過兩次的證據，
-  該讓對照計畫判出 `duplicate_test`，不是悄悄合併成「跑過一次」。只跑一部分收集到
-  的案例（`TestSuite([test_a])`，`test_b` 完全沒進這個 suite）時，`result.testsRun`
-  與 `wasSuccessful()` 都只看它自己跑過的那些，不代表 `test_b` 通過；`test_b` 單純
-  不會出現在這裡的任何一列裡，需要靠對照獨立收集到的 `testIds` 才能發現它缺席
-  （`missing_test`）。
-- `with self.subTest(i=1): self.skipTest(...)` 讓 `result.skipped` 多出一筆帶
-  `" (i=1)"` 後綴的 id，且父案例的 `addSuccess` 不會被呼叫。真正的 `_SubTest.id()`
-  格式是 `"{case_id} {description}"`，`description` 本身可能同時帶 `[msg]` 段落與
-  `(params)` 段落，且 `params` 的 `repr()` 本身可能就含有括號（例如
-  `subTest(pair=(1, 2))` 得到 `"... (pair=(1, 2))"`）；因為真正的案例 id 本身永遠
-  不含空白，這裡改用「id 裡第一個空白之前的部分」當父案例 id，不管後面剩下的敘述
-  嵌了幾層括號，都正確折疊回父案例，讓父案例映成 `skipped`，而不是因為正規表示式
-  對嵌套括號失配，父案例自己的 id 完全沒出現在任何集合裡就被忽略、落回預設
-  `passed`。
-- 同樣用「第一個空白之前」取出的前綴若剛好是 `setUpClass`／`tearDownClass`／
-  `setUpModule`／`tearDownModule` 其中之一（Python 對這四種類別／模組層級固定方法
-  丟例外時，用 `_ErrorHolder` 合成的 id 固定是 `"{method} ({module_or_class})"`），
-  代表這不是真正的案例，而是整個檔案的固定方法失敗；這裡不會把它誤判成某個案例的
-  subtest 父 id，也不會讓它自己出現一列假案例，而是直接把整份輸出的檔案狀態強制為
-  `failed`，即使同一次執行裡其他真正的案例（例如 `tearDownClass` 失敗前已跑過的
-  `test_ok`）都個別讀到 `passed`。
-- `unexpectedSuccesses`（標了 `expectedFailure` 卻通過）比照 `failures`／`errors`
-  映成 `failed`，因為 `unittest` 自己的 `wasSuccessful()` 也會因為它而判定整體失敗。
-
-`namePath` 取 `TestCase.id()` 的**完整**拆解（模組／套件路徑在前，`Class`、`method`
-在後），不再只取最後兩段；模組／套件只作為 namePath 的祖先層級，`Class` 與 `method`
-本身保持原樣。兩個不同模組若剛好有同名的 `Class.method`，在截斷版本下 namePath 會
-相同而只靠 `file` 區分；完整版本下連 namePath 本身也不會混淆。
-
-`collectPythonTestIdentities(file, testIds)` 回傳同一批 `testIds` 的
-`{file, namePath}`，不帶 `status`。
+以上介面取代下方舊版退修紀錄中的空白截斷做法。待 Codex2 同版獨審、
+CI 及合併 dev 後，由原卡 `VOICE-E2E-CI-001` 從上述收據入口接回分母核對與外部驗收。
+本次不改共用 workflow，未執行 hosted 或通話驗收。
 
 ### 共用
 
