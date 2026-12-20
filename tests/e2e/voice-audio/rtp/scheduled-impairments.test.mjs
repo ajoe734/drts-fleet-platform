@@ -60,6 +60,7 @@ const CHANNEL_ID_HASH = "5".repeat(64);
 
 const PLAN_DEFAULTS = Object.freeze({
   ...SCOPE,
+  channelIdHash: CHANNEL_ID_HASH,
   operationRef: "op-voice-e2e-rtp-001-dev-5",
   startedAtMs: 40,
   triggerTimeoutMs: 260,
@@ -129,6 +130,7 @@ function buildRtpFrameEvents(trackPackets, direction) {
     eventId: `${direction}-rtp-${pos}`,
     type: "rtp_frame",
     direction,
+    channelIdHash: CHANNEL_ID_HASH,
     source: RTP_SOURCE_BY_DIRECTION[direction],
     atMs: packet.arrivalMs,
   }));

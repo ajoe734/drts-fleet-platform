@@ -1,6 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 import { isUint8Array } from "node:util/types";
-import { digestBytes } from "../evidence/format.mjs";
+import {
+  digestBytes,
+  manifestBytes,
+  observedShape,
+} from "../evidence/format.mjs";
+import { createCorrelationHasher } from "../evidence/validate.mjs";
+import { decodeWavPcm16 } from "../sip-to-llm-sim/audio-synth.mjs";
 import {
   analyzeBidirectionalCall,
   analyzeTrackPackets,
@@ -22,9 +28,12 @@ export const RTP_SOURCE_BY_DIRECTION = Object.freeze({
 });
 
 const JITTER_TOLERANCE_MS = 1e-9;
+const MIN_EFFECTIVE_JITTER_MS = JITTER_TOLERANCE_MS;
+const SEQUENCE_MODULO = 0x10000;
 
-const digest = (value) =>
+export const isRtpDigest = (value) =>
   typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
+const digest = isRtpDigest;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const plainObject = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -95,12 +104,45 @@ function verifyOptionalAnalysis(supplied, bidirectional) {
 
 function verifyOptionalTrackEvidence(
   trackEvidence,
+  provenance,
   capture,
   bidirectional,
   byDirection,
 ) {
-  if (!plainObject(trackEvidence)) return false;
+  if (!plainObject(trackEvidence) || !plainObject(provenance)) return false;
+  if (!isUint8Array(provenance.runKey)) return false;
+  if (Reflect.get(Uint8Array.prototype, "byteLength", provenance.runKey) < 32)
+    return false;
+  if (
+    !digest(provenance.runNamespaceHash) ||
+    !digest(provenance.externalMediaIdHash) ||
+    !digest(provenance.rtpTraceSha256) ||
+    provenance.externalMediaIdHash === capture.channelIdHash
+  )
+    return false;
+
+  try {
+    observedShape({ media: trackEvidence }, "observed");
+  } catch {
+    return false;
+  }
+
   if (trackEvidence.callIdHash !== capture.callIdHash) return false;
+  if (trackEvidence.caller.ssrcHash === trackEvidence.assistant.ssrcHash)
+    return false;
+
+  const keyBuf = Buffer.from(
+    provenance.runKey.buffer,
+    provenance.runKey.byteOffset,
+    provenance.runKey.byteLength,
+  );
+  let id;
+  try {
+    id = createCorrelationHasher(keyBuf);
+  } catch {
+    return false;
+  }
+
   const profile = bidirectional.profile;
   const mappings = [
     ["caller", "caller", "callerCaptureStartedMs"],
@@ -112,37 +154,164 @@ function verifyOptionalTrackEvidence(
     const dirPackets = byDirection[direction];
     const firstArrival = dirPackets[0];
     if (!plainObject(track) || !firstArrival) return false;
+    if (
+      !nat(trackEvidence[startedKey]) ||
+      trackEvidence[startedKey] > firstArrival.arrivalMs
+    )
+      return false;
+
     const timestampAt = (sequence) =>
       (firstArrival.timestamp +
         (sequence - firstArrival.sequenceNumber) * profile.samplesPerPacket) >>>
       0;
     const wavSha256 = digestBytes(measured.wavBytes);
+    const expectedSsrcHash = id("ssrc", String(measured.analysis.ssrc));
+    const expectedPackets = measured.analysis.receivedPacketCount;
+    const expectedPayloadBytes = expectedPackets * profile.samplesPerPacket;
+    const expectedLostPackets = measured.analysis.lostPacketCount;
+    const expectedJitterUs = Math.round(measured.analysis.jitterMs * 1000);
+    const firstSequence = measured.analysis.minSequence & 0xffff;
+    const lastSequence = measured.analysis.maxSequence & 0xffff;
+    const firstTimestamp = timestampAt(measured.analysis.minSequence);
+    const lastTimestamp = timestampAt(measured.analysis.maxSequence);
+
+    let expectedSilencePpm;
+    try {
+      const { pcm16Bytes } = decodeWavPcm16(measured.wavBytes);
+      const samples = new DataView(
+        pcm16Bytes.buffer,
+        pcm16Bytes.byteOffset,
+        pcm16Bytes.byteLength,
+      );
+      let zeros = 0;
+      for (let offset = 0; offset < samples.byteLength; offset += 2) {
+        if (samples.getInt16(offset, true) === 0) zeros += 1;
+      }
+      expectedSilencePpm = Math.round(
+        (zeros * 1_000_000) / (samples.byteLength / 2),
+      );
+    } catch {
+      return false;
+    }
+
+    const expectedTraceSha256 = digestBytes(
+      manifestBytes({
+        runNamespaceHash: provenance.runNamespaceHash,
+        callIdHash: capture.callIdHash,
+        channelIdHash: capture.channelIdHash,
+        externalMediaIdHash: provenance.externalMediaIdHash,
+        rtpTraceSha256: provenance.rtpTraceSha256,
+        source: RTP_SOURCE_BY_DIRECTION[direction],
+        captureStartedMs: trackEvidence[startedKey],
+        packets: expectedPackets,
+        payloadBytes: expectedPayloadBytes,
+        lostPackets: expectedLostPackets,
+        jitterUs: expectedJitterUs,
+        ssrcHash: expectedSsrcHash,
+        firstSequence,
+        lastSequence,
+        firstTimestamp,
+        lastTimestamp,
+        wavSha256,
+      }),
+    );
+
     if (
       track.channelIdHash !== capture.channelIdHash ||
       track.source !== RTP_SOURCE_BY_DIRECTION[direction] ||
       track.payloadType !== profile.payloadType ||
-      track.packets !== measured.analysis.receivedPacketCount ||
-      track.payloadBytes !==
-        measured.analysis.receivedPacketCount * profile.samplesPerPacket ||
-      track.lostPackets !== measured.analysis.lostPacketCount ||
-      track.jitterUs !== Math.round(measured.analysis.jitterMs * 1000) ||
-      track.firstSequence !== (measured.analysis.minSequence & 0xffff) ||
-      track.lastSequence !== (measured.analysis.maxSequence & 0xffff) ||
-      track.firstTimestamp !== timestampAt(measured.analysis.minSequence) ||
-      track.lastTimestamp !== timestampAt(measured.analysis.maxSequence) ||
+      track.packets !== expectedPackets ||
+      track.payloadBytes !== expectedPayloadBytes ||
+      track.lostPackets !== expectedLostPackets ||
+      track.jitterUs !== expectedJitterUs ||
+      track.ssrcHash !== expectedSsrcHash ||
+      track.firstSequence !== firstSequence ||
+      track.lastSequence !== lastSequence ||
+      track.firstTimestamp !== firstTimestamp ||
+      track.lastTimestamp !== lastTimestamp ||
       track.durationMs !== measured.description.durationMs ||
+      track.silencePpm !== expectedSilencePpm ||
       track.clippedSamples !== measured.description.clippedSampleCount ||
-      track.wav?.sha256 !== wavSha256
-    )
-      return false;
-    if (
-      Object.hasOwn(trackEvidence, startedKey) &&
-      (!nat(trackEvidence[startedKey]) ||
-        trackEvidence[startedKey] > firstArrival.arrivalMs)
+      track.wav?.sha256 !== wavSha256 ||
+      track.trace?.sha256 !== expectedTraceSha256
     )
       return false;
   }
+
+  const { assistantOutput, assistantCaptureStartedMs, assistant } =
+    trackEvidence;
+  if (
+    !plainObject(assistantOutput) ||
+    assistantOutput.echoAssessment !== "checked_non_echo" ||
+    assistantOutput.firstCapturedMs < assistantCaptureStartedMs ||
+    assistantOutput.firstCapturedMs >= assistantOutput.captureEndedMs ||
+    assistantOutput.captureEndedMs >
+      assistantCaptureStartedMs + assistant.durationMs
+  )
+    return false;
+
+  try {
+    const { pcm16Bytes } = decodeWavPcm16(bidirectional.tracks.callee.wavBytes);
+    const offset = (ms) => (ms - assistantCaptureStartedMs) * 16;
+    const segmentDigest = digestBytes(
+      pcm16Bytes.subarray(
+        offset(assistantOutput.firstCapturedMs),
+        offset(assistantOutput.captureEndedMs),
+      ),
+    );
+    if (segmentDigest !== assistantOutput.pcmSha256) return false;
+  } catch {
+    return false;
+  }
+
   return true;
+}
+
+function extractUniqueTrackEntries(packets) {
+  const unwrappedSeqs = unwrapSequenceNumbers(packets);
+  const firstArrivalBySeq = new Map();
+  const uniqueEntries = [];
+  for (let index = 0; index < packets.length; index += 1) {
+    const seq = unwrappedSeqs[index];
+    if (firstArrivalBySeq.has(seq)) continue;
+    const entry = {
+      packet: packets[index],
+      seq,
+      arrivalMs: packets[index].arrivalMs,
+    };
+    firstArrivalBySeq.set(seq, entry);
+    uniqueEntries.push(entry);
+  }
+  return { uniqueEntries, firstArrivalBySeq };
+}
+
+function resolveTriggerSequence(rawSequence, minSequence, maxSequence) {
+  if (rawSequence === undefined) return null;
+  if (!Number.isInteger(rawSequence) || rawSequence < 0 || rawSequence > 0xffff)
+    return null;
+  const center = (minSequence + maxSequence) / 2;
+  const baseK = Math.round((center - rawSequence) / SEQUENCE_MODULO);
+  let best = null;
+  let bestDist = Infinity;
+  for (let k = baseK - 1; k <= baseK + 1; k += 1) {
+    const candidate = rawSequence + k * SEQUENCE_MODULO;
+    const dist =
+      candidate < minSequence
+        ? minSequence - candidate
+        : candidate > maxSequence
+          ? candidate - maxSequence
+          : 0;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    } else if (
+      dist === bestDist &&
+      Math.abs(candidate - center) < Math.abs(best - center)
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 /**
@@ -159,6 +328,7 @@ export function verifyBidirectionalRtpCapture(capture, scope, nowMs) {
     !nat(nowMs) ||
     !digest(scope.callIdHash) ||
     !digest(scope.sessionIdHash) ||
+    !digest(scope.channelIdHash) ||
     !nat(scope.generation)
   )
     return fail("missing_capture");
@@ -173,6 +343,8 @@ export function verifyBidirectionalRtpCapture(capture, scope, nowMs) {
   if (!nat(capture.generation) || capture.generation !== scope.generation)
     return fail("capture_generation_mismatch");
   if (!digest(capture.channelIdHash)) return fail("invalid_capture_channel");
+  if (capture.channelIdHash !== scope.channelIdHash)
+    return fail("capture_channel_mismatch");
 
   if (capture.captureStartedMs !== undefined && !nat(capture.captureStartedMs))
     return fail("capture_bounds_mismatch");
@@ -192,15 +364,9 @@ export function verifyBidirectionalRtpCapture(capture, scope, nowMs) {
       return fail("packet_call_mismatch");
     if (packet.channelIdHash !== capture.channelIdHash)
       return fail("packet_channel_mismatch");
-    if (
-      Object.hasOwn(packet, "sessionIdHash") &&
-      packet.sessionIdHash !== capture.sessionIdHash
-    )
+    if (packet.sessionIdHash !== capture.sessionIdHash)
       return fail("packet_session_mismatch");
-    if (
-      Object.hasOwn(packet, "generation") &&
-      packet.generation !== capture.generation
-    )
+    if (packet.generation !== capture.generation)
       return fail("packet_generation_mismatch");
     if (
       !isRtpDirection(packet.direction) ||
@@ -256,9 +422,16 @@ export function verifyBidirectionalRtpCapture(capture, scope, nowMs) {
     return fail("analysis_capture_mismatch");
 
   if (
+    capture.trackEvidence === undefined &&
+    capture.trackEvidenceProvenance !== undefined
+  )
+    return fail("track_evidence_mismatch");
+
+  if (
     capture.trackEvidence !== undefined &&
     !verifyOptionalTrackEvidence(
       capture.trackEvidence,
+      capture.trackEvidenceProvenance,
       capture,
       bidirectional,
       byDirection,
@@ -290,6 +463,7 @@ export function assessRtpFaultMedia({
   recovery,
   capture,
   nowMs,
+  dispatchedAtMs,
 } = {}) {
   const fail = (stage, reason, faultVerified = false, measured = null) =>
     freezeDeep({
@@ -304,6 +478,7 @@ export function assessRtpFaultMedia({
   if (
     !isRtpFault(trigger?.kind) ||
     !isRtpDirection(trigger?.direction) ||
+    !digest(trigger?.channelIdHash) ||
     !nat(trigger?.triggeredAtMs) ||
     !nat(trigger?.recoveryDeadlineMs) ||
     !nat(nowMs) ||
@@ -315,18 +490,43 @@ export function assessRtpFaultMedia({
   )
     return fail("fault", "invalid_fault");
 
+  if (dispatchedAtMs !== undefined) {
+    if (
+      !nat(dispatchedAtMs) ||
+      dispatchedAtMs < trigger.triggeredAtMs ||
+      dispatchedAtMs >= trigger.recoveryDeadlineMs ||
+      dispatchedAtMs > nowMs
+    )
+      return fail("fault", "invalid_fault");
+    if (fault.atMs < dispatchedAtMs)
+      return fail("fault", "fault_before_dispatch");
+  }
+
   if (fault.direction !== trigger.direction)
     return fail("fault", "direction_mismatch");
+  if (
+    Object.hasOwn(fault, "channelIdHash") &&
+    fault.channelIdHash !== trigger.channelIdHash
+  )
+    return fail("fault", "channel_mismatch");
 
   const verified = verifyBidirectionalRtpCapture(capture, trigger, nowMs);
   if (!verified.ok) return fail("fault", verified.reason);
 
+  const otherDirection = trigger.direction === "caller" ? "callee" : "caller";
   const dirPackets = verified.byDirection[trigger.direction];
+  const otherDirPackets = verified.byDirection[otherDirection];
   const profile = verified.bidirectional.profile;
   const fullTrack = verified.bidirectional.tracks[trigger.direction];
-  const unwrappedSeqs = unwrapSequenceNumbers(dirPackets);
-  const allReceivedSeqs = new Set(unwrappedSeqs);
+  const { uniqueEntries, firstArrivalBySeq } =
+    extractUniqueTrackEntries(dirPackets);
+  const { uniqueEntries: otherUniqueEntries } =
+    extractUniqueTrackEntries(otherDirPackets);
 
+  const activeWindowStartMs =
+    dispatchedAtMs !== undefined
+      ? Math.max(trigger.triggeredAtMs, dispatchedAtMs)
+      : trigger.triggeredAtMs;
   const maxWindowEndMs = Math.min(nowMs, trigger.recoveryDeadlineMs - 1);
   const hasValidRecoveryTime =
     plainObject(recovery) &&
@@ -337,39 +537,116 @@ export function assessRtpFaultMedia({
     ? recovery.atMs
     : maxWindowEndMs;
 
-  const prePackets = [];
-  const preSeqs = [];
-  const activePackets = [];
-  const activeSeqs = [];
-  for (let index = 0; index < dirPackets.length; index += 1) {
-    const packet = dirPackets[index];
-    const seq = unwrappedSeqs[index];
-    if (packet.arrivalMs < trigger.triggeredAtMs) {
-      prePackets.push(packet);
-      preSeqs.push(seq);
-    } else if (
-      packet.arrivalMs >= trigger.triggeredAtMs &&
-      packet.arrivalMs <= faultWindowEndMs
-    ) {
-      activePackets.push(packet);
-      activeSeqs.push(seq);
+  const preEntries = [];
+  const activeEntries = [];
+  for (const entry of uniqueEntries) {
+    if (entry.arrivalMs < activeWindowStartMs) {
+      preEntries.push(entry);
+    } else if (entry.arrivalMs <= faultWindowEndMs) {
+      activeEntries.push(entry);
     }
   }
 
-  if (prePackets.length < 1) return fail("fault", "missing_pre_trigger_window");
-  if (activePackets.length < 1) return fail("fault", "missing_active_window");
+  const otherPreEntries = [];
+  const otherActiveEntries = [];
+  for (const entry of otherUniqueEntries) {
+    if (entry.arrivalMs < activeWindowStartMs) {
+      otherPreEntries.push(entry);
+    } else if (entry.arrivalMs <= faultWindowEndMs) {
+      otherActiveEntries.push(entry);
+    }
+  }
 
+  if (preEntries.length < 1) return fail("fault", "missing_pre_trigger_window");
+  if (activeEntries.length < 1) return fail("fault", "missing_active_window");
+  if (otherPreEntries.length < 1 || otherActiveEntries.length < 1)
+    return fail("fault", "incomplete_bidirectional_capture");
+
+  const prePackets = preEntries.map((entry) => entry.packet);
+  const activePackets = activeEntries.map((entry) => entry.packet);
   const preAnalysis = analyzeTrackPackets(prePackets, { profile });
   const activeAnalysis = analyzeTrackPackets(activePackets, { profile });
-  const maxPreSeq = Math.max(...preSeqs);
-  const maxActiveSeq = Math.max(...activeSeqs);
-  let activeLostPacketCount = 0;
-  for (let seq = maxPreSeq + 1; seq <= maxActiveSeq; seq += 1) {
-    if (!allReceivedSeqs.has(seq)) activeLostPacketCount += 1;
-  }
-  const activeJitterMs = activeAnalysis.jitterMs;
-  const activeReorderedPacketCount = activeAnalysis.reorderedPacketCount;
 
+  // Active loss is defined strictly against full-track unique sequences (so
+  // late arrivals never become false loss) and RTP nominal timing bounded by
+  // activeWindowStartMs and faultWindowEndMs (and optional pinned trigger seq).
+  const triggerSeq = resolveTriggerSequence(
+    trigger.sequenceNumber,
+    fullTrack.analysis.minSequence,
+    fullTrack.analysis.maxSequence,
+  );
+  if (trigger.sequenceNumber !== undefined) {
+    const pinnedEntry = firstArrivalBySeq.get(triggerSeq);
+    if (
+      pinnedEntry &&
+      Math.abs(pinnedEntry.arrivalMs - trigger.triggeredAtMs) >
+        profile.packetizationMs * 2
+    )
+      return fail("fault", "unverified_rtp_fault");
+  }
+
+  const entriesBySeq = [...uniqueEntries].sort((a, b) => a.seq - b.seq);
+  let activeLostPacketCount = 0;
+  let maxActiveLostSeq = -Infinity;
+  let maxActiveLostNominalMs = -Infinity;
+  for (let i = 1; i < entriesBySeq.length; i += 1) {
+    const pred = entriesBySeq[i - 1];
+    const succ = entriesBySeq[i];
+    if (succ.seq - pred.seq <= 1) continue;
+    if (succ.arrivalMs > faultWindowEndMs) continue;
+    for (let s = pred.seq + 1; s < succ.seq; s += 1) {
+      if (triggerSeq !== null && s < triggerSeq) continue;
+      const nominalFromPred =
+        pred.arrivalMs + (s - pred.seq) * profile.packetizationMs;
+      const nominalFromSucc =
+        succ.arrivalMs - (succ.seq - s) * profile.packetizationMs;
+      if (
+        nominalFromPred >= activeWindowStartMs &&
+        nominalFromSucc >= activeWindowStartMs &&
+        nominalFromPred <= faultWindowEndMs &&
+        nominalFromSucc <= faultWindowEndMs
+      ) {
+        activeLostPacketCount += 1;
+        if (s > maxActiveLostSeq) maxActiveLostSeq = s;
+        const latestNominal = Math.max(nominalFromPred, nominalFromSucc);
+        if (latestNominal > maxActiveLostNominalMs)
+          maxActiveLostNominalMs = latestNominal;
+      }
+    }
+  }
+
+  const activeJitterMs = activeAnalysis.jitterMs;
+  let firstActiveJitterEntry = null;
+  for (let i = 1; i < activeEntries.length; i += 1) {
+    const deltaArrivalMs =
+      activeEntries[i].arrivalMs - activeEntries[i - 1].arrivalMs;
+    const deltaNominalMs =
+      (activeEntries[i].seq - activeEntries[i - 1].seq) *
+      profile.packetizationMs;
+    const transitDiffMs = Math.abs(deltaArrivalMs - deltaNominalMs);
+    if (transitDiffMs > MIN_EFFECTIVE_JITTER_MS) {
+      firstActiveJitterEntry = activeEntries[i];
+      break;
+    }
+  }
+
+  const activeReorderedPacketCount = activeAnalysis.reorderedPacketCount;
+  let runningMaxActiveSeq = -Infinity;
+  let maxActiveReorderArrivalMs = -Infinity;
+  let maxActiveReorderSeq = -Infinity;
+  for (const entry of activeEntries) {
+    if (entry.seq < runningMaxActiveSeq) {
+      if (entry.arrivalMs > maxActiveReorderArrivalMs)
+        maxActiveReorderArrivalMs = entry.arrivalMs;
+      if (runningMaxActiveSeq > maxActiveReorderSeq)
+        maxActiveReorderSeq = runningMaxActiveSeq;
+    } else {
+      runningMaxActiveSeq = entry.seq;
+    }
+  }
+
+  let measuredImpairmentMs = -Infinity;
+  let measuredImpairmentSeq = -Infinity;
   if (trigger.kind === "rtp_loss") {
     if (!(fullTrack.analysis.lostPacketCount > 0 && activeLostPacketCount > 0))
       return fail("fault", "unverified_rtp_fault");
@@ -378,20 +655,32 @@ export function assessRtpFaultMedia({
       fault.lostPacketCount !== activeLostPacketCount
     )
       return fail("fault", "self_reported_metric_mismatch");
+    measuredImpairmentMs = maxActiveLostNominalMs;
+    measuredImpairmentSeq = maxActiveLostSeq;
   } else if (trigger.kind === "rtp_jitter") {
-    if (!(fullTrack.analysis.jitterMs > 0 && activeJitterMs > 0))
+    if (
+      !(
+        fullTrack.analysis.jitterMs > MIN_EFFECTIVE_JITTER_MS &&
+        activeJitterMs > MIN_EFFECTIVE_JITTER_MS &&
+        firstActiveJitterEntry !== null
+      )
+    )
       return fail("fault", "unverified_rtp_fault");
     if (
       Object.hasOwn(fault, "jitterMs") &&
       (!Number.isFinite(fault.jitterMs) ||
+        fault.jitterMs <= MIN_EFFECTIVE_JITTER_MS ||
         Math.abs(fault.jitterMs - activeJitterMs) > JITTER_TOLERANCE_MS)
     )
       return fail("fault", "self_reported_metric_mismatch");
+    measuredImpairmentMs = firstActiveJitterEntry.arrivalMs;
+    measuredImpairmentSeq = firstActiveJitterEntry.seq;
   } else if (trigger.kind === "rtp_reorder") {
     if (
       !(
         fullTrack.analysis.reorderedPacketCount > 0 &&
-        activeReorderedPacketCount > 0
+        activeReorderedPacketCount > 0 &&
+        maxActiveReorderArrivalMs > -Infinity
       )
     )
       return fail("fault", "unverified_rtp_fault");
@@ -400,6 +689,8 @@ export function assessRtpFaultMedia({
       fault.reorderedPacketCount !== activeReorderedPacketCount
     )
       return fail("fault", "self_reported_metric_mismatch");
+    measuredImpairmentMs = maxActiveReorderArrivalMs;
+    measuredImpairmentSeq = maxActiveReorderSeq;
   }
 
   const measured = {
@@ -407,6 +698,8 @@ export function assessRtpFaultMedia({
     correlation: { ...verified.correlation },
     windowBounds: {
       triggeredAtMs: trigger.triggeredAtMs,
+      dispatchedAtMs: dispatchedAtMs ?? null,
+      activeWindowStartMs,
       faultAtMs: fault.atMs,
       faultWindowEndMs,
       recoveryAtMs: hasValidRecoveryTime ? recovery.atMs : null,
@@ -434,16 +727,32 @@ export function assessRtpFaultMedia({
 
   if (recovery.direction !== trigger.direction)
     return fail("recovery", "direction_mismatch", true, measured);
+  if (
+    Object.hasOwn(recovery, "channelIdHash") &&
+    recovery.channelIdHash !== trigger.channelIdHash
+  )
+    return fail("recovery", "channel_mismatch", true, measured);
   if (recovery.echoAssessment !== "checked_non_echo")
     return fail("recovery", "missing_recovery_proof", true, measured);
 
-  const recoveryPackets = dirPackets.filter(
-    (packet) =>
-      packet.arrivalMs > fault.atMs && packet.arrivalMs <= recovery.atMs,
+  const recoveryFloorMs = Math.max(fault.atMs, measuredImpairmentMs);
+  const recoveryEntries = uniqueEntries.filter(
+    (entry) =>
+      entry.arrivalMs > recoveryFloorMs &&
+      entry.arrivalMs <= recovery.atMs &&
+      entry.seq > measuredImpairmentSeq,
   );
-  if (recoveryPackets.length === 0)
+  if (recoveryEntries.length === 0)
     return fail("recovery", "missing_recovery_audio", true, measured);
 
+  const otherRecoveryEntries = otherUniqueEntries.filter(
+    (entry) =>
+      entry.arrivalMs > recoveryFloorMs && entry.arrivalMs <= recovery.atMs,
+  );
+  if (otherRecoveryEntries.length === 0)
+    return fail("recovery", "incomplete_bidirectional_capture", true, measured);
+
+  const recoveryPackets = recoveryEntries.map((entry) => entry.packet);
   const recoveryRecon = reconstructTrackPcm(recoveryPackets, { profile });
   const recoveryDescription = describeTrackWav(
     buildTrackWav(recoveryRecon, { profile }),

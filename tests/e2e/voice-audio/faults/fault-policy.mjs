@@ -11,6 +11,7 @@ import {
 } from "./fault-authority.mjs";
 import {
   assessRtpFaultMedia,
+  isRtpDigest,
   isRtpDirection,
   isRtpFault,
   isRtpSourceForDirection,
@@ -120,6 +121,7 @@ export function scheduleFaults(plan, events, nowMs) {
     startedAtMs,
     handoff,
     direction,
+    channelIdHash,
     mediaWindow = 1,
   } = plan;
   if (
@@ -132,6 +134,7 @@ export function scheduleFaults(plan, events, nowMs) {
     nowMs < startedAtMs ||
     !positive(mediaWindow) ||
     (direction !== undefined && !isRtpDirection(direction)) ||
+    (channelIdHash !== undefined && !isRtpDigest(channelIdHash)) ||
     !Array.isArray(events) ||
     !Array.isArray(faults) ||
     !faults.length ||
@@ -167,12 +170,22 @@ export function scheduleFaults(plan, events, nowMs) {
       continue;
     if (event.type === "rtp_frame") {
       if (!isRtpDirection(event.direction)) continue;
+      if (!isRtpDigest(event.channelIdHash)) continue;
       if (
         event.source !== undefined &&
         !isRtpSourceForDirection(event.direction, event.source)
       )
         continue;
       if (direction !== undefined && event.direction !== direction) continue;
+      if (channelIdHash !== undefined && event.channelIdHash !== channelIdHash)
+        continue;
+      if (
+        event.sequenceNumber !== undefined &&
+        (!Number.isInteger(event.sequenceNumber) ||
+          event.sequenceNumber < 0 ||
+          event.sequenceNumber > 0xffff)
+      )
+        continue;
     }
     if (!candidates.has(event.type)) candidates.set(event.type, []);
     candidates.get(event.type).push(event);
@@ -208,6 +221,10 @@ export function scheduleFaults(plan, events, nowMs) {
         }),
         ...(isRtpFault(kind) && {
           direction: event?.direction ?? direction ?? null,
+          channelIdHash: event?.channelIdHash ?? channelIdHash ?? null,
+          ...(event?.sequenceNumber !== undefined && {
+            sequenceNumber: event.sequenceNumber,
+          }),
         }),
         kind,
         on,
@@ -443,8 +460,16 @@ function observedRecovery(trigger, fault, recovery, booking) {
 
 // Pass the existing api-db/readback.ts module as the last argument. No I/O or
 // timer runs here. A scheduled trigger alone never proves injection or recovery.
-export function assessRecovery(trigger, observed, nowMs, readback) {
+export function assessRecovery(trigger, observed, nowMs, readback, options) {
   if (!nat(nowMs) || !FAULT_KINDS.includes(trigger?.kind))
+    throw new TypeError("invalid_assessment");
+  if (
+    options !== undefined &&
+    (options === null ||
+      typeof options !== "object" ||
+      Array.isArray(options) ||
+      (options.dispatchedAtMs !== undefined && !nat(options.dispatchedAtMs)))
+  )
     throw new TypeError("invalid_assessment");
   const { confirmation, before, fault, recovery, mediaCapture } =
     observed ?? {};
@@ -518,6 +543,9 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
       recovery,
       capture: mediaCapture,
       nowMs,
+      ...(options?.dispatchedAtMs !== undefined && {
+        dispatchedAtMs: options.dispatchedAtMs,
+      }),
     });
     if (!rtpMedia.faultVerified) return fail("fault", "invalid_fault");
   } else if (!observedFault(trigger.kind, fault)) {

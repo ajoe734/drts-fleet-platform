@@ -299,7 +299,10 @@ test("seed fixes media positions and same-time priority across all nine faults",
   ].map((type, index) => ({
     ...accepted,
     type,
-    ...(type === "rtp_frame" && { direction: "caller" }),
+    ...(type === "rtp_frame" && {
+      direction: "caller",
+      channelIdHash: "4".repeat(64),
+    }),
     atMs: 10 + index,
     eventId: String(index),
   }));
@@ -712,6 +715,8 @@ function rtpCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
     direction,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
     callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
     channelIdHash,
     ssrc,
     payloadType: 0,
@@ -815,7 +820,7 @@ for (const [kind, selfReported] of [
           direction: "caller",
           echoAssessment: "checked_non_echo",
         },
-        { direction: "caller" },
+        { direction: "caller", channelIdHash: "4".repeat(64) },
       );
       data.mediaCapture = rtpCaptureForPolicy(kind);
       assert.equal(check().ok, true);

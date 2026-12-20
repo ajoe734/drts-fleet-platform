@@ -110,6 +110,7 @@ function triggeredFor(kind, atMs, nowMs, planOverrides = {}) {
     type: onEventFor[kind],
     ...(onEventFor[kind] === "rtp_frame" && {
       direction: planOverrides.direction ?? "caller",
+      channelIdHash: planOverrides.channelIdHash ?? "4".repeat(64),
     }),
     operationRef: "operation",
     atMs,
@@ -2901,6 +2902,8 @@ test("assessExecutedRecovery binds rtp_loss to verified bidirectional capture an
     direction,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
     callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
     channelIdHash,
     ssrc,
     payloadType: 0,
