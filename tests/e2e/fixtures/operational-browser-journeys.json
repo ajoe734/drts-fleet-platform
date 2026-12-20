@@ -439,8 +439,8 @@
               "lat": 25.03746,
               "lng": 121.564558
             },
-            "reservationWindowStart": "2026-12-15T10:00:00.000Z",
-            "reservationWindowEnd": "2026-12-15T11:00:00.000Z",
+            "reservationWindowStart": "{{futureReservationWindowStart}}",
+            "reservationWindowEnd": "{{futureReservationWindowEnd}}",
             "passenger": {
               "name": "Release acceptance passenger",
               "phone": "0912345678"
