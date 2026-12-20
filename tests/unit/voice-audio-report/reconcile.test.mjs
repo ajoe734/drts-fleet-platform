@@ -11,6 +11,7 @@ import {
   manifestSha256,
   MEDIA_ONLY,
   providerInputDeliveryProjection,
+  STAGES,
   VERSION,
 } from "../../e2e/voice-audio/evidence/format.mjs";
 import { validateBundle } from "../../e2e/voice-audio/evidence/validate.mjs";
@@ -812,6 +813,109 @@ function costAttempt({
   return input;
 }
 
+test("an immediate failure in any evidence stage has no previous success", () => {
+  assert.equal(STAGES.length, 17);
+  const inputs = STAGES.map((stage, index) =>
+    costAttempt({
+      stage,
+      runKey: `immediate-${stage}`,
+      amounts: [index],
+      attemptedAt: `2026-12-14T00:00:${String(index).padStart(2, "0")}.000Z`,
+    }),
+  );
+  const report = reconcileMilestoneEvidence(loadCaseMap(), inputs);
+  assert.deepEqual(report.rejected, []);
+  const result = report.cases.find((item) => item.caseId === "VA-L03");
+  assert.equal(result.attempts.length, STAGES.length);
+  for (const [index, entry] of result.attempts.entries()) {
+    const record = inputs[index].bundle.cases[0];
+    assert.equal(entry.firstFailedStage, STAGES[index]);
+    assert.equal(entry.firstFailedTraceSha256, record.failure.trace.sha256);
+    assert.equal(entry.lastSuccessfulStage, null);
+    assert.equal(entry.lastSuccessfulTraceSha256, null);
+    assert.equal(entry.formalStatus, "failed");
+    assert.equal(entry.harnessOutcome, deriveHarnessOutcome(record));
+    assert.equal(entry.artifactsVerified, false);
+    assert.ok(entry.gaps.includes("pending_remediation_verification"));
+  }
+  assert.equal(result.byScope[0].needsRetest, true);
+  const [scope] = report.scopeReports;
+  assert.equal(scope.denominator, 86);
+  assert.deepEqual(
+    scope.runCosts.map((cost) => cost.billedUsdMicros),
+    STAGES.map((_, i) => i),
+  );
+});
+
+test("a blocker stays distinct from an execution's failure checkpoints", () => {
+  const input = costAttempt({ runKey: "blocked", amounts: [11, 22] });
+  const { bundle } = input;
+  const [failed, stopped] = bundle.cases;
+  delete stopped.failure;
+  stopped.execution.checkpoints[0].result = "pass";
+  for (const [index, record] of bundle.cases.entries()) {
+    Object.assign(record, blockedRecord({ stage: "DATA_PRIVACY" }));
+    bundle.run.cases[index].caseSha256 = manifestSha256(record);
+  }
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+  assert.deepEqual(report.rejected, []);
+  for (const record of [failed, stopped]) {
+    const [entry] = report.cases.find(
+      (item) => item.caseId === record.caseId,
+    ).attempts;
+    assert.equal(entry.harnessOutcome, "blocked");
+    assert.equal(entry.blockerStage, "DATA_PRIVACY");
+    assert.equal(
+      entry.firstFailedStage,
+      record === failed ? "PROVIDER_AUDIO" : null,
+    );
+    assert.equal(
+      entry.firstFailedTraceSha256,
+      record === failed ? failed.failure.trace.sha256 : null,
+    );
+    assert.equal(entry.lastSuccessfulStage, null);
+    assert.equal(entry.lastSuccessfulTraceSha256, null);
+  }
+});
+
+test("a mismatched failure trace in the second case rejects the entire run before charging it", () => {
+  const corrected = costAttempt({ runKey: "trace-retry", amounts: [11, 22] });
+  const invalid = structuredClone(corrected);
+  const record = invalid.bundle.cases[1];
+  record.failure.trace = invalid.bundle.cases[0].failure.trace;
+  // Re-pin the record so the original attribution check sees the mismatch.
+  invalid.bundle.run.cases[1].caseSha256 = manifestSha256(record);
+  const map = loadCaseMap();
+  const { rejected, ...report } = reconcileMilestoneEvidence(map, [
+    invalid,
+    corrected,
+  ]);
+  assert.deepEqual(rejected, [
+    {
+      index: 0,
+      candidateSha: null,
+      profile: null,
+      path: "cases[1]",
+      code: "failure_attribution_mismatch",
+    },
+  ]);
+  assert.deepEqual(
+    { ...report, rejected: [] },
+    reconcileMilestoneEvidence(map, [corrected]),
+  );
+  assert.deepEqual(
+    report.scopeReports[0].runCosts.map((cost) => cost.billedUsdMicros),
+    [33],
+  );
+  for (const { caseId, failure } of corrected.bundle.cases) {
+    const [entry] = report.cases.find(
+      (item) => item.caseId === caseId,
+    ).attempts;
+    assert.equal(entry.firstFailedTraceSha256, failure.trace.sha256);
+    assert.equal(entry.lastSuccessfulTraceSha256, null);
+  }
+});
+
 test("the formal report lists a shared run cost once for two cases", () => {
   const input = costAttempt({ runKey: "shared-cost", amounts: [70, 30] });
   const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
@@ -1330,6 +1434,75 @@ test("failed attempts keep their own verdicts and audio across retries, reordere
   ]);
 });
 
+test("same-stage retries keep only the first failure and the success immediately before it", async () => {
+  const stage = "PROVIDER_AUDIO";
+  const inputs = ["first", "retry"].map((runKey, index) => {
+    const record = failRecord({ runKey, stage });
+    const results = ["pass", "pass", "fail", "fail", "pass"];
+    record.execution.checkpoints = results.map((result, atMs) => ({
+      stage,
+      result,
+      atMs,
+      trace: trace(`private-call-${runKey}-${atMs}`),
+    }));
+    record.failure.lastSuccessfulStage = stage;
+    record.failure.trace = record.execution.checkpoints[2].trace;
+    return attempt({
+      candidateSha: CANDIDATE_A,
+      profile: PROFILE_LIVE,
+      evidenceClass: LIVE,
+      caseId: "VA-L03",
+      runKey,
+      attemptedAt: `2026-12-14T00:0${index}:00.000Z`,
+      record,
+    });
+  });
+  appendCase(
+    inputs[1],
+    "VA-B04",
+    failRecord({ runKey: "immediate", stage }),
+    "retry",
+  );
+  inputs[1].artifactVerification = await genuineArtifactVerificationFor(
+    inputs[1],
+  );
+  const report = reconcileMilestoneEvidence(loadCaseMap(), inputs);
+  assert.deepEqual(report.rejected, []);
+  const result = report.cases.find((item) => item.caseId === "VA-L03");
+  assert.equal(result.attempts.length, 2);
+  assert.deepEqual(result.byScope[0].attempts, result.attempts);
+  const [other] = report.cases.find(
+    (item) => item.caseId === "VA-B04",
+  ).attempts;
+  assert.equal(other.firstFailedTraceSha256, hash("immediate-checkpoint"));
+  assert.equal(other.lastSuccessfulStage, null);
+  assert.equal(other.lastSuccessfulTraceSha256, null);
+  assert.deepEqual(
+    result.attempts.map((entry) => [
+      entry.firstFailedTraceSha256,
+      entry.lastSuccessfulTraceSha256,
+    ]),
+    inputs.map(({ bundle }) => {
+      const { checkpoints } = bundle.cases[0].execution;
+      return [checkpoints[2].trace.sha256, checkpoints[1].trace.sha256];
+    }),
+  );
+  for (const [index, entry] of result.attempts.entries()) {
+    const { checkpoints } = inputs[index].bundle.cases[0].execution;
+    assert.equal(entry.firstFailedStage, stage);
+    assert.equal(entry.lastSuccessfulStage, stage);
+    assert.equal(entry.artifactsVerified, index === 1);
+    const serialized = JSON.stringify(entry);
+    for (const position of [0, 3, 4]) {
+      assert.ok(!serialized.includes(checkpoints[position].trace.sha256));
+    }
+  }
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /voice-evidence:\/\/|private-call|checkpoints/,
+  );
+});
+
 test("the formal report binds retries and failure stages to their own run, candidate and pinned scope", () => {
   function retry(minute, candidateSha, scopeSeed, stage, missingKey) {
     const runKey = `retry-${minute}`;
@@ -1359,7 +1532,22 @@ test("the formal report binds retries and failure stages to their own run, candi
   const otherScope = retry(3, CANDIDATE_A, "y", "TOOL_SELECTION");
   const third = retry(4, CANDIDATE_A, "x", "PROVIDER_AUDIO");
   const otherCandidate = retry(5, CANDIDATE_B, "x", "OUTPUT_AUDIO");
+  const otherProfile = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: "other-media-profile",
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "retry-6",
+    scopeSeed: "x",
+    attemptedAt: "2026-12-14T00:06:00.000Z",
+    record: failRecord({
+      runKey: "retry-6",
+      stage: "OUTPUT_AUDIO",
+      withCorrelation: true,
+    }),
+  });
   const report = reconcileMilestoneEvidence(loadCaseMap(), [
+    otherProfile,
     otherCandidate,
     first,
     partial,
@@ -1369,8 +1557,15 @@ test("the formal report binds retries and failure stages to their own run, candi
   assert.deepEqual(report.rejected, []);
   const result = report.cases.find((item) => item.caseId === "VA-L03");
   assert.equal(result.formalStatus, "per_scope");
-  assert.equal(result.byScope.length, 3);
-  const chronological = [first, partial, otherScope, third, otherCandidate];
+  assert.equal(result.byScope.length, 4);
+  const chronological = [
+    first,
+    partial,
+    otherScope,
+    third,
+    otherCandidate,
+    otherProfile,
+  ];
   assert.equal(result.attempts.length, chronological.length);
   for (const [index, input] of chronological.entries()) {
     const entry = result.attempts[index];
@@ -1381,7 +1576,14 @@ test("the formal report binds retries and failure stages to their own run, candi
     assert.equal(entry.runIdHash, record.runIdHash);
     assert.deepEqual(entry.correlation, record.execution.correlation);
     assert.equal(entry.firstFailedStage, record.failure.firstFailedStage);
-    assert.equal(entry.lastSuccessfulStage, "SIP_SIGNALING");
+    assert.equal(entry.lastSuccessfulStage, record.failure.lastSuccessfulStage);
+    assert.equal(entry.firstFailedTraceSha256, record.failure.trace.sha256);
+    assert.equal(
+      entry.lastSuccessfulTraceSha256,
+      input === otherProfile
+        ? null
+        : record.execution.checkpoints[0].trace.sha256,
+    );
     assert.equal(
       entry.gaps.includes("missing_deidentified_correlation"),
       input === partial,
@@ -1458,6 +1660,10 @@ test("a shared run never lends correlation to other cases or unexecuted records"
   assert.ok(partial.gaps.includes("missing_deidentified_correlation"));
   for (const id of ["VA-S03", "VA-A01"]) {
     const [entry] = byId.get(id);
+    assert.equal(entry.firstFailedStage, null);
+    assert.equal(entry.firstFailedTraceSha256, null);
+    assert.equal(entry.lastSuccessfulStage, null);
+    assert.equal(entry.lastSuccessfulTraceSha256, null);
     assert.equal(entry.runIdHash, bundle.run.runIdHash);
     assert.equal(entry.correlation, null);
     assert.ok(!entry.gaps.includes("missing_deidentified_correlation"));
@@ -2723,6 +2929,24 @@ test("a later live pass with its own verified artifacts, under the same profile,
   });
   verifiedLiveRetest.artifactVerification =
     await genuineArtifactVerificationFor(verifiedLiveRetest);
+  const formal = reconcileMilestoneEvidence(loadCaseMap(), [
+    failing,
+    verifiedLiveRetest,
+  ]);
+  assert.deepEqual(formal.rejected, []);
+  const [failure, pass] = formal.cases.find(
+    (item) => item.caseId === "VA-L03",
+  ).attempts;
+  assert.deepEqual(failure.gaps, []);
+  assert.equal(
+    failure.firstFailedTraceSha256,
+    failing.bundle.cases[0].failure.trace.sha256,
+  );
+  assert.equal(pass.artifactsVerified, true);
+  assert.equal(pass.firstFailedStage, null);
+  assert.equal(pass.firstFailedTraceSha256, null);
+  assert.equal(pass.lastSuccessfulStage, null);
+  assert.equal(pass.lastSuccessfulTraceSha256, null);
   const result = reconcileMilestoneEvidenceForTesting(d2CaseMap, [
     failing,
     verifiedLiveRetest,
@@ -2796,8 +3020,7 @@ test("a verified tagged retest pass is never enough on its own once a later, unt
   // But a *later* attempt, same candidate SHA/profile/case, never tagged as
   // a retest of anything, is what is actually governing right now -- and it
   // never submitted its own `artifactVerification`. Checking only the
-  // tagged retest's verified bytes (as an earlier version of
-  // `remediationFulfilled` did) would let this later, unverified-bytes pass
+  // tagged retest's verified bytes would let this later, unverified pass
   // stand in as "the" current, accepted result on the strength of an
   // artifact verification that was never run against it.
   const laterUnverifiedUntaggedPass = attempt({
@@ -3957,6 +4180,107 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
   );
 });
 
+test("formal report binds each complete retest to its own scope and case runs", async () => {
+  const cases = loadCaseMap();
+  const fixTaskId = "VOICE-E2E-FAULT-008";
+  const retestScope = ["VA-A03", "VA-A04"];
+  const original = attempt({
+    caseId: "VA-A03",
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    runKey: "blocked-original",
+    record: blockedRecord({}),
+    remediation: {
+      "VA-A03": { owner: "VCS-CLEANUP-001", fixTaskId, retestScope },
+    },
+  });
+  async function pass(caseId, scopeSeed, hour) {
+    const run = {
+      caseId,
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+      runKey: `retest-${scopeSeed}-${caseId}-${hour}`,
+    };
+    const input = attempt({
+      ...run,
+      scopeSeed,
+      evidenceClass: LIVE,
+      attemptedAt: `2026-12-14T0${hour}:00:00.000Z`,
+      record: livePassRecord(run),
+      retestOf: { fixTaskId },
+    });
+    input.artifactVerification = await genuineArtifactVerificationFor(input);
+    return input;
+  }
+  const first = [await pass("VA-A03", "x", 1), await pass("VA-A04", "x", 4)];
+  const second = [await pass("VA-A03", "y", 3), await pass("VA-A04", "y", 2)];
+  assert.notEqual(first[0].pins.scopeSha256, second[0].pins.scopeSha256);
+  function expectedGroup(runs) {
+    return {
+      fixTaskId,
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+      scopeSha256: runs[0].pins.scopeSha256,
+      cases: runs.map(({ bundle, attemptedAt }) => ({
+        caseId: bundle.cases[0].caseId,
+        runIdHash: bundle.run.runIdHash,
+        attemptedAt,
+      })),
+    };
+  }
+  const expected = [first, second]
+    .map(expectedGroup)
+    .sort((a, b) => a.scopeSha256.localeCompare(b.scopeSha256));
+
+  function checkReport(inputs, evidence) {
+    const report = reconcileMilestoneEvidence(cases, inputs);
+    assert.deepEqual(report.rejected, []);
+    assert.equal(report.denominator, 86);
+    const a03 = report.cases.find((item) => item.caseId === "VA-A03");
+    const blocked = a03.attempts[0];
+    assert.equal(blocked.formalStatus, "blocked");
+    assert.deepEqual(
+      blocked.gaps,
+      evidence.length ? [] : ["pending_remediation_verification"],
+    );
+    assert.deepEqual(blocked.retestEvidence, evidence);
+    assert.deepEqual(a03.byScope[0].attempts[0].retestEvidence, evidence);
+    assert.deepEqual(a03.byScope[0].gaps, blocked.gaps);
+    return report;
+  }
+  const inputs = [original, ...first, ...second];
+  const report = checkReport(inputs, expected);
+  assert.deepEqual(checkReport(inputs.toReversed(), expected), report);
+  checkReport([original, ...first, second[1]], [expectedGroup(first)]);
+  checkReport([original, first[0]], []);
+  checkReport([original, first[0], second[1]], []);
+  checkReport(
+    [original, first[0], { ...first[1], artifactVerification: undefined }],
+    [],
+  );
+  checkReport(
+    [
+      original,
+      first[0],
+      { ...first[1], retestOf: { fixTaskId: "VOICE-E2E-OTHER-009" } },
+    ],
+    [],
+  );
+
+  // Unverified D2 evidence breaks both older groups on this candidate.
+  // Only the scope with a fresh tagged verification can recover.
+  const unverified = await pass("VA-A04", "z", 5);
+  delete unverified.artifactVerification;
+  checkReport([...inputs, unverified], []);
+  const recovered = await pass("VA-A04", "x", 6);
+  checkReport(
+    [...inputs, unverified, recovered],
+    [expectedGroup([first[0], recovered])],
+  );
+});
+
 for (const status of ["fail", "blocked", "not_run"]) {
   test(`untagged ${status} invalidates a scoped pass until the same fix is retested`, async () => {
     const cases = loadCaseMap();
@@ -4033,6 +4357,10 @@ for (const status of ["fail", "blocked", "not_run"]) {
         (scope) => scope.candidateSha === CANDIDATE_A,
       );
       const pendingOnAttempt = a03.attempts[0].gaps.includes(gap);
+      assert.equal(
+        a03.attempts[0].retestEvidence.length,
+        pendingOnAttempt ? 0 : 1,
+      );
       assert.equal(originalScope.gaps.includes(gap), pendingOnAttempt);
       return pendingOnAttempt;
     }
