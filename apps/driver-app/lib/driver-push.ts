@@ -98,7 +98,7 @@ type DriverPushRegistrationInternals = {
     isAborted: () => boolean,
   ): Promise<ReadCurrentTokenResult>;
   hasInFlightRefresh(): boolean;
-  waitForInFlightRefreshes(): Promise<void>;
+  subscribeRefreshWaiter(wake: () => void): () => void;
 };
 
 const registrationInternals = new WeakMap<
@@ -232,13 +232,15 @@ export function createDriverPushRegistration(
     return false;
   }
 
-  function waitForInFlightRefreshes(): Promise<void> {
+  function subscribeRefreshWaiter(wake: () => void): () => void {
     if (!hasInFlightRefresh()) {
-      return Promise.resolve();
+      wake();
+      return () => {};
     }
-    return new Promise<void>((resolve) => {
-      refreshWaiters.add(resolve);
-    });
+    refreshWaiters.add(wake);
+    return () => {
+      refreshWaiters.delete(wake);
+    };
   }
 
   function markFailedRefresh(expectedGeneration: number, seq?: number): void {
@@ -456,12 +458,11 @@ export function createDriverPushRegistration(
     if (startedEpoch !== subscriptionEpoch) return false;
     if (seq <= lastAppliedAuthSeq) return false;
     lastAppliedAuthSeq = seq;
+    lastAppliedPermissionStatus = status;
     if (status === "granted") {
       authorized = true;
-      lastAppliedPermissionStatus = "granted";
     } else if (status === "denied") {
       authorized = false;
-      lastAppliedPermissionStatus = "denied";
     }
     return true;
   }
@@ -498,6 +499,7 @@ export function createDriverPushRegistration(
     startedEpoch: number,
     isAborted?: () => boolean,
     verifyAndroidPre33?: boolean,
+    checkIosBeforeRequest?: boolean,
   ): Promise<{
     status: DriverPushPermissionStatus;
     applied: boolean;
@@ -515,6 +517,22 @@ export function createDriverPushRegistration(
         ? "granted"
         : "denied";
     } else {
+      if (checkIosBeforeRequest && platform === "ios") {
+        const preStatus = permissionStatus(
+          await sdk.hasPermission(messaging),
+          sdk,
+        );
+        if (isAborted?.()) {
+          return { status: "denied", applied: false };
+        }
+        if (
+          preStatus === "denied" ||
+          (lastAppliedAuthSeq > seq && isDenied())
+        ) {
+          const applied = recordAuthorization("denied", seq, startedEpoch);
+          return { status: "denied", applied };
+        }
+      }
       status = permissionStatus(await sdk.requestPermission(messaging), sdk);
       if (isAborted?.()) {
         return { status, applied: false };
@@ -568,6 +586,7 @@ export function createDriverPushRegistration(
 
   function registerInternal(options?: {
     verifyAndroidPre33?: boolean;
+    checkIosBeforeRequest?: boolean;
     confirmOutdatedGrant?: boolean;
     onBeforeTokenFetch?: () => void;
   }): Promise<DriverPushRegistrationResult> {
@@ -603,6 +622,7 @@ export function createDriverPushRegistration(
             startedEpoch,
             isAborted,
             options?.verifyAndroidPre33,
+            options?.checkIosBeforeRequest,
           );
           if (isAborted()) {
             return { status: "registration_failed" };
@@ -884,6 +904,7 @@ export function createDriverPushRegistration(
     registerForCoordinator: (options) =>
       registerInternal({
         verifyAndroidPre33: true,
+        checkIosBeforeRequest: true,
         confirmOutdatedGrant: true,
         ...(options.onBeforeTokenFetch
           ? { onBeforeTokenFetch: options.onBeforeTokenFetch }
@@ -891,7 +912,7 @@ export function createDriverPushRegistration(
       }),
     readCurrentToken,
     hasInFlightRefresh,
-    waitForInFlightRefreshes,
+    subscribeRefreshWaiter,
   });
   return registration;
 }
@@ -1058,12 +1079,56 @@ export function createDriverPushSessionCoordinator(
     );
   }
 
-  function waitForSessionClose(state: SessionState): Promise<void> {
+  function raceWithSessionClose<T>(
+    state: SessionState,
+    promise: Promise<T>,
+    onClose: () => T,
+  ): Promise<T> {
     if (!isCurrentSession(state)) {
+      return Promise.resolve(onClose());
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const onSessionClose = () => {
+        if (settled) return;
+        settled = true;
+        state.closeWaiters.delete(onSessionClose);
+        resolve(onClose());
+      };
+      state.closeWaiters.add(onSessionClose);
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          state.closeWaiters.delete(onSessionClose);
+          resolve(value);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          state.closeWaiters.delete(onSessionClose);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  function waitForRefreshesOrClose(state: SessionState): Promise<void> {
+    if (!isCurrentSession(state) || !internals?.hasInFlightRefresh()) {
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
-      state.closeWaiters.add(resolve);
+      let settled = false;
+      let unsubRefresh: () => void = () => {};
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        state.closeWaiters.delete(finish);
+        unsubRefresh();
+        resolve();
+      };
+      state.closeWaiters.add(finish);
+      unsubRefresh = internals.subscribeRefreshWaiter(finish);
     });
   }
 
@@ -1443,12 +1508,11 @@ export function createDriverPushSessionCoordinator(
         const waitForReportOrClose = (
           reportPromise: Promise<ReportOutcome>,
         ): Promise<ReportOutcome> =>
-          Promise.race([
+          raceWithSessionClose(
+            current,
             reportPromise,
-            waitForSessionClose(current).then(
-              () => ({ status: "superseded" }) as const,
-            ),
-          ]);
+            () => ({ status: "superseded" }) as const,
+          );
         const runForegroundCheck =
           async (): Promise<DriverPushSessionSyncResult> => {
             const permRead = startPermissionRead();
@@ -1487,12 +1551,11 @@ export function createDriverPushSessionCoordinator(
               if (permStatus !== "granted" || !internals) {
                 return existingSync;
               }
-              const syncOutcome = await Promise.race([
+              const syncOutcome = await raceWithSessionClose(
+                current,
                 existingSync,
-                waitForSessionClose(current).then(
-                  () => ({ status: "superseded" }) as const,
-                ),
-              ]);
+                () => ({ status: "superseded" }) as const,
+              );
               if (!isCurrentSession(current)) {
                 return { status: "superseded" };
               }
@@ -1514,11 +1577,15 @@ export function createDriverPushSessionCoordinator(
               }
               if (
                 syncOutcome.status !== "reported" &&
-                syncOutcome.status !== "already_reported"
+                syncOutcome.status !== "already_reported" &&
+                syncOutcome.status !== "superseded"
               ) {
                 return syncOutcome;
               }
-              if (internals.getLastDeliveredTokenFetchSeq() > fetchSeqAtStart) {
+              if (
+                syncOutcome.status !== "superseded" &&
+                internals.getLastDeliveredTokenFetchSeq() > fetchSeqAtStart
+              ) {
                 return syncOutcome;
               }
             }
@@ -1635,10 +1702,7 @@ export function createDriverPushSessionCoordinator(
                   current.lastKnownToken === current.lastReportedToken
                 ) {
                   if (internals?.hasInFlightRefresh()) {
-                    await Promise.race([
-                      internals.waitForInFlightRefreshes(),
-                      waitForSessionClose(current),
-                    ]);
+                    await waitForRefreshesOrClose(current);
                     if (!isCurrentSession(current)) {
                       return { status: "superseded" };
                     }
@@ -1657,12 +1721,11 @@ export function createDriverPushSessionCoordinator(
                   }
                   if (current.inFlightReconcile !== null) {
                     const existingReconcile = current.inFlightReconcile;
-                    const reconcileOutcome = await Promise.race([
+                    const reconcileOutcome = await raceWithSessionClose(
+                      current,
                       existingReconcile.promise,
-                      waitForSessionClose(current).then(
-                        () => ({ status: "superseded" }) as const,
-                      ),
-                    ]);
+                      () => ({ status: "superseded" }) as const,
+                    );
                     if (!isCurrentSession(current)) {
                       return { status: "superseded" };
                     }
