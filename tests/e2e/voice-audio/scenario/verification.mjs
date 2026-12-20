@@ -241,6 +241,12 @@ function executionInjectionEvidence(events, executionResult) {
     ...(events ?? []),
     ...(executionResult?.recordedEvidence ?? []),
     ...(outcomeEvents(executionResult) ?? []),
+    // A bare executor has no raw event witness, but the reducer may retain
+    // the last observation verbatim. Scan known flags without treating this
+    // snapshot as proof that any other event was authentic.
+    ...(executionResult?.state?.waits ?? [])
+      .map((wait) => wait.lastObserved)
+      .filter(Boolean),
   ];
 }
 
@@ -327,12 +333,21 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     const prefix = witnessed
       ? witnessedPrefix(witnessed.events, rejectedInputs, executionResult.state)
       : null;
+    const originalOutcomes = executionResult?.outcomes;
     const evidenceEvents = outcomeEvents(executionResult) ?? events;
+    // runTimeline may have been called with an initial state. Preserve its
+    // per-occurrence reducer verdicts: replaying rejected events from an
+    // empty state would manufacture accepted decisions, tools and ACKs.
     const replayEntries = witnessed
       ? (prefix ?? [])
-      : evidenceEvents.map((copy, rawIndex) => ({ copy, rawIndex }));
+      : evidenceEvents.map((copy, rawIndex) => ({
+          copy,
+          rawIndex,
+          accepted: originalOutcomes?.[rawIndex]?.accepted !== false,
+        }));
     const eligible = replayEntries.filter(
-      ({ copy }) =>
+      ({ copy, accepted }) =>
+        accepted !== false &&
         copy &&
         typeof copy === "object" &&
         !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(copy.type) &&
@@ -341,6 +356,15 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     const replayable = eligible.map(({ copy }) => copy);
     const sourcePositions = eligible.map(({ rawIndex }) => rawIndex);
     const replayed = runTimeline(replayable, createTimelineState());
+    const outcomeMismatch = Boolean(
+      originalOutcomes &&
+      (replayed.rejections.length > 0 ||
+        replayed.state.atMs !== executionResult.state.atMs ||
+        JSON.stringify(replayed.state.calls) !==
+          JSON.stringify(executionResult.state.calls) ||
+        JSON.stringify(replayed.state.handoffs) !==
+          JSON.stringify(executionResult.state.handoffs)),
+    );
     // executeCase advances its reducer on an internal alarm without sending a
     // source event. Advance the replayed state to that *observed execution*
     // time, but never invent a business event or report the tick as evidence.
@@ -400,7 +424,7 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
       .map(({ outcome, index }) => ({ event: outcome.event, index }));
     const acceptedEvents = acceptedOccurrences.map(({ event }) => event);
     const callRejections = (
-      executionAdvanced || witnessed
+      executionAdvanced || witnessed || originalOutcomes
         ? (executionResult.rejections ?? [])
         : replayed.rejections
     ).filter(
@@ -409,7 +433,7 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     return {
       hasInput: evidenceEvents.length > 0 || Boolean(executionResult),
       state: replayed.state,
-      insufficientEvidence: Boolean(witnessed && !prefix),
+      insufficientEvidence: Boolean((witnessed && !prefix) || outcomeMismatch),
       acceptedEvents,
       acceptedOccurrences: acceptedOccurrences.map(({ event, index }) => ({
         event,
@@ -422,16 +446,27 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
               event: copy,
               sourceIndex: rawIndex,
             }))
-        : replayed.outcomes
-            .map((outcome, index) => ({
-              event: outcome.event,
-              accepted: outcome.accepted,
-              sourceIndex: sourcePositions[index],
-            }))
-            .filter(
-              ({ event, accepted }) =>
-                !accepted && (!callIdHash || event.callIdHash === callIdHash),
-            ),
+        : originalOutcomes
+          ? originalOutcomes
+              .map((outcome, sourceIndex) => ({
+                event: outcome.event,
+                accepted: outcome.accepted,
+                sourceIndex,
+              }))
+              .filter(
+                ({ event, accepted }) =>
+                  !accepted && (!callIdHash || event.callIdHash === callIdHash),
+              )
+          : replayed.outcomes
+              .map((outcome, index) => ({
+                event: outcome.event,
+                accepted: outcome.accepted,
+                sourceIndex: sourcePositions[index],
+              }))
+              .filter(
+                ({ event, accepted }) =>
+                  !accepted && (!callIdHash || event.callIdHash === callIdHash),
+              ),
       callRejections,
       replayedFromEvents: true,
     };
@@ -441,12 +476,15 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     const callRejections = (executionResult.rejections ?? []).filter(
       (rejection) => !callIdHash || rejection.event?.callIdHash === callIdHash,
     );
+    // executeCase alone has no serializable event witness. Its final snapshot
+    // cannot attest the origin of a tool, decision or bridge ACK.
     return {
       hasInput: true,
-      state: executionResult.state,
+      state: createTimelineState(),
       acceptedEvents: null,
       callRejections,
       replayedFromEvents: false,
+      insufficientEvidence: true,
     };
   }
 
@@ -457,6 +495,15 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     callRejections: [],
     replayedFromEvents: false,
   };
+}
+
+function evidenceReasons(injection, timeline) {
+  return [
+    ...injection.violations.map((v) => v.code),
+    ...(timeline.insufficientEvidence
+      ? [VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE]
+      : []),
+  ];
 }
 
 function extractToolsForCall(timeline, callIdHash) {
@@ -583,7 +630,7 @@ export function compareExpectedTools({
       rejection.event?.type === "tool_call_completed",
   );
 
-  const reasons = injection.violations.map((v) => v.code);
+  const reasons = evidenceReasons(injection, timeline);
   if (!row) {
     reasons.push(VERIFICATION_REASONS.UNKNOWN_CASE);
   }
@@ -779,7 +826,7 @@ export function verifyConfirmationStopPoint({
     }),
   );
 
-  const reasons = injection.violations.map((v) => v.code);
+  const reasons = evidenceReasons(injection, timeline);
   if (!timeline.hasInput) {
     reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
   } else if (!call) {
@@ -1230,7 +1277,7 @@ export function verifyProposalLifecycle({
           .slice(0, -1)
           .every((v) => v.proposalVersion < finalProposal.lastVersion)));
 
-  const reasons = injection.violations.map((v) => v.code);
+  const reasons = evidenceReasons(injection, timeline);
   if (!timeline.hasInput) {
     reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
   } else if (!call) {
@@ -1349,6 +1396,15 @@ export function verifyHandoffLifecycle({
     callIdHash,
     attemptIdHash,
   );
+  // The request's caller channel is evidence, not an optional scoring hint.
+  // Match the accepted request to this attempt rather than trusting a caller
+  // option which can be omitted or contradict the recording.
+  const recordedCallerChannelIdHash = timeline.acceptedEvents?.find(
+    (event) =>
+      event.type === "handoff_requested" &&
+      event.callIdHash === callIdHash &&
+      event.attemptIdHash === resolvedAttemptId,
+  )?.callerChannelIdHash;
 
   const isSimulatedOrOffline =
     executionMode === "offline" ||
@@ -1370,7 +1426,7 @@ export function verifyHandoffLifecycle({
     );
   });
 
-  const reasons = injection.violations.map((v) => v.code);
+  const reasons = evidenceReasons(injection, timeline);
   if (claimHumanService && isSimulatedOrOffline) {
     reasons.push(
       VERIFICATION_REASONS.SIMULATED_AGENT_CANNOT_COUNT_AS_HUMAN_SERVICE,
@@ -1382,9 +1438,12 @@ export function verifyHandoffLifecycle({
     reasons.push(VERIFICATION_REASONS.MISSING_HANDOFF_ATTEMPT);
   } else {
     if (
-      callerChannelIdHash &&
       attempt.agentChannelIdHash &&
-      attempt.agentChannelIdHash === callerChannelIdHash
+      (attempt.agentChannelIdHash === recordedCallerChannelIdHash ||
+        attempt.agentChannelIdHash === callerChannelIdHash ||
+        (recordedCallerChannelIdHash &&
+          callerChannelIdHash &&
+          recordedCallerChannelIdHash !== callerChannelIdHash))
     ) {
       reasons.push(VERIFICATION_REASONS.NON_ISOLATED_AGENT_CHANNEL);
     }
