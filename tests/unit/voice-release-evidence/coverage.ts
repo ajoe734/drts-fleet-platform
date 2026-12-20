@@ -489,7 +489,7 @@ function recordGaps(
 }
 
 const unmeasured =
-  /^(?:not[ _-]?(?:run|executed|checked|verified|required|applicable)|skip(?:ped)?|preflight|simulated|missing|none|absent|in_memory_only)$/i;
+  /^(?:not[ _-]?(?:run|executed|checked|verified|required|applicable)|skip(?:ped)?|preflight|simulated|dry[ _-]?run|mock(?:ed)?|missing|none|absent|in_memory_only)$/i;
 
 // A simple key=value verdict may contain nested business outcomes
 // (e.g. one loser in a CAS race). Only inspect the top-level result.
@@ -593,7 +593,15 @@ function effectGaps(
       (keys.includes("restored_snapshot_and_receipts") ||
         (expected_proposal_effects.length > 0 &&
           expected_tools.includes("respond_to_confirmation"))));
-  const receipts = effects?.domain_receipts_verified;
+  // A hosted migration rehearsal is itself the DB scenario. Its label
+  // neither invalidates nor replaces the measured reconciliation results.
+  const receipts =
+    db &&
+    spec.stratification.task_types.includes("db_migration_dry_run_and_backfill")
+      ? effects?.domain_receipts_verified.filter(
+          (entry) => !/^migration\s*[:=]\s*dry[ _-]?run$/i.test(entry),
+        )
+      : effects?.domain_receipts_verified;
   if (
     needsReceipt &&
     !observations(
