@@ -258,7 +258,6 @@ export async function executeCase({
   }
 
   function playback() {
-    if (sending) return;
     // Read the live binding, not a playback snapshot retained by a callback.
     const audio = source.currentPlayback(callIdHash);
     if (stopped || !audio || audio.callIdHash !== callIdHash) return;
@@ -279,7 +278,9 @@ export async function executeCase({
       return;
     latestGeneration = playbackGeneration;
     if (audio.phase === "cancelled") retired.add(playbackIdHash);
-    if (!mediaWait) return;
+    // A synchronous send can invalidate later playback. The current wait
+    // already ended, so keep its observation intact and never dispatch twice.
+    if (sending || !mediaWait) return;
     mediaWait.lastObserved = {
       atMs,
       playbackGeneration,

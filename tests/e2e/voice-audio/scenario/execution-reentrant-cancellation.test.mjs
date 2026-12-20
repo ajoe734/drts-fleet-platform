@@ -117,8 +117,12 @@ function driver(onSend) {
   };
 }
 
-for (const mode of ["none", "outside", "inside"]) {
-  test(`C10 clarification cancellation: ${mode} send`, async (t) => {
+for (const [mode, expectedWait] of [
+  ["none", [7, 9, 9]],
+  ["outside", [7, 9, 8]],
+  ["inside", [8, 9, null]],
+]) {
+  test(`C10 clarification cancellation (${mode})`, async (t) => {
     const d = driver(() => {
       if (mode === "inside" && d.sent.length === 1)
         d.audio(8, { phase: "cancelled" });
@@ -144,14 +148,8 @@ for (const mode of ["none", "outside", "inside"]) {
     assert.deepEqual(plays[0], ["utt_c10_01", "readback", 7]);
     if (allowed) assert.deepEqual(plays[1], ["utt_c10_02", "clarification", 9]);
     assert.deepEqual(waits[0], [6, 7, 7]);
-    assert.deepEqual(
-      waits[1],
-      {
-        none: [7, 9, 9],
-        outside: [7, 9, 8],
-        inside: [8, 9, null],
-      }[mode],
-    );
+    assert.deepEqual(waits[1], expectedWait);
+    assert.equal(mediaWaits[1].deadlineMs, readback.expiresMs);
     assert.equal(gaps[0].turn_id, allowed ? "utt_c10_03" : "utt_c10_02");
   });
 }
@@ -174,3 +172,81 @@ test("C10 a newer generation during send fences a different, older playback", as
   assert.equal(result.mediaWaits[0].lastObserved.playbackIdHash, "readback");
   assert.equal(result.mediaWaits[1].lastObserved, null);
 });
+
+test("C10 repeated cancellation survives a changed snapshot but permits a fresh clip", async () => {
+  const d = driver(() => {
+    if (d.sent.length !== 1) return;
+    d.audio(8, { phase: "cancelled" });
+    d.observer.playback();
+    d.audio(9);
+  });
+  d.first();
+  d.observer.playback();
+  d.audio(10, { playbackIdHash: "replacement" });
+  d.observer.playback();
+  const result = await d.end();
+  assert.deepEqual(
+    result.commands.map((c) => c.playbackIdHash),
+    ["readback", "replacement"],
+  );
+  assert.equal(result.mediaWaits[1].startedAtMs, 9);
+  assert.equal(result.mediaWaits[1].endedAtMs, 10);
+});
+
+test("C10 reentrant completions cannot replay an open turn or release the next turn", async () => {
+  const d = driver((command) => {
+    if (command.playbackIdHash !== "clarification") return;
+    // A new ID with the same turn and proposal would match the second step.
+    d.audio(10, { playbackIdHash: "duplicate" });
+    d.audio(11, { playbackIdHash: "next", turnId: "utt_c10_03" });
+  });
+  d.first();
+  d.audio(9);
+  assert.equal(d.sent.length, 2);
+  d.audio(12, { playbackIdHash: "next", turnId: "utt_c10_03" });
+  const result = await d.end();
+  assert.equal(result.reason, "steps_complete");
+  assert.deepEqual(
+    result.commands.map((c) => c.atMs),
+    [7, 9, 12],
+  );
+  assert.equal(
+    result.mediaWaits[1].lastObserved.playbackIdHash,
+    "clarification",
+  );
+  assert.equal(result.mediaWaits[2].startedAtMs, 11);
+});
+
+test("C10 foreign, stale and future snapshots during send cannot invalidate a valid reply", async () => {
+  const d = driver(() => {
+    if (d.sent.length !== 1) return;
+    for (const invalid of [{ callIdHash: "other" }, { atMs: 6 }, { atMs: 9 }])
+      d.audio(8, { phase: "cancelled", playbackGeneration: 2, ...invalid });
+  });
+  d.first();
+  d.audio(9);
+  const result = await d.end();
+  assert.equal(result.commands.length, 2);
+  assert.equal(result.commands[1].playbackIdHash, "clarification");
+});
+
+for (const reason of ["expired_proposal", "cancelled", "source_error"]) {
+  test(`C10 ${reason} during send stops playback and detaches`, async () => {
+    const d = driver(() => {
+      d.audio(8, { phase: "cancelled" });
+      if (reason === "expired_proposal") d.audio(readback.expiresMs);
+      if (reason === "cancelled") d.controller.abort();
+      if (reason === "source_error") d.observer.error();
+      d.observer.playback();
+    });
+    d.first();
+    const result = await d.end();
+    d.audio(101, { playbackIdHash: "late" });
+    assert.equal(result.reason, reason);
+    assert.equal(result.state.atMs, reason === "expired_proposal" ? 100 : 8);
+    assert.equal(d.sent.length, 1);
+    assert.equal(result.mediaWaits.length, 1);
+    assert.equal(result.mediaWaits[0].endedAtMs, 7);
+    assert.equal(result.mediaWaits[0].lastObserved.playbackIdHash, "readback");
+  });
+}
