@@ -477,6 +477,8 @@ for (const outcome of [
   "on time",
   "stalled",
   "late",
+  "late after sweep",
+  "late without signal",
   "rejected",
   "late rejection",
 ]) {
@@ -509,23 +511,25 @@ for (const outcome of [
     assert.equal(store.read(record.key).completion, undefined);
     assert.equal((await h.send().promise).status, "unknown");
     const timely = outcome === "on time" || outcome === "rejected";
-    if (timely) {
+    if (timely || outcome === "late without signal") {
       assert.equal(record.status, "pending");
       assert.equal(record.cleanup, "pending");
-      h.advance(79);
+      h.advance(timely ? 79 : 80);
     } else {
       h.advance(80);
-      await awaitFaultSettlement(record, Promise.resolve(80));
+      if (outcome === "late after sweep") sweepFaultLedger(ledger, 80);
+      else await awaitFaultSettlement(record, Promise.resolve(80));
       assert.equal(record.status, "unknown");
       assert.equal(record.cleanup, "timeout");
       assert.equal(record.ok, false);
       assert.equal(store.read(record.key).completion, undefined);
     }
+    const rejected = outcome === "rejected" || outcome === "late rejection";
     if (outcome !== "stalled") {
-      if (outcome === "rejected" || outcome === "late rejection")
-        commit.reject(new Error("not committed"));
+      if (rejected) commit.reject(new Error("not committed"));
       else commit.resolve();
       await record.promise;
+      if (rejected) assert.equal(record.error.message, "not committed");
     }
     if (outcome === "on time") {
       assert.equal(record.status, "cancelled");
@@ -538,7 +542,9 @@ for (const outcome of [
       assert.equal(record.cleanup, timely ? "pending" : "timeout");
     }
     assert.equal(record.dispatched, false);
-    const committed = outcome === "on time" || outcome === "late";
+    const committed = outcome !== "stalled" && !rejected;
+    if (!timely && committed)
+      assert.equal(record.lateResult.status, "cancelled");
     const row = store.read(record.key);
     assert.equal(row.completion?.status, committed ? "cancelled" : undefined);
     for (const current of [ledger, h.restart()]) {
@@ -550,3 +556,36 @@ for (const outcome of [
     assert.equal(h.calls.length, 0);
   });
 }
+
+test("expiry during claim cannot report clean while finish is outstanding", async () => {
+  const store = createOfflineFaultStore();
+  const { claim, finish } = store;
+  const writing = Promise.withResolvers();
+  const commit = Promise.withResolvers();
+  const h = harness(store);
+  store.claim = async (row) => {
+    const acquired = claim(row);
+    h.advance(70);
+    return acquired;
+  };
+  store.finish = async (key, completion) => {
+    writing.resolve();
+    await commit.promise;
+    return finish(key, completion);
+  };
+  const record = h.send();
+  await writing.promise;
+  assert.equal(record.status, "pending");
+  assert.equal(record.cleanup, "pending");
+  h.advance(80);
+  await awaitFaultSettlement(record, Promise.resolve(80));
+  assert.equal(record.status, "unknown");
+  assert.equal(record.cleanup, "timeout");
+  commit.resolve();
+  await record.promise;
+  assert.equal(record.status, "ineligible");
+  assert.equal(record.cleanup, "timeout");
+  assert.equal(record.settledAtMs, 70);
+  assert.equal((await h.send().promise).status, "ineligible");
+  assert.equal(h.calls.length, 0);
+});
