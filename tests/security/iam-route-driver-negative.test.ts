@@ -459,7 +459,7 @@ describe("IAM Route Driver Operations Negative Matrix", () => {
   });
 
   describe("2. Driver Settings Self-Boundary & Non-Enumeration", () => {
-    it("restricts driver listAll to self settings only", () => {
+    it("restricts driver listAll to self settings only", async () => {
       const { driverSettingsController, driverSettingsService } =
         createDriverFixture();
 
@@ -479,7 +479,7 @@ describe("IAM Route Driver Operations Negative Matrix", () => {
         requestId: null,
       };
 
-      const response = driverSettingsController.listAll(driver1Identity);
+      const response = await driverSettingsController.listAll(driver1Identity);
       expect(response.data?.items).toHaveLength(1);
       expect(response.data?.items?.[0]?.driverId).toBe("drv-001");
       expect(response.data?.items?.[0]?.language).toBe("zh-TW");
