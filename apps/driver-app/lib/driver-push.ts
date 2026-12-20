@@ -409,3 +409,462 @@ export function createDriverPushRegistration(
     },
   };
 }
+
+export type DriverPushTokenSource = "register" | "refresh";
+
+export interface DriverPushTokenReportInput {
+  driverId: string;
+  token: string;
+  source: DriverPushTokenSource;
+}
+
+export interface DriverPushSessionBinding {
+  driverId: string;
+  sessionEpoch?: number | string;
+  reportToken(input: DriverPushTokenReportInput): Promise<void> | void;
+}
+
+export interface DriverPushSessionErrorEvent {
+  driverId: string;
+  source: DriverPushTokenSource;
+  message: string;
+  code?: string;
+  statusCode?: number;
+}
+
+export type DriverPushSessionSyncResult =
+  | { status: "signed_out" }
+  | { status: "disposed" }
+  | { status: "unavailable" }
+  | { status: "permission_denied" }
+  | { status: "registration_failed" }
+  | { status: "reported" }
+  | { status: "already_reported" }
+  | { status: "report_failed"; message: string }
+  | { status: "superseded" };
+
+export interface DriverPushSessionCoordinatorInput {
+  registration: DriverPushRegistration;
+  onError?: (event: DriverPushSessionErrorEvent) => void;
+}
+
+export interface DriverPushSessionCoordinator {
+  syncSession(
+    session: DriverPushSessionBinding | null,
+  ): Promise<DriverPushSessionSyncResult>;
+  dispose(options?: { unregister?: boolean }): Promise<void>;
+}
+
+const DEFAULT_PUSH_REPORT_ERROR_MESSAGE = "Driver push token reporting failed";
+
+function redactDriverPushSecrets(
+  raw: string,
+  knownTokens: readonly string[],
+): string {
+  let redacted = raw;
+  for (const candidate of knownTokens) {
+    if (!candidate) continue;
+    redacted = redacted.split(candidate).join("[REDACTED_TOKEN]");
+    const encoded = encodeURIComponent(candidate);
+    if (encoded && encoded !== candidate) {
+      redacted = redacted.split(encoded).join("[REDACTED_TOKEN]");
+    }
+  }
+  return redacted
+    .replace(/Bearer\s+[^\s"']+/gi, "Bearer [REDACTED]")
+    .replace(
+      /eyJ[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+\.?[A-Za-z0-9\-_=]*/g,
+      "[REDACTED_JWT]",
+    )
+    .replace(
+      /(["']?(?:(?:access|refresh|id|auth|device|push|fcm|registration|activation)_?token|client_?secret|secret)["']?\s*:\s*["'])([^"']+)(["'])/gi,
+      "$1[REDACTED]$3",
+    )
+    .replace(
+      /(["']?(?:(?:access|refresh|id|auth|device|push|fcm|registration|activation)_?token|client_?secret|secret)["']?\s*:\s*)([^\s,{}'"]+)/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /((?:(?:access|refresh|id|auth|device|push|fcm|registration|activation)_?token|client_?secret|secret)=)([^&\s"']+)/gi,
+      "$1[REDACTED]",
+    );
+}
+
+function extractRawErrorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === "object") {
+    if (
+      "message" in error &&
+      typeof (error as { message: unknown }).message === "string"
+    ) {
+      return (error as { message: string }).message;
+    }
+    try {
+      const serialized = JSON.stringify(error);
+      if (serialized) return serialized;
+    } catch {
+      return DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
+    }
+  }
+  if (error === null || error === undefined) {
+    return DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
+  }
+  return String(error);
+}
+
+function sanitizeDriverPushErrorMessage(
+  error: unknown,
+  knownTokens: readonly string[],
+): string {
+  const raw = extractRawErrorMessage(error);
+  if (!raw.trim()) return DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
+  const sanitized = redactDriverPushSecrets(raw, knownTokens).trim();
+  return sanitized || DEFAULT_PUSH_REPORT_ERROR_MESSAGE;
+}
+
+function buildSanitizedErrorEvent(
+  driverId: string,
+  source: DriverPushTokenSource,
+  error: unknown,
+  knownTokens: readonly string[],
+): DriverPushSessionErrorEvent {
+  const event: DriverPushSessionErrorEvent = {
+    driverId,
+    source,
+    message: sanitizeDriverPushErrorMessage(error, knownTokens),
+  };
+  if (error && typeof error === "object") {
+    if (
+      "code" in error &&
+      typeof (error as { code: unknown }).code === "string"
+    ) {
+      const rawCode = (error as { code: string }).code;
+      if (rawCode.trim()) {
+        event.code = redactDriverPushSecrets(rawCode, knownTokens).trim();
+      }
+    }
+    if (
+      "statusCode" in error &&
+      typeof (error as { statusCode: unknown }).statusCode === "number" &&
+      Number.isFinite((error as { statusCode: number }).statusCode)
+    ) {
+      event.statusCode = (error as { statusCode: number }).statusCode;
+    } else if (
+      "status" in error &&
+      typeof (error as { status: unknown }).status === "number" &&
+      Number.isFinite((error as { status: number }).status)
+    ) {
+      event.statusCode = (error as { status: number }).status;
+    }
+  }
+  return event;
+}
+
+type ReportOutcome =
+  | { status: "reported" }
+  | { status: "already_reported" }
+  | { status: "report_failed"; message: string }
+  | { status: "superseded" };
+
+type PendingReport = {
+  token: string;
+  source: DriverPushTokenSource;
+  resolveList: Array<(outcome: ReportOutcome) => void>;
+  promise: Promise<ReportOutcome>;
+};
+
+type SessionState = {
+  id: number;
+  driverId: string;
+  sessionEpoch: number | string | undefined;
+  reportToken: DriverPushSessionBinding["reportToken"];
+  closed: boolean;
+  unsubscribe: (() => void) | null;
+  lastKnownToken: string | null;
+  lastReportedToken: string | null;
+  inFlightSync: Promise<DriverPushSessionSyncResult> | null;
+  inFlightReport: { token: string; promise: Promise<ReportOutcome> } | null;
+  pendingReport: PendingReport | null;
+};
+
+/** Coordinates a single DriverPushRegistration with the active login session so initial
+ * registration and subsequent refreshes report strictly to that session's callback. */
+export function createDriverPushSessionCoordinator(
+  input: DriverPushSessionCoordinatorInput,
+): DriverPushSessionCoordinator {
+  const { registration, onError } = input;
+  let disposed = false;
+  let sessionSequence = 0;
+  let activeSession: SessionState | null = null;
+
+  function isCurrentSession(state: SessionState): boolean {
+    return !disposed && !state.closed && activeSession === state;
+  }
+
+  function resolvePendingAsSuperseded(state: SessionState): void {
+    const pending = state.pendingReport;
+    if (!pending) return;
+    state.pendingReport = null;
+    for (const resolve of pending.resolveList) {
+      resolve({ status: "superseded" });
+    }
+  }
+
+  function closeSession(state: SessionState): void {
+    state.closed = true;
+    const off = state.unsubscribe;
+    state.unsubscribe = null;
+    off?.();
+    resolvePendingAsSuperseded(state);
+  }
+
+  function collectKnownTokens(state: SessionState, token: string): string[] {
+    const tokens: string[] = [token];
+    if (state.lastReportedToken) tokens.push(state.lastReportedToken);
+    if (state.lastKnownToken) tokens.push(state.lastKnownToken);
+    if (state.inFlightReport) tokens.push(state.inFlightReport.token);
+    if (state.pendingReport) tokens.push(state.pendingReport.token);
+    return tokens;
+  }
+
+  function runReport(
+    state: SessionState,
+    token: string,
+    source: DriverPushTokenSource,
+  ): Promise<ReportOutcome> {
+    const promise: Promise<ReportOutcome> = (async () => {
+      try {
+        await state.reportToken({
+          driverId: state.driverId,
+          token,
+          source,
+        });
+        if (!isCurrentSession(state)) {
+          return { status: "superseded" } as const;
+        }
+        state.lastReportedToken = token;
+        return { status: "reported" } as const;
+      } catch (error) {
+        if (!isCurrentSession(state)) {
+          return { status: "superseded" } as const;
+        }
+        const errorEvent = buildSanitizedErrorEvent(
+          state.driverId,
+          source,
+          error,
+          collectKnownTokens(state, token),
+        );
+        try {
+          onError?.(errorEvent);
+        } catch {
+          /* Observer failures must not alter reporting state or reject callers. */
+        }
+        return {
+          status: "report_failed",
+          message: errorEvent.message,
+        } as const;
+      }
+    })().finally(() => {
+      if (state.inFlightReport?.promise === promise) {
+        state.inFlightReport = null;
+      }
+      if (isCurrentSession(state) && state.pendingReport !== null) {
+        const next = state.pendingReport;
+        state.pendingReport = null;
+        if (state.lastReportedToken === next.token) {
+          for (const resolve of next.resolveList) {
+            resolve({ status: "already_reported" });
+          }
+        } else {
+          const nextPromise = runReport(state, next.token, next.source);
+          void nextPromise.then((outcome) => {
+            for (const resolve of next.resolveList) {
+              resolve(outcome);
+            }
+          });
+        }
+      } else if (state.pendingReport !== null) {
+        resolvePendingAsSuperseded(state);
+      }
+    });
+
+    state.inFlightReport = { token, promise };
+    return promise;
+  }
+
+  function enqueueReport(
+    state: SessionState,
+    token: string,
+    source: DriverPushTokenSource,
+  ): Promise<ReportOutcome> {
+    if (!isCurrentSession(state)) {
+      return Promise.resolve({ status: "superseded" });
+    }
+    state.lastKnownToken = token;
+    if (state.inFlightReport !== null) {
+      if (
+        state.inFlightReport.token === token &&
+        state.pendingReport === null
+      ) {
+        return state.inFlightReport.promise;
+      }
+      resolvePendingAsSuperseded(state);
+      let resolvePending!: (outcome: ReportOutcome) => void;
+      const promise = new Promise<ReportOutcome>((resolve) => {
+        resolvePending = resolve;
+      });
+      state.pendingReport = {
+        token,
+        source,
+        resolveList: [resolvePending],
+        promise,
+      };
+      return promise;
+    }
+    if (state.lastReportedToken === token) {
+      return Promise.resolve({ status: "already_reported" });
+    }
+    return runReport(state, token, source);
+  }
+
+  function ensureSessionListener(state: SessionState): void {
+    if (state.unsubscribe !== null || !isCurrentSession(state)) return;
+    state.unsubscribe = registration.onTokenChanged((refreshedToken) => {
+      if (!isCurrentSession(state)) return;
+      const normalized = refreshedToken.trim();
+      if (!normalized) return;
+      void enqueueReport(state, normalized, "refresh");
+    });
+  }
+
+  function runSessionSync(
+    state: SessionState,
+    unregisterPrevious: boolean,
+  ): Promise<DriverPushSessionSyncResult> {
+    const promise: Promise<DriverPushSessionSyncResult> = (async () => {
+      if (unregisterPrevious) {
+        await registration.unregister();
+        if (!isCurrentSession(state)) {
+          return { status: "superseded" } as const;
+        }
+      }
+      const regResult = await registration.register();
+      if (!isCurrentSession(state)) {
+        return { status: "superseded" } as const;
+      }
+      switch (regResult.status) {
+        case "unavailable":
+          return { status: "unavailable" } as const;
+        case "permission_denied":
+          return { status: "permission_denied" } as const;
+        case "registration_failed":
+          return { status: "registration_failed" } as const;
+        case "registered": {
+          const token = regResult.token.trim();
+          if (!token) {
+            return { status: "registration_failed" } as const;
+          }
+          ensureSessionListener(state);
+          return await enqueueReport(state, token, "register");
+        }
+      }
+    })().finally(() => {
+      if (state.inFlightSync === promise) {
+        state.inFlightSync = null;
+      }
+    });
+
+    state.inFlightSync = promise;
+    return promise;
+  }
+
+  return {
+    async syncSession(session) {
+      if (disposed) {
+        return { status: "disposed" };
+      }
+      const driverId = session ? session.driverId.trim() : "";
+      if (!session || !driverId) {
+        if (activeSession === null) {
+          return { status: "signed_out" };
+        }
+        const outgoing = activeSession;
+        activeSession = null;
+        closeSession(outgoing);
+        await registration.unregister();
+        return { status: "signed_out" };
+      }
+
+      if (
+        activeSession !== null &&
+        activeSession.driverId === driverId &&
+        activeSession.sessionEpoch === session.sessionEpoch
+      ) {
+        const current = activeSession;
+        current.reportToken = session.reportToken;
+        if (registration.status === "unavailable") {
+          return { status: "unavailable" };
+        }
+        if (current.inFlightSync !== null) {
+          return current.inFlightSync;
+        }
+        if (current.inFlightReport !== null) {
+          const outcome = await current.inFlightReport.promise;
+          return isCurrentSession(current) ? outcome : { status: "superseded" };
+        }
+        if (
+          current.unsubscribe !== null &&
+          current.lastReportedToken !== null &&
+          current.lastKnownToken === current.lastReportedToken
+        ) {
+          return { status: "already_reported" };
+        }
+        return runSessionSync(current, false);
+      }
+
+      if (registration.status === "unavailable") {
+        if (activeSession !== null) {
+          const outgoing = activeSession;
+          activeSession = null;
+          closeSession(outgoing);
+        }
+        return { status: "unavailable" };
+      }
+
+      const hadActiveSession = activeSession !== null;
+      if (activeSession !== null) {
+        closeSession(activeSession);
+      }
+      const nextState: SessionState = {
+        id: ++sessionSequence,
+        driverId,
+        sessionEpoch: session.sessionEpoch,
+        reportToken: session.reportToken,
+        closed: false,
+        unsubscribe: null,
+        lastKnownToken: null,
+        lastReportedToken: null,
+        inFlightSync: null,
+        inFlightReport: null,
+        pendingReport: null,
+      };
+      activeSession = nextState;
+      return runSessionSync(nextState, hadActiveSession);
+    },
+    async dispose(options) {
+      if (disposed && !options?.unregister) {
+        return;
+      }
+      disposed = true;
+      if (activeSession !== null) {
+        const outgoing = activeSession;
+        activeSession = null;
+        closeSession(outgoing);
+      }
+      if (options?.unregister === true) {
+        await registration.unregister();
+      }
+    },
+  };
+}
