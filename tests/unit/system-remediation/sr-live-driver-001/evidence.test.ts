@@ -6525,7 +6525,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   historyCase(({ actionReceipt }) =>
                     JSON.stringify(
                       write(actionReceipt, {
-                        complianceGates: [{ state: "cleared" }],
+                        complianceGates: [{ state: "clear" }],
                       }),
                     ),
                   ),
