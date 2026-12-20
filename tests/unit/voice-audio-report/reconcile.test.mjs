@@ -239,6 +239,18 @@ function blockedRecord({ stage = "SIP_SIGNALING", reason = "missing_runner" }) {
   };
 }
 
+function observedUsage(runKey, billedUsdMicros) {
+  return {
+    providerSessions: 1,
+    inputAudioMs: 60,
+    outputAudioMs: 60,
+    inputTokens: 10,
+    outputTokens: 8,
+    billedUsdMicros,
+    trace: trace(`${runKey}-usage`),
+  };
+}
+
 // Builds a valid `pass` evidence record on the deterministic media path,
 // which skips the live booking/dispatch/assessment obligations entirely but
 // still exercises the full SIP/RTP/worker/provider transport contract. Per
@@ -426,15 +438,7 @@ function passRecord({ runKey }) {
       orphanedRecordings: 0,
       trace: trace(`${runKey}-cleanup`),
     },
-    usage: {
-      providerSessions: 1,
-      inputAudioMs: 60,
-      outputAudioMs: 60,
-      inputTokens: 10,
-      outputTokens: 8,
-      billedUsdMicros: 0,
-      trace: trace(`${runKey}-usage`),
-    },
+    usage: observedUsage(runKey, 0),
   };
   observed.provider.events[1].inputDeliveryEvidence = artifact(
     manifestBytes(
@@ -760,47 +764,52 @@ test("retains a first timeout and a later media-only run for the same candidate/
   assert.equal(result.scopeReports[0].counts.not_run, 3);
 });
 
+function appendCase({ bundle, pins }, caseId, record, runKey) {
+  const { bundle: other } = buildBundle({
+    scope: bundle.run.scope,
+    caseId,
+    record,
+    runKey,
+  });
+  bundle.plan.cases.push(other.plan.cases[0]);
+  bundle.run.cases.push(other.run.cases[0]);
+  bundle.cases.push(other.cases[0]);
+  pins.planSha256 = manifestSha256(bundle.plan);
+  bundle.run.planSha256 = pins.planSha256;
+}
+
 function costAttempt({
   runKey,
   amounts,
+  caseIds = ["VA-L03", "VA-B04"],
   candidateSha = CANDIDATE_A,
   profile = PROFILE_LIVE,
   scopeSeed,
   attemptedAt = "2026-12-14T00:00:00.000Z",
   stage = "PROVIDER_AUDIO",
 }) {
-  const scope = buildScope({
+  const records = amounts.map((amount, index) => {
+    const caseId = caseIds[index];
+    const key = `${runKey}-${caseId}`;
+    const record = failRecord({ runKey: key, stage });
+    if (amount !== null) {
+      record.execution.observed.usage = observedUsage(key, amount);
+    }
+    return { caseId, record };
+  });
+  const input = attempt({
+    ...records[0],
+    runKey,
     candidateSha,
     profile,
     evidenceClass: LIVE,
     scopeSeed,
+    attemptedAt,
   });
-  const parts = amounts.map((amount, index) => {
-    const caseId = ["VA-L03", "VA-B04"][index];
-    const key = `${runKey}-${caseId}`;
-    const record = failRecord({ runKey: key, stage });
-    if (amount !== null) {
-      record.execution.observed.usage = {
-        providerSessions: 1,
-        inputAudioMs: 60,
-        outputAudioMs: 60,
-        inputTokens: 10,
-        outputTokens: 8,
-        billedUsdMicros: amount,
-        trace: trace(`${key}-usage`),
-      };
-    }
-    return buildBundle({ scope, caseId, runKey, record });
-  });
-  const [{ bundle, pins }, ...others] = parts;
-  for (const { bundle: other } of others) {
-    bundle.plan.cases.push(other.plan.cases[0]);
-    bundle.run.cases.push(other.run.cases[0]);
-    bundle.cases.push(other.cases[0]);
+  for (const { caseId, record } of records.slice(1)) {
+    appendCase(input, caseId, record, runKey);
   }
-  pins.planSha256 = manifestSha256(bundle.plan);
-  bundle.run.planSha256 = pins.planSha256;
-  return { candidateSha, profile, attemptedAt, bundle, pins };
+  return input;
 }
 
 test("the formal report lists a shared run cost once for two cases", () => {
@@ -825,6 +834,225 @@ test("the formal report lists a shared run cost once for two cases", () => {
       budgetVerified: true,
     },
   ]);
+});
+
+test("run costs distinguish a verified zero, missing usage, a subtotal and the exact ceiling", () => {
+  const zero = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_MEDIA,
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "zero",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: passRecord({ runKey: "zero" }),
+  });
+  const missing = costAttempt({ runKey: "missing", amounts: [null, null] });
+  const partial = costAttempt({
+    runKey: "partial",
+    amounts: [31, null],
+    attemptedAt: "2026-12-14T00:01:00.000Z",
+  });
+  const live = {
+    runKey: "limit",
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    caseId: "VA-L03",
+  };
+  const record = livePassRecord(live);
+  record.execution.observed.usage.billedUsdMicros = 200;
+  const limit = attempt({
+    ...live,
+    record,
+    evidenceClass: LIVE,
+    attemptedAt: "2026-12-14T00:02:00.000Z",
+  });
+  const result = reconcileMilestoneEvidence(loadCaseMap(), [
+    zero,
+    missing,
+    partial,
+    limit,
+  ]);
+  assert.deepEqual(result.rejected, []);
+  assert.equal(result.scopeReports.length, 2);
+  for (const [
+    input,
+    billedUsdMicros,
+    costCeilingUsdMicros,
+    casesWithUnverifiedUsage,
+    budgetVerified,
+  ] of [
+    [zero, 0, 0, 0, true],
+    [missing, 0, 200, 2, false],
+    [partial, 31, 200, 1, false],
+    [limit, 200, 200, 0, true],
+  ]) {
+    const scope = result.scopeReports.find(
+      (s) => s.scopeSha256 === input.pins.scopeSha256,
+    );
+    const { runIdHash } = input.bundle.run;
+    assert.deepEqual(
+      scope.runCosts.find((c) => c.runIdHash === runIdHash),
+      {
+        runIdHash,
+        attemptedAt: input.attemptedAt,
+        billedUsdMicros,
+        costCeilingUsdMicros,
+        casesWithUnverifiedUsage,
+        budgetExceeded: false,
+        budgetVerified,
+      },
+    );
+  }
+});
+
+test("over-budget runs retain COST_BUDGET failure or blocker evidence", () => {
+  const failed = costAttempt({
+    runKey: "over",
+    amounts: [201],
+    stage: "COST_BUDGET",
+  });
+  const blocked = costAttempt({
+    runKey: "stopped",
+    amounts: [210],
+    attemptedAt: "2026-12-14T00:01:00.000Z",
+  });
+  appendCase(
+    blocked,
+    "VA-B04",
+    blockedRecord({
+      stage: "COST_BUDGET",
+      reason: "budget_exhausted",
+    }),
+    "stopped",
+  );
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [failed, blocked]);
+  assert.deepEqual(report.rejected, []);
+  const [scope] = report.scopeReports;
+  assert.deepEqual(
+    scope.runCosts,
+    [failed, blocked].map((input, i) => ({
+      runIdHash: input.bundle.run.runIdHash,
+      attemptedAt: input.attemptedAt,
+      billedUsdMicros: [201, 210][i],
+      costCeilingUsdMicros: 200,
+      casesWithUnverifiedUsage: 0,
+      budgetExceeded: true,
+      budgetVerified: false,
+    })),
+  );
+  const [failure] = report.cases.find((c) => c.caseId === "VA-L03").attempts;
+  const [blocker] = report.cases.find((c) => c.caseId === "VA-B04").attempts;
+  assert.equal(failure.formalStatus, "failed");
+  assert.equal(failure.firstFailedStage, "COST_BUDGET");
+  assert.equal(blocker.formalStatus, "blocked");
+  assert.equal(blocker.blockerStage, "COST_BUDGET");
+  assert.equal(blocker.blockerReason, "budget_exhausted");
+});
+
+test("run costs stay chronological within each exact candidate, profile and pinned scope", () => {
+  const later = costAttempt({
+    runKey: "later",
+    amounts: [20],
+    attemptedAt: "2026-12-14T00:01:00.000Z",
+  });
+  const earlier = costAttempt({
+    runKey: "earlier",
+    amounts: [10],
+    caseIds: ["VA-B04"],
+  });
+  const candidate = costAttempt({
+    runKey: "candidate",
+    amounts: [30],
+    candidateSha: CANDIDATE_B,
+  });
+  const profile = costAttempt({
+    runKey: "profile",
+    amounts: [40],
+    profile: "other-live-profile",
+  });
+  const pinned = costAttempt({
+    runKey: "pinned",
+    amounts: [50],
+    scopeSeed: "other",
+  });
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [
+    later,
+    candidate,
+    profile,
+    pinned,
+    earlier,
+  ]);
+  assert.deepEqual(report.rejected, []);
+  assert.equal(report.scopeReports.length, 4);
+  for (const [runs, amounts] of [
+    [
+      [earlier, later],
+      [10, 20],
+    ],
+    [[candidate], [30]],
+    [[profile], [40]],
+    [[pinned], [50]],
+  ]) {
+    const [input] = runs;
+    const scope = report.scopeReports.find(
+      (s) => s.scopeSha256 === input.pins.scopeSha256,
+    );
+    assert.equal(scope.denominator, 86);
+    assert.equal(scope.candidateSha, input.candidateSha);
+    assert.equal(scope.profile, input.profile);
+    assert.deepEqual(
+      scope.runCosts.map((cost) => cost.runIdHash),
+      runs.map((run) => run.bundle.run.runIdHash),
+    );
+    assert.deepEqual(
+      scope.runCosts.map((cost) => cost.billedUsdMicros),
+      amounts,
+    );
+  }
+});
+
+test("rejected runs leave costs and case histories unchanged even after a late case rejection", () => {
+  const first = costAttempt({
+    runKey: "first",
+    amounts: [13],
+    caseIds: ["VA-B04"],
+  });
+  const duplicate = costAttempt({
+    runKey: "first",
+    amounts: [99],
+    candidateSha: CANDIDATE_B,
+  });
+  const over = costAttempt({ runKey: "over", amounts: [201] });
+  // L03 would be accepted, but B04 already has a run at this time.
+  const conflict = costAttempt({ runKey: "retry", amounts: [91, 12] });
+  const corrected = costAttempt({ runKey: "retry", amounts: [8] });
+  corrected.costReview = { billedUsdMicros: 999, receipt: "private-receipt" };
+  const map = loadCaseMap();
+  const { rejected, ...actual } = reconcileMilestoneEvidence(map, [
+    first,
+    duplicate,
+    over,
+    conflict,
+    corrected,
+  ]);
+  assert.deepEqual(
+    rejected.map(({ index, code }) => [index, code]),
+    [
+      [1, "duplicate_run"],
+      [2, "cost_ceiling_exceeded"],
+      [3, "duplicate_or_out_of_order_attempt"],
+    ],
+  );
+  const expected = reconcileMilestoneEvidence(map, [first, corrected]);
+  assert.deepEqual({ ...actual, rejected: [] }, expected);
+  assert.deepEqual(
+    actual.scopeReports[0].runCosts.map((cost) => cost.billedUsdMicros),
+    [13, 8],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(actual),
+    /private-receipt|voice-evidence:\/\//,
+  );
 });
 
 test("the formal report preserves source semantic reviews independently of artifact verification", async () => {
@@ -1190,19 +1418,14 @@ test("a shared run never lends correlation to other cases or unexecuted records"
       withCorrelation: true,
     }),
   });
-  const { bundle, pins } = input;
+  const { bundle } = input;
   for (const [caseId, record] of [
     ["VA-B04", failRecord({ runKey: "partial", stage: "SIP_SIGNALING" })],
     ["VA-S03", blockedRecord({})],
     ["VA-A01", { version: VERSION, status: "not_run" }],
   ]) {
-    const other = attempt({ ...options, caseId, record }).bundle;
-    bundle.plan.cases.push(other.plan.cases[0]);
-    bundle.run.cases.push(other.run.cases[0]);
-    bundle.cases.push(other.cases[0]);
+    appendCase(input, caseId, record, runKey);
   }
-  pins.planSha256 = manifestSha256(bundle.plan);
-  bundle.run.planSha256 = pins.planSha256;
   input.correlation = { callIdHash: "untrusted-call" };
   input.transcript = "private transcript";
   const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
