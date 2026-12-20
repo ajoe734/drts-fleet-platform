@@ -2594,9 +2594,7 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           "ops_detail" in sample ? sample.ops_detail : sample.row.ops_detail;
         const { readback, observedAt } = sample;
         const receipt = readback.actionReceipt;
-        const checkLayers = (
-          layers: Parameters<typeof checkOpsReadback>[4],
-        ) =>
+        const checkLayers = (layers: Parameters<typeof checkOpsReadback>[4]) =>
           checkOpsReadback(
             ops_detail,
             readback,
@@ -2660,7 +2658,11 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           { requestId: receipt.requestId, statusCode: 500 },
           { request_id: receipt.requestId, status_code: 403 },
           { request_id: receipt.requestId, error: explicitError },
-          { requestId: receipt.requestId, status_code: 200, envelopeError: true },
+          {
+            requestId: receipt.requestId,
+            status_code: 200,
+            envelopeError: true,
+          },
         ]) {
           expect(
             checkLayers([

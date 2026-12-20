@@ -7,6 +7,8 @@ import {
   checkOpsDetail,
   checkOpsReadback,
   conflictsWithOpsCapture,
+  hasApiEnvelopeError,
+  hasErrorHttpStatusCode,
   isPlatformPresenceResult,
   matchesOpsRequest,
   type OpsDetail,
@@ -4462,49 +4464,6 @@ interface ParsedStructuredObservation {
   metaTimestampRaw: unknown;
 }
 
-function hasErrorHttpStatusCode(obj: Record<string, unknown>): boolean {
-  for (const statusKey of [
-    "status_code",
-    "statusCode",
-    "http_status",
-    "httpStatus",
-    "http_status_code",
-    "httpStatusCode",
-  ] as const) {
-    if (!(statusKey in obj) || obj[statusKey] === undefined) {
-      continue;
-    }
-    const raw = obj[statusKey];
-    if (raw === null) {
-      continue;
-    }
-    if (typeof raw === "number") {
-      if (
-        !Number.isFinite(raw) ||
-        !Number.isInteger(raw) ||
-        raw < 200 ||
-        raw >= 300
-      ) {
-        return true;
-      }
-      continue;
-    }
-    if (typeof raw === "string") {
-      const trimmed = raw.trim();
-      if (/^\d+$/.test(trimmed)) {
-        const parsed = Number.parseInt(trimmed, 10);
-        if (parsed < 200 || parsed >= 300) {
-          return true;
-        }
-        continue;
-      }
-      return true;
-    }
-    return true;
-  }
-  return false;
-}
-
 function unwrapStructuredApiEnvelope(
   root: unknown,
 ): ParsedStructuredObservation {
@@ -5124,6 +5083,8 @@ function collectOpsLayers(
     presenceSummary?: Record<string, unknown>;
     taskSummary?: Record<string, unknown>;
     enclosingCaptureConflict?: boolean;
+    envelopeError?: boolean;
+    envelopeErrorScopedToMeta?: boolean;
     observedAtUs: bigint | null;
   }> = [{ value: root, parent: null, container: "other", observedAtUs: null }];
   while (pending.length) {
@@ -5148,7 +5109,18 @@ function collectOpsLayers(
     const obj = value as Record<string, unknown>;
     const isOpsDetailGroup =
       container === "ops_detail" || ("screen" in obj && "instruction" in obj);
-    const meta = isRecord(obj.meta) ? obj.meta : "data" in obj ? {} : parent;
+    const ownMeta = isRecord(obj.meta) ? obj.meta : null;
+    const meta = ownMeta ?? ("data" in obj ? {} : parent);
+    const ownMetaHasRequest =
+      ownMeta !== null && ("requestId" in ownMeta || "request_id" in ownMeta);
+    const inheritedEnvelopeError =
+      current.envelopeError === true &&
+      !(ownMetaHasRequest && current.envelopeErrorScopedToMeta);
+    const ownEnvelopeError = hasApiEnvelopeError(obj, ownMeta);
+    const envelopeError = inheritedEnvelopeError || ownEnvelopeError;
+    const envelopeErrorScopedToMeta = ownEnvelopeError
+      ? ownMetaHasRequest
+      : Boolean(inheritedEnvelopeError && current.envelopeErrorScopedToMeta);
     // Keep conflicting wrapper fields on this path only. A sibling may be
     // a different request, while a nested receipt cannot shed its provenance.
     const enclosingCaptureConflict =
@@ -5191,6 +5163,7 @@ function collectOpsLayers(
       "can_receive_orders" in obj ||
       "opsInstructions" in obj ||
       "ops_instructions" in obj ||
+      (envelopeError && ("requestId" in obj || "request_id" in obj)) ||
       (meta &&
         ("requestId" in meta ||
           "request_id" in meta ||
@@ -5202,6 +5175,7 @@ function collectOpsLayers(
         meta,
         source,
         enclosingCaptureConflict,
+        ...(envelopeError && { envelopeError }),
         ...(current.opsDetail && { opsDetail: current.opsDetail }),
         ...(current.presenceSummary && {
           presenceSummary: current.presenceSummary,
@@ -5259,6 +5233,9 @@ function collectOpsLayers(
           // Only direct task views can explain an instruction on this list.
           ...((key === "items" || key === "tasks") && { taskSummary: obj }),
           enclosingCaptureConflict,
+          envelopeError: key === "server_readback" ? false : envelopeError,
+          envelopeErrorScopedToMeta:
+            key === "server_readback" ? false : envelopeErrorScopedToMeta,
           observedAtUs,
         });
       }

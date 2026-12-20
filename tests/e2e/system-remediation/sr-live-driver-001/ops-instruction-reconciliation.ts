@@ -281,6 +281,7 @@ export interface OpsResponseLayer {
   presenceSummary?: Json;
   taskSummary?: Json;
   enclosingCaptureConflict?: boolean;
+  envelopeError?: boolean;
   obj: Json;
   meta: Json | null;
   container?:
@@ -291,6 +292,72 @@ export interface OpsResponseLayer {
     | "ops_detail"
     | "other";
   observedAtUs?: bigint | null;
+}
+
+const ERROR_HTTP_STATUS_KEYS = [
+  "status_code",
+  "statusCode",
+  "http_status",
+  "httpStatus",
+  "http_status_code",
+  "httpStatusCode",
+] as const;
+
+export function hasErrorHttpStatusCode(obj: Record<string, unknown>): boolean {
+  for (const statusKey of ERROR_HTTP_STATUS_KEYS) {
+    if (!(statusKey in obj) || obj[statusKey] === undefined) {
+      continue;
+    }
+    const raw = obj[statusKey];
+    if (raw === null) {
+      continue;
+    }
+    if (typeof raw === "number") {
+      if (
+        !Number.isFinite(raw) ||
+        !Number.isInteger(raw) ||
+        raw < 200 ||
+        raw >= 300
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const parsed = Number.parseInt(trimmed, 10);
+        if (parsed < 200 || parsed >= 300) {
+          return true;
+        }
+        continue;
+      }
+      return true;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function hasExplicitApiError(obj: Record<string, unknown>): boolean {
+  return (
+    "error" in obj &&
+    obj.error !== null &&
+    obj.error !== undefined &&
+    obj.error !== false
+  );
+}
+
+export function hasApiEnvelopeError(
+  obj: Record<string, unknown>,
+  meta?: Record<string, unknown> | null,
+): boolean {
+  return (
+    hasExplicitApiError(obj) ||
+    hasErrorHttpStatusCode(obj) ||
+    (meta != null &&
+      (hasExplicitApiError(meta) || hasErrorHttpStatusCode(meta)))
+  );
 }
 
 function aliases(obj: Json, key: string): unknown[] {
@@ -1615,6 +1682,13 @@ function checkRetainedResponse(
   const sameCapture = !source || matchesCapture(source, detail.screen);
   const expectedState =
     instruction.kind === "proof_required" ? "completed" : "offline";
+  const metaRequests = meta ? aliases(meta, "requestId") : [];
+  if (
+    metaRequests.includes(detail.screen.requestId) &&
+    metaRequests.some((request) => request !== detail.screen.requestId)
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
   let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
   const copies = aliases(obj, "actionReceipt");
   const hasAction = aliases(obj, "actionId").length > 0;
@@ -1711,6 +1785,15 @@ function checkRetainedResponse(
     ) {
       return "OPS_RECEIPT_MISMATCH";
     }
+  }
+  const hasEnvelopeError =
+    layer.envelopeError === true || hasApiEnvelopeError(obj, meta);
+  if (
+    hasEnvelopeError &&
+    (relatedWrite ||
+      aliases(obj, "requestId").includes(detail.screen.requestId))
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
   }
   const queried =
     meta && "timestamp" in meta ? parseUtc(meta.timestamp) : layer.observedAtUs;
