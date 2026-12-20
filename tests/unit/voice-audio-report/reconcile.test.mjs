@@ -1968,6 +1968,63 @@ for (const [index, field] of ["remediation", "retestOf"].entries()) {
   });
 }
 
+function originalFailureForScope({ caseId, failure, pass }, retestScope) {
+  failure.remediation[caseId].retestScope = retestScope;
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [failure, pass]);
+  assert.deepEqual(report.rejected, []);
+  const [original, later] = report.cases.find(
+    (item) => item.caseId === caseId,
+  ).attempts;
+  assert.equal(original.formalStatus, "failed");
+  assert.equal(later.formalStatus, "passed");
+  assert.equal(later.artifactsVerified, true);
+  assert.deepEqual(
+    [original.correlation, later.correlation],
+    [failure, pass].map((input) => input.bundle.cases[0].execution.correlation),
+  );
+  assert.deepEqual(
+    report.scopeReports.flatMap((scope) =>
+      scope.runCosts.map((cost) => cost.billedUsdMicros),
+    ),
+    [0, 37],
+  );
+  return original;
+}
+
+test("formal report treats inherited retestScope indices as missing", async () => {
+  const pair = await faultRetestPair();
+  const single = originalFailureForScope(pair, [pair.caseId]);
+  assert.equal(single.retestEvidence.length, 1);
+  assert.deepEqual(single.gaps, []);
+
+  const hole = originalFailureForScope(pair, new Array(1));
+  const inherited = Object.setPrototypeOf(new Array(1), [pair.caseId]);
+  const original = originalFailureForScope(pair, inherited);
+  assert.deepEqual(original.retestEvidence, []);
+  assert.equal(original.hasValidRemediation, false);
+  assert.equal(original.remediation, null);
+  assert.ok(original.gaps.includes("missing_retest_scope"));
+  assert.ok(original.gaps.includes("unverified_remediation_routing"));
+  assert.ok(original.gaps.includes("pending_remediation_verification"));
+  assert.deepEqual(original, hole);
+});
+
+test("formal report keeps every retestScope case even when the iterator omits one", async () => {
+  const pair = await faultRetestPair();
+  const required = [pair.caseId, "VA-B01"];
+  const partial = originalFailureForScope(pair, required);
+  const scope = [...required];
+  scope[Symbol.iterator] = function* () {
+    yield this[0];
+  };
+  const original = originalFailureForScope(pair, scope);
+  assert.deepEqual(original.retestEvidence, []);
+  assert.equal(original.hasValidRemediation, true);
+  assert.deepEqual(original.remediation.retestScope, required);
+  assert.deepEqual(original.gaps, ["pending_remediation_verification"]);
+  assert.deepEqual(original, partial);
+});
+
 test("formal report never clears a misrouted fix even when its tagged live retest passes", async () => {
   const { caseId, failure, pass } = await faultRetestPair();
   const cases = loadCaseMap();
@@ -4050,13 +4107,18 @@ test("a multi-case retestScope is cleared once every named case passes, genuinel
     b04RetestShared.pins.scopeSha256,
     "both retests must genuinely share the same pinned scope for this to be the positive case",
   );
-  const result = reconcileMilestoneEvidenceForTesting(CASE_MAP, [
+  const result = reconcileMilestoneEvidence(loadCaseMap(), [
     originalFailure,
     l03RetestShared,
     b04RetestShared,
   ]);
+  assert.deepEqual(result.rejected, []);
   const reconciledL03 = result.cases.find((entry) => entry.caseId === "VA-L03");
   assert.deepEqual(reconciledL03.attempts[0].gaps, []);
+  assert.deepEqual(
+    reconciledL03.attempts[0].retestEvidence[0].cases.map((c) => c.caseId),
+    ["VA-L03", "VA-B04"],
+  );
 });
 
 test("a tagged retest pass is never read as still fulfilling a remediation once a later, untagged attempt under the exact same candidate SHA/profile/case regresses to a fail", () => {
