@@ -5130,6 +5130,22 @@ function collectStructuredPayloadLayers(
   return containers;
 }
 
+function collectOpsLayers(root: unknown, detailKey: string) {
+  if (!isRecord(root)) return [];
+  return collectStructuredPayloadLayers(root, [
+    detailKey,
+    detailKey.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+    "orderSummary",
+    "order_summary",
+  ]).filter(({ obj, meta }) =>
+    "actionReceipt" in obj || "action_receipt" in obj ||
+    "orderDomain" in obj || "order_domain" in obj ||
+    "sourcePlatform" in obj || "source_platform" in obj ||
+    "platformCode" in obj || "platform_code" in obj ||
+    (meta && ("actionReceipt" in meta || "action_receipt" in meta)),
+  );
+}
+
 function extractPushTimestampValues(
   value: unknown,
   keys: readonly string[],
@@ -20330,6 +20346,7 @@ export function evaluateLiveDriverEvidence(
   }> = [];
   const referencedFilesToCheck: Array<{
     opsDetail: OpsDetail | null | undefined;
+    opsReadback?: { value: unknown; atUs: bigint | null };
     opsLayers: ReturnType<typeof collectStructuredPayloadLayers>;
     path: string;
     expectedSha256: string;
@@ -22016,15 +22033,13 @@ export function evaluateLiveDriverEvidence(
       if (evPath && evSha) {
         referencedFilesToCheck.push({
           opsDetail,
-          opsLayers: opsDetail
+          opsLayers: opsDetail || SAME_ORDER_SCENARIOS.has(scenarioName as LifecycleScenarioName)
             ? [
-                ...collectStructuredPayloadLayers(rec, [detailKey]),
+                ...collectOpsLayers(rec, detailKey),
                 ...[rec.observed_client, rec.observed_server_or_recipient]
                   .filter(isNonEmptyString)
                   .flatMap(extractValidStructuredObservationsFromString)
-                  .flatMap(({ root }) =>
-                    isRecord(root) ? collectStructuredPayloadLayers(root) : [],
-                  ),
+                  .flatMap(({ root }) => collectOpsLayers(root, detailKey)),
               ]
             : [],
           path: evPath,
@@ -23157,32 +23172,24 @@ export function evaluateLiveDriverEvidence(
                     ? srMetaTsUs
                     : srAtUs
                   : (srMetaTsUs ?? srAtUs);
-              let opsIssue: string | null = null;
+              if (ref.opsDetail || SAME_ORDER_SCENARIOS.has(ref.scenario)) {
+                ref.opsLayers.push(
+                  ...collectOpsLayers(parsedArtifact, ref.detailKey),
+                  ...collectOpsLayers(sr, ref.detailKey),
+                );
+              }
               if (
                 sr.opsAction !== undefined ||
                 (ref.opsDetail === null && sr.ops_action !== undefined)
               ) {
-                opsIssue = "UNEXPECTED_OPS_READBACK";
-              } else if (ref.opsDetail) {
-                opsIssue = checkOpsReadback(
-                  ref.opsDetail,
-                  sr.ops_action,
-                  effectiveSrCeilingUs,
-                  parseUtcTimestampUs,
-                  [
-                    ...ref.opsLayers,
-                    ...collectStructuredPayloadLayers(parsedArtifact, [ref.detailKey]),
-                    ...collectStructuredPayloadLayers(sr),
-                  ],
-                );
-              }
-              if (opsIssue) {
                 pushError(
-                  opsIssue,
+                  "UNEXPECTED_OPS_READBACK",
                   "background_offline_sos_evidence",
                   `${ref.fieldPath}.server_readback.ops_action`,
-                  "Server operations evidence does not corroborate the screen action and receipt.",
+                  "An operations readback requires a matching operations capture.",
                 );
+              } else if (ref.opsDetail) {
+                ref.opsReadback = { value: sr.ops_action, atUs: effectiveSrCeilingUs };
               }
               if (
                 srAtUs !== null &&
@@ -24581,6 +24588,32 @@ export function evaluateLiveDriverEvidence(
         "Referenced artifact files cannot be verified because evidenceRootDir was not supplied.",
       blocksLiveAcceptance: true,
     });
+  }
+
+  // Order scenarios share one task per platform. Wait for every attachment
+  // before reconciling the proof write, regardless of the scenario order.
+  for (const ref of referencedFilesToCheck) {
+    if (!ref.opsDetail || !ref.opsReadback) continue;
+    const layers = ref.opsDetail.instruction.value.kind === "proof_required"
+      ? referencedFilesToCheck
+          .filter((other) => other.platform === ref.platform && SAME_ORDER_SCENARIOS.has(other.scenario))
+          .flatMap((other) => other.opsLayers)
+      : ref.opsLayers;
+    const issue = checkOpsReadback(
+      ref.opsDetail,
+      ref.opsReadback.value,
+      ref.opsReadback.atUs,
+      parseUtcTimestampUs,
+      layers,
+    );
+    if (issue) {
+      pushError(
+        issue,
+        "background_offline_sos_evidence",
+        `${ref.fieldPath}.server_readback.ops_action`,
+        "Operations evidence does not corroborate the screen action and receipt.",
+      );
+    }
   }
 
   if (scenariosRaw) {

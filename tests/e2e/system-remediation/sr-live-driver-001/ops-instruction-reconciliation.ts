@@ -259,7 +259,24 @@ function aliases(obj: Json, key: string): unknown[] {
 function checkRetainedResponse(
   { obj, meta }: ResponseLayer,
   receipt: Json,
+  instruction: Instruction,
 ): string | null {
+  if (instruction.kind === "proof_required") {
+    // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
+    // null sourcePlatform. A forwarded mirror cannot execute complete.
+    if (
+      aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
+      [...aliases(obj, "sourcePlatform"), ...aliases(obj, "platformCode")].some(
+        (source) => source !== null && source !== "drts",
+      )
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+  } else if (
+    aliases(obj, "platformCode").some((code) => code !== instruction.platformCode)
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
   const copies = aliases(obj, "actionReceipt");
   // ApiSuccessEnvelope also permits the receipt on meta itself.
   if (meta) copies.push(...aliases(meta, "actionReceipt"));
@@ -330,7 +347,7 @@ export function checkOpsReadback(
   const receipt = readback.actionReceipt;
   // A retained API envelope must agree with its redacted receipt projection.
   for (const layer of responseLayers) {
-    const issue = checkRetainedResponse(layer, receipt);
+    const issue = checkRetainedResponse(layer, receipt, detail.instruction.value);
     if (issue) return issue;
   }
   const proof = screen.action === "complete";
