@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { buildUploadSummary, verifyUploadSummary } from "./upload-summary.mjs";
 import {
   LIVE,
   VERSION,
   artifactRef,
   digestBytes,
   fixtureSha256,
+  manifestBytes,
   manifestSha256,
 } from "../evidence/format.mjs";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
@@ -164,5 +166,190 @@ test("a verified digest and privacy scan alone do not bind the upload policy", a
   assert.equal(
     scanObjectForDeniedPatterns({ ...original, transcript: "private" }).ok,
     false,
+  );
+});
+
+function denied(result, reason, originalConclusion = "failure") {
+  assert.deepEqual(result, {
+    summaryVerified: false,
+    reason,
+    originalConclusion,
+    liveAuthorized: false,
+    livePasses: 0,
+  });
+}
+
+test("a verified failure summary keeps the full denominator and only public fields", async () => {
+  const { control, source, artifacts } = fixture();
+  const result = await buildUploadSummary(control, source, artifacts);
+  const { upload } = result;
+  assert.equal(result.summaryVerified, true);
+  assert.equal(result.originalConclusion, "failure");
+  assert.ok(Object.isFrozen(upload));
+  assert.deepEqual(upload, {
+    name: `voice-audio-${candidateSha}-42-1`,
+    retentionDays: 7,
+    json: manifestBytes({
+      evidenceVersion: VERSION,
+      candidateSha,
+      checkoutSha: candidateSha,
+      workflowRunId: "42",
+      workflowRunAttempt: "1",
+      retentionDays: 7,
+      originalConclusion: "failure",
+      runSha256: control.runSha256,
+      ...control.pins,
+      evidenceClass: LIVE,
+      verifiedArtifactCount: 4,
+      denominator: 3,
+      counts: { pass: 0, fail: 1, blocked: 1, not_run: 1 },
+      liveAuthorized: false,
+      livePasses: 0,
+    }).toString("utf8"),
+  });
+  const checked = await verifyUploadSummary(
+    control,
+    source,
+    artifacts,
+    structuredClone(upload),
+  );
+  assert.deepEqual(checked, result);
+  assert.notEqual(checked.upload, upload);
+});
+
+test("recheck rejects replay, extended fields, changed counts, duplicate keys and self-reported success", async () => {
+  const { control, source, artifacts } = fixture();
+  const { upload } = await buildUploadSummary(control, source, artifacts);
+  const summary = JSON.parse(upload.json);
+  for (const patch of [
+    { workflowRunAttempt: "2" },
+    { workflowRunId: "43" },
+    { candidateSha: "a".repeat(40) },
+    { checkoutSha: "a".repeat(40) },
+    { retentionDays: 8 },
+    { extra: "unapproved" },
+    { transcript: "private" },
+    { uri: "https://example.invalid/private" },
+    { originalConclusion: "success" },
+    { verifiedArtifactCount: 10 },
+    { livePasses: 1 },
+    { counts: { ...summary.counts, pass: 1 } },
+    { counts: { ...summary.counts, raw_audio: "private" } },
+  ]) {
+    const json = manifestBytes({ ...summary, ...patch }).toString();
+    denied(
+      await verifyUploadSummary(control, source, artifacts, {
+        ...upload,
+        json,
+      }),
+      "upload_mismatch",
+    );
+  }
+  for (const proposed of [
+    undefined,
+    { ...upload, name: upload.name + "-2" },
+    { ...upload, retentionDays: 1 },
+    { ...upload, extra: true },
+    { ...upload, raw_exception: "private" },
+    { ...upload, json: upload.json.replace("{", '{"livePasses":1,') },
+  ]) {
+    denied(
+      await verifyUploadSummary(control, source, artifacts, proposed),
+      "upload_mismatch",
+    );
+  }
+});
+
+test("retention is a controller integer in [1, 7]", async () => {
+  const { control, source, artifacts } = fixture();
+  for (const retentionDays of [1, 2, 3, 4, 5, 6, 7]) {
+    const { upload } = await buildUploadSummary(
+      { ...control, retentionDays },
+      source,
+      artifacts,
+    );
+    assert.equal(upload.retentionDays, retentionDays);
+    assert.equal(JSON.parse(upload.json).retentionDays, retentionDays);
+  }
+  for (const retentionDays of [
+    0,
+    -1,
+    8,
+    1.5,
+    7.1,
+    "7",
+    null,
+    true,
+    NaN,
+    Infinity,
+  ]) {
+    const result = await buildUploadSummary(
+      { ...control, retentionDays },
+      source,
+      artifacts,
+    );
+    assert.equal(result.summaryVerified, false);
+    assert.equal(result.reason, "invalid_control");
+    assert.ok(!Object.hasOwn(result, "upload"));
+  }
+  delete control.retentionDays;
+  denied(
+    await buildUploadSummary(control, source, artifacts),
+    "invalid_control",
+  );
+});
+
+test("both identities, actual checkout and bundle scope must match independent pins", async () => {
+  const { control, source, artifacts } = fixture();
+  const other = "c".repeat(40);
+  for (const patch of [
+    { candidateSha: other },
+    { checkoutSha: other },
+    { workflowRunId: "43" },
+    { workflowRunAttempt: "2" },
+    { workflowRunId: "042" },
+    { workflowRunAttempt: "0" },
+    { workflowRunAttempt: 1 },
+    { workflowRunId: "42/1" },
+    { workflowRunAttempt: "1\n" },
+    { candidateSha: candidateSha.slice(1) },
+  ]) {
+    denied(
+      await buildUploadSummary(control, { ...source, ...patch }, artifacts),
+      "source_mismatch",
+    );
+    const result = await buildUploadSummary(
+      { ...control, ...patch },
+      source,
+      artifacts,
+    );
+    assert.equal(result.summaryVerified, false);
+    assert.ok(!Object.hasOwn(result, "upload"));
+  }
+  for (const sha of [other, "0".repeat(40)]) {
+    const patch = { candidateSha: sha, checkoutSha: sha };
+    denied(
+      await buildUploadSummary(
+        { ...control, ...patch },
+        { ...source, ...patch },
+        artifacts,
+      ),
+      "source_mismatch",
+    );
+  }
+  for (const key of ["scopeSha256", "planSha256"]) {
+    const pins = { ...control.pins, [key]: hash("other") };
+    denied(
+      await buildUploadSummary({ ...control, pins }, source, artifacts),
+      "artifact_unverified",
+    );
+  }
+  denied(
+    await buildUploadSummary(
+      { ...control, runSha256: hash("another run") },
+      source,
+      artifacts,
+    ),
+    "artifact_unverified",
   );
 });
