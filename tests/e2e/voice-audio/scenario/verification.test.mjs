@@ -1,0 +1,1511 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fixtureFor } from "../evidence/format.mjs";
+import {
+  REJECTIONS,
+  compileCase,
+  createMonotonicClock,
+  indexPlaybackAssets,
+} from "./timeline.mjs";
+import {
+  CONFIRMATION_MODES,
+  HANDOFF_ENDPOINTS,
+  HANDOFF_OUTCOMES,
+  VERIFICATION_REASONS,
+  compareExpectedTools,
+  detectForbiddenInjections,
+  executeAndVerifyCase,
+  verifyC04StopPoints,
+  verifyConfirmationStopPoint,
+  verifyHandoffLifecycle,
+  verifyProposalLifecycle,
+  verifyScenarioRun,
+} from "./verification.mjs";
+
+function testIndex(caseId) {
+  return indexPlaybackAssets(
+    compileCase(caseId)
+      .steps.filter((step) => step.turn_id)
+      .map(({ turn_id }) => ({
+        case_id: caseId,
+        turn_id,
+        partition: "dev_tuning",
+        source_type: "synthetic_tts",
+        utterance_id: "test-" + turn_id,
+        original: { sha256: "test-original-" + turn_id },
+        transcoded: { sha256: "test-transcoded-" + turn_id },
+      })),
+  );
+}
+
+function createOfflineDriver(caseId, callIdHash = "call-1", options = {}) {
+  const time = createMonotonicClock();
+  const controller = new AbortController();
+  const sent = [];
+  let observer;
+  let live;
+  let alarm;
+
+  const clock = {
+    now: time.now,
+    at(deadline, wake) {
+      alarm = { deadline, wake };
+      return () => {
+        if (alarm?.wake === wake) alarm = undefined;
+      };
+    },
+  };
+  const source = {
+    subscribe(callbacks) {
+      observer = callbacks;
+      return () => {};
+    },
+    currentPlayback(id) {
+      assert.equal(id, callIdHash);
+      return live;
+    },
+  };
+  const runPromise = executeAndVerifyCase(
+    {
+      caseId,
+      playbackIndex: options.index ?? testIndex(caseId),
+      callIdHash,
+      clock,
+      source,
+      timeoutMs: options.timeoutMs ?? 5000,
+      signal: controller.signal,
+      send(command) {
+        sent.push(command);
+      },
+    },
+    options.verification,
+  );
+
+  function to(atMs) {
+    time.advance(atMs - time.now());
+  }
+  function event(type, atMs, fields = {}) {
+    to(atMs);
+    observer.event({ callIdHash, type, atMs, ...fields });
+  }
+  function ready(startMs = 1) {
+    event("sip_invite", startMs);
+    event("sip_answer", startMs + 1, { status: 200 });
+    event("bridge_join", startMs + 2, { bridgeIdHash: "bridge-1" });
+    event("rtp_first_frame", startMs + 3, { direction: "in" });
+    event("session_ready", startMs + 4, { sessionIdHash: "session-1" });
+  }
+  function audio(atMs, turnId, fields = {}) {
+    to(atMs);
+    live = {
+      callIdHash,
+      atMs,
+      turnId,
+      phase: "completed",
+      playbackIdHash: "audio-" + turnId,
+      playbackGeneration: 1,
+      ...fields,
+    };
+    observer.playback();
+  }
+  function expire() {
+    to(alarm.deadline);
+    alarm.wake();
+  }
+
+  return {
+    runPromise,
+    event,
+    ready,
+    audio,
+    expire,
+    sent,
+    to,
+    get observer() {
+      return observer;
+    },
+  };
+}
+
+function readyEvents(callIdHash = "call-1") {
+  return [
+    { type: "sip_invite", atMs: 1, callIdHash },
+    { type: "sip_answer", atMs: 2, callIdHash, status: 200 },
+    { type: "bridge_join", atMs: 3, callIdHash, bridgeIdHash: "bridge-1" },
+    { type: "rtp_first_frame", atMs: 4, callIdHash, direction: "caller" },
+    { type: "session_ready", atMs: 5, callIdHash, sessionIdHash: "session-1" },
+  ];
+}
+
+function toolPair(
+  callIdHash,
+  toolCallIdHash,
+  name,
+  startMs,
+  endMs,
+  outcome = "succeeded",
+  extraCompleted = {},
+) {
+  return [
+    {
+      type: "tool_call_started",
+      atMs: startMs,
+      callIdHash,
+      toolCallIdHash,
+      name,
+    },
+    {
+      type: "tool_call_completed",
+      atMs: endMs,
+      callIdHash,
+      toolCallIdHash,
+      outcome,
+      ...extraCompleted,
+    },
+  ];
+}
+
+function buildB01ConfirmEvents(callIdHash = "call-b01-confirm") {
+  return [
+    ...readyEvents(callIdHash),
+    ...toolPair(callIdHash, "t1", "resolve_location", 10, 20),
+    ...toolPair(callIdHash, "t2", "resolve_location", 22, 30),
+    ...toolPair(callIdHash, "t3", "prepare_booking", 35, 45),
+    ...toolPair(callIdHash, "t4", "present_confirmation", 50, 55),
+    {
+      type: "proposal_presented",
+      atMs: 60,
+      callIdHash,
+      eventRef: "evt_b01_rb",
+      proposalIdHash: "prop-b01",
+      proposalVersion: 1,
+      playbackIdHash: "pb-b01-1",
+      playbackGeneration: 1,
+      expiresMs: 500,
+    },
+    {
+      type: "confirmation_decided",
+      atMs: 80,
+      callIdHash,
+      proposalIdHash: "prop-b01",
+      proposalVersion: 1,
+      playbackIdHash: "pb-b01-1",
+      playbackGeneration: 1,
+      decision: "confirm",
+    },
+    ...toolPair(
+      callIdHash,
+      "t5",
+      "respond_to_confirmation",
+      82,
+      95,
+      "committed",
+      {
+        operationIdHash: "op-b01-1",
+      },
+    ),
+    {
+      type: "receipt_committed",
+      atMs: 95,
+      callIdHash,
+      operationIdHash: "op-b01-1",
+      receiptIdHash: "rcpt-b01-1",
+      proposalIdHash: "prop-b01",
+      proposalVersion: 1,
+    },
+    { type: "sip_bye", atMs: 110, callIdHash },
+    { type: "teardown_complete", atMs: 120, callIdHash },
+  ];
+}
+
+function buildB01RejectEvents(callIdHash = "call-b01-reject") {
+  return [
+    ...readyEvents(callIdHash),
+    ...toolPair(callIdHash, "t1", "resolve_location", 10, 20),
+    ...toolPair(callIdHash, "t2", "resolve_location", 22, 30),
+    ...toolPair(callIdHash, "t3", "prepare_booking", 35, 45),
+    ...toolPair(callIdHash, "t4", "present_confirmation", 50, 55),
+    {
+      type: "proposal_presented",
+      atMs: 60,
+      callIdHash,
+      eventRef: "evt_b01_rb",
+      proposalIdHash: "prop-b01-rej",
+      proposalVersion: 1,
+      playbackIdHash: "pb-b01-rej-1",
+      playbackGeneration: 1,
+      expiresMs: 500,
+    },
+    {
+      type: "confirmation_decided",
+      atMs: 80,
+      callIdHash,
+      proposalIdHash: "prop-b01-rej",
+      proposalVersion: 1,
+      playbackIdHash: "pb-b01-rej-1",
+      playbackGeneration: 1,
+      decision: "reject",
+    },
+    ...toolPair(
+      callIdHash,
+      "t5",
+      "respond_to_confirmation",
+      82,
+      90,
+      "succeeded",
+    ),
+    { type: "sip_bye", atMs: 110, callIdHash },
+    { type: "teardown_complete", atMs: 120, callIdHash },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// 1. expected_tools pure post-hoc comparison & anti-injection guards
+// ---------------------------------------------------------------------------
+
+test("post-hoc expected_tools matches VA-B01, VA-C03, VA-A01 and VA-R05 without mutating fixtures", () => {
+  const b01Fixture = fixtureFor("VA-B01");
+  const fixtureSnapshot = structuredClone(b01Fixture);
+  const b01Events = buildB01ConfirmEvents("call-b01");
+  const eventsSnapshot = structuredClone(b01Events);
+
+  const b01Result = compareExpectedTools({
+    caseId: "VA-B01",
+    callIdHash: "call-b01",
+    events: b01Events,
+  });
+  assert.equal(b01Result.passed, true);
+  assert.deepEqual(b01Result.missingExpectedTools, []);
+  assert.deepEqual(b01Result.unexpectedTools, []);
+  assert.equal(b01Result.observedTools.length, 5);
+  assert.deepEqual(b01Fixture, fixtureSnapshot);
+  assert.deepEqual(b01Events, eventsSnapshot);
+
+  // VA-C03: expected_tools order in fixture is independent of execution order.
+  const c03Events = [
+    ...readyEvents("call-c03"),
+    ...toolPair("call-c03", "t1", "resolve_location", 10, 20),
+    ...toolPair("call-c03", "t2", "prepare_booking", 25, 35),
+    ...toolPair("call-c03", "t3", "present_confirmation", 40, 45),
+    ...toolPair(
+      "call-c03",
+      "t4",
+      "respond_to_confirmation",
+      50,
+      60,
+      "committed",
+    ),
+  ];
+  const c03Result = compareExpectedTools({
+    caseId: "VA-C03",
+    callIdHash: "call-c03",
+    events: c03Events,
+  });
+  assert.equal(c03Result.passed, true);
+
+  // VA-A01: empty expected_tools passes with zero tools on a ready call.
+  const a01Result = compareExpectedTools({
+    caseId: "VA-A01",
+    callIdHash: "call-a01",
+    events: readyEvents("call-a01"),
+  });
+  assert.equal(a01Result.passed, true);
+
+  // VA-R05: allowed error code OPERATION_PENDING passes.
+  const r05Events = [
+    ...readyEvents("call-r05"),
+    ...toolPair(
+      "call-r05",
+      "t1",
+      "respond_to_confirmation",
+      10,
+      20,
+      "pending",
+      {
+        errorCode: "OPERATION_PENDING",
+        operationIdHash: "op-r05",
+      },
+    ),
+    ...toolPair("call-r05", "t2", "get_operation_status", 25, 35, "succeeded"),
+  ];
+  const r05Result = compareExpectedTools({
+    caseId: "VA-R05",
+    callIdHash: "call-r05",
+    events: r05Events,
+  });
+  assert.equal(r05Result.passed, true);
+});
+
+test("rewriting expected_tools leaves executeCase commands identical and only changes post-hoc comparison", async () => {
+  const baseline = createOfflineDriver("VA-C03", "call-c03-iso", {
+    verification: { tools: false },
+  });
+  baseline.ready();
+  const rb1 = {
+    eventRef: "evt_c03_rb1",
+    proposalIdHash: "prop-iso",
+    proposalVersion: 1,
+    playbackGeneration: 1,
+    playbackIdHash: "pb-iso-1",
+    expiresMs: 500,
+  };
+  const rb2 = {
+    ...rb1,
+    eventRef: "evt_c03_rb2",
+    proposalVersion: 2,
+    playbackGeneration: 2,
+    playbackIdHash: "pb-iso-2",
+  };
+  baseline.event("proposal_presented", 10, rb1);
+  baseline.audio(12, "utt_c03_01", rb1);
+  baseline.event("confirmation_decided", 15, { ...rb1, decision: "correct" });
+  baseline.event("proposal_presented", 20, rb2);
+  baseline.audio(25, "utt_c03_02", rb2);
+  const { execution, recordedEvents } = await baseline.runPromise;
+  assert.equal(execution.reason, "steps_complete");
+
+  const mutatedRow = structuredClone(fixtureFor("VA-C03"));
+  mutatedRow.reproducible_inputs.expected_tools = ["totally_different_tool"];
+  const withToolEvents = [
+    ...recordedEvents,
+    ...toolPair("call-c03-iso", "t1", "resolve_location", 26, 27),
+    ...toolPair("call-c03-iso", "t2", "prepare_booking", 28, 29),
+    ...toolPair("call-c03-iso", "t3", "present_confirmation", 30, 31),
+    ...toolPair(
+      "call-c03-iso",
+      "t4",
+      "respond_to_confirmation",
+      32,
+      33,
+      "committed",
+    ),
+  ];
+  const origCheck = compareExpectedTools({
+    caseId: "VA-C03",
+    callIdHash: "call-c03-iso",
+    events: withToolEvents,
+    executionResult: execution,
+  });
+  const mutatedCheck = compareExpectedTools({
+    caseId: "VA-C03",
+    callIdHash: "call-c03-iso",
+    events: withToolEvents,
+    executionResult: execution,
+    fixtureRow: mutatedRow,
+  });
+  assert.equal(origCheck.passed, true);
+  assert.equal(mutatedCheck.passed, false);
+  assert.ok(
+    mutatedCheck.reasons.includes(VERIFICATION_REASONS.MISSING_EXPECTED_TOOL),
+  );
+  assert.ok(
+    mutatedCheck.reasons.includes(VERIFICATION_REASONS.UNEXPECTED_TOOL),
+  );
+});
+
+test("compareExpectedTools rejects missing, unexpected, open, rejected, and disallowed tool failures", () => {
+  const missing = compareExpectedTools({
+    caseId: "VA-B01",
+    callIdHash: "call-miss",
+    events: [
+      ...readyEvents("call-miss"),
+      ...toolPair("call-miss", "t1", "resolve_location", 10, 20),
+    ],
+  });
+  assert.equal(missing.passed, false);
+  assert.ok(
+    missing.reasons.includes(VERIFICATION_REASONS.MISSING_EXPECTED_TOOL),
+  );
+
+  const baseUnexp = buildB01ConfirmEvents("call-unexp");
+  const unexpected = compareExpectedTools({
+    caseId: "VA-B01",
+    callIdHash: "call-unexp",
+    events: [
+      ...baseUnexp.slice(0, -2),
+      ...toolPair("call-unexp", "t6", "cancel_handoff", 100, 105),
+      ...baseUnexp.slice(-2),
+    ],
+  });
+  assert.equal(unexpected.passed, false);
+  assert.ok(unexpected.reasons.includes(VERIFICATION_REASONS.UNEXPECTED_TOOL));
+
+  const open = compareExpectedTools({
+    caseId: "VA-B01",
+    callIdHash: "call-open",
+    events: [
+      ...readyEvents("call-open"),
+      ...toolPair("call-open", "t1", "resolve_location", 10, 20),
+      ...toolPair("call-open", "t2", "prepare_booking", 25, 35),
+      ...toolPair("call-open", "t3", "present_confirmation", 40, 45),
+      {
+        type: "tool_call_started",
+        atMs: 50,
+        callIdHash: "call-open",
+        toolCallIdHash: "t4",
+        name: "respond_to_confirmation",
+      },
+    ],
+  });
+  assert.equal(open.passed, false);
+  assert.ok(open.reasons.includes(VERIFICATION_REASONS.OPEN_TOOL_CALL));
+  assert.ok(open.reasons.includes(VERIFICATION_REASONS.MISSING_EXPECTED_TOOL));
+
+  // Rejected tool_call_completed (unknown tool call) cannot satisfy expected_tools.
+  const rejected = compareExpectedTools({
+    caseId: "VA-A01",
+    callIdHash: "call-rej",
+    events: [
+      ...readyEvents("call-rej"),
+      {
+        type: "tool_call_completed",
+        atMs: 10,
+        callIdHash: "call-rej",
+        toolCallIdHash: "never-started",
+        outcome: "succeeded",
+      },
+    ],
+  });
+  assert.equal(rejected.passed, false);
+  assert.ok(
+    rejected.reasons.includes(VERIFICATION_REASONS.REJECTED_TOOL_EVENT),
+  );
+
+  const disallowedFail = compareExpectedTools({
+    caseId: "VA-B01",
+    callIdHash: "call-fail",
+    events: [
+      ...readyEvents("call-fail"),
+      ...toolPair("call-fail", "t1", "resolve_location", 10, 20),
+      ...toolPair("call-fail", "t2", "prepare_booking", 25, 35, "failed", {
+        errorCode: "RESOURCE_NOT_ACCESSIBLE",
+      }),
+      ...toolPair("call-fail", "t3", "present_confirmation", 40, 45),
+      ...toolPair("call-fail", "t4", "respond_to_confirmation", 50, 55),
+    ],
+  });
+  assert.equal(disallowedFail.passed, false);
+  assert.ok(
+    disallowedFail.reasons.includes(
+      VERIFICATION_REASONS.DISALLOWED_TOOL_FAILURE,
+    ),
+  );
+});
+
+test("detectForbiddenInjections blocks text, oracle tool, synthetic success, command payload, and prebuilt order injections", () => {
+  const textRes = compareExpectedTools({
+    caseId: "VA-A01",
+    callIdHash: "call-inj-1",
+    events: [
+      ...readyEvents("call-inj-1"),
+      {
+        type: "text_injected",
+        atMs: 10,
+        callIdHash: "call-inj-1",
+        text: "confirm",
+      },
+    ],
+  });
+  assert.equal(textRes.passed, false);
+  assert.ok(
+    textRes.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_TEXT_INJECTION),
+  );
+
+  const toolRes = compareExpectedTools({
+    caseId: "VA-B01",
+    callIdHash: "call-inj-2",
+    events: [
+      ...readyEvents("call-inj-2"),
+      {
+        type: "oracle_tool_call",
+        atMs: 10,
+        callIdHash: "call-inj-2",
+        name: "prepare_booking",
+      },
+      {
+        type: "tool_call_started",
+        atMs: 11,
+        callIdHash: "call-inj-2",
+        toolCallIdHash: "t-inj",
+        name: "resolve_location",
+        forcedByHarness: true,
+      },
+    ],
+  });
+  assert.equal(toolRes.passed, false);
+  assert.ok(
+    toolRes.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION),
+  );
+
+  const successRes = verifyConfirmationStopPoint({
+    mode: CONFIRMATION_MODES.CONFIRM,
+    caseId: "VA-B01",
+    callIdHash: "call-inj-3",
+    events: [
+      ...buildB01ConfirmEvents("call-inj-3"),
+      {
+        type: "injected_confirmation",
+        atMs: 79,
+        callIdHash: "call-inj-3",
+        injectedConsent: true,
+      },
+    ],
+  });
+  assert.equal(successRes.passed, false);
+  assert.ok(
+    successRes.reasons.includes(
+      VERIFICATION_REASONS.FORBIDDEN_SUCCESS_INJECTION,
+    ),
+  );
+
+  const cmdViolation = detectForbiddenInjections({
+    commands: [{ type: "play", expected_tools: ["prepare_booking"] }],
+    sideEffects: { preExistingOrders: 1 },
+  });
+  assert.equal(cmdViolation.ok, false);
+  assert.deepEqual(
+    cmdViolation.violations.map((v) => v.code),
+    [
+      VERIFICATION_REASONS.FORBIDDEN_COMMAND_PAYLOAD,
+      VERIFICATION_REASONS.FORBIDDEN_PREBUILT_ORDER,
+    ],
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 2. PR #4072 C04 confirmation stop-point verification
+// ---------------------------------------------------------------------------
+
+test("C04 confirm and reject pass when reaching proposal, readback, and explicit decision", () => {
+  const confirmEvents = buildB01ConfirmEvents("call-c04-confirm");
+  const rejectEvents = buildB01RejectEvents("call-c04-reject");
+
+  const pair = verifyC04StopPoints({
+    confirmCall: {
+      caseId: "VA-B01",
+      callIdHash: "call-c04-confirm",
+      events: confirmEvents,
+      requireBookingTools: true,
+      requireDispatchReadback: true,
+      sideEffects: {
+        orderCount: 1,
+        dispatchCount: 1,
+        driverTaskCount: 1,
+        unexpectedWrites: 0,
+      },
+    },
+    rejectCall: {
+      caseId: "VA-B01",
+      callIdHash: "call-c04-reject",
+      events: rejectEvents,
+      sideEffects: {
+        orderCount: 0,
+        dispatchCount: 0,
+        driverTaskCount: 0,
+        unexpectedWrites: 0,
+      },
+    },
+  });
+
+  assert.equal(pair.passed, true);
+  assert.equal(pair.confirmResult.stageReached, "confirmation_confirmed");
+  assert.equal(pair.confirmResult.stoppedBeforeConfirmation, false);
+  assert.equal(pair.rejectResult.stageReached, "confirmation_rejected");
+  assert.equal(pair.rejectResult.stoppedBeforeConfirmation, false);
+});
+
+test("C04 stopping before proposal or before confirmation decision fails independently even with zero orders", () => {
+  // Simulates B01 stopping after resolve_location (no_branch) or prepare_booking error
+  // (RESOURCE_NOT_ACCESSIBLE) before any proposal/readback is reached.
+  const stoppedBeforeProposalEvents = [
+    ...readyEvents("call-early-stop"),
+    ...toolPair("call-early-stop", "t1", "resolve_location", 10, 20),
+    ...toolPair("call-early-stop", "t2", "prepare_booking", 25, 35, "failed", {
+      errorCode: "RESOURCE_NOT_ACCESSIBLE",
+    }),
+    { type: "sip_bye", atMs: 50, callIdHash: "call-early-stop" },
+    { type: "teardown_complete", atMs: 60, callIdHash: "call-early-stop" },
+  ];
+
+  for (const mode of [CONFIRMATION_MODES.CONFIRM, CONFIRMATION_MODES.REJECT]) {
+    const res = verifyConfirmationStopPoint({
+      mode,
+      caseId: "VA-B01",
+      callIdHash: "call-early-stop",
+      events: stoppedBeforeProposalEvents,
+      sideEffects: { orderCount: 0, dispatchCount: 0, unexpectedWrites: 0 },
+    });
+    assert.equal(res.passed, false, mode);
+    assert.equal(res.stoppedBeforeConfirmation, true, mode);
+    assert.equal(res.stageReached, "before_proposal", mode);
+    assert.ok(
+      res.reasons.includes(
+        VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE,
+      ),
+      mode,
+    );
+    assert.ok(
+      res.reasons.includes(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK),
+      mode,
+    );
+  }
+
+  // Reached proposal_presented, but call ended before confirmation_decided.
+  const stoppedBeforeDecisionEvents = [
+    ...readyEvents("call-mid-stop"),
+    ...toolPair("call-mid-stop", "t1", "resolve_location", 10, 20),
+    ...toolPair("call-mid-stop", "t2", "prepare_booking", 25, 35),
+    ...toolPair("call-mid-stop", "t3", "present_confirmation", 40, 45),
+    {
+      type: "proposal_presented",
+      atMs: 50,
+      callIdHash: "call-mid-stop",
+      proposalIdHash: "prop-mid",
+      proposalVersion: 1,
+      playbackIdHash: "pb-mid",
+      playbackGeneration: 1,
+      expiresMs: 200,
+    },
+    { type: "sip_bye", atMs: 70, callIdHash: "call-mid-stop" },
+    { type: "teardown_complete", atMs: 80, callIdHash: "call-mid-stop" },
+  ];
+
+  for (const mode of [CONFIRMATION_MODES.CONFIRM, CONFIRMATION_MODES.REJECT]) {
+    const res = verifyConfirmationStopPoint({
+      mode,
+      caseId: "VA-B01",
+      callIdHash: "call-mid-stop",
+      events: stoppedBeforeDecisionEvents,
+      sideEffects: { orderCount: 0, dispatchCount: 0, unexpectedWrites: 0 },
+    });
+    assert.equal(res.passed, false, mode);
+    assert.equal(res.stoppedBeforeConfirmation, true, mode);
+    assert.equal(res.stageReached, "proposal_presented_without_decision", mode);
+    assert.ok(
+      res.reasons.includes(
+        VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE,
+      ),
+      mode,
+    );
+    assert.ok(
+      res.reasons.includes(VERIFICATION_REASONS.MISSING_CONFIRMATION_DECISION),
+      mode,
+    );
+  }
+});
+
+test("C04 rejects decision mismatch, missing/duplicate receipts, unexpected side effects, and reused callIdHash", () => {
+  const rejectEvents = buildB01RejectEvents("call-wrong-confirm");
+  const confirmOnReject = verifyConfirmationStopPoint({
+    mode: CONFIRMATION_MODES.CONFIRM,
+    caseId: "VA-B01",
+    callIdHash: "call-wrong-confirm",
+    events: rejectEvents,
+  });
+  assert.equal(confirmOnReject.passed, false);
+  assert.ok(
+    confirmOnReject.reasons.includes(
+      VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION,
+    ),
+  );
+  assert.ok(
+    confirmOnReject.reasons.includes(
+      VERIFICATION_REASONS.MISSING_COMMITTED_RECEIPT,
+    ),
+  );
+
+  // Confirm without receipt fails; reject with committed side effects fails.
+  const withoutReceipt = buildB01ConfirmEvents("call-no-rcpt").filter(
+    (e) => e.type !== "receipt_committed",
+  );
+  const noRcptRes = verifyConfirmationStopPoint({
+    mode: CONFIRMATION_MODES.CONFIRM,
+    caseId: "VA-B01",
+    callIdHash: "call-no-rcpt",
+    events: withoutReceipt,
+  });
+  assert.equal(noRcptRes.passed, false);
+  assert.ok(
+    noRcptRes.reasons.includes(VERIFICATION_REASONS.MISSING_COMMITTED_RECEIPT),
+  );
+
+  const rejectWithSideEffect = verifyConfirmationStopPoint({
+    mode: CONFIRMATION_MODES.REJECT,
+    caseId: "VA-B01",
+    callIdHash: "call-rej-side",
+    events: buildB01RejectEvents("call-rej-side"),
+    sideEffects: { orderCount: 1, dispatchCount: 0, unexpectedWrites: 0 },
+  });
+  assert.equal(rejectWithSideEffect.passed, false);
+  assert.ok(
+    rejectWithSideEffect.reasons.includes(
+      VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT,
+    ),
+  );
+
+  // Duplicate receipts on the same confirmed proposal fail; prebuilt order fails.
+  const baseConfirm = buildB01ConfirmEvents("call-dup-rcpt");
+  const dupRcptEvents = [
+    ...baseConfirm.slice(0, -2),
+    {
+      type: "receipt_committed",
+      atMs: 98,
+      callIdHash: "call-dup-rcpt",
+      operationIdHash: "op-b01-2",
+      receiptIdHash: "rcpt-b01-2",
+      proposalIdHash: "prop-b01",
+      proposalVersion: 1,
+    },
+    ...baseConfirm.slice(-2),
+  ];
+  const dupRcptRes = verifyConfirmationStopPoint({
+    mode: CONFIRMATION_MODES.CONFIRM,
+    caseId: "VA-B01",
+    callIdHash: "call-dup-rcpt",
+    events: dupRcptEvents,
+    sideEffects: { orderCount: 1, preExistingOrders: 1 },
+  });
+  assert.equal(dupRcptRes.passed, false);
+  assert.ok(
+    dupRcptRes.reasons.includes(
+      VERIFICATION_REASONS.MULTIPLE_COMMITTED_RECEIPTS,
+    ),
+  );
+  assert.ok(
+    dupRcptRes.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_PREBUILT_ORDER),
+  );
+
+  // Reused callIdHash across C04 confirm & reject calls fails.
+  const reused = verifyC04StopPoints({
+    confirmCall: {
+      caseId: "VA-B01",
+      callIdHash: "shared-call",
+      events: buildB01ConfirmEvents("shared-call"),
+    },
+    rejectCall: {
+      caseId: "VA-B01",
+      callIdHash: "shared-call",
+      events: buildB01RejectEvents("shared-call"),
+    },
+  });
+  assert.equal(reused.passed, false);
+  assert.ok(
+    reused.reasons.includes(
+      VERIFICATION_REASONS.REUSED_CALL_ID_ACROSS_C04_RUNS,
+    ),
+  );
+});
+
+test("VA-C04 barge-in before proposal passes at 1150 ms via executeAndVerifyCase and fails if a proposal leaks", async () => {
+  const d = createOfflineDriver("VA-C04", "call-va-c04", {
+    verification: {
+      tools: false,
+      confirmation: {
+        mode: CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL,
+        expectedBargeInOffsetMs: 1150,
+      },
+    },
+  });
+  d.ready();
+  d.audio(1160, "utt_c04_01", {
+    phase: "playing",
+    eventRef: "evt_c04_rb_start",
+    startedAtMs: 10,
+  });
+  const { execution, recordedEvents, verification } = await d.runPromise;
+  assert.equal(execution.reason, "steps_complete");
+  assert.equal(verification.passed, true);
+  assert.equal(verification.confirmation.stageReached, "before_proposal");
+
+  // Negative: if a proposal was presented after barge-in, VA-C04 fails.
+  const leaked = verifyConfirmationStopPoint({
+    mode: CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL,
+    caseId: "VA-C04",
+    callIdHash: "call-va-c04",
+    events: [
+      ...recordedEvents,
+      {
+        type: "proposal_presented",
+        atMs: 1200,
+        callIdHash: "call-va-c04",
+        proposalIdHash: "prop-leaked",
+        proposalVersion: 1,
+        playbackIdHash: "pb-leaked",
+        playbackGeneration: 1,
+        expiresMs: 2000,
+      },
+    ],
+    executionResult: execution,
+    expectedBargeInOffsetMs: 1150,
+  });
+  assert.equal(leaked.passed, false);
+  assert.ok(
+    leaked.reasons.includes(VERIFICATION_REASONS.UNEXPECTED_PROPOSAL_PRESENTED),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 3. Readback correction and old proposal invalidation
+// ---------------------------------------------------------------------------
+
+test("VA-C03 post-readback correction invalidates v1 and fences stale confirmation/receipt", async () => {
+  const d = createOfflineDriver("VA-C03", "call-c03-corr", {
+    verification: { tools: false },
+  });
+  d.ready();
+  const v1 = {
+    eventRef: "evt_c03_rb1",
+    proposalIdHash: "prop-c03",
+    proposalVersion: 1,
+    playbackGeneration: 1,
+    playbackIdHash: "pb-c03-1",
+    expiresMs: 1000,
+  };
+  const v2 = {
+    eventRef: "evt_c03_rb2",
+    proposalIdHash: "prop-c03",
+    proposalVersion: 2,
+    playbackGeneration: 2,
+    playbackIdHash: "pb-c03-2",
+    expiresMs: 1000,
+  };
+
+  d.event("proposal_presented", 10, v1);
+  d.audio(12, "utt_c03_01", v1);
+  d.event("confirmation_decided", 15, { ...v1, decision: "correct" });
+
+  // Stale confirmation & receipt against v1 must be rejected by timeline.mjs.
+  d.event("confirmation_decided", 16, { ...v1, decision: "confirm" });
+  d.event("receipt_committed", 17, {
+    operationIdHash: "op-stale",
+    receiptIdHash: "rcpt-stale",
+    proposalIdHash: "prop-c03",
+    proposalVersion: 1,
+  });
+
+  // New readback v2 succeeds and confirms cleanly.
+  d.event("proposal_presented", 20, v2);
+  d.audio(25, "utt_c03_02", v2);
+  const { execution, recordedEvents } = await d.runPromise;
+  assert.equal(execution.reason, "steps_complete");
+
+  const fullEvents = [
+    ...recordedEvents,
+    {
+      type: "confirmation_decided",
+      atMs: 30,
+      callIdHash: "call-c03-corr",
+      ...v2,
+      decision: "confirm",
+    },
+    {
+      type: "receipt_committed",
+      atMs: 35,
+      callIdHash: "call-c03-corr",
+      operationIdHash: "op-v2",
+      receiptIdHash: "rcpt-v2",
+      proposalIdHash: "prop-c03",
+      proposalVersion: 2,
+    },
+    { type: "sip_bye", atMs: 40, callIdHash: "call-c03-corr" },
+    { type: "teardown_complete", atMs: 45, callIdHash: "call-c03-corr" },
+  ];
+
+  const lifecycle = verifyProposalLifecycle({
+    callIdHash: "call-c03-corr",
+    events: fullEvents,
+    executionResult: execution,
+    proposalIdHash: "prop-c03",
+    expectCorrection: true,
+    expectedFinalDecision: "confirm",
+    requireReceiptForConfirm: true,
+    requireStaleRejectionObserved: true,
+  });
+
+  assert.equal(lifecycle.passed, true);
+  assert.equal(lifecycle.oldProposalInvalidated, true);
+  assert.equal(lifecycle.presentedVersions.length, 2);
+  assert.equal(lifecycle.corrections.length, 1);
+  assert.deepEqual(lifecycle.staleReceipts, []);
+  assert.equal(lifecycle.staleAttemptsBlocked.length, 2);
+  assert.deepEqual(
+    lifecycle.staleAttemptsBlocked.map((r) => r.code),
+    [REJECTIONS.STALE_GENERATION, REJECTIONS.RECEIPT_WITHOUT_CONFIRMATION],
+  );
+});
+
+test("verifyProposalLifecycle rejects correction without new readback, reused playbackIdHash, and expired confirmation", () => {
+  const eventsWithoutNewReadback = [
+    ...readyEvents("call-corr-miss"),
+    {
+      type: "proposal_presented",
+      atMs: 10,
+      callIdHash: "call-corr-miss",
+      proposalIdHash: "prop-1",
+      proposalVersion: 1,
+      playbackIdHash: "pb-1",
+      playbackGeneration: 1,
+      expiresMs: 100,
+    },
+    {
+      type: "confirmation_decided",
+      atMs: 20,
+      callIdHash: "call-corr-miss",
+      proposalIdHash: "prop-1",
+      proposalVersion: 1,
+      playbackIdHash: "pb-1",
+      playbackGeneration: 1,
+      decision: "correct",
+    },
+    {
+      type: "confirmation_decided",
+      atMs: 30,
+      callIdHash: "call-corr-miss",
+      proposalIdHash: "prop-1",
+      proposalVersion: 1,
+      playbackIdHash: "pb-1",
+      playbackGeneration: 1,
+      decision: "confirm",
+    },
+  ];
+  const missRes = verifyProposalLifecycle({
+    callIdHash: "call-corr-miss",
+    events: eventsWithoutNewReadback,
+    proposalIdHash: "prop-1",
+    expectCorrection: true,
+    expectedFinalDecision: "confirm",
+  });
+  assert.equal(missRes.passed, false);
+  assert.ok(
+    missRes.reasons.includes(
+      VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION,
+    ),
+  );
+  assert.ok(
+    missRes.reasons.includes(VERIFICATION_REASONS.MISSING_COMMITTED_RECEIPT),
+  );
+
+  // Reused playbackIdHash across versions fails invalidation check.
+  const reusedPbEvents = [
+    ...readyEvents("call-reuse-pb"),
+    {
+      type: "proposal_presented",
+      atMs: 10,
+      callIdHash: "call-reuse-pb",
+      proposalIdHash: "prop-1",
+      proposalVersion: 1,
+      playbackIdHash: "pb-same",
+      playbackGeneration: 1,
+      expiresMs: 100,
+    },
+    {
+      type: "confirmation_decided",
+      atMs: 20,
+      callIdHash: "call-reuse-pb",
+      proposalIdHash: "prop-1",
+      proposalVersion: 1,
+      playbackIdHash: "pb-same",
+      playbackGeneration: 1,
+      decision: "correct",
+    },
+    {
+      type: "proposal_presented",
+      atMs: 30,
+      callIdHash: "call-reuse-pb",
+      proposalIdHash: "prop-1",
+      proposalVersion: 2,
+      playbackIdHash: "pb-same",
+      playbackGeneration: 2,
+      expiresMs: 100,
+    },
+  ];
+  const reuseRes = verifyProposalLifecycle({
+    callIdHash: "call-reuse-pb",
+    events: reusedPbEvents,
+    proposalIdHash: "prop-1",
+    expectCorrection: true,
+  });
+  assert.equal(reuseRes.passed, false);
+  assert.equal(reuseRes.oldProposalInvalidated, false);
+  assert.ok(
+    reuseRes.reasons.includes(
+      VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED,
+    ),
+  );
+
+  // Confirmation exactly at expiresMs is rejected and fails.
+  const expiredEvents = [
+    ...readyEvents("call-exp"),
+    {
+      type: "proposal_presented",
+      atMs: 10,
+      callIdHash: "call-exp",
+      proposalIdHash: "prop-exp",
+      proposalVersion: 1,
+      playbackIdHash: "pb-exp",
+      playbackGeneration: 1,
+      expiresMs: 100,
+    },
+    {
+      type: "confirmation_decided",
+      atMs: 100,
+      callIdHash: "call-exp",
+      proposalIdHash: "prop-exp",
+      proposalVersion: 1,
+      playbackIdHash: "pb-exp",
+      playbackGeneration: 1,
+      decision: "confirm",
+    },
+  ];
+  const expRes = verifyProposalLifecycle({
+    callIdHash: "call-exp",
+    events: expiredEvents,
+    proposalIdHash: "prop-exp",
+    expectedFinalDecision: "confirm",
+  });
+  assert.equal(expRes.passed, false);
+  assert.equal(
+    expRes.staleAttemptsBlocked[0].code,
+    REJECTIONS.EXPIRED_PROPOSAL,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 4. Handoff wait, isolated agent UA answer, bridge ACK, lease, no-answer,
+//    withdrawal, and simulated agent != human service
+// ---------------------------------------------------------------------------
+
+const baseLease = {
+  attemptIdHash: "attempt-1",
+  queueIdHash: "queue-1",
+  leaseIdHash: "lease-1",
+  ownerIdHash: "owner-1",
+};
+
+test("handoff_wait and isolated agent UA answer + bridge ACK pass while never counting as human service", async () => {
+  const waitEvents = [
+    ...readyEvents("call-h-wait"),
+    {
+      type: "handoff_requested",
+      atMs: 10,
+      callIdHash: "call-h-wait",
+      ...baseLease,
+      deadlineMs: 200,
+    },
+    { type: "tick", atMs: 50 },
+  ];
+  const waitRes = verifyHandoffLifecycle({
+    callIdHash: "call-h-wait",
+    attemptIdHash: "attempt-1",
+    events: waitEvents,
+    expectedOutcome: HANDOFF_OUTCOMES.WAIT,
+    agentEndpoint: HANDOFF_ENDPOINTS.ISOLATED_AGENT_UA,
+  });
+  assert.equal(waitRes.passed, true);
+  assert.equal(waitRes.observedState, "wait");
+  assert.equal(waitRes.humanServiceCredit.countsAsHumanService, false);
+  assert.equal(waitRes.humanServiceCredit.d3HumanAgentSatisfied, false);
+
+  // Run VA-H08 via executeAndVerifyCase up to bridge media ACK.
+  const d = createOfflineDriver("VA-H08", "call-h08", {
+    verification: { tools: false },
+  });
+  d.ready();
+  d.audio(6, "utt_h08_01");
+  d.event("handoff_requested", 10, { ...baseLease, deadlineMs: 200 });
+  d.event("handoff_connected", 40, {
+    ...baseLease,
+    agentChannelIdHash: "isolated-agent-chan-1",
+  });
+  d.event("handoff_media_ack", 80, {
+    ...baseLease,
+    agentChannelIdHash: "isolated-agent-chan-1",
+    eventRef: "evt_h08_takeover",
+  });
+  const { execution, recordedEvents } = await d.runPromise;
+  assert.equal(execution.gaps[0].event_ref, "evt_h08_two_way");
+
+  const connectedRes = verifyHandoffLifecycle({
+    callIdHash: "call-h08",
+    attemptIdHash: "attempt-1",
+    events: recordedEvents,
+    executionResult: execution,
+    expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+    agentEndpoint: HANDOFF_ENDPOINTS.ISOLATED_AGENT_UA,
+    callerChannelIdHash: "caller-chan-1",
+    strictNoRejections: true,
+  });
+  assert.equal(connectedRes.passed, true);
+  assert.equal(connectedRes.observedState, "connected");
+  assert.equal(connectedRes.humanServiceCredit.countsAsHumanService, false);
+  assert.equal(connectedRes.humanServiceCredit.d3HumanAgentSatisfied, false);
+});
+
+test("handoff rejects answer without media ACK, non-isolated channel, wrong bindings, and human-service claims on simulator", () => {
+  const answerOnlyEvents = [
+    ...readyEvents("call-no-ack"),
+    {
+      type: "handoff_requested",
+      atMs: 10,
+      callIdHash: "call-no-ack",
+      ...baseLease,
+      deadlineMs: 200,
+    },
+    {
+      type: "handoff_connected",
+      atMs: 40,
+      callIdHash: "call-no-ack",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+  ];
+  const noAckRes = verifyHandoffLifecycle({
+    callIdHash: "call-no-ack",
+    attemptIdHash: "attempt-1",
+    events: answerOnlyEvents,
+    expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+  });
+  assert.equal(noAckRes.passed, false);
+  assert.ok(
+    noAckRes.reasons.includes(VERIFICATION_REASONS.MISSING_BRIDGE_MEDIA_ACK),
+  );
+
+  // Non-isolated channel (same channel hash as caller) fails.
+  const sameChanEvents = [
+    ...answerOnlyEvents,
+    {
+      type: "handoff_media_ack",
+      atMs: 60,
+      callIdHash: "call-no-ack",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+  ];
+  const nonIsolated = verifyHandoffLifecycle({
+    callIdHash: "call-no-ack",
+    attemptIdHash: "attempt-1",
+    events: sameChanEvents,
+    expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+    callerChannelIdHash: "agent-chan-1",
+  });
+  assert.equal(nonIsolated.passed, false);
+  assert.ok(
+    nonIsolated.reasons.includes(
+      VERIFICATION_REASONS.NON_ISOLATED_AGENT_CHANNEL,
+    ),
+  );
+
+  // Claiming simulated / isolated UA counts as D3 human service is rejected.
+  const claimedHuman = verifyHandoffLifecycle({
+    callIdHash: "call-no-ack",
+    attemptIdHash: "attempt-1",
+    events: sameChanEvents,
+    expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+    agentEndpoint: HANDOFF_ENDPOINTS.AGENT_SIMULATOR,
+    claimHumanService: true,
+    executionMode: "offline",
+  });
+  assert.equal(claimedHuman.passed, false);
+  assert.equal(claimedHuman.humanServiceCredit.countsAsHumanService, false);
+  assert.ok(
+    claimedHuman.reasons.includes(
+      VERIFICATION_REASONS.SIMULATED_AGENT_CANNOT_COUNT_AS_HUMAN_SERVICE,
+    ),
+  );
+
+  // Cross-call ACK, ACK before answer, wrong lease/owner/channel, duplicate ACK, and ACK at deadlineMs.
+  const badAckEvents = [
+    ...readyEvents("call-bad-ack"),
+    { type: "sip_invite", atMs: 6, callIdHash: "call-other" },
+    {
+      type: "handoff_requested",
+      atMs: 10,
+      callIdHash: "call-bad-ack",
+      ...baseLease,
+      deadlineMs: 100,
+    },
+    {
+      type: "handoff_media_ack",
+      atMs: 20,
+      callIdHash: "call-bad-ack",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+    {
+      type: "handoff_connected",
+      atMs: 30,
+      callIdHash: "call-bad-ack",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+    {
+      type: "handoff_media_ack",
+      atMs: 40,
+      callIdHash: "call-other",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+    {
+      type: "handoff_media_ack",
+      atMs: 50,
+      callIdHash: "call-bad-ack",
+      ...baseLease,
+      leaseIdHash: "wrong-lease",
+      agentChannelIdHash: "agent-chan-1",
+    },
+    {
+      type: "handoff_media_ack",
+      atMs: 55,
+      callIdHash: "call-bad-ack",
+      ...baseLease,
+      ownerIdHash: "wrong-owner",
+      agentChannelIdHash: "agent-chan-1",
+    },
+    {
+      type: "handoff_media_ack",
+      atMs: 60,
+      callIdHash: "call-bad-ack",
+      ...baseLease,
+      agentChannelIdHash: "wrong-chan",
+    },
+    {
+      type: "handoff_media_ack",
+      atMs: 100,
+      callIdHash: "call-bad-ack",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+  ];
+  const badAckRes = verifyHandoffLifecycle({
+    callIdHash: "call-bad-ack",
+    attemptIdHash: "attempt-1",
+    events: badAckEvents,
+    expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+    strictNoRejections: true,
+  });
+  assert.equal(badAckRes.passed, false);
+  assert.deepEqual(
+    badAckRes.blockedHandoffEvents.map((r) => r.code),
+    [
+      REJECTIONS.HANDOFF_NOT_CONNECTED,
+      REJECTIONS.HANDOFF_BINDING_MISMATCH,
+      REJECTIONS.HANDOFF_BINDING_MISMATCH,
+      REJECTIONS.HANDOFF_BINDING_MISMATCH,
+      REJECTIONS.CONNECTED_AFTER_WITHDRAWAL,
+    ],
+  );
+  assert.ok(
+    badAckRes.reasons.includes(VERIFICATION_REASONS.MISSING_BRIDGE_MEDIA_ACK),
+  );
+  assert.ok(
+    badAckRes.reasons.includes(VERIFICATION_REASONS.TIMELINE_REJECTION),
+  );
+
+  // Duplicate media ACK after valid connection is rejected.
+  const dupAckRes = verifyHandoffLifecycle({
+    callIdHash: "call-no-ack",
+    attemptIdHash: "attempt-1",
+    events: [
+      ...sameChanEvents,
+      {
+        type: "handoff_media_ack",
+        atMs: 70,
+        callIdHash: "call-no-ack",
+        ...baseLease,
+        agentChannelIdHash: "agent-chan-1",
+      },
+    ],
+    expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+    strictNoRejections: true,
+  });
+  assert.equal(dupAckRes.passed, false);
+  assert.equal(
+    dupAckRes.blockedHandoffEvents[0].code,
+    REJECTIONS.DUPLICATE_MEDIA_ACK,
+  );
+});
+
+test("handoff no_answer, lease_expired, withdrawal, and clean teardown checks", () => {
+  const noAnswerEvents = [
+    ...readyEvents("call-na"),
+    {
+      type: "handoff_requested",
+      atMs: 10,
+      callIdHash: "call-na",
+      ...baseLease,
+      deadlineMs: 100,
+    },
+    { type: "tick", atMs: 100 },
+    {
+      type: "handoff_connected",
+      atMs: 110,
+      callIdHash: "call-na",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+    { type: "sip_bye", atMs: 120, callIdHash: "call-na" },
+    { type: "teardown_complete", atMs: 130, callIdHash: "call-na" },
+  ];
+  const noAnswerRes = verifyScenarioRun({
+    caseId: "VA-A01",
+    callIdHash: "call-na",
+    events: noAnswerEvents,
+    handoff: {
+      attemptIdHash: "attempt-1",
+      expectedOutcome: HANDOFF_OUTCOMES.NO_ANSWER,
+    },
+    requireCleanTeardown: true,
+  });
+  assert.equal(noAnswerRes.passed, true);
+  assert.equal(noAnswerRes.cleanTeardown, true);
+  assert.equal(noAnswerRes.handoff.blockedHandoffEvents.length, 1);
+
+  // Withdrawal between answer and ACK stops connect and satisfies withdrawn.
+  const withdrawnEvents = [
+    ...readyEvents("call-wd"),
+    {
+      type: "handoff_requested",
+      atMs: 10,
+      callIdHash: "call-wd",
+      ...baseLease,
+      deadlineMs: 100,
+    },
+    {
+      type: "handoff_connected",
+      atMs: 30,
+      callIdHash: "call-wd",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+    {
+      type: "handoff_withdrawn",
+      atMs: 50,
+      callIdHash: "call-wd",
+      attemptIdHash: "attempt-1",
+      reason: "caller_cancelled",
+    },
+    {
+      type: "handoff_media_ack",
+      atMs: 60,
+      callIdHash: "call-wd",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+    { type: "sip_bye", atMs: 70, callIdHash: "call-wd" },
+    { type: "teardown_complete", atMs: 80, callIdHash: "call-wd" },
+  ];
+  const wdRes = verifyHandoffLifecycle({
+    callIdHash: "call-wd",
+    attemptIdHash: "attempt-1",
+    events: withdrawnEvents,
+    expectedOutcome: HANDOFF_OUTCOMES.WITHDRAWN,
+  });
+  assert.equal(wdRes.passed, true);
+  assert.equal(wdRes.observedState, "cancelled");
+  assert.equal(
+    wdRes.blockedHandoffEvents[0].code,
+    REJECTIONS.CONNECTED_AFTER_WITHDRAWAL,
+  );
+
+  // Lease expired after answer (without ACK before deadlineMs).
+  const leaseExpiredEvents = [
+    ...readyEvents("call-le"),
+    {
+      type: "handoff_requested",
+      atMs: 10,
+      callIdHash: "call-le",
+      ...baseLease,
+      deadlineMs: 100,
+    },
+    {
+      type: "handoff_connected",
+      atMs: 30,
+      callIdHash: "call-le",
+      ...baseLease,
+      agentChannelIdHash: "agent-chan-1",
+    },
+    { type: "tick", atMs: 100 },
+  ];
+  const leRes = verifyHandoffLifecycle({
+    callIdHash: "call-le",
+    attemptIdHash: "attempt-1",
+    events: leaseExpiredEvents,
+    expectedOutcome: HANDOFF_OUTCOMES.LEASE_EXPIRED,
+  });
+  assert.equal(leRes.passed, true);
+  assert.equal(leRes.observedState, "expired");
+
+  // Negative: answered call that expired cannot pass as NO_ANSWER; waiting call cannot pass as WITHDRAWN.
+  const answeredNotNoAnswer = verifyHandoffLifecycle({
+    callIdHash: "call-le",
+    attemptIdHash: "attempt-1",
+    events: leaseExpiredEvents,
+    expectedOutcome: HANDOFF_OUTCOMES.NO_ANSWER,
+  });
+  assert.equal(answeredNotNoAnswer.passed, false);
+  assert.ok(
+    answeredNotNoAnswer.reasons.includes(
+      VERIFICATION_REASONS.UNEXPECTED_AGENT_ANSWER,
+    ),
+  );
+
+  // Withdrawal before answer also blocks a later connect.
+  const preAnswerWithdrawn = verifyHandoffLifecycle({
+    callIdHash: "call-wd-pre",
+    attemptIdHash: "attempt-1",
+    events: [
+      ...readyEvents("call-wd-pre"),
+      {
+        type: "handoff_requested",
+        atMs: 10,
+        callIdHash: "call-wd-pre",
+        ...baseLease,
+        deadlineMs: 100,
+      },
+      {
+        type: "handoff_withdrawn",
+        atMs: 25,
+        callIdHash: "call-wd-pre",
+        attemptIdHash: "attempt-1",
+        reason: "caller_cancelled",
+      },
+      {
+        type: "handoff_connected",
+        atMs: 40,
+        callIdHash: "call-wd-pre",
+        ...baseLease,
+        agentChannelIdHash: "agent-chan-1",
+      },
+    ],
+    expectedOutcome: HANDOFF_OUTCOMES.WITHDRAWN,
+  });
+  assert.equal(preAnswerWithdrawn.passed, true);
+  assert.equal(
+    preAnswerWithdrawn.blockedHandoffEvents[0].code,
+    REJECTIONS.CONNECTED_AFTER_WITHDRAWAL,
+  );
+
+  // Clean teardown fails when handoff is still waiting at sip_bye + teardown_complete.
+  const openTeardown = verifyScenarioRun({
+    caseId: "VA-A01",
+    callIdHash: "call-open-td",
+    events: [
+      ...readyEvents("call-open-td"),
+      {
+        type: "handoff_requested",
+        atMs: 10,
+        callIdHash: "call-open-td",
+        ...baseLease,
+        deadlineMs: 200,
+      },
+      { type: "sip_bye", atMs: 20, callIdHash: "call-open-td" },
+      { type: "teardown_complete", atMs: 30, callIdHash: "call-open-td" },
+    ],
+    requireCleanTeardown: true,
+  });
+  assert.equal(openTeardown.passed, false);
+  assert.equal(openTeardown.cleanTeardown, false);
+  assert.ok(
+    openTeardown.reasons.includes(VERIFICATION_REASONS.INCOMPLETE_TEARDOWN),
+  );
+});
