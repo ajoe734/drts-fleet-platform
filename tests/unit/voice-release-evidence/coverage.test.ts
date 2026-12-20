@@ -1,5 +1,17 @@
+import { createHash } from "node:crypto";
+import catalog from "../../fixtures/voice-customer-service/cases-86.json";
+import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
+import type {
+  EvidenceRecord,
+  EvidenceArtifact,
+} from "../voice-telephony-evidence/reconcile";
 import { expect, it } from "vitest";
-import { releaseDenominator } from "./coverage";
+import {
+  releaseDenominator,
+  reconcileReleaseCoverage,
+  type LevelReceipt,
+  type CoverageInput,
+} from "./coverage";
 
 it("counts overlapping obligations independently of executions and case totals", () => {
   expect(releaseDenominator()).toEqual({
@@ -14,4 +26,429 @@ it("counts overlapping obligations independently of executions and case totals",
       D4_pilot_cutover: 2,
     },
   });
+});
+
+it("lists each original obligation as unexecuted without editing the ledger", () => {
+  const before = structuredClone(initial);
+  const report = reconcileReleaseCoverage();
+  const ids = catalog.cases.flatMap((c) =>
+    c.required_evidence_levels.map((l) => c.case_id + "/" + l),
+  );
+  expect(report.cases).toHaveLength(86);
+  expect(report.unexecuted).toEqual(ids);
+  expect(report.unresolved).toEqual(ids);
+  expect(report.verified).toBe(0);
+  expect(report.issues).toContain("freeze");
+  expect(initial).toEqual(before);
+});
+
+const contract = "D1_contract_unit";
+const db = "D1_real_db";
+const d2 = "D2_formal_composition_live_provider";
+const phone = "D3_live_telephony_pstn";
+const human = "D3_human_audio_stratified";
+const pilot = "D4_pilot_cutover";
+const proof: Record<
+  LevelReceipt["level"],
+  [LevelReceipt["evidence_class"], EvidenceArtifact["kind"]]
+> = {
+  [contract]: ["contract_unit", "static_audit_report"],
+  [db]: ["real_db", "db_receipt_snapshot"],
+  [d2]: ["live_provider", "tool_execution_trace"],
+  [phone]: ["live_pstn_telephony", "media_handoff_proof"],
+  [human]: ["human_audio_eval", "human_rater_sheet"],
+  [pilot]: ["pilot_cutover", "static_audit_report"],
+};
+
+const hash = (value: string) =>
+  createHash("sha256").update(value).digest("hex");
+
+// Only the external ledger, manifest, source observations and private byte
+// store are synthetic. All QA checks run unchanged. No actual calls or DB.
+function example(...ids: string[]) {
+  const frozen = {
+    merge_sha: "a".repeat(40),
+    pr_candidate_sha: "b".repeat(40),
+    manifest_ref: "urn:test:freeze",
+    product_sha256: hash("product"),
+    config_version: "cfg1",
+    data_version: "db1",
+    product_ref: "test-product",
+    provider_profile_version: "profile1",
+    prompt_version: "prompt1",
+  };
+  const deployment = {
+    run_id: "987",
+    deployed_sha: "c".repeat(40),
+    deployed_product_sha256: frozen.product_sha256,
+  };
+  const store = new Map<string, Uint8Array>();
+  const receipts: LevelReceipt[] = [];
+  const records = structuredClone(
+    initial.records,
+  ) as unknown as EvidenceRecord[];
+  for (const record of records) {
+    const { case_id, required_evidence_levels: levels } = record;
+    if (!ids.includes(case_id)) continue;
+    const spec = catalog.cases.find((c) => c.case_id === case_id)!;
+    function attach(kind: EvidenceArtifact["kind"], key: string) {
+      const value = case_id + "/" + key;
+      const ref = "urn:test:" + value;
+      store.set(ref, Buffer.from(value));
+      const artifact: EvidenceArtifact = {
+        kind,
+        immutable_ref: ref,
+        sha256: hash(value),
+        pii_redacted: true,
+        storage_tier: "controlled_external_evidence_store",
+      };
+      record.artifacts.push(artifact);
+      return artifact;
+    }
+    for (const level of levels) {
+      if (level === "D0_design") throw new Error("unexpected design level");
+      const [evidence_class, kind] = proof[level];
+      const deployed = [phone, human, pilot].includes(level);
+      receipts.push({
+        ...frozen,
+        case_id,
+        level,
+        evidence_class,
+        candidate_sha: frozen.merge_sha,
+        checkout_sha: frozen.merge_sha,
+        run_id: "123",
+        status: "passed",
+        execution: "measured",
+        samples: 1,
+        environment: deployed ? "deployed" : "isolated_hosted",
+        ...(deployed && { deployment: { ...deployment } }),
+        artifact: { ...attach(kind, level) },
+      });
+      record.evidence_class = evidence_class;
+    }
+    if (levels.includes(human))
+      attach("controlled_audio_recording", "recording");
+    record.candidate_sha = frozen.merge_sha;
+    record.evidence_levels = [...levels].reverse();
+    record.scope = {
+      product_ref: frozen.product_ref,
+      line_ref: "line1",
+      provider_profile_version: frozen.provider_profile_version,
+      prompt_version: frozen.prompt_version,
+      tool_schema_version: catalog.tool_contract_version,
+      language_stratum: spec.stratification.language_stratum,
+    };
+    record.status = "passed";
+    record.executed_at = "2026-12-12T00:01:00Z";
+    record.reviewer = {
+      reviewer_id: "reviewer",
+      review_role: "independent_agent_reviewer",
+      verdict: "approved",
+      reviewed_at: "2026-12-12T00:02:00Z",
+    };
+    record.observed_effects = {
+      dialogue_summary: "test",
+      tool_calls_observed: ["trace"],
+      domain_receipts_verified: ["snapshot"],
+      media_and_handoff_verified: "media",
+      negative_assertions_checked: ["negative"],
+      discrepancies: [],
+    };
+    record.full_service_still_unverified = false;
+  }
+  return {
+    ledger: {
+      records,
+      frozen_candidate_f_sha: frozen.merge_sha,
+      frozen_candidate_f_manifest_ref: frozen.manifest_ref,
+    },
+    frozen,
+    store,
+    receipts,
+    deployments: [deployment],
+  } satisfies CoverageInput;
+}
+
+function item(input: CoverageInput, id: string, level: string) {
+  return reconcileReleaseCoverage(input)
+    .cases.find((c) => c.case_id === id)!
+    .items.find((i) => i.level === level)!;
+}
+
+it("keeps the PR, merge, checkout, deploy and evidence identities distinct", () => {
+  const input = example("VA-L01", "VA-C06", "VA-A03", "VA-A06", "VA-R01");
+  const before = structuredClone(input);
+  const result = reconcileReleaseCoverage(input);
+  expect(result.verified).toBe(input.receipts.length);
+  expect(result.full_acceptance_pass_credit).toBe(false);
+  expect(result.pr_candidate_sha).toBe(input.frozen.pr_candidate_sha);
+  expect(result.merge_sha).toBe(input.frozen.merge_sha);
+  expect(item(input, "VA-L01", phone)).toMatchObject({
+    status: "verified",
+    candidate_sha: input.frozen.merge_sha,
+    checkout_sha: input.frozen.merge_sha,
+    deployed_sha: input.deployments[0]!.deployed_sha,
+    run_id: "123",
+    deployment_run_id: "987",
+    artifact_sha256: hash("VA-L01/" + phone),
+  });
+  expect(structuredClone(input)).toEqual(before);
+});
+
+it.each([phone, human])(
+  "removing only the %s receipt leaves exactly one extra gap",
+  (level) => {
+    const input = example("VA-C06");
+    const before = reconcileReleaseCoverage(input);
+    input.receipts = input.receipts.filter((r) => r.level !== level);
+    const after = reconcileReleaseCoverage(input);
+    expect(
+      after.unresolved.filter((id) => !before.unresolved.includes(id)),
+    ).toEqual(["VA-C06/" + level]);
+    expect(after.verified).toBe(before.verified - 1);
+    expect(item(input, "VA-C06", level)).toMatchObject({
+      status: "unknown",
+      gaps: ["missing_receipt"],
+    });
+  },
+);
+
+it.each([
+  "candidate_sha",
+  "pr_candidate_sha",
+  "checkout_sha",
+  "product_sha256",
+  "config_version",
+  "data_version",
+  "prompt_version",
+  "provider_profile_version",
+  "product_ref",
+  "run_id",
+] as const)("rejects a mixed or missing %s on just one source", (key) => {
+  const input = example("VA-L01");
+  input.receipts.find((r) => r.level === db)![key] = "f".repeat(40);
+  expect(item(input, "VA-L01", db).gaps).toContain("source");
+  expect(item(input, "VA-L01", contract).verified).toBe(true);
+});
+
+it("does not infer F from a PR, matching ledger or a different manifest", () => {
+  const input = example("VA-A03");
+  input.frozen.merge_sha = input.frozen.pr_candidate_sha;
+  expect(reconcileReleaseCoverage(input).verified).toBe(0);
+  input.ledger.frozen_candidate_f_sha = input.frozen.merge_sha;
+  expect(item(input, "VA-A03", contract).gaps).toContain("candidate_sha");
+  input.ledger.frozen_candidate_f_manifest_ref = "urn:other:manifest";
+  expect(reconcileReleaseCoverage(input).issues).toContain("freeze");
+});
+
+it("requires independent deployed product and run readback even on a green workflow", () => {
+  const input = example("VA-L01");
+  const r = input.receipts.find((r) => r.level === phone)!;
+  expect(item({ ...input, deployments: [] }, "VA-L01", phone).gaps).toContain(
+    "deployment",
+  );
+  r.deployment!.deployed_product_sha256 = hash("other");
+  input.deployments[0]!.deployed_product_sha256 = hash("other");
+  expect(item(input, "VA-L01", phone).gaps).toContain("deployment");
+  delete r.deployment;
+  r.environment = "isolated_hosted";
+  expect(item(input, "VA-L01", phone).gaps).toContain("deployment");
+});
+
+it("blocks both sides of artifact reuse even with a matching ledger and same case", () => {
+  const input = example("VA-C06");
+  const r = input.receipts.find((r) => r.level === human)!;
+  r.artifact = input.receipts.find((r) => r.level === phone)!.artifact;
+  expect(item(input, "VA-C06", phone).gaps).toContain("reused_artifact");
+  expect(item(input, "VA-C06", human).gaps).toContain("artifact_binding");
+  input.receipts = [r];
+  expect(item(input, "VA-C06", human).verified).toBe(false);
+});
+
+it("checks both the registered reference and actual bytes", () => {
+  const input = example("VA-A03");
+  const r = input.receipts[0]!;
+  r.artifact.sha256 = hash("different");
+  expect(item(input, "VA-A03", contract).gaps).toContain("artifact_binding");
+  input.store.set(r.artifact.immutable_ref, Buffer.from("different"));
+  expect(item(input, "VA-A03", contract).gaps).toContain("artifacts");
+  input.store.clear();
+  expect(item(input, "VA-A03", contract).gaps).toContain("artifacts");
+});
+
+it.each(["failed", "blocked", "not_run"] as const)(
+  "preserves %s in both the case and source results",
+  (status) => {
+    const input = example("VA-R01", "VA-A03");
+    const record = input.ledger.records.find((r) => r.case_id === "VA-A03")!;
+    record.status = status;
+    record.full_service_still_unverified = true;
+    if (status === "blocked")
+      record.blocker = {
+        reason: "unavailable",
+        unblock_condition: "restore",
+        missing_environment: ["fixture"],
+      };
+    input.receipts.find((r) => r.level === d2)!.status = status;
+    expect(item(input, "VA-R01", d2).status).toBe(status);
+    expect(item(input, "VA-A03", contract).status).toBe(status);
+    expect(
+      reconcileReleaseCoverage(input).unexecuted.includes("VA-R01/" + d2),
+    ).toBe(status === "not_run");
+  },
+);
+
+it("retains conflicting results, never elects a winner or pads the denominator", () => {
+  const input = example("VA-A03", "VA-A06");
+  const row = input.ledger.records.find((r) => r.case_id === "VA-A06")!;
+  input.ledger.records.push({ ...row, status: "failed" });
+  const source = input.receipts.find((r) => r.case_id === "VA-A03")!;
+  input.receipts.push({ ...source, status: "not_run" });
+  const result = reconcileReleaseCoverage(input);
+  expect(result.cases.find((c) => c.case_id === "VA-A06")).toMatchObject({
+    statuses: ["passed", "failed"],
+    gaps: ["duplicate_record"],
+  });
+  expect(item(input, "VA-A03", contract)).toMatchObject({
+    receiptStatuses: ["passed", "not_run"],
+    gaps: ["duplicate_receipt"],
+    verified: false,
+  });
+  expect(result.unresolved).toHaveLength(295);
+  expect(result.verified).toBe(0);
+});
+
+it("does not accept case or workflow success, skips, preflight, empty samples or simulations", () => {
+  const input = example("VA-L01", "VA-R01");
+  const reasons = [
+    { execution: "preflight" },
+    { execution: "skipped" },
+    { execution: "simulated" },
+    { samples: 0 },
+    { status: "success" },
+    { evidence_class: "contract_unit" },
+  ];
+  input.receipts.forEach((r, i) => Object.assign(r, reasons[i]));
+  expect(reconcileReleaseCoverage(input).verified).toBe(0);
+  expect(reconcileReleaseCoverage({ ...input, receipts: [] }).verified).toBe(0);
+});
+
+it("keeps unknown cases, malformed or missing records and extra levels out of the denominator", () => {
+  const input = example("VA-A03", "VA-A06");
+  const row = input.ledger.records.find((r) => r.case_id === "VA-A03")!;
+  row.reviewer = null;
+  input.receipts.push({ ...input.receipts[0]!, level: phone });
+  const records = input.ledger.records.filter((r) => r.case_id !== "VA-A06");
+  const report = reconcileReleaseCoverage({
+    ...input,
+    ledger: {
+      ...input.ledger,
+      records: [null, ...records, { case_id: "VA-A99" }],
+    },
+  });
+  expect(report.issues).toEqual([
+    "unexpected_record",
+    "unexpected_record",
+    "unexpected_receipt",
+  ]);
+  expect(report.verified).toBe(0);
+  expect(report.cases.find((c) => c.case_id === "VA-A06")!.gaps).toContain(
+    "missing_record",
+  );
+  expect(report.unresolved).toHaveLength(295);
+});
+
+it("does not substitute a smaller requirement list or the wrong owner", () => {
+  const input = example("VA-R06");
+  const row = input.ledger.records.find((r) => r.case_id === "VA-R06")!;
+  row.required_evidence_levels = [db];
+  row.evidence_levels = [db];
+  row.full_acceptance_owner = "VCS-DBQA-001";
+  row.requirement_ids = ["VC-15"];
+  expect(item(input, "VA-R06", d2).gaps).toEqual(
+    expect.arrayContaining([
+      "required_evidence_levels",
+      "owner",
+      "requirement_ids",
+      "missing_level",
+    ]),
+  );
+  expect(reconcileReleaseCoverage(input).verified).toBe(0);
+});
+
+it("defers to the actual QA checks even with nominally green level receipts", () => {
+  const input = example("VA-L01", "VA-H01", "VA-M01");
+  input.ledger.records.find(
+    (r) => r.case_id === "VA-L01",
+  )!.observed_effects!.tool_calls_observed = [];
+  const result = reconcileReleaseCoverage(input);
+  for (const id of ["VA-L01", "VA-H01", "VA-M01"]) {
+    const c = result.cases.find((c) => c.case_id === id)!;
+    expect(c.gaps).toEqual([]);
+    expect(c.ownerGaps.length).toBeGreaterThan(0);
+    expect(c.items.some((i) => i.verified)).toBe(false);
+  }
+});
+
+it("uses the A07/A08 reconciler for event provenance, even with matching deployment pins", () => {
+  const input = example("VA-A07", "VA-A08");
+  const cutover = {
+    candidate_sha: input.frozen.merge_sha,
+    product_sha256: input.frozen.product_sha256,
+    config_version: input.frozen.config_version,
+    data_version: input.frozen.data_version,
+    scope: input.ledger.records.find((r) => r.case_id === "VA-A07")!
+      .scope as Record<keyof EvidenceRecord["scope"], string>,
+    deployed_sha: input.deployments[0]!.deployed_sha,
+    run_id: "987",
+    workflow_sha256: hash("absent"),
+  };
+  for (const id of ["VA-A07", "VA-A08"]) {
+    expect(item(input, id, pilot).gaps).toContain("cutover_pins");
+    const result = item({ ...input, cutover }, id, pilot);
+    expect(result.gaps).toContain("hosted_workflow_run");
+    expect(result.verified).toBe(false);
+  }
+});
+
+it("does not borrow a provider pass for a missing or rejected Audio-SIP scope", () => {
+  const input = example("VA-R01");
+  const receipt = input.receipts.find((r) => r.level === d2)!;
+  receipt.audio = {
+    scopeSha256: hash("scope"),
+    attemptedAt: "2026-12-12T00:01:00.000Z",
+  };
+  expect(item(input, "VA-R01", d2).gaps).toContain("audio.unresolved");
+  const fake = {
+    ...receipt.audio,
+    candidateSha: input.frozen.merge_sha,
+    profile: receipt.provider_profile_version,
+    formalStatus: "passed",
+    fullyAccepted: true,
+    artifactsVerified: true,
+  };
+  expect(item({ ...input, audioAttempts: [fake] }, "VA-R01", d2).verified).toBe(
+    false,
+  );
+});
+
+it("all 77 positive D2 submissions still leave both D4 cases unexecuted", () => {
+  const ids = catalog.cases
+    .filter((c) => c.required_evidence_levels.includes(d2))
+    .map((c) => c.case_id);
+  const input = example(...ids);
+  input.receipts = input.receipts.filter((r) => r.level === d2);
+  expect(input.receipts.filter((r) => r.status === "passed")).toHaveLength(77);
+  const report = reconcileReleaseCoverage(input);
+  expect(
+    report.cases
+      .flatMap((c) => c.items)
+      .filter((i) => i.level === d2 && i.verified).length,
+  ).toBeGreaterThan(0);
+  for (const id of ["VA-A07", "VA-A08"]) {
+    expect(report.unexecuted).toContain(id + "/" + pilot);
+    expect(report.unresolved).toContain(id + "/" + pilot);
+  }
+  expect(report.full_service_still_unverified).toBe(true);
+  expect(report.full_acceptance_pass_credit).toBe(false);
 });
