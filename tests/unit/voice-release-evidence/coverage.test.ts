@@ -879,7 +879,7 @@ it("does not attribute a mismatched ledger scope or duplicate source to F", () =
 // Synthetic connected call with two real byte sequences. Only A is named
 // by the bridge and the independent call verification.
 function connectedCall() {
-  const input = example("VA-H08", "VA-H07");
+  const input = example("VA-H08");
   const row = input.ledger.records.find((r) => r.case_id === "VA-H08")!;
   const spec = catalog.cases.find((s) => s.case_id === row.case_id)!;
   const receipt = input.receipts.find((r) => r.level === phone)!;
@@ -958,6 +958,10 @@ it("binds H08 to the recording verified by the call owner regardless of attachme
 it("preserves the H08 batch veto even if H07 also lacks a reviewer", () => {
   const { input, audit } = connectedCall();
   const sibling = input.ledger.records.find((r) => r.case_id === "VA-H07")!;
+  Object.assign(
+    sibling,
+    example("VA-H07").ledger.records.find((r) => r.case_id === "VA-H07"),
+  );
   sibling.artifacts = [{ ...audit }];
   sibling.reviewer = null;
   expect(item(input, "VA-H08", phone).verified).toBe(true);
