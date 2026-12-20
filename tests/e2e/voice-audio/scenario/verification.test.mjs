@@ -6120,13 +6120,15 @@ test("C04 strict booking tools bind each accepted round and recorded outcomes", 
     const nonStrict = c04Pair()[mode];
     nonStrict.events[11].atMs = nonStrict.events[12].atMs = 60;
     nonStrict.events.splice(11, 0, ...nonStrict.events.splice(13, 1));
+    // Even without strict booking-tool coverage, a same-ms success AFTER
+    // the readback invalidates that playback before the decision.
     assert.equal(
       verifyConfirmationStopPoint({
         ...nonStrict,
         mode,
         requireBookingTools: false,
       }).passed,
-      true,
+      false,
     );
   }
 });
@@ -6347,6 +6349,79 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex 84b256b: a later successful presentation replaces the playback,
+  // even when the prior readback and its decision still name the same version.
+  for (const round of ["v1", "v2"])
+    for (const kind of ["base", "later", "flat", "same", "fresh"]) {
+      const events = structuredClone(original);
+      const locate = round === "v1" ? "find" : "findLast";
+      const readback = events[locate]((e) => e.type === "proposal_presented");
+      const decision = events[locate]((e) => e.type === "confirmation_decided");
+      const { proposalIdHash, proposalVersion, playbackIdHash, atMs } =
+        readback;
+      readback.presentRequestIdHash = "r1";
+      Object.assign(events[events.indexOf(readback) - 1], {
+        apiOutcome: "ok",
+        requestIdHash: "r1",
+        presentedProposal: { proposalIdHash, proposalVersion, playbackIdHash },
+      });
+      if (kind !== "base") {
+        const projection = {
+          proposalIdHash,
+          proposalVersion,
+          playbackIdHash: "pb-new",
+        };
+        const [start, finish] = toolPair(
+          callIdHash,
+          "repeat",
+          "present_confirmation",
+          kind === "same" ? atMs : atMs + 1,
+          kind === "same" ? atMs : atMs + 2,
+          "succeeded",
+          {
+            apiOutcome: "ok",
+            requestIdHash: "r2",
+            presentedProposal: projection,
+          },
+        );
+        Object.assign(start, { proposalIdHash, proposalVersion });
+        if (kind === "flat") Object.assign(finish, projection);
+        events.splice(events.indexOf(readback) + 1, 0, start, finish);
+        if (kind === "fresh") {
+          readback.atMs = atMs + 4;
+          readback.presentRequestIdHash = "r2";
+          readback.playbackIdHash = decision.playbackIdHash = "pb-new";
+          events.sort((a, b) => a.atMs - b.atMs);
+        }
+      }
+      for (const input of recordedInputs(events)) {
+        const options = { ...opts, caseId: "VA-C03", ...input };
+        const valid = ["base", "fresh"].includes(kind);
+        assert.equal(
+          verifyConfirmationStopPoint({
+            ...options,
+            mode: "confirm",
+            requireBookingTools: true,
+          }).passed,
+          valid,
+          `${round}/${kind}`,
+        );
+        assert.equal(
+          verifyProposalLifecycle(options).passed,
+          valid,
+          `${round}/${kind}`,
+        );
+        assert.equal(
+          verifyScenarioRun({
+            ...options,
+            proposal: opts,
+            requireCleanTeardown: true,
+          }).passed,
+          valid,
+          `${round}/${kind}`,
+        );
+      }
+    }
   // Codex 3f6f402: a v1 present start cannot borrow a v2 completion/readback.
   for (const kind of [
     "omitted",
@@ -6719,15 +6794,17 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     (e) => {
       e[18].requestIdHash = "current";
       e[19].presentRequestIdHash = "current";
+      // A successful retry before the first readback is legal; the old
+      // @15–16 retry after that readback invalidated its playback.
       e.splice(
-        12,
+        e.findIndex((event) => event.type === "proposal_presented"),
         0,
         ...toolPair(
           callIdHash,
           "pre",
           "present_confirmation",
-          15,
-          16,
+          9,
+          9,
           "succeeded",
           { requestIdHash: "early" },
         ),
@@ -11531,5 +11608,89 @@ test("Codex 3f6f402: C04 and H10 presentation starts belong to their readback", 
       ["omitted", "matching", "startOnly"].includes(kind),
       kind,
     );
+  }
+});
+
+test("Codex 84b256b: C04 both decisions require the latest successful presentation", () => {
+  for (const mode of ["confirm", "reject"]) {
+    for (const kind of ["base", "later", "flat", "same", "fresh"]) {
+      const pair = c04Pair();
+      const call = pair[mode];
+      const events = call.events;
+      const readback = events.findLast((e) => e.type === "proposal_presented");
+      const decision = events.findLast(
+        (e) => e.type === "confirmation_decided",
+      );
+      const { proposalIdHash, proposalVersion, playbackIdHash, atMs } =
+        readback;
+      readback.presentRequestIdHash = "r1";
+      Object.assign(events[events.indexOf(readback) - 1], {
+        apiOutcome: "ok",
+        requestIdHash: "r1",
+        presentedProposal: { proposalIdHash, proposalVersion, playbackIdHash },
+      });
+      if (kind !== "base") {
+        const projection = {
+          proposalIdHash,
+          proposalVersion,
+          playbackIdHash: "pb-new",
+        };
+        const [start, finish] = toolPair(
+          call.callIdHash,
+          "repeat",
+          "present_confirmation",
+          kind === "same" ? atMs : atMs + 1,
+          kind === "same" ? atMs : atMs + 2,
+          "succeeded",
+          {
+            apiOutcome: "ok",
+            requestIdHash: "r2",
+            presentedProposal: projection,
+          },
+        );
+        Object.assign(start, { proposalIdHash, proposalVersion });
+        if (kind === "flat") Object.assign(finish, projection);
+        events.splice(events.indexOf(readback) + 1, 0, start, finish);
+        if (kind === "fresh") {
+          readback.atMs = atMs + 4;
+          readback.presentRequestIdHash = "r2";
+          readback.playbackIdHash = decision.playbackIdHash = "pb-new";
+          events.sort((a, b) => a.atMs - b.atMs);
+        }
+      }
+      for (const input of recordedInputs(events)) {
+        const options = { ...call, ...input, mode, caseId: "VA-B01" };
+        const currentPair = { ...pair, [mode]: options };
+        const valid = ["base", "fresh"].includes(kind);
+        assert.equal(
+          verifyC04StopPoints({
+            confirmCall: currentPair.confirm,
+            rejectCall: currentPair.reject,
+          }).passed,
+          valid,
+          `${mode}/${kind}/pair`,
+        );
+        assert.equal(
+          verifyConfirmationStopPoint(options).passed,
+          valid,
+          `${mode}/${kind}/direct`,
+        );
+        assert.equal(
+          verifyProposalLifecycle({ ...options, expectedFinalDecision: mode })
+            .passed,
+          valid,
+          `${mode}/${kind}/lifecycle`,
+        );
+        assert.equal(
+          verifyScenarioRun({
+            ...options,
+            confirmation: options,
+            requireCleanTeardown: true,
+          }).passed,
+          valid,
+          `${mode}/${kind}/aggregate`,
+        );
+      }
+    }
   }
 });

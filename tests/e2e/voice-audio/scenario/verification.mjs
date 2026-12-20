@@ -1682,6 +1682,34 @@ function presentMatchesReadback(tool, readback, start) {
   );
 }
 
+// A successful re-presentation invalidates the previously active confirmation,
+// even when its proposal ID/version are unchanged. Compare accepted occurrence
+// order, not timestamps: a completion at the readback's millisecond can still
+// follow it. A retry completed before the readback is eligible for that round;
+// a new readback after the retry establishes a new decision window.
+function decisionUsesSupersededReadback(tools, occurrences) {
+  const presentations = tools.filter(
+    (tool) =>
+      tool.name === "present_confirmation" &&
+      tool.outcome === "succeeded" &&
+      !successfulToolContradictsApi(tool),
+  );
+  let readbackIndex = -1;
+  for (const { event, sourceIndex } of occurrences) {
+    if (event.type === "proposal_presented") readbackIndex = sourceIndex;
+    if (
+      event.type === "confirmation_decided" &&
+      readbackIndex >= 0 &&
+      presentations.some(
+        (tool) =>
+          tool.sourceIndex > readbackIndex && tool.sourceIndex < sourceIndex,
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
 function prepareMatchesReadback(tool, readback, operationIdHash, timingMode) {
   const prepared = tool.preparedProposal;
   return (
@@ -2090,7 +2118,11 @@ function hasCausalBookingToolSequence(
   const decisions = occurrences
     .filter(({ event }) => event.type === "confirmation_decided")
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
-  if (!readbacks.length) return false;
+  if (
+    !readbacks.length ||
+    decisionUsesSupersededReadback(observedTools, occurrences)
+  )
+    return false;
   const resolves = observedTools.filter(
     (tool) =>
       tool.name === "resolve_location" &&
@@ -2273,6 +2305,13 @@ export function verifyConfirmationStopPoint({
     reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
 
   if (mode !== CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL) {
+    if (
+      decisionUsesSupersededReadback(
+        observedTools,
+        timeline.acceptedOccurrences ?? [],
+      )
+    )
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
     if (
       !validPlayback(presentedEvent) ||
       !validPlayback(decisionEvent) ||
@@ -3264,6 +3303,11 @@ export function verifyProposalLifecycle(input = {}) {
     .filter(({ event }) => event.type === "confirmation_decided")
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
   const invalidEffect =
+    (hasToolRecording &&
+      decisionUsesSupersededReadback(
+        acceptedTools,
+        timeline.acceptedOccurrences ?? [],
+      )) ||
     bookingStartedInHandoffWait(
       timeline.acceptedOccurrences ?? [],
       callIdHash,
