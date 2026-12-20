@@ -682,6 +682,34 @@ it("locates fixed-history retest gaps on the original failed run", async () => {
   });
 });
 
+it("keeps matching unresolved failures distinct from a later artifact difference", async () => {
+  const audio = snapshot({ task: "VOICE-E2E-RTP-001" });
+  const { review } = await check(
+    audio,
+    release(current, current, attemptsFrom(audio)),
+  );
+  const row = review.scopeConsistency.cases.find(
+    (c: { caseId: string }) => c.caseId === "VA-L03",
+  );
+  expect(row).toMatchObject({
+    status: "matched",
+    acceptanceStatus: "mismatch",
+    groups: [
+      {
+        candidateSha: original,
+        acceptance: { status: "matched", attemptGaps: [] },
+      },
+      {
+        candidateSha: current,
+        acceptance: {
+          status: "mismatch",
+          scopeGaps: { releaseOnly: ["missing_verified_artifacts"] },
+        },
+      },
+    ],
+  });
+});
+
 it.each(["lost failure", "changed profile"])(
   "diagnoses fixed-freeze release drift: %s",
   async (change) => {
@@ -772,6 +800,7 @@ it("separates run hashes from equal times and formal statuses", async () => {
     expect(group).toMatchObject({
       status: "mismatch",
       runBinding: "unknown",
+      acceptance: { status: "unknown" },
       gaps: ["run_id_mismatch"],
     });
   }
@@ -797,10 +826,15 @@ it("does not trust the surviving history after a duplicate run rejection", async
     ),
   ).toMatchObject({
     status: "unknown",
+    acceptanceStatus: "unknown",
     audioStatus: "passed",
     releaseD2: { verified: false, unexecuted: true, status: "not_run" },
     groups: [
-      { runBinding: "unknown", release: { formalStatuses: ["passed"] } },
+      {
+        runBinding: "unknown",
+        acceptance: { status: "unknown" },
+        release: { formalStatuses: ["passed"] },
+      },
     ],
   });
 });
@@ -848,6 +882,7 @@ it("keeps the original Audio-SIP verdict and unexecuted flag separate from match
   });
   expect(await read([receipt, receipt])).toMatchObject({
     status: "unknown",
+    acceptanceStatus: "unknown",
     gaps: ["duplicate_receipt"],
     releaseD2: { providerPath: null, receiptStatuses: ["not_run", "not_run"] },
   });
@@ -860,6 +895,7 @@ it("keeps the original Audio-SIP verdict and unexecuted flag separate from match
     ]),
   ).toMatchObject({
     status: "unknown",
+    acceptanceStatus: "unknown",
     gaps: ["audio.unresolved"],
     releaseD2: { audioStatus: null },
   });
@@ -994,6 +1030,14 @@ it("preserves the original report's input issues and never credits an incomplete
   expect(finding.gaps).toContain("unverified_failure_artifacts");
   expect(review.scopeConsistency.gaps).toEqual(["audio_input_error"]);
   expect(
+    review.scopeConsistency.cases.find(
+      (row: { caseId: string }) => row.caseId === "VA-B04",
+    ),
+  ).toMatchObject({
+    acceptanceStatus: "unknown",
+    groups: [{ acceptance: { status: "unknown" } }],
+  });
+  expect(
     review.scopeConsistency.cases.some(
       (row: { status: string }) => row.status === "matched",
     ),
@@ -1019,6 +1063,7 @@ it("retains the full denominator without attempts and propagates fatal reader er
   const empty = await runRefreezeReview([dir]);
   expect(empty.status).toBe(1);
   const rows = JSON.parse(empty.stdout).refreezeReview.scopeConsistency.cases;
+  for (const row of rows) expect(row.acceptanceStatus).toBe(row.status);
   expect(
     rows.filter((row: { status: string }) => row.status === "unknown"),
   ).toHaveLength(77);
@@ -1057,9 +1102,11 @@ it("retains the formal diagnosis gaps when the claimed fix belongs to another ow
 
 it("runs the same two readers at the CLI boundary", () => {
   const entry = fileURLToPath(new URL("./refreeze-review.ts", import.meta.url));
+  const audio = snapshot();
+  const freeze = release(current, current, attemptsFrom(audio));
   const result = spawnSync(
     process.execPath,
-    ["--import", "tsx", entry, snapshot(), release(current)],
+    ["--import", "tsx", entry, audio, freeze],
     {
       timeout: 20000,
       encoding: "utf8",
@@ -1071,7 +1118,16 @@ it("runs the same two readers at the CLI boundary", () => {
     denominator: 86,
     refreezeReview: {
       findings: [{ versionStatus: "aligned", fixTaskId }],
-      scopeConsistency: { denominator: 86 },
+      scopeConsistency: {
+        denominator: 86,
+        cases: expect.arrayContaining([
+          expect.objectContaining({
+            caseId: "VA-B04",
+            status: "matched",
+            acceptanceStatus: "mismatch",
+          }),
+        ]),
+      },
     },
   });
 }, 25000);
