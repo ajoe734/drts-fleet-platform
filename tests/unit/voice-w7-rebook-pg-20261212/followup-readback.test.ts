@@ -1,10 +1,17 @@
-import { describe, expect, it } from "vitest";
+import type { Pool } from "pg";
+import {
+  syncRebookFollowupAfterCreation,
+  readRebookFollowupOnReconnect,
+} from "../../../apps/api/src/modules/voice-booking/rebooking/followup-transaction";
+import {
+  assertRebookFollowupSequence,
+  readRebookFollowupSnapshot,
+  type RebookFollowupObservation,
+} from "../../integration/voice-customer-service/w7-rebook/followup-readback";
+import { describe, expect, it, vi } from "vitest";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import {
-  assertRebookOperationProjections,
-  type RebookProjectionObservation,
-} from "../../integration/voice-customer-service/w7-rebook/operation-projection";
+import { assertRebookOperationProjections } from "../../integration/voice-customer-service/w7-rebook/operation-projection";
 import type {
   RebookKeys,
   RebookRows,
@@ -142,53 +149,220 @@ function operations(status: keyof typeof outcomes): RebookRows {
   return rows;
 }
 
-async function attempt(
-  status: keyof typeof outcomes,
-): Promise<RebookProjectionObservation> {
-  const rows = operations(status);
-  async function query(_sql: string, [, ref]: unknown[]) {
-    const intent = rows.intents.find((i) => i.operation_ref === ref)!;
-    const command = rows.receipts.find((r) => r.intent_id === intent.intent_id);
-    return {
-      rows: [
-        {
-          ...intent,
-          ...command,
-          task_ref: keys.taskRef,
-          intent_status: intent.status,
-          receipt_status: command?.status ?? null,
-          intent_updated_at: at,
-        },
-      ],
-    };
+const step = {
+  taskRef: keys.taskRef,
+  voiceSessionId: keys.session.sid,
+  resourceRefs: ["old"],
+  resourceVersions: { old: "1" },
+};
+const verified = {
+  binding: {
+    callId: keys.session.callId,
+    attemptRef: keys.attemptRef,
+    bookingRef: keys.originalOrderId,
+    originalVersion: keys.originalVersion,
+  },
+  cancellation: {
+    ...step,
+    ...keys.cancellation,
+    effect: "cancel_booking" as const,
+  },
+  creation: { ...step, ...keys.replacement, effect: "create_booking" as const },
+};
+
+// Simulate pg data I/O only. The actual transaction entrypoints, event writer,
+// receipt projections, recovery and response renderer run unchanged. Capture
+// the INSERT parameters independently of the returned progress/response.
+// This does not execute PostgreSQL or establish VA-B11 acceptance.
+function journey() {
+  const events: Record<string, unknown>[] = [];
+  let rows: RebookRows;
+  let loseAck = false;
+  let execution = 0;
+  async function query(sql: string, params: unknown[] = []) {
+    if (sql === "COMMIT" && loseAck) {
+      loseAck = false;
+      throw new Error("lost acknowledgement");
+    }
+    if (/^(BEGIN|ROLLBACK|COMMIT|SET TRANSACTION)/.test(sql))
+      return { rows: [] };
+    const timestamps = { created_at: at, updated_at: at };
+    if (sql.includes("FROM voice.session"))
+      return {
+        rows: [
+          {
+            ...session,
+            ...timestamps,
+            resource_scope_id: "scope",
+            route_profile_version: 2,
+            control_owner: "ai",
+            lease_epoch: 3,
+            session_version: 4,
+          },
+        ],
+      };
+    if (sql.includes("FROM voice.resource_scope"))
+      return { rows: [{ scope_id: "scope", brand_id: keys.session.brandId }] };
+    if (sql.includes("FROM voice.intent")) {
+      const intent = rows.intents.find(
+        (i) =>
+          i.voice_session_id === params[0] && i.operation_ref === params[1],
+      )!;
+      if (!sql.includes("JOIN voice.command_receipt"))
+        return { rows: [{ ...intent, ...timestamps, task_ref: keys.taskRef }] };
+      const command = rows.receipts.find(
+        (r) => r.intent_id === intent.intent_id,
+      );
+      return {
+        rows: [
+          {
+            ...intent,
+            ...command,
+            ...timestamps,
+            task_ref: keys.taskRef,
+            intent_status: intent.status,
+            receipt_status: command?.status ?? null,
+            intent_updated_at: at,
+          },
+        ],
+      };
+    }
+    if (sql.startsWith("INSERT INTO voice.application_event")) {
+      const [
+        event_ref,
+        voice_session_id,
+        task_ref,
+        operation_ref,
+        handoff_ref,
+        resource_version,
+        causation_ref,
+        event_type,
+        json,
+        timestamp,
+      ] = params;
+      const row = {
+        application_event_id: "event-" + events.length,
+        event_sequence: String(7 + events.length),
+        event_ref,
+        voice_session_id,
+        task_ref,
+        operation_ref,
+        handoff_ref,
+        resource_version,
+        causation_ref,
+        event_type,
+        public_projection: JSON.parse(String(json)),
+        occurred_at: new Date(String(timestamp)),
+        created_at: new Date(at),
+      };
+      events.push(row);
+      return { rows: [structuredClone(row)] };
+    }
+    if (sql.startsWith("SELECT * FROM voice.application_event"))
+      return { rows: structuredClone(events) };
+    throw new Error("unexpected writer query: " + sql);
   }
   const repo = new VoiceBookingRepository({
     isEnabled: () => true,
+    getActiveTransactionClient: () => null,
+    connect: async () => ({ query, release() {} }),
     query,
   } as unknown as DatabaseService);
   const read = (op: RebookKeys["cancellation"]) =>
     repo.findOperationReceiptByExecutionRef(keys.session.sid, op.operationRef);
-  return {
-    rows,
-    expected: outcomes[status],
-    cancellation: await read(keys.cancellation),
-    replacement: await read(keys.replacement),
-  };
+
+  const connect = vi.fn(async () => ({
+    release: vi.fn(),
+    query: vi.fn(async (sql: string, _params?: unknown[]) => {
+      if (sql.startsWith("BEGIN") || sql === "COMMIT") return { rows: [] };
+      if (sql.includes("WITH sessions AS"))
+        return { rows: [structuredClone(rows)] };
+      if (sql.includes("FROM voice.application_event"))
+        return { rows: structuredClone(events) };
+      throw new Error("unexpected snapshot query: " + sql);
+    }),
+  }));
+  const pool = { connect } as unknown as Pick<Pool, "connect">;
+  async function observe(
+    status: keyof typeof outcomes,
+    entry: RebookFollowupObservation["entry"] = "sync",
+    executionRef = "exec-" + ++execution,
+  ): Promise<RebookFollowupObservation> {
+    rows = operations(status);
+    loseAck = entry === "lost_ack";
+    const run =
+      entry === "read"
+        ? readRebookFollowupOnReconnect
+        : syncRebookFollowupAfterCreation;
+    const result = await run(
+      repo,
+      {
+        voiceSessionId: keys.session.sid,
+        resourceScopeId: "scope",
+        routeProfileVersion: 2,
+        leaseEpoch: 3,
+        sessionVersion: 4,
+        controlOwner: "ai",
+        executionRef,
+      },
+      verified,
+    );
+    return {
+      ...(await readRebookFollowupSnapshot(pool, keys)),
+      expected: outcomes[status],
+      cancellation: await read(keys.cancellation),
+      replacement: await read(keys.replacement),
+      result,
+      entry,
+      executionRef,
+    };
+  }
+  return { observe, connect, pool };
 }
 
 describe("independent rebook follow-up", () => {
   it.each([0, 2])(
     "rejects %i pending rows despite two correct operations",
     async (count) => {
-      const observed = {
-        ...(await attempt("failed")),
-        followups: Array.from({ length: count }, () => ({
-          event_type: "rebook_followup_pending",
-        })),
-      };
+      const observed = await journey().observe("failed");
       expect(observed.cancellation?.state).toBe("succeeded");
       expect(observed.replacement?.state).toBe("failed");
-      expect(() => assertRebookOperationProjections(keys, observed)).toThrow();
+      assertRebookFollowupSequence(keys, [observed]);
+      if (count === 0) observed.followups.pop();
+      else observed.followups.push(structuredClone(observed.followups[0]!));
+      assertRebookOperationProjections(keys, observed);
+      expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
+        "follow-up count",
+      );
     },
   );
+
+  it("retains the failed creation and the same opening across retry and reconnect", async () => {
+    const { observe } = journey();
+    const first = await observe("failed");
+    const replay = await observe("failed");
+    const read = await observe("failed", "read");
+    assertRebookFollowupSequence(keys, [first, replay, read]);
+    expect(read.result.response.message).toBe(
+      "原訂單已取消。新訂單建立失敗。已登記後續追蹤。",
+    );
+  });
+
+  it("keeps a rolled-back draft unconfirmed, then resolves once after the same proposal succeeds", async () => {
+    const { observe } = journey();
+    const first = await observe("drafting");
+    const retry = await observe("committed");
+    expect(retry.result.progress).toMatchObject({
+      kind: "resolved",
+      eventAction: "recorded",
+    });
+    const replay = await observe("committed");
+    replay.followups.reverse();
+    for (const table of Object.values(replay.rows)) table.reverse();
+    assertRebookFollowupSequence(keys, [first, retry, replay]);
+    expect(first.result.response.creation).toBe("新訂單的建立結果待確認。");
+    expect(replay.result.response.message).toBe(
+      "原訂單已取消。新訂單已建立。後續追蹤已完成。",
+    );
+  });
 });
