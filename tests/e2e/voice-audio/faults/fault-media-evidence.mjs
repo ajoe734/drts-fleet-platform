@@ -611,6 +611,21 @@ export function assessRtpFaultMedia({
     Math.abs(
       a.arrivalMs - b.arrivalMs - (a.seq - b.seq) * profile.packetizationMs,
     );
+  const findMajorityOffset = (entries) => {
+    for (const candidate of entries) {
+      const candidateOffset = offsetOf(candidate);
+      let count = 0;
+      for (const entry of entries) {
+        if (
+          Math.abs(offsetOf(entry) - candidateOffset) <= MIN_EFFECTIVE_JITTER_MS
+        ) {
+          count += 1;
+        }
+      }
+      if (count * 2 > entries.length) return candidateOffset;
+    }
+    return null;
+  };
 
   const preActiveEntries = uniqueEntries.filter(
     (entry) => entry.arrivalMs < activeWindowStartMs,
@@ -620,6 +635,16 @@ export function assessRtpFaultMedia({
     if (entry.seq > maxPreActiveSeq) maxPreActiveSeq = entry.seq;
   }
   const preOrigin = medianNumber(preActiveEntries.map(offsetOf));
+  const entriesThroughFaultWindow = uniqueEntries.filter(
+    (entry) => entry.arrivalMs <= faultWindowEndMs,
+  );
+  const preConsistent =
+    preActiveEntries.length >= 2 &&
+    preActiveEntries.every(
+      (entry) =>
+        transitDiffMs(entry, preActiveEntries[0]) <= MIN_EFFECTIVE_JITTER_MS,
+    );
+  const verifiedPreBaseline = findMajorityOffset(preActiveEntries);
 
   const activeEntries = [];
   let runningMaxArrivalSeq = -Infinity;
@@ -635,22 +660,35 @@ export function assessRtpFaultMedia({
     if (entry.seq <= maxPreActiveSeq) continue;
 
     const nominalFromPre = preOrigin + entry.seq * profile.packetizationMs;
-    const otherTrackEntries = uniqueEntries.filter((other) => other !== entry);
-    const trackOrigin =
-      otherTrackEntries.length > 0
-        ? medianNumber(otherTrackEntries.map(offsetOf))
+    const windowPeers = entriesThroughFaultWindow.filter(
+      (other) => other !== entry,
+    );
+    const windowOrigin =
+      windowPeers.length > 0
+        ? medianNumber(windowPeers.map(offsetOf))
         : preOrigin;
-    const nominalFromTrack = trackOrigin + entry.seq * profile.packetizationMs;
+    const nominalFromWindow =
+      windowOrigin + entry.seq * profile.packetizationMs;
     const preCutoffMs = activeWindowStartMs - JITTER_TOLERANCE_MS;
-    if (nominalFromPre < preCutoffMs && nominalFromTrack < preCutoffMs)
-      continue;
-    if (nominalFromTrack < preCutoffMs) {
-      const cleanContinuousWithPre =
+    if (nominalFromPre < preCutoffMs) {
+      const allowedEarlyPreBaseline =
+        nominalFromWindow >= preCutoffMs &&
         !isReorderedBehindHigherSeq &&
         preActiveEntries.some(
-          (pre) => transitDiffMs(entry, pre) <= MIN_EFFECTIVE_JITTER_MS,
+          (pre) =>
+            pre.arrivalMs + (entry.seq - pre.seq) * profile.packetizationMs >=
+            preCutoffMs,
         );
-      if (!cleanContinuousWithPre) continue;
+      if (!allowedEarlyPreBaseline) continue;
+    } else if (nominalFromWindow < preCutoffMs) {
+      const allowedActiveEntry =
+        preConsistent ||
+        (triggerSeq !== null && entry.seq === triggerSeq) ||
+        (!isReorderedBehindHigherSeq &&
+          preActiveEntries.some(
+            (pre) => transitDiffMs(entry, pre) <= MIN_EFFECTIVE_JITTER_MS,
+          ));
+      if (!allowedActiveEntry) continue;
     }
     activeEntries.push(entry);
   }
@@ -745,41 +783,12 @@ export function assessRtpFaultMedia({
     const sameOffset = (a, b) => transitDiffMs(a, b) <= MIN_EFFECTIVE_JITTER_MS;
     const prevWasSteadyInActive =
       k >= 2 && sameOffset(prev, activeEntries[k - 2]);
-    const preAnchor = preActiveEntries[0];
-    const preIsConsistent = preActiveEntries.every((entry) =>
-      sameOffset(entry, preAnchor),
-    );
-    const departingConsistentPreBaseline =
-      preIsConsistent &&
-      sameOffset(prev, preAnchor) &&
-      !sameOffset(curr, preAnchor);
-
-    let returnedToBaseline = false;
-    if (!prevWasSteadyInActive && !departingConsistentPreBaseline) {
-      if (k >= 2 && sameOffset(curr, activeEntries[k - 2])) {
-        // Direct return to the immediately preceding active packet's timing
-        // (e.g. single or repeated 1-packet jitter pulses).
-        returnedToBaseline = true;
-      } else if (
-        k >= 2 &&
-        sameOffset(curr, activeEntries[0]) &&
-        !sameOffset(prev, activeEntries[0])
-      ) {
-        // Multi-packet jitter burst inside the active window returning to the
-        // initial active-window timing (e.g. [0, +10, -4, +6, 0]).
-        returnedToBaseline = true;
-      } else if (
-        preIsConsistent &&
-        sameOffset(curr, preAnchor) &&
-        !sameOffset(activeEntries[0], preAnchor) &&
-        !sameOffset(prev, preAnchor)
-      ) {
-        // Burst starting at activeEntries[0] (e.g. scheduled-impairments
-        // [+12, -6, +8, 0] or single-packet [+8, 0]) returning to a consistent
-        // pre-active baseline.
-        returnedToBaseline = true;
-      }
-    }
+    const returnedToBaseline =
+      !prevWasSteadyInActive &&
+      verifiedPreBaseline !== null &&
+      Math.abs(offsetOf(curr) - verifiedPreBaseline) <=
+        MIN_EFFECTIVE_JITTER_MS &&
+      Math.abs(offsetOf(prev) - verifiedPreBaseline) > MIN_EFFECTIVE_JITTER_MS;
     lastActiveJitterEntry = returnedToBaseline ? prev : curr;
   }
 
@@ -908,12 +917,29 @@ export function assessRtpFaultMedia({
     )
       maxSeqThroughRecoveryFloor = entry.seq;
   }
-  const recoveryEntries = uniqueEntries.filter(
-    (entry) =>
-      entry.arrivalMs > recoveryFloorMs &&
-      entry.arrivalMs <= recovery.atMs &&
-      entry.seq > maxSeqThroughRecoveryFloor,
-  );
+  const ownNominalMs = (entry) =>
+    preOrigin + entry.seq * profile.packetizationMs;
+  const recoveryWindowOrigin =
+    entriesThroughFaultWindow.length > 0
+      ? medianNumber(entriesThroughFaultWindow.map(offsetOf))
+      : preOrigin;
+  const recoveryEntries = uniqueEntries.filter((entry) => {
+    if (
+      entry.arrivalMs <= recoveryFloorMs ||
+      entry.arrivalMs > recovery.atMs ||
+      entry.seq <= maxSeqThroughRecoveryFloor
+    )
+      return false;
+    const nominalMs = ownNominalMs(entry);
+    if (!(nominalMs > recoveryFloorMs + JITTER_TOLERANCE_MS)) return false;
+    if (preActiveEntries.length === 1) {
+      const windowNominalMs =
+        recoveryWindowOrigin + entry.seq * profile.packetizationMs;
+      if (!(windowNominalMs > recoveryFloorMs + JITTER_TOLERANCE_MS))
+        return false;
+    }
+    return true;
+  });
   if (recoveryEntries.length === 0)
     return fail("recovery", "missing_recovery_audio", true, measured);
 

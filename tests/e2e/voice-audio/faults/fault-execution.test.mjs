@@ -3541,3 +3541,155 @@ test("PR #4133 round-2 #2: assessExecutedRecovery rejects opposite-direction lat
     assert.equal(calls, 1, label);
   }
 });
+
+test("PR #4133 round-3 #1/#2/#3: assessExecutedRecovery enforces window isolation, jitter baseline recovery, and own-direction recovery timing", async () => {
+  async function dispatchAck(
+    kind,
+    sent,
+    seq,
+    callerPkts,
+    calleePkts,
+    faultAtMs,
+    nowMs,
+  ) {
+    const { trigger, wrapCapture, makeObserved } = buildRtpDispatchFixture(
+      kind,
+      sent,
+      seq,
+    );
+    let calls = 0;
+    const record = executeFaultWithClock(
+      freshLedger(),
+      runIdHash,
+      trigger,
+      {
+        [kind]: () => {
+          calls += 1;
+          return "ack";
+        },
+      },
+      () => sent,
+    );
+    await record.promise;
+    assert.equal(record.status, "succeeded");
+    const res = assessExecutedRecovery(
+      record,
+      trigger,
+      makeObserved(wrapCapture(callerPkts, calleePkts), { faultAtMs }),
+      nowMs,
+      readback,
+    );
+    return { res, calls };
+  }
+
+  // #1: post-window tail shift (+0/+4/+5) cannot flip pre-dispatch c[4] 80 -> 110 ms
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    const f0 = buildRtpDispatchFixture(kind, 85, 1001);
+    const d = f0.baseCallee(15);
+    for (const tailShift of [0, 4, 5]) {
+      const cBad = f0.baseCaller(15).map((p, i) => ({
+        ...p,
+        arrivalMs: (i === 4 ? 110 : p.arrivalMs) + (i >= 8 ? tailShift : 0),
+      }));
+      const bad = await dispatchAck(kind, 85, 1001, cBad, d, 85, 320);
+      assert.equal(bad.res.ok, false, `#1:${kind}:bad:tail+${tailShift}`);
+      assert.equal(
+        bad.res.firstFailedStage,
+        "fault",
+        `#1:${kind}:bad:tail+${tailShift}`,
+      );
+      assert.equal(
+        bad.res.reason,
+        "invalid_fault",
+        `#1:${kind}:bad:tail+${tailShift}`,
+      );
+      assert.equal(bad.calls, 1);
+
+      const cGood = f0.baseCaller(15).map((p, i) => ({
+        ...p,
+        arrivalMs: (i === 5 ? 125 : p.arrivalMs) + (i >= 8 ? tailShift : 0),
+      }));
+      const good = await dispatchAck(kind, 85, 1001, cGood, d, 85, 320);
+      assert.equal(good.res.ok, true, `#1:${kind}:good:tail+${tailShift}`);
+      assert.equal(good.calls, 1);
+    }
+  }
+
+  // #2: pre-trigger offset +1 cannot rehabilitate pulse-then-step silence
+  {
+    const f0 = buildRtpDispatchFixture("rtp_jitter", 40, 1001);
+    const d = f0.baseCallee();
+    for (const offset of [0, 1]) {
+      const mk = (silent) =>
+        f0.baseCaller().map((p, i) => ({
+          ...p,
+          arrivalMs:
+            p.arrivalMs + (i === 1 ? offset : 0) + (i === 2 || i >= 4 ? 8 : 0),
+          payload:
+            silent && i >= 5
+              ? new Uint8Array(160).fill(0xff)
+              : new Uint8Array(p.payload),
+        }));
+      const sil = await dispatchAck(
+        "rtp_jitter",
+        40,
+        1001,
+        mk(true),
+        d,
+        60,
+        150,
+      );
+      assert.equal(sil.res.ok, false, `#2:silent:${offset}`);
+      assert.equal(sil.res.firstFailedStage, "recovery", `#2:silent:${offset}`);
+      assert.equal(
+        sil.res.reason,
+        "missing_recovery_proof",
+        `#2:silent:${offset}`,
+      );
+      assert.equal(sil.calls, 1);
+
+      const ok = await dispatchAck(
+        "rtp_jitter",
+        40,
+        1001,
+        mk(false),
+        d,
+        60,
+        150,
+      );
+      assert.equal(ok.res.ok, true, `#2:voiced:${offset}`);
+      assert.equal(ok.calls, 1);
+    }
+  }
+
+  // #3: rtp_loss delayed old audio frame c[5] 100 -> 115 ms cannot mask silent recovery
+  {
+    const f0 = buildRtpDispatchFixture("rtp_loss", 45, 1001);
+    const d = f0.baseCallee();
+    for (const [label, delay, silent, expectedOk] of [
+      ["undelayed_silent", false, true, false],
+      ["delayed_silent", true, true, false],
+      ["undelayed_voiced", false, false, true],
+      ["delayed_voiced", true, false, true],
+    ]) {
+      const caller = f0
+        .baseCaller()
+        .map((p, i) => ({
+          ...p,
+          arrivalMs: delay && i === 5 ? 115 : p.arrivalMs,
+          payload:
+            silent && (i === 6 || i === 7)
+              ? new Uint8Array(160).fill(0xff)
+              : new Uint8Array(p.payload),
+        }))
+        .filter((_, i) => i !== 3);
+      const out = await dispatchAck("rtp_loss", 45, 1001, caller, d, 110, 150);
+      assert.equal(out.res.ok, expectedOk, `#3:${label}`);
+      if (!expectedOk) {
+        assert.equal(out.res.firstFailedStage, "recovery", `#3:${label}`);
+        assert.equal(out.res.reason, "missing_recovery_proof", `#3:${label}`);
+      }
+      assert.equal(out.calls, 1);
+    }
+  }
+});

@@ -1740,3 +1740,196 @@ test("PR #4133 round-2 #2: normal ack and restart replay reject opposite-directi
     }
   }
 });
+
+test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window isolation, jitter baseline recovery, and own-direction recovery timing", async () => {
+  async function verifyBothPaths(
+    label,
+    {
+      kind,
+      sent,
+      seq,
+      now,
+      faultAtMs,
+      callerPkts,
+      calleePkts,
+      expectedOk,
+      expectedStage,
+      expectedReason,
+    },
+  ) {
+    // Normal ack path
+    {
+      const { trigger, h, wrapCapture, makeObserved } = buildRestartRtpHarness(
+        kind,
+        sent,
+        seq,
+      );
+      const first = await h.send({ trigger }).promise;
+      assert.equal(first.status, "succeeded", `ack:${label}`);
+      const res = assessExecutedRecovery(
+        first,
+        trigger,
+        makeObserved(wrapCapture(callerPkts, calleePkts), { faultAtMs }),
+        now,
+      );
+      assert.equal(res.ok, expectedOk, `ack:${label}`);
+      if (!expectedOk) {
+        assert.equal(res.firstFailedStage, expectedStage, `ack:${label}`);
+        assert.equal(res.reason, expectedReason, `ack:${label}`);
+      }
+      assert.equal(h.calls.length, 1, `ack:${label}`);
+    }
+    // Restart lost_reply + receipt replay path
+    {
+      const { trigger, h, booking, wrapCapture, makeObserved } =
+        buildRestartRtpHarness(kind, sent, seq);
+      const first = await h.send({
+        trigger,
+        inject: () => {
+          throw new FaultExecutionUnknown("lost_reply");
+        },
+      }).promise;
+      assert.equal(first.status, "unknown", `recon:${label}`);
+      const row = h.store.rows.get(first.key);
+      row.receipt = {
+        status: "succeeded",
+        key: first.key,
+        claimId: row.claimId,
+        trigger,
+        dispatchedAtMs: sent,
+        settledAtMs: 140,
+        booking,
+        observed: makeObserved(wrapCapture(callerPkts, calleePkts), {
+          faultAtMs,
+        }),
+      };
+      h.advance(now);
+      const res = await h.send({ trigger }).promise;
+      assert.equal(res.ok, expectedOk, `recon:${label}`);
+      assert.equal(
+        res.status,
+        expectedOk ? "succeeded" : "unknown",
+        `recon:${label}`,
+      );
+      if (!expectedOk) {
+        assert.equal(res.firstFailedStage, "reconciliation", `recon:${label}`);
+        assert.equal(res.reason, expectedReason, `recon:${label}`);
+      }
+      assert.equal(h.calls.length, 1, `recon:${label}`);
+    }
+  }
+
+  // #1: post-window tail shift (+0/+4/+5) cannot flip pre-dispatch c[4] 80 -> 110 ms
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    const h0 = buildRestartRtpHarness(kind, 85, 1001);
+    const d = h0.baseCallee(15);
+    for (const tailShift of [0, 4, 5]) {
+      const cBad = h0.baseCaller(15).map((p, i) => ({
+        ...p,
+        arrivalMs: (i === 4 ? 110 : p.arrivalMs) + (i >= 8 ? tailShift : 0),
+      }));
+      await verifyBothPaths(`#1:${kind}:c4=110:tail+${tailShift}`, {
+        kind,
+        sent: 85,
+        seq: 1001,
+        now: 320,
+        faultAtMs: 85,
+        callerPkts: cBad,
+        calleePkts: d,
+        expectedOk: false,
+        expectedStage: "fault",
+        expectedReason: "invalid_fault",
+      });
+      const cGood = h0.baseCaller(15).map((p, i) => ({
+        ...p,
+        arrivalMs: (i === 5 ? 125 : p.arrivalMs) + (i >= 8 ? tailShift : 0),
+      }));
+      await verifyBothPaths(`#1:${kind}:c5=125:tail+${tailShift}`, {
+        kind,
+        sent: 85,
+        seq: 1001,
+        now: 320,
+        faultAtMs: 85,
+        callerPkts: cGood,
+        calleePkts: d,
+        expectedOk: true,
+      });
+    }
+  }
+
+  // #2: pre-trigger offset +1 cannot rehabilitate pulse-then-step silence
+  {
+    const h0 = buildRestartRtpHarness("rtp_jitter", 40, 1001);
+    const d = h0.baseCallee();
+    for (const offset of [0, 1]) {
+      const mk = (silent) =>
+        h0.baseCaller().map((p, i) => ({
+          ...p,
+          arrivalMs:
+            p.arrivalMs + (i === 1 ? offset : 0) + (i === 2 || i >= 4 ? 8 : 0),
+          payload:
+            silent && i >= 5
+              ? new Uint8Array(160).fill(0xff)
+              : new Uint8Array(p.payload),
+        }));
+      await verifyBothPaths(`#2:silent:preOffset=${offset}`, {
+        kind: "rtp_jitter",
+        sent: 40,
+        seq: 1001,
+        now: 150,
+        faultAtMs: 60,
+        callerPkts: mk(true),
+        calleePkts: d,
+        expectedOk: false,
+        expectedStage: "recovery",
+        expectedReason: "missing_recovery_proof",
+      });
+      await verifyBothPaths(`#2:voiced:preOffset=${offset}`, {
+        kind: "rtp_jitter",
+        sent: 40,
+        seq: 1001,
+        now: 150,
+        faultAtMs: 60,
+        callerPkts: mk(false),
+        calleePkts: d,
+        expectedOk: true,
+      });
+    }
+  }
+
+  // #3: rtp_loss delayed old audio frame c[5] 100 -> 115 ms cannot mask silent recovery
+  {
+    const h0 = buildRestartRtpHarness("rtp_loss", 45, 1001);
+    const d = h0.baseCallee();
+    for (const [label, delay, silent, expectedOk] of [
+      ["undelayed_silent", false, true, false],
+      ["delayed_silent", true, true, false],
+      ["undelayed_voiced", false, false, true],
+      ["delayed_voiced", true, false, true],
+    ]) {
+      const callerPkts = h0
+        .baseCaller()
+        .map((p, i) => ({
+          ...p,
+          arrivalMs: delay && i === 5 ? 115 : p.arrivalMs,
+          payload:
+            silent && (i === 6 || i === 7)
+              ? new Uint8Array(160).fill(0xff)
+              : new Uint8Array(p.payload),
+        }))
+        .filter((_, i) => i !== 3);
+      await verifyBothPaths(`#3:${label}`, {
+        kind: "rtp_loss",
+        sent: 45,
+        seq: 1001,
+        now: 150,
+        faultAtMs: 110,
+        callerPkts,
+        calleePkts: d,
+        expectedOk,
+        expectedStage: "recovery",
+        expectedReason: "missing_recovery_proof",
+      });
+    }
+  }
+});
