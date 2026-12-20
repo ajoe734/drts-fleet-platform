@@ -8177,6 +8177,609 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               });
             });
           });
+          describe("round-24 prior retryable proof completion attempts and flat requestId error scoping", () => {
+            const retryableError = {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "retry",
+              retryable: true,
+              trace_id: "TEST-TRACE-01",
+            };
+            const retryableErrorCamel = {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "retry",
+              retryable: true,
+              traceId: "TEST-TRACE-01",
+            };
+            const expectNoErrorEcho = (
+              result: ReturnType<typeof runRound9Case>,
+            ) => {
+              for (const diagnostic of [
+                JSON.stringify(result.errors),
+                JSON.stringify(result.unverifiedItems),
+                formatEvaluationFailureSummary(result),
+              ]) {
+                expect(diagnostic).not.toMatch(
+                  /UPSTREAM_UNAVAILABLE|ACTION_NOT_AUTHORIZED|Action not authorized|TEST-TRACE-01/,
+                );
+              }
+            };
+            const runHistoryForIndex = (
+              index: 2 | 6,
+              buildHistory: (
+                receipt: OpsReadback["actionReceipt"],
+                data: Record<string, unknown>,
+                envelope: Record<string, unknown>,
+              ) => unknown[],
+            ) =>
+              runRound9Case(
+                index === 6 ? captureProof : undefined,
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  const server = payload.server_readback as {
+                    ops_action: OpsReadback;
+                  };
+                  const receipt = server.ops_action.actionReceipt;
+                  const data =
+                    index === 6
+                      ? completedTask
+                      : {
+                          driverId: loginPayload.driverId,
+                          platformCode: OFFLINE_PLATFORM,
+                          status: "offline",
+                          bindingState: "bound_offline",
+                          canReceiveOrders: false,
+                        };
+                  const envelope = {
+                    ...toSnakeCaseApiEnvelope(
+                      { ...data, actionReceipt: receipt },
+                      receipt.requestId,
+                      receipt.createdAt,
+                    ),
+                    status_code: 200,
+                  };
+                  payload.history = buildHistory(receipt, data, envelope);
+                  return true;
+                },
+              );
+
+            describe("Finding 1: prior retryable proof completion attempts (idx=6 only)", () => {
+              it("allows verifiable prior receipt-free retryable proof completion attempts alongside succeeding write response", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  // 1. Exact Codex repro: flat snake_case 503 retryable before success
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    },
+                    E,
+                  ],
+                  // 2. Swapped order
+                  (R, __, E) => [
+                    E,
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    },
+                  ],
+                  // 3. camelCase flat (both orders)
+                  (R, __, E) => [
+                    {
+                      statusCode: 503,
+                      requestId: R.requestId,
+                      observedAtUtc: "2026-12-13T10:13:28.5Z",
+                      error: retryableErrorCamel,
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    E,
+                    {
+                      statusCode: 503,
+                      requestId: R.requestId,
+                      observedAtUtc: "2026-12-13T10:13:28.5Z",
+                      error: retryableErrorCamel,
+                    },
+                  ],
+                  // 4. meta form (snake & camelCase, both orders)
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      error: retryableError,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    E,
+                    {
+                      status_code: 503,
+                      error: retryableError,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                  ],
+                  (R, __, E) => [
+                    {
+                      statusCode: 503,
+                      error: retryableErrorCamel,
+                      meta: {
+                        requestId: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    E,
+                    {
+                      statusCode: 503,
+                      error: retryableErrorCamel,
+                      meta: {
+                        requestId: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                  ],
+                  // 5. Multiple prior retryable failures
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.2Z",
+                      error: retryableError,
+                    },
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    },
+                    E,
+                  ],
+                  // 6. Gateway 503 without error body
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                    },
+                    E,
+                  ],
+                  // 7. Stringified JSON prior retryable attempt
+                  (R, __, E) => [
+                    JSON.stringify({
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    }),
+                    E,
+                  ],
+                  // 8. Wrapped retryable 503 alongside success
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      body: {
+                        error: retryableError,
+                        meta: {
+                          request_id: R.requestId,
+                          timestamp: "2026-12-13T10:13:28.5Z",
+                        },
+                      },
+                    },
+                    E,
+                  ],
+                ];
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+
+              it("does not generalize prior retryable attempts to offline (idx=2)", () => {
+                for (const build of [
+                  (R: OpsReadback["actionReceipt"], __: Record<string, unknown>, E: Record<string, unknown>) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    },
+                    E,
+                  ],
+                  (R: OpsReadback["actionReceipt"], __: Record<string, unknown>, E: Record<string, unknown>) => [
+                    {
+                      status_code: 503,
+                      error: retryableError,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                    E,
+                  ],
+                ]) {
+                  const res = runHistoryForIndex(2, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("rejects same-response errors, receipt-bearing, non-retryable, untimed, out-of-window, incomplete, and capture-conflicting attempts", () => {
+                const basePrior = (R: OpsReadback["actionReceipt"]) => ({
+                  status_code: 503,
+                  request_id: R.requestId,
+                  observed_at_utc: "2026-12-13T10:13:28.5Z",
+                  error: retryableError,
+                });
+
+                const receiptMismatchCases: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  // Same successful response carries error
+                  (_, __, E) => [{ ...E, status_code: 503, error: retryableError }],
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                      retry_success: E,
+                    },
+                  ],
+                  // Prior attempt carries contradictory or matching receipt
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      action_receipt: deepToSnake({ ...R, status: "failed" }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      action_receipt: deepToSnake(R),
+                    },
+                    E,
+                  ],
+                  // Non-retryable / auth / terminal / 200+error / outer 403 wrapper
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      error: { ...retryableError, retryable: false },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [{ ...basePrior(R), status_code: 403 }, E],
+                  (R, __, E) => [{ ...basePrior(R), status_code: 401 }, E],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      status_code: 500,
+                      error: {
+                        code: "PROOF_REQUIRED",
+                        message: "retry",
+                        retryable: true,
+                        trace_id: "TEST-TRACE-01",
+                      },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      status_code: 500,
+                      error: {
+                        code: "TASK_ALREADY_COMPLETED",
+                        message: "retry",
+                        retryable: true,
+                        trace_id: "TEST-TRACE-01",
+                      },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [{ ...basePrior(R), status_code: 200 }, E],
+                  (R, __, E) => [
+                    {
+                      status_code: 403,
+                      body: {
+                        error: retryableError,
+                        meta: {
+                          request_id: R.requestId,
+                          timestamp: "2026-12-13T10:13:28.5Z",
+                        },
+                      },
+                    },
+                    E,
+                  ],
+                  // Lacking timing proof / out-of-window / conflicting dual timestamps
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      error: retryableError,
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      error: retryableError,
+                      meta: { request_id: R.requestId },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      observed_at_utc: "2026-12-13T10:13:27.5Z",
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      observed_at_utc: "2026-12-13T10:13:29Z",
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      observed_at_utc: "2026-12-13T10:13:29.5Z",
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      observedAtUtc: "2026-12-13T10:13:29Z",
+                    },
+                    E,
+                  ],
+                  // Missing subsequent successful write response or bad receipt status
+                  (R) => [basePrior(R)],
+                  (R) => [
+                    basePrior(R),
+                    {
+                      status_code: 200,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                      },
+                    },
+                  ],
+                  (R, D) => [
+                    basePrior(R),
+                    {
+                      ...toSnakeCaseApiEnvelope(
+                        { ...D, actionReceipt: { ...R, status: "accepted" } },
+                        R.requestId,
+                        R.createdAt,
+                      ),
+                      status_code: 200,
+                    },
+                  ],
+                ];
+
+                for (const build of receiptMismatchCases) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+
+                // Incomplete task status on subsequent write response
+                const incompleteRes = runHistoryForIndex(6, (R, D) => [
+                  basePrior(R),
+                  {
+                    ...toSnakeCaseApiEnvelope(
+                      { ...D, status: "proof_pending", actionReceipt: R },
+                      R.requestId,
+                      R.createdAt,
+                    ),
+                    status_code: 200,
+                  },
+                ]);
+                expectRejected(incompleteRes, "OPS_RESOURCE_MISMATCH");
+                expectNoErrorEcho(incompleteRes);
+
+                // Capture conflict on prior attempt
+                const captureRes = runHistoryForIndex(6, (R, __, E) => [
+                  { ...basePrior(R), device_alias: "other-device" },
+                  E,
+                ]);
+                expectRejected(captureRes, "OPS_CAPTURE_MISMATCH");
+                expectNoErrorEcho(captureRes);
+              });
+            });
+
+            describe.each([2, 6] as const)(
+              "Finding 2: flat requestId error scoping at scenario index %i",
+              (index) => {
+                it("allows independent outer failed attempts identified by flat request_id / requestId", () => {
+                  const positives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    // Exact Codex repro
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    // camelCase
+                    (R, __, E) => [
+                      {
+                        statusCode: 503,
+                        error: retryableErrorCamel,
+                        requestId: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    // Stringified nested success
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: JSON.stringify(E),
+                      },
+                    ],
+                    // Intermediate wrapper
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        wrapper: { retry_success: E },
+                      },
+                    ],
+                    // Matching dual aliases
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        requestId: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                  ];
+
+                  for (const build of positives) {
+                    expectAllowed(runHistoryForIndex(index, build));
+                  }
+                });
+
+                it("rejects same-request, conflicting dual-alias, flat-vs-meta conflict, empty, and unbound outer error wrappers", () => {
+                  const negatives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    // Same requestId (flat & meta)
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        meta: {
+                          request_id: R.requestId,
+                          timestamp: R.createdAt,
+                        },
+                        retry_success: E,
+                      },
+                    ],
+                    // Conflicting flat dual aliases
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        requestId: "REQ-OTHER-02",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: R.requestId,
+                        requestId: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    // Conflicting flat vs meta requestId
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        meta: {
+                          request_id: "REQ-OTHER-02",
+                          timestamp: R.createdAt,
+                        },
+                        retry_success: E,
+                      },
+                    ],
+                    // Empty requestId
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    // Unbound wrappers
+                    (_, __, E) => [{ status_code: 503, body: E }],
+                    (_, __, E) => [
+                      { status_code: 503, error: retryableError, body: E },
+                    ],
+                    // Outer unbound 503 above scoped wrapper
+                    (_, __, E) => [
+                      {
+                        status_code: 503,
+                        body: {
+                          request_id: "REQ-OTHER-01",
+                          retry_success: E,
+                        },
+                      },
+                    ],
+                  ];
+
+                  for (const build of negatives) {
+                    const res = runHistoryForIndex(index, build);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expectNoErrorEcho(res);
+                  }
+                });
+              },
+            );
+          });
           describe.each([true, false])("API snake_case=%s", (snake) => {
             function envelope(
               data: unknown,

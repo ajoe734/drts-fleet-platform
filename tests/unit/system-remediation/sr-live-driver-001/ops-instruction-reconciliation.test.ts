@@ -2736,5 +2736,160 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         ).toBeNull();
       },
     );
+
+    describe("round-24 prior retryable proof completion attempts", () => {
+      const retryableError = {
+        code: "UPSTREAM_UNAVAILABLE",
+        message: "retry",
+        retryable: true,
+        trace_id: "TEST-TRACE-01",
+      };
+
+      it("allows verifiable prior retryable proof attempts only with a succeeding write response", () => {
+        const sample = proofCase();
+        const { readback, observedAt } = sample;
+        const receipt = readback.actionReceipt;
+        const checkLayers = (layers: Parameters<typeof checkOpsReadback>[4]) =>
+          checkOpsReadback(
+            sample.row.ops_detail,
+            readback,
+            parseUtcTimestampUs(observedAt),
+            parseUtcTimestampUs,
+            layers,
+          );
+        const successLayer = {
+          obj: { actionReceipt: receipt, status_code: 200 },
+          meta: { requestId: receipt.requestId, timestamp: receipt.createdAt },
+        };
+        const flatPrior = {
+          obj: {
+            status_code: 503,
+            request_id: receipt.requestId,
+            observed_at_utc: "2026-12-13T10:13:02.5Z",
+            error: retryableError,
+          },
+          meta: null,
+        };
+        const metaPrior = {
+          obj: { statusCode: 503, error: retryableError },
+          meta: {
+            requestId: receipt.requestId,
+            timestamp: "2026-12-13T10:13:02.5Z",
+          },
+        };
+
+        // Positive: both orders, flat & meta
+        expect(checkLayers([flatPrior, successLayer])).toBeNull();
+        expect(checkLayers([successLayer, flatPrior])).toBeNull();
+        expect(checkLayers([metaPrior, successLayer])).toBeNull();
+        expect(checkLayers([successLayer, metaPrior])).toBeNull();
+
+        // Missing subsequent success rejects
+        expect(checkLayers([flatPrior])).toBe("OPS_RECEIPT_MISMATCH");
+        expect(checkLayers([metaPrior])).toBe("OPS_RECEIPT_MISMATCH");
+
+        // Missing or out-of-window timestamp rejects
+        expect(
+          checkLayers([
+            {
+              obj: {
+                status_code: 503,
+                request_id: receipt.requestId,
+                error: retryableError,
+              },
+              meta: null,
+            },
+            successLayer,
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            {
+              obj: {
+                status_code: 503,
+                request_id: receipt.requestId,
+                observed_at_utc: "2026-12-13T10:13:03Z",
+                error: retryableError,
+              },
+              meta: null,
+            },
+            successLayer,
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+
+        // Non-retryable, terminal, auth, and receipt-bearing reject
+        for (const badObj of [
+          {
+            ...flatPrior.obj,
+            error: { ...retryableError, retryable: false },
+          },
+          { ...flatPrior.obj, status_code: 403 },
+          { ...flatPrior.obj, status_code: 401 },
+          {
+            ...flatPrior.obj,
+            status_code: 500,
+            error: { ...retryableError, code: "PROOF_REQUIRED" },
+          },
+          {
+            ...flatPrior.obj,
+            actionReceipt: { ...receipt, status: "failed" },
+          },
+          {
+            ...flatPrior.obj,
+            requestId: "REQ-OTHER-01",
+          },
+        ]) {
+          expect(
+            checkLayers([{ obj: badObj, meta: null }, successLayer]),
+          ).toBe("OPS_RECEIPT_MISMATCH");
+        }
+
+        // Propagated envelopeError without envelopeErrorRetryable fails closed
+        expect(
+          checkLayers([
+            {
+              obj: {
+                request_id: receipt.requestId,
+                observed_at_utc: "2026-12-13T10:13:02.5Z",
+              },
+              meta: null,
+              envelopeError: true,
+            },
+            successLayer,
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+      });
+
+      it("rejects prior retryable attempts for offline (never generalizes)", () => {
+        const sample = offlineCase();
+        const { readback, observedAt } = sample;
+        const receipt = readback.actionReceipt;
+        const result = checkOpsReadback(
+          sample.ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: {
+                status_code: 503,
+                request_id: receipt.requestId,
+                observed_at_utc: "2026-12-13T10:11:28.5Z",
+                error: retryableError,
+              },
+              meta: null,
+            },
+            {
+              obj: { actionReceipt: receipt, status_code: 200 },
+              meta: {
+                requestId: receipt.requestId,
+                timestamp: receipt.createdAt,
+              },
+            },
+          ],
+        );
+        expect(result).toBe("OPS_RECEIPT_MISMATCH");
+      });
+    });
   });
 });
