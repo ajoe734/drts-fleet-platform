@@ -1,5 +1,8 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
-import type { VoiceToolExecutionResult } from "@drts/contracts";
+import {
+  voiceToolExecutionResultSchema,
+  type VoiceToolExecutionResult,
+} from "@drts/contracts";
 import { assertRebookAttemptSequence } from "./attempt-sequence";
 import {
   assertRebookConfirmationSequence,
@@ -56,6 +59,7 @@ export function captureRebookEvidencePlan(
 type Command = RebookFollowupObservation &
   RebookConfirmationObservation & {
     entry: "sync" | "lost_ack";
+    beforeSyncOf?: never;
     response: VoiceToolExecutionResult | null;
     readback:
       | (Awaited<ReturnType<typeof readReplacementSnapshot>> & {
@@ -85,7 +89,10 @@ function assertResponse(
     ok(response === null, "unexpected response after rollback");
     return;
   }
-  ok(response, "missing confirmation response");
+  ok(
+    response && voiceToolExecutionResultSchema.safeParse(response).success,
+    "missing or invalid confirmation response",
+  );
   strictEqual(response.tool, "respond_to_confirmation", "confirmation tool");
   strictEqual(response.correlation_ref, executionRef, "response execution");
   const { data } = response;
@@ -197,11 +204,14 @@ export function assertRebookEvidenceSequence(
     }
 
     ok(
-      observation.entry === "sync" || observation.entry === "lost_ack",
-      "unknown command entry",
+      (observation.entry === "sync" || observation.entry === "lost_ack") &&
+        !("beforeSyncOf" in observation),
+      "invalid command entry",
     );
     ok(
-      executionRef?.trim() && !executions.has(executionRef),
+      executionRef?.trim() &&
+        executionRef.trim() === executionRef &&
+        !executions.has(executionRef),
       "missing or repeated command execution",
     );
     executions.add(executionRef);
@@ -226,7 +236,14 @@ export function assertRebookEvidenceSequence(
       observation,
       { rows: readback.rows, expected },
     ]);
-    successes.push({ ...observation, detail: readback.detail });
+    const { rows, cancellation, replacement } = observation;
+    successes.push({
+      rows,
+      expected,
+      cancellation,
+      replacement,
+      detail: readback.detail,
+    });
   }
 
   if (successes.length) assertReplacementRequirements(plan, successes);

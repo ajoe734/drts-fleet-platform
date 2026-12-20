@@ -648,17 +648,9 @@ describe("command boundaries", () => {
     expect(() =>
       f.check([rollback, pending, retry, recovered, reconnect]),
     ).toThrow("expected rollback, retry and replay");
+    Object.assign(recovered, { readback: replay.readback });
     expect(() =>
-      f.check([
-        rollback,
-        pending,
-        retry,
-        {
-          ...recovered,
-          readback: replay.readback,
-        } as RebookEvidenceObservation,
-        replay,
-      ]),
+      f.check([rollback, pending, retry, recovered, replay]),
     ).toThrow("command evidence");
   });
 
@@ -695,7 +687,9 @@ describe("command boundaries", () => {
     const refused = await f.command("failed", "lost_ack");
     const read = await f.read("failed");
     f.check([refused, read]);
+    f.check([refused]);
     const other = await sequence();
+    expect(() => f.check([refused, other.retry, other.replay])).toThrow();
     expect(() =>
       f.check([{ ...refused, readback: other.retry.readback }, read]),
     ).toThrow("unexpected replacement readback");
@@ -766,6 +760,15 @@ describe("per-command evidence", () => {
         ]),
       ).toThrow();
       expect(() => a.check([b.rollback, b.retry, b.replay])).toThrow();
+      // Even if a collector relabels the second checkout with this call's
+      // executionRef, its task projection or underlying intents still differ.
+      const readback = {
+        ...b.retry.readback!,
+        executionRef: a.retry.executionRef,
+      };
+      expect(() =>
+        a.check([a.rollback, { ...a.retry, readback }, a.replay]),
+      ).toThrow(/events row lost or changed|mismatched intent/);
     }
     a.retry.readback!.detail = attempt.retry.readback!.detail;
     a.replay.readback!.detail = attempt.replay.readback!.detail;
@@ -801,6 +804,14 @@ describe("per-command evidence", () => {
     expect(() => f.check(f.steps)).toThrow("replacement readback execution");
   });
 
+  it("checks both identical details against the captured qualification", async () => {
+    const f = await sequence();
+    for (const step of [f.retry, f.replay]) {
+      step.readback!.detail.qualification!.dropoff.address.lat += 1;
+    }
+    expect(() => f.check(f.steps)).toThrow("qualification changed");
+  });
+
   it("rejects a valid second snapshot from a different commit with the same order", async () => {
     const f = await sequence();
     const { rows, detail } = f.replay.readback!;
@@ -811,6 +822,12 @@ describe("per-command evidence", () => {
   });
 
   it.each([
+    [
+      "missing replay response",
+      (f: Sequence) => {
+        f.replay.response = null;
+      },
+    ],
     [
       "reused execution",
       (f: Sequence) => {
