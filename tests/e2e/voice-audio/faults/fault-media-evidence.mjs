@@ -628,6 +628,13 @@ export function assessRtpFaultMedia({
   const entriesThroughFaultWindow = uniqueEntries.filter(
     (entry) => entry.arrivalMs <= faultWindowEndMs,
   );
+  // An arrival before the cutoff is not necessarily media available within
+  // it: an early packet can have a later RTP nominal time. Check this against
+  // each proposed clock before accepting a second witness.
+  const inCandidateWindow = (entry, origin) =>
+    entry.arrivalMs <= faultWindowEndMs &&
+    origin + entry.seq * profile.packetizationMs <=
+      faultWindowEndMs + JITTER_TOLERANCE_MS;
   if (
     !entriesThroughFaultWindow.some(
       (entry) => entry.arrivalMs >= activeWindowStartMs,
@@ -660,6 +667,7 @@ export function assessRtpFaultMedia({
       entriesThroughFaultWindow.some(
         (entry) =>
           entry.seq !== pre.seq &&
+          inCandidateWindow(entry, origin) &&
           Math.abs(offsetOf(entry) - origin) <= EVENT_CLOCK_TOLERANCE_MS,
       )
     )
@@ -767,6 +775,7 @@ export function assessRtpFaultMedia({
   for (const entry of entriesThroughFaultWindow) {
     if (
       entry.arrivalMs >= activeWindowStartMs &&
+      isOwnThroughEnd(entry, faultWindowEndMs) &&
       entry.seq > maxSeqSeenInFaultWindow
     )
       maxSeqSeenInFaultWindow = entry.seq;

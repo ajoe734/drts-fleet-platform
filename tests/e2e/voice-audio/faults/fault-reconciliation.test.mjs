@@ -1887,6 +1887,128 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
     }
   }
 
+  // Codex 48059040: an early packet outside the RTP media-time cutoff must
+  // neither corroborate the event clock nor advance a missing-sequence gap.
+  {
+    const h0 = buildRestartRtpHarness("rtp_jitter", 40, 1002, 40);
+    const callerPkts = h0.baseCaller().map((p, i) => ({
+      ...p,
+      arrivalMs: [0, 25, 51, 65, 85, 105, 125, 139][i],
+    }));
+    await verifyBothPaths("round12:clock-minimal", {
+      kind: "rtp_jitter",
+      sent: 40,
+      seq: 1002,
+      now: 150,
+      faultAtMs: 60,
+      recoveryAtMs: 139,
+      callerPkts,
+      calleePkts: h0.baseCallee(),
+      expectedOk: false,
+      expectedStage: "fault",
+      expectedReason: "invalid_fault",
+      expectedMediaReason: "unverified_rtp_fault",
+      verifyMedia: true,
+      eventAtMs: 40,
+    });
+  }
+
+  // The same event clock must bound witnesses for all three faults. The
+  // independent 1001@24 is within the ±4 ms clock tolerance; 1001@25 is not.
+  for (const kind of ["rtp_jitter", "rtp_loss", "rtp_reorder"]) {
+    for (const seq of [undefined, 1002, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 40, seq, 40);
+      for (const tailAt of [136, 137, 138, 139]) {
+        for (const preAt of [25, 24]) {
+          const callerPkts = h0.baseCaller()
+            .map((p, i) => ({
+              ...p,
+              arrivalMs:
+                i === 1
+                  ? preAt
+                  : i === 7
+                    ? tailAt
+                    : i === 2 && kind === "rtp_reorder"
+                      ? 70
+                      : [0, 20, 51, 65, 85, 105, 125, 140][i],
+            }))
+            .filter((_, i) => kind !== "rtp_loss" || i !== 2);
+          for (const recoveryAtMs of [tailAt - 1, tailAt, 140]) {
+            const badClock = seq === 1001 || (preAt === 25 && recoveryAtMs < 140);
+            const noPostJitter = kind === "rtp_jitter" && recoveryAtMs === 140;
+            const expectedOk = !badClock && !noPostJitter;
+            await verifyBothPaths(
+              `round12:clock:${kind}:${seq}:${tailAt}:${preAt}:${recoveryAtMs}`,
+              {
+                kind,
+                sent: 40,
+                seq,
+                now: 150,
+                faultAtMs: 60,
+                recoveryAtMs,
+                callerPkts,
+                calleePkts: h0.baseCallee(),
+                expectedOk,
+                expectedStage: badClock ? "fault" : "recovery",
+                expectedReason: badClock ? "invalid_fault" : "missing_recovery_proof",
+                expectedMediaReason: badClock
+                  ? "unverified_rtp_fault"
+                  : "missing_recovery_audio",
+                verifyMedia: true,
+                eventAtMs: 40,
+              },
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // The cutoff controls both the number of advanced gaps and the reported
+  // metric. A full-track loss is not necessarily an in-window loss yet.
+  for (const seq of [undefined, 1002, 1001]) {
+    const h0 = buildRestartRtpHarness("rtp_loss", 40, seq, 40);
+    for (const tailAt of [136, 137, 138, 139]) {
+      const callerPkts = h0.baseCaller()
+        .map((p, i) => ({ ...p, arrivalMs: i === 7 ? tailAt : p.arrivalMs }))
+        .filter((_, i) => i !== 2 && i !== 6);
+      for (const recoveryAtMs of [tailAt - 1, tailAt, 140]) {
+        const count = recoveryAtMs === 140 ? 2 : 1;
+        for (const reported of [undefined, 1, 2]) {
+          const badPin = seq === 1001;
+          const mismatch = reported !== undefined && reported !== count;
+          const expectedOk = !badPin && !mismatch;
+          await verifyBothPaths(
+            `round12:loss:${seq}:${tailAt}:${recoveryAtMs}:${reported}`,
+            {
+              kind: "rtp_loss",
+              sent: 40,
+              seq,
+              now: 150,
+              faultAtMs: 60,
+              recoveryAtMs,
+              callerPkts,
+              calleePkts: h0.baseCallee(),
+              expectedOk,
+              expectedStage: expectedOk ? undefined : "fault",
+              expectedReason: "invalid_fault",
+              expectedMediaReason: badPin
+                ? "unverified_rtp_fault"
+                : "self_reported_metric_mismatch",
+              expectedActiveLostCount:
+                badPin || mismatch ? undefined : count,
+              expectedFullLostCount: 2,
+              faultExtra:
+                reported === undefined ? {} : { lostPacketCount: reported },
+              verifyMedia: true,
+              eventAtMs: 40,
+            },
+          );
+        }
+      }
+    }
+  }
+
   // Codex f9af8b5: an early-arriving voiced packet whose nominal RTP time
   // is beyond the recovery cutoff cannot be the only proof of recovery. The
   // exact same capture must fail at 138, 139 and 140 for distinct reasons.
