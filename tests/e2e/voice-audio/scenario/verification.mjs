@@ -1010,6 +1010,17 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       decision.sourceIndex >=
         tools.find(({ event }) => event === response)?.sourceIndex ||
       readback.event.atMs >= responseStart.atMs ||
+      // A callback consumes a new audible round, not merely a proposal ID.
+      // Its decision must follow playback and identify this readback's
+      // playback and generation even when utterance timestamps are omitted.
+      decision.event.atMs <= readback.event.atMs ||
+      (decision.event.playbackEndedMs !== undefined &&
+        decision.event.atMs <= decision.event.playbackEndedMs) ||
+      !readback.event.playbackIdHash ||
+      !Number.isSafeInteger(readback.event.playbackGeneration) ||
+      readback.event.playbackGeneration <= 0 ||
+      decision.event.playbackIdHash !== readback.event.playbackIdHash ||
+      decision.event.playbackGeneration !== readback.event.playbackGeneration ||
       (decision.event.operationIdHash !== undefined &&
         decision.event.operationIdHash !== response.operationIdHash) ||
       (decision.event.requestIdHash !== undefined &&
@@ -1172,10 +1183,21 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
   const callbackDecisions = new Set();
   const callbackPresentations = new Set();
   const callbackResponses = new Set();
-  for (const { event } of tools) {
-    if (event.type !== "tool_call_completed") continue;
-    const evidence = callbackEvidence(event);
-    if (!evidence) continue;
+  const eligibleCallbacks = tools
+    .filter(({ event }) => event.type === "tool_call_completed")
+    .map(({ event }) => ({ event, evidence: callbackEvidence(event) }))
+    .filter(({ evidence }) => evidence !== null);
+  // A distinct operation/receipt is not a fresh authorization: one recorded
+  // decision and proposal presentation can be consumed only once per round.
+  for (const { event, evidence } of eligibleCallbacks) {
+    if (
+      eligibleCallbacks.filter(
+        ({ evidence: other }) =>
+          other.decision === evidence.decision ||
+          other.presentation === evidence.presentation,
+      ).length !== 1
+    )
+      continue;
     callbackDecisions.add(evidence.decision);
     callbackPresentations.add(evidence.presentation.toolCallIdHash);
     callbackResponses.add(event);
@@ -1197,6 +1219,34 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         waits.delete(event.attemptIdHash);
     } else if (event.type === "sip_bye") {
       waits.clear();
+    } else if (
+      event.type === "tool_call_started" &&
+      !HANDOFF_READ_ONLY_TOOLS.has(event.name) &&
+      [...waits.values()].some(
+        (wait) => wait.connected || event.atMs < wait.deadlineMs,
+      ) &&
+      (() => {
+        const result = completed.get(event.toolCallIdHash);
+        const requests = [event.requestIdHash, result?.requestIdHash].filter(
+          (id) => id !== undefined,
+        );
+        return receipts.some(
+          ({ event: receipt }) =>
+            receipt.entityKind === "order" &&
+            receipt.atMs >= event.atMs &&
+            ((result?.operationIdHash !== undefined &&
+              result.operationIdHash === receipt.operationIdHash) ||
+              requests.some(
+                (id) =>
+                  receipt.originatingRequestIdHash === id ||
+                  receiptContainsRequest(receipt, id),
+              )),
+        );
+      })()
+    ) {
+      // A newly accepted identity/callback/other AI tool may not own an order
+      // during handoff_wait; unrelated receipts from older work remain valid.
+      return true;
     } else if (
       event.type === "tool_call_started" &&
       HANDOFF_READ_ONLY_TOOLS.has(event.name) &&

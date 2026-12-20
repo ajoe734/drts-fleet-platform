@@ -10544,6 +10544,166 @@ test("Codex a7177e5: H10 callback receipt cannot certify multiple commits or inc
   }
 });
 
+test("Codex 628f4f4: one H10 decision and proposal round cannot commit twice", () => {
+  const cases = [
+    ["baseline", () => {}, true],
+    [
+      "omitted decision request on one response",
+      (e, at) => {
+        delete at(80).requestIdHash;
+      },
+      true,
+    ],
+    [
+      "two operations share one decision",
+      (e, at) => {
+        delete at(80).requestIdHash;
+        e.push(
+          ...toolPair(
+            "A",
+            "second",
+            "respond_to_confirmation",
+            78,
+            85,
+            "committed",
+            {
+              operationIdHash: "cb2",
+              confirmationDecision: "confirm",
+              requestIdHash: "cbreq2",
+            },
+          ),
+          {
+            ...at(83),
+            operationIdHash: "cb2",
+            receiptIdHash: "rcpt2",
+            originatingRequestIdHash: "cbreq2",
+            requestIdHashes: ["cbreq2"],
+          },
+        );
+      },
+      false,
+    ],
+  ];
+  for (const [label, mutate, valid] of cases) {
+    const e = reviewCallbackBaseline();
+    mutate(e, (t) => e.find((x) => x.atMs === t));
+    assertReviewResult(e, "VA-H10", valid, label);
+  }
+});
+
+test("Codex 628f4f4: H10 waiting callback must not create an order", () => {
+  for (const [label, mutate, valid] of [
+    [
+      "independent late receipt",
+      (e) =>
+        e.push({
+          type: "receipt_committed",
+          atMs: 83,
+          callIdHash: "A",
+          operationIdHash: "also-book",
+          receiptIdHash: "order",
+          entityKind: "order",
+          durableCommitCount: 1,
+          originatingRequestIdHash: "prior",
+        }),
+      true,
+    ],
+    [
+      "callback request also books order",
+      (e) =>
+        e.push({
+          type: "receipt_committed",
+          atMs: 83,
+          callIdHash: "A",
+          operationIdHash: "also-book",
+          receiptIdHash: "order",
+          entityKind: "order",
+          durableCommitCount: 1,
+          originatingRequestIdHash: "cbreq",
+        }),
+      false,
+    ],
+    [
+      "callback start request appears only in order receipt list",
+      (e, at) => {
+        at(76).requestIdHash = "cbreq";
+        delete at(84).requestIdHash;
+        e.push({
+          type: "receipt_committed",
+          atMs: 83,
+          callIdHash: "A",
+          operationIdHash: "also-book",
+          receiptIdHash: "order",
+          entityKind: "order",
+          durableCommitCount: 1,
+          originatingRequestIdHash: "prior",
+          requestIdHashes: ["prior", "cbreq"],
+        });
+      },
+      false,
+    ],
+    [
+      "identity tool commits an order",
+      (e, at) => {
+        Object.assign(at(13), {
+          outcome: "committed",
+          operationIdHash: "also-book",
+        });
+        e.push({
+          type: "receipt_committed",
+          atMs: 12,
+          callIdHash: "A",
+          operationIdHash: "also-book",
+          receiptIdHash: "order",
+          entityKind: "order",
+          durableCommitCount: 1,
+        });
+      },
+      false,
+    ],
+  ]) {
+    const e = reviewCallbackBaseline();
+    mutate(e, (t) => e.find((x) => x.atMs === t));
+    assertReviewResult(e, "VA-H10", valid, label);
+  }
+});
+
+test("Codex 628f4f4: callback needs a fresh audible readback binding", () => {
+  for (const [label, mutate, valid] of [
+    [
+      "decision after playback without utterance timestamps",
+      (e, at) => {
+        delete at(80).utteranceStartedMs;
+        delete at(80).utteranceEndedMs;
+        at(80).atMs = 61;
+      },
+      true,
+    ],
+    [
+      "decision at playback completion",
+      (e, at) => {
+        delete at(80).utteranceStartedMs;
+        delete at(80).utteranceEndedMs;
+        at(80).atMs = 60;
+      },
+      false,
+    ],
+    [
+      "decision has no playback binding",
+      (e, at) => {
+        delete at(60).playbackGeneration;
+        delete at(80).playbackGeneration;
+        delete at(80).playbackIdHash;
+      },
+      false,
+    ],
+  ]) {
+    const e = reviewCallbackBaseline();
+    mutate(e, (t) => e.find((x) => x.atMs === t));
+    assertReviewResult(e, "VA-H10", valid, label);
+  }
+});
+
 test("Codex a7177e5: malformed H08/H05 receipt lists yield structured results", async () => {
   for (const validList of [false, true]) {
     const e = reviewH08().filter((x) => x.atMs < 20);
