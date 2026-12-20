@@ -2364,8 +2364,7 @@ test("C06 interleaved tasks cancel and replay only their own scheduled tool call
 
 // Model only the external boundary and independent store. Schedule again
 // on each restart, so the serialized claim cannot supply a trusted trigger.
-async function lostHangup() {
-  const store = createOfflineFaultStore();
+async function lostHangup(store = createOfflineFaultStore()) {
   const restart = () => createLedger(store, readback);
   const initial = restart();
   let injections = 0;
@@ -2413,6 +2412,49 @@ async function lostHangup() {
       dispatch(ledger, nowMs, overrides).promise,
   };
 }
+
+test("losing claim across the deadline can read the winner's verified hangup receipt", async () => {
+  const store = createOfflineFaultStore();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const ledger = createLedger(
+    {
+      ...store,
+      async claim(row) {
+        entered.resolve();
+        await release.promise;
+        return store.claim(row);
+      },
+    },
+    readback,
+  );
+  const [trigger] = scheduleFaults(hangupPlan, [hangupAccepted], 20);
+  const clock = mutableClock(20);
+  const boundary = countingBoundary();
+  const contender = executeFaultWithClock(
+    ledger,
+    runIdHash,
+    trigger,
+    { hangup: boundary },
+    clock,
+  );
+  await entered.promise;
+  const h = await lostHangup(store);
+  clock.advanceTo(80);
+  await awaitFaultSettlement(contender, Promise.resolve(80));
+  release.resolve();
+  await contender.promise;
+  const original = store.read(contender.key);
+  const recovered = await h.replay(ledger, 85);
+  assert.equal(recovered.status, "succeeded");
+  assert.equal(recovered.dispatchedAtMs, 20);
+  assert.equal(recovered.settledAtMs, 21);
+  assert.equal(contender.status, "unknown");
+  assert.equal(contender.cleanup, "timeout");
+  assert.deepEqual(store.read(contender.key), original);
+  assert.equal(boundary.calls, 0);
+  assert.equal(h.calls(), 1);
+});
 
 test("lost reply reconciles only through the original receipt and formal API-DB readback", async () => {
   const h = await lostHangup();

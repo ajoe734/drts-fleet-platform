@@ -149,6 +149,76 @@ test("all contenders read absent before one atomic insert wins, including an in-
   assert.equal(races, 8);
 });
 
+for (const path of ["on time", "sweep", "settlement", "before claim reply"]) {
+  test(`losing claim reconciles the winner's dispatch: ${path}`, async () => {
+    const h = harness();
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let attempts = 0;
+    const ledger = createFaultExecutionLedger({
+      ...h.store,
+      async claim(row) {
+        attempts++;
+        entered.resolve();
+        await release.promise;
+        return h.store.claim(row);
+      },
+    });
+    const contender = h.send({ ledger });
+    await entered.promise;
+    const winner = await h.send({ inject: () => ({ status: "unknown" }) })
+      .promise;
+    const original = h.store.read(winner.key);
+    assert.equal(winner.dispatchedAtMs, 20);
+    assert.equal(original.completion.status, "unknown");
+    if (path !== "on time") {
+      h.advance(80);
+      if (path === "sweep") sweepFaultLedger(ledger, 80);
+      else await awaitFaultSettlement(contender, Promise.resolve(80));
+    }
+    if (path !== "before claim reply") {
+      release.resolve();
+      await contender.promise;
+    }
+    h.advance(85);
+    for (const current of [ledger, h.restart()]) {
+      const check = h.send({ ledger: current });
+      assert.notEqual(check.promise, contender.promise);
+      const replay = await check.promise;
+      assert.equal(replay.status, "unknown");
+      assert.equal(replay.reason, "receipt_pending");
+      assert.equal(replay.dispatched, true);
+      assert.equal(replay.dispatchedAtMs, 20);
+      assert.equal(replay.cleanup, "timeout");
+    }
+    if (path === "before claim reply") {
+      release.resolve();
+      await contender.promise;
+    }
+    assert.equal(contender.status, "unknown");
+    assert.equal(contender.cleanup, path === "on time" ? "pending" : "timeout");
+    assert.equal(attempts, 1);
+    assert.deepEqual(h.store.read(winner.key), original);
+    assert.equal(h.calls.length, 1);
+  });
+}
+
+test("a sweep before the first read cannot rule out a previous dispatch", async () => {
+  const h = harness();
+  const winner = await h.send({ inject: () => ({ status: "unknown" }) })
+    .promise;
+  const ledger = h.restart();
+  const contender = h.send({ ledger });
+  h.advance(80);
+  sweepFaultLedger(ledger, 80);
+  await contender.promise;
+  assert.equal(contender.status, "unknown");
+  assert.equal(contender.cleanup, "timeout");
+  const replay = await h.send({ ledger }).promise;
+  assert.equal(replay.dispatchedAtMs, winner.dispatchedAtMs);
+  assert.equal(h.calls.length, 1);
+});
+
 test("interruption before insert can recover, a lost claim acknowledgement never authorizes dispatch", async () => {
   for (const committed of [false, true]) {
     const store = createOfflineFaultStore();
@@ -375,3 +445,108 @@ test("a rejected finish uses the failure time for cleanup even without a sweep",
   assert.equal((await h.send().promise).ok, false);
   assert.equal(h.calls.length, 1);
 });
+
+for (const status of ["pending", "timeout", "unknown"]) {
+  test(`single deadline closes pending cleanup after receiving ${status}`, async () => {
+    const h = harness();
+    const ledger = h.restart();
+    const gate = Promise.withResolvers();
+    const record = h.send({ ledger, inject: () => ({ status }) });
+    assert.equal(await awaitFaultSettlement(record, gate.promise), record);
+    assert.equal(record.status, "unknown");
+    assert.equal(record.cleanup, "pending");
+    const original = h.store.read(record.key);
+    h.advance(80);
+    gate.resolve(80);
+    await new Promise(setImmediate);
+    assert.equal(record.cleanup, "timeout");
+    assert.equal(record.reason, "receipt_pending");
+    assert.equal(record.firstFailedStage, "boundary");
+    assert.equal(record.dispatchedAtMs, 20);
+    assert.equal(record.settledAtMs, 20);
+    const replay = await h.send({ ledger }).promise;
+    assert.notEqual(replay, record);
+    assert.equal(replay.reason, "receipt_pending");
+    assert.equal(replay.dispatchedAtMs, 20);
+    assert.deepEqual(h.store.read(record.key), original);
+    assert.equal(h.calls.length, 1);
+  });
+}
+
+for (const outcome of [
+  "on time",
+  "stalled",
+  "late",
+  "rejected",
+  "late rejection",
+]) {
+  test(`cancellation during claim waits for finish: ${outcome}`, async () => {
+    const store = createOfflineFaultStore();
+    const { claim, finish } = store;
+    const inserted = Promise.withResolvers();
+    const grant = Promise.withResolvers();
+    const writing = Promise.withResolvers();
+    const commit = Promise.withResolvers();
+    store.claim = async (row) => {
+      const acquired = claim(row);
+      inserted.resolve();
+      await grant.promise;
+      return acquired;
+    };
+    store.finish = async (key, completion) => {
+      writing.resolve();
+      await commit.promise;
+      return finish(key, completion);
+    };
+    const h = harness(store);
+    const ledger = h.restart();
+    const record = h.send({ ledger });
+    await inserted.promise;
+    h.advance(25);
+    assert.equal(cancelFault(ledger, "run", schedule(), 25, "abort"), record);
+    grant.resolve();
+    await writing.promise;
+    assert.equal(store.read(record.key).completion, undefined);
+    assert.equal((await h.send().promise).status, "unknown");
+    const timely = outcome === "on time" || outcome === "rejected";
+    if (timely) {
+      assert.equal(record.status, "pending");
+      assert.equal(record.cleanup, "pending");
+      h.advance(79);
+    } else {
+      h.advance(80);
+      await awaitFaultSettlement(record, Promise.resolve(80));
+      assert.equal(record.status, "unknown");
+      assert.equal(record.cleanup, "timeout");
+      assert.equal(record.ok, false);
+      assert.equal(store.read(record.key).completion, undefined);
+    }
+    if (outcome !== "stalled") {
+      if (outcome === "rejected" || outcome === "late rejection")
+        commit.reject(new Error("not committed"));
+      else commit.resolve();
+      await record.promise;
+    }
+    if (outcome === "on time") {
+      assert.equal(record.status, "cancelled");
+      assert.equal(record.reason, "abort");
+      assert.equal(record.settledAtMs, 25);
+      assert.equal(record.cleanup, "clean");
+    } else {
+      assert.equal(record.status, "unknown");
+      assert.equal(record.reason, "store_unconfirmed");
+      assert.equal(record.cleanup, timely ? "pending" : "timeout");
+    }
+    assert.equal(record.dispatched, false);
+    const committed = outcome === "on time" || outcome === "late";
+    const row = store.read(record.key);
+    assert.equal(row.completion?.status, committed ? "cancelled" : undefined);
+    for (const current of [ledger, h.restart()]) {
+      const replay = await h.send({ ledger: current }).promise;
+      assert.equal(replay.status, committed ? "cancelled" : "unknown");
+      assert.equal(replay.dispatchedAtMs, null);
+    }
+    assert.deepEqual(store.read(record.key), row);
+    assert.equal(h.calls.length, 0);
+  });
+}
