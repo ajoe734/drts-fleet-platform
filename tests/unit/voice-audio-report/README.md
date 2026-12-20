@@ -147,6 +147,32 @@ jq '.refreezeReview.scopeConsistency.cases[] | select(.stageStatus == "mismatch"
 - [compareGroup](./scope-consistency.ts) 綁定同組唯一且同序的 run。[compareBoundStages](./stage-consistency.ts) 要求時間一致且嚴格遞增。缺欄、未列於 [STAGES](../../e2e/voice-audio/evidence/format.mjs) 的值、不合法的空值組合或綁定不完整，該組只回 `unknown`。差異只列組內從 0 起算的 `index` 及 `audio`、`release` 兩側的階段欄位，省去追蹤內容、雜湊、關聯識別與診斷文字。
 - 任一組有差異，逐案 `stageStatus` 為 `mismatch`。有歷史且每組相符才為 `matched`。其餘 D2 案為 `unknown`，無 D2 義務的 9 案為 `not_applicable`。原歷史、歸因、驗收、重凍結判決與退出碼維持不變。
 
+### DEV-15 逐次核對執行與通話身分（待接通審查入口）
+
+`VOICE-E2E-REPORT-001-DEV-15` 的接回位置為原卡 `VOICE-E2E-REPORT-001` 的 `triage_retest_and_signoff`。同一 run 可能對應不同執行。核對時沿用 [compareGroup](./scope-consistency.ts) 的候選、profile、scope、案例及有序 run 綁定，再核對兩側時間相同且嚴格遞增。[比對器](./correlation-consistency.ts) 只取 [projectAttemptCorrelation](./attempt-correlation.mjs) 在正式驗證後投影的四欄，不從觀測或其他案例補值。
+
+- [runCoverage](../voice-release-evidence/run-coverage.ts) 的 `forReview` 選項供同一程序取得發布投影。私有資料以投影物件為 WeakMap 鍵，序列化後無法復原。公開發布 JSON 維持原欄位。審查結果只增加逐案 `executionStatus` 及逐組 `execution`，差異列出從 0 起算的 `index` 與 `fields` 類別（`attempt`、`call`、`channel`、`worker_session`）。
+- 完整且相符才判 `matched`，完整可比的身分有差異判 `mismatch`。無 D2 義務或兩側全程明確沒有執行為 `not_applicable`。缺欄、拒收、歷史不完整或僅剩公開 JSON 為 `unknown`。混有未執行者不給整組相符。任一組確定不同即報逐案差異。這個診斷不授予驗收信用。
+
+起始 `origin/dev` 為 `5d5b7100411007d43bef08ce72c73b5ab17dc8ad`。兩個目錄與 #4209 合併版 `59cd91010dc5d5c312fbd4b28b74c3d11f18aa95` 相同。使用現行核對器。工作樹的 `.local/VOICE-E2E-REPORT-001-DEV-15/<短 SHA>/results.log` 記錄完整 SHA、命令及退出碼。
+
+| 驗收情境           | 正式依據與實測                                                                                                                                                                                                                 | 證據及限制                                                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| 同 run 不同執行    | [入口測試](./refreeze-review.test.ts) 固定 B04 的時間、結果、階段及分組。逐欄換身分，同步重算觀測、交付證明、案例、評審與 run 引用。兩份合成快照均獲接受，舊版審查結果完全相同                                                 | `5d5b71004/baseline.log` 退出 0，`c0a33dca4/probe.log` 退出 1，4 敗、29 未選。合成 WAV 和收據，未替換讀取器                      |
+| 相符、缺證及隱私   | [投影測試](./correlation-consistency.test.ts) 包含完整相符、缺件、錯序、時間漂移、未執行與公開欄位注入。公開輸出不含新增身分值                                                                                                 | `b403535ce/projection.log` 退出 0，14 過。缺損投影為測試合成                                                                     |
+| 跨次調換與入口缺口 | L03 同組前兩次失敗互換身分後成功。直接以正式發布投影呼叫 `compareD2Scopes` 可辨識第 0、1 次調換。[readFreeze](./refreeze-review.ts) 第 96–99 行只解析 stdout，遺失私有綁定，仍為未知。需要申請此檔讓既有入口取得同次讀取的投影 | `b403535ce/vitest.log` 退出 1。兩目錄 545 過、7 敗，含 4 個單欄反例、調換、缺欄及未執行組合。86 案空歷史、拒收和既有隱私負例通過 |
+| 限時離線回歸       | Node 246 過，工作流守門 4 過，型別、lint、格式、trailers 和差異檢查皆退出 0                                                                                                                                                    | `b403535ce/results.log`。待入口修正後重跑並交 Pi 同版獨審及 CI。未部署、通話或代行原卡實際 86 案與簽核                           |
+
+重現命令如下。兩目錄回歸沿用 DEV-11 的 Node、Vitest、工作流守門及型別命令。lint 涵蓋兩目錄所有 TypeScript，格式另含發布端 `coverage.ts`。
+
+```sh
+D=tests/unit/voice-audio-report
+R=tests/unit/voice-release-evidence
+base=5d5b7100411007d43bef08ce72c73b5ab17dc8ad
+timeout 60 node_modules/.bin/vitest run "$D/refreeze-review.test.ts" -t fixed-execution --maxWorkers=1 --reporter=verbose
+timeout 60 node_modules/.bin/vitest run "$D/correlation-consistency.test.ts" --maxWorkers=1 --reporter=verbose
+```
+
 ### DEV-14 交付核對
 
 首次交審。起始 `origin/dev` 為 `09afe396717c1e8d9f26724678457b87ab38fe30`，包含 #4203 `118a01b690d485f15ec32239cd0623a06e1c4013`，兩個報告目錄與該合併版相同。未改動核對器或舊草稿。重現版為 `9a17497c52ac9084bdac2cbdb17498329b791970`，修正初版為 `942b916670d6bcd7fea2f4f6e01b61cc2a988ec0`，程式與測試版為 `b288d3e208d5edcb274d0d5a7a0dadbe56d28143`。本卡工作樹 `.local/VOICE-E2E-REPORT-001-DEV-14/<短 SHA>/results.log` 記錄命令、完整版本與退出碼，分項結果在同目錄。最終候選見 handoff。
