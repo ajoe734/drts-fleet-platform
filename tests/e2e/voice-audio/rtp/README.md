@@ -118,9 +118,11 @@ const interruptSelector = {
 [bindInterruptCutoff](./track-evidence.mjs) 將產生 WAV 的同一個 `packets` 陣列交給 [measureInterruptCutoff](./interrupt-cutoff.mjs)。沿用 [播放選擇與逐幀契約](./playback-cutoff.mjs)，新舊播放 ID 必須相異，代次為遞增正整數，期限為從插話起算的 0 至 1,000,000 整數毫秒。選填 `profile` 沿用固定 PCMU 規格。此路徑要求整數毫秒的 `arrivalMs`，不得對小數取整補證。
 
 - caller 每包帶實測 `speech: { speechCandidate, likelyEcho, echoChecked }`，不帶播放歸屬。callee 帶 `attribution: { callIdHash, playbackIdHash, playbackGeneration }`，無歸屬的觀測須如實標明。封包、歸屬與 selector 均須屬於同一通。
-- 只有 `determinable: true` 且 `verdict: "pass"` 才能寫入實測值。實測截止值與觀測期限各自都必須落在掛斷前，恰好等於剩餘時間也可接受。以下兩種算法取較短的剩餘時間，超出時拋出 `interrupt_window_exceeds_sip_window`。
-  - SIP 通話長度減去首包到 `bargeInStartMs` 的到達時間差。全體封包共同平移不影響結果。
-  - `sip.endedMs` 減去 caller 語音起始幀在 case 時鐘的位置。依[分軌時間契約](../evidence/README.md#rtp-capture-and-segment-timestamps)，從 `callerCaptureStartedMs` 加上該幀在 WAV 的偏移。量測通過後，`callerOnsetOffsetMs` 用展開的序號定位量測器選定的非回音語音起點。同時到達的不同幀各佔 20 ms，重複包不另計。
+- 只有 `determinable: true` 且 `verdict: "pass"` 才能寫入實測值。實測截止與觀測期限都不能超過從插話到掛斷的剩餘時間，恰好等長可接受。任一項超界就拋出 `interrupt_window_exceeds_sip_window`。
+- `bindInterruptCutoff` 取下列各項中最短的剩餘時間。對應到實收封包的 case 時間下界 `caseMs`，以 `sip.endedMs - caseMs - (bargeInStartMs - packet.arrivalMs)` 計算。全體到達時間共同平移不影響差值。
+  - 全體首包依 [SIP 與入橋順序](../scenario/timeline.mjs) 不能早於 INVITE、接聽及入橋。
+  - 兩軌各自的首包分別以 `callerCaptureStartedMs` 和 `assistantCaptureStartedMs` 為下界。依[分軌時間契約](../evidence/README.md#rtp-capture-and-segment-timestamps)，首個可聽 assistant 幀另以 `sip.answeredMs + firstAssistantAudioMs` 為下界。依量測器相同的 PCMU 解碼與 `describeTrackWav` 判定首音，跳過前導靜音。首音晚於插話時保留到達差的負號。
+  - caller 語音起始幀還受 WAV 樣本位置限制。從掛斷時間扣除 caller 起點及 `callerOnsetOffsetMs` 算出的非回音語音偏移。量測通過已排除丟包和重排，`firstArrivals` 對每軌展開序號並保留首次到達，故同時到達的不同幀各佔 20 ms，重複包不另計。
 - 尾端不足、重排等情況拋出 `interrupt_cutoff_blocked`。可聽殘留超時或新代次開始後仍有舊幀則拋出 `interrupt_cutoff_fail`。兩者的 `EvidenceError` 都保留 `verdict` 與 `reasons`，後者另保留診斷用的 `bargeInCutoffMs`。收集端應保留原判決，兩者都不會取得可寫入 manifest 的媒體。缺 selector、錯誤欄位或跨通話等輸入錯誤也會拋出。
 
 ### 合併擷取與通話時間
@@ -545,5 +547,21 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 | 同時到達與重複                    | caller 從 840 ms 開始，靜音幀及其重複包和語音幀同時到達。語音起點為 860 ms，期限 40 ms，900 ms 掛斷通過，899 ms 由接受改為拒絕。                                                                                            |
 | 同通、判決與相容性（驗收 2 至 4） | 原有選擇條件、跨通話、宣告不符、零截止、無插話、重排、缺尾端與 fail／blocked 診斷均通過。                                                                                                                                   |
 | 離線驗證（驗收 5）                | Node.js v22.23.2 兩檔舊版 67 通過、6 失敗（退出 1），新版 73/73。RTP Node 306/306（含兩檔）、Vitest 4.1.4 共 6/6、FAULT 35/35，均無略過或取消。新版各命令含 ESLint 9.39.4、Prettier 3.8.2、Python 3.12.3 測試收集均退出 0。 |
+
+#### F1 第二輪追蹤（Codex2，驗收 1、2）
+
+退修候選 `dd3eabd09738e9ba979f927ff4d2c40d11274287` 已擋下前輪 850 ms 原例，但用 INVITE 到首包的時間下界換算插話位置時，漏掉較晚的分軌起點和首音。上表 caller 起點 30 ms 時接受 901 ms 的舊正例也屬誤收。本輪先補紅測（`e7ed61cedb95d1d10f15afe2dff72fad02ef58ba`），修正與完整測試為 `1d19c8c394a33456627103aaa0d052c942b1be0b`。抓取的 `origin/dev` 為 `44b8658d0e20488ae534fe1949aab732c11dd68a`，相對原基準未改動 RTP、evidence 或 scenario。
+
+最小重現見 [checkHangupBoundary](./interrupt-evidence-binding.test.mjs) 的三種尾幀案例。兩軌起點均為 20 ms，caller 靜音首包與 assistant 可聽首包都在擷取 0 ms，插話在 40 ms，assistant 到達序列為 `[0, 20, 40, 91, 95]`。舊版只得到 40 ms 的插話下界。[量測器](./interrupt-cutoff.mjs) 從插話起算期限，[播放截止](./playback-cutoff.mjs) 算到舊幀到達後 20 ms。首音在接聽 10 ms 後再過 10 ms，因此插話最早在 case 60 ms，還須保留 71 ms。
+
+| 情境                        | 正式入口的對照結果                                                                                                                                                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 截止與觀測期限              | 靜音舊幀截止 71、期限 20 ms，或新代次截止 20、期限 71 ms，或可聽舊幀兩者皆 71 ms。量測均為 pass。舊版接受 120、130 ms 掛斷，新版拒絕，131 ms 等長放行。                                                             |
+| 前輪界線                    | 截止或期限 861 ms，caller 起點為 30 或 60 ms。首音 20 加到達差 40，故兩組都拒絕 900、901、920 ms，接受 921 ms。                                                                                                     |
+| 各軌與入橋                  | caller 起點 30 加到達差 40，比靜音前綴 20 ms 更長，期限 71 ms 須到 141 ms。assistant 首包靜音時，起點 20 加到達差 40 仍要求 131 ms。入橋 12 加到達差 40 及期限 81 要求 133 ms。三者提早 1 ms 掛斷均由接受改為拒絕。 |
+| 首音與前導靜音              | 跳過靜音及相同序號的重送後，首音 50 加到達差 20，或首音 80 加到達差 −10，均要求 141 ms。舊版接受 140 ms，新版拒絕，141 ms 放行。                                                                                    |
+| 判決與相容性（驗收 2 至 4） | 上列邊界均覆蓋相符宣告和自動推導，擷取平移 10000 ms 結果相同。另重跑同通、代次、宣告不符、無插話、零值、同時到達、重排、缺尾端與 fail／blocked 診斷。                                                               |
+
+沿用本節上方限時命令，將第一條的 `base` 改為本輪退修候選 SHA。Node.js v22.23.2 以相同兩檔對照，舊版 71 通過、10 失敗，均為未拋出預期的超界錯誤（退出 1）。修正版兩檔 81/81、RTP 全套 314/314（含兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過、0 取消。新版命令含 ESLint 9.39.4、Prettier 3.8.2 和 Python 3.12.3 測試收集（129 檔）均退出 0。離線紀錄在工作樹 `.local/VOICE-E2E-RTP-001-DEV-16/f1-round2/` 的 `probe-*.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 和 `collection.log`。驗收 5 的同版獨審、CI 與合併仍待流程收錄。
 
 最終候選 SHA 與 PR 見本卡 handoff，待 Codex2 同版獨審、完整 CI 和 dev 合併。原卡 `VOICE-E2E-RTP-001` 在授權環境取得真實 UA 雙向擷取後，於寫入 `execution.observed.media` 前按上節呼叫 `buildTrackEvidence`，另驗實際對時、播放歸屬及真實媒體。本輪未操作外部媒體環境，未變更原卡、FAULT 或 COMPOSE。
