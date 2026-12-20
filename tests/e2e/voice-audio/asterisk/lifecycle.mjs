@@ -1,5 +1,7 @@
 // UA-agnostic offline lifecycle coordinator and cross-artifact evidence
-// correlation verifier for VOICE-E2E-ASTERISK-001-DEV-3.
+// correlation verifier for VOICE-E2E-ASTERISK-001-DEV-3 and
+// VOICE-E2E-ASTERISK-001-DEV-4 (bidirectional distinct SSRC and fixed PCMU
+// 160 bytes/packet RTP correlation).
 //
 // Reuses runtime.mjs (startRuntime/cancelRuntime/stopRuntime/inspectRuntime)
 // and readiness.mjs (checkPreStart/checkInCall/checkPostHangup/judgeReadiness)
@@ -42,6 +44,10 @@ export const LIFECYCLE_STATUSES = Object.freeze([
 
 // ITU-T Q.850 Normal Call Clearing.
 export const NORMAL_CLEARING_CAUSE = 16;
+
+// Fixed G.711 PCMU (8000 Hz, mono, 20 ms) payload size per received RTP packet,
+// matching tests/e2e/voice-audio/evidence/validate.mjs.
+export const PCMU_PAYLOAD_BYTES_PER_PACKET = 160;
 
 const ISOLATED_HOSTED = "isolated_hosted";
 
@@ -191,6 +197,18 @@ function checkSipCorrelation(sip, inCallCheck, inCall) {
   };
 }
 
+function checkRtpDirection(direction, label, reasons) {
+  if (direction.packets === 0 || direction.payloadBytes === 0) {
+    reasons.push(`rtp_${label}_empty`);
+  }
+  if (
+    BigInt(direction.payloadBytes) !==
+    BigInt(direction.packets) * BigInt(PCMU_PAYLOAD_BYTES_PER_PACKET)
+  ) {
+    reasons.push(`rtp_${label}_pcmu_payload_mismatch`);
+  }
+}
+
 function checkRtpCorrelation(
   rtp,
   runNamespaceHash,
@@ -211,11 +229,10 @@ function checkRtpCorrelation(
   if (rtp.runNamespaceHash !== runNamespaceHash) {
     reasons.push("rtp_run_namespace_mismatch");
   }
-  if (rtp.uaToPbx.packets === 0 || rtp.uaToPbx.payloadBytes === 0) {
-    reasons.push("rtp_ua_to_pbx_empty");
-  }
-  if (rtp.pbxToUa.packets === 0 || rtp.pbxToUa.payloadBytes === 0) {
-    reasons.push("rtp_pbx_to_ua_empty");
+  checkRtpDirection(rtp.uaToPbx, "ua_to_pbx", reasons);
+  checkRtpDirection(rtp.pbxToUa, "pbx_to_ua", reasons);
+  if (rtp.uaToPbx.ssrcHash === rtp.pbxToUa.ssrcHash) {
+    reasons.push("rtp_ssrc_not_distinct");
   }
   if (inCallCheck.status === "pass") {
     const { ari } = inCall;

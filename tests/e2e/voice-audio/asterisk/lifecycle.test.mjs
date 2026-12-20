@@ -5,6 +5,7 @@ import { artifactRef, digestBytes } from "../evidence/format.mjs";
 import {
   LIFECYCLE_STATUSES,
   NORMAL_CLEARING_CAUSE,
+  PCMU_PAYLOAD_BYTES_PER_PACKET,
   runAsteriskLifecycle,
   verifyLifecycleEvidence,
 } from "./lifecycle.mjs";
@@ -757,6 +758,47 @@ test("runAsteriskLifecycle fails when RTP externalMediaIdHash does not match ARI
   assert.ok(
     result.correlation.rtp.reasons.includes("rtp_external_media_id_mismatch"),
   );
+});
+
+test("runAsteriskLifecycle fails when RTP payloadBytes does not match fixed 160B/packet PCMU", async () => {
+  assert.equal(PCMU_PAYLOAD_BYTES_PER_PACKET, 160);
+  const ns = freshNamespace();
+  const harness = createHarness(ns, {
+    probes: {
+      probeRtpCounters: async () =>
+        rtpRecord(ns, harness.ids, {
+          uaToPbx: { packets: 120, payloadBytes: 19199 },
+        }),
+    },
+  });
+
+  const result = await runAsteriskLifecycle(harness.request);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "fail");
+  assert.equal(result.reason, "rtp_correlation_failed");
+  assert.ok(
+    result.correlation.rtp.reasons.includes(
+      "rtp_ua_to_pbx_pcmu_payload_mismatch",
+    ),
+  );
+});
+
+test("runAsteriskLifecycle fails when uaToPbx and pbxToUa share the same ssrcHash", async () => {
+  const ns = freshNamespace();
+  const harness = createHarness(ns, {
+    probes: {
+      probeRtpCounters: async () =>
+        rtpRecord(ns, harness.ids, {
+          pbxToUa: { ssrcHash: h("ssrc-ua") },
+        }),
+    },
+  });
+
+  const result = await runAsteriskLifecycle(harness.request);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "fail");
+  assert.equal(result.reason, "rtp_correlation_failed");
+  assert.ok(result.correlation.rtp.reasons.includes("rtp_ssrc_not_distinct"));
 });
 
 // --- 7. Hangup cause & SIP correlation negative controls -----------------
