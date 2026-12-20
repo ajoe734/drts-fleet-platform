@@ -897,8 +897,14 @@ export function reconcileReleaseCoverage(
       const receiptStatuses = entries.map((e) => statusOf(e.status));
       const source = entries.length === 1 ? entries[0] : undefined;
       const missing = [...gaps, ...ownerGaps];
-      if (record?.status === "passed")
+      if (record?.status === "passed") {
+        if (
+          level === "D3_live_telephony_pstn" &&
+          !observed(record.scope.line_ref)
+        )
+          missing.push("scope.line_ref");
         missing.push(...effectGaps(spec, level, record.observed_effects));
+      }
       if (!record?.evidence_levels.includes(level))
         missing.push("missing_level");
       // Keep every formal attempt under its own SHA/profile/scope, even
