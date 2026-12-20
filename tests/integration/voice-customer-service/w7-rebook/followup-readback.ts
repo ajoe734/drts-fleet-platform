@@ -334,7 +334,7 @@ export function assertRebookFollowupSequence(
     }
 
     // Determine the entire expected set before looking at the returned rows.
-    const append = entry !== "read" && !(success ? resolved : pending);
+    const append: boolean = entry !== "read" && !(success ? resolved : pending);
     const priorCount: number = resolved ? 2 : pending ? 1 : 0;
     strictEqual(
       followups.length,
