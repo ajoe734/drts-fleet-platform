@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { check } from "../evidence/format.mjs";
+import { check, nat, shape } from "../evidence/format.mjs";
 
 // Pure conversion only. Nothing here runs a suite, starts a process, or
 // decides whether a case was ever executed; COMPOSE still owns triggering
@@ -690,105 +690,95 @@ export function mapVitestTestResults(testModules, { processOutcomeFor } = {}) {
 }
 
 // ---------------------------------------------------------------------
-// Python's base `unittest.TestResult` (verified against Python 3.12.3) never
-// records a positive "it passed" list; only `failures`, `errors`, `skipped`,
-// `expectedFailures` and `unexpectedSuccesses` are tracked, alongside
-// `testsRun`. A custom `TestResult` subclass that also overrides
-// `addSuccess` to append `test.id()` is the only way to get a positive
-// per-case "it actually ran and passed" signal; `outcome.successes` here
-// must come from exactly that, never be synthesized from `testsRun` or by
-// elimination against the independently collected `testIds`. Every row
-// below comes directly from `outcome`'s own category lists, occurrence by
-// occurrence - never filtered or de-duplicated against `testIds` - so a
-// case genuinely run twice (e.g. the same `TestCase` instance appearing
-// twice in a `TestSuite`) produces two rows, and an id never reported in
-// any category simply never gets a row (left for `buildOfflinePlan`'s own
-// `missing_test` detection, rather than this module guessing a status for
-// it). No real case id ever contains a space; `_SubTest.id()` always
-// returns `"{case_id} {description}"`, and `_ErrorHolder.id()` (reported
-// for a raised `setUpClass`/`tearDownClass`/`setUpModule`/`tearDownModule`)
-// always returns `"{method} ({module_or_class})"` - both are told apart by
-// everything up to the *first* space, never by a regex over the trailing
-// parenthesised group, which fails outright once a subtest's own params
-// repr contains nested parentheses (e.g. `(pair=(1, 2))`) or an additional
-// `[msg]` segment. A failing or skipping `subTest(...)` reports its own id
-// with that suffix and never lets the parent case reach `addSuccess`; it is
-// folded back onto its parent case's status (worst of every subtest result
-// for that parent, plus the parent's own direct result if any) rather than
-// becoming its own row or being ignored. A `_ErrorHolder` id is never a
-// real case at all; it forces the whole file to fail instead of producing
-// a row that could be mistaken for one.
+// Python unittest. Only addSuccess supplies positive evidence. A plain
+// string is always a complete direct ID, even when it looks exactly like a
+// subtest display name. Never infer parentage from the plan or ID syntax.
 // -----------------------------------------------------------------------
 
+function pythonId(id, path) {
+  check(typeof id === "string" && id.trim() !== "", path, "invalid_python_id");
+}
+
 function pythonNamePath(testId) {
+  pythonId(testId, "testId");
   return testId.split(".");
 }
 
-// The parent id is everything before the first space; no real case id ever
-// contains one, regardless of how many (possibly nested) parentheses or
-// `[msg]` segments the subtest description itself holds.
-function pythonSubtestParentId(id) {
-  const spaceIndex = id.indexOf(" ");
-  return spaceIndex === -1 ? undefined : id.slice(0, spaceIndex);
-}
+const pythonEvent = shape({ id: pythonId, run: nat }, { parentId: pythonId });
+const pythonFixture = shape({ fixtureId: pythonId });
 
-const PYTHON_FIXTURE_HOLDERS = new Set([
-  "setUpClass",
-  "tearDownClass",
-  "setUpModule",
-  "tearDownModule",
-]);
-
-function isPythonFixtureHolderId(id) {
-  const parentId = pythonSubtestParentId(id);
-  return parentId !== undefined && PYTHON_FIXTURE_HOLDERS.has(parentId);
-}
-
-const PYTHON_SEVERITY = { failed: 3, skipped: 2, todo: 2, passed: 1 };
-function worsePythonStatus(a, b) {
-  if (a === undefined) return b;
-  if (b === undefined) return a;
-  return PYTHON_SEVERITY[a] >= PYTHON_SEVERITY[b] ? a : b;
-}
-
-// Builds every genuinely observed per-case row directly from `outcome`'s
-// own category lists, plus whether any `_ErrorHolder` fixture id was seen
-// (which must fail the whole file rather than produce a row).
+// unittest can report several failures/skips (and a tearDown error) for
+// one startTest. Group only within that invocation, never across repeated
+// executions of the same case. The collector checks object identity before
+// serializing _SubTest.test_case. Validate its ID against startTest as well.
 function pythonExecutionRows(outcome) {
-  const direct = [];
+  const rows = [];
+  const byRun = new Map();
   let fixtureFailed = false;
-  const subtestStatusByParent = new Map();
-  const record = (ids, status) => {
-    for (const rawId of ids ?? []) {
-      if (isPythonFixtureHolderId(rawId)) {
+
+  function record(category, status) {
+    const entries = outcome?.[category];
+    if (entries === undefined) return;
+    const path = `outcome.${category}`;
+    check(Array.isArray(entries), path, "invalid_python_results");
+    for (const entry of entries) {
+      if (typeof entry === "string") {
+        pythonId(entry, path);
+        rows.push({ id: entry, status });
+        continue;
+      }
+      if (entry?.fixtureId !== undefined) {
+        pythonFixture(entry, path);
+        check(
+          category === "errors" || category === "skipped",
+          path,
+          "invalid_python_fixture",
+        );
         fixtureFailed = true;
         continue;
       }
-      const parentId = pythonSubtestParentId(rawId);
-      if (parentId === undefined) {
-        direct.push({ id: rawId, status });
-      } else {
-        subtestStatusByParent.set(
-          parentId,
-          worsePythonStatus(subtestStatusByParent.get(parentId), status),
+
+      check(
+        category === "failures" ||
+          category === "errors" ||
+          category === "skipped",
+        path,
+        "invalid_python_event",
+      );
+      pythonEvent(entry, path);
+      const { id, parentId, run } = entry;
+      check(
+        Array.isArray(outcome.started) &&
+          outcome.started[run] === (parentId ?? id),
+        path,
+        "python_run_mismatch",
+      );
+      if (parentId !== undefined) {
+        // Consistency check only. The description can contain arbitrary
+        // spaces, nested parameters and messages, including newlines.
+        check(
+          id.startsWith(parentId + " ") && id.length > parentId.length + 1,
+          path,
+          "python_parent_mismatch",
         );
       }
+      const row = byRun.get(run);
+      if (!row) {
+        const first = { id: parentId ?? id, status };
+        byRun.set(run, first);
+        rows.push(first);
+      } else if (status === "failed") {
+        row.status = "failed";
+      }
     }
-  };
-  record(outcome?.successes, "passed");
-  record(outcome?.failures, "failed");
-  record(outcome?.errors, "failed");
-  record(outcome?.skipped, "skipped");
-  record(outcome?.expectedFailures, "todo");
-  record(outcome?.unexpectedSuccesses, "failed");
+  }
 
-  const rows = direct.map(({ id, status }) => ({
-    id,
-    status: worsePythonStatus(status, subtestStatusByParent.get(id)),
-  }));
-  const consumedParents = new Set(direct.map(({ id }) => id));
-  for (const [parentId, status] of subtestStatusByParent)
-    if (!consumedParents.has(parentId)) rows.push({ id: parentId, status });
+  record("successes", "passed");
+  record("failures", "failed");
+  record("errors", "failed");
+  record("skipped", "skipped");
+  record("expectedFailures", "todo");
+  record("unexpectedSuccesses", "failed");
   return { rows, fixtureFailed };
 }
 
