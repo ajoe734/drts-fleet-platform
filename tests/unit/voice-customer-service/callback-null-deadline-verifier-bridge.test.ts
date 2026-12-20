@@ -1,17 +1,16 @@
 /**
- * C11 offline contract only. The DB rows, confirmation, Ops displays and
- * telephony record are synthetic. No ledger writes or PG/browser/PSTN claims.
+ * C11 offline contract only. SQL transport, SMS, media, Ops observations
+ * and telephony evidence are synthetic. No ledger writes or PG/browser/PSTN claims.
  * Real persistence is covered by r03-callback-recipient.integration.test.ts.
  */
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, assert, expect, it, vi } from "vitest";
 import {
   compareCallbackDeadlines,
   compareVoiceCallbackTasks,
 } from "@drts/contracts";
-import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { VoiceCallbackController } from "../../../apps/api/src/modules/voice-booking/voice-callback.controller";
-import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
-import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
+import type { CallbackCommandReceipt } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
 import {
   validateCallbackDueEvidence,
   type CallbackDueEvidence,
@@ -22,7 +21,7 @@ import {
   type EvidenceRecord,
 } from "../voice-telephony-evidence/reconcile";
 
-const taskId = "a0000000-0000-4000-8000-000000000001";
+const voiceSessionId = "a0000000-0000-4000-8000-000000000001";
 const peerId = "b0000000-0000-4000-8000-000000000002";
 const scope = "c0000000-0000-4000-8000-000000000003";
 const created = "2026-12-20T00:00:00.000Z";
@@ -37,10 +36,10 @@ const context = {
   frozenCandidateManifestRef: binding.manifest_ref,
 };
 
-function syntheticRecord(receipt: {
-  taskId: string | null;
-  status: string;
-}): EvidenceRecord {
+function syntheticRecord(
+  taskId: string,
+  receipt: CallbackCommandReceipt,
+): EvidenceRecord {
   const definition = selectTelephonyCases(loadCases86()).find(
     (c) => c.case_id === binding.case_id,
   )!;
@@ -116,72 +115,91 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function bridge(confirmed: string | null, stored: Date | null) {
-  vi.useFakeTimers({ now: new Date(checkedAt), toFake: ["Date"] });
-  const row = {
-    task_id: taskId,
-    voice_session_id: "d0000000-0000-4000-8000-000000000004",
-    resource_scope_id: scope,
-    create_action_key: "synthetic:create_callback:c11",
-    create_command_id: "e0000000-0000-4000-8000-000000000005",
-    create_payload_hash: "c".repeat(64),
-    created_at: new Date(created),
-    updated_at: new Date(created),
-    status: "pending" as const,
-    version: 1,
-    priority: null,
-    scheduled_at: null,
-    due_at: stored,
-  };
-  const peer = {
-    ...row,
-    task_id: peerId,
-    voice_session_id: "f0000000-0000-4000-8000-000000000006",
-    create_action_key: "synthetic:create_callback:peer",
-    due_at: stored === null ? new Date("2026-12-20T02:00:00Z") : null,
-  };
-  const rows = stored === null ? [peer, row] : [row, peer];
-  // Stub only query results. Receipt, detail, queue and SLA use production code.
-  const database = {
-    isEnabled: () => true,
-    async query(sql: string, params: unknown[]) {
-      if (sql.startsWith("SELECT * FROM voice.callback_task"))
-        return { rows: rows.filter((r) => r.create_action_key === params[0]) };
-      if (sql.startsWith("SELECT t.task_id"))
-        return { rows: rows.filter((r) => r.resource_scope_id === params[0]) };
-      if (sql.startsWith("SELECT t.*"))
-        return { rows: rows.filter((r) => r.task_id === params[0]) };
-      if (sql.startsWith("SELECT s.call_id"))
-        return {
-          rows: [
-            {
-              call_id: "synthetic",
-              brand_id: "synthetic",
-              bound_order_id: null,
-            },
-          ],
-        };
-      if (
-        sql.includes("FROM voice.callback_attempt") ||
-        sql.includes("FROM ops.idempotency_records")
-      )
-        return { rows: [] };
-      throw new Error("Unexpected query: " + sql);
+async function bridge(confirmed: string | null) {
+  vi.useFakeTimers({ now: new Date(created), toFake: ["Date"] });
+  const h = await createCallbackFixture({
+    callId: "call-1",
+    claims: {
+      iss: "drts_voice_capability_issuer",
+      aud: "voice-tool-gateway",
+      exp: Math.floor(Date.now() / 1000) + 300,
+      servicePrincipalId: "voice-worker",
+      voiceSessionId,
+      resourceScopeId: scope,
+      routeProfileVersion: 1,
+      leaseEpoch: 1,
+      scopes: ["session_execute"],
     },
-  } as unknown as DatabaseService;
-  const service = new VoiceCallbackService(undefined, database);
-  const api = new VoiceCallbackController(
-    service,
-    new VoiceSessionRepository(database),
+  });
+  const callbackWindow =
+    confirmed === null ? "未指定" : `2026-12-20T08:10:00+08:00..${confirmed}`;
+  const prepared = await h.execute({
+    name: "prepare_callback",
+    args: {
+      contact_ref: await h.verify(),
+      callback_window: callbackWindow,
+      pending_goal: "請專員回撥",
+    },
+  });
+  expect(prepared.outcome).toBe("ok");
+  const proposalRef = String(prepared.data.proposal_ref);
+  expect(h.getProposal(proposalRef)?.authoritative_readback).toContain(
+    callbackWindow,
   );
-  const { receipt, task: saved } = (await api.receipt(row.create_action_key))
-    .data;
+  const confirm = await h.present(proposalRef);
+  const result = await confirm();
+  expect(result).toMatchObject({
+    outcome: "ok",
+    data: { effect: "schedule_callback", receipt_status: "succeeded" },
+  });
+  const taskId = String(result.data.callback_ref);
+  expect(h.tasks).toHaveLength(1);
+  const row = h.tasks[0]!;
+  assert(row.task_id === taskId && row.voice_session_id === voiceSessionId);
+  assert(row.status === "pending" && row.priority === null);
+  assert(row.due_at === null || typeof row.due_at === "string");
+  expect(row.due_at).toBe(
+    confirmed === null ? null : "2026-12-20T00:30:00.000Z",
+  );
+
+  // The R03 SQL transport supports single reads. Supply its one queue row
+  // for listTasksForRead, leaving the detail and receipt queries untouched.
+  const query = h.db.query;
+  h.db.query = async (sql, params = []) => {
+    if (sql.startsWith("SELECT t.task_id FROM voice.callback_task")) {
+      expect(params[0]).toBe(scope);
+      return { rows: [{ task_id: row.task_id }], rowCount: 1 };
+    }
+    return query(sql, params);
+  };
+  const api = new VoiceCallbackController(h.callbacks, h.sessionRepository);
+  const { receipt, task: saved } = (
+    await api.receipt(String(row.create_action_key))
+  ).data;
   if (!receipt?.taskId || !saved) throw new Error("Missing callback receipt");
-  const { task } = (await api.get(receipt.taskId)).data;
+  const { task } = (await api.get(taskId)).data;
   const { items } = (await api.list(scope)).data;
   expect(saved).toEqual(task);
-  expect(items.find((item) => item.taskId === task.taskId)).toEqual(task);
-  service["tasks"].set(task.taskId, task);
+  expect(items).toEqual([task]);
+  expect(task.consentRef).toBe(h.getConfirmations()[0]!.confirmationId);
+  vi.setSystemTime(new Date(checkedAt));
+  h.callbacks["tasks"].set(task.taskId, task);
+  // One comparable synthetic peer per page. Keep the actual callback's
+  // projection separate from the expected, originally confirmed deadline.
+  const pageRows = [
+    ...items.map(({ taskId, priority, dueAt, createdAt }) => ({
+      taskId,
+      priority,
+      dueAt,
+      createdAt,
+    })),
+    {
+      taskId: peerId,
+      priority: "normal" as const,
+      createdAt: created,
+      dueAt: confirmed === null ? "2026-12-20T02:00:00Z" : null,
+    },
+  ];
   const sla = {
     ...binding,
     taskId: task.taskId,
@@ -190,27 +208,41 @@ async function bridge(confirmed: string | null, stored: Date | null) {
     checkedAt,
   };
   const evidence: CallbackDueEvidence = {
-    persisted: { ...binding, ...row },
-    api: { ...binding, ...task },
+    persisted: {
+      ...binding,
+      task_id: row.task_id,
+      created_at: String(row.created_at),
+      due_at: row.due_at,
+      status: row.status,
+      priority: row.priority,
+    },
+    api: {
+      ...binding,
+      taskId: task.taskId,
+      status: task.status,
+      dueAt: task.dueAt,
+      createdAt: task.createdAt,
+      priority: task.priority,
+    },
     voiceCallbacks: {
       ...binding,
       taskId,
       displayedDueAt: confirmed,
-      order: [...items].sort(compareVoiceCallbackTasks),
+      order: [...pageRows].sort(compareVoiceCallbackTasks),
     },
     callcenter: {
       ...binding,
       callbackTaskId: taskId,
       observedAt: checkedAt,
       display: confirmed === null ? null : { kind: "overdueBy", minutes: 30 },
-      order: items
+      order: pageRows
         .map((t) => ({ callbackTaskId: t.taskId, dueAt: t.dueAt }))
         .sort((a, b) => compareCallbackDeadlines(a.dueAt, b.dueAt)),
     },
-    serviceSla: { ...sla, breached: service.isSlaBreached(task.taskId) },
+    serviceSla: { ...sla, breached: h.callbacks.isSlaBreached(task.taskId) },
     callcenterSla: { ...sla, breached: confirmed !== null },
   };
-  const record = syntheticRecord(receipt);
+  const record = syntheticRecord(taskId, receipt);
   const check = () =>
     validateCallbackDueEvidence(
       record,
@@ -222,7 +254,7 @@ async function bridge(confirmed: string | null, stored: Date | null) {
 }
 
 it("requires the actual receipt, detail, list and SLA to agree on explicit null", async () => {
-  const { evidence, record, check } = await bridge(null, null);
+  const { evidence, record, check } = await bridge(null);
   expect(check()).toEqual([]);
   expect(evidence.api.dueAt).toBeNull();
   expect(evidence.serviceSla.breached).toBe(false);
@@ -233,10 +265,7 @@ it("requires the actual receipt, detail, list and SLA to agree on explicit null"
 });
 
 it("accepts an equivalent offset and detects an overdue callback", async () => {
-  const { evidence, check } = await bridge(
-    "2026-12-20T08:30:00+08:00",
-    new Date("2026-12-20T00:30:00Z"),
-  );
+  const { evidence, check } = await bridge("2026-12-20T08:30:00+08:00");
   expect(check()).toEqual([]);
   expect(evidence.serviceSla.breached).toBe(true);
   evidence.api.candidate_sha = "f".repeat(40);
@@ -244,6 +273,8 @@ it("accepts an equivalent offset and detects an overdue callback", async () => {
 });
 
 it("rejects a projected epoch even when the synthetic displays say unset", async () => {
-  const { check } = await bridge(null, new Date(0));
+  const { evidence, check } = await bridge(null);
+  expect(check()).toEqual([]);
+  evidence.api.dueAt = new Date(0).toISOString();
   expect(check()).toContain("EPOCH_DEADLINE");
 });
