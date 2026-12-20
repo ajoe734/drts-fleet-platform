@@ -63,12 +63,18 @@ function successful(row) {
   );
 }
 
+export function authorizedToolEvent(plan, event) {
+  return (
+    sameAuthority(plan, event) &&
+    isToolEvent(event.type) &&
+    authorizedToolTrace(plan, event)
+  );
+}
+
 // Per-call trace in observation order. Do not search for a good subsequence:
 // a second dispatch, even under another generation or name, is a conflict.
-export function authorizedToolEvent(plan, event) {
+function authorizedToolTrace(plan, event) {
   if (
-    !sameAuthority(plan, event) ||
-    !isToolEvent(event.type) ||
     (event.replyPending !== undefined &&
       typeof event.replyPending !== "boolean") ||
     !Array.isArray(event.toolEvents)
@@ -140,20 +146,15 @@ export function toolHistory(plan, events, nowMs) {
         event.toolCallIdHash !== plan.toolCallIdHash
       )
         continue;
-      // Compare the actual dispatch and output across generations. An old
-      // envelope can repeat the same trace, but cannot supply a different
-      // one or authorize a trigger itself.
-      if (
-        !Array.isArray(event.toolEvents) ||
-        (trace && !isDeepStrictEqual(trace, event.toolEvents))
-      )
+      // Only current envelopes can trigger. Even an out-of-scope generation
+      // must carry the very same trace, with every row bound to the plan.
+      const consistent =
+        event.generation === plan.generation
+          ? authorizedToolEvent(plan, event)
+          : authorizedToolTrace(plan, event);
+      if (!consistent || (trace && !isDeepStrictEqual(trace, event.toolEvents)))
         return null;
       trace = event.toolEvents;
-      if (
-        event.generation === plan.generation &&
-        !authorizedToolEvent(plan, event)
-      )
-        return null;
     } else if (
       [
         "tool_dispatched",

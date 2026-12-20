@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { toolHistory } from "./fault-authority.mjs";
 import { scheduleFaults } from "./fault-policy.mjs";
 import {
   createFaultExecutionLedger,
@@ -146,6 +147,20 @@ for (const [order, pair] of [
     }
   });
 }
+
+test("C06 an old trace or standalone output conflicts even before a current observation arrives", async () => {
+  for (const event of [oldCommit, oldResult]) {
+    assert.equal(toolHistory(plan, [event], 20), null);
+    await check([event], []);
+  }
+});
+
+test("C06 the envelope alone neither authorizes a trigger nor duplicates a current dispatch", async () => {
+  const replay = { ...observed(), generation: 2 };
+  await check([replay], []);
+  await check([replay, accepted], acceptanceFaults);
+  await check([accepted, replay], acceptanceFaults);
+});
 
 test("C06 a conflict enters the prefix at 21 ms and stays ineligible at timeout", async () => {
   for (const event of [oldCommit, oldResult]) {
