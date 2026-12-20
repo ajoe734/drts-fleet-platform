@@ -456,6 +456,7 @@ interface OpsTimeline {
   displayed: bigint;
   readbackAt: bigint;
   completedAt?: bigint;
+  offlineAt?: bigint;
   lastIncompleteAt?: bigint;
 }
 
@@ -785,6 +786,22 @@ function checkRetainedResponse(
       queried,
     );
     if (issue) return issue;
+    // setOffline persists lastOfflineAt before the controller issues the
+    // receipt. Independent reads can describe a different offline interval.
+    if (relatedWrite) {
+      for (const raw of aliases(obj, "lastOfflineAt")) {
+        const offlineAt = parseUtc(raw);
+        if (
+          offlineAt === null ||
+          offlineAt < timeline.submitted ||
+          offlineAt > created ||
+          (timeline.offlineAt !== undefined && timeline.offlineAt !== offlineAt)
+        ) {
+          return "INVALID_OPS_READBACK_TIMELINE";
+        }
+        timeline.offlineAt = offlineAt;
+      }
+    }
   }
   if (!relatedWrite) return null;
   // Both mutation handlers await the audited write before generating the
