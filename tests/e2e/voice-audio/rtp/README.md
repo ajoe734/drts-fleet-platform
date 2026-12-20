@@ -26,7 +26,9 @@ import {
   analyzeBidirectionalCall,
 } from "./track-analysis.mjs";
 
-const result = analyzeBidirectionalCall(packets, { roles: ["caller", "callee"] });
+const result = analyzeBidirectionalCall(packets, {
+  roles: ["caller", "callee"],
+});
 // result.tracks.caller / result.tracks.callee: { analysis, reconstruction, wavBytes, description }
 ```
 
@@ -40,13 +42,13 @@ const result = analyzeBidirectionalCall(packets, { roles: ["caller", "callee"] }
 
 ## 與 SPIKE 既有分析的差異對照
 
-| 情境 | `verify_capture.rtp_stream`（既有，乾淨基準） | 本模組 |
-| --- | --- | --- |
-| 遺失 | `require` 直接拒絕整段擷取 | `lostPacketCount` 可計算，重建軌道於缺口填靜音並單獨計入 `filledFrameCount` |
-| 重複 | 視為序號不連續而拒絕 | `duplicatePacketCount` 單獨計數，重建只取首次到達內容，不重複寫入 |
-| 重排 | 視為序號不連續而拒絕 | `reorderedPacketCount` 單獨計數，重建依展開後序號寫入正確偏移，不受到達順序影響 |
-| 16/32 位回繞 | 未處理回繞情境（固定短測試向量） | `unwrapSequenceNumbers` 與 timestamp 展開皆回繞感知，覆蓋序號與 timestamp 兩種回繞 |
-| 抖動 | 累加但不對外回傳 | `jitterMs` 對外回傳，依相同平滑公式可由固定向量手算覆核 |
+| 情境         | `verify_capture.rtp_stream`（既有，乾淨基準） | 本模組                                                                             |
+| ------------ | --------------------------------------------- | ---------------------------------------------------------------------------------- |
+| 遺失         | `require` 直接拒絕整段擷取                    | `lostPacketCount` 可計算，重建軌道於缺口填靜音並單獨計入 `filledFrameCount`        |
+| 重複         | 視為序號不連續而拒絕                          | `duplicatePacketCount` 單獨計數，重建只取首次到達內容，不重複寫入                  |
+| 重排         | 視為序號不連續而拒絕                          | `reorderedPacketCount` 單獨計數，重建依展開後序號寫入正確偏移，不受到達順序影響    |
+| 16/32 位回繞 | 未處理回繞情境（固定短測試向量）              | `unwrapSequenceNumbers` 與 timestamp 展開皆回繞感知，覆蓋序號與 timestamp 兩種回繞 |
+| 抖動         | 累加但不對外回傳                              | `jitterMs` 對外回傳，依相同平滑公式可由固定向量手算覆核                            |
 
 ## 離線驗證
 
@@ -65,3 +67,82 @@ timeout 30s node --test tests/e2e/voice-audio/rtp/track-analysis.test.mjs
 - 真實網路下的到達時間與抖動分布（本模組之抖動估計邏輯已可計算，但數值特性待真實擷取覆核）。
 - 真實 PBX/SIP UA 產生的封包是否滿足本模組對 timestamp-序號一致性的假設（本模組假設來源為固定 160 samples/包的 CBR PCMU，無靜音抑制；若來源有舒適噪音或可變封包大小需原卡另行評估）。
 - 與既有 `sip-rtp-ua.mjs`／`sip-ua-spike` 擷取管線的實際接線（本模組只接受陣列輸入，不含任何 I/O，接線方式由原卡決定）。
+
+## VOICE-E2E-RTP-001-DEV-6 分軌轉媒體證據
+
+母卡 `VOICE-E2E-RTP-001` 在 UA 收完雙向封包、取得 SIP／ARI 觀測與 [Asterisk 生命週期](../asterisk/lifecycle.mjs) 的 `probeRtpCounters` 結果後，於產生 case manifest 前呼叫下列唯一轉換入口。轉換只在記憶體內核對資料。受控儲存、實際收發、provider 對時與 hosted 驗收仍由母卡及其收集端執行。
+
+```js
+import { buildTrackEvidence } from "./track-evidence.mjs";
+
+execution.observed.media = buildTrackEvidence({
+  runKey,
+  runNamespaceHash: scope.runNamespaceHash,
+  correlation: execution.correlation,
+  sip: execution.observed.sip,
+  ari: execution.observed.ari,
+  rtp, // probeRtpCounters 的獨立觀測
+  packets,
+  media, // 其餘實測欄位及兩軌的受控參照
+});
+```
+
+### 收集端提供的資料
+
+- 使用 [evidence v2](../evidence/README.md) 的私密 run key、`callIdHash` 與 caller 的 `channelIdHash`。SIP、ARI、RTP、media 及 execution 的通話識別必須一致。另核對 RTP 的 namespace、caller channel 及 ARI 的 `externalMediaIdHash`。兩軌都使用 caller channel。
+- `packets` 沿用上方分析器的到達順序與欄位，每包另帶 `callIdHash`、`channelIdHash` 和實測 `source`，包括重複包。負載為 160 bytes 的 Uint8Array 或 Buffer。不可從預期角色補寫缺少的來源。
+- `media` 須提供 `callIdHash`、`inputs`、`callerCaptureStartedMs`、`assistantCaptureStartedMs`、`firstAssistantAudioMs`、`turnLatenciesMs` 和 `assistantOutput`。兩軌起點是同一 case 時鐘的樣本零點，首音延遲相對 SIP answer。provider 回傳區間採左閉右開，`pcmSha256` 只涵蓋該區間解碼後的 PCM。適用時另傳 `confirmationReadbacks` 和 `bargeInCutoffMs`。缺少觀測就保留失敗或阻塞原因，不補預設時間、回音判定或 provider ID。
+- `media.caller` 和 `media.assistant` 各提供 `{ source, wav, trace }`。兩個參照都用 `artifactRef`，由收集端私下保存對應 bytes。輸出用 `observedShape` 核對欄位，只交付 manifest，不含金鑰、原始 SSRC、封包或音訊。
+
+| 分析方向 | 實測來源      | 獨立計數    | 輸出            |
+| -------- | ------------- | ----------- | --------------- |
+| caller   | ua_to_pbx_rtp | rtp.uaToPbx | media.caller    |
+| callee   | pbx_to_ua_rtp | rtp.pbxToUa | media.assistant |
+
+`analyzeBidirectionalCall` 依封包重新分析。每方向的 `packets` 是實收相異序號數，`payloadBytes` 每包計 160，重複包與遺失補幀均不計入。另核對 `lostPackets`、四捨五入至微秒的 `jitterUs` 和 `createCorrelationHasher(runKey)("ssrc", String(ssrc))` 算出的 `ssrcHash`。首尾序號取展開後的兩端，依首個到達包的時間戳回推或順推，每包 160 ticks，再分別折回 16 與 32 位。固定 `payloadType` 為 0。時長含補幀，`silencePpm` 按零值 PCM 樣本比例四捨五入，`clippedSamples` 計 μ-law 飽和樣本。
+
+`wav.sha256` 涵蓋完整 RIFF WAV，分析器的 `description.sha256` 僅涵蓋 PCM。為防止不同擷取的受控參照互換，本入口約定每軌 `trace` 指向以下 `manifestBytes` 產物。這份索引綁定生命週期原始 trace 與分軌 WAV，沒有變更共用 manifest。請保留原始受控 trace 供獨立核閱。
+
+```js
+const traceBytes = manifestBytes({
+  runNamespaceHash,
+  callIdHash,
+  channelIdHash,
+  externalMediaIdHash,
+  rtpTraceSha256: rtp.trace.sha256,
+  source,
+  captureStartedMs,
+  packets,
+  payloadBytes,
+  lostPackets,
+  jitterUs,
+  ssrcHash,
+  firstSequence,
+  lastSequence,
+  firstTimestamp,
+  lastTimestamp,
+  wavSha256: wav.sha256,
+});
+const trace = artifactRef(digestBytes(traceBytes));
+```
+
+上例索引的 `packets` 是單軌計數。轉換成功後，以回傳的 caller trace 建立 `providerInputDeliveryProjection`，再依既有流程封存 case、取得獨立審查回執，帶原 pins 呼叫 `validateBundle` 和 `verifyBundleArtifacts`。後者透過受控 resolver 讀回物件並重驗 WAV、音量與 PCM 片段。實際來源真實性與非回音仍需授權 collector 和獨立審查。
+
+### 離線驗收與重現
+
+基準 `origin/dev` 為 `2ef6630d6036fcf5d6318ef57a92b0bcb43c2b2d`，包含 `30513a0957548e7130f76e4e045e53b2d51667f5`。Node.js v22.23.2 在 `27dc0599195757ffc64c559720a358de2d59e72b` 執行下列檢查，退出碼皆為 0。案例與固定向量見 [track-evidence.test.mjs](./track-evidence.test.mjs)。
+
+```sh
+d=tests/e2e/voice-audio
+timeout 30s node --test --test-reporter=spec "$d"/rtp/track-evidence.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/rtp/*.test.mjs "$d"/evidence/evidence.test.mjs "$d"/asterisk/lifecycle.test.mjs
+timeout 30s node_modules/.bin/eslint "$d"/rtp/track-evidence{,.test}.mjs --max-warnings=0
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+```
+
+| 驗收／觸發情境           | 依據與重現結果                                                                                                                                                                                                                           | 尚待驗證                                                                                 |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 分析輸出直接交付         | `58a53802e` 的 `raw analysis` 案例重現 `observedShape` 拒絕原始 tracks，PCM 與 WAV 雜湊相異。改用 `buildTrackEvidence` 後，正式 bundle 及 artifact 驗證皆通過，合成樣本只計 1 筆 media-only、0 筆 live。                                 | 實際 provider 對時與授權物件讀回。                                                       |
+| 回繞、重排、重複和遺失   | `both media records` 核對兩軌所有欄位及固定 WAV 雜湊。caller 序號 65535 到 2，實收 3 包 480 bytes，遺失補 1 幀，共 80 ms。162 個零值樣本占 253125 ppm，削波 2。assistant 60 ms、2083 ppm、削波 1。                                       | 真實 UA／PBX 網路量測。                                                                  |
+| 混用來源或竄改計數與雜湊 | `93079f464` 上整軌 timestamp 加 160 仍通過，加入 `shifted RTP` 回歸時退出 1。修正 `projectTrack` 綁定序號、timestamp 範圍與計數後，時間或序號平移都被拒絕。跨通話、錯向、缺軌、共用 SSRC、複製 WAV、全靜音、錯計數及錯誤參照也逐項拒絕。 | 受控 trace 的現場來源審查。                                                              |
+| 同版交審                 | 新增 51/51，含上述案例的相關離線回歸 341/341，失敗、跳過及取消均為 0。SIP、ARI、provider、儲存及審查回執均使用合成資料。                                                                                                                 | 由候選流程追蹤 Gemini 同 SHA 審查、完整 CI 與 dev 合併。母卡保留真實收發和 hosted 驗收。 |
