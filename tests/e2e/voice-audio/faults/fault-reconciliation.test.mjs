@@ -2207,6 +2207,68 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
     }
   }
 
+  // Codex 6f336bd1: a one-millisecond shift of the event packet must not
+  // make a pre-dispatch injury or old recovery audio into new media. Conversely,
+  // independently supported near-event clocks must admit post-dispatch loss.
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    for (const seq of [undefined, 1000, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 85, seq);
+      const callerPkts = h0.baseCaller()
+        .map((p, i) => ({
+          ...p,
+          arrivalMs:
+            i === 0 ? 1 : i === 1 ? 21 : i === 2 || i === 3
+              ? p.arrivalMs + 20 : i === 4 && kind !== "rtp_loss"
+                ? kind === "rtp_jitter" ? 90 : 110 : p.arrivalMs,
+        }))
+        .filter((_, i) => kind !== "rtp_loss" || i !== 4);
+      await verifyBothPaths(`round7:old:${kind}:${seq}`, {
+        kind, sent: 85, seq, now: 150, faultAtMs: 100,
+        callerPkts, calleePkts: h0.baseCallee(), expectedOk: false,
+        expectedStage: "fault", expectedReason: "invalid_fault", verifyMedia: true,
+      });
+    }
+    for (const seq of [undefined, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 85, seq);
+      const callerPkts = h0.baseCaller()
+        .map((p, i) => ({
+          ...p,
+          arrivalMs: [1, 2, 3, 4].includes(i)
+            ? [0, 21, 39, 62, 78][i]
+            : i === 0 ? 1 : i === 5 && kind !== "rtp_loss"
+              ? kind === "rtp_jitter" ? 110 : 130 : p.arrivalMs,
+        }))
+        .filter((_, i) => kind !== "rtp_loss" || i !== 5);
+      await verifyBothPaths(`round7:new:${kind}:${seq}`, {
+        kind, sent: 85, seq, now: 150, faultAtMs: 100,
+        callerPkts, calleePkts: h0.baseCallee(), expectedOk: true,
+        verifyMedia: true,
+      });
+    }
+  }
+  for (const seq of [undefined, 1000, 1001]) {
+    const h0 = buildRestartRtpHarness("rtp_loss", 65, seq);
+    for (const voiced of [false, true]) {
+      const callerPkts = h0.baseCaller()
+        .map((p, i) => ({
+          ...p,
+          arrivalMs: i === 0 ? 1 : i === 1 ? 21 : [2, 3].includes(i)
+            ? p.arrivalMs + 20 : i === 5 ? 115 : p.arrivalMs,
+          payload: !voiced && i >= 6
+            ? new Uint8Array(160).fill(0xff) : p.payload,
+        }))
+        .filter((_, i) => i !== 4);
+      await verifyBothPaths(`round7:recovery:${seq}:${voiced}`, {
+        kind: "rtp_loss", sent: 65, seq, now: 150, faultAtMs: 100,
+        callerPkts, calleePkts: h0.baseCallee(),
+        expectedOk: seq !== 1000 && voiced,
+        expectedStage: seq === 1000 ? "fault" : "recovery",
+        expectedReason: seq === 1000 ? "invalid_fault" : "missing_recovery_proof",
+        verifyMedia: seq === 1000 || !voiced,
+      });
+    }
+  }
+
   // Six controls bring this round's 37 cases to 74 independent entrypoint
   // results; clean media and an unrelated pin never prove a fault.
   for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {

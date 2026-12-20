@@ -29,6 +29,9 @@ export const RTP_SOURCE_BY_DIRECTION = Object.freeze({
 
 const JITTER_TOLERANCE_MS = 1e-9;
 const MIN_EFFECTIVE_JITTER_MS = JITTER_TOLERANCE_MS;
+// A capture clock may differ from the scheduled event by a small arrival
+// offset; equality of floating point offsets is not a clock attestation.
+const EVENT_CLOCK_TOLERANCE_MS = 4;
 const SEQUENCE_MODULO = 0x10000;
 
 export const isRtpDigest = (value) =>
@@ -564,11 +567,14 @@ export function assessRtpFaultMedia({
     minSeq,
     maxSeq,
   );
-  // An independently received frame at the event instant fixes its RTP
-  // sequence even when the scheduling event omitted sequenceNumber. A single
-  // pre-dispatch frame must not be recycled as both baseline and trigger.
+  // Near-event frames are useful corroboration, not a substitute for a
+  // *different, earlier sequence* received before the event. In particular,
+  // a wrong pin on the only pre-event packet cannot name that packet as the
+  // trigger, even when its arrival is within one packetization interval.
   const eventEntries = entriesBySeq.filter(
-    (entry) => entry.arrivalMs === trigger.triggeredAtMs,
+    (entry) =>
+      Math.abs(entry.arrivalMs - trigger.triggeredAtMs) <=
+      EVENT_CLOCK_TOLERANCE_MS,
   );
   if (
     eventEntries.length > 1 ||
@@ -577,7 +583,6 @@ export function assessRtpFaultMedia({
       eventEntries[0].seq !== triggerSeq)
   )
     return fail("fault", "unverified_rtp_fault");
-  const eventSeq = eventEntries[0]?.seq ?? triggerSeq;
   if (trigger.sequenceNumber !== undefined) {
     if (triggerSeq === null || triggerSeq < minSeq || triggerSeq > maxSeq)
       return fail("fault", "unverified_rtp_fault");
@@ -657,106 +662,41 @@ export function assessRtpFaultMedia({
     )
   )
     return fail("fault", "missing_active_window");
-  // A pin (if present) and a pinless event must agree with an independent
-  // clock supported by *multiple distinct RTP sequences*. Do not derive the
-  // epoch from a single pre-dispatch sample, the impaired packet itself, or
-  // the post-window tail. The event time fixes the phase; the earliest
-  // corroborated phase wins over a later shifted run of packets. Ambiguous
-  // or unsupported clocks cannot establish a measured fault.
-  const clockGroups = [];
-  for (const entry of entriesThroughFaultWindow) {
-    if (entry.seq === eventSeq) continue;
-    const origin = offsetOf(entry);
-    let group = clockGroups.find(
-      (candidate) =>
-        Math.abs(candidate.origin - origin) <= MIN_EFFECTIVE_JITTER_MS,
-    );
-    if (!group) {
-      group = { origin, entries: [] };
-      clockGroups.push(group);
-    }
-    group.entries.push(entry);
-  }
-  const clockCandidates = clockGroups
-    .filter(({ entries }) => entries.length >= 2)
-    .map((group) => {
-      const eventSeq = Math.round(
-        (trigger.triggeredAtMs - group.origin) / profile.packetizationMs,
+  // Resolve the event sequence from an independently received pre-trigger
+  // packet. Both its phase and a *second distinct sequence* within the fault
+  // window must agree within the same small arrival tolerance. A shifted
+  // post-dispatch run without a pre-event anchor is not a competing epoch;
+  // two independently anchored epochs are ambiguous and cannot prove fault.
+  // Pinning constrains this inference, but never exempts it from verification.
+  const clockCandidates = new Set();
+  for (const pre of preEntries) {
+    const candidateSeq =
+      pre.seq +
+      Math.round(
+        (trigger.triggeredAtMs - pre.arrivalMs) / profile.packetizationMs,
       );
-      return {
-        ...group,
-        eventSeq,
-        residual: Math.abs(
-          group.origin +
-            eventSeq * profile.packetizationMs -
-            trigger.triggeredAtMs,
-        ),
-        earliest: Math.min(...group.entries.map((entry) => entry.arrivalMs)),
-      };
-    })
-    .filter(
-      ({ eventSeq: candidateSeq, earliest, entries, origin }) =>
-        candidateSeq >= minSeq &&
-        candidateSeq <= maxSeq &&
-        earliest <= fault.atMs &&
-        (eventSeq === null || candidateSeq === eventSeq) &&
-        (triggerSeq !== null ||
-          entries.some(
-            (entry) =>
-              entry.arrivalMs < activeWindowStartMs &&
-              Math.abs(offsetOf(entry) - origin) <= MIN_EFFECTIVE_JITTER_MS,
-          ) ||
-          (eventEntries.length === 1 &&
-            preEntries.some(
-              (entry) =>
-                entry.seq < eventSeq &&
-                Math.abs(
-                  offsetOf(entry) -
-                    (trigger.triggeredAtMs -
-                      eventSeq * profile.packetizationMs),
-                ) <
-                  profile.packetizationMs / 2,
-            ))),
+    if (candidateSeq <= pre.seq || candidateSeq < minSeq || candidateSeq > maxSeq)
+      continue;
+    const origin = trigger.triggeredAtMs - candidateSeq * profile.packetizationMs;
+    if (Math.abs(offsetOf(pre) - origin) > EVENT_CLOCK_TOLERANCE_MS)
+      continue;
+    if (
+      entriesThroughFaultWindow.some(
+        (entry) =>
+          entry.seq !== pre.seq &&
+          Math.abs(offsetOf(entry) - origin) <= EVENT_CLOCK_TOLERANCE_MS,
+      )
     )
-    .sort((a, b) => a.residual - b.residual || a.earliest - b.earliest);
-  const anchoredOrigin =
-    eventSeq === null
-      ? null
-      : trigger.triggeredAtMs - eventSeq * profile.packetizationMs;
-  const independentPreAnchor =
-    eventEntries.length === 1 &&
-    preEntries.some(
-      (entry) =>
-        entry.seq < eventSeq &&
-        Math.abs(offsetOf(entry) - anchoredOrigin) <
-          profile.packetizationMs / 2,
-    );
-  // A verified event frame plus a distinct earlier frame already establish
-  // the epoch. A legitimate reordered active run may have no two later
-  // packets sharing that epoch (e.g. 1003@40, 1002@50, 1004@60).
-  const clock =
-    clockCandidates[0] ??
-    (independentPreAnchor
-      ? {
-          eventSeq,
-          residual: 0,
-          origin: anchoredOrigin,
-        }
-      : null);
-  if (!clock || clock.residual >= profile.packetizationMs / 2)
+      clockCandidates.add(candidateSeq);
+  }
+  if (clockCandidates.size !== 1)
     return fail("fault", "unverified_rtp_fault");
+  const [verifiedEventSeq] = clockCandidates;
   if (
-    triggerSeq !== null &&
-    (clock.eventSeq !== triggerSeq ||
-      Math.abs(
-        clock.origin +
-          triggerSeq * profile.packetizationMs -
-          trigger.triggeredAtMs,
-      ) >=
-        profile.packetizationMs / 2)
+    (triggerSeq !== null && triggerSeq !== verifiedEventSeq) ||
+    (eventEntries.length === 1 && eventEntries[0].seq !== verifiedEventSeq)
   )
     return fail("fault", "unverified_rtp_fault");
-  const verifiedEventSeq = eventSeq ?? clock.eventSeq;
   const nominalOrigin =
     trigger.triggeredAtMs - verifiedEventSeq * profile.packetizationMs;
   const nominalMs = (seq) => nominalOrigin + seq * profile.packetizationMs;
