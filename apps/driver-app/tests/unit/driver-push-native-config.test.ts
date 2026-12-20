@@ -1,9 +1,14 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { getConfig, type ExpoConfig } from "expo/config";
+import type { ExportedConfig } from "expo/config-plugins";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import driverAppConfig from "../../app.config";
+
+const appRoot = resolve(__dirname, "../..");
+const messaging = "@react-native-firebase/messaging";
 
 describe("driver native push configuration", () => {
   let directory: string;
@@ -16,6 +21,8 @@ describe("driver native push configuration", () => {
     vi.stubEnv("DRTS_REQUIRE_LIVE_MAP", "false");
     vi.stubEnv("GOOGLE_MAPS_ANDROID_KEY", undefined);
     vi.stubEnv("GOOGLE_MAPS_IOS_KEY", undefined);
+    vi.stubEnv("EXPO_PUBLIC_API_URL", undefined);
+    vi.stubEnv("EXPO_PUBLIC_REVIEW_BASE_PATH", undefined);
     directory = mkdtempSync(join(tmpdir(), "driver-push-"));
     androidFile = join(directory, "google-services.json");
     iosFile = join(directory, "GoogleService-Info.plist");
@@ -65,8 +72,158 @@ describe("driver native push configuration", () => {
     expect.soft(config.android?.googleServicesFile).toBe(androidFile);
     expect.soft(config.ios?.googleServicesFile).toBe(iosFile);
     expect.soft(config.ios?.entitlements?.["aps-environment"]).toBeDefined();
-    expect.soft(config.ios?.infoPlist?.UIBackgroundModes).toContain(
-      "remote-notification",
+    expect
+      .soft(config.ios?.infoPlist?.UIBackgroundModes)
+      .toContain("remote-notification");
+    expect(JSON.stringify(config.extra)).not.toContain("fixture-");
+    expect(JSON.stringify(config.extra)).not.toContain(directory);
+  });
+
+  it.each([
+    { android: false, ios: false },
+    { android: true, ios: false },
+    { android: false, ios: true },
+    { android: true, ios: true },
+  ])(
+    "registers Expo mods only for configured platforms (Android $android, iOS $ios)",
+    ({ android, ios }) => {
+      const json = relative(appRoot, androidFile);
+      const plist = relative(appRoot, iosFile);
+      if (android) vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", json);
+      if (ios) vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", plist);
+
+      // Expo loads app.config.ts and registers the installed RNFirebase plugins.
+      // No prebuild or filesystem-writing mod is executed.
+      const config: ExportedConfig = getConfig(appRoot, {
+        isModdedConfig: true,
+      }).exp;
+      expect(config.extra?.driverNativeNotifications).toEqual({
+        androidConfigured: android,
+        iosConfigured: ios,
+      });
+      expect(config.android?.googleServicesFile).toBe(
+        android ? json : undefined,
+      );
+      expect(config.ios?.googleServicesFile).toBe(ios ? plist : undefined);
+      expect(config.plugins?.includes(messaging)).toBe(android);
+      expect(config._internal?.pluginHistory?.[messaging]?.version).toBe(
+        android ? "23.8.8" : undefined,
+      );
+      expect(Boolean(config.mods?.android?.projectBuildGradle)).toBe(android);
+      expect(Boolean(config.mods?.android?.appBuildGradle)).toBe(android);
+      expect(Boolean(config.mods?.android?.dangerous)).toBe(android);
+      expect(Boolean(config.mods?.ios?.dangerous)).toBe(ios);
+      expect(Boolean(config.mods?.ios?.xcodeproj)).toBe(ios);
+      expect(config.ios?.entitlements?.["aps-environment"]).toBe(
+        ios ? "development" : undefined,
+      );
+      expect(config.ios?.infoPlist?.UIBackgroundModes).toEqual(
+        ios ? ["location", "remote-notification"] : ["location"],
+      );
+    },
+  );
+
+  it("preserves Maps, links, signing, plugin options and background modes across repeated resolution", () => {
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", androidFile);
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", iosFile);
+    vi.stubEnv("DRTS_REQUIRE_LIVE_MAP", "true");
+    vi.stubEnv("GOOGLE_MAPS_ANDROID_KEY", " fixture-android-map ");
+    vi.stubEnv("GOOGLE_MAPS_IOS_KEY", " fixture-ios-map ");
+    vi.stubEnv("EXPO_PUBLIC_REVIEW_BASE_PATH", "/review-driver");
+    const original = driverAppConfig();
+    const config: ExpoConfig = {
+      ...original,
+      plugins: [
+        ...(original.plugins ?? []),
+        [messaging, {}],
+        "@react-native-firebase/app",
+      ],
+      ios: {
+        ...original.ios,
+        entitlements: {
+          "aps-environment": "production",
+          "keychain-access-groups": ["fixture-group"],
+        },
+        infoPlist: {
+          UIBackgroundModes: ["location", "fetch"],
+          LSApplicationQueriesSchemes: ["comgooglemaps"],
+        },
+      },
+      extra: { ...original.extra, eas: { projectId: "fixture-project" } },
+    };
+    const first = driverAppConfig({ config });
+    const second = driverAppConfig({ config: first });
+    expect(second).toEqual(first);
+    expect(second.plugins).toEqual(original.plugins);
+    expect(second.android?.permissions).toContain("ACCESS_BACKGROUND_LOCATION");
+    expect(second.android?.intentFilters).toEqual(
+      original.android?.intentFilters,
     );
+    expect(second.android?.config?.googleMaps?.apiKey).toBe(
+      "fixture-android-map",
+    );
+    expect(second.ios?.config?.googleMapsApiKey).toBe("fixture-ios-map");
+    expect(second.ios?.associatedDomains).toContain(
+      "applinks:api.smarttransport.tw",
+    );
+    expect(second.ios?.entitlements).toEqual(config.ios?.entitlements);
+    expect(second.ios?.infoPlist).toEqual({
+      UIBackgroundModes: ["location", "fetch", "remote-notification"],
+      LSApplicationQueriesSchemes: ["comgooglemaps"],
+    });
+    expect(config.ios?.infoPlist?.UIBackgroundModes).toEqual([
+      "location",
+      "fetch",
+    ]);
+    expect(second.experiments?.baseUrl).toBe("/review-driver");
+    expect(second.extra?.eas).toEqual({ projectId: "fixture-project" });
+  });
+
+  it("removes stale push settings when files disappear, without losing location", () => {
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", androidFile);
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", iosFile);
+    const previous = driverAppConfig();
+    rmSync(androidFile);
+    rmSync(iosFile);
+    const config = driverAppConfig({ config: previous });
+    expect(config.extra?.driverNativeNotifications).toEqual({
+      androidConfigured: false,
+      iosConfigured: false,
+    });
+    expect(config.android?.googleServicesFile).toBeUndefined();
+    expect(config.ios?.googleServicesFile).toBeUndefined();
+    expect(config.plugins).toEqual(driverAppConfig().plugins);
+    expect(config.ios?.entitlements?.["aps-environment"]).toBeUndefined();
+    expect(config.ios?.infoPlist?.UIBackgroundModes).toEqual(["location"]);
+    expect(previous.ios?.entitlements?.["aps-environment"]).toBe("development");
+  });
+
+  it("rejects blank paths, directories, malformed files and files for another app", () => {
+    const disabled = driverAppConfig();
+    for (const path of ["  ", directory]) {
+      vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", path);
+      vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", path);
+      expect(driverAppConfig()).toEqual(disabled);
+    }
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", androidFile);
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", iosFile);
+    const other = driverAppConfig({
+      config: {
+        ...disabled,
+        android: { ...disabled.android, package: "test.other" },
+        ios: { ...disabled.ios, bundleIdentifier: "test.other" },
+      },
+    });
+    expect(other.extra?.driverNativeNotifications).toEqual(
+      disabled.extra?.driverNativeNotifications,
+    );
+    expect(other.plugins).toEqual(disabled.plugins);
+    writeFileSync(androidFile, "not json");
+    expect(driverAppConfig().extra?.driverNativeNotifications).toEqual({
+      androidConfigured: false,
+      iosConfigured: true,
+    });
+    writeFileSync(iosFile, "not a plist");
+    expect(driverAppConfig()).toEqual(disabled);
   });
 });

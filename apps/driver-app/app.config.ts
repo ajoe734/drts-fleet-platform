@@ -1,6 +1,8 @@
-import { statSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
 import type { ConfigContext, ExpoConfig } from "expo/config";
+import type { ConfigPlugin } from "expo/config-plugins";
 
 import staticApp from "./app.json";
 
@@ -20,15 +22,102 @@ function resolveConfiguredApiBaseUrl(
   return DEFAULT_PRODUCTION_API_URL;
 }
 
-/** Only an actually present native Firebase config file turns device push registration on. */
-function configuredDriverGoogleServicesFile(value: string | undefined) {
+const appRequire = createRequire(__filename);
+const firebaseApp = "@react-native-firebase/app";
+const firebaseMessaging = "@react-native-firebase/messaging";
+
+function nonEmpty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function matchesAndroidApp(contents: string, packageName?: string) {
+  const { project_info, client } = JSON.parse(contents);
+  return (
+    nonEmpty(packageName) &&
+    nonEmpty(project_info?.project_id) &&
+    nonEmpty(project_info?.project_number) &&
+    Array.isArray(client) &&
+    client.some(
+      (entry) =>
+        entry?.client_info?.android_client_info?.package_name === packageName &&
+        nonEmpty(entry.client_info.mobilesdk_app_id) &&
+        nonEmpty(entry.api_key?.[0]?.current_key),
+    )
+  );
+}
+
+function matchesIosApp(contents: string, bundleIdentifier?: string) {
+  // Use the same plist parser as Expo's iOS Google Services mod.
+  const expoRequire = createRequire(appRequire.resolve("expo/package.json"));
+  const pluginRequire = createRequire(
+    expoRequire.resolve("@expo/config-plugins"),
+  );
+  const plist = pluginRequire("@expo/plist").default.parse(contents);
+  return (
+    nonEmpty(bundleIdentifier) &&
+    plist.BUNDLE_ID === bundleIdentifier &&
+    nonEmpty(plist.GOOGLE_APP_ID) &&
+    nonEmpty(plist.GCM_SENDER_ID) &&
+    nonEmpty(plist.PROJECT_ID) &&
+    nonEmpty(plist.API_KEY)
+  );
+}
+
+function configuredDriverGoogleServicesFile(
+  value: string | undefined,
+  matchesApp: (contents: string) => boolean,
+) {
   const file = value?.trim();
   if (!file) return undefined;
+  const path = resolve(__dirname, file);
   try {
-    return statSync(resolve(__dirname, file)).isFile() ? file : undefined;
+    if (statSync(path).isFile() && matchesApp(readFileSync(path, "utf8"))) {
+      return file;
+    }
   } catch {
+    // Missing, unreadable or invalid input disables only this platform.
     return undefined;
   }
+}
+
+// RNFirebase 23.8.8's combined app plugin requires BOTH files. Its platform
+// helpers let a single-platform build skip the other platform's copy/init mods.
+function withDriverFirebaseApp(config: ExpoConfig): ExpoConfig {
+  const root = dirname(appRequire.resolve(`${firebaseApp}/package.json`));
+  if (config.ios?.googleServicesFile) {
+    const ios = appRequire(join(root, "plugin/build/ios"));
+    config = ios.withFirebaseAppDelegate(config);
+    config = ios.withIosGoogleServicesFile(config);
+  }
+  if (config.android?.googleServicesFile) {
+    const android = appRequire(join(root, "plugin/build/android"));
+    config = android.withBuildscriptDependency(config);
+    config = android.withApplyGoogleServicesPlugin(config);
+    config = android.withCopyAndroidGoogleServices(config);
+  }
+  return config;
+}
+
+// Expo accepts inline functions in dynamic configs and serializes them by name.
+type DriverPlugin = NonNullable<ExpoConfig["plugins"]>[number] | ConfigPlugin;
+
+function driverPlugins(config: ExpoConfig): ExpoConfig["plugins"] {
+  const existing: DriverPlugin[] = config.plugins ?? [];
+  const plugins = existing.filter((plugin) => {
+    if (typeof plugin === "function") return plugin !== withDriverFirebaseApp;
+    const name = Array.isArray(plugin) ? plugin[0] : plugin;
+    return (
+      name !== firebaseApp &&
+      name !== firebaseMessaging &&
+      name !== withDriverFirebaseApp.name
+    );
+  });
+  if (config.ios?.googleServicesFile || config.android?.googleServicesFile) {
+    plugins.push(withDriverFirebaseApp);
+  }
+  // RNFirebase's messaging plugin only registers an Android manifest mod.
+  if (config.android?.googleServicesFile) plugins.push(firebaseMessaging);
+  return plugins as ExpoConfig["plugins"];
 }
 
 export default (context?: Partial<ConfigContext>): ExpoConfig => {
@@ -40,12 +129,6 @@ export default (context?: Partial<ConfigContext>): ExpoConfig => {
     process.env.EXPO_PUBLIC_REVIEW_BASE_PATH === "/review-driver"
       ? "/review-driver"
       : "";
-  const androidGoogleServicesFile = configuredDriverGoogleServicesFile(
-    process.env.DRIVER_GOOGLE_SERVICES_ANDROID_FILE,
-  );
-  const iosGoogleServicesFile = configuredDriverGoogleServicesFile(
-    process.env.DRIVER_GOOGLE_SERVICES_IOS_FILE,
-  );
 
   if (requireLiveMap && (!androidKey || !iosKey)) {
     throw new Error(
@@ -74,8 +157,61 @@ export default (context?: Partial<ConfigContext>): ExpoConfig => {
     (staticConfig.extra as { apiBaseUrl?: string } | undefined)?.apiBaseUrl,
   );
 
+  const android = { ...baseConfig.android };
+  const ios = { ...baseConfig.ios };
+  android.googleServicesFile = configuredDriverGoogleServicesFile(
+    process.env.DRIVER_GOOGLE_SERVICES_ANDROID_FILE,
+    (contents) => matchesAndroidApp(contents, android.package),
+  );
+  ios.googleServicesFile = configuredDriverGoogleServicesFile(
+    process.env.DRIVER_GOOGLE_SERVICES_IOS_FILE,
+    (contents) => matchesIosApp(contents, ios.bundleIdentifier),
+  );
+  if (ios.googleServicesFile) {
+    ios.entitlements = {
+      "aps-environment": "development",
+      ...ios.entitlements,
+    };
+    ios.infoPlist = {
+      ...ios.infoPlist,
+      UIBackgroundModes: [
+        ...new Set([
+          ...(ios.infoPlist?.UIBackgroundModes ?? []),
+          "remote-notification",
+        ]),
+      ],
+    };
+  } else if (
+    baseConfig.ios?.googleServicesFile &&
+    baseConfig.extra?.driverNativeNotifications?.iosConfigured
+  ) {
+    // A previously resolved config may be passed back after the file is gone.
+    // Drop only push defaults, never a production signing entitlement.
+    if (ios.entitlements?.["aps-environment"] === "development") {
+      ios.entitlements = { ...ios.entitlements };
+      delete ios.entitlements["aps-environment"];
+    }
+    if (ios.infoPlist?.UIBackgroundModes) {
+      ios.infoPlist = {
+        ...ios.infoPlist,
+        UIBackgroundModes: ios.infoPlist.UIBackgroundModes.filter(
+          (mode: string) => mode !== "remote-notification",
+        ),
+      };
+    }
+  }
+  if (androidKey) {
+    android.config = { ...android.config, googleMaps: { apiKey: androidKey } };
+  }
+  if (iosKey) {
+    ios.config = { ...ios.config, googleMapsApiKey: iosKey };
+  }
+
   return {
     ...baseConfig,
+    android,
+    ios,
+    plugins: driverPlugins({ ...baseConfig, android, ios }),
     ...(reviewBaseUrl
       ? { experiments: { ...baseConfig.experiments, baseUrl: reviewBaseUrl } }
       : {}),
@@ -83,31 +219,9 @@ export default (context?: Partial<ConfigContext>): ExpoConfig => {
       ...configuredExtra,
       apiBaseUrl,
       driverNativeNotifications: {
-        iosConfigured: Boolean(iosGoogleServicesFile),
-        androidConfigured: Boolean(androidGoogleServicesFile),
+        iosConfigured: Boolean(ios.googleServicesFile),
+        androidConfigured: Boolean(android.googleServicesFile),
       },
-    },
-    android: {
-      ...baseConfig.android,
-      ...(androidKey
-        ? {
-            config: {
-              ...baseConfig.android?.config,
-              googleMaps: { apiKey: androidKey },
-            },
-          }
-        : {}),
-    },
-    ios: {
-      ...baseConfig.ios,
-      ...(iosKey
-        ? {
-            config: {
-              ...baseConfig.ios?.config,
-              googleMapsApiKey: iosKey,
-            },
-          }
-        : {}),
     },
   };
 };
