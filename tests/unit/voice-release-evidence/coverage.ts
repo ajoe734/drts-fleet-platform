@@ -471,7 +471,10 @@ function recordGaps(
     !(Date.parse(reviewer.reviewed_at) >= Date.parse(record.executed_at!))
   )
     gaps.push("reviewer");
-  if (!observed(effects?.dialogue_summary) || effects?.discrepancies.length)
+  if (
+    !observedEffect(effects?.dialogue_summary) ||
+    effects?.discrepancies.length
+  )
     gaps.push("observed_effects");
   if (!observations(effects?.negative_assertions_checked))
     gaps.push("observed_effects.negative_assertions_checked");
@@ -532,16 +535,20 @@ const sourceFields = new Set([
   ...versionKeys,
 ]);
 
+function sourceField(entry: string) {
+  const key = entry.split(/[:=]/, 1)[0]!.trim().toLowerCase();
+  return sourceFields.has(key) ? key : undefined;
+}
+
+function observedEffect(value: unknown) {
+  return typeof value === "string" && !sourceField(value) && observed(value);
+}
+
 function observations(
   values: string[] | undefined,
   check: (entry: string) => boolean = observed,
 ) {
-  return (
-    !!values?.some(
-      (entry) =>
-        !sourceFields.has(entry.split(/[:=]/, 1)[0]!.trim().toLowerCase()),
-    ) && values.every(check)
-  );
+  return !!values?.some((entry) => !sourceField(entry)) && values.every(check);
 }
 
 // These fields describe business outcomes, not test verdicts. Leave their
@@ -623,7 +630,7 @@ function effectGaps(
     (provider &&
       (keys.includes("barge_in_and_playback_timeline") ||
         keys.includes("connection_generation_transition")));
-  if (needsMedia && !observed(effects?.media_and_handoff_verified))
+  if (needsMedia && !observedEffect(effects?.media_and_handoff_verified))
     gaps.push("observed_effects.media_and_handoff_verified");
   return gaps;
 }
@@ -923,7 +930,7 @@ export function reconcileReleaseCoverage(
       if (record?.status === "passed") {
         if (
           level === "D3_live_telephony_pstn" &&
-          !observed(record.scope.line_ref)
+          !observedEffect(record.scope.line_ref)
         )
           missing.push("scope.line_ref");
         missing.push(...effectGaps(spec, level, record.observed_effects));
