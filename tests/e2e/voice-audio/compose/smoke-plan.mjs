@@ -32,11 +32,6 @@ const D4_PILOT = "D4_pilot_cutover";
 const D2_PROFILE_EVIDENCE_CLASS = "D2_sip_audio_live_provider";
 const DISPATCH_POOL = "isolated_dispatch_pool";
 const DISPATCH_OUTBOX_ONLY = "isolated_dispatch_outbox_only";
-const LIVE_EXECUTION_APPROVALS = Object.freeze([
-  "isolated_hosted_runner",
-  "audio_provenance",
-  "live_provider_budget",
-]);
 const PROVIDER_API_FAULT_STEP = "provider_api_fault";
 const PROVIDER_FAULT_D2_CASE_ID = "VA-R06";
 const PROVIDER_FAULT_D1_SUPPORT_CASE_ID = "VA-R04";
@@ -47,7 +42,9 @@ const PROVIDER_FAULT_D1_SUPPORT_APPROVALS = Object.freeze([
   DISPATCH_OUTBOX_ONLY,
 ]);
 const PROVIDER_FAULT_VARIANT_APPROVALS = Object.freeze([
-  ...LIVE_EXECUTION_APPROVALS,
+  "isolated_hosted_runner",
+  "audio_provenance",
+  "live_provider_budget",
   DISPATCH_POOL,
 ]);
 
@@ -212,9 +209,16 @@ function orderedSteps(smoke) {
 }
 
 // Keep the formal requirements independent of the caller's mutable case map.
-// Both lists pass through orderedSteps, which binds each order to its step ID.
-const REQUIRED_CHECKS = orderedSteps(loadCaseMap().smoke).map(({ checks }) =>
+// Checks belong to a step, while D2 approvals belong to a case across steps.
+const { smoke: formalSmoke, cases: formalCases } = loadCaseMap();
+const REQUIRED_CHECKS = orderedSteps(formalSmoke).map(({ checks }) =>
   Object.freeze(checks),
+);
+const REQUIRED_D2_APPROVALS = new Map(
+  formalCases.map((row) => [
+    row.case_id,
+    Object.freeze(approvalsFor(row, "d2")),
+  ]),
 );
 
 function requireStepChecks(step) {
@@ -249,8 +253,7 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// requireKnownApprovals already checked the catalog. Step 9 also needs
-// each role's own set, with every required key present exactly once.
+// Catalog membership alone cannot establish a role's exact set of keys.
 function requireRoleApprovals(approvals, required, path, scopeError) {
   requireValue(
     approvals.every((key) => required.includes(key)),
@@ -260,6 +263,19 @@ function requireRoleApprovals(approvals, required, path, scopeError) {
     approvals.length === required.length &&
       required.every((key) => approvals.includes(key)),
     `missing_approval:${path}`,
+  );
+}
+
+function requireD2Approvals(entry, scopeError) {
+  const required = REQUIRED_D2_APPROVALS.get(entry.case_id);
+  const path = `${entry.case_id}:d2`;
+  const missing = `missing_approval:${path}`;
+  requireValue(required?.length > 0, missing);
+  requireRoleApprovals(
+    entry.pending_approvals,
+    required,
+    path,
+    scopeError ?? missing,
   );
 }
 
@@ -511,10 +527,8 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     sameCaseIdSet([support.case_id], formal.support),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
   );
-  requireRoleApprovals(
-    requiredCase.pending_approvals,
-    LIVE_EXECUTION_APPROVALS,
-    `${requiredCase.case_id}:d2`,
+  requireD2Approvals(
+    requiredCase,
     `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
   );
 
@@ -642,6 +656,12 @@ export function buildSmokePlan(caseMap) {
   // error. Step 9 was already checked with its provider fault bindings.
   for (const step of plan) {
     if (step.id !== PROVIDER_API_FAULT_STEP) requireStepChecks(step);
+  }
+
+  // Keep receipt, fault and step diagnostics ahead of general D2 omissions.
+  for (const step of plan) {
+    if (step.id === PROVIDER_API_FAULT_STEP) continue;
+    for (const entry of step.cases) requireD2Approvals(entry);
   }
 
   return plan;
