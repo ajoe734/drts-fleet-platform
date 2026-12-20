@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import {
   authorityFields,
   authorizedRecovery,
-  authorizedToolEvent,
+  isToolEvent,
+  toolHistory,
   sameAuthority,
   validAuthority,
 } from "./fault-authority.mjs";
@@ -70,8 +71,6 @@ const inScope = (event, plan) =>
   event.generation === plan.generation &&
   nat(event.atMs);
 
-const isToolEvent = (type) =>
-  type === "operation_accepted" || type === "receipt_committed";
 const isToolFault = (kind) => isToolEvent(rules[kind][0]);
 
 // Only the scheduler can attest that a trigger passed the source checks.
@@ -156,11 +155,19 @@ export function scheduleFaults(plan, events, nowMs) {
     lastMs = event.atMs;
     seen.set(event.eventId, event);
     if (event.atMs < startedAtMs || event.atMs >= triggerDeadlineMs) continue;
-    if (isToolEvent(event.type) && !authorizedToolEvent(plan, event)) continue;
+    if (isToolEvent(event.type) && event.operationRef !== operationRef)
+      continue;
     if (!candidates.has(event.type)) candidates.set(event.type, []);
     candidates.get(event.type).push(event);
   }
 
+  const rejectedToolCallIds = faults.some(isToolFault)
+    ? toolHistory(plan, events, nowMs)
+    : [];
+  if (rejectedToolCallIds === null) {
+    candidates.delete("operation_accepted");
+    candidates.delete("receipt_committed");
+  }
   return faults
     .map((kind) => {
       const [on] = rules[kind];
@@ -180,13 +187,7 @@ export function scheduleFaults(plan, events, nowMs) {
         ...(isToolEvent(on) && {
           ...authorityFields(plan),
           replyPending: event?.replyPending === true,
-          rejectedToolCallIds: Object.freeze(
-            event
-              ? event.toolEvents
-                  .filter((row) => row.type === "provider_schema_rejected")
-                  .map((row) => row.toolCallIdHash)
-              : [],
-          ),
+          rejectedToolCallIds,
         }),
         kind,
         on,
@@ -420,20 +421,10 @@ function observedRecovery(trigger, fault, recovery, booking) {
       recovery.echoAssessment === "checked_non_echo"
     );
   if (!authorizedRecovery(trigger, fault, recovery, booking)) return false;
-  switch (trigger.kind) {
-    case "worker_restart":
-      return (
-        id(recovery.workerIdHash) &&
-        recovery.workerIdHash !== fault.workerIdHash
-      );
-    case "api_timeout":
-      return (
-        recovery.lookup === "get_operation_status" &&
-        recovery.operationRef === trigger.operationRef
-      );
-    default:
-      return true;
-  }
+  return (
+    trigger.kind !== "worker_restart" ||
+    (id(recovery.workerIdHash) && recovery.workerIdHash !== fault.workerIdHash)
+  );
 }
 
 // Pass the existing api-db/readback.ts module as the last argument. No I/O or
@@ -456,26 +447,8 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     cleanup,
   });
 
-  if (
-    !scheduledSnapshot(trigger) ||
-    trigger.status !== "triggered" ||
-    trigger.on !== rules[trigger.kind][0] ||
-    !id(trigger.callIdHash) ||
-    !id(trigger.sessionIdHash) ||
-    !id(trigger.operationRef) ||
-    !handoffPin(trigger.handoff) ||
-    !nat(trigger.startedAtMs) ||
-    !nat(trigger.triggerDeadlineMs) ||
-    !nat(trigger.recoveryDeadlineMs) ||
-    !nat(trigger.cleanupDeadlineMs) ||
-    trigger.recoveryDeadlineMs <= trigger.triggeredAtMs ||
-    trigger.cleanupDeadlineMs <= trigger.recoveryDeadlineMs ||
-    !id(trigger.triggerId) ||
-    !nat(trigger.triggeredAtMs) ||
-    trigger.triggeredAtMs > nowMs ||
-    trigger.triggeredAtMs < trigger.startedAtMs ||
-    trigger.triggeredAtMs >= trigger.triggerDeadlineMs
-  )
+  // All schedule fields, including the original bounds, are pinned together.
+  if (!scheduledSnapshot(trigger) || trigger.triggeredAtMs > nowMs)
     return fail(
       "trigger",
       nowMs >= trigger.triggerDeadlineMs

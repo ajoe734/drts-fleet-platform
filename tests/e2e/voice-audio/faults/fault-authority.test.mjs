@@ -192,21 +192,19 @@ test("C06 missing or unordered wire, duplicate dispatch and unsuccessful API evi
 test("C07 a rejected ID cannot be rehabilitated by a success or duplicate dispatch, a fresh call can proceed", async () => {
   const rejection = {
     type: "provider_schema_rejected",
+    eventId: "rejected",
+    atMs: 20,
+    callIdHash: source.callIdHash,
     sessionIdHash: source.sessionIdHash,
     generation: source.generation,
     toolCallIdHash: source.toolCallIdHash,
   };
-  for (const order of ["before", "after"]) {
-    const event = observed();
-    if (order === "before") event.toolEvents.unshift(rejection);
-    else event.toolEvents.push(rejection);
-    assert.deepEqual(triggers(event), []);
-  }
-  const fresh = observed();
-  fresh.toolEvents.unshift({ ...rejection, toolCallIdHash: "9".repeat(64) });
+  const event = observed();
+  assert.deepEqual(triggers(rejection, event), []);
+  assert.deepEqual(triggers(event, rejection), []);
   const [trigger] = scheduleFaults(
     { ...plan, faults: ["hangup"] },
-    [fresh],
+    [{ ...rejection, toolCallIdHash: "9".repeat(64) }, event],
     20,
   );
   const ledger = createFaultExecutionLedger();
@@ -217,4 +215,61 @@ test("C07 a rejected ID cannot be rehabilitated by a success or duplicate dispat
   assert.equal(calls, 1);
   assert.deepEqual(trigger.rejectedToolCallIds, ["9".repeat(64)]);
   assert.ok(Object.isFrozen(trigger.rejectedToolCallIds));
+});
+
+test("C06 a second observation cannot hide a rejected ID or a contradictory dispatch in the same prefix", () => {
+  const event = observed();
+  const rejected = {
+    ...source,
+    eventId: "rejection",
+    atMs: 10,
+    type: "provider_schema_rejected",
+  };
+  assert.deepEqual(triggers(rejected, event), []);
+  assert.deepEqual(
+    triggers({ ...rejected, toolCallIdHash: "f".repeat(64) }, event),
+    ["hangup", "worker_restart"],
+  );
+  const conflict = observed("receipt_committed");
+  conflict.toolEvents.push({ ...conflict.toolEvents[3], generation: 1 });
+  assert.deepEqual(triggers(event, conflict), []);
+  assert.deepEqual(triggers(conflict, event), []);
+  const changed = observed("receipt_committed");
+  changed.toolEvents[4].statusCode = 200;
+  assert.deepEqual(triggers(event, changed), []);
+  const unrelated = observed("receipt_committed", {
+    ...source,
+    taskRef: "other",
+    operationRef: "other",
+    receiptId: "other",
+    toolCallIdHash: "0".repeat(64),
+  });
+  assert.deepEqual(triggers(unrelated, event), ["hangup", "worker_restart"]);
+});
+
+test("C06 a contradictory dispatch or stale output cannot disappear behind a generation filter", () => {
+  const event = observed();
+  for (const type of [
+    "tool_dispatched",
+    "tool_execution",
+    "api_response_received",
+    "tool_result_sent",
+  ]) {
+    const conflict = {
+      ...source,
+      eventId: "later",
+      type,
+      generation: 2,
+      atMs: 20,
+    };
+    assert.deepEqual(triggers(event, conflict), []);
+    assert.deepEqual(triggers(event, { ...conflict, atMs: 21 }), [
+      "hangup",
+      "worker_restart",
+    ]);
+    assert.deepEqual(
+      triggers(event, { ...conflict, toolCallIdHash: "0".repeat(64) }),
+      ["hangup", "worker_restart"],
+    );
+  }
 });

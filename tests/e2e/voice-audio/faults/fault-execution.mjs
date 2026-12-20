@@ -346,7 +346,15 @@ export function assessExecutedRecovery(
 ) {
   if (record.status !== "succeeded" || record.firstFailedStage) return record;
   const snapshot = record.triggerSnapshot;
-  if (!succeeded.has(record) || !scheduledSnapshot(snapshot))
+  if (
+    !succeeded.has(record) ||
+    !scheduledSnapshot(snapshot) ||
+    record.dispatched !== true ||
+    record.ok !== true ||
+    record.kind !== snapshot.kind ||
+    record.triggerId !== snapshot.triggerId ||
+    !isDeepStrictEqual(authorityFields(record), authorityFields(snapshot))
+  )
     throw new TypeError("invalid_record");
   const assessment = assessRecovery(snapshot, observed, nowMs, readback);
   if (!isDeepStrictEqual(trigger, snapshot)) {

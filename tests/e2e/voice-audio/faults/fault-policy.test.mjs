@@ -349,7 +349,12 @@ test("wrong scope, stale generation or another operation cannot arm a trigger", 
   const events = [
     { ...accepted, callIdHash: "another" },
     { ...accepted, generation: 2 },
-    { ...accepted, operationRef: "another", eventId: "other" },
+    {
+      ...accepted,
+      operationRef: "another",
+      toolCallIdHash: "8".repeat(64),
+      eventId: "other",
+    },
   ];
   assert.equal(scheduleFaults(plan, events, 30)[0].status, "timeout");
   assert.deepEqual(
@@ -791,6 +796,7 @@ function restored(generation = 4, lost = false) {
     {
       ...connection,
       type: "session_restored",
+      lookup: "get_operation_status",
       reconnectedAtMs: 30,
       snapshot,
       staleConfirmation,
@@ -825,6 +831,8 @@ test("provider reconnect needs a newer generation, matching restored snapshot an
   const { snapshot, staleConfirmation } = good;
   for (const change of [
     { type: "session_ready" },
+    { lookup: "respond_to_confirmation" },
+    { lookup: undefined },
     { generation: 3 },
     { generation: 5 },
     { snapshot: undefined },

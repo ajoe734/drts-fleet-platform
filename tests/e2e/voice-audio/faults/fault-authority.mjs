@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 // The caller supplies normalized observations from the scenario, the private
 // provider trace and the independent API observer. Wire and API turn hashes
 // use different domains. Pin both to their own source, never to each other.
@@ -28,19 +30,27 @@ const fields = [...hashes, ...refs, ...versions];
 
 export function validAuthority(source) {
   return (
-    hashes.every((key) => digest(source?.[key])) &&
+    source != null &&
+    fields.every((key) => Object.hasOwn(source, key)) &&
+    hashes.every((key) => digest(source[key])) &&
     refs.every((key) => id(source[key])) &&
     versions.every((key) => positive(source[key]))
   );
 }
 
 export function authorityFields(source) {
-  return Object.fromEntries(fields.map((key) => [key, source[key]]));
+  return Object.fromEntries(
+    fields
+      .filter((key) => Object.hasOwn(source, key))
+      .map((key) => [key, source[key]]),
+  );
 }
 
 export function sameAuthority(source, row) {
   return (
-    validAuthority(source) && fields.every((key) => row?.[key] === source[key])
+    validAuthority(source) &&
+    row != null &&
+    fields.every((key) => Object.hasOwn(row, key) && row[key] === source[key])
   );
 }
 
@@ -49,15 +59,20 @@ function successful(row) {
     Number.isInteger(row.statusCode) &&
     row.statusCode >= 200 &&
     row.statusCode < 300 &&
-    !row.errorCode
+    row.errorCode == null
   );
 }
 
 // Per-call trace in observation order. Do not search for a good subsequence:
 // a second dispatch, even under another generation or name, is a conflict.
-// Rejections are session history, including IDs rejected before this call.
 export function authorizedToolEvent(plan, event) {
-  if (!sameAuthority(plan, event) || !Array.isArray(event.toolEvents))
+  if (
+    !sameAuthority(plan, event) ||
+    !isToolEvent(event.type) ||
+    (event.replyPending !== undefined &&
+      typeof event.replyPending !== "boolean") ||
+    !Array.isArray(event.toolEvents)
+  )
     return false;
   const pending = event.replyPending === true;
   if (pending && event.type !== "receipt_committed") return false;
@@ -66,27 +81,23 @@ export function authorizedToolEvent(plan, event) {
   let next = 0;
   let sequence = 0;
   for (const row of event.toolEvents) {
-    if (row?.type === "provider_schema_rejected") {
-      if (
-        row.sessionIdHash !== plan.sessionIdHash ||
-        !positive(row.generation) ||
-        !digest(row.toolCallIdHash) ||
-        row.toolCallIdHash === plan.toolCallIdHash
-      )
-        return false;
-      continue;
-    }
     if (!sameAuthority(plan, row)) return false;
     if (row.type === "argument_delta") {
-      if (next !== 0) return false;
+      if (
+        next !== 0 ||
+        (row.toolName !== undefined &&
+          row.toolName !== "respond_to_confirmation")
+      )
+        return false;
     } else {
       if (
         sequence === 0 ||
         next >= stages.length ||
-        row.type !== stages[next++] ||
+        row.type !== stages[next] ||
         row.toolName !== "respond_to_confirmation"
       )
         return false;
+      next++;
     }
     if (row.type === "tool_execution") {
       if (
@@ -100,6 +111,58 @@ export function authorizedToolEvent(plan, event) {
     }
   }
   return next === stages.length;
+}
+
+export function isToolEvent(type) {
+  return type === "operation_accepted" || type === "receipt_committed";
+}
+
+// C07 rejections are independent session observations. Check the entire
+// visible prefix, not just the first event eligible for a given fault.
+export function toolHistory(plan, events, nowMs) {
+  const rejected = new Set();
+  let trace;
+  for (const event of events) {
+    if (event.atMs > nowMs) continue;
+    if (event.type === "provider_schema_rejected") {
+      if (event.sessionIdHash !== plan.sessionIdHash) continue;
+      if (!digest(event.toolCallIdHash) || !positive(event.generation))
+        return null;
+      rejected.add(event.toolCallIdHash);
+    } else if (isToolEvent(event.type)) {
+      if (
+        event.callIdHash !== plan.callIdHash ||
+        event.sessionIdHash !== plan.sessionIdHash ||
+        event.generation !== plan.generation
+      )
+        continue;
+      if (
+        event.operationRef !== plan.operationRef &&
+        event.toolCallIdHash !== plan.toolCallIdHash
+      )
+        continue;
+      if (!authorizedToolEvent(plan, event)) return null;
+      // Acceptance and commit can name the same call, never two different
+      // versions of its observed dispatch.
+      if (trace && !isDeepStrictEqual(trace, event.toolEvents)) return null;
+      trace = event.toolEvents;
+    } else if (
+      [
+        "tool_dispatched",
+        "tool_execution",
+        "api_response_received",
+        "tool_result_sent",
+      ].includes(event.type) &&
+      event.toolCallIdHash === plan.toolCallIdHash
+    ) {
+      // Check for a second dispatch or output before filtering generation.
+      // The single observed chain must already be inside the bound trace.
+      return null;
+    }
+  }
+  return rejected.has(plan.toolCallIdHash)
+    ? null
+    : Object.freeze([...rejected]);
 }
 
 const sameConnection = (source, row) =>
@@ -183,7 +246,10 @@ function reconciledDispatches(trigger, fault, recovery, booking) {
       return false;
     reconciled = true;
   }
-  return reconciled || !(restored || trigger.kind === "api_timeout");
+  return (
+    !(restored || trigger.kind === "api_timeout") ||
+    (reconciled && recovery.lookup === "get_operation_status")
+  );
 }
 
 export function authorizedRecovery(trigger, fault, recovery, booking) {
@@ -197,7 +263,9 @@ export function authorizedRecovery(trigger, fault, recovery, booking) {
       !between(
         lostReply.atMs,
         fault.atMs,
-        recovery.reconnectedAtMs ?? recovery.atMs,
+        trigger.kind === "provider_disconnect"
+          ? recovery.reconnectedAtMs
+          : recovery.atMs,
       ) ||
       lostReply.outcome !== "lost"
     )
