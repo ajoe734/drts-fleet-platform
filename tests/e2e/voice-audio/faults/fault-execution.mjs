@@ -165,13 +165,14 @@ function ineligibleRecord(trigger, reason) {
 
 // Only the verified insert winner can establish that nobody dispatched.
 // Its grant may arrive after a provisional reconciliation timeout.
-function expireUndispatched(record, nowMs) {
+function expireUndispatched(record, settledAtMs, confirmedAtMs = settledAtMs) {
   record.status = "ineligible";
   record.ok = false;
   record.firstFailedStage = "dispatch";
   record.reason = "recovery_timeout";
-  record.settledAtMs = nowMs;
-  record.cleanup = nowMs < record.cleanupDeadlineMs ? "clean" : "timeout";
+  record.settledAtMs = settledAtMs;
+  record.cleanup =
+    confirmedAtMs < record.cleanupDeadlineMs ? "clean" : "timeout";
 }
 
 // Shared by sweepFaultLedger (bulk) and awaitFaultSettlement (single record).
@@ -188,10 +189,14 @@ function markTimedOutIfPending(record, nowMs) {
   // Until ownership is confirmed another worker may already have dispatched,
   // even if our own first read was empty or hasn't started yet.
   const attempt = attempts.get(record);
-  if (attempt.phase === "reconciliation") {
+  if (attempt.phase !== "boundary") {
+    const reason =
+      attempt.phase === "finish"
+        ? "store_unconfirmed"
+        : "reconciliation_timeout";
     Object.assign(
       record,
-      pendingReconciliation("reconciliation_timeout", nowMs, attempt.trigger),
+      pendingReconciliation(reason, nowMs, attempt.trigger),
     );
     return;
   }
@@ -325,7 +330,17 @@ function restore(record, row, nowMs, store) {
   return record;
 }
 
-function cancelRecord(record, cancellation) {
+function cancelRecord(record, cancellation, confirmedAtMs) {
+  if (cancellation.atMs < record.cleanupDeadlineMs)
+    markTimedOutIfPending(record, confirmedAtMs);
+  if (record.cleanup === "timeout") {
+    record.lateResult = {
+      status: "cancelled",
+      reason: cancellation.reason,
+      settledAtMs: cancellation.atMs,
+    };
+    return;
+  }
   record.status = "cancelled";
   record.ok = false;
   record.reason = cancellation.reason;
@@ -375,7 +390,7 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     if (!acquired) return restore(record, row, dispatchAtMs, store);
     if (!isDeepStrictEqual(row, claim)) throw new Error("claim_mismatch");
     if (action === "cancelled") {
-      cancelRecord(record, attempt.cancel);
+      cancelRecord(record, attempt.cancel, dispatchAtMs);
       return record;
     }
     if (action === "ineligible") {
@@ -383,16 +398,25 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
       return record;
     }
 
-    if (attempt.cancel) cancelRecord(record, attempt.cancel);
-    else if (dispatchAtMs >= trigger.recoveryDeadlineMs)
-      expireUndispatched(record, dispatchAtMs);
-    else if (record.status === "pending") {
+    const cancellation = attempt.cancel;
+    if (!cancellation && dispatchAtMs < trigger.recoveryDeadlineMs) {
       return await dispatch(store, record, claim, boundary, now, dispatchAtMs);
     }
 
-    let finished = finish(store, record, record.status, record.settledAtMs);
+    // The durable row still says "dispatch". Until finish confirms the
+    // change, a different ledger cannot tell that this worker stopped.
+    attempt.phase = "finish";
+    let finished = finish(
+      store,
+      record,
+      cancellation ? "cancelled" : "ineligible",
+      cancellation?.atMs ?? dispatchAtMs,
+    );
     if (fn(finished?.then)) finished = await finished;
     if (finished !== true) throw new Error("completion_not_confirmed");
+    const confirmedAtMs = time();
+    if (cancellation) cancelRecord(record, cancellation, confirmedAtMs);
+    else expireUndispatched(record, dispatchAtMs, confirmedAtMs);
   } catch (error) {
     record.error = error;
     if (record.cleanup !== "timeout") {
