@@ -129,7 +129,11 @@ function assertNewEvent(
 ) {
   const { executionRef, expected, cancellation, replacement } = observation;
   const { applicationEventId, eventSequence, occurredAt, createdAt } = event;
-  ok(applicationEventId?.trim(), "missing event id");
+  ok(
+    applicationEventId?.trim() &&
+      applicationEventId.trim() === applicationEventId,
+    "invalid event id",
+  );
   ok(
     Number.isSafeInteger(eventSequence) && eventSequence > 0,
     "event sequence",
@@ -280,8 +284,13 @@ export function assertRebookFollowupSequence(
     original && original.aggregate_version === keys.originalVersion + 1,
     "preflight version",
   );
-  ok(/^task_rebook_\S+$/.test(keys.taskRef), "task reference");
+  ok(
+    /^task_rebook_\S+$/.test(keys.taskRef) && keys.taskRef.length <= 120,
+    "task reference",
+  );
   ok(/^rebook_\S+$/.test(keys.attemptRef), "attempt reference");
+  ok(keys.cancellation.operationRef.length <= 120, "cancel reference");
+  ok(keys.replacement.operationRef.length <= 120, "create reference");
   strictEqual(
     keys.cancellation.operationRef,
     `op_cancel_${keys.attemptRef}`,
@@ -326,9 +335,12 @@ export function assertRebookFollowupSequence(
 
     // Determine the entire expected set before looking at the returned rows.
     const append = entry !== "read" && !(success ? resolved : pending);
-    const count: number =
-      Number(!!pending) + Number(!!resolved) + Number(append);
-    strictEqual(followups.length, count, "unexpected follow-up count");
+    const priorCount: number = resolved ? 2 : pending ? 1 : 0;
+    strictEqual(
+      followups.length,
+      priorCount + Number(append),
+      "unexpected follow-up count",
+    );
     const opening = followups.find(
       (e) => e.eventType === "rebook_followup_pending",
     );

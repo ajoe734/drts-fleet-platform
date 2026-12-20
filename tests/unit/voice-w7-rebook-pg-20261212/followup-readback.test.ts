@@ -334,7 +334,7 @@ function journey() {
       executionRef,
     };
   }
-  return { observe, connect, pool };
+  return { observe, connect };
 }
 
 describe("independent rebook follow-up", () => {
@@ -368,6 +368,31 @@ describe("independent rebook follow-up", () => {
     assertRebookFollowupSequence(keys, [first, replay, read]);
     expect(read.result.response.message).toBe(
       "原訂單已取消。新訂單建立失敗。已登記後續追蹤。",
+    );
+    replay.followups = first.followups;
+    expect(() => assertRebookFollowupSequence(keys, [first, replay])).toThrow(
+      "reused follow-up snapshot",
+    );
+  });
+
+  it("distinguishes an unconfirmed read from a required tracking write", async () => {
+    const observed = await journey().observe("failed", "read");
+    assertRebookFollowupSequence(keys, [observed]);
+    expect(observed.result.response.message).toBe(
+      "原訂單已取消。新訂單建立失敗。是否已登記後續追蹤仍待確認。",
+    );
+    observed.entry = "sync";
+    expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
+      "follow-up count",
+    );
+  });
+
+  it("cannot substitute a different failure code behind matching tracking and reply", async () => {
+    const observed = await journey().observe("failed");
+    observed.rows.events[0]!.public_projection.error_code =
+      "CAPABILITY_UNAVAILABLE";
+    expect(() => assertRebookFollowupSequence(keys, [observed])).toThrow(
+      "unexpected operation outcome",
     );
   });
 
@@ -650,6 +675,19 @@ describe("resolution and passenger reply", () => {
     expect(() =>
       assertRebookFollowupSequence(keys, [opened, resolved, replay]),
     ).toThrow("resolved event lost or changed");
+  });
+
+  it("requires a distinct product even when all order references agree", async () => {
+    const { observe } = journey();
+    const first = await observe("drafting");
+    const retry = await observe("committed");
+    retry.rows.orders.find(
+      (row) => row.order_id === "new",
+    )!.service_product_code = "taxi_realtime";
+    assertRebookOperationProjections(keys, [first, retry]);
+    expect(() => assertRebookFollowupSequence(keys, [first, retry])).toThrow(
+      "replacement product",
+    );
   });
 
   it.each([
