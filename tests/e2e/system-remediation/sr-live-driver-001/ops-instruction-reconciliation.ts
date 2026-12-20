@@ -860,10 +860,20 @@ function checkProofResponse(
       if (
         !localStatuses.length &&
         taskStatuses(layer).includes("proof_pending") &&
-        aliases(obj, "driverId").every((id) => id === instruction.driverId) &&
-        conflictsWithOwnedInstructionVersion(obj, instruction, parseUtc)
+        aliases(obj, "driverId").every((id) => id === instruction.driverId)
       ) {
-        return "INVALID_OPS_TIMELINE";
+        // deriveDriverOpsInstructions copies owned.sourcePlatform and emits no
+        // complete action when it is non-null. Only a null sourcePlatform on
+        // DriverTaskRecord can produce this enabled complete instruction.
+        if (
+          !aliases(obj, "orderDomain").length &&
+          aliases(obj, "sourcePlatform").some((code) => code !== null)
+        ) {
+          return "OPS_RESOURCE_MISMATCH";
+        }
+        if (conflictsWithOwnedInstructionVersion(obj, instruction, parseUtc)) {
+          return "INVALID_OPS_TIMELINE";
+        }
       }
     }
   }
