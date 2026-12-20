@@ -4553,6 +4553,223 @@ test("Codex 1b1ebea: B01 handoff fencing, caller identity and correction respons
   }
 });
 
+test("Codex bd77cc7: C04 correction requires one complete response/prepare/present chain", () => {
+  const check = (p, mode, expected) => {
+    const c = p[mode];
+    c.caseId = "VA-B01";
+    for (const result of [
+      verifyC04StopPoints({ confirmCall: p.confirm, rejectCall: p.reject }),
+      verifyConfirmationStopPoint({ ...c, mode }),
+      verifyScenarioRun({
+        ...c,
+        confirmation: { ...c, mode },
+        requireCleanTeardown: true,
+      }),
+    ])
+      assert.equal(result.passed, expected, `${mode}: ${result.reasons}`);
+  };
+  for (const mode of ["confirm", "reject"]) {
+    const build = () => {
+      const p = c04Pair();
+      p[mode] = correctedC04(p[mode]);
+      const e = p[mode].events;
+      e[14].requestIdHash = "correction";
+      e[15].atMs = e[16].atMs = 58;
+      e[17].atMs = e[18].atMs = 59;
+      e.splice(
+        19,
+        0,
+        ...toolPair(
+          p[mode].callIdHash,
+          "corr",
+          "respond_to_confirmation",
+          60,
+          60,
+          "succeeded",
+          {
+            requestIdHash: "correction",
+            proposalVersion: 1,
+            apiOutcome: "ok",
+            confirmationDecision: "correct",
+          },
+        ),
+      );
+      return p;
+    };
+    const original = build();
+    check(original, mode, false);
+    const retry = build();
+    retry[mode].events.splice(
+      21,
+      0,
+      ...toolPair(retry[mode].callIdHash, "retry", "prepare_booking", 60, 60),
+    );
+    check(retry, mode, false);
+    retry[mode].events.splice(
+      23,
+      0,
+      ...toolPair(
+        retry[mode].callIdHash,
+        "present-retry",
+        "present_confirmation",
+        60,
+        60,
+      ),
+    );
+    check(retry, mode, true);
+    for (const field of [14, 20]) {
+      const missing = build();
+      delete missing[mode].events[field].requestIdHash;
+      check(missing, mode, false);
+    }
+    const late = build();
+    const e = late[mode].events;
+    e.splice(15, 0, ...e.splice(19, 2));
+    e[15].atMs = 58;
+    check(late, mode, false);
+    const ordered = c04Pair();
+    ordered[mode] = correctedC04(ordered[mode]);
+    ordered[mode].events[14].requestIdHash = "correction";
+    ordered[mode].events[15].atMs = ordered[mode].events[16].atMs = 58;
+    ordered[mode].events[17].atMs = ordered[mode].events[18].atMs = 59;
+    ordered[mode].events.splice(
+      15,
+      0,
+      ...toolPair(
+        ordered[mode].callIdHash,
+        "corr",
+        "respond_to_confirmation",
+        58,
+        58,
+        "succeeded",
+        {
+          requestIdHash: "correction",
+          proposalVersion: 1,
+          apiOutcome: "ok",
+          confirmationDecision: "correct",
+        },
+      ),
+    );
+    check(ordered, mode, true);
+  }
+});
+
+test("Codex bd77cc7: H08 option cannot mask recorded caller on ACK or bridge", () => {
+  const opts = {
+    callIdHash: "A",
+    attemptIdHash: "attempt-1",
+    expectedOutcome: "connected",
+    callerChannelIdHash: "caller",
+    strictNoRejections: true,
+  };
+  const base = [
+    ...readyEvents("A"),
+    ...toolPair("A", "h1", "request_handoff", 6, 7),
+    ...toolPair("A", "h2", "get_handoff_status", 8, 9),
+    {
+      type: "handoff_requested",
+      callIdHash: "A",
+      atMs: 10,
+      deadlineMs: 200,
+      ...baseLease,
+    },
+    {
+      type: "handoff_connected",
+      callIdHash: "A",
+      atMs: 11,
+      agentChannelIdHash: "agent",
+      ...baseLease,
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash: "A",
+      atMs: 12,
+      agentChannelIdHash: "agent",
+      ...baseLease,
+    },
+  ];
+  const check = (events, expected) => {
+    const e = [
+      ...events,
+      { type: "sip_bye", callIdHash: "A", atMs: 13 },
+      { type: "teardown_complete", callIdHash: "A", atMs: 20 },
+    ];
+    for (const input of [{ events: e }, { executionResult: runTimeline(e) }]) {
+      const direct = verifyHandoffLifecycle({ ...opts, ...input });
+      const aggregate = verifyScenarioRun({
+        caseId: "VA-H08",
+        callIdHash: "A",
+        ...input,
+        handoff: opts,
+        requireCleanTeardown: true,
+      });
+      assert.equal(direct.passed, expected, `${direct.reasons}`);
+      assert.equal(aggregate.passed, expected, `${aggregate.reasons}`);
+    }
+  };
+  check(base, true);
+  for (const index of [2, 11]) {
+    const e = structuredClone(base);
+    e[index].callerChannelIdHash = "agent";
+    check(e, false);
+  }
+  const matching = structuredClone(base);
+  matching[11].callerChannelIdHash = "caller";
+  check(matching, true);
+  const other = structuredClone(base);
+  other.push({
+    type: "bridge_join",
+    callIdHash: "B",
+    atMs: 12,
+    callerChannelIdHash: "agent",
+  });
+  check(other, true);
+});
+
+test("Codex bd77cc7: completed present is fenced using its started tool name", () => {
+  for (const mode of ["confirm", "reject"]) {
+    const check = (p, expected) => {
+      const c = p[mode];
+      c.caseId = "VA-B01";
+      for (const result of [
+        verifyC04StopPoints({ confirmCall: p.confirm, rejectCall: p.reject }),
+        verifyConfirmationStopPoint({ ...c, mode }),
+        verifyScenarioRun({
+          ...c,
+          confirmation: { ...c, mode },
+          handoff: {
+            expectedOutcome: "withdrawn",
+            attemptIdHash: "attempt-1",
+            strictNoRejections: true,
+          },
+          requireCleanTeardown: true,
+        }),
+      ])
+        assert.equal(result.passed, expected, `${mode}: ${result.reasons}`);
+    };
+    const p = c04Pair(),
+      id = p[mode].callIdHash,
+      e = p[mode].events;
+    e.splice(14, 0, {
+      type: "handoff_withdrawn",
+      callIdHash: id,
+      atMs: 70,
+      ...baseLease,
+    });
+    e.splice(12, 0, {
+      type: "handoff_requested",
+      callIdHash: id,
+      atMs: 51,
+      deadlineMs: 105,
+      ...baseLease,
+    });
+    check(p, false);
+    const redundant = structuredClone(p);
+    redundant[mode].events[13].name = "present_confirmation";
+    check(redundant, false);
+  }
+});
+
 test("Codex 3e9bdca: B01 cannot commit in handoff wait or reuse correction request", () => {
   const check = (p, mode, expected) => {
     const c = p[mode];
@@ -5624,6 +5841,41 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     }),
     false,
   );
+  // Codex bd77cc7: a present started before wait but completed during wait
+  // cannot be made valid by omitting the redundant name on its completion.
+  const crossing = original
+    .toSpliced(20, 0, {
+      type: "handoff_withdrawn",
+      callIdHash,
+      atMs: 35,
+      ...baseLease,
+    })
+    .toSpliced(18, 0, {
+      type: "handoff_requested",
+      callIdHash,
+      atMs: 25,
+      deadlineMs: 42,
+      ...baseLease,
+    });
+  assert.equal(runTimeline(crossing).rejections.length, 0);
+  assert.equal(
+    check(crossing, {
+      expectedOutcome: "withdrawn",
+      attemptIdHash: "attempt-1",
+      strictNoRejections: true,
+    }),
+    false,
+  );
+  const named = structuredClone(crossing);
+  named[19].name = "present_confirmation";
+  assert.equal(
+    check(named, {
+      expectedOutcome: "withdrawn",
+      attemptIdHash: "attempt-1",
+      strictNoRejections: true,
+    }),
+    false,
+  );
   // Codex 3e9bdca: correction cannot borrow v2 tools for v1, reuse a
   // decision request, or commit while a handoff wait is active.
   for (const [label, mutate] of [
@@ -6580,7 +6832,8 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     );
   }
   const during = structuredClone(original);
-  during.find((x) => x.atMs === 21).atMs = 19;
+  // Equal millisecond is legal when the accepted decision precedes the tool start.
+  during.find((x) => x.atMs === 21).atMs = 20;
   Object.assign(
     during.find((x) => x.atMs === 22),
     {

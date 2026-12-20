@@ -884,13 +884,17 @@ function distinctDecisionRequests(decisions) {
 // Late receipts for effects started before handoff do not start new work.
 function bookingStartedInHandoffWait(occurrences, callIdHash) {
   const waits = new Map();
+  const tools = occurrences.filter(
+    ({ event }) => event.callIdHash === callIdHash,
+  );
+  const started = new Map(
+    tools
+      .filter(({ event }) => event.type === "tool_call_started")
+      .map(({ event }) => [event.toolCallIdHash, event]),
+  );
   const completed = new Map(
-    occurrences
-      .filter(
-        ({ event }) =>
-          event.callIdHash === callIdHash &&
-          event.type === "tool_call_completed",
-      )
+    tools
+      .filter(({ event }) => event.type === "tool_call_completed")
       .map(({ event }) => [event.toolCallIdHash, event]),
   );
   for (const { event } of occurrences) {
@@ -924,7 +928,7 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
           (event.name === "present_confirmation" &&
             completed.get(event.toolCallIdHash)?.outcome === "succeeded"))) ||
       (event.type === "tool_call_completed" &&
-        event.name === "present_confirmation" &&
+        started.get(event.toolCallIdHash)?.name === "present_confirmation" &&
         event.outcome === "succeeded")
     ) {
       if (
@@ -1278,40 +1282,59 @@ function committedReceiptMatches(
   );
 }
 
-// When a correction response is recorded with its request, the next round
-// cannot prepare before that response starts. Do not demand an unrecorded
-// response in partial D1 observations.
-function correctionResponsePrecedesNextPrepare(tools, decisions, readbacks) {
+// A recorded successful correction response must precede one *complete*
+// next-round prepare → present → readback chain. Matching an earlier present
+// with a later retry prepare cannot establish that chain. A partial D1
+// recording without a response still relies on the ordinary round checks.
+function correctionResponsePrecedesNextPrepare(
+  tools,
+  decisions,
+  readbacks,
+  timingMode = "on_demand",
+) {
   return decisions
     .filter((decision) => decision.decision === "correct")
     .every((decision) => {
       const next = readbacks.find((p) => p.sourceIndex > decision.sourceIndex);
       if (!next) return true;
-      const response = tools.find(
+      const responses = tools.filter(
         (tool) =>
           tool.name === "respond_to_confirmation" &&
-          tool.requestIdHash !== undefined &&
-          tool.requestIdHash === decision.requestIdHash &&
-          tool.sourceIndex > decision.sourceIndex,
+          ["succeeded", "committed", "replayed"].includes(tool.outcome) &&
+          tool.sourceIndex > decision.sourceIndex &&
+          tool.startedSourceIndex < next.sourceIndex &&
+          (tool.proposalIdHash === undefined ||
+            tool.proposalIdHash === decision.proposalIdHash) &&
+          (tool.proposalVersion === undefined ||
+            tool.proposalVersion === decision.proposalVersion) &&
+          (tool.confirmationDecision === undefined ||
+            tool.confirmationDecision === decision.decision),
       );
-      if (!response) return true;
-      const nextPrepares = tools.filter(
-        (prepare) =>
-          prepare.name === "prepare_booking" &&
-          prepare.startedSourceIndex > decision.sourceIndex &&
-          prepare.startedSourceIndex < next.sourceIndex &&
-          (prepare.proposalIdHash === undefined ||
-            prepare.proposalIdHash === next.proposalIdHash) &&
-          (prepare.proposalVersion === undefined ||
-            prepare.proposalVersion === next.proposalVersion),
-      );
-      return (
-        nextPrepares.length === 0 ||
-        nextPrepares.some(
-          (prepare) =>
-            response.startedSourceIndex < prepare.startedSourceIndex &&
-            response.startedAtMs <= prepare.startedAtMs,
-        )
+      if (!responses.length) return true;
+      return responses.some(
+        (response) =>
+          (decision.requestIdHash === undefined ||
+            response.requestIdHash === undefined ||
+            decision.requestIdHash === response.requestIdHash) &&
+          toolFollowsEvent(response, decision) &&
+          tools.some(
+            (prepare) =>
+              prepareMatchesReadback(prepare, next, null, timingMode) &&
+              response.sourceIndex < prepare.startedSourceIndex &&
+              (response.completedAtMs ?? response.atMs) <=
+                prepare.startedAtMs &&
+              tools.some(
+                (present) =>
+                  presentMatchesReadback(present, next) &&
+                  (next.presentRequestIdHash === undefined ||
+                    present.requestIdHash === next.presentRequestIdHash) &&
+                  prepare.sourceIndex < present.startedSourceIndex &&
+                  (prepare.completedAtMs ?? prepare.atMs) <=
+                    present.startedAtMs &&
+                  present.sourceIndex < next.sourceIndex &&
+                  (present.completedAtMs ?? present.atMs) <= next.atMs,
+              ),
+          ),
       );
     });
 }
@@ -1638,6 +1661,7 @@ export function verifyConfirmationStopPoint({
         observedTools,
         acceptedDecisions,
         acceptedReadbacks,
+        ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
       ) ||
       !executorReadbacksObserved(
         executionResult,
@@ -2442,6 +2466,7 @@ export function verifyProposalLifecycle(input = {}) {
       acceptedTools,
       acceptedDecisions,
       presentedVersions,
+      "scheduled",
     ) ||
     !recordedRequestOwnershipMatches(
       acceptedTools,
@@ -2761,6 +2786,13 @@ export function verifyHandoffLifecycle({
       event.attemptIdHash === resolvedAttemptId,
   );
   const recordedCallerChannelIdHash = request?.callerChannelIdHash;
+  const recordedCallerChannels = (timeline.acceptedEvents ?? [])
+    .filter(
+      (event) =>
+        event.callIdHash === callIdHash &&
+        event.callerChannelIdHash !== undefined,
+    )
+    .map((event) => event.callerChannelIdHash);
   const ack = timeline.acceptedEvents?.find(
     (event) =>
       event.type === "handoff_media_ack" &&
@@ -2858,9 +2890,11 @@ export function verifyHandoffLifecycle({
       attempt.agentChannelIdHash &&
       (attempt.agentChannelIdHash === recordedCallerChannelIdHash ||
         attempt.agentChannelIdHash === callerChannelIdHash ||
-        (recordedCallerChannelIdHash &&
-          callerChannelIdHash &&
-          recordedCallerChannelIdHash !== callerChannelIdHash) ||
+        recordedCallerChannels.some(
+          (channel) =>
+            channel === attempt.agentChannelIdHash ||
+            (callerChannelIdHash && channel !== callerChannelIdHash),
+        ) ||
         (expectedOutcome === HANDOFF_OUTCOMES.CONNECTED &&
           !validChannel(recordedCallerChannelIdHash) &&
           !validChannel(callerChannelIdHash)))
