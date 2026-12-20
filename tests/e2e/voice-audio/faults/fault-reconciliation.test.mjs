@@ -1912,6 +1912,124 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
     }
   }
 
+  // Codex PR #4165: an omitted pin must not let shifted arrival offsets
+  // move old media past dispatch or recovery; a nearby wrong pin is not a
+  // substitute for an independently corroborated trigger clock.
+  for (const seq of [undefined, 1001]) {
+    const h0 = buildRestartRtpHarness("rtp_loss", 85, seq);
+    for (const offset of [0, 4, 5, 6]) {
+      for (const dropIndex of [4, 5]) {
+        const callerPkts = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs: p.arrivalMs + ([3, 5].includes(i) ? offset : 0),
+          }))
+          .filter((_, i) => i !== dropIndex);
+        await verifyBothPaths(`round5:loss:${seq}:${offset}:${dropIndex}`, {
+          kind: "rtp_loss",
+          sent: 85,
+          seq,
+          now: 150,
+          faultAtMs: 100,
+          callerPkts,
+          calleePkts: h0.baseCallee(),
+          expectedOk: dropIndex === 5,
+          expectedStage: "fault",
+          expectedReason: "invalid_fault",
+        });
+      }
+    }
+  }
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    for (const seq of [undefined, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 101, seq);
+      for (const offset of [0, 1, 2]) {
+        const callerPkts = h0.baseCaller().map((p, i) => ({
+          ...p,
+          arrivalMs:
+            i === 5
+              ? kind === "rtp_jitter"
+                ? 110
+                : 130
+              : p.arrivalMs + ([0, 2, 3, 4].includes(i) ? offset : 0),
+        }));
+        await verifyBothPaths(`round5:${kind}:${seq}:${offset}`, {
+          kind,
+          sent: 101,
+          seq,
+          now: 150,
+          faultAtMs: 120,
+          callerPkts,
+          calleePkts: h0.baseCallee(),
+          expectedOk: false,
+          expectedStage: "fault",
+          expectedReason: "invalid_fault",
+        });
+      }
+    }
+  }
+  for (const seq of [undefined, 1001]) {
+    const h0 = buildRestartRtpHarness("rtp_loss", 45, seq);
+    for (const offset of [0, 1, 2, 3]) {
+      for (const voiced of [false, true]) {
+        const callerPkts = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs:
+              i === 5 ? 115 : p.arrivalMs + ([0, 2].includes(i) ? offset : 0),
+            payload:
+              !voiced && i >= 6 ? new Uint8Array(160).fill(0xff) : p.payload,
+          }))
+          .filter((_, i) => i !== 3);
+        await verifyBothPaths(`round5:recovery:${seq}:${offset}:${voiced}`, {
+          kind: "rtp_loss",
+          sent: 45,
+          seq,
+          now: 150,
+          faultAtMs: 101,
+          callerPkts,
+          calleePkts: h0.baseCallee(),
+          expectedOk: voiced,
+          expectedStage: "recovery",
+          expectedReason: "missing_recovery_proof",
+        });
+      }
+    }
+  }
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    const h0 = buildRestartRtpHarness(kind, 85, 1000);
+    for (const offset of [0, 1, 2]) {
+      const callerPkts = h0
+        .baseCaller()
+        .map((p, i) => ({
+          ...p,
+          arrivalMs:
+            i === 0
+              ? offset
+              : i === 4 && kind !== "rtp_loss"
+                ? kind === "rtp_jitter"
+                  ? 90
+                  : 110
+                : p.arrivalMs,
+        }))
+        .filter((_, i) => kind !== "rtp_loss" || i !== 4);
+      await verifyBothPaths(`round5:wrong-pin:${kind}:${offset}`, {
+        kind,
+        sent: 85,
+        seq: 1000,
+        now: 150,
+        faultAtMs: 100,
+        callerPkts,
+        calleePkts: h0.baseCallee(),
+        expectedOk: false,
+        expectedStage: "fault",
+        expectedReason: "invalid_fault",
+      });
+    }
+  }
+
   // Nine valid early-neighbor pin controls (18 entrypoint results): actual
   // trigger loss or delayed trigger frame, never a pre-dispatch old frame.
   for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {

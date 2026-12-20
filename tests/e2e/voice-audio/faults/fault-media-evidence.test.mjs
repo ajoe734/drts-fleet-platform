@@ -2662,6 +2662,114 @@ test("PR #4133 round-2 #3: pre-trigger packet matching a new step-shift offset c
   assert.equal(mediaPulseStepSilent.reason, "silent_recovery_audio");
 });
 
+test("PR #4165: unpinned RTP event and adjacent wrong pin use an independently corroborated media clock", () => {
+  const c = buildTrack("caller");
+  const d = buildTrack("callee");
+  const media = (trigger, caller, faultAtMs, dispatchedAtMs) => {
+    const observed = buildObserved(trigger, {
+      mediaCapture: buildCapture(caller, d),
+      faultOverrides: { atMs: faultAtMs },
+    });
+    const args = {
+      trigger,
+      fault: observed.fault,
+      recovery: observed.recovery,
+      capture: observed.mediaCapture,
+      nowMs: NOW_MS,
+      dispatchedAtMs,
+    };
+    return [
+      assessRtpFaultMedia(args),
+      assessRecovery(trigger, observed, NOW_MS, undefined, { dispatchedAtMs }),
+    ];
+  };
+  for (const [drop, expected] of [
+    [4, false],
+    [5, true],
+  ]) {
+    for (const offset of [0, 4, 5, 6]) {
+      const caller = c
+        .map((p, i) => ({
+          ...p,
+          arrivalMs: p.arrivalMs + ([3, 5].includes(i) ? offset : 0),
+        }))
+        .filter((_, i) => i !== drop);
+      const [direct, policy] = media(triggerFor("rtp_loss"), caller, 100, 85);
+      assert.equal(direct.ok, expected, `loss:${drop}:${offset}:direct`);
+      assert.equal(policy.ok, expected, `loss:${drop}:${offset}:policy`);
+    }
+  }
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    for (const offset of [0, 1, 2]) {
+      const caller = c.map((p, i) => ({
+        ...p,
+        arrivalMs:
+          i === 5
+            ? kind === "rtp_jitter"
+              ? 110
+              : 130
+            : p.arrivalMs + ([0, 2, 3, 4].includes(i) ? offset : 0),
+      }));
+      const [direct, policy] = media(triggerFor(kind), caller, 120, 101);
+      assert.equal(direct.ok, false, `${kind}:${offset}:direct`);
+      assert.equal(policy.ok, false, `${kind}:${offset}:policy`);
+    }
+  }
+  for (const offset of [0, 1, 2, 3]) {
+    for (const voiced of [false, true]) {
+      const caller = c
+        .map((p, i) => ({
+          ...p,
+          arrivalMs:
+            i === 5 ? 115 : p.arrivalMs + ([0, 2].includes(i) ? offset : 0),
+          payload:
+            !voiced && i >= 6 ? new Uint8Array(160).fill(0xff) : p.payload,
+        }))
+        .filter((_, i) => i !== 3);
+      const [direct, policy] = media(triggerFor("rtp_loss"), caller, 101, 45);
+      assert.equal(direct.ok, voiced, `recovery:${offset}:${voiced}:direct`);
+      assert.equal(policy.ok, voiced, `recovery:${offset}:${voiced}:policy`);
+      if (!voiced) assert.equal(direct.reason, "silent_recovery_audio");
+    }
+  }
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    const [trigger] = scheduleFaults(
+      buildPlan(kind),
+      [
+        {
+          ...SCOPE,
+          eventId: "wrong-neighbor",
+          type: "rtp_frame",
+          direction: "caller",
+          source: "ua_to_pbx_rtp",
+          channelIdHash: CHANNEL_ID_HASH,
+          atMs: 40,
+          sequenceNumber: 1001,
+        },
+      ],
+      NOW_MS,
+    );
+    for (const offset of [0, 1, 2]) {
+      const caller = c
+        .map((p, i) => ({
+          ...p,
+          arrivalMs:
+            i === 0
+              ? offset
+              : i === 4 && kind !== "rtp_loss"
+                ? kind === "rtp_jitter"
+                  ? 90
+                  : 110
+                : p.arrivalMs,
+        }))
+        .filter((_, i) => kind !== "rtp_loss" || i !== 4);
+      const [direct, policy] = media(trigger, caller, 100, 85);
+      assert.equal(direct.ok, false, `wrong-pin:${kind}:${offset}:direct`);
+      assert.equal(policy.ok, false, `wrong-pin:${kind}:${offset}:policy`);
+    }
+  }
+});
+
 test("PR #4133 round-3 #1: post-window tail timing cannot alter active-window frame attribution", () => {
   const c0 = buildTrack("caller", { count: 20 });
   const d0 = buildTrack("callee", { count: 20 });

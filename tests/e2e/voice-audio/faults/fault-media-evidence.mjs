@@ -634,32 +634,88 @@ export function assessRtpFaultMedia({
   for (const entry of preActiveEntries) {
     if (entry.seq > maxPreActiveSeq) maxPreActiveSeq = entry.seq;
   }
-  const preOrigin = medianNumber(preActiveEntries.map(offsetOf));
-  // The analyzer has already checked each packet's RTP timestamp against its
-  // unwrapped sequence, including wraparound. A verified trigger pin fixes
-  // that track's media-clock epoch: arrival offsets on neighboring packets
-  // cannot move earlier RTP frames across dispatch or recovery boundaries.
-  const nominalOrigin =
-    triggerSeq === null
-      ? preOrigin
-      : trigger.triggeredAtMs - triggerSeq * profile.packetizationMs;
-  const nominalMs = (seq) => nominalOrigin + seq * profile.packetizationMs;
   const entriesThroughFaultWindow = uniqueEntries.filter(
     (entry) => entry.arrivalMs <= faultWindowEndMs,
   );
-  const preConsistent =
-    preActiveEntries.length >= 2 &&
-    preActiveEntries.every(
-      (entry) =>
-        transitDiffMs(entry, preActiveEntries[0]) <= MIN_EFFECTIVE_JITTER_MS,
+  if (
+    !entriesThroughFaultWindow.some(
+      (entry) => entry.arrivalMs >= activeWindowStartMs,
+    )
+  )
+    return fail("fault", "missing_active_window");
+  // A pin (if present) and a pinless event must agree with an independent
+  // clock supported by *multiple distinct RTP sequences*. Do not derive the
+  // epoch from a single pre-dispatch sample, the impaired packet itself, or
+  // the post-window tail. The event time fixes the phase; the earliest
+  // corroborated phase wins over a later shifted run of packets. Ambiguous
+  // or unsupported clocks cannot establish a measured fault.
+  const clockGroups = [];
+  for (const entry of entriesThroughFaultWindow) {
+    if (entry.seq === triggerSeq) continue;
+    const origin = offsetOf(entry);
+    let group = clockGroups.find(
+      (candidate) =>
+        Math.abs(candidate.origin - origin) <= MIN_EFFECTIVE_JITTER_MS,
     );
+    if (!group) {
+      group = { origin, entries: [] };
+      clockGroups.push(group);
+    }
+    group.entries.push(entry);
+  }
+  const clockCandidates = clockGroups
+    .filter(({ entries }) => entries.length >= 2)
+    .map((group) => {
+      const eventSeq = Math.round(
+        (trigger.triggeredAtMs - group.origin) / profile.packetizationMs,
+      );
+      return {
+        ...group,
+        eventSeq,
+        residual: Math.abs(
+          group.origin +
+            eventSeq * profile.packetizationMs -
+            trigger.triggeredAtMs,
+        ),
+        earliest: Math.min(...group.entries.map((entry) => entry.arrivalMs)),
+      };
+    })
+    .filter(
+      ({ eventSeq, earliest, entries, origin }) =>
+        eventSeq >= minSeq &&
+        eventSeq <= maxSeq &&
+        earliest <= fault.atMs &&
+        (triggerSeq !== null ||
+          entries.some(
+            (entry) =>
+              entry.arrivalMs < activeWindowStartMs &&
+              Math.abs(offsetOf(entry) - origin) <= MIN_EFFECTIVE_JITTER_MS,
+          )),
+    )
+    .sort((a, b) => a.residual - b.residual || a.earliest - b.earliest);
+  const clock = clockCandidates[0];
+  if (!clock || clock.residual >= profile.packetizationMs / 2)
+    return fail("fault", "unverified_rtp_fault");
+  if (
+    triggerSeq !== null &&
+    (clock.eventSeq !== triggerSeq ||
+      Math.abs(
+        clock.origin +
+          triggerSeq * profile.packetizationMs -
+          trigger.triggeredAtMs,
+      ) >=
+        profile.packetizationMs / 2)
+  )
+    return fail("fault", "unverified_rtp_fault");
+  const nominalOrigin =
+    triggerSeq === null
+      ? clock.origin
+      : trigger.triggeredAtMs - triggerSeq * profile.packetizationMs;
+  const nominalMs = (seq) => nominalOrigin + seq * profile.packetizationMs;
   const verifiedPreBaseline = findMajorityOffset(preActiveEntries);
 
   const activeEntries = [];
-  let runningMaxArrivalSeq = -Infinity;
   for (const entry of uniqueEntries) {
-    const isReorderedBehindHigherSeq = entry.seq < runningMaxArrivalSeq;
-    if (entry.seq > runningMaxArrivalSeq) runningMaxArrivalSeq = entry.seq;
     if (
       entry.arrivalMs < activeWindowStartMs ||
       entry.arrivalMs > faultWindowEndMs
@@ -667,48 +723,12 @@ export function assessRtpFaultMedia({
       continue;
     if (triggerSeq !== null && entry.seq < triggerSeq) continue;
     if (entry.seq <= maxPreActiveSeq) continue;
-    if (triggerSeq !== null) {
-      const mediaTime = nominalMs(entry.seq);
-      if (
-        mediaTime < activeWindowStartMs - JITTER_TOLERANCE_MS ||
-        mediaTime > faultWindowEndMs + JITTER_TOLERANCE_MS
-      )
-        continue;
-      activeEntries.push(entry);
+    const mediaTime = nominalMs(entry.seq);
+    if (
+      mediaTime < activeWindowStartMs - JITTER_TOLERANCE_MS ||
+      mediaTime > faultWindowEndMs + JITTER_TOLERANCE_MS
+    )
       continue;
-    }
-
-    const nominalFromPre = preOrigin + entry.seq * profile.packetizationMs;
-    const windowPeers = entriesThroughFaultWindow.filter(
-      (other) => other !== entry,
-    );
-    const windowOrigin =
-      windowPeers.length > 0
-        ? medianNumber(windowPeers.map(offsetOf))
-        : preOrigin;
-    const nominalFromWindow =
-      windowOrigin + entry.seq * profile.packetizationMs;
-    const preCutoffMs = activeWindowStartMs - JITTER_TOLERANCE_MS;
-    if (nominalFromPre < preCutoffMs) {
-      const allowedEarlyPreBaseline =
-        nominalFromWindow >= preCutoffMs &&
-        !isReorderedBehindHigherSeq &&
-        preActiveEntries.some(
-          (pre) =>
-            pre.arrivalMs + (entry.seq - pre.seq) * profile.packetizationMs >=
-            preCutoffMs,
-        );
-      if (!allowedEarlyPreBaseline) continue;
-    } else if (nominalFromWindow < preCutoffMs) {
-      const allowedActiveEntry =
-        preConsistent ||
-        (triggerSeq !== null && entry.seq === triggerSeq) ||
-        (!isReorderedBehindHigherSeq &&
-          preActiveEntries.some(
-            (pre) => transitDiffMs(entry, pre) <= MIN_EFFECTIVE_JITTER_MS,
-          ));
-      if (!allowedActiveEntry) continue;
-    }
     activeEntries.push(entry);
   }
 
@@ -765,20 +785,8 @@ export function assessRtpFaultMedia({
     for (let s = pred.seq + 1; s < succ.seq; s += 1) {
       if (triggerSeq !== null && s < triggerSeq) continue;
       if (s <= maxPreActiveSeq) continue;
-      const nominalFromPred =
-        pred.arrivalMs + (s - pred.seq) * profile.packetizationMs;
-      const nominalFromSucc =
-        succ.arrivalMs - (succ.seq - s) * profile.packetizationMs;
-      const lossTime =
-        triggerSeq === null
-          ? Math.max(nominalFromPred, nominalFromSucc)
-          : nominalMs(s);
+      const lossTime = nominalMs(s);
       if (
-        (triggerSeq !== null ||
-          (nominalFromPred >= activeWindowStartMs &&
-            nominalFromSucc >= activeWindowStartMs &&
-            nominalFromPred <= faultWindowEndMs &&
-            nominalFromSucc <= faultWindowEndMs)) &&
         lossTime >= activeWindowStartMs - JITTER_TOLERANCE_MS &&
         lossTime <= faultWindowEndMs + JITTER_TOLERANCE_MS
       ) {
@@ -943,10 +951,6 @@ export function assessRtpFaultMedia({
       maxSeqThroughRecoveryFloor = entry.seq;
   }
   const ownNominalMs = (entry) => nominalMs(entry.seq);
-  const recoveryWindowOrigin =
-    entriesThroughFaultWindow.length > 0
-      ? medianNumber(entriesThroughFaultWindow.map(offsetOf))
-      : preOrigin;
   const recoveryEntries = uniqueEntries.filter((entry) => {
     if (
       entry.arrivalMs <= recoveryFloorMs ||
@@ -956,12 +960,6 @@ export function assessRtpFaultMedia({
       return false;
     const nominalMs = ownNominalMs(entry);
     if (!(nominalMs > recoveryFloorMs + JITTER_TOLERANCE_MS)) return false;
-    if (triggerSeq === null && preActiveEntries.length === 1) {
-      const windowNominalMs =
-        recoveryWindowOrigin + entry.seq * profile.packetizationMs;
-      if (!(windowNominalMs > recoveryFloorMs + JITTER_TOLERANCE_MS))
-        return false;
-    }
     return true;
   });
   if (recoveryEntries.length === 0)
