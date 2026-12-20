@@ -270,7 +270,9 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     // that exact delivery; neither original references nor clocks can identify
     // repeated callbacks (including those after finish).
     const rejectedInputs = new Set(
-      witnessed ? (executionResult.rejections ?? []).map(({ event }) => event) : [],
+      witnessed
+        ? (executionResult.rejections ?? []).map(({ event }) => event)
+        : [],
     );
     const replayEntries = witnessed
       ? witnessed.events.filter(({ input }) => !rejectedInputs.has(input))
@@ -694,7 +696,8 @@ export function verifyConfirmationStopPoint({
     (event) => event.type === "confirmation_decided" && event.decision === mode,
   );
   const presentedEvent = timeline.acceptedEvents?.findLast(
-    (event) => event.type === "proposal_presented" &&
+    (event) =>
+      event.type === "proposal_presented" &&
       event.proposalIdHash === activeProposal?.proposalIdHash &&
       event.proposalVersion === activeProposal?.lastVersion,
   );
