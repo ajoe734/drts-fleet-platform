@@ -96,3 +96,17 @@ git diff --check 2ef6630d6036fcf5d6318ef57a92b0bcb43c2b2d
 | 離線回歸與接回             | 上述命令，單測 12 過，四套合計 80 過、0 敗、0 略過、0 取消。見 `e4be2c658/regression.tap`                                                                                                       | 測試、語法、ESLint、Prettier 及差異檢查均退出 0                                       | Gemini 同 SHA 獨審、必要 CI 及 dev 合併待流程收錄 |
 
 `offlinePassed` 只涵蓋離線計畫。缺少模組不會轉成略過或補算完整覆蓋。本卡未接工作流、未啟動服務、未跑 hosted 或外部驗收。合併後由原卡接回 COMPOSE 與 SCENARIO，另完成正式驗收。這些單元結果不計入 UI、真通話、86 案或 D2 通過數。
+
+### Gemini 退修紀錄（PR [#4098](https://github.com/ajoe734/drts-fleet-platform/pull/4098)）
+
+[Commit trailers](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50591100003/job/156105013776) 在舊候選 `54947c995103748c70a8a79a5f1a9f98eeaf28b4` 失敗。`tools/ci/git/check_commit_trailers.py` 的 `commits_in_range` 逐筆檢查非合併提交，`SUBJECT_RE` 拒絕末筆的 `test(...)` 標題。在原分支追加提交仍會檢查到這一筆。
+
+保留原分支及 PR，從同一父提交 `e4be2c658487043d5719f40061784323e9a0f251` 在 `codex/voice-e2e-ci-001-dev-4-trailer-repair` 重新提交文件。改用任務編號開頭的標題並保留三個 trailers。修正版 `4b34f9b049f40644f125abd9cb86c1e6a1c54f6f` 與舊候選的 Git tree 相同，後續只補本節紀錄。
+
+| 驗證項目   | 命令及結果                                                                                                                                                           | 證據                                                |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| 提交格式   | Python 3.12.3 執行 `timeout 15s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD`，舊候選退出 1，父提交 3 筆、修正版 4 筆均退出 0         | `old.log`、`repaired.log`                           |
+| 內容及回歸 | `git diff --exit-code 54947c995103 4b34f9b049f4` 退出 0。上列限時命令重跑收據 12/12、四套合計 80/80，0 敗、0 略過、0 取消。語法、ESLint、Prettier 及差異檢查均退出 0 | `4b34f9b049f4/{unit.tap,regression.tap,checks.log}` |
+| 倉庫檢查   | `timeout 30s node tools/ci/check-repo-classification.mjs` 及 `timeout 30s python3 tools/ci/check_spec_source_archive.py` 均退出 0                                    | `4b34f9b049f4/{classification.log,archive.log}`     |
+
+本輪證據相對於主工作區的 `.local/VOICE-E2E-CI-001-DEV-4/trailer-repair/`。含本節的交審版本另以 SHA 前 12 碼分目錄保存完整複驗結果。最終 SHA 及替代 PR 見 handoff，仍須由 Gemini 獨審並核對同版 CI 與 dev 合併結果。
