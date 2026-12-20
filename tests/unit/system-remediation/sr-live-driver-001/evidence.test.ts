@@ -8046,10 +8046,21 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
                   it("rejects conflicting camel/snake bindingEpoch on a single copy", () => {
                     expectRejected(
-                      setOffline({
-                        bindingEpoch: "TEST-EPOCH-A",
-                        binding_epoch: "TEST-EPOCH-B",
-                      }),
+                      historyCase(({ actionReceipt }) => {
+                        const out = envelope(
+                          {
+                            ...baseOffline,
+                            actionReceipt,
+                          },
+                          actionReceipt.requestId,
+                          actionReceipt.createdAt,
+                        );
+                        Object.assign(out.data as Record<string, unknown>, {
+                          bindingEpoch: "TEST-EPOCH-A",
+                          binding_epoch: "TEST-EPOCH-B",
+                        });
+                        return out;
+                      }, 2),
                       "OPS_RESOURCE_MISMATCH",
                     );
                   });

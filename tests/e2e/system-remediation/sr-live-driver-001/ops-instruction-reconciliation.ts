@@ -623,6 +623,31 @@ function checkPresenceResponse(
 
   // An independent read can describe a different binding or offline interval.
   if (!relatedWrite) return null;
+  const directWriteResource = container !== "readback" && !("data" in obj);
+  // setOffline writes one account and binding epoch and returns a single result.
+  // Compare only explicit binding fields across copies of this same write.
+  if (directWriteResource) {
+    const binding = (timeline.offlineBinding ??= new Map());
+    for (const key of [
+      "accountId",
+      "maskedAccountId",
+      "bindingEpoch",
+      "bindingState",
+    ] as const) {
+      for (const value of aliases(obj, key)) {
+        if (
+          typeof value !== "string" &&
+          !(key !== "bindingState" && value === null)
+        ) {
+          return "OPS_RESOURCE_MISMATCH";
+        }
+        if (binding.has(key) && binding.get(key) !== value) {
+          return "OPS_RESOURCE_MISMATCH";
+        }
+        binding.set(key, value);
+      }
+    }
+  }
   // buildAvailableActions for a bound offline presence can offer go_online
   // (possibly disabled) and unbind. Redaction may omit either or both.
   for (const actions of aliases(obj, "availableActions")) {
@@ -708,6 +733,12 @@ interface OpsTimeline {
   completedAt?: bigint;
   offlineAt?: bigint;
   offlineUpdatedAt?: bigint;
+  offlineLastOnlineAt?: bigint | null;
+  offlineBinding?: Map<
+    "accountId" | "maskedAccountId" | "bindingEpoch" | "bindingState",
+    string | null
+  >;
+  offlineGoOnlineEnabled?: boolean;
   lastIncompleteAt?: bigint;
 }
 
