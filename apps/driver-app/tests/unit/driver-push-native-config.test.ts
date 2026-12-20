@@ -466,8 +466,8 @@ describe("driver native push configuration", () => {
       androidConfigured: false,
       iosConfigured: false,
     });
-    expect(config.android?.googleServicesFile).toBeUndefined();
-    expect(config.ios?.googleServicesFile).toBeUndefined();
+    expect(config.android).not.toHaveProperty("googleServicesFile");
+    expect(config.ios).not.toHaveProperty("googleServicesFile");
     expect(config.plugins).toEqual(driverAppConfig().plugins);
     expect(config.ios?.entitlements?.["aps-environment"]).toBeUndefined();
     expect(config.ios?.infoPlist?.UIBackgroundModes).toEqual(["location"]);

@@ -116,9 +116,10 @@ function withDriverFirebaseApp(config: ExpoConfig): ExpoConfig {
 }
 
 // Expo accepts inline functions in dynamic configs and serializes them by name.
-type DriverPlugin = NonNullable<ExpoConfig["plugins"]>[number] | ConfigPlugin;
+type DriverPlugins = NonNullable<ExpoConfig["plugins"]>;
+type DriverPlugin = DriverPlugins[number] | ConfigPlugin;
 
-function driverPlugins(config: ExpoConfig): ExpoConfig["plugins"] {
+function driverPlugins(config: ExpoConfig): DriverPlugins {
   const existing: DriverPlugin[] = config.plugins ?? [];
   const plugins = existing.filter((plugin) => {
     if (typeof plugin === "function") return plugin !== withDriverFirebaseApp;
@@ -134,7 +135,7 @@ function driverPlugins(config: ExpoConfig): ExpoConfig["plugins"] {
   }
   // RNFirebase's messaging plugin only registers an Android manifest mod.
   if (config.android?.googleServicesFile) plugins.push(firebaseMessaging);
-  return plugins as ExpoConfig["plugins"];
+  return plugins as DriverPlugins;
 }
 
 export default function driverAppConfig(
@@ -178,14 +179,20 @@ export default function driverAppConfig(
 
   const android = { ...baseConfig.android };
   const ios = { ...baseConfig.ios };
-  android.googleServicesFile = configuredDriverGoogleServicesFile(
+  const androidFile = configuredDriverGoogleServicesFile(
     process.env.DRIVER_GOOGLE_SERVICES_ANDROID_FILE,
     (contents) => matchesAndroidApp(contents, android.package),
   );
-  ios.googleServicesFile = configuredDriverGoogleServicesFile(
+  const iosFile = configuredDriverGoogleServicesFile(
     process.env.DRIVER_GOOGLE_SERVICES_IOS_FILE,
     (contents) => matchesIosApp(contents, ios.bundleIdentifier),
   );
+  // Remove inherited paths when a previously configured file disappears.
+  if (androidFile) android.googleServicesFile = androidFile;
+  else delete android.googleServicesFile;
+  if (iosFile) ios.googleServicesFile = iosFile;
+  else delete ios.googleServicesFile;
+
   if (ios.googleServicesFile) {
     ios.entitlements = {
       "aps-environment": "development",
