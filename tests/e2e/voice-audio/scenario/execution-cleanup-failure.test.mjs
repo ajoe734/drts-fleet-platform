@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import { executeCase } from "./execution.mjs";
 import {
@@ -41,6 +42,7 @@ function driver({ run = executeCase, failures = {}, onSend } = {}) {
   const alarms = [];
   let observer;
   let live;
+  let playbackReads = 0;
   let removes = 0;
   let unsubscribes = 0;
   const { signal } = controller;
@@ -76,7 +78,10 @@ function driver({ run = executeCase, failures = {}, onSend } = {}) {
           if (failures.unsubscribe) throw failures.unsubscribe;
         };
       },
-      currentPlayback: () => live,
+      currentPlayback() {
+        playbackReads++;
+        return live;
+      },
     },
     send(command) {
       sent.push(command);
@@ -116,18 +121,24 @@ function driver({ run = executeCase, failures = {}, onSend } = {}) {
       return unsubscribes;
     },
     assertStopped(commands = 1) {
+      if (!failures.remove)
+        assert.deepEqual(getEventListeners(signal, "abort"), []);
       audio("utt_c10_02", "late-clarification");
       event("sip_bye");
       observer.end();
       observer.error();
       controller.abort();
       for (const alarm of alarms) alarm.wake();
+      assert.equal(playbackReads, commands);
       assert.equal(sent.length, commands);
-      assert.equal(removes, 1);
-      assert.equal(unsubscribes, 1);
+      // Two event waits precede the media waits for these commands.
       assert.deepEqual(
-        alarms.map((alarm) => alarm.attempts),
-        Array(commands + 2).fill(1),
+        {
+          removes,
+          disarms: alarms.map((alarm) => alarm.attempts),
+          unsubscribes,
+        },
+        { removes: 1, disarms: Array(commands + 2).fill(1), unsubscribes: 1 },
       );
     },
   };
@@ -195,6 +206,34 @@ test("C10 a failed disarm during advance is not retried in finally", async () =>
   const d = driver({ failures: { disarm } });
   await assert.rejects(d.done, (error) => error === disarm);
   d.assertStopped();
+});
+
+test("C10 subscribe failure keeps its identity when the initial alarm fails to disarm", async () => {
+  const failure = new Error("subscribe failed");
+  const { signal } = new AbortController();
+  let attempts = 0;
+  const done = executeCase({
+    caseId,
+    playbackIndex,
+    callIdHash,
+    signal,
+    timeoutMs: 2000,
+    clock: {
+      now: () => 0,
+      at: () => () => {
+        attempts++;
+        throw new Error("disarm failed");
+      },
+    },
+    source: {
+      subscribe() {
+        throw failure;
+      },
+    },
+  });
+  await assert.rejects(done, (error) => error === failure);
+  assert.equal(attempts, 1);
+  assert.deepEqual(getEventListeners(signal, "abort"), []);
 });
 
 for (const run of [executeCase, executeAndVerifyCase]) {
