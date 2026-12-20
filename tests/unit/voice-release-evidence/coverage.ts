@@ -94,12 +94,8 @@ export type Freeze = Versions & {
   manifest_ref: string;
 };
 
-type Deployment = Partial<
-  Pick<
-    Freeze,
-    "pr_candidate_sha" | "merge_sha" | "manifest_ref" | "product_sha256"
-  >
-> & {
+type Deployment = Partial<Freeze> & {
+  candidate_sha?: string;
   run_id: string;
   deployed_sha: string;
   deployed_product_sha256: string;
@@ -903,8 +899,15 @@ function checkDeployment(
     !deploymentMatchesFreeze(readback, frozen) ||
     readback.candidate_sha !== frozen.merge_sha ||
     readback.deployed_sha !== deployment.deployed_sha ||
+    (deployment.candidate_sha !== undefined &&
+      deployment.candidate_sha !== readback.candidate_sha) ||
+    (deployment.product_ref !== undefined &&
+      deployment.product_ref !== readback.product_ref) ||
     versionKeys.some(
-      (key) => key !== "product_sha256" && readback[key] !== frozen[key],
+      (key) =>
+        key !== "product_sha256" &&
+        (readback[key] !== frozen[key] ||
+          (deployment[key] !== undefined && deployment[key] !== readback[key])),
     )
   )
     return false;
