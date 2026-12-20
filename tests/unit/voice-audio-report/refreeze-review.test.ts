@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
 import type { Freeze } from "../voice-release-evidence/coverage";
+import { runCoverage } from "../voice-release-evidence/run-coverage";
 import { runRefreezeReview } from "./refreeze-review";
 import { afterEach, expect, it } from "vitest";
 
@@ -88,7 +89,11 @@ function directory() {
   return path;
 }
 
-function release(merge_sha: string, ledgerSha = merge_sha) {
+function release(
+  merge_sha: string,
+  ledgerSha = merge_sha,
+  audioAttempts: unknown[] = [],
+) {
   const frozen: Freeze = {
     merge_sha,
     pr_candidate_sha: other,
@@ -108,7 +113,14 @@ function release(merge_sha: string, ledgerSha = merge_sha) {
   const dir = directory();
   writeFileSync(
     join(dir, "index.json"),
-    JSON.stringify({ version: 1, ledger, frozen, receipts: [], artifacts: [] }),
+    JSON.stringify({
+      version: 1,
+      ledger,
+      frozen,
+      receipts: [],
+      artifacts: [],
+      audioAttempts,
+    }),
   );
   return dir;
 }
@@ -575,6 +587,78 @@ async function check(audio: string, freeze: string | null, exit = 1) {
   expect(finding.versionStatus).toBe(exit === 0 ? "aligned" : "unknown");
   return { review: refreezeReview, report, finding };
 }
+
+function attemptsFrom(dir: string): unknown[] {
+  return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
+    .audioAttempts;
+}
+
+it.each(["lost failure", "changed profile"])(
+  "diagnoses fixed-freeze release drift: %s",
+  async (change) => {
+    const lost = change === "lost failure";
+    const audio = snapshot(lost ? { baseline: current } : {});
+    const attempts = attemptsFrom(audio);
+    const changed = lost
+      ? attempts.slice(1)
+      : attemptsFrom(snapshot({ secondProfile: "private-alternate" }));
+    const before = release(current, current, attempts);
+    const after = release(current, current, changed);
+    const caseId = lost ? "VA-L03" : "VA-B04";
+    const read = (dir: string) => {
+      const result = runCoverage([dir]);
+      expect(result.status).toBe(1);
+      expect(result.stdout).not.toContain("private-alternate");
+      const output = JSON.parse(result.stdout);
+      expect(output.audioRejected).toEqual([]);
+      expect(output.merge_sha).toBe(current);
+      return output.cases
+        .find((c: { case_id: string }) => c.case_id === caseId)
+        .items.find(
+          (i: { level: string }) =>
+            i.level === "D2_formal_composition_live_provider",
+        );
+    };
+    expect(read(before).audioStatuses).toEqual(
+      lost ? ["failed", "passed"] : ["passed"],
+    );
+    expect(read(after).audioStatuses).toEqual(["passed"]);
+    const originalReview = await check(audio, before, lost ? 1 : 0);
+    const drift = await check(audio, after, lost ? 1 : 0);
+    expect(drift.report).toEqual(originalReview.report);
+    expect(drift.finding).toEqual(originalReview.finding);
+    const consistency = drift.review.scopeConsistency;
+    expect(consistency).toBeDefined();
+    expect(consistency.cases).toHaveLength(86);
+    expect(JSON.stringify(consistency)).not.toContain("private-alternate");
+    const row = consistency.cases.find(
+      (c: { caseId: string }) => c.caseId === caseId,
+    );
+    if (lost) {
+      expect(row.groups).toMatchObject([
+        {
+          audio: {
+            attemptCount: 2,
+            formalStatuses: ["failed", "passed"],
+            latestFormalStatus: "passed",
+          },
+          release: {
+            attemptCount: 1,
+            formalStatuses: ["passed"],
+            latestFormalStatus: "passed",
+          },
+          gaps: expect.arrayContaining(["attempt_count_mismatch"]),
+        },
+      ]);
+      expect(row.status).toBe("mismatch");
+    } else {
+      expect(row.status).toBe("unknown");
+      expect(row.groups.map((group: { gaps: string[] }) => group.gaps)).toEqual(
+        [["missing_release_scope"], ["missing_audio_scope"]],
+      );
+    }
+  },
+);
 
 it("keeps the exact two-case retest when only the release SHA changes", async () => {
   const audio = snapshot();
