@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isUint8Array } from "node:util/types";
 import {
   decodeWavPcm16,
   encodeWavPcm16,
@@ -104,9 +105,14 @@ function checkedArrivalTicks(arrivalMs, previousMs, sampleRateHz) {
 // classification for one single-SSRC, single-direction packet array.
 function prepareTrack(packets, profile) {
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_track");
+  requireValue(
+    profile.samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket,
+    "invalid_payload_sample_count",
+  );
 
   const ssrcSet = new Set();
   const arrivalTicks = [];
+  const payloads = [];
   let previousMs = null;
   for (const packet of packets) {
     const arrivalMs = packet?.arrivalMs;
@@ -120,11 +126,16 @@ function prepareTrack(packets, profile) {
       packet.payloadType === profile.payloadType,
       "unexpected_payload_type",
     );
-    const length = packet.payload?.length ?? packet.payload?.byteLength;
+    // Keep the checked byte view for reconstruction, including Buffer slices.
+    const payload = packet.payload;
+    requireValue(isUint8Array(payload), "invalid_payload_bytes");
+    // Read the native view size even if the instance shadows byteLength.
     requireValue(
-      length === profile.samplesPerPacket,
+      Reflect.get(Uint8Array.prototype, "byteLength", payload) ===
+        profile.samplesPerPacket,
       "invalid_payload_sample_count",
     );
+    payloads.push(payload);
     requireValue(
       isUintInRange(packet.timestamp, 0xffffffff),
       "invalid_timestamp",
@@ -166,6 +177,7 @@ function prepareTrack(packets, profile) {
   return {
     ssrc: [...ssrcSet][0],
     arrivalTicks,
+    payloads,
     unwrappedSeq,
     unwrappedTimestamps,
     firstArrivalIndexBySeq,
@@ -247,11 +259,7 @@ export function reconstructTrackPcm(packets, options = {}) {
   let receivedFrameCount = 0;
   for (const [seq, arrivalIndex] of prepared.firstArrivalIndexBySeq) {
     const frameOffset = (seq - minSequence) * frameBytes;
-    const payload = packets[arrivalIndex].payload;
-    ulawBytes.set(
-      payload instanceof Uint8Array ? payload : Uint8Array.from(payload),
-      frameOffset,
-    );
+    ulawBytes.set(prepared.payloads[arrivalIndex], frameOffset);
     receivedFrameCount += 1;
   }
 
@@ -335,7 +343,8 @@ export function isMulawClipByte(byte) {
  * two-way PCMU call. Each record in `packets` carries an explicit
  * `direction` label (default roles: "caller" and "callee"), `ssrc`,
  * `payloadType`, `sequenceNumber`, `timestamp`, `arrivalMs` and `payload`
- * (a 160-byte mu-law frame). No socket, UA or codec state is created here --
+ * (a 160-byte Uint8Array or Buffer, even on duplicates).
+ * No socket, UA or codec state is created here --
  * this operates purely on the packet array already captured elsewhere.
  */
 export function analyzeBidirectionalCall(packets, options = {}) {
