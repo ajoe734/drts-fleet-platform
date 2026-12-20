@@ -53,3 +53,24 @@ timeout 20s pnpm exec prettier --check "$ci"
 | 接回與同版獨審                                                     | 此基線沒有既有 ci/discovery 入口。僅新增本模組、測試與說明，未改共用 CI                                                                                                          | 候選 SHA、PR 與重驗結果見原任務 handoff                                                   | Claude 獨審、必要 CI 與 dev 合併由既有流程追蹤  |
 
 合併後由原卡 `VOICE-E2E-CI-001` 接回正式選案、預算、授權、隱私、清理與 workflow 提案。[COMPOSE](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) 保有唯一啟動及接線權。這裡不啟動測試、不登錄另一套案例，也不依賴尚未合併的 SCENARIO 介面。
+
+## VOICE-E2E-CI-001-DEV-9 選案修復
+
+`discoverOfflineFiles` 只接受 `tests/e2e/voice-audio/` 和 `tests/fixtures/voice-audio-e2e/` 下的 Git 相對路徑。`isSuitePath` 按 `/` 分段，排除空段、`.`、`..`、反斜線和控制字元，保留目錄內的點與原始 Unicode 拼寫。只用最後一段比對上列三種測試檔名，星號部分至少一字元。不得先正規化路徑或由執行結果推算追蹤清單。
+
+基準為 fetch 後的 `origin/dev` `0fe08f8d163cbd29e35088bdf921edfbff545d9e`，程式及測試版為 `836405cbfbf1d7a150e8b14f6dbbd0c7032f7b4b`。以下命令從 repo 根目錄執行。機器證據位於本次工作樹的 `.local/VOICE-E2E-CI-001-DEV-9/`，各版結果存於短 SHA 目錄。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+timeout 20s node --test "$ci/discovery.test.mjs" "$ci/discovery-paths.test.mjs" "$ci/offline-receipt.test.mjs"
+timeout 90s node --test "$ci"/*.test.mjs
+```
+
+| 驗收項           | 來源與結果                                                                                                                                                                                                                                                                               | 驗證及限制                                                                                                                                                          |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 漏選導致錯誤通過 | 在第一個根目錄提供 `ci/a.test.mjs`、`ci.v2/b.test.ts`、`ci/語音.test.mjs`、`ci/test_語音.py`，每個選中檔案預收一案。舊版只選中第一檔，只報第一案時 `verifyOfflineReport` 與 `verifyOfflineReceipt` 都判通過。修正後應跑 4、實跑 1，兩者均拒絕，列出其餘 3 檔和 3 案，收據 `notFound=3`。 | 同一 `timeout 15s node "$ev/probe.mjs"`（`ev` 為上述證據目錄）兩次退出 0，見 `baseline.json`、`836405cbf/probe.json`。舊版跑新增路徑測試退出 1，見 `baseline.tap`。 |
+| 正逆序與身分     | [discovery-paths.test.mjs](discovery-paths.test.mjs) 在兩根目錄分別驗證相同排序與計畫摘要。完整報告及收據均 4/4，缺漏時保留原生 Vitest `testId`。只預收第一案時 `buildOfflinePlan` 拋出 `file_set_mismatch`。                                                                            | 模擬追蹤路徑、收集輸入與報告列，實際計算收據位元組摘要、重建計畫與核對逐案結果。                                                                                    |
+| 排除與拒絕       | 同名 wrapper 只計同目錄原檔。重複來源、重複 wrapper、缺原檔均拋錯。hosted、其他根目錄與非法分段不入選。[discovery.test.mjs](discovery.test.mjs) 驗證即使補齊對應案例也無法夾帶入計畫。                                                                                                   | Node 22.23.2，上列兩組回歸分別 34/34、131/131，均退出 0，失敗、取消、略過、todo 各 0。見 `836405cbf/{scoped.tap,ci.tap,verification.log}`。                         |
+| Git 檔案分母     | 依接線命令讀取 148 個追蹤檔，核對索引與該 SHA 清單一致。獨立用 `git ls-files -z` 的 `:(glob)<root>/**/<檔名模式>` 取得 57 檔，扣除 `config.node.test.ts`、`no-return-evidence.node.test.ts`、`fixture.hosted.test.ts`。正逆序逐檔一致，共 54 檔（Node 46、Vitest 7、Python 1）。         | `timeout 15s node "$ev/tracked.mjs"` 退出 0，見 `836405cbf/tracked.json`。54 是選案檔數，本輪只實跑上列離線回歸。                                                   |
+
+最終候選及重跑證據見本卡 handoff。由 Codex2 獨審同一 SHA，必要 CI 通過並合併 dev 後，母卡 `VOICE-E2E-CI-001` 從上方 COMPOSE 接線與[收據核對](offline-receipt.md)接回完整選案。本輪未修改 workflow、啟動服務或執行外部驗收。
