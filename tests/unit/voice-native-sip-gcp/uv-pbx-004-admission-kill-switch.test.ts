@@ -518,7 +518,11 @@ describe("UV-PBX-004 shared admission stop", () => {
       .mockImplementation(() => true);
     const h = harness();
     const replica = h.createReplica();
-    await replica.service.admitCall(identity, call("sensitive-call-id"));
+    const assertedCallerPhone = "+12025550123";
+    const admitted = await replica.service.admitCall(identity, {
+      ...call("sensitive-call-id"),
+      assertedCallerPhone,
+    });
     replica.policy.activateKillSwitch({
       scope: "line",
       scopeId: "sensitive-line-id",
@@ -527,6 +531,8 @@ describe("UV-PBX-004 shared admission stop", () => {
     });
     replica.policy.deactivateKillSwitch("line", "sensitive-line-id");
     const logs = JSON.stringify([log.mock.calls, warn.mock.calls]);
+    expect(logs.includes(assertedCallerPhone)).toBe(false);
+    expect(JSON.stringify(admitted).includes(assertedCallerPhone)).toBe(false);
     expect(logs).not.toMatch(/sensitive-|fixture-did|fixture-provider/);
   });
 

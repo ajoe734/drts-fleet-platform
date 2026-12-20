@@ -1,0 +1,255 @@
+# Frozen scope vs. actually acquired resource, before COMPOSE starts a call
+
+`VOICE-E2E-COMPOSE-001-DEV-3` and `VOICE-E2E-COMPOSE-001-DEV-4` under `VOICE-E2E-COMPOSE-001`
+([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
+§§2 and 3.2). The original card owns the single `run.mjs` entry point and hosted
+acceptance. Before starting a call, COMPOSE must check acquired resources
+against the controller's approved `run.scope`. Any drift stops the run and
+triggers cleanup.
+
+The pin module never starts Asterisk, a provider session, PostgreSQL, Docker or a
+browser, never resolves a real digest or image itself, and never defines a
+second scope/resource registry, smoke selection or entry point. It never
+changes [`smoke-plan.mjs`](./smoke-plan.mjs), [`lifecycle.mjs`](./lifecycle.mjs),
+[`evidence/format.mjs`](../evidence/format.mjs),
+[`evidence/validate.mjs`](../evidence/validate.mjs), the original card or its
+candidate.
+
+## Scope: comparing frozen vs. observed, not defining either
+
+[`lifecycle.mjs`](./lifecycle.mjs) already bounds, orders and cleans up an
+arbitrary set of `{ id, acquire, release, timeoutMs }` stages; it has no
+opinion on what a stage's `acquire` should actually check before returning a
+resource. [`../evidence/format.mjs`](../evidence/format.mjs)'s `scopeShape`
+already defines exactly what a frozen `run.scope` looks like (candidate SHA,
+API/Worker image digests, PBX package digest and module manifest, DB schema
+version and migration SHA-256, fixture/data/config/corpus/prompt/tool-schema
+SHA-256, provider/model/region/protocol, audio profile, run namespace hash,
+...); nothing in this repository compares that frozen scope to what a run
+actually acquired. That comparison is this module's only job:
+
+- `compareResourcePins(approvedScope, observedResources)` is the pure,
+  synchronous comparison. `approvedScope` is the real `run.scope` (already
+  `scopeShape`-valid); `observedResources` is whatever the original card's
+  own resource acquisition independently read back for this run — never a
+  copy of `approvedScope`.
+- `createPinnedResourceStage(...)` wraps one resource's own
+  `acquire`/`release` pair with that comparison so it plugs directly into
+  `runLifecycle`'s existing stage contract, with no change to `lifecycle.mjs`
+  itself.
+
+Reused, not rebuilt: `RESOURCE_PIN_FIELDS`' scalar fields are validated with
+`format.mjs`'s own exported `commitSha`/`hash`/`slug` validators;
+`pbxModuleManifest` is compared via `format.mjs`'s own `controlledArtifact`;
+`audioProfile` is compared structurally via the same `manifestSha256` digest
+the rest of this suite already uses for every other canonical digest. The
+only new literal is a one-line `sha256:<64 hex>` image-digest pattern, kept
+local because `format.mjs` keeps that same pattern private to `scopeShape` —
+`tools/voice-d2-live-provider/cli.mjs` already duplicates the identical
+literal for the same reason, so this is precedented, not a rebuilt schema.
+
+## The comparison contract
+
+```js
+import { compareResourcePins } from "./resource-pins.mjs";
+
+const verdict = compareResourcePins(approvedScope, observedResources);
+// { consistent: boolean, reason: string | null, fields: Record<string, { status }> | null }
+```
+
+- **No actual observation at all** — `observedResources` is not a plain
+  object (acquisition never produced a reading) — is reported as the
+  top-level `reason: "no_observation"` with `fields: null`. This is distinct
+  from any individual field being `missing`: it means the caller never even
+  tried, or never got anything back.
+- **Per field**, once an observation object exists, each compared field gets
+  its own `{ status }`:
+  - `"match"` — present, well-formed, and equal to the frozen value.
+  - `"mismatch"` — present and well-formed, but not equal to the frozen
+    value. This is both "wrong version" (e.g. a different `schemaVersion`)
+    and "hash mismatch" (e.g. a different `apiImageDigest`); both are just an
+    unequal frozen-vs-observed pair, so there is one status for both.
+  - `"missing"` — absent, or present but not even a plausible reading for
+    that field's own format (e.g. a `migrationSha256` that is not a 64-hex
+    digest at all). A malformed observation is never read as a coincidental
+    match, and it is never filled in from `approvedScope`.
+  - `"cross_run"` — **only** for `runNamespaceHash`: the observed resource
+    was read back from a different execution's namespace. Reusing the same
+    "belongs to a different execution (`runNamespaceHash` mismatch)" signal
+    [`asterisk/readiness.mjs`](../asterisk/readiness.mjs) already checks for
+    build/pre-start/in-call/post-hangup evidence.
+- `result.reason` is fixed at the **first** non-`"match"` field, in a stable
+  field order (`runNamespaceHash`, then `RESOURCE_PIN_FIELDS` in the order
+  below, then `pbxModuleManifest`, then `audioProfile`), formatted
+  `"<field>_<status>"`. It is never replaced once set, and `result.fields`
+  still records every field's own status so a caller can see every drift,
+  not only the first.
+
+`RESOURCE_PIN_FIELDS` is exactly the brief's enumerated set of 16 scalar
+resource-identity fields: `candidateSha`, `apiImageDigest`,
+`workerImageDigest`, `pbxPackageDigest`, `schemaVersion`, `migrationSha256`,
+`fixtureSha256`, `dataSha256`, `configSha256`, `corpusSha256`,
+`promptSha256`, `toolSchemaSha256`, `provider`, `model`, `region`,
+`protocol`. `pbxModuleManifest`, `audioProfile` and `runNamespaceHash` are
+compared alongside them but are not in that list because each needs its own
+comparison shape (a controlled-artifact reference, a nested literal object,
+and the cross-run signal, respectively). Budget and authorization fields
+(`costCeilingUsdMicros`, `executionAuthorization`, `budgetReservation`,
+`pricingSha256`, ...) are deliberately **not** compared here — that judgment
+already belongs to [`provider/preflight.mjs`](../provider/preflight.mjs) and
+[`ci/hosted-plan.mjs`](../ci/hosted-plan.mjs), and this module adds no second
+copy of it.
+
+## Wiring one resource into `runLifecycle`
+
+```js
+import { createPinnedResourceStage } from "./resource-pins.mjs";
+import { runLifecycle } from "./lifecycle.mjs";
+
+const stage = createPinnedResourceStage({
+  id: "api_db",
+  timeoutMs: 30_000,
+  approvedScope: run.scope,
+  acquireResource,
+  releaseResource,
+  observeResources,
+});
+
+const result = await runLifecycle({
+  runId,
+  stages: [stage, ...laterStages],
+  scheduler,
+  overallTimeoutMs,
+});
+```
+
+`createPinnedResourceStage` fixes the baseline **when the stage is built**.
+It validates the supplied scope with `scopeShape`, deep-copies the entire
+scope with `structuredClone`, then validates the private snapshot with the
+same schema. This preserves the plain-object check and catches required
+fields lost during copying. The constructor neither modifies nor freezes
+the caller's objects. Callbacks have no access to the snapshot.
+
+Every `acquire` passes that snapshot and the independent observation to
+`compareResourcePins`. Editing the original `configSha256`, a nested
+`pbxModuleManifest` or another scope field after construction has no effect,
+including while `acquireResource` or `observeResources` is pending. Build
+a new stage for a newly approved scope. Calling `compareResourcePins`
+directly still compares its two arguments synchronously.
+
+`createPinnedResourceStage` never defines what a database or PBX channel is;
+`acquireResource`/`releaseResource` stay the original card's own stage
+functions (e.g. `api-db/postgres-run.ts`'s `withVoiceAudioDatabase`-style
+acquire/release, the Asterisk ARI channel/bridge/ExternalMedia lifecycle, the
+provider session). `observeResources` is the original card's own independent
+readback of what was actually acquired — never a copy of `approvedScope`,
+or the comparison would always trivially pass.
+
+What happens on drift, entirely via `lifecycle.mjs`'s own existing contract:
+
+1. The wrapped `acquire` calls the real `acquireResource`, then
+   `observeResources`, then `compareResourcePins`.
+2. If `observeResources` itself throws, or the comparison is not
+   `consistent`, the just-acquired resource is released **once**, right
+   there (`releaseResource(resource, { lateArrival: false })`), and
+   `acquire` rejects with a `ResourcePinDriftError` carrying `stageId`,
+   `reason` and the full per-field `fields` record (or `null` for
+   `no_observation`).
+3. `runLifecycle` sees an ordinary `acquire` rejection: this stage is
+   reported `failed`, every later stage is reported `skipped` and its own
+   `acquire` is **never called** ("subsequent call stages execute zero
+   times"), and every earlier stage's already-acquired resource is released
+   through `runLifecycle`'s own reverse-order cleanup — exactly once, since
+   the drifted stage was never pushed onto the acquired stack.
+4. On a normal run where every stage's observation matches, `runLifecycle`
+   reports `status: "ready"` and `result.dispose()` releases every resource
+   exactly once, in reverse order, idempotently on a repeated call — all
+   unchanged `lifecycle.mjs` behavior this module only rides on top of.
+
+## Stage snapshot verification (VOICE-E2E-COMPOSE-001-DEV-4)
+
+The starting `origin/dev` was `2ef6630d6036fcf5d6318ef57a92b0bcb43c2b2d`,
+including #4050 (`1003a47942f68f24ce071f11ac8221c68e8926e9`). The fix and
+[regression tests](./resource-pin-snapshot.test.mjs) are in
+`3c78148c45e2c4879611f52448bb8dad7cb7bdfc`. The tests simulate acquisition,
+observation and release. They invoke the real stage, comparison and
+`runLifecycle` with its manual scheduler. Separate fixture instances supply
+the valid scope and readback. Promises hold each asynchronous step open
+until the test edits the original manifest in place, including its URI.
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test "$d/resource-pin-snapshot.test.mjs"
+timeout 30s node --test "$d/resource-pin-snapshot.test.mjs" "$d/resource-pins.test.mjs" "$d/lifecycle.test.mjs"
+```
+
+With Node v22.23.2 the first command against the starting implementation
+with the new test file ran 5 cases, all failed (exit 1). After the fix
+all 5 passed (exit 0). The second command passed all 36 cases (5 snapshot,
+13 pin, 18 lifecycle, exit 0). Both versions had zero skips and cancellations.
+TAP results are under `.local/voice-e2e-compose-001-dev-4/` in the supervisor
+workspace (`2ef6630d6-regression.tap`, `snapshot-fixed.tap`, `3c78148c4-compose.tap`).
+
+| Trigger                                                                           | Original behavior                               | Verified behavior                                                                                                                          |
+| --------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Constructor input with a custom prototype or a non-enumerable required pin        | Rejected the prototype, accepted the hidden pin | `scopeShape` rejects the former before copying and the incomplete snapshot before acquisition                                              |
+| Caller changes `configSha256` to match a drifted observation                      | `acquire` succeeded                             | `ResourcePinDriftError` reports `configSha256_mismatch` and the resource is released once                                                  |
+| Caller changes the manifest during acquisition or observation                     | Both runs reached `ready`                       | Both fail with `pbxModuleManifest_mismatch`. Release order is pinned, second, first, once each. The call stage is skipped with zero starts |
+| Original readback after caller edits to config, manifest, audio and authorization | Run failed                                      | Run reaches `ready`. Two disposals release once. Caller edits and readback remain intact                                                   |
+
+Codex review and CI must cover the same handoff SHA before merge to `dev`.
+After confirmed merge, `VOICE-E2E-COMPOSE-001` can pass these stages from
+the planned `run.mjs` entry point to [`runLifecycle`](./lifecycle.mjs)
+before starting a call. That card retains dedicated CI wiring,
+smoke and version checks, and authorized hosted testing of SIP/WAV, Asterisk,
+Worker, provider, API, database, dispatch and return audio on the same build.
+These offline checks exercise no live infrastructure.
+
+## Earlier offline verification (VOICE-E2E-COMPOSE-001-DEV-3, #4050)
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test "$d/resource-pins.test.mjs"
+timeout 90s node --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+timeout 15s node --check "$d/resource-pins.mjs"
+timeout 15s node --check "$d/resource-pins.test.mjs"
+timeout 30s node_modules/.bin/prettier --check "$d"
+timeout 60s node_modules/.bin/eslint "$d" --max-warnings=0
+git diff --check origin/dev...HEAD
+```
+
+13 `node --test` cases in `resource-pins.test.mjs` cover: `RESOURCE_PIN_FIELDS`
+matching the brief's enumerated set exactly; `compareResourcePins` rejecting
+an `approvedScope` that is not itself `scopeShape`-valid; every
+non-plain-object input being `no_observation` with `fields: null`; a fully
+matching observation being fully `consistent`; a per-field, single-variable
+loop over all 16 `RESOURCE_PIN_FIELDS` proving each field's mismatch and
+missing/malformed-observation counterexamples reject independently while
+every other field stays `"match"`; `runNamespaceHash` drift reported as
+`cross_run` (and its own missing-observation case staying `missing`, never
+`cross_run`); `pbxModuleManifest` drift and a malformed controlled-artifact
+observation; `audioProfile` drift and a missing observation;
+`createPinnedResourceStage`'s own construction-time input validation; the
+normal path through a real `runLifecycle` call reaching `ready` with an
+idempotent, reverse-order `dispose()`; the minimal counterexample from this
+card's brief (a legitimate frozen scope and checkout, with only an already-
+acquired Worker image digest swapped for a different one) showing the
+drifted stage self-releases once, the next stage never starts, and
+`runLifecycle`'s own cleanup reclaims the earlier stage once more, in
+reverse order; and `observeResources` itself throwing being treated as
+`no_observation`, not a false pass, while the acquired resource is still
+released. Running `resource-pins.test.mjs` together with the full
+`tests/e2e/voice-audio/*/*.test.mjs` and `tests/fixtures/voice-audio-e2e/*.test.mjs`
+suites (517 cases total) confirms no interference with `lifecycle.test.mjs`,
+`smoke-plan.test.mjs` or any other existing suite. Prettier and ESLint
+(`--max-warnings=0`) both ran directly in this worktree and passed, with no
+dependency-link workaround needed.
+
+| Acceptance                                                                                                                                                                                            | Implementation                                                                                                                                                                                                                                                                                                                                                                                                                                | Pending evidence                                                                  |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Reuse existing `scopeShape`/`manifestSha256` and the existing provider-check contract's shape; keep frozen and observed values separate                                                               | `compareResourcePins` validates `approvedScope` via the real `scopeShape`; `observedResources` is a distinct argument never merged into it; `audioProfile` reuses `manifestSha256`; per-field `{ status }` results mirror `../provider/worker-profile.ts`'s own match/mismatch contract shape (not imported here, since this module stays plain `.mjs` like every sibling in `compose/`/`evidence/`, while `worker-profile.ts` is TypeScript) | —                                                                                 |
+| Item-by-item check of candidate SHA, API/Worker image, PBX package/module manifest, schema/migration, fixture, data, config, corpus, prompt, tool-schema, provider and audio profile                  | `RESOURCE_PIN_FIELDS` (16 fields) plus `pbxModuleManifest` and `audioProfile`, each compared independently                                                                                                                                                                                                                                                                                                                                    | —                                                                                 |
+| Reject on missing value, wrong version, cross-run resource, hash mismatch, or no actual observation; never fill observation from the expected value                                                   | `"missing"`/`"mismatch"`/`"cross_run"`/`"no_observation"` statuses above; no code path reads `approvedScope` into a missing `observedResources` field                                                                                                                                                                                                                                                                                         | —                                                                                 |
+| Offline-verify via the existing `runLifecycle` that post-drift stages execute zero times and already-acquired resources are cleaned up in reverse order; the normal path completes and cleans up once | `createPinnedResourceStage` plugs into the unmodified `runLifecycle`; see the drift and normal-path cases above                                                                                                                                                                                                                                                                                                                               | —                                                                                 |
+| Keep existing authorization/budget judgment; no new registry, formal entry point, workflow, or alternate evidence format                                                                              | Budget/authorization fields are out of scope on purpose (see above); only `resource-pins.mjs`/`resource-pins.test.mjs`/`README.md` added; no CLI, no workflow wiring                                                                                                                                                                                                                                                                          | —                                                                                 |
+| Time-bounded offline unit, format and static checks pass; merges after same-candidate independent review and CI                                                                                       | 13 cases above, all pure/offline; combined run with the full existing suite; `node --check`, Prettier and ESLint all passed in this worktree                                                                                                                                                                                                                                                                                                  | Claude's independent review, GitHub CI and dev merge on the handoff candidate SHA |

@@ -91,9 +91,15 @@ export function classifyVoiceApiEndpoint(method, pathname) {
       pathname,
     );
   if (snapMatch) {
+    // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](c):
+    // voice-api-client.ts's persistDialogueSnapshot is always POST (the
+    // pre-disconnect SAVE); getDialogueSnapshotRestoration is always GET
+    // (the post-disconnect/attach RESTORE read). Both hit the same path --
+    // only the method distinguishes a save from a restore.
     return {
       kind: "dialogue_snapshot",
       session_id: decodeURIComponent(snapMatch[1]),
+      http_method: normalizedMethod === "GET" ? "GET" : "POST",
     };
   }
   const handoffMatch =
@@ -129,6 +135,7 @@ export function projectToolExecutionRequest({
   let callIdHash;
   let providerTurnHash;
   let generation;
+  let proposalRefHash;
   try {
     const reqJson = JSON.parse(requestBodyText);
     const candidateName = reqJson?.toolCall?.name ?? reqJson?.name;
@@ -137,6 +144,25 @@ export function projectToolExecutionRequest({
       ALLOWED_TOOL_NAMES.has(candidateName)
     ) {
       toolName = candidateName;
+    }
+    // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a):
+    // present_confirmation/respond_to_confirmation/prepare_booking_change/
+    // prepare_booking_cancellation/get_operation_status's own args schema
+    // (packages/contracts/src/voice-agent-tools.ts) carries a stable
+    // proposal_ref/task_ref/operation_ref on the REQUEST, independent of
+    // providerCallId (which the real worker regenerates on every retry).
+    // A genuinely rejected PROPOSAL_EXPIRED response's own body carries NO
+    // receipt (voice-confirmation.service.ts returns `data: {}`), so this
+    // request-side ref is the only stable key that can correlate an
+    // expired-proposal rejection to its own LATER retry of the SAME
+    // proposal. Only hashed, never the raw opaque ref.
+    const toolArgs = reqJson?.toolCall?.args;
+    const rawProposalRef =
+      toolArgs && typeof toolArgs === "object"
+        ? (toolArgs.proposal_ref ?? toolArgs.task_ref ?? toolArgs.operation_ref)
+        : undefined;
+    if (typeof rawProposalRef === "string" && rawProposalRef.length > 0) {
+      proposalRefHash = hashOpaqueId(rawProposalRef);
     }
     const trusted = reqJson?.trustedContext;
     const rawCallId =
@@ -186,6 +212,7 @@ export function projectToolExecutionRequest({
     ...(callIdHash ? { call_id_sha256: callIdHash } : {}),
     ...(providerTurnHash ? { provider_turn_sha256: providerTurnHash } : {}),
     ...(generation !== undefined ? { generation } : {}),
+    ...(proposalRefHash ? { proposal_ref_sha256: proposalRefHash } : {}),
   };
 }
 
@@ -509,6 +536,9 @@ export function createApiObserverCore({
               elapsed_ms: elapsedMs,
               ...(classification.session_id
                 ? { session_sha256: hashOpaqueId(classification.session_id) }
+                : {}),
+              ...(classification.http_method
+                ? { http_method: classification.http_method }
                 : {}),
             };
 

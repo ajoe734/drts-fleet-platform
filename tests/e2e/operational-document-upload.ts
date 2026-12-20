@@ -3653,6 +3653,20 @@ export function valueAtPath(value: unknown, dotPath: string): unknown {
   }, value);
 }
 
+export function createOperationalTemplateVariables(
+  runId: string,
+  nowMs: number = Date.now(),
+): TemplateVariables {
+  const startMs = Math.ceil((nowMs + 24 * 60 * 60 * 1000) / 60_000) * 60_000;
+  return {
+    runId,
+    futureReservationWindowStart: new Date(startMs).toISOString(),
+    futureReservationWindowEnd: new Date(
+      startMs + 60 * 60 * 1000,
+    ).toISOString(),
+  };
+}
+
 export function variableValue(name: string, variables: TemplateVariables) {
   const value = variables[name];
   expect(value, `template variable ${name}`).not.toBeUndefined();

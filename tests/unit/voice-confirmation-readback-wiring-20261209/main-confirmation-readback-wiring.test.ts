@@ -179,7 +179,23 @@ function makeCapabilityEnvelope(token: string): VoiceCapabilityTokenEnvelope {
 
 function makeSpeechMuLawFrame(): Uint8Array {
   const frame = new Uint8Array(160);
-  frame.fill(0x1e);
+  for (let i = 0; i < frame.length; i++) frame[i] = i % 34 < 17 ? 0x1e : 0x9e;
+  return frame;
+}
+
+// R03 F02 fixture fix: the local VAD only records a fresh caller-utterance
+// ref on the false->true edge of `inSpeech`
+// (native-voice-route.ts `handleInboundAudio`). Two proposals back-to-back
+// in the same test, each contributing only one speech frame, left
+// `inSpeech` already `true` going into the second proposal's "caller says
+// OK" frame -- it landed on the steady-state branch instead of a new onset,
+// so no new ref was recorded for that confirmation. A silence frame (mu-law
+// 0xff, matching `MULAW_SILENCE_BYTE` in native-confirmation-wiring.ts)
+// between proposals drops `inSpeech` back to `false` first, so each
+// proposal's confirmation frame is again a genuine new-speech onset.
+function makeSilenceMuLawFrame(): Uint8Array {
+  const frame = new Uint8Array(160);
+  frame.fill(0xff);
   return frame;
 }
 
@@ -281,6 +297,7 @@ function createRealConfirmationApiClient(
     proposalId: string;
     confirmationPurpose: string;
     state: string;
+    evidence: Record<string, unknown>;
     armedAfterPlaybackSeq: number | null;
     playbackGeneration: number;
     decision: string | null;
@@ -320,6 +337,7 @@ function createRealConfirmationApiClient(
           proposalId: String(params[12]),
           confirmationPurpose: String(params[13]),
           state: "readback_playing",
+          evidence: JSON.parse(String(params[10])) as Record<string, unknown>,
           armedAfterPlaybackSeq: null,
           playbackGeneration: Number(params[14]),
           decision: null,
@@ -347,6 +365,9 @@ function createRealConfirmationApiClient(
         found.state = "awaiting_answer";
         found.armedAfterPlaybackSeq = seq;
         found.playbackGeneration = gen;
+        if (sql.includes("'armedAtInputEpoch'")) {
+          found.evidence.armedAtInputEpoch = sessionState.inputEpoch;
+        }
         return { rows: [{ confirmation_id: confId }], rowCount: 1 };
       }
       if (
@@ -559,12 +580,14 @@ function createRealConfirmationApiClient(
         payload: { playbackSequence: number; playbackGeneration: number },
       ) => {
         markReadbackCalls.push({ confirmationId, ...payload });
-        return controller.markConfirmationReadbackCompleted(
+        // VoiceApiClient.request unwraps the controller's success envelope.
+        const { data } = await controller.markConfirmationReadbackCompleted(
           sid,
           confirmationId,
           { authorization: `Bearer ${token}` },
           payload,
         );
+        return data;
       },
     ),
   } as unknown as VoiceApiClient;
@@ -618,6 +641,24 @@ function createFakeRealtimeTransport(): FakeRealtimeTransport {
       }
     },
   };
+}
+
+// The provider acknowledges the explicit input sent by the worker. An
+// automatic response from the continuous stream carries no such identifier.
+function confirmationMetadata(transport: FakeRealtimeTransport) {
+  const sent = [...transport.sentEvents]
+    .reverse()
+    .find(
+      (event) =>
+        event.type === "response.create" &&
+        (event.response as { input?: unknown[] })?.input?.length === 1,
+    );
+  const response = sent?.response as
+    | { metadata?: Record<string, string> }
+    | undefined;
+  if (!response?.metadata?.confirmation_request_id)
+    throw new Error("Missing confirmation input");
+  return response.metadata;
 }
 
 function createFakeGeminiTransport() {
@@ -761,7 +802,12 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
           const parsed = JSON.parse(data) as { type?: string };
           if (parsed.type === "response.create") {
             const respId = `resp_rb_${idx}`;
-            const muLawAudio = Buffer.alloc(320, 0x2a).toString("base64");
+            // Use a distinct waveform so the echo detector can compare it with caller audio.
+            const muLawAudio = Buffer.from(
+              Uint8Array.from({ length: 320 }, (_, i) =>
+                i % 20 < 10 ? 0x2a : 0xaa,
+              ),
+            ).toString("base64");
             queueMicrotask(() => {
               fake.emitServerEvent({
                 type: "response.created",
@@ -853,9 +899,19 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       chunk: makeSpeechMuLawFrame(),
     });
 
+    for (let frame = 0; frame < 15; ++frame) {
+      pbx.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: makeSilenceMuLawFrame(),
+      });
+    }
     callTransport.emitServerEvent({
       type: "response.created",
-      response: { id: "resp_call_2", status: "in_progress" },
+      response: {
+        id: "resp_call_2",
+        status: "in_progress",
+        metadata: confirmationMetadata(callTransport),
+      },
     });
     callTransport.emitServerEvent({
       type: "response.function_call_arguments.done",
@@ -870,7 +926,22 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     });
     callTransport.emitServerEvent({
       type: "response.done",
-      response: { id: "resp_call_2", status: "completed" },
+      response: {
+        id: "resp_call_2",
+        status: "completed",
+        output: [
+          {
+            type: "function_call",
+            name: "respond_to_confirmation",
+            id: "item_fc_2",
+            call_id: "call_confirm_1",
+            arguments: JSON.stringify({
+              proposal_ref: "prop_wire_1",
+              decision: "confirm",
+            }),
+          },
+        ],
+      },
     });
 
     await waitFor(() => {
@@ -1001,9 +1072,19 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
         chunk: makeSpeechMuLawFrame(),
       });
 
+      for (let frame = 0; frame < 15; ++frame) {
+        pbx.emit("audio.inbound", {
+          sessionId: SESSION_ID,
+          chunk: makeSilenceMuLawFrame(),
+        });
+      }
       callTransport.emitServerEvent({
         type: "response.created",
-        response: { id: `resp_c_${i}`, status: "in_progress" },
+        response: {
+          id: `resp_c_${i}`,
+          status: "in_progress",
+          metadata: confirmationMetadata(callTransport),
+        },
       });
       callTransport.emitServerEvent({
         type: "response.function_call_arguments.done",
@@ -1018,13 +1099,35 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
       });
       callTransport.emitServerEvent({
         type: "response.done",
-        response: { id: `resp_c_${i}`, status: "completed" },
+        response: {
+          id: `resp_c_${i}`,
+          status: "completed",
+          output: [
+            {
+              type: "function_call",
+              name: "respond_to_confirmation",
+              id: `item_c_${i}`,
+              call_id: confirmCallId,
+              arguments: JSON.stringify({
+                proposal_ref: prop.proposalRef,
+                decision: "confirm",
+              }),
+            },
+          ],
+        },
       });
 
       await waitFor(() => {
         const out = findOpenAiToolOutput(callTransport, confirmCallId);
         expect(out?.outcome).toBe("ok");
         expect(out?.data.status).toBe("accepted");
+      });
+
+      // End this proposal's "caller says OK" utterance before the next
+      // proposal's readback arms -- see `makeSilenceMuLawFrame` above.
+      pbx.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: makeSilenceMuLawFrame(),
       });
     }
 
@@ -1103,9 +1206,9 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     pbx.emit("call.media_attached", { sessionId: SESSION_ID });
 
     await waitFor(() => expect(geminiTransports.length).toBe(1));
-    const gemini = geminiTransports[0]!;
+    const primaryGemini = geminiTransports[0]!;
 
-    gemini.emitMessage({
+    primaryGemini.emitMessage({
       toolCall: {
         functionCalls: [
           {
@@ -1134,13 +1237,32 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     expect(pbx.boundaryAwaitCount).toBe(1);
 
     // Finish Gemini Live turn 1 cleanly before the caller's confirmation turn begins.
-    gemini.emitMessage({ serverContent: { turnComplete: true } });
+    primaryGemini.emitMessage({ serverContent: { turnComplete: true } });
 
     pbx.emit("audio.inbound", {
       sessionId: SESSION_ID,
       chunk: makeSpeechMuLawFrame(),
     });
 
+    for (let frame = 0; frame < 15; ++frame) {
+      pbx.emit("audio.inbound", {
+        sessionId: SESSION_ID,
+        chunk: makeSilenceMuLawFrame(),
+      });
+    }
+    // Reply only on the fresh connection after the worker has sent its
+    // single caller input and marked the end of that activity.
+    await waitFor(() => {
+      const sent = geminiTransports[1]?.sentMessages;
+      if (
+        !sent?.some(
+          (msg) =>
+            (msg.realtimeInput as { activityEnd?: unknown })?.activityEnd,
+        )
+      )
+        throw new Error("Waiting for isolated Gemini input");
+    });
+    const gemini = geminiTransports[1]!;
     gemini.emitMessage({
       toolCall: {
         functionCalls: [

@@ -69,6 +69,7 @@ import {
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import type { BootstrapRequestIdentity } from "../../common/auth";
 import { recordsToCsv, toCsv } from "../../common/csv";
 import {
   DOCUMENT_ARTIFACT_REBUILD_REGISTRY,
@@ -85,6 +86,14 @@ import {
 } from "../../common/evidence-governance";
 import { maskOpaqueToken } from "../../common/sensitive-data-policy";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import { OwnedMobilityService } from "../owned-mobility/owned-mobility.service";
+import { selectOpsRevenueRows } from "./ops-revenue-selection";
+import { checkOpsRevenueCurrencyIntegrity } from "./ops-revenue-currency";
+import {
+  describeOpsRevenueExport,
+  parseOpsRevenueExportQuery,
+  renderOpsRevenueCsv,
+} from "./ops-revenue-export";
 import type { DailyDispatchRecordQuery } from "../reporting/reporting.repository";
 import {
   ReportingFilingRepository,
@@ -403,12 +412,80 @@ export class ReportingFilingService
     @Optional()
     @Inject(DOCUMENT_ARTIFACT_REBUILD_REGISTRY)
     documentArtifactRebuildRegistry?: DocumentArtifactRebuildRegistry,
+    @Optional()
+    @Inject(OwnedMobilityService)
+    private readonly revenueSource?: Pick<
+      OwnedMobilityService,
+      "listOrdersForRead" | "listDriverTasksForRead"
+    >,
   ) {
     documentArtifactRebuildRegistry?.register(
       "multi-taxi-trip-records",
       (artifactId, expectedSha256) =>
         this.rebuildMultiTaxiTripExportArtifact(artifactId, expectedSha256),
     );
+  }
+
+  getOpsRevenueExportDescriptor(identity: BootstrapRequestIdentity | null) {
+    return describeOpsRevenueExport(identity);
+  }
+
+  async downloadOpsRevenueExport(
+    identity: BootstrapRequestIdentity | null,
+    query: Record<string, unknown>,
+    requestId?: string,
+  ): Promise<ReportArtifactResult> {
+    if (!identity || !describeOpsRevenueExport(identity).enabled) {
+      throw new ApiRequestError(
+        403,
+        "OPS_REVENUE_EXPORT_FORBIDDEN",
+        "The current account cannot export Ops revenue.",
+      );
+    }
+    const filters = parseOpsRevenueExportQuery(query);
+    if (!this.revenueSource) {
+      throw new ApiRequestError(
+        503,
+        "OPS_REVENUE_UNAVAILABLE",
+        "Revenue data unavailable.",
+      );
+    }
+    // Same unwindowed, committed reads as GET orders and GET driver/tasks for Ops.
+    const [orders, tasks] = await Promise.all([
+      this.revenueSource.listOrdersForRead(),
+      this.revenueSource.listDriverTasksForRead(),
+    ]);
+    const rows = selectOpsRevenueRows(orders, tasks, filters);
+    const integrity = checkOpsRevenueCurrencyIntegrity(rows);
+    const buffer = renderOpsRevenueCsv(rows, filters.snapshot);
+
+    // Reusing a request ID must not collapse two downloads into one audit row.
+    await this.auditNotificationService.recordAuditLogAsync({
+      auditId: randomUUID(),
+      actorType: "ops_user",
+      actorId: identity.actorId,
+      tenantId: null,
+      moduleName: "reporting-filing",
+      actionName: "download_ops_revenue",
+      resourceType: "ops_revenue_export",
+      resourceId: filters.snapshot,
+      requestId: requestId ?? identity.requestId ?? randomUUID(),
+      newValuesSummary: {
+        scope: "all_tenants",
+        period: filters.period,
+        startMs: filters.startMs,
+        endMs: filters.endMs,
+        serviceBucket: filters.serviceBucket,
+        vehicleId: filters.vehicleId,
+        ...integrity,
+        sha256: createHash("sha256").update(buffer).digest("hex"),
+      },
+    });
+    return {
+      buffer,
+      contentType: "text/csv; charset=utf-8",
+      fileName: `ops-revenue-${filters.period}.csv`,
+    };
   }
 
   async onModuleInit() {

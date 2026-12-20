@@ -1848,15 +1848,19 @@ const en = {
   "partnerNotification.event.eta_changed": "ETA changed",
   "partnerNotification.event.driver_arrived": "Driver arrived",
   "partnerNotification.event.receipt_ready": "Receipt ready",
-  "partnerNotification.historical_unknown": "Historical Record (Device Unknown)",
+  "partnerNotification.event.trip_cancelled": "Trip cancelled",
+  "partnerNotification.historical_unknown":
+    "Historical Record (Device Unknown)",
   "partnerNotification.scopeDeniedTitle":
     "403 · PARTNER_NOTIFICATION_BINDING_TENANT_SCOPE_DENIED (incl. getBinding)",
   "partnerNotification.scopeDeniedBody":
     "You do not have access scope for this partner entry; the binding, delivery history, and all actions are hidden. This page provides no read-only fallback.",
-  "partnerNotification.secretHidden": "•••••••• (hidden on this page, not editable)",
+  "partnerNotification.secretHidden":
+    "•••••••• (hidden on this page, not editable)",
   "partnerNotification.webhookHelp":
     "Manage in the existing /webhooks admin (requires tenant:webhooks:write)",
-  "partnerNotification.testStatus.passed_current": "Test Passed · Current Endpoint",
+  "partnerNotification.testStatus.passed_current":
+    "Test Passed · Current Endpoint",
   "partnerNotification.testStatus.passed_stale":
     "Test Stale · Endpoint Fingerprint Changed",
   "partnerNotification.testStatus.failed": "Test Failed",
@@ -1929,27 +1933,31 @@ const en = {
     "Binding was updated by someone else (expectedVersion {version})",
   "partnerNotification.versionConflictBody":
     "Your selections are preserved. Reload, then save again; nothing is silently overwritten.",
-  "partnerNotification.selectWebhookLabel": "webhookId · Select an existing webhook",
+  "partnerNotification.selectWebhookLabel":
+    "webhookId · Select an existing webhook",
   "partnerNotification.selectWebhookHint":
     "Endpoint URL, secret, and timeout/retry remain managed by the existing webhook admin; not duplicated here",
   "partnerNotification.webhookListForbidden":
     "No permission to read the endpoint list (requires tenant:webhooks:read)",
   "partnerNotification.webhookListFailed": "Failed to load endpoints: {error}",
   "partnerNotification.eventTypesLabel": "eventTypes · Internal Events",
-  "partnerNotification.expectedVersionHint": "Optimistic lock · mismatch returns 409",
+  "partnerNotification.expectedVersionHint":
+    "Optimistic lock · mismatch returns 409",
   "partnerNotification.notSet": "Not set",
   "partnerNotification.noneValue": "None",
   "partnerNotification.versionTransition": "{from} → {to} after save",
   "partnerNotification.saveNoteBody":
     "After saving, the binding returns to test_pending; if the webhook endpoint fingerprint changes, the previous test becomes invalid and must be retested before enabling.",
   "partnerNotification.saving": "Saving...",
-  "partnerNotification.notFoundBody": "Select an existing webhook and events to create one.",
+  "partnerNotification.notFoundBody":
+    "Select an existing webhook and events to create one.",
   "partnerNotification.unexpectedError": "An unexpected error occurred",
   "partnerNotification.testUnexpectedError": "Unexpected error while testing",
   "partnerNotification.testFailedPrefix": "Test failed: ",
   "partnerNotification.resumeTestFailedPrefix": "Resume test failed: ",
   "partnerNotification.retryFailedGeneric": "Retry Failed",
-  "partnerNotification.deliveriesForbidden": "No permission to read delivery records (Forbidden)",
+  "partnerNotification.deliveriesForbidden":
+    "No permission to read delivery records (Forbidden)",
   // ── App ──
   "app.name": "DRTS Fleet",
   "app.sub": "Platform Admin",
@@ -3395,10 +3403,9 @@ const en = {
     "Backend pricing is the only source of truth. Any manual override must follow governance and retain actor type plus required fields.",
   "pricing.banner.loadFailure.title": "Pricing workspace failed to load",
   "pricing.banner.receipt.title": "Audit receipt",
-  "pricing.banner.publishUnsupported.title":
-    "{action} is not wired to a mutation yet",
+  "pricing.banner.publishUnsupported.title": "{action} unavailable",
   "pricing.banner.publishUnsupported.body":
-    "Passenger pricing rules and driver fee plans are wired to live publish mutations; subsidy rules still do not have a backend publish API endpoint.",
+    "Could not load subsidy rules. Refresh to try again.",
   "pricing.bucket.title": "Service bucket fee breakdown",
   "pricing.bucket.fallback.base": "Canonical backend rule",
   "pricing.bucket.fallback.continuation": "See pricing rule",
@@ -3559,13 +3566,32 @@ const en = {
   "pricing.tripFee.mixedSubsidyLinkage":
     "Mixed reimbursement requires subsidy reconciliation",
   "pricing.tripFee.platformFundedOnly": "Platform funded only",
-  "pricing.subsidy.name.wheelchair": "Wheelchair service subsidy",
-  "pricing.subsidy.name.airportNight": "Night airport transfer subsidy",
-  "pricing.subsidy.amount.wheelchair": "NT$ 180 / trip",
-  "pricing.subsidy.amount.airportNight": "12% fare top-up",
+  "pricing.subsidy.subtitle":
+    "Manage driver reimbursement policies. Publishing a version does not change driver statements or settlement.",
+  "pricing.subsidy.name": "Platform discount reimbursement",
+  "pricing.subsidy.owned": "Completed owned trips",
+  "pricing.subsidy.scope":
+    "For completed owned trips, the platform reimburses the driver for 100% of its share of the passenger discount. External discounts, partner benefits and corporate subsidies are excluded.",
+  "pricing.subsidy.window":
+    "Asia/Taipei · Start inclusive, end exclusive. Leave the end blank for an indefinite period. Published periods cannot overlap.",
+  "pricing.subsidy.open": "No end date",
+  "pricing.subsidy.immutable":
+    "Published versions cannot be changed or deleted. A version without an end date blocks all later periods.",
+  "pricing.subsidy.confirmDelete": "Delete this draft permanently?",
+  "pricing.subsidy.reason": "Publication reason",
+  "pricing.subsidy.empty": "No subsidy rules yet.",
+  "pricing.subsidy.invalidPeriod":
+    "Enter a start time and leave the end blank or set it later than the start.",
+  "pricing.subsidy.overlap":
+    "This period overlaps a published version. Edit the draft dates before publishing.",
+  "pricing.subsidy.changed":
+    "This draft has changed. Cancel and refresh the list.",
+  "pricing.subsidy.failed":
+    "Could not confirm the change. Refresh and check the version before trying again.",
+  "pricing.subsidy.historyError":
+    "Subsidy versions are missing from this history.",
   "pricing.actor.system": "system",
   "pricing.actor.platformAdmin": "platform_admin",
-  "pricing.actor.samplePublisher": "Wei Chang",
   "pricing.value.empty": "-",
   "pricing.value.open": "open",
   "pricing.value.rangeArrow": "→",
@@ -4909,7 +4935,8 @@ const en = {
     "Canvas-aligned filter surface is reserved for the next iteration.",
   "fleetUi.filter": "Filter",
   "fleetUi.filterHide": "Hide filters",
-  "fleetUi.filterSearchPlaceholder": "Search plate, driver, contract, vehicle ID...",
+  "fleetUi.filterSearchPlaceholder":
+    "Search plate, driver, contract, vehicle ID...",
   "fleetUi.filterStatusAll": "All states",
   "fleetUi.filterClear": "Clear filters",
   "fleetUi.filterSummary": "Showing {shown} of {total}",
@@ -5666,15 +5693,18 @@ const zh: typeof en = {
   "partnerNotification.event.eta_changed": "ETA 變更",
   "partnerNotification.event.driver_arrived": "駕駛已抵達",
   "partnerNotification.event.receipt_ready": "收據就緒",
+  "partnerNotification.event.trip_cancelled": "行程已取消",
   "partnerNotification.historical_unknown": "歷史紀錄（裝置未知）",
   "partnerNotification.scopeDeniedTitle":
     "403 · PARTNER_NOTIFICATION_BINDING_TENANT_SCOPE_DENIED（含 getBinding）",
   "partnerNotification.scopeDeniedBody":
     "您無此夥伴 entry 的存取範圍；綁定、派送紀錄與所有動作皆不可見。此頁不提供唯讀降級。",
   "partnerNotification.secretHidden": "••••••••（此頁不顯示、不編輯）",
-  "partnerNotification.webhookHelp": "既有 /webhooks 管理（需 tenant:webhooks:write）",
+  "partnerNotification.webhookHelp":
+    "既有 /webhooks 管理（需 tenant:webhooks:write）",
   "partnerNotification.testStatus.passed_current": "測試通過 · 目前端點",
-  "partnerNotification.testStatus.passed_stale": "測試已失效 · 端點 fingerprint 已變",
+  "partnerNotification.testStatus.passed_stale":
+    "測試已失效 · 端點 fingerprint 已變",
   "partnerNotification.testStatus.failed": "測試失敗",
   "partnerNotification.testStatus.none": "尚未測試",
   "partnerNotification.retryDeny.terminal": "已是終止狀態",
@@ -5720,7 +5750,8 @@ const zh: typeof en = {
     "您沒有本 entry 綁定的寫入權限，無法執行生命週期操作（需 foundation:write）。",
   "partnerNotification.testRejectedBody":
     "夥伴端點回傳錯誤狀態碼，拒絕了測試要求，無法啟用。",
-  "partnerNotification.enableFailedBody": "無法啟用綁定，請確認測試狀態有效後重試。",
+  "partnerNotification.enableFailedBody":
+    "無法啟用綁定，請確認測試狀態有效後重試。",
   "partnerNotification.disableFailedBody": "無法停用綁定，請重試。",
   "partnerNotification.resumeFailedBody": "無法恢復綁定狀態，請重試。",
   "partnerNotification.testFailedAckBody":
@@ -5743,7 +5774,8 @@ const zh: typeof en = {
   "partnerNotification.selectWebhookLabel": "webhookId · 選擇既有 webhook",
   "partnerNotification.selectWebhookHint":
     "端點 URL、密鑰、逾時/重試由既有 webhook 管理維護，本頁不重複 CRUD",
-  "partnerNotification.webhookListForbidden": "無權限讀取端點列表 (需 tenant:webhooks:read)",
+  "partnerNotification.webhookListForbidden":
+    "無權限讀取端點列表 (需 tenant:webhooks:read)",
   "partnerNotification.webhookListFailed": "端點讀取失敗: {error}",
   "partnerNotification.eventTypesLabel": "eventTypes · 內部事件",
   "partnerNotification.expectedVersionHint": "樂觀鎖 · 不符將回 409",
@@ -7115,22 +7147,22 @@ const zh: typeof en = {
   "pricing.loadingWorkspace": "載入定價工作區中...",
   "pricing.tab.passenger": "乘客定價",
   "pricing.tab.driver": "司機費用方案",
-  "pricing.tab.subsidy": "補助／報銷規則",
+  "pricing.tab.subsidy": "補貼規則",
   "pricing.tab.history": "已發布版本",
   "pricing.action.createPassengerDraft": "建立乘客定價草稿",
   "pricing.action.createDriverDraft": "建立司機方案草稿",
-  "pricing.action.createSubsidyDraft": "建立補助草稿",
+  "pricing.action.createSubsidyDraft": "建立補貼草稿",
   "pricing.action.viewHistory": "檢視版本歷史",
   "pricing.action.publishDriverPlan": "發布司機費用方案",
-  "pricing.action.publishSubsidyRule": "發布補助規則",
+  "pricing.action.publishSubsidyRule": "發布補貼規則",
   "pricing.banner.authority.title": "報價權威來源",
   "pricing.banner.authority.body":
     "後端定價是唯一真值。任何人工覆寫都必須遵循治理流程，並保留操作者類型與必填欄位。",
   "pricing.banner.loadFailure.title": "定價工作區載入失敗",
   "pricing.banner.receipt.title": "稽核收據",
-  "pricing.banner.publishUnsupported.title": "{action} 尚未接上變更操作",
+  "pricing.banner.publishUnsupported.title": "暫時無法{action}",
   "pricing.banner.publishUnsupported.body":
-    "目前乘客定價規則與司機費用方案已接上正式發布 API；補助規則尚無後端發布端點，暫僅保留治理參考。",
+    "無法載入補貼規則，請重新整理後再試。",
   "pricing.bucket.title": "服務級距費率拆解",
   "pricing.bucket.fallback.base": "以後端權威規則為準",
   "pricing.bucket.fallback.continuation": "請參考定價規則",
@@ -7274,18 +7306,33 @@ const zh: typeof en = {
   "pricing.filter.period": "期間",
   "pricing.filter.option.passenger": "乘客",
   "pricing.filter.option.driver": "司機",
-  "pricing.filter.option.subsidy": "補助",
+  "pricing.filter.option.subsidy": "補貼",
   "pricing.filter.option.last90d": "最近 90 天",
   "pricing.filter.option.last30d": "最近 30 天",
   "pricing.tripFee.mixedSubsidyLinkage": "混合報銷需要補助對帳",
   "pricing.tripFee.platformFundedOnly": "僅平台資助",
-  "pricing.subsidy.name.wheelchair": "輪椅服務補助",
-  "pricing.subsidy.name.airportNight": "夜間機場接送補助",
-  "pricing.subsidy.amount.wheelchair": "NT$ 180 / 趟",
-  "pricing.subsidy.amount.airportNight": "票價加成 12%",
+  "pricing.subsidy.subtitle":
+    "管理司機補差規則。發布版本不會變更司機對帳或結算。",
+  "pricing.subsidy.name": "平台優惠補差",
+  "pricing.subsidy.owned": "已完成的自營行程",
+  "pricing.subsidy.scope":
+    "限已完成的自營行程。平台將其負擔的乘客折扣全額補給司機，排除外部平台已吸收的折扣、合作方權益及企業合約補貼。",
+  "pricing.subsidy.window":
+    "台北時間（Asia/Taipei）。生效區間含開始時間，不含結束時間。結束時間可留空，各版本的生效區間不能重疊。",
+  "pricing.subsidy.open": "無期限",
+  "pricing.subsidy.immutable":
+    "發布後無法修改或刪除。若未設失效時間，後續所有時段都將被占用。",
+  "pricing.subsidy.confirmDelete": "確定永久刪除這份草稿？",
+  "pricing.subsidy.reason": "發布理由",
+  "pricing.subsidy.empty": "尚無補貼規則。",
+  "pricing.subsidy.invalidPeriod":
+    "請填寫生效時間。失效時間須晚於生效時間，也可留空。",
+  "pricing.subsidy.overlap": "與已發布版本的生效區間重疊，請先修改草稿時間。",
+  "pricing.subsidy.changed": "草稿已變更，請取消並重新整理清單。",
+  "pricing.subsidy.failed": "無法確認變更結果，請重新整理並核對版本後再試。",
+  "pricing.subsidy.historyError": "此紀錄缺少補貼版本。",
   "pricing.actor.system": "系統",
   "pricing.actor.platformAdmin": "平台管理員",
-  "pricing.actor.samplePublisher": "張薇",
   "pricing.value.empty": "—",
   "pricing.value.open": "開放",
   "pricing.value.rangeArrow": "→",

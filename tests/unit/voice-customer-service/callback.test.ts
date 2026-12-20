@@ -1,682 +1,390 @@
+import { randomUUID } from "node:crypto";
+import type { VoiceCapabilityTokenClaims } from "@drts/contracts";
 import { describe, expect, it, vi } from "vitest";
-import type {
-  VoiceConfirmationSlot,
-  VoiceUtteranceEvidence,
-} from "@drts/contracts";
-
-import {
-  createVoiceCallbackEffectHandler,
-  createVoiceCallbackToolPort,
-  parseCallbackWindow,
-} from "../../../apps/api/src/modules/voice-booking/voice-callback-tools";
-import type {
-  VoiceCallbackService,
-  VoiceCallbackTaskRecord,
-} from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
-import type {
-  VoiceBookingRepository,
-  VoiceIdentityGrantRecord,
-  VoiceProposalRecord,
-} from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import type { VoiceContactService } from "../../../apps/api/src/modules/voice-booking/voice-contact.service";
-import type {
-  VoiceConfirmationEffectInput,
-  VoiceVerifiedExecutionContext,
-} from "../../../apps/api/src/modules/voice-booking/voice-customer-service-ports";
-import {
-  createVoiceHandoffCoordinationPort,
-} from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
-import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
-import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
-import type { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
-import type { VoiceSessionRecord } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import type { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
+import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 
 const SID = "vs-cb-1";
+const SCOPE_ID = "scope-taxi-1";
 
-function makeCtx(
+function makeClaims(
+  voiceSessionId = SID,
   leaseEpoch = 1,
-  voiceSessionId: string = SID,
-): VoiceVerifiedExecutionContext {
+): VoiceCapabilityTokenClaims {
   return {
-    trusted: {
-      voiceSessionId,
-      resourceScopeId: "scope-taxi-1",
-      routeProfileVersion: 1,
-      controlOwner: "ai",
-      leaseEpoch,
-      sessionVersion: 1,
-      providerConnectionGeneration: 1,
-      providerResponseId: "resp-1",
-      providerCallId: "pcall-1",
-      executionRef: "exec-cb-1",
-      sourceUtteranceRefs: [],
-      inputEpoch: 1,
-      lastProcessedInputSequence: 1,
+    iss: "drts_voice_capability_issuer",
+    aud: "voice-tool-gateway",
+    exp: Math.floor(Date.now() / 1000) + 300,
+    servicePrincipalId: "test-worker",
+    voiceSessionId,
+    resourceScopeId: SCOPE_ID,
+    routeProfileVersion: 1,
+    leaseEpoch,
+    scopes: ["session_execute", "handoff_request", "order_read_bound"],
+  };
+}
+
+describe("VCS-CALLBACK-001 VoiceDomainToolPorts callback window parsing", () => {
+  it.each([
+    {
+      label: "explicit start..end range into UTC scheduledAt/dueAt",
+      callbackWindow: "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
+      expectedScheduledAt: "2026-12-09T02:00:00.000Z",
+      expectedDueAt: "2026-12-09T03:00:00.000Z",
     },
-    conversationMode: "active",
-    grant: null,
-    activeTaskRef: null,
-  };
-}
-
-function makeSlot(
-  overrides: Partial<VoiceConfirmationSlot> = {},
-): VoiceConfirmationSlot {
-  return {
-    slotId: "slot-1",
-    voiceSessionId: SID,
-    operationRef: "op_cb_1",
-    proposalRef: "prop_cb_1",
-    proposalVersion: 1,
-    effect: "schedule_callback",
-    purpose: "schedule_callback",
-    readbackPlaybackId: "pb-1",
-    playbackGeneration: 1,
-    leaseEpoch: 1,
-    armedAfterPlaybackSeq: 1,
-    state: "armed",
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    ...overrides,
-  };
-}
-
-function makeEvidence(
-  overrides: Partial<VoiceUtteranceEvidence> = {},
-): VoiceUtteranceEvidence {
-  return {
-    evidenceRef: "ev-1",
-    voiceSessionId: SID,
-    callerLegId: "leg-1",
-    inputItemId: "item-1",
-    inputSequence: 1,
-    startedAfterPlaybackSeq: 0,
-    echoFiltered: true,
-    capturedAt: new Date().toISOString(),
-    ...overrides,
-  };
-}
-
-function makeTaskRecord(
-  overrides: Partial<VoiceCallbackTaskRecord> = {},
-): VoiceCallbackTaskRecord {
-  const now = new Date().toISOString();
-  return {
-    taskId: "cb-task-1",
-    voiceSessionId: SID,
-    resourceScopeId: "scope-taxi-1",
-    brandId: "",
-    callId: "",
-    contactRole: "callbackRecipient",
-    contactName: "",
-    contactPhone: "",
-    consentRef: "consent-1",
-    consentSnapshotHash: "hash-1",
-    reason: "voice_callback",
-    priority: "normal",
-    dueAt: now,
-    scheduledAt: now,
-    status: "pending",
-    ownerClaimLease: null,
-    assignedOperatorId: null,
-    claimExpiresAt: null,
-    version: 1,
-    attemptCount: 0,
-    maxAttempts: 3,
-    lastOutcome: null,
-    actionKey: "action-1",
-    createdAt: now,
-    updatedAt: now,
-    closedAt: null,
-    ...overrides,
-  };
-}
-
-function makeProposalRecord(
-  payload: Record<string, unknown>,
-  overrides: Partial<VoiceProposalRecord> = {},
-): VoiceProposalRecord {
-  return {
-    proposalId: "proposal-id-1",
-    proposalRef: "prop_cb_1",
-    voiceSessionId: SID,
-    intentId: "intent-1",
-    taskRef: "task_cb_1",
-    operationRef: "op_cb_1",
-    proposalVersion: 1,
-    effect: "schedule_callback",
-    resourceRefs: [],
-    payload,
-    payloadHash: "hash-matches",
-    resourceVersions: {},
-    policyVersion: "callback-v1",
-    identityGrantRef: "grant-1",
-    locationEvidenceRefs: [],
-    amountMinor: null,
-    currency: null,
-    amountBasis: null,
-    authoritativeReadback: "readback",
-    readbackVersion: "v1",
-    confirmationPurpose: "schedule_callback",
-    status: "awaiting_confirmation",
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    ...overrides,
-  };
-}
-
-function makeEffectInput(
-  overrides: Partial<VoiceConfirmationEffectInput> = {},
-): VoiceConfirmationEffectInput {
-  return {
-    voiceSessionId: SID,
-    proposal: {
-      proposalRef: "prop_cb_1",
-      proposalVersion: 1,
-      taskRef: "task_cb_1",
-      operationRef: "op_cb_1",
-      effect: "schedule_callback",
-      resourceRefs: [],
-      payloadHash: "hash-matches",
-      resourceVersions: {},
-      policyVersion: "callback-v1",
-      locationEvidenceRefs: [],
-      authoritativeReadback: "readback",
-      readbackVersion: "v1",
-      confirmationPurpose: "schedule_callback",
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    {
+      label: "single timestamp into scheduledAt with 30-minute default due window",
+      callbackWindow: "2026-12-09T10:00:00+08:00",
+      expectedScheduledAt: "2026-12-09T02:00:00.000Z",
+      expectedDueAt: "2026-12-09T02:30:00.000Z",
     },
-    slot: makeSlot(),
-    evidence: makeEvidence(),
-    grant: null,
-    ...overrides,
-  };
-}
-
-describe("VCS-CALLBACK-001 parseCallbackWindow", () => {
-  it("parses an explicit start..end range into UTC scheduledAt/dueAt", () => {
-    const result = parseCallbackWindow(
-      "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
-      Date.now(),
-    );
-    expect(result.scheduledAt).toBe("2026-12-09T02:00:00.000Z");
-    expect(result.dueAt).toBe("2026-12-09T03:00:00.000Z");
-  });
-
-  it("parses a single timestamp into scheduledAt with a default due window", () => {
-    const result = parseCallbackWindow(
-      "2026-12-09T10:00:00+08:00",
-      Date.now(),
-      1_800_000,
-    );
-    expect(result.scheduledAt).toBe("2026-12-09T02:00:00.000Z");
-    expect(result.dueAt).toBe("2026-12-09T02:30:00.000Z");
-  });
-
-  it("honestly reports null rather than fabricating a time for unparseable natural language", () => {
-    const result = parseCallbackWindow("今天下午三點後", Date.now());
-    expect(result.scheduledAt).toBeNull();
-    expect(result.dueAt).toBeNull();
-  });
-
-  it("rejects an inverted range instead of silently swapping it", () => {
-    const result = parseCallbackWindow(
-      "2026-12-09T11:00:00+08:00..2026-12-09T10:00:00+08:00",
-      Date.now(),
-    );
-    expect(result.scheduledAt).toBeNull();
-    expect(result.dueAt).toBeNull();
+    {
+      label: "unparseable natural language honestly reports null rather than fabricating a time",
+      callbackWindow: "今天下午三點後",
+      expectedScheduledAt: null,
+      expectedDueAt: null,
+    },
+    {
+      label: "inverted range rejects rather than silently swapping",
+      callbackWindow: "2026-12-09T11:00:00+08:00..2026-12-09T10:00:00+08:00",
+      expectedScheduledAt: null,
+      expectedDueAt: null,
+    },
+  ])("parses $label", async ({
+    callbackWindow,
+    expectedScheduledAt,
+    expectedDueAt,
+  }) => {
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: `call-cb-win-${randomUUID().slice(0, 6)}`,
+    });
+    const spy = vi.spyOn(h.callbacks, "createCallbackDurable");
+    const contactRef = await h.verify("0912345678");
+    const prep = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: callbackWindow,
+        pending_goal: "確認行程",
+      },
+    });
+    expect(prep.outcome).toBe("ok");
+    const confirm = await h.present(String(prep.data.proposal_ref));
+    const committed = await confirm();
+    expect(committed.outcome).toBe("ok");
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]![0]).toMatchObject({
+      scheduledAt: expectedScheduledAt,
+      dueAt: expectedDueAt,
+    });
   });
 });
 
-describe("VCS-CALLBACK-001 prepareCallback (sealed, durable contact binding)", () => {
-  const grant: VoiceIdentityGrantRecord = {
-    grantId: "grant-id-1",
-    grantRef: "grant-1",
-    voiceSessionId: SID,
-    purpose: "callback_contact",
-    subjectRef: null,
-    actorRole: "callback_recipient",
-    contactRef: "cb_vs-cb-1_3",
-    maskedDestination: "0912-***-678",
-    verifiedMethod: "sms_otp",
-    accountVerified: false,
-    allowedResourceRefs: [],
-    expiresAt: new Date(Date.now() + 600_000).toISOString(),
-    revokedAt: null,
-    createdAt: new Date().toISOString(),
-  };
-
-  function makeRepository(overrides: Record<string, unknown> = {}) {
-    return {
-      listActiveIdentityGrants: vi.fn(async () => [grant]),
-      createOrGetTaskIntent: vi.fn(async (input: Record<string, unknown>) => ({
-        intentId: "intent-1",
-        ...input,
-      })),
-      createProposal: vi.fn(async (input: Record<string, unknown>) => ({
-        ...input,
-        proposalId: "proposal-id-1",
-        status: "prepared",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      })),
-      ...overrides,
-    } as unknown as Pick<
-      VoiceBookingRepository,
-      "listActiveIdentityGrants" | "createOrGetTaskIntent" | "createProposal"
-    >;
-  }
-
-  function makeContactService(overrides: Record<string, unknown> = {}) {
-    return {
-      getEffectiveContactsDurable: vi.fn(async () => ({
-        callbackRecipientRevisionNumber: 3,
-        callbackRecipientConsentRef: "consent-ref-3",
-      })),
-      ...overrides,
-    } as unknown as Pick<VoiceContactService, "getEffectiveContactsDurable">;
-  }
-
+describe("VCS-CALLBACK-001 VoiceDomainToolPorts prepare_callback (sealed, durable contact binding)", () => {
   it("rejects IDENTITY_REQUIRED when contact_ref has no verified callback_contact grant", async () => {
-    const port = createVoiceCallbackToolPort({
-      repository: makeRepository({
-        listActiveIdentityGrants: vi.fn(async () => []),
-      }),
-      contactService: makeContactService(),
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-unverified",
     });
-    const result = await port.prepareCallback(
-      {
+    const res = await h.execute({
+      name: "prepare_callback",
+      args: {
         contact_ref: "cb_unknown",
-        callback_window: "2026-12-09T10:00:00+08:00",
-        pending_goal: "改約回撥",
+        callback_window: "今天下午",
+        pending_goal: "改約預約單",
       },
-      makeCtx(),
-    );
-    expect(result.outcome).toBe("rejected");
-    expect(result.error_code).toBe("IDENTITY_REQUIRED");
+    });
+    expect(res.outcome).toBe("rejected");
+    expect(res.error_code).toBe("IDENTITY_REQUIRED");
   });
 
-  it("rejects IDENTITY_REQUIRED when the grant exists but no sealed consent/revision is effective yet", async () => {
-    const port = createVoiceCallbackToolPort({
-      repository: makeRepository(),
-      contactService: makeContactService({
-        getEffectiveContactsDurable: vi.fn(async () => null),
-      }),
+  it("rejects IDENTITY_REQUIRED when the grant exists but no durable contact revision is effective yet", async () => {
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-no-rev",
     });
-    const result = await port.prepareCallback(
-      {
-        contact_ref: grant.contactRef!,
-        callback_window: "2026-12-09T10:00:00+08:00",
-        pending_goal: "改約回撥",
-      },
-      makeCtx(),
+    const contactRef = await h.verify("0912345678");
+    vi.spyOn(h.contacts, "getCallbackContactVersion").mockResolvedValueOnce(
+      null,
     );
-    expect(result.outcome).toBe("rejected");
-    expect(result.error_code).toBe("IDENTITY_REQUIRED");
+    const res = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: "今天下午",
+        pending_goal: "改約預約單",
+      },
+    });
+    expect(res.outcome).toBe("rejected");
+    expect(res.error_code).toBe("IDENTITY_REQUIRED");
   });
 
-  it("seals the current durable contact revision/consent and parsed window into the proposal payload", async () => {
-    const repository = makeRepository();
-    const port = createVoiceCallbackToolPort({
-      repository,
-      contactService: makeContactService(),
+  it("seals the current durable contact revision, verification event, and parsed window into the proposal payload", async () => {
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-seal",
     });
-    const result = await port.prepareCallback(
-      {
-        contact_ref: grant.contactRef!,
-        callback_window: "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
-        pending_goal: "改約回撥",
-        replace_handoff_ref: "handoff_1",
+    const contactRef = await h.verify("0912345678");
+    const handoffRef = await h.requestHandoff();
+    const res = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window:
+          "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
+        pending_goal: "確認機場接送",
+        replace_handoff_ref: handoffRef,
       },
-      makeCtx(),
-    );
-    expect(result.outcome).toBe("ok");
-    expect(result.data.effect).toBe("schedule_callback");
-    expect(String(result.data.authoritative_readback)).toContain(
-      "0912-***-678",
-    );
-    expect(String(result.data.authoritative_readback)).toContain(
+    });
+    expect(res.outcome).toBe("ok");
+    expect(res.data.effect).toBe("schedule_callback");
+    expect(String(res.data.authoritative_readback)).toContain("0912***678");
+    expect(String(res.data.authoritative_readback)).toContain(
       "並取消目前專員排隊等候",
     );
-
-    const createProposalCall = (
-      repository.createProposal as unknown as ReturnType<typeof vi.fn>
-    ).mock.calls[0]![0] as Record<string, unknown>;
-    expect(createProposalCall.payload).toMatchObject({
-      contactRef: grant.contactRef,
-      contactRevisionNumber: 3,
-      consentRef: "consent-ref-3",
-      scheduledAt: "2026-12-09T02:00:00.000Z",
-      dueAt: "2026-12-09T03:00:00.000Z",
-      replaceHandoffRef: "handoff_1",
+    const proposal = h.getProposal(String(res.data.proposal_ref));
+    expect(proposal?.resource_refs).toEqual([handoffRef]);
+    expect(proposal?.payload).toMatchObject({
+      contactRef,
+      verificationEventRef: expect.any(String),
+      contactVersion: expect.any(Number),
+      maskedDestination: "0912***678",
+      callbackWindow:
+        "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
+      replaceHandoffRef: handoffRef,
     });
-    expect(createProposalCall.resourceRefs).toEqual(["handoff_1"]);
   });
 });
 
-describe("VCS-CALLBACK-001 schedule_callback effect: durable persistence before handoff replacement", () => {
-  function makeRepository(payload: Record<string, unknown>) {
-    return {
-      findProposalByRef: vi.fn(async () => makeProposalRecord(payload)),
-    } as unknown as Pick<VoiceBookingRepository, "findProposalByRef">;
-  }
-
-  const sealedPayload = {
-    contactRevisionNumber: 3,
-    consentRef: "consent-ref-3",
-    pendingGoal: "改約回撥",
-    scheduledAt: "2026-12-09T02:00:00.000Z",
-    dueAt: "2026-12-09T03:00:00.000Z",
-    resourceScopeId: "scope-taxi-1",
-    replaceHandoffRef: null as string | null,
-  };
-
+describe("VCS-CALLBACK-001 VoiceDomainToolPorts schedule_callback effect: atomic transaction & fail-closed race safety", () => {
   it("rejects before creating anything when the stored proposal payload no longer matches its sealed hash", async () => {
-    const createCallbackDurable = vi.fn();
-    const handler = createVoiceCallbackEffectHandler({
-      callbackService: {
-        createCallbackDurable,
-      } as unknown as Pick<VoiceCallbackService, "createCallbackDurable">,
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord(sealedPayload, { payloadHash: "different-hash" }),
-        ),
-      } as unknown as Pick<VoiceBookingRepository, "findProposalByRef">,
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-hash",
     });
-    await expect(
-      handler.executeConfirmedEffect(makeEffectInput()),
-    ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
-    expect(createCallbackDurable).not.toHaveBeenCalled();
+    const contactRef = await h.verify("0912345678");
+    const prep = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: "2026-12-09T10:00:00+08:00",
+        pending_goal: "確認派車",
+      },
+    });
+    const propRef = String(prep.data.proposal_ref);
+    const confirm = await h.present(propRef);
+    const stored = h.getProposal(propRef)!;
+    (stored.payload as Record<string, unknown>).pendingGoal = "tampered-goal";
+
+    const res = await confirm();
+    expect(res.outcome).toBe("rejected");
+    expect(res.error_code).toBe("IDENTITY_REQUIRED");
+    expect(h.tasks).toHaveLength(0);
   });
 
-  it("rejects without touching the handoff when the sealed payload lost its contact revision/consent", async () => {
-    const createCallbackDurable = vi.fn();
-    const replaceOpenHandoffForCallback = vi.fn();
-    const handler = createVoiceCallbackEffectHandler({
-      callbackService: {
-        createCallbackDurable,
-      } as unknown as Pick<VoiceCallbackService, "createCallbackDurable">,
-      repository: makeRepository({ ...sealedPayload, consentRef: undefined }),
-      handoffPort: { replaceOpenHandoffForCallback } as unknown as Pick<
-        import("../../../apps/api/src/modules/voice-booking/voice-customer-service-ports").VoiceHandoffCoordinationPort,
-        "replaceOpenHandoffForCallback"
-      >,
+  it("rejects without touching the handoff when the sealed payload lost its contact revision", async () => {
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-lost-rev",
     });
-    await expect(
-      handler.executeConfirmedEffect(
-        makeEffectInput({
-          proposal: { ...makeEffectInput().proposal, resourceRefs: ["handoff_1"] },
-        }),
-      ),
-    ).rejects.toMatchObject({ code: "CALLBACK_CONTACT_CONSENT_REQUIRED" });
-    expect(createCallbackDurable).not.toHaveBeenCalled();
-    expect(replaceOpenHandoffForCallback).not.toHaveBeenCalled();
+    const contactRef = await h.verify("0912345678");
+    const handoffRef = await h.requestHandoff();
+    const cancelSpy = vi.spyOn(h.handoffService, "cancelHandoff");
+    const prep = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: "2026-12-09T10:00:00+08:00",
+        pending_goal: "確認派車",
+        replace_handoff_ref: handoffRef,
+      },
+    });
+    const propRef = String(prep.data.proposal_ref);
+    const confirm = await h.present(propRef);
+    const stored = h.getProposal(propRef)!;
+    delete (stored.payload as Record<string, unknown>).contactVersion;
+
+    const res = await confirm();
+    expect(res.outcome).toBe("rejected");
+    expect(res.error_code).toBe("IDENTITY_REQUIRED");
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(h.tasks).toHaveLength(0);
   });
 
-  it("persists the callback durably and never calls handoff replacement when there is nothing to replace", async () => {
-    const createCallbackDurable = vi.fn(async () => ({
-      task: makeTaskRecord({ taskId: "cb-task-plain" }),
-      receipt: null,
-      replayed: false,
-    }));
-    const replaceOpenHandoffForCallback = vi.fn();
-    const handler = createVoiceCallbackEffectHandler({
-      callbackService: {
-        createCallbackDurable,
-      } as unknown as Pick<VoiceCallbackService, "createCallbackDurable">,
-      repository: makeRepository(sealedPayload),
-      handoffPort: { replaceOpenHandoffForCallback } as unknown as Pick<
-        import("../../../apps/api/src/modules/voice-booking/voice-customer-service-ports").VoiceHandoffCoordinationPort,
-        "replaceOpenHandoffForCallback"
-      >,
+  it("persists the callback durably and never calls handoff cancellation when there is nothing to replace", async () => {
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-no-replace",
     });
-    const receipt = await handler.executeConfirmedEffect(makeEffectInput());
-    expect(receipt.state).toBe("succeeded");
-    expect(receipt.resourceType).toBe("callback");
-    expect(receipt.resourceRef).toBe("cb-task-plain");
-    expect(receipt.pendingReason).toBeNull();
-    expect(replaceOpenHandoffForCallback).not.toHaveBeenCalled();
-    expect(createCallbackDurable).toHaveBeenCalledWith(
+    const contactRef = await h.verify("0912345678");
+    const cancelSpy = vi.spyOn(h.handoffService, "cancelHandoff");
+    const cbSpy = vi.spyOn(h.callbacks, "createCallbackDurable");
+    const prep = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: "2026-12-09T10:00:00+08:00",
+        pending_goal: "確認預約",
+      },
+    });
+    const confirm = await h.present(String(prep.data.proposal_ref));
+    const res = await confirm();
+    expect(res.outcome).toBe("ok");
+    expect(res.data).toMatchObject({
+      effect: "schedule_callback",
+      replaced_handoff_ref: null,
+      receipt_status: "succeeded",
+    });
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(cbSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        voiceSessionId: SID,
-        contactRevisionNumber: 3,
-        consentRef: "consent-ref-3",
         scheduledAt: "2026-12-09T02:00:00.000Z",
-        dueAt: "2026-12-09T03:00:00.000Z",
+        dueAt: "2026-12-09T02:30:00.000Z",
       }),
+      expect.anything(),
     );
+    expect(h.tasks).toHaveLength(1);
   });
 
-  it("creates the callback BEFORE replacing the waiting handoff, passing the new callbackRef through (F08 ordering fix)", async () => {
-    const order: string[] = [];
-    const createCallbackDurable = vi.fn(async () => {
-      order.push("create_callback");
-      return {
-        task: makeTaskRecord({ taskId: "cb-task-ordered" }),
-        receipt: null,
-        replayed: false,
-      };
+  it("rolls back the transaction when callback creation itself fails (race safety: nothing committed)", async () => {
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-rollback",
     });
-    const replaceOpenHandoffForCallback = vi.fn(async (input: Record<string, unknown>) => {
-      order.push("replace_handoff");
-      expect(input.callbackRef).toBe("cb-task-ordered");
-      return { replaced: true, status: "cancelled" as const };
+    const contactRef = await h.verify("0912345678");
+    const handoffRef = await h.requestHandoff();
+    const prep = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: "2026-12-09T10:00:00+08:00",
+        pending_goal: "改約時間",
+        replace_handoff_ref: handoffRef,
+      },
     });
-    const handler = createVoiceCallbackEffectHandler({
-      callbackService: {
-        createCallbackDurable,
-      } as unknown as Pick<VoiceCallbackService, "createCallbackDurable">,
-      repository: makeRepository({ ...sealedPayload, replaceHandoffRef: "handoff_9" }),
-      handoffPort: { replaceOpenHandoffForCallback } as unknown as Pick<
-        import("../../../apps/api/src/modules/voice-booking/voice-customer-service-ports").VoiceHandoffCoordinationPort,
-        "replaceOpenHandoffForCallback"
-      >,
-    });
-    const receipt = await handler.executeConfirmedEffect(
-      makeEffectInput({ slot: makeSlot({ leaseEpoch: 7 }) }),
+    const confirm = await h.present(String(prep.data.proposal_ref));
+    const sqlLog: string[] = [];
+    const origQuery = h.db.query.bind(h.db);
+    h.db.query = async (sql, args) => {
+      sqlLog.push(sql);
+      return origQuery(sql, args);
+    };
+    vi.spyOn(h.callbacks, "createCallbackDurable").mockRejectedValueOnce(
+      new Error("transient DB outage"),
     );
-    expect(order).toEqual(["create_callback", "replace_handoff"]);
-    expect(replaceOpenHandoffForCallback).toHaveBeenCalledWith({
-      voiceSessionId: SID,
-      handoffRef: "handoff_9",
-      callbackRef: "cb-task-ordered",
-      expectedLeaseEpoch: 7,
-    });
-    expect(receipt.pendingReason).toBeNull();
-    expect(receipt.resourceRef).toBe("cb-task-ordered");
+
+    await expect(confirm()).rejects.toThrow("transient DB outage");
+    expect(sqlLog.some((s) => s.startsWith("ROLLBACK"))).toBe(true);
+    expect(sqlLog.some((s) => s.startsWith("COMMIT"))).toBe(false);
+    expect(h.tasks).toHaveLength(0);
   });
 
-  it("never loses the handoff queue slot when callback creation itself fails (race safety: nothing cancelled, nothing persisted)", async () => {
-    const createCallbackDurable = vi.fn(async () => {
-      throw new Error("transient DB outage");
+  it("fails closed with CAPABILITY_UNAVAILABLE when replace_handoff_ref is set but handoffService is not wired", async () => {
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-no-handoff-svc",
     });
-    const replaceOpenHandoffForCallback = vi.fn();
-    const handler = createVoiceCallbackEffectHandler({
-      callbackService: {
-        createCallbackDurable,
-      } as unknown as Pick<VoiceCallbackService, "createCallbackDurable">,
-      repository: makeRepository({ ...sealedPayload, replaceHandoffRef: "handoff_9" }),
-      handoffPort: { replaceOpenHandoffForCallback } as unknown as Pick<
-        import("../../../apps/api/src/modules/voice-booking/voice-customer-service-ports").VoiceHandoffCoordinationPort,
-        "replaceOpenHandoffForCallback"
-      >,
+    const contactRef = await h.verify("0912345678");
+    const handoffRef = await h.requestHandoff();
+    const prep = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: "2026-12-09T10:00:00+08:00",
+        pending_goal: "改約時間",
+        replace_handoff_ref: handoffRef,
+      },
     });
-    await expect(
-      handler.executeConfirmedEffect(makeEffectInput()),
-    ).rejects.toThrow("transient DB outage");
-    expect(replaceOpenHandoffForCallback).not.toHaveBeenCalled();
-  });
-
-  it("keeps the durable callback as a single recoverable result when handoff replacement loses a takeover race", async () => {
-    const createCallbackDurable = vi.fn(async () => ({
-      task: makeTaskRecord({ taskId: "cb-task-raced" }),
-      receipt: null,
-      replayed: false,
-    }));
-    const replaceOpenHandoffForCallback = vi.fn(async () => ({
-      replaced: false as const,
-      status: "connecting" as const,
-      reason: "TOO_LATE_CONNECTING",
-    }));
-    const handler = createVoiceCallbackEffectHandler({
-      callbackService: {
-        createCallbackDurable,
-      } as unknown as Pick<VoiceCallbackService, "createCallbackDurable">,
-      repository: makeRepository({ ...sealedPayload, replaceHandoffRef: "handoff_9" }),
-      handoffPort: { replaceOpenHandoffForCallback } as unknown as Pick<
-        import("../../../apps/api/src/modules/voice-booking/voice-customer-service-ports").VoiceHandoffCoordinationPort,
-        "replaceOpenHandoffForCallback"
-      >,
+    const propRef = String(prep.data.proposal_ref);
+    const presentRes = await h.execute({
+      name: "present_confirmation",
+      args: { proposal_ref: propRef },
     });
-    const receipt = await handler.executeConfirmedEffect(makeEffectInput());
-    // The callback is NOT lost -- it is already durably created and reported
-    // as such, even though the queue slot could not be withdrawn.
-    expect(receipt.state).toBe("succeeded");
-    expect(receipt.resourceRef).toBe("cb-task-raced");
-    expect(receipt.pendingReason).toBe("handoff_not_replaced:TOO_LATE_CONNECTING");
-  });
-
-  it("flags (but does not drop) the callback when no handoff replacement capability was wired in", async () => {
-    const createCallbackDurable = vi.fn(async () => ({
-      task: makeTaskRecord({ taskId: "cb-task-nocap" }),
-      receipt: null,
-      replayed: false,
-    }));
-    const handler = createVoiceCallbackEffectHandler({
-      callbackService: {
-        createCallbackDurable,
-      } as unknown as Pick<VoiceCallbackService, "createCallbackDurable">,
-      repository: makeRepository({ ...sealedPayload, replaceHandoffRef: "handoff_9" }),
-    });
-    const receipt = await handler.executeConfirmedEffect(makeEffectInput());
-    expect(receipt.state).toBe("succeeded");
-    expect(receipt.resourceRef).toBe("cb-task-nocap");
-    expect(receipt.pendingReason).toBe("handoff_replacement_unavailable");
+    expect(presentRes.outcome).toBe("ok");
+    const confirmationId = String(presentRes.data.confirmation_id);
+    const answer = await captureR03CallerEvidence(
+      SID,
+      confirmationId,
+      (meta) =>
+        h.confirmationService.markProposalReadbackCompleted({
+          voiceSessionId: SID,
+          confirmationId,
+          ...meta,
+        }),
+    );
+    const portsWithoutHandoffSvc = new VoiceDomainToolPorts(
+      new VoiceHandoffToolPorts(h.repository, h.handoffService),
+      undefined,
+      undefined,
+      {
+        sessions: h.sessions,
+        sessionRepository: h.sessionRepository,
+        repository: h.repository,
+        contacts: h.contacts,
+        confirmation: h.confirmationService,
+        drafts: {} as never,
+        credential: "test",
+      },
+      undefined,
+      undefined,
+      { callbacks: h.callbacks },
+    );
+    const res = await portsWithoutHandoffSvc.executeToolCall(
+      {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: propRef, decision: "confirm" },
+      },
+      h.ctx("exec-no-ho-svc", answer),
+    );
+    expect(res.outcome).toBe("rejected");
+    expect(res.error_code).toBe("CAPABILITY_UNAVAILABLE");
+    expect(h.tasks).toHaveLength(0);
   });
 });
 
 describe("VCS-CALLBACK-001 end-to-end replacement race against the real VCS-HANDOFF-001 queue", () => {
-  function makeMemorySessionRepo(initial: VoiceSessionRecord) {
-    let current = { ...initial };
-    const repo = {
-      invalidateActiveConfirmationForSession: async () => undefined,
-      findSessionById: async (id: string) =>
-        id === current.voiceSessionId ? { ...current } : null,
-      casUpdateSessionControl: async (
-        voiceSessionId: string,
-        expectedVersion: number,
-        patch: Partial<VoiceSessionRecord>,
-      ) => {
-        if (
-          voiceSessionId !== current.voiceSessionId ||
-          expectedVersion !== current.sessionVersion
-        ) {
-          return null;
-        }
-        current = {
-          ...current,
-          ...patch,
-          sessionVersion: current.sessionVersion + 1,
-        };
-        return { ...current };
+  it("fails closed with TOO_LATE_CONNECTING and creates zero callbacks after a genuine takeover race", async () => {
+    const h = await createCallbackFixture({
+      claims: makeClaims(SID),
+      callId: "call-cb-race-e2e",
+    });
+    const handoffRef = await h.requestHandoff();
+    const contactRef = await h.verify("0912345678");
+    const prep = await h.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: contactRef,
+        callback_window: "2026-12-09T10:00:00+08:00",
+        pending_goal: "乘客改約專員回撥",
+        replace_handoff_ref: handoffRef,
       },
-    };
-    return { repo: repo as unknown as VoiceSessionRepository };
-  }
+    });
+    expect(prep.outcome).toBe("ok");
+    const confirm = await h.present(String(prep.data.proposal_ref));
 
-  it("keeps the durably created callback valid even after a genuine TOO_LATE_CONNECTING takeover race", async () => {
-    const voiceSessionId = "vs-cb-race-1";
-    const { repo } = makeMemorySessionRepo({
-      voiceSessionId,
-      callId: "call-cb-race-1",
-      resourceScopeId: "scope-taxi-1",
-      providerAccountId: "acct-1",
-      callerPhone: "0912345678",
-      dialogState: "collecting",
-      conversationMode: "assistant",
-      controlOwner: "ai",
-      leaseEpoch: 1,
-      inputEpoch: 1,
-      lastAppliedControlSequence: 0,
-      pendingInput: false,
-      confirmationState: "none",
-      activeConfirmationId: null,
-      commitStatus: "none",
-      sessionVersion: 1,
-      createdAt: new Date().toISOString(),
-    } as unknown as VoiceSessionRecord);
-    const bookingRepo = {
-      findLatestDialogueSnapshot: async () => null,
-    } as unknown as VoiceBookingRepository;
-    const queueSvc = new VoiceHandoffQueueService();
-    const handoffSvc = new VoiceHandoffService(
-      repo,
-      {} as VoiceSessionService,
-      bookingRepo,
-      queueSvc,
-    );
-    const handoffPort = createVoiceHandoffCoordinationPort(handoffSvc);
-
-    const req = await handoffPort.requestHandoff(
-      {
-        initiated_by: "customer_request",
-        reason_summary: "乘客要求真人協助改約回撥時段",
-        customer_goal: "安排回撥",
-      },
-      makeCtx(1, voiceSessionId),
-    );
-    const handoffRef = String(req.data.handoff_ref);
-
-    // A human agent begins takeover concurrently with the LLM's confirmed
-    // schedule_callback effect -- the real VCS-HANDOFF-001 state machine
-    // decides the outcome, not a mock.
-    await handoffSvc.beginTakeover({
-      voiceSessionId,
+    // Genuine operator takeover begins before confirmation commits -> leaseEpoch rebinds to 2.
+    await h.handoffService.beginTakeover({
+      voiceSessionId: SID,
       handoffRef,
       agentId: "agent-lin",
       expectedLeaseEpoch: 1,
     });
 
-    const createCallbackDurable = vi.fn(async () => ({
-      task: makeTaskRecord({ taskId: "cb-task-real-race" }),
-      receipt: null,
-      replayed: false,
-    }));
-    const handler = createVoiceCallbackEffectHandler({
-      callbackService: {
-        createCallbackDurable,
-      } as unknown as Pick<VoiceCallbackService, "createCallbackDurable">,
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord({
-            contactRevisionNumber: 3,
-            consentRef: "consent-ref-3",
-            replaceHandoffRef: handoffRef,
-          }),
-        ),
-      } as unknown as Pick<VoiceBookingRepository, "findProposalByRef">,
-      handoffPort,
+    // Confirmation fails closed inside the single DB transaction without creating an orphaned callback.
+    const commitRes = await confirm();
+    expect(commitRes.outcome).toBe("rejected");
+    expect(commitRes.error_code).toBe("TOO_LATE_CONNECTING");
+    expect(h.tasks).toHaveLength(0);
+
+    // Public handoff status remains "connecting" (never rolled back or cancelled).
+    const statusRes = await h.execute({
+      name: "get_handoff_status",
+      args: { handoff_ref: handoffRef },
     });
-
-    const receipt = await handler.executeConfirmedEffect(
-      makeEffectInput({ voiceSessionId, slot: makeSlot({ voiceSessionId, leaseEpoch: 1 }) }),
-    );
-
-    // The callback the customer just agreed to is durably recorded...
-    expect(createCallbackDurable).toHaveBeenCalledTimes(1);
-    expect(receipt.state).toBe("succeeded");
-    expect(receipt.resourceRef).toBe("cb-task-real-race");
-    // ...and the lost replacement race is reported explicitly, not silently
-    // dropped alongside a handoff that is now connecting with a human agent.
-    expect(receipt.pendingReason).toBe(
-      "handoff_not_replaced:TOO_LATE_CONNECTING",
-    );
-    const status = await handoffPort.getHandoffStatus(
-      { handoff_ref: handoffRef },
-      makeCtx(2, voiceSessionId),
-    );
-    expect(status.data.status).toBe("connecting");
+    expect(statusRes.outcome).toBe("ok");
+    expect(statusRes.data.status).toBe("connecting");
   });
 });

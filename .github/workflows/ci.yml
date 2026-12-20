@@ -869,6 +869,10 @@ jobs:
   smoke-acceptance:
     name: Smoke acceptance
     needs: [scope, product_smoke_acceptance, voice-audio-d1]
+    # Stays `always()`, although a cancelled run then still waits for a runner
+    # to schedule this job. Smoke acceptance is a required check on dev, and
+    # GitHub reports a skipped job as a passing check, so `!cancelled()` here
+    # would let a cancelled run satisfy the requirement with no test run.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10

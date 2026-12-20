@@ -18,6 +18,7 @@ import { SupplySubmissionService } from "../../apps/api/src/modules/fleet-partne
 import type { RegulatoryRegistryService } from "../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import {
   assertSafeOperationalDriverContactFixture,
+  createOperationalTemplateVariables,
   isOperationalDriverCreateSetup,
   materializeValue,
   operationalRequestHeaders,
@@ -372,6 +373,36 @@ describe("operational browser journeys manifest guard", () => {
       );
       expect(operation.expectedContentTypeIncludes).toBeTruthy();
     }
+  });
+
+  it("expects the content type the bank statement route actually returns", () => {
+    // The hosted journey runs only after a shared-dev deployment. #3874 turned
+    // this download from text into a signed PDF, and the stale expectation was
+    // not noticed until the next deployment failed on it.
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(
+          process.cwd(),
+          "tests/e2e/fixtures/operational-browser-journeys.json",
+        ),
+        "utf8",
+      ),
+    );
+    const route = readFileSync(
+      path.join(
+        process.cwd(),
+        "apps/bank-console-web/app/artifacts/statements/[id]/route.ts",
+      ),
+      "utf8",
+    );
+    const declared = [...route.matchAll(/"Content-Type": "([^";]+)/g)].map(
+      (match) => match[1],
+    );
+    const operation = manifest.journeys.find(
+      (journey: { id: string }) => journey.id === "bank-statement-download",
+    )?.operations[0];
+
+    expect(declared).toEqual([operation.expectedContentTypeIncludes]);
   });
 
   it("does not force statement download anchors through the native download attribute, which drops the per-origin identity-token header on a now-private Cloud Run service", () => {
@@ -2165,5 +2196,43 @@ describe("operational driver onboarding contact fixture contract", () => {
     );
     expect(specSource).toContain("assertSafeOperationalDriverContactFixture");
     expect(specSource).toContain("isOperationalDriverCreateSetup");
+  });
+
+  it("uses dynamic future reservation window template variables for tenant-ops-dispatch-intent", () => {
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(
+          process.cwd(),
+          "tests/e2e/fixtures/operational-browser-journeys.json",
+        ),
+        "utf8",
+      ),
+    );
+    const tenant = manifest.journeys.find(
+      (item: { id: string }) => item.id === "tenant-ops-dispatch-intent",
+    );
+    expect(tenant.setup[0].body.reservationWindowStart).toBe(
+      "{{futureReservationWindowStart}}",
+    );
+    expect(tenant.setup[0].body.reservationWindowEnd).toBe(
+      "{{futureReservationWindowEnd}}",
+    );
+
+    const fixedNowMs = Date.parse("2026-12-20T06:15:30.000Z");
+    const variables = createOperationalTemplateVariables(
+      "run-future-test",
+      fixedNowMs,
+    );
+    const materialized = materializeValue(tenant.setup[0].body, variables) as {
+      reservationWindowStart: string;
+      reservationWindowEnd: string;
+    };
+    expect(materialized.reservationWindowStart).toBe(
+      "2026-12-21T06:16:00.000Z",
+    );
+    expect(materialized.reservationWindowEnd).toBe("2026-12-21T07:16:00.000Z");
+    expect(Date.parse(materialized.reservationWindowStart)).toBeGreaterThan(
+      fixedNowMs,
+    );
   });
 });

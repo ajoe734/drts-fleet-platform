@@ -1220,6 +1220,7 @@ const en = {
   "drivers.detailPage.notDispatchable": "not_dispatchable",
   "drivers.detailPage.matchingSuppressed": "matching suppressed",
   "drivers.detailPage.activity.matchingSuppression": "Matching suppression",
+  "drivers.detailPage.activity.opsInstruction": "Driver ops instruction",
   "drivers.detailPage.ttlUntil": "TTL until {value}",
   "drivers.detailPage.activity.suppressionDetail":
     "Driver is held out of matching; ops_manager can extend the TTL.",
@@ -2889,7 +2890,10 @@ const en = {
   "incidents.detail.suppression.reasonCode": "Reason code",
   "incidents.detail.suppression.expiresAt": "Expires at",
   "incidents.detail.suppression.sourceIncident": "Source incident",
+  "incidents.detail.suppression.suppressionId": "Suppression ID",
+  "incidents.detail.suppression.auditId": "Audit ID",
   "incidents.detail.suppression.liftedAt": "Lifted at",
+  "incidents.detail.opsInstructions.title": "Driver ops instructions",
   "incidents.detail.suppression.noneLinkedDriver":
     "Linked driver exists, but no active DriverMatchingSuppression is in force.",
   "incidents.detail.suppression.notApplicable":
@@ -4193,6 +4197,15 @@ const en = {
   "revenue.action.filterVehicle": "Vehicle",
   "revenue.action.refresh": "Refresh now",
   "revenue.action.export": "Export",
+  "revenue.export.roleRequired":
+    "Only a finance reviewer or operations manager can export revenue.",
+  "revenue.export.unavailable":
+    "Revenue export is unavailable. Refresh the page and try again.",
+  "revenue.export.changed":
+    "Trip details have changed. Refresh the page before exporting.",
+  "revenue.export.downloading": "Downloading…",
+  "revenue.kpi.incomplete":
+    "Mixed currencies or missing fares prevent a single total.",
   "revenue.action.exportDisabled": "Export not enabled in phase 1",
   "revenue.action.retry": "Retry",
   "revenue.action.clearFilters": "Clear filters",
@@ -5993,6 +6006,7 @@ const zh: Record<keyof typeof en, string> = {
   "drivers.detailPage.notDispatchable": "不可派遣",
   "drivers.detailPage.matchingSuppressed": "派遣抑制中",
   "drivers.detailPage.activity.matchingSuppression": "派遣抑制",
+  "drivers.detailPage.activity.opsInstruction": "司機端營運指示",
   "drivers.detailPage.ttlUntil": "TTL 至 {value}",
   "drivers.detailPage.activity.suppressionDetail":
     "司機已被排除於派遣媒合之外；ops_manager 可延長 TTL。",
@@ -7532,7 +7546,10 @@ const zh: Record<keyof typeof en, string> = {
   "incidents.detail.suppression.reasonCode": "原因代碼",
   "incidents.detail.suppression.expiresAt": "到期時間",
   "incidents.detail.suppression.sourceIncident": "來源事故",
+  "incidents.detail.suppression.suppressionId": "抑制識別碼",
+  "incidents.detail.suppression.auditId": "稽核識別碼",
   "incidents.detail.suppression.liftedAt": "解除時間",
+  "incidents.detail.opsInstructions.title": "司機端營運指示",
   "incidents.detail.suppression.noneLinkedDriver":
     "此事故已有關聯司機，但目前沒有生效中的 DriverMatchingSuppression。",
   "incidents.detail.suppression.notApplicable":
@@ -8723,6 +8740,11 @@ const zh: Record<keyof typeof en, string> = {
   "revenue.action.filterVehicle": "車輛",
   "revenue.action.refresh": "立即更新",
   "revenue.action.export": "匯出",
+  "revenue.export.roleRequired": "僅營運財務與營運主管可匯出營收。",
+  "revenue.export.unavailable": "目前無法匯出營收，請重新整理後再試。",
+  "revenue.export.changed": "行程明細已變更，請重新整理後再匯出。",
+  "revenue.export.downloading": "下載中…",
+  "revenue.kpi.incomplete": "幣別不一致或缺少車資，無法顯示合計。",
   "revenue.action.exportDisabled": "Phase 1 暫未啟用匯出",
   "revenue.action.retry": "重試",
   "revenue.action.clearFilters": "清除篩選",
