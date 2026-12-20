@@ -13,7 +13,7 @@ import type {
   RocVehicleReadModel,
   UiRefreshMetadata,
 } from "@drts/contracts";
-import { t, type Locale } from "@/lib/translations";
+import { t, type Locale } from "./translations";
 import { getServerRocClient } from "./api-client.server";
 import {
   FALLBACK_ALERTS,

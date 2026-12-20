@@ -1,15 +1,15 @@
 import type { ReactNode } from "react";
 import type { RocDataFreshness, UiRefreshMetadata } from "@drts/contracts";
 import { CanvasBanner, CanvasPill, type CanvasPillTone } from "@drts/ui-web";
-import type { Locale } from "@/lib/translations";
-import { t } from "@/lib/translations";
-import { rocTheme } from "@/lib/roc-theme";
+import type { Locale } from "../lib/translations";
+import { t } from "../lib/translations";
+import { rocTheme } from "../lib/roc-theme";
 import {
   formatRelativeAge,
   type RocAlertViewModel,
   type RocVehicleViewModel,
-} from "@/lib/roc-page-data";
-import type { RocEvidenceSource } from "@/lib/roc-fixtures";
+} from "../lib/roc-page-data";
+import type { RocEvidenceSource } from "../lib/roc-fixtures";
 
 const EVIDENCE_TONE: Record<RocEvidenceSource, CanvasPillTone> = {
   tesla_provided: "info",
