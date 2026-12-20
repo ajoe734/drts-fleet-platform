@@ -33,6 +33,7 @@ const result = analyzeBidirectionalCall(packets, {
 ```
 
 - `analyzeTrackPackets`／`reconstructTrackPcm` 作用於**單一方向、單一 SSRC**的封包陣列（到達順序 = 輸入陣列順序）；`analyzeBidirectionalCall` 是合併擷取的入口，依 `direction` 分流後各自呼叫前兩者，並加上跨方向檢查。
+- 固定 PCMU 分軌只接受數值 PT 0。可省略 `options.profile.payloadType` 或明示 `{ profile: { payloadType: 0 } }`。`mergeProfile` 合併預設值後，與直接傳完整設定給 `validateTrackProfile` 一樣，非零值或型別錯誤（含字串 `"0"` 及明示 `undefined`）均拋出 `unsupported_profile_override`。`buildTrackWav` 和 `describeTrackWav` 也經過此檢查。每包仍須明示 `payloadType: 0`，不符時拋出 `unexpected_payload_type`。
 - 每包 `payload` 必須是恰好 160 bytes 的 `Uint8Array` 或 Node.js `Buffer`，可用較大緩衝區中的 160-byte 視圖。首包及重複包均在去重前驗證。型別不符拋出 `invalid_payload_bytes`，視圖大小或 `profile.samplesPerPacket` 不符拋出 `invalid_payload_sample_count`。任一方向驗證失敗，整次呼叫拋錯，不回傳分軌 WAV。
 - 序號（16 位）與 timestamp（32 位）皆以回繞感知（wrap-aware）展開；展開後以「序號差 × 160 樣本」反推期望 timestamp 並逐包核對，任何不一致（外來或毀損封包）直接拒絕（`timestamp_inconsistent_with_sequence_at_arrival_index_*`）。
 - 統計以展開後序號去重計數：`receivedPacketCount` 僅計相異序號、`duplicatePacketCount` 計同序號重複到達、`reorderedPacketCount` 計到達時小於當時已知最大序號的「新」序號、`lostPacketCount = expectedPacketCount - receivedPacketCount`。三者互不誤記（見下方對照）。
@@ -207,3 +208,29 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 | 分軌證據與插話               | 基準 Node 203/203，修正後 231/231，含新增 28 項與既有 [track-evidence](./track-evidence.test.mjs) 51 項。插話量測 Vitest 前後均 6/6。                                        |
 
 Gemini 同一候選獨審、完整 CI 與 dev 合併由候選流程記錄。本輪只用記憶體合成封包。真實 UA／PBX 收發與 hosted 驗收留給原卡。
+
+## VOICE-E2E-RTP-001-DEV-9 固定 PCMU 的 payload type
+
+基準 `origin/dev` 為 `75f31766c868da3186b0d9938ecf23f633dd1675`，包含 `b5b66125f50d15933336d0d75172b365500e4e26`。原卡 `VOICE-E2E-RTP-001` 仍在產生 manifest 前由 [buildTrackEvidence](./track-evidence.mjs) 呼叫 [analyzeBidirectionalCall](./track-analysis.mjs)。[媒體回執](../ci/media-receipt.mjs) 也使用預設 PT。[播放截止量測](./playback-cutoff.mjs) 與[插話量測](./interrupt-cutoff.mjs) 沿用 `unsupported_profile_override`。
+
+[回歸向量](./profile-validation.test.mjs) 的 caller／callee 各一包，SSRC 為 1／2，arrivalMs 為 0／1，序號與 timestamp 均為 1，每包 160 bytes 全填 42。依次把兩包和 profile 的 PT 同設為 0、8、128，對 `tracks.caller.wavBytes` 整份 WAV 計算 SHA-256。舊版只在 PT 0 時檢查取樣率，逐包比對同值後一律走 μ-law 解碼，三次均得到 `e24d6f39c6fba055913a24c5ef84215fb87844315beaaef5c402345cace68808`。
+
+| 驗收情境                             | 修正後的正式入口與結果                                                                                                       |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| 封包與宣告同為 PT 8 或 128           | `validateTrackProfile` 先限定 PT 0，再核對 8 kHz。雙向入口拒絕兩組資料，均未產生 WAV。                                       |
+| 其他非零值、超界值、非整數與非法型別 | 直接驗證、單向分析、PCM 還原、雙向分析及 WAV 建立與解析均拒絕。有效宣告下，`prepareTrack` 仍逐包拒絕 PT 不符，含重複包。     |
+| 預設與明示 PT 0                      | 雙向完整結果相同，兩軌 WAV 均保留上列雜湊。每軌實收 1 包，遺失、重複、重排、補幀與抖動均為 0。既有 80-byte override 仍拒絕。 |
+
+Node.js v22.23.2 在僅新增測試的 `3ec5e75eacef0ab3e41223efa0cb92a7c7aa496a` 執行第一條命令，2 項通過、3 項因未拋錯失敗，退出 1。修正版本 `278fa6103e334578a342ca730509313bdbd006a7` 下列命令均退出 0。新增測試 5/5，負載、到達時間與分軌 72/72，RTP 全部 Node 測試 236/236，Vitest 6/6，無跳過或取消。
+
+```bash
+d=tests/e2e/voice-audio/rtp
+timeout 30s node --test --test-reporter=spec "$d"/profile-validation.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/{arrival-validation,payload-validation,track-analysis}.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 30s node_modules/.bin/eslint "$d"/{track-analysis,profile-validation.test}.mjs --max-warnings=0
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+```
+
+同一候選 SHA 的 Gemini 獨審、完整 CI 與 dev 合併由候選流程記錄。此向量只驗證離線分軌，未啟動 UA、PBX、服務或 E2E，不計入原卡 C05 真實鏈路驗收。

@@ -36,7 +36,11 @@ function isUintInRange(value, max) {
 /** Validates a declared capture profile against the fixed PCMU 8 kHz contract. */
 export function validateTrackProfile(profile) {
   requireValue(
-    profile.payloadType !== 0 || profile.sampleRateHz === 8000,
+    profile.payloadType === PCMU_TRACK_PROFILE.payloadType,
+    "unsupported_profile_override",
+  );
+  requireValue(
+    profile.sampleRateHz === PCMU_TRACK_PROFILE.sampleRateHz,
     "unsupported_sample_rate_for_pcmu_payload_type",
   );
   requireValue(profile.channels === 1, "unsupported_channel_count");
