@@ -6989,6 +6989,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     lastSyncAt = effectiveAt,
                     omitSync = false,
                     updatedAt,
+                    opsInstructions,
                   }: {
                     platformCode?: string;
                     timestamp?: string;
@@ -6997,6 +6998,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     lastSyncAt?: string | null;
                     omitSync?: boolean;
                     updatedAt?: string;
+                    opsInstructions?:
+                      | unknown[]
+                      | ((
+                          value: OpsDetail["instruction"]["value"],
+                        ) => unknown[]);
                   } = {},
                 ) {
                   return historyCase(
@@ -7025,7 +7031,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                                 },
                               ]
                             : undefined,
-                          opsInstructions: [value],
+                          opsInstructions:
+                            typeof opsInstructions === "function"
+                              ? opsInstructions(value)
+                              : (opsInstructions ?? [value]),
                         },
                         "REQ-READ-01",
                         timestamp ?? observedAt,
@@ -7049,7 +7058,25 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     { lastSyncAt: null, updatedAt: effectiveAt },
                     { lastSyncAt: null },
                     { omitSync: true, updatedAt },
-                    { lastSyncAt: null, updatedAt, timestamp: updatedAt },
+                    {
+                      lastSyncAt: null,
+                      updatedAt,
+                      timestamp: updatedAt,
+                      opsInstructions: [],
+                    },
+                    {
+                      lastSyncAt: null,
+                      updatedAt,
+                      timestamp: updatedAt,
+                      opsInstructions: (
+                        value: OpsDetail["instruction"]["value"],
+                      ) => [{ ...value, effectiveAt: updatedAt }],
+                    },
+                    {
+                      lastSyncAt: null,
+                      updatedAt: effectiveAt,
+                      timestamp: updatedAt,
+                    },
                     { lastSyncAt: null, updatedAt, platformCode: "grab" },
                   ])("keeps a possible version %j", (fields) => {
                     expectAllowed(health("degraded", "down", fields));
@@ -7140,6 +7167,12 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   expectAllowed(
                     health("bound_online", "healthy", {
                       timestamp: "2026-12-13T10:11:26.999999Z",
+                      opsInstructions: [],
+                    }),
+                  );
+                  expectAllowed(
+                    health("degraded", "degraded", {
+                      timestamp: "2026-12-13T10:11:26.999999Z",
                     }),
                   );
                 });
@@ -7152,7 +7185,9 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 function view(
                   fields: Record<string, unknown>,
                   timestamp?: string,
-                  opsInstructions?: unknown[],
+                  opsInstructions?:
+                    | unknown[]
+                    | ((value: OpsDetail["instruction"]["value"]) => unknown[]),
                 ) {
                   return historyCase((_, __, { value, observedAt }) =>
                     envelope(
@@ -7174,7 +7209,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                             allowedActions: [],
                           },
                         ],
-                        opsInstructions: opsInstructions ?? [value],
+                        opsInstructions:
+                          typeof opsInstructions === "function"
+                            ? opsInstructions(value)
+                            : (opsInstructions ?? [value]),
                       },
                       "REQ-READ-01",
                       timestamp ?? observedAt,
@@ -7193,7 +7231,18 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     expectAllowed(
                       view({ updatedAt: "2026-12-13T10:13:01.000000Z" }),
                     );
-                    expectAllowed(view({ updatedAt }, updatedAt));
+                    expectAllowed(
+                      view(
+                        { updatedAt: "2026-12-13T10:13:01.000000Z" },
+                        updatedAt,
+                      ),
+                    );
+                    expectAllowed(view({ updatedAt }, updatedAt, []));
+                    expectAllowed(
+                      view({ updatedAt }, updatedAt, (value) => [
+                        { ...value, effectiveAt: updatedAt },
+                      ]),
+                    );
                   });
                   it("checks an instruction attached to the individual task view", () => {
                     expectRejected(
@@ -7271,6 +7320,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     fields: Record<string, unknown>,
                     timestamp?: string,
                     asList = false,
+                    opsInstructions?:
+                      | unknown[]
+                      | ((
+                          value: OpsDetail["instruction"]["value"],
+                        ) => unknown[]),
                   ) {
                     return historyCase((_, __, { value, observedAt }) => {
                       const record = {
@@ -7278,9 +7332,16 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                         availableActions: value.availableActions,
                         ...fields,
                       };
+                      const resolvedInstructions =
+                        typeof opsInstructions === "function"
+                          ? opsInstructions(value)
+                          : (opsInstructions ?? [value]);
                       const data = asList
-                        ? { items: [record], opsInstructions: [value] }
-                        : { ...record, opsInstructions: [value] };
+                        ? {
+                            items: [record],
+                            opsInstructions: resolvedInstructions,
+                          }
+                        : { ...record, opsInstructions: resolvedInstructions };
                       return envelope(
                         data,
                         "REQ-READ-01",
@@ -7389,6 +7450,30 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                       ownedEnvelope(
                         {
                           startedAt: "2026-12-13T10:13:26Z",
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        "2026-12-13T10:13:26Z",
+                        false,
+                        [],
+                      ),
+                    );
+                    expectAllowed(
+                      ownedEnvelope(
+                        {
+                          startedAt: "2026-12-13T10:13:26Z",
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        "2026-12-13T10:13:26Z",
+                        false,
+                        (value) => [
+                          { ...value, effectiveAt: "2026-12-13T10:13:26Z" },
+                        ],
+                      ),
+                    );
+                    expectAllowed(
+                      ownedEnvelope(
+                        {
+                          startedAt: "2026-12-13T10:13:01Z",
                           acceptedAt: "2026-12-13T10:12:35Z",
                         },
                         "2026-12-13T10:13:26Z",
@@ -9852,7 +9937,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                         };
                     const data: Record<string, unknown> = options?.listKey
                       ? { [options.listKey]: [record] }
-                      : { ...record };
+                      : record;
                     if (includeInstruction) {
                       data.opsInstructions = options?.instructionOverride
                         ? options.instructionOverride(inst.value)
@@ -10424,7 +10509,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                         },
                         {
                           includeDriverId: false,
-                          timestamp: atDisplay,
+                          timestamp: () => "2026-12-13T10:11:00Z",
                           instructionOverride: (value) => [
                             { ...value, effectiveAt: "2026-12-13T10:11:00Z" },
                           ],

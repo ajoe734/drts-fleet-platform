@@ -592,6 +592,44 @@ function checkOfflineInstructionHealth(
   return null;
 }
 
+function checkPresenceInstructionConsistency(
+  obj: Json,
+  presenceSummary: Json | undefined,
+  bindings: unknown[],
+  instruction: Instruction,
+  parseUtc: ParseUtc,
+): string | null {
+  if (
+    contradictsAction(obj, "go_offline") ||
+    aliases(obj, "driverSelfServiceBinding").some((flag) => flag !== true)
+  ) {
+    return "OPS_ACTION_NOT_ENABLED";
+  }
+  if (
+    ("status" in obj && obj.status !== "online") ||
+    aliases(obj, "canReceiveOrders").some((flag) => flag !== false) ||
+    bindings.some(
+      (state) => state === "not_bound" || state === "bound_offline",
+    ) ||
+    aliases(obj, "accountId").some(
+      (value) => typeof value !== "string" || value.trim() === "",
+    ) ||
+    aliases(obj, "maskedAccountId").some(
+      (value) => typeof value !== "string" || value.trim() === "",
+    )
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
+  const healthSummary = presenceSummary ?? obj;
+  return checkOfflineInstructionHealth(
+    healthSummary,
+    obj,
+    bindings,
+    instruction,
+    parseUtc,
+  );
+}
+
 function checkPresenceResponse(
   { obj, meta, container, presenceSummary }: OpsResponseLayer,
   instruction: Instruction,
@@ -608,54 +646,66 @@ function checkPresenceResponse(
     (obj.status === "active" || obj.status === "released");
   const isInstructionObj =
     "kind" in obj && aliases(obj, "instructionId").length > 0;
+  const directResourceObj =
+    !suppressionStatus &&
+    !isInstructionObj &&
+    container !== "readback" &&
+    !("data" in obj);
   const sameDriver =
     drivers.includes(instruction.driverId) &&
     drivers.every((driver) => driver === instruction.driverId);
   const samePlatform =
     platformCodes.includes(instruction.platformCode) &&
     platformCodes.every((code) => code === instruction.platformCode);
+  // A response at any time that carries this exact version of go_offline_required
+  // must not contradict it on the same driver/platform resource in that response.
+  const sameVersionInstruction =
+    !relatedWrite &&
+    directResourceObj &&
+    samePlatform &&
+    drivers.every((driver) => driver === instruction.driverId) &&
+    (includesInstructionVersion(obj, instruction, parseUtc) ||
+      includesInstructionVersion(presenceSummary, instruction, parseUtc));
   // deriveDriverOpsInstructions explicitly excludes status === "offline" when
   // deriving go_offline_required. Reject a summary or offline write that
   // carries this driver/platform's go_offline_required while already offline.
   if (
-    !suppressionStatus &&
-    !isInstructionObj &&
-    container !== "readback" &&
-    !("data" in obj) &&
+    directResourceObj &&
     (relatedWrite ||
-      (obj.status === "offline" && sameDriver && samePlatform)) &&
+      (obj.status === "offline" &&
+        samePlatform &&
+        (sameDriver || sameVersionInstruction))) &&
     (includesPlatformOfflineInstruction(obj, instruction) ||
       includesPlatformOfflineInstruction(presenceSummary, instruction))
   ) {
     return "OPS_RESOURCE_MISMATCH";
   }
-  // A response at any time that carries this exact version of go_offline_required
-  // must not contradict it on the same driver/platform resource in that response.
-  const sameVersionInstruction =
+  const bindings = aliases(obj, "bindingState");
+  if (sameVersionInstruction) {
+    const issue = checkPresenceInstructionConsistency(
+      obj,
+      presenceSummary,
+      bindings,
+      instruction,
+      parseUtc,
+    );
+    if (issue) return issue;
+  } else if (
     !relatedWrite &&
-    !suppressionStatus &&
-    !isInstructionObj &&
-    container !== "readback" &&
-    !("data" in obj) &&
-    samePlatform &&
+    directResourceObj &&
+    !platformCodes.length &&
     drivers.every((driver) => driver === instruction.driverId) &&
-    (includesInstructionVersion(obj, instruction, parseUtc) ||
-      includesInstructionVersion(presenceSummary, instruction, parseUtc));
-  if (sameVersionInstruction && queried !== timeline.shown) {
-    if (
-      contradictsAction(obj, "go_offline") ||
-      aliases(obj, "driverSelfServiceBinding").some((flag) => flag !== true)
-    ) {
-      return "OPS_ACTION_NOT_ENABLED";
-    }
-    if (
-      ("status" in obj && obj.status !== "online") ||
-      aliases(obj, "bindingState").some(
-        (state) => state === "not_bound" || state === "bound_offline",
-      )
-    ) {
-      return "OPS_RESOURCE_MISMATCH";
-    }
+    includesInstructionVersion(obj, instruction, parseUtc) &&
+    aliases(obj, "adapterStatuses").length > 0
+  ) {
+    const issue = checkOfflineInstructionHealth(
+      obj,
+      {},
+      [],
+      instruction,
+      parseUtc,
+    );
+    if (issue) return issue;
   }
   // A separate request can report either the actionable presence at display
   // or the persisted result at readback, even in another capture's history.
@@ -685,7 +735,6 @@ function checkPresenceResponse(
   ) {
     return "OPS_RESOURCE_MISMATCH";
   }
-  const bindings = aliases(obj, "bindingState");
   // Neither an unhealthy presence prompting go_offline_required nor the
   // resulting offline record can receive orders.
   if (aliases(obj, "canReceiveOrders").some((flag) => flag !== false)) {
@@ -1054,6 +1103,46 @@ function checkRetainedInstruction(
   return checkInstructionFields(obj, detail, timeline, parseUtc);
 }
 
+function checkProofInstructionConsistency(
+  layer: OpsResponseLayer,
+  statuses: unknown[],
+  instruction: Instruction,
+  parseUtc: ParseUtc,
+  checkVersion: boolean,
+): string | null {
+  const { obj } = layer;
+  if (contradictsAction(obj, "complete")) return "OPS_ACTION_NOT_ENABLED";
+  if (!checkVersion) return null;
+  // A UnifiedDriverTaskView derives proof_required from localStatus and
+  // updatedAt. Owned task records use status and startedAt/acceptedAt.
+  const localStatuses = aliases(obj, "localStatus");
+  if (
+    localStatuses.includes("proof_pending") &&
+    conflictsWithInstructionVersion(obj, instruction, parseUtc)
+  ) {
+    return "INVALID_OPS_TIMELINE";
+  }
+  if (
+    !localStatuses.length &&
+    statuses.includes("proof_pending") &&
+    aliases(obj, "driverId").every((id) => id === instruction.driverId)
+  ) {
+    // deriveDriverOpsInstructions copies owned.sourcePlatform and emits no
+    // complete action when it is non-null. Only a null sourcePlatform on
+    // DriverTaskRecord can produce this enabled complete instruction.
+    if (
+      !aliases(obj, "orderDomain").length &&
+      aliases(obj, "sourcePlatform").some((code) => code !== null)
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+    if (conflictsWithOwnedInstructionVersion(obj, instruction, parseUtc)) {
+      return "INVALID_OPS_TIMELINE";
+    }
+  }
+  return null;
+}
+
 function checkProofResponse(
   layer: OpsResponseLayer,
   instruction: Instruction,
@@ -1095,43 +1184,21 @@ function checkProofResponse(
   }
   if (!sameTask) return null;
 
+  const statuses = taskStatuses(layer);
   if (!relatedWrite && queried === timeline.shown) {
-    if (contradictsAction(obj, "complete")) return "OPS_ACTION_NOT_ENABLED";
-    // A UnifiedDriverTaskView derives proof_required from localStatus and
-    // updatedAt. Owned task records use status and startedAt/acceptedAt.
     const sameResponseInstruction =
       includesInstruction(obj, instruction) ||
       includesInstruction(layer.taskSummary, instruction);
-    if (sameResponseInstruction) {
-      const localStatuses = aliases(obj, "localStatus");
-      if (
-        localStatuses.includes("proof_pending") &&
-        conflictsWithInstructionVersion(obj, instruction, parseUtc)
-      ) {
-        return "INVALID_OPS_TIMELINE";
-      }
-      if (
-        !localStatuses.length &&
-        taskStatuses(layer).includes("proof_pending") &&
-        aliases(obj, "driverId").every((id) => id === instruction.driverId)
-      ) {
-        // deriveDriverOpsInstructions copies owned.sourcePlatform and emits no
-        // complete action when it is non-null. Only a null sourcePlatform on
-        // DriverTaskRecord can produce this enabled complete instruction.
-        if (
-          !aliases(obj, "orderDomain").length &&
-          aliases(obj, "sourcePlatform").some((code) => code !== null)
-        ) {
-          return "OPS_RESOURCE_MISMATCH";
-        }
-        if (conflictsWithOwnedInstructionVersion(obj, instruction, parseUtc)) {
-          return "INVALID_OPS_TIMELINE";
-        }
-      }
-    }
+    const issue = checkProofInstructionConsistency(
+      layer,
+      statuses,
+      instruction,
+      parseUtc,
+      sameResponseInstruction,
+    );
+    if (issue) return issue;
   }
 
-  const statuses = taskStatuses(layer);
   const incomplete = statuses.some((status) => status !== "completed");
   if (
     taskIds.some((id) => id !== instruction.taskId) ||
@@ -1176,12 +1243,19 @@ function checkProofResponse(
   }
   if (
     !relatedWrite &&
+    !isInstructionObj &&
     queried !== timeline.shown &&
     (includesInstructionVersion(obj, instruction, parseUtc) ||
-      includesInstructionVersion(layer.taskSummary, instruction, parseUtc)) &&
-    contradictsAction(obj, "complete")
+      includesInstructionVersion(layer.taskSummary, instruction, parseUtc))
   ) {
-    return "OPS_ACTION_NOT_ENABLED";
+    const issue = checkProofInstructionConsistency(
+      layer,
+      statuses,
+      instruction,
+      parseUtc,
+      true,
+    );
+    if (issue) return issue;
   }
 
   // Historical snapshots may predate the enclosing capture or be listed

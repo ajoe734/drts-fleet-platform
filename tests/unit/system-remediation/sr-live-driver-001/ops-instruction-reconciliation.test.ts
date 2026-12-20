@@ -1625,10 +1625,18 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         ),
       ).toBe("OPS_RESOURCE_MISMATCH");
       expect(
-        runOffline({ ...basePresence, canReceiveOrders: true }, baseAdapter, midOffline),
+        runOffline(
+          { ...basePresence, canReceiveOrders: true },
+          baseAdapter,
+          midOffline,
+        ),
       ).toBe("OPS_RESOURCE_MISMATCH");
       expect(
-        runOffline({ ...basePresence, accountId: null }, baseAdapter, midOffline),
+        runOffline(
+          { ...basePresence, accountId: null },
+          baseAdapter,
+          midOffline,
+        ),
       ).toBe("OPS_RESOURCE_MISMATCH");
       expect(runOffline(basePresence, baseAdapter, midOffline)).toBeNull();
 
@@ -1709,9 +1717,7 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           opsInstructions: [proofInst],
         }),
       ).toBe("OPS_RESOURCE_MISMATCH");
-      expect(
-        runProof({ ...owned, opsInstructions: [proofInst] }),
-      ).toBeNull();
+      expect(runProof({ ...owned, opsInstructions: [proofInst] })).toBeNull();
 
       const viewItem = {
         driverId: proofInst.driverId,
