@@ -76,6 +76,7 @@ type ReadCurrentTokenResult =
 type DriverPushRegistrationInternals = {
   getAuthSequence(): number;
   getSubscriptionEpoch(): number;
+  getGeneration(): number;
   getTokenFetchSequence(): number;
   getLastDeliveredTokenFetchSeq(): number;
   isPermissionDenied(): boolean;
@@ -99,6 +100,7 @@ type DriverPushRegistrationInternals = {
   ): Promise<ReadCurrentTokenResult>;
   hasInFlightRefresh(): boolean;
   subscribeRefreshWaiter(wake: () => void): () => void;
+  subscribeUnregister(listener: () => void): () => void;
   unregisterForCoordinator(): Promise<void>;
 };
 
@@ -133,6 +135,7 @@ export function createDriverPushRegistration(
     promise: Promise<void>;
   }>();
   const refreshWaiters = new Set<() => void>();
+  const unregisterListeners = new Set<() => void>();
   let nextSubscriptionId = 0;
   let contextPromise: Promise<FirebaseContext> | undefined;
   let resolvedContext: FirebaseContext | undefined;
@@ -874,6 +877,15 @@ export function createDriverPushRegistration(
     cleanupNeeded = false;
     teardownNativeListener();
     tokenListeners.clear();
+    if (unregisterListeners.size > 0) {
+      for (const listener of Array.from(unregisterListeners)) {
+        try {
+          listener();
+        } catch {
+          /* Isolate observer errors so unregister cleanup always completes. */
+        }
+      }
+    }
     const pending = contextPromise;
     if (!pending) return;
     contextPromise = undefined;
@@ -926,6 +938,7 @@ export function createDriverPushRegistration(
   registrationInternals.set(registration, {
     getAuthSequence: () => authSequence,
     getSubscriptionEpoch: () => subscriptionEpoch,
+    getGeneration: () => generation,
     getTokenFetchSequence: () => tokenFetchSequence,
     getLastDeliveredTokenFetchSeq: () => lastDeliveredTokenFetchSeq,
     isPermissionDenied: isDenied,
@@ -955,6 +968,12 @@ export function createDriverPushRegistration(
     readCurrentToken,
     hasInFlightRefresh,
     subscribeRefreshWaiter,
+    subscribeUnregister: (listener) => {
+      unregisterListeners.add(listener);
+      return () => {
+        unregisterListeners.delete(listener);
+      };
+    },
     unregisterForCoordinator: () => unregisterInternal(true),
   });
   return registration;
@@ -1022,14 +1041,22 @@ function parseHttpStatusCode(value: unknown): number | undefined {
 
 function extractSafeStatusCode(error: unknown): number | undefined {
   if (!error || typeof error !== "object") return undefined;
-  if ("statusCode" in error) {
-    const statusCode = parseHttpStatusCode(
-      (error as { statusCode: unknown }).statusCode,
-    );
-    if (statusCode !== undefined) return statusCode;
+  try {
+    if ("statusCode" in error) {
+      const statusCode = parseHttpStatusCode(
+        (error as { statusCode: unknown }).statusCode,
+      );
+      if (statusCode !== undefined) return statusCode;
+    }
+  } catch {
+    /* Ignore throwing getters or hostile Proxy traps. */
   }
-  if ("status" in error) {
-    return parseHttpStatusCode((error as { status: unknown }).status);
+  try {
+    if ("status" in error) {
+      return parseHttpStatusCode((error as { status: unknown }).status);
+    }
+  } catch {
+    /* Ignore throwing getters or hostile Proxy traps. */
   }
   return undefined;
 }
@@ -1061,6 +1088,7 @@ type ReportOutcome =
 type PendingReport = {
   token: string;
   source: DriverPushTokenSource;
+  generation: number;
   resolveList: Array<(outcome: ReportOutcome) => void>;
   promise: Promise<ReportOutcome>;
 };
@@ -1074,8 +1102,11 @@ type SessionState = {
   permissionBlocked: boolean;
   needsTokenSync: boolean;
   unsubscribe: (() => void) | null;
+  unsubscribeExternalUnregister: (() => void) | null;
   lastKnownToken: string | null;
   lastReportedToken: string | null;
+  reportSuccessSeq: number;
+  lastFinishedReport: { token: string; outcome: ReportOutcome } | null;
   inFlightSync: Promise<DriverPushSessionSyncResult> | null;
   inFlightReconcile: {
     startedAfterFetchSeq: number;
@@ -1223,6 +1254,15 @@ export function createDriverPushSessionCoordinator(
       const meta = registerCallMeta.get(activeRegister);
       if (meta) meta.cancelled = true;
     }
+    const offUnregister = state.unsubscribeExternalUnregister;
+    state.unsubscribeExternalUnregister = null;
+    if (offUnregister) {
+      try {
+        offUnregister();
+      } catch {
+        /* Best-effort teardown; isolate raw errors so cleanup continues. */
+      }
+    }
     const off = state.unsubscribe;
     state.unsubscribe = null;
     if (off) {
@@ -1242,34 +1282,75 @@ export function createDriverPushSessionCoordinator(
     }
   }
 
+  function handleExternalUnregister(state: SessionState): void {
+    if (
+      activeSession !== state ||
+      disposed ||
+      state.closed ||
+      state.awaitingUnregisterBeforeRegister
+    ) {
+      return;
+    }
+    state.unsubscribe = null;
+    state.lastKnownToken = null;
+    state.lastReportedToken = null;
+    state.lastFinishedReport = null;
+    state.needsTokenSync = true;
+    state.inFlightSync = null;
+    state.inFlightReconcile = null;
+    state.inFlightReport = null;
+    const activeRegister = state.activeRegisterCall;
+    state.activeRegisterCall = null;
+    if (activeRegister !== null) {
+      const meta = registerCallMeta.get(activeRegister);
+      if (meta) meta.cancelled = true;
+    }
+    resolvePendingAsSuperseded(state);
+    if (state.closeWaiters.size > 0) {
+      const waiters = Array.from(state.closeWaiters);
+      state.closeWaiters.clear();
+      for (const wake of waiters) {
+        wake();
+      }
+    }
+  }
+
   function runReport(
     state: SessionState,
     token: string,
     source: DriverPushTokenSource,
   ): Promise<ReportOutcome> {
+    const startedGeneration = internals ? internals.getGeneration() : 0;
+    const isStillValid = () =>
+      isCurrentSession(state) &&
+      (!internals || internals.getGeneration() === startedGeneration);
     const promise: Promise<ReportOutcome> = (async () => {
       const permRead = startPermissionRead();
       let rawPermStatus: DriverPushPermissionStatus;
       try {
         rawPermStatus = await permRead.statusPromise;
       } catch {
-        if (!isCurrentSession(state)) {
+        if (!isStillValid()) {
           return { status: "superseded" } as const;
         }
-        return {
+        const outcome = {
           status: "report_failed",
           message: DEFAULT_PUSH_REPORT_ERROR_MESSAGE,
         } as const;
+        state.lastFinishedReport = { token, outcome };
+        return outcome;
       }
-      if (!isCurrentSession(state)) {
+      if (!isStillValid()) {
         return { status: "superseded" } as const;
       }
       const permStatus = resolveEffectiveStatus(permRead, rawPermStatus);
       if (permStatus !== "granted") {
         state.permissionBlocked = true;
         state.needsTokenSync = true;
-        resolvePendingWithOutcome(state, { status: "permission_denied" });
-        return { status: "permission_denied" } as const;
+        const outcome = { status: "permission_denied" } as const;
+        state.lastFinishedReport = { token, outcome };
+        resolvePendingWithOutcome(state, outcome);
+        return outcome;
       }
       state.permissionBlocked = false;
       try {
@@ -1278,13 +1359,16 @@ export function createDriverPushSessionCoordinator(
           token,
           source,
         });
-        if (!isCurrentSession(state)) {
+        if (!isStillValid()) {
           return { status: "superseded" } as const;
         }
         state.lastReportedToken = token;
-        return { status: "reported" } as const;
+        state.reportSuccessSeq += 1;
+        const outcome = { status: "reported" } as const;
+        state.lastFinishedReport = { token, outcome };
+        return outcome;
       } catch (error) {
-        if (!isCurrentSession(state)) {
+        if (!isStillValid()) {
           return { status: "superseded" } as const;
         }
         const errorEvent = buildSanitizedErrorEvent(
@@ -1297,10 +1381,12 @@ export function createDriverPushSessionCoordinator(
         } catch {
           /* Observer failures must not alter reporting state or reject callers. */
         }
-        return {
+        const outcome = {
           status: "report_failed",
           message: errorEvent.message,
         } as const;
+        state.lastFinishedReport = { token, outcome };
+        return outcome;
       }
     })().finally(() => {
       if (state.inFlightReport?.promise === promise) {
@@ -1308,12 +1394,21 @@ export function createDriverPushSessionCoordinator(
       }
       if (!isCurrentSession(state)) {
         resolvePendingAsSuperseded(state);
-      } else if (state.permissionBlocked) {
-        resolvePendingWithOutcome(state, { status: "permission_denied" });
+      } else if (internals && internals.getGeneration() !== startedGeneration) {
+        if (
+          state.pendingReport !== null &&
+          state.pendingReport.generation <= startedGeneration
+        ) {
+          resolvePendingAsSuperseded(state);
+        }
       } else if (state.pendingReport !== null) {
         const next = state.pendingReport;
         state.pendingReport = null;
-        if (state.lastReportedToken === next.token) {
+        if (internals && next.generation !== internals.getGeneration()) {
+          for (const resolve of next.resolveList) {
+            resolve({ status: "superseded" });
+          }
+        } else if (state.lastReportedToken === next.token) {
           for (const resolve of next.resolveList) {
             resolve({ status: "already_reported" });
           }
@@ -1356,6 +1451,7 @@ export function createDriverPushSessionCoordinator(
       state.pendingReport = {
         token,
         source,
+        generation: internals ? internals.getGeneration() : 0,
         resolveList: [resolvePending],
         promise,
       };
@@ -1428,10 +1524,14 @@ export function createDriverPushSessionCoordinator(
         return { status: "superseded" };
       }
     }
+    const startedGeneration = internals ? internals.getGeneration() : 0;
     const registerCall = internals
       ? internals.registerForCoordinator({
           onBeforeTokenFetch: () => {
-            if (isCurrentSession(state)) {
+            if (
+              isCurrentSession(state) &&
+              (!internals || internals.getGeneration() === startedGeneration)
+            ) {
               ensureSessionListener(state);
             }
           },
@@ -1446,7 +1546,10 @@ export function createDriverPushSessionCoordinator(
         state.activeRegisterCall = null;
       }
     }
-    if (!isCurrentSession(state)) {
+    if (
+      !isCurrentSession(state) ||
+      (internals && internals.getGeneration() !== startedGeneration)
+    ) {
       return { status: "superseded" };
     }
     const meta = registerCallMeta.get(registerCall);
@@ -1545,8 +1648,12 @@ export function createDriverPushSessionCoordinator(
         if (registration.status === "unavailable") {
           return { status: "unavailable" };
         }
+        const startedGeneration = internals ? internals.getGeneration() : 0;
+        const isCurrentGeneration = () =>
+          isCurrentSession(current) &&
+          (!internals || internals.getGeneration() === startedGeneration);
         const fetchSeqAtStart = internals ? internals.getTokenFetchSequence() : 0;
-        const lastReportedAtStart = current.lastReportedToken;
+        const reportSuccessSeqAtStart = current.reportSuccessSeq;
         const existingSync = current.inFlightSync;
         const startedTrackedSync =
           existingSync === null &&
@@ -1567,11 +1674,11 @@ export function createDriverPushSessionCoordinator(
             try {
               rawPermStatus = await permRead.statusPromise;
             } catch {
-              return isCurrentSession(current)
+              return isCurrentGeneration()
                 ? { status: "registration_failed" }
                 : { status: "superseded" };
             }
-            if (!isCurrentSession(current)) {
+            if (!isCurrentGeneration()) {
               return { status: "superseded" };
             }
             const permStatus = resolveEffectiveStatus(permRead, rawPermStatus);
@@ -1594,6 +1701,13 @@ export function createDriverPushSessionCoordinator(
             if (permStatus === "granted") {
               current.permissionBlocked = false;
             }
+            const hasActiveListener = () =>
+              current.unsubscribe !== null &&
+              (internals ? internals.hasActiveNativeListener() : true);
+            const computeNeedsRefetch = () =>
+              current.needsTokenSync ||
+              !hasActiveListener() ||
+              (internals?.hasUnrecoveredRefreshFailure() ?? false);
             if (
               existingSync !== null &&
               current.inFlightSync === existingSync &&
@@ -1611,7 +1725,7 @@ export function createDriverPushSessionCoordinator(
                 existingSync,
                 () => ({ status: "superseded" }) as const,
               );
-              if (!isCurrentSession(current)) {
+              if (!isCurrentGeneration()) {
                 return { status: "superseded" };
               }
               const postSyncPerm = resolveEffectiveStatus(
@@ -1639,19 +1753,19 @@ export function createDriverPushSessionCoordinator(
               }
               if (
                 syncOutcome.status !== "superseded" &&
-                internals.getLastDeliveredTokenFetchSeq() > fetchSeqAtStart
+                internals.getLastDeliveredTokenFetchSeq() > fetchSeqAtStart &&
+                !computeNeedsRefetch() &&
+                !internals.hasInFlightRefresh() &&
+                getActiveReportPromise(current) === null &&
+                current.lastReportedToken !== null &&
+                current.lastKnownToken === current.lastReportedToken
               ) {
-                return syncOutcome;
+                return current.reportSuccessSeq > reportSuccessSeqAtStart
+                  ? { status: "reported" }
+                  : { status: "already_reported" };
               }
             }
             if (permStatus === "granted") {
-              const hasActiveListener = () =>
-                current.unsubscribe !== null &&
-                (internals ? internals.hasActiveNativeListener() : true);
-              const computeNeedsRefetch = () =>
-                current.needsTokenSync ||
-                !hasActiveListener() ||
-                (internals?.hasUnrecoveredRefreshFailure() ?? false);
               const startReconcile =
                 (): Promise<DriverPushSessionSyncResult> => {
                   const startedAfterFetchSeq =
@@ -1663,14 +1777,15 @@ export function createDriverPushSessionCoordinator(
                     };
                   const reconcileTask =
                     async (): Promise<DriverPushSessionSyncResult> => {
-                      const lastReportedBeforeRead = current.lastReportedToken;
+                      const reportSuccessSeqBeforeRead =
+                        current.reportSuccessSeq;
                       const readResult = await internals!.readCurrentToken(
                         permRead.callSeq,
                         permRead.epochBefore,
-                        () => !isCurrentSession(current),
+                        () => !isCurrentGeneration(),
                       );
                       if (
-                        !isCurrentSession(current) ||
+                        !isCurrentGeneration() ||
                         readResult.status === "aborted"
                       ) {
                         return { status: "superseded" };
@@ -1688,17 +1803,98 @@ export function createDriverPushSessionCoordinator(
                         (readResult.status === "token" &&
                           internals!.isFetchSuperseded(readResult.fetchSeq))
                       ) {
-                        const activeReportPromise =
-                          getActiveReportPromise(current);
-                        if (activeReportPromise !== null) {
-                          const outcome =
-                            await waitForReportOrClose(activeReportPromise);
-                          return isCurrentSession(current)
-                            ? outcome
-                            : { status: "superseded" };
+                        while (true) {
+                          const activeReportPromise =
+                            getActiveReportPromise(current);
+                          if (activeReportPromise !== null) {
+                            const outcome =
+                              await waitForReportOrClose(activeReportPromise);
+                            if (!isCurrentGeneration()) {
+                              return { status: "superseded" };
+                            }
+                            if (
+                              outcome.status === "permission_denied" ||
+                              current.permissionBlocked ||
+                              resolveEffectiveStatus(
+                                permRead,
+                                rawPermStatus,
+                              ) === "denied"
+                            ) {
+                              current.permissionBlocked = true;
+                              current.needsTokenSync = true;
+                              resolvePendingWithOutcome(current, {
+                                status: "permission_denied",
+                              });
+                              return { status: "permission_denied" };
+                            }
+                            if (outcome.status === "report_failed") {
+                              return outcome;
+                            }
+                            continue;
+                          }
+                          if (internals!.hasInFlightRefresh()) {
+                            await waitForRefreshesOrClose(current);
+                            if (!isCurrentGeneration()) {
+                              return { status: "superseded" };
+                            }
+                            if (
+                              resolveEffectiveStatus(
+                                permRead,
+                                rawPermStatus,
+                              ) === "denied"
+                            ) {
+                              current.permissionBlocked = true;
+                              current.needsTokenSync = true;
+                              resolvePendingWithOutcome(current, {
+                                status: "permission_denied",
+                              });
+                              return { status: "permission_denied" };
+                            }
+                            continue;
+                          }
+                          break;
                         }
-                        return current.lastReportedToken !==
-                          lastReportedBeforeRead
+                        if (
+                          current.permissionBlocked ||
+                          resolveEffectiveStatus(permRead, rawPermStatus) ===
+                            "denied"
+                        ) {
+                          current.permissionBlocked = true;
+                          current.needsTokenSync = true;
+                          resolvePendingWithOutcome(current, {
+                            status: "permission_denied",
+                          });
+                          return { status: "permission_denied" };
+                        }
+                        if (
+                          current.lastKnownToken !== null &&
+                          current.lastKnownToken !== current.lastReportedToken
+                        ) {
+                          if (
+                            current.lastFinishedReport !== null &&
+                            current.lastFinishedReport.token ===
+                              current.lastKnownToken
+                          ) {
+                            if (
+                              current.lastFinishedReport.outcome.status ===
+                              "report_failed"
+                            ) {
+                              return current.lastFinishedReport.outcome;
+                            }
+                            if (
+                              current.lastFinishedReport.outcome.status ===
+                              "permission_denied"
+                            ) {
+                              return { status: "permission_denied" };
+                            }
+                          }
+                          return { status: "superseded" };
+                        }
+                        if (computeNeedsRefetch()) {
+                          return { status: "superseded" };
+                        }
+                        return current.reportSuccessSeq >
+                          reportSuccessSeqBeforeRead
                           ? { status: "reported" }
                           : { status: "superseded" };
                       }
@@ -1716,6 +1912,7 @@ export function createDriverPushSessionCoordinator(
                         current.pendingReport === null &&
                         current.lastReportedToken === token
                       ) {
+                        current.lastKnownToken = token;
                         return { status: "already_reported" };
                       }
                       return await enqueueReport(current, token, "refresh");
@@ -1732,7 +1929,7 @@ export function createDriverPushSessionCoordinator(
                 const activeReport = getActiveReportPromise(current);
                 if (activeReport !== null) {
                   const outcome = await waitForReportOrClose(activeReport);
-                  if (!isCurrentSession(current)) {
+                  if (!isCurrentGeneration()) {
                     return { status: "superseded" };
                   }
                   if (
@@ -1758,7 +1955,7 @@ export function createDriverPushSessionCoordinator(
                 ) {
                   if (internals?.hasInFlightRefresh()) {
                     await waitForRefreshesOrClose(current);
-                    if (!isCurrentSession(current)) {
+                    if (!isCurrentGeneration()) {
                       return { status: "superseded" };
                     }
                     if (
@@ -1781,7 +1978,7 @@ export function createDriverPushSessionCoordinator(
                       existingReconcile.promise,
                       () => ({ status: "superseded" }) as const,
                     );
-                    if (!isCurrentSession(current)) {
+                    if (!isCurrentGeneration()) {
                       return { status: "superseded" };
                     }
                     if (
@@ -1810,12 +2007,16 @@ export function createDriverPushSessionCoordinator(
                         fetchSeqAtStart ||
                         !internals ||
                         internals.getLastDeliveredTokenFetchSeq() >
-                          fetchSeqAtStart)
+                          fetchSeqAtStart) &&
+                      !computeNeedsRefetch() &&
+                      !(internals?.hasInFlightRefresh() ?? false) &&
+                      getActiveReportPromise(current) === null &&
+                      current.lastReportedToken !== null &&
+                      current.lastKnownToken === current.lastReportedToken
                     ) {
-                      return reconcileOutcome.status === "already_reported" &&
-                        current.lastReportedToken !== lastReportedAtStart
+                      return current.reportSuccessSeq > reportSuccessSeqAtStart
                         ? { status: "reported" }
-                        : reconcileOutcome;
+                        : { status: "already_reported" };
                     }
                     continue;
                   }
@@ -1823,16 +2024,16 @@ export function createDriverPushSessionCoordinator(
                     !internals ||
                     internals.getLastDeliveredTokenFetchSeq() > fetchSeqAtStart
                   ) {
-                    return current.lastReportedToken !== lastReportedAtStart
+                    return current.reportSuccessSeq > reportSuccessSeqAtStart
                       ? { status: "reported" }
                       : { status: "already_reported" };
                   }
                   const reconcileOutcome = await startReconcile();
-                  if (!isCurrentSession(current)) {
+                  if (!isCurrentGeneration()) {
                     return { status: "superseded" };
                   }
                   return reconcileOutcome.status === "already_reported" &&
-                    current.lastReportedToken !== lastReportedAtStart
+                    current.reportSuccessSeq > reportSuccessSeqAtStart
                     ? { status: "reported" }
                     : reconcileOutcome;
                 }
@@ -1884,8 +2085,11 @@ export function createDriverPushSessionCoordinator(
         permissionBlocked: false,
         needsTokenSync: false,
         unsubscribe: null,
+        unsubscribeExternalUnregister: null,
         lastKnownToken: null,
         lastReportedToken: null,
+        reportSuccessSeq: 0,
+        lastFinishedReport: null,
         inFlightSync: null,
         inFlightReconcile: null,
         inFlightReport: null,
@@ -1895,6 +2099,11 @@ export function createDriverPushSessionCoordinator(
         closeWaiters: new Set(),
       };
       activeSession = nextState;
+      if (internals) {
+        nextState.unsubscribeExternalUnregister = internals.subscribeUnregister(
+          () => handleExternalUnregister(nextState),
+        );
+      }
       return runSessionSync(nextState, hadActiveSession);
     },
     async dispose(options) {
