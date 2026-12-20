@@ -26,7 +26,7 @@ const result = verifyOfflineReport(snapshot, report);
 ```
 
 1. `discoverOfflineFiles` 取兩個根目錄下的 `*.test.mjs`、`*.test.ts` 與 `test_*.py`。排除專供 hosted 的 `*.hosted.test.*`。現有 `*.node.test.ts` 只包裝同名 `*.test.mjs`，計原始測試一次，缺原檔即拒絕。保留 [ci.yml](../../../../.github/workflows/ci.yml) 的 Python spike 專項與 isolated PostGIS D1 gate。後者的 `fixture.hosted.test.ts` 不能充當離線結果。
-2. `collectedTests` 每列為 `{ file, namePath }`，`file` 是 repo 相對路徑，`namePath` 至少含一個非空字串。Node 和 Vitest 逐層保留 suite 至測試葉名。[Python](offline-results.md#python-unittest) 固定用 `[TestCase.id()]`，完整保留空白和句點，例如 `["pkg.Sample.test_rate 1..5"]`。Vitest 還須附 `testId: TestCase.id`，完整展開 `it.each` 並保留原生 ID。不可串接標題、依實跑順序重新編號、只取通過項或從報告回填計畫。每個選定檔案至少一案。空集合、重複、兩邊檔案集合不符、夾帶狀態的預期列都會拋錯。
+2. `collectedTests` 每列為 `{ file, namePath }`，`file` 是 repo 相對路徑，`namePath` 至少含一個非空字串。Node 和 Vitest 逐層保留 suite 至測試葉名。[Python](offline-results.md#python-unittest) 在計畫及報告中只接受單元素 `[TestCase.id()]`，完整保留空白和句點，例如 `["pkg.Sample.test_rate 1..5"]`。Vitest 還須附 `testId: TestCase.id`，完整展開 `it.each` 並保留原生 ID。不可串接標題、依實跑順序重新編號、只取通過項或從報告回填計畫。每個選定檔案至少一案。空集合、重複、兩邊檔案集合不符、夾帶狀態的預期列都會拋錯。
 3. `missingModules` 是 COMPOSE 依交付狀態提供的缺件名稱陣列，沒有缺件才給空陣列。本基線保留 ASTERISK、COMPOSE、FAULT、RTP、SCENARIO。未接入的模組不假造測試、不計為略過，也不豁免已選檔案。計畫排序後以 `manifestSha256` 固定候選、檔案、逐案識別、缺件、`loadCaseMap()` 的完整摘要及其 fixture 雜湊。回傳 `{ plan, planSha256 }`。控制端須獨立保存原始 pin，避免受測端同時替換計畫與報告。
 4. `report` 必須含 `candidateSha`、`planSha256`、`status`、`files: [{ file, status }]`、`tests: [{ ...identity, status }]`。逐檔狀態取自實際套件或程序結束結果，保留所有回報列與重複項，缺席項不補值，不從逐案列推算檔案成功。執行器需先將 skip、todo、取消、程序失敗等分別映射為 `skipped`、`todo`、`cancelled`、`failed`，特別注意 Node 的 TAP `ok ... # SKIP`。只有執行、每個檔案及每案全為 `passed` 且一一對應才有 `offlinePassed: true`。未知欄位、格式錯誤、受損快照均拋錯。
 5. `expected` 固定取計畫長度。`executed` 只計唯一匹配的 `passed` 與 `failed`，另列 `passed`、`failed`、`skipped`、`cancelled`。`missing` 分列 modules、files、tests，`issues` 回傳拒絕原因。重複項不給分，錯版本或錯雜湊整份不給分。即使逐案全過，漏檔或程序失敗仍拒絕。
@@ -103,3 +103,27 @@ timeout 90s node --test "$ci"/*.test.mjs
 | 限時回歸與交接         | 將同一組 7 案搭配基準映射，1 過 6 敗、退出 1。修正後 7/7、指定回歸 82/82、ci 目錄 138/138，失敗、取消、略過及 todo 各 0，均退出 0。                                                                                                                                              | `baseline-seven.tap`、`focused.tap`、`7cc56ab70/{scoped.tap,ci.tap,verification.log}`。Node 22.23.2、Vitest 4.1.4、Python 3.12.3。 |
 
 最終 SHA 及重跑結果見本卡 handoff。Gemini 同版獨審、完整 CI 與 dev 合併由候選流程追蹤。母卡 `VOICE-E2E-CI-001` 由 [COMPOSE 接線](#compose-接線)與 [encodeOfflineReceipt](offline-receipt.mjs) 的 Node 映射入口接回。未改母卡、COMPOSE 或 workflow，未執行外部驗收。
+
+## VOICE-E2E-CI-001-DEV-13 Python 案例只計一次
+
+[discovery.mjs](discovery.mjs) 的 `testRow` 在檢查非空字串後，對 `.py` 列要求 `namePath` 恰有一個元素。舊計畫及收據中的分段 ID 一律拒絕，不串接或兼讀。請從同一候選重新預收完整 ID、建計畫並獨立實跑。[discovery-paths.test.mjs](discovery-paths.test.mjs) 兩個根目錄的 Unicode 正例已改用 `collectPythonTestIdentities`。搜尋建計畫、報告與收據的呼叫端，未發現其他依賴分段 Python ID 的正例。既有空白分段負例仍回報 `empty_value`。
+
+基準為 fetch 後的 `origin/dev` `27962809e25cf22300558ff4b7ed1e0c1c89a0e7`，包含 #4170（`00eae9f421acc3d9d5a87436233d00b97b20a61b`）。程式與[邊界測試](python-identity-boundary.test.mjs)版為 `4d45aadcbc63830d0d35c12312b57102d857cdb2`。工作樹證據在下列 `ev` 路徑，修正版按 SHA 前九碼分目錄，命令與退出碼見 `exit.log`。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+ev=.local/VOICE-E2E-CI-001-DEV-13
+timeout 15s node "$ev/probe.mjs"
+timeout 30s node --test "$ci/python-identity-boundary.test.mjs"
+timeout 60s node --test "$ci"/{python-*,node-path-identity,offline-results,offline-receipt,discovery,discovery-paths}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+```
+
+| 驗收項           | 原始碼與結果                                                                                                                                                                                                                                   | 證據與限制                                                                                                                                                                  |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 同案兩種表示     | `test_x.py` 同時預收並回報 `["pkg.Sample.test_a"]` 與 `["pkg","Sample","test_a"]`。基準的 `verifyOfflineReport` 和 `verifyOfflineReceipt` 均判 2/2 通過。修正後 `buildOfflinePlan` 在 `selection.tests[1].namePath` 拋出 `invalid_list_size`。 | 探針前後退出 0，見 `baseline.json`、`4d45aadcb/probe.json`。檔案與結果列為樣本。                                                                                            |
+| 舊格式與混用     | 依舊排序重算計畫摘要，或只改合法計畫的報告，均用 `manifestBytes` 產生標準收據並從實際位元組算摘要。兩個核對入口分別拒絕選案列或報告列。                                                                                                        | `timeout 30s node --test "$ev/baseline-boundary.test.mjs"` 只調整匯入路徑以使用基準原始碼，3 過 4 敗、退出 1，見 `baseline-sorted.tap`。修正版 `boundary.tap` 7/7、退出 0。 |
+| 重複、缺席、略過 | 重複預收拋出 `duplicate_identity`。獨立提供重複、缺席或略過的實跑列，即使檔案及整批均報成功，報告和收據皆保留分母 1，實跑及通過各 0。單次完整回報得 1 分。                                                                                     | 同一邊界測試另驗空陣列、空白 ID、Node 與 Vitest 多層標題及同名不同 Vitest ID。                                                                                              |
+| 既有回歸         | Node 22.23.2、Vitest 4.1.4、Python 3.12.3。實際 unittest 子程序分別收集與執行，保留空白、連續與尾端句點及子測試父案歸屬。此次未遇 EPERM。                                                                                                      | `scoped.tap` 103/103、`ci.tap` 159/159，均退出 0，失敗、取消、略過、todo 各 0。                                                                                             |
+
+最終候選及同版重跑結果見本卡 handoff。Codex2 獨審、必要 CI 及 dev 合併由候選流程追蹤。母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 與 [verifyOfflineReceipt](offline-receipt.mjs) 接回。未啟動服務、修改 workflow 或執行母卡外部驗收，不計入 D2。
