@@ -51,6 +51,8 @@ FAILED_WORKFLOW_CONCLUSIONS = frozenset(
 SUCCESSFUL_WORKFLOW_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
 FULL_CI_CHECK_NAME = "ci-integ"
+FULL_CI_WORKFLOW_NAME = "CI (integration trunk)"
+FULL_CI_WORKFLOW_PATH = ".github/workflows/ci-integ.yml"
 
 _REPO_SLUG_RE = re.compile(r"[^/\s]+/[^/\s]+")
 _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -795,6 +797,106 @@ def _has_unassociated_pr_run_conflict(
     return None
 
 
+def _has_unadopted_associated_pr_run_conflict(
+    runs_by_id: dict[int, dict[str, Any]],
+    *,
+    pr_number: int | None,
+    target_run_id: int,
+    target_pr_numbers: tuple[int, ...],
+    head_sha: str,
+    head_branch: str,
+    draft_run_ids: set[int],
+    surviving_run_ids: set[int],
+    superseded_run_ids: set[int],
+) -> str | None:
+    """Reject when an unadopted _PR_EVENT_NAMES run explicitly linked to this PR is unresolved."""
+    surviving_contexts: set[tuple[Any, ...]] = set()
+    for surv_id in surviving_run_ids:
+        surv_run = runs_by_id.get(surv_id)
+        if surv_run is None or surv_id in draft_run_ids:
+            continue
+        surv_ctx = _workflow_context(surv_run, False)
+        if surv_ctx is not None:
+            surviving_contexts.add(surv_ctx)
+
+    unadopted_by_context: dict[
+        tuple[Any, ...],
+        list[tuple[datetime, int, dict[str, Any], datetime | None, datetime | None]],
+    ] = {}
+    for other_id, other_run in runs_by_id.items():
+        if (
+            other_id == target_run_id
+            or other_id in draft_run_ids
+            or other_id in surviving_run_ids
+            or other_id in superseded_run_ids
+        ):
+            continue
+        if other_run.get("head_sha") != head_sha or other_run.get("head_branch") != head_branch:
+            continue
+        if _non_empty_str(other_run.get("event")) not in _PR_EVENT_NAMES:
+            continue
+        other_prs = _extract_pr_numbers(other_run.get("pull_requests"))
+        if not other_prs:
+            continue
+        associated_with_this_pr = (
+            (pr_number is not None and pr_number in other_prs)
+            or (pr_number is None and bool(set(other_prs) & set(target_pr_numbers)))
+        )
+        if not associated_with_this_pr:
+            continue
+        context = _workflow_context(other_run, False)
+        if context is None:
+            return "incomplete_workflow_context"
+        if context in surviving_contexts:
+            continue
+        other_created, other_started, other_updated, ts_err = _validate_run_timestamps(
+            other_run,
+            require_created_at=True,
+        )
+        if ts_err is not None or other_created is None:
+            return ts_err or "incomplete_workflow_context"
+        unadopted_by_context.setdefault(context, []).append(
+            (other_created, other_id, other_run, other_started, other_updated)
+        )
+
+    for entries in unadopted_by_context.values():
+        entries.sort(key=lambda item: (item[0], item[1]))
+        latest_created, _, latest_run, latest_started, _ = entries[-1]
+        if (
+            _norm_upper(latest_run.get("status")) != "COMPLETED"
+            or _norm_upper(latest_run.get("conclusion")) not in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+        ):
+            return "unresolved_pull_request_run"
+        latest_attempt = latest_run.get("run_attempt")
+        if latest_attempt is not None and not _is_positive_int(latest_attempt):
+            return "invalid_workflow_run_metadata"
+        latest_effective_start = (
+            latest_started
+            if (_is_positive_int(latest_attempt) and latest_attempt >= 2 and latest_started is not None)
+            else latest_created
+        )
+        for _, _, earlier_run, earlier_started, earlier_updated in entries[:-1]:
+            earlier_attempt = earlier_run.get("run_attempt")
+            if earlier_attempt is not None and not _is_positive_int(earlier_attempt):
+                return "invalid_workflow_run_metadata"
+            if earlier_attempt == 1:
+                if earlier_run.get("previous_attempt_url") is not None:
+                    return "identity_mismatch_attempt"
+                continue
+            earlier_completed = _norm_upper(earlier_run.get("status")) == "COMPLETED"
+            is_later_rerun = (
+                not earlier_completed
+                or (earlier_started is not None and earlier_started >= latest_effective_start)
+                or earlier_updated is None
+                or earlier_updated >= latest_effective_start
+            )
+            if is_later_rerun and not (
+                earlier_completed and _norm_upper(earlier_run.get("conclusion")) == "SUCCESS"
+            ):
+                return "run_superseded_by_later_rerun"
+    return None
+
+
 def _has_later_rerun_conflict(
     runs_by_id: dict[int, dict[str, Any]],
     checks: list[dict[str, Any]],
@@ -1015,6 +1117,9 @@ def _validate_observed_action_links_and_known_runs(
     draft_non_draft_checks_by_run_id: dict[int, list[dict[str, Any]]] = {}
     for chk_idx, check in enumerate(checks):
         if _is_draft_checkpoint_check(check):
+            d_wf_raw = check.get("workflowName")
+            if d_wf_raw is not None and not isinstance(d_wf_raw, str):
+                return "identity_mismatch_workflow", {}
             raw_url = check.get("detailsUrl")
             if isinstance(raw_url, str) and raw_url.strip():
                 parsed = _parse_github_actions_check_url(raw_url.strip())
@@ -1036,9 +1141,13 @@ def _validate_observed_action_links_and_known_runs(
                             parsed["repo"],
                             parsed["bus_run_id"],
                             parsed["job_id"],
-                            check.get("workflowName"),
+                            d_wf_raw,
                         )
                     )
+                    continue
+            d_wf_name = _non_empty_str(d_wf_raw)
+            if d_wf_name is not None and d_wf_name != FULL_CI_WORKFLOW_NAME:
+                return "identity_mismatch_workflow", {}
             continue
         raw_chk_name = check.get("name")
         if _is_ambiguous_draft_or_full_ci_name(raw_chk_name):
@@ -1047,12 +1156,17 @@ def _validate_observed_action_links_and_known_runs(
                 if _is_draft_checkpoint_name_variant(raw_chk_name)
                 else "identity_mismatch_name"
             ), {}
+        is_full_ci_check = raw_chk_name == FULL_CI_CHECK_NAME
         raw_url = check.get("detailsUrl")
         if not isinstance(raw_url, str) or not raw_url.strip():
+            if is_full_ci_check:
+                return "invalid_job_details_url", {}
             continue
         url_text = raw_url.strip()
         parsed = _parse_github_actions_check_url(url_text)
         if parsed is None:
+            if is_full_ci_check:
+                return "invalid_job_details_url", {}
             continue
         if parsed["repo"] is not None and parsed["repo"] != repo_slug:
             return "identity_mismatch_repo", {}
@@ -1069,6 +1183,23 @@ def _validate_observed_action_links_and_known_runs(
                     linked_attempt = linked_run.get("run_attempt")
                     if _is_positive_int(linked_attempt) and parsed["attempt"] != linked_attempt:
                         return "identity_mismatch_attempt", {}
+            if is_full_ci_check:
+                chk_wf_raw = check.get("workflowName")
+                if (
+                    not isinstance(chk_wf_raw, str)
+                    or _non_empty_str(chk_wf_raw) != FULL_CI_WORKFLOW_NAME
+                ):
+                    return "identity_mismatch_workflow", {}
+                linked_run = runs_by_id.get(parsed["bus_run_id"])
+                if linked_run is not None:
+                    if _non_empty_str(linked_run.get("name")) != FULL_CI_WORKFLOW_NAME:
+                        return "identity_mismatch_workflow", {}
+                    linked_raw_path = linked_run.get("path")
+                    if (
+                        linked_raw_path is not None
+                        and _non_empty_str(linked_raw_path) != FULL_CI_WORKFLOW_PATH
+                    ):
+                        return "identity_mismatch_workflow", {}
             if parsed["run_id"] is not None and parsed["job_id"] is not None:
                 c_job_id = parsed["job_id"]
                 prev_run_id = seen_job_run_ids.get(c_job_id)
@@ -1101,6 +1232,28 @@ def _validate_observed_action_links_and_known_runs(
         if prev_run_id is not None and prev_run_id != c_run_id:
             return "attempt_job_identity_mismatch", {}
         seen_job_run_ids[c_job_id] = c_run_id
+        if is_full_ci_check:
+            chk_wf_raw = check.get("workflowName")
+            if (
+                not isinstance(chk_wf_raw, str)
+                or _non_empty_str(chk_wf_raw) != FULL_CI_WORKFLOW_NAME
+            ):
+                return "identity_mismatch_workflow", {}
+            c_run = runs_by_id.get(c_run_id)
+            if c_run is None:
+                return "missing_workflow_run", {}
+            if c_run.get("head_sha") != head_sha:
+                return "identity_mismatch_sha", {}
+            if c_run.get("head_branch") != head_branch:
+                return "identity_mismatch_branch", {}
+            if _non_empty_str(c_run.get("name")) != FULL_CI_WORKFLOW_NAME:
+                return "identity_mismatch_workflow", {}
+            c_raw_path = c_run.get("path")
+            if (
+                c_raw_path is not None
+                and _non_empty_str(c_raw_path) != FULL_CI_WORKFLOW_PATH
+            ):
+                return "identity_mismatch_workflow", {}
         if (
             c_run_id in surviving_run_ids
             and c_run_id != target_run_id
@@ -1139,7 +1292,10 @@ def _validate_observed_action_links_and_known_runs(
         if d_run.get("head_branch") != head_branch:
             return "identity_mismatch_branch", {}
         d_run_name = _non_empty_str(d_run.get("name"))
-        if d_run_name is None:
+        if d_run_name != FULL_CI_WORKFLOW_NAME:
+            return "identity_mismatch_workflow", {}
+        d_raw_path = d_run.get("path")
+        if d_raw_path is not None and _non_empty_str(d_raw_path) != FULL_CI_WORKFLOW_PATH:
             return "identity_mismatch_workflow", {}
         if d_wf_raw is not None and not isinstance(d_wf_raw, str):
             return "identity_mismatch_workflow", {}
@@ -1154,6 +1310,9 @@ def _validate_observed_action_links_and_known_runs(
     known_pr_numbers_by_id: dict[int, int] = {}
     known_tree_ids: set[str] = set()
     known_run_node_ids: dict[str, int] = {}
+    known_workflow_names: dict[int, str] = {}
+    known_workflow_paths: dict[int, str] = {}
+    known_path_workflows: dict[str, int] = {}
     deferred_g1_indices: set[int] = set()
     deferred_ts_indices: set[int] = set()
     for rid, run in runs_by_id.items():
@@ -1175,6 +1334,33 @@ def _validate_observed_action_links_and_known_runs(
         )
         if run_err is not None:
             return run_err, {}
+        r_wf_id = run.get("workflow_id")
+        r_name = _non_empty_str(run.get("name"))
+        r_path = run_meta.get("path")
+        if (
+            r_path == FULL_CI_WORKFLOW_PATH
+            and r_name is not None
+            and r_name != FULL_CI_WORKFLOW_NAME
+        ):
+            return "identity_mismatch_workflow", {}
+        if (
+            r_name == FULL_CI_WORKFLOW_NAME
+            and r_path is not None
+            and r_path != FULL_CI_WORKFLOW_PATH
+        ):
+            return "identity_mismatch_workflow", {}
+        if _is_positive_int(r_wf_id):
+            if r_name is not None:
+                if r_wf_id in known_workflow_names and known_workflow_names[r_wf_id] != r_name:
+                    return "identity_mismatch_workflow", {}
+                known_workflow_names[r_wf_id] = r_name
+            if r_path is not None:
+                if r_wf_id in known_workflow_paths and known_workflow_paths[r_wf_id] != r_path:
+                    return "identity_mismatch_workflow", {}
+                if r_path in known_path_workflows and known_path_workflows[r_path] != r_wf_id:
+                    return "identity_mismatch_workflow", {}
+                known_workflow_paths[r_wf_id] = r_path
+                known_path_workflows[r_path] = r_wf_id
         if run_meta.get("repo_id") is not None:
             known_repo_ids.add(run_meta["repo_id"])
             if len(known_repo_ids) > 1:
@@ -1198,13 +1384,17 @@ def _validate_observed_action_links_and_known_runs(
 
         if rid in draft_run_ids:
             d_run_name = _non_empty_str(run.get("name"))
+            if d_run_name != FULL_CI_WORKFLOW_NAME:
+                return "identity_mismatch_workflow", {}
+            if r_path is not None and r_path != FULL_CI_WORKFLOW_PATH:
+                return "identity_mismatch_workflow", {}
             for chk in draft_non_draft_checks_by_run_id.get(rid, ()):
                 chk_wf_raw = chk.get("workflowName")
                 if chk_wf_raw is not None:
                     if not isinstance(chk_wf_raw, str):
                         return "identity_mismatch_workflow", {}
                     chk_wf = chk_wf_raw.strip()
-                    if chk_wf and d_run_name is not None and chk_wf != d_run_name:
+                    if chk_wf and chk_wf != d_run_name:
                         return "identity_mismatch_workflow", {}
             continue
 
@@ -1493,6 +1683,9 @@ def _validate_observed_action_links_and_known_runs(
         "pr_numbers_by_id": known_pr_numbers_by_id,
         "tree_ids": known_tree_ids,
         "run_node_ids": known_run_node_ids,
+        "workflow_names": known_workflow_names,
+        "workflow_paths": known_workflow_paths,
+        "path_workflows": known_path_workflows,
         "deferred_g1": deferred_g1_indices,
         "deferred_ts": deferred_ts_indices,
     }
@@ -2872,6 +3065,9 @@ def reconcile_contradictory_action_checks(
         known_pr_numbers_by_id = known_meta["pr_numbers_by_id"]
         known_tree_ids = known_meta["tree_ids"]
         known_run_node_ids = known_meta["run_node_ids"]
+        known_workflow_names = known_meta["workflow_names"]
+        known_workflow_paths = known_meta["workflow_paths"]
+        known_path_workflows = known_meta["path_workflows"]
         known_deferred_g1 = known_meta["deferred_g1"]
         known_deferred_ts = known_meta["deferred_ts"]
         seen_repo_ids.update(known_repo_ids)
@@ -2881,6 +3077,21 @@ def reconcile_contradictory_action_checks(
         seen_tree_ids.update(known_tree_ids)
         for r_node, r_owner in known_run_node_ids.items():
             seen_run_node_owners.setdefault(r_node, set()).add(r_owner)
+        if (
+            obs_workflow_id in known_workflow_names
+            and known_workflow_names[obs_workflow_id] != workflow_name
+        ):
+            _reject("identity_mismatch_workflow")
+            continue
+        obs_path = obs_meta.get("path")
+        if (
+            (obs_path == FULL_CI_WORKFLOW_PATH and workflow_name != FULL_CI_WORKFLOW_NAME)
+            or (workflow_name == FULL_CI_WORKFLOW_NAME and obs_path is not None and obs_path != FULL_CI_WORKFLOW_PATH)
+            or (obs_path is not None and obs_workflow_id in known_workflow_paths and known_workflow_paths[obs_workflow_id] != obs_path)
+            or (obs_path is not None and obs_path in known_path_workflows and known_path_workflows[obs_path] != obs_workflow_id)
+        ):
+            _reject("identity_mismatch_workflow")
+            continue
         if (
             obs_meta.get("repo_id") is not None
             and known_repo_ids
@@ -2909,6 +3120,20 @@ def reconcile_contradictory_action_checks(
             and known_run_node_ids[obs_meta["node_id"]] != run_id
         ):
             _reject("identity_mismatch_run")
+            continue
+        unadopted_pr_err = _has_unadopted_associated_pr_run_conflict(
+            runs_by_id,
+            pr_number=pr_number,
+            target_run_id=run_id,
+            target_pr_numbers=obs_pr_numbers,
+            head_sha=head_sha,
+            head_branch=head_branch,
+            draft_run_ids=draft_run_ids,
+            surviving_run_ids=surviving_run_ids,
+            superseded_run_ids=superseded_run_ids,
+        )
+        if unadopted_pr_err is not None:
+            _reject(unadopted_pr_err)
             continue
         obs_run_status = _norm_upper(obs_run.get("status"))
         obs_run_conclusion = _norm_upper(obs_run.get("conclusion"))
@@ -3090,6 +3315,15 @@ def reconcile_contradictory_action_checks(
             obs_meta.get("path") is not None
             and live_meta.get("path") is not None
             and obs_meta["path"] != live_meta["path"]
+        ):
+            _reject("identity_mismatch_workflow")
+            continue
+        live_path = live_meta.get("path")
+        if (
+            (live_path == FULL_CI_WORKFLOW_PATH and workflow_name != FULL_CI_WORKFLOW_NAME)
+            or (workflow_name == FULL_CI_WORKFLOW_NAME and live_path is not None and live_path != FULL_CI_WORKFLOW_PATH)
+            or (live_path is not None and obs_workflow_id in known_workflow_paths and known_workflow_paths[obs_workflow_id] != live_path)
+            or (live_path is not None and live_path in known_path_workflows and known_path_workflows[live_path] != obs_workflow_id)
         ):
             _reject("identity_mismatch_workflow")
             continue

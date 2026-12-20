@@ -7137,6 +7137,732 @@ class GitHubJobReconciliationTests(unittest.TestCase):
                     failed_run_id=base_ci["id"],
                 )
 
+    # ── Codex PR #4107 review round 11 regressions (P1–P3) ────────────────
+
+    def test_p1_full_ci_name_requires_verified_integration_workflow_job_evidence(self) -> None:
+        base_ci, base_integ = _make_observation()["workflowRuns"]
+        integ_check = _make_pr_view_payload()["statusCheckRollup"][2]
+        ci_a2 = dict(base_ci, run_attempt=2)
+        draft_name = github_bus.DRAFT_CHECKPOINT_CHECK_NAME
+
+        def draft_only_integ(pr_view: dict[str, Any]) -> None:
+            pr_view["statusCheckRollup"][2].update(name=draft_name)
+
+        # 1. Baseline draft-only control: remains running, recovery=False
+        for rev in (False, True):
+            with self.subTest(case="draft_baseline", reverse=rev):
+                rounds = self._run_multi_endpoint_four_rounds(
+                    ci_run=ci_a2,
+                    pr_view_mutator=draft_only_integ,
+                    reverse_checks=rev,
+                )
+                self._assert_multi_round_outcome(
+                    rounds,
+                    expected_after_status="running",
+                    expected_recovery=False,
+                    expected_verified=[True],
+                    expected_reasons=["authoritative_job_completed"],
+                    failed_run_id=CI_RUN_ID,
+                )
+
+        # 2. Negative cases via multi-endpoint candidate_pr_observation flow
+        sec_run_id = CI_RUN_ID + 50
+        sec_run = _make_run_payload(
+            run_id=sec_run_id,
+            workflow_id=INTEG_WORKFLOW_ID + 50,
+            name="Security",
+            created_at="2026-12-16T21:14:00Z",
+            updated_at="2026-12-16T21:16:35Z",
+        )
+        sec_run["path"] = ".github/workflows/security.yml"
+        wrong_path_integ_run_id = INTEG_RUN_ID + 50
+        wrong_path_integ_run = _make_run_payload(
+            run_id=wrong_path_integ_run_id,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:14:00Z",
+            updated_at="2026-12-16T21:16:35Z",
+        )
+        wrong_path_integ_run["path"] = ".github/workflows/ci.yml"
+
+        bad_cases: list[tuple[str, list[dict[str, Any]], dict[str, Any], str]] = [
+            ("p1_details_url_none", [], dict(integ_check, detailsUrl=None), "invalid_job_details_url"),
+            ("p1_details_url_empty", [], dict(integ_check, detailsUrl=""), "invalid_job_details_url"),
+            ("p1_details_url_spaces", [], dict(integ_check, detailsUrl="   "), "invalid_job_details_url"),
+            (
+                "p1_details_url_external",
+                [],
+                dict(integ_check, detailsUrl="https://ci.external.example/build/1"),
+                "invalid_job_details_url",
+            ),
+            (
+                "p1_details_url_github_apps",
+                [],
+                dict(integ_check, detailsUrl="https://github.com/apps/vercel"),
+                "invalid_job_details_url",
+            ),
+            (
+                "p1_security_workflow_name",
+                [sec_run],
+                dict(
+                    integ_check,
+                    workflowName="Security",
+                    detailsUrl=_make_job_url(REPO, sec_run_id, 901),
+                ),
+                "identity_mismatch_workflow",
+            ),
+            (
+                "p1_security_run_spoofed_integ_workflow_name",
+                [sec_run],
+                dict(
+                    integ_check,
+                    workflowName=INTEG_WORKFLOW_NAME,
+                    detailsUrl=_make_job_url(REPO, sec_run_id, 901),
+                ),
+                "identity_mismatch_workflow",
+            ),
+            (
+                "p1_wrong_path_integ_run",
+                [wrong_path_integ_run],
+                dict(
+                    integ_check,
+                    workflowName=INTEG_WORKFLOW_NAME,
+                    detailsUrl=_make_job_url(REPO, wrong_path_integ_run_id, 902),
+                ),
+                "identity_mismatch_workflow",
+            ),
+        ]
+        for label, extra_runs, extra_check, expected_reason in bad_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        extra_runs=extra_runs,
+                        pr_view_mutator=draft_only_integ,
+                        extra_checks=[extra_check],
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="running",
+                        expected_recovery=False,
+                        expected_verified=[False],
+                        expected_reasons=[expected_reason],
+                        failed_run_id=CI_RUN_ID,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+
+        # 3. Direct call: official ci-integ URL points to a run missing from workflowRuns
+        missing_run_id = INTEG_RUN_ID + 999
+        for rev in (False, True):
+            with self.subTest(case="p1_missing_workflow_run", reverse=rev):
+                obs = _make_observation(
+                    ci_run=ci_a2,
+                    extra_checks=[
+                        dict(
+                            integ_check,
+                            detailsUrl=_make_job_url(REPO, missing_run_id, 903),
+                        )
+                    ],
+                )
+                obs["statusCheckRollup"][2]["name"] = draft_name
+                if rev:
+                    obs["statusCheckRollup"].reverse()
+                raw = copy.deepcopy(obs)
+                fake_gh, calls = _make_fake_gh_json()
+                rec = reconcile_contradictory_action_checks(REPO, obs, gh_json_fn=fake_gh)
+                self.assertEqual(obs, raw)
+                self.assertEqual(calls, [])
+                self.assertEqual(rec["jobReconciliation"][0]["verified"], False)
+                self.assertEqual(rec["jobReconciliation"][0]["reason"], "missing_workflow_run")
+                self.assertEqual(github_bus.candidate_ci_status(copy.deepcopy(rec))[0], "running")
+                self.assertFalse(
+                    github_bus.candidate_ci_recovery_observation_succeeded(
+                        copy.deepcopy(rec), failed_run_id=CI_RUN_ID
+                    )[0]
+                )
+                self.assertTrue(
+                    all(
+                        c["status"] == "IN_PROGRESS"
+                        for c in rec["statusCheckRollup"]
+                        if c["name"] == CONTRADICTORY_JOB_NAME
+                    )
+                )
+
+        # 4. Positive control: genuine ci-integ + I4 general external / no-URL checks
+        external_checks = [
+            {
+                "__typename": "StatusContext",
+                "name": "codecov/project",
+                "workflowName": "",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-16T21:14:00Z",
+                "completedAt": "2026-12-16T21:16:20Z",
+                "detailsUrl": f"https://app.codecov.io/gh/{FOREIGN_REPO}/pull/{PR_NUMBER}#diff",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "External CI",
+                "workflowName": "External",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-16T21:14:00Z",
+                "completedAt": "2026-12-16T21:16:20Z",
+                "detailsUrl": "https://ci.external.example/build/1#step:1:1",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Vercel Preview",
+                "workflowName": "",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-16T21:14:00Z",
+                "completedAt": "2026-12-16T21:16:20Z",
+                "detailsUrl": "https://github.com/apps/vercel",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "No-URL Check",
+                "workflowName": "Manual",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-16T21:14:00Z",
+                "completedAt": "2026-12-16T21:16:20Z",
+                "detailsUrl": "",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Null-URL Check",
+                "workflowName": "Manual",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-16T21:14:00Z",
+                "completedAt": "2026-12-16T21:16:20Z",
+                "detailsUrl": None,
+            },
+        ]
+        for rev in (False, True):
+            with self.subTest(case="p1_positive_i4_external_checks", reverse=rev):
+                rounds = self._run_multi_endpoint_four_rounds(
+                    ci_run=ci_a2,
+                    extra_checks=external_checks,
+                    reverse_checks=rev,
+                )
+                self._assert_multi_round_outcome(
+                    rounds,
+                    expected_after_status="success",
+                    expected_recovery=True,
+                    expected_verified=[True],
+                    expected_reasons=["authoritative_job_completed"],
+                    failed_run_id=CI_RUN_ID,
+                )
+
+        # 5. Positive control: K3 legitimate independent old draft run alongside genuine ci-integ
+        old_draft_run = _make_run_payload(
+            run_id=49906399999,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:10:00Z",
+            updated_at="2026-12-16T21:11:00Z",
+        )
+        for rev in (False, True):
+            with self.subTest(case="p1_positive_k3_old_draft", reverse=rev):
+                rounds = self._run_multi_endpoint_four_rounds(
+                    ci_run=ci_a2,
+                    extra_runs=[old_draft_run],
+                    extra_checks=[
+                        dict(
+                            integ_check,
+                            name=draft_name,
+                            conclusion="FAILURE",
+                            detailsUrl=_make_job_url(REPO, 49906399999, 153809999999),
+                        )
+                    ],
+                    reverse_checks=rev,
+                )
+                self._assert_multi_round_outcome(
+                    rounds,
+                    expected_after_status="success",
+                    expected_recovery=True,
+                    expected_verified=[True],
+                    expected_reasons=["authoritative_job_completed"],
+                    failed_run_id=CI_RUN_ID,
+                )
+
+    def test_p2_draft_exclusion_rejects_non_integration_workflow_identity(self) -> None:
+        base_ci, _ = _make_observation()["workflowRuns"]
+        _, other_ci_check, integ_check = _make_pr_view_payload()["statusCheckRollup"]
+        draft_name = github_bus.DRAFT_CHECKPOINT_CHECK_NAME
+        ci_a2 = dict(base_ci, run_attempt=2)
+        newer_run_id = base_ci["id"] + 1
+        failed_newer = _make_run_payload(
+            run_id=newer_run_id,
+            created_at="2026-12-16T21:20:00Z",
+            updated_at="2026-12-16T21:21:00Z",
+            conclusion="failure",
+        )
+        cancelled_newer = _make_run_payload(
+            run_id=newer_run_id,
+            created_at="2026-12-16T21:20:00Z",
+            updated_at="2026-12-16T21:21:00Z",
+            conclusion="cancelled",
+        )
+        in_progress_newer = _make_run_payload(
+            run_id=newer_run_id,
+            created_at="2026-12-16T21:20:00Z",
+            updated_at="2026-12-16T21:21:00Z",
+            status="in_progress",
+            conclusion=None,
+        )
+        q_failed = dict(
+            other_ci_check,
+            conclusion="FAILURE",
+            detailsUrl=_make_job_url(REPO, newer_run_id, 501),
+            startedAt="2026-12-16T21:20:01Z",
+            completedAt="2026-12-16T21:20:05Z",
+        )
+        q_cancelled = dict(q_failed, conclusion="CANCELLED")
+        q_in_progress = dict(q_failed, status="IN_PROGRESS", conclusion=None, completedAt=None)
+
+        # Native control: without draft row, newer failed CI run is native failure
+        for rev in (False, True):
+            with self.subTest(case="native_failure_control", reverse=rev):
+                rounds = self._run_multi_endpoint_four_rounds(
+                    ci_run=ci_a2,
+                    extra_runs=[failed_newer],
+                    extra_checks=[q_failed],
+                    reverse_checks=rev,
+                )
+                self._assert_multi_round_outcome(
+                    rounds,
+                    expected_before_status="failure",
+                    expected_after_status="failure",
+                    expected_recovery=False,
+                    expected_verified=[False],
+                    expected_reasons=["run_superseded"],
+                    failed_run_id=CI_RUN_ID,
+                )
+
+        # Negative cases: draft checkpoint identity contradicts integration workflow
+        spoofed_integ_path_run = dict(
+            _make_run_payload(
+                run_id=49906399999,
+                workflow_id=INTEG_WORKFLOW_ID,
+                name=INTEG_WORKFLOW_NAME,
+                created_at="2026-12-16T21:10:00Z",
+                updated_at="2026-12-16T21:11:00Z",
+            ),
+            path=".github/workflows/ci.yml",
+        )
+        spoofed_reused_wf_id_run = dict(
+            _make_run_payload(
+                run_id=49906399999,
+                workflow_id=CI_WORKFLOW_ID,
+                name=INTEG_WORKFLOW_NAME,
+                created_at="2026-12-16T21:10:00Z",
+                updated_at="2026-12-16T21:11:00Z",
+            ),
+            path=".github/workflows/ci-integ.yml",
+        )
+        bad_cases: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]]]] = [
+            (
+                "exact_p2_failed_ci_yml",
+                [dict(failed_newer, path=".github/workflows/ci.yml")],
+                [
+                    q_failed,
+                    dict(q_failed, name=draft_name, detailsUrl=_make_job_url(REPO, newer_run_id, 502)),
+                ],
+            ),
+            (
+                "p2_cancelled_ci_yml",
+                [dict(cancelled_newer, path=".github/workflows/ci.yml")],
+                [
+                    q_cancelled,
+                    dict(
+                        q_cancelled,
+                        name=draft_name,
+                        detailsUrl=_make_job_url(REPO, newer_run_id, 502),
+                    ),
+                ],
+            ),
+            (
+                "p2_in_progress_ci_yml",
+                [dict(in_progress_newer, path=".github/workflows/ci.yml")],
+                [
+                    q_in_progress,
+                    dict(
+                        q_in_progress,
+                        name=draft_name,
+                        detailsUrl=_make_job_url(REPO, newer_run_id, 502),
+                    ),
+                ],
+            ),
+            (
+                "p2_ci_name_without_path_job_url",
+                [failed_newer],
+                [
+                    q_failed,
+                    dict(q_failed, name=draft_name, detailsUrl=_make_job_url(REPO, newer_run_id, 502)),
+                ],
+            ),
+            (
+                "p2_ci_name_without_path_bare_run_url",
+                [failed_newer],
+                [
+                    q_failed,
+                    dict(
+                        q_failed,
+                        name=draft_name,
+                        detailsUrl=f"https://github.com/{REPO}/actions/runs/{newer_run_id}",
+                    ),
+                ],
+            ),
+            (
+                "p2_spoofed_integ_name_with_ci_yml_path",
+                [spoofed_integ_path_run],
+                [
+                    dict(
+                        integ_check,
+                        name=draft_name,
+                        conclusion="FAILURE",
+                        detailsUrl=_make_job_url(REPO, 49906399999, 153809999999),
+                    )
+                ],
+            ),
+            (
+                "p2_spoofed_integ_reusing_ci_workflow_id",
+                [spoofed_reused_wf_id_run],
+                [
+                    dict(
+                        integ_check,
+                        name=draft_name,
+                        conclusion="FAILURE",
+                        detailsUrl=_make_job_url(REPO, 49906399999, 153809999999),
+                    )
+                ],
+            ),
+            (
+                "p2_unlinked_draft_with_ci_workflow_name",
+                [],
+                [
+                    dict(
+                        integ_check,
+                        name=draft_name,
+                        workflowName=CI_WORKFLOW_NAME,
+                        conclusion="FAILURE",
+                        detailsUrl="",
+                    )
+                ],
+            ),
+        ]
+        for label, extra_runs, extra_checks in bad_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        extra_runs=extra_runs,
+                        extra_checks=extra_checks,
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="running",
+                        expected_recovery=False,
+                        expected_verified=[False],
+                        expected_reasons=["identity_mismatch_workflow"],
+                        failed_run_id=CI_RUN_ID,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+
+        # Positive controls: legitimate independent old draft run on CI (integration trunk)
+        old_draft_no_path = _make_run_payload(
+            run_id=49906399999,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:10:00Z",
+            updated_at="2026-12-16T21:11:00Z",
+        )
+        old_draft_with_path = dict(old_draft_no_path, path=".github/workflows/ci-integ.yml")
+        pos_cases: list[tuple[str, list[dict[str, Any]], str]] = [
+            ("old_draft_no_path_job_url", [old_draft_no_path], _make_job_url(REPO, 49906399999, 153809999999)),
+            ("old_draft_no_path_bare_run_url", [old_draft_no_path], f"https://github.com/{REPO}/actions/runs/49906399999"),
+            ("old_draft_no_path_unlinked", [], ""),
+            ("old_draft_with_path_job_url", [old_draft_with_path], _make_job_url(REPO, 49906399999, 153809999999)),
+            ("old_draft_with_path_bare_run_url", [old_draft_with_path], f"https://github.com/{REPO}/actions/runs/49906399999"),
+        ]
+        for label, extra_runs, details_url in pos_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        extra_runs=extra_runs,
+                        extra_checks=[
+                            dict(
+                                integ_check,
+                                name=draft_name,
+                                conclusion="FAILURE",
+                                detailsUrl=details_url,
+                            )
+                        ],
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="success",
+                        expected_recovery=True,
+                        expected_verified=[True],
+                        expected_reasons=["authoritative_job_completed"],
+                        failed_run_id=CI_RUN_ID,
+                    )
+
+    def test_p3_unadopted_associated_pr_event_run_blocks_old_success_upgrade(self) -> None:
+        base_ci, base_integ = _make_observation()["workflowRuns"]
+        _, other_ci_check, _ = _make_pr_view_payload()["statusCheckRollup"]
+        ci_a2 = dict(base_ci, run_attempt=2)
+        newer_run_id = base_ci["id"] + 1
+        base_newer = _make_run_payload(
+            run_id=newer_run_id,
+            created_at="2026-12-16T21:20:00Z",
+            updated_at="2026-12-16T21:21:00Z",
+            conclusion="failure",
+        )
+        q_failed = dict(
+            other_ci_check,
+            conclusion="FAILURE",
+            detailsUrl=_make_job_url(REPO, newer_run_id, 501),
+            startedAt="2026-12-16T21:20:01Z",
+            completedAt="2026-12-16T21:20:05Z",
+        )
+
+        # Native controls: adding failed check q or changing event to pull_request yields native failure
+        for label, extra_runs, extra_checks, expected_reasons in [
+            (
+                "native_prt_with_failed_check",
+                [dict(base_newer, event="pull_request_target")],
+                [q_failed],
+                ["run_superseded_by_later_rerun"],
+            ),
+            (
+                "native_pull_request_without_check",
+                [base_newer],
+                [],
+                ["run_superseded"],
+            ),
+        ]:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        extra_runs=extra_runs,
+                        extra_checks=extra_checks,
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_before_status="failure",
+                        expected_after_status="failure",
+                        expected_recovery=False,
+                        expected_verified=[False],
+                        expected_reasons=expected_reasons,
+                        failed_run_id=CI_RUN_ID,
+                    )
+
+        # Negative cases: unadopted pull_request_target runs explicitly associated with #3743
+        bad_cases: list[tuple[str, list[dict[str, Any]], str]] = [
+            (
+                "exact_p3_prt_failure",
+                [dict(base_newer, event="pull_request_target")],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_cancelled",
+                [dict(base_newer, event="pull_request_target", conclusion="cancelled")],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_in_progress",
+                [dict(base_newer, event="pull_request_target", status="in_progress", conclusion=None)],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_queued",
+                [dict(base_newer, event="pull_request_target", status="queued", conclusion=None)],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_timed_out",
+                [dict(base_newer, event="pull_request_target", conclusion="timed_out")],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_stale",
+                [dict(base_newer, event="pull_request_target", conclusion="stale")],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_integ_workflow_failure",
+                [
+                    dict(
+                        base_newer,
+                        event="pull_request_target",
+                        workflow_id=INTEG_WORKFLOW_ID,
+                        name=INTEG_WORKFLOW_NAME,
+                    )
+                ],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_third_workflow_failure",
+                [
+                    dict(
+                        base_newer,
+                        event="pull_request_target",
+                        workflow_id=INTEG_WORKFLOW_ID + 50,
+                        name="Security",
+                    )
+                ],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_both_3743_and_3744_failure",
+                [
+                    dict(
+                        base_newer,
+                        event="pull_request_target",
+                        pull_requests=[{"number": PR_NUMBER}, {"number": PR_NUMBER + 1}],
+                    )
+                ],
+                "unresolved_pull_request_run",
+            ),
+            (
+                "p3_prt_earlier_attempt2_later_rerun_failure",
+                [
+                    dict(
+                        _make_run_payload(
+                            run_id=newer_run_id,
+                            created_at="2026-12-16T21:10:00Z",
+                            updated_at="2026-12-16T21:26:00Z",
+                            run_attempt=2,
+                            event="pull_request_target",
+                            conclusion="failure",
+                        ),
+                        run_started_at="2026-12-16T21:25:00Z",
+                    ),
+                    _make_run_payload(
+                        run_id=newer_run_id + 1,
+                        created_at="2026-12-16T21:20:00Z",
+                        updated_at="2026-12-16T21:21:00Z",
+                        run_attempt=1,
+                        event="pull_request_target",
+                        conclusion="success",
+                    ),
+                ],
+                "run_superseded_by_later_rerun",
+            ),
+        ]
+        for label, extra_runs, expected_reason in bad_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        extra_runs=extra_runs,
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="running",
+                        expected_recovery=False,
+                        expected_verified=[False],
+                        expected_reasons=[expected_reason],
+                        failed_run_id=CI_RUN_ID,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+
+        # Positive controls: #3744-only pull_request_target, unrelated push, and resolved #3743 pull_request_target
+        pos_cases: list[tuple[str, list[dict[str, Any]]]] = [
+            (
+                "prt_3744_only_failure",
+                [dict(base_newer, event="pull_request_target", pull_requests=[{"number": PR_NUMBER + 1}])],
+            ),
+            (
+                "prt_3744_only_cancelled",
+                [
+                    dict(
+                        base_newer,
+                        event="pull_request_target",
+                        conclusion="cancelled",
+                        pull_requests=[{"number": PR_NUMBER + 1}],
+                    )
+                ],
+            ),
+            (
+                "prt_3744_only_in_progress",
+                [
+                    dict(
+                        base_newer,
+                        event="pull_request_target",
+                        status="in_progress",
+                        conclusion=None,
+                        pull_requests=[{"number": PR_NUMBER + 1}],
+                    )
+                ],
+            ),
+            (
+                "unrelated_push_failure",
+                [dict(base_newer, event="push", pull_requests=[])],
+            ),
+            (
+                "unrelated_push_cancelled",
+                [dict(base_newer, event="push", conclusion="cancelled", pull_requests=[])],
+            ),
+            (
+                "unrelated_push_in_progress",
+                [dict(base_newer, event="push", status="in_progress", conclusion=None, pull_requests=[])],
+            ),
+            (
+                "resolved_prt_3743_success",
+                [dict(base_newer, event="pull_request_target", conclusion="success")],
+            ),
+            (
+                "older_failed_prt_a1_superseded_by_success_prt",
+                [
+                    _make_run_payload(
+                        run_id=newer_run_id,
+                        created_at="2026-12-16T21:10:00Z",
+                        updated_at="2026-12-16T21:11:00Z",
+                        run_attempt=1,
+                        event="pull_request_target",
+                        conclusion="failure",
+                    ),
+                    _make_run_payload(
+                        run_id=newer_run_id + 1,
+                        created_at="2026-12-16T21:20:00Z",
+                        updated_at="2026-12-16T21:21:00Z",
+                        run_attempt=1,
+                        event="pull_request_target",
+                        conclusion="success",
+                    ),
+                ],
+            ),
+        ]
+        for label, extra_runs in pos_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_a2,
+                        extra_runs=extra_runs,
+                        reverse_checks=rev,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="success",
+                        expected_recovery=True,
+                        expected_verified=[True],
+                        expected_reasons=["authoritative_job_completed"],
+                        failed_run_id=CI_RUN_ID,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
