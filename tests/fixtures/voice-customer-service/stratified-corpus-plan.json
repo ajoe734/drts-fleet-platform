@@ -28,8 +28,19 @@
     "human_holdout": {
       "source_type": "human_consented",
       "partition": "final_holdout",
-      "requires": ["current_consent", "license", "deidentification", "controlled_audio_sha256", "independent_blind_review"],
-      "semantic_fields": ["semantic_understanding_rate", "critical_field_accuracy", "task_completion_rate", "false_operation_count"],
+      "requires": [
+        "current_consent",
+        "license",
+        "deidentification",
+        "controlled_audio_sha256",
+        "independent_blind_review"
+      ],
+      "semantic_fields": [
+        "semantic_understanding_rate",
+        "critical_field_accuracy",
+        "task_completion_rate",
+        "false_operation_count"
+      ],
       "separate_output_evaluation": "taiwanese_output_evaluation"
     },
     "transport": {
@@ -43,8 +54,19 @@
     "uncertain_or_unsupported": "自然澄清關鍵欄位，台語回覆能力未驗證時先詢問是否接受國語，保留原任務。仍無法理解或乘客要求時提供人工協助。",
     "correction": "插話時停止舊摘要，保留未變需求，更新時間、地點或需求後重新提案並完整回讀，不能把更正當確認。",
     "pickup": {
-      "clarify_using": ["locality", "road_names", "landmark", "relation", "entrance_description", "mobility_constraints"],
-      "location_ref_requires": ["verified_geo_candidate", "current_version_select", "operationally_validated"],
+      "clarify_using": [
+        "locality",
+        "road_names",
+        "landmark",
+        "relation",
+        "entrance_description",
+        "mobility_constraints"
+      ],
+      "location_ref_requires": [
+        "verified_geo_candidate",
+        "current_version_select",
+        "operationally_validated"
+      ],
       "guessed_address_or_coordinates_allowed": false,
       "unresolved": "同名道路或多家店時，根據正式 Geo 候選逐一詢問可見的差異。沒有可驗證的停靠點時保留線索並提供重查或人工協助，不以 POI 中心代替。"
     }
@@ -129,21 +151,35 @@
       "taiwanese_accented_mandarin",
       "colloquial_local_idiom"
     ],
-    "speech_rate": [
-      "slow",
-      "normal",
-      "fast_or_hesitant"
-    ],
+    "speech_rate": ["slow", "normal", "fast_or_hesitant"],
     "noise_profile": [
       { "id": "quiet_indoor", "description": "安靜室內基準，不可獨占全部分母" },
       { "id": "street_traffic", "description": "路邊車流、機車引擎與喇叭噪音" },
-      { "id": "hospital_lobby_or_crowd", "description": "醫院大廳廣播、人聲與輪椅環境音" },
-      { "id": "background_tv_or_bystander_speech", "description": "背景電視聲或旁人說「好／對」等高誤確認風險音訊" }
+      {
+        "id": "hospital_lobby_or_crowd",
+        "description": "醫院大廳廣播、人聲與輪椅環境音"
+      },
+      {
+        "id": "background_tv_or_bystander_speech",
+        "description": "背景電視聲或旁人說「好／對」等高誤確認風險音訊"
+      }
     ],
     "telephony_channel": [
-      { "id": "pstn_g711_ulaw_8khz", "codec": "audio/pcmu", "sample_rate_hz": 8000 },
-      { "id": "mobile_voip_amr_or_wideband", "codec": "amr_nb_or_wb", "sample_rate_hz": 8000 },
-      { "id": "landline_pstn_narrowband", "codec": "audio/pcmu", "sample_rate_hz": 8000 }
+      {
+        "id": "pstn_g711_ulaw_8khz",
+        "codec": "audio/pcmu",
+        "sample_rate_hz": 8000
+      },
+      {
+        "id": "mobile_voip_amr_or_wideband",
+        "codec": "amr_nb_or_wb",
+        "sample_rate_hz": 8000
+      },
+      {
+        "id": "landline_pstn_narrowband",
+        "codec": "audio/pcmu",
+        "sample_rate_hz": 8000
+      }
     ],
     "task_types": [
       "mid_turn_correction",
@@ -242,7 +278,10 @@
         "noise_profile": "quiet_indoor",
         "telephony_codec": "landline_pstn_narrowband"
       },
-      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "mid_turn_correction"],
+      "task_types": [
+        "scheduled_booking_with_wheelchair_or_luggage",
+        "mid_turn_correction"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -280,7 +319,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "pstn_g711_ulaw_8khz"
       },
-      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "fuzzy_geo_intersection_landmark_relative_entrance"],
+      "task_types": [
+        "scheduled_booking_with_wheelchair_or_luggage",
+        "fuzzy_geo_intersection_landmark_relative_entrance"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -320,7 +362,10 @@
         "noise_profile": "hospital_lobby_or_crowd",
         "telephony_codec": "pstn_g711_ulaw_8khz"
       },
-      "task_types": ["natural_confirmation_barge_in_bystander", "booking_change"],
+      "task_types": [
+        "natural_confirmation_barge_in_bystander",
+        "booking_change"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -358,7 +403,10 @@
         "noise_profile": "quiet_indoor",
         "telephony_codec": "mobile_voip_amr_or_wideband"
       },
-      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "multi_task_round_trip_or_interleaving"],
+      "task_types": [
+        "scheduled_booking_with_wheelchair_or_luggage",
+        "multi_task_round_trip_or_interleaving"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -394,7 +442,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "mobile_voip_amr_or_wideband"
       },
-      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "instant_booking"],
+      "task_types": [
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+        "instant_booking"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -467,7 +518,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "landline_pstn_narrowband"
       },
-      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "mid_turn_correction"],
+      "task_types": [
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+        "mid_turn_correction"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -547,7 +601,10 @@
         "noise_profile": "background_tv_or_bystander_speech",
         "telephony_codec": "pstn_g711_ulaw_8khz"
       },
-      "task_types": ["natural_confirmation_barge_in_bystander", "fuzzy_geo_intersection_landmark_relative_entrance"],
+      "task_types": [
+        "natural_confirmation_barge_in_bystander",
+        "fuzzy_geo_intersection_landmark_relative_entrance"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -654,7 +711,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "pstn_g711_ulaw_8khz"
       },
-      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "scheduled_booking_with_wheelchair_or_luggage"],
+      "task_types": [
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+        "scheduled_booking_with_wheelchair_or_luggage"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -689,7 +749,10 @@
         "noise_profile": "quiet_indoor",
         "telephony_codec": "landline_pstn_narrowband"
       },
-      "task_types": ["handoff_request_judgment_negation_cancel", "callback_ani_and_alternate_number"],
+      "task_types": [
+        "handoff_request_judgment_negation_cancel",
+        "callback_ani_and_alternate_number"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -724,7 +787,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "mobile_voip_amr_or_wideband"
       },
-      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "complaint_and_lost_property"],
+      "task_types": [
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+        "complaint_and_lost_property"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
