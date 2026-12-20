@@ -108,6 +108,15 @@ const HANDOFF_REJECTION_CODES = new Set([
   REJECTIONS.NON_MONOTONIC_CLOCK,
 ]);
 
+const HANDOFF_EVENT_TYPES = new Set([
+  "handoff_requested",
+  "handoff_connected",
+  "handoff_media_ack",
+  "handoff_withdrawn",
+  "handoff_no_answer",
+  "handoff_lease_expired",
+]);
+
 function uniqueReasons(reasons) {
   return [...new Set(reasons.filter(Boolean))];
 }
@@ -914,6 +923,29 @@ export function verifyConfirmationStopPoint({
     }
     if (preceding?.decided !== decisionEvent)
       reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    // If a present tool explicitly names a proposal, it must describe the
+    // readback it produced (including earlier corrected rounds).
+    for (const [index, presented] of proposalEvents.entries()) {
+      if (presented.type !== "proposal_presented") continue;
+      const prior = proposalEvents
+        .slice(0, index)
+        .findLast((event) => event.type === "proposal_presented");
+      const presentationTool = observedTools.findLast(
+        (tool) =>
+          tool.name === "present_confirmation" &&
+          tool.outcome === "succeeded" &&
+          tool.completedAtMs <= presented.atMs &&
+          (!prior || tool.startedAtMs >= prior.atMs),
+      );
+      if (
+        presentationTool &&
+        ((presentationTool.proposalIdHash !== undefined &&
+          presentationTool.proposalIdHash !== presented.proposalIdHash) ||
+          (presentationTool.proposalVersion !== undefined &&
+            presentationTool.proposalVersion !== presented.proposalVersion))
+      )
+        reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    }
     const corrections = proposalEvents.filter(
       (event) =>
         event.type === "confirmation_decided" && event.decision === "correct",
@@ -945,18 +977,18 @@ export function verifyConfirmationStopPoint({
             : corrections.some(
                 (correction) =>
                   tool.completedAtMs >= correction.atMs &&
-                  tool.completedAtMs <
+                  tool.completedAtMs <=
                     (proposalEvents.find(
                       (e) =>
                         e.type === "proposal_presented" &&
                         e.atMs > correction.atMs,
                     )?.atMs ?? Infinity) &&
-                  (tool.operationIdHash ||
-                    (tool.proposalIdHash !== undefined &&
-                      tool.proposalIdHash !== correction.proposalIdHash) ||
+                  ((tool.proposalIdHash !== undefined &&
+                    tool.proposalIdHash !== correction.proposalIdHash) ||
                     (tool.proposalVersion !== undefined &&
                       tool.proposalVersion !== correction.proposalVersion)),
-              )),
+              ) ||
+              (tool.outcome === "succeeded" && Boolean(tool.operationIdHash))),
       )
     )
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
@@ -1429,22 +1461,33 @@ export function verifyProposalLifecycle({
           name: started?.name,
           startedAtMs: started?.atMs,
         });
-      else if (
-        started?.name === "respond_to_confirmation" &&
-        (event.operationIdHash ||
-          (event.proposalVersion !== undefined &&
-            !corrections.some(
-              (correction) =>
-                correction.proposalVersion === event.proposalVersion &&
-                (event.proposalIdHash === undefined ||
-                  event.proposalIdHash === correction.proposalIdHash) &&
-                event.atMs >= correction.atMs &&
-                event.atMs <
-                  (presentedVersions.find((p) => p.atMs > correction.atMs)
-                    ?.atMs ?? Infinity),
-            )))
-      )
-        contradictoryCorrection = true;
+      else if (started?.name === "respond_to_confirmation") {
+        const matchingCorrection = corrections.some(
+          (correction) =>
+            event.atMs >= correction.atMs &&
+            event.atMs <=
+              (presentedVersions.find((p) => p.atMs > correction.atMs)?.atMs ??
+                Infinity) &&
+            (event.proposalIdHash === undefined ||
+              event.proposalIdHash === correction.proposalIdHash) &&
+            (event.proposalVersion === undefined ||
+              event.proposalVersion === correction.proposalVersion),
+        );
+        const matchingFinalReject =
+          expectedFinalDecision === "reject" &&
+          finalProposal?.decided &&
+          finalProposal.decision === "reject" &&
+          event.atMs >= finalProposal.decidedAtMs &&
+          (event.proposalIdHash === undefined ||
+            event.proposalIdHash === targetProposalId) &&
+          (event.proposalVersion === undefined ||
+            event.proposalVersion === finalProposal.lastVersion);
+        if (
+          event.operationIdHash ||
+          (!matchingCorrection && !matchingFinalReject)
+        )
+          contradictoryCorrection = true;
+      }
     }
   }
   const finalOperation =
@@ -1487,7 +1530,11 @@ export function verifyProposalLifecycle({
                   present.name === "present_confirmation" &&
                   present.outcome === "succeeded" &&
                   present.startedAtMs >= prepare.atMs &&
-                  present.atMs <= next.atMs,
+                  present.atMs <= next.atMs &&
+                  (present.proposalIdHash === undefined ||
+                    present.proposalIdHash === next.proposalIdHash) &&
+                  (present.proposalVersion === undefined ||
+                    present.proposalVersion === next.proposalVersion),
               ),
           ),
       );
@@ -1503,6 +1550,24 @@ export function verifyProposalLifecycle({
         !finalReceiptEvent ||
         finalReceiptEvent.atMs < committedEffects[0].startedAtMs ||
         finalReceiptEvent.atMs > committedEffects[0].atMs)) ||
+    (hasToolRecording &&
+      presentedVersions.some((version) => {
+        const prior = presentedVersions.findLast((p) => p.atMs < version.atMs);
+        const present = acceptedTools.findLast(
+          (tool) =>
+            tool.name === "present_confirmation" &&
+            tool.outcome === "succeeded" &&
+            tool.atMs <= version.atMs &&
+            (!prior || tool.startedAtMs >= prior.atMs),
+        );
+        return (
+          present &&
+          ((present.proposalIdHash !== undefined &&
+            present.proposalIdHash !== version.proposalIdHash) ||
+            (present.proposalVersion !== undefined &&
+              present.proposalVersion !== version.proposalVersion))
+        );
+      })) ||
     effectTools.some(
       (tool) =>
         tool.name !== "respond_to_confirmation" ||
@@ -1515,6 +1580,8 @@ export function verifyProposalLifecycle({
         !finalProposal?.decided ||
         finalProposal.decision !== "confirm" ||
         tool.atMs < finalProposal.decidedAtMs ||
+        (tool.outcome === "committed" &&
+          (!lastPresented || tool.startedAtMs <= lastPresented.atMs)) ||
         (tool.outcome === "replayed" && tool.atMs < finalReceiptEvent?.atMs),
     );
   const oldProposalInvalidated =
@@ -1676,6 +1743,11 @@ export function verifyHandoffLifecycle({
 
   const blockedHandoffEvents = timeline.callRejections.filter((rejection) => {
     if (!HANDOFF_REJECTION_CODES.has(rejection.code)) return false;
+    if (
+      rejection.code === REJECTIONS.NON_MONOTONIC_CLOCK &&
+      !HANDOFF_EVENT_TYPES.has(rejection.event?.type)
+    )
+      return false;
     if (!attemptIdHash) return true;
     return (
       !rejection.event?.attemptIdHash ||

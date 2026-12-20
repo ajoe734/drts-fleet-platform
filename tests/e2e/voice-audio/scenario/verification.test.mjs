@@ -4501,6 +4501,58 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "t4",
   ).proposalVersion = 3;
   assert.equal(check(mismatched), false);
+  // A submit cannot start before (or at) the new readback, regardless of
+  // when its completion and receipt arrive.
+  for (const atMs of [27, 30]) {
+    const premature = structuredClone(original);
+    premature.find(
+      (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_started",
+    ).atMs = atMs;
+    premature.sort((a, b) => a.atMs - b.atMs);
+    assert.equal(runTimeline(premature).rejections.length, 0);
+    assert.equal(check(premature), false);
+  }
+  const wrongPresent = structuredClone(original);
+  Object.assign(
+    wrongPresent.find(
+      (e) => e.toolCallIdHash === "t6" && e.type === "tool_call_completed",
+    ),
+    { proposalIdHash: "p", proposalVersion: 1 },
+  );
+  assert.equal(check(wrongPresent), false);
+  wrongPresent.find(
+    (e) => e.toolCallIdHash === "t6" && e.type === "tool_call_completed",
+  ).proposalVersion = 2;
+  assert.equal(check(wrongPresent), true);
+  const rejected = structuredClone(original).filter(
+    (e) => e.type !== "receipt_committed",
+  );
+  rejected.find((e) => e.decision === "confirm").decision = "reject";
+  const rejectedTool = rejected.find(
+    (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed",
+  );
+  rejectedTool.outcome = "succeeded";
+  delete rejectedTool.operationIdHash;
+  const rejectOpts = { ...opts, expectedFinalDecision: "reject" };
+  assert.equal(
+    verifyProposalLifecycle({ ...rejectOpts, events: rejected }).passed,
+    true,
+  );
+  assert.equal(
+    verifyScenarioRun({
+      caseId: "VA-C03",
+      callIdHash,
+      events: rejected,
+      proposal: rejectOpts,
+      requireCleanTeardown: true,
+    }).passed,
+    true,
+  );
+  rejectedTool.proposalVersion = 1;
+  assert.equal(
+    verifyProposalLifecycle({ ...rejectOpts, events: rejected }).passed,
+    false,
+  );
 });
 
 test("C04 every correction and replay must match the active round and operation", () => {
@@ -4521,6 +4573,71 @@ test("C04 every correction and replay must match the active round and operation"
   const good = correctedC04(confirm).events;
   assert.equal(check(good), true);
   assert.equal(aggregate(good), true);
+  for (const atMs of [60, 98]) {
+    const bad = structuredClone(good);
+    bad.splice(
+      atMs === 60 ? 15 : -2,
+      0,
+      ...toolPair(
+        confirm.callIdHash,
+        "x",
+        "respond_to_confirmation",
+        atMs - 2,
+        atMs,
+        "succeeded",
+        {
+          proposalIdHash: "prop-b01",
+          proposalVersion: 1,
+          operationIdHash: "old-op",
+        },
+      ),
+    );
+    assert.equal(check(bad), false);
+    assert.equal(aggregate(bad), false);
+    if (atMs === 60) {
+      const safe = structuredClone(bad);
+      delete safe.find(
+        (e) => e.toolCallIdHash === "x" && e.type === "tool_call_completed",
+      ).operationIdHash;
+      assert.equal(check(safe), true);
+    }
+  }
+  for (const mode of ["confirm", "reject"]) {
+    const call = structuredClone(mode === "confirm" ? confirm : reject);
+    Object.assign(call.events[12], {
+      proposalIdHash: "other",
+      proposalVersion: 9,
+    });
+    assert.equal(runTimeline(call.events).rejections.length, 0);
+    assert.equal(
+      verifyC04StopPoints({
+        confirmCall: mode === "confirm" ? call : confirm,
+        rejectCall: mode === "reject" ? call : reject,
+      }).passed,
+      false,
+    );
+    assert.equal(
+      verifyScenarioRun({
+        caseId: "VA-B01",
+        callIdHash: call.callIdHash,
+        events: call.events,
+        confirmation: { ...call, mode },
+        requireCleanTeardown: true,
+      }).passed,
+      false,
+    );
+    Object.assign(call.events[12], {
+      proposalIdHash: mode === "confirm" ? "prop-b01" : "prop-b01-rej",
+      proposalVersion: 1,
+    });
+    assert.equal(
+      verifyC04StopPoints({
+        confirmCall: mode === "confirm" ? call : confirm,
+        rejectCall: mode === "reject" ? call : reject,
+      }).passed,
+      true,
+    );
+  }
   for (const [index, outcome, version, operation] of [
     [-2, "replayed", 1, "op-b01-1"],
     [15, "succeeded", 1, "old-op"],
@@ -4605,6 +4722,29 @@ test("H08 strict mode counts a rejected ACK of the same attempt", () => {
     strictNoRejections: true,
   };
   assert.equal(verifyHandoffLifecycle({ ...opts, events }).passed, true);
+  const unrelated = events.toSpliced(-1, 0, {
+    type: "tool_call_started",
+    name: "resolve_location",
+    toolCallIdHash: "t",
+    atMs: 39,
+    callIdHash: "A",
+  });
+  for (const input of [
+    { events: unrelated },
+    { executionResult: runTimeline(unrelated) },
+  ]) {
+    assert.equal(verifyHandoffLifecycle({ ...opts, ...input }).passed, true);
+    assert.equal(
+      verifyScenarioRun({
+        caseId: "VA-H08",
+        callIdHash: "A",
+        tools: false,
+        handoff: opts,
+        ...input,
+      }).passed,
+      true,
+    );
+  }
   for (const atMs of [39, 40]) {
     const seq = events.toSpliced(-1, 0, { ...events.at(-1), atMs });
     for (const input of [
