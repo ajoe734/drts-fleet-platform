@@ -482,7 +482,7 @@ function sourceField(key: string) {
 // intact, including their arguments and any nested results.
 const workflowVerdict =
   /^(?:pass(?:ed)?|success|succeeded|completed|cancelled|neutral|timed_out|action_required|stale)$/i;
-const workflowLink = /^(?:\S*\/)?actions\/runs\/\S+$/i;
+const workflowLink = /^(?:https?:\/\/|\/)?(?:[\w.-]+\/)*actions\/runs\/\S+$/i;
 const reference =
   /^(?:[a-z][\w+.-]*:\/\/\S*|urn:\S+|\d+\/\d+|[a-f\d]{40}|[a-f\d]{64})$/i;
 

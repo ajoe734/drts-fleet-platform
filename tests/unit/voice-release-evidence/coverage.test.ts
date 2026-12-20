@@ -2417,3 +2417,12 @@ it.each([
     expect(reconcileReleaseCoverage(input).verified).toBe(3);
   },
 );
+
+it("leaves workflow links inside tool arguments to the owning QA", () => {
+  const input = example("VA-R01");
+  const row = input.ledger.records.find((r) => r.case_id === "VA-R01")!;
+  row.observed_effects!.tool_calls_observed = [
+    "search_service_knowledge(query=" + jobUrl + ")=no_match",
+  ];
+  expect(item(input, row.case_id, d2).verified).toBe(true);
+});
