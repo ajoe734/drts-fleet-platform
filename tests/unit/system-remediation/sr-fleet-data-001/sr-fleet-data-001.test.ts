@@ -324,6 +324,19 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
       }
     });
 
+    it("does not infer completion from a truncated page or duplicate course result", async () => {
+      academy.listFleetDriverRoster.mockResolvedValue({
+        items: roster.slice(0, 2),
+        pageInfo: { totalItems: roster.length },
+      });
+      expect((await loadDrivers()).rows[0]?.training).toBe("unavailable");
+      academy.listFleetDriverRoster.mockResolvedValue({
+        items: [...roster, roster[0]],
+        pageInfo: { totalItems: roster.length + 1 },
+      });
+      expect((await loadDrivers()).rows[0]?.training).toBe("unavailable");
+    });
+
     it("distinguishes a live zero from denial or a failed roster without losing driver data", async () => {
       academy.getFleetTrainingSummary.mockResolvedValue({
         ...summary,

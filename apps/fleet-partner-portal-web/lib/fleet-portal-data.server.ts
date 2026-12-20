@@ -26,7 +26,10 @@ import "server-only";
 import { isFleetSessionRedirect } from "./fleet-session-redirect";
 
 import type {
+  ApiListData,
   DriverWorkState,
+  FleetDriverRosterItem,
+  FleetTrainingSummaryRow,
   FleetPartnerPortalDashboardRecord,
   FleetPartnerPortalDriverRecord,
   FleetPartnerPortalQualityMetricsRecord,
@@ -45,8 +48,6 @@ import {
 } from "./fleet-portal-statement-actions";
 export type { FleetStatement } from "./fleet-portal-fixtures";
 
-import { CONTROL_PLANE_REQUEST_AUTH_HEADER } from "@drts/control-plane-auth";
-import { getServerFleetTrainingClient } from "./academy-api.server";
 import {
   getServerFleetPartnerClient,
   type ServerFleetPartnerClient,
@@ -231,6 +232,14 @@ async function readAcademyMetrics(
   includeRoster: boolean,
 ) {
   try {
+    // Keep the shared shell and unrelated loaders independent of Academy.
+    const [
+      { getServerFleetTrainingClient },
+      { CONTROL_PLANE_REQUEST_AUTH_HEADER },
+    ] = await Promise.all([
+      import("./academy-api.server"),
+      import("@drts/control-plane-auth"),
+    ]);
     const academy = await getServerFleetTrainingClient();
     // The adapters have different cookie precedence. Never combine two sessions,
     // even when both have access to the same fleet.
@@ -257,40 +266,52 @@ async function readAcademyMetrics(
       return null;
     }
 
-    const byDriver = new Map<string, FleetDriver["training"]>();
-    if (roster && roster.pageInfo.totalItems === roster.items.length) {
-      // Academy emits the required course code in summary.rows[].en. A single
-      // passed course cannot establish completion when another row is missing.
-      const required = new Set(summary.rows.map((row) => row.en));
-      const courses = new Map<string, Map<string, boolean>>();
-      for (const item of roster.items) {
-        const results =
-          courses.get(item.driverId) ?? new Map<string, boolean>();
-        results.set(
-          item.courseCode,
-          item.status === "passed" && item.isOverdue === false,
-        );
-        courses.set(item.driverId, results);
-      }
-      for (const [driverId, results] of courses) {
-        if (
-          !required.size ||
-          results.size !== required.size ||
-          [...required].some((code) => !results.has(code))
-        )
-          continue;
-        byDriver.set(
-          driverId,
-          [...results.values()].every(Boolean) ? "complete" : "pending",
-        );
-      }
-    }
-    return { completionPct: summary.summary.completionPct, byDriver };
+    return {
+      completionPct: summary.summary.completionPct,
+      byDriver: roster ? projectDriverTraining(summary.rows, roster) : null,
+    };
   } catch (err) {
     if (isFleetSessionRedirect(err) || isConfigError(err)) throw err;
     // A denied or unavailable Academy read leaves ordinary Fleet data usable.
     return null;
   }
+}
+
+function projectDriverTraining(
+  rows: FleetTrainingSummaryRow[],
+  roster: ApiListData<FleetDriverRosterItem>,
+) {
+  const byDriver = new Map<string, FleetDriver["training"]>();
+  // Academy's fleetTraining() puts the required course code in rows[].en.
+  // A partial or ambiguous record cannot establish completion.
+  const required = new Set(rows.map((row) => row.en));
+  if (
+    !required.size ||
+    required.size !== rows.length ||
+    roster.pageInfo.totalItems !== roster.items.length
+  )
+    return byDriver;
+
+  const courses = new Map<string, Map<string, boolean>>();
+  for (const item of roster.items) {
+    const results = courses.get(item.driverId) ?? new Map<string, boolean>();
+    if (!required.has(item.courseCode) || results.has(item.courseCode)) {
+      byDriver.set(item.driverId, "unavailable");
+    }
+    results.set(
+      item.courseCode,
+      item.status === "passed" && item.isOverdue === false,
+    );
+    courses.set(item.driverId, results);
+  }
+  for (const [driverId, results] of courses) {
+    if (byDriver.has(driverId) || results.size !== required.size) continue;
+    byDriver.set(
+      driverId,
+      [...results.values()].every(Boolean) ? "complete" : "pending",
+    );
+  }
+  return byDriver;
 }
 
 function mapDriver(
@@ -338,7 +359,7 @@ async function loadDriverRows(includeTraining: boolean): Promise<DriversView> {
       mapDriver(
         record,
         record.fleetPartnerId === portal.fleetPartnerId
-          ? (metrics?.byDriver.get(record.driverId) ?? "unavailable")
+          ? (metrics?.byDriver?.get(record.driverId) ?? "unavailable")
           : "unavailable",
       ),
     );
