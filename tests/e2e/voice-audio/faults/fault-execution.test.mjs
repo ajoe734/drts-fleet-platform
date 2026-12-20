@@ -108,6 +108,9 @@ function triggeredFor(kind, atMs, nowMs, planOverrides = {}) {
     }),
     eventId: `${kind}-${atMs}`,
     type: onEventFor[kind],
+    ...(onEventFor[kind] === "rtp_frame" && {
+      direction: planOverrides.direction ?? "caller",
+    }),
     operationRef: "operation",
     atMs,
   };
@@ -2877,4 +2880,112 @@ test("a durable claim pins the tool source while distinct runs and authorities r
   }
   assert.equal(calls.length, 3);
   assert.equal(store.rows.size, 3);
+});
+
+test("assessExecutedRecovery binds rtp_loss to verified bidirectional capture and rejects clean or pre-dispatch evidence", async () => {
+  const trigger = triggeredFor("rtp_loss", 20, 25);
+  const ledger = freshLedger();
+  const record = executeFault(
+    ledger,
+    runIdHash,
+    trigger,
+    { rtp_loss: () => "ack" },
+    () => 25,
+  );
+  await record.promise;
+  assert.equal(record.status, "succeeded");
+  assert.equal(record.dispatchedAtMs, 25);
+
+  const channelIdHash = "4".repeat(64);
+  const mk = (direction, ssrc, byteBase, seqOffset, arrivalMs) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: 1000 + seqOffset,
+    timestamp: 500000 + seqOffset * 160,
+    arrivalMs,
+    payload: new Uint8Array(160).fill(byteBase + seqOffset),
+  });
+  const impairedCapture = {
+    callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
+    channelIdHash,
+    packets: [
+      mk("callee", 2222, 0xa0, 0, 0),
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("callee", 2222, 0xa0, 1, 20),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("callee", 2222, 0xa0, 2, 40),
+      mk("callee", 2222, 0xa0, 3, 60),
+      mk("caller", 1111, 0x20, 3, 60),
+    ],
+  };
+  const cleanCapture = {
+    ...impairedCapture,
+    packets: [
+      mk("callee", 2222, 0xa0, 0, 0),
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("callee", 2222, 0xa0, 1, 20),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("callee", 2222, 0xa0, 2, 40),
+      mk("caller", 1111, 0x20, 2, 40),
+      mk("callee", 2222, 0xa0, 3, 60),
+      mk("caller", 1111, 0x20, 3, 60),
+    ],
+  };
+  const baseObserved = {
+    ...hangupObservations(),
+    mediaCapture: impairedCapture,
+  };
+  delete baseObserved.closed;
+  delete baseObserved.replay;
+  baseObserved.fault = {
+    ...scope,
+    atMs: 25,
+    triggerId: trigger.triggerId,
+    type: "packet_loss",
+    direction: "caller",
+    lostPacketCount: 1,
+  };
+  baseObserved.recovery = {
+    ...baseObserved.recovery,
+    type: "audio_resumed",
+    triggerId: trigger.triggerId,
+    direction: "caller",
+    atMs: 65,
+    echoAssessment: "checked_non_echo",
+    booking: structuredClone(baseObserved.before.booking),
+  };
+  baseObserved.cleanup.atMs = 71;
+
+  assert.equal(
+    assessExecutedRecovery(record, trigger, baseObserved, 72, readback).ok,
+    true,
+  );
+  // Clean capture with hand-filled positive count must fail
+  assert.equal(
+    assessExecutedRecovery(
+      record,
+      trigger,
+      { ...baseObserved, mediaCapture: cleanCapture },
+      72,
+      readback,
+    ).firstFailedStage,
+    "fault",
+  );
+  // Pre-dispatch fault observation must fail even with valid impaired capture
+  assert.equal(
+    assessExecutedRecovery(
+      record,
+      trigger,
+      { ...baseObserved, fault: { ...baseObserved.fault, atMs: 24 } },
+      72,
+      readback,
+    ).reason,
+    "fault_before_dispatch",
+  );
 });

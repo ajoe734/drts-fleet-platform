@@ -30,7 +30,15 @@ function schedule(overrides = {}) {
       handoff: null,
       ...overrides,
     },
-    [{ ...scope, type: "rtp_frame", eventId: "frame", atMs: 20 }],
+    [
+      {
+        ...scope,
+        type: "rtp_frame",
+        eventId: "frame",
+        direction: overrides.direction ?? "caller",
+        atMs: 20,
+      },
+    ],
     20,
   )[0];
 }
@@ -954,4 +962,164 @@ test("expiry during claim cannot report clean while finish is outstanding", asyn
     assert.equal(replay.dispatchedAtMs, null);
   }
   assert.equal(h.calls.length, 0);
+});
+
+test("restart reconciliation accepts rtp_loss receipt backed by bidirectional capture and keeps hand-filled or wrong-direction receipts unknown", async () => {
+  const trigger = schedule();
+  const h = harness();
+  const first = await h.send({
+    trigger,
+    inject: () => {
+      throw new FaultExecutionUnknown("lost_reply");
+    },
+  }).promise;
+  assert.equal(first.status, "unknown");
+  const row = h.store.rows.get(first.key);
+  const channelIdHash = "4".repeat(64);
+  const mk = (direction, ssrc, byteBase, seqOffset, arrivalMs) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash: trigger.callIdHash,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: 1000 + seqOffset,
+    timestamp: 500000 + seqOffset * 160,
+    arrivalMs,
+    payload: new Uint8Array(160).fill(byteBase + seqOffset),
+  });
+  const impairedCapture = {
+    callIdHash: trigger.callIdHash,
+    sessionIdHash: trigger.sessionIdHash,
+    generation: trigger.generation,
+    channelIdHash,
+    packets: [
+      mk("callee", 2222, 0xa0, 0, 0),
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("callee", 2222, 0xa0, 1, 20),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("callee", 2222, 0xa0, 2, 40),
+      mk("callee", 2222, 0xa0, 3, 60),
+      mk("caller", 1111, 0x20, 3, 60),
+    ],
+  };
+  const cleanCapture = {
+    ...impairedCapture,
+    packets: [
+      mk("callee", 2222, 0xa0, 0, 0),
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("callee", 2222, 0xa0, 1, 20),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("callee", 2222, 0xa0, 2, 40),
+      mk("caller", 1111, 0x20, 2, 40),
+      mk("callee", 2222, 0xa0, 3, 60),
+      mk("caller", 1111, 0x20, 3, 60),
+    ],
+  };
+  const booking = {
+    action: "create_owned_order",
+    intentId: "intent",
+    operationRef: trigger.operationRef,
+    confirmationId: "confirmation",
+    proposalVersion: 2,
+    draftVersion: 1,
+    receiptId: "receipt",
+    receiptVersion: 1,
+    orderId: "order",
+    orderVersion: 1,
+    dispatchWorkId: "dispatch",
+    qualificationSha256: "3".repeat(64),
+    requirementsSha256: "4".repeat(64),
+    callState: "awaiting_dispatch",
+    hangup: null,
+  };
+  const receiptScope = {
+    callIdHash: trigger.callIdHash,
+    sessionIdHash: trigger.sessionIdHash,
+    generation: trigger.generation,
+  };
+  const makeObserved = (capture, direction = "caller") => ({
+    confirmation: {
+      ...receiptScope,
+      confirmationId: booking.confirmationId,
+      proposalVersion: booking.proposalVersion,
+      decision: "confirm",
+      playbackGeneration: 7,
+      atMs: 13,
+      expiresMs: 19,
+    },
+    before: { ...receiptScope, atMs: 20, playbackGeneration: 7, booking },
+    fault: {
+      ...receiptScope,
+      atMs: 21,
+      triggerId: trigger.triggerId,
+      type: "packet_loss",
+      direction,
+      lostPacketCount: 1,
+    },
+    recovery: {
+      ...receiptScope,
+      type: "audio_resumed",
+      triggerId: trigger.triggerId,
+      direction,
+      atMs: 65,
+      echoAssessment: "checked_non_echo",
+      booking: structuredClone(booking),
+      commands: [
+        {
+          callIdHash: trigger.callIdHash,
+          commandId: booking.receiptId,
+          intentId: booking.intentId,
+          action: booking.action,
+          status: "succeeded",
+          orderId: booking.orderId,
+          resultVersion: booking.receiptVersion,
+        },
+      ],
+      durableCommitCount: 1,
+      unexpectedWrites: 0,
+      handoff: null,
+    },
+    cleanup: {
+      callIdHash: trigger.callIdHash,
+      atMs: 71,
+      openChannels: 0,
+      openBridges: 0,
+      openExternalMedia: 0,
+      openProviderSessions: 0,
+      orphanedFixtures: 0,
+      orphanedOffers: 0,
+      orphanedRecordings: 0,
+    },
+    ...(capture !== undefined ? { mediaCapture: capture } : {}),
+  });
+  const setReceipt = (observed) => {
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger,
+      dispatchedAtMs: 20,
+      settledAtMs: 72,
+      booking,
+      observed,
+    };
+  };
+
+  h.advance(72);
+  // Hand-filled only (no capture) stays unknown
+  setReceipt(makeObserved(undefined));
+  assert.equal((await h.send({ trigger }).promise).ok, false);
+  // Clean capture stays unknown
+  setReceipt(makeObserved(cleanCapture));
+  assert.equal((await h.send({ trigger }).promise).ok, false);
+  // Wrong direction stays unknown
+  setReceipt(makeObserved(impairedCapture, "callee"));
+  assert.equal((await h.send({ trigger }).promise).ok, false);
+  // Real impaired capture succeeds after restart
+  setReceipt(makeObserved(impairedCapture));
+  const reconciled = await h.send({ trigger }).promise;
+  assert.equal(reconciled.ok, true);
+  assert.equal(reconciled.status, "succeeded");
+  assert.equal(h.calls.length, 1);
 });

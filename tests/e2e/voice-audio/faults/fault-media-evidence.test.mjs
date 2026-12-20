@@ -1,0 +1,1140 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  artifactRef,
+  digestBytes,
+  manifestBytes,
+} from "../evidence/format.mjs";
+import { createCorrelationHasher } from "../evidence/validate.mjs";
+import {
+  PCMU_SILENCE_BYTE,
+  analyzeBidirectionalCall,
+  analyzeTrackPackets,
+} from "../rtp/track-analysis.mjs";
+import { buildTrackEvidence } from "../rtp/track-evidence.mjs";
+import {
+  assessRtpFaultMedia,
+  RTP_SOURCE_BY_DIRECTION,
+  verifyBidirectionalRtpCapture,
+} from "./fault-media-evidence.mjs";
+import { assessRecovery, scheduleFaults } from "./fault-policy.mjs";
+
+const SEQ_MOD = 0x10000;
+const TS_MOD = 0x100000000;
+const PACKET_SPACING_MS = 20;
+const SAMPLES_PER_PACKET = 160;
+const BASE_SEQ = 1000;
+const BASE_TS = 500000;
+const CALLER_SSRC = 1111;
+const CALLEE_SSRC = 2222;
+const NOW_MS = 400;
+
+const RUN_KEY = Buffer.alloc(32, 7);
+const id = createCorrelationHasher(RUN_KEY);
+const RUN_NAMESPACE_HASH = id("ns", "fault-media-evidence");
+const CALL_ID_HASH = id("call", "primary");
+const OTHER_CALL_ID_HASH = id("call", "other");
+const SESSION_ID_HASH = id("session", "primary");
+const OTHER_SESSION_ID_HASH = id("session", "other");
+const CHANNEL_ID_HASH = id("channel", "primary");
+const OTHER_CHANNEL_ID_HASH = id("channel", "other");
+const EXTERNAL_MEDIA_ID_HASH = id("external", "primary");
+const BRIDGE_ID_HASH = id("bridge", "primary");
+const PROVIDER_SESSION_ID_HASH = id("provider", "primary");
+const RESPONSE_ID_HASH = id("response", "primary");
+
+const SCOPE = Object.freeze({
+  callIdHash: CALL_ID_HASH,
+  sessionIdHash: SESSION_ID_HASH,
+  generation: 3,
+});
+
+function callerByteAt(pos) {
+  return 0x20 + (pos % 0x40);
+}
+
+function calleeByteAt(pos) {
+  return 0xa0 + (pos % 0x40);
+}
+
+function buildTrack(
+  direction,
+  {
+    count = 12,
+    ssrc = direction === "caller" ? CALLER_SSRC : CALLEE_SSRC,
+    baseSeq = BASE_SEQ,
+    baseTs = BASE_TS,
+    byteAt = direction === "caller" ? callerByteAt : calleeByteAt,
+    callIdHash = CALL_ID_HASH,
+    channelIdHash = CHANNEL_ID_HASH,
+    sessionIdHash,
+    generation,
+    source = RTP_SOURCE_BY_DIRECTION[direction],
+  } = {},
+) {
+  return Array.from({ length: count }, (_, pos) => {
+    const packet = {
+      direction,
+      source,
+      callIdHash,
+      channelIdHash,
+      ssrc,
+      payloadType: 0,
+      sequenceNumber: (baseSeq + pos) % SEQ_MOD,
+      timestamp: (baseTs + pos * SAMPLES_PER_PACKET) % TS_MOD,
+      arrivalMs: pos * PACKET_SPACING_MS,
+      payload: new Uint8Array(SAMPLES_PER_PACKET).fill(byteAt(pos)),
+    };
+    if (sessionIdHash !== undefined) packet.sessionIdHash = sessionIdHash;
+    if (generation !== undefined) packet.generation = generation;
+    return packet;
+  });
+}
+
+function mergePackets(callerPackets, calleePackets) {
+  return [...callerPackets, ...calleePackets].sort(
+    (a, b) =>
+      a.arrivalMs - b.arrivalMs ||
+      (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+  );
+}
+
+function clonePacket(packet) {
+  return {
+    ...packet,
+    payload: new Uint8Array(packet.payload),
+  };
+}
+
+function applyLoss(packets, startPos, dropCount = 2) {
+  return packets
+    .filter((_, idx) => idx < startPos || idx >= startPos + dropCount)
+    .map(clonePacket);
+}
+
+function applyJitter(packets, startPos, offsetsMs = [10, -4, 6]) {
+  return packets.map((packet, idx) => {
+    const copy = clonePacket(packet);
+    const offsetIdx = idx - startPos;
+    if (offsetIdx >= 0 && offsetIdx < offsetsMs.length) {
+      copy.arrivalMs += offsetsMs[offsetIdx];
+    }
+    return copy;
+  });
+}
+
+function applyReorder(packets, startPos, lateOffsetMs = 10) {
+  const mutated = packets.map(clonePacket);
+  const late = mutated[startPos];
+  const next = mutated[startPos + 1];
+  late.arrivalMs = next.arrivalMs + lateOffsetMs;
+  mutated[startPos] = next;
+  mutated[startPos + 1] = late;
+  return mutated;
+}
+
+function buildCapture(callerPackets, calleePackets, overrides = {}) {
+  return {
+    callIdHash: SCOPE.callIdHash,
+    sessionIdHash: SCOPE.sessionIdHash,
+    generation: SCOPE.generation,
+    channelIdHash: CHANNEL_ID_HASH,
+    packets: mergePackets(callerPackets, calleePackets),
+    ...overrides,
+  };
+}
+
+function buildPlan(kind, direction = "caller", overrides = {}) {
+  return {
+    ...SCOPE,
+    seed: `media-${kind}-${direction}`,
+    operationRef: "operation-media",
+    startedAtMs: 40,
+    triggerTimeoutMs: 60,
+    recoveryTimeoutMs: 220,
+    cleanupTimeoutMs: 80,
+    faults: [kind],
+    handoff: null,
+    mediaWindow: 1,
+    direction,
+    ...overrides,
+  };
+}
+
+function triggerFor(kind, direction = "caller", planOverrides = {}) {
+  const plan = buildPlan(kind, direction, planOverrides);
+  const event = {
+    ...SCOPE,
+    eventId: `${direction}-rtp-2`,
+    type: "rtp_frame",
+    direction,
+    source: RTP_SOURCE_BY_DIRECTION[direction],
+    atMs: 40,
+  };
+  const [trigger] = scheduleFaults(plan, [event], NOW_MS);
+  assert.equal(trigger.status, "triggered");
+  return trigger;
+}
+
+function buildBooking(operationRef) {
+  return {
+    action: "create_owned_order",
+    intentId: "intent-media",
+    operationRef,
+    confirmationId: "confirm-media",
+    proposalVersion: 1,
+    draftVersion: 1,
+    receiptId: "receipt-media",
+    receiptVersion: 1,
+    orderId: "order-media",
+    orderVersion: 1,
+    dispatchWorkId: "dispatch-media",
+    qualificationSha256: "3".repeat(64),
+    requirementsSha256: "4".repeat(64),
+    callState: "awaiting_dispatch",
+    hangup: null,
+  };
+}
+
+function buildObserved(
+  trigger,
+  {
+    direction = "caller",
+    mediaCapture,
+    faultOverrides = {},
+    recoveryOverrides = {},
+    cleanupOverrides = {},
+  } = {},
+) {
+  const booking = buildBooking(trigger.operationRef);
+  const faultType =
+    trigger.kind === "rtp_loss"
+      ? "packet_loss"
+      : trigger.kind === "rtp_jitter"
+        ? "packet_jitter"
+        : "packet_reorder";
+  return {
+    confirmation: {
+      ...SCOPE,
+      confirmationId: booking.confirmationId,
+      proposalVersion: booking.proposalVersion,
+      decision: "confirm",
+      playbackGeneration: 1,
+      atMs: 10,
+      expiresMs: 30,
+    },
+    before: {
+      ...SCOPE,
+      atMs: 20,
+      playbackGeneration: 1,
+      booking,
+    },
+    fault: {
+      ...SCOPE,
+      atMs: trigger.triggeredAtMs + 20,
+      triggerId: trigger.triggerId,
+      type: faultType,
+      direction,
+      ...faultOverrides,
+    },
+    recovery: {
+      ...SCOPE,
+      type: "audio_resumed",
+      triggerId: trigger.triggerId,
+      direction,
+      atMs: trigger.triggeredAtMs + 140,
+      echoAssessment: "checked_non_echo",
+      booking: structuredClone(booking),
+      commands: [
+        {
+          callIdHash: SCOPE.callIdHash,
+          commandId: booking.receiptId,
+          intentId: booking.intentId,
+          action: booking.action,
+          status: "succeeded",
+          orderId: booking.orderId,
+          resultVersion: booking.receiptVersion,
+        },
+      ],
+      durableCommitCount: 1,
+      unexpectedWrites: 0,
+      handoff: null,
+      ...recoveryOverrides,
+    },
+    cleanup: {
+      callIdHash: SCOPE.callIdHash,
+      atMs: trigger.triggeredAtMs + 160,
+      openChannels: 0,
+      openBridges: 0,
+      openExternalMedia: 0,
+      openProviderSessions: 0,
+      orphanedFixtures: 0,
+      orphanedOffers: 0,
+      orphanedRecordings: 0,
+      ...cleanupOverrides,
+    },
+    ...(mediaCapture !== undefined ? { mediaCapture } : {}),
+  };
+}
+
+function buildOfficialTrackEvidence(packets) {
+  const store = (data) => artifactRef(digestBytes(data));
+  const trace = (label) => store(Buffer.from(label));
+  const { tracks } = analyzeBidirectionalCall(packets);
+  const callerPackets = packets.filter((p) => p.direction === "caller");
+  const calleePackets = packets.filter((p) => p.direction === "callee");
+  const makeCounters = (track) => ({
+    packets: track.analysis.receivedPacketCount,
+    payloadBytes: track.analysis.receivedPacketCount * SAMPLES_PER_PACKET,
+    lostPackets: track.analysis.lostPacketCount,
+    jitterUs: Math.round(track.analysis.jitterMs * 1000),
+    ssrcHash: id("ssrc", String(track.analysis.ssrc)),
+  });
+  const makeSpan = (dirPackets, track) => {
+    const first = dirPackets[0];
+    const tsAt = (seq) =>
+      (first.timestamp + (seq - first.sequenceNumber) * SAMPLES_PER_PACKET) >>>
+      0;
+    return {
+      firstSequence: track.analysis.minSequence & 0xffff,
+      lastSequence: track.analysis.maxSequence & 0xffff,
+      firstTimestamp: tsAt(track.analysis.minSequence),
+      lastTimestamp: tsAt(track.analysis.maxSequence),
+    };
+  };
+  const rtp = {
+    runNamespaceHash: RUN_NAMESPACE_HASH,
+    callIdHash: CALL_ID_HASH,
+    channelIdHash: CHANNEL_ID_HASH,
+    externalMediaIdHash: EXTERNAL_MEDIA_ID_HASH,
+    trace: trace("rtp"),
+    uaToPbx: makeCounters(tracks.caller),
+    pbxToUa: makeCounters(tracks.callee),
+  };
+  const makeRefs = (track, source, counters, startedMs, span) => {
+    const wav = store(track.wavBytes);
+    return {
+      source,
+      wav,
+      trace: store(
+        manifestBytes({
+          runNamespaceHash: RUN_NAMESPACE_HASH,
+          callIdHash: CALL_ID_HASH,
+          channelIdHash: CHANNEL_ID_HASH,
+          externalMediaIdHash: EXTERNAL_MEDIA_ID_HASH,
+          rtpTraceSha256: rtp.trace.sha256,
+          source,
+          captureStartedMs: startedMs,
+          ...counters,
+          ...span,
+          wavSha256: wav.sha256,
+        }),
+      ),
+    };
+  };
+  const callerStart = callerPackets[0].arrivalMs;
+  const calleeStart = calleePackets[0].arrivalMs;
+  const adjustedPackets = packets.map((p) => ({ ...p }));
+  const media = {
+    callIdHash: CALL_ID_HASH,
+    inputs: [
+      {
+        source: "synthetic_tts",
+        wav: trace("input"),
+        transcoded: trace("pcmu"),
+        encoding: "PCMU_8000_MONO_20MS",
+        provenance: trace("provenance"),
+        transcodeProfileSha256: id("profile", "pcmu"),
+      },
+    ],
+    caller: makeRefs(
+      tracks.caller,
+      "ua_to_pbx_rtp",
+      rtp.uaToPbx,
+      callerStart,
+      makeSpan(callerPackets, tracks.caller),
+    ),
+    assistant: makeRefs(
+      tracks.callee,
+      "pbx_to_ua_rtp",
+      rtp.pbxToUa,
+      calleeStart,
+      makeSpan(calleePackets, tracks.callee),
+    ),
+    callerCaptureStartedMs: callerStart,
+    assistantCaptureStartedMs: calleeStart,
+    firstAssistantAudioMs: 20,
+    turnLatenciesMs: [40],
+    assistantOutput: {
+      providerSessionIdHash: PROVIDER_SESSION_ID_HASH,
+      responseIdHash: RESPONSE_ID_HASH,
+      firstCapturedMs: calleeStart + 20,
+      captureEndedMs: calleeStart + 40,
+      pcmSha256: digestBytes(
+        tracks.callee.wavBytes.subarray(44 + 20 * 16, 44 + 40 * 16),
+      ),
+      echoAssessment: "checked_non_echo",
+      trace: trace("align"),
+    },
+  };
+  return buildTrackEvidence({
+    runKey: RUN_KEY,
+    runNamespaceHash: RUN_NAMESPACE_HASH,
+    correlation: {
+      attemptIdHash: id("attempt", "1"),
+      callIdHash: CALL_ID_HASH,
+      channelIdHash: CHANNEL_ID_HASH,
+      workerSessionIdHash: id("worker", "1"),
+    },
+    sip: {
+      callIdHash: CALL_ID_HASH,
+      source: "sip_ua",
+      inviteMs: 0,
+      answeredMs: 0,
+      answerStatus: 200,
+      endedMs: 400,
+      hangupCause: 16,
+      trace: trace("sip"),
+    },
+    ari: {
+      callIdHash: CALL_ID_HASH,
+      channelIdHash: CHANNEL_ID_HASH,
+      bridgeIdHash: BRIDGE_ID_HASH,
+      externalMediaIdHash: EXTERNAL_MEDIA_ID_HASH,
+      source: "asterisk_ari",
+      channelStartedMs: 5,
+      bridgeJoinedMs: 12,
+      externalMediaStartedMs: 11,
+      channelEndedMs: 410,
+      timeline: trace("ari"),
+    },
+    rtp,
+    packets: adjustedPackets,
+    media,
+  });
+}
+
+// --- Counterexample reproduction tests (fail on baseline origin/dev, pass after fix) ---
+
+test("counterexample: clean bidirectional capture with hand-filled positive counters must be rejected", () => {
+  const cleanCapture = buildCapture(buildTrack("caller"), buildTrack("callee"));
+  const cases = [
+    ["rtp_loss", { lostPacketCount: 2 }],
+    ["rtp_jitter", { jitterMs: 1.5 }],
+    ["rtp_reorder", { reorderedPacketCount: 1 }],
+  ];
+  for (const [kind, selfReported] of cases) {
+    const trigger = triggerFor(kind, "caller");
+    const observed = buildObserved(trigger, {
+      direction: "caller",
+      mediaCapture: cleanCapture,
+      faultOverrides: selfReported,
+      recoveryOverrides: { receivedFrameCount: 4 },
+    });
+    const assessment = assessRecovery(trigger, observed, NOW_MS);
+    assert.equal(assessment.ok, false, kind);
+    assert.equal(assessment.firstFailedStage, "fault", kind);
+    assert.equal(assessment.failureCategory, "RTP_INGRESS", kind);
+    assert.equal(assessment.reason, "invalid_fault", kind);
+  }
+});
+
+test("counterexample: wrong direction impairment cannot prove a caller fault even with positive counters", () => {
+  const cleanCaller = buildTrack("caller");
+  const cleanCallee = buildTrack("callee");
+  const cases = [
+    ["rtp_loss", applyLoss(cleanCallee, 3, 2), { lostPacketCount: 2 }],
+    ["rtp_jitter", applyJitter(cleanCallee, 3, [10, -4, 6]), { jitterMs: 1.5 }],
+    [
+      "rtp_reorder",
+      applyReorder(cleanCallee, 3, 10),
+      { reorderedPacketCount: 1 },
+    ],
+  ];
+  for (const [kind, impairedCallee, selfReported] of cases) {
+    const trigger = triggerFor(kind, "caller");
+    const observed = buildObserved(trigger, {
+      direction: "caller",
+      mediaCapture: buildCapture(cleanCaller, impairedCallee),
+      faultOverrides: selfReported,
+      recoveryOverrides: { receivedFrameCount: 4 },
+    });
+    const assessment = assessRecovery(trigger, observed, NOW_MS);
+    assert.equal(assessment.ok, false, kind);
+    assert.equal(assessment.firstFailedStage, "fault", kind);
+    assert.equal(assessment.failureCategory, "RTP_INGRESS", kind);
+    assert.equal(assessment.reason, "invalid_fault", kind);
+  }
+});
+
+test("counterexample: schedule-only or missing mediaCapture with hand-filled positive counters must be rejected", () => {
+  const cases = [
+    ["rtp_loss", { lostPacketCount: 3 }],
+    ["rtp_jitter", { jitterMs: 2.25 }],
+    ["rtp_reorder", { reorderedPacketCount: 2 }],
+  ];
+  for (const [kind, selfReported] of cases) {
+    const trigger = triggerFor(kind, "caller");
+    const observed = buildObserved(trigger, {
+      direction: "caller",
+      faultOverrides: selfReported,
+      recoveryOverrides: { receivedFrameCount: 4 },
+    });
+    const assessment = assessRecovery(trigger, observed, NOW_MS);
+    assert.equal(assessment.ok, false, kind);
+    assert.equal(assessment.firstFailedStage, "fault", kind);
+    assert.equal(assessment.failureCategory, "RTP_INGRESS", kind);
+    assert.equal(assessment.reason, "invalid_fault", kind);
+  }
+});
+
+// --- Positive tests ---
+
+test("three effective RTP impairments pass on caller and callee while leaving the opposite track clean", () => {
+  const cleanCaller = buildTrack("caller");
+  const cleanCallee = buildTrack("callee");
+
+  for (const direction of ["caller", "callee"]) {
+    const targetClean = direction === "caller" ? cleanCaller : cleanCallee;
+    const otherClean = direction === "caller" ? cleanCallee : cleanCaller;
+    const otherDirection = direction === "caller" ? "callee" : "caller";
+
+    const specs = [
+      ["rtp_loss", applyLoss(targetClean, 3, 2)],
+      ["rtp_jitter", applyJitter(targetClean, 3, [10, -4, 6])],
+      ["rtp_reorder", applyReorder(targetClean, 3, 10)],
+    ];
+
+    for (const [kind, impaired] of specs) {
+      const trigger = triggerFor(kind, direction);
+      const capture =
+        direction === "caller"
+          ? buildCapture(impaired, otherClean)
+          : buildCapture(otherClean, impaired);
+      const observed = buildObserved(trigger, {
+        direction,
+        mediaCapture: capture,
+      });
+
+      const media = assessRtpFaultMedia({
+        trigger,
+        fault: observed.fault,
+        recovery: observed.recovery,
+        capture,
+        nowMs: NOW_MS,
+      });
+      assert.equal(media.ok, true, `${direction}:${kind}`);
+      assert.equal(media.faultVerified, true);
+      assert.equal(media.recoveryVerified, true);
+      assert.equal(media.measured.direction, direction);
+      assert.equal(media.measured.preTriggerWindow.lostPacketCount, 0);
+      assert.equal(media.measured.preTriggerWindow.jitterMs, 0);
+      assert.equal(media.measured.preTriggerWindow.reorderedPacketCount, 0);
+      assert.equal(
+        media.measured.fullTrack[otherDirection].analysis.lostPacketCount,
+        0,
+      );
+      assert.equal(
+        media.measured.fullTrack[otherDirection].analysis.jitterMs,
+        0,
+      );
+      assert.equal(
+        media.measured.fullTrack[otherDirection].analysis.reorderedPacketCount,
+        0,
+      );
+      assert.ok(media.measured.recoveryWindow.receivedFrameCount > 0);
+      assert.equal(
+        Object.hasOwn(media.measured.fullTrack.caller, "wavBytes"),
+        false,
+      );
+
+      const assessment = assessRecovery(trigger, observed, NOW_MS);
+      assert.equal(assessment.ok, true, `${direction}:${kind}`);
+    }
+  }
+});
+
+test("16-bit sequence and 32-bit timestamp wraparound preserve exact active-window loss", () => {
+  const baseSeq = 65533;
+  const baseTs = (TS_MOD - 3 * SAMPLES_PER_PACKET) >>> 0;
+  const caller = applyLoss(buildTrack("caller", { baseSeq, baseTs }), 3, 2);
+  const callee = buildTrack("callee", { baseSeq: 65530, baseTs: baseTs });
+  const capture = buildCapture(caller, callee);
+  const trigger = triggerFor("rtp_loss", "caller");
+  const observed = buildObserved(trigger, {
+    direction: "caller",
+    mediaCapture: capture,
+    faultOverrides: { lostPacketCount: 2 },
+  });
+
+  const media = assessRtpFaultMedia({
+    trigger,
+    fault: observed.fault,
+    recovery: observed.recovery,
+    capture,
+    nowMs: NOW_MS,
+  });
+  assert.equal(media.ok, true);
+  assert.equal(media.measured.activeWindow.lostPacketCount, 2);
+  assert.equal(assessRecovery(trigger, observed, NOW_MS).ok, true);
+});
+
+test("optional analysis and official buildTrackEvidence pass when consistent and fail when tampered", () => {
+  const caller = applyLoss(buildTrack("caller"), 3, 2);
+  const callee = buildTrack("callee");
+  const packets = mergePackets(caller, callee);
+  const analysis = analyzeBidirectionalCall(packets);
+  const trackEvidence = buildOfficialTrackEvidence(packets);
+
+  const capture = buildCapture(caller, callee, { analysis, trackEvidence });
+  const trigger = triggerFor("rtp_loss", "caller");
+  const observed = buildObserved(trigger, {
+    direction: "caller",
+    mediaCapture: capture,
+  });
+  assert.equal(assessRecovery(trigger, observed, NOW_MS).ok, true);
+
+  const tamperedAnalysis = structuredClone(analysis);
+  tamperedAnalysis.tracks.caller.analysis.lostPacketCount += 1;
+  assert.equal(
+    verifyBidirectionalRtpCapture(
+      { ...capture, analysis: tamperedAnalysis },
+      trigger,
+      NOW_MS,
+    ).reason,
+    "analysis_capture_mismatch",
+  );
+
+  const tamperedWav = structuredClone(analysis);
+  tamperedWav.tracks.caller.wavBytes[44] ^= 0xff;
+  assert.equal(
+    verifyBidirectionalRtpCapture(
+      { ...capture, analysis: tamperedWav },
+      trigger,
+      NOW_MS,
+    ).reason,
+    "analysis_capture_mismatch",
+  );
+
+  const tamperedEvidence = structuredClone(trackEvidence);
+  tamperedEvidence.caller.lostPackets += 1;
+  assert.equal(
+    verifyBidirectionalRtpCapture(
+      { ...capture, trackEvidence: tamperedEvidence },
+      trigger,
+      NOW_MS,
+    ).reason,
+    "track_evidence_mismatch",
+  );
+
+  const tamperedStarted = structuredClone(trackEvidence);
+  tamperedStarted.callerCaptureStartedMs = 5;
+  assert.equal(
+    verifyBidirectionalRtpCapture(
+      { ...capture, trackEvidence: tamperedStarted },
+      trigger,
+      NOW_MS,
+    ).reason,
+    "track_evidence_mismatch",
+  );
+});
+
+test("structuredClone round-trip is pure, deterministic, and leaks no raw payload bytes", () => {
+  const caller = applyLoss(buildTrack("caller"), 3, 2);
+  const callee = buildTrack("callee");
+  const capture = buildCapture(caller, callee);
+  const trigger = triggerFor("rtp_loss", "caller");
+  const observed = buildObserved(trigger, {
+    direction: "caller",
+    mediaCapture: capture,
+  });
+  const snapshot = structuredClone(observed);
+  const cloned = structuredClone(observed);
+
+  const first = assessRtpFaultMedia({
+    trigger,
+    fault: observed.fault,
+    recovery: observed.recovery,
+    capture: observed.mediaCapture,
+    nowMs: NOW_MS,
+  });
+  const second = assessRtpFaultMedia({
+    trigger,
+    fault: cloned.fault,
+    recovery: cloned.recovery,
+    capture: cloned.mediaCapture,
+    nowMs: NOW_MS,
+  });
+  assert.deepEqual(first, second);
+  assert.deepEqual(observed, snapshot);
+  assert.equal(Object.isFrozen(first), true);
+  assert.equal(Object.isFrozen(first.measured.activeWindow), true);
+  const serialized = JSON.stringify(first);
+  assert.doesNotMatch(serialized, /wavBytes|payload|packets/u);
+});
+
+// --- Negative correlation, source, window, completeness, recovery tests ---
+
+test("cross-call, cross-channel, cross-session, and cross-generation captures and packets are rejected", () => {
+  const caller = applyLoss(buildTrack("caller"), 3, 2);
+  const callee = buildTrack("callee");
+  const trigger = triggerFor("rtp_loss", "caller");
+
+  const captureOverrides = [
+    [{ callIdHash: OTHER_CALL_ID_HASH }, "capture_call_mismatch"],
+    [{ sessionIdHash: OTHER_SESSION_ID_HASH }, "capture_session_mismatch"],
+    [{ generation: 2 }, "capture_generation_mismatch"],
+    [{ channelIdHash: "not-a-hash" }, "invalid_capture_channel"],
+    [{ captureStartedMs: 25 }, "capture_bounds_mismatch"],
+    [{ captureEndedMs: 100 }, "capture_bounds_mismatch"],
+    [{ captureEndedMs: NOW_MS + 1 }, "capture_bounds_mismatch"],
+  ];
+  for (const [override, expectedReason] of captureOverrides) {
+    const res = verifyBidirectionalRtpCapture(
+      buildCapture(caller, callee, override),
+      trigger,
+      NOW_MS,
+    );
+    assert.equal(res.ok, false, expectedReason);
+    assert.equal(res.reason, expectedReason);
+    assert.equal(
+      assessRecovery(
+        trigger,
+        buildObserved(trigger, {
+          mediaCapture: buildCapture(caller, callee, override),
+        }),
+        NOW_MS,
+      ).firstFailedStage,
+      "fault",
+    );
+  }
+
+  const badPacketCases = [
+    [{ callIdHash: OTHER_CALL_ID_HASH }, "packet_call_mismatch"],
+    [{ channelIdHash: OTHER_CHANNEL_ID_HASH }, "packet_channel_mismatch"],
+    [{ sessionIdHash: OTHER_SESSION_ID_HASH }, "packet_session_mismatch"],
+    [{ generation: 99 }, "packet_generation_mismatch"],
+    [{ source: "pbx_to_ua_rtp" }, "packet_source_mismatch"],
+    [
+      { payload: new Uint8Array(159).fill(0x20) },
+      "invalid_payload_sample_count",
+    ],
+    [{ payload: Array(160).fill(0x20) }, "invalid_payload_bytes"],
+    [{ arrivalMs: NOW_MS + 1 }, "packet_time_out_of_bounds"],
+  ];
+  for (const [patch, expectedReason] of badPacketCases) {
+    const badCaller = caller.map((p, idx) =>
+      idx === 1 ? { ...p, ...patch } : p,
+    );
+    const res = verifyBidirectionalRtpCapture(
+      buildCapture(badCaller, callee),
+      trigger,
+      NOW_MS,
+    );
+    assert.equal(res.ok, false, expectedReason);
+    assert.equal(res.reason, expectedReason);
+  }
+});
+
+test("copied audio, shared SSRC, and non-monotonic arrivalMs are rejected", () => {
+  const trigger = triggerFor("rtp_loss", "caller");
+  const caller = applyLoss(buildTrack("caller"), 3, 2);
+
+  const copiedCallee = caller.map((p) => ({
+    ...p,
+    direction: "callee",
+    source: "pbx_to_ua_rtp",
+    ssrc: CALLEE_SSRC,
+  }));
+  assert.equal(
+    verifyBidirectionalRtpCapture(
+      buildCapture(caller, copiedCallee),
+      trigger,
+      NOW_MS,
+    ).reason,
+    "copied_track_audio",
+  );
+
+  const sharedSsrcCallee = buildTrack("callee", { ssrc: CALLER_SSRC });
+  assert.equal(
+    verifyBidirectionalRtpCapture(
+      buildCapture(caller, sharedSsrcCallee),
+      trigger,
+      NOW_MS,
+    ).reason,
+    "cross_direction_ssrc_reuse",
+  );
+
+  const nonMonotonicCaller = caller.map((p) => ({ ...p }));
+  nonMonotonicCaller[4].arrivalMs = nonMonotonicCaller[3].arrivalMs - 1;
+  assert.equal(
+    verifyBidirectionalRtpCapture(
+      {
+        ...buildCapture(caller, buildTrack("callee")),
+        packets: [...nonMonotonicCaller, ...buildTrack("callee")],
+      },
+      trigger,
+      NOW_MS,
+    ).reason,
+    "arrival_times_must_be_non_decreasing",
+  );
+});
+
+test("pre-trigger-only and post-recovery-only impairments cannot verify active-window faults", () => {
+  const cleanCaller = buildTrack("caller", { count: 15 });
+  const cleanCallee = buildTrack("callee", { count: 15 });
+
+  // Pre-trigger only
+  const preCases = [
+    ["rtp_loss", applyLoss(cleanCaller, 1, 1)],
+    ["rtp_jitter", applyJitter(cleanCaller, 0, [0, 8])],
+    ["rtp_reorder", applyReorder(cleanCaller, 0, 10)],
+  ];
+  for (const [kind, impaired] of preCases) {
+    const event = {
+      ...SCOPE,
+      eventId: "caller-rtp-4",
+      type: "rtp_frame",
+      direction: "caller",
+      source: "ua_to_pbx_rtp",
+      atMs: 80,
+    };
+    const [preTrigger] = scheduleFaults(
+      buildPlan(kind, "caller", { startedAtMs: 80, triggerTimeoutMs: 40 }),
+      [event],
+      NOW_MS,
+    );
+    const observed = buildObserved(preTrigger, {
+      direction: "caller",
+      mediaCapture: buildCapture(impaired, cleanCallee),
+    });
+    const media = assessRtpFaultMedia({
+      trigger: preTrigger,
+      fault: observed.fault,
+      recovery: observed.recovery,
+      capture: observed.mediaCapture,
+      nowMs: NOW_MS,
+    });
+    assert.equal(media.ok, false, `pre:${kind}`);
+    assert.equal(media.faultVerified, false, `pre:${kind}`);
+    assert.equal(media.reason, "unverified_rtp_fault", `pre:${kind}`);
+    assert.equal(
+      assessRecovery(preTrigger, observed, NOW_MS).firstFailedStage,
+      "fault",
+    );
+  }
+
+  // Post-recovery only (recovery at 140 ms, fault injected at 220+ ms)
+  const postCases = [
+    ["rtp_loss", applyLoss(cleanCaller, 11, 2)],
+    ["rtp_jitter", applyJitter(cleanCaller, 11, [10, -4, 6])],
+    ["rtp_reorder", applyReorder(cleanCaller, 11, 10)],
+  ];
+  for (const [kind, impaired] of postCases) {
+    const trigger = triggerFor(kind, "caller");
+    const observed = buildObserved(trigger, {
+      direction: "caller",
+      mediaCapture: buildCapture(impaired, cleanCallee),
+      recoveryOverrides: { atMs: 140 },
+    });
+    const media = assessRtpFaultMedia({
+      trigger,
+      fault: observed.fault,
+      recovery: observed.recovery,
+      capture: observed.mediaCapture,
+      nowMs: NOW_MS,
+    });
+    assert.equal(media.ok, false, `post:${kind}`);
+    assert.equal(media.faultVerified, false, `post:${kind}`);
+    assert.equal(media.reason, "unverified_rtp_fault", `post:${kind}`);
+    assert.equal(
+      assessRecovery(trigger, observed, NOW_MS).firstFailedStage,
+      "fault",
+    );
+  }
+
+  // Reordered packet arriving after recovery causes 0 total loss -> cannot prove rtp_loss
+  const delayedCaller = cleanCaller.map(clonePacket);
+  delayedCaller[3].arrivalMs = 310;
+  const sortedDelayed = delayedCaller.sort((a, b) => a.arrivalMs - b.arrivalMs);
+  const lossTrigger = triggerFor("rtp_loss", "caller");
+  const delayedObs = buildObserved(lossTrigger, {
+    direction: "caller",
+    mediaCapture: buildCapture(sortedDelayed, cleanCallee),
+  });
+  const delayedMedia = assessRtpFaultMedia({
+    trigger: lossTrigger,
+    fault: delayedObs.fault,
+    recovery: delayedObs.recovery,
+    capture: delayedObs.mediaCapture,
+    nowMs: NOW_MS,
+  });
+  assert.equal(delayedMedia.ok, false);
+  assert.equal(delayedMedia.reason, "unverified_rtp_fault");
+});
+
+test("incomplete captures and self-reported metric mismatches fail closed", () => {
+  const cleanCaller = buildTrack("caller");
+  const cleanCallee = buildTrack("callee");
+  const impairedCaller = applyLoss(cleanCaller, 3, 2);
+  const trigger = triggerFor("rtp_loss", "caller");
+
+  assert.equal(
+    verifyBidirectionalRtpCapture(buildCapture([], []), trigger, NOW_MS).reason,
+    "missing_capture",
+  );
+  assert.equal(
+    verifyBidirectionalRtpCapture(
+      buildCapture(impairedCaller, []),
+      trigger,
+      NOW_MS,
+    ).reason,
+    "empty_track:callee",
+  );
+
+  // Missing pre-trigger packets (earliest packet arrives at trigger.triggeredAtMs)
+  const lateOnlyCaller = impairedCaller.filter(
+    (p) => p.arrivalMs >= trigger.triggeredAtMs,
+  );
+  const lateMedia = assessRtpFaultMedia({
+    trigger,
+    fault: buildObserved(trigger).fault,
+    recovery: buildObserved(trigger).recovery,
+    capture: buildCapture(lateOnlyCaller, cleanCallee),
+    nowMs: NOW_MS,
+  });
+  assert.equal(lateMedia.ok, false);
+  assert.equal(lateMedia.reason, "missing_pre_trigger_window");
+
+  // Missing active-window packets
+  const preOnlyCaller = cleanCaller.filter(
+    (p) => p.arrivalMs < trigger.triggeredAtMs,
+  );
+  const preOnlyMedia = assessRtpFaultMedia({
+    trigger,
+    fault: buildObserved(trigger).fault,
+    recovery: buildObserved(trigger).recovery,
+    capture: buildCapture(preOnlyCaller, cleanCallee),
+    nowMs: NOW_MS,
+  });
+  assert.equal(preOnlyMedia.ok, false);
+  assert.equal(preOnlyMedia.reason, "missing_active_window");
+
+  // Self-reported metric mismatch on fault
+  for (const badCount of [0, 5]) {
+    const mismatchObs = buildObserved(trigger, {
+      mediaCapture: buildCapture(impairedCaller, cleanCallee),
+      faultOverrides: { lostPacketCount: badCount },
+    });
+    const res = assessRtpFaultMedia({
+      trigger,
+      fault: mismatchObs.fault,
+      recovery: mismatchObs.recovery,
+      capture: mismatchObs.mediaCapture,
+      nowMs: NOW_MS,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "self_reported_metric_mismatch");
+  }
+
+  // Self-reported metric mismatch on recovery
+  const mismatchRecoveryObs = buildObserved(trigger, {
+    mediaCapture: buildCapture(impairedCaller, cleanCallee),
+    recoveryOverrides: { receivedFrameCount: 99 },
+  });
+  const recRes = assessRtpFaultMedia({
+    trigger,
+    fault: mismatchRecoveryObs.fault,
+    recovery: mismatchRecoveryObs.recovery,
+    capture: mismatchRecoveryObs.mediaCapture,
+    nowMs: NOW_MS,
+  });
+  assert.equal(recRes.ok, false);
+  assert.equal(recRes.faultVerified, true);
+  assert.equal(recRes.stage, "recovery");
+  assert.equal(recRes.reason, "self_reported_metric_mismatch");
+
+  // Exact jitter tolerance match passes while drifted self-reported jitter fails
+  const jitterCaller = applyJitter(cleanCaller, 3, [10, -4, 6]);
+  const jitterTrigger = triggerFor("rtp_jitter", "caller");
+  const activeSlice = jitterCaller.filter(
+    (p) => p.arrivalMs >= jitterTrigger.triggeredAtMs && p.arrivalMs <= 180,
+  );
+  const exactJitter = analyzeTrackPackets(activeSlice).jitterMs;
+  assert.equal(
+    assessRecovery(
+      jitterTrigger,
+      buildObserved(jitterTrigger, {
+        mediaCapture: buildCapture(jitterCaller, cleanCallee),
+        faultOverrides: { jitterMs: exactJitter },
+      }),
+      NOW_MS,
+    ).ok,
+    true,
+  );
+  assert.equal(
+    assessRecovery(
+      jitterTrigger,
+      buildObserved(jitterTrigger, {
+        mediaCapture: buildCapture(jitterCaller, cleanCallee),
+        faultOverrides: { jitterMs: exactJitter + 0.5 },
+      }),
+      NOW_MS,
+    ).firstFailedStage,
+    "fault",
+  );
+});
+
+test("recovery-stage defects fail at recovery while keeping faultVerified true", () => {
+  const cleanCaller = buildTrack("caller");
+  const cleanCallee = buildTrack("callee");
+  const impairedCaller = applyLoss(cleanCaller, 3, 2);
+  const trigger = triggerFor("rtp_loss", "caller");
+
+  // Wrong recovery direction
+  const wrongDirObs = buildObserved(trigger, {
+    mediaCapture: buildCapture(impairedCaller, cleanCallee),
+    recoveryOverrides: { direction: "callee" },
+  });
+  const wrongDirMedia = assessRtpFaultMedia({
+    trigger,
+    fault: wrongDirObs.fault,
+    recovery: wrongDirObs.recovery,
+    capture: wrongDirObs.mediaCapture,
+    nowMs: NOW_MS,
+  });
+  assert.equal(wrongDirMedia.faultVerified, true);
+  assert.equal(wrongDirMedia.recoveryVerified, false);
+  assert.equal(wrongDirMedia.reason, "direction_mismatch");
+  assert.equal(
+    assessRecovery(trigger, wrongDirObs, NOW_MS).firstFailedStage,
+    "recovery",
+  );
+
+  // Echo detected
+  const echoObs = buildObserved(trigger, {
+    mediaCapture: buildCapture(impairedCaller, cleanCallee),
+    recoveryOverrides: { echoAssessment: "echo" },
+  });
+  const echoAssessment = assessRecovery(trigger, echoObs, NOW_MS);
+  assert.equal(echoAssessment.firstFailedStage, "recovery");
+  assert.equal(echoAssessment.reason, "missing_recovery_proof");
+
+  // All-silence recovery window
+  const silentRecoveryCaller = impairedCaller.map((p) =>
+    p.arrivalMs > 60 && p.arrivalMs <= 180
+      ? {
+          ...p,
+          payload: new Uint8Array(SAMPLES_PER_PACKET).fill(PCMU_SILENCE_BYTE),
+        }
+      : p,
+  );
+  const silentObs = buildObserved(trigger, {
+    mediaCapture: buildCapture(silentRecoveryCaller, cleanCallee),
+  });
+  const silentMedia = assessRtpFaultMedia({
+    trigger,
+    fault: silentObs.fault,
+    recovery: silentObs.recovery,
+    capture: silentObs.mediaCapture,
+    nowMs: NOW_MS,
+  });
+  assert.equal(silentMedia.faultVerified, true);
+  assert.equal(silentMedia.reason, "silent_recovery_audio");
+  assert.equal(
+    assessRecovery(trigger, silentObs, NOW_MS).firstFailedStage,
+    "recovery",
+  );
+
+  // Missing recovery packets strictly inside (fault.atMs, recovery.atMs]
+  const gapRecoveryObs = buildObserved(trigger, {
+    mediaCapture: buildCapture(impairedCaller, cleanCallee),
+    faultOverrides: { atMs: 100 },
+    recoveryOverrides: { atMs: 110 },
+  });
+  const gapMedia = assessRtpFaultMedia({
+    trigger,
+    fault: gapRecoveryObs.fault,
+    recovery: gapRecoveryObs.recovery,
+    capture: gapRecoveryObs.mediaCapture,
+    nowMs: NOW_MS,
+  });
+  assert.equal(gapMedia.faultVerified, true);
+  assert.equal(gapMedia.reason, "missing_recovery_audio");
+  assert.equal(
+    assessRecovery(trigger, gapRecoveryObs, NOW_MS).firstFailedStage,
+    "recovery",
+  );
+});
+
+test("mutated trigger direction and invalid scheduleFaults direction inputs fail closed", () => {
+  const trigger = triggerFor("rtp_loss", "caller");
+  const capture = buildCapture(
+    applyLoss(buildTrack("caller"), 3, 2),
+    buildTrack("callee"),
+  );
+  const mutatedAssessment = assessRecovery(
+    { ...trigger, direction: "callee" },
+    buildObserved(trigger, { mediaCapture: capture }),
+    NOW_MS,
+  );
+  assert.equal(mutatedAssessment.ok, false);
+  assert.equal(mutatedAssessment.firstFailedStage, "trigger");
+
+  assert.throws(
+    () => scheduleFaults(buildPlan("rtp_loss", "both"), [], NOW_MS),
+    /invalid_fault_plan/,
+  );
+
+  // rtp_frame missing direction or with mismatched source cannot arm trigger
+  const unlabelled = {
+    ...SCOPE,
+    eventId: "no-dir",
+    type: "rtp_frame",
+    atMs: 40,
+  };
+  const mismatchedSource = {
+    ...SCOPE,
+    eventId: "bad-src",
+    type: "rtp_frame",
+    direction: "caller",
+    source: "pbx_to_ua_rtp",
+    atMs: 42,
+  };
+  assert.equal(
+    scheduleFaults(
+      buildPlan("rtp_loss", "caller"),
+      [unlabelled, mismatchedSource],
+      NOW_MS,
+    )[0].status,
+    "timeout",
+  );
+
+  // Mixed bidirectional rtp_frame events respect plan.direction filtering
+  const mixed = [
+    {
+      ...SCOPE,
+      eventId: "caller-1",
+      type: "rtp_frame",
+      direction: "caller",
+      source: "ua_to_pbx_rtp",
+      atMs: 40,
+    },
+    {
+      ...SCOPE,
+      eventId: "callee-1",
+      type: "rtp_frame",
+      direction: "callee",
+      source: "pbx_to_ua_rtp",
+      atMs: 45,
+    },
+  ];
+  const [calleeTrigger] = scheduleFaults(
+    buildPlan("rtp_loss", "callee"),
+    mixed,
+    NOW_MS,
+  );
+  assert.equal(calleeTrigger.status, "triggered");
+  assert.equal(calleeTrigger.triggerId, "callee-1");
+  assert.equal(calleeTrigger.direction, "callee");
+});

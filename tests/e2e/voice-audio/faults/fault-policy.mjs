@@ -9,6 +9,12 @@ import {
   sameAuthority,
   validAuthority,
 } from "./fault-authority.mjs";
+import {
+  assessRtpFaultMedia,
+  isRtpDirection,
+  isRtpFault,
+  isRtpSourceForDirection,
+} from "./fault-media-evidence.mjs";
 
 // These are observations from the caller, never actions or tool results.
 // The scheduling event is deliberately distinct from proof of the fault.
@@ -113,6 +119,7 @@ export function scheduleFaults(plan, events, nowMs) {
     faults,
     startedAtMs,
     handoff,
+    direction,
     mediaWindow = 1,
   } = plan;
   if (
@@ -124,6 +131,7 @@ export function scheduleFaults(plan, events, nowMs) {
     !nat(nowMs) ||
     nowMs < startedAtMs ||
     !positive(mediaWindow) ||
+    (direction !== undefined && !isRtpDirection(direction)) ||
     !Array.isArray(events) ||
     !Array.isArray(faults) ||
     !faults.length ||
@@ -157,6 +165,15 @@ export function scheduleFaults(plan, events, nowMs) {
     if (event.atMs < startedAtMs || event.atMs >= triggerDeadlineMs) continue;
     if (isToolEvent(event.type) && event.operationRef !== operationRef)
       continue;
+    if (event.type === "rtp_frame") {
+      if (!isRtpDirection(event.direction)) continue;
+      if (
+        event.source !== undefined &&
+        !isRtpSourceForDirection(event.direction, event.source)
+      )
+        continue;
+      if (direction !== undefined && event.direction !== direction) continue;
+    }
     if (!candidates.has(event.type)) candidates.set(event.type, []);
     candidates.get(event.type).push(event);
   }
@@ -188,6 +205,9 @@ export function scheduleFaults(plan, events, nowMs) {
           ...authorityFields(plan),
           replyPending: event?.replyPending === true,
           rejectedToolCallIds,
+        }),
+        ...(isRtpFault(kind) && {
+          direction: event?.direction ?? direction ?? null,
         }),
         kind,
         on,
@@ -399,12 +419,6 @@ function acknowledged(expected, actual, byMs) {
 
 function observedFault(kind, fault) {
   switch (kind) {
-    case "rtp_loss":
-      return positive(fault.lostPacketCount);
-    case "rtp_jitter":
-      return Number.isFinite(fault.jitterMs) && fault.jitterMs > 0;
-    case "rtp_reorder":
-      return positive(fault.reorderedPacketCount);
     case "barge_in":
       return fault.assistantPlaying === true && fault.outputCleared === true;
     case "worker_restart":
@@ -432,7 +446,8 @@ function observedRecovery(trigger, fault, recovery, booking) {
 export function assessRecovery(trigger, observed, nowMs, readback) {
   if (!nat(nowMs) || !FAULT_KINDS.includes(trigger?.kind))
     throw new TypeError("invalid_assessment");
-  const { confirmation, before, fault, recovery } = observed ?? {};
+  const { confirmation, before, fault, recovery, mediaCapture } =
+    observed ?? {};
   const [, effect, target, category] = rules[trigger.kind];
   const cleanup = checkCleanup(trigger, observed ?? {}, nowMs);
   let lastSuccessfulStage = null;
@@ -490,12 +505,24 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     fault.type !== effect ||
     fault.triggerId !== trigger.triggerId ||
     fault.atMs < trigger.triggeredAtMs ||
-    fault.atMs > nowMs ||
-    !observedFault(trigger.kind, fault)
+    fault.atMs > nowMs
   )
     return fail("fault", "invalid_fault");
   if (fault.atMs >= trigger.recoveryDeadlineMs)
     return fail("fault", "fault_timeout");
+  let rtpMedia = null;
+  if (isRtpFault(trigger.kind)) {
+    rtpMedia = assessRtpFaultMedia({
+      trigger,
+      fault,
+      recovery,
+      capture: mediaCapture,
+      nowMs,
+    });
+    if (!rtpMedia.faultVerified) return fail("fault", "invalid_fault");
+  } else if (!observedFault(trigger.kind, fault)) {
+    return fail("fault", "invalid_fault");
+  }
   lastSuccessfulStage = "fault";
 
   if (!recovery)
@@ -512,8 +539,12 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   recoveryMs = recovery.atMs - trigger.triggeredAtMs;
   if (recovery.atMs >= trigger.recoveryDeadlineMs)
     return fail("recovery", "recovery_timeout");
-  if (!observedRecovery(trigger, fault, recovery, before.booking))
+  if (isRtpFault(trigger.kind)) {
+    if (!rtpMedia?.recoveryVerified)
+      return fail("recovery", "missing_recovery_proof");
+  } else if (!observedRecovery(trigger, fault, recovery, before.booking)) {
     return fail("recovery", "missing_recovery_proof");
+  }
   lastSuccessfulStage = "recovery";
 
   if (!sameReceipt(trigger, before.booking, recovery))

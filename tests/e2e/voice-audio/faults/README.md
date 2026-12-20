@@ -85,17 +85,17 @@ const results = await Promise.all(
 
 `events` 由正式呼叫端提供，每筆有 `eventId`、`type`、`atMs`、`callIdHash`、`sessionIdHash`、`generation`。業務觸發事件另依上節核對完整來源。只採用截至 `nowMs` 的有效前綴。相同事件重送不重算，同 ID 衝突或時間倒退會拋錯，錯通話、錯 session、錯代次及別筆操作不會觸發。毫秒值及期限和必須是安全整數。
 
-| 故障                  | 觸發事件                  | 實際故障觀測                                             | 恢復觀測與額外條件                                                                   |
-| --------------------- | ------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `hangup`              | `operation_accepted`      | `sip_bye`                                                | `receipt_reconciled`，依下節驗三次讀回及重送                                         |
-| `barge_in`            | `assistant_audio_started` | `barge_in`，`assistantPlaying` 和 `outputCleared` 都為真 | `audio_resumed`                                                                      |
-| `echo`                | `assistant_audio_started` | `echo_observed`                                          | `audio_resumed`                                                                      |
-| `rtp_loss`            | `rtp_frame`               | `packet_loss`，`lostPacketCount > 0`                     | `audio_resumed`                                                                      |
-| `rtp_jitter`          | `rtp_frame`               | `packet_jitter`，`jitterMs > 0`                          | `audio_resumed`                                                                      |
-| `rtp_reorder`         | `rtp_frame`               | `packet_reorder`，`reorderedPacketCount > 0`             | `audio_resumed`                                                                      |
-| `provider_disconnect` | `receipt_committed`       | `provider_disconnected`                                  | `session_restored`，新代次、原 snapshot 關聯與舊代確認拒絕證據                       |
-| `api_timeout`         | `receipt_committed`       | `api_timeout`                                            | `operation_reconciled`，`lookup` 必須是 `get_operation_status` 且沿用 `operationRef` |
-| `worker_restart`      | `operation_accepted`      | `worker_stopped`                                         | `worker_ready`，兩次 `workerIdHash` 非空且不同                                       |
+| 故障                  | 觸發事件                          | 實際故障觀測                                                                                                           | 恢復觀測與額外條件                                                                              |
+| --------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `hangup`              | `operation_accepted`              | `sip_bye`                                                                                                              | `receipt_reconciled`，依下節驗三次讀回及重送                                                    |
+| `barge_in`            | `assistant_audio_started`         | `barge_in`，`assistantPlaying` 和 `outputCleared` 都為真                                                               | `audio_resumed`                                                                                 |
+| `echo`                | `assistant_audio_started`         | `echo_observed`                                                                                                        | `audio_resumed`                                                                                 |
+| `rtp_loss`            | `rtp_frame`（含合法 `direction`） | `packet_loss`、`direction`；由同次雙向 `mediaCapture` 實測作用窗口 `lostPacketCount > 0`（若自報須與實測一致）         | `audio_resumed`、`direction`、`(fault.atMs, recovery.atMs]` 實收非靜音封包與 `checked_non_echo` |
+| `rtp_jitter`          | `rtp_frame`（含合法 `direction`） | `packet_jitter`、`direction`；由同次雙向 `mediaCapture` 實測作用窗口 `jitterMs > 0`（若自報誤差須 `<= 1e-9` ms）       | `audio_resumed`、`direction`、`(fault.atMs, recovery.atMs]` 實收非靜音封包與 `checked_non_echo` |
+| `rtp_reorder`         | `rtp_frame`（含合法 `direction`） | `packet_reorder`、`direction`；由同次雙向 `mediaCapture` 實測作用窗口 `reorderedPacketCount > 0`（若自報須與實測一致） | `audio_resumed`、`direction`、`(fault.atMs, recovery.atMs]` 實收非靜音封包與 `checked_non_echo` |
+| `provider_disconnect` | `receipt_committed`               | `provider_disconnected`                                                                                                | `session_restored`，新代次、原 snapshot 關聯與舊代確認拒絕證據                                  |
+| `api_timeout`         | `receipt_committed`               | `api_timeout`                                                                                                          | `operation_reconciled`，`lookup` 必須是 `get_operation_status` 且沿用 `operationRef`            |
+| `worker_restart`      | `operation_accepted`              | `worker_stopped`                                                                                                       | `worker_ready`，兩次 `workerIdHash` 非空且不同                                                  |
 
 每種故障是獨立探針。對媒體事件，`mediaWindow`（預設 1）指定可選的前 N 次相符事件。SHA-256 輸入為 `JSON.stringify([seed, kind])`，前 32 位元選序號，下 32 位元排同時觸發的優先順序，平手時採 `FAULT_KINDS` 順序。業務事件固定採第一次。增加後續事件不會重抽。`waiting` 與 `timeout` 都不算已觸發；只有 `status: "triggered"` 的探針才可交給邊界執行。
 
@@ -164,7 +164,7 @@ const results = await Promise.all(
 3. `recovery.commands` 收錄本次 intent 的 [VoiceBookingCommandService.query](../../../../apps/api/src/modules/voice-booking/voice-booking-command.service.ts) 終態命令，將 `callId` 依 run 的規則投影為 `callIdHash`。只允許一筆 `succeeded` 的 `create_owned_order`，比對 `commandId`、`intentId`、`orderId`、`resultVersion` 與兩次讀回。`durableCommitCount` 必須為 1、`unexpectedWrites` 必須為 0，取自同一操作和 run 的[實際證據](../evidence/format.mjs)。不得預填。可接受訂單版本前進，收據不得更換。
 4. 掛斷沿用 [booking-probe.ts](../api-db/booking-probe.ts) 的順序。先保留掛斷前讀回，帶相同 `close` 於關閉後及重送對帳後各讀一次。`closed.booking` 介於 BYE 和 `replay` 之間。`replay` 記同一操作對已關閉 session 重送確認實際得到的 `voice_session_not_owner`。將三份快照交正式 `assertHangupReplay` 處理錄音工作、首次綁定和版本變化。缺任一讀回或驗證器均拒絕。其他故障探針保持通話開啟，不附 `closed` 和 `replay`。
 5. 轉接要有 `handoff({ phase: "acknowledged", ... })` 的正式結果，與雙向封包數 `callerToAgentPackets`、`agentToCallerPackets` 及 `answeredMs < mediaAcknowledgedMs` 一起放入 `recovery.handoff`。核對 human owner、公開 connected、租約、ACK 版本及時間。掛斷案須在掛斷前完成 ACK。無交接時明列 `null`。
-6. 媒體恢復須有 `receivedFrameCount > 0` 及 `echoAssessment: "checked_non_echo"`。補靜音不計實收。連線恢復另依下節對帳。
+6. 媒體恢復須有 `echoAssessment: "checked_non_echo"`。`barge_in`、`echo` 沿用 `receivedFrameCount > 0`；三類 RTP 損傷（`rtp_loss`、`rtp_jitter`、`rtp_reorder`）已移除舊版僅憑自報正數通過的路徑，改由 [fault-media-evidence.mjs](./fault-media-evidence.mjs) 重用正式 [track-analysis.mjs](../rtp/track-analysis.mjs)（`analyzeBidirectionalCall`、`analyzeTrackPackets`、`reconstructTrackPcm`、`buildTrackWav`、`describeTrackWav`、`unwrapSequenceNumbers`）從 `observed.mediaCapture` 核對 `callIdHash`、`sessionIdHash`、`generation`、`channelIdHash`、每包 `direction`／`source`（`caller`↔`ua_to_pbx_rtp`、`callee`↔`pbx_to_ua_rtp`）、160-byte `Uint8Array` 負載（#4116）、非複製雙軌音訊與獨立 SSRC、觸發前窗口（`arrivalMs < triggeredAtMs`）、作用窗口（`[triggeredAtMs, faultWindowEndMs]`）及恢復窗口（`(fault.atMs, recovery.atMs]` 實收非靜音 PCMU 幀）。選填的 `capture.analysis` 與 `capture.trackEvidence`（對齊 `rtp/track-evidence.mjs` 的 `buildTrackEvidence`）若存在，亦逐欄與逐位元組核對。若 `fault`／`recovery` 自報計數與實測不符、缺少 `mediaCapture`、跨通話／session／代次／通道、錯方向、窗口外或不完整捕獲，一律拒絕；回傳結果深層凍結且不外洩原始封包或 `wavBytes`。補靜音不計實收。連線恢復另依下節對帳。
 7. `cleanup` 帶 `callIdHash`、`atMs` 及 evidence v2 的 `openChannels`、`openBridges`、`openExternalMedia`、`openProviderSessions`、`orphanedFixtures`、`orphanedOffers`、`orphanedRecordings`，須在恢復後全數為 0。缺值不能補零。即使前面失敗也會回報清場狀態。
 
 `assessRecovery` 回傳 `ok`、最後通過的檢查點 `lastSuccessfulStage`、`firstFailedStage`、驗收分類 `failureCategory`、固定 `reason`、自觸發起算的 `recoveryMs` 與 `cleanup`。無可用恢復時間時為 `null`。失敗停在第一個未滿足條件，保留清場結果。正式執行另由 [EVIDENCE](../evidence/README.md) 核對完整時間線、artifact、來源與獨立評分。
@@ -416,3 +416,38 @@ timeout -k 5s 35s ./node_modules/.bin/prettier --check "$faults"
 git diff --check origin/dev...HEAD
 timeout -k 5s 15s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
 ```
+
+### VOICE-E2E-FAULT-001-DEV-5 離線驗證與接回契約
+
+原卡 `VOICE-E2E-FAULT-001` 保留原交付與外部驗收；本卡不代行外部操作，不改原卡或其候選。起步基準（`git merge --ff-only origin/dev`）為 `75f31766c868da3186b0d9938ecf23f633dd1675`。已對讀 [PR #4115](https://github.com/ajoe734/drts-fleet-platform/pull/4115)（`10e80ddf324a24d7123c5c87cffadbb467da302a`）、[PR #4116](https://github.com/ajoe734/drts-fleet-platform/pull/4116)（`b5b66125f50d15933336d0d75172b365500e4e26`）、[track-analysis.mjs](../rtp/track-analysis.mjs)、[track-evidence.mjs](../rtp/track-evidence.mjs) 及 [scheduled-impairments.test.mjs](../rtp/scheduled-impairments.test.mjs)（`VOICE-E2E-RTP-001-DEV-5`，[PR #4087](https://github.com/ajoe734/drts-fleet-platform/pull/4087)，原寫入者 `Gemini2`）。
+
+**正式入口與移除舊路徑**：
+
+- 新增純資料模組 [fault-media-evidence.mjs](./fault-media-evidence.mjs)，匯出 `RTP_FAULT_KINDS`、`RTP_DIRECTIONS`、`RTP_SOURCE_BY_DIRECTION`、`isRtpFault`、`isRtpDirection`、`isRtpSourceForDirection`、`verifyBidirectionalRtpCapture` 及 `assessRtpFaultMedia`。
+- [fault-policy.mjs](./fault-policy.mjs) 的 `scheduleFaults` 支援選填 `plan.direction`，對 `rtp_frame` 強制要求合法 `direction`（若附 `source` 亦須對應），並將 `direction` 鎖定於不可變 `trigger` 快照。
+- `observedFault` 已移除 `rtp_loss`、`rtp_jitter`、`rtp_reorder` 僅憑自報正數通過的舊分支，不保留可繞過驗證的相容路徑；`assessRecovery` 在 `fault` 與 `recovery` 兩階段統一改用 `assessRtpFaultMedia`（`faultVerified` 與 `recoveryVerified` 分離判定，避免恢復缺證誤歸因至 `fault`）。
+
+**COMPOSE 接回介面與尚缺的真實 hosted 證據**：
+
+- 母卡 `VOICE-E2E-FAULT-001` 於 `VOICE-E2E-COMPOSE-001` 唯一入口接回時，須提供：
+  1. 含 `direction`（`"caller"` 或 `"callee"`）與對應 `source`（`"ua_to_pbx_rtp"`／`"pbx_to_ua_rtp"`）的 `rtp_frame` 觸發事件。
+  2. 同次通話的 `observed.mediaCapture`：`{ callIdHash, sessionIdHash, generation, channelIdHash, packets, captureStartedMs?, captureEndedMs?, analysis?, trackEvidence? }`，其中 `packets` 須為雙向 8 kHz PCMU 20 ms 160-byte `Uint8Array` 捕獲並含觸發前、作用中及 `(fault.atMs, recovery.atMs]` 恢復非靜音封包。
+  3. 帶相同 `direction` 的 `observed.fault` 與 `observed.recovery`（可選填與實測相符的計數；缺失不放行，不符即拒）。
+- 尚缺的真實 hosted 證據：授權隔離 hosted 環境的真實 SIP/Asterisk/PJSUA2 雙向 RTP 捕獲、真實網路層／媒體層故障注入、真實 PostgreSQL 交易與跨主機持久儲存對帳，以及正式 `buildTrackEvidence` 產生之受控 artifact。本卡僅執行離線合成測試，未啟動任何服務或宣稱已完成真實故障注入。
+
+**範圍外契約同步阻礙（Blocker）**：
+
+- `tests/e2e/voice-audio/rtp/scheduled-impairments.test.mjs`（原寫入者 `Gemini2`，`VOICE-E2E-RTP-001-DEV-5` PR `#4087`，不在本卡 7 檔 `write_scopes`）仍送出無 `direction` 的 `rtp_frame` 事件並以自報欄位（無 `mediaCapture`）呼叫 `assessRecovery`。本卡不保留繞過相容路徑且不越界修改，實跑已出現 1 過 5 敗（詳見下表與證據檔），另以 `ai-status.sh blocker --scope tests/e2e/voice-audio/rtp/scheduled-impairments.test.mjs` 請求範圍與協調原寫入者。
+
+**驗證矩陣（AI_COLLABORATION_GUIDE.md §0.7）**：
+
+證據目錄：`/home/lupin/workspace/drts-fleet-platform/.local/VOICE-E2E-FAULT-001-DEV-5/`（基準 `75f31766c868da3186b0d9938ecf23f633dd1675`，Node.js、Vitest 4.1.4）。
+
+| Finding／驗收項                                        | 原始碼依據與修改位置                                                                                               | 舊版重現 → 修正版結果                                                                                           | 命令、退出碼、執行版本與證據位置                                                                                                                                                          | 未驗項與具體限制                                 |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| 反例重現：乾淨分軌／錯方向／缺捕獲＋手填正數           | `fault-media-evidence.mjs`、`fault-policy.mjs`（移除 `observedFault` RTP 舊分支）、`fault-media-evidence.test.mjs` | 基準 `75f31766c` 0 過 3 敗（退出 1，三類反例均被誤放）→ 修正版全部於 `fault`/`RTP_INGRESS`/`invalid_fault` 拒絕 | `baseline-repro.log`（`BASE_SHA=75f31766c` probe，退出 1，0/3 pass, 3 fail, 0 skip）；修後含於 `faults.log`                                                                               | 合成 PCMU 封包，非真實網路捕獲                   |
+| 三類有效損傷、雙向對稱、回繞、選填分析與 trackEvidence | `fault-media-evidence.mjs`、`fault-media-evidence.test.mjs`、`fault-policy.test.mjs`                               | 新增正例涵蓋 `caller`/`callee` 三類損傷、16-bit seq / 32-bit ts 回繞、正式 `buildTrackEvidence` 交叉核對        | `timeout -k 5s 160s node --test --test-reporter=spec tests/e2e/voice-audio/faults/*.test.mjs`（退出 0，191/191 pass, 0 fail, 0 skip），`faults.log`                                       | 真實 PBX/PJSUA2 捕獲待母卡                       |
+| 跨通話／session／代次／通道、窗口外、不完整捕獲與恢復  | `verifyBidirectionalRtpCapture`、`assessRtpFaultMedia`、`scheduleFaults`、`assessRecovery`                         | 涵蓋跨關聯、錯 `source`、複製音訊、共用 SSRC、非法 payload（#4116）、觸發前／恢復後、靜音恢復、方向篡改全數拒絕 | 同上 `faults.log`（191/191 pass, 0 fail, 0 skip, 0 cancelled, 0 todo）                                                                                                                    | 真實時鐘漂移與跨主機對帳待母卡                   |
+| 九類故障、執行帳本、重播對帳與相鄰回歸                 | `fault-policy.test.mjs`、`fault-execution.test.mjs`、`fault-reconciliation.test.mjs`                               | 補齊 `rtp_loss` 執行與重啟對帳正反例；RTP 分軌、scenario、離線 API-DB 全過                                      | `rtp-tracks.log`（退出 0，225/225 pass, 0 skip）；`scenario.log`（退出 0，58/58 pass, 0 skip）；`api-db.log`（退出 0，332/332 pass, PG 排除）                                             | 未跑 hosted PG／服務／真實故障注入               |
+| 範圍外呼叫端 `rtp/scheduled-impairments.test.mjs`      | `tests/e2e/voice-audio/rtp/scheduled-impairments.test.mjs`（PR `#4087`，`Gemini2`）                                | 因移除舊版無方向與自報繞過路徑，舊契約出現 1 過 5 敗（`timeout`／無 `mediaCapture`）                            | `timeout -k 5s 60s node --test --test-reporter=spec tests/e2e/voice-audio/rtp/scheduled-impairments.test.mjs`（退出 1，1 pass, 5 fail, 0 skip），`scheduled-impairments-contract-gap.log` | 不在 write_scopes，待 `--scope` 授權與協調後更新 |
+| 獨審、CI 與 dev 合併                                   | 本卡 7 檔寫入範圍，待 `scheduled-impairments.test.mjs` 同步後鎖定候選                                              | 尚未 `handoff`；先保存本機驗證與 anchor commit／push 並提 `--scope` blocker                                     | 最終 anchor SHA、推送結果與 blocker 狀態見 `ai-status.sh show VOICE-E2E-FAULT-001-DEV-5`                                                                                                  | 獨審、完整 CI、dev 合併與 hosted 證據待後續階段  |
