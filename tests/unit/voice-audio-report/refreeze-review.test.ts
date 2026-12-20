@@ -596,6 +596,92 @@ function attemptsFrom(dir: string): unknown[] {
     .audioAttempts;
 }
 
+it("diagnoses fixed-history artifact gaps even when neither side fully accepts", async () => {
+  const audio = snapshot();
+  // Identical bundles. Only runReport can attest the local bytes in process.
+  const freeze = release(current, current, attemptsFrom(audio));
+  const { review, report } = await check(audio, freeze, 0);
+  const caseId = "VA-B04";
+  const source = report.cases.find(
+    (c: { caseId: string }) => c.caseId === caseId,
+  );
+  const approvals = [
+    "pending_d1_approval",
+    "pending_d2_approval",
+    "pending_d3_approval",
+  ];
+  expect(source.byScope[0]).toMatchObject({
+    gaps: approvals,
+    attempts: [{ artifactsVerified: true, gaps: [] }],
+  });
+  const published = JSON.parse(runCoverage([freeze]).stdout)
+    .cases.find((c: { case_id: string }) => c.case_id === caseId)
+    .items.find(
+      (item: { level: string }) =>
+        item.level === "D2_formal_composition_live_provider",
+    );
+  expect(published.audioScopes[0]).toMatchObject({
+    gaps: ["missing_verified_artifacts", ...approvals],
+    attempts: [{ runIdHash: source.attempts[0].runIdHash, gaps: [] }],
+  });
+  const consistency = review.scopeConsistency;
+  expect(consistency.cases).toHaveLength(86);
+  const row = consistency.cases.find(
+    (c: { caseId: string }) => c.caseId === caseId,
+  );
+  expect(row.status).toBe("matched");
+  expect(row.groups[0]).toMatchObject({
+    runBinding: "matched",
+    gaps: [],
+    audio: { formalStatuses: ["passed"], fullyAccepted: false },
+    release: { formalStatuses: ["passed"], fullyAccepted: false },
+  });
+  expect(row.groups[0].acceptance).toEqual({
+    status: "mismatch",
+    fullyAcceptedMismatch: false,
+    scopeGaps: { audioOnly: [], releaseOnly: ["missing_verified_artifacts"] },
+    attemptGaps: [],
+  });
+  expect(row.acceptanceStatus).toBe("mismatch");
+  const output = JSON.stringify(consistency);
+  for (const value of [
+    profile,
+    source.attempts[0].runIdHash,
+    source.attempts[0].attemptedAt,
+    fixTaskId,
+    audio,
+    freeze,
+  ])
+    expect(output).not.toContain(value);
+});
+
+it("locates fixed-history retest gaps on the original failed run", async () => {
+  const audio = snapshot();
+  const { review } = await check(
+    audio,
+    release(current, current, attemptsFrom(audio)),
+    0,
+  );
+  const row = review.scopeConsistency.cases.find(
+    (c: { caseId: string }) => c.caseId === "VA-L03",
+  );
+  expect(row.status).toBe("matched");
+  const delta = {
+    audioOnly: [],
+    releaseOnly: ["pending_remediation_verification"],
+  };
+  expect(row.groups[0]).toMatchObject({
+    candidateSha: original,
+    status: "matched",
+    acceptance: {
+      status: "mismatch",
+      fullyAcceptedMismatch: false,
+      scopeGaps: delta,
+      attemptGaps: [{ index: 0, ...delta }],
+    },
+  });
+});
+
 it.each(["lost failure", "changed profile"])(
   "diagnoses fixed-freeze release drift: %s",
   async (change) => {
