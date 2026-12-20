@@ -5,6 +5,7 @@ import {
   syncRebookFollowupEvents,
 } from "../../../apps/api/src/modules/voice-booking/rebooking/followup-events";
 import type { VerifiedRebookPreflight } from "../../../apps/api/src/modules/voice-booking/rebooking/followup-readback";
+import { buildRebookFollowupResponse } from "../../../apps/api/src/modules/voice-booking/rebooking/followup-response";
 import type {
   VoiceApplicationEventRecord,
   VoiceBookingRepository,
@@ -153,6 +154,12 @@ describe("VA-B11 passenger rebooking response", () => {
       creation: null,
       pendingEvent: null,
     });
-    expect(progress).not.toHaveProperty("message");
+    expect(buildRebookFollowupResponse(progress)).toEqual({
+      cancellation: "原訂單已取消。",
+      creation: "新訂單的建立結果待確認。",
+      followup: "是否已登記後續追蹤仍待確認。",
+      message:
+        "原訂單已取消。新訂單的建立結果待確認。是否已登記後續追蹤仍待確認。",
+    });
   });
 });
