@@ -1330,6 +1330,64 @@ test("failed attempts keep their own verdicts and audio across retries, reordere
   ]);
 });
 
+test("same-stage retries keep only the first failure and the success immediately before it", async () => {
+  const stage = "PROVIDER_AUDIO";
+  const inputs = ["first", "retry"].map((runKey, index) => {
+    const record = failRecord({ runKey, stage });
+    const results = ["pass", "pass", "fail", "fail", "pass"];
+    record.execution.checkpoints = results.map((result, atMs) => ({
+      stage,
+      result,
+      atMs,
+      trace: trace(`private-call-${runKey}-${atMs}`),
+    }));
+    record.failure.lastSuccessfulStage = stage;
+    record.failure.trace = record.execution.checkpoints[2].trace;
+    return attempt({
+      candidateSha: CANDIDATE_A,
+      profile: PROFILE_LIVE,
+      evidenceClass: LIVE,
+      caseId: "VA-L03",
+      runKey,
+      attemptedAt: `2026-12-14T00:0${index}:00.000Z`,
+      record,
+    });
+  });
+  inputs[1].artifactVerification = await genuineArtifactVerificationFor(
+    inputs[1],
+  );
+  const report = reconcileMilestoneEvidence(loadCaseMap(), inputs);
+  assert.deepEqual(report.rejected, []);
+  const result = report.cases.find((item) => item.caseId === "VA-L03");
+  assert.equal(result.attempts.length, 2);
+  assert.deepEqual(result.byScope[0].attempts, result.attempts);
+  assert.deepEqual(
+    result.attempts.map((entry) => [
+      entry.firstFailedTraceSha256,
+      entry.lastSuccessfulTraceSha256,
+    ]),
+    inputs.map(({ bundle }) => {
+      const { checkpoints } = bundle.cases[0].execution;
+      return [checkpoints[2].trace.sha256, checkpoints[1].trace.sha256];
+    }),
+  );
+  for (const [index, entry] of result.attempts.entries()) {
+    const { checkpoints } = inputs[index].bundle.cases[0].execution;
+    assert.equal(entry.firstFailedStage, stage);
+    assert.equal(entry.lastSuccessfulStage, stage);
+    assert.equal(entry.artifactsVerified, index === 1);
+    for (const other of [0, 3, 4]) {
+      assert.ok(
+        !JSON.stringify(entry).includes(checkpoints[other].trace.sha256),
+      );
+    }
+  }
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /voice-evidence:\/\/|private-call|checkpoints/,
+  );
+});
+
 test("the formal report binds retries and failure stages to their own run, candidate and pinned scope", () => {
   function retry(minute, candidateSha, scopeSeed, stage, missingKey) {
     const runKey = `retry-${minute}`;
