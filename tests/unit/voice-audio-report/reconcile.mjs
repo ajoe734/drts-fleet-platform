@@ -358,7 +358,7 @@ function validateCaseMapDenominator(caseMap, requireCanonicalFixture) {
   );
 }
 
-function recordAttempt(attempt, path, state) {
+function recordAttempt(attempt, path, state, diagnostic) {
   check(plainObject(attempt), path, "invalid_attempt_shape");
   const {
     candidateSha,
@@ -445,6 +445,10 @@ function recordAttempt(attempt, path, state) {
     `${path}.profile`,
     "profile_misbound",
   );
+  // Earlier rejections may contain arbitrary input in either identity field.
+  // Expose only values bound to a validated bundle, even in diagnostics.
+  diagnostic.candidateSha = candidateSha;
+  diagnostic.profile = profile;
   check(
     !state.seenRunIds.has(bundle.run.runIdHash),
     `${path}.bundle.run.runIdHash`,
@@ -771,20 +775,12 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
   const rejected = [];
   attempts.forEach((attempt, index) => {
     const path = `attempts[${index}]`;
+    const diagnostic = { index, candidateSha: null, profile: null };
     try {
-      recordAttempt(attempt, path, state);
+      recordAttempt(attempt, path, state, diagnostic);
     } catch (error) {
       if (!(error instanceof EvidenceError)) throw error;
-      rejected.push({
-        index,
-        candidateSha:
-          typeof attempt?.candidateSha === "string"
-            ? attempt.candidateSha
-            : null,
-        profile: typeof attempt?.profile === "string" ? attempt.profile : null,
-        path: error.path,
-        code: error.code,
-      });
+      rejected.push({ ...diagnostic, path: error.path, code: error.code });
     }
   });
 
