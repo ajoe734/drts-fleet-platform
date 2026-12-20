@@ -956,18 +956,69 @@ function callerSpeechMatches(decision, readback, sessionIdHash) {
 // A recorded readback may carry the present API request and playback order.
 // Bind those optional projections to this round, not a different tool or an
 // older readback. Independent recordings may omit either projection.
-function readbackProjectionMatches(readback, prior, tools) {
+function readbackProjectionMatches(
+  readback,
+  prior,
+  tools,
+  operationIdHash = null,
+  timingMode = "on_demand",
+  decisions = [],
+) {
   if (readback.presentRequestIdHash === undefined) return true;
-  return tools.some(
-    (tool) =>
-      presentMatchesReadback(tool, readback) &&
-      tool.requestIdHash === readback.presentRequestIdHash &&
-      tool.sourceIndex < readback.sourceIndex &&
-      (tool.completedAtMs ?? tool.atMs) <= readback.atMs &&
-      (!prior ||
-        (tool.startedSourceIndex > prior.sourceIndex &&
-          tool.startedAtMs >= prior.atMs)),
+  const correction = prior && decisions.find(
+    (decision) =>
+      decision.decision === "correct" &&
+      decision.sourceIndex > prior.sourceIndex &&
+      decision.sourceIndex < readback.sourceIndex,
   );
+  const matched = tools.some(
+    (present) =>
+      presentMatchesReadback(present, readback) &&
+      present.requestIdHash === readback.presentRequestIdHash &&
+      present.sourceIndex < readback.sourceIndex &&
+      (present.completedAtMs ?? present.atMs) <= readback.atMs &&
+      (!prior ||
+        (present.startedSourceIndex > prior.sourceIndex &&
+          present.startedAtMs >= prior.atMs)) &&
+      tools.some(
+        (prepare) =>
+          prepareMatchesReadback(
+            prepare,
+            readback,
+            operationIdHash,
+            timingMode,
+          ) &&
+          prepare.sourceIndex < present.startedSourceIndex &&
+          (prepare.completedAtMs ?? prepare.atMs) <= present.startedAtMs &&
+          (!prior || (correction && toolFollowsEvent(prepare, correction))),
+      ),
+  );
+  return matched;
+}
+
+// A case/round reference is optional in independent D1 recordings, but a
+// supplied reference cannot identify a different case or correction round.
+function readbackReferencesMatch(readbacks, caseId) {
+  const inferredCaseId = caseId ?? (readbacks.some(
+    (readback) => readback.eventRef?.startsWith("evt_c03_"),
+  ) ? "VA-C03" : null);
+  const expected = {
+    "VA-B01": ["evt_b01_rb"],
+    "VA-B02": ["evt_b02_rb"],
+    "VA-C03": ["evt_c03_rb1", "evt_c03_rb2"],
+  }[inferredCaseId];
+  return !expected || readbacks.every(
+    (readback, index) =>
+      readback.eventRef === undefined ||
+      readback.eventRef === expected[Math.min(index, expected.length - 1)],
+  );
+}
+
+function distinctRecordedUtterances(decisions) {
+  const recorded = decisions
+    .map((decision) => decision.utteranceIdHash)
+    .filter((id) => id !== undefined);
+  return new Set(recorded).size === recorded.length;
 }
 
 function decisionProjectionMatches(decision, readback) {
@@ -1115,6 +1166,8 @@ function hasCausalBookingToolSequence(
         observedTools.some(
           (present) =>
             presentMatchesReadback(present, readback) &&
+            (readback.presentRequestIdHash === undefined ||
+              present.requestIdHash === readback.presentRequestIdHash) &&
             prepare.sourceIndex < present.startedSourceIndex &&
             prepare.completedAtMs <= present.startedAtMs &&
             toolPrecedesEvent(present, readback) &&
@@ -1368,6 +1421,8 @@ export function verifyConfirmationStopPoint({
       .filter(({ event }) => event.type === "confirmation_decided")
       .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
     if (
+      !readbackReferencesMatch(acceptedReadbacks, caseId) ||
+      !distinctRecordedUtterances(acceptedDecisions) ||
       !executorReadbacksObserved(
         executionResult,
         caseId,
@@ -1380,6 +1435,9 @@ export function verifyConfirmationStopPoint({
             readback,
             acceptedReadbacks[index - 1],
             observedTools,
+            null,
+            ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
+            acceptedDecisions,
           ),
       ) ||
       acceptedDecisions.some((decision) => {
@@ -1739,7 +1797,8 @@ export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
  * superseded/corrected proposal versions and stale playback generations
  * must never be confirmed or yield committed receipts.
  */
-export function verifyProposalLifecycle({
+export function verifyProposalLifecycle(input = {}) {
+  const {
   caseId = "VA-C03",
   callIdHash,
   events,
@@ -1749,7 +1808,7 @@ export function verifyProposalLifecycle({
   expectedFinalDecision = null,
   requireReceiptForConfirm = true,
   requireStaleRejectionObserved = false,
-} = {}) {
+  } = input;
   const injection = detectForbiddenInjections({
     events: executionInjectionEvidence(events, executionResult),
     commands: executionResult?.commands ?? [],
@@ -1901,8 +1960,12 @@ export function verifyProposalLifecycle({
       Number.isSafeInteger(version.playbackGeneration) &&
       version.playbackGeneration > 0,
   );
-  const decisionsFollowReadback = (timeline.acceptedEvents ?? [])
-    .filter(
+  const lifecycleDecisions = (timeline.acceptedEvents ?? []).filter(
+    (event) => event.type === "confirmation_decided" && matchesProposal(event),
+  );
+  const decisionsFollowReadback =
+    distinctRecordedUtterances(lifecycleDecisions) &&
+    lifecycleDecisions.filter(
       (event) =>
         event.type === "confirmation_decided" && matchesProposal(event),
     )
@@ -2081,7 +2144,9 @@ export function verifyProposalLifecycle({
                     next.atMs,
                     next.sourceIndex,
                   ) &&
-                  presentMatchesReadback(present, next),
+                  presentMatchesReadback(present, next) &&
+                  (next.presentRequestIdHash === undefined ||
+                    present.requestIdHash === next.presentRequestIdHash),
               ),
           ),
       );
@@ -2090,6 +2155,7 @@ export function verifyProposalLifecycle({
     .filter(({ event }) => event.type === "confirmation_decided")
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
   const invalidEffect =
+    !readbackReferencesMatch(presentedVersions, input.caseId) ||
     !executorReadbacksObserved(
       executionResult,
       caseId,
@@ -2102,6 +2168,9 @@ export function verifyProposalLifecycle({
           version,
           presentedVersions[index - 1],
           acceptedTools,
+          finalOperation,
+          ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
+          acceptedDecisions,
         ),
     ) ||
     acceptedTools.some(successfulToolContradictsApi) ||

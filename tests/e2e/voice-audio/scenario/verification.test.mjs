@@ -4336,6 +4336,43 @@ function correctedC04(original, fresh = true) {
   return { ...original, events };
 }
 
+test("Codex e5a4030: paired and standalone B01 bind readback, utterance and present to one round", () => {
+  const check = (p, mode, expected) => {
+    const c = p[mode];
+    c.caseId = "VA-B01";
+    const pair = verifyC04StopPoints({ confirmCall: p.confirm, rejectCall: p.reject });
+    const direct = verifyConfirmationStopPoint({ ...c, mode });
+    const aggregate = verifyScenarioRun({ ...c, confirmation: { ...c, mode }, requireCleanTeardown: true });
+    assert.equal(pair[`${mode}Result`].passed, expected, JSON.stringify(pair[`${mode}Result`].reasons));
+    assert.equal(direct.passed, expected, JSON.stringify(direct.reasons));
+    assert.equal(aggregate.passed, expected, JSON.stringify(aggregate.reasons));
+  };
+  for (const mode of ["confirm", "reject"]) {
+    const p = c04Pair();
+    check(p, mode, true);
+    p[mode].events[12].requestIdHash = "current";
+    p[mode].events[13].presentRequestIdHash = "early";
+    p[mode].events.splice(9, 0, ...toolPair(p[mode].callIdHash, "pre", "present_confirmation", 31, 32, "succeeded", { requestIdHash: "early" }));
+    assert.equal(runTimeline(p[mode].events).rejections.length, 0);
+    check(p, mode, false);
+    p[mode].events.find((e) => e.type === "proposal_presented").presentRequestIdHash = "current";
+    check(p, mode, true);
+
+    const corrected = c04Pair();
+    corrected[mode] = correctedC04(corrected[mode]);
+    const decisions = corrected[mode].events.filter((e) => e.type === "confirmation_decided");
+    decisions[0].utteranceIdHash = decisions[1].utteranceIdHash = "u1";
+    assert.equal(runTimeline(corrected[mode].events).rejections.length, 0);
+    check(corrected, mode, false);
+    decisions[1].utteranceIdHash = "u2";
+    check(corrected, mode, true);
+
+    const wrongRef = c04Pair();
+    wrongRef[mode].events[13].eventRef = "evt_b02_rb";
+    check(wrongRef, mode, false);
+  }
+});
+
 test("Codex2 a789c014: corrected B01 versions and prepare types bind both entry points", () => {
   const check = (pair, mode, expected) => {
     const call = pair[mode];
@@ -5053,6 +5090,35 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex e5a4030: independent recordings must bind the same present tool,
+  // unique caller utterances and case/round readback references.
+  for (const [label, mutate] of [
+    ["early present", (e) => {
+      e[18].requestIdHash = "current";
+      e[19].presentRequestIdHash = "early";
+      e.splice(12, 0, ...toolPair(callIdHash, "pre", "present_confirmation", 15, 16, "succeeded", { requestIdHash: "early" }));
+    }],
+    ["reused utterance", (e) => {
+      e[12].utteranceIdHash = e[20].utteranceIdHash = "u1";
+    }],
+    ["swapped readback refs", (e) => {
+      e[11].eventRef = "evt_c03_rb2";
+      e[19].eventRef = "evt_c03_rb1";
+    }],
+  ]) {
+    const e = structuredClone(original);
+    mutate(e);
+    assert.equal(runTimeline(e).rejections.length, 0, label);
+    assert.equal(check(e), false, label);
+  }
+  for (const mutate of [
+    (e) => { e[18].requestIdHash = "current"; e[19].presentRequestIdHash = "current"; e.splice(12, 0, ...toolPair(callIdHash, "pre", "present_confirmation", 15, 16, "succeeded", { requestIdHash: "early" })); },
+    (e) => { e[12].utteranceIdHash = "u1"; e[20].utteranceIdHash = "u2"; },
+  ]) {
+    const e = structuredClone(original);
+    mutate(e);
+    assert.equal(check(e), true, JSON.stringify(verifyProposalLifecycle({ ...opts, events: e }).reasons));
+  }
   // Codex #4124 d96666b: an executor stuck at the v1 readback cannot use
   // later reducer-only readbacks as proof; independent recordings still pass.
   {
