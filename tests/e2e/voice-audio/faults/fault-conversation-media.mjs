@@ -931,6 +931,59 @@ function verifyRecoveryCallerSequenceCompleteness({
   return null;
 }
 
+function verifyRecoveryCalleeSequenceCompleteness({
+  upToRecoveryCalleeEntries,
+  allCapturedCalleeEntries,
+  upToRecoveryCallerEntries,
+  maxPreRecoveryCalleeSeq,
+  faultAtMs,
+  activeWindowStartMs,
+  bargeInStartMs = null,
+  profile,
+  measured,
+  missingReason = "unverified_barge_in_recovery",
+  missingToken = "complete_callee_recovery_capture",
+}) {
+  const sortedCallee = [...upToRecoveryCalleeEntries].sort(
+    (a, b) => a.seq - b.seq,
+  );
+  for (let idx = 1; idx < sortedCallee.length; idx += 1) {
+    const prev = sortedCallee[idx - 1];
+    const next = sortedCallee[idx];
+    if (next.seq <= prev.seq + 1) continue;
+    const affectsCutoffOrRecovery =
+      next.arrivalMs > faultAtMs ||
+      prev.arrivalMs > faultAtMs ||
+      next.seq - 1 > maxPreRecoveryCalleeSeq ||
+      next.arrivalMs >= activeWindowStartMs ||
+      (bargeInStartMs !== null && next.arrivalMs >= bargeInStartMs);
+    if (!affectsCutoffOrRecovery) continue;
+
+    const gapFrames = allCapturedCalleeEntries.filter(
+      (c) => c.seq > prev.seq && c.seq < next.seq,
+    );
+    if (
+      gapFrames.length > 0 &&
+      hasCalleeReplayingCallerContradiction(
+        gapFrames,
+        upToRecoveryCallerEntries,
+        [...upToRecoveryCalleeEntries, ...gapFrames],
+        profile,
+      )
+    ) {
+      return makeFail(
+        "recovery",
+        "contradictory_echo_observation",
+        true,
+        [missingToken],
+        measured,
+      );
+    }
+    return makeFail("recovery", missingReason, true, [missingToken], measured);
+  }
+  return null;
+}
+
 function hasCalleeReplayingCallerContradiction(
   calleeTargetEntries,
   allCallerEntries,
@@ -1037,13 +1090,19 @@ function sameSpeechEvidence(a, b) {
 }
 
 function sameAttribution(a, b) {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
   return (
     a.callIdHash === b.callIdHash &&
     a.playbackIdHash === b.playbackIdHash &&
     a.playbackGeneration === b.playbackGeneration
   );
+}
+
+function assertSameDuplicateAudio(first, duplicate) {
+  if (pcmKey(first) !== pcmKey(duplicate)) {
+    throw new Error("conflicting_audio_for_duplicate_sequence");
+  }
 }
 
 function samePlayback(attribution, playbackIdHash, playbackGeneration) {
@@ -1123,6 +1182,17 @@ function missingObservationsForCutoffError(errorMessage) {
   }
 }
 
+const EXPECTED_STAGE_EVENT_TYPE = Object.freeze({
+  barge_in: Object.freeze({
+    fault: "barge_in",
+    recovery: "audio_resumed",
+  }),
+  echo: Object.freeze({
+    fault: "echo_observed",
+    recovery: "audio_resumed",
+  }),
+});
+
 function checkOptionalStageIdentity(
   stageObj,
   trigger,
@@ -1130,6 +1200,18 @@ function checkOptionalStageIdentity(
   faultVerified = false,
   measured = null,
 ) {
+  if (Object.hasOwn(stageObj, "type") && stageObj.type !== undefined) {
+    const expectedType = EXPECTED_STAGE_EVENT_TYPE[trigger.kind]?.[stage];
+    if (stageObj.type !== expectedType) {
+      return makeFail(
+        stage,
+        stage === "fault" ? "invalid_fault_type" : "invalid_recovery_type",
+        faultVerified,
+        [],
+        measured,
+      );
+    }
+  }
   if (
     Object.hasOwn(stageObj, "callIdHash") &&
     stageObj.callIdHash !== undefined &&
@@ -1335,6 +1417,7 @@ function assessBargeInMedia({
         if (!sameSpeechEvidence(first.speech, duplicate.speech)) {
           throw new Error("conflicting_caller_speech_for_duplicate_sequence");
         }
+        assertSameDuplicateAudio(first, duplicate);
       },
     ));
   } catch (error) {
@@ -1562,8 +1645,26 @@ function assessBargeInMedia({
     );
   }
 
-  const { uniqueEntries: faultCalleeEntries } =
-    dedupWrappedEntries(faultCalleeWrapped);
+  let faultCalleeEntries;
+  try {
+    ({ uniqueEntries: faultCalleeEntries } = dedupWrappedEntries(
+      faultCalleeWrapped,
+      (first, duplicate) => {
+        if (!sameAttribution(first.attribution, duplicate.attribution)) {
+          throw new Error("conflicting_attribution_for_duplicate_sequence");
+        }
+        assertSameDuplicateAudio(first, duplicate);
+      },
+    ));
+  } catch (error) {
+    return makeFail(
+      "fault",
+      error?.message || "conflicting_attribution_for_duplicate_sequence",
+      false,
+      [],
+      measured,
+    );
+  }
   const hasPostFaultOldCallee = validCalleeEntries.some(
     (entry) =>
       entry.arrivalMs > fault.atMs &&
@@ -1752,12 +1853,34 @@ function assessBargeInMedia({
         if (!sameSpeechEvidence(first.speech, duplicate.speech)) {
           throw new Error("conflicting_caller_speech_for_duplicate_sequence");
         }
+        assertSameDuplicateAudio(first, duplicate);
       },
     ));
   } catch (error) {
     return makeFail(
       "recovery",
       error?.message || "conflicting_caller_speech_for_duplicate_sequence",
+      true,
+      [],
+      measured,
+    );
+  }
+
+  let calleeEntries;
+  try {
+    ({ uniqueEntries: calleeEntries } = dedupWrappedEntries(
+      calleeWrapped,
+      (first, duplicate) => {
+        if (!sameAttribution(first.attribution, duplicate.attribution)) {
+          throw new Error("conflicting_attribution_for_duplicate_sequence");
+        }
+        assertSameDuplicateAudio(first, duplicate);
+      },
+    ));
+  } catch (error) {
+    return makeFail(
+      "recovery",
+      error?.message || "conflicting_attribution_for_duplicate_sequence",
       true,
       [],
       measured,
@@ -1866,7 +1989,6 @@ function assessBargeInMedia({
     );
   }
 
-  const { uniqueEntries: calleeEntries } = dedupWrappedEntries(calleeWrapped);
   if (hasPlaybackProgressionViolation(calleeEntries)) {
     return makeFail(
       "recovery",
@@ -2075,6 +2197,19 @@ function assessBargeInMedia({
     );
   }
 
+  const bargeInCalleeGapError = verifyRecoveryCalleeSequenceCompleteness({
+    upToRecoveryCalleeEntries,
+    allCapturedCalleeEntries: calleeEntries,
+    upToRecoveryCallerEntries,
+    maxPreRecoveryCalleeSeq,
+    faultAtMs: fault.atMs,
+    activeWindowStartMs,
+    bargeInStartMs: cutoff.bargeInStartMs,
+    profile,
+    measured,
+  });
+  if (bargeInCalleeGapError) return bargeInCalleeGapError;
+
   measured.recoveryWindow = {
     receivedFrameCount: recoveryRecon.receivedFrameCount,
     filledFrameCount: recoveryRecon.filledFrameCount,
@@ -2199,6 +2334,7 @@ function assessEchoMedia({
         if (!sameAttribution(first.attribution, duplicate.attribution)) {
           throw new Error("conflicting_attribution_for_duplicate_sequence");
         }
+        assertSameDuplicateAudio(first, duplicate);
       },
     ));
   } catch (error) {
@@ -2230,6 +2366,7 @@ function assessEchoMedia({
         if (!sameSpeechEvidence(first.speech, duplicate.speech)) {
           throw new Error("conflicting_caller_speech_for_duplicate_sequence");
         }
+        assertSameDuplicateAudio(first, duplicate);
       },
     ));
   } catch (error) {
@@ -2562,6 +2699,7 @@ function assessEchoMedia({
         if (!sameAttribution(first.attribution, duplicate.attribution)) {
           throw new Error("conflicting_attribution_for_duplicate_sequence");
         }
+        assertSameDuplicateAudio(first, duplicate);
       },
     ));
   } catch (error) {
@@ -2582,6 +2720,7 @@ function assessEchoMedia({
         if (!sameSpeechEvidence(first.speech, duplicate.speech)) {
           throw new Error("conflicting_caller_speech_for_duplicate_sequence");
         }
+        assertSameDuplicateAudio(first, duplicate);
       },
     ));
   } catch (error) {
@@ -2674,8 +2813,40 @@ function assessEchoMedia({
     );
   }
 
-  const { uniqueEntries: allCapturedCallerEntries } =
-    dedupWrappedEntries(callerWrapped);
+  let allCapturedCallerEntries;
+  try {
+    ({ uniqueEntries: allCapturedCallerEntries } = dedupWrappedEntries(
+      callerWrapped,
+      (first, duplicate) => {
+        if (
+          plainObject(first.speech) &&
+          plainObject(duplicate.speech) &&
+          !sameSpeechEvidence(first.speech, duplicate.speech)
+        ) {
+          throw new Error("conflicting_caller_speech_for_duplicate_sequence");
+        }
+        assertSameDuplicateAudio(first, duplicate);
+      },
+    ));
+    dedupWrappedEntries(calleeWrapped, (first, duplicate) => {
+      if (
+        first.attribution !== undefined &&
+        duplicate.attribution !== undefined &&
+        !sameAttribution(first.attribution, duplicate.attribution)
+      ) {
+        throw new Error("conflicting_attribution_for_duplicate_sequence");
+      }
+      assertSameDuplicateAudio(first, duplicate);
+    });
+  } catch (error) {
+    return makeFail(
+      "recovery",
+      error?.message || "conflicting_audio_for_duplicate_sequence",
+      true,
+      [],
+      measured,
+    );
+  }
   const echoCallerGapError = verifyRecoveryCallerSequenceCompleteness({
     upToRecoveryCallerEntries,
     allCapturedCallerEntries,
@@ -2973,6 +3144,20 @@ function assessEchoMedia({
     }
   }
 
+  const echoCalleeGapError = verifyRecoveryCalleeSequenceCompleteness({
+    upToRecoveryCalleeEntries,
+    allCapturedCalleeEntries: allValidCalleeEntries,
+    upToRecoveryCallerEntries,
+    maxPreRecoveryCalleeSeq,
+    faultAtMs: fault.atMs,
+    activeWindowStartMs,
+    profile,
+    measured,
+    missingReason: "missing_echo_observations",
+    missingToken: "complete_callee_echo_reference",
+  });
+  if (echoCalleeGapError) return echoCalleeGapError;
+
   const latestRaw =
     rawCalleeRecoveryEntries[rawCalleeRecoveryEntries.length - 1];
   const targetRecoveryPlayback = hasRecoveryPlaybackId
@@ -3149,11 +3334,19 @@ export function assessConversationFaultMedia({
     }
   }
 
+  const hasTriggerThreshold =
+    Object.hasOwn(trigger, "vadRmsThreshold") &&
+    trigger.vadRmsThreshold !== undefined;
   const hasArgThreshold = vadRmsThreshold !== undefined;
   const hasCaptureThreshold =
     plainObject(capture) &&
     Object.hasOwn(capture, "vadRmsThreshold") &&
     capture.vadRmsThreshold !== undefined;
+  if (hasTriggerThreshold && !isValidVadRmsThreshold(trigger.vadRmsThreshold)) {
+    return makeFail("fault", "missing_echo_observations", false, [
+      "valid_vad_rms_threshold",
+    ]);
+  }
   if (hasArgThreshold && !isValidVadRmsThreshold(vadRmsThreshold)) {
     return makeFail("fault", "missing_echo_observations", false, [
       "valid_vad_rms_threshold",
@@ -3165,19 +3358,33 @@ export function assessConversationFaultMedia({
     ]);
   }
   if (
+    hasTriggerThreshold &&
     hasArgThreshold &&
-    hasCaptureThreshold &&
-    vadRmsThreshold !== capture.vadRmsThreshold
+    trigger.vadRmsThreshold !== vadRmsThreshold
   ) {
     return makeFail("fault", "contradictory_vad_configuration", false, [
       "valid_vad_rms_threshold",
     ]);
   }
-  const effectiveVadRmsThreshold = hasArgThreshold
-    ? vadRmsThreshold
-    : hasCaptureThreshold
-      ? capture.vadRmsThreshold
+  const hasIndependentThreshold = hasTriggerThreshold || hasArgThreshold;
+  const effectiveVadRmsThreshold = hasTriggerThreshold
+    ? trigger.vadRmsThreshold
+    : hasArgThreshold
+      ? vadRmsThreshold
       : PRODUCTION_DEFAULT_VAD_RMS_THRESHOLD;
+  if (
+    hasCaptureThreshold &&
+    capture.vadRmsThreshold !== effectiveVadRmsThreshold
+  ) {
+    if (!hasIndependentThreshold) {
+      return makeFail("fault", "missing_echo_observations", false, [
+        "independent_vad_rms_threshold",
+      ]);
+    }
+    return makeFail("fault", "contradictory_vad_configuration", false, [
+      "valid_vad_rms_threshold",
+    ]);
+  }
   const vadGate = new VoiceVadEchoGate({
     speechRmsThreshold: effectiveVadRmsThreshold,
   });

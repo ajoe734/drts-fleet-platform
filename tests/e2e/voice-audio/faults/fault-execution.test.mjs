@@ -3715,7 +3715,11 @@ function sineMuLawPayload(freqHz, phaseOffset = 0, amplitude = 10000) {
   return payload;
 }
 
-function buildConversationDispatchFixture(kind, dispatchAtMs = 45) {
+function buildConversationDispatchFixture(
+  kind,
+  dispatchAtMs = 45,
+  planExtra = {},
+) {
   const channelIdHash = "4".repeat(64);
   const oldId = scope.playbackIdHash;
   const oldGen = scope.playbackGeneration;
@@ -3732,6 +3736,7 @@ function buildConversationDispatchFixture(kind, dispatchAtMs = 45) {
       cleanupTimeoutMs: 20,
       faults: [kind],
       handoff: null,
+      ...planExtra,
     },
     [
       {
@@ -4748,4 +4753,197 @@ test("PR #4181 round-2: assessExecutedRecovery enforces findings 1-5 with determ
       assert.equal(res.cleanup, "clean", label);
     }
   }
+});
+
+test("PR #4193 round-5 #1-#3: assessExecutedRecovery enforces pinned VAD threshold, duplicate audio conflicts, and barge_in callee seq gaps", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const runExec = async (kind, mutateCap, recExtra = {}, planExtra = {}) => {
+    const fx = buildConversationDispatchFixture(kind, 45, planExtra);
+    const ledger = freshLedger();
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      fx.trigger,
+      { [kind]: () => ++calls },
+      () => 45,
+    );
+    await record.promise;
+    const cap = fx.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap, fx);
+    const obs = fx.makeObserved(cap, { recoveryExtra: recExtra });
+    const res = assessExecutedRecovery(record, fx.trigger, obs, 120, readback);
+    assert.deepEqual(
+      assessExecutedRecovery(record, fx.trigger, obs, 120, readback),
+      res,
+    );
+    assert.equal(calls, 1);
+    return res;
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    const rUnbound = await runExec(kind, (cap) => {
+      const c = byDir(cap, "caller");
+      const d = byDir(cap, "callee");
+      d[3].payload = sineMuLawPayload(440, 3 * 160, 9000);
+      c[4].payload = d[3].payload.slice();
+      cap.vadRmsThreshold = 7000;
+    });
+    assert.equal(rUnbound.ok, false, `${kind}:unbound`);
+    assert.equal(rUnbound.firstFailedStage, "fault", `${kind}:unbound`);
+    assert.equal(rUnbound.reason, "invalid_fault", `${kind}:unbound`);
+    assert.equal(rUnbound.recoveryMs, null, `${kind}:unbound`);
+    assert.equal(rUnbound.cleanup, "clean", `${kind}:unbound`);
+
+    const rPinned = await runExec(
+      kind,
+      (cap) => {
+        cap.vadRmsThreshold = 7000;
+        byDir(cap, "caller")[4].payload = sineMuLawPayload(440, 4 * 160, 5000);
+      },
+      {},
+      { vadRmsThreshold: 7000 },
+    );
+    assert.equal(rPinned.ok, true, `${kind}:pinned_7000`);
+
+    for (const [label, mutate, stage, reason, recMs] of [
+      [
+        "dup_b",
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...c[4],
+            arrivalMs: c[4].arrivalMs + 1,
+            payload: d[3].payload.slice(),
+          });
+          sortPkts(cap.packets);
+        },
+        "recovery",
+        "missing_recovery_proof",
+        80,
+      ],
+      [
+        "dup_ci",
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...c[3],
+            arrivalMs: c[3].arrivalMs + 1,
+            payload:
+              kind === "echo" ? sineMuLawPayload(1100) : d[1].payload.slice(),
+          });
+          sortPkts(cap.packets);
+        },
+        "fault",
+        "invalid_fault",
+        null,
+      ],
+      [
+        "dup_di1",
+        (cap) => {
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...d[4],
+            arrivalMs: d[4].arrivalMs + 1,
+            payload: new Uint8Array(160).fill(0xff),
+          });
+          sortPkts(cap.packets);
+        },
+        "recovery",
+        "missing_recovery_proof",
+        80,
+      ],
+    ]) {
+      const r = await runExec(kind, mutate);
+      assert.equal(r.ok, false, `${kind}:${label}`);
+      assert.equal(r.firstFailedStage, stage, `${kind}:${label}`);
+      assert.equal(r.reason, reason, `${kind}:${label}`);
+      assert.equal(r.recoveryMs, recMs, `${kind}:${label}`);
+      assert.equal(r.cleanup, "clean", `${kind}:${label}`);
+    }
+
+    const rIdent = await runExec(kind, (cap) => {
+      const c = byDir(cap, "caller");
+      const d = byDir(cap, "callee");
+      cap.packets.push(
+        {
+          ...c[3],
+          arrivalMs: c[3].arrivalMs + 1,
+          payload: c[3].payload.slice(),
+        },
+        {
+          ...c[4],
+          arrivalMs: c[4].arrivalMs + 1,
+          payload: c[4].payload.slice(),
+        },
+        {
+          ...d[4],
+          arrivalMs: d[4].arrivalMs + 1,
+          payload: d[4].payload.slice(),
+        },
+      );
+      sortPkts(cap.packets);
+    });
+    assert.equal(rIdent.ok, true, `${kind}:ident_dup`);
+  }
+
+  for (const [label, wrap] of [
+    ["normal", false],
+    ["wrap", true],
+  ]) {
+    const r = await runExec(
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const d = byDir(cap, "callee");
+        if (wrap) {
+          d.forEach((p, j) => {
+            p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+          });
+        }
+        d[4].payload = c[3].payload.slice();
+        d[4].arrivalMs = 101;
+        sortPkts(cap.packets);
+      },
+      { receivedFrameCount: 1 },
+    );
+    assert.equal(r.ok, false, label);
+    assert.equal(r.lastSuccessfulStage, "fault", label);
+    assert.equal(r.firstFailedStage, "recovery", label);
+    assert.equal(r.reason, "missing_recovery_proof", label);
+    assert.equal(r.recoveryMs, 80, label);
+    assert.equal(r.cleanup, "clean", label);
+  }
+
+  const rReorder = await runExec("barge_in", (cap) => {
+    const d = byDir(cap, "callee");
+    [d[4].sequenceNumber, d[5].sequenceNumber] = [
+      d[5].sequenceNumber,
+      d[4].sequenceNumber,
+    ];
+    [d[4].timestamp, d[5].timestamp] = [d[5].timestamp, d[4].timestamp];
+    sortPkts(cap.packets);
+  });
+  assert.equal(rReorder.ok, true, "barge_in_callee_in_window_reorder");
+
+  const rPost = await runExec(
+    "barge_in",
+    (cap) => {
+      const c = byDir(cap, "caller");
+      const d = byDir(cap, "callee");
+      d[5].payload = c[3].payload.slice();
+      d[5].arrivalMs = 101;
+      sortPkts(cap.packets);
+    },
+    { receivedFrameCount: 1 },
+  );
+  assert.equal(rPost.ok, true, "barge_in_post_window_d5_replay_101");
 });

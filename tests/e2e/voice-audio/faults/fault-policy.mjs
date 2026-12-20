@@ -70,6 +70,8 @@ export const FAULT_KINDS = Object.freeze(Object.keys(rules));
 const id = (value) => typeof value === "string" && value.trim().length > 0;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => nat(value) && value > 0;
+const validVadThreshold = (value) =>
+  typeof value === "number" && Number.isFinite(value) && value > 0;
 const handoffPin = (value) =>
   value === null ||
   (id(value?.handoffId) &&
@@ -126,6 +128,7 @@ export function scheduleFaults(plan, events, nowMs) {
     handoff,
     direction,
     channelIdHash,
+    vadRmsThreshold,
     mediaWindow = 1,
   } = plan;
   if (
@@ -139,6 +142,7 @@ export function scheduleFaults(plan, events, nowMs) {
     !positive(mediaWindow) ||
     (direction !== undefined && !isRtpDirection(direction)) ||
     (channelIdHash !== undefined && !isRtpDigest(channelIdHash)) ||
+    (vadRmsThreshold !== undefined && !validVadThreshold(vadRmsThreshold)) ||
     !Array.isArray(events) ||
     !Array.isArray(faults) ||
     !faults.length ||
@@ -241,6 +245,7 @@ export function scheduleFaults(plan, events, nowMs) {
           channelIdHash: event?.channelIdHash ?? channelIdHash ?? null,
           playbackIdHash: event?.playbackIdHash ?? null,
           playbackGeneration: event?.playbackGeneration ?? null,
+          ...(vadRmsThreshold !== undefined && { vadRmsThreshold }),
         }),
         kind,
         on,
@@ -479,11 +484,7 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
       Array.isArray(options) ||
       (options.dispatchedAtMs !== undefined && !nat(options.dispatchedAtMs)) ||
       (options.vadRmsThreshold !== undefined &&
-        !(
-          typeof options.vadRmsThreshold === "number" &&
-          Number.isFinite(options.vadRmsThreshold) &&
-          options.vadRmsThreshold > 0
-        )))
+        !validVadThreshold(options.vadRmsThreshold)))
   )
     throw new TypeError("invalid_assessment");
   const { confirmation, before, fault, recovery, mediaCapture } =

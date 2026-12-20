@@ -3184,7 +3184,7 @@ function sineMuLawPayload(freqHz, phaseOffset = 0, amplitude = 10000) {
   return payload;
 }
 
-function buildRestartConversationHarness(kind, sentAtMs = 45) {
+function buildRestartConversationHarness(kind, sentAtMs = 45, planExtra = {}) {
   const scope = {
     callIdHash: "a".repeat(64),
     sessionIdHash: "b".repeat(64),
@@ -3207,6 +3207,7 @@ function buildRestartConversationHarness(kind, sentAtMs = 45) {
       cleanupTimeoutMs: 20,
       faults: [kind],
       handoff: null,
+      ...planExtra,
     },
     [
       {
@@ -4314,4 +4315,257 @@ test("PR #4181 rework: all three formal entry points enforce findings 1-5 with d
       assert.equal(rRestart.reason, "missing_recovery_proof", label);
     }
   }
+});
+
+test("PR #4193 round-5 #1-#3: all three entry points enforce pinned VAD threshold, duplicate audio conflicts, and barge_in callee seq gaps", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const runCase = async (label, kind, mutateCap, opts = {}) => {
+    const planExtra = opts.planExtra ?? {};
+    const execH = buildRestartConversationHarness(kind, 45, planExtra);
+    const execRecord = await execH.send().promise;
+    assert.equal(execRecord.status, "succeeded", label);
+    assert.equal(execH.calls.length, 1, label);
+
+    const restartH = buildRestartConversationHarness(kind, 45, planExtra);
+    const first = restartH.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = restartH.store.rows.get(first.key);
+
+    const cap = execH.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    const observed = execH.makeObserved(cap, {
+      faultAtMs: 65,
+      recoveryAtMs: 100,
+      cleanupAtMs: 110,
+    });
+    if (opts.recoveryExtra) {
+      Object.assign(observed.recovery, opts.recoveryExtra);
+    }
+
+    const rPolicy = assessRecovery(
+      execH.trigger,
+      observed,
+      120,
+      {},
+      { dispatchedAtMs: 45 },
+    );
+    const rExec = assessExecutedRecovery(
+      execRecord,
+      execH.trigger,
+      observed,
+      120,
+      {},
+    );
+    restartH.advance(120);
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger: restartH.trigger,
+      dispatchedAtMs: 45,
+      settledAtMs: 120,
+      booking: execH.booking,
+      observed,
+    };
+    const rRestart = await restartH.send(() =>
+      Promise.reject(new Error("must_not_redispatch")),
+    ).promise;
+    assert.equal(restartH.calls.length, 1, label);
+    return { rPolicy, rExec, rRestart };
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    const unbound = await runCase(`${kind}_unbound_vad`, kind, (cap) => {
+      const c = byDir(cap, "caller");
+      const d = byDir(cap, "callee");
+      d[3].payload = sineMuLawPayload(440, 3 * 160, 9000);
+      c[4].payload = d[3].payload.slice();
+      cap.vadRmsThreshold = 7000;
+    });
+    for (const r of [unbound.rPolicy, unbound.rExec]) {
+      assert.equal(r.ok, false, `${kind}_unbound_vad`);
+      assert.equal(r.firstFailedStage, "fault", `${kind}_unbound_vad`);
+      assert.equal(r.reason, "invalid_fault", `${kind}_unbound_vad`);
+      assert.equal(r.recoveryMs, null, `${kind}_unbound_vad`);
+      assert.equal(r.cleanup, "clean", `${kind}_unbound_vad`);
+    }
+    assert.equal(unbound.rRestart.status, "unknown", `${kind}_unbound_vad`);
+
+    const pinned = await runCase(
+      `${kind}_pinned_vad_7000`,
+      kind,
+      (cap) => {
+        cap.vadRmsThreshold = 7000;
+        byDir(cap, "caller")[4].payload = sineMuLawPayload(440, 4 * 160, 5000);
+      },
+      { planExtra: { vadRmsThreshold: 7000 } },
+    );
+    assert.equal(pinned.rPolicy.ok, true, `${kind}_pinned_vad_7000`);
+    assert.equal(pinned.rExec.ok, true, `${kind}_pinned_vad_7000`);
+    assert.equal(
+      pinned.rRestart.status,
+      "succeeded",
+      `${kind}_pinned_vad_7000`,
+    );
+
+    for (const [label, mutate, stage, reason, recMs] of [
+      [
+        "dup_b",
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...c[4],
+            arrivalMs: c[4].arrivalMs + 1,
+            payload: d[3].payload.slice(),
+          });
+          sortPkts(cap.packets);
+        },
+        "recovery",
+        "missing_recovery_proof",
+        80,
+      ],
+      [
+        "dup_ci",
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...c[3],
+            arrivalMs: c[3].arrivalMs + 1,
+            payload:
+              kind === "echo" ? sineMuLawPayload(1100) : d[1].payload.slice(),
+          });
+          sortPkts(cap.packets);
+        },
+        "fault",
+        "invalid_fault",
+        null,
+      ],
+      [
+        "dup_di1",
+        (cap) => {
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...d[4],
+            arrivalMs: d[4].arrivalMs + 1,
+            payload: new Uint8Array(160).fill(0xff),
+          });
+          sortPkts(cap.packets);
+        },
+        "recovery",
+        "missing_recovery_proof",
+        80,
+      ],
+    ]) {
+      const res = await runCase(`${kind}_${label}`, kind, mutate);
+      for (const r of [res.rPolicy, res.rExec]) {
+        assert.equal(r.ok, false, `${kind}_${label}`);
+        assert.equal(r.firstFailedStage, stage, `${kind}_${label}`);
+        assert.equal(r.reason, reason, `${kind}_${label}`);
+        assert.equal(r.recoveryMs, recMs, `${kind}_${label}`);
+        assert.equal(r.cleanup, "clean", `${kind}_${label}`);
+      }
+      assert.equal(res.rRestart.status, "unknown", `${kind}_${label}`);
+    }
+
+    const ident = await runCase(`${kind}_ident_dup`, kind, (cap) => {
+      const c = byDir(cap, "caller");
+      const d = byDir(cap, "callee");
+      cap.packets.push(
+        {
+          ...c[3],
+          arrivalMs: c[3].arrivalMs + 1,
+          payload: c[3].payload.slice(),
+        },
+        {
+          ...c[4],
+          arrivalMs: c[4].arrivalMs + 1,
+          payload: c[4].payload.slice(),
+        },
+        {
+          ...d[4],
+          arrivalMs: d[4].arrivalMs + 1,
+          payload: d[4].payload.slice(),
+        },
+      );
+      sortPkts(cap.packets);
+    });
+    assert.equal(ident.rPolicy.ok, true, `${kind}_ident_dup`);
+    assert.equal(ident.rExec.ok, true, `${kind}_ident_dup`);
+    assert.equal(ident.rRestart.status, "succeeded", `${kind}_ident_dup`);
+  }
+
+  for (const [label, wrap] of [
+    ["normal", false],
+    ["wrap", true],
+  ]) {
+    const res = await runCase(
+      `barge_in_callee_gap_${label}`,
+      "barge_in",
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const d = byDir(cap, "callee");
+        if (wrap) {
+          d.forEach((p, j) => {
+            p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+          });
+        }
+        d[4].payload = c[3].payload.slice();
+        d[4].arrivalMs = 101;
+        sortPkts(cap.packets);
+      },
+      { recoveryExtra: { receivedFrameCount: 1 } },
+    );
+    for (const r of [res.rPolicy, res.rExec]) {
+      assert.equal(r.ok, false, label);
+      assert.equal(r.lastSuccessfulStage, "fault", label);
+      assert.equal(r.firstFailedStage, "recovery", label);
+      assert.equal(r.reason, "missing_recovery_proof", label);
+      assert.equal(r.recoveryMs, 80, label);
+      assert.equal(r.cleanup, "clean", label);
+    }
+    assert.equal(res.rRestart.status, "unknown", label);
+  }
+
+  const reorder = await runCase(
+    "barge_in_callee_in_window_reorder",
+    "barge_in",
+    (cap) => {
+      const d = byDir(cap, "callee");
+      [d[4].sequenceNumber, d[5].sequenceNumber] = [
+        d[5].sequenceNumber,
+        d[4].sequenceNumber,
+      ];
+      [d[4].timestamp, d[5].timestamp] = [d[5].timestamp, d[4].timestamp];
+      sortPkts(cap.packets);
+    },
+  );
+  assert.equal(reorder.rPolicy.ok, true);
+  assert.equal(reorder.rExec.ok, true);
+  assert.equal(reorder.rRestart.status, "succeeded");
+
+  const post = await runCase(
+    "barge_in_post_window_d5_replay_101",
+    "barge_in",
+    (cap) => {
+      const c = byDir(cap, "caller");
+      const d = byDir(cap, "callee");
+      d[5].payload = c[3].payload.slice();
+      d[5].arrivalMs = 101;
+      sortPkts(cap.packets);
+    },
+    { recoveryExtra: { receivedFrameCount: 1 } },
+  );
+  assert.equal(post.rPolicy.ok, true);
+  assert.equal(post.rExec.ok, true);
+  assert.equal(post.rRestart.status, "succeeded");
 });

@@ -2314,3 +2314,243 @@ test("assessRecovery enforces options.dispatchedAtMs lower bound for non-RTP fau
     "invalid_fault",
   );
 });
+
+test("PR #4193 round-5 #1-#3: scheduleFaults pins vadRmsThreshold and assessRecovery rejects unbound threshold, duplicate audio conflicts, and barge_in callee seq gaps", () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const setup = (kind, planExtra = {}) => {
+    const fx = conversationCaptureForPolicy(kind);
+    const { data } = activeCall(
+      kind,
+      "assistant_audio_started",
+      kind === "barge_in"
+        ? { type: "barge_in", assistantPlaying: true, outputCleared: true }
+        : { type: "echo_observed" },
+      {
+        type: "audio_resumed",
+        receivedFrameCount: 2,
+        echoAssessment: "checked_non_echo",
+        ...(kind === "barge_in"
+          ? { playbackIdHash: fx.newId, playbackGeneration: fx.newGen }
+          : {}),
+      },
+      { channelIdHash: "4".repeat(64) },
+    );
+    data.mediaCapture = fx.capture;
+    data.fault.atMs = 25;
+    data.recovery.atMs = 60;
+    data.cleanup.atMs = 65;
+    const [trigger] = scheduleFaults(
+      { ...plan, faults: [kind], channelIdHash: "4".repeat(64), ...planExtra },
+      [
+        {
+          ...accepted,
+          type: "assistant_audio_started",
+          channelIdHash: "4".repeat(64),
+        },
+      ],
+      68,
+    );
+    return { trigger, data };
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    // scheduleFaults validates optional plan.vadRmsThreshold
+    for (const bad of [0, -1, Number.NaN, "7000"]) {
+      assert.throws(() => setup(kind, { vadRmsThreshold: bad }), TypeError);
+    }
+
+    // #1: unbound capture.vadRmsThreshold rejected at fault; pinned plan.vadRmsThreshold passes
+    const unbound = setup(kind);
+    const ubC = byDir(unbound.data.mediaCapture, "caller");
+    const ubD = byDir(unbound.data.mediaCapture, "callee");
+    ubD[2].payload = sineMuLawPayload(440, 2 * 160, 9000);
+    ubC[3].payload = ubD[2].payload.slice();
+    unbound.data.mediaCapture.vadRmsThreshold = 7000;
+    const rUnbound = assessRecovery(
+      unbound.trigger,
+      unbound.data,
+      68,
+      readback,
+      {
+        dispatchedAtMs: 20,
+      },
+    );
+    assert.equal(rUnbound.ok, false, `${kind}:unbound`);
+    assert.equal(rUnbound.firstFailedStage, "fault", `${kind}:unbound`);
+    assert.equal(rUnbound.reason, "invalid_fault", `${kind}:unbound`);
+    assert.equal(rUnbound.recoveryMs, null, `${kind}:unbound`);
+    assert.equal(rUnbound.cleanup, "clean", `${kind}:unbound`);
+
+    const pinned = setup(kind, { vadRmsThreshold: 7000 });
+    assert.equal(pinned.trigger.vadRmsThreshold, 7000);
+    pinned.data.mediaCapture.vadRmsThreshold = 7000;
+    byDir(pinned.data.mediaCapture, "caller")[3].payload = sineMuLawPayload(
+      440,
+      3 * 160,
+      5000,
+    );
+    assert.equal(
+      assessRecovery(pinned.trigger, pinned.data, 68, readback, {
+        dispatchedAtMs: 20,
+      }).ok,
+      true,
+      `${kind}:pinned_7000`,
+    );
+
+    // #2: duplicate audio conflicts rejected at expected stage; identical duplicates count once
+    const dupCases = [
+      [
+        "dup_b",
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...c[2],
+            arrivalMs: c[2].arrivalMs + 1,
+            payload: d[1].payload.slice(),
+          });
+          sortPkts(cap.packets);
+        },
+        "recovery",
+        "missing_recovery_proof",
+        40,
+      ],
+      [
+        "dup_ci",
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...c[1],
+            arrivalMs: c[1].arrivalMs + 1,
+            payload:
+              kind === "echo" ? sineMuLawPayload(1100) : d[0].payload.slice(),
+          });
+          sortPkts(cap.packets);
+        },
+        "fault",
+        "invalid_fault",
+        null,
+      ],
+      [
+        "dup_di1",
+        (cap) => {
+          const d = byDir(cap, "callee");
+          cap.packets.push({
+            ...d[2],
+            arrivalMs: d[2].arrivalMs + 1,
+            payload: new Uint8Array(160).fill(0xff),
+          });
+          sortPkts(cap.packets);
+        },
+        "recovery",
+        "missing_recovery_proof",
+        40,
+      ],
+    ];
+    for (const [label, mutate, stage, reason, recMs] of dupCases) {
+      const s = setup(kind);
+      mutate(s.data.mediaCapture);
+      const r = assessRecovery(s.trigger, s.data, 68, readback, {
+        dispatchedAtMs: 20,
+      });
+      assert.equal(r.ok, false, `${kind}:${label}`);
+      assert.equal(r.firstFailedStage, stage, `${kind}:${label}`);
+      assert.equal(r.reason, reason, `${kind}:${label}`);
+      assert.equal(r.recoveryMs, recMs, `${kind}:${label}`);
+      assert.equal(r.cleanup, "clean", `${kind}:${label}`);
+    }
+
+    const ident = setup(kind);
+    const idC = byDir(ident.data.mediaCapture, "caller");
+    const idD = byDir(ident.data.mediaCapture, "callee");
+    ident.data.mediaCapture.packets.push(
+      {
+        ...idC[1],
+        arrivalMs: idC[1].arrivalMs + 1,
+        payload: idC[1].payload.slice(),
+      },
+      {
+        ...idC[2],
+        arrivalMs: idC[2].arrivalMs + 1,
+        payload: idC[2].payload.slice(),
+      },
+      {
+        ...idD[2],
+        arrivalMs: idD[2].arrivalMs + 1,
+        payload: idD[2].payload.slice(),
+      },
+    );
+    sortPkts(ident.data.mediaCapture.packets);
+    assert.equal(
+      assessRecovery(ident.trigger, ident.data, 68, readback, {
+        dispatchedAtMs: 20,
+      }).ok,
+      true,
+      `${kind}:ident_dup`,
+    );
+  }
+
+  // #3: barge_in callee sequence gap hiding new-gen caller replay (normal & wraparound)
+  for (const [label, wrap] of [
+    ["normal", false],
+    ["wrap", true],
+  ]) {
+    const s = setup("barge_in");
+    const c = byDir(s.data.mediaCapture, "caller");
+    const d = byDir(s.data.mediaCapture, "callee");
+    if (wrap) {
+      d.forEach((p, j) => {
+        p.sequenceNumber = (65535 - 1 + j) & 0xffff;
+      });
+    }
+    d[2].payload = c[1].payload.slice();
+    d[2].arrivalMs = 61;
+    s.data.recovery.receivedFrameCount = 1;
+    sortPkts(s.data.mediaCapture.packets);
+    const r = assessRecovery(s.trigger, s.data, 68, readback, {
+      dispatchedAtMs: 20,
+    });
+    assert.equal(r.ok, false, label);
+    assert.equal(r.lastSuccessfulStage, "fault", label);
+    assert.equal(r.firstFailedStage, "recovery", label);
+    assert.equal(r.reason, "missing_recovery_proof", label);
+    assert.equal(r.recoveryMs, 40, label);
+    assert.equal(r.cleanup, "clean", label);
+  }
+
+  const reorder = setup("barge_in");
+  const rD = byDir(reorder.data.mediaCapture, "callee");
+  [rD[2].sequenceNumber, rD[3].sequenceNumber] = [
+    rD[3].sequenceNumber,
+    rD[2].sequenceNumber,
+  ];
+  [rD[2].timestamp, rD[3].timestamp] = [rD[3].timestamp, rD[2].timestamp];
+  sortPkts(reorder.data.mediaCapture.packets);
+  assert.equal(
+    assessRecovery(reorder.trigger, reorder.data, 68, readback, {
+      dispatchedAtMs: 20,
+    }).ok,
+    true,
+  );
+
+  const post = setup("barge_in");
+  const pC = byDir(post.data.mediaCapture, "caller");
+  const pD = byDir(post.data.mediaCapture, "callee");
+  pD[3].payload = pC[1].payload.slice();
+  pD[3].arrivalMs = 61;
+  post.data.recovery.receivedFrameCount = 1;
+  sortPkts(post.data.mediaCapture.packets);
+  assert.equal(
+    assessRecovery(post.trigger, post.data, 68, readback, {
+      dispatchedAtMs: 20,
+    }).ok,
+    true,
+  );
+});

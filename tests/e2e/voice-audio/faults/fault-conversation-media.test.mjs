@@ -2247,13 +2247,16 @@ test("PR #4193 round-4 #1-#3: VoiceVadEchoGate threshold, caller recovery seq ga
       kind,
     );
 
-    // #1: traceable custom vadRmsThreshold & invalid/conflicting threshold config
+    // #1: unbound capture.vadRmsThreshold is rejected; traceable custom threshold passes
     const p1Custom = buildFx();
     p1Custom.capture.vadRmsThreshold = 7000;
     byDir(p1Custom, "caller")[3].payload = sineMuLawPayload(440, 3 * 160, 5000);
-    assert.equal(
-      assessConversationFaultMedia({ ...p1Custom, nowMs: 120 }).ok,
-      true,
+    const r1Unbound = assessConversationFaultMedia({ ...p1Custom, nowMs: 120 });
+    assert.equal(r1Unbound.ok, false, kind);
+    assert.equal(r1Unbound.stage, "fault", kind);
+    assert.equal(r1Unbound.reason, "missing_echo_observations", kind);
+    assert.ok(
+      r1Unbound.missingObservations.includes("independent_vad_rms_threshold"),
       kind,
     );
     const r1CustomTooLow = assessConversationFaultMedia({
@@ -2468,4 +2471,294 @@ test("PR #4193 round-4 #1-#3: VoiceVadEchoGate threshold, caller recovery seq ga
       kind,
     );
   }
+});
+
+test("PR #4193 round-5 #1-#4: independent VAD threshold binding, duplicate audio conflicts, barge_in callee seq gaps, and direct event type checks", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((packet) => packet.direction === dir);
+
+  for (const kind of ["echo", "barge_in"]) {
+    const buildFx = () =>
+      kind === "echo" ? buildEchoFixture() : buildBargeInFixture();
+
+    // #1: unbound capture.vadRmsThreshold cannot override production default 400
+    const f1Unbound = buildFx();
+    const f1UnboundC = byDir(f1Unbound, "caller");
+    const f1UnboundD = byDir(f1Unbound, "callee");
+    f1UnboundD[2].payload = sineMuLawPayload(440, 2 * 160, 9000);
+    f1UnboundC[3].payload = f1UnboundD[2].payload.slice();
+    f1Unbound.capture.vadRmsThreshold = 7000;
+    const r1Unbound = assessConversationFaultMedia({
+      ...f1Unbound,
+      nowMs: 120,
+    });
+    assert.equal(r1Unbound.ok, false, `${kind}:unbound`);
+    assert.equal(r1Unbound.faultVerified, false, `${kind}:unbound`);
+    assert.equal(r1Unbound.stage, "fault", `${kind}:unbound`);
+    assert.equal(
+      r1Unbound.reason,
+      "missing_echo_observations",
+      `${kind}:unbound`,
+    );
+    assert.ok(
+      r1Unbound.missingObservations.includes("independent_vad_rms_threshold"),
+      `${kind}:unbound`,
+    );
+    assert.deepEqual(
+      assessConversationFaultMedia({ ...f1Unbound, nowMs: 120 }),
+      r1Unbound,
+      `${kind}:unbound_replay`,
+    );
+
+    // #1 positive controls: pinned trigger.vadRmsThreshold and matching default 400
+    const f1Pinned = buildFx();
+    f1Pinned.trigger = { ...f1Pinned.trigger, vadRmsThreshold: 7000 };
+    f1Pinned.capture.vadRmsThreshold = 7000;
+    byDir(f1Pinned, "caller")[3].payload = sineMuLawPayload(440, 3 * 160, 5000);
+    assert.equal(
+      assessConversationFaultMedia({ ...f1Pinned, nowMs: 120 }).ok,
+      true,
+      `${kind}:pinned_7000`,
+    );
+    const f1ConflictTriggerArg = assessConversationFaultMedia({
+      ...f1Pinned,
+      vadRmsThreshold: 400,
+      nowMs: 120,
+    });
+    assert.equal(
+      f1ConflictTriggerArg.ok,
+      false,
+      `${kind}:conflict_trigger_arg`,
+    );
+    assert.equal(
+      f1ConflictTriggerArg.reason,
+      "contradictory_vad_configuration",
+      `${kind}:conflict_trigger_arg`,
+    );
+    const f1DefaultMatch = buildFx();
+    f1DefaultMatch.capture.vadRmsThreshold = 400;
+    byDir(f1DefaultMatch, "caller")[3].payload = sineMuLawPayload(
+      440,
+      3 * 160,
+      200,
+    );
+    assert.equal(
+      assessConversationFaultMedia({ ...f1DefaultMatch, nowMs: 120 }).ok,
+      true,
+      `${kind}:default_400_match`,
+    );
+
+    // #2: duplicate unwrapped sequence with identical tag but conflicting audio
+    const f2DupB = buildFx();
+    const f2DupBC = byDir(f2DupB, "caller");
+    const f2DupBD = byDir(f2DupB, "callee");
+    f2DupB.capture.packets.push({
+      ...f2DupBC[3],
+      arrivalMs: f2DupBC[3].arrivalMs + 1,
+      payload: f2DupBD[2].payload.slice(),
+    });
+    f2DupB.capture.packets = sortPackets(f2DupB.capture.packets);
+    const r2DupB = assessConversationFaultMedia({ ...f2DupB, nowMs: 120 });
+    assert.equal(r2DupB.ok, false, `${kind}:dup_b`);
+    assert.equal(r2DupB.faultVerified, true, `${kind}:dup_b`);
+    assert.equal(r2DupB.stage, "recovery", `${kind}:dup_b`);
+    assert.equal(
+      r2DupB.reason,
+      "conflicting_audio_for_duplicate_sequence",
+      `${kind}:dup_b`,
+    );
+    assert.deepEqual(
+      assessConversationFaultMedia({ ...f2DupB, nowMs: 120 }),
+      r2DupB,
+      `${kind}:dup_b_replay`,
+    );
+
+    const f2DupCi = buildFx();
+    const f2DupCiC = byDir(f2DupCi, "caller");
+    const f2DupCiD = byDir(f2DupCi, "callee");
+    f2DupCi.capture.packets.push({
+      ...f2DupCiC[2],
+      arrivalMs: f2DupCiC[2].arrivalMs + 1,
+      payload:
+        kind === "echo" ? sineMuLawPayload(1100) : f2DupCiD[1].payload.slice(),
+    });
+    f2DupCi.capture.packets = sortPackets(f2DupCi.capture.packets);
+    const r2DupCi = assessConversationFaultMedia({ ...f2DupCi, nowMs: 120 });
+    assert.equal(r2DupCi.ok, false, `${kind}:dup_ci`);
+    assert.equal(r2DupCi.faultVerified, false, `${kind}:dup_ci`);
+    assert.equal(r2DupCi.stage, "fault", `${kind}:dup_ci`);
+    assert.equal(
+      r2DupCi.reason,
+      "conflicting_audio_for_duplicate_sequence",
+      `${kind}:dup_ci`,
+    );
+
+    const f2DupDi1 = buildFx();
+    const f2DupDi1D = byDir(f2DupDi1, "callee");
+    f2DupDi1.capture.packets.push({
+      ...f2DupDi1D[3],
+      arrivalMs: f2DupDi1D[3].arrivalMs + 1,
+      payload: silencePayload(),
+    });
+    f2DupDi1.capture.packets = sortPackets(f2DupDi1.capture.packets);
+    const r2DupDi1 = assessConversationFaultMedia({ ...f2DupDi1, nowMs: 120 });
+    assert.equal(r2DupDi1.ok, false, `${kind}:dup_di1`);
+    assert.equal(r2DupDi1.faultVerified, true, `${kind}:dup_di1`);
+    assert.equal(r2DupDi1.stage, "recovery", `${kind}:dup_di1`);
+    assert.equal(
+      r2DupDi1.reason,
+      "conflicting_audio_for_duplicate_sequence",
+      `${kind}:dup_di1`,
+    );
+
+    // #2 positive control: identical audio & tag duplicates count unique frames once
+    const f2Ident = buildFx();
+    const f2IdentC = byDir(f2Ident, "caller");
+    const f2IdentD = byDir(f2Ident, "callee");
+    f2Ident.capture.packets.push(
+      {
+        ...f2IdentC[2],
+        arrivalMs: f2IdentC[2].arrivalMs + 1,
+        payload: f2IdentC[2].payload.slice(),
+      },
+      {
+        ...f2IdentC[3],
+        arrivalMs: f2IdentC[3].arrivalMs + 1,
+        payload: f2IdentC[3].payload.slice(),
+      },
+      {
+        ...f2IdentD[3],
+        arrivalMs: f2IdentD[3].arrivalMs + 1,
+        payload: f2IdentD[3].payload.slice(),
+      },
+    );
+    f2Ident.capture.packets = sortPackets(f2Ident.capture.packets);
+    const r2Ident = assessConversationFaultMedia({ ...f2Ident, nowMs: 120 });
+    assert.equal(r2Ident.ok, true, `${kind}:ident_dup`);
+    assert.equal(
+      r2Ident.measured.recoveryWindow.receivedFrameCount,
+      3,
+      `${kind}:ident_dup_count`,
+    );
+
+    // #4: direct export rejects conflicting explicit event type per stage while preserving compact inputs
+    for (const [target, faultVerified, expectReason, badType] of [
+      ["fault", false, "invalid_fault_type", "sip_bye"],
+      [
+        "fault",
+        false,
+        "invalid_fault_type",
+        kind === "echo" ? "barge_in" : "echo_observed",
+      ],
+      ["recovery", true, "invalid_recovery_type", "sip_bye"],
+    ]) {
+      const f4 = buildFx();
+      f4[target].type = badType;
+      const r4 = assessConversationFaultMedia({ ...f4, nowMs: 120 });
+      assert.equal(r4.ok, false, `${kind}:${target}:${badType}`);
+      assert.equal(
+        r4.faultVerified,
+        faultVerified,
+        `${kind}:${target}:${badType}`,
+      );
+      assert.equal(r4.stage, target, `${kind}:${target}:${badType}`);
+      assert.equal(r4.reason, expectReason, `${kind}:${target}:${badType}`);
+      assert.deepEqual(
+        assessConversationFaultMedia({ ...f4, nowMs: 120 }),
+        r4,
+        `${kind}:${target}:${badType}:replay`,
+      );
+    }
+    const f4Compact = buildFx();
+    delete f4Compact.fault.type;
+    delete f4Compact.recovery.type;
+    assert.equal(
+      assessConversationFaultMedia({ ...f4Compact, nowMs: 120 }).ok,
+      true,
+      `${kind}:compact_omit_type`,
+    );
+  }
+
+  // #3: barge_in callee sequence gap hiding new-gen caller replay (normal & 16-bit wraparound)
+  for (const [label, wrap] of [
+    ["normal", false],
+    ["wrap", true],
+  ]) {
+    const f3 = buildBargeInFixture();
+    const f3C = byDir(f3, "caller");
+    const f3D = byDir(f3, "callee");
+    if (wrap) {
+      f3D.forEach((p, j) => {
+        p.sequenceNumber = (65535 - 2 + j) & 0xffff;
+      });
+    }
+    f3D[3].payload = f3C[2].payload.slice();
+    f3D[3].arrivalMs = 101;
+    f3.recovery.receivedFrameCount = 2;
+    f3.capture.packets = sortPackets(f3.capture.packets);
+    const r3 = assessConversationFaultMedia({ ...f3, nowMs: 120 });
+    assert.equal(r3.ok, false, `barge_in_gap_${label}`);
+    assert.equal(r3.faultVerified, true, `barge_in_gap_${label}`);
+    assert.equal(r3.stage, "recovery", `barge_in_gap_${label}`);
+    assert.equal(
+      r3.reason,
+      "contradictory_echo_observation",
+      `barge_in_gap_${label}`,
+    );
+    assert.ok(
+      r3.missingObservations.includes("complete_callee_recovery_capture"),
+      `barge_in_gap_${label}`,
+    );
+    assert.deepEqual(
+      assessConversationFaultMedia({ ...f3, nowMs: 120 }),
+      r3,
+      `barge_in_gap_${label}_replay`,
+    );
+  }
+
+  // #3: clean late callee frame creating a gap still fails with missing observation
+  const f3CleanGap = buildBargeInFixture();
+  byDir(f3CleanGap, "callee")[3].arrivalMs = 101;
+  f3CleanGap.recovery.receivedFrameCount = 2;
+  f3CleanGap.capture.packets = sortPackets(f3CleanGap.capture.packets);
+  const r3CleanGap = assessConversationFaultMedia({
+    ...f3CleanGap,
+    nowMs: 120,
+  });
+  assert.equal(r3CleanGap.ok, false);
+  assert.equal(r3CleanGap.faultVerified, true);
+  assert.equal(r3CleanGap.stage, "recovery");
+  assert.equal(r3CleanGap.reason, "unverified_barge_in_recovery");
+  assert.ok(
+    r3CleanGap.missingObservations.includes("complete_callee_recovery_capture"),
+  );
+
+  // #3 positive controls: legitimate in-window reorder and post-window higher-seq d[5]@101
+  const f3Reorder = buildBargeInFixture();
+  const f3ReorderD = byDir(f3Reorder, "callee");
+  [f3ReorderD[3].sequenceNumber, f3ReorderD[4].sequenceNumber] = [
+    f3ReorderD[4].sequenceNumber,
+    f3ReorderD[3].sequenceNumber,
+  ];
+  [f3ReorderD[3].timestamp, f3ReorderD[4].timestamp] = [
+    f3ReorderD[4].timestamp,
+    f3ReorderD[3].timestamp,
+  ];
+  f3Reorder.capture.packets = sortPackets(f3Reorder.capture.packets);
+  assert.equal(
+    assessConversationFaultMedia({ ...f3Reorder, nowMs: 120 }).ok,
+    true,
+  );
+
+  const f3Post = buildBargeInFixture();
+  const f3PostC = byDir(f3Post, "caller");
+  const f3PostD = byDir(f3Post, "callee");
+  f3PostD[5].payload = f3PostC[2].payload.slice();
+  f3PostD[5].arrivalMs = 101;
+  f3Post.recovery.receivedFrameCount = 2;
+  f3Post.capture.packets = sortPackets(f3Post.capture.packets);
+  assert.equal(
+    assessConversationFaultMedia({ ...f3Post, nowMs: 120 }).ok,
+    true,
+  );
 });
