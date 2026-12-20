@@ -4225,3 +4225,703 @@ test("concurrent mixed-enqueue test with subtest keeps its failed row when both 
     assert.ok(!receipt.issues.includes("unexpected_test"), label);
   }
 });
+
+test("reversed-speed concurrent mixed-enqueue delayed leaf pass cannot borrow right suite pass before left A completes", (t) => {
+  const dir = createFixtureDir(t);
+  const collected = collectNodeTestIdentities(
+    [
+      {
+        file: join(dir, nodeFile),
+        children: [
+          {
+            type: "suite",
+            name: "outer",
+            children: [
+              {
+                type: "suite",
+                name: "s",
+                children: [{ type: "test", name: "A" }],
+              },
+              {
+                type: "suite",
+                name: "s",
+                children: [
+                  {
+                    type: "suite",
+                    name: "A",
+                    children: [{ type: "test", name: "B" }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    [nodeFile],
+    { cwd: dir },
+  );
+  const snapshot = buildOfflinePlan({
+    candidateSha,
+    files: discoverOfflineFiles([nodeFile]),
+    tests: collected,
+    missingModules: [],
+  });
+  const source = [
+    `import {describe,it,test,before,after} from "node:test";`,
+    `const mk=(fn,n,cb)=>fn(n,cb);`,
+    `describe("outer",{concurrency:true},()=>{describe("s",()=>mk(it,"A",()=>new Promise(r=>setTimeout(r,50))));describe("s",()=>mk(describe,"A",()=>it("B",()=>{})));});`,
+  ].join("\n");
+  const events = runRealNodeFile(dir, `${source}\n`);
+
+  // Control 1: unmodified stream passes 2/2 and receipt 4/4.
+  const okMapped = mapNodeTestResults(events, [nodeFile], { cwd: dir });
+  assert.deepEqual(okMapped.tests, [
+    { file: nodeFile, namePath: ["outer", "s", "A"], status: "passed" },
+    { file: nodeFile, namePath: ["outer", "s", "A", "B"], status: "passed" },
+  ]);
+  const okVerdict = verifyReport(snapshot, okMapped);
+  assert.equal(okVerdict.offlinePassed, true);
+  assert.equal(okVerdict.passed, 2);
+  assert.deepEqual(okVerdict.issues, []);
+  const okReceipt = buildReceiptPair({
+    nodeEvents: events,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: collected,
+  });
+  const okReceiptResult = okReceipt.verify(okReceipt.encode());
+  assert.equal(okReceiptResult.offlinePassed, true);
+  assert.equal(okReceiptResult.passed, 4);
+  assert.deepEqual(okReceiptResult.issues, []);
+
+  const passes = events.filter(
+    (event) => event.type === "test:pass" && event.data?.name === "A",
+  );
+  assert.equal(passes.length, 2);
+  const [l, r] = passes;
+
+  // Control 2: removing only l marks outer>s>A failed and keeps outer>s>A>B passed.
+  const missingLeft = events.filter((event) => event !== l);
+  const missingLeftMapped = mapNodeTestResults(missingLeft, [nodeFile], {
+    cwd: dir,
+  });
+  assert.deepEqual(missingLeftMapped.tests, [
+    { file: nodeFile, namePath: ["outer", "s", "A"], status: "failed" },
+    { file: nodeFile, namePath: ["outer", "s", "A", "B"], status: "passed" },
+  ]);
+  const missingLeftVerdict = verifyReport(
+    snapshot,
+    missingLeftMapped,
+    "failed",
+  );
+  assert.equal(missingLeftVerdict.offlinePassed, false);
+  assert.equal(missingLeftVerdict.passed, 1);
+  assert.equal(missingLeftVerdict.failed, 1);
+  const missingLeftReceipt = buildReceiptPair({
+    nodeEvents: missingLeft,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: collected,
+  });
+  const missingLeftReceiptResult = missingLeftReceipt.verify(
+    missingLeftReceipt.encode(),
+  );
+  assert.equal(missingLeftReceiptResult.offlinePassed, false);
+  assert.equal(missingLeftReceiptResult.passed, 3);
+  assert.equal(missingLeftReceiptResult.failed, 1);
+
+  // Mutation 1: move left leaf pass l into right suite pass r's position.
+  const delayed = events
+    .filter((event) => event !== l)
+    .map((event) => (event === r ? l : event));
+
+  // Mutation 2: also drop right suite s's test:pass alongside the l -> r move.
+  const rightSPass = events.find(
+    (event) =>
+      event.type === "test:pass" &&
+      event.data?.name === "s" &&
+      event.data?.testNumber === 2,
+  );
+  assert.ok(rightSPass);
+  const delayedNoRightSPass = delayed.filter((event) => event !== rightSPass);
+
+  for (const [label, stream] of [
+    ["delayed-raw", delayed],
+    ["delayed-json-roundtrip", JSON.parse(JSON.stringify(delayed))],
+    ["delayed-no-right-s-raw", delayedNoRightSPass],
+    [
+      "delayed-no-right-s-json-roundtrip",
+      JSON.parse(JSON.stringify(delayedNoRightSPass)),
+    ],
+  ]) {
+    assert.throws(
+      () => mapNodeTestResults(stream, [nodeFile], { cwd: dir }),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      label,
+    );
+    const receiptPair = buildReceiptPair({
+      nodeEvents: stream,
+      nodeFiles: [nodeFile],
+      nodeCwd: dir,
+      nodeCollected: collected,
+    });
+    assert.throws(
+      () => receiptPair.encode(),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      `${label} (receipt)`,
+    );
+  }
+});
+
+test("reversed-speed concurrent mixed-enqueue test with subtest keeps its failed row when both A terminals are missing", (t) => {
+  const dir = createFixtureDir(t);
+  const collected = collectNodeTestIdentities(
+    [
+      {
+        file: join(dir, nodeFile),
+        children: [
+          {
+            type: "suite",
+            name: "outer",
+            children: [
+              {
+                type: "suite",
+                name: "left",
+                children: [
+                  { type: "test", name: "A" },
+                  {
+                    type: "suite",
+                    name: "A",
+                    children: [{ type: "test", name: "kid" }],
+                  },
+                ],
+              },
+              {
+                type: "suite",
+                name: "right",
+                children: [
+                  {
+                    type: "suite",
+                    name: "A",
+                    children: [{ type: "test", name: "leaf" }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    [nodeFile],
+    { cwd: dir },
+  );
+  const snapshot = buildOfflinePlan({
+    candidateSha,
+    files: discoverOfflineFiles([nodeFile]),
+    tests: collected,
+    missingModules: [],
+  });
+  const source = [
+    `import {describe,it,test,before,after} from "node:test";`,
+    `const mk=(fn,n,cb)=>fn(n,cb);`,
+    `describe("outer",{concurrency:true},()=>{describe("left",()=>mk(it,"A",async t=>{await t.test("kid",()=>new Promise(r=>setTimeout(r,50)))}));describe("right",()=>mk(describe,"A",()=>it("leaf",()=>{})));});`,
+  ].join("\n");
+  const events = runRealNodeFile(dir, `${source}\n`);
+
+  // Control 1: unmodified stream passes all 3 cases and receipt 5/5.
+  const okMapped = mapNodeTestResults(events, [nodeFile], { cwd: dir });
+  assert.deepEqual(okMapped.tests, [
+    { file: nodeFile, namePath: ["outer", "left", "A"], status: "passed" },
+    {
+      file: nodeFile,
+      namePath: ["outer", "left", "A", "kid"],
+      status: "passed",
+    },
+    {
+      file: nodeFile,
+      namePath: ["outer", "right", "A", "leaf"],
+      status: "passed",
+    },
+  ]);
+  const okVerdict = verifyReport(snapshot, okMapped);
+  assert.equal(okVerdict.offlinePassed, true);
+  assert.equal(okVerdict.expected, 3);
+  assert.equal(okVerdict.passed, 3);
+  assert.equal(okVerdict.failed, 0);
+  assert.deepEqual(okVerdict.issues, []);
+  const okReceipt = buildReceiptPair({
+    nodeEvents: events,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: collected,
+  });
+  const okReceiptResult = okReceipt.verify(okReceipt.encode());
+  assert.equal(okReceiptResult.offlinePassed, true);
+  assert.equal(okReceiptResult.passed, 5);
+  assert.equal(okReceiptResult.failed, 0);
+  assert.deepEqual(okReceiptResult.issues, []);
+
+  // Mutation: drop both A test:pass events.
+  const passes = events.filter(
+    (event) => event.type === "test:pass" && event.data?.name === "A",
+  );
+  assert.equal(passes.length, 2);
+  const [l, r] = passes;
+  const missingBothAPasses = events.filter(
+    (event) => event !== l && event !== r,
+  );
+  for (const [label, stream] of [
+    ["raw", missingBothAPasses],
+    ["json-roundtrip", JSON.parse(JSON.stringify(missingBothAPasses))],
+  ]) {
+    const mapped = mapNodeTestResults(stream, [nodeFile], { cwd: dir });
+    assert.deepEqual(
+      mapped.tests,
+      [
+        { file: nodeFile, namePath: ["outer", "left", "A"], status: "failed" },
+        {
+          file: nodeFile,
+          namePath: ["outer", "left", "A", "kid"],
+          status: "passed",
+        },
+        {
+          file: nodeFile,
+          namePath: ["outer", "right", "A", "leaf"],
+          status: "passed",
+        },
+      ],
+      label,
+    );
+    const verdict = verifyReport(snapshot, mapped, "failed");
+    assert.equal(verdict.offlinePassed, false, label);
+    assert.equal(verdict.expected, 3, label);
+    assert.equal(verdict.executed, 3, label);
+    assert.equal(verdict.passed, 2, label);
+    assert.equal(verdict.failed, 1, label);
+    assert.deepEqual(
+      verdict.missing,
+      { modules: [], files: [], tests: [] },
+      label,
+    );
+    assert.ok(!verdict.issues.includes("missing_test"), label);
+    assert.ok(!verdict.issues.includes("unexpected_test"), label);
+    const receiptPair = buildReceiptPair({
+      nodeEvents: stream,
+      nodeFiles: [nodeFile],
+      nodeCwd: dir,
+      nodeCollected: collected,
+    });
+    const receipt = receiptPair.verify(receiptPair.encode());
+    assert.equal(receipt.offlinePassed, false, label);
+    assert.equal(receipt.passed, 4, label);
+    assert.equal(receipt.failed, 1, label);
+    assert.ok(!receipt.issues.includes("missing_test"), label);
+    assert.ok(!receipt.issues.includes("unexpected_test"), label);
+  }
+});
+
+test("cross-parent terminal swaps (plain and skip) and enqueue-less duplicate completes are rejected", (t) => {
+  const dir = createFixtureDir(t);
+  const collected = collectNodeTestIdentities(
+    [
+      {
+        file: join(dir, nodeFile),
+        children: [
+          {
+            type: "suite",
+            name: "outer",
+            children: [
+              {
+                type: "suite",
+                name: "left",
+                children: [{ type: "test", name: "A" }],
+              },
+              {
+                type: "suite",
+                name: "right",
+                children: [{ type: "test", name: "A" }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    [nodeFile],
+    { cwd: dir },
+  );
+  const snapshot = buildOfflinePlan({
+    candidateSha,
+    files: discoverOfflineFiles([nodeFile]),
+    tests: collected,
+    missingModules: [],
+  });
+
+  // Part A: Test 27 original source.
+  const plainSource = [
+    `import {describe,it,test,before,after} from "node:test";`,
+    `const mk=(fn,n,cb)=>fn(n,cb);`,
+    `describe("outer",{concurrency:true},()=>{for(const name of ["left","right"]) describe(name,()=>it("A",async()=>{if(name==="left") await new Promise(r=>setTimeout(r,30));}));});`,
+  ].join("\n");
+  const plainEvents = runRealNodeFile(dir, `${plainSource}\n`);
+  const plainPasses = plainEvents.filter(
+    (event) => event.type === "test:pass" && event.data?.name === "A",
+  );
+  assert.equal(plainPasses.length, 2);
+  const [pl, pr] = plainPasses;
+
+  const plainSwap = plainEvents.map((event) =>
+    event === pl ? pr : event === pr ? pl : event,
+  );
+  const plainNoEnq = plainEvents.filter(
+    (event) => event.type !== "test:enqueue",
+  );
+  const plainNoEnqSameDur = plainNoEnq.map((event) => {
+    if (
+      (event.type !== "test:complete" && event.type !== "test:pass") ||
+      event.data?.name !== "A"
+    ) {
+      return event;
+    }
+    const copy = structuredClone(event);
+    copy.data.details.duration_ms = 2.5;
+    return copy;
+  });
+  const plainNoEnqCloneR = plainNoEnq.map((event) =>
+    event === pl ? structuredClone(pr) : event,
+  );
+  const plainNoEnqSwap = plainNoEnq.map((event) =>
+    event === pl ? pr : event === pr ? pl : event,
+  );
+
+  // Positive controls without test:enqueue (normal and identical duration_ms).
+  for (const [label, stream] of [
+    ["no-enq-normal", plainNoEnq],
+    ["no-enq-same-dur", plainNoEnqSameDur],
+  ]) {
+    const mapped = mapNodeTestResults(stream, [nodeFile], { cwd: dir });
+    assert.deepEqual(
+      mapped.tests,
+      [
+        { file: nodeFile, namePath: ["outer", "left", "A"], status: "passed" },
+        { file: nodeFile, namePath: ["outer", "right", "A"], status: "passed" },
+      ],
+      label,
+    );
+    const verdict = verifyReport(snapshot, mapped);
+    assert.equal(verdict.offlinePassed, true, label);
+    assert.equal(verdict.passed, 2, label);
+    assert.deepEqual(verdict.issues, [], label);
+    const receiptPair = buildReceiptPair({
+      nodeEvents: stream,
+      nodeFiles: [nodeFile],
+      nodeCwd: dir,
+      nodeCollected: collected,
+    });
+    const receipt = receiptPair.verify(receiptPair.encode());
+    assert.equal(receipt.offlinePassed, true, label);
+    assert.equal(receipt.passed, 4, label);
+    assert.deepEqual(receipt.issues, [], label);
+  }
+
+  for (const [label, stream] of [
+    ["plain-swap-raw", plainSwap],
+    ["plain-swap-json", JSON.parse(JSON.stringify(plainSwap))],
+    ["no-enq-clone-r-raw", plainNoEnqCloneR],
+    ["no-enq-clone-r-json", JSON.parse(JSON.stringify(plainNoEnqCloneR))],
+    ["no-enq-swap-raw", plainNoEnqSwap],
+    ["no-enq-swap-json", JSON.parse(JSON.stringify(plainNoEnqSwap))],
+  ]) {
+    assert.throws(
+      () => mapNodeTestResults(stream, [nodeFile], { cwd: dir }),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      label,
+    );
+    const receiptPair = buildReceiptPair({
+      nodeEvents: stream,
+      nodeFiles: [nodeFile],
+      nodeCwd: dir,
+      nodeCollected: collected,
+    });
+    assert.throws(
+      () => receiptPair.encode(),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      `${label} (receipt)`,
+    );
+  }
+
+  // Part B: Skip variant (left passed, right skipped).
+  const skipSource = [
+    `import {describe,it,test,before,after} from "node:test";`,
+    `const mk=(fn,n,cb)=>fn(n,cb);`,
+    `describe("outer",{concurrency:true},()=>{for(const name of ["left","right"]) describe(name,()=>it("A",async t=>{if(name==="right")t.skip();if(name==="left")await new Promise(r=>setTimeout(r,30));}));});`,
+  ].join("\n");
+  const skipEvents = runRealNodeFile(dir, `${skipSource}\n`);
+  const skipPasses = skipEvents.filter(
+    (event) => event.type === "test:pass" && event.data?.name === "A",
+  );
+  assert.equal(skipPasses.length, 2);
+  const [sl, sr] = skipPasses;
+  const skipNoEnq = skipEvents.filter((event) => event.type !== "test:enqueue");
+
+  // Positive controls: unmodified and enqueue-less keep left passed / right skipped.
+  for (const [label, stream] of [
+    ["skip-normal", skipEvents],
+    ["skip-no-enq", skipNoEnq],
+  ]) {
+    const mapped = mapNodeTestResults(stream, [nodeFile], { cwd: dir });
+    assert.deepEqual(
+      mapped.tests,
+      [
+        { file: nodeFile, namePath: ["outer", "left", "A"], status: "passed" },
+        {
+          file: nodeFile,
+          namePath: ["outer", "right", "A"],
+          status: "skipped",
+        },
+      ],
+      label,
+    );
+    const verdict = verifyReport(snapshot, mapped);
+    assert.equal(verdict.offlinePassed, false, label);
+    assert.equal(verdict.passed, 1, label);
+    assert.equal(verdict.skipped, 1, label);
+    const receiptPair = buildReceiptPair({
+      nodeEvents: stream,
+      nodeFiles: [nodeFile],
+      nodeCwd: dir,
+      nodeCollected: collected,
+    });
+    const receipt = receiptPair.verify(receiptPair.encode());
+    assert.equal(receipt.offlinePassed, false, label);
+    assert.equal(receipt.passed, 3, label);
+    assert.equal(receipt.skipped, 1, label);
+  }
+
+  // Control: missing left terminal marks left failed, right stays skipped.
+  const skipMissingL = skipEvents.filter((event) => event !== sl);
+  const skipMissingLMapped = mapNodeTestResults(skipMissingL, [nodeFile], {
+    cwd: dir,
+  });
+  assert.deepEqual(skipMissingLMapped.tests, [
+    { file: nodeFile, namePath: ["outer", "left", "A"], status: "failed" },
+    { file: nodeFile, namePath: ["outer", "right", "A"], status: "skipped" },
+  ]);
+
+  const skipSwap = skipEvents.map((event) =>
+    event === sl ? sr : event === sr ? sl : event,
+  );
+  const skipNoEnqSwap = skipNoEnq.map((event) =>
+    event === sl ? sr : event === sr ? sl : event,
+  );
+  for (const [label, stream] of [
+    ["skip-swap-raw", skipSwap],
+    ["skip-swap-json", JSON.parse(JSON.stringify(skipSwap))],
+    ["skip-no-enq-swap-raw", skipNoEnqSwap],
+    ["skip-no-enq-swap-json", JSON.parse(JSON.stringify(skipNoEnqSwap))],
+  ]) {
+    assert.throws(
+      () => mapNodeTestResults(stream, [nodeFile], { cwd: dir }),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      label,
+    );
+    const receiptPair = buildReceiptPair({
+      nodeEvents: stream,
+      nodeFiles: [nodeFile],
+      nodeCwd: dir,
+      nodeCollected: collected,
+    });
+    assert.throws(
+      () => receiptPair.encode(),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      `${label} (receipt)`,
+    );
+  }
+});
+
+test("native pre-summary timeout and abort FileTest wrappers stay file-level without duplicating cases or relaxing real duplicates", (t) => {
+  const dir = createFixtureDir(t);
+  const f = nodeFile;
+  const absF = join(dir, f);
+  const soloPlan = buildSingleNodePlan("A", { file: f, planCwd: dir });
+  const source = [
+    `import {describe,it,test,before,after} from "node:test";`,
+    `test("A",()=>{});after(()=>new Promise(r=>setTimeout(r,1500)));`,
+  ].join("\n");
+
+  for (const [kind, opts, expectedFailureType] of [
+    ["timeout", { timeout: 600 }, "testTimeoutFailure"],
+    ["abort", { abortTimeoutMs: 1200 }, "testAborted"],
+  ]) {
+    const events = runRealNodeFiles(dir, { [f]: `${source}\n` }, opts);
+    assert.equal(
+      events.some(
+        (event) => event.type === "test:summary" && event.data?.file === absF,
+      ),
+      false,
+      `${kind}: expected no per-file summary`,
+    );
+    const aPass = events.find(
+      (event) => event.type === "test:pass" && event.data?.name === "A",
+    );
+    assert.ok(aPass, `${kind}: expected A pass`);
+    assert.equal(aPass.data.testNumber, 1, kind);
+
+    const wrapperTriple = events.filter(
+      (event) =>
+        (event.type === "test:complete" ||
+          event.type === "test:start" ||
+          event.type === "test:fail") &&
+        event.data?.file === absF &&
+        event.data?.name === f &&
+        event.data?.nesting === 0 &&
+        event.data?.line === 1 &&
+        event.data?.column === 1,
+    );
+    assert.deepEqual(
+      wrapperTriple.map((event) => event.type),
+      ["test:complete", "test:start", "test:fail"],
+      kind,
+    );
+    const [, wrapperStart, wrapperFail] = wrapperTriple;
+    assert.equal(wrapperFail.data.testNumber, 1, kind);
+    assert.equal(
+      wrapperFail.data.details?.error?.failureType,
+      expectedFailureType,
+      kind,
+    );
+
+    for (const [label, stream] of [
+      [`${kind}-raw`, events],
+      [`${kind}-json-roundtrip`, JSON.parse(JSON.stringify(events))],
+    ]) {
+      const mapped = mapNodeTestResults(stream, [f], { cwd: dir });
+      assert.deepEqual(
+        mapped.tests,
+        [{ file: f, namePath: ["A"], status: "passed" }],
+        label,
+      );
+      assert.deepEqual(mapped.files, [{ file: f, status: "failed" }], label);
+      const verdict = verifyReport(soloPlan.snapshot, mapped, "failed");
+      assert.equal(verdict.offlinePassed, false, label);
+      assert.equal(verdict.expected, 1, label);
+      assert.equal(verdict.executed, 1, label);
+      assert.equal(verdict.passed, 1, label);
+      assert.equal(verdict.failed, 0, label);
+      assert.ok(!verdict.issues.includes("duplicate_test"), label);
+      assert.ok(!verdict.issues.includes("unexpected_test"), label);
+
+      const receiptPair = buildReceiptPair({
+        nodeEvents: stream,
+        nodeFiles: [f],
+        nodeCwd: dir,
+        nodeCollected: soloPlan.collected,
+      });
+      const receipt = receiptPair.verify(receiptPair.encode());
+      assert.equal(receipt.offlinePassed, false, label);
+      assert.equal(receipt.expected, 3, label);
+      assert.equal(receipt.executed, 3, label);
+      assert.equal(receipt.passed, 3, label);
+      assert.equal(receipt.failed, 0, label);
+      assert.ok(!receipt.issues.includes("duplicate_test"), label);
+      assert.ok(!receipt.issues.includes("unexpected_test"), label);
+    }
+
+    // Control 1: unpaired pre-summary wrapper fail (remove wrapper start) is rejected.
+    const unpaired = events.filter((event) => event !== wrapperStart);
+    assert.throws(
+      () => mapNodeTestResults(unpaired, [f], { cwd: dir }),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      `${kind}-unpaired`,
+    );
+    const unpairedReceipt = buildReceiptPair({
+      nodeEvents: unpaired,
+      nodeFiles: [f],
+      nodeCwd: dir,
+      nodeCollected: soloPlan.collected,
+    });
+    assert.throws(
+      () => unpairedReceipt.encode(),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      `${kind}-unpaired (receipt)`,
+    );
+
+    // Control 2: duplicated wrapper test:fail -> unpaired_terminal_event;
+    // duplicated [wrapperStart, wrapperFail] -> post_summary_test_event.
+    const dupFail = events.flatMap((event) =>
+      event === wrapperFail ? [event, structuredClone(event)] : [event],
+    );
+    assert.throws(
+      () => mapNodeTestResults(dupFail, [f], { cwd: dir }),
+      { name: "EvidenceError", code: "unpaired_terminal_event" },
+      `${kind}-dup-fail`,
+    );
+    const dupPair = events.flatMap((event) =>
+      event === wrapperFail
+        ? [event, structuredClone(wrapperStart), structuredClone(wrapperFail)]
+        : [event],
+    );
+    assert.throws(
+      () => mapNodeTestResults(dupPair, [f], { cwd: dir }),
+      { name: "EvidenceError", code: "post_summary_test_event" },
+      `${kind}-dup-pair`,
+    );
+  }
+
+  // Control 3: real 1:1 same-named passing test + after() hang + timeout=600 stays [f] passed, file failed.
+  const sameNamePlan = buildSingleNodePlan(f, { file: f, planCwd: dir });
+  const sameNamePassEvents = runRealNodeFiles(
+    dir,
+    {
+      [f]: `test(${JSON.stringify(f)}, () => {});\nimport { test, after } from "node:test";\nafter(() => new Promise((r) => setTimeout(r, 1500)));\n`,
+    },
+    { timeout: 600 },
+  );
+  const sameNameMapped = mapNodeTestResults(sameNamePassEvents, [f], {
+    cwd: dir,
+  });
+  assert.deepEqual(sameNameMapped.tests, [
+    { file: f, namePath: [f], status: "passed" },
+  ]);
+  assert.deepEqual(sameNameMapped.files, [{ file: f, status: "failed" }]);
+  const sameNameVerdict = verifyReport(
+    sameNamePlan.snapshot,
+    sameNameMapped,
+    "failed",
+  );
+  assert.equal(sameNameVerdict.passed, 1);
+  assert.equal(sameNameVerdict.failed, 0);
+  assert.ok(!sameNameVerdict.issues.includes("duplicate_test"));
+
+  // Control 4: real 1:1 same-named test that itself times out stays [f] failed (not stripped).
+  const realLeafTimeout = runRealNodeFiles(dir, {
+    [f]: `test(${JSON.stringify(f)}, { timeout: 100 }, () => new Promise((r) => setTimeout(r, 1500)));\nimport { test } from "node:test";\n`,
+  });
+  const realLeafMapped = mapNodeTestResults(realLeafTimeout, [f], { cwd: dir });
+  assert.deepEqual(realLeafMapped.tests, [
+    { file: f, namePath: [f], status: "failed" },
+  ]);
+  assert.deepEqual(realLeafMapped.files, [{ file: f, status: "failed" }]);
+
+  // Control 5: duplicate real leaf testNumber: 1 is still rejected.
+  const abEvents = runRealNodeFile(
+    dir,
+    `import { test } from "node:test";\ntest("A", () => {});\ntest("B", () => {});\n`,
+  );
+  const forgedDupNum = abEvents.map((event) => {
+    if (
+      (event.type !== "test:pass" && event.type !== "test:complete") ||
+      event.data?.name !== "B"
+    ) {
+      return event;
+    }
+    const copy = structuredClone(event);
+    copy.data.testNumber = 1;
+    return copy;
+  });
+  assert.throws(
+    () => mapNodeTestResults(forgedDupNum, [f], { cwd: dir }),
+    { name: "EvidenceError", code: "unpaired_terminal_event" },
+    "dup-real-leaf-testNumber",
+  );
+});

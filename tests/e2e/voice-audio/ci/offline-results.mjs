@@ -244,12 +244,12 @@ function completeMatches(item, start, terminal, terminalType, nesting) {
       (item.testNumber === start.childIndex &&
         (terminal?.testNumber == null ||
           item.testNumber === terminal.testNumber))) &&
-    item.hasSkip === Object.hasOwn(terminal, "skip") &&
-    item.hasTodo === Object.hasOwn(terminal, "todo") &&
-    item.hasError === Boolean(terminal?.details?.error) &&
+    item.hasSkip === terminal.hasSkip &&
+    item.hasTodo === terminal.hasTodo &&
+    item.hasError === terminal.hasError &&
     (item.durationMs == null ||
-      terminal?.details?.duration_ms == null ||
-      item.durationMs === terminal.details.duration_ms)
+      terminal.durationMs == null ||
+      item.durationMs === terminal.durationMs)
   );
 }
 
@@ -290,11 +290,21 @@ function nodeCaseEvents(events, files, cwd, isolation) {
         wrappers.set(
           file,
           candidate
-            ? { enqueue: event, file: resolvedFile, openStarts: [] }
+            ? {
+                enqueue: event,
+                file: resolvedFile,
+                openStarts: [],
+                originChildEnqueues: 0,
+                originChildTerminals: 0,
+                wrapperFailureComplete: false,
+              }
             : null,
         );
       } else if (wrapper) {
         wrapper.hasChildren = true;
+        if (atOrigin && data.name === wrapper.enqueue.data.name) {
+          wrapper.originChildEnqueues += 1;
+        }
       }
       continue;
     }
@@ -316,13 +326,20 @@ function nodeCaseEvents(events, files, cwd, isolation) {
     // starts within each phase so popping on a wrapper terminal never steals
     // an earlier real 1:1 test's paired `test:start`.
     if (type === "test:complete") {
-      if (isNodeProcessExitError(data.details?.error)) {
+      const isWrapperFailureComplete =
+        isNodeProcessExitError(data.details?.error) ||
+        (isolation !== "none" &&
+          isNodePostSummaryWrapperFailure(data.details?.error) &&
+          (wrapper.summarized === true ||
+            wrapper.originChildTerminals >= wrapper.originChildEnqueues));
+      if (isWrapperFailureComplete) {
         wrapper.openStarts.length = 0;
+        wrapper.wrapperFailureComplete = true;
       }
       if (
         !wrapper.hasChildren ||
         wrapper.summarized ||
-        isNodeProcessExitError(data.details?.error)
+        isWrapperFailureComplete
       ) {
         if (!data.details?.error) wrapper.completed = true;
         synthetic.add(event);
@@ -341,8 +358,10 @@ function nodeCaseEvents(events, files, cwd, isolation) {
       nodeCaseStatus(type, data) === "failed" &&
       (isNodeProcessExitError(data.details?.error) ||
         (isolation !== "none" &&
-          wrapper.summarized === true &&
-          isNodePostSummaryWrapperFailure(data.details?.error)));
+          isNodePostSummaryWrapperFailure(data.details?.error) &&
+          (wrapper.summarized === true ||
+            (wrapper.wrapperFailureComplete === true &&
+              wrapper.originChildTerminals >= wrapper.originChildEnqueues))));
     const empty =
       !wrapper.terminalHandled &&
       isolation !== "none" &&
@@ -360,7 +379,12 @@ function nodeCaseEvents(events, files, cwd, isolation) {
       if (exited) wrapperFailedFiles.add(wrapper.file);
       continue;
     }
-    if (!isNodeTopLevelHookFail(event, cwd)) wrapper.openStarts.shift();
+    if (!isNodeTopLevelHookFail(event, cwd) && wrapper.openStarts.length > 0) {
+      wrapper.openStarts.shift();
+      if (nodeCaseStatus(type, data) !== "cancelled") {
+        wrapper.originChildTerminals += 1;
+      }
+    }
   }
   return {
     caseEvents: events.filter((event) => !synthetic.has(event)),
@@ -457,10 +481,7 @@ function nodeTestRows(events, files, cwd) {
   const enqueued = new Map();
   const enqueuedFiles = new Set();
   const enqueuedTotal = new Map();
-  const keptCompleteTotal = new Map();
-  const sigKeptCounts = new Map();
-  const sigConsumedCounts = new Map();
-  const completed = new Map();
+  const rawCompleted = new Map();
   const openFrames = new Map();
   const rootScopes = new Map();
   const summarizedFiles = new Set();
@@ -484,6 +505,7 @@ function nodeTestRows(events, files, cwd) {
       const closing = frames[depth];
       if (!closing || closing.terminal !== undefined) continue;
       closing.closedSeq = closeSeq;
+      closing.closedByEvent = closedByEvent;
       if (closing.nesting === 0) {
         const match = consumeMatchingEnqueue(
           enqueued,
@@ -508,59 +530,9 @@ function nodeTestRows(events, files, cwd) {
         }
       }
       if (matchingIndices.length === 0) continue;
-      const completedList = completed.get(closing.key);
-      const priorCompleteIndices = [];
-      if (completedList && completedList.length > 0) {
-        for (let i = 0; i < completedList.length; i += 1) {
-          const item = completedList[i];
-          if (
-            item.seq < closeSeq &&
-            !nodeLocationConflicts(item, closing) &&
-            (item.testNumber == null ||
-              item.testNumber === closing.childIndex) &&
-            (item.type === undefined || matchingTypes.has(item.type))
-          ) {
-            priorCompleteIndices.push(i);
-          }
-        }
-      }
-      let determinedType;
-      let retireCandidateIndices = [];
       if (matchingTypes.size === 1) {
-        [determinedType] = matchingTypes;
-        retireCandidateIndices = priorCompleteIndices.filter((i) => {
-          const itemType = completedList[i].type;
-          return (
-            itemType === undefined ||
-            determinedType === undefined ||
-            itemType === determinedType
-          );
-        });
-      } else if (closedByEvent && priorCompleteIndices.length > 0) {
-        const priorCompleteTypes = new Set();
-        for (const i of priorCompleteIndices) {
-          const itemType = completedList[i].type;
-          if (itemType !== undefined) priorCompleteTypes.add(itemType);
-        }
-        if (priorCompleteTypes.size === 1) {
-          [determinedType] = priorCompleteTypes;
-          retireCandidateIndices = priorCompleteIndices.filter((i) => {
-            const itemType = completedList[i].type;
-            return itemType === undefined || itemType === determinedType;
-          });
-        }
-      }
-      if (matchingTypes.size === 1 || determinedType !== undefined) {
-        const claimIdx = matchingIndices.find(
-          (i) => queue[i].type === determinedType,
-        );
-        if (claimIdx !== undefined) {
-          const claimed = queue.splice(claimIdx, 1)[0];
-          closing.enqueuedType = claimed.type;
-          if (retireCandidateIndices.length === 1) {
-            completedList.splice(retireCandidateIndices[0], 1);
-          }
-        }
+        const claimed = queue.splice(matchingIndices[0], 1)[0];
+        closing.enqueuedType = claimed.type;
       }
     }
     frames.length = fromDepth;
@@ -607,6 +579,7 @@ function nodeTestRows(events, files, cwd) {
         check(file !== undefined, "events", "unknown_file");
         const key = nodeEventKey(file, data.nesting, data.name);
         const item = {
+          file,
           type: data.details?.type,
           line: data.line,
           column: data.column,
@@ -617,51 +590,10 @@ function nodeTestRows(events, files, cwd) {
           durationMs: data.details?.duration_ms,
           seq: eventIndex,
         };
-        const sig = completedSignature(item);
-        item.sig = sig;
-        const list = completed.get(key) ?? [];
-        if (enqueuedFiles.has(file) && item.type !== undefined) {
-          const enqTypeKey = nodeEnqTypeKey(key, item.type);
-          const enqTotal = enqueuedTotal.get(enqTypeKey) ?? 0;
-          let kept = keptCompleteTotal.get(enqTypeKey) ?? 0;
-          let sigCounts = sigKeptCounts.get(enqTypeKey);
-          if (!sigCounts) {
-            sigCounts = new Map();
-            sigKeptCounts.set(enqTypeKey, sigCounts);
-          }
-          const prevSigCount = sigCounts.get(sig) ?? 0;
-          if (prevSigCount > 0 && kept >= enqTotal) {
-            continue;
-          }
-          if (prevSigCount === 0 && kept >= enqTotal && enqTotal > 0) {
-            let evictIndex = -1;
-            for (let i = list.length - 1; i >= 0; i -= 1) {
-              const candidate = list[i];
-              if (
-                candidate.type === item.type &&
-                (sigCounts.get(candidate.sig) ?? 0) > 1
-              ) {
-                evictIndex = i;
-                break;
-              }
-            }
-            if (evictIndex !== -1) {
-              const [evicted] = list.splice(evictIndex, 1);
-              sigCounts.set(evicted.sig, sigCounts.get(evicted.sig) - 1);
-              kept -= 1;
-            } else {
-              const consumedCounts = sigConsumedCounts.get(enqTypeKey);
-              const consumedDuplicate = consumedCounts
-                ? [...consumedCounts.values()].some((count) => count > 1)
-                : false;
-              check(!consumedDuplicate, "events", "unpaired_terminal_event");
-            }
-          }
-          sigCounts.set(sig, prevSigCount + 1);
-          keptCompleteTotal.set(enqTypeKey, kept + 1);
-        }
+        item.sig = completedSignature(item);
+        const list = rawCompleted.get(key) ?? [];
         list.push(item);
-        completed.set(key, list);
+        rawCompleted.set(key, list);
       }
       continue;
     }
@@ -738,7 +670,11 @@ function nodeTestRows(events, files, cwd) {
         startedChildren: 0,
         plannedChildren: undefined,
         sawChildPlan: false,
+        startSeq: eventIndex,
         closedSeq: undefined,
+        closedByEvent: false,
+        completedSeq: undefined,
+        completedType: undefined,
         hadMatchingEnqueueAtTerminal: false,
         seenChildTestNumbers: new Set(),
         enqueuedType: undefined,
@@ -779,21 +715,11 @@ function nodeTestRows(events, files, cwd) {
         testNumber >= 1 &&
         !entry?.parentScope.seenChildTestNumbers.has(testNumber) &&
         (data.nesting === 0 || testNumber === entry?.childIndex));
-    const completedList = entry ? completed.get(entry.key) : undefined;
-    const completedIndex =
-      completedList && completedList.length > 0
-        ? completedList.findIndex((item) =>
-            completeMatches(item, entry, data, terminalType, data.nesting),
-          )
-        : -1;
-    const completeConsistent =
-      !completedList || completedList.length === 0 || completedIndex !== -1;
     check(
       entry !== undefined &&
         entry.name === data.name &&
         !nodeLocationConflicts(entry, data) &&
-        validTestNumber &&
-        completeConsistent,
+        validTestNumber,
       "events",
       "unpaired_terminal_event",
     );
@@ -819,34 +745,237 @@ function nodeTestRows(events, files, cwd) {
       );
       if (enqueueMatch.matched) entry.enqueuedType = enqueueMatch.item.type;
     }
-    if (completedIndex !== -1) {
-      const [consumedComplete] = completedList.splice(completedIndex, 1);
-      if (
-        consumedComplete.type !== undefined &&
-        consumedComplete.sig !== undefined
-      ) {
-        const enqTypeKey = nodeEnqTypeKey(entry.key, consumedComplete.type);
-        let consumedCounts = sigConsumedCounts.get(enqTypeKey);
-        if (!consumedCounts) {
-          consumedCounts = new Map();
-          sigConsumedCounts.set(enqTypeKey, consumedCounts);
-        }
-        consumedCounts.set(
-          consumedComplete.sig,
-          (consumedCounts.get(consumedComplete.sig) ?? 0) + 1,
-        );
-      }
-    }
     if (hasTestNumber) entry.parentScope.seenChildTestNumbers.add(testNumber);
     entry.terminal = {
       type: terminalType,
       status,
+      seq: eventIndex,
+      line: data.line,
+      column: data.column,
+      testNumber: data.testNumber,
+      hasSkip: Object.hasOwn(data, "skip"),
+      hasTodo: Object.hasOwn(data, "todo"),
+      hasError: Boolean(data.details?.error),
+      durationMs: data.details?.duration_ms,
     };
     closeUnfinishedFrames(frames, data.nesting + 1, eventIndex);
     frames.length = data.nesting;
   }
   for (const frames of openFrames.values()) {
     closeUnfinishedFrames(frames, 0, events.length, false);
+  }
+  // Phase B: enqueue-independent pigeonhole dedup and top-down tree-causal
+  // `test:complete` matching. Each child's completion must occur strictly
+  // before every already-completed ancestor's first `test:complete` sequence
+  // number, as well as before its own terminal or event-driven close boundary.
+  const typedStartedCounts = new Map();
+  const unknownStartedCounts = new Map();
+  for (const entry of started) {
+    const knownType = entry.terminal?.type ?? entry.enqueuedType;
+    if (knownType !== undefined) {
+      const enqTypeKey = nodeEnqTypeKey(entry.key, knownType);
+      typedStartedCounts.set(
+        enqTypeKey,
+        (typedStartedCounts.get(enqTypeKey) ?? 0) + 1,
+      );
+    } else {
+      unknownStartedCounts.set(
+        entry.key,
+        (unknownStartedCounts.get(entry.key) ?? 0) + 1,
+      );
+    }
+  }
+  const completedPools = new Map();
+  for (const [key, rawItems] of rawCompleted) {
+    const untypedItems = [];
+    const byType = new Map();
+    for (const item of rawItems) {
+      if (item.type === undefined) {
+        untypedItems.push({ item, used: false });
+        continue;
+      }
+      const bucket = byType.get(item.type) ?? [];
+      bucket.push(item);
+      byType.set(item.type, bucket);
+    }
+    const typedPools = new Map();
+    for (const [type, items] of byType) {
+      const sigGroups = new Map();
+      for (const item of items) {
+        let group = sigGroups.get(item.sig);
+        if (!group) {
+          group = { items: [], nextIndex: 0 };
+          sigGroups.set(item.sig, group);
+        }
+        group.items.push(item);
+      }
+      const file = items[0].file;
+      const enqTypeKey = nodeEnqTypeKey(key, type);
+      const enqTotal = enqueuedFiles.has(file)
+        ? (enqueuedTotal.get(enqTypeKey) ?? 0)
+        : 0;
+      const startedForType = typedStartedCounts.get(enqTypeKey) ?? 0;
+      const unknownForKey = enqueuedFiles.has(file)
+        ? 0
+        : (unknownStartedCounts.get(key) ?? 0);
+      const budget = Math.max(enqTotal, startedForType + unknownForKey);
+      const slack = Math.max(0, budget - sigGroups.size);
+      typedPools.set(type, { type, sigGroups, slack });
+    }
+    completedPools.set(key, { typedPools, untypedItems });
+  }
+  const findPoolCandidates = (keyPool, upperBound, matcher) => {
+    const candidates = [];
+    for (const pool of keyPool.typedPools.values()) {
+      for (const group of pool.sigGroups.values()) {
+        if (group.nextIndex >= group.items.length) continue;
+        if (group.nextIndex >= 1 && pool.slack <= 0) continue;
+        const item = group.items[group.nextIndex];
+        if (item.seq < upperBound && matcher(item)) {
+          candidates.push({
+            item,
+            consume() {
+              if (group.nextIndex >= 1) pool.slack -= 1;
+              group.nextIndex += 1;
+            },
+          });
+        }
+      }
+    }
+    for (const slot of keyPool.untypedItems) {
+      if (!slot.used && slot.item.seq < upperBound && matcher(slot.item)) {
+        candidates.push({
+          item: slot.item,
+          consume() {
+            slot.used = true;
+          },
+        });
+      }
+    }
+    candidates.sort((a, b) => a.item.seq - b.item.seq);
+    return candidates;
+  };
+  const ancestorCompletedSeq = (entry) => {
+    let minSeq = Infinity;
+    let current = entry.parentScope;
+    while (current && current.nesting !== undefined) {
+      if (current.completedSeq !== undefined && current.completedSeq < minSeq) {
+        minSeq = current.completedSeq;
+      }
+      current = current.parentScope;
+    }
+    return minSeq;
+  };
+  const frameUpperBound = (entry) => {
+    const ownBound =
+      entry.terminal !== undefined
+        ? entry.terminal.seq
+        : entry.closedByEvent && entry.closedSeq !== undefined
+          ? entry.closedSeq
+          : Infinity;
+    return Math.min(ancestorCompletedSeq(entry), ownBound);
+  };
+  const entriesByDepth = new Map();
+  let maxNesting = -1;
+  for (const entry of started) {
+    const list = entriesByDepth.get(entry.nesting) ?? [];
+    list.push(entry);
+    entriesByDepth.set(entry.nesting, list);
+    if (entry.nesting > maxNesting) maxNesting = entry.nesting;
+  }
+  const unfinishedMatcherFor = (entry) => (item) =>
+    !nodeLocationConflicts(item, entry) &&
+    (entry.nesting === 0 ||
+      item.testNumber == null ||
+      item.testNumber === entry.childIndex) &&
+    (entry.enqueuedType === undefined ||
+      item.type === undefined ||
+      item.type === entry.enqueuedType);
+  for (let depth = 0; depth <= maxNesting; depth += 1) {
+    const depthEntries = entriesByDepth.get(depth);
+    if (!depthEntries) continue;
+    depthEntries.sort((a, b) => {
+      const boundDiff = frameUpperBound(a) - frameUpperBound(b);
+      if (boundDiff !== 0) return boundDiff;
+      const termDiff =
+        (a.terminal !== undefined ? 0 : 1) - (b.terminal !== undefined ? 0 : 1);
+      if (termDiff !== 0) return termDiff;
+      return a.startSeq - b.startSeq;
+    });
+    const deferredUnfinished = [];
+    for (const entry of depthEntries) {
+      const keyPool = completedPools.get(entry.key);
+      if (!keyPool) continue;
+      const upperBound = frameUpperBound(entry);
+      if (entry.terminal !== undefined) {
+        const candidates = findPoolCandidates(keyPool, upperBound, (item) =>
+          completeMatches(
+            item,
+            entry,
+            entry.terminal,
+            entry.terminal.type,
+            entry.nesting,
+          ),
+        );
+        check(candidates.length > 0, "events", "unpaired_terminal_event");
+        candidates[0].consume();
+        entry.completedSeq = candidates[0].item.seq;
+      } else {
+        const candidates = findPoolCandidates(
+          keyPool,
+          upperBound,
+          unfinishedMatcherFor(entry),
+        );
+        if (candidates.length === 1) {
+          candidates[0].consume();
+          entry.completedSeq = candidates[0].item.seq;
+          if (candidates[0].item.type !== undefined) {
+            entry.completedType = candidates[0].item.type;
+          }
+        } else if (candidates.length > 1) {
+          deferredUnfinished.push(entry);
+        }
+      }
+    }
+    let madeProgress = true;
+    while (madeProgress && deferredUnfinished.length > 0) {
+      madeProgress = false;
+      for (let i = deferredUnfinished.length - 1; i >= 0; i -= 1) {
+        const entry = deferredUnfinished[i];
+        const keyPool = completedPools.get(entry.key);
+        const candidates = findPoolCandidates(
+          keyPool,
+          frameUpperBound(entry),
+          unfinishedMatcherFor(entry),
+        );
+        if (candidates.length === 1) {
+          candidates[0].consume();
+          entry.completedSeq = candidates[0].item.seq;
+          if (candidates[0].item.type !== undefined) {
+            entry.completedType = candidates[0].item.type;
+          }
+          deferredUnfinished.splice(i, 1);
+          madeProgress = true;
+        }
+      }
+    }
+    for (const entry of deferredUnfinished) {
+      const keyPool = completedPools.get(entry.key);
+      const candidates = findPoolCandidates(
+        keyPool,
+        frameUpperBound(entry),
+        unfinishedMatcherFor(entry),
+      );
+      const candidateTypes = new Set();
+      for (const candidate of candidates) {
+        if (candidate.item.type !== undefined) {
+          candidateTypes.add(candidate.item.type);
+        }
+      }
+      if (candidateTypes.size === 1) {
+        [entry.completedType] = candidateTypes;
+      }
+    }
   }
   const unresolvedByKey = new Map();
   for (const entry of started) {
@@ -877,6 +1006,26 @@ function nodeTestRows(events, files, cwd) {
         );
         if (match.matched) entry.enqueuedType = match.item.type;
       }
+    }
+  }
+  // Pass 0.5: unresolved frames whose Phase B `test:complete` evidence fixed a
+  // single type claim their matching enqueue before the Pass 1 suite fallback.
+  for (const entry of started) {
+    if (
+      entry.terminal === undefined &&
+      entry.enqueuedType === undefined &&
+      entry.completedType !== undefined
+    ) {
+      const match = consumeMatchingEnqueue(
+        enqueued,
+        entry.key,
+        entry,
+        undefined,
+        entry.completedType,
+        entry.nesting === 0,
+        entry.closedSeq,
+      );
+      if (match.matched) entry.enqueuedType = match.item.type;
     }
   }
   for (const entry of started) {
