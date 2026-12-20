@@ -41,7 +41,15 @@ export function reconcileRemediation(
   caseEntries,
   missingCorrelation,
 ) {
-  const { layer, owner, fixTaskId, retestScope } = claim ?? {};
+  const supplied =
+    claim !== null && typeof claim === "object" && !Array.isArray(claim);
+  const field = (key) =>
+    supplied && Object.hasOwn(claim, key) ? claim[key] : undefined;
+  const layer = field("layer");
+  const owner = field("owner");
+  const fixTaskId = field("fixTaskId");
+  const scope = field("retestScope");
+  const retestScope = Array.isArray(scope) ? [...scope] : [];
   const gaps = [];
   if (missingCorrelation) gaps.push("missing_deidentified_correlation");
   if (!matchesOwner(caseId, layer, owner)) gaps.push("missing_owner");
@@ -51,25 +59,18 @@ export function reconcileRemediation(
     gaps.push("misrouted_fix_task");
   }
   if (
-    !Array.isArray(retestScope) ||
     !retestScope.includes(caseId) ||
     new Set(retestScope).size !== retestScope.length ||
     !retestScope.every((id) => caseEntries.has(id))
   ) {
     gaps.push("missing_retest_scope");
   }
-  if (gaps.length || claim?.caseSha256 !== caseSha256) {
+  if (gaps.length || field("caseSha256") !== caseSha256) {
     gaps.push("unverified_remediation_routing");
     return { remediation: null, gaps };
   }
   return {
-    remediation: {
-      layer,
-      owner,
-      fixTaskId,
-      caseSha256,
-      retestScope: [...retestScope],
-    },
+    remediation: { layer, owner, fixTaskId, caseSha256, retestScope },
     gaps,
   };
 }

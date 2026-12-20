@@ -357,6 +357,7 @@ function recordAttempt(attempt, path, state, diagnostic) {
   check(
     retestOf === undefined ||
       (plainObject(retestOf) &&
+        Object.hasOwn(retestOf, "fixTaskId") &&
         typeof retestOf.fixTaskId === "string" &&
         TASK_ID_PATTERN.test(retestOf.fixTaskId)),
     `${path}.retestOf`,
@@ -453,7 +454,9 @@ function recordAttempt(attempt, path, state, diagnostic) {
       record.status === "fail" || record.status === "blocked";
     const { remediation: remediationClaim, gaps } = needsRemediation
       ? reconcileRemediation(
-          remediation?.[caseId],
+          remediation && Object.hasOwn(remediation, caseId)
+            ? remediation[caseId]
+            : undefined,
           bundle.run.cases[caseIndex],
           state.caseEntries,
           missingCorrelation,
