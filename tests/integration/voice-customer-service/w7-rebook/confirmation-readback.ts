@@ -210,3 +210,221 @@ export async function readRebookConfirmations(
   strictEqual(rows.length, 1, "expected one confirmation snapshot");
   return rows[0]!;
 }
+
+export type RebookConfirmationObservation = RebookProjectionObservation & {
+  confirmationRows: RebookConfirmationRows;
+};
+
+function assertPair(keys: Keys, { cancellation, replacement }: Pair) {
+  for (const [role, step] of [
+    ["cancellation", cancellation],
+    ["replacement", replacement],
+  ] as const) {
+    const { proposal, ticket } = step;
+    strictEqual(
+      proposal.voice_session_id,
+      keys.session.sid,
+      "captured session",
+    );
+    strictEqual(proposal.task_ref, keys.taskRef, "captured task");
+    strictEqual(
+      proposal.operation_ref,
+      keys[role].operationRef,
+      "captured operation",
+    );
+    strictEqual(proposal.intent_id, keys[role].intentId, "captured intent");
+    strictEqual(ticket.lease_epoch, keys.leaseEpoch, "captured lease");
+    strictEqual(
+      proposal.proposal_ref,
+      `prop_${role === "cancellation" ? "cancel" : "new"}_${keys.attemptRef}`,
+      "captured attempt",
+    );
+  }
+  for (const field of [
+    "proposal_id",
+    "confirmation_id",
+    "readback_playback_id",
+  ] as const)
+    notStrictEqual(
+      cancellation.ticket[field],
+      replacement.ticket[field],
+      `reused ${field}`,
+    );
+  for (const field of [
+    "requestId",
+    "providerItemId",
+    "providerCallId",
+    "providerResponseId",
+  ] as const)
+    notStrictEqual(
+      cancellation.answer[field],
+      replacement.answer[field],
+      `reused ${field}`,
+    );
+
+  // #3887 orders caller speech on the same leg. A generation need not
+  // increase between readbacks and is independent of provider reconnects.
+  function onset({ answer }: Captured) {
+    const prefix = `utt_${keys.session.sid}_`;
+    const n = Number(answer.sourceUtteranceRef.slice(prefix.length));
+    ok(
+      Number.isSafeInteger(n) &&
+        n > 0 &&
+        answer.sourceUtteranceRef === prefix + n,
+      "invalid caller onset",
+    );
+    return n;
+  }
+  ok(onset(cancellation) < onset(replacement), "reused or stale answer");
+}
+
+function assertSnapshot(
+  keys: Keys,
+  pair: Pair,
+  rows: RebookConfirmationRows,
+  pending: boolean,
+) {
+  deepStrictEqual(
+    rows.sessions,
+    [
+      {
+        voice_session_id: keys.session.sid,
+        call_id: keys.session.callId,
+        lease_epoch: keys.leaseEpoch,
+        confirmation_state: pending ? "awaiting_answer" : "consumed",
+        active_confirmation_id: pending
+          ? pair.replacement.ticket.confirmation_id
+          : null,
+      },
+    ],
+    "wrong session or active confirmation",
+  );
+  strictEqual(
+    rows.proposals.length,
+    2,
+    "expected exactly two rebook proposals",
+  );
+  strictEqual(
+    rows.confirmations.length,
+    2,
+    "expected exactly two rebook confirmations",
+  );
+
+  function check(role: Role, consumed: boolean) {
+    const { ticket, proposal, answer } = pair[role];
+    const p = rows.proposals.find(
+      (row) => row.proposal_id === proposal.proposal_id,
+    );
+    deepStrictEqual(
+      p,
+      {
+        ...proposal,
+        status: consumed ? "consumed" : "awaiting_confirmation",
+      },
+      `${role} proposal binding or status`,
+    );
+    const row = rows.confirmations.find(
+      (c) => c.confirmation_id === ticket.confirmation_id,
+    );
+    ok(row, `missing ${role} confirmation`);
+    if (consumed)
+      ok(
+        row.confirmed_at && Number.isFinite(Date.parse(row.confirmed_at)),
+        `${role} confirmation timestamp`,
+      );
+    deepStrictEqual(
+      row,
+      {
+        ...ticket,
+        state: consumed ? "consumed" : "awaiting_answer",
+        decision: consumed ? "confirm" : null,
+        confirmed_at: consumed ? row.confirmed_at : null,
+        source_utterance_refs: consumed ? [answer.sourceUtteranceRef] : [],
+        answer: consumed ? answer : null,
+      },
+      `${role} confirmation binding, playback or decision`,
+    );
+    return row.confirmed_at;
+  }
+  return {
+    cancelledAt: check("cancellation", true),
+    replacedAt: check("replacement", !pending),
+  };
+}
+
+/**
+ * VOICE-W7-REBOOK-PG-20261212, w7-r03-rebook.integration.test.ts:
+ * keep both captures. Read armed via readRebookConfirmations(h.read(), pair)
+ * immediately before answering the replacement. After each call attach a
+ * fresh read to the same #4104 operation observation used by #4191 and #4197.
+ * The hosted test must still show #3817's injected command_receipt write
+ * throw, the same answer retried, and both responses' own booking_ref.
+ * A classified #3887 refusal instead commits consumption and a failure event
+ * after ROLLBACK TO SAVEPOINT. It ends this path without a retry.
+ */
+export function assertRebookConfirmationSequence(
+  keys: Keys,
+  pair: Pair,
+  armed: RebookConfirmationRows,
+  attempts: readonly RebookConfirmationObservation[],
+) {
+  const first = attempts[0];
+  ok(first, "missing confirmation outcome");
+  assertPair(keys, pair);
+  assertRebookOperationProjections(
+    keys,
+    attempts.length === 1 ? first : attempts,
+  );
+
+  if (first.expected.state === "failed") {
+    strictEqual(
+      first.expected.source,
+      "application_event",
+      "expected a classified rebook failure",
+    );
+    strictEqual(attempts.length, 1, "business refusal is terminal");
+  } else {
+    deepStrictEqual(
+      attempts.map(({ expected }) => expected.state),
+      ["drafting", "succeeded", "succeeded"],
+      "expected rollback, retry and replay",
+    );
+  }
+
+  const before = assertSnapshot(keys, pair, armed, true);
+  const seen = new Set([armed.confirmations]);
+  let consumedAt: string | null = null;
+  for (const {
+    expected,
+    confirmationRows,
+    cancellation,
+    replacement,
+  } of attempts) {
+    strictEqual(cancellation?.taskRef, keys.taskRef, "cancellation task");
+    if (replacement)
+      strictEqual(replacement.taskRef, keys.taskRef, "replacement task");
+    ok(
+      !seen.has(confirmationRows.confirmations),
+      "reused confirmation snapshot",
+    );
+    seen.add(confirmationRows.confirmations);
+    const current = assertSnapshot(
+      keys,
+      pair,
+      confirmationRows,
+      expected.state === "drafting",
+    );
+    strictEqual(
+      current.cancelledAt,
+      before.cancelledAt,
+      "cancellation changed",
+    );
+    if (consumedAt !== null)
+      strictEqual(
+        current.replacedAt,
+        consumedAt,
+        "replacement changed on replay",
+      );
+    consumedAt = current.replacedAt;
+  }
+}
