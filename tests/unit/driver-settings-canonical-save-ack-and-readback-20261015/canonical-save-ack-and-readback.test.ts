@@ -55,6 +55,9 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
         preferredAreas: [],
       });
       expect(f.service.listAll()).toEqual([]);
+      expect(
+        (await f.controller.getSettings("drv-ack-001", identity)).data,
+      ).toMatchObject({ driverId: "drv-ack-001", maxAcceptRadius: null });
       expect(f.auditWrites).not.toHaveBeenCalled();
 
       f.writes[0]!.commit();
@@ -80,12 +83,16 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
       expect(f.service.getSettings("drv-ack-001")).toEqual(
         patch.state.value?.data,
       );
-      expect(
-        f.controller.getSettings("drv-ack-001", identity, "req-read-001").data,
-      ).toEqual(patch.state.value?.data);
-      expect(f.controller.listAll(identity).data.items).toEqual([
+      const read = await f.controller.getSettings(
+        "drv-ack-001",
+        identity,
+        "req-read-001",
+      );
+      expect(read.data).toEqual(patch.state.value?.data);
+      expect((await f.controller.listAll(identity)).data.items).toEqual([
         patch.state.value?.data,
       ]);
+      expect(f.writes).toHaveLength(1);
       expect(f.auditWrites).toHaveBeenCalledTimes(1);
       expect(f.audit.listAuditLogs()[0]).toMatchObject({
         actorId: "drv-ack-001",
@@ -477,6 +484,9 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
       expect(reconstructed.service.getSettings(driverId)).toEqual(
         finalSettings,
       );
+      expect(
+        (await reconstructed.controller.listAll(identity)).data.items,
+      ).toEqual([finalSettings]);
     });
   });
 
@@ -524,9 +534,12 @@ describe("DRIVER-SETTINGS-CANONICAL-SAVE-ACK-AND-READBACK-20261015 (C060-F1)", (
       // Cross-driver denial on GET and PATCH
       const drv1Identity = buildDriverIdentity("e2e-driver-drv-nodb-001");
       expect(
-        controller.getSettings("drv-nodb-001", drv1Identity).data.language,
+        (await controller.getSettings("drv-nodb-001", drv1Identity)).data
+          .language,
       ).toBe("en");
-      expect(controller.listAll(drv1Identity).data.items).toHaveLength(1);
+      expect((await controller.listAll(drv1Identity)).data.items).toHaveLength(
+        1,
+      );
 
       expect(() =>
         controller.getSettings("drv-other", drv1Identity),

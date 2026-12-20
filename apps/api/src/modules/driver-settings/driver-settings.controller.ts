@@ -8,7 +8,10 @@ import {
   Patch,
 } from "@nestjs/common";
 
-import type { UpdateDriverSettingsCommand } from "@drts/contracts";
+import type {
+  DriverSettings,
+  UpdateDriverSettingsCommand,
+} from "@drts/contracts";
 
 import {
   ApiRequestError,
@@ -37,10 +40,10 @@ export class DriverSettingsController {
   ) {
     if (identity?.realm === "driver") {
       const driverId = normalizeDriverId(identity.actorId);
-      const items = driverId
-        ? [this.driverSettingsService.getSettings(driverId)]
-        : [];
-      return toApiSuccessEnvelope({ items }, requestId);
+      if (!driverId) return toApiSuccessEnvelope({ items: [] }, requestId);
+      return this.readDriverSettings(driverId, (settings) =>
+        toApiSuccessEnvelope({ items: [settings] }, requestId),
+      );
     }
     return toApiSuccessEnvelope(
       { items: this.driverSettingsService.listAll() },
@@ -58,7 +61,6 @@ export class DriverSettingsController {
   ) {
     if (
       identity?.realm === "driver" &&
-      identity.actorId &&
       !isDriverIdentityMatching(identity.actorId, driverId)
     ) {
       throw new ApiRequestError(
@@ -68,10 +70,19 @@ export class DriverSettingsController {
         { driverId },
       );
     }
-    return toApiSuccessEnvelope(
-      this.driverSettingsService.getSettings(driverId),
-      requestId,
+    return this.readDriverSettings(driverId, (settings) =>
+      toApiSuccessEnvelope(settings, requestId),
     );
+  }
+
+  private readDriverSettings<T>(
+    driverId: string,
+    project: (settings: DriverSettings) => T,
+  ) {
+    const settings = this.driverSettingsService.readForDriver(driverId);
+    return settings instanceof Promise
+      ? settings.then(project)
+      : project(settings);
   }
 
   @Patch(":driverId")
@@ -85,7 +96,6 @@ export class DriverSettingsController {
   ) {
     if (
       identity?.realm === "driver" &&
-      identity.actorId &&
       !isDriverIdentityMatching(identity.actorId, driverId)
     ) {
       throw new ApiRequestError(
@@ -93,6 +103,16 @@ export class DriverSettingsController {
         "DRIVER_SETTINGS_NOT_FOUND",
         "Driver settings not found.",
         { driverId },
+      );
+    }
+    if (
+      command.autoAcceptByPlatform?.owned === true &&
+      identity?.realm !== "driver"
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "DRIVER_CONSENT_REQUIRED",
+        "Only the driver can opt in.",
       );
     }
     return this.driverSettingsService

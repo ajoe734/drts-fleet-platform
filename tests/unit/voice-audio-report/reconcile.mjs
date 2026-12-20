@@ -8,7 +8,12 @@ import {
 import { validateBundle } from "../../e2e/voice-audio/evidence/validate.mjs";
 import { verifyBundleArtifacts } from "../../e2e/voice-audio/evidence/store.mjs";
 import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
-import { buildRetestIndex, remediationFulfilled } from "./retest-history.mjs";
+import { projectAttemptCorrelation } from "./attempt-correlation.mjs";
+import { projectRunCost } from "./cost-review.mjs";
+import { projectFailureTrace } from "./failure-trace.mjs";
+import { reconcileRemediation } from "./remediation-routing.mjs";
+import { buildRetestIndex, matchRetestEvidence } from "./retest-history.mjs";
+import { projectSemanticReview } from "./semantic-review.mjs";
 
 // Harness-facing outcomes are strictly derived from the canonical `status`
 // (pass/fail/blocked/not_run) plus, for `fail`, the canonical
@@ -60,14 +65,17 @@ const FORMAL_STATUS_BY_UNDERLYING = Object.freeze({
 const D2_FORMAL_LEVEL = "D2_formal_composition_live_provider";
 
 const TASK_ID_PATTERN = /^[A-Z][A-Z0-9]*(-[A-Z0-9]+)+$/u;
-const OWNER_PATTERN = /^VCS-[A-Z]+-001$/u;
 
 function plainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function deriveHarnessOutcome(record) {
-  switch (record.status) {
+  return harnessOutcomeFor(record.status, record.failure?.firstFailedStage);
+}
+
+function harnessOutcomeFor(status, stage) {
+  switch (status) {
     case "pass":
       return "success";
     case "not_run":
@@ -75,7 +83,6 @@ export function deriveHarnessOutcome(record) {
     case "blocked":
       return "blocked";
     case "fail": {
-      const stage = record.failure?.firstFailedStage;
       if (stage === "SIP_SIGNALING") return "no_answer";
       if (stage === "RTP_INGRESS" || stage === "OUTPUT_AUDIO") {
         return "no_audio";
@@ -109,63 +116,6 @@ function caseRequiresD2Report(caseEntry) {
   return caseEntry.required_evidence_levels.includes(D2_FORMAL_LEVEL);
 }
 
-function correlationGaps(record) {
-  if (!record.execution) return [];
-  const { correlation } = record.execution;
-  const missing = [];
-  if (!correlation?.callIdHash) missing.push("call_id");
-  if (!correlation?.channelIdHash) missing.push("channel_id");
-  if (!correlation?.workerSessionIdHash) missing.push("worker_session_id");
-  return missing;
-}
-
-// Remediation claims are only accepted when they are actually scoped to the
-// failing case (not an arbitrary non-empty array), reference a known case in
-// this milestone's denominator, and name the exact same owner as the case's
-// own accountable `full_acceptance_owner` from the (cross-checked, see
-// `validateCaseMapDenominator`) case map entry -- not merely a string that
-// happens to match the canonical `VCS-<TEAM>-001` identity shape. A
-// syntactically valid but wrong owner is still a false remediation claim.
-// This still does not make the claim verified fix evidence;
-// `withRetestVerification`/`remediationFulfilled` are what actually
-// clear a fail/blocked attempt's gaps, once every case named in the claim's
-// own `retestScope` has a later, explicitly `retestOf`-tagged attempt under
-// a genuinely new candidate SHA and the same profile that actually passes
-// (and, for a case that owes this report a D2 run, also carries verified
-// artifact bytes).
-function remediationGaps(remediation, caseId, state) {
-  if (!plainObject(remediation)) {
-    return ["missing_owner", "missing_fix_task", "missing_retest_scope"];
-  }
-  const gaps = [];
-  const caseEntry = state.caseEntries.get(caseId);
-  if (
-    typeof remediation.owner !== "string" ||
-    !OWNER_PATTERN.test(remediation.owner) ||
-    remediation.owner !== caseEntry?.full_acceptance_owner
-  ) {
-    gaps.push("missing_owner");
-  }
-  if (
-    typeof remediation.fixTaskId !== "string" ||
-    !TASK_ID_PATTERN.test(remediation.fixTaskId)
-  ) {
-    gaps.push("missing_fix_task");
-  }
-  const { retestScope } = remediation;
-  if (
-    !Array.isArray(retestScope) ||
-    retestScope.length === 0 ||
-    !retestScope.every(
-      (id) => typeof id === "string" && state.caseEntries.has(id),
-    ) ||
-    !retestScope.includes(caseId)
-  ) {
-    gaps.push("missing_retest_scope");
-  }
-  return gaps;
-}
-
 function pendingApprovals(caseEntry) {
   return {
     d1: [...(caseEntry.unverified_approvals?.d1 ?? [])],
@@ -177,6 +127,14 @@ function pendingApprovals(caseEntry) {
 
 function scopeIdentity(candidateSha, profile, scopeSha256) {
   return `${candidateSha}\u0000${profile}\u0000${scopeSha256}`;
+}
+
+function compareAttemptedAt(a, b) {
+  return a.attemptedAt < b.attemptedAt
+    ? -1
+    : a.attemptedAt > b.attemptedAt
+      ? 1
+      : 0;
 }
 
 // A caller's `artifactVerification` claim must be distinguishable from a
@@ -367,7 +325,7 @@ function validateCaseMapDenominator(caseMap, requireCanonicalFixture) {
   );
 }
 
-function recordAttempt(attempt, path, state) {
+function recordAttempt(attempt, path, state, diagnostic) {
   check(plainObject(attempt), path, "invalid_attempt_shape");
   const {
     candidateSha,
@@ -375,10 +333,14 @@ function recordAttempt(attempt, path, state) {
     attemptedAt,
     bundle,
     pins,
-    remediation,
     artifactVerification,
-    retestOf,
   } = attempt;
+  const remediation = Object.hasOwn(attempt, "remediation")
+    ? attempt.remediation
+    : undefined;
+  const retestOf = Object.hasOwn(attempt, "retestOf")
+    ? attempt.retestOf
+    : undefined;
   commitSha(candidateSha, `${path}.candidateSha`);
   check(
     typeof profile === "string" && profile.length > 0,
@@ -392,13 +354,14 @@ function recordAttempt(attempt, path, state) {
     "invalid_remediation",
   );
   // `retestOf` names the specific fix task a later attempt is retesting, so
-  // that `remediationFulfilled` never has to *infer* a relationship
+  // that `matchRetestEvidence` never has to *infer* a relationship
   // between an unrelated later pass and an earlier failure's remediation
   // claim just because they happen to share a case and profile -- it is
   // only ever read from this explicit tag.
   check(
     retestOf === undefined ||
       (plainObject(retestOf) &&
+        Object.hasOwn(retestOf, "fixTaskId") &&
         typeof retestOf.fixTaskId === "string" &&
         TASK_ID_PATTERN.test(retestOf.fixTaskId)),
     `${path}.retestOf`,
@@ -454,12 +417,18 @@ function recordAttempt(attempt, path, state) {
     `${path}.profile`,
     "profile_misbound",
   );
+  // Earlier rejections may contain arbitrary input in either identity field.
+  // Expose only values bound to a validated bundle, even in diagnostics.
+  diagnostic.candidateSha = candidateSha;
+  diagnostic.profile = profile;
   check(
     !state.seenRunIds.has(bundle.run.runIdHash),
     `${path}.bundle.run.runIdHash`,
     "duplicate_run",
   );
 
+  const { scopeSha256 } = summary;
+  const scopeKey = scopeIdentity(candidateSha, profile, scopeSha256);
   const pendingEntries = [];
   for (const [caseIndex, planCase] of bundle.plan.cases.entries()) {
     const { caseId } = planCase;
@@ -467,8 +436,7 @@ function recordAttempt(attempt, path, state) {
     const caseEntry = state.caseEntries.get(caseId);
     check(Boolean(caseEntry), casePath, "case_outside_milestone_denominator");
 
-    const scopeSha256 = pins.scopeSha256;
-    const attemptKey = `${candidateSha}\u0000${profile}\u0000${scopeSha256}\u0000${caseId}`;
+    const attemptKey = `${scopeKey}\u0000${caseId}`;
     const previousAt = state.latestAttemptAt.get(attemptKey);
     check(
       previousAt === undefined || attemptedAt > previousAt,
@@ -477,34 +445,27 @@ function recordAttempt(attempt, path, state) {
     );
 
     const record = bundle.cases[caseIndex];
-    const harnessOutcome = deriveHarnessOutcome(record);
+    const { runIdHash, correlation, missingCorrelation } =
+      projectAttemptCorrelation(record);
+    const failureTrace = projectFailureTrace(record);
+    const harnessOutcome = harnessOutcomeFor(
+      record.status,
+      failureTrace.firstFailedStage,
+    );
     const requiresD2Report = caseRequiresD2Report(caseEntry);
     const formalStatus = deriveFormalStatus(record, requiresD2Report);
-    const gaps = [];
-    // A later pass can only ever be a credible *retest of a remediation*
-    // (see `withRetestVerification` below) when this failure itself carried
-    // a verifiable remediation claim at the time it was recorded. A failure
-    // that never named a real owner/fix task/retest scope has nothing for
-    // any later attempt to be a retest *of*; `hasValidRemediation` records
-    // that fact once, here, so it cannot be bypassed by an unrelated later
-    // pass that merely happens to share the case and profile.
-    let hasValidRemediation = null;
-    let remediationClaim = null;
-    if (record.status === "fail" || record.status === "blocked") {
-      if (correlationGaps(record).length > 0) {
-        gaps.push("missing_deidentified_correlation");
-      }
-      const caseRemediation = remediation?.[caseId];
-      const remediationIssues = remediationGaps(caseRemediation, caseId, state);
-      gaps.push(...remediationIssues);
-      hasValidRemediation = remediationIssues.length === 0;
-      if (hasValidRemediation) {
-        remediationClaim = {
-          fixTaskId: caseRemediation.fixTaskId,
-          retestScope: [...caseRemediation.retestScope],
-        };
-      }
-    }
+    const needsRemediation =
+      record.status === "fail" || record.status === "blocked";
+    const { remediation: remediationClaim, gaps } = needsRemediation
+      ? reconcileRemediation(
+          remediation && Object.hasOwn(remediation, caseId)
+            ? remediation[caseId]
+            : undefined,
+          bundle.run.cases[caseIndex],
+          state.caseEntries,
+          missingCorrelation,
+        )
+      : { remediation: null, gaps: [] };
 
     pendingEntries.push({
       attemptKey,
@@ -513,20 +474,27 @@ function recordAttempt(attempt, path, state) {
         candidateSha,
         profile,
         scopeSha256,
+        runIdHash,
+        correlation,
         attemptedAt,
         underlyingStatus: record.status,
         formalStatus,
         harnessOutcome,
-        firstFailedStage: record.failure?.firstFailedStage ?? null,
-        lastSuccessfulStage: record.failure?.lastSuccessfulStage ?? null,
+        ...failureTrace,
         blockerReason: record.blocker?.reason ?? null,
         blockerStage: record.blocker?.stage ?? null,
         evidenceLabel: record.evidenceLabel ?? null,
+        semanticReview: projectSemanticReview(
+          record,
+          planCase.minIndependentRaters,
+        ),
         artifactsVerified,
-        hasValidRemediation,
+        hasValidRemediation: needsRemediation
+          ? remediationClaim !== null
+          : null,
         remediation: remediationClaim,
         retestOfFixTaskId,
-        gaps: [...new Set(gaps)],
+        gaps,
         bundleSummary: {
           evidenceClass: summary.evidenceClass,
           structuralLivePasses: summary.structuralLivePasses,
@@ -539,8 +507,11 @@ function recordAttempt(attempt, path, state) {
 
   // Commit only after the whole attempt has validated and every case in it
   // is known to the milestone denominator; a rejected attempt leaves no
-  // partial trace in case histories.
+  // partial trace in case histories or costs. The charge belongs to the run.
   state.seenRunIds.add(bundle.run.runIdHash);
+  const costs = state.runCostsByScope.get(scopeKey) ?? [];
+  costs.push(projectRunCost(summary, bundle.run, attemptedAt));
+  state.runCostsByScope.set(scopeKey, costs);
   for (const { attemptKey, caseId, entry } of pendingEntries) {
     state.latestAttemptAt.set(attemptKey, attemptedAt);
     state.caseHistories.get(caseId).push(entry);
@@ -552,10 +523,13 @@ function withRetestVerification(history, retestGroups) {
     if (entry.formalStatus !== "failed" && entry.formalStatus !== "blocked") {
       return entry;
     }
-    if (remediationFulfilled(entry, retestGroups)) return entry;
+    const retestEvidence = matchRetestEvidence(entry, retestGroups);
     return {
       ...entry,
-      gaps: [...new Set([...entry.gaps, "pending_remediation_verification"])],
+      retestEvidence,
+      gaps: retestEvidence.length
+        ? entry.gaps
+        : [...entry.gaps, "pending_remediation_verification"],
     };
   });
 }
@@ -594,13 +568,17 @@ function byScope(caseEntry, history, requiresD2Report) {
   return order.map((key) => {
     const group = groups.get(key);
     const last = group.attempts.at(-1);
-    const needsRetest = last.formalStatus !== "passed";
-    const gaps = new Set(needsRetest ? last.gaps : []);
+    // The latest outcome and the outstanding repairs answer different
+    // questions. A same-version retry cannot retire an earlier failure.
+    const gaps = new Set(group.attempts.flatMap((entry) => entry.gaps));
+    const needsRetest =
+      last.formalStatus !== "passed" ||
+      gaps.has("pending_remediation_verification");
     // A technically-passing run against a case that owes this report a D2
     // run still has to say what stands between it and full acceptance: a
     // non-live evidence class, unverified artifact bytes, and any tier
     // (D1/D2/D3/D4) whose approvals are still pending. This is independent
-    // of `needsRetest`/`last.gaps`, which only cover fail/blocked remediation.
+    // of the individual attempts' remediation gaps.
     if (requiresD2Report && last.underlyingStatus === "pass") {
       if (last.evidenceLabel !== LIVE) {
         gaps.add("media_only_pass_is_not_live_acceptance");
@@ -614,7 +592,7 @@ function byScope(caseEntry, history, requiresD2Report) {
     }
     const isFullyAcceptedPass =
       requiresD2Report &&
-      last.formalStatus === "passed" &&
+      !needsRetest &&
       last.artifactsVerified === true &&
       pendingApprovalLevels.length === 0;
     return {
@@ -649,7 +627,7 @@ function caseFormalStatus(requiresD2Report, scopes) {
 // and a case outside the D2 obligation always reads `not_applicable`. This is
 // the "執行及未執行分母" (executed/not-executed denominator) the execution
 // plan's REPORT milestone requires per candidate SHA/profile/attempt.
-function scopeReports(cases) {
+function scopeReports(cases, runCostsByScope) {
   const keys = new Map();
   for (const caseResult of cases) {
     for (const scope of caseResult.byScope) {
@@ -708,6 +686,7 @@ function scopeReports(cases) {
     for (const entry of perCase) counts[entry.formalStatus] += 1;
     return {
       ...identity,
+      runCosts: runCostsByScope.get(key).sort(compareAttemptedAt),
       denominator: perCase.length,
       counts,
       cases: perCase,
@@ -722,7 +701,31 @@ function scopeReports(cases) {
  * result, including cases with zero attempts. Attempts must arrive in
  * increasing time order within each case and candidate SHA/profile/scope.
  * Across scopes, accepted attempts are reported chronologically and grouped
- * by their exact scope. The function performs no I/O beyond reading the
+ * by their exact scope. Each entry in attempts and byScope[].attempts carries
+ * its validated runIdHash. Its correlation is null without execution, or
+ * contains attemptIdHash and only the call, channel and worker session hashes
+ * supplied for that execution. firstFailedTraceSha256 and
+ * lastSuccessfulTraceSha256 identify the first failure and its preceding
+ * success. Each digest is null when its stage is absent.
+ * cases[].owner always names the canonical full_acceptance_owner.
+ * Only an attempt's own remediation and retestOf fields link a fix to a run.
+ * On fail/blocked, attempt.remediation[caseId] supplies layer, owner,
+ * fixTaskId, caseSha256 and retestScope. Only a consistent diagnosis
+ * bound to this run's case is projected as the entry's remediation.
+ * Missing or contradictory evidence leaves it null and the fix pending.
+ * Failed and blocked attempts carry retestEvidence, one group per complete
+ * retest of the claimed fix on a new candidate with the same profile and
+ * one pinned scope. Each case points to its latest qualifying runIdHash
+ * and attemptedAt. An empty list leaves verification pending.
+ * semanticReview retains the plan minimum and
+ * source verdicts, even on failures. No reviews means zero raters and an
+ * empty list. Only artifactsVerified reports byte verification.
+ * scopeReports[].runCosts lists each accepted run once in time order.
+ * Join attempts by runIdHash. billedUsdMicros covers reported usage only,
+ * so read it with casesWithUnverifiedUsage and budgetVerified.
+ * Rejections before scope binding have null candidateSha and profile.
+ *
+ * The function performs no I/O beyond reading the
  * canonical case-map fixture (via `loadCaseMap()`, for denominator
  * cross-checking), and performs no scheduling, self assignment or self
  * approval.
@@ -765,6 +768,7 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
     caseEntries: new Map(caseMap.cases.map((entry) => [entry.case_id, entry])),
     caseHistories: new Map(caseMap.cases.map((entry) => [entry.case_id, []])),
     seenRunIds: new Set(),
+    runCostsByScope: new Map(),
     latestAttemptAt: new Map(),
   };
   check(
@@ -776,20 +780,12 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
   const rejected = [];
   attempts.forEach((attempt, index) => {
     const path = `attempts[${index}]`;
+    const diagnostic = { index, candidateSha: null, profile: null };
     try {
-      recordAttempt(attempt, path, state);
+      recordAttempt(attempt, path, state, diagnostic);
     } catch (error) {
       if (!(error instanceof EvidenceError)) throw error;
-      rejected.push({
-        index,
-        candidateSha:
-          typeof attempt?.candidateSha === "string"
-            ? attempt.candidateSha
-            : null,
-        profile: typeof attempt?.profile === "string" ? attempt.profile : null,
-        path: error.path,
-        code: error.code,
-      });
+      rejected.push({ ...diagnostic, path: error.path, code: error.code });
     }
   });
 
@@ -799,13 +795,7 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
   const cases = [...state.caseEntries.entries()].map(([caseId, caseEntry]) => {
     const requiresD2Report = caseRequiresD2Report(caseEntry);
     const history = withRetestVerification(
-      [...state.caseHistories.get(caseId)].sort((a, b) =>
-        a.attemptedAt < b.attemptedAt
-          ? -1
-          : a.attemptedAt > b.attemptedAt
-            ? 1
-            : 0,
-      ),
+      [...state.caseHistories.get(caseId)].sort(compareAttemptedAt),
       retestGroups,
     );
     const scopes = byScope(caseEntry, history, requiresD2Report);
@@ -829,7 +819,7 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
     denominator: cases.length,
     counts,
     cases,
-    scopeReports: scopeReports(cases),
+    scopeReports: scopeReports(cases, state.runCostsByScope),
     rejected,
   };
 }

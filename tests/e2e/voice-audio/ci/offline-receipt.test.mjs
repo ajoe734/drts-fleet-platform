@@ -28,7 +28,10 @@ const cwd = "/checkout";
 const candidateSha = "a".repeat(40);
 const otherSha = "b".repeat(40);
 const versions = { node: "v22.23.2", vitest: "4.1.4", python: "3.12.3" };
-const pythonIds = ["pkg.sample.Call.test_a", "pkg.sample.Call.test_b"];
+const pythonIds = [
+  "pkg.sample.Call.test_end.",
+  "pkg.sample.Call.test_rate 1..5",
+];
 
 // Only the native runner boundaries are fixtures. Collection has its own
 // objects and never sees execution status or the resulting serialized report.
@@ -110,7 +113,10 @@ function execute() {
         file: pythonFile,
         testIds: pythonIds,
         outcome: {
-          successes: ["pkg.sample.Call.test_a", "pkg.sample.Call.test_b"],
+          successes: [
+            "pkg.sample.Call.test_end.",
+            "pkg.sample.Call.test_rate 1..5",
+          ],
         },
         processOutcome: "completed",
       },
@@ -163,12 +169,10 @@ test("accepts the three mapped runners and preserves native identities and missi
     result.observed.tests.slice(1, 3).map((row) => row.testId),
     ["1092417162_0_0", "1092417162_0_1"],
   );
-  assert.deepEqual(result.observed.tests.at(-1).namePath, [
-    "pkg",
-    "sample",
-    "Call",
-    "test_b",
-  ]);
+  assert.deepEqual(
+    result.observed.tests.slice(3).map((row) => row.namePath),
+    [["pkg.sample.Call.test_end."], ["pkg.sample.Call.test_rate 1..5"]],
+  );
 });
 
 test("a green report alone cannot attest checkout or the original bytes", () => {
@@ -344,7 +348,7 @@ test("separates missing, skipped, failed and passed cases without shrinking the 
   assert.equal(result.skipped, 1);
   assert.equal(result.notFound, 1);
   assert.deepEqual(result.missing.tests, [
-    { file: pythonFile, namePath: ["pkg", "sample", "Call", "test_b"] },
+    { file: pythonFile, namePath: ["pkg.sample.Call.test_rate 1..5"] },
   ]);
   assert.deepEqual(result.missing.modules, ["SCENARIO"]);
   assert.equal(
@@ -418,9 +422,9 @@ test("a different canonical report with the same passing cases cannot replace th
   );
 });
 
-test("Python cannot fill in a missing Node file with matching title segments", () => {
-  // A Node suite Sample > test_a and a Python id Sample.test_a have the
-  // same namePath after conversion. Reject this before losing the origin.
+test("Python cannot fill in a missing Node file with a matching title", () => {
+  // A flat Node title "Sample.test_a" and the same Python ID both yield
+  // ["Sample.test_a"]. Reject the wrong runner before losing the origin.
   assert.throws(
     () =>
       capture(({ python }) => {

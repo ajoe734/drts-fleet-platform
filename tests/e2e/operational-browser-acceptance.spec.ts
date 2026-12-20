@@ -15,7 +15,6 @@ import {
 import { createOperationalEvidenceJournal } from "./operational-evidence-journal";
 import {
   assertSafeOperationalDriverContactFixture,
-  createOperationalTemplateVariables,
   isOperationalDriverCreateSetup,
   runSetup,
   prepareOperationalReferralHandoff,
@@ -1027,9 +1026,9 @@ for (const journey of manifest.journeys) {
     page,
   }) => {
     const origin = requiredOrigin(journey.baseUrlEnv);
-    const variables: TemplateVariables = createOperationalTemplateVariables(
-      `${journey.id}-${Date.now().toString(36)}`,
-    );
+    const variables: TemplateVariables = {
+      runId: `${journey.id}-${Date.now().toString(36)}`,
+    };
     installEnvironmentVariables(journey, variables);
     const io = await installOperationalBrowserHeaders(page, journey.baseUrlEnv);
     io?.recordPhases(record);
@@ -1381,9 +1380,9 @@ for (const journey of manifest.journeys) {
 test("c125-document-storage-scan-readback-role-matrix executes its declared document contract", async ({
   request,
 }) => {
-  const variables: TemplateVariables = createOperationalTemplateVariables(
-    `${manifest.documentAcceptance.id}-${Date.now().toString(36)}`,
-  );
+  const variables: TemplateVariables = {
+    runId: `${manifest.documentAcceptance.id}-${Date.now().toString(36)}`,
+  };
   await runOperationalDocumentAcceptance(
     { request, record },
     manifest.documentAcceptance,
@@ -1396,9 +1395,9 @@ for (const journey of manifest.journeys) {
     page,
   }) => {
     const origin = requiredOrigin(journey.baseUrlEnv);
-    const variables: TemplateVariables = createOperationalTemplateVariables(
-      `${journey.id}-route-${Date.now().toString(36)}`,
-    );
+    const variables: TemplateVariables = {
+      runId: `${journey.id}-route-${Date.now().toString(36)}`,
+    };
     installEnvironmentVariables(journey, variables);
     const io = await installOperationalBrowserHeaders(page, journey.baseUrlEnv);
     io?.recordPhases(record);

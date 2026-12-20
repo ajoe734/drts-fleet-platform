@@ -9,7 +9,10 @@ import type {
 export interface SettingsFormValues {
   language: string;
   notificationsEnabled: boolean;
+  /** Legacy readback. Never used to authorize a platform. */
   autoAcceptEnabled: boolean;
+  ownedAutoAcceptAllowed: boolean;
+  ownedAutoAccept: boolean;
   maxAcceptRadius: string;
 }
 
@@ -37,6 +40,8 @@ export const DEFAULT_SETTINGS_VALUES: SettingsFormValues = {
   language: "zh-TW",
   notificationsEnabled: true,
   autoAcceptEnabled: false,
+  ownedAutoAcceptAllowed: false,
+  ownedAutoAccept: false,
   maxAcceptRadius: "",
 };
 
@@ -57,6 +62,8 @@ export function settingsValuesFromRecord(
     language: record.language ?? "zh-TW",
     notificationsEnabled: record.notificationsEnabled ?? true,
     autoAcceptEnabled: record.autoAcceptEnabled ?? false,
+    ownedAutoAcceptAllowed: record.autoAcceptAllowed?.owned === true,
+    ownedAutoAccept: record.autoAcceptByPlatform?.owned === true,
     maxAcceptRadius:
       record.maxAcceptRadius != null ? String(record.maxAcceptRadius) : "",
   };
@@ -83,7 +90,7 @@ export function settingsValuesEqual(
   return (
     a.language.trim() === b.language.trim() &&
     a.notificationsEnabled === b.notificationsEnabled &&
-    a.autoAcceptEnabled === b.autoAcceptEnabled &&
+    a.ownedAutoAccept === b.ownedAutoAccept &&
     a.maxAcceptRadius.trim() === b.maxAcceptRadius.trim()
   );
 }
@@ -188,8 +195,13 @@ export function buildSettingsCommand(
   return {
     ...(includeLanguage ? { language: nextLanguage } : {}),
     notificationsEnabled: values.notificationsEnabled,
-    autoAcceptEnabled: values.autoAcceptEnabled,
-    maxAcceptRadius: radius ? Number(radius) : null,
+    ...(initial?.ownedAutoAcceptAllowed &&
+      initial.ownedAutoAccept !== values.ownedAutoAccept && {
+        autoAcceptByPlatform: { owned: values.ownedAutoAccept },
+      }),
+    ...(initial?.maxAcceptRadius.trim() !== radius && {
+      maxAcceptRadius: radius ? Number(radius) : null,
+    }),
   };
 }
 

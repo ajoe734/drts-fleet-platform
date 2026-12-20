@@ -13,6 +13,7 @@ import {
   createFaultExecutionLedger,
   executeFault,
 } from "./fault-execution.mjs";
+import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
@@ -122,7 +123,7 @@ for (const [label, change] of [
   ["original", {}],
 ]) {
   test("C06 accepted source " + label, async () => {
-    const ledger = createFaultExecutionLedger();
+    const ledger = createFaultExecutionLedger(createOfflineFaultStore());
     let calls = 0;
     const event = { ...accepted, ...change };
     const dispatch = () => {
@@ -298,6 +299,10 @@ test("seed fixes media positions and same-time priority across all nine faults",
   ].map((type, index) => ({
     ...accepted,
     type,
+    ...(type === "rtp_frame" && {
+      direction: "caller",
+      channelIdHash: "4".repeat(64),
+    }),
     atMs: 10 + index,
     eventId: String(index),
   }));
@@ -684,7 +689,17 @@ test("all seven resource counts must be observed zero after recovery and before 
 
 function activeCall(kind, on, fault, recovery, eventChanges) {
   const event = { ...accepted, type: on, ...eventChanges };
-  const [trigger] = scheduleFaults({ ...plan, faults: [kind] }, [event], 72);
+  const [trigger] = scheduleFaults(
+    {
+      ...plan,
+      faults: [kind],
+      // Reorder's final packet (1004) has nominal RTP time 80, even when
+      // received early at 60; recovery cannot be asserted at 69 from it.
+      ...(kind === "rtp_reorder" ? { recoveryTimeoutMs: 70 } : {}),
+    },
+    [event],
+    72,
+  );
   const data = observations();
   delete data.closed;
   delete data.replay;
@@ -701,7 +716,66 @@ function activeCall(kind, on, fault, recovery, eventChanges) {
   return {
     trigger,
     data,
-    check: () => assessRecovery(trigger, data, 72, readback),
+    check: (nowMs = 72) => assessRecovery(trigger, data, nowMs, readback),
+  };
+}
+
+function rtpCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
+  const mk = (direction, ssrc, byteBase, seqOffset, arrivalMs) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: 1000 + seqOffset,
+    timestamp: 500000 + seqOffset * 160,
+    arrivalMs,
+    payload: new Uint8Array(160).fill(byteBase + seqOffset),
+  });
+  const callee = [0, 20, 40, 60].map((ms, idx) =>
+    mk("callee", 2222, 0xa0, idx, ms),
+  );
+  let caller;
+  if (kind === "rtp_loss") {
+    caller = [
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("caller", 1111, 0x20, 3, 60),
+    ];
+  } else if (kind === "rtp_jitter") {
+    caller = [
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("caller", 1111, 0x20, 2, 48),
+      mk("caller", 1111, 0x20, 3, 60),
+    ];
+  } else if (kind === "rtp_reorder") {
+    caller = [
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("caller", 1111, 0x20, 3, 40),
+      mk("caller", 1111, 0x20, 2, 50),
+      mk("caller", 1111, 0x20, 4, 60),
+    ];
+  } else {
+    caller = [0, 20, 40, 60].map((ms, idx) =>
+      mk("caller", 1111, 0x20, idx, ms),
+    );
+  }
+  const packets = [...caller, ...callee].sort(
+    (a, b) =>
+      a.arrivalMs - b.arrivalMs ||
+      (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+  );
+  return {
+    callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    generation: scope.generation,
+    channelIdHash,
+    packets,
   };
 }
 
@@ -712,13 +786,6 @@ for (const [kind, on, fault] of [
     { type: "barge_in", assistantPlaying: true, outputCleared: true },
   ],
   ["echo", "assistant_audio_started", { type: "echo_observed" }],
-  ["rtp_loss", "rtp_frame", { type: "packet_loss", lostPacketCount: 3 }],
-  ["rtp_jitter", "rtp_frame", { type: "packet_jitter", jitterMs: 1.25 }],
-  [
-    "rtp_reorder",
-    "rtp_frame",
-    { type: "packet_reorder", reorderedPacketCount: 2 },
-  ],
 ]) {
   test(
     kind +
@@ -741,6 +808,64 @@ for (const [kind, on, fault] of [
         assert.equal(check().firstFailedStage, "fault");
         data.fault[key] = fault[key];
       }
+    },
+  );
+}
+
+for (const [kind, selfReported] of [
+  ["rtp_loss", { type: "packet_loss", lostPacketCount: 1 }],
+  ["rtp_jitter", { type: "packet_jitter", jitterMs: 0.96875 }],
+  ["rtp_reorder", { type: "packet_reorder", reorderedPacketCount: 1 }],
+]) {
+  test(
+    kind +
+      " requires measured bidirectional RTP evidence and rejects self-reported or wrong-direction substitutes",
+    () => {
+      const { data, check } = activeCall(
+        kind,
+        "rtp_frame",
+        { ...selfReported, direction: "caller" },
+        {
+          type: "audio_resumed",
+          direction: "caller",
+          echoAssessment: "checked_non_echo",
+        },
+        { direction: "caller", channelIdHash: "4".repeat(64) },
+      );
+      data.mediaCapture = rtpCaptureForPolicy(kind);
+      if (kind === "rtp_reorder") {
+        data.recovery.atMs = 80;
+        data.cleanup.atMs = 85;
+      }
+      const checkAtCaptureCutoff = () =>
+        check(kind === "rtp_reorder" ? 89 : 72);
+      assert.equal(checkAtCaptureCutoff().ok, true);
+
+      data.recovery.echoAssessment = "echo";
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "recovery");
+      data.recovery.echoAssessment = "checked_non_echo";
+
+      const originalCapture = data.mediaCapture;
+      // Missing capture with hand-filled positive counters must fail at fault
+      delete data.mediaCapture;
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "fault");
+      // Clean capture with hand-filled positive counters must fail at fault
+      data.mediaCapture = rtpCaptureForPolicy("clean");
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "fault");
+      // Wrong direction must fail at fault
+      data.mediaCapture = originalCapture;
+      data.fault.direction = "callee";
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "fault");
+      data.fault.direction = "caller";
+      // Silent recovery audio fails at recovery
+      const silentCapture = structuredClone(originalCapture);
+      for (const packet of silentCapture.packets) {
+        if (packet.direction === "caller" && packet.arrivalMs > 21) {
+          packet.payload.fill(0xff);
+        }
+      }
+      data.mediaCapture = silentCapture;
+      assert.equal(checkAtCaptureCutoff().firstFailedStage, "recovery");
     },
   );
 }
@@ -962,7 +1087,7 @@ test("C06 no checkpoint may borrow a different turn, item, confirmation or recei
 
 test("C06 restore after a lost result requires a read of the original receipt, never a second write", async () => {
   const { trigger, data, check } = restored(6, true);
-  const ledger = createFaultExecutionLedger();
+  const ledger = createFaultExecutionLedger(createOfflineFaultStore());
   let calls = 0;
   const send = () =>
     executeFault(
@@ -1151,4 +1276,28 @@ test("C06 API timeout cannot hide a second dispatch behind an unchanged DB recei
   assert.equal(check().ok, false);
   delete data.recovery.dispatches;
   assert.equal(check().ok, false);
+});
+
+test("assessRecovery enforces options.dispatchedAtMs lower bound for non-RTP faults and preserves cleanup", () => {
+  const [trigger] = scheduleFaults(plan, [accepted], 72);
+  const data = observations();
+  data.fault.atMs = 21;
+  data.cleanup.openChannels = 1;
+  const early = assessRecovery(trigger, data, 72, readback, {
+    dispatchedAtMs: 22,
+  });
+  assert.equal(early.ok, false);
+  assert.equal(early.firstFailedStage, "fault");
+  assert.equal(early.reason, "fault_before_dispatch");
+  assert.equal(early.cleanup, "leaked");
+
+  data.cleanup.openChannels = 0;
+  assert.equal(
+    assessRecovery(trigger, data, 72, readback, { dispatchedAtMs: 21 }).ok,
+    true,
+  );
+  assert.equal(
+    assessRecovery(trigger, data, 72, readback, { dispatchedAtMs: 73 }).reason,
+    "invalid_fault",
+  );
 });

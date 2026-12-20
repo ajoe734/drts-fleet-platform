@@ -7,6 +7,7 @@ buildscript {
   }
   dependencies {
     classpath('com.android.tools.build:gradle')
+    classpath('com.google.gms:google-services:4.4.4')
     classpath('com.facebook.react:react-native-gradle-plugin')
     classpath('org.jetbrains.kotlin:kotlin-gradle-plugin')
   }
@@ -17,6 +18,32 @@ allprojects {
     google()
     mavenCentral()
     maven { url 'https://www.jitpack.io' }
+  }
+}
+
+// EAS builds the committed project. Resolve Expo's validated file once, before
+// React evaluates :app and the autolinked libraries.
+ext.driverGoogleServicesFile = providers.exec {
+  workingDir(rootDir.parentFile)
+  commandLine("node", "--print", "const input = require('expo/config').getConfig(process.cwd(), { skipPlugins: true }).exp.android.googleServicesFile; input ? require('node:path').resolve(input) : ''")
+}.standardOutput.asText.get().trim()
+
+if (!rootProject.ext.driverGoogleServicesFile) {
+  // AGP substitutes these in the library manifests before the :app merge.
+  // Change only the owning library's flag after RNFirebase sets its defaults.
+  def disabledPlaceholders = [
+    'react-native-firebase_app': 'firebaseJsonDataCollectionDefaultEnabled',
+    'react-native-firebase_messaging': 'firebaseJsonAutoInitEnabled'
+  ]
+  subprojects { library ->
+    def placeholder = disabledPlaceholders[library.name.replaceFirst('^@', '')]
+    if (placeholder) {
+      library.pluginManager.withPlugin('com.android.library') {
+        library.androidComponents.finalizeDsl { dsl ->
+          dsl.defaultConfig.manifestPlaceholders[placeholder] = 'false'
+        }
+      }
+    }
   }
 }
 
