@@ -58,7 +58,10 @@ async function transfer(f: Fixture, owner: "human" | "ai") {
 const noIntake = { formalCaseAccepted: false, caseIntakeStatus: "not_created" };
 const unconfirmed = "是否已登記後續追蹤仍待確認。";
 const opened = "已登記後續追蹤。";
-const completed = "後續追蹤已完成。";
+const pair = [
+  [context.voiceSessionId, verified.cancellation.operationRef],
+  [context.voiceSessionId, verified.creation.operationRef],
+];
 
 describe("VA-B11 rebook follow-up across ownership changes and restart", () => {
   afterEach(() => {
@@ -130,10 +133,6 @@ describe("VA-B11 rebook follow-up across ownership changes and restart", () => {
           expect(log).not.toContain("read");
           expect(log).not.toContain("append");
         } else {
-          const pair = [
-            [context.voiceSessionId, verified.cancellation.operationRef],
-            [context.voiceSessionId, verified.creation.operationRef],
-          ];
           expect(f.hooks.receiptRead.mock.calls).toEqual(
             log.includes("ROLLBACK") ? [...pair, ...pair] : pair,
           );
@@ -175,7 +174,34 @@ describe("VA-B11 rebook follow-up across ownership changes and restart", () => {
         f.hooks.beforeCommit.mockRejectedValueOnce(new Error("commit failed"));
       if (interruption === "lost commit acknowledgement")
         f.hooks.afterCommit.mockRejectedValueOnce(new Error("connection lost"));
-      const first = await run("sync", context, initialCount);
+      const callback = run("sync", context, initialCount);
+      if (interruption === "lost reply") {
+        // Fail delivery after the transaction returns. The test observes the
+        // result, but the next process receives only the committed rows.
+        const delivery = callback.then(() => {
+          expect(f.log).toEqual([
+            "BEGIN",
+            "read",
+            "append",
+            "COMMIT",
+            "release",
+          ]);
+          throw new Error("reply interrupted");
+        });
+        await expect(delivery).rejects.toThrow("reply interrupted");
+      } else {
+        await callback;
+        expect(f.log).toEqual([
+          "BEGIN",
+          "read",
+          "append",
+          "COMMIT",
+          "ROLLBACK",
+          "release",
+          ...recovery,
+        ]);
+      }
+      const first = await callback;
       expect(first.progress.followupKey).toMatch(
         /^rebook_followup_[a-f0-9]{64}$/,
       );
@@ -183,6 +209,7 @@ describe("VA-B11 rebook follow-up across ownership changes and restart", () => {
       const pending = {
         ...original,
         kind: "pending",
+        needsFollowup: true,
         followupKey,
         resolvedEvent: null,
         pendingEvent: f.events[0] ?? null,
@@ -194,25 +221,13 @@ describe("VA-B11 rebook follow-up across ownership changes and restart", () => {
       expect(first.response.message).toBe(
         "原訂單已取消。" + message + (rolledBack ? unconfirmed : opened),
       );
-      if (interruption !== "lost reply") {
-        expect(f.log).toEqual([
-          "BEGIN",
-          "read",
-          "append",
-          "COMMIT",
-          "ROLLBACK",
-          "release",
-          ...recovery,
-        ]);
-      } else {
-        // Drop the reply after COMMIT. Restart below receives only committed
-        // state, never the response or the in-memory result of the callback.
-        expect(f.log).toEqual(["BEGIN", "read", "append", "COMMIT", "release"]);
-      }
 
       await transfer(f, "human");
       await fenced(context, initialCount);
-      f = restartFixture(f);
+      const restarted = restartFixture(f);
+      expect(restarted.repo).not.toBe(f.repo);
+      expect(restarted.state).toEqual(f.state);
+      f = restarted;
       // The tool gateway requires AI control. Isolate the owner mismatch
       // even when the stale AI worker knows both updated counters.
       const human = { ...f.state.session };
@@ -281,6 +296,7 @@ describe("VA-B11 rebook follow-up across ownership changes and restart", () => {
       const latest = {
         ...successful,
         kind: "resolved",
+        needsFollowup: false,
         followupKey,
         pendingEvent: opening,
       };
@@ -313,11 +329,12 @@ describe("VA-B11 rebook follow-up across ownership changes and restart", () => {
         eventAction: "recorded",
       });
       expect(resolved.response.message).toBe(
-        "原訂單已取消。新訂單已建立。" + completed,
+        "原訂單已取消。新訂單已建立。後續追蹤已完成。",
       );
       f = restartFixture(f);
-      f.hooks.hideReceipts = true;
       await fenced(context, 2);
+      await fenced(current, 2);
+      f.hooks.hideReceipts = true;
       for (const entry of ["read", "sync", "sync", "read"] as const) {
         const duplicate = await run(entry, retry, 2);
         expect(duplicate.progress).toMatchObject({
