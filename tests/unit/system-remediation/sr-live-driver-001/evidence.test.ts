@@ -6627,20 +6627,32 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 function health(
                   bindingState: string | undefined,
                   status: string | undefined,
-                  platformCode = OFFLINE_PLATFORM,
-                  timestamp?: string,
+                  {
+                    platformCode = OFFLINE_PLATFORM,
+                    timestamp,
+                    bindable = false,
+                    canReceiveOrders,
+                    lastSyncAt,
+                  }: {
+                    platformCode?: string;
+                    timestamp?: string;
+                    bindable?: boolean;
+                    canReceiveOrders?: boolean;
+                    lastSyncAt?: string;
+                  } = {},
                 ) {
                   return historyCase(
                     (_, __, { value, observedAt }) =>
                       envelope(
                         {
                           driverId,
-                          presences: [
+                          [bindable ? "bindablePlatforms" : "presences"]: [
                             {
                               driverId,
                               platformCode: OFFLINE_PLATFORM,
                               status: "online",
                               bindingState,
+                              canReceiveOrders,
                               driverSelfServiceBinding: true,
                               availableActions: value.availableActions,
                             },
@@ -6650,7 +6662,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                                 {
                                   platformCode,
                                   status,
-                                  lastSyncAt: value.effectiveAt,
+                                  lastSyncAt: lastSyncAt ?? value.effectiveAt,
                                 },
                               ]
                             : undefined,
@@ -6663,7 +6675,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   );
                 }
                 it.each(["healthy", "unknown"])(
-                  "rejects bound_online with a %s adapter",
+                  "rejects bound_online with adapter status %s",
                   (status) => {
                     expectRejected(
                       health("bound_online", status),
@@ -6683,17 +6695,71 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     expectAllowed(health(binding, status));
                   },
                 );
+                it("checks the bindable projection in the same summary", () => {
+                  expectRejected(
+                    health("bound_online", "healthy", { bindable: true }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it("rejects order availability during adapter degradation", () => {
+                  expectRejected(
+                    health("degraded", "down", { canReceiveOrders: true }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it("matches effectiveAt to the retained adapter sync time", () => {
+                  expectRejected(
+                    health("degraded", "down", {
+                      lastSyncAt: "2026-12-13T10:11:02Z",
+                    }),
+                    "INVALID_OPS_TIMELINE",
+                  );
+                });
+                it("does not combine a binding with another summary's adapter", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, __, { observedAt }) => [
+                        envelope(
+                          {
+                            driverId,
+                            presences: [
+                              {
+                                platformCode: OFFLINE_PLATFORM,
+                                bindingState: "bound_online",
+                              },
+                            ],
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                        envelope(
+                          {
+                            driverId,
+                            adapterStatuses: [
+                              {
+                                platformCode: OFFLINE_PLATFORM,
+                                status: "healthy",
+                              },
+                            ],
+                          },
+                          "REQ-READ-02",
+                          observedAt,
+                        ),
+                      ],
+                      2,
+                    ),
+                  );
+                });
                 it("ignores an unrelated platform's healthy adapter", () => {
-                  expectAllowed(health("bound_online", "healthy", "uber"));
+                  expectAllowed(
+                    health("bound_online", "healthy", { platformCode: "uber" }),
+                  );
                 });
                 it("ignores a prior healthy reading", () => {
                   expectAllowed(
-                    health(
-                      "bound_online",
-                      "healthy",
-                      OFFLINE_PLATFORM,
-                      "2026-12-13T10:11:26.999999Z",
-                    ),
+                    health("bound_online", "healthy", {
+                      timestamp: "2026-12-13T10:11:26.999999Z",
+                    }),
                   );
                 });
               });
