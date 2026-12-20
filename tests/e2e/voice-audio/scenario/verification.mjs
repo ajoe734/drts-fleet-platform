@@ -985,7 +985,7 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       ({ event }) =>
         event.type === "proposal_presented" &&
         event.proposalIdHash === decision?.event.proposalIdHash &&
-        event.atMs <= decision.event.atMs,
+        event.atMs <= decision?.event.atMs,
     );
     if (
       !readback ||
@@ -996,14 +996,38 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       readback.event.atMs >= responseStart.atMs ||
       (decision.event.operationIdHash !== undefined &&
         decision.event.operationIdHash !== response.operationIdHash) ||
+      (decision.event.requestIdHash !== undefined &&
+        ![responseStart.requestIdHash, response.requestIdHash].includes(
+          decision.event.requestIdHash,
+        )) ||
+      !decisionProjectionMatches(decision.event, readback.event) ||
+      (decision.event.playbackStartedMs !== undefined &&
+        decision.event.playbackStartedMs < readback.event.atMs &&
+        !tools.some(
+          ({ event }) =>
+            event.type === "tool_call_completed" &&
+            started.get(event.toolCallIdHash)?.name ===
+              "present_confirmation" &&
+            event.atMs <= decision.event.playbackStartedMs &&
+            presentMatchesReadback(
+              { ...event, name: "present_confirmation" },
+              readback.event,
+            ),
+        )) ||
       !callerSpeechMatches(
         decision.event,
         readback.event,
         tools.find(({ event }) => event.type === "session_ready")?.event
           .sessionIdHash,
       ) ||
+      (decision.event.utteranceStartedMs !== undefined &&
+        decision.event.utteranceStartedMs > responseStart.atMs) ||
       (decision.event.utteranceEndedMs !== undefined &&
         decision.event.utteranceEndedMs > responseStart.atMs) ||
+      (response.playbackIdHash !== undefined &&
+        response.playbackIdHash !== readback.event.playbackIdHash) ||
+      (response.playbackGeneration !== undefined &&
+        response.playbackGeneration !== readback.event.playbackGeneration) ||
       (response.proposalIdHash !== undefined &&
         response.proposalIdHash !== readback.event.proposalIdHash) ||
       (response.proposalVersion !== undefined &&
@@ -1049,9 +1073,26 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       responseStart.requestIdHash,
       response.requestIdHash,
     ].filter((id) => id !== undefined);
+    const presentStart =
+      presentation && started.get(presentation.event.toolCallIdHash);
+    const presentRequests = [
+      presentStart?.requestIdHash,
+      presentation?.event.requestIdHash,
+    ].filter((id) => id !== undefined);
+    const foreignRequests = new Set(
+      [...started.values()]
+        .filter((tool) => tool.toolCallIdHash !== responseStart.toolCallIdHash)
+        .flatMap((tool) => [
+          tool.requestIdHash,
+          completed.get(tool.toolCallIdHash)?.requestIdHash,
+        ])
+        .filter((id) => id !== undefined),
+    );
     if (
       !callbackPreparation ||
       !presentation ||
+      (readback.event.presentRequestIdHash !== undefined &&
+        !presentRequests.includes(readback.event.presentRequestIdHash)) ||
       started.get(callbackPreparation.event.toolCallIdHash)?.atMs >=
         readback.event.atMs ||
       !receipts.some(
@@ -1062,13 +1103,18 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
           event.proposalIdHash === readback.event.proposalIdHash &&
           (event.proposalVersion === undefined ||
             event.proposalVersion === readback.event.proposalVersion) &&
-          (responseRequestIds.length === 0 ||
-            ((event.originatingRequestIdHash === undefined ||
-              responseRequestIds.includes(event.originatingRequestIdHash)) &&
-              (event.requestIdHashes === undefined ||
-                event.requestIdHashes.some((id) =>
-                  responseRequestIds.includes(id),
-                )))) &&
+          (event.originatingRequestIdHash === undefined ||
+            (responseRequestIds.length > 0
+              ? responseRequestIds.includes(event.originatingRequestIdHash)
+              : !foreignRequests.has(event.originatingRequestIdHash))) &&
+          (event.requestIdHashes === undefined ||
+            (Array.isArray(event.requestIdHashes) &&
+              event.requestIdHashes.length > 0 &&
+              event.requestIdHashes.every((id) =>
+                responseRequestIds.length > 0
+                  ? responseRequestIds.includes(id)
+                  : !foreignRequests.has(id),
+              ))) &&
           event.atMs >= decision.event.atMs &&
           event.atMs >= responseStart.atMs &&
           event.atMs <= response.atMs,
@@ -1139,7 +1185,9 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
               )),
         );
         if (!matched) return false;
-        if (tool.outcome !== "replayed") return true;
+        // The query can be unfinished; a linked receipt still contradicts its
+        // recorded start. Do not infer replay from an absent completion.
+        if (tool?.outcome !== "replayed") return true;
         return ![...started.values()].some(
           (prior) =>
             prior.toolCallIdHash !== event.toolCallIdHash &&

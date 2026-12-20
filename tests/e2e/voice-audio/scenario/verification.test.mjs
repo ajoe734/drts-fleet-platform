@@ -10324,3 +10324,168 @@ test("Codex 2448cc6 H10 callback binds voice, proposal, operation and task recei
     }
   }
 });
+
+test("Codex e4e69b: incomplete H08 query with linked order receipt fails without throwing", async () => {
+  for (const linked of [true, false]) {
+    const events = reviewH08().filter((e) => e.atMs < 20);
+    events.find((e) => e.atMs === 11).requestIdHash = linked ? "q" : "other";
+    events.push({
+      type: "receipt_committed",
+      callIdHash: "A",
+      atMs: 19,
+      operationIdHash: "new-order",
+      receiptIdHash: "rcpt",
+      entityKind: "order",
+      durableCommitCount: 1,
+      originatingRequestIdHash: "q",
+      requestIdHashes: ["q"],
+    });
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+      const tools = compareExpectedTools(o);
+      assert.equal(tools.passed, false);
+      assert.ok(tools.reasons.includes("open_tool_call"));
+      assert.equal(tools.reasons.includes("disallowed_tool_failure"), linked);
+      const result = verifyScenarioRun({
+        ...o,
+        handoff: reviewHandoffOpts,
+        requireCleanTeardown: true,
+      });
+      assert.equal(result.passed, false);
+      assert.ok(result.reasons.includes("open_tool_call"));
+    }
+    if (linked) {
+      const driver = createOfflineDriver("VA-H08", "A", {
+        verification: { handoff: reviewHandoffOpts },
+      });
+      driver.ready();
+      driver.audio(6, "utt_h08_01");
+      for (const event of events.slice(5))
+        driver.event(event.type, event.atMs, event);
+      driver.observer.end();
+      const result = await driver.runPromise;
+      assert.equal(result.verification.passed, false);
+    }
+  }
+});
+
+test("Codex e4e69b: H10 callback exception binds recorded request, playback and validity projections", () => {
+  const baseline = (start = 76) => {
+    const events = reviewConfirmedWait("VA-H10", 90);
+    const at = (t) => events.find((e) => e.atMs === t);
+    at(60).eventRef = "evt_h10_rb";
+    at(52).requestIdHash = "present";
+    at(60).presentRequestIdHash = "present";
+    at(80).requestIdHash = at(84).requestIdHash = "cbreq";
+    Object.assign(at(83), {
+      originatingRequestIdHash: "cbreq",
+      requestIdHashes: ["cbreq"],
+    });
+    Object.assign(at(80), {
+      playbackStartedMs: 55,
+      playbackEndedMs: 60,
+      utteranceStartedMs: 68,
+      utteranceEndedMs: 74,
+    });
+    at(82).atMs = start;
+    return events;
+  };
+  const cases = [
+    ["matching at 76", () => {}, true],
+    [
+      "matching at 82",
+      (e) => {
+        e.find(
+          (x) =>
+            x.toolCallIdHash === "response" && x.type === "tool_call_started",
+        ).atMs = 82;
+      },
+      true,
+    ],
+    [
+      "wrong decision request",
+      (e, at) => {
+        at(80).requestIdHash = "other";
+      },
+      false,
+    ],
+    [
+      "wrong present request",
+      (e, at) => {
+        at(60).presentRequestIdHash = "other";
+      },
+      false,
+    ],
+    [
+      "borrowed receipt request",
+      (e, at) => {
+        delete at(84).requestIdHash;
+        at(83).originatingRequestIdHash = "present";
+        at(83).requestIdHashes = ["present"];
+      },
+      false,
+    ],
+    [
+      "early playback",
+      (e, at) => {
+        at(80).playbackStartedMs = 40;
+      },
+      false,
+    ],
+    [
+      "speech not started",
+      (e, at) => {
+        delete at(80).utteranceEndedMs;
+        at(76).atMs = 61;
+      },
+      false,
+    ],
+    [
+      "expired",
+      (e, at) => {
+        at(80).expiresMs = 79;
+      },
+      false,
+    ],
+    [
+      "different sequence",
+      (e, at) => {
+        at(60).playbackSequence = 1;
+        at(80).playbackSequence = at(80).utterancePlaybackSequence = 2;
+      },
+      false,
+    ],
+    [
+      "different playback",
+      (e, at) => {
+        at(84).playbackIdHash = "wrong";
+      },
+      false,
+    ],
+    [
+      "different generation",
+      (e, at) => {
+        at(84).playbackGeneration = 2;
+      },
+      false,
+    ],
+  ];
+  for (const [label, mutate, valid] of cases) {
+    const events = baseline();
+    mutate(events, (t) => events.find((e) => e.atMs === t));
+    events.sort((a, b) => a.atMs - b.atMs);
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H10", callIdHash: "A", ...input };
+      assert.equal(compareExpectedTools(o).passed, valid, label);
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: { ...reviewHandoffOpts, expectedOutcome: "withdrawn" },
+          requireCleanTeardown: true,
+        }).passed,
+        valid,
+        label,
+      );
+    }
+  }
+});
