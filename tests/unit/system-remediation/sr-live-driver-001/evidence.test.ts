@@ -6748,6 +6748,470 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               );
             },
           );
+          describe("round-21 presence summary driverId and write receipt actorType", () => {
+            it("rejects same-version offline instruction summaries whose driverId conflicts with the instruction", () => {
+              const other = "TEST-DRIVER-OTHER";
+              const runSummary = (
+                buildData: (
+                  inst: OpsDetail["instruction"],
+                  id: string,
+                  platformCode: string,
+                ) => Record<string, unknown>,
+                options?: {
+                  timestamp?: (observedAt: string) => string;
+                  snake?: boolean;
+                  bare?: boolean;
+                },
+              ) =>
+                runRound9Case(undefined, (idx, payload) => {
+                  if (idx !== 2) return false;
+                  const inst = (payload.ops_detail as OpsDetail).instruction;
+                  const data = buildData(
+                    inst,
+                    loginPayload.driverId,
+                    OFFLINE_PLATFORM,
+                  );
+                  const ts = options?.timestamp
+                    ? options.timestamp(inst.observedAt)
+                    : inst.observedAt;
+                  if (options?.bare) {
+                    payload.history = [data];
+                  } else if (options?.snake === false) {
+                    payload.history = [
+                      { data, meta: { requestId: "REQ-READ-01", timestamp: ts } },
+                    ];
+                  } else {
+                    payload.history = [
+                      toSnakeCaseApiEnvelope(data, "REQ-READ-01", ts),
+                    ];
+                  }
+                  return true;
+                });
+
+              const between = (observedAt: string) =>
+                observedAt.replace("27Z", "27.5Z");
+              const makeData = (
+                inst: OpsDetail["instruction"],
+                p: string,
+                opts: {
+                  summaryDriver?: string | null;
+                  extraSummary?: Record<string, unknown>;
+                  presenceDriver?: string | "omit";
+                  listKey?: "presences" | "bindablePlatforms";
+                  instructions?: Record<string, unknown>[];
+                  omitInstructions?: boolean;
+                } = {},
+              ) => {
+                const V = inst.value;
+                const A: Record<string, unknown> = {
+                  platformCode: p,
+                  status: "online",
+                  bindingState: "degraded",
+                  canReceiveOrders: false,
+                  availableActions: V.availableActions,
+                };
+                if (opts.presenceDriver !== "omit") {
+                  A.driverId = opts.presenceDriver ?? other;
+                }
+                const B = {
+                  platformCode: p,
+                  status: "degraded",
+                  lastSyncAt: V.effectiveAt,
+                };
+                const listKey = opts.listKey ?? "presences";
+                const D: Record<string, unknown> = {
+                  ...(opts.summaryDriver === undefined
+                    ? { driverId: other }
+                    : opts.summaryDriver === null
+                      ? { driverId: null }
+                      : { driverId: opts.summaryDriver }),
+                  ...opts.extraSummary,
+                  [listKey]: [A],
+                  adapterStatuses: [B],
+                  ...(opts.omitInstructions
+                    ? {}
+                    : { opsInstructions: opts.instructions ?? [V] }),
+                };
+                return D;
+              };
+
+              // Exact Codex reproductions at :27 and :27.5 (other, omitted, matching child driverId)
+              for (const timestamp of [
+                (at: string) => at,
+                between,
+              ]) {
+                expectRejected(
+                  runSummary((inst, _id, p) => makeData(inst, p), {
+                    timestamp,
+                  }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runSummary(
+                    (inst, _id, p) =>
+                      makeData(inst, p, { presenceDriver: "omit" }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runSummary(
+                    (inst, id, p) => makeData(inst, p, { presenceDriver: id }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              }
+
+              // camelCase envelope, mixed alias, bindablePlatforms, empty presences (enveloped & bare), +08:00 UTC offset
+              expectRejected(
+                runSummary((inst, _id, p) => makeData(inst, p), {
+                  timestamp: between,
+                  snake: false,
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, id, p) =>
+                    makeData(inst, p, {
+                      summaryDriver: id,
+                      extraSummary: { driver_id: other },
+                      presenceDriver: id,
+                    }),
+                  { timestamp: between, snake: false },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, { listKey: "bindablePlatforms" }),
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, _id, p) => ({
+                    driverId: other,
+                    presences: [],
+                    adapterStatuses: [
+                      {
+                        platformCode: p,
+                        status: "degraded",
+                        lastSyncAt: inst.value.effectiveAt,
+                      },
+                    ],
+                    opsInstructions: [inst.value],
+                  }),
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, _id, p) => ({
+                    driverId: other,
+                    presences: [],
+                    adapterStatuses: [
+                      {
+                        platformCode: p,
+                        status: "degraded",
+                        lastSyncAt: inst.value.effectiveAt,
+                      },
+                    ],
+                    opsInstructions: [inst.value],
+                  }),
+                  { bare: true },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, _id, p) => {
+                    const effectivePlus8 = new Date(
+                      Date.parse(inst.value.effectiveAt) + 8 * 3600_000,
+                    )
+                      .toISOString()
+                      .replace("Z", "+08:00");
+                    return makeData(inst, p, {
+                      instructions: [
+                        { ...inst.value, effectiveAt: effectivePlus8 },
+                      ],
+                    });
+                  },
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+
+              // Positive controls
+              for (const timestamp of [(at: string) => at, between]) {
+                expectAllowed(
+                  runSummary(
+                    (inst, id, p) => {
+                      const d = makeData(inst, p, { presenceDriver: id });
+                      delete d.driverId;
+                      return d;
+                    },
+                    { timestamp },
+                  ),
+                );
+                expectAllowed(
+                  runSummary(
+                    (inst, _id, p) => {
+                      const d = makeData(inst, p, { presenceDriver: "omit" });
+                      delete d.driverId;
+                      return d;
+                    },
+                    { timestamp },
+                  ),
+                );
+                expectAllowed(
+                  runSummary(
+                    (inst, id, p) =>
+                      makeData(inst, p, {
+                        summaryDriver: id,
+                        presenceDriver: id,
+                      }),
+                    { timestamp },
+                  ),
+                );
+              }
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, {
+                      instructions: [
+                        {
+                          ...inst.value,
+                          instructionId: `inst:platform:${other}:${p}:go_offline_required`,
+                          driverId: other,
+                        },
+                      ],
+                    }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, { instructions: [] }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, { omitInstructions: true }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, {
+                      instructions: [
+                        {
+                          ...inst.value,
+                          effectiveAt: "2026-12-13T10:11:00Z",
+                        },
+                      ],
+                    }),
+                  { timestamp: () => "2026-12-13T10:11:00Z" },
+                ),
+              );
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) => {
+                    const V = inst.value;
+                    return {
+                      presences: [
+                        {
+                          driverId: other,
+                          platformCode: p,
+                          status: "offline",
+                          bindingState: "degraded",
+                          canReceiveOrders: false,
+                          availableActions: [
+                            {
+                              ...V.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ],
+                        },
+                      ],
+                      adapterStatuses: [
+                        {
+                          platformCode: p,
+                          status: "degraded",
+                          lastSyncAt: V.effectiveAt,
+                        },
+                      ],
+                      opsInstructions: [V],
+                    };
+                  },
+                  { timestamp: (at) => at },
+                ),
+              );
+            });
+
+            describe.each([2, 6])(
+              "write receipt explicit actorType at index %i",
+              (index) => {
+                const runSingleCopy = (
+                  mutate: (
+                    payload: Record<string, unknown>,
+                    server: {
+                      ops_action: OpsReadback;
+                      data: { action_receipt: Record<string, unknown> };
+                    },
+                  ) => void,
+                ) =>
+                  runRound9Case(
+                    index === 6 ? captureProof : undefined,
+                    (idx, payload) => {
+                      if (idx !== index) return false;
+                      retainWrite(payload, index === 2 ? offline : completedTask);
+                      const server = payload.server_readback as {
+                        ops_action: OpsReadback;
+                        data: { action_receipt: Record<string, unknown> };
+                      };
+                      mutate(payload, server);
+                      return true;
+                    },
+                  );
+
+                it.each(["first_party_passenger", "", "driver_user", null])(
+                  "rejects invalid single-copy actor_type %j on server_readback.data.action_receipt",
+                  (actorType) => {
+                    expectRejected(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = actorType;
+                      }),
+                      "OPS_RECEIPT_MISMATCH",
+                    );
+                  },
+                );
+
+                it.each(["first_party_passenger", ""])(
+                  "rejects invalid actorType %j in camelCase same-request history envelope",
+                  (actorType) => {
+                    expectRejected(
+                      runSingleCopy((payload, server) => {
+                        const R = server.ops_action.actionReceipt;
+                        const resource = index === 2 ? offline : completedTask;
+                        payload.history = [
+                          {
+                            data: {
+                              ...resource,
+                              actionReceipt: { ...R, actorType },
+                            },
+                            meta: {
+                              requestId: R.requestId,
+                              timestamp: R.createdAt,
+                            },
+                          },
+                        ];
+                      }),
+                      "OPS_RECEIPT_MISMATCH",
+                    );
+                  },
+                );
+
+                it("rejects first_party_passenger on meta.actionReceipt", () => {
+                  expectRejected(
+                    runSingleCopy((payload, server) => {
+                      const R = server.ops_action.actionReceipt;
+                      payload.history = [
+                        {
+                          data: {},
+                          meta: {
+                            requestId: R.requestId,
+                            timestamp: R.createdAt,
+                            actionReceipt: {
+                              ...R,
+                              actorType: "first_party_passenger",
+                            },
+                          },
+                        },
+                      ];
+                    }),
+                    "OPS_RECEIPT_MISMATCH",
+                  );
+                });
+
+                it("enforces endpoint-specific allowed actorType values and keeps omitted/unrelated positives", () => {
+                  if (index === 2) {
+                    expectRejected(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = "ops_user";
+                      }),
+                      "OPS_RECEIPT_MISMATCH",
+                    );
+                    expectAllowed(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = "system";
+                      }),
+                    );
+                  } else {
+                    expectAllowed(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = "ops_user";
+                      }),
+                    );
+                    expectAllowed(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = "system";
+                      }),
+                    );
+                    expectRejected(
+                      runSingleCopy((payload, server) => {
+                        const R = server.ops_action.actionReceipt;
+                        server.data.action_receipt.actor_type = "ops_user";
+                        payload.history = [
+                          {
+                            actionReceipt: { ...R, actorType: "system" },
+                          },
+                        ];
+                      }),
+                      "OPS_RECEIPT_MISMATCH",
+                    );
+                  }
+
+                  // Omitted actorType
+                  expectAllowed(runSingleCopy(() => {}));
+                  // Unrelated request with passenger actorType
+                  expectAllowed(
+                    runSingleCopy((payload, server) => {
+                      const R = server.ops_action.actionReceipt;
+                      payload.history = [
+                        {
+                          data: {
+                            actionReceipt: {
+                              ...R,
+                              actionId: "REQ-UNRELATED-01",
+                              auditId: "AUD-UNRELATED-01",
+                              requestId: "REQ-UNRELATED-01",
+                              actionName: "unrelated_action",
+                              resourceId: "UNRELATED-RES-01",
+                              actorType: "first_party_passenger",
+                            },
+                          },
+                          meta: {
+                            requestId: "REQ-UNRELATED-01",
+                            timestamp: R.createdAt,
+                          },
+                        },
+                      ];
+                    }),
+                  );
+                });
+              },
+            );
+          });
           describe.each([true, false])("API snake_case=%s", (snake) => {
             function envelope(
               data: unknown,

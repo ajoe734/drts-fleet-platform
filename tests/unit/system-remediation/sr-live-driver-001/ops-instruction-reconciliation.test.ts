@@ -1744,4 +1744,404 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       ).toBeNull();
     });
   });
+
+  describe("round-21 summary driverId and explicit receipt actorType checks", () => {
+    it("rejects PlatformPresenceSummary driverId mismatch when carrying the same instruction version", () => {
+      const offline = offlineCase();
+      const offlineInst = offline.ops_detail.instruction.value;
+      const shownAt = offline.ops_detail.instruction.observedAt;
+      const midOffline = shownAt.replace("27Z", "27.5Z");
+      const other = "DRIVER-OTHER";
+      const basePresence: Record<string, unknown> = {
+        driverId: offlineInst.driverId,
+        platformCode: offlineInst.platformCode,
+        status: "online",
+        bindingState: "degraded",
+        canReceiveOrders: false,
+        availableActions: offlineInst.availableActions,
+      };
+      const baseAdapter = {
+        platformCode: offlineInst.platformCode,
+        status: "degraded",
+        lastSyncAt: offlineInst.effectiveAt,
+      };
+      const checkSummaryLayer = (
+        presence: Record<string, unknown>,
+        summary: Record<string, unknown>,
+        timestamp: string,
+      ) =>
+        checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: presence,
+              meta: { requestId: "REQ-READ-01", timestamp },
+              presenceSummary: summary,
+            },
+          ],
+        );
+      const checkStandaloneSummary = (
+        summary: Record<string, unknown>,
+        timestamp: string,
+      ) =>
+        checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: summary,
+              meta: { requestId: "REQ-READ-01", timestamp },
+            },
+          ],
+        );
+
+      const presenceOther = { ...basePresence, driverId: other };
+      const presenceNoDriver: Record<string, unknown> = { ...basePresence };
+      delete presenceNoDriver.driverId;
+
+      for (const timestamp of [shownAt, midOffline]) {
+        for (const presence of [presenceOther, presenceNoDriver, basePresence]) {
+          expect(
+            checkSummaryLayer(
+              presence,
+              {
+                driverId: other,
+                presences: [presence],
+                adapterStatuses: [baseAdapter],
+                opsInstructions: [offlineInst],
+              },
+              timestamp,
+            ),
+          ).toBe("OPS_RESOURCE_MISMATCH");
+        }
+        expect(
+          checkSummaryLayer(
+            presenceNoDriver,
+            {
+              driver_id: other,
+              presences: [presenceNoDriver],
+              adapterStatuses: [baseAdapter],
+              opsInstructions: [offlineInst],
+            },
+            timestamp,
+          ),
+        ).toBe("OPS_RESOURCE_MISMATCH");
+        expect(
+          checkSummaryLayer(
+            basePresence,
+            {
+              driverId: offlineInst.driverId,
+              driver_id: other,
+              presences: [basePresence],
+              adapterStatuses: [baseAdapter],
+              opsInstructions: [offlineInst],
+            },
+            timestamp,
+          ),
+        ).toBe("OPS_RESOURCE_MISMATCH");
+        for (const badDriverId of ["", null]) {
+          expect(
+            checkSummaryLayer(
+              presenceNoDriver,
+              {
+                driverId: badDriverId,
+                presences: [presenceNoDriver],
+                adapterStatuses: [baseAdapter],
+                opsInstructions: [offlineInst],
+              },
+              timestamp,
+            ),
+          ).toBe("OPS_RESOURCE_MISMATCH");
+        }
+        expect(
+          checkStandaloneSummary(
+            {
+              driverId: other,
+              presences: [],
+              adapterStatuses: [baseAdapter],
+              opsInstructions: [offlineInst],
+            },
+            timestamp,
+          ),
+        ).toBe("OPS_RESOURCE_MISMATCH");
+      }
+
+      // Positive controls
+      expect(
+        checkSummaryLayer(
+          basePresence,
+          {
+            presences: [basePresence],
+            adapterStatuses: [baseAdapter],
+            opsInstructions: [offlineInst],
+          },
+          midOffline,
+        ),
+      ).toBeNull();
+      expect(
+        checkSummaryLayer(
+          presenceNoDriver,
+          {
+            presences: [presenceNoDriver],
+            adapterStatuses: [baseAdapter],
+            opsInstructions: [offlineInst],
+          },
+          shownAt,
+        ),
+      ).toBeNull();
+      expect(
+        checkSummaryLayer(
+          basePresence,
+          {
+            driverId: offlineInst.driverId,
+            presences: [basePresence],
+            adapterStatuses: [baseAdapter],
+            opsInstructions: [offlineInst],
+          },
+          midOffline,
+        ),
+      ).toBeNull();
+      expect(
+        checkSummaryLayer(
+          presenceOther,
+          {
+            driverId: other,
+            presences: [presenceOther],
+            adapterStatuses: [baseAdapter],
+            opsInstructions: [
+              {
+                ...offlineInst,
+                instructionId: `inst:platform:${other}:${offlineInst.platformCode}:go_offline_required`,
+                driverId: other,
+              },
+            ],
+          },
+          midOffline,
+        ),
+      ).toBeNull();
+      expect(
+        checkSummaryLayer(
+          presenceOther,
+          {
+            driverId: other,
+            presences: [presenceOther],
+            adapterStatuses: [baseAdapter],
+            opsInstructions: [],
+          },
+          midOffline,
+        ),
+      ).toBeNull();
+      expect(
+        checkSummaryLayer(
+          presenceOther,
+          {
+            driverId: other,
+            presences: [presenceOther],
+            adapterStatuses: [baseAdapter],
+          },
+          midOffline,
+        ),
+      ).toBeNull();
+      expect(
+        checkSummaryLayer(
+          presenceOther,
+          {
+            driverId: other,
+            presences: [presenceOther],
+            adapterStatuses: [baseAdapter],
+            opsInstructions: [
+              { ...offlineInst, effectiveAt: "2026-12-13T10:11:00Z" },
+            ],
+          },
+          "2026-12-13T10:11:00Z",
+        ),
+      ).toBeNull();
+      expect(
+        checkSummaryLayer(
+          {
+            ...presenceOther,
+            status: "offline",
+            availableActions: [
+              {
+                ...offlineInst.availableActions[0]!,
+                enabled: false,
+                disabledReasonCode: "DRIVER_BUSY",
+              },
+            ],
+          },
+          {
+            presences: [presenceOther],
+            adapterStatuses: [baseAdapter],
+            opsInstructions: [offlineInst],
+          },
+          shownAt,
+        ),
+      ).toBeNull();
+    });
+
+    it("enforces allowed explicit actorType values on offline and proof write receipts", () => {
+      const offline = offlineCase();
+      const offlineReceipt = offline.readback.actionReceipt;
+      const checkOfflineReceipt = (obj: Record<string, unknown>) =>
+        checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [{ obj, meta: null }],
+        );
+
+      for (const badActor of [
+        { actorType: "first_party_passenger" },
+        { actor_type: "first_party_passenger" },
+        { actorType: "" },
+        { actorType: "ops_user" },
+        { actorType: "driver_user" },
+        { actorType: "platform_admin" },
+        { actorType: null },
+      ]) {
+        expect(
+          checkOfflineReceipt({
+            actionReceipt: { ...offlineReceipt, ...badActor },
+          }),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+      }
+      expect(
+        checkOfflineReceipt({
+          ...offline.ops_detail.screen,
+          actorType: "first_party_passenger",
+        }),
+      ).toBe("OPS_RECEIPT_MISMATCH");
+      expect(
+        checkOfflineReceipt({
+          actionReceipt: { ...offlineReceipt, actorType: "system" },
+        }),
+      ).toBeNull();
+      expect(
+        checkOfflineReceipt({
+          actionReceipt: { ...offlineReceipt, actor_type: "system" },
+        }),
+      ).toBeNull();
+      expect(
+        checkOfflineReceipt({ actionReceipt: offlineReceipt }),
+      ).toBeNull();
+      expect(
+        checkOfflineReceipt({
+          actionReceipt: {
+            ...offlineReceipt,
+            actionId: "REQ-OTHER-01",
+            auditId: "AUD-OTHER-01",
+            requestId: "REQ-OTHER-01",
+            actionName: "other_action",
+            resourceId: "OTHER-RES-01",
+            actorType: "first_party_passenger",
+          },
+        }),
+      ).toBeNull();
+
+      const proof = proofCase();
+      const proofReceipt = proof.readback.actionReceipt;
+      const checkProofLayers = (
+        layers: Array<{
+          obj: Record<string, unknown>;
+          meta: Record<string, unknown> | null;
+        }>,
+      ) =>
+        checkOpsReadback(
+          proof.row.ops_detail,
+          proof.readback,
+          parseUtcTimestampUs(proof.observedAt),
+          parseUtcTimestampUs,
+          layers,
+        );
+      for (const badActor of [
+        { actorType: "first_party_passenger" },
+        { actor_type: "first_party_passenger" },
+        { actorType: "" },
+        { actorType: "driver_user" },
+        { actorType: "referral_passenger" },
+        { actorType: "platform_admin" },
+        { actorType: null },
+      ]) {
+        expect(
+          checkProofLayers([
+            {
+              obj: { actionReceipt: { ...proofReceipt, ...badActor } },
+              meta: null,
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+      }
+      expect(
+        checkProofLayers([
+          {
+            obj: { actionReceipt: { ...proofReceipt, actorType: "ops_user" } },
+            meta: null,
+          },
+        ]),
+      ).toBeNull();
+      expect(
+        checkProofLayers([
+          {
+            obj: { actionReceipt: { ...proofReceipt, actor_type: "ops_user" } },
+            meta: null,
+          },
+        ]),
+      ).toBeNull();
+      expect(
+        checkProofLayers([
+          {
+            obj: { actionReceipt: { ...proofReceipt, actorType: "system" } },
+            meta: null,
+          },
+        ]),
+      ).toBeNull();
+      expect(
+        checkProofLayers([
+          {
+            obj: { actionReceipt: { ...proofReceipt, actor_type: "system" } },
+            meta: null,
+          },
+        ]),
+      ).toBeNull();
+      expect(
+        checkProofLayers([
+          {
+            obj: { actionReceipt: { ...proofReceipt, actorType: "ops_user" } },
+            meta: null,
+          },
+          {
+            obj: { actionReceipt: { ...proofReceipt, actor_type: "system" } },
+            meta: null,
+          },
+        ]),
+      ).toBe("OPS_RECEIPT_MISMATCH");
+      expect(
+        checkProofLayers([{ obj: { actionReceipt: proofReceipt }, meta: null }]),
+      ).toBeNull();
+      expect(
+        checkProofLayers([
+          {
+            obj: {
+              actionReceipt: {
+                ...proofReceipt,
+                actionId: "REQ-OTHER-01",
+                auditId: "AUD-OTHER-01",
+                requestId: "REQ-OTHER-01",
+                actionName: "other_action",
+                resourceId: "OTHER-RES-01",
+                actorType: "first_party_passenger",
+              },
+            },
+            meta: null,
+          },
+        ]),
+      ).toBeNull();
+    });
+  });
 });
