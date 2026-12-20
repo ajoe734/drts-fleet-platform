@@ -368,8 +368,12 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     return current;
   };
   try {
+    // A queued attempt can start after a sweep and still fence an expired
+    // key. A lookup interrupted by the deadline must not initiate a write.
+    const pendingAtRead = record.status === "pending";
     let row = store.read(key);
     if (fn(row?.then)) row = await row;
+    if (pendingAtRead && record.status === "unknown") return record;
     if (readOnly || row !== null) return restore(record, row, time(), store);
 
     const atMs = time();
@@ -400,6 +404,7 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
 
     const cancellation = attempt.cancel;
     if (!cancellation && dispatchAtMs < trigger.recoveryDeadlineMs) {
+      if (record.status !== "pending") return record;
       return await dispatch(store, record, claim, boundary, now, dispatchAtMs);
     }
 
@@ -614,9 +619,8 @@ export function cancelFault(ledger, runIdHash, trigger, nowMs, reason) {
 // their own monotonic clock reaches whatever deadline they choose to race
 // against (typically `record.cleanupDeadlineMs`). This module still owns no
 // timer -- the caller's clock is what actually advances and resolves it.
-// Whichever side wins, the same `record` object is returned; if the deadline
-// wins while still pending it is marked exactly as sweepFaultLedger would,
-// and a later real settlement still updates the same object in place.
+// Both paths return the same record. The deadline handler also runs when
+// an unknown reply wins the race but leaves cleanup pending.
 export function awaitFaultSettlement(record, deadlineSignal) {
   if (!record || !(record.promise instanceof Promise))
     throw new TypeError("invalid_record");
