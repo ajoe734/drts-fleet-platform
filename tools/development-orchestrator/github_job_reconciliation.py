@@ -380,6 +380,21 @@ def _workflow_context(run: dict[str, Any], is_draft: bool) -> tuple[Any, ...] | 
     return (workflow_id, event, branch, pr_numbers, is_draft)
 
 
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """Compare JSON-like payloads with strict value types (bool != int != float)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if len(a) != len(b) or {(type(k), k) for k in a} != {(type(k), k) for k in b}:
+            return False
+        return all(_strict_json_equal(v, b[k]) for k, v in a.items())
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(
+            _strict_json_equal(x, y) for x, y in zip(a, b)
+        )
+    return a == b
+
+
 def _index_workflow_runs(
     runs: list[Any],
 ) -> tuple[dict[int, dict[str, Any]] | None, str | None]:
@@ -388,7 +403,7 @@ def _index_workflow_runs(
         if not isinstance(row, dict) or not _is_positive_int(row.get("id")):
             return None, "invalid_workflow_run_metadata"
         run_id = row["id"]
-        if run_id in by_id and row != by_id[run_id]:
+        if run_id in by_id and not _strict_json_equal(row, by_id[run_id]):
             return None, "conflicting_workflow_run_snapshots"
         by_id[run_id] = row
     return by_id, None
@@ -610,6 +625,7 @@ def _validate_pr_entries(
         return None, {}, None, None
     numbers: list[int] = []
     pr_ids: dict[int, int] = {}
+    pr_numbers_by_id: dict[int, int] = {}
     repo_id: int | None = None
     all_numbers_valid = True
     for pr in prs:
@@ -629,7 +645,10 @@ def _validate_pr_entries(
             if has_valid_num:
                 if pr_num in pr_ids and pr_ids[pr_num] != raw_pr_id:
                     return None, {}, None, "identity_mismatch_pull_requests"
+                if raw_pr_id in pr_numbers_by_id and pr_numbers_by_id[raw_pr_id] != pr_num:
+                    return None, {}, None, "identity_mismatch_pull_requests"
                 pr_ids[pr_num] = raw_pr_id
+                pr_numbers_by_id[raw_pr_id] = pr_num
         pr_url = pr.get("url")
         if pr_url is not None:
             if not isinstance(pr_url, str):
@@ -804,24 +823,38 @@ def _has_later_rerun_conflict(
             return ts_err or "incomplete_workflow_context"
 
         other_checks = checks_by_run_id.get(other_id, [])
-        other_check_starts = [
-            parsed
+        other_check_timestamps: list[datetime] = []
+        for c in other_checks:
+            c_started: datetime | None = None
+            raw_cs = c.get("startedAt")
+            if raw_cs not in (None, ""):
+                c_started = _parse_iso_utc(raw_cs)
+                if c_started is None:
+                    return "source_conflict_timestamp"
+                other_check_timestamps.append(c_started)
+            c_completed: datetime | None = None
+            raw_cc = c.get("completedAt")
+            if raw_cc not in (None, ""):
+                c_completed = _parse_iso_utc(raw_cc)
+                if c_completed is None:
+                    return "source_conflict_timestamp"
+                other_check_timestamps.append(c_completed)
+            if c_started is not None and c_completed is not None and c_completed < c_started:
+                return "source_conflict_timestamp"
+        latest_other_check_ts = max(other_check_timestamps) if other_check_timestamps else None
+        other_run_completed = _norm_upper(other_run.get("status")) == "COMPLETED"
+        any_other_check_inflight = any(
+            _norm_upper(c.get("status")) in IN_FLIGHT_WORKFLOW_STATUSES
             for c in other_checks
-            if (parsed := _parse_iso_utc(c.get("startedAt"))) is not None
-        ]
-        latest_other_check_start = max(other_check_starts) if other_check_starts else None
-
-        if other_started is not None:
-            is_later_rerun = other_started >= target_effective_start
-        elif (
-            latest_other_check_start is not None
-            and latest_other_check_start >= target_effective_start
-        ):
-            is_later_rerun = True
-        elif other_updated is not None:
-            is_later_rerun = other_updated >= target_effective_start
-        else:
-            is_later_rerun = True
+        )
+        is_later_rerun = (
+            not other_run_completed
+            or any_other_check_inflight
+            or (other_started is not None and other_started >= target_effective_start)
+            or (latest_other_check_ts is not None and latest_other_check_ts >= target_effective_start)
+            or other_updated is None
+            or other_updated >= target_effective_start
+        )
 
         if not is_later_rerun:
             continue
@@ -947,6 +980,7 @@ def _validate_observed_action_links_and_known_runs(
     retained_checks_by_run_id: dict[
         int, list[tuple[int, dict[str, Any], int, int | None]]
     ] = {}
+    superseded_checks_by_run_id: dict[int, list[dict[str, Any]]] = {}
     seen_job_run_ids: dict[int, int] = {}
     draft_job_links: list[tuple[str | None, int | None, int]] = []
     for chk_idx, check in enumerate(checks):
@@ -981,6 +1015,11 @@ def _validate_observed_action_links_and_known_runs(
                 if prev_run_id is not None and prev_run_id != parsed["run_id"]:
                     return "attempt_job_identity_mismatch", {}
                 seen_job_run_ids[c_job_id] = parsed["run_id"]
+            if (
+                parsed["bus_run_id"] in superseded_run_ids
+                and parsed["bus_run_id"] not in draft_run_ids
+            ):
+                superseded_checks_by_run_id.setdefault(parsed["bus_run_id"], []).append(check)
             continue
         c_run_id = parsed["run_id"]
         if parsed["attempt"] is not None and c_run_id is not None:
@@ -1026,6 +1065,7 @@ def _validate_observed_action_links_and_known_runs(
 
     known_repo_ids: set[int] = set()
     known_pr_ids: dict[int, int] = {}
+    known_pr_numbers_by_id: dict[int, int] = {}
     known_tree_ids: set[str] = set()
     known_run_node_ids: dict[str, int] = {}
     deferred_g1_indices: set[int] = set()
@@ -1041,6 +1081,20 @@ def _validate_observed_action_links_and_known_runs(
                 if d_node_id in known_run_node_ids and known_run_node_ids[d_node_id] != rid:
                     return "identity_mismatch_run", {}
                 known_run_node_ids[d_node_id] = rid
+            d_prs = run.get("pull_requests")
+            if isinstance(d_prs, list):
+                for d_pr in d_prs:
+                    if not isinstance(d_pr, dict):
+                        continue
+                    d_num = d_pr.get("number")
+                    d_pid = d_pr.get("id")
+                    if _is_positive_int(d_num) and _is_positive_int(d_pid):
+                        if d_num in known_pr_ids and known_pr_ids[d_num] != d_pid:
+                            return "identity_mismatch_pull_requests", {}
+                        if d_pid in known_pr_numbers_by_id and known_pr_numbers_by_id[d_pid] != d_num:
+                            return "identity_mismatch_pull_requests", {}
+                        known_pr_ids[d_num] = d_pid
+                        known_pr_numbers_by_id[d_pid] = d_num
             continue
 
         run_err, run_meta = _validate_run_identity(
@@ -1063,7 +1117,10 @@ def _validate_observed_action_links_and_known_runs(
         for pr_num, pr_id in run_meta.get("pr_ids", {}).items():
             if pr_num in known_pr_ids and known_pr_ids[pr_num] != pr_id:
                 return "identity_mismatch_pull_requests", {}
+            if pr_id in known_pr_numbers_by_id and known_pr_numbers_by_id[pr_id] != pr_num:
+                return "identity_mismatch_pull_requests", {}
             known_pr_ids[pr_num] = pr_id
+            known_pr_numbers_by_id[pr_id] = pr_num
         if run_meta.get("head_commit_tree_id") is not None:
             known_tree_ids.add(run_meta["head_commit_tree_id"])
             if len(known_tree_ids) > 1:
@@ -1255,6 +1312,9 @@ def _validate_observed_action_links_and_known_runs(
                     valid_prev_attempt_job_ids.add(prev_jid)
 
             is_surv_rerun = _is_positive_int(surv_attempt) and surv_attempt >= 2
+            needs_attempt_ts_basis = (
+                is_surv_rerun or surv_attempt is None or surv_started is not None
+            )
             current_attempt_jids = [
                 jid for jid in job_agg if jid not in valid_prev_attempt_job_ids
             ]
@@ -1286,7 +1346,7 @@ def _validate_observed_action_links_and_known_runs(
                     for ts in (agg_started, agg_completed):
                         if ts is not None and ts < surv_started:
                             return "source_conflict_timestamp", {}
-                if is_surv_rerun or surv_started is not None:
+                if needs_attempt_ts_basis:
                     if rep_conclusion != "SKIPPED" and (
                         agg_started is None or agg_completed is None
                     ):
@@ -1298,7 +1358,7 @@ def _validate_observed_action_links_and_known_runs(
                             deferred_ts_jids.add(jid)
                         else:
                             return "source_conflict_timestamp", {}
-            if (is_surv_rerun or surv_started is not None) and current_attempt_jids:
+            if needs_attempt_ts_basis and current_attempt_jids:
                 if not any(
                     job_agg[jid][4] is not None
                     or job_agg[jid][5] is not None
@@ -1306,10 +1366,47 @@ def _validate_observed_action_links_and_known_runs(
                     for jid in current_attempt_jids
                 ):
                     return "source_conflict_timestamp", {}
+        elif rid in superseded_run_ids:
+            sup_checks = superseded_checks_by_run_id.get(rid, ())
+            if sup_checks:
+                sup_created, _, sup_updated, ts_err = _validate_run_timestamps(
+                    run,
+                    require_created_at=True,
+                )
+                if ts_err is not None:
+                    return ts_err, {}
+                sup_completed = _norm_upper(run.get("status")) == "COMPLETED"
+                for chk in sup_checks:
+                    chk_started: datetime | None = None
+                    chk_started_raw = chk.get("startedAt")
+                    if chk_started_raw not in (None, ""):
+                        chk_started = _parse_iso_utc(chk_started_raw)
+                        if chk_started is None:
+                            return "source_conflict_timestamp", {}
+                    chk_completed: datetime | None = None
+                    chk_completed_raw = chk.get("completedAt")
+                    if chk_completed_raw not in (None, ""):
+                        chk_completed = _parse_iso_utc(chk_completed_raw)
+                        if chk_completed is None:
+                            return "source_conflict_timestamp", {}
+                    if (
+                        chk_started is not None
+                        and chk_completed is not None
+                        and chk_completed < chk_started
+                    ):
+                        return "source_conflict_timestamp", {}
+                    for ts in (chk_started, chk_completed):
+                        if ts is None:
+                            continue
+                        if sup_created is not None and ts < sup_created:
+                            return "source_conflict_timestamp", {}
+                        if sup_completed and sup_updated is not None and ts > sup_updated:
+                            return "source_conflict_timestamp", {}
 
     return None, {
         "repo_ids": known_repo_ids,
         "pr_ids": known_pr_ids,
+        "pr_numbers_by_id": known_pr_numbers_by_id,
         "tree_ids": known_tree_ids,
         "run_node_ids": known_run_node_ids,
         "deferred_g1": deferred_g1_indices,
@@ -2025,7 +2122,7 @@ def _validate_attempt_jobs_payload(
     by_id: dict[int, dict[str, Any]] = {}
     for entry in all_jobs:
         entry_id = entry["id"]
-        if entry_id in by_id and entry != by_id[entry_id]:
+        if entry_id in by_id and not _strict_json_equal(entry, by_id[entry_id]):
             return None, None, "conflicting_attempt_jobs_snapshot"
         by_id[entry_id] = entry
     if any(count != len(by_id) or count != len(all_jobs) for count in expected_counts):
@@ -2474,6 +2571,7 @@ def reconcile_contradictory_action_checks(
     diag_pos_by_idx: dict[int, int] = {}
     seen_repo_ids: set[int] = set()
     seen_pr_ids: dict[int, set[int]] = {}
+    seen_pr_numbers_by_id: dict[int, set[int]] = {}
     seen_tree_ids: set[str] = set()
     seen_run_node_owners: dict[str, set[int]] = {}
     live_job_owners: dict[int, set[tuple[int, int]]] = {}
@@ -2583,6 +2681,7 @@ def reconcile_contradictory_action_checks(
             seen_repo_ids.add(obs_meta["repo_id"])
         for num, pid in obs_meta.get("pr_ids", {}).items():
             seen_pr_ids.setdefault(num, set()).add(pid)
+            seen_pr_numbers_by_id.setdefault(pid, set()).add(num)
         if obs_meta.get("head_commit_tree_id") is not None:
             seen_tree_ids.add(obs_meta["head_commit_tree_id"])
         if obs_meta.get("node_id") is not None:
@@ -2647,6 +2746,7 @@ def reconcile_contradictory_action_checks(
             continue
         known_repo_ids = known_meta["repo_ids"]
         known_pr_ids = known_meta["pr_ids"]
+        known_pr_numbers_by_id = known_meta["pr_numbers_by_id"]
         known_tree_ids = known_meta["tree_ids"]
         known_run_node_ids = known_meta["run_node_ids"]
         known_deferred_g1 = known_meta["deferred_g1"]
@@ -2654,6 +2754,7 @@ def reconcile_contradictory_action_checks(
         seen_repo_ids.update(known_repo_ids)
         for num, pid in known_pr_ids.items():
             seen_pr_ids.setdefault(num, set()).add(pid)
+            seen_pr_numbers_by_id.setdefault(pid, set()).add(num)
         seen_tree_ids.update(known_tree_ids)
         for r_node, r_owner in known_run_node_ids.items():
             seen_run_node_owners.setdefault(r_node, set()).add(r_owner)
@@ -2666,8 +2767,9 @@ def reconcile_contradictory_action_checks(
             continue
         obs_pr_ids = obs_meta.get("pr_ids", {})
         if any(
-            num in known_pr_ids and obs_pr_ids[num] != known_pr_ids[num]
-            for num in obs_pr_ids
+            (num in known_pr_ids and obs_pr_ids[num] != known_pr_ids[num])
+            or (pid in known_pr_numbers_by_id and known_pr_numbers_by_id[pid] != num)
+            for num, pid in obs_pr_ids.items()
         ):
             _reject("identity_mismatch_pull_requests")
             continue
@@ -2807,6 +2909,7 @@ def reconcile_contradictory_action_checks(
             seen_repo_ids.add(live_meta["repo_id"])
         for num, pid in live_meta.get("pr_ids", {}).items():
             seen_pr_ids.setdefault(num, set()).add(pid)
+            seen_pr_numbers_by_id.setdefault(pid, set()).add(num)
         if live_meta.get("head_commit_tree_id") is not None:
             seen_tree_ids.add(live_meta["head_commit_tree_id"])
         if live_meta.get("node_id") is not None:
@@ -2882,12 +2985,15 @@ def reconcile_contradictory_action_checks(
             _reject("identity_mismatch_run")
             continue
         live_pr_ids = live_meta.get("pr_ids", {})
+        obs_pr_numbers_by_id = {pid: num for num, pid in obs_pr_ids.items()}
         if any(
             num in live_pr_ids and obs_pr_ids[num] != live_pr_ids[num]
             for num in obs_pr_ids
         ) or any(
-            num in known_pr_ids and live_pr_ids[num] != known_pr_ids[num]
-            for num in live_pr_ids
+            (pid in obs_pr_numbers_by_id and obs_pr_numbers_by_id[pid] != num)
+            or (num in known_pr_ids and live_pr_ids[num] != known_pr_ids[num])
+            or (pid in known_pr_numbers_by_id and known_pr_numbers_by_id[pid] != num)
+            for num, pid in live_pr_ids.items()
         ):
             _reject("identity_mismatch_pull_requests")
             continue
@@ -3151,7 +3257,9 @@ def reconcile_contradictory_action_checks(
     if len(seen_repo_ids) > 1:
         for v_idx in list(tentatively_verified):
             _revoke_tentative(v_idx, "identity_mismatch_repo")
-    if any(len(ids) > 1 for ids in seen_pr_ids.values()):
+    if any(len(ids) > 1 for ids in seen_pr_ids.values()) or any(
+        len(nums) > 1 for nums in seen_pr_numbers_by_id.values()
+    ):
         for v_idx in list(tentatively_verified):
             _revoke_tentative(v_idx, "identity_mismatch_pull_requests")
     if len(seen_tree_ids) > 1:
