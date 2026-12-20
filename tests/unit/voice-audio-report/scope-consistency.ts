@@ -2,16 +2,19 @@ import {
   profileSha256,
   type ReleaseReport,
 } from "../voice-release-evidence/run-coverage";
+import { compareBoundAcceptance } from "./acceptance-consistency";
 
 type History = {
   candidateSha: string;
   scopeSha256: string;
   latestFormalStatus: string;
   fullyAccepted: boolean;
+  gaps?: string[];
   attempts: {
     runIdHash: string | null;
     attemptedAt: string;
     formalStatus: string;
+    gaps: string[];
   }[];
 };
 export type AudioCase = {
@@ -91,6 +94,9 @@ function compareGroup(group: Group, incomplete: boolean) {
     ...identity,
     status,
     runBinding,
+    acceptance: compareBoundAcceptance(
+      runBinding === "matched" && a && r ? { audio: a, release: r } : null,
+    ),
     gaps,
     audio: a ? summarize(a) : null,
     release: r ? summarize(r) : null,
@@ -118,6 +124,14 @@ function compareScopes(row: AudioCase, scopes: Scope[], incomplete: boolean) {
     add("audio", { ...scope, profileSha256: profileSha256(scope.profile) });
   for (const scope of scopes) add("release", scope);
   return [...groups.values()].map((group) => compareGroup(group, incomplete));
+}
+
+function caseStatus(required: boolean, statuses: string[]) {
+  if (!required) return "not_applicable";
+  if (statuses.includes("mismatch")) return "mismatch";
+  return statuses.length && statuses.every((status) => status === "matched")
+    ? "matched"
+    : "unknown";
 }
 
 // Only accept the two formal reader projections. The audio case map supplies
@@ -164,16 +178,16 @@ export function compareD2Scopes(
           gaps.length + reasons.length > 0,
         )
       : [];
-    const status = !row.requiresD2Report
-      ? "not_applicable"
-      : groups.some((g) => g.status === "mismatch")
-        ? "mismatch"
-        : groups.length && groups.every((g) => g.status === "matched")
-          ? "matched"
-          : "unknown";
     return {
       caseId,
-      status,
+      status: caseStatus(
+        row.requiresD2Report,
+        groups.map((g) => g.status),
+      ),
+      acceptanceStatus: caseStatus(
+        row.requiresD2Report,
+        groups.map((g) => g.acceptance.status),
+      ),
       audioStatus,
       releaseD2: item
         ? {
