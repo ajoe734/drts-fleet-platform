@@ -228,11 +228,7 @@ export function checkOpsDetail(
       "riskLevel",
       "requiresReason",
     ]) ||
-    actions[0].action !== screen.action ||
-    actions[0].enabled !== true ||
-    actions[0].riskLevel !== "medium" ||
-    (actions[0].requiresReason !== undefined &&
-      actions[0].requiresReason !== false)
+    !isEnabledDescriptor(actions[0], screen.action)
   ) {
     return "OPS_ACTION_NOT_ENABLED";
   }
@@ -289,6 +285,29 @@ function aliases(obj: Json, key: string): unknown[] {
   const values = key in obj ? [obj[key]] : [];
   if (snake !== key && snake in obj) values.push(obj[snake]);
   return values;
+}
+
+function isEnabledDescriptor(descriptor: Json, action: unknown): boolean {
+  const risks = aliases(descriptor, "riskLevel");
+  return (
+    descriptor.action === action &&
+    descriptor.enabled === true &&
+    risks.length > 0 &&
+    risks.every((risk) => risk === "medium") &&
+    aliases(descriptor, "requiresReason").every((flag) => flag === false)
+  );
+}
+
+// Instructions contain only the offered action. A resource can also offer
+// other actions (e.g. unbind). Redaction may omit the entire projection.
+function contradictsAction(obj: Json, action: string, instruction = false) {
+  return aliases(obj, "availableActions").some((actions) => {
+    if (!Array.isArray(actions) || (instruction && actions.length !== 1)) {
+      return true;
+    }
+    const matching = actions.filter((item) => item?.action === action);
+    return matching.length !== 1 || !isEnabledDescriptor(matching[0], action);
+  });
 }
 
 export function matchesOpsRequest(meta: unknown, requestId: string): boolean {
@@ -405,6 +424,53 @@ interface OpsTimeline {
   lastIncompleteAt?: bigint;
 }
 
+function checkRetainedInstruction(
+  obj: Json,
+  detail: OpsDetail,
+  queried: bigint | null | undefined,
+  timeline: OpsTimeline,
+  parseUtc: ParseUtc,
+): string | null {
+  const { value } = detail.instruction;
+  // IDs are derived from the resource and kind and can recur. A different
+  // query identifies this version only when effectiveAt also agrees.
+  const effective = parseUtc(value.effectiveAt);
+  const starts = aliases(obj, "effectiveAt").map(parseUtc);
+  if (queried !== timeline.shown && !starts.includes(effective)) return null;
+  for (const key of [
+    "instructionId",
+    "kind",
+    "severity",
+    "driverId",
+    "taskId",
+    "orderId",
+    "platformCode",
+  ] as const) {
+    if (
+      aliases(obj, key).some(
+        (field) => (field ?? null) !== (value[key] ?? null),
+      )
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+  }
+  if (starts.some((start) => start === null || start !== effective)) {
+    return "INVALID_OPS_TIMELINE";
+  }
+  for (const raw of aliases(obj, "expiresAt")) {
+    const end = parseUtc(raw);
+    if (
+      (raw !== null && (end === null || end <= timeline.submitted)) ||
+      (value.expiresAt !== undefined && end !== parseUtc(value.expiresAt))
+    ) {
+      return "INVALID_OPS_TIMELINE";
+    }
+  }
+  return contradictsAction(obj, detail.screen.action, true)
+    ? "OPS_ACTION_NOT_ENABLED"
+    : null;
+}
+
 function checkProofResponse(
   layer: OpsResponseLayer,
   instruction: Instruction,
@@ -451,6 +517,14 @@ function checkProofResponse(
     return "OPS_RESOURCE_MISMATCH";
   }
   if (!sameTask) return null;
+
+  if (
+    !relatedWrite &&
+    queried === timeline.shown &&
+    contradictsAction(obj, "complete")
+  ) {
+    return "OPS_ACTION_NOT_ENABLED";
+  }
 
   const statuses = taskStatuses(layer);
   const incomplete = statuses.some((status) => status !== "completed");
@@ -640,6 +714,25 @@ function checkRetainedResponse(
   }
   const queried =
     meta && "timestamp" in meta ? parseUtc(meta.timestamp) : layer.observedAtUs;
+  const instructionIds = aliases(obj, "instructionId");
+  if (instructionIds.includes(instruction.instructionId)) {
+    const issue = checkRetainedInstruction(
+      obj,
+      detail,
+      queried,
+      timeline,
+      parseUtc,
+    );
+    if (issue) return issue;
+  }
+  // Other instructions and matching suppressions have their own status
+  // and actions, even when they name the same driver, task or platform.
+  if (
+    !relatedWrite &&
+    (instructionIds.length || aliases(obj, "suppressionId").length)
+  ) {
+    return null;
+  }
   if (instruction.kind === "proof_required") {
     const issue = checkProofResponse(layer, instruction, timeline, parseUtc, {
       sameCapture,
