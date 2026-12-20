@@ -477,8 +477,7 @@ export function checkOpsReadback(
     displayed === null ||
     readbackAt === null ||
     created < submitted ||
-    created > displayed ||
-    readbackAt < displayed
+    created > displayed
   ) {
     return "INVALID_OPS_READBACK_TIMELINE";
   }
@@ -494,5 +493,7 @@ export function checkOpsReadback(
     );
     if (issue) return issue;
   }
-  return null;
+  // Check the observation only after classifying the retained response.
+  // A wrong request on the write is a receipt conflict, not a query.
+  return readbackAt < displayed ? "INVALID_OPS_READBACK_TIMELINE" : null;
 }
