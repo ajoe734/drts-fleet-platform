@@ -358,7 +358,9 @@ for (const [index, kind] of ["returnAudio", "noReturn"].entries()) {
       rejected(verify());
       assert.equal(verify()[kind].reason, "artifact_digest_mismatch");
       control[kind].artifact = ref(row.bytes);
-      rejected(verify());
+      const repinned = verify();
+      rejected(repinned);
+      assert.equal(repinned[kind].reason, "receipt_mismatch");
       for (const text of [
         original.toString().replace("{", '{"kind":"' + kind + '",'),
         '{"status":"passed"}',
@@ -406,11 +408,18 @@ test("missing, silent, shared, corrupted and reversed tracks fail after rehashin
       { ...caller, direction: "callee" },
       { ...callee, direction: "caller" },
     ],
+  ]) {
+    seal(0, { packets });
+    expectPair(verify(), "failed", "passed");
+  }
+  for (const packets of [
     [caller, caller, callee],
     [caller, { ...caller, sequenceNumber: 3, timestamp: 320 }, callee],
   ]) {
     seal(0, { packets });
-    expectPair(verify(), "failed", "passed");
+    const result = verify();
+    expectPair(result, "failed", "passed");
+    assert.equal(result.returnAudio.reason, "unclean_track");
   }
 });
 
