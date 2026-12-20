@@ -294,6 +294,13 @@ export type VoiceConfirmationDecision = z.infer<
   typeof confirmationDecisionSchema
 >;
 
+// Calendar validity and range ordering need a conversational needs_input
+// response. Keep the existing offset timestamp grammar for instant bounds.
+const bookingQueryBound = z.union([
+  z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  z.string().regex(voiceDatetimeOffsetRegex),
+]);
+
 export const voiceAgentToolArgsSchemas = {
   resolve_location: resolveLocationArgsSchema,
   search_service_knowledge: z
@@ -316,8 +323,8 @@ export const voiceAgentToolArgsSchemas = {
     .strict(),
   list_bookings: z
     .object({
-      from: z.string().regex(voiceDatetimeOffsetRegex).optional(),
-      to: z.string().regex(voiceDatetimeOffsetRegex).optional(),
+      from: bookingQueryBound.optional(),
+      to: bookingQueryBound.optional(),
       status: nonEmptyShort.optional(),
       hint: nonEmptyText.optional(),
     })
@@ -612,6 +619,10 @@ const OFFSET_TIME = {
   description:
     "Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00).",
 };
+const BOOKING_BOUND = {
+  type: "string",
+  description: `YYYY-MM-DD (inclusive Asia/Taipei calendar day) or an instant (from inclusive, to exclusive). ${OFFSET_TIME.description}`,
+};
 const POSITIVE_INTEGER = {
   type: "integer",
   description: "1-9007199254740991.",
@@ -815,17 +826,23 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     name: "list_bookings",
     argSchema: voiceAgentToolArgsSchemas.list_bookings,
     description:
-      "List bookings visible under the caller's current call-bound receipts or active identity grant.",
+      "List authorized bookings by requested_at newest first, then booking_ref ascending. Filters intersect. If a hint does not identify one trip, ask for a time or place.",
     executionMode: "read",
     allowedInHandoffWait: true,
     concurrency: "parallel_read",
     parametersJsonSchema: {
       type: "object",
       properties: {
-        from: OFFSET_TIME,
-        to: OFFSET_TIME,
-        status: SHORT,
-        hint: TEXT,
+        from: BOOKING_BOUND,
+        to: BOOKING_BOUND,
+        status: {
+          ...SHORT,
+          description: `${SHORT.description} Exact booking status, e.g. created, completed (已完成), cancelled (已取消).`,
+        },
+        hint: {
+          ...TEXT,
+          description: `${TEXT.description} One trip only. Use an exact booking_ref, pickup/dropoff address fragment or Taipei day (昨天, 今天, 明天, 後天, e.g. 明天那一趟).`,
+        },
       },
       additionalProperties: false,
     },
@@ -1184,7 +1201,7 @@ function argumentGuidance(
       ].join(" ");
     }
     case "list_bookings":
-      return `Optional from, to, status, hint. For from and to use ${OFFSET_TIME.description}`;
+      return `Optional from, to, status, hint. For from and to use ${BOOKING_BOUND.description}`;
     case "begin_identity_verification":
       return `${fields} target — ${targetFields.guidance(args.target)} phone — ${PHONE_RULE}`;
     case "complete_identity_verification":

@@ -11,7 +11,11 @@ import {
   type VoiceResolvedLocation,
   type VoiceToolErrorCode,
   type VoiceToolExecutionResult,
+  DEFAULT_PRODUCT_TIMEZONE,
+  OWNED_ORDER_STATUSES,
   bookingTimingSchema,
+  convertCalendarRangeToInstantRange,
+  voiceAbsoluteTimeSchema,
   verificationTargetSchema,
   voiceAgentToolCallSchema,
   voiceToolErrorCodeSchema,
@@ -439,6 +443,35 @@ class ConfirmedEffectRejectedError extends Error {
     }
   }
 }
+
+function bookingQueryBoundary(value: string, side: "from" | "to"): number {
+  if (value.length !== 10) {
+    return voiceAbsoluteTimeSchema.safeParse(value).success
+      ? Date.parse(value)
+      : NaN;
+  }
+  // Date.parse alone silently rolls impossible dates into the next month.
+  if (!voiceAbsoluteTimeSchema.safeParse(`${value}T00:00Z`).success) return NaN;
+  const range = convertCalendarRangeToInstantRange(value, value);
+  return Date.parse(side === "from" ? range.dateFrom : range.dateTo);
+}
+
+const taipeiDay = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: DEFAULT_PRODUCT_TIMEZONE,
+});
+
+function relativeBookingDay(hint: string): string | undefined {
+  const match = /^(昨天|今天|明天|後天)(?:的)?(?:那一?趟|那一?筆)?$/.exec(hint);
+  if (!match) return undefined;
+  const offset = ["昨天", "今天", "明天", "後天"].indexOf(match[1]!) - 1;
+  return taipeiDay.format(Date.now() + offset * 86_400_000);
+}
+
+const bookingStatuses = new Set<string>([
+  ...OWNED_ORDER_STATUSES,
+  "active",
+  "unknown",
+]);
 
 function assertValidScheduledWindowIso(
   pickupAt: string,
@@ -1628,7 +1661,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   private async handleListBookings(
-    _args: Extract<VoiceAgentToolCall, { name: "list_bookings" }>["args"],
+    args: Extract<VoiceAgentToolCall, { name: "list_bookings" }>["args"],
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
   ): Promise<VoiceToolExecutionResult> {
     const corr = context.trustedContext.executionRef;
@@ -1648,44 +1681,101 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 (!g.expiresAt || Date.parse(g.expiresAt) > Date.now()),
             )
           : false;
-      if (hasActiveBookingGrant) {
-        return this.ok("list_bookings", { bookings: [] }, corr);
+      if (!hasActiveBookingGrant) {
+        return {
+          tool: "list_bookings",
+          outcome: "needs_identity",
+          error_code: "IDENTITY_REQUIRED",
+          error_message:
+            "No bookings are bound to this call yet; complete identity verification to look up historical bookings.",
+          data: { bookings: [] },
+          suggested_next_actions: ["begin_identity_verification"],
+          correlation_ref: corr,
+        };
       }
-      return {
-        tool: "list_bookings",
-        outcome: "needs_identity",
-        error_code: "IDENTITY_REQUIRED",
-        error_message:
-          "No bookings are bound to this call yet; complete identity verification to look up historical bookings.",
-        data: { bookings: [] },
-        suggested_next_actions: ["begin_identity_verification"],
-        correlation_ref: corr,
-      };
     }
 
-    const items: Array<Record<string, unknown>> = [];
+    const clarify = (message: string): VoiceToolExecutionResult => ({
+      tool: "list_bookings",
+      outcome: "needs_input",
+      error_message: message,
+      data: { bookings: [] },
+      suggested_next_actions: ["list_bookings"],
+      correlation_ref: corr,
+    });
+    const from =
+      args.from === undefined
+        ? -Infinity
+        : bookingQueryBoundary(args.from, "from");
+    const to =
+      args.to === undefined ? Infinity : bookingQueryBoundary(args.to, "to");
+    if (!(from < to))
+      return clarify("Please clarify the booking date or time range.");
+
+    const status =
+      args.status === "已取消"
+        ? "cancelled"
+        : args.status === "已完成"
+          ? "completed"
+          : args.status?.toLowerCase();
+    if (status !== undefined && !bookingStatuses.has(status)) {
+      return clarify("Please clarify the booking status.");
+    }
+    const hint = args.hint;
+    const day = hint && relativeBookingDay(hint);
+    const items = [];
     for (const orderId of context.authorizedOrderIds) {
       const order = this.domain?.ownedMobility
         ? await this.domain.ownedMobility
             .getOrderForRead(orderId)
             .catch(() => null)
         : null;
+      const requestedAt =
+        order?.bookingQualification?.requestedAt ?? order?.createdAt ?? null;
+      const time = requestedAt ? Date.parse(requestedAt) : NaN;
+      if ((args.from || args.to) && !(time >= from && time < to)) continue;
+      if (status && order && order.status !== status) continue;
+      if (hint) {
+        const matches = day
+          ? Number.isFinite(time) && taipeiDay.format(time) === day
+          : orderId === hint ||
+            order?.pickup?.address?.includes(hint) ||
+            order?.dropoff?.address?.includes(hint);
+        if (!matches) continue;
+      }
       const proj = this.dispatchProjection
         ? await this.dispatchProjection
             .projectDispatch(orderId)
             .catch(() => null)
         : null;
+      const projectedStatus = order?.status ?? (proj ? "active" : "unknown");
+      if (status && projectedStatus !== status) continue;
       items.push({
-        booking_ref: orderId,
-        status: order?.status ?? (proj ? "active" : "unknown"),
-        dispatch_announcement: proj?.announcement ?? null,
-        pickup_address: order?.pickup?.address ?? null,
-        dropoff_address: order?.dropoff?.address ?? null,
-        requested_at:
-          order?.bookingQualification?.requestedAt ?? order?.createdAt ?? null,
+        time: Number.isFinite(time) ? time : -Infinity,
+        booking: {
+          booking_ref: orderId,
+          status: projectedStatus,
+          dispatch_announcement: proj?.announcement ?? null,
+          pickup_address: order?.pickup?.address ?? null,
+          dropoff_address: order?.dropoff?.address ?? null,
+          requested_at: requestedAt,
+        },
       });
     }
-    return this.ok("list_bookings", { bookings: items }, corr);
+    if (hint && items.length !== 1) {
+      return clarify("Please clarify which trip by pickup time or location.");
+    }
+    items.sort((a, b) => {
+      if (a.time !== b.time) return b.time - a.time;
+      const left = a.booking.booking_ref;
+      const right = b.booking.booking_ref;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return this.ok(
+      "list_bookings",
+      { bookings: items.map((item) => item.booking) },
+      corr,
+    );
   }
 
   private async handleGetBooking(
