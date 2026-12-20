@@ -37,12 +37,16 @@ function candidateHistory() {
   const superseded = new Set<string>();
   const names = new Set<string>();
   let successor: string | undefined;
-  let active: string | undefined;
+  let active: { name: string; sha: string } | undefined;
   for (const line of history.split(/\r?\n/)) {
     if (!line.trim() || /^\| (候選 |--- )/.test(line)) continue;
-    const [, name, sha, status] = line
-      .split("|")
-      .map((cell) => cell.trim().replaceAll("**", "").replaceAll("`", ""));
+    if (!line.startsWith("|")) return;
+    const [, name, sha, status] = line.split("|").map((cell) =>
+      cell
+        .trim()
+        .replace(/^\*\*(.*)\*\*$/, "$1")
+        .replace(/^`(.*)`$/, "$1"),
+    );
     if (
       active ||
       !name ||
@@ -56,13 +60,14 @@ function candidateHistory() {
       return;
     names.add(name);
     if (status === "已凍結（目前有效基線）") {
-      active = sha;
+      active = { name, sha };
     } else {
       successor = /^已由 (F\d*) 取代$/.exec(status ?? "")?.[1];
       if (!successor) return;
       superseded.add(sha);
     }
   }
+  // Cross-check the independently displayed current baseline (§2).
   const baselines = sections[0]!
     .split(/\r?\n/)
     .filter(
@@ -71,17 +76,14 @@ function candidateHistory() {
         line.includes("merge_sha") &&
         line.includes("目前有效"),
     );
+  if (!active || baselines.length !== 1) return;
+  const [, field, value] = baselines[0]!.split("|");
   if (
-    !active ||
-    baselines.length !== 1 ||
-    !baselines[0]!
-      .split("|")[2]
-      ?.trim()
-      .replaceAll("**", "")
-      .startsWith("`" + active + "`")
+    field?.match(/`(F\d*)`/)?.[1] !== active.name ||
+    value?.match(/^\s*(?:\*\*)?`([a-f0-9]{40})`/)?.[1] !== active.sha
   )
     return;
-  return { active, superseded };
+  return { active: active.sha, superseded };
 }
 
 // Use the release reader's validated merge, never the PR head or a SHA
@@ -167,6 +169,7 @@ function review(report: AudioReport, audioError: boolean, directory?: string) {
       ];
     }),
   );
+  if (!findings.length) gaps.push("no_failure_or_blocker");
   return {
     activeMergeSha: history?.active ?? null,
     releaseMergeSha: merge,
