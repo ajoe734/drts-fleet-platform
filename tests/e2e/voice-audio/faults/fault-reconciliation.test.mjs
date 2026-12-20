@@ -418,8 +418,10 @@ for (const mode of ["sync", "promise"]) {
           assert.equal(record.reason, "abort");
           assert.equal(record.settledAtMs, 25);
           assert.equal(record.cleanup, "clean");
+        } else if (committedAt >= 80 && (mode === "sync" || stamped)) {
+          assert.equal(record.cleanup, "timeout");
         } else {
-          assert.notEqual(record.cleanup, "clean");
+          assert.equal(record.cleanup, "pending");
         }
         h.advance(85);
         sweepFaultLedger(ledger, 85);
@@ -507,6 +509,22 @@ test("direct cancellation without a clock needs an observation before cleanup", 
     }
     assert.equal(h.calls.length, 0);
   }
+});
+
+test("direct cancellation cannot use an earlier sweep or widened schedule as a read time", async () => {
+  const h = harness(createOfflineFaultStore());
+  const ledger = h.restart();
+  const record = await cancelFault(ledger, "run", schedule(), 25).promise;
+  const early = sweepFaultLedger(ledger, 24);
+  assert.deepEqual(early.clean, []);
+  assert.deepEqual(early.pending, [record.key]);
+  h.advance(79);
+  await h.send({ ledger, trigger: schedule({ cleanupTimeoutMs: 100 }) })
+    .promise;
+  assert.equal(record.cleanup, "pending");
+  h.advance(80);
+  assert.deepEqual(sweepFaultLedger(ledger, 80).timedOut, [record.key]);
+  assert.equal(h.calls.length, 0);
 });
 
 test("cancel, sweep or expiry during asynchronous claim cannot leak a dispatch", async () => {
