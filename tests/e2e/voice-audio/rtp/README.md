@@ -387,4 +387,12 @@ timeout 30s node --test --test-reporter=spec "$d"/role-isolation.test.mjs
 timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs "$d"/../{ci/media-receipt,faults/fault-media-evidence}.test.mjs
 ```
 
-待 Codex2 獨審同一候選、完整 CI 通過並合併 dev 後，將合併 SHA 與本節交回原卡。未啟動 UA、PBX 或服務。原卡的 hosted 雙向擷取與 C05 驗收仍須在授權環境執行。
+### PR #4185 的測試修正
+
+Codex2 審過的 `8e365109e568bef62067f1553b326a08a9138a31` 在 [CI lint](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50665250058/job/156337501604) 失敗。ESLint 無法從 `payload` getter 的 `assert.fail()` 判定執行一定會中止。`9dd1a6d9adf8d358bba5829761554ce5ed4b7d80` 改成顯式 `throw`，保留原本對 `invalid_roles_configuration` 的精確比對。提前讀取音訊仍會讓測試失敗。分軌實作未變。
+
+- ESLint `v9.39.4` 執行 `timeout 25s pnpm exec eslint "$d/role-isolation.test.mjs" --max-warnings=0`，舊候選在 33:9 重現 `getter-return`（退出 1），修正後通過（退出 0）。
+- 本機重跑 CI 的 `timeout 300s pnpm run lint`，根目錄檢查與 27 個套件任務全部通過（退出 0，未使用快取）。
+- Node.js `v22.23.2` 以 `git show` 和 `node:module` 的 `registerHooks` 在記憶體載入上述基準的 `track-analysis.mjs`，新版角色測試仍有 4 項失敗（退出 1）。改用修正版重跑上述兩條測試命令，分別通過 8/8 和 319/319（均退出 0，無略過或取消）。
+
+待 Codex2 獨審新候選、同版完整 CI 通過並合併 dev 後，將合併 SHA 與本節交回原卡。未啟動 UA、PBX 或服務。原卡的 hosted 雙向擷取與 C05 驗收仍須在授權環境執行。
