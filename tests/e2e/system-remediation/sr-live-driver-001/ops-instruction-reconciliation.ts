@@ -739,9 +739,10 @@ function checkPresenceResponse(
   if (!relatedWrite) return null;
   const directWriteResource = container !== "readback" && !("data" in obj);
   // setOffline writes one account and binding epoch and returns a single result.
-  // Compare only explicit binding fields across copies of this same write.
+  // Compare explicit binding fields across copies and same-request command
+  // confirmation fields (expectedAccountId / expectedBindingEpoch).
+  const binding = (timeline.offlineBinding ??= new Map());
   if (directWriteResource) {
-    const binding = (timeline.offlineBinding ??= new Map());
     for (const key of [
       "accountId",
       "maskedAccountId",
@@ -755,10 +756,19 @@ function checkPresenceResponse(
         ) {
           return "OPS_RESOURCE_MISMATCH";
         }
-        if (binding.has(key) && binding.get(key) !== value) {
+        const normalized =
+          value === null
+            ? null
+            : key === "accountId" || key === "bindingEpoch"
+              ? (value as string).trim()
+              : (value as string);
+        if (normalized === "") {
           return "OPS_RESOURCE_MISMATCH";
         }
-        binding.set(key, value);
+        if (binding.has(key) && binding.get(key) !== normalized) {
+          return "OPS_RESOURCE_MISMATCH";
+        }
+        binding.set(key, normalized);
       }
     }
     for (const value of aliases(obj, "eligibility")) {
@@ -788,6 +798,32 @@ function checkPresenceResponse(
         return "OPS_RESOURCE_MISMATCH";
       }
       timeline.offlineReauthRequired = value;
+    }
+  }
+  if (!suppressionStatus && !isInstructionObj) {
+    for (const [field, bindingKey] of [
+      ["expectedAccountId", "accountId"],
+      ["expectedBindingEpoch", "bindingEpoch"],
+    ] as const) {
+      for (const value of aliases(obj, field)) {
+        if (
+          typeof value !== "string" &&
+          !(bindingKey === "bindingEpoch" && value === null)
+        ) {
+          return "OPS_RESOURCE_MISMATCH";
+        }
+        const normalized = value === null ? null : (value as string).trim();
+        if (normalized === "") {
+          return "OPS_RESOURCE_MISMATCH";
+        }
+        if (
+          binding.has(bindingKey) &&
+          binding.get(bindingKey) !== normalized
+        ) {
+          return "OPS_RESOURCE_MISMATCH";
+        }
+        binding.set(bindingKey, normalized);
+      }
     }
   }
   // buildAvailableActions for a bound offline presence can offer go_online
