@@ -7414,6 +7414,24 @@ test("Codex d96666b: B01 executor readback, tool requests and optional readback 
       }).passed,
       false,
     );
+    const good = createOfflineDriver("VA-B01", call.callIdHash, {
+      verification: {
+        tools: false,
+        proposal: { proposalIdHash: call.events[13].proposalIdHash },
+      },
+    });
+    for (const e of call.events.slice(0, 14)) {
+      if (e.atMs === 10) good.audio(6, "utt_b01_01");
+      good.event(e.type, e.atMs, e);
+    }
+    good.observer.end();
+    const observed = await good.runPromise;
+    assert.equal(observed.execution.reason, "missing_event");
+    assert.equal(
+      observed.verification.proposal.passed,
+      true,
+      "later missing audio does not invalidate an observed readback",
+    );
   }
   for (const [origin, expected] of [
     ["req2", false],
