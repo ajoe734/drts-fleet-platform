@@ -183,21 +183,38 @@ function createHarness(outcome) {
       teardownCall(ctx) {
         observe(`teardown:${ctx.callOutcome}`, ctx);
       },
-      probeRtpCounters: () => record.rtp,
-      probeHangup: () => record.hangup,
-      probePostHangup: () => record.postHangup,
+      probeRtpCounters(ctx) {
+        observe("rtp", ctx);
+        return record.rtp;
+      },
+      probeHangup(ctx) {
+        observe("hangupEvidence", ctx);
+        return record.hangup;
+      },
+      probePostHangup(ctx) {
+        observe("postHangup", ctx);
+        return record.postHangup;
+      },
     },
   };
   return { request, session, handle, record, events, contexts };
 }
 
-function assertCleanup(harness, result, outcome) {
+function assertCleanup(
+  harness,
+  result,
+  outcome,
+  abortReason = "operator_interrupt",
+) {
   assert.equal(result.callOutcome, outcome);
   assert.deepEqual(harness.events, [
     "inCall",
     "active",
-    outcome === "interrupted" ? "abort:operator_interrupt" : "hangup",
+    outcome === "interrupted" ? `abort:${abortReason}` : "hangup",
     `teardown:${outcome}`,
+    "rtp",
+    "hangupEvidence",
+    "postHangup",
     "SIGTERM",
   ]);
   for (const ctx of harness.contexts) assert.equal(ctx.handle, harness.handle);
@@ -242,6 +259,7 @@ for (const outcome of ["completed", "interrupted"]) {
       assert.deepEqual(result.errors, []);
       const pure = verifyLifecycleEvidence(harness.record);
       assert.equal(pure.status, "pass");
+      assert.equal(Object.hasOwn(pure.correlation, "ua"), false);
       assert.equal(pure.orphanCheck.zeroOrphans, true);
       assert.deepEqual(result.orphanCheck.counts, pure.orphanCheck.counts);
       for (const phase of ["sip", "rtp", "hangup"]) {
@@ -249,5 +267,96 @@ for (const outcome of ["completed", "interrupted"]) {
       }
       assertBinding(result, reason);
     });
+
+    test(`${outcome} retains the ${label} UA ID after deferred session and context edits`, async () => {
+      const harness = createHarness(outcome);
+      const { request, session, contexts } = harness;
+      const replacement = id === callIdHash ? otherId : callIdHash;
+      let reads = 0;
+      let current = id;
+      Object.defineProperty(session, "callIdHash", {
+        enumerable: false,
+        get() {
+          reads++;
+          return current;
+        },
+        set(value) {
+          current = value;
+        },
+      });
+      const active = request.onCallActive;
+      request.onCallActive = async (ctx) => {
+        active(ctx);
+        await setImmediate();
+        session.callIdHash = ctx.callIdHash = replacement;
+        session.handle = {};
+      };
+      const result = await runAsteriskLifecycle(request);
+      assert.equal(current, replacement);
+      assert.equal(reads, 1);
+      assertCleanup(harness, result, outcome);
+      const captured = label === "malformed" ? undefined : id;
+      for (const ctx of contexts) assert.equal(ctx.callIdHash, captured);
+      assertBinding(result, reason);
+    });
   }
+
+  test(`${outcome} still controls and tears down the call when its ID getter throws`, async () => {
+    const harness = createHarness(outcome);
+    let reads = 0;
+    Object.defineProperty(harness.session, "callIdHash", {
+      get() {
+        reads++;
+        throw new Error("unreadable session");
+      },
+    });
+    const result = await runAsteriskLifecycle(harness.request);
+    assert.equal(reads, 1);
+    assertCleanup(harness, result, outcome);
+    assertBinding(result, "ua_call_id_invalid");
+  });
 }
+
+test("an observer error keeps priority and aborts the original unbound session once", async () => {
+  const harness = createHarness("interrupted");
+  const { request, session } = harness;
+  session.callIdHash = otherId;
+  request.onCallActive = async (ctx) => {
+    harness.events.push("active");
+    await setImmediate();
+    session.callIdHash = ctx.callIdHash = callIdHash;
+    throw new Error("observer failed");
+  };
+  const result = await runAsteriskLifecycle(request);
+  assertCleanup(harness, result, "interrupted", "on_call_active_failed");
+  assert.equal(result.reason, "on_call_active_failed");
+  assert.equal(result.zeroOrphans, false);
+  assert.equal(result.orphanCheck.zeroOrphans, false);
+  assert.deepEqual(result.correlation.ua.reasons, ["ua_sip_call_id_mismatch"]);
+});
+
+test("an unbound session cannot hide measured orphans", async () => {
+  const harness = createHarness("completed");
+  delete harness.session.callIdHash;
+  harness.record.postHangup.cleanup.orphanedOffers = 1;
+  const result = await runAsteriskLifecycle(harness.request);
+  assertCleanup(harness, result, "completed");
+  assert.equal(result.reason, "orphan_resources_remaining");
+  assert.equal(result.correlation.status, "fail");
+  assert.deepEqual(result.correlation.ua.reasons, ["ua_call_id_missing"]);
+  assert.equal(result.orphanCheck.status, "fail");
+  assert.equal(result.orphanCheck.counts.orphanedOffers, 1);
+  assert.deepEqual(result.orphanCheck.reasons, ["orphaned_offers_remaining"]);
+  assert.equal(result.zeroOrphans, false);
+});
+
+test("missing SIP cannot bind a valid UA ID to otherwise clean evidence", async () => {
+  const harness = createHarness("completed");
+  delete harness.record.sip;
+  const result = await runAsteriskLifecycle(harness.request);
+  assertCleanup(harness, result, "completed");
+  assert.equal(result.reason, "missing_evidence");
+  assert.equal(result.orphanCheck.zeroOrphans, false);
+  assert.equal(result.zeroOrphans, false);
+  assert.equal(result.correlation.ua.status, "missing_evidence");
+});
