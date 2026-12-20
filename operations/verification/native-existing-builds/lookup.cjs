@@ -1060,11 +1060,21 @@ async function lookupExistingBuilds(env, options = {}) {
 
 function writeReceipt(receipt, outputPath, env = {}) {
   assertRedactedReceipt(receipt, env);
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, `${JSON.stringify(receipt, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  const bytes = Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`);
+  const parent = path.dirname(outputPath);
+  fs.mkdirSync(parent, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(parent, ".receipt-"));
+  try {
+    const staged = path.join(staging, "receipt.json");
+    fs.writeFileSync(staged, bytes, { flag: "wx", mode: 0o600, flush: true });
+    if (!fs.readFileSync(staged).equals(bytes))
+      fail("RECEIPT_WRITE_INCOMPLETE");
+    // Publish only the complete file. link fails atomically if another writer
+    // won or any entry (including a dangling symlink) already owns this name.
+    fs.linkSync(staged, outputPath);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 async function main(argv = process.argv.slice(2), env = process.env) {
@@ -1089,8 +1099,14 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   }
 
   if (command === "lookup") {
-    const receipt = await lookupExistingBuilds(env);
-    writeReceipt(receipt, outputPath, env);
+    // Keep the step output out of the EAS subprocess environment. A complete
+    // failure receipt is still evidence, even when lookup exits nonzero.
+    const { GITHUB_OUTPUT, ...lookupEnv } = env;
+    const receipt = await lookupExistingBuilds(lookupEnv);
+    writeReceipt(receipt, outputPath, lookupEnv);
+    if (GITHUB_OUTPUT) {
+      fs.appendFileSync(GITHUB_OUTPUT, "receipt_written=true\n");
+    }
     if (
       receipt.status !== "verified_finished_and_signed" &&
       receipt.status !== "verified_terminal_with_build_error"
