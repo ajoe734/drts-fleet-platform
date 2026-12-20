@@ -1,0 +1,543 @@
+import { randomUUID } from "node:crypto";
+import type {
+  BookingQualification,
+  BookingRequirements,
+  VoiceResolvedLocation,
+} from "@drts/contracts";
+import { describe, expect, it } from "vitest";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
+import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import {
+  readRebookFollowupOnReconnect,
+  syncRebookFollowupAfterCreation,
+} from "../../../apps/api/src/modules/voice-booking/rebooking/followup-transaction";
+import {
+  assertRebookConfirmationSequence,
+  captureRebookConfirmation,
+  type RebookConfirmationKeys,
+  type RebookConfirmationRows,
+} from "../../integration/voice-customer-service/w7-rebook/confirmation-readback";
+import {
+  assertRebookFollowupSequence,
+  type RebookFollowupObservation,
+} from "../../integration/voice-customer-service/w7-rebook/followup-readback";
+import type { RebookRows } from "../../integration/voice-customer-service/w7-rebook/operation-readback";
+import {
+  assertReplacementRequirements,
+  captureReplacementPlan,
+  type ReplacementObservation,
+} from "../../integration/voice-customer-service/w7-rebook/replacement-requirements";
+import {
+  bookingRef,
+  context,
+  fixture,
+  receipt,
+  verified,
+} from "../voice-w7-rebook-followup-transaction-20261212/fixture";
+
+const at = "2026-12-12T01:00:00.000Z";
+const expiresAt = "2026-12-12T01:02:00.000Z";
+const caller = "synthetic-caller";
+const product = "taxi_reservation";
+const created = "replacement";
+type State = RebookFollowupObservation["expected"]["state"];
+
+function location(name: string, lat: number): VoiceResolvedLocation {
+  return {
+    rawText: name,
+    selectedCandidateId: name,
+    entranceId: null,
+    resolutionVersion: "1",
+    validUntil: expiresAt,
+    address: {
+      address: name,
+      lat,
+      lng: 121.54,
+      coordinateSource: "provider_candidate",
+      geocodeConfidence: "exact",
+      resolvedAt: at,
+    },
+  };
+}
+
+// Offline qualification and SQL projections only. These do not exercise
+// dispatch, vehicle availability or a PostgreSQL transaction.
+function prepare(keys: RebookConfirmationKeys) {
+  const pickup = location("start", 25.05);
+  const dropoff = location("end", 25.07);
+  const requestedAt = "2026-12-12T03:00:00.000Z";
+  const qualificationScope = {
+    resourceScopeId: context.resourceScopeId,
+    scopeVersion: 2,
+  };
+  const qualification: BookingQualification = {
+    ...qualificationScope,
+    pickup,
+    dropoff,
+    requestedAt,
+    validUntil: expiresAt,
+    validatedAt: at,
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: product,
+    timingMode: "scheduled",
+    timeZone: "Asia/Taipei",
+    serviceArea: new ServiceAreaService().evaluate({
+      serviceProductType: product,
+      pickup: pickup.address,
+      dropoff: dropoff.address,
+      requestedAt,
+    }),
+  };
+  const requirements: BookingRequirements = {
+    passengerCount: 6,
+    requiredCapabilities: ["wheelchair"],
+    luggageCount: 1,
+    luggageSize: "standard",
+    bookerContact: { name: "booker", phone: caller },
+    passengerContact: { name: "passenger", phone: "synthetic-passenger" },
+    driverContactRole: "passenger",
+    policyVersion: "voice-v1:2:policy:product",
+    validationReference: randomUUID(),
+  };
+  const payload = {
+    qualificationScope,
+    passengerCount: requirements.passengerCount,
+    requiredCapabilities: requirements.requiredCapabilities,
+    rebook: {
+      bookingRef,
+      product,
+      callId: keys.session.callId,
+      attemptRef: keys.attemptRef,
+      originalVersion: keys.originalVersion,
+      lease: keys.leaseEpoch,
+      qualificationHash: computePayloadHash({
+        ...qualification,
+        callerPhone: caller,
+        validatedAt: undefined,
+        validUntil: undefined,
+        serviceArea: { ...qualification.serviceArea, evaluatedAt: undefined },
+        requirements: { ...requirements, validationReference: undefined },
+      }),
+    },
+  };
+  const proposal = {
+    ...keys.replacement,
+    proposalId: randomUUID(),
+    voiceSessionId: keys.session.sid,
+    taskRef: keys.taskRef,
+    effect: "create_booking",
+    status: "prepared",
+    resourceRefs: [bookingRef],
+    policyVersion: requirements.policyVersion,
+    payload,
+    payloadHash: computePayloadHash(payload),
+  };
+  const detail: ReplacementObservation["detail"] = {
+    order_id: created,
+    record_order_id: created,
+    call_id: keys.session.callId,
+    voice_intent_id: keys.replacement.intentId,
+    service_product_code: product,
+    record_product: product,
+    runtime_profile_code: qualification.runtimeProfileCode,
+    record_profile: qualification.runtimeProfileCode,
+    timing_mode: qualification.timingMode,
+    record_timing: qualification.timingMode,
+    record_session_id: keys.session.sid,
+    record_brand_id: keys.session.brandId,
+    record_scope_id: qualification.resourceScopeId,
+    qualification,
+    requirements,
+  };
+  return { proposal, detail };
+}
+
+function confirmations(
+  keys: RebookConfirmationKeys,
+  prepared: ReturnType<typeof prepare>["proposal"],
+) {
+  const { sid, callId } = keys.session;
+  function capture(role: "cancellation" | "replacement") {
+    const cancel = role === "cancellation";
+    const effect = cancel ? "cancel_booking" : "create_booking";
+    const confirmationId = randomUUID();
+    return captureRebookConfirmation(
+      keys,
+      role,
+      {
+        proposal: {
+          ...keys[role],
+          voiceSessionId: sid,
+          taskRef: keys.taskRef,
+          proposalId: cancel ? randomUUID() : prepared.proposalId,
+          proposalRef: `prop_${cancel ? "cancel" : "new"}_${keys.attemptRef}`,
+          effect,
+          confirmationPurpose: effect,
+          proposalVersion: 1,
+          payloadHash: cancel ? "cancel-hash" : prepared.payloadHash,
+          readbackVersion: "rebook-v3",
+          authoritativeReadback: role,
+          status: "awaiting_confirmation",
+          expiresAt,
+        },
+        confirmationId,
+        readbackPlaybackId: randomUUID(),
+      },
+      {
+        confirmationId,
+        callerLegId: sid,
+        requestId: randomUUID(),
+        providerCallId: role,
+        providerResponseId: role,
+        providerItemId: role,
+        sourceUtteranceRef: `utt_${sid}_${cancel ? 1 : 2}`,
+        echoFiltered: true,
+        startedAfterPlaybackSeq: cancel ? 23 : 55,
+        playbackGeneration: 2,
+      },
+    );
+  }
+  const pair = {
+    cancellation: capture("cancellation"),
+    replacement: capture("replacement"),
+  };
+  function snapshot(state: State): RebookConfirmationRows {
+    const pending = state === "drafting";
+    const confirmation_id = pair.replacement.ticket.confirmation_id;
+    const intent_id = keys.replacement.intentId;
+    const rows: RebookConfirmationRows = {
+      sessions: [
+        {
+          voice_session_id: sid,
+          call_id: callId,
+          lease_epoch: keys.leaseEpoch,
+          confirmation_state: pending ? "awaiting_answer" : "consumed",
+          active_confirmation_id: pending ? confirmation_id : null,
+        },
+      ],
+      proposals: [],
+      confirmations: [],
+      orders: [],
+      audits: [],
+    };
+    for (const step of Object.values(pair)) {
+      const consumed = step === pair.cancellation || !pending;
+      rows.proposals.push({
+        ...step.proposal,
+        status: consumed ? "consumed" : "awaiting_confirmation",
+      });
+      rows.confirmations.push({
+        ...step.ticket,
+        state: consumed ? "consumed" : "awaiting_answer",
+        decision: consumed ? "confirm" : null,
+        confirmed_at: consumed ? at : null,
+        source_utterance_refs: consumed ? [step.answer.sourceUtteranceRef] : [],
+        answer: consumed ? { ...step.answer } : null,
+      });
+    }
+    if (state === "succeeded") {
+      rows.orders.push({
+        order_id: created,
+        voice_intent_id: intent_id,
+        customer_confirmation_id: confirmation_id,
+      });
+      rows.audits.push({
+        order_id: created,
+        command_id: "command-new",
+        intent_id,
+        confirmation_id,
+      });
+    }
+    return rows;
+  }
+  return { pair, armed: snapshot("drafting"), snapshot };
+}
+
+function operations(keys: RebookConfirmationKeys, state: State): RebookRows {
+  const {
+    sid: voice_session_id,
+    callId: call_id,
+    brandId: brand_id,
+  } = keys.session;
+  const session = { voice_session_id, call_id };
+  const rows: RebookRows = {
+    sessions: [{ ...session, brand_id }],
+    orders: [],
+    links: [],
+    receipts: [],
+    audits: [],
+    events: [],
+    intents: [
+      {
+        voice_session_id,
+        intent_id: keys.cancellation.intentId,
+        operation_ref: keys.cancellation.operationRef,
+        action: "cancel_booking",
+        effect: "cancel_booking",
+        status: "committed",
+        bound_order_id: bookingRef,
+        target_resource_type: "order",
+        target_resource_ref: bookingRef,
+      },
+    ],
+  };
+  const effect = "create_booking";
+  const action = "create_owned_order";
+  for (const op of [keys.original, keys.replacement]) {
+    const original = op === keys.original;
+    const { intentId: intent_id, operationRef: operation_ref } = op;
+    const order_id = original
+      ? bookingRef
+      : state === "succeeded"
+        ? created
+        : null;
+    rows.intents.push({
+      voice_session_id,
+      intent_id,
+      operation_ref,
+      action,
+      effect,
+      status: order_id ? "committed" : state,
+      bound_order_id: order_id,
+      target_resource_type: null,
+      target_resource_ref: order_id,
+    });
+    if (!order_id) continue;
+    const status = original ? "cancelled" : "created";
+    const command_id = original ? "command-old" : "command-new";
+    rows.orders.push({
+      order_id,
+      call_id,
+      voice_intent_id: intent_id,
+      status,
+      record_order_id: order_id,
+      record_status: status,
+      record_voice_session_id: voice_session_id,
+      aggregate_version: original ? 2 : 1,
+      service_product_code: original ? "taxi_realtime" : product,
+    });
+    rows.receipts.push({
+      command_id,
+      brand_id,
+      call_id,
+      intent_id,
+      action,
+      status: "succeeded",
+      order_id,
+      error_code: null,
+      result_version: 1,
+    });
+    rows.links.push({
+      ...session,
+      link_id: `link-${order_id}`,
+      intent_id,
+      resource_type: "order",
+      resource_ref: order_id,
+      ownership_source: "receipt_bound",
+    });
+    rows.audits.push({
+      command_id,
+      order_id,
+      intent_id,
+      operation_ref,
+      call_id,
+    });
+  }
+  if (state !== "drafting") {
+    const operation_ref = keys.replacement.operationRef;
+    rows.events.push({
+      voice_session_id,
+      operation_ref,
+      event_type:
+        state === "failed"
+          ? "create_booking_failed"
+          : "create_booking_completed",
+      public_projection: {
+        effect,
+        operation_ref,
+        receipt_status: state,
+        ...(state === "failed"
+          ? { error_code: "ORDER_VERSION_CHANGED" }
+          : {
+              booking_ref: created,
+              status: "created",
+              task_ref: keys.taskRef,
+            }),
+      },
+    });
+  }
+  return rows;
+}
+
+// Use the transaction tests' in-memory repository I/O for the actual #4118
+// follow-up writer, reconnect reader and passenger response. Vary the task
+// and operation on the same call, deliberately retaining the same order IDs.
+function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
+  const db = fixture();
+  const keys: RebookConfirmationKeys = {
+    session: {
+      sid: context.voiceSessionId,
+      callId: verified.binding.callId,
+      brandId: "brand-1",
+    },
+    original: { intentId: "original", operationRef: "op-original" },
+    originalOrderId: bookingRef,
+    originalVersion: 1,
+    cancellation: {
+      intentId: `cancel-${attemptRef}`,
+      operationRef: `op_cancel_${attemptRef}`,
+    },
+    replacement: {
+      intentId: `create-${attemptRef}`,
+      operationRef: `op_new_${attemptRef}`,
+    },
+    taskRef,
+    attemptRef,
+    leaseEpoch: context.leaseEpoch,
+  };
+  const { proposal, detail } = prepare(keys);
+  const plan = captureReplacementPlan(keys, proposal, caller);
+  const { pair, armed, snapshot } = confirmations(keys, proposal);
+  const versions = { [bookingRef]: String(keys.originalVersion) };
+  const preflight = {
+    binding: {
+      ...verified.binding,
+      attemptRef,
+      originalVersion: keys.originalVersion,
+    },
+    cancellation: {
+      ...verified.cancellation,
+      ...keys.cancellation,
+      taskRef,
+      resourceVersions: versions,
+    },
+    creation: {
+      ...verified.creation,
+      ...keys.replacement,
+      taskRef,
+      resourceVersions: versions,
+    },
+  };
+  async function observe(
+    state: State,
+    entry: RebookFollowupObservation["entry"] = "sync",
+  ): Promise<RebookFollowupObservation> {
+    const executionRef = randomUUID();
+    const rows = operations(keys, state);
+    const cancellation = {
+      ...receipt("cancellation", "succeeded"),
+      taskRef,
+      operationRef: keys.cancellation.operationRef,
+      actionKey: keys.cancellation.operationRef,
+    };
+    const replacement =
+      state === "drafting"
+        ? null
+        : {
+            ...receipt("creation", state),
+            taskRef,
+            operationRef: keys.replacement.operationRef,
+            actionKey:
+              state === "succeeded"
+                ? `brand-1:call-1:${keys.replacement.intentId}:create_owned_order`
+                : keys.replacement.operationRef,
+          };
+    Object.assign(db.repo, {
+      async findIntentByOperationRef(_: string, ref: string) {
+        const intent = rows.intents.find((i) => i.operation_ref === ref)!;
+        return {
+          ...(ref === keys.cancellation.operationRef
+            ? preflight.cancellation
+            : preflight.creation),
+          action: intent.action,
+          status: intent.status,
+          boundOrderId: intent.bound_order_id,
+          targetResourceType: intent.target_resource_type,
+          targetResourceRef: intent.target_resource_ref,
+        };
+      },
+      async findOperationReceiptByExecutionRef(_: string, ref: string) {
+        return ref === keys.cancellation.operationRef
+          ? cancellation
+          : replacement;
+      },
+    });
+    if (entry === "lost_ack")
+      db.hooks.afterCommit.mockRejectedValueOnce(
+        new Error("lost acknowledgement"),
+      );
+    const run =
+      entry === "read"
+        ? readRebookFollowupOnReconnect
+        : syncRebookFollowupAfterCreation;
+    const result = await run(db.repo, { ...context, executionRef }, preflight);
+    if (result.progress.kind === "undetermined")
+      throw new Error(result.progress.reason);
+    return {
+      rows,
+      cancellation,
+      replacement,
+      entry,
+      executionRef,
+      result: structuredClone(result),
+      followups: structuredClone(db.events),
+      expected:
+        state === "succeeded"
+          ? { state, orderId: created }
+          : state === "failed"
+            ? {
+                state,
+                source: "application_event",
+                errorCode: "ORDER_VERSION_CHANGED",
+              }
+            : { state },
+    };
+  }
+  async function command(state: State) {
+    return { ...(await observe(state)), confirmationRows: snapshot(state) };
+  }
+  async function success() {
+    return { ...(await command("succeeded")), detail: structuredClone(detail) };
+  }
+  return { keys, plan, pair, armed, command, success, observe };
+}
+
+async function sequence(task?: string, attempt?: string) {
+  const f = journey(task, attempt);
+  const rollback = await f.command("drafting");
+  const retry = await f.success();
+  const replay = await f.success();
+  return { ...f, rollback, retry, replay, steps: [rollback, retry, replay] };
+}
+
+type Sequence = Awaited<ReturnType<typeof sequence>>;
+
+function separate(confirmation: Sequence, tracking: Sequence, order: Sequence) {
+  assertRebookConfirmationSequence(
+    confirmation.keys,
+    confirmation.pair,
+    confirmation.armed,
+    confirmation.steps,
+  );
+  assertRebookFollowupSequence(tracking.keys, tracking.steps);
+  assertReplacementRequirements(order.plan, [order.retry, order.replay]);
+}
+
+describe("VA-B11 chronological rebook evidence", () => {
+  it.each(["confirmation", "tracking", "replacement"])(
+    "separate assertions accept a foreign %s sequence",
+    async (group) => {
+      const a = await sequence();
+      const b = await sequence("task_rebook_2", "rebook_2");
+      separate(a, a, a);
+      separate(b, b, b);
+      expect(() =>
+        separate(
+          group === "confirmation" ? b : a,
+          group === "tracking" ? b : a,
+          group === "replacement" ? b : a,
+        ),
+      ).not.toThrow();
+    },
+  );
+});
