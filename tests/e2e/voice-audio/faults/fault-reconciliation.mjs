@@ -103,21 +103,32 @@ export function reconcileFault(row, expected, nowMs, readback) {
   };
   if (
     !scheduledSnapshot(trigger) ||
-    row?.key !== key ||
-    !id(row.claimId) ||
-    (claimId != null && row.claimId !== claimId) ||
-    !isDeepStrictEqual(row.trigger, trigger) ||
+    !id(row?.claimId) ||
     !nat(row.atMs) ||
     row.atMs < trigger.triggeredAtMs ||
     row.atMs > nowMs
   )
     return unknown("claim_mismatch");
 
+  // Only completion and receipt can be joined after the insert. Check the
+  // remaining fields exactly as on first acquisition, including the rule
+  // that committedAtMs belongs only to stop claims.
+  const { completion, receipt, ...stored } = row;
+  const claim = {
+    key,
+    claimId: claimId ?? row.claimId,
+    trigger,
+    atMs: row.atMs,
+    action: row.action,
+  };
+  if (!matchesFaultClaim(stored, claim, nowMs))
+    return unknown("claim_mismatch");
+
   if (row.action === "cancelled" || row.action === "ineligible") {
     if (
       dispatchedAtMs != null ||
-      row.receipt != null ||
-      row.completion != null ||
+      receipt != null ||
+      completion != null ||
       (row.action === "ineligible" && row.atMs < trigger.recoveryDeadlineMs)
     )
       return unknown("claim_mismatch");
@@ -126,7 +137,6 @@ export function reconcileFault(row, expected, nowMs, readback) {
   if (row.action !== "dispatch" || row.atMs >= trigger.recoveryDeadlineMs)
     return unknown("claim_mismatch");
 
-  const { completion, receipt } = row;
   let conflictingStop = false;
   const validDispatch = (atMs) =>
     nat(atMs) &&
