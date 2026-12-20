@@ -6,6 +6,7 @@ import {
   checkOpsDetail,
   checkOpsReadback,
   isOfflinePresenceResult,
+  matchesOpsRequest,
   type OpsDetail,
   type OpsReadback,
   type OpsResponseLayer,
@@ -5163,7 +5164,11 @@ function collectOpsLayers(
         "binding_state" in obj ||
         "canReceiveOrders" in obj ||
         "can_receive_orders" in obj ||
-        (meta && ("actionReceipt" in meta || "action_receipt" in meta)),
+        (meta &&
+          ("requestId" in meta ||
+            "request_id" in meta ||
+            "actionReceipt" in meta ||
+            "action_receipt" in meta)),
     )
     .map(({ obj, meta }) => ({ obj, meta, source }));
 }
@@ -23238,7 +23243,14 @@ export function evaluateLiveDriverEvidence(
               } else if (ref.opsDetail) {
                 ref.opsReadback = {
                   value: sr.ops_action,
-                  atUs: effectiveSrCeilingUs,
+                  // A retained mutation was generated before the banner.
+                  // Its timestamp cannot stand in for the later observation.
+                  atUs: matchesOpsRequest(
+                    sr.meta,
+                    ref.opsDetail.screen.requestId,
+                  )
+                    ? srAtUs
+                    : effectiveSrCeilingUs,
                 };
               }
               if (

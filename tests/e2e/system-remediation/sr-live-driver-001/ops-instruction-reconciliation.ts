@@ -320,6 +320,7 @@ function checkRetainedResponse(
   receipt: Json,
   detail: OpsDetail,
   created: bigint,
+  displayed: bigint,
   parseUtc: ParseUtc,
 ): string | null {
   const instruction = detail.instruction.value;
@@ -386,18 +387,35 @@ function checkRetainedResponse(
         return "OPS_RECEIPT_MISMATCH";
       }
     }
-    if (!sameCapture) return "OPS_CAPTURE_MISMATCH";
     relatedWrite = true;
-    if (meta && "timestamp" in meta) {
-      const responded = parseUtc(meta.timestamp);
-      if (responded === null || responded < created) {
+  }
+  if (!relatedWrite) {
+    // A different request can independently confirm completion of this task.
+    if (
+      sameCapture &&
+      instruction.kind === "proof_required" &&
+      obj.status === "completed" &&
+      meta &&
+      "timestamp" in meta &&
+      (aliases(obj, "taskId").includes(instruction.taskId) ||
+        aliases(obj, "orderId").includes(instruction.orderId))
+    ) {
+      const queried = parseUtc(meta.timestamp);
+      if (queried === null || queried < displayed)
         return "INVALID_OPS_READBACK_TIMELINE";
-      }
+    }
+    return null;
+  }
+  if (!sameCapture) return "OPS_CAPTURE_MISMATCH";
+  // Both mutation handlers await the audited write before generating the
+  // response, and both screens await the response before showing the banner.
+  if (meta) {
+    const responded = parseUtc(meta.timestamp);
+    if (responded === null || responded < created || responded > displayed) {
+      return "INVALID_OPS_READBACK_TIMELINE";
     }
   }
   if (
-    sameCapture &&
-    relatedWrite &&
     instruction.kind === "go_offline_required" &&
     contradictsOfflineWrite(obj, instruction)
   ) {
@@ -471,6 +489,7 @@ export function checkOpsReadback(
       receipt,
       detail,
       created,
+      displayed,
       parseUtc,
     );
     if (issue) return issue;
