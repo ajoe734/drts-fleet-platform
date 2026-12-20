@@ -44,6 +44,7 @@ function testRow(fields) {
 }
 const testKey = ({ file, namePath, testId }) =>
   JSON.stringify([file, namePath, testId ?? null]);
+const vitestKey = ({ file, testId }) => JSON.stringify([file, testId]);
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const unique = (values, path) =>
   check(new Set(values).size === values.length, path, "duplicate_identity");
@@ -93,12 +94,7 @@ export function buildOfflinePlan(selection) {
   const sortedFiles = discoverOfflineFiles(files);
   check(sortedFiles.length === files.length, "files", "non_offline_file");
   unique(tests.map(testKey), "tests");
-  unique(
-    tests
-      .filter((row) => row.testId)
-      .map(({ file, testId }) => JSON.stringify([file, testId])),
-    "tests.testId",
-  );
+  unique(tests.filter((row) => row.testId).map(vitestKey), "tests.testId");
   unique(missingModules, "missingModules");
   const covered = new Set(tests.map(({ file }) => file));
   check(
@@ -127,20 +123,24 @@ const reportShape = shape({
 });
 
 function reconcile(expected, actual, key, kind, issues) {
-  const remaining = new Map(expected.map((item) => [key(item), item]));
+  const planned = new Map(expected.map((item) => [key(item), item]));
+  const remaining = new Map(planned);
   const seen = new Set();
   const statuses = new Map();
   for (const row of actual) {
     const id = key(row);
-    if (seen.has(id)) {
+    // Only an exact title match satisfies the plan. Every occurrence of a
+    // native task ID in its file competes for the same credit, even a rename.
+    if (!planned.has(id)) issues.add(`unexpected_${kind}`);
+    const matched = remaining.delete(id);
+    const identity = row.testId ? vitestKey(row) : id;
+    if (seen.has(identity)) {
       issues.add(`duplicate_${kind}`);
-      statuses.delete(id);
-    } else if (!remaining.delete(id)) {
-      issues.add(`unexpected_${kind}`);
-    } else {
-      statuses.set(id, row.status);
+      statuses.delete(identity);
+    } else if (matched) {
+      statuses.set(identity, row.status);
     }
-    seen.add(id);
+    seen.add(identity);
     if (row.status !== "passed") issues.add(`${kind}_not_passed`);
   }
   if (remaining.size) issues.add(`missing_${kind}`);

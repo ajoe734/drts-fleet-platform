@@ -127,3 +127,28 @@ timeout 90s node --test "$ci"/*.test.mjs
 | 既有回歸         | Node 22.23.2、Vitest 4.1.4、Python 3.12.3。實際 unittest 子程序分別收集與執行，保留空白、連續與尾端句點及子測試父案歸屬。此次未遇 EPERM。                                                                                                      | `scoped.tap` 103/103、`ci.tap` 159/159，均退出 0，失敗、取消、略過、todo 各 0。                                                                                             |
 
 最終候選及同版重跑結果見本卡 handoff。Codex2 獨審、必要 CI 及 dev 合併由候選流程追蹤。母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 與 [verifyOfflineReceipt](offline-receipt.mjs) 接回。未啟動服務、修改 workflow 或執行母卡外部驗收，不計入 D2。
+
+## VOICE-E2E-CI-001-DEV-14 同檔 Vitest 原生 ID 重複
+
+[discovery.mjs](discovery.mjs) 的 `buildOfflinePlan` 和 `reconcile` 共用 `vitestKey`。同一檔案的 `testId` 只能出現一次。預收重複會拋錯，實跑重複則回報 `duplicate_test`，該 ID 的所有列都不計分。是否缺案仍以 `testKey` 核對檔名、完整 `namePath` 和 ID。改名列會留下 `unexpected_test`，若原案也有回報就不列為缺案。[收據](offline-receipt.mjs) 的 `observed` 保留每筆原始結果。
+
+本輪從 `65c7f71423349c0529b14c843e54ba6ed1b90e9c` 執行 `git fetch origin` 及 `git merge --ff-only origin/dev`，基準為 `cc65d9ce6be134159b83718cfbc42700289e25aa`。`git merge-base --is-ancestor 9257d9f46fd77009bd569622f3ae65538aed47e3 origin/dev` 退出 0，包含 #4175。程式與[邊界測試](vitest-identity-boundary.test.mjs)版為 `fc6f305a3b811e0f194c7c52dfb0194432352eef`。本工作樹的 `ev` 保存基準證據、各版短 SHA 目錄及 `exit.log`。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+ev=.local/VOICE-E2E-CI-001-DEV-14
+timeout 15s node "$ev/probe.mjs"
+timeout 30s node --import "./$ev/baseline-loader.mjs" --test "$ci/vitest-identity-boundary.test.mjs"
+timeout 30s node --test "$ci/vitest-identity-boundary.test.mjs"
+timeout 60s node --test "$ci"/{vitest-identity-boundary,python-*,node-path-identity,offline-results,offline-receipt,discovery,discovery-paths}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+```
+
+| 驗收項             | 重現與結果                                                                                                                                                                | 證據及限制                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 改名後仍得分       | 一檔預收 A 的 `["one"]`，回報原名 passed 及 `["two"]` skipped。`verifyOfflineReport` 前後都拒絕，應跑 1，實跑與通過從各 1 降為各 0，保留 `test_not_passed` 和意外列診斷。 | 探針前後退出 0，見 `baseline.json`、`fc6f305a3/probe.json`。                                                                                              |
+| 順序、狀態及第三筆 | 正逆序加入 passed、skipped 或 failed 的改名列，或先報兩個新標題再報原名，該 ID 均不計分。`verifyOfflineReceipt` 與報告的結果一致。                                        | 只模擬預收與報告輸入，使用實際收據位元組及摘要。第二條命令只載入基準的 discovery，2 過 5 敗、退出 1，見 `baseline-final.tap`。修正後 `boundary.tap` 7/7。 |
+| 完整標題及獨立案例 | 單獨漏掉 suite、合併分段或改葉名皆缺原案。同名不同 ID、跨檔同 ID 合計 3/3，再加入一筆改名重複列仍保留另兩案。                                                             | 邊界測試檢查缺案、各狀態計數、診斷及收據原列。                                                                                                            |
+| 既有身分與整體回歸 | Node 22.23.2 巢狀與同名案例、Vitest 4.1.4 參數案、Python 3.12.3 單元素 ID 及舊分段拒絕均通過。                                                                            | `scoped.tap` 110/110、`ci.tap` 166/166。修正版三組測試均退出 0，失敗、取消、略過和 todo 各 0。                                                            |
+
+最終 SHA 及重跑證據見本卡 handoff。Codex2 同版獨審及必要 CI 通過並合併 dev 後，母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 的 `verifyOfflineReport` 與 [verifyOfflineReceipt](offline-receipt.md) 接回 D1。本輪未啟動服務、修改 workflow 或代行母卡外部驗收。
