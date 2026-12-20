@@ -140,6 +140,7 @@ function snapshot({
   extra = false,
   runSuffix = "",
   failures = ["SIP_SIGNALING"],
+  predecessor = null as string | null,
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -460,12 +461,22 @@ function snapshot({
             },
             observed: {},
             checkpoints: [
-              { stage, atMs: 0, result: "fail", trace: checkpoint },
+              ...(predecessor
+                ? [
+                    {
+                      stage: predecessor,
+                      atMs: 0,
+                      result: "pass",
+                      trace: trace(runKey + "-previous"),
+                    },
+                  ]
+                : []),
+              { stage, atMs: 1, result: "fail", trace: checkpoint },
             ],
           },
           failure: {
             firstFailedStage: stage,
-            lastSuccessfulStage: null,
+            lastSuccessfulStage: predecessor,
             trace: checkpoint,
           },
         }
@@ -596,6 +607,95 @@ function attemptsFrom(dir: string): unknown[] {
   return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
     .audioAttempts;
 }
+
+it.each([
+  ["first failure", "RTP_INGRESS", null, "OUTPUT_AUDIO", null],
+  [
+    "previous success",
+    "OUTPUT_AUDIO",
+    "SIP_SIGNALING",
+    "OUTPUT_AUDIO",
+    "RTP_INGRESS",
+  ],
+  ["no previous success", "OUTPUT_AUDIO", null, "OUTPUT_AUDIO", "RTP_INGRESS"],
+] as const)(
+  "diagnoses fixed-stage drift in %s",
+  async (_, first, last, otherFirst, otherLast) => {
+    const audio = snapshot({ failures: [first], predecessor: last });
+    const alternate = snapshot({
+      failures: [otherFirst],
+      predecessor: otherLast,
+    });
+    const before = release(current, current, attemptsFrom(audio));
+    const after = release(current, current, attemptsFrom(alternate));
+    const same = await check(audio, before, 0);
+    const changed = await check(audio, after, 0);
+    const alternateRead = await check(alternate, after, 0);
+    const caseRow = (rows: { caseId: string }[]) =>
+      rows.find((row) => row.caseId === "VA-L03");
+    const source = same.report.cases.find(
+      (row: { caseId: string }) => row.caseId === "VA-L03",
+    ).attempts[0];
+    const binding = {
+      candidateSha: source.candidateSha,
+      profile: source.profile,
+      scopeSha256: source.scopeSha256,
+      runIdHash: source.runIdHash,
+      attemptedAt: source.attemptedAt,
+      formalStatus: "failed",
+      harnessOutcome: "no_audio",
+      artifactsVerified: true,
+    };
+    const left = { firstFailedStage: first, lastSuccessfulStage: last };
+    const right = {
+      firstFailedStage: otherFirst,
+      lastSuccessfulStage: otherLast,
+    };
+    expect(source).toMatchObject({ ...binding, ...left });
+    expect(caseRow(alternateRead.report.cases)).toMatchObject({
+      attempts: [
+        expect.objectContaining({ ...binding, ...right }),
+        expect.anything(),
+      ],
+    });
+    expect(changed.report).toEqual(same.report);
+    expect(changed.finding).toEqual(same.finding);
+    const comparison = changed.review.scopeConsistency;
+    expect(comparison.denominator).toBe(86);
+    expect(comparison.gaps).toEqual([]);
+    expect(caseRow(comparison.cases)).toMatchObject({
+      status: "matched",
+      outcomeStatus: "matched",
+      groups: [
+        expect.objectContaining({ runBinding: "matched" }),
+        expect.anything(),
+      ],
+    });
+    const published = runCoverage([after]);
+    expect(published.status).toBe(1);
+    expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
+    expect({
+      identicalRelease: published.stdout === runCoverage([before]).stdout,
+      identicalReview:
+        JSON.stringify(changed.review) === JSON.stringify(same.review),
+    }).toEqual({ identicalRelease: false, identicalReview: false });
+    expect(caseRow(same.review.scopeConsistency.cases)).toMatchObject({
+      stageStatus: "matched",
+    });
+    expect(caseRow(comparison.cases)).toMatchObject({
+      stageStatus: "mismatch",
+      groups: [
+        {
+          stage: {
+            status: "mismatch",
+            differences: [{ index: 0, audio: left, release: right }],
+          },
+        },
+        { stage: { status: "matched", differences: [] } },
+      ],
+    });
+  },
+);
 
 it.each([
   ["RTP_INGRESS", "no_audio"],
