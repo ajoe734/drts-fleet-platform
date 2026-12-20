@@ -664,6 +664,15 @@ function measurementGaps(groups: Measurement[], receipt: LevelReceipt | NonPass)
       )
         gaps.push(key);
       if (key === "run_id" && value !== receipt.run_id) gaps.push(key);
+      // checkDeployment verifies these two receipt values against the
+      // independent product-scoped readback, separately from F and test run.
+      if (
+        ((key === "deployment.run_id" || key === "deployment_run_id") &&
+          value !== receipt.deployment?.run_id) ||
+        ((key === "deployed_sha" || key === "deployment.deployed_sha") &&
+          value !== receipt.deployment?.deployed_sha)
+      )
+        gaps.push("deployment");
     }
   }
   return gaps;
