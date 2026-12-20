@@ -6362,6 +6362,22 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         });
 
         describe("receipt observation bounds", () => {
+          it.each(["observedAtUtc", "observed_at_utc"])(
+            "checks the enclosing %s even when the row ends later",
+            (key) => {
+              const result = runRound9Case(captureProof, (idx, payload) => {
+                if (idx !== 6) return false;
+                const server = payload.server_readback as Record<string, unknown>;
+                const { actionReceipt } = server.ops_action as OpsReadback;
+                payload.history = [
+                  { [key]: "2026-12-13T10:13:28.999999Z", entries: [{ actionReceipt }] },
+                ];
+                return true;
+              });
+              expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+            },
+          );
+
           it.each(["server", "root", "row"])(
             "rejects an identical receipt in the earlier order %s before creation",
             (where) => {
