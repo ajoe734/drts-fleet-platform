@@ -552,9 +552,25 @@ function checkPresenceResponse(
     return "OPS_RESOURCE_MISMATCH";
   }
 
-  // setOffline persists lastOfflineAt before the controller issues the
-  // receipt. Independent reads can describe a different offline interval.
+  // An independent read can describe a different binding or offline interval.
   if (!relatedWrite) return null;
+  // buildAvailableActions for a bound offline presence can offer go_online
+  // (possibly disabled) and unbind. Redaction may omit either or both.
+  for (const actions of aliases(obj, "availableActions")) {
+    if (
+      !Array.isArray(actions) ||
+      actions.some(
+        (item: unknown) =>
+          !item ||
+          typeof item !== "object" ||
+          !("action" in item) ||
+          (item.action !== "go_online" && item.action !== "unbind"),
+      )
+    ) {
+      return "OPS_ACTION_NOT_ENABLED";
+    }
+  }
+  // setOffline persists lastOfflineAt before the controller issues the receipt.
   for (const raw of aliases(obj, "lastOfflineAt")) {
     const offlineAt = parseUtc(raw);
     if (
