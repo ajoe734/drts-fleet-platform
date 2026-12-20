@@ -107,6 +107,8 @@ export function fixture(state = initialState()) {
     afterCommit: vi.fn<() => Promise<void>>(),
     failAppend: false,
     failRead: false,
+    hideReceipts: false,
+    receiptRead: vi.fn<(id: string, ref: string) => void>(),
   };
   class Client {
     staged: VoiceApplicationEventRecord[] | undefined;
@@ -175,7 +177,11 @@ export function fixture(state = initialState()) {
       return {
         ...verified.creation,
         action: "create_owned_order",
-        status: boundOrderId ? "committed" : "drafting",
+        status: boundOrderId
+          ? "committed"
+          : receipts.creation?.state === "failed"
+            ? "failed"
+            : "drafting",
         boundOrderId,
       };
     },
@@ -185,7 +191,8 @@ export function fixture(state = initialState()) {
       tx: VoiceQueryExecutor,
     ) {
       transaction(tx);
-      if (id !== session.voiceSessionId) return null;
+      hooks.receiptRead(id, ref);
+      if (hooks.hideReceipts || id !== session.voiceSessionId) return null;
       if (ref === verified.cancellation.operationRef)
         return receipts.cancellation;
       if (ref === verified.creation.operationRef) return receipts.creation;
