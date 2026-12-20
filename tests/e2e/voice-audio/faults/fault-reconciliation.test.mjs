@@ -39,13 +39,13 @@ function schedule(overrides = {}) {
         eventId: "frame",
         direction: overrides.direction ?? "caller",
         channelIdHash: overrides.channelIdHash ?? "4".repeat(64),
-        atMs: 20,
+        atMs: overrides.eventAtMs ?? 20,
         ...(overrides.sequenceNumber !== undefined
           ? { sequenceNumber: overrides.sequenceNumber }
           : {}),
       },
     ],
-    20,
+    overrides.eventAtMs ?? 20,
   )[0];
 }
 
@@ -1136,7 +1136,12 @@ test("restart reconciliation accepts rtp_loss receipt backed by bidirectional ca
   assert.equal(h.calls.length, 1);
 });
 
-function buildRestartRtpHarness(kind, sentAtMs = 85, sequenceNumber) {
+function buildRestartRtpHarness(
+  kind,
+  sentAtMs = 85,
+  sequenceNumber,
+  eventAtMs = 20,
+) {
   const channelIdHash = "4".repeat(64);
   const trigger = schedule({
     seed: `restart-${kind}-${sentAtMs}${sequenceNumber !== undefined ? `-${sequenceNumber}` : ""}`,
@@ -1144,6 +1149,9 @@ function buildRestartRtpHarness(kind, sentAtMs = 85, sequenceNumber) {
     faults: [kind],
     channelIdHash,
     direction: "caller",
+    ...(eventAtMs === 40
+      ? { startedAtMs: 40, triggerTimeoutMs: 50, eventAtMs }
+      : {}),
     ...(sequenceNumber !== undefined ? { sequenceNumber } : {}),
   });
   const h = harness();
@@ -1756,7 +1764,9 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       expectedOk,
       expectedStage,
       expectedReason,
+      expectedMediaReason,
       verifyMedia = false,
+      eventAtMs = 20,
     },
   ) {
     if (verifyMedia) {
@@ -1764,6 +1774,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         kind,
         sent,
         seq,
+        eventAtMs,
       );
       const observed = makeObserved(wrapCapture(callerPkts, calleePkts), {
         faultAtMs,
@@ -1781,9 +1792,10 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         assert.equal(media.stage, expectedStage, `media:${label}`);
         assert.equal(
           media.reason,
-          expectedStage === "recovery"
-            ? "silent_recovery_audio"
-            : "unverified_rtp_fault",
+          expectedMediaReason ??
+            (expectedStage === "recovery"
+              ? "silent_recovery_audio"
+              : "unverified_rtp_fault"),
           `media:${label}`,
         );
       }
@@ -1794,6 +1806,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         kind,
         sent,
         seq,
+        eventAtMs,
       );
       const first = await h.send({ trigger }).promise;
       assert.equal(first.status, "succeeded", `ack:${label}`);
@@ -1813,7 +1826,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
     // Restart lost_reply + receipt replay path
     {
       const { trigger, h, booking, wrapCapture, makeObserved } =
-        buildRestartRtpHarness(kind, sent, seq);
+        buildRestartRtpHarness(kind, sent, seq, eventAtMs);
       const first = await h.send({
         trigger,
         inject: () => {
@@ -1847,6 +1860,94 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         assert.equal(res.reason, expectedReason, `recon:${label}`);
       }
       assert.equal(h.calls.length, 1, `recon:${label}`);
+    }
+  }
+
+  // Codex 1c57d067: a single pre-event offset cannot roll the last jitter
+  // step back. Both paths, and an independent direct-media check, must require
+  // voiced media after that step, never count its own voiced first packet.
+  for (const seq of [undefined, 1001]) {
+    const h0 = buildRestartRtpHarness("rtp_jitter", 20, seq);
+    for (const delta of [0, 1, 2, 3, 4]) {
+      for (const tail of ["silent", "missing", "voiced"]) {
+        const callerPkts = h0
+          .baseCaller()
+          .slice(0, 7)
+          .map((p, i) => ({
+            ...p,
+            arrivalMs: [delta, 20, 40, 68, 80, 102, 122][i],
+            payload:
+              i === 6 && tail === "silent"
+                ? new Uint8Array(160).fill(0xff)
+                : p.payload,
+          }))
+          .filter((_, i) => tail !== "missing" || i !== 6);
+        const label = `round8:jitter:${seq}:${delta}:${tail}`;
+        // The recovery-stage failure is a lack of new audio or all-silent
+        // audio; in both cases policy and receipt replay fail closed.
+        await verifyBothPaths(label, {
+          kind: "rtp_jitter",
+          sent: 20,
+          seq,
+          now: 150,
+          faultAtMs: 60,
+          callerPkts,
+          calleePkts: h0.baseCallee(),
+          expectedOk: tail === "voiced",
+          expectedStage: "recovery",
+          expectedReason: "missing_recovery_proof",
+          expectedMediaReason:
+            tail === "missing"
+              ? "missing_recovery_audio"
+              : "silent_recovery_audio",
+          verifyMedia: true,
+        });
+      }
+    }
+  }
+
+  // Codex 1c57d067: old 1001 arriving beside 1002@40 is not a competing
+  // event. Cover both dispatch entrypoints and direct capture, preserving
+  // rejection of clean media and an incorrect pinned sequence.
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    for (const seq of [undefined, 1002, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 65, seq, 40);
+      for (const oldArrival of [35, 36, 39, 41, 44, 45, 70]) {
+        for (const impaired of [false, true]) {
+          const callerPkts = h0
+            .baseCaller()
+            .map((p, i) => ({
+              ...p,
+              arrivalMs:
+                i === 1
+                  ? oldArrival
+                  : i === 4 && impaired && kind !== "rtp_loss"
+                    ? kind === "rtp_jitter"
+                      ? 88
+                      : 110
+                    : p.arrivalMs,
+            }))
+            .filter((_, i) => !(impaired && kind === "rtp_loss" && i === 4));
+          const expectedOk = impaired && seq !== 1001;
+          await verifyBothPaths(
+            `round8:old:${kind}:${seq}:${oldArrival}:${impaired}`,
+            {
+              kind,
+              sent: 65,
+              seq,
+              now: 150,
+              faultAtMs: 100,
+              callerPkts,
+              calleePkts: h0.baseCallee(),
+              expectedOk,
+              expectedStage: "fault",
+              expectedReason: "invalid_fault",
+              verifyMedia: true,
+              eventAtMs: 40,
+            },
+          );
+        }
+      }
     }
   }
 
@@ -2317,7 +2418,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
             expectedStage: seq === 1000 ? "fault" : "recovery",
             expectedReason:
               seq === 1000 ? "invalid_fault" : "missing_recovery_proof",
-            verifyMedia: seq === 1000 || !voiced,
+            verifyMedia: true,
           },
         );
       }

@@ -576,13 +576,9 @@ export function assessRtpFaultMedia({
       Math.abs(entry.arrivalMs - trigger.triggeredAtMs) <=
       EVENT_CLOCK_TOLERANCE_MS,
   );
-  if (
-    eventEntries.length > 1 ||
-    (eventEntries.length === 1 &&
-      triggerSeq !== null &&
-      eventEntries[0].seq !== triggerSeq)
-  )
-    return fail("fault", "unverified_rtp_fault");
+  // An older sequence may arrive beside the event (even in the same 4 ms
+  // band). Resolve the independently anchored event clock before deciding
+  // whether it is a competing event or simply a delayed pre-event frame.
   if (trigger.sequenceNumber !== undefined) {
     if (triggerSeq === null || triggerSeq < minSeq || triggerSeq > maxSeq)
       return fail("fault", "unverified_rtp_fault");
@@ -631,6 +627,9 @@ export function assessRtpFaultMedia({
       a.arrivalMs - b.arrivalMs - (a.seq - b.seq) * profile.packetizationMs,
     );
   const findMajorityOffset = (entries) => {
+    // One sample cannot corroborate a baseline: a later sustained jitter
+    // step can coincidentally match its offset while still being impairment.
+    if (entries.length < 2) return null;
     for (const candidate of entries) {
       const candidateOffset = offsetOf(candidate);
       let count = 0;
@@ -697,13 +696,27 @@ export function assessRtpFaultMedia({
   const [verifiedEventSeq] = clockCandidates;
   if (
     (triggerSeq !== null && triggerSeq !== verifiedEventSeq) ||
-    (eventEntries.length === 1 && eventEntries[0].seq !== verifiedEventSeq)
+    eventEntries.some((entry) => entry.seq > verifiedEventSeq)
   )
     return fail("fault", "unverified_rtp_fault");
   const nominalOrigin =
     trigger.triggeredAtMs - verifiedEventSeq * profile.packetizationMs;
   const nominalMs = (seq) => nominalOrigin + seq * profile.packetizationMs;
-  const verifiedPreBaseline = findMajorityOffset(preActiveEntries);
+  // The independently identified event packet can corroborate a preceding
+  // baseline even if dispatch coincides with the event and it is not yet in
+  // preActiveEntries. Do not count the same packet twice, nor a late event:
+  // neither constitutes a second clock sample before a jitter step.
+  const eventPacket = firstArrivalBySeq.get(verifiedEventSeq);
+  const baselineAnchors = [...preActiveEntries];
+  if (
+    eventPacket &&
+    eventPacket.arrivalMs >= activeWindowStartMs &&
+    Math.abs(eventPacket.arrivalMs - trigger.triggeredAtMs) <=
+      EVENT_CLOCK_TOLERANCE_MS &&
+    preActiveEntries.some((entry) => entry.seq < verifiedEventSeq)
+  )
+    baselineAnchors.push(eventPacket);
+  const verifiedPreBaseline = findMajorityOffset(baselineAnchors);
 
   const activeEntries = [];
   for (const entry of uniqueEntries) {

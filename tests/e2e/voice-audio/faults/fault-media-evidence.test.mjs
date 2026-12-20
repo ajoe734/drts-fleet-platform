@@ -2964,6 +2964,111 @@ test("PR #4133 round-3 #2: single pre-trigger offset cannot rehabilitate pulse-t
   );
 });
 
+test("PR #4165: one pre-event packet cannot prove a new jitter step has returned to baseline", () => {
+  const d = buildTrack("callee");
+  for (const seq of [undefined, 1001]) {
+    const [trigger] = scheduleFaults(
+      buildPlan("rtp_jitter", "caller", { startedAtMs: 20 }),
+      [
+        {
+          ...SCOPE,
+          eventId: `single-pre-${seq}`,
+          type: "rtp_frame",
+          direction: "caller",
+          source: RTP_SOURCE_BY_DIRECTION.caller,
+          channelIdHash: CHANNEL_ID_HASH,
+          atMs: 20,
+          ...(seq === undefined ? {} : { sequenceNumber: seq }),
+        },
+      ],
+      NOW_MS,
+    );
+    for (const [tail, reason] of [
+      ["silent", "silent_recovery_audio"],
+      ["missing", "missing_recovery_audio"],
+      ["voiced", null],
+    ]) {
+      const caller = buildTrack("caller")
+        .slice(0, 7)
+        .map((p, i) => ({
+          ...p,
+          arrivalMs: [2, 20, 40, 68, 80, 102, 122][i],
+          payload:
+            i === 6 && tail === "silent"
+              ? new Uint8Array(160).fill(PCMU_SILENCE_BYTE)
+              : p.payload,
+        }))
+        .filter((_, i) => tail !== "missing" || i !== 6);
+      const observed = buildObserved(trigger, {
+        mediaCapture: buildCapture(caller, d),
+        faultOverrides: { atMs: 60 },
+        recoveryOverrides: { atMs: 140 },
+      });
+      const media = assessRtpFaultMedia({
+        trigger,
+        fault: observed.fault,
+        recovery: observed.recovery,
+        capture: observed.mediaCapture,
+        nowMs: NOW_MS,
+        dispatchedAtMs: 20,
+      });
+      assert.equal(
+        media.ok,
+        tail === "voiced",
+        `${seq}:${tail}:${media.reason}`,
+      );
+      if (reason) assert.equal(media.reason, reason, `${seq}:${tail}`);
+    }
+  }
+});
+
+test("PR #4165: a delayed older sequence is not a competing event when the pinned event clock is independently supported", () => {
+  const d = buildTrack("callee");
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    const [trigger] = scheduleFaults(
+      buildPlan(kind, "caller", { triggerTimeoutMs: 50 }),
+      [
+        {
+          ...SCOPE,
+          eventId: `late-pre-${kind}`,
+          type: "rtp_frame",
+          direction: "caller",
+          source: RTP_SOURCE_BY_DIRECTION.caller,
+          channelIdHash: CHANNEL_ID_HASH,
+          atMs: 40,
+          sequenceNumber: 1002,
+        },
+      ],
+      NOW_MS,
+    );
+    for (const late of [35, 39, 41, 45, 70]) {
+      const c = buildTrack("caller").map((p, i) => ({
+        ...p,
+        arrivalMs: i === 1 ? late : p.arrivalMs,
+      }));
+      const impaired =
+        kind === "rtp_loss"
+          ? applyLoss(c, 4, 1)
+          : kind === "rtp_jitter"
+            ? applyJitter(c, 4, [8])
+            : applyReorder(c, 4, 10);
+      const o = buildObserved(trigger, {
+        mediaCapture: buildCapture(impaired, d),
+        faultOverrides: { atMs: 100 },
+      });
+      const media = assessRtpFaultMedia({
+        trigger,
+        fault: o.fault,
+        recovery: o.recovery,
+        capture: o.mediaCapture,
+        nowMs: NOW_MS,
+        dispatchedAtMs: 65,
+      });
+      assert.equal(media.ok, true, `${kind}:${late}:${media.reason}`);
+    }
+  }
+});
+
 test("PR #4133 round-4: pinned RTP time excludes old loss, jitter, reorder and recovery audio despite neighbor offsets", () => {
   const d = buildTrack("callee");
   const pinnedAt20 = (kind) => {
