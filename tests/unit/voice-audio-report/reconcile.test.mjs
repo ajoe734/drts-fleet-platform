@@ -833,6 +833,7 @@ test("an immediate failure in any evidence stage has no previous success", () =>
     assert.equal(entry.firstFailedTraceSha256, record.failure.trace.sha256);
     assert.equal(entry.lastSuccessfulStage, null);
     assert.equal(entry.lastSuccessfulTraceSha256, null);
+    assert.equal(entry.formalStatus, "failed");
     assert.equal(entry.harnessOutcome, deriveHarnessOutcome(record));
     assert.equal(entry.artifactsVerified, false);
     assert.ok(entry.gaps.includes("pending_remediation_verification"));
@@ -844,6 +845,37 @@ test("an immediate failure in any evidence stage has no previous success", () =>
     scope.runCosts.map((cost) => cost.billedUsdMicros),
     STAGES.map((_, i) => i),
   );
+});
+
+test("a blocker stays distinct from an execution's failure checkpoints", () => {
+  const input = costAttempt({ runKey: "blocked", amounts: [11, 22] });
+  const { bundle } = input;
+  const [failed, stopped] = bundle.cases;
+  delete stopped.failure;
+  stopped.execution.checkpoints[0].result = "pass";
+  for (const [index, record] of bundle.cases.entries()) {
+    Object.assign(record, blockedRecord({ stage: "DATA_PRIVACY" }));
+    bundle.run.cases[index].caseSha256 = manifestSha256(record);
+  }
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+  assert.deepEqual(report.rejected, []);
+  for (const record of [failed, stopped]) {
+    const [entry] = report.cases.find(
+      (item) => item.caseId === record.caseId,
+    ).attempts;
+    assert.equal(entry.harnessOutcome, "blocked");
+    assert.equal(entry.blockerStage, "DATA_PRIVACY");
+    assert.equal(
+      entry.firstFailedStage,
+      record === failed ? "PROVIDER_AUDIO" : null,
+    );
+    assert.equal(
+      entry.firstFailedTraceSha256,
+      record === failed ? failed.failure.trace.sha256 : null,
+    );
+    assert.equal(entry.lastSuccessfulStage, null);
+    assert.equal(entry.lastSuccessfulTraceSha256, null);
+  }
 });
 
 test("a mismatched failure trace in the second case rejects the entire run before charging it", () => {
@@ -1460,10 +1492,9 @@ test("same-stage retries keep only the first failure and the success immediately
     assert.equal(entry.firstFailedStage, stage);
     assert.equal(entry.lastSuccessfulStage, stage);
     assert.equal(entry.artifactsVerified, index === 1);
-    for (const other of [0, 3, 4]) {
-      assert.ok(
-        !JSON.stringify(entry).includes(checkpoints[other].trace.sha256),
-      );
+    const serialized = JSON.stringify(entry);
+    for (const position of [0, 3, 4]) {
+      assert.ok(!serialized.includes(checkpoints[position].trace.sha256));
     }
   }
   assert.doesNotMatch(
