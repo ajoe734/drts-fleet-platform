@@ -14,7 +14,7 @@
 // or a browser, never resolves a real digest or image itself, never defines
 // a second scope/resource registry, and never changes `smoke-plan.mjs`,
 // `lifecycle.mjs`, `evidence/format.mjs`, `evidence/validate.mjs`, the
-// original card or its candidate. See README.md for the acquire/observe/
+// original card or its candidate. See resource-pins.md for the acquire/observe/
 // compare contract and how `run.mjs` is expected to wire this in.
 
 import {
@@ -260,7 +260,8 @@ export class ResourcePinDriftError extends Error {
  * the provider session); this module never defines what a database or PBX
  * channel is. `observeResources(resource, ctx)` is the original card's own
  * independent readback of what was actually acquired -- never a copy of
- * `approvedScope` -- compared here via `compareResourcePins`.
+ * `approvedScope`. Each stage compares against its own deep snapshot of
+ * the full scope at construction, even across both asynchronous steps.
  *
  * On drift (including `observeResources` itself throwing, i.e. "no actual
  * observation was obtained"), the just-acquired resource is released once,
@@ -293,7 +294,11 @@ export function createPinnedResourceStage({
       "createPinnedResourceStage requires acquireResource/releaseResource/observeResources functions",
     );
   }
+  // Validate before cloning can normalize a non-plain object, then check
+  // the exact snapshot retained by acquire. The caller keeps its own scope.
   scopeShape(approvedScope, "approvedScope");
+  const scopeSnapshot = structuredClone(approvedScope);
+  scopeShape(scopeSnapshot, "approvedScope");
 
   return {
     id,
@@ -303,7 +308,7 @@ export function createPinnedResourceStage({
       let verdict;
       try {
         const observed = await observeResources(resource, ctx);
-        verdict = compareResourcePins(approvedScope, observed);
+        verdict = compareResourcePins(scopeSnapshot, observed);
       } catch (cause) {
         verdict = {
           consistent: false,
