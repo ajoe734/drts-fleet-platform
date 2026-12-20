@@ -81,14 +81,43 @@ function hasOnlyKeys(value: unknown, keys: readonly string[]): value is Json {
   );
 }
 
-const bindingKeys = [
-  "platform",
-  "device_alias",
-  "build_receipt_ref",
-  "source_SHA",
-  "observed_runtime_SHA",
-  "synthetic_task_event_ref",
-] as const satisfies readonly (keyof Capture)[];
+// Only the primary capture requires all six canonical fields. A retained
+// projection can omit them, but every explicit alias must agree.
+export const captureAliases = {
+  platform: ["platform"],
+  device_alias: ["device_alias", "deviceAlias"],
+  build_receipt_ref: ["build_receipt_ref", "buildReceiptRef"],
+  source_SHA: [
+    "source_SHA",
+    "sourceSha",
+    "source_sha",
+    "sourceSHA",
+    "artifactSourceSha",
+    "artifact_source_sha",
+  ],
+  observed_runtime_SHA: [
+    "observed_runtime_SHA",
+    "observedRuntimeSha",
+    "observed_runtime_sha",
+    "observedRuntimeSHA",
+  ],
+  synthetic_task_event_ref: [
+    "synthetic_task_event_ref",
+    "syntheticTaskEventRef",
+  ],
+} satisfies Record<keyof Capture, string[]>;
+const bindingKeys = Object.keys(captureAliases) as (keyof Capture)[];
+
+export function conflictsWithOpsCapture(
+  obj: Json,
+  source: Json | Capture,
+): boolean {
+  return bindingKeys.some((key) =>
+    captureAliases[key].some(
+      (alias) => alias in obj && obj[alias] !== source[key],
+    ),
+  );
+}
 
 function matchesCapture(value: Json, row: Json | Capture): boolean {
   return bindingKeys.every(
@@ -247,6 +276,7 @@ export function checkOpsDetail(
 
 export interface OpsResponseLayer {
   source?: Json;
+  enclosingCaptureConflict?: boolean;
   obj: Json;
   meta: Json | null;
   container?: "resource" | "readback" | "other";
@@ -377,6 +407,8 @@ function checkRetainedResponse(
   const { obj, meta, source } = layer;
   const instruction = detail.instruction.value;
   const sameCapture = !source || matchesCapture(source, detail.screen);
+  const expectedState =
+    instruction.kind === "proof_required" ? "completed" : "offline";
   let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
   const copies = aliases(obj, "actionReceipt");
   // ApiSuccessEnvelope also permits the receipt on meta itself.
@@ -429,9 +461,27 @@ function checkRetainedResponse(
         return "OPS_RECEIPT_MISMATCH";
       }
     }
+    if (conflictsWithOpsCapture(fields, detail.screen))
+      return "OPS_CAPTURE_MISMATCH";
+    if ("state" in fields && fields.state !== expectedState)
+      return "OPS_RECEIPT_MISMATCH";
     relatedWrite = true;
   }
-  if (relatedWrite && !sameCapture) return "OPS_CAPTURE_MISMATCH";
+  if (relatedWrite) {
+    if (
+      !sameCapture ||
+      layer.enclosingCaptureConflict ||
+      conflictsWithOpsCapture(obj, detail.screen) ||
+      (meta && conflictsWithOpsCapture(meta, detail.screen))
+    )
+      return "OPS_CAPTURE_MISMATCH";
+    if (
+      ("state" in obj && obj.state !== expectedState) ||
+      (meta && "state" in meta && meta.state !== expectedState)
+    ) {
+      return "OPS_RECEIPT_MISMATCH";
+    }
+  }
   if (sameCapture && instruction.kind === "proof_required") {
     // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
     // null sourcePlatform. A forwarded mirror cannot execute complete.

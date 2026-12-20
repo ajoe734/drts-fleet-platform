@@ -3,8 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { redactPii } from "../shared/pii-redactor";
 import {
+  captureAliases,
   checkOpsDetail,
   checkOpsReadback,
+  conflictsWithOpsCapture,
   isPlatformPresenceResult,
   matchesOpsRequest,
   type OpsDetail,
@@ -4899,10 +4901,7 @@ function findScenarioBindingMetadataMismatch(
     return "platform";
   }
   if (
-    !checkOptionalStringMatch(
-      ["device_alias", "deviceAlias"],
-      expected.deviceAlias,
-    )
+    !checkOptionalStringMatch(captureAliases.device_alias, expected.deviceAlias)
   ) {
     return "device_alias";
   }
@@ -4910,22 +4909,13 @@ function findScenarioBindingMetadataMismatch(
     return "scenario";
   }
   if (
-    !checkOptionalStringMatch(
-      [
-        "source_SHA",
-        "sourceSha",
-        "source_sha",
-        "artifactSourceSha",
-        "artifact_source_sha",
-      ],
-      expected.sourceSha,
-    )
+    !checkOptionalStringMatch(captureAliases.source_SHA, expected.sourceSha)
   ) {
     return "source_SHA";
   }
   if (
     !checkOptionalStringMatch(
-      ["observed_runtime_SHA", "observedRuntimeSha", "observed_runtime_sha"],
+      captureAliases.observed_runtime_SHA,
       expected.observedRuntimeSha,
     )
   ) {
@@ -4936,7 +4926,7 @@ function findScenarioBindingMetadataMismatch(
   }
   if (
     !checkOptionalStringMatch(
-      ["build_receipt_ref", "buildReceiptRef"],
+      captureAliases.build_receipt_ref,
       expected.buildReceiptRef,
     )
   ) {
@@ -4944,7 +4934,7 @@ function findScenarioBindingMetadataMismatch(
   }
   if (
     !checkOptionalStringMatch(
-      ["synthetic_task_event_ref", "syntheticTaskEventRef"],
+      captureAliases.synthetic_task_event_ref,
       expected.syntheticTaskEventRef,
     )
   ) {
@@ -5130,6 +5120,7 @@ function collectOpsLayers(
     value: unknown;
     parent: OpsResponseLayer["meta"];
     isResource: boolean;
+    enclosingCaptureConflict?: boolean;
     observedAtUs: bigint | null;
   }> = [{ value: root, parent: null, isResource: false, observedAtUs: null }];
   while (pending.length) {
@@ -5143,6 +5134,10 @@ function collectOpsLayers(
     }
     const obj = value as Record<string, unknown>;
     const meta = isRecord(obj.meta) ? obj.meta : "data" in obj ? {} : parent;
+    // Keep conflicting wrapper fields on this path only. A sibling may be
+    // a different request, while a nested receipt cannot shed its provenance.
+    const enclosingCaptureConflict =
+      current.enclosingCaptureConflict || conflictsWithOpsCapture(obj, source);
     // A nested history cannot contain a write newer than its enclosing
     // observation, even when the history entry has no API metadata.
     let { observedAtUs } = current;
@@ -5175,6 +5170,7 @@ function collectOpsLayers(
         obj,
         meta,
         source,
+        enclosingCaptureConflict,
         container:
           obj === attachmentReadback
             ? "readback"
@@ -5201,6 +5197,7 @@ function collectOpsLayers(
           value: child,
           parent: key === "server_readback" ? null : meta,
           isResource: key === "data" || key === "task" || key === "order",
+          enclosingCaptureConflict,
           observedAtUs,
         });
       }
