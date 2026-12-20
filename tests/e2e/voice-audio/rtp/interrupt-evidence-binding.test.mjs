@@ -387,6 +387,66 @@ function checkHangupBoundary(input, cutoff, exactEnd, earlierEnds = []) {
   }
 }
 
+for (const [observation, generations, arrivals, cutoff, missingReasons] of [
+  [
+    "deadline coverage",
+    [1, 1, 1, 2],
+    [0, 20, 40, 60],
+    20,
+    ["no_callee_observation_through_cutoff_deadline"],
+  ],
+  [
+    "the only new generation frame",
+    [1, 1],
+    [0, 20],
+    0,
+    [
+      "no_new_generation_frames_observed",
+      "no_callee_observation_after_barge_in",
+      "playback_cutoff_not_determinable",
+    ],
+  ],
+]) {
+  test(`${observation} requires a real arrival, including at hangup`, () => {
+    const truncated = fixture({ generations, arrivals });
+    truncated.sip.endedMs = 120;
+    assert.throws(() => buildTrackEvidence(truncated), {
+      code: "interrupt_cutoff_blocked",
+      reasons: missingReasons,
+    });
+    for (const arrivalMs of [80, 100]) {
+      const input = fixture({
+        generations: [...generations, 2],
+        arrivals: [...arrivals, arrivalMs],
+      });
+      input.sip.endedMs = 120;
+      // A retransmission cannot move the first receipt past hangup.
+      input.packets.push({ ...input.packets.at(-1), arrivalMs: 101 });
+      assert.equal(buildTrackEvidence(input).bargeInCutoffMs, cutoff);
+    }
+  });
+
+  for (const arrivalMs of [101, 881]) {
+    test(`${observation} at ${arrivalMs} ms cannot rely on a post-hangup frame`, () => {
+      const input = fixture({
+        generations: [...generations, 2],
+        arrivals: [...arrivals, arrivalMs],
+      });
+      // First audio at case 20 ms corresponds to capture 0 ms.
+      checkHangupBoundary(input, cutoff, 20 + arrivalMs);
+    });
+  }
+}
+
+test("the last callee arrival also respects a later caller WAV onset", () => {
+  const input = fixture({
+    callerLeadIn: [40],
+    arrivals: [0, 20, 40, 60, 101],
+  });
+  // Caller sample zero at 60 plus a silent frame, then 61 ms to receipt.
+  checkHangupBoundary(input, 20, 141);
+});
+
 for (const [boundary, deadline, cutoff] of [
   ["playout", 20, 861],
   ["deadline", 861, 20],
