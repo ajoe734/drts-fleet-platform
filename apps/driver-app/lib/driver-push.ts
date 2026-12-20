@@ -101,9 +101,14 @@ type DriverPushRegistrationInternals = {
   hasInFlightRefresh(): boolean;
   subscribeRefreshWaiter(wake: () => void): () => void;
   subscribeUnregister(listener: (callerTag?: symbol) => void): () => void;
+  claimCoordinator(coordinatorId: symbol): boolean;
+  releaseCoordinator(coordinatorId: symbol): void;
+  isActiveCoordinator(coordinatorId: symbol): boolean;
+  subscribeCoordinatorTakeover(listener: (newOwner: symbol) => void): () => void;
   unregisterForCoordinator(options?: {
     expectedGeneration?: number | undefined;
     callerTag?: symbol | undefined;
+    preserveCoordinatorId?: symbol | undefined;
   }): Promise<void>;
 };
 
@@ -139,6 +144,8 @@ export function createDriverPushRegistration(
   }>();
   const refreshWaiters = new Set<() => void>();
   const unregisterListeners = new Set<(callerTag?: symbol) => void>();
+  const coordinatorTakeoverListeners = new Set<(newOwner: symbol) => void>();
+  let activeCoordinatorId: symbol | null = null;
   let nextSubscriptionId = 0;
   let contextPromise: Promise<FirebaseContext> | undefined;
   let resolvedContext: FirebaseContext | undefined;
@@ -430,23 +437,59 @@ export function createDriverPushRegistration(
               }
             }
             if (!hasStandaloneTarget && !hasCoordinatorTarget) return;
-            if (hasStandaloneTarget && deliveredSeq > lastListenerDeliveredSeq) {
+            tokenEstablishedGeneration = expectedGeneration;
+            let deliveredStandalone = false;
+            let deliveredCoordinator = false;
+            let coordinatorDeliveryFailed = false;
+            for (const [id, entry] of Array.from(tokenListeners.entries())) {
+              if (listenerToken !== activeListenerToken) break;
+              if (expectedGeneration !== generation) break;
+              if (!recipients.has(id)) continue;
+              if (tokenListeners.get(id) !== entry) continue;
+              if (entry.verifyPermissionBeforeFetch) {
+                if (!canDeliverToCoordinator) continue;
+                try {
+                  entry.listener(deliveredToken);
+                  deliveredCoordinator = true;
+                } catch {
+                  coordinatorDeliveryFailed = true;
+                  /* Isolate subscriber errors; never output raw errors. */
+                }
+              } else {
+                if (!canDeliverToStandalone) continue;
+                deliveredStandalone = true;
+                try {
+                  entry.listener(deliveredToken);
+                } catch {
+                  /* Isolate subscriber errors; never output raw errors or abort other subscribers. */
+                }
+              }
+            }
+            if (
+              deliveredStandalone &&
+              listenerToken === activeListenerToken &&
+              expectedGeneration === generation &&
+              deliveredSeq > lastListenerDeliveredSeq
+            ) {
               lastListenerDeliveredSeq = deliveredSeq;
             }
-            if (hasCoordinatorTarget && deliveredSeq > lastCoordinatorFetchSeq) {
+            if (
+              deliveredCoordinator &&
+              listenerToken === activeListenerToken &&
+              expectedGeneration === generation &&
+              deliveredSeq > lastCoordinatorFetchSeq
+            ) {
               lastCoordinatorFetchSeq = deliveredSeq;
-            }
-            tokenEstablishedGeneration = expectedGeneration;
-            for (const [id, entry] of tokenListeners) {
-              if (!recipients.has(id)) continue;
-              if (
-                entry.verifyPermissionBeforeFetch
-                  ? !canDeliverToCoordinator
-                  : !canDeliverToStandalone
-              ) {
-                continue;
-              }
-              entry.listener(deliveredToken);
+            } else if (
+              hasCoordinatorTarget &&
+              !deliveredCoordinator &&
+              listenerToken === activeListenerToken &&
+              expectedGeneration === generation
+            ) {
+              markFailedRefresh(
+                expectedGeneration,
+                coordinatorDeliveryFailed ? deliveredSeq : fetchSeq,
+              );
             }
           } catch {
             if (
@@ -954,6 +997,7 @@ export function createDriverPushRegistration(
     options?: {
       expectedGeneration?: number | undefined;
       callerTag?: symbol | undefined;
+      preserveCoordinatorId?: symbol | undefined;
     },
   ): Promise<void> {
     if (
@@ -974,6 +1018,12 @@ export function createDriverPushRegistration(
       !skipDeleteIfIdle || cleanupNeeded || hasInFlightRegisterInGeneration;
     generation += 1;
     subscriptionEpoch += 1;
+    if (
+      options?.preserveCoordinatorId === undefined ||
+      activeCoordinatorId !== options.preserveCoordinatorId
+    ) {
+      activeCoordinatorId = null;
+    }
     cleanupNeeded = false;
     lastNativeFetchToken = undefined;
     lastNativeFetchGeneration = undefined;
@@ -1076,6 +1126,39 @@ export function createDriverPushRegistration(
       unregisterListeners.add(listener);
       return () => {
         unregisterListeners.delete(listener);
+      };
+    },
+    claimCoordinator: (coordinatorId) => {
+      if (
+        activeCoordinatorId !== null &&
+        activeCoordinatorId !== coordinatorId
+      ) {
+        return false;
+      }
+      const changed = activeCoordinatorId !== coordinatorId;
+      activeCoordinatorId = coordinatorId;
+      if (changed && coordinatorTakeoverListeners.size > 0) {
+        for (const listener of Array.from(coordinatorTakeoverListeners)) {
+          try {
+            listener(coordinatorId);
+          } catch {
+            /* Isolate takeover listener errors. */
+          }
+        }
+      }
+      return true;
+    },
+    releaseCoordinator: (coordinatorId) => {
+      if (activeCoordinatorId === coordinatorId) {
+        activeCoordinatorId = null;
+      }
+    },
+    isActiveCoordinator: (coordinatorId) =>
+      activeCoordinatorId === coordinatorId,
+    subscribeCoordinatorTakeover: (listener) => {
+      coordinatorTakeoverListeners.add(listener);
+      return () => {
+        coordinatorTakeoverListeners.delete(listener);
       };
     },
     unregisterForCoordinator: (options) => unregisterInternal(true, options),
@@ -1209,6 +1292,7 @@ type SessionState = {
   needsTokenSync: boolean;
   unsubscribe: (() => void) | null;
   unsubscribeExternalUnregister: (() => void) | null;
+  unsubscribeCoordinatorTakeover: (() => void) | null;
   lastKnownToken: string | null;
   lastReportedToken: string | null;
   reportSuccessSeq: number;
@@ -1221,8 +1305,11 @@ type SessionState = {
   } | null;
   inFlightReport: { token: string; promise: Promise<ReportOutcome> } | null;
   pendingReport: PendingReport | null;
-  activeRegisterCall: Promise<DriverPushRegistrationResult> | null;
-  activeRegisterSyncId: number;
+  activeRegisterCalls: Set<Promise<DriverPushRegistrationResult>>;
+  activeRegisterSync: {
+    syncId: number;
+    promise: Promise<DriverPushSessionSyncResult>;
+  } | null;
   awaitingUnregisterBeforeRegister: boolean;
   closeWaiters: Set<() => void>;
 };
@@ -1234,7 +1321,9 @@ export function createDriverPushSessionCoordinator(
 ): DriverPushSessionCoordinator {
   const { registration, onError } = input;
   const internals = registrationInternals.get(registration);
+  const coordinatorId = Symbol("driver-push-coordinator");
   let disposed = false;
+  let supersededByTakeover = false;
   let disposePromise: Promise<void> | null = null;
   let sessionSequence = 0;
   let syncRunSequence = 0;
@@ -1325,6 +1414,7 @@ export function createDriverPushSessionCoordinator(
   async function safeUnregister(options?: {
     expectedGeneration?: number | undefined;
     callerTag?: symbol | undefined;
+    preserveCoordinatorId?: symbol | undefined;
   }): Promise<void> {
     try {
       if (internals) {
@@ -1361,12 +1451,23 @@ export function createDriverPushSessionCoordinator(
     state.closed = true;
     state.ownUnregisterTag = null;
     state.inFlightReconcile = null;
-    const activeRegister = state.activeRegisterCall;
-    state.activeRegisterCall = null;
-    state.activeRegisterSyncId = 0;
-    if (activeRegister !== null) {
-      const meta = registerCallMeta.get(activeRegister);
-      if (meta) meta.cancelled = true;
+    state.activeRegisterSync = null;
+    if (state.activeRegisterCalls.size > 0) {
+      const activeCalls = Array.from(state.activeRegisterCalls);
+      state.activeRegisterCalls.clear();
+      for (const activeRegister of activeCalls) {
+        const meta = registerCallMeta.get(activeRegister);
+        if (meta) meta.cancelled = true;
+      }
+    }
+    const offTakeover = state.unsubscribeCoordinatorTakeover;
+    state.unsubscribeCoordinatorTakeover = null;
+    if (offTakeover) {
+      try {
+        offTakeover();
+      } catch {
+        /* Best-effort teardown; isolate raw errors so cleanup continues. */
+      }
     }
     const offUnregister = state.unsubscribeExternalUnregister;
     state.unsubscribeExternalUnregister = null;
@@ -1418,12 +1519,14 @@ export function createDriverPushSessionCoordinator(
     state.inFlightSyncId = 0;
     state.inFlightReconcile = null;
     state.inFlightReport = null;
-    const activeRegister = state.activeRegisterCall;
-    state.activeRegisterCall = null;
-    state.activeRegisterSyncId = 0;
-    if (activeRegister !== null) {
-      const meta = registerCallMeta.get(activeRegister);
-      if (meta) meta.cancelled = true;
+    state.activeRegisterSync = null;
+    if (state.activeRegisterCalls.size > 0) {
+      const activeCalls = Array.from(state.activeRegisterCalls);
+      state.activeRegisterCalls.clear();
+      for (const activeRegister of activeCalls) {
+        const meta = registerCallMeta.get(activeRegister);
+        if (meta) meta.cancelled = true;
+      }
     }
     resolvePendingAsSuperseded(state);
     if (state.closeWaiters.size > 0) {
@@ -1435,6 +1538,21 @@ export function createDriverPushSessionCoordinator(
     }
   }
 
+  function handleCoordinatorTakeover(
+    state: SessionState,
+    newOwner: symbol,
+  ): void {
+    if (newOwner === coordinatorId) return;
+    supersededByTakeover = true;
+    if (activeSession === state) {
+      activeSession = null;
+    }
+    if (!state.closed) {
+      state.ownedGeneration = null;
+      closeSession(state);
+    }
+  }
+
   function runReport(
     state: SessionState,
     token: string,
@@ -1443,7 +1561,9 @@ export function createDriverPushSessionCoordinator(
     const startedGeneration = internals ? internals.getGeneration() : 0;
     const isStillValid = () =>
       isCurrentSession(state) &&
-      (!internals || internals.getGeneration() === startedGeneration);
+      (!internals ||
+        (internals.getGeneration() === startedGeneration &&
+          internals.isActiveCoordinator(coordinatorId)));
     const promise: Promise<ReportOutcome> = (async () => {
       const permRead = startPermissionRead();
       let rawPermStatus: DriverPushPermissionStatus;
@@ -1583,31 +1703,35 @@ export function createDriverPushSessionCoordinator(
     return runReport(state, token, source);
   }
 
-  function isAwaitingPermissionPrompt(
+  function getAwaitingPermissionSync(
     state: SessionState,
     existingSync: Promise<DriverPushSessionSyncResult> | null,
-    existingSyncId: number,
-  ): boolean {
-    if (existingSync === null || state.inFlightSync !== existingSync) {
-      return false;
-    }
-    if (state.inFlightReport === null && state.awaitingUnregisterBeforeRegister) {
-      return true;
-    }
+  ): Promise<DriverPushSessionSyncResult> | null {
     if (
-      state.activeRegisterCall === null ||
-      state.activeRegisterSyncId !== existingSyncId
+      existingSync !== null &&
+      state.inFlightSync === existingSync &&
+      state.inFlightReport === null &&
+      state.awaitingUnregisterBeforeRegister
     ) {
-      return false;
+      return existingSync;
     }
-    return (
-      registerCallMeta.get(state.activeRegisterCall)
-        ?.awaitingPermissionRequest ?? false
-    );
+    if (state.activeRegisterSync !== null) {
+      for (const activeRegister of state.activeRegisterCalls) {
+        if (registerCallMeta.get(activeRegister)?.awaitingPermissionRequest) {
+          return state.activeRegisterSync.promise;
+        }
+      }
+    }
+    return null;
   }
 
   function ensureSessionListener(state: SessionState): void {
-    if (!isCurrentSession(state)) return;
+    if (
+      !isCurrentSession(state) ||
+      (internals && !internals.isActiveCoordinator(coordinatorId))
+    ) {
+      return;
+    }
     if (state.unsubscribe !== null) {
       if (internals && !internals.hasActiveNativeListener()) {
         internals.ensureNativeListener();
@@ -1643,6 +1767,7 @@ export function createDriverPushSessionCoordinator(
         unregisterPromise = safeUnregister({
           expectedGeneration: unregisterTarget.expectedGeneration,
           callerTag: ownTag,
+          preserveCoordinatorId: coordinatorId,
         });
       } finally {
         state.ownUnregisterTag = null;
@@ -1660,10 +1785,18 @@ export function createDriverPushSessionCoordinator(
       }
       if (
         !isCurrentSession(state) ||
-        (internals && internals.getGeneration() !== expectedGenAfterUnregister)
+        (internals &&
+          (internals.getGeneration() !== expectedGenAfterUnregister ||
+            !internals.isActiveCoordinator(coordinatorId)))
       ) {
         return { status: "superseded" };
       }
+    }
+    if (
+      !isCurrentSession(state) ||
+      (internals && !internals.isActiveCoordinator(coordinatorId))
+    ) {
+      return { status: "superseded" };
     }
     const startedGeneration = internals ? internals.getGeneration() : 0;
     if (internals) {
@@ -1674,27 +1807,30 @@ export function createDriverPushSessionCoordinator(
           onBeforeTokenFetch: () => {
             if (
               isCurrentSession(state) &&
-              (!internals || internals.getGeneration() === startedGeneration)
+              (!internals ||
+                (internals.getGeneration() === startedGeneration &&
+                  internals.isActiveCoordinator(coordinatorId)))
             ) {
               ensureSessionListener(state);
             }
           },
         })
       : registration.register();
-    state.activeRegisterCall = registerCall;
-    state.activeRegisterSyncId = syncId;
+    state.activeRegisterCalls.add(registerCall);
     let regResult: DriverPushRegistrationResult;
     try {
       regResult = await registerCall;
     } finally {
-      if (state.activeRegisterCall === registerCall) {
-        state.activeRegisterCall = null;
-        state.activeRegisterSyncId = 0;
+      state.activeRegisterCalls.delete(registerCall);
+      if (state.activeRegisterSync?.syncId === syncId) {
+        state.activeRegisterSync = null;
       }
     }
     if (
       !isCurrentSession(state) ||
-      (internals && internals.getGeneration() !== startedGeneration)
+      (internals &&
+        (internals.getGeneration() !== startedGeneration ||
+          !internals.isActiveCoordinator(coordinatorId)))
     ) {
       return { status: "superseded" };
     }
@@ -1761,12 +1897,28 @@ export function createDriverPushSessionCoordinator(
     return promise;
   }
 
+  function startSessionSyncBody(
+    state: SessionState,
+    unregisterTarget: { expectedGeneration?: number | undefined } | null,
+    syncId: number,
+  ): Promise<DriverPushSessionSyncResult> {
+    const promise = runSessionSyncBody(state, unregisterTarget, syncId).finally(
+      () => {
+        if (state.activeRegisterSync?.promise === promise) {
+          state.activeRegisterSync = null;
+        }
+      },
+    );
+    state.activeRegisterSync = { syncId, promise };
+    return promise;
+  }
+
   function runSessionSync(
     state: SessionState,
     unregisterTarget: { expectedGeneration?: number | undefined } | null,
   ): Promise<DriverPushSessionSyncResult> {
     return trackInFlightSync(state, (syncId) =>
-      runSessionSyncBody(state, unregisterTarget, syncId),
+      startSessionSyncBody(state, unregisterTarget, syncId),
     );
   }
 
@@ -1778,18 +1930,46 @@ export function createDriverPushSessionCoordinator(
       const driverId = session ? session.driverId.trim() : "";
       if (!session || !driverId) {
         if (activeSession === null) {
+          internals?.releaseCoordinator(coordinatorId);
           return { status: "signed_out" };
         }
         const outgoing = activeSession;
         const outgoingOwnedGen = outgoing.ownedGeneration;
+        const canUnregister =
+          !internals ||
+          (outgoingOwnedGen !== null &&
+            internals.isActiveCoordinator(coordinatorId));
         activeSession = null;
         closeSession(outgoing);
-        if (!internals || outgoingOwnedGen !== null) {
+        internals?.releaseCoordinator(coordinatorId);
+        if (canUnregister) {
           await safeUnregister(
             internals ? { expectedGeneration: outgoingOwnedGen! } : undefined,
           );
         }
         return { status: "signed_out" };
+      }
+
+      if (registration.status === "unavailable") {
+        if (activeSession !== null) {
+          const outgoing = activeSession;
+          activeSession = null;
+          closeSession(outgoing);
+        }
+        internals?.releaseCoordinator(coordinatorId);
+        return { status: "unavailable" };
+      }
+
+      if (
+        supersededByTakeover ||
+        (internals && !internals.claimCoordinator(coordinatorId))
+      ) {
+        if (activeSession !== null) {
+          const stale = activeSession;
+          activeSession = null;
+          closeSession(stale);
+        }
+        return { status: "superseded" };
       }
 
       if (
@@ -1799,17 +1979,15 @@ export function createDriverPushSessionCoordinator(
       ) {
         const current = activeSession;
         current.reportToken = session.reportToken;
-        if (registration.status === "unavailable") {
-          return { status: "unavailable" };
-        }
         const startedGeneration = internals ? internals.getGeneration() : 0;
         const isCurrentGeneration = () =>
           isCurrentSession(current) &&
-          (!internals || internals.getGeneration() === startedGeneration);
+          (!internals ||
+            (internals.getGeneration() === startedGeneration &&
+              internals.isActiveCoordinator(coordinatorId)));
         const fetchSeqAtStart = internals ? internals.getTokenFetchSequence() : 0;
         const reportSuccessSeqAtStart = current.reportSuccessSeq;
         const existingSync = current.inFlightSync;
-        const existingSyncId = current.inFlightSyncId;
         const startedTrackedSync =
           existingSync === null &&
           current.inFlightReport === null &&
@@ -1839,13 +2017,15 @@ export function createDriverPushSessionCoordinator(
           }
           const permStatus = resolveEffectiveStatus(permRead, rawPermStatus);
           if (permStatus === "denied") {
-            if (
-              isAwaitingPermissionPrompt(current, existingSync, existingSyncId)
-            ) {
+            const awaitingSync = getAwaitingPermissionSync(
+              current,
+              existingSync,
+            );
+            if (awaitingSync !== null) {
               current.permissionBlocked = true;
               return raceWithSessionClose(
                 current,
-                existingSync!,
+                awaitingSync,
                 () => ({ status: "superseded" }) as const,
               );
             }
@@ -1866,68 +2046,77 @@ export function createDriverPushSessionCoordinator(
             current.needsTokenSync ||
             !hasActiveListener() ||
             (internals?.hasUnrecoveredRefreshFailure() ?? false);
-          const hasRecoveryRegisterSync =
-            existingSync !== null &&
-            current.inFlightSync === existingSync &&
-            current.activeRegisterCall !== null &&
-            current.activeRegisterSyncId === existingSyncId;
-          if (
-            existingSync !== null &&
-            current.inFlightSync === existingSync &&
-            (current.inFlightReport === null || hasRecoveryRegisterSync)
-          ) {
-              if (permStatus !== "granted" || !internals) {
-                return raceWithSessionClose(
-                  current,
-                  existingSync,
-                  () => ({ status: "superseded" }) as const,
-                );
-              }
-              const syncOutcome = await raceWithSessionClose(
+          const joinInFlightSync = async (
+            targetSync: Promise<DriverPushSessionSyncResult>,
+          ): Promise<DriverPushSessionSyncResult | null> => {
+            if (permStatus !== "granted" || !internals) {
+              return raceWithSessionClose(
                 current,
-                existingSync,
+                targetSync,
                 () => ({ status: "superseded" }) as const,
               );
-              if (!isCurrentGeneration()) {
-                return { status: "superseded" };
-              }
-              const postSyncPerm = resolveEffectiveStatus(
-                permRead,
-                rawPermStatus,
-              );
-              if (
-                syncOutcome.status === "permission_denied" ||
-                current.permissionBlocked ||
-                postSyncPerm === "denied"
-              ) {
-                current.permissionBlocked = true;
-                current.needsTokenSync = true;
-                resolvePendingWithOutcome(current, {
-                  status: "permission_denied",
-                });
-                return { status: "permission_denied" };
-              }
-              if (
-                syncOutcome.status !== "reported" &&
-                syncOutcome.status !== "already_reported" &&
-                syncOutcome.status !== "superseded"
-              ) {
-                return syncOutcome;
-              }
-              if (
-                syncOutcome.status !== "superseded" &&
-                internals.getLastDeliveredTokenFetchSeq() > fetchSeqAtStart &&
-                !computeNeedsRefetch() &&
-                !internals.hasInFlightRefresh() &&
-                getActiveReportPromise(current) === null &&
-                current.lastReportedToken !== null &&
-                current.lastKnownToken === current.lastReportedToken
-              ) {
-                return current.reportSuccessSeq > reportSuccessSeqAtStart
-                  ? { status: "reported" }
-                  : { status: "already_reported" };
-              }
             }
+            const syncOutcome = await raceWithSessionClose(
+              current,
+              targetSync,
+              () => ({ status: "superseded" }) as const,
+            );
+            if (!isCurrentGeneration()) {
+              return { status: "superseded" };
+            }
+            const postSyncPerm = resolveEffectiveStatus(
+              permRead,
+              rawPermStatus,
+            );
+            if (
+              syncOutcome.status === "permission_denied" ||
+              current.permissionBlocked ||
+              postSyncPerm === "denied"
+            ) {
+              current.permissionBlocked = true;
+              current.needsTokenSync = true;
+              resolvePendingWithOutcome(current, {
+                status: "permission_denied",
+              });
+              return { status: "permission_denied" };
+            }
+            if (
+              syncOutcome.status !== "reported" &&
+              syncOutcome.status !== "already_reported" &&
+              syncOutcome.status !== "superseded"
+            ) {
+              return syncOutcome;
+            }
+            if (
+              syncOutcome.status !== "superseded" &&
+              internals.getLastDeliveredTokenFetchSeq() > fetchSeqAtStart &&
+              !computeNeedsRefetch() &&
+              !internals.hasInFlightRefresh() &&
+              getActiveReportPromise(current) === null &&
+              current.lastReportedToken !== null &&
+              current.lastKnownToken === current.lastReportedToken
+            ) {
+              return current.reportSuccessSeq > reportSuccessSeqAtStart
+                ? { status: "reported" }
+                : { status: "already_reported" };
+            }
+            return null;
+          };
+          const liveSyncToJoin =
+            current.activeRegisterSync !== null &&
+            current.activeRegisterSync.syncId !== trackedSyncId
+              ? current.activeRegisterSync.promise
+              : existingSync !== null &&
+                  current.inFlightSync === existingSync &&
+                  current.inFlightReport === null
+                ? existingSync
+                : null;
+          if (liveSyncToJoin !== null) {
+            const joined = await joinInFlightSync(liveSyncToJoin);
+            if (joined !== null) {
+              return joined;
+            }
+          }
             if (permStatus === "granted") {
               const startReconcile =
                 (): Promise<DriverPushSessionSyncResult> => {
@@ -2203,12 +2392,61 @@ export function createDriverPushSessionCoordinator(
                 break;
               }
             }
-            if (startedTrackedSync) {
-              return runSessionSyncBody(current, null, trackedSyncId);
+            while (
+              current.activeRegisterSync !== null &&
+              current.activeRegisterSync.syncId !== trackedSyncId
+            ) {
+              const joined = await joinInFlightSync(
+                current.activeRegisterSync.promise,
+              );
+              if (joined !== null) {
+                return joined;
+              }
+              if (!isCurrentGeneration()) {
+                return { status: "superseded" };
+              }
+              if (!computeNeedsRefetch()) {
+                const activeReport = getActiveReportPromise(current);
+                if (activeReport !== null) {
+                  const outcome = await waitForReportOrClose(activeReport);
+                  if (!isCurrentGeneration()) {
+                    return { status: "superseded" };
+                  }
+                  if (
+                    outcome.status === "permission_denied" ||
+                    current.permissionBlocked ||
+                    resolveEffectiveStatus(permRead, rawPermStatus) === "denied"
+                  ) {
+                    current.permissionBlocked = true;
+                    current.needsTokenSync = true;
+                    resolvePendingWithOutcome(current, {
+                      status: "permission_denied",
+                    });
+                    return { status: "permission_denied" };
+                  }
+                  if (outcome.status === "report_failed") {
+                    return outcome;
+                  }
+                  continue;
+                }
+                if (
+                  current.lastReportedToken !== null &&
+                  current.lastKnownToken === current.lastReportedToken &&
+                  !(internals?.hasInFlightRefresh() ?? false)
+                ) {
+                  return current.reportSuccessSeq > reportSuccessSeqAtStart
+                    ? { status: "reported" }
+                    : { status: "already_reported" };
+                }
+              }
+            }
+            if (startedTrackedSync && current.inFlightSyncId === trackedSyncId) {
+              return startSessionSyncBody(current, null, trackedSyncId);
             }
             if (
               current.inFlightSync !== null &&
-              current.inFlightSync !== existingSync
+              current.inFlightSync !== existingSync &&
+              current.inFlightSyncId !== trackedSyncId
             ) {
               return raceWithSessionClose(
                 current,
@@ -2217,7 +2455,7 @@ export function createDriverPushSessionCoordinator(
               );
             }
             return trackInFlightSync(current, (syncId) =>
-              runSessionSyncBody(current, null, syncId),
+              startSessionSyncBody(current, null, syncId),
             );
           };
         if (startedTrackedSync) {
@@ -2226,15 +2464,6 @@ export function createDriverPushSessionCoordinator(
           );
         }
         return runForegroundCheck(0);
-      }
-
-      if (registration.status === "unavailable") {
-        if (activeSession !== null) {
-          const outgoing = activeSession;
-          activeSession = null;
-          closeSession(outgoing);
-        }
-        return { status: "unavailable" };
       }
 
       const outgoing = activeSession;
@@ -2265,6 +2494,7 @@ export function createDriverPushSessionCoordinator(
         needsTokenSync: false,
         unsubscribe: null,
         unsubscribeExternalUnregister: null,
+        unsubscribeCoordinatorTakeover: null,
         lastKnownToken: null,
         lastReportedToken: null,
         reportSuccessSeq: 0,
@@ -2274,8 +2504,8 @@ export function createDriverPushSessionCoordinator(
         inFlightReconcile: null,
         inFlightReport: null,
         pendingReport: null,
-        activeRegisterCall: null,
-        activeRegisterSyncId: 0,
+        activeRegisterCalls: new Set(),
+        activeRegisterSync: null,
         awaitingUnregisterBeforeRegister: false,
         closeWaiters: new Set(),
       };
@@ -2284,6 +2514,10 @@ export function createDriverPushSessionCoordinator(
         nextState.unsubscribeExternalUnregister = internals.subscribeUnregister(
           (callerTag) => handleExternalUnregister(nextState, callerTag),
         );
+        nextState.unsubscribeCoordinatorTakeover =
+          internals.subscribeCoordinatorTakeover((newOwner) =>
+            handleCoordinatorTakeover(nextState, newOwner),
+          );
       }
       return runSessionSync(nextState, unregisterTarget);
     },
@@ -2297,15 +2531,18 @@ export function createDriverPushSessionCoordinator(
       disposed = true;
       const outgoing = activeSession;
       const outgoingOwnedGen = outgoing ? outgoing.ownedGeneration : null;
+      const canUnregister =
+        options?.unregister === true &&
+        outgoing !== null &&
+        (!internals ||
+          (outgoingOwnedGen !== null &&
+            internals.isActiveCoordinator(coordinatorId)));
       if (outgoing !== null) {
         activeSession = null;
         closeSession(outgoing);
       }
-      if (
-        options?.unregister === true &&
-        outgoing !== null &&
-        (!internals || outgoingOwnedGen !== null)
-      ) {
+      internals?.releaseCoordinator(coordinatorId);
+      if (canUnregister) {
         disposePromise = safeUnregister(
           internals ? { expectedGeneration: outgoingOwnedGen! } : undefined,
         );

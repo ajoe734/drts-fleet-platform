@@ -8149,6 +8149,7 @@ describe("createDriverPushSessionCoordinator: Codex2 review round-8 regressions 
             status: "signed_out",
           });
         } else {
+          const getTokenCallsBeforeC = sdk.getToken.mock.calls.length;
           const deferredC = createDeferred<string>();
           sdk.getToken.mockReturnValueOnce(deferredC.promise);
           const syncC = coordinatorA.syncSession({
@@ -8159,20 +8160,35 @@ describe("createDriverPushSessionCoordinator: Codex2 review round-8 regressions 
           await flush();
           expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
           expect(activeListeners.size).toBe(1);
-          deferredC.resolve("v2-c");
-          await syncC;
+          if (sdk.getToken.mock.calls.length > getTokenCallsBeforeC) {
+            deferredC.resolve("v2");
+          }
+          await expect(syncC).resolves.toEqual({ status: "superseded" });
+          expect(sdk.getToken).toHaveBeenCalledTimes(getTokenCallsBeforeC);
         }
 
-        if (cleanupMode !== "switch-c") {
+        expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
+        expect(activeListeners.size).toBe(1);
+
+        sdk.getToken.mockReset();
+        sdk.getToken.mockResolvedValue("v3");
+        const [listenerB] = Array.from(activeListeners);
+        listenerB("v3");
+        await flush();
+        await flush();
+        expect(reported).toEqual(["A-v1", "B-v2", "B-v3"]);
+
+        if (cleanupMode !== "dispose-unregister") {
+          await coordinatorA.dispose({ unregister: true });
           expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
           expect(activeListeners.size).toBe(1);
 
-          sdk.getToken.mockResolvedValue("v3");
-          const [listenerB] = Array.from(activeListeners);
-          listenerB("v3");
+          sdk.getToken.mockResolvedValue("v4");
+          const [listenerBAfterDispose] = Array.from(activeListeners);
+          listenerBAfterDispose("v4");
           await flush();
           await flush();
-          expect(reported).toEqual(["A-v1", "B-v2", "B-v3"]);
+          expect(reported).toEqual(["A-v1", "B-v2", "B-v3", "B-v4"]);
         }
       }
 
@@ -8706,6 +8722,690 @@ describe("createDriverPushSessionCoordinator: Codex2 review round-8 regressions 
           expect(reported.filter((item) => item.token === "v2")).toHaveLength(
             0,
           );
+        }
+      }
+    }
+  });
+});
+
+describe("createDriverPushSessionCoordinator: Codex2 review round-11 regressions (R11-1–R11-3)", () => {
+  const createDeferredPermission = () =>
+    createDeferred<
+      Awaited<ReturnType<DriverPushRegistrationSDK["hasPermission"]>>
+    >();
+
+  const createTrackedListeners = (sdk: ReturnType<typeof createFakeSdk>) => {
+    const activeListeners = new Set<(token: string) => void>();
+    sdk.onTokenRefresh.mockImplementation((_messaging, listener) => {
+      activeListeners.add(listener);
+      return () => {
+        activeListeners.delete(listener);
+      };
+    });
+    return activeListeners;
+  };
+
+  const configureTarget = (target: "ios" | "android-32" | "android-33") => {
+    vi.clearAllMocks();
+    const platform = target === "ios" ? "ios" : "android";
+    platformState.Version = target === "android-32" ? 32 : 33;
+    permissionsAndroidCheck.mockResolvedValue(true);
+    permissionsAndroidRequest.mockResolvedValue("granted");
+    return platform;
+  };
+
+  const getRequestCallCount = (
+    target: "ios" | "android-32" | "android-33",
+    sdk: ReturnType<typeof createFakeSdk>,
+  ) =>
+    target === "android-33"
+      ? permissionsAndroidRequest.mock.calls.length
+      : sdk.requestPermission.mock.calls.length;
+
+  it("R11-1: prevents a superseded coordinator from rejoining, double-reporting, or deleting the new owner's subscription", async () => {
+    for (const target of ["ios", "android-32", "android-33"] as const) {
+      // Subcase A: after B takes over, old coordinator A cannot re-enter via switch-c, same-session resync, or new epoch.
+      for (const rejoinMode of [
+        "switch-c",
+        "same-session-resync",
+        "same-driver-new-epoch",
+      ] as const) {
+        const platform = configureTarget(target);
+        const sdk = createFakeSdk();
+        const activeListeners = createTrackedListeners(sdk);
+        const reported: string[] = [];
+        const makeReporter = (label: string) =>
+          vi.fn(async (input: DriverPushTokenReportInput) => {
+            reported.push(`${label}-${input.token}`);
+          });
+        const { registration, coordinator: coordinatorA } = createCoordinator({
+          platform,
+          sdk,
+        });
+
+        sdk.getToken.mockResolvedValue("v1");
+        await expect(
+          coordinatorA.syncSession({
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: makeReporter("A"),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+        expect(activeListeners.size).toBe(1);
+
+        await registration.unregister();
+        expect(activeListeners.size).toBe(0);
+        expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
+
+        const coordinatorB = createDriverPushSessionCoordinator({
+          registration,
+        });
+        sdk.getToken.mockResolvedValue("v2");
+        await expect(
+          coordinatorB.syncSession({
+            driverId: "driver-b",
+            sessionEpoch: 1,
+            reportToken: makeReporter("B"),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+        expect(activeListeners.size).toBe(1);
+
+        const getTokenBefore = sdk.getToken.mock.calls.length;
+        const deferredRejoin = createDeferred<string>();
+        sdk.getToken.mockReturnValueOnce(deferredRejoin.promise);
+        const rejoinPromise =
+          rejoinMode === "switch-c"
+            ? coordinatorA.syncSession({
+                driverId: "driver-c",
+                sessionEpoch: 1,
+                reportToken: makeReporter("C"),
+              })
+            : rejoinMode === "same-session-resync"
+              ? coordinatorA.syncSession({
+                  driverId: "driver-a",
+                  sessionEpoch: 1,
+                  reportToken: makeReporter("A"),
+                })
+              : coordinatorA.syncSession({
+                  driverId: "driver-a",
+                  sessionEpoch: 2,
+                  reportToken: makeReporter("A2"),
+                });
+        await flush();
+        if (sdk.getToken.mock.calls.length > getTokenBefore) {
+          deferredRejoin.resolve("v2");
+        }
+        await expect(rejoinPromise).resolves.toEqual({ status: "superseded" });
+        expect(sdk.getToken).toHaveBeenCalledTimes(getTokenBefore);
+        expect(activeListeners.size).toBe(1);
+        expect(reported).toEqual(["A-v1", "B-v2"]);
+
+        sdk.getToken.mockReset();
+        sdk.getToken.mockResolvedValue("v3");
+        const [listenerB] = Array.from(activeListeners);
+        listenerB("v3");
+        await flush();
+        await flush();
+        expect(reported).toEqual(["A-v1", "B-v2", "B-v3"]);
+
+        await coordinatorA.dispose({ unregister: true });
+        expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
+        expect(activeListeners.size).toBe(1);
+
+        sdk.getToken.mockResolvedValue("v4");
+        const [listenerBAfterDispose] = Array.from(activeListeners);
+        listenerBAfterDispose("v4");
+        await flush();
+        await flush();
+        expect(reported).toEqual(["A-v1", "B-v2", "B-v3", "B-v4"]);
+      }
+
+      // Subcase B: controls — no-takeover resync + normal switch + standalone subscriber coexistence.
+      {
+        const platform = configureTarget(target);
+        const sdk = createFakeSdk();
+        const activeListeners = createTrackedListeners(sdk);
+        const reported: string[] = [];
+        const makeReporter = (label: string) =>
+          vi.fn(async (input: DriverPushTokenReportInput) => {
+            reported.push(`${label}-${input.token}`);
+          });
+        const { registration, coordinator: coordinatorA } = createCoordinator({
+          platform,
+          sdk,
+        });
+
+        sdk.getToken.mockResolvedValue("v1");
+        await expect(
+          coordinatorA.syncSession({
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: makeReporter("A"),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+
+        await registration.unregister();
+        expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
+
+        // No takeover: coordinatorA can legitimately resync, receive refresh, switch, and unregister on dispose.
+        sdk.getToken.mockResolvedValue("v2");
+        await expect(
+          coordinatorA.syncSession({
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: makeReporter("A"),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+        expect(activeListeners.size).toBe(1);
+
+        sdk.getToken.mockResolvedValue("v3");
+        const [listenerA] = Array.from(activeListeners);
+        listenerA("v3");
+        await flush();
+        await flush();
+        expect(reported).toEqual(["A-v1", "A-v2", "A-v3"]);
+
+        sdk.getToken.mockResolvedValue("v4");
+        await expect(
+          coordinatorA.syncSession({
+            driverId: "driver-c",
+            sessionEpoch: 1,
+            reportToken: makeReporter("C"),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+        expect(sdk.deleteToken).toHaveBeenCalledTimes(2);
+        expect(reported).toEqual(["A-v1", "A-v2", "A-v3", "C-v4"]);
+
+        await coordinatorA.dispose({ unregister: true });
+        expect(sdk.deleteToken).toHaveBeenCalledTimes(3);
+        expect(activeListeners.size).toBe(0);
+      }
+
+      {
+        const platform = configureTarget(target);
+        const sdk = createFakeSdk();
+        const activeListeners = createTrackedListeners(sdk);
+        const standaloneSeen: string[] = [];
+        const reported: string[] = [];
+        const makeReporter = (label: string) =>
+          vi.fn(async (input: DriverPushTokenReportInput) => {
+            reported.push(`${label}-${input.token}`);
+          });
+        const { registration, coordinator: coordinatorA } = createCoordinator({
+          platform,
+          sdk,
+        });
+
+        sdk.getToken.mockResolvedValue("v1");
+        await expect(
+          coordinatorA.syncSession({
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: makeReporter("A"),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+        await registration.unregister();
+
+        const offStandalone = registration.onTokenChanged((token) => {
+          standaloneSeen.push(token);
+        });
+        const coordinatorB = createDriverPushSessionCoordinator({
+          registration,
+        });
+        sdk.getToken.mockResolvedValue("v2");
+        await expect(
+          coordinatorB.syncSession({
+            driverId: "driver-b",
+            sessionEpoch: 1,
+            reportToken: makeReporter("B"),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+
+        await expect(
+          coordinatorA.syncSession({
+            driverId: "driver-c",
+            sessionEpoch: 1,
+            reportToken: makeReporter("C"),
+          }),
+        ).resolves.toEqual({ status: "superseded" });
+        await coordinatorA.dispose({ unregister: true });
+        expect(sdk.deleteToken).toHaveBeenCalledTimes(1);
+        expect(activeListeners.size).toBe(1);
+
+        sdk.getToken.mockResolvedValue("v3");
+        const [listenerB] = Array.from(activeListeners);
+        listenerB("v3");
+        await flush();
+        await flush();
+        expect(reported).toEqual(["A-v1", "B-v2", "B-v3"]);
+        expect(standaloneSeen).toEqual(["v3"]);
+
+        sdk.getToken.mockResolvedValue("v4");
+        listenerB("v4");
+        await flush();
+        await flush();
+        expect(reported).toEqual(["A-v1", "B-v2", "B-v3", "B-v4"]);
+        expect(standaloneSeen).toEqual(["v3", "v4"]);
+        offStandalone();
+      }
+    }
+  });
+
+  it("R11-2: isolates synchronous errors from earlier subscribers without dropping coordinator refresh delivery", async () => {
+    for (const target of ["ios", "android-32", "android-33"] as const) {
+      // Subcase A: throwing standalone subscriber registered before coordinator login, with and without paused fg sync.
+      for (const withFg of [true, false]) {
+        const platform = configureTarget(target);
+        const sdk = createFakeSdk();
+        const activeListeners = createTrackedListeners(sdk);
+        const standaloneSeen: string[] = [];
+        const siblingSeen: string[] = [];
+        const reported: DriverPushTokenReportInput[] = [];
+        const errors: DriverPushSessionErrorEvent[] = [];
+        const { registration, coordinator } = createCoordinator({
+          platform,
+          sdk,
+          onError: (event) => errors.push(event),
+        });
+
+        const offThrowing = registration.onTokenChanged((token) => {
+          standaloneSeen.push(token);
+          throw new Error(`raw-subscriber-secret-${token}`);
+        });
+        const offSibling = registration.onTokenChanged((token) => {
+          siblingSeen.push(token);
+        });
+
+        const sessionA = {
+          driverId: "driver-a",
+          sessionEpoch: 1,
+          reportToken: vi.fn(async (input: DriverPushTokenReportInput) => {
+            reported.push(input);
+          }),
+        };
+
+        sdk.getToken.mockResolvedValue("v1");
+        await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+          status: "reported",
+        });
+        expect(activeListeners.size).toBe(1);
+
+        const pausedAndroidCheck = createDeferred<boolean>();
+        const pausedIosCheck = createDeferredPermission();
+        let fgPromise: Promise<{ status: string }> | null = null;
+        if (withFg) {
+          const checkBefore =
+            target === "android-33"
+              ? permissionsAndroidCheck.mock.calls.length
+              : sdk.hasPermission.mock.calls.length;
+          if (target === "android-33") {
+            permissionsAndroidCheck.mockReturnValueOnce(
+              pausedAndroidCheck.promise,
+            );
+          } else {
+            sdk.hasPermission.mockReturnValueOnce(pausedIosCheck.promise);
+          }
+          fgPromise = coordinator.syncSession(sessionA);
+          await flush();
+          if (target === "android-33") {
+            expect(permissionsAndroidCheck).toHaveBeenCalledTimes(
+              checkBefore + 1,
+            );
+            permissionsAndroidCheck.mockResolvedValue(true);
+          } else {
+            expect(sdk.hasPermission).toHaveBeenCalledTimes(checkBefore + 1);
+            sdk.hasPermission.mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+          }
+        }
+
+        sdk.getToken.mockResolvedValue("v2");
+        const [listener] = Array.from(activeListeners);
+        listener("v2");
+        await flush();
+        await flush();
+        expect(standaloneSeen).toContain("v2");
+        expect(siblingSeen).toContain("v2");
+        expect(JSON.stringify(errors)).not.toContain("raw-subscriber-secret");
+
+        if (withFg) {
+          if (target === "android-33") {
+            pausedAndroidCheck.resolve(true);
+          } else {
+            pausedIosCheck.resolve(AuthorizationStatus.AUTHORIZED);
+          }
+          await expect(fgPromise).resolves.toEqual({ status: "reported" });
+        }
+
+        expect(reported).toEqual([
+          { driverId: "driver-a", token: "v1", source: "register" },
+          { driverId: "driver-a", token: "v2", source: "refresh" },
+        ]);
+        await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+          status: "already_reported",
+        });
+        expect(reported).toHaveLength(2);
+        offThrowing();
+        offSibling();
+      }
+
+      // Subcase B: controls — unsubscribe sibling and unregister during delivery preserve guards.
+      {
+        const platform = configureTarget(target);
+        const sdk = createFakeSdk();
+        const activeListeners = createTrackedListeners(sdk);
+        const siblingSeen: string[] = [];
+        const reported: DriverPushTokenReportInput[] = [];
+        const { registration, coordinator } = createCoordinator({
+          platform,
+          sdk,
+        });
+
+        let offSibling: () => void = () => {};
+        const offFirst = registration.onTokenChanged(() => {
+          offSibling();
+        });
+        offSibling = registration.onTokenChanged((token) => {
+          siblingSeen.push(token);
+        });
+
+        sdk.getToken.mockResolvedValue("v1");
+        await expect(
+          coordinator.syncSession({
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: vi.fn(async (input: DriverPushTokenReportInput) => {
+              reported.push(input);
+            }),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+
+        sdk.getToken.mockResolvedValue("v2");
+        const [listener] = Array.from(activeListeners);
+        listener("v2");
+        await flush();
+        await flush();
+        expect(siblingSeen).toEqual([]);
+        expect(reported).toEqual([
+          { driverId: "driver-a", token: "v1", source: "register" },
+          { driverId: "driver-a", token: "v2", source: "refresh" },
+        ]);
+        offFirst();
+      }
+
+      {
+        const platform = configureTarget(target);
+        const sdk = createFakeSdk();
+        const activeListeners = createTrackedListeners(sdk);
+        const reported: DriverPushTokenReportInput[] = [];
+        const { registration, coordinator } = createCoordinator({
+          platform,
+          sdk,
+        });
+
+        registration.onTokenChanged(() => {
+          void registration.unregister();
+        });
+
+        sdk.getToken.mockResolvedValue("v1");
+        await expect(
+          coordinator.syncSession({
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: vi.fn(async (input: DriverPushTokenReportInput) => {
+              reported.push(input);
+            }),
+          }),
+        ).resolves.toEqual({ status: "reported" });
+
+        sdk.getToken.mockResolvedValue("v2");
+        const [listener] = Array.from(activeListeners);
+        listener("v2");
+        await flush();
+        await flush();
+        expect(reported).toEqual([
+          { driverId: "driver-a", token: "v1", source: "register" },
+        ]);
+      }
+    }
+  });
+
+  it("R11-3: coalesces recovery registration started after an earlier foreground sync and cancels all owned register calls on dispose", async () => {
+    for (const target of ["ios", "android-32", "android-33"] as const) {
+      // Subcase A: fg1 starts before recovery is needed; fg2 starts recovery; fg1 resumes granted without duplicate request/getToken.
+      for (const trigger of [
+        "refresh-getToken-reject",
+        "same-session-permission-denied",
+      ] as const) {
+        const platform = configureTarget(target);
+        const sdk = createFakeSdk();
+        const activeListeners = createTrackedListeners(sdk);
+        const reported: DriverPushTokenReportInput[] = [];
+        const deferredV2 = createDeferred<void>();
+        const reportToken = vi.fn(async (input: DriverPushTokenReportInput) => {
+          reported.push(input);
+          if (input.token === "v2") {
+            await deferredV2.promise;
+          }
+        });
+        const { coordinator } = createCoordinator({ platform, sdk });
+        const sessionA = {
+          driverId: "driver-a",
+          sessionEpoch: 1,
+          reportToken,
+        };
+
+        sdk.getToken.mockResolvedValue("v1");
+        await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+          status: "reported",
+        });
+        expect(activeListeners.size).toBe(1);
+
+        const fg1CheckBefore =
+          target === "android-33"
+            ? permissionsAndroidCheck.mock.calls.length
+            : sdk.hasPermission.mock.calls.length;
+        const pausedFg1AndroidCheck = createDeferred<boolean>();
+        const pausedFg1IosCheck = createDeferredPermission();
+        if (target === "android-33") {
+          permissionsAndroidCheck.mockReturnValueOnce(
+            pausedFg1AndroidCheck.promise,
+          );
+        } else {
+          sdk.hasPermission.mockReturnValueOnce(pausedFg1IosCheck.promise);
+        }
+        const fg1 = coordinator.syncSession(sessionA);
+        await flush();
+        if (target === "android-33") {
+          expect(permissionsAndroidCheck).toHaveBeenCalledTimes(
+            fg1CheckBefore + 1,
+          );
+          permissionsAndroidCheck.mockResolvedValue(true);
+        } else {
+          expect(sdk.hasPermission).toHaveBeenCalledTimes(fg1CheckBefore + 1);
+          sdk.hasPermission.mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+        }
+
+        sdk.getToken.mockResolvedValue("v2");
+        const [listener] = Array.from(activeListeners);
+        listener("v2");
+        await flush();
+        await flush();
+        expect(reported.filter((item) => item.token === "v2")).toHaveLength(1);
+
+        if (trigger === "refresh-getToken-reject") {
+          sdk.getToken.mockRejectedValueOnce(new Error("transient-get-fail"));
+          listener("v3");
+          await flush();
+          await flush();
+          sdk.getToken.mockResolvedValue("v3");
+        } else {
+          if (target === "android-33") {
+            permissionsAndroidCheck.mockResolvedValueOnce(false);
+          } else {
+            sdk.hasPermission.mockResolvedValueOnce(AuthorizationStatus.DENIED);
+          }
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "permission_denied",
+          });
+          if (target === "android-33") {
+            permissionsAndroidCheck.mockResolvedValue(true);
+          } else {
+            sdk.hasPermission.mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+          }
+          sdk.getToken.mockResolvedValue("v3");
+        }
+
+        const reqBefore = getRequestCallCount(target, sdk);
+        const getTokenBeforeRecovery = sdk.getToken.mock.calls.length;
+        const pausedAndroidReq = createDeferred<"granted" | "denied">();
+        const pausedSdkReq = createDeferredPermission();
+        if (target === "android-33") {
+          permissionsAndroidRequest.mockReturnValue(pausedAndroidReq.promise);
+        } else {
+          sdk.requestPermission.mockReturnValue(pausedSdkReq.promise);
+        }
+
+        const fg2 = coordinator.syncSession(sessionA);
+        await flush();
+        await flush();
+        expect(getRequestCallCount(target, sdk) - reqBefore).toBe(1);
+
+        if (target === "android-33") {
+          pausedFg1AndroidCheck.resolve(true);
+        } else {
+          pausedFg1IosCheck.resolve(AuthorizationStatus.AUTHORIZED);
+        }
+        await flush();
+        await flush();
+        expect(getRequestCallCount(target, sdk) - reqBefore).toBe(1);
+
+        if (target === "android-33") {
+          pausedAndroidReq.resolve("granted");
+        } else {
+          pausedSdkReq.resolve(AuthorizationStatus.AUTHORIZED);
+        }
+        deferredV2.resolve(undefined);
+        await expect(fg1).resolves.toEqual({ status: "reported" });
+        await expect(fg2).resolves.toEqual({ status: "reported" });
+        expect(sdk.getToken.mock.calls.length - getTokenBeforeRecovery).toBe(1);
+        expect(reported.filter((item) => item.token === "v3")).toHaveLength(1);
+        expect(activeListeners.size).toBe(1);
+      }
+
+      // Subcase B: with an independent onTokenChanged subscriber active, dispose() cancels all owned register calls.
+      for (const closeMode of [
+        "dispose-with-standalone",
+        "dispose-no-standalone",
+        "signout",
+        "unregister",
+      ] as const) {
+        const platform = configureTarget(target);
+        const sdk = createFakeSdk();
+        const activeListeners = createTrackedListeners(sdk);
+        const reported: DriverPushTokenReportInput[] = [];
+        const deferredV2 = createDeferred<void>();
+        const reportToken = vi.fn(async (input: DriverPushTokenReportInput) => {
+          reported.push(input);
+          if (input.token === "v2") {
+            await deferredV2.promise;
+          }
+        });
+        const { registration, coordinator } = createCoordinator({
+          platform,
+          sdk,
+        });
+        const offStandalone =
+          closeMode === "dispose-with-standalone"
+            ? registration.onTokenChanged(() => {})
+            : null;
+        const sessionA = {
+          driverId: "driver-a",
+          sessionEpoch: 1,
+          reportToken,
+        };
+
+        sdk.getToken.mockResolvedValue("v1");
+        await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+          status: "reported",
+        });
+
+        const pausedFg1AndroidCheck = createDeferred<boolean>();
+        const pausedFg1IosCheck = createDeferredPermission();
+        if (target === "android-33") {
+          permissionsAndroidCheck.mockReturnValueOnce(
+            pausedFg1AndroidCheck.promise,
+          );
+        } else {
+          sdk.hasPermission.mockReturnValueOnce(pausedFg1IosCheck.promise);
+        }
+        const fg1 = coordinator.syncSession(sessionA);
+        await flush();
+        if (target === "android-33") {
+          permissionsAndroidCheck.mockResolvedValue(true);
+        } else {
+          sdk.hasPermission.mockResolvedValue(AuthorizationStatus.AUTHORIZED);
+        }
+
+        sdk.getToken.mockResolvedValue("v2");
+        const [listener] = Array.from(activeListeners);
+        listener("v2");
+        await flush();
+        await flush();
+
+        sdk.getToken.mockRejectedValueOnce(new Error("transient-get-fail"));
+        listener("v3");
+        await flush();
+        await flush();
+        sdk.getToken.mockResolvedValue("v3");
+
+        const pausedAndroidReq = createDeferred<"granted" | "denied">();
+        const pausedSdkReq = createDeferredPermission();
+        if (target === "android-33") {
+          permissionsAndroidRequest.mockReturnValue(pausedAndroidReq.promise);
+        } else {
+          sdk.requestPermission.mockReturnValue(pausedSdkReq.promise);
+        }
+        const fg2 = coordinator.syncSession(sessionA);
+        await flush();
+        await flush();
+
+        if (target === "android-33") {
+          pausedFg1AndroidCheck.resolve(true);
+        } else {
+          pausedFg1IosCheck.resolve(AuthorizationStatus.AUTHORIZED);
+        }
+        await flush();
+        await flush();
+
+        const getTokenBeforeClose = sdk.getToken.mock.calls.length;
+        if (
+          closeMode === "dispose-with-standalone" ||
+          closeMode === "dispose-no-standalone"
+        ) {
+          await coordinator.dispose();
+        } else if (closeMode === "signout") {
+          await coordinator.syncSession(null);
+        } else {
+          await registration.unregister();
+        }
+
+        if (target === "android-33") {
+          pausedAndroidReq.resolve("granted");
+        } else {
+          pausedSdkReq.resolve(AuthorizationStatus.AUTHORIZED);
+        }
+        deferredV2.resolve(undefined);
+
+        await expect(fg1).resolves.toEqual({ status: "superseded" });
+        await expect(fg2).resolves.toEqual({ status: "superseded" });
+        expect(sdk.getToken.mock.calls.length - getTokenBeforeClose).toBe(0);
+        expect(reported.filter((item) => item.token === "v3")).toHaveLength(0);
+        if (closeMode === "dispose-with-standalone") {
+          expect(activeListeners.size).toBe(1);
+          offStandalone?.();
+          expect(activeListeners.size).toBe(0);
+        } else {
+          expect(activeListeners.size).toBe(0);
         }
       }
     }
