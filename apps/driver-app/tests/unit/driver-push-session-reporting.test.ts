@@ -9410,4 +9410,529 @@ describe("createDriverPushSessionCoordinator: Codex2 review round-11 regressions
       }
     }
   });
+
+  it("R12-1 (onTokenChanged): swallows immediate and deferred Promise rejections from async token subscribers without unhandledRejection, blocking sibling/coordinator delivery, or breaking unsubscribe/generation guards", async () => {
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    const makeTokenLeakingApiError = (token: string) =>
+      new ApiClientError({
+        statusCode: 503,
+        code: "INVALID",
+        message: "service unavailable",
+        retryable: true,
+        rawBody: JSON.stringify({ error: { details: { token } } }),
+      });
+    const waitMacrotask = () =>
+      new Promise<void>((resolve) => setImmediate(resolve));
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      for (const target of ["ios", "android-32", "android-33"] as const) {
+        // Subcase A: immediate Promise.reject from an earlier async subscriber
+        {
+          const platform = configureTarget(target);
+          const sdk = createFakeSdk();
+          const activeListeners = createTrackedListeners(sdk);
+          const siblingSeen: string[] = [];
+          const reported: DriverPushTokenReportInput[] = [];
+          const { registration, coordinator } = createCoordinator({
+            platform,
+            sdk,
+          });
+          const sessionA = {
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: vi.fn(async (input: DriverPushTokenReportInput) => {
+              reported.push(input);
+            }),
+          };
+
+          const offAsync = registration.onTokenChanged((token) =>
+            Promise.reject(makeTokenLeakingApiError(token)),
+          );
+          const offSibling = registration.onTokenChanged((token) => {
+            siblingSeen.push(token);
+          });
+
+          sdk.getToken.mockResolvedValue("v1");
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "reported",
+          });
+
+          sdk.getToken.mockResolvedValue("synth-r12-v2-imm");
+          const [listener] = Array.from(activeListeners);
+          listener("synth-r12-v2-imm");
+          await flush();
+          await flush();
+          await waitMacrotask();
+
+          expect(unhandledRejections).toEqual([]);
+          expect(siblingSeen).toEqual(["synth-r12-v2-imm"]);
+          expect(reported).toEqual([
+            { driverId: "driver-a", token: "v1", source: "register" },
+            {
+              driverId: "driver-a",
+              token: "synth-r12-v2-imm",
+              source: "refresh",
+            },
+          ]);
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "already_reported",
+          });
+          offAsync();
+          offSibling();
+        }
+
+        // Subcase B: deferred rejection after sibling/coordinator delivery, off(), and signout
+        {
+          const platform = configureTarget(target);
+          const sdk = createFakeSdk();
+          const activeListeners = createTrackedListeners(sdk);
+          const siblingSeen: string[] = [];
+          const reported: DriverPushTokenReportInput[] = [];
+          const deferred = createDeferred<void>();
+          const { registration, coordinator } = createCoordinator({
+            platform,
+            sdk,
+          });
+          const sessionA = {
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: vi.fn(async (input: DriverPushTokenReportInput) => {
+              reported.push(input);
+            }),
+          };
+
+          const offDeferred = registration.onTokenChanged((token) =>
+            deferred.promise.then(() => {
+              throw makeTokenLeakingApiError(token);
+            }),
+          );
+          const offSibling = registration.onTokenChanged((token) => {
+            siblingSeen.push(token);
+          });
+
+          sdk.getToken.mockResolvedValue("v1");
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "reported",
+          });
+
+          sdk.getToken.mockResolvedValue("synth-r12-v2-def");
+          const [listener] = Array.from(activeListeners);
+          listener("synth-r12-v2-def");
+          await flush();
+          await flush();
+
+          // Non-blocking delivery must already have completed before deferred settles.
+          expect(siblingSeen).toEqual(["synth-r12-v2-def"]);
+          expect(reported).toEqual([
+            { driverId: "driver-a", token: "v1", source: "register" },
+            {
+              driverId: "driver-a",
+              token: "synth-r12-v2-def",
+              source: "refresh",
+            },
+          ]);
+
+          offDeferred();
+          offSibling();
+          await expect(coordinator.syncSession(null)).resolves.toEqual({
+            status: "signed_out",
+          });
+
+          deferred.resolve(undefined);
+          await flush();
+          await waitMacrotask();
+
+          expect(unhandledRejections).toEqual([]);
+        }
+
+        // Subcase C1: controls — sync throw and self-caught async rejection do not block delivery
+        {
+          const platform = configureTarget(target);
+          const sdk = createFakeSdk();
+          const activeListeners = createTrackedListeners(sdk);
+          const siblingSeen: string[] = [];
+          const reported: DriverPushTokenReportInput[] = [];
+          const { registration, coordinator } = createCoordinator({
+            platform,
+            sdk,
+          });
+          const sessionA = {
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken: vi.fn(async (input: DriverPushTokenReportInput) => {
+              reported.push(input);
+            }),
+          };
+
+          const offSyncThrow = registration.onTokenChanged((token) => {
+            throw makeTokenLeakingApiError(token);
+          });
+          const offSelfCaught = registration.onTokenChanged((token) =>
+            Promise.reject(makeTokenLeakingApiError(token)).catch(
+              () => undefined,
+            ),
+          );
+          const offSibling = registration.onTokenChanged((token) => {
+            siblingSeen.push(token);
+          });
+
+          sdk.getToken.mockResolvedValue("v1");
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "reported",
+          });
+
+          sdk.getToken.mockResolvedValue("synth-r12-v2-ctrl");
+          const [listener] = Array.from(activeListeners);
+          listener("synth-r12-v2-ctrl");
+          await flush();
+          await flush();
+          await waitMacrotask();
+
+          expect(unhandledRejections).toEqual([]);
+          expect(siblingSeen).toEqual(["synth-r12-v2-ctrl"]);
+          expect(reported).toEqual([
+            { driverId: "driver-a", token: "v1", source: "register" },
+            {
+              driverId: "driver-a",
+              token: "synth-r12-v2-ctrl",
+              source: "refresh",
+            },
+          ]);
+          offSyncThrow();
+          offSelfCaught();
+          offSibling();
+        }
+
+        // Subcase C2: async subscriber unsubscribes sibling synchronously before returning rejected Promise
+        {
+          const platform = configureTarget(target);
+          const sdk = createFakeSdk();
+          const activeListeners = createTrackedListeners(sdk);
+          const siblingSeen: string[] = [];
+          const reported: DriverPushTokenReportInput[] = [];
+          const { registration, coordinator } = createCoordinator({
+            platform,
+            sdk,
+          });
+
+          let offSibling: () => void = () => {};
+          const offFirst = registration.onTokenChanged((token) => {
+            offSibling();
+            return Promise.reject(makeTokenLeakingApiError(token));
+          });
+          offSibling = registration.onTokenChanged((token) => {
+            siblingSeen.push(token);
+          });
+
+          sdk.getToken.mockResolvedValue("v1");
+          await expect(
+            coordinator.syncSession({
+              driverId: "driver-a",
+              sessionEpoch: 1,
+              reportToken: vi.fn(async (input: DriverPushTokenReportInput) => {
+                reported.push(input);
+              }),
+            }),
+          ).resolves.toEqual({ status: "reported" });
+
+          sdk.getToken.mockResolvedValue("synth-r12-v2-unsub");
+          const [listener] = Array.from(activeListeners);
+          listener("synth-r12-v2-unsub");
+          await flush();
+          await flush();
+          await waitMacrotask();
+
+          expect(unhandledRejections).toEqual([]);
+          expect(siblingSeen).toEqual([]);
+          expect(reported).toEqual([
+            { driverId: "driver-a", token: "v1", source: "register" },
+            {
+              driverId: "driver-a",
+              token: "synth-r12-v2-unsub",
+              source: "refresh",
+            },
+          ]);
+          offFirst();
+        }
+
+        // Subcase C3: async subscriber calls registration.unregister() synchronously before returning rejected Promise
+        {
+          const platform = configureTarget(target);
+          const sdk = createFakeSdk();
+          const activeListeners = createTrackedListeners(sdk);
+          const reported: DriverPushTokenReportInput[] = [];
+          const { registration, coordinator } = createCoordinator({
+            platform,
+            sdk,
+          });
+
+          registration.onTokenChanged((token) => {
+            void registration.unregister();
+            return Promise.reject(makeTokenLeakingApiError(token));
+          });
+
+          sdk.getToken.mockResolvedValue("v1");
+          await expect(
+            coordinator.syncSession({
+              driverId: "driver-a",
+              sessionEpoch: 1,
+              reportToken: vi.fn(async (input: DriverPushTokenReportInput) => {
+                reported.push(input);
+              }),
+            }),
+          ).resolves.toEqual({ status: "reported" });
+
+          sdk.getToken.mockResolvedValue("synth-r12-v2-unreg");
+          const [listener] = Array.from(activeListeners);
+          listener("synth-r12-v2-unreg");
+          await flush();
+          await flush();
+          await waitMacrotask();
+
+          expect(unhandledRejections).toEqual([]);
+          expect(reported).toEqual([
+            { driverId: "driver-a", token: "v1", source: "register" },
+          ]);
+        }
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("R12-1 (onError): swallows immediate and deferred Promise rejections from async onError observers on initial and refresh failures without unhandledRejection, token leakage, or broken retry/dedup", async () => {
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    const makeTokenLeakingApiError = (token: string) =>
+      new ApiClientError({
+        statusCode: 503,
+        code: "INVALID",
+        message: "service unavailable",
+        retryable: true,
+        rawBody: JSON.stringify({ error: { details: { token } } }),
+      });
+    const waitMacrotask = () =>
+      new Promise<void>((resolve) => setImmediate(resolve));
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      for (const target of ["ios", "android-32", "android-33"] as const) {
+        // Subcase A: immediate rejecting onError on initial registration & refresh failures + retry + dedup
+        {
+          const platform = configureTarget(target);
+          const sdk = createFakeSdk();
+          const activeListeners = createTrackedListeners(sdk);
+          const errors: DriverPushSessionErrorEvent[] = [];
+          const initToken = "synth-r12-init-v1";
+          const refreshToken = "synth-r12-ref-v2";
+          let failOnceFor: string | null = initToken;
+          let activeErrorToken = initToken;
+          const reportToken = vi.fn(
+            async (input: DriverPushTokenReportInput) => {
+              if (failOnceFor === input.token) {
+                failOnceFor = null;
+                throw makeTokenLeakingApiError(input.token);
+              }
+            },
+          );
+          const { coordinator } = createCoordinator({
+            platform,
+            sdk,
+            onError: (event) => {
+              errors.push(event);
+              return Promise.reject(makeTokenLeakingApiError(activeErrorToken));
+            },
+          });
+          const sessionA = {
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken,
+          };
+
+          sdk.getToken.mockResolvedValue(initToken);
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "report_failed",
+            message: "Driver push token reporting failed",
+          });
+          await flush();
+          await waitMacrotask();
+
+          expect(unhandledRejections).toEqual([]);
+          expect(errors[0]).toEqual({
+            driverId: "driver-a",
+            source: "register",
+            message: "Driver push token reporting failed",
+            statusCode: 503,
+          });
+          expect(JSON.stringify(errors[0])).not.toContain(initToken);
+
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "reported",
+          });
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "already_reported",
+          });
+
+          failOnceFor = refreshToken;
+          activeErrorToken = refreshToken;
+          sdk.getToken.mockResolvedValue(refreshToken);
+          const [listener] = Array.from(activeListeners);
+          listener(refreshToken);
+          await flush();
+          await flush();
+          await waitMacrotask();
+
+          expect(unhandledRejections).toEqual([]);
+          expect(errors[1]).toEqual({
+            driverId: "driver-a",
+            source: "refresh",
+            message: "Driver push token reporting failed",
+            statusCode: 503,
+          });
+          expect(JSON.stringify(errors[1])).not.toContain(refreshToken);
+
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "reported",
+          });
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "already_reported",
+          });
+          await expect(coordinator.syncSession(null)).resolves.toEqual({
+            status: "signed_out",
+          });
+        }
+
+        // Subcase B: deferred rejecting onError settling after report_failed, retries, and signout
+        {
+          const platform = configureTarget(target);
+          const sdk = createFakeSdk();
+          const activeListeners = createTrackedListeners(sdk);
+          const errors: DriverPushSessionErrorEvent[] = [];
+          const initToken = "synth-r12-def-init-v1";
+          const refreshToken = "synth-r12-def-ref-v2";
+          const deferredInit = createDeferred<void>();
+          const deferredRefresh = createDeferred<void>();
+          let failOnceFor: string | null = initToken;
+          const reportToken = vi.fn(
+            async (input: DriverPushTokenReportInput) => {
+              if (failOnceFor === input.token) {
+                failOnceFor = null;
+                throw makeTokenLeakingApiError(input.token);
+              }
+            },
+          );
+          const { coordinator } = createCoordinator({
+            platform,
+            sdk,
+            onError: (event) => {
+              errors.push(event);
+              if (event.source === "register") {
+                return deferredInit.promise.then(() => {
+                  throw makeTokenLeakingApiError(initToken);
+                });
+              }
+              return deferredRefresh.promise.then(() => {
+                throw makeTokenLeakingApiError(refreshToken);
+              });
+            },
+          });
+          const sessionA = {
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken,
+          };
+
+          sdk.getToken.mockResolvedValue(initToken);
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "report_failed",
+            message: "Driver push token reporting failed",
+          });
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "reported",
+          });
+
+          failOnceFor = refreshToken;
+          sdk.getToken.mockResolvedValue(refreshToken);
+          const [listener] = Array.from(activeListeners);
+          listener(refreshToken);
+          await flush();
+          await flush();
+
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "reported",
+          });
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "already_reported",
+          });
+          await expect(coordinator.syncSession(null)).resolves.toEqual({
+            status: "signed_out",
+          });
+
+          deferredInit.resolve(undefined);
+          deferredRefresh.resolve(undefined);
+          await flush();
+          await waitMacrotask();
+
+          expect(unhandledRejections).toEqual([]);
+          expect(errors).toHaveLength(2);
+          expect(JSON.stringify(errors)).not.toContain(initToken);
+          expect(JSON.stringify(errors)).not.toContain(refreshToken);
+        }
+
+        // Subcase C: controls — no onError and sync-throwing onError
+        for (const mode of ["none", "sync-throw"] as const) {
+          const platform = configureTarget(target);
+          const sdk = createFakeSdk();
+          const initToken = `synth-r12-ctrl-${mode}`;
+          let failOnce = true;
+          const reportToken = vi.fn(
+            async (input: DriverPushTokenReportInput) => {
+              if (failOnce) {
+                failOnce = false;
+                throw makeTokenLeakingApiError(input.token);
+              }
+            },
+          );
+          const { coordinator } = createCoordinator({
+            platform,
+            sdk,
+            ...(mode === "sync-throw"
+              ? {
+                  onError: () => {
+                    throw makeTokenLeakingApiError(initToken);
+                  },
+                }
+              : {}),
+          });
+          const sessionA = {
+            driverId: "driver-a",
+            sessionEpoch: 1,
+            reportToken,
+          };
+
+          sdk.getToken.mockResolvedValue(initToken);
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "report_failed",
+            message: "Driver push token reporting failed",
+          });
+          await waitMacrotask();
+          expect(unhandledRejections).toEqual([]);
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "reported",
+          });
+          await expect(coordinator.syncSession(sessionA)).resolves.toEqual({
+            status: "already_reported",
+          });
+        }
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

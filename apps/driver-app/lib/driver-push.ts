@@ -49,6 +49,33 @@ function isSupportedPlatform(
   return platform === "ios" || platform === "android";
 }
 
+const noop = (): void => {};
+
+/** Attach a rejection handler synchronously when a void-typed callback returns a Promise/thenable,
+ * preventing raw errors (which may embed tokens) from escaping to global unhandledRejection
+ * without awaiting the callback or blocking sibling subscribers. */
+function swallowAsyncRejection(result: unknown): void {
+  if (
+    result === null ||
+    (typeof result !== "object" && typeof result !== "function")
+  ) {
+    return;
+  }
+  try {
+    const then = (result as { then?: unknown }).then;
+    if (typeof then === "function") {
+      (
+        then as (
+          onFulfilled: () => void,
+          onRejected: () => void,
+        ) => unknown
+      ).call(result, noop, noop);
+    }
+  } catch {
+    /* Isolate hostile thenables; never leak raw errors or abort delivery. */
+  }
+}
+
 function disabledRegistration(): DriverPushRegistration {
   return {
     status: "unavailable",
@@ -317,7 +344,7 @@ export function createDriverPushRegistration(
     notifyRefreshWaiters();
     if (!remove) return;
     try {
-      remove();
+      swallowAsyncRejection(remove());
     } catch {
       /* Best-effort native listener teardown; never leak raw errors or skip invalidation. */
     }
@@ -449,8 +476,9 @@ export function createDriverPushRegistration(
               if (entry.verifyPermissionBeforeFetch) {
                 if (!canDeliverToCoordinator) continue;
                 try {
-                  entry.listener(deliveredToken);
+                  const listenerResult: unknown = entry.listener(deliveredToken);
                   deliveredCoordinator = true;
+                  swallowAsyncRejection(listenerResult);
                 } catch {
                   coordinatorDeliveryFailed = true;
                   /* Isolate subscriber errors; never output raw errors. */
@@ -459,7 +487,7 @@ export function createDriverPushRegistration(
                 if (!canDeliverToStandalone) continue;
                 deliveredStandalone = true;
                 try {
-                  entry.listener(deliveredToken);
+                  swallowAsyncRejection(entry.listener(deliveredToken));
                 } catch {
                   /* Isolate subscriber errors; never output raw errors or abort other subscribers. */
                 }
@@ -1482,7 +1510,7 @@ export function createDriverPushSessionCoordinator(
     state.unsubscribe = null;
     if (off) {
       try {
-        off();
+        swallowAsyncRejection(off());
       } catch {
         /* Best-effort teardown; isolate raw errors so cleanup continues. */
       }
@@ -1617,7 +1645,9 @@ export function createDriverPushSessionCoordinator(
           error,
         );
         try {
-          onError?.(errorEvent);
+          if (onError) {
+            swallowAsyncRejection(onError(errorEvent));
+          }
         } catch {
           /* Observer failures must not alter reporting state or reject callers. */
         }
