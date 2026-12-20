@@ -1,3 +1,4 @@
+import { isUint8Array } from "node:util/types";
 import {
   check,
   controlledArtifact,
@@ -19,6 +20,7 @@ import {
   analyzeBidirectionalCall,
   buildTrackWav,
   describeTrackWav,
+  PCMU_TRACK_PROFILE,
   reconstructTrackPcm,
   unwrapSequenceNumbers,
 } from "./track-analysis.mjs";
@@ -32,29 +34,74 @@ const trackRefs = (source) =>
     trace: controlledArtifact,
   });
 
-function checkCapture(packets, callIdHash, channelIdHash) {
+// Preserve missing and malformed records for the meter's own validation.
+function snapshotFields(record, fields) {
+  if (record === null || typeof record !== "object") return record;
+  return Object.fromEntries(fields.map((key) => [key, record[key]]));
+}
+
+// Read collector-owned fields once. In particular, a view into a reusable
+// buffer cannot serve as the common input to WAV verification and the meter.
+function checkCapture(packets, callIdHash, channelIdHash, withInterrupt) {
   check(Array.isArray(packets), "packets", "missing_capture");
-  for (const packet of packets) {
+  const capture = [];
+  for (let i = 0; i < packets.length; i++) {
+    const packet = packets[i];
     check(
       packet?.callIdHash === callIdHash &&
         packet.channelIdHash === channelIdHash,
       "packets",
       "packet_correlation_mismatch",
     );
+    const { direction, source } = packet;
     check(
-      (packet.direction === "caller" && packet.source === callerSource) ||
-        (packet.direction === "callee" && packet.source === assistantSource),
+      (direction === "caller" && source === callerSource) ||
+        (direction === "callee" && source === assistantSource),
       "packets",
       "packet_source_mismatch",
     );
+    const { arrivalMs, payload } = packet;
     check(
-      packet.payload instanceof Uint8Array &&
-        Number.isFinite(packet.arrivalMs) &&
-        packet.arrivalMs >= 0,
+      isUint8Array(payload) && Number.isFinite(arrivalMs) && arrivalMs >= 0,
       "packets",
       "invalid_capture_sample",
     );
+    // Bound the copy by the native view length, even for a Buffer slice.
+    check(
+      Reflect.get(Uint8Array.prototype, "byteLength", payload) ===
+        PCMU_TRACK_PROFILE.samplesPerPacket,
+      "packets",
+      "invalid_payload_sample_count",
+    );
+    const frame = {
+      callIdHash,
+      channelIdHash,
+      direction,
+      source,
+      arrivalMs,
+      payload: new Uint8Array(payload),
+      payloadType: packet.payloadType,
+      ssrc: packet.ssrc,
+      sequenceNumber: packet.sequenceNumber,
+      timestamp: packet.timestamp,
+    };
+    if (withInterrupt) {
+      frame.attribution = snapshotFields(packet.attribution, [
+        "callIdHash",
+        "playbackIdHash",
+        "playbackGeneration",
+      ]);
+      if (direction === "caller") {
+        frame.speech = snapshotFields(packet.speech, [
+          "speechCandidate",
+          "likelyEcho",
+          "echoChecked",
+        ]);
+      }
+    }
+    capture.push(frame);
   }
+  return capture;
 }
 
 function checkCaptureWindow(packets, { inviteMs, answeredMs, endedMs }) {
@@ -274,7 +321,7 @@ export function buildTrackEvidence({
   sip,
   ari,
   rtp,
-  packets,
+  packets: rawPackets,
   media,
   interruptSelector,
 }) {
@@ -302,7 +349,12 @@ export function buildTrackEvidence({
   trackRefs(assistantSource)(media.assistant, "media.assistant");
   nat(media.callerCaptureStartedMs, "media.callerCaptureStartedMs");
   nat(media.assistantCaptureStartedMs, "media.assistantCaptureStartedMs");
-  checkCapture(packets, callIdHash, channelIdHash);
+  const packets = checkCapture(
+    rawPackets,
+    callIdHash,
+    channelIdHash,
+    interruptSelector != null,
+  );
   const { profile, tracks } = analyzeBidirectionalCall(packets);
   checkCaptureWindow(packets, sip);
   check(
