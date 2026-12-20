@@ -575,6 +575,7 @@ function extractToolsForCall(timeline, callIdHash) {
         startedSourceIndex: started?.startedSourceIndex,
         toolCallIdHash: event.toolCallIdHash,
         name: started?.name ?? null,
+        completedName: event.name,
         outcome: event.outcome ?? null,
         startedAtMs: started?.startedAtMs ?? null,
         completedAtMs: event.atMs,
@@ -791,7 +792,13 @@ function invalidToolIdentity(tools, sessionIdHash) {
           tool.startedWorkerSessionIdHash !== sessionIdHash) ||
         (tool.startedRequestIdHash !== undefined &&
           tool.completedRequestIdHash !== undefined &&
-          tool.startedRequestIdHash !== tool.completedRequestIdHash),
+          tool.startedRequestIdHash !== tool.completedRequestIdHash) ||
+        (tool.completedName !== undefined &&
+          tool.completedName !== tool.name) ||
+        (tool.preparedProposal !== undefined &&
+          tool.name !== "prepare_booking") ||
+        (tool.presentedProposal !== undefined &&
+          tool.name !== "present_confirmation"),
     )
   );
 }
@@ -2301,6 +2308,7 @@ export function verifyProposalLifecycle(input = {}) {
       const tool = {
         ...event,
         name: started?.name,
+        completedName: event.name,
         startedAtMs: started?.atMs,
         startedSourceIndex: started?.sourceIndex,
         startedWorkerSessionIdHash: started?.workerSessionIdHash,

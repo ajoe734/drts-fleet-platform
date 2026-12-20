@@ -594,3 +594,14 @@ Gemini 已唯讀核准 `9fa6e7892a7fe6aae805463982ff2c3b3b0771c0`（`gemini-2026
 | 格式／靜態檢查                                                                             | 本卡三檔及離線程式 `verification.mjs`／`verification.test.mjs`                                                                                                                                                             | merge 後 syntax、ESLint `--max-warnings=0`、Prettier、diff --check exit 0                                                                            | Node v22.23.2；`timeout 60s ./node_modules/.bin/eslint tests/e2e/voice-audio/scenario --max-warnings=0`、`timeout 30s ./node_modules/.bin/prettier --check tests/e2e/voice-audio/scenario/{verification.mjs,verification.test.mjs,README.md}`；`.local/voice-e2e-scenario-001-dev-3-merge-20261220/lint.log`                                                                         | push 後再核本次 trailer、遠端／PR head 與 SHA 一致                                              |
 
 原卡 `VOICE-E2E-SCENARIO-001` 仍依賴 `VOICE-E2E-CORPUS-001` 與 `VOICE-E2E-SIP-UA-SPIKE-001`，由授權 hosted 工作流驗真通話／外部 acceptance；本輪沒有在 VM 啟動服務、SIP UA、PBX、DB、browser 或 Docker。
+
+### #4124 `5da0b65b88abb1565f14994a7d90b41f6f47140b` 退修（Codex `codex-20261220T161959Z-84a45272`）
+
+沿用原卡 hosted COMPOSE 完整錄製與外部驗收；本卡僅驗 D1 已錄事件。前核准版 `9fa6e7892` 的 C04 更正時態、決定期間回覆、操作歸屬回歸由 reviewer 複核。此次兩項新觸發在同一工具完成記錄的歸屬上，先補正式 verifier 單元測試，Node v22.23.2 `timeout 35s node --test --test-name-pattern='Codex 5da0b65|C03 recorded effect requires' tests/e2e/voice-audio/scenario/verification.test.mjs`：舊版 **0/2、exit 1**（B01/C03 驗證斷言差異，非 fixture/reducer 失敗）；修後 **2/2、exit 0**。輸入僅模擬錄製事件，沒有 mock reducer/verifier。
+
+| Finding／驗收 | 原始碼依據與修改 | 舊版 → 新版，正反例 | 命令、證據與限制 |
+| --- | --- | --- | --- |
+| B01/C03 開始與完成名稱衝突 | `../evidence/validate.mjs:662–686` 要求同筆 toolCallIdHash 名稱相符；`extractToolsForCall` 保留明示完成名稱，`verifyProposalLifecycle` 不再以開始名稱遮蔽完成名稱；兩入口共用 `invalidToolIdentity` | B01 confirm/reject 的 t5 完成為 request_handoff 或 resolve_location，C03 t4/t5/t6/t7 完成為 request_handoff：舊版 expected_tools、直接及 aggregate 誤 pass → 全 fail；省略完成名稱或明示與開始相符仍 pass | 本機正式函式紅綠見上述 targeted 命令；完整回歸及靜態檢查見本節下文；工具名稱不由 verifier 改寫或注入 |
+| 結果投影錯掛 | `../evidence/validate.mjs:688–703` 限制 preparedProposal 僅屬 prepare_booking、presentedProposal 僅屬 present_confirmation；`invalidToolIdentity` 逐筆核已錄明示欄位，不要求 D1 一定投影 | B01 confirm/reject t5 respond_to_confirmation 附上述任一投影，舊五入口 pass → fail；同樣資料放正確 t3 prepare／t4 present，以及省略投影仍 pass。C03 正常工具鏈回歸 | 只核已錄結果，不宣稱真 API／DB／媒體；原卡 hosted 驗收保留 |
+
+本輪回歸／格式檢查結果與同 SHA 證據於本次 closeout 更新；CI/review/merge 及原卡 hosted 驗收不以 D1 代替。VM 不啟產品服務、SIP UA、PBX、DB、browser 或 Docker。
