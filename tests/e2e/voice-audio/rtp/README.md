@@ -129,16 +129,20 @@ const interruptSelector = {
 
 ### 合併擷取與通話時間
 
-雙向封包共用一個擷取起點，`arrivalMs` 是自該起點經過的非負有限毫秒數，可含小數。SIP 事件採 case 時鐘的整數毫秒，依 [observedShape](../evidence/format.mjs) 和 [validateTransport](../evidence/validate.mjs) 要求 `inviteMs <= answeredMs < endedMs`。順序不符時，`buildTrackEvidence` 拋出 `invalid_sip_lifecycle`。
+雙向封包共用一個擷取起點，`arrivalMs` 是自該起點經過的非負有限毫秒數，可含小數。SIP 與 ARI 採 case 時鐘的整數毫秒。[analyzeBidirectionalCall](./track-analysis.mjs) 確認到達順序與雙向音訊後，一般與插話擷取都由 [checkCaptureWindow](./track-evidence.mjs) 在投影兩軌前，依 [observedShape](../evidence/format.mjs) 已檢查的快照核對一次生命週期。
 
-[analyzeBidirectionalCall](./track-analysis.mjs) 確認合併陣列到達順序與雙向音訊後，[checkCaptureWindow](./track-evidence.mjs) 在兩次 `projectTrack` 前核對一般與插話擷取。每個事件都有擷取時間 `packet.arrivalMs` 與 case 時間下界 `caseMs`。
+- SIP 須滿足 `inviteMs <= answeredMs < endedMs`，違反時先拋出 `sip: invalid_sip_lifecycle`。
+- channel 最早在 INVITE 時開始，最早在 SIP 掛斷時結束。入橋與 ExternalMedia 啟動各自須在 `[channelStartedMs, sip.endedMs)` 內，可同時發生，先後不限。違反時拋出 `ari: invalid_ari_lifecycle`。
+- 完整 bundle 的 [validateTransport](../evidence/validate.mjs) 另核對 worker 就緒時間與整次執行的時間上限。該處將 ARI 與 worker 的時序錯誤歸為 `invalid_ari_worker_lifecycle`。
 
-| 實收事件                   | case 時間下界                                                                  |
-| -------------------------- | ------------------------------------------------------------------------------ |
-| 合併首包                   | 依 [SIP 與入橋順序](../scenario/timeline.mjs)，取 INVITE、接聽和入橋的最晚時間 |
-| caller 首包                | `callerCaptureStartedMs`                                                       |
-| assistant 首包，含前導靜音 | `assistantCaptureStartedMs`                                                    |
-| assistant 首個可聽幀       | `sip.answeredMs + firstAssistantAudioMs`                                       |
+通過後，每個實收事件都有擷取時間 `packet.arrivalMs` 與 case 時間下界 `caseMs`。
+
+| 實收事件                   | case 時間下界                                                         |
+| -------------------------- | --------------------------------------------------------------------- |
+| 合併首包                   | 依 [SIP 與入橋順序](../scenario/timeline.mjs)，取接聽和入橋的較晚時間 |
+| caller 首包                | `callerCaptureStartedMs`                                              |
+| assistant 首包，含前導靜音 | `assistantCaptureStartedMs`                                           |
+| assistant 首個可聽幀       | `sip.answeredMs + firstAssistantAudioMs`                              |
 
 依[分軌時間契約](../evidence/README.md#rtp-capture-and-segment-timestamps)，兩軌起點是 WAV 樣本零點。擷取首包與最早序號可能不同，不能用 WAV 幀偏移推算封包到達差。缺包只在 WAV 補零。`firstArrivals` 依展開序號保留首次到達，包含重排的較小序號。首音使用量測器相同的 PCMU 解碼與 `describeTrackWav` 判定，跳過前導靜音與重送。
 
@@ -659,3 +663,60 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 ```
 
 候選完整 SHA 與 PR 見本卡 handoff。待 Codex2 同版獨審、完整 CI 及 dev 合併。原卡 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前以同通雙向實收封包接回 `buildTrackEvidence`。本輪只驗離線合成封包，未啟動服務。實際時鐘對齊、UA、Asterisk、hosted 與外部驗收仍由原卡處理。
+
+## VOICE-E2E-RTP-001-DEV-18 分軌與 bundle 的生命週期對照
+
+基準 `origin/dev` 為 `80f3b0794c3f794e2dee5c0f1650676cb9d50629`，含 #4212。新增[邊界測試](./ari-lifecycle-validation.test.mjs) 版本 `f4301f3bbd25e68a488137c17b47878682a72e42`，實作版本 `8d80a602a21fff4215071efc699e13b10ac1513c`。固定 SIP 掛斷 900 ms，channel 開始 5 ms、入橋 12 ms、ExternalMedia 啟動 11 ms、channel 結束 910 ms，每次只改表中欄位。
+
+| 驗收與觸發情境                                                                     | 基準投影       | 修正後與正式 bundle 對照                                                                                                                                                               |
+| ---------------------------------------------------------------------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1、4 channel 結束 899 或 ExternalMedia 啟動 900                                    | 仍輸出媒體     | 兩者均拒絕。入橋 900 也先報 ARI 時序錯誤，基準誤報擷取跨度超界。                                                                                                                       |
+| 2、4 INVITE 6 或 10，或 channel 開始 14、12、13（13 時將 ExternalMedia 也設為 13） | 五例均輸出媒體 | 兩者均拒絕，涵蓋 channel 只晚於其中一個事件的情況。                                                                                                                                    |
+| 3、4 channel 結束 900、ExternalMedia 啟動 899、五個起始事件同在 10                 | 三例均通過     | 每例均為一次 media-only pass。回繞、重排、重送及缺包的完整媒體 SHA-256 維持 `6088e27c89a0303acd602fed49db6ea8b37fc5775cc066cc3d4f57f3b7771bf2`。                                       |
+| 3 插話                                                                             | 預設截止 20 ms | [插話測資](./interrupt-evidence-binding.test.mjs) 另測 7 個反例與 3 個正例，合法截止仍為 20 ms，媒體 SHA-256 維持 `cf77169b44ae682183b76451118e40216f44cfcf9c4daa92610a2a1d718b6c08`。 |
+
+在儲存庫根目錄以 Node.js v22.23.2 執行。下列對照沿用 [fixture 與 deterministicBundle](./track-evidence.test.mjs)。先用合法時間取得媒體，兩個入口再共用同一份 SIP／ARI 物件。更新合成 case 與 review 的摘要，使 `validateBundle` 可獨立走到 `validateTransport`。11 組對照和原檔 55 項測試均通過，退出 0。
+
+```bash
+d=tests/e2e/voice-audio/rtp
+(
+  cd "$d" || exit 1
+  cat track-evidence.test.mjs - <<'JS' | timeout 30s node --input-type=module -
+for (const [ari, inviteMs = 0, valid = false] of [
+  [{ channelEndedMs: 899 }], [{ externalMediaStartedMs: 900 }],
+  [{ channelStartedMs: 14 }], [{ channelStartedMs: 12 }],
+  [{ channelStartedMs: 13, externalMediaStartedMs: 13 }],
+  [{}, 6], [{}, 10], [{ bridgeJoinedMs: 900 }],
+  [{ channelEndedMs: 900 }, 0, true], [{ externalMediaStartedMs: 899 }, 0, true],
+  [{ channelStartedMs: 10, bridgeJoinedMs: 10, externalMediaStartedMs: 10 }, 10, true],
+]) {
+  const sample = fixture();
+  const { input } = sample;
+  const { bundle, pins } = deterministicBundle(sample);
+  Object.assign(input.ari, ari);
+  input.sip.inviteMs = inviteMs;
+  const row = bundle.run.cases[0];
+  row.caseSha256 = row.review.reviewedCaseSha256 = manifestSha256(bundle.cases[0]);
+  const validate = () => validateBundle(bundle, pins);
+  const project = () => buildTrackEvidence(input);
+  if (valid) {
+    assert.equal(validate().mediaOnlyPasses, 1);
+    assert.deepEqual(project(), bundle.cases[0].execution.observed.media);
+  } else {
+    assert.throws(validate, { code: "invalid_ari_worker_lifecycle" });
+    assert.throws(project, { path: "ari", code: "invalid_ari_lifecycle" });
+  }
+}
+JS
+)
+timeout 30s node --test --test-reporter=spec "$d"/ari-lifecycle-validation.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 60s node --test --test-reporter=spec "$d"/../faults/{fault-media-evidence,fault-conversation-media}.test.mjs
+```
+
+新增測試從 5 通過、8 失敗（退出 1）到 13 通過（退出 0）。RTP 全套含新增案例，366 通過、3 失敗（退出 1）。Vitest 6/6、FAULT 呼叫端 60/60 均退出 0。各次略過及取消皆為 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-18/` 保留 `baseline.log`、`fixed.log`、`bundle-check.log`、`interrupt-probe.log`、`red.log`、`focused.log`、`rtp.log`、`vitest.log` 與 `faults.log`。
+
+驗收 3 尚有三個既有正例的 ARI 時間矛盾。[SIP 相等案例](./capture-window-validation.test.mjs) 將 INVITE 移至 10 ms，channel 仍在 5 ms 開始。[插話 playout 與 deadline 案例](./interrupt-evidence-binding.test.mjs) 將掛斷延至 921 ms，channel 仍在 910 ms 結束。兩檔需補寫入範圍，分別將正例的 channel 起點及終點對齊 10 和 921 ms，保留原先的邊界斷言再重跑。
+
+驗收 5 待回歸通過後交 Codex2 同 SHA 獨審、完整 CI 與 dev 合併。原卡 `VOICE-E2E-RTP-001` 於產生 `execution.observed.media` 前以同通雙向實收封包、SIP／ARI 觀測及計數接回 `buildTrackEvidence`。以上皆為離線合成測試，實際 UA、PBX、hosted 與外部驗收由原卡處理。
