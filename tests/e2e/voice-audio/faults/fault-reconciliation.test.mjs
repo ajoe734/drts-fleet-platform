@@ -200,6 +200,8 @@ for (const path of ["on time", "sweep", "settlement", "before claim reply"]) {
     }
     assert.equal(contender.status, "unknown");
     assert.equal(contender.cleanup, path === "on time" ? "pending" : "timeout");
+    sweepFaultLedger(ledger, 85);
+    assert.equal(contender.cleanup, "timeout");
     assert.equal(attempts, 1);
     assert.deepEqual(h.store.read(winner.key), original);
     assert.equal(h.calls.length, 1);

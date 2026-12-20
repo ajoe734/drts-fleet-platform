@@ -529,7 +529,6 @@ export function executeFault(
   if (existing) {
     const previous = attempts.get(existing);
     const attempt = attempts.get(record);
-    markTimedOutIfPending(existing, nowMs);
     attempt.superseded = previous.superseded;
     if (existing.cleanup === "pending") attempt.superseded.add(existing);
     attempt.claimId = previous.claimId;
