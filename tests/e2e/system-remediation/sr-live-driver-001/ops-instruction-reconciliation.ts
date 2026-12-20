@@ -308,7 +308,9 @@ function contradictsAction(
 ): boolean {
   // A different instruction may name this resource but offer other actions.
   // Check its actions only when reconciling the instruction itself.
-  if (!instruction && aliases(obj, "instructionId").length) return false;
+  if (!instruction && "kind" in obj && aliases(obj, "instructionId").length) {
+    return false;
+  }
   return aliases(obj, "availableActions").some((actions) => {
     if (!Array.isArray(actions) || (instruction && actions.length !== 1)) {
       return true;
@@ -380,12 +382,18 @@ const offlineBindingStates = new Set<unknown>([
   "degraded",
 ] satisfies PlatformBindingState[]);
 
+interface ResponseContext {
+  sameCapture: boolean;
+  relatedWrite: boolean;
+  queried: bigint | null | undefined;
+}
+
 function checkPresenceResponse(
   { obj, container, presenceSummary }: OpsResponseLayer,
   instruction: Instruction,
   timeline: OpsTimeline,
-  relatedWrite: boolean,
-  queried: bigint | null | undefined,
+  parseUtc: ParseUtc,
+  { relatedWrite, queried }: ResponseContext,
 ): string | null {
   const platformCodes = aliases(obj, "platformCode");
   const drivers = aliases(obj, "driverId");
@@ -438,6 +446,22 @@ function checkPresenceResponse(
     aliases(obj, "canReceiveOrders").some((flag) => flag !== false)
   ) {
     return "OPS_RESOURCE_MISMATCH";
+  }
+
+  // setOffline persists lastOfflineAt before the controller issues the
+  // receipt. Independent reads can describe a different offline interval.
+  if (!relatedWrite) return null;
+  for (const raw of aliases(obj, "lastOfflineAt")) {
+    const offlineAt = parseUtc(raw);
+    if (
+      offlineAt === null ||
+      offlineAt < timeline.submitted ||
+      offlineAt > timeline.created ||
+      (timeline.offlineAt !== undefined && timeline.offlineAt !== offlineAt)
+    ) {
+      return "INVALID_OPS_READBACK_TIMELINE";
+    }
+    timeline.offlineAt = offlineAt;
   }
   return null;
 }
@@ -530,15 +554,7 @@ function checkProofResponse(
   instruction: Instruction,
   timeline: OpsTimeline,
   parseUtc: ParseUtc,
-  {
-    sameCapture,
-    relatedWrite,
-    queried,
-  }: {
-    sameCapture: boolean;
-    relatedWrite: boolean;
-    queried: bigint | null | undefined;
-  },
+  { sameCapture, relatedWrite, queried }: ResponseContext,
 ): string | null {
   const { obj, meta } = layer;
   const taskIds = aliases(obj, "taskId");
@@ -781,40 +797,16 @@ function checkRetainedResponse(
     );
     if (issue) return issue;
   }
-  if (instruction.kind === "proof_required") {
-    const issue = checkProofResponse(layer, instruction, timeline, parseUtc, {
-      sameCapture,
-      relatedWrite,
-      queried,
-    });
-    if (issue) return issue;
-  }
-  if (instruction.kind === "go_offline_required") {
-    const issue = checkPresenceResponse(
-      layer,
-      instruction,
-      timeline,
-      relatedWrite,
-      queried,
-    );
-    if (issue) return issue;
-    // setOffline persists lastOfflineAt before the controller issues the
-    // receipt. Independent reads can describe a different offline interval.
-    if (relatedWrite) {
-      for (const raw of aliases(obj, "lastOfflineAt")) {
-        const offlineAt = parseUtc(raw);
-        if (
-          offlineAt === null ||
-          offlineAt < timeline.submitted ||
-          offlineAt > created ||
-          (timeline.offlineAt !== undefined && timeline.offlineAt !== offlineAt)
-        ) {
-          return "INVALID_OPS_READBACK_TIMELINE";
-        }
-        timeline.offlineAt = offlineAt;
-      }
-    }
-  }
+  const checkResource =
+    instruction.kind === "proof_required"
+      ? checkProofResponse
+      : checkPresenceResponse;
+  const issue = checkResource(layer, instruction, timeline, parseUtc, {
+    sameCapture,
+    relatedWrite,
+    queried,
+  });
+  if (issue) return issue;
   if (!relatedWrite) return null;
   // Both mutation handlers await the audited write before generating the
   // response, and both screens await the response before showing the banner.

@@ -6316,6 +6316,8 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           function expectAllowed(result: ReturnType<typeof historyCase>) {
             expect(result.errors).toEqual([]);
             expect(result.passed).toBe(true);
+            expect(result.liveAcceptanceEligible).toBe(true);
+            expect(result.gates.background_offline_sos_evidence).toBe("pass");
             expect(result.canAutoRecordAcceptance).toBe(false);
           }
 
