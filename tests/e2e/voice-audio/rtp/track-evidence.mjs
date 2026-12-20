@@ -5,6 +5,7 @@ import {
   digestBytes,
   EvidenceError,
   hash,
+  list,
   manifestBytes,
   nat,
   observedShape,
@@ -38,6 +39,75 @@ const trackRefs = (source) =>
 function snapshotFields(record, fields) {
   if (record === null || typeof record !== "object") return record;
   return Object.fromEntries(fields.map((key) => [key, record[key]]));
+}
+
+// Keep the original shape checks meaningful: don't turn class instances into
+// plain records, drop unknown fields, or coerce invalid numbers through JSON.
+function snapshotRecord(record, path, references = []) {
+  check(record !== null && typeof record === "object", path, "expected_object");
+  const prototype = Object.getPrototypeOf(record);
+  check(
+    prototype === Object.prototype || prototype === null,
+    path,
+    "expected_object",
+  );
+  const copy = snapshotFields(record, Object.getOwnPropertyNames(record));
+  for (const key of references) {
+    if (Object.hasOwn(copy, key)) {
+      copy[key] = snapshotRecord(copy[key], `${path}.${key}`);
+    }
+  }
+  return copy;
+}
+
+function snapshotList(values, path, references) {
+  const entries = [];
+  list((value, itemPath) => {
+    entries.push(
+      references ? snapshotRecord(value, itemPath, references) : value,
+    );
+  })(values, path);
+  return entries;
+}
+
+function snapshotMedia(raw) {
+  // Include inherited claims as well as the collector's own manifest fields.
+  const claimed = "bargeInCutoffMs" in raw;
+  const media = snapshotRecord(raw, "media");
+  if (claimed && !Object.hasOwn(media, "bargeInCutoffMs")) {
+    media.bargeInCutoffMs = raw.bargeInCutoffMs;
+  }
+  for (const role of ["caller", "assistant"]) {
+    media[role] = snapshotRecord(media[role], `media.${role}`, [
+      "wav",
+      "trace",
+    ]);
+  }
+  media.inputs = snapshotList(media.inputs, "media.inputs", [
+    "wav",
+    "transcoded",
+    "provenance",
+    "consent",
+  ]);
+  media.turnLatenciesMs = snapshotList(
+    media.turnLatenciesMs,
+    "media.turnLatenciesMs",
+  );
+  if (Object.hasOwn(media, "confirmationReadbacks")) {
+    media.confirmationReadbacks = snapshotList(
+      media.confirmationReadbacks,
+      "media.confirmationReadbacks",
+      ["trace"],
+    );
+  }
+  if (Object.hasOwn(media, "assistantOutput")) {
+    media.assistantOutput = snapshotRecord(
+      media.assistantOutput,
+      "media.assistantOutput",
+      ["trace"],
+    );
+  }
+  return media;
 }
 
 // Read collector-owned fields once. In particular, a view into a reusable
@@ -329,25 +399,36 @@ export function buildTrackEvidence({
   runKey,
   runNamespaceHash,
   correlation,
-  sip,
-  ari,
-  rtp,
+  sip: rawSip,
+  ari: rawAri,
+  rtp: rawRtp,
   packets: rawPackets,
-  media,
+  media: rawMedia,
   interruptSelector,
 }) {
   const id = createCorrelationHasher(runKey);
   hash(runNamespaceHash, "runNamespaceHash");
-  hash(correlation?.callIdHash, "correlation.callIdHash");
-  hash(correlation?.channelIdHash, "correlation.channelIdHash");
-  const { callIdHash, channelIdHash } = correlation;
+  const { callIdHash, channelIdHash } = correlation ?? {};
+  hash(callIdHash, "correlation.callIdHash");
+  hash(channelIdHash, "correlation.channelIdHash");
+  const sip = snapshotRecord(rawSip, "sip", ["trace"]);
+  const ari = snapshotRecord(rawAri, "ari", ["timeline"]);
   observedShape({ sip, ari }, "observed");
+  const rtp = snapshotFields(rawRtp, [
+    "runNamespaceHash",
+    "callIdHash",
+    "channelIdHash",
+    "externalMediaIdHash",
+    "trace",
+    "uaToPbx",
+    "pbxToUa",
+  ]);
   check(
     rtp?.runNamespaceHash === runNamespaceHash &&
       rtp.callIdHash === callIdHash &&
       sip.callIdHash === callIdHash &&
       ari.callIdHash === callIdHash &&
-      media?.callIdHash === callIdHash &&
+      rawMedia != null &&
       ari.channelIdHash === channelIdHash &&
       rtp.channelIdHash === channelIdHash &&
       rtp.externalMediaIdHash === ari.externalMediaIdHash &&
@@ -355,7 +436,10 @@ export function buildTrackEvidence({
     "rtp",
     "capture_correlation_mismatch",
   );
+  rtp.trace = snapshotRecord(rtp.trace, "rtp.trace");
   controlledArtifact(rtp.trace, "rtp.trace");
+  const media = snapshotMedia(rawMedia);
+  check(media.callIdHash === callIdHash, "rtp", "capture_correlation_mismatch");
   trackRefs(callerSource)(media.caller, "media.caller");
   trackRefs(assistantSource)(media.assistant, "media.assistant");
   nat(media.callerCaptureStartedMs, "media.callerCaptureStartedMs");
@@ -377,10 +461,6 @@ export function buildTrackEvidence({
   const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
   const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
   const result = { ...media, caller, assistant };
-  // A collector can also expose its claim through a non-enumerable getter.
-  if (!Object.hasOwn(result, "bargeInCutoffMs") && "bargeInCutoffMs" in media) {
-    result.bargeInCutoffMs = media.bargeInCutoffMs;
-  }
   bindInterruptCutoff(result, { packets, sip, ari }, interruptSelector);
   observedShape({ media: result }, "observed");
   const { callerCaptureStartedMs, assistantCaptureStartedMs, assistantOutput } =
