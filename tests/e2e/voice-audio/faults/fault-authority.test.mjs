@@ -6,6 +6,7 @@ import {
   createFaultExecutionLedger,
   executeFault,
 } from "./fault-execution.mjs";
+import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 
 const source = {
   callIdHash: "1".repeat(64),
@@ -207,7 +208,7 @@ test("C07 a rejected ID cannot be rehabilitated by a success or duplicate dispat
     [{ ...rejection, toolCallIdHash: "9".repeat(64) }, event],
     20,
   );
-  const ledger = createFaultExecutionLedger();
+  const ledger = createFaultExecutionLedger(createOfflineFaultStore());
   let calls = 0;
   const send = () =>
     executeFault(ledger, "run", trigger, { hangup: () => calls++ }, () => 20);
