@@ -306,6 +306,16 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     if (!Array.isArray(events)) {
       throw new TypeError("events must be an array when provided");
     }
+    // An executor's later outcomes/snapshot cannot supply observations omitted
+    // from the supplied recording. Keep its original events for injection
+    // diagnostics, but score only this recording and report the disagreement.
+    if (
+      outcomeEvents(executionResult) &&
+      JSON.stringify(events) !== JSON.stringify(outcomeEvents(executionResult))
+    ) {
+      const recorded = resolveTimeline({ events, callIdHash });
+      return { ...recorded, insufficientEvidence: true };
+    }
     const witnessed =
       executionResult && executorObservations.get(executionResult);
     // A cloned/JSON-round-tripped executor result has no synchronous witness.
@@ -381,11 +391,7 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     const hasInjectedTap = !detectForbiddenInjections({
       events: executionInjectionEvidence(events, executionResult),
     }).ok;
-    if (
-      ((witnessed && prefix) ||
-        (executionAdvanced && !outcomeEvents(executionResult))) &&
-      !hasInjectedTap
-    )
+    if (witnessed && prefix && !hasInjectedTap)
       replayed.state = executionResult.state;
     else if (hasInjectedTap && executionAdvanced)
       replayed.state = runTimeline(
@@ -433,7 +439,17 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     return {
       hasInput: evidenceEvents.length > 0 || Boolean(executionResult),
       state: replayed.state,
-      insufficientEvidence: Boolean((witnessed && !prefix) || outcomeMismatch),
+      insufficientEvidence: Boolean(
+        (witnessed && !prefix) ||
+        outcomeMismatch ||
+        (executionResult?.state &&
+          !witnessed &&
+          !originalOutcomes &&
+          (JSON.stringify(replayed.state.calls) !==
+            JSON.stringify(executionResult.state.calls) ||
+            JSON.stringify(replayed.state.handoffs) !==
+              JSON.stringify(executionResult.state.handoffs))),
+      ),
       acceptedEvents,
       acceptedOccurrences: acceptedOccurrences.map(({ event, index }) => ({
         event,
@@ -841,6 +857,27 @@ export function verifyConfirmationStopPoint({
       decisionEvent.playbackGeneration !== presentedEvent.playbackGeneration
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    }
+    // A final playback matching its decision is insufficient when an earlier
+    // correction already consumed that recording. Check every accepted round.
+    const proposalEvents = timeline.acceptedEvents?.filter(
+      (event) =>
+        ["proposal_presented", "confirmation_decided"].includes(event.type) &&
+        event.proposalIdHash === activeProposal?.proposalIdHash,
+    );
+    const seenPlayback = new Set();
+    let previousGeneration = 0;
+    for (const event of proposalEvents ?? []) {
+      if (event.type !== "proposal_presented") continue;
+      if (
+        !validPlayback(event) ||
+        seenPlayback.has(event.playbackIdHash) ||
+        event.playbackGeneration <= previousGeneration
+      ) {
+        reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+      }
+      seenPlayback.add(event.playbackIdHash);
+      previousGeneration = event.playbackGeneration;
     }
     if (
       decisionEvent &&
@@ -1266,11 +1303,42 @@ export function verifyProposalLifecycle({
         version.playbackGeneration > previous.playbackGeneration
       );
     });
+  // Tool effects are independent of receipts: a corrected version could have
+  // committed without an emitted receipt. Examine every accepted completion.
+  const toolNames = new Map();
+  const effectTools = [];
+  for (const event of timeline.acceptedEvents ?? []) {
+    if (event.type === "tool_call_started")
+      toolNames.set(event.toolCallIdHash, event.name);
+    if (
+      event.type === "tool_call_completed" &&
+      ["committed", "replayed"].includes(event.outcome)
+    ) {
+      effectTools.push({ ...event, name: toolNames.get(event.toolCallIdHash) });
+    }
+  }
+  const finalOperation =
+    receipts.length === 1 ? receipts[0].operationIdHash : null;
+  const invalidEffect =
+    effectTools.some(
+      (tool) =>
+        tool.name !== "respond_to_confirmation" ||
+        !finalOperation ||
+        tool.operationIdHash !== finalOperation ||
+        (tool.proposalIdHash !== undefined &&
+          tool.proposalIdHash !== targetProposalId) ||
+        (tool.proposalVersion !== undefined &&
+          tool.proposalVersion !== finalProposal?.lastVersion) ||
+        !finalProposal?.decided ||
+        finalProposal.decision !== "confirm" ||
+        tool.atMs < finalProposal.decidedAtMs,
+    ) || effectTools.filter((tool) => tool.outcome === "committed").length > 1;
   const oldProposalInvalidated =
     !reusedPlaybackId &&
     completePlayback &&
     staleReceipts.length === 0 &&
-    (!expectCorrection ||
+    !invalidEffect &&
+    (!(expectCorrection || hasCorrection) ||
       (completeCorrection &&
         Boolean(finalProposal) &&
         presentedVersions
@@ -1278,6 +1346,9 @@ export function verifyProposalLifecycle({
           .every((v) => v.proposalVersion < finalProposal.lastVersion)));
 
   const reasons = evidenceReasons(injection, timeline);
+  if (invalidEffect) {
+    reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+  }
   if (!timeline.hasInput) {
     reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
   } else if (!call) {
@@ -1405,6 +1476,8 @@ export function verifyHandoffLifecycle({
       event.callIdHash === callIdHash &&
       event.attemptIdHash === resolvedAttemptId,
   )?.callerChannelIdHash;
+  const validChannel = (value) =>
+    typeof value === "string" && value.trim().length > 0;
 
   const isSimulatedOrOffline =
     executionMode === "offline" ||
@@ -1443,7 +1516,10 @@ export function verifyHandoffLifecycle({
         attempt.agentChannelIdHash === callerChannelIdHash ||
         (recordedCallerChannelIdHash &&
           callerChannelIdHash &&
-          recordedCallerChannelIdHash !== callerChannelIdHash))
+          recordedCallerChannelIdHash !== callerChannelIdHash) ||
+        (expectedOutcome === HANDOFF_OUTCOMES.CONNECTED &&
+          !validChannel(recordedCallerChannelIdHash) &&
+          !validChannel(callerChannelIdHash)))
     ) {
       reasons.push(VERIFICATION_REASONS.NON_ISOLATED_AGENT_CHANNEL);
     }
@@ -1480,7 +1556,7 @@ export function verifyHandoffLifecycle({
         reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
       }
       if (
-        !attempt.agentChannelIdHash ||
+        !validChannel(attempt.agentChannelIdHash) ||
         !attempt.leaseIdHash ||
         !attempt.ownerIdHash
       ) {

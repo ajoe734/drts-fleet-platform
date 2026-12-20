@@ -4,6 +4,7 @@ import { fixtureFor } from "../evidence/format.mjs";
 import { executeCase } from "./execution.mjs";
 import {
   REJECTIONS,
+  applyEvent,
   compileCase,
   createMonotonicClock,
   indexPlaybackAssets,
@@ -1821,7 +1822,11 @@ test("F6: ACK delivered after guard deadline cannot be resurrected by old source
     });
     d.ready();
     d.audio(6, "utt_h08_01");
-    d.event("handoff_requested", 10, { ...baseLease, deadlineMs: 100 });
+    d.event("handoff_requested", 10, {
+      ...baseLease,
+      deadlineMs: 100,
+      callerChannelIdHash: "caller-chan-1",
+    });
     d.event("handoff_connected", 40, {
       ...baseLease,
       agentChannelIdHash: "isolated-agent-chan-1",
@@ -2038,7 +2043,11 @@ test("F6 extension: delivery at timeout and callbacks after end never become acc
     });
     d.ready();
     d.audio(6, "utt_h08_01");
-    d.event("handoff_requested", 10, { ...baseLease, deadlineMs: 200 });
+    d.event("handoff_requested", 10, {
+      ...baseLease,
+      deadlineMs: 200,
+      callerChannelIdHash: "caller-chan-1",
+    });
     d.event("handoff_connected", 40, {
       ...baseLease,
       agentChannelIdHash: "isolated-agent-chan-1",
@@ -3752,6 +3761,366 @@ test("recorded caller channel cannot be hidden by omitted or contradictory hint"
       attemptIdHash: "attempt-1",
       expectedOutcome: "connected",
       strictNoRejections: true,
+    }).passed,
+    true,
+  );
+});
+
+test("C03 corrected proposal cannot hide committed or replayed old-version tool effects", () => {
+  const callIdHash = "c03-effect";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  const opts = {
+    callIdHash,
+    proposalIdHash: "p",
+    expectCorrection: true,
+    expectedFinalDecision: "confirm",
+  };
+  const first = [
+    ...readyEvents(callIdHash),
+    ...toolPair(callIdHash, "t1", "resolve_location", 6, 6),
+    ...toolPair(callIdHash, "t2", "prepare_booking", 7, 7),
+    ...toolPair(callIdHash, "t3", "present_confirmation", 8, 9),
+    { type: "proposal_presented", callIdHash, atMs: 10, ...v1, expiresMs: 100 },
+    {
+      type: "confirmation_decided",
+      callIdHash,
+      atMs: 20,
+      ...v1,
+      decision: "correct",
+    },
+  ];
+  const second = [
+    ...toolPair(callIdHash, "t5", "prepare_booking", 23, 24),
+    ...toolPair(callIdHash, "t6", "present_confirmation", 25, 26),
+    { type: "proposal_presented", callIdHash, atMs: 30, ...v2, expiresMs: 100 },
+    {
+      type: "confirmation_decided",
+      callIdHash,
+      atMs: 40,
+      ...v2,
+      decision: "confirm",
+    },
+    ...toolPair(
+      callIdHash,
+      "t7",
+      "respond_to_confirmation",
+      40,
+      41,
+      "committed",
+      { operationIdHash: "op", proposalIdHash: "p", proposalVersion: 2 },
+    ),
+    {
+      type: "receipt_committed",
+      callIdHash,
+      atMs: 41,
+      proposalIdHash: "p",
+      proposalVersion: 2,
+      operationIdHash: "op",
+      receiptIdHash: "rc",
+    },
+    { type: "sip_bye", callIdHash, atMs: 42 },
+    { type: "teardown_complete", callIdHash, atMs: 43 },
+  ];
+  const check = (events) => ({
+    lifecycle: verifyProposalLifecycle({ ...opts, events }),
+    aggregate: verifyScenarioRun({
+      caseId: "VA-C03",
+      callIdHash,
+      events,
+      proposal: opts,
+      requireCleanTeardown: true,
+    }),
+  });
+  const valid = check([
+    ...first,
+    ...toolPair(
+      callIdHash,
+      "t4",
+      "respond_to_confirmation",
+      21,
+      22,
+      "succeeded",
+    ),
+    ...second,
+  ]);
+  assert.equal(valid.lifecycle.passed, true);
+  assert.equal(valid.aggregate.passed, true);
+  for (const outcome of ["committed", "replayed"]) {
+    const events = [
+      ...first,
+      ...toolPair(
+        callIdHash,
+        "t4",
+        "respond_to_confirmation",
+        21,
+        22,
+        outcome,
+        { operationIdHash: "old-op", proposalIdHash: "p", proposalVersion: 1 },
+      ),
+      ...second,
+    ];
+    const result = check(events);
+    assert.equal(result.lifecycle.passed, false, outcome);
+    assert.equal(result.aggregate.passed, false, outcome);
+  }
+  const replay = [
+    ...first,
+    ...toolPair(
+      callIdHash,
+      "t4",
+      "respond_to_confirmation",
+      21,
+      22,
+      "succeeded",
+    ),
+    ...second,
+  ];
+  replay.splice(
+    replay.findIndex((e) => e.type === "sip_bye"),
+    0,
+    ...toolPair(
+      callIdHash,
+      "t8",
+      "respond_to_confirmation",
+      41,
+      41,
+      "replayed",
+      { operationIdHash: "op", proposalIdHash: "p", proposalVersion: 2 },
+    ),
+  );
+  assert.equal(check(replay).lifecycle.passed, true);
+});
+
+test("C04 correction requires a fresh playback for either decision", () => {
+  const confirm = {
+    callIdHash: "c04-confirm",
+    events: buildB01ConfirmEvents("c04-confirm"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+  };
+  const reject = {
+    callIdHash: "c04-reject",
+    events: buildB01RejectEvents("c04-reject"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 },
+  };
+  const check = (c, r) =>
+    verifyC04StopPoints({ confirmCall: c, rejectCall: r });
+  assert.equal(check(confirm, reject).passed, true);
+  function corrected(original, fresh) {
+    const p = original.events.find((e) => e.type === "proposal_presented");
+    const d = original.events.find((e) => e.type === "confirmation_decided");
+    const events = original.events.map((e) =>
+      e.proposalVersion === 1
+        ? {
+            ...e,
+            proposalVersion: 2,
+            ...(fresh &&
+            ["proposal_presented", "confirmation_decided"].includes(e.type)
+              ? { playbackIdHash: "pb-fresh", playbackGeneration: 2 }
+              : {}),
+          }
+        : e,
+    );
+    events.splice(
+      events.findIndex((e) => e.type === "proposal_presented"),
+      0,
+      { ...p, atMs: 56 },
+      { ...d, atMs: 57, decision: "correct" },
+    );
+    return { ...original, events };
+  }
+  for (const mode of ["confirm", "reject"]) {
+    const bad = corrected(mode === "confirm" ? confirm : reject, false);
+    assert.equal(
+      check(
+        mode === "confirm" ? bad : confirm,
+        mode === "reject" ? bad : reject,
+      ).passed,
+      false,
+      mode,
+    );
+    const good = corrected(mode === "confirm" ? confirm : reject, true);
+    assert.equal(
+      check(
+        mode === "confirm" ? good : confirm,
+        mode === "reject" ? good : reject,
+      ).passed,
+      true,
+      mode,
+    );
+  }
+});
+
+test("C03 recorded correction requires generation advance even without option", () => {
+  const callIdHash = "c03-generation";
+  const events = [
+    ...readyEvents(callIdHash),
+    {
+      type: "proposal_presented",
+      callIdHash,
+      atMs: 10,
+      proposalIdHash: "p",
+      proposalVersion: 1,
+      playbackIdHash: "pb1",
+      playbackGeneration: 1,
+      expiresMs: 100,
+    },
+    {
+      type: "confirmation_decided",
+      callIdHash,
+      atMs: 20,
+      proposalIdHash: "p",
+      proposalVersion: 1,
+      playbackIdHash: "pb1",
+      playbackGeneration: 1,
+      decision: "correct",
+    },
+    {
+      type: "proposal_presented",
+      callIdHash,
+      atMs: 30,
+      proposalIdHash: "p",
+      proposalVersion: 2,
+      playbackIdHash: "pb2",
+      playbackGeneration: 1,
+      expiresMs: 100,
+    },
+    {
+      type: "confirmation_decided",
+      callIdHash,
+      atMs: 40,
+      proposalIdHash: "p",
+      proposalVersion: 2,
+      playbackIdHash: "pb2",
+      playbackGeneration: 1,
+      decision: "confirm",
+    },
+  ];
+  assert.equal(
+    verifyProposalLifecycle({
+      callIdHash,
+      events,
+      proposalIdHash: "p",
+      expectedFinalDecision: "confirm",
+      requireReceiptForConfirm: false,
+    }).passed,
+    false,
+  );
+});
+
+test("H08 snapshot cannot supply a missing ACK and connected requires caller-channel evidence", () => {
+  const events = [
+    ...readyEvents("A"),
+    {
+      type: "handoff_requested",
+      callIdHash: "A",
+      atMs: 10,
+      ...baseLease,
+      deadlineMs: 200,
+      callerChannelIdHash: "caller",
+    },
+    {
+      type: "handoff_connected",
+      callIdHash: "A",
+      atMs: 40,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash: "A",
+      atMs: 80,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+  ];
+  const opts = {
+    callIdHash: "A",
+    attemptIdHash: "attempt-1",
+    expectedOutcome: "connected",
+    strictNoRejections: true,
+  };
+  assert.equal(verifyHandoffLifecycle({ ...opts, events }).passed, true);
+  const partial = events.slice(0, -1);
+  const step = runTimeline(events);
+  const synthetic = applyEvent(runTimeline(partial).state, {
+    ...events.at(-1),
+    syntheticSuccess: true,
+  });
+  for (const executionResult of [
+    step,
+    synthetic,
+    { state: step.state },
+    { state: synthetic.state },
+  ]) {
+    const result = verifyHandoffLifecycle({
+      ...opts,
+      events: partial,
+      executionResult,
+    });
+    assert.equal(result.passed, false);
+    assert.equal(
+      verifyScenarioRun({
+        caseId: "VA-H08",
+        callIdHash: "A",
+        events: partial,
+        executionResult,
+        tools: false,
+        handoff: opts,
+      }).passed,
+      false,
+    );
+  }
+  assert.equal(
+    verifyHandoffLifecycle({
+      ...opts,
+      events: [...partial, { ...events.at(-1), syntheticSuccess: true }],
+    }).passed,
+    false,
+  );
+  const missingCaller = events.map((e) =>
+    e.type === "handoff_requested"
+      ? { ...e, callerChannelIdHash: undefined }
+      : e,
+  );
+  for (const caller of [undefined, "", " "]) {
+    const absent = missingCaller.map((e) =>
+      e.type === "handoff_requested"
+        ? { ...e, callerChannelIdHash: caller }
+        : e,
+    );
+    assert.equal(
+      verifyHandoffLifecycle({ ...opts, events: absent }).passed,
+      false,
+    );
+  }
+  assert.equal(
+    verifyHandoffLifecycle({
+      ...opts,
+      events: missingCaller,
+      callerChannelIdHash: " ",
+    }).passed,
+    false,
+  );
+  assert.equal(
+    verifyHandoffLifecycle({
+      ...opts,
+      events: missingCaller,
+      callerChannelIdHash: "caller",
     }).passed,
     true,
   );
