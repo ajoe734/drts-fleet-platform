@@ -7,7 +7,12 @@ import type {
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
-import { driverAcceptanceLockKey, occupiedOwnedTaskSql, occupiedTaskStatuses, lockDriverAcceptance } from "../driver-settings/driver-acceptance-lock";
+import {
+  driverAcceptanceLockKey,
+  occupiedOwnedTaskSql,
+  occupiedTaskStatuses,
+  lockDriverAcceptance,
+} from "../driver-settings/driver-acceptance-lock";
 
 type JsonRecordRow = {
   record: unknown;
@@ -44,25 +49,45 @@ export function resolveEffectiveForwardedOfferEpoch(
 // Only a dispatched claim (not a broadcast or a provisional claim)
 // reserves a driver during the provider round trip. Native terminal
 // results release the claim even if the historical receipt is retained.
-export function blocksOwnedAcceptance(order: ForwardedOrderRecord, driverId: string) {
-  if (!["broadcasted", "accept_pending", "confirmed_by_platform", "sync_failed"].includes(order.status)) return false;
+export function blocksOwnedAcceptance(
+  order: ForwardedOrderRecord,
+  driverId: string,
+) {
+  if (
+    ![
+      "broadcasted",
+      "accept_pending",
+      "confirmed_by_platform",
+      "sync_failed",
+    ].includes(order.status)
+  )
+    return false;
   if (order.acceptedDriverId === driverId) return true;
-  if (order.status === "confirmed_by_platform" && order.acceptedDriverId) return false;
+  if (order.status === "confirmed_by_platform" && order.acceptedDriverId)
+    return false;
   const claim = order.acceptRelayClaims?.[driverId] ?? order.acceptRelayClaim;
-  return claim?.driverId === driverId && claim.state === "dispatched" &&
-    claim.offerEpoch === resolveEffectiveForwardedOfferEpoch(order);
+  return (
+    claim?.driverId === driverId &&
+    claim.state === "dispatched" &&
+    claim.offerEpoch === resolveEffectiveForwardedOfferEpoch(order)
+  );
 }
 
-export async function lockAndCheckForwardedTrip(tx: Pick<DatabaseService, "query">, driverId: string) {
+export async function lockAndCheckForwardedTrip(
+  tx: Pick<DatabaseService, "query">,
+  driverId: string,
+) {
   await lockDriverAcceptance(tx, driverId);
-  const mirrors = await tx.query<{record: ForwardedOrderRecord}>(
+  const mirrors = await tx.query<{ record: ForwardedOrderRecord }>(
     `SELECT record FROM ops.phase1_forwarded_orders
        WHERE status IN ('broadcasted','accept_pending','confirmed_by_platform','sync_failed')
          AND (record->>'acceptedDriverId' = $1 OR record->'acceptRelayClaims' ? $1
               OR record->'acceptRelayClaim'->>'driverId' = $1)`,
     [driverId],
   );
-  return mirrors.rows.some(({record}) => blocksOwnedAcceptance(record, driverId));
+  return mirrors.rows.some(({ record }) =>
+    blocksOwnedAcceptance(record, driverId),
+  );
 }
 
 function buildEffectiveOfferEpochSql(
@@ -466,7 +491,9 @@ export class ForwarderRepository {
           order.createdAt,
           order.updatedAt,
           JSON.stringify(order),
-          ...(order.acceptedDriverId ? [driverAcceptanceLockKey(order.acceptedDriverId)] : []),
+          ...(order.acceptedDriverId
+            ? [driverAcceptanceLockKey(order.acceptedDriverId)]
+            : []),
           ...(ack ? [ack, occupiedTaskStatuses] : []),
         ],
       );

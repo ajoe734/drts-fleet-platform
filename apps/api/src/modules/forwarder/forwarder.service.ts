@@ -220,18 +220,31 @@ export class ForwarderService implements OnModuleInit {
 
   private ownedTripReader?: Pick<OwnedMobilityService, "hasOccupiedOwnedTask">;
 
-  registerOwnedTripReader(reader: Pick<OwnedMobilityService, "hasOccupiedOwnedTask">) {
+  registerOwnedTripReader(
+    reader: Pick<OwnedMobilityService, "hasOccupiedOwnedTask">,
+  ) {
     this.ownedTripReader = reader;
   }
 
   hasForwardedAcceptance(driverId: string) {
-    return this.forwardedOrders.some((order) => blocksOwnedAcceptance(order, driverId));
+    return this.forwardedOrders.some((order) =>
+      blocksOwnedAcceptance(order, driverId),
+    );
   }
 
-  private assertNoOwnedTrip(driverId: string, occupied: boolean = (this.ownedMobilityService ?? this.ownedTripReader)?.hasOccupiedOwnedTask?.(driverId) ?? false) {
-    if (occupied) throw new ApiRequestError(
-      HttpStatus.CONFLICT, "DRIVER_ALREADY_ACCEPTED", "Driver already accepted an owned trip.", {driverId},
-    );
+  private assertNoOwnedTrip(
+    driverId: string,
+    occupied: boolean = (
+      this.ownedMobilityService ?? this.ownedTripReader
+    )?.hasOccupiedOwnedTask?.(driverId) ?? false,
+  ) {
+    if (occupied)
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "DRIVER_ALREADY_ACCEPTED",
+        "Driver already accepted an owned trip.",
+        { driverId },
+      );
   }
 
   registerPlatformPresenceProvider(
@@ -3600,7 +3613,10 @@ export class ForwarderService implements OnModuleInit {
               "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
               [command.driverId],
             );
-            this.assertNoOwnedTrip(command.driverId, await lockAndCheckOwnedTrip(executor, command.driverId));
+            this.assertNoOwnedTrip(
+              command.driverId,
+              await lockAndCheckOwnedTrip(executor, command.driverId),
+            );
             await this.getDriverPlatformPresence(
               command.driverId,
               forwardedOrder.platformCode,
@@ -4138,7 +4154,8 @@ export class ForwarderService implements OnModuleInit {
             };
           }
 
-          if (!this.isRepositoryReadbackEnabled()) this.assertNoOwnedTrip(command.driverId);
+          if (!this.isRepositoryReadbackEnabled())
+            this.assertNoOwnedTrip(command.driverId);
           const draft = this.cloneOrder(current);
           if (!shouldRecordCompetingAcceptPendingAudit) {
             draft.status = "accept_pending";

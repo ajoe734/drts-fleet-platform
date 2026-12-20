@@ -746,8 +746,12 @@ export class OwnedMobilityService
   }
 
   hasOccupiedOwnedTask(driverId: string) {
-    return this.driverTasks.some((task) =>
-      task.driverId === driverId && occupiedTaskStatuses.includes(task.status) && !this.isForwardedMirrorTask(task));
+    return this.driverTasks.some(
+      (task) =>
+        task.driverId === driverId &&
+        occupiedTaskStatuses.includes(task.status) &&
+        !this.isForwardedMirrorTask(task),
+    );
   }
 
   private _fallbackIdempotencyService?: IdempotencyService;
@@ -2291,10 +2295,6 @@ export class OwnedMobilityService
         order.referralPassengerLifecycle = {
           ...options.referralPassengerLifecyclePatch,
           quote,
-        };
-      }
-
-      this.applyServiceAreaCreationPolicy(
       order,
       this.resolveBookingSpatialAuditContext(order, identity),
       requestId,
@@ -2373,6 +2373,10 @@ export class OwnedMobilityService
         requestId,
       );
       void this.publishTenantOrderWebhook(
+        };
+      }
+
+      this.applyServiceAreaCreationPolicy(
         order,
         "order.created",
         order.createdAt,
@@ -2386,11 +2390,11 @@ export class OwnedMobilityService
         bookingId,
         serviceBucket: "business_dispatch",
         businessDispatchSubtype: order.businessDispatchSubtype!,
+    };
         dispatchSemantics: "reservation",
         status: order.status,
         replayed: false,
       };
-    };
 
     const writeReferralRoute = async (tx?: OwnedMobilityQueryExecutor) => {
       if (!options?.writeReferralNotificationRoute) return;
@@ -2446,11 +2450,11 @@ export class OwnedMobilityService
           ...(requestId ? { requestId } : {}),
         }),
         (evaluation) => {
+            ...(afterCommit ? { afterCommit } : {}),
           order.approvalState =
             this.resolveApprovalStateFromEvaluation(evaluation);
           return this.createApprovalRequestForOrder({
             tx: tx ?? null,
-            ...(afterCommit ? { afterCommit } : {}),
             order,
             evaluation,
             ...(requestId ? { requestId } : {}),
@@ -6210,7 +6214,11 @@ export class OwnedMobilityService
     const repository = this.ownedMobilityRepository;
     // redispatchOrder and retry_dispatch can already have opened a job.
     // Local callers may request its ID again before selecting the driver.
-    if (!repository?.isEnabled?.() && (original.status === "redispatch_required" || original.status === "ready_for_dispatch")) {
+    if (
+      !repository?.isEnabled?.() &&
+      (original.status === "redispatch_required" ||
+        original.status === "ready_for_dispatch")
+    ) {
       const existing = this.getActiveDispatchJobForOrder(orderId);
       if (
         existing?.status === "matching" &&
@@ -6236,15 +6244,27 @@ export class OwnedMobilityService
         // Legacy direct callers open jobs synchronously without a settings
         // reader. They do not run automatic offer selection. Keep the original
         // write tracking for cancellation and the HTTP job acknowledgement.
-        if (!this.driverSettingsService && !options?.autonomous) {
-          const pending = this.persistChanges({
-            ...prepared.changes,
-            orders: prepared.shouldPersistOrder ? prepared.changes.orders : [],
-          }, "dispatch_order");
-          if (options?.required && pending) return pending.then(() => {
-            guard();
-            return prepared.apply();
-          });
+        if (
+          !this.driverSettingsService &&
+          !options?.autonomous &&
+          (!prepared.shouldPersistOrder ||
+            !options?.required ||
+            !repository?.isEnabled?.())
+        ) {
+          const pending = this.persistChanges(
+            {
+              ...prepared.changes,
+              orders: prepared.shouldPersistOrder
+                ? prepared.changes.orders
+                : [],
+            },
+            "dispatch_order",
+          );
+          if (options?.required && pending)
+            return pending.then(() => {
+              guard();
+              return prepared.apply();
+            });
           return prepared.apply();
         }
         if (!repository?.isEnabled()) return prepared.apply();
@@ -9735,7 +9755,7 @@ export class OwnedMobilityService
     const platform = task.sourcePlatform?.trim();
     return Boolean(
       (platform && platform !== "drts") ||
-        this.forwarderSourceMap.has(task.orderId),
+      this.forwarderSourceMap.has(task.orderId),
     );
   }
 
@@ -9767,9 +9787,12 @@ export class OwnedMobilityService
   }
 
   private assertNoForwardedTrip(occupied: boolean) {
-    if (occupied) throw new ApiRequestError(
-      HttpStatus.CONFLICT, "DRIVER_ALREADY_ACCEPTED", "Driver already accepted a forwarded trip.",
-    );
+    if (occupied)
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "DRIVER_ALREADY_ACCEPTED",
+        "Driver already accepted a forwarded trip.",
+      );
   }
 
   private async applyAcceptDriverTask(
@@ -9869,7 +9892,10 @@ export class OwnedMobilityService
             lockedTask.sourcePlatform,
           );
           if (auto) await this.recheckAutomaticAcceptance(auto, bundle, tx);
-          else if (this.forwarder) this.assertNoForwardedTrip(await lockAndCheckForwardedTrip(tx, lockedTask.driverId));
+          else if (this.forwarder)
+            this.assertNoForwardedTrip(
+              await lockAndCheckForwardedTrip(tx, lockedTask.driverId),
+            );
           const updatedTask: DriverTaskRecord = {
             ...lockedTask,
             status: "accepted",
@@ -9958,7 +9984,10 @@ export class OwnedMobilityService
           lockedTask.sourcePlatform,
         );
 
-        if (this.forwarder) this.assertNoForwardedTrip(await lockAndCheckForwardedTrip(tx, lockedTask.driverId));
+        if (this.forwarder)
+          this.assertNoForwardedTrip(
+            await lockAndCheckForwardedTrip(tx, lockedTask.driverId),
+          );
         const updatedTask: DriverTaskRecord = {
           ...lockedTask,
           status: "accepted",
@@ -10020,10 +10049,18 @@ export class OwnedMobilityService
       }
       this.dispatchTraceLogs = [committed.traceLog, ...this.dispatchTraceLogs];
     } else {
-      const dispatchJob = auto ? this.requireDispatchJob(task.dispatchJobId) : null;
-      const availability = auto && dispatchJob
-        ? await this.recheckAutomaticAcceptance(auto, {task, assignment, order, dispatchJob})
+      const dispatchJob = auto
+        ? this.requireDispatchJob(task.dispatchJobId)
         : null;
+      const availability =
+        auto && dispatchJob
+          ? await this.recheckAutomaticAcceptance(auto, {
+              task,
+              assignment,
+              order,
+              dispatchJob,
+            })
+          : null;
       let acceptedHere = false;
       const finalizeInMemoryAccept = () => {
         const latestTask = this.requireTask(taskId);
@@ -10042,10 +10079,26 @@ export class OwnedMobilityService
             latestTask !== task ||
             latestAssignment !== assignment ||
             this.getActiveDispatchJobForOrder(order.orderId) !== dispatchJob ||
-            this.getActiveDispatchAssignmentForOrder(order.orderId) !== assignment
-          ) throw new ApiRequestError(409, "AUTO_ACCEPT_INELIGIBLE", "The offer changed during acceptance.");
-          this.assertLiveOwnedAvailability(task, order, availability.tracking, availability.shiftId);
-          this.assertCurrentAutomaticOffer(auto, {task, assignment, order, dispatchJob});
+            this.getActiveDispatchAssignmentForOrder(order.orderId) !==
+              assignment
+          )
+            throw new ApiRequestError(
+              409,
+              "AUTO_ACCEPT_INELIGIBLE",
+              "The offer changed during acceptance.",
+            );
+          this.assertLiveOwnedAvailability(
+            task,
+            order,
+            availability.tracking,
+            availability.shiftId,
+          );
+          this.assertCurrentAutomaticOffer(auto, {
+            task,
+            assignment,
+            order,
+            dispatchJob,
+          });
         }
         this.assertDriverTaskTransition(latestTask, "accepted");
         if (
@@ -10061,12 +10114,13 @@ export class OwnedMobilityService
             "This offer is no longer awaiting driver acceptance.",
             {
               assignmentId: latestAssignment.assignmentId,
-            ...acceptanceDetails,
               status: latestAssignment.status,
             },
           );
         }
-        this.assertNoForwardedTrip(this.forwarder?.hasForwardedAcceptance(latestTask.driverId) ?? false);
+        this.assertNoForwardedTrip(
+          this.forwarder?.hasForwardedAcceptance(latestTask.driverId) ?? false,
+        );
         acceptedHere = true;
         latestTask.status = "accepted";
         latestTask.acceptedAt = command.acceptedAt;
@@ -13193,7 +13247,10 @@ export class OwnedMobilityService
     const prepared = await prepare(this.requireOrder(orderId));
     if (!prepared) return false;
     guard();
-    await this.persistChangesRequired(prepared.changes, "reservation_hold_escalation");
+    await this.persistChangesRequired(
+      prepared.changes,
+      "reservation_hold_escalation",
+    );
     guard();
     prepared.apply();
     return true;
@@ -17427,10 +17484,12 @@ export class OwnedMobilityService
     return settings.readForDispatch([driverId], tx).then(async (rows) => {
       const currentLocation = tx
         ? await lockDispatchLocation(tx, driverId)
-        : this.regulatoryRegistryService
+        : (this.regulatoryRegistryService
             .listLatestDriverLocations()
-            .find((location) => location.driverId === driverId) ?? null;
-      const preference = tx ? rows.get(driverId) : settings.getSettings(driverId);
+            .find((location) => location.driverId === driverId) ?? null);
+      const preference = tx
+        ? rows.get(driverId)
+        : settings.getSettings(driverId);
       if (
         !withinOwnedDispatchRadius(
           order.pickup,

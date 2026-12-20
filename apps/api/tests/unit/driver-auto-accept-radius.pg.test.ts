@@ -106,9 +106,15 @@ describe.skipIf(!process.env.DATABASE_URL)(
           await lockOwnedAvailability(database, driverId, vehicleId);
           await isolated(async () => {
             await peer.query("SET LOCAL lock_timeout = '300ms'");
-            const presence = new PlatformPresenceService(new PlatformPresenceRepository(peer));
-            expect(await presence.setBusy(otherDriverId, "grab")).toMatchObject({status: "busy"});
-            await expect(presence.setBusy(driverId, "grab")).rejects.toMatchObject({code:"55P03"});
+            const presence = new PlatformPresenceService(
+              new PlatformPresenceRepository(peer),
+            );
+            expect(await presence.setBusy(otherDriverId, "grab")).toMatchObject(
+              { status: "busy" },
+            );
+            await expect(
+              presence.setBusy(driverId, "grab"),
+            ).rejects.toMatchObject({ code: "55P03" });
           }, peer);
         });
 

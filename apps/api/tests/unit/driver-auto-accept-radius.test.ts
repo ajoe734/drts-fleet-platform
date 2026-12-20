@@ -1089,22 +1089,36 @@ describe("competing relay and owned acceptance", () => {
   it("blocks a manual accept during provider acceptance without issuing another offer", async () => {
     const f = await competingRelay();
     await f.accept();
-    await expect(f.mobility.acceptDriverTask(f.taskId, { acceptedAt: now }))
-      .rejects.toMatchObject({ status: 409, code: "DRIVER_ALREADY_ACCEPTED" });
+    await expect(
+      f.mobility.acceptDriverTask(f.taskId, { acceptedAt: now }),
+    ).rejects.toMatchObject({ status: 409, code: "DRIVER_ALREADY_ACCEPTED" });
     await f.finish();
     expectUnacceptedOffer(f);
     expect(f.executor.getOutboxRecords()).toHaveLength(1);
-    expect(f.audit.listAuditLogs().filter((entry) => entry.actionName === "accept_task")).toHaveLength(0);
+    expect(
+      f.audit
+        .listAuditLogs()
+        .filter((entry) => entry.actionName === "accept_task"),
+    ).toHaveLength(0);
   });
 
   it("keeps the manual winner when relay and auto accept follow it", async () => {
     const f = await competingRelay();
     const send = vi.spyOn(f.adapter, "accept");
     await f.mobility.acceptDriverTask(f.taskId, { acceptedAt: now });
-    await expect(f.accept()).rejects.toMatchObject({ status: 409, code: "DRIVER_ALREADY_ACCEPTED" });
+    await expect(f.accept()).rejects.toMatchObject({
+      status: 409,
+      code: "DRIVER_ALREADY_ACCEPTED",
+    });
     await f.finish();
     expect(send).not.toHaveBeenCalled();
-    expect(f.audit.listAuditLogs().filter((entry) => ["accept_task", "auto_accept_task"].includes(entry.actionName))).toMatchObject([{actionName:"accept_task"}]);
+    expect(
+      f.audit
+        .listAuditLogs()
+        .filter((entry) =>
+          ["accept_task", "auto_accept_task"].includes(entry.actionName),
+        ),
+    ).toMatchObject([{ actionName: "accept_task" }]);
     expect(f.executor.getOutboxRecords()).toHaveLength(1);
   });
 
@@ -1112,12 +1126,18 @@ describe("competing relay and owned acceptance", () => {
     const f = await competingRelay();
     const original = f.adapter.accept.bind(f.adapter);
     vi.spyOn(f.adapter, "accept").mockImplementationOnce(async (input) => {
-      await f.forwarder.syncNativeStatus(f.mirrorOrderId, { nativeStatus: "lost_race" });
+      await f.forwarder.syncNativeStatus(f.mirrorOrderId, {
+        nativeStatus: "lost_race",
+      });
       await f.finish();
       return original(input);
     });
-    await f.accept();
-    expect(f.forwarder.listOrders()).toMatchObject([{status:"lost_race"}]);
+    // A losing driver cannot obtain the winner's receipt or task view.
+    await expect(f.accept()).rejects.toMatchObject({
+      status: 404,
+      code: "DRIVER_TASK_VIEW_NOT_FOUND",
+    });
+    expect(f.forwarder.listOrders()).toMatchObject([{ status: "lost_race" }]);
     expect(f.mobility.getDriverTask(f.taskId).status).toBe("accepted");
     expect(f.executor.getOutboxRecords()).toHaveLength(1);
   });
@@ -1148,29 +1168,43 @@ function expectUnacceptedOffer(f: Awaited<ReturnType<typeof pendingOffer>>) {
 
 describe("final suppression check before accepting", () => {
   it.each(["busy", "clock out", "cancel", "deadline", "manual"] as const)(
-    "respects %s while matching suppression is resolving", async (change) => {
+    "respects %s while matching suppression is resolving",
+    async (change) => {
       const f = await pendingOffer();
-      const check = f.registry.assertCurrentMatchingSuppressionClear.bind(f.registry);
-      const barrier = vi.spyOn(f.registry, "assertCurrentMatchingSuppressionClear")
+      const check = f.registry.assertCurrentMatchingSuppressionClear.bind(
+        f.registry,
+      );
+      const barrier = vi
+        .spyOn(f.registry, "assertCurrentMatchingSuppressionClear")
         .mockImplementationOnce(async (...args) => {
           await check(...args);
           if (change === "busy") await f.presence.setBusy(driverId, "grab");
-          if (change === "clock out") await f.shifts.clockOut({driverId});
-          if (change === "cancel") await f.mobility.cancelOwnedOrder(f.orderId, {reason:"changed plans"});
-          if (change === "deadline") vi.setSystemTime(Date.parse(f.offer.acceptanceDeadline!));
-          if (change === "manual") await f.mobility.acceptDriverTask(f.taskId, {acceptedAt: now});
+          if (change === "clock out") await f.shifts.clockOut({ driverId });
+          if (change === "cancel")
+            await f.mobility.cancelOwnedOrder(f.orderId, {
+              reason: "changed plans",
+            });
+          if (change === "deadline")
+            vi.setSystemTime(Date.parse(f.offer.acceptanceDeadline!));
+          if (change === "manual")
+            await f.mobility.acceptDriverTask(f.taskId, { acceptedAt: now });
         });
       const result = await f.finish();
       expect(barrier).toHaveBeenCalled();
       expect(await f.executor.requestDispatch(f.orderId)).toEqual(result);
       expect(f.executor.getOutboxRecords()).toHaveLength(1);
-      const audits = f.audit.listAuditLogs().filter((entry) => ["accept_task", "auto_accept_task"].includes(entry.actionName));
+      const audits = f.audit
+        .listAuditLogs()
+        .filter((entry) =>
+          ["accept_task", "auto_accept_task"].includes(entry.actionName),
+        );
       if (change === "manual") {
-        expect(audits).toMatchObject([{actionName:"accept_task"}]);
+        expect(audits).toMatchObject([{ actionName: "accept_task" }]);
         expect(f.mobility.getDriverTask(f.taskId).status).toBe("accepted");
       } else {
         expect(audits).toHaveLength(0);
-        if (change === "cancel") expect(f.mobility.getOrder(f.orderId).status).toBe("cancelled");
+        if (change === "cancel")
+          expect(f.mobility.getOrder(f.orderId).status).toBe("cancelled");
         else expectUnacceptedOffer(f);
       }
     },
