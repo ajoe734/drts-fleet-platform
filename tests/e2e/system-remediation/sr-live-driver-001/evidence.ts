@@ -5189,6 +5189,8 @@ function collectOpsLayers(
       "binding_state" in obj ||
       "canReceiveOrders" in obj ||
       "can_receive_orders" in obj ||
+      "opsInstructions" in obj ||
+      "ops_instructions" in obj ||
       (meta &&
         ("requestId" in meta ||
           "request_id" in meta ||

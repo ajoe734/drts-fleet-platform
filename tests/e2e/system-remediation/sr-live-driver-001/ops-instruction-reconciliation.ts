@@ -638,8 +638,11 @@ function checkPresenceResponse(
   { relatedWrite, queried }: ResponseContext,
 ): string | null {
   const platformCodes = aliases(obj, "platformCode");
-  const drivers = aliases(obj, "driverId");
-  if (presenceSummary) drivers.push(...aliases(presenceSummary, "driverId"));
+  const objDrivers = aliases(obj, "driverId");
+  const summaryDrivers = presenceSummary
+    ? aliases(presenceSummary, "driverId")
+    : [];
+  const drivers = [...objDrivers, ...summaryDrivers];
   // PlatformPresenceSummary.matchingSuppressions has a separate status.
   const suppressionStatus =
     aliases(obj, "suppressionId").length > 0 &&
@@ -651,6 +654,22 @@ function checkPresenceResponse(
     !isInstructionObj &&
     container !== "readback" &&
     !("data" in obj);
+  // PlatformPresenceSummary derives opsInstructions under summary.driverId.
+  // A summary carrying this exact instruction version cannot belong to a
+  // different driver, even when child presence rows omit or swap driverId.
+  if (
+    (presenceSummary &&
+      includesInstructionVersion(presenceSummary, instruction, parseUtc) &&
+      summaryDrivers.some((driver) => driver !== instruction.driverId)) ||
+    (!suppressionStatus &&
+      !isInstructionObj &&
+      !("data" in obj) &&
+      !platformCodes.length &&
+      includesInstructionVersion(obj, instruction, parseUtc) &&
+      objDrivers.some((driver) => driver !== instruction.driverId))
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
   const sameDriver =
     drivers.includes(instruction.driverId) &&
     drivers.every((driver) => driver === instruction.driverId);
@@ -1353,12 +1372,32 @@ interface RetainedContext {
   parseUtc: ParseUtc;
 }
 
-function matchesAuditIdentity(fields: Json, identity: AuditIdentity): boolean {
+// platform-presence.controller.ts resolves driver_user/system to "system".
+// owned-mobility.controller.ts can reuse complete_trip ("ops_user") or
+// fall back to resolveAuditLogActorType ("system").
+function allowedReceiptActorTypes(
+  action: OpsDetail["screen"]["action"],
+): readonly string[] {
+  return action === "complete" ? ["system", "ops_user"] : ["system"];
+}
+
+function matchesAuditIdentity(
+  fields: Json,
+  identity: AuditIdentity,
+  action: OpsDetail["screen"]["action"],
+): boolean {
+  const allowedActorTypes = allowedReceiptActorTypes(action);
   for (const key of ["actorType", "tenantId"] as const) {
     for (const value of aliases(fields, key)) {
       if (
         typeof value !== "string" &&
         !(key === "tenantId" && value === null)
+      ) {
+        return false;
+      }
+      if (
+        key === "actorType" &&
+        (typeof value !== "string" || !allowedActorTypes.includes(value))
       ) {
         return false;
       }
@@ -1447,7 +1486,9 @@ function checkRetainedScreen(
         return "OPS_RECEIPT_MISMATCH";
       }
     }
-    if (!matchesAuditIdentity(part, identity)) return "OPS_RECEIPT_MISMATCH";
+    if (!matchesAuditIdentity(part, identity, screen.action)) {
+      return "OPS_RECEIPT_MISMATCH";
+    }
     for (const [key, time] of [
       ["submittedAt", timeline.submitted],
       ["displayedAt", timeline.displayed],
@@ -1576,7 +1617,9 @@ function checkRetainedResponse(
         return "OPS_RECEIPT_MISMATCH";
       }
     }
-    if (!matchesAuditIdentity(fields, identity)) return "OPS_RECEIPT_MISMATCH";
+    if (!matchesAuditIdentity(fields, identity, detail.screen.action)) {
+      return "OPS_RECEIPT_MISMATCH";
+    }
     if (conflictsWithOpsCapture(fields, detail.screen)) {
       return "OPS_CAPTURE_MISMATCH";
     }

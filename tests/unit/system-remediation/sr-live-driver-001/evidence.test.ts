@@ -6778,7 +6778,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     payload.history = [data];
                   } else if (options?.snake === false) {
                     payload.history = [
-                      { data, meta: { requestId: "REQ-READ-01", timestamp: ts } },
+                      {
+                        data,
+                        meta: { requestId: "REQ-READ-01", timestamp: ts },
+                      },
                     ];
                   } else {
                     payload.history = [
@@ -6836,10 +6839,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               };
 
               // Exact Codex reproductions at :27 and :27.5 (other, omitted, matching child driverId)
-              for (const timestamp of [
-                (at: string) => at,
-                between,
-              ]) {
+              for (const timestamp of [(at: string) => at, between]) {
                 expectRejected(
                   runSummary((inst, _id, p) => makeData(inst, p), {
                     timestamp,
@@ -6863,7 +6863,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 );
               }
 
-              // camelCase envelope, mixed alias, bindablePlatforms, empty presences (enveloped & bare), +08:00 UTC offset
+              // camelCase envelope, mixed alias, bindablePlatforms, empty presences (enveloped & bare), equivalent UTC precision (.000000Z)
               expectRejected(
                 runSummary((inst, _id, p) => makeData(inst, p), {
                   timestamp: between,
@@ -6929,18 +6929,18 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               );
               expectRejected(
                 runSummary(
-                  (inst, _id, p) => {
-                    const effectivePlus8 = new Date(
-                      Date.parse(inst.value.effectiveAt) + 8 * 3600_000,
-                    )
-                      .toISOString()
-                      .replace("Z", "+08:00");
-                    return makeData(inst, p, {
+                  (inst, _id, p) =>
+                    makeData(inst, p, {
                       instructions: [
-                        { ...inst.value, effectiveAt: effectivePlus8 },
+                        {
+                          ...inst.value,
+                          effectiveAt: inst.value.effectiveAt.replace(
+                            "Z",
+                            ".000000Z",
+                          ),
+                        },
                       ],
-                    });
-                  },
+                    }),
                   { timestamp: between },
                 ),
                 "OPS_RESOURCE_MISMATCH",
@@ -6996,8 +6996,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               );
               expectAllowed(
                 runSummary(
-                  (inst, _id, p) =>
-                    makeData(inst, p, { instructions: [] }),
+                  (inst, _id, p) => makeData(inst, p, { instructions: [] }),
                   { timestamp: between },
                 ),
               );
@@ -7074,7 +7073,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     index === 6 ? captureProof : undefined,
                     (idx, payload) => {
                       if (idx !== index) return false;
-                      retainWrite(payload, index === 2 ? offline : completedTask);
+                      retainWrite(
+                        payload,
+                        index === 2 ? offline : completedTask,
+                      );
                       const server = payload.server_readback as {
                         ops_action: OpsReadback;
                         data: { action_receipt: Record<string, unknown> };

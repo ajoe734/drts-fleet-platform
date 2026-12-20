@@ -1805,7 +1805,11 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       delete presenceNoDriver.driverId;
 
       for (const timestamp of [shownAt, midOffline]) {
-        for (const presence of [presenceOther, presenceNoDriver, basePresence]) {
+        for (const presence of [
+          presenceOther,
+          presenceNoDriver,
+          basePresence,
+        ]) {
           expect(
             checkSummaryLayer(
               presence,
@@ -2027,9 +2031,7 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           actionReceipt: { ...offlineReceipt, actor_type: "system" },
         }),
       ).toBeNull();
-      expect(
-        checkOfflineReceipt({ actionReceipt: offlineReceipt }),
-      ).toBeNull();
+      expect(checkOfflineReceipt({ actionReceipt: offlineReceipt })).toBeNull();
       expect(
         checkOfflineReceipt({
           actionReceipt: {
@@ -2122,7 +2124,9 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         ]),
       ).toBe("OPS_RECEIPT_MISMATCH");
       expect(
-        checkProofLayers([{ obj: { actionReceipt: proofReceipt }, meta: null }]),
+        checkProofLayers([
+          { obj: { actionReceipt: proofReceipt }, meta: null },
+        ]),
       ).toBeNull();
       expect(
         checkProofLayers([
