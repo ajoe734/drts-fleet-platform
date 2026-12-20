@@ -33,6 +33,8 @@ const result = analyzeBidirectionalCall(packets, {
 ```
 
 - `analyzeTrackPackets`／`reconstructTrackPcm` 作用於**單一方向、單一 SSRC**的封包陣列（到達順序 = 輸入陣列順序）；`analyzeBidirectionalCall` 是合併擷取的入口，依 `direction` 分流後各自呼叫前兩者，並加上跨方向檢查。
+- `options.roles` 省略、為 `undefined` 或 `null` 時沿用 `["caller", "callee"]`。自訂時須傳入恰含兩個相異字串的陣列，空字串、純空白及非字串均無效。入口在讀取封包前拋出 `invalid_roles_configuration`，不產生部分 WAV。
+- `direction` 必須逐字匹配角色，不轉型、不修剪。未匹配時拋出 `unknown_source_direction:<方向>`。例如 `roles: ["uplink", "downlink"]` 以 `result.tracks.uplink` 和 `result.tracks.downlink` 取回分軌。`result.roles` 保留傳入順序，交換順序後封包歸屬仍由方向決定。每軌都是 `tracks` 自有且可列舉的屬性，包含名稱為 `__proto__` 的角色。
 - 固定 PCMU 分軌只接受數值 PT 0、8 kHz、單聲道、20 ms 與 160 samples。可省略 `options.profile` 或明示 `{ profile: { payloadType: 0, packetizationMs: 20, samplesPerPacket: 160 } }`。共用內部驗證 `validateProfileContract` 統一執行所有檢查，不放行任何轉型或非有限值：PT 非 0 或型別錯誤（含字串 `"0"` 及明示 `undefined`）拋出 `unsupported_profile_override`；僅數值 `20` 與 `160` 可通過。拒絕其他分幀設定時，僅由 `matchesPacketizationRatioForErrorClassification` 依基準公式 `(packetizationMs * sampleRateHz) / 1000 === samplesPerPacket` 分類錯誤碼：不符合該公式者（如 `20/"160"`、`"20"/"160"`、`10/160`、`20/0`、`NaN/NaN`、BigInt、`undefined`、`null/160`、`true/160`、`{}/160`、`Object.create(null)/160`）拋出 `inconsistent_packetization_profile`；符合該公式但非契約 `20/160` 者（如 `10/80`、`40/320`、`0/0`、`-0/-0`、`-20/-160`、`5/40`、`0.125/1`、`"20"/160`、`"10"/80`、`null/0`、`false/0`、`""/0`、`true/8`、`Infinity/Infinity`、`-Infinity/-Infinity`）在直接呼叫 `validateTrackProfile`（含 [playback-cutoff.mjs](./playback-cutoff.mjs) 與經其轉交的 [interrupt-cutoff.mjs](./interrupt-cutoff.mjs)）時拋出 `unsupported_profile_override`，在 `track-analysis.mjs` 的 `mergeProfile`（供 `buildTrackWav`、`describeTrackWav`、`analyzeTrackPackets`、`reconstructTrackPcm` 與 `analyzeBidirectionalCall`）則維持拋出 `invalid_payload_sample_count`。上述入口均在計算幀數前拒絕無效設定。每包仍須明示 `payloadType: 0`，不符時拋出 `unexpected_payload_type`。
 - 每包 `payload` 必須是恰好 160 bytes 的 `Uint8Array` 或 Node.js `Buffer`，可用較大緩衝區中的 160-byte 視圖。`prepareTrack` 不再重複檢查 `profile.samplesPerPacket`，改由 `validateProfileContract`（經 `validateTrackProfile` 或 `mergeProfile`）統一拒絕，但保留去重前的逐包驗證：型別不符拋出 `invalid_payload_bytes`，原生視圖大小非 160 bytes 拋出 `invalid_payload_sample_count`。任一方向驗證失敗，整次呼叫拋錯，不回傳分軌 WAV。
 - 序號（16 位）與 timestamp（32 位）皆以回繞感知（wrap-aware）展開；展開後以「序號差 × 160 樣本」反推期望 timestamp 並逐包核對，任何不一致（外來或毀損封包）直接拒絕（`timestamp_inconsistent_with_sequence_at_arrival_index_*`）。
@@ -360,3 +362,37 @@ timeout 15s git diff --check 65c7f71423349c0529b14c843e54ba6ed1b90e9c
 ```
 
 待 Codex2 獨審同一候選、必要 CI 通過並合併 dev 後，將本測試路徑與合併 SHA 交回 `VOICE-E2E-RTP-001`。母卡在 `receive` 所示的接點使用授權環境的真實封包、來源方向及到達時間，再交給 `analyzeBidirectionalCall`。本次只做記憶體內的離線驗證，未啟動 UA、PBX、服務、瀏覽器或容器，不計入 hosted、Asterisk 或 C05 驗收。
+
+## VOICE-E2E-RTP-001-DEV-14 自訂角色分軌隔離
+
+本輪抓取的 `origin/dev` 為 `3accb446bfee18e5678f9ad5cdc938701cab4cd9`，已確認包含 `d8f40f28d26017c4bcc049be876678a79edaec6a`。實作與[角色回歸](./role-isolation.test.mjs)見 `67adc691eda2c8cbf2c77247fcfe41248d671336`。
+
+原卡 `VOICE-E2E-RTP-001` 在 [buildTrackEvidence](./track-evidence.mjs) 經 `checkCapture` 核對來源後，將合併封包交給 [analyzeBidirectionalCall](./track-analysis.mjs)。[verifyReturn](../ci/media-receipt.mjs) 與 [verifyBidirectionalRtpCapture](../faults/fault-media-evidence.mjs) 也使用預設角色。三處均未傳入自訂角色。角色只在雙向分析入口驗證一次，分流與輸出共用同一對已驗證的字串。
+
+### 離線驗收
+
+兩包皆為 PT 0，序號與 timestamp 均為 0。SSRC 1 在 0 ms 到達，160 bytes 全為 `0x01`。SSRC 2 在 1 ms 到達，160 bytes 全為 `0x02`。
+
+| 情境                                             | 基準結果與原因                                            | 修正後的驗證                                                                                                                                              |
+| ------------------------------------------------ | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `roles` 與封包方向同步使用 `[1, "1"]` 或逆序     | `Map` 分成兩桶，物件鍵卻都變成 `"1"`，兩次皆只剩 SSRC 2。 | 兩種順序均拋出 `invalid_roles_configuration`。另以讀取就失敗的 payload getter 核對拒絕發生於讀取音訊前。                                                  |
+| `__proto__` 與 `constructor`                     | 直接賦值只列舉出 `constructor`。                          | `Object.fromEntries` 建立兩個自有鍵，交換角色順序後仍可列舉兩軌。                                                                                         |
+| 預設方向、`uplink/downlink`、`1/01` 和上述特殊鍵 | 以基準預設雙軌的完整 WAV SHA-256 為固定向量。             | 各收一包、一幀，零遺失、零補幀。依 SSRC 分別核對全部 160 個 PCM 樣本為 -31100、-30076，並核對 PCM 和完整 WAV 的 SHA-256。交換自訂角色順序時保持封包不變。 |
+
+Node.js `v22.23.2` 執行第一條命令，基準加測試時 4 通過、4 失敗（退出 1），修正後 8/8 通過（退出 0）。第二條涵蓋 RTP 分軌、封包編解碼、軌道證據、媒體收據與故障媒體證據，319/319 通過（退出 0）。各次均無略過或取消。
+
+```bash
+d=tests/e2e/voice-audio/rtp
+timeout 30s node --test --test-reporter=spec "$d"/role-isolation.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs "$d"/../{ci/media-receipt,faults/fault-media-evidence}.test.mjs
+```
+
+### PR #4185 的測試修正
+
+Codex2 審過的 `8e365109e568bef62067f1553b326a08a9138a31` 在 [CI lint](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50665250058/job/156337501604) 失敗。ESLint 無法從 `payload` getter 的 `assert.fail()` 判定執行一定會中止。`9dd1a6d9adf8d358bba5829761554ce5ed4b7d80` 改成顯式 `throw`，保留原本對 `invalid_roles_configuration` 的精確比對。提前讀取音訊仍會讓測試失敗。分軌實作未變。
+
+- ESLint `v9.39.4` 執行 `timeout 25s pnpm exec eslint "$d/role-isolation.test.mjs" --max-warnings=0`，舊候選在 33:9 重現 `getter-return`（退出 1），修正後通過（退出 0）。
+- 本機重跑 CI 的 `timeout 300s pnpm run lint`，根目錄檢查與 27 個套件任務全部通過（退出 0，未使用快取）。
+- Node.js `v22.23.2` 以 `git show` 和 `node:module` 的 `registerHooks` 在記憶體載入上述基準的 `track-analysis.mjs`，新版角色測試仍有 4 項失敗（退出 1）。改用修正版重跑上述兩條測試命令，分別通過 8/8 和 319/319（均退出 0，無略過或取消）。
+
+待 Codex2 獨審新候選、同版完整 CI 通過並合併 dev 後，將合併 SHA 與本節交回原卡。未啟動 UA、PBX 或服務。原卡的 hosted 雙向擷取與 C05 驗收仍須在授權環境執行。
