@@ -265,8 +265,13 @@ function ownerChecks(input: CoverageInput, frozen: Freeze | null) {
     ledger,
     pins && typeof reader?.resolveArtifact === "function"
       ? {
-          ...reader,
           ...pins,
+          isConsentCurrent(id, digest, license) {
+            return (
+              typeof reader.isConsentCurrent === "function" &&
+              reader.isConsentCurrent(id, digest, license)
+            );
+          },
           resolveArtifact(id, kind, ref) {
             const projection = reader.resolveArtifact(id, kind, ref);
             if (Array.isArray(projection?.evidence_levels))
