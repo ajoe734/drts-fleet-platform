@@ -503,7 +503,149 @@ export async function switchLanguage(page, label, lang) {
   }
 }
 
+export const LOGIN_FAILURE_CLASSES = Object.freeze({
+  HTTP_401: "http-401",
+  HTTP_403: "http-403",
+  HTTP_429: "http-429",
+  HTTP_5XX: "http-5xx",
+  HTTP_4XX: "http-4xx",
+  HTTP_3XX: "http-3xx",
+  HTTP_NON_200: "http-non-200",
+  NO_HTTP_RESPONSE: "no-http-response",
+  CREDENTIALS_MISSING: "credentials-missing",
+  LOGIN_STEP_FAILED: "login-step-failed",
+});
+
+const ALLOWED_LOGIN_ROLES = new Set(["viewer", "exporter"]);
+const ALLOWED_LOGIN_STEPS = new Set([
+  "credentials",
+  "visit-login",
+  "switch-language",
+  "password-login",
+  "post-login-redirect",
+  "session-check",
+  "session-binding",
+  "open-role",
+]);
+const ALLOWED_LOGIN_FAILURE_CLASSES = new Set(
+  Object.values(LOGIN_FAILURE_CLASSES),
+);
+const SAFE_REASON_RE = /^[a-zA-Z0-9-]{1,100}$/;
+
+export function normalizeHttpStatus(status) {
+  return typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 100 &&
+    status <= 599
+    ? status
+    : null;
+}
+
+export function classifyNormalPasswordLoginStatus(status) {
+  const httpStatus = normalizeHttpStatus(status);
+  if (httpStatus === 200) {
+    return {
+      ok: true,
+      httpStatus: 200,
+      hasHttpResponse: true,
+      failureClass: null,
+      reason: null,
+    };
+  }
+  if (httpStatus === null) {
+    return {
+      ok: false,
+      httpStatus: null,
+      hasHttpResponse: false,
+      failureClass: LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE,
+      reason: "normal-password-login-no-http-response",
+    };
+  }
+  let failureClass;
+  if (httpStatus === 401) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_401;
+  } else if (httpStatus === 403) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_403;
+  } else if (httpStatus === 429) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_429;
+  } else if (httpStatus >= 500 && httpStatus <= 599) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_5XX;
+  } else if (httpStatus >= 400 && httpStatus <= 499) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_4XX;
+  } else if (httpStatus >= 300 && httpStatus <= 399) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_3XX;
+  } else {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_NON_200;
+  }
+  return {
+    ok: false,
+    httpStatus,
+    hasHttpResponse: true,
+    failureClass,
+    reason: `normal-password-login-http-${httpStatus}`,
+  };
+}
+
+export function classifyNormalPasswordLoginResponse(response) {
+  let rawStatus = null;
+  if (response && typeof response.status === "function") {
+    try {
+      rawStatus = response.status();
+    } catch {
+      rawStatus = null;
+    }
+  }
+  return classifyNormalPasswordLoginStatus(rawStatus);
+}
+
+export function buildDeidentifiedLoginFailureReceipt({
+  role,
+  step,
+  httpStatus = null,
+  failureClass = LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+  reason,
+} = {}) {
+  const safeRole = ALLOWED_LOGIN_ROLES.has(role) ? role : "unknown";
+  const safeStep = ALLOWED_LOGIN_STEPS.has(step) ? step : "open-role";
+  const safeHttpStatus = normalizeHttpStatus(httpStatus);
+  const safeFailureClass = ALLOWED_LOGIN_FAILURE_CLASSES.has(failureClass)
+    ? failureClass
+    : LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED;
+  const safeReason =
+    typeof reason === "string" && SAFE_REASON_RE.test(reason)
+      ? reason
+      : "native-browser-or-contract-check-failed";
+  return Object.freeze({
+    role: safeRole,
+    step: safeStep,
+    httpStatus: safeHttpStatus,
+    hasHttpResponse: safeHttpStatus !== null,
+    failureClass: safeFailureClass,
+    reason: safeReason,
+  });
+}
+
+function createRoleLoginFailureError(details) {
+  const receipt = buildDeidentifiedLoginFailureReceipt(details);
+  const error = new Error(receipt.reason);
+  error.loginFailureReceipt = receipt;
+  return error;
+}
+
+export function extractSafeLoginFailureReceipt(error) {
+  if (
+    !error ||
+    typeof error !== "object" ||
+    !error.loginFailureReceipt ||
+    typeof error.loginFailureReceipt !== "object"
+  ) {
+    return null;
+  }
+  return buildDeidentifiedLoginFailureReceipt(error.loginFailureReceipt);
+}
+
 export async function openRole(browser, role, cfg) {
+  const safeRole = ALLOWED_LOGIN_ROLES.has(role) ? role : "unknown";
   const baseEmail = process.env.OPS_DEV_TEST_INVITEE_EMAIL?.trim();
   const password =
     process.env[
@@ -511,14 +653,25 @@ export async function openRole(browser, role, cfg) {
         ? "OPS_DEV_AGENCY_VIEWER_PASSWORD"
         : "OPS_DEV_AGENCY_EXPORTER_PASSWORD"
     ];
-  check(baseEmail && password, "existing-role-credentials-missing");
+  if (!(baseEmail && password)) {
+    throw createRoleLoginFailureError({
+      role: safeRole,
+      step: "credentials",
+      httpStatus: null,
+      failureClass: LOGIN_FAILURE_CLASSES.CREDENTIALS_MISSING,
+      reason: "existing-role-credentials-missing",
+    });
+  }
   const email =
     role === "exporter" ? baseEmail.replace("@", "+exporter@") : baseEmail;
   const context = await openContext(browser, cfg);
+  let step = "visit-login";
+  let stepHttpStatus = null;
   try {
     const page = await context.newPage();
     await visit(page, "/login", cfg);
     if ((await page.locator("html").getAttribute("lang")) !== "en") {
+      step = "switch-language";
       await switchLanguage(page, "切換語言至 English", "en");
       await page
         .getByRole("heading", {
@@ -527,23 +680,56 @@ export async function openRole(browser, role, cfg) {
         })
         .waitFor();
     }
+    step = "password-login";
     await page.locator('input[type="email"]').fill(email);
     await page.locator('input[type="password"]').fill(password);
-    const [login] = await Promise.all([
-      page.waitForResponse(
-        (res) =>
-          new URL(res.url()).pathname === "/api/auth/agency/password-login" &&
-          res.request().method() === "POST",
-      ),
-      page.locator('button[type="submit"]').click(),
-    ]);
-    check(login.status() === 200, "normal-password-login-failed");
+    let login = null;
+    try {
+      [login] = await Promise.all([
+        page.waitForResponse((res) => {
+          try {
+            return (
+              new URL(res.url()).pathname ===
+                "/api/auth/agency/password-login" &&
+              res.request().method() === "POST"
+            );
+          } catch {
+            return false;
+          }
+        }),
+        page.locator('button[type="submit"]').click(),
+      ]);
+    } catch {
+      login = null;
+    }
+    const loginOutcome = classifyNormalPasswordLoginResponse(login);
+    if (!loginOutcome.ok) {
+      throw createRoleLoginFailureError({
+        role: safeRole,
+        step: "password-login",
+        httpStatus: loginOutcome.httpStatus,
+        failureClass: loginOutcome.failureClass,
+        reason: loginOutcome.reason,
+      });
+    }
+    stepHttpStatus = 200;
+    step = "post-login-redirect";
     await page.waitForURL(`${cfg.origin}/`);
-    const session = await body(
-      await context.request.get(`${cfg.origin}/api/auth/session`, {
+    step = "session-check";
+    stepHttpStatus = null;
+    const sessionResponse = await context.request.get(
+      `${cfg.origin}/api/auth/session`,
+      {
         headers: cloudHeaders(),
-      }),
+      },
     );
+    stepHttpStatus = normalizeHttpStatus(
+      typeof sessionResponse?.status === "function"
+        ? sessionResponse.status()
+        : null,
+    );
+    const session = await body(sessionResponse);
+    step = "session-binding";
     check(
       session.active === true &&
         session.identity?.realm === "agency" &&
@@ -561,11 +747,47 @@ export async function openRole(browser, role, cfg) {
       context,
       page,
       roleBinding: extractDeidentifiedRoleBinding(role, session.identity),
+      httpStatus: 200,
     };
   } catch (error) {
     await context.close();
-    throw error;
+    if (error?.loginFailureReceipt) {
+      throw error;
+    }
+    throw createRoleLoginFailureError({
+      role: safeRole,
+      step,
+      httpStatus: stepHttpStatus,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: error?.message,
+    });
   }
+}
+
+export async function recordNormalRoleLogin({
+  browser,
+  role,
+  cfg,
+  record,
+  label,
+  roleBindings,
+}) {
+  const safeRole = ALLOWED_LOGIN_ROLES.has(role) ? role : "unknown";
+  let opened = null;
+  await record(label, async () => {
+    opened = await openRole(browser, role, cfg);
+    if (opened.roleBinding && roleBindings) {
+      roleBindings[role] = opened.roleBinding;
+    }
+    return {
+      role: safeRole,
+      step: "password-login",
+      httpStatus: normalizeHttpStatus(opened.httpStatus) ?? 200,
+      hasHttpResponse: true,
+      sessionBound: true,
+    };
+  });
+  return opened;
 }
 
 export const cloudHeaders = () =>
@@ -1511,10 +1733,28 @@ export async function probe(name, operation) {
       result.checks.push({ check: label, ...facts, status });
       return facts;
     } catch (error) {
+      const loginFailureReceipt = extractSafeLoginFailureReceipt(error);
+      if (loginFailureReceipt) {
+        const entry = {
+          check: label,
+          ...loginFailureReceipt,
+          status: "fail",
+        };
+        if (hasDisallowedReceiptLeaks(name, entry, { checkLabel: label })) {
+          result.checks.push({
+            check: label,
+            status: "fail",
+            reason: "sensitive-field-detected-in-receipt",
+          });
+        } else {
+          result.checks.push(entry);
+        }
+        return null;
+      }
       result.checks.push({
         check: label,
         status: "fail",
-        reason: /^[a-zA-Z0-9-]{1,100}$/.test(error.message ?? "")
+        reason: SAFE_REASON_RE.test(error.message ?? "")
           ? error.message
           : "native-browser-or-contract-check-failed",
       });
@@ -1575,11 +1815,13 @@ export async function main() {
     const roleBindings = {};
     const operations = [];
     for (const role of ["viewer", "exporter"]) {
-      let opened;
-      await record(`${role}:normal-ui-login`, async () => {
-        opened = await openRole(browser, role, cfg);
-        if (opened.roleBinding) roleBindings[role] = opened.roleBinding;
-        return { role, sessionBound: true };
+      const opened = await recordNormalRoleLogin({
+        browser,
+        role,
+        cfg,
+        record,
+        label: `${role}:normal-ui-login`,
+        roleBindings,
       });
       if (!opened) continue;
       try {
@@ -2230,6 +2472,60 @@ export async function selfTest() {
       persistenceEvidence: null,
     }).status,
     "fail",
+  );
+  // Socket-free login failure classification & receipt sanitization controls.
+  assert.equal(normalizeHttpStatus(200), 200);
+  assert.equal(normalizeHttpStatus("401"), null);
+  assert.equal(normalizeHttpStatus(600), null);
+  assert.deepEqual(classifyNormalPasswordLoginStatus(200), {
+    ok: true,
+    httpStatus: 200,
+    hasHttpResponse: true,
+    failureClass: null,
+    reason: null,
+  });
+  for (const [status, failureClass] of [
+    [401, LOGIN_FAILURE_CLASSES.HTTP_401],
+    [403, LOGIN_FAILURE_CLASSES.HTTP_403],
+    [429, LOGIN_FAILURE_CLASSES.HTTP_429],
+    [502, LOGIN_FAILURE_CLASSES.HTTP_5XX],
+  ]) {
+    const classified = classifyNormalPasswordLoginResponse({
+      status: () => status,
+    });
+    assert.deepEqual(classified, {
+      ok: false,
+      httpStatus: status,
+      hasHttpResponse: true,
+      failureClass,
+      reason: `normal-password-login-http-${status}`,
+    });
+    assertNoSensitiveReceiptFields(
+      buildDeidentifiedLoginFailureReceipt({
+        role: "viewer",
+        step: "password-login",
+        httpStatus: classified.httpStatus,
+        failureClass: classified.failureClass,
+        reason: classified.reason,
+      }),
+    );
+  }
+  const missingResp = classifyNormalPasswordLoginResponse(null);
+  assert.deepEqual(missingResp, {
+    ok: false,
+    httpStatus: null,
+    hasHttpResponse: false,
+    failureClass: LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE,
+    reason: "normal-password-login-no-http-response",
+  });
+  assertNoSensitiveReceiptFields(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "exporter",
+      step: "password-login",
+      httpStatus: missingResp.httpStatus,
+      failureClass: missingResp.failureClass,
+      reason: missingResp.reason,
+    }),
   );
   console.log(
     "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination and null/zero controls",
