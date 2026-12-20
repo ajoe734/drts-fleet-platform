@@ -1138,3 +1138,46 @@ test("mutated trigger direction and invalid scheduleFaults direction inputs fail
   assert.equal(calleeTrigger.triggerId, "callee-1");
   assert.equal(calleeTrigger.direction, "callee");
 });
+
+test("non-PT-0 packets and tampered profile.payloadType analysis are rejected", () => {
+  const trigger = triggerFor("rtp_loss", "caller");
+  for (const payloadType of [8, 128]) {
+    const impairedCaller = applyLoss(buildTrack("caller"), 3, 2).map(
+      (packet) => ({ ...packet, payloadType }),
+    );
+    const callee = buildTrack("callee").map((packet) => ({
+      ...packet,
+      payloadType,
+    }));
+    const badCapture = buildCapture(impairedCaller, callee);
+    const verified = verifyBidirectionalRtpCapture(badCapture, SCOPE, NOW_MS);
+    assert.equal(verified.ok, false);
+    assert.equal(verified.reason, "unexpected_payload_type");
+
+    const assessment = assessRecovery(
+      trigger,
+      buildObserved(trigger, { mediaCapture: badCapture }),
+      NOW_MS,
+    );
+    assert.equal(assessment.ok, false);
+    assert.equal(assessment.firstFailedStage, "fault");
+    assert.equal(assessment.failureCategory, "RTP_INGRESS");
+    assert.equal(assessment.reason, "invalid_fault");
+  }
+
+  const validCaller = applyLoss(buildTrack("caller"), 3, 2);
+  const validCallee = buildTrack("callee");
+  const validCapture = buildCapture(validCaller, validCallee);
+  const analysis = analyzeBidirectionalCall(validCapture.packets);
+  const tamperedAnalysis = {
+    ...analysis,
+    profile: { ...analysis.profile, payloadType: 8 },
+  };
+  const tamperedResult = verifyBidirectionalRtpCapture(
+    { ...validCapture, analysis: tamperedAnalysis },
+    SCOPE,
+    NOW_MS,
+  );
+  assert.equal(tamperedResult.ok, false);
+  assert.equal(tamperedResult.reason, "analysis_capture_mismatch");
+});
