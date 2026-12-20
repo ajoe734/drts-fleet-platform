@@ -650,6 +650,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
       releaseCoal();
       const [coalR1, coalR2] = await Promise.all([coalP1, coalP2]);
       expect(inst5.acceptSpy).toHaveBeenCalledTimes(1);
+      expect(coalR1.data.outcome).toBe("accept_pending");
+      expect(coalR2.data.outcome).toBe("accept_pending");
+      expect(coalR1.data.actionReceipt?.auditId).toBeTruthy();
+      expect(coalR1.data.actionReceipt?.requestId).toBe("req-r11c-pg-coal-1");
       expect(coalR2.data.actionReceipt?.auditId).toBe(
         coalR1.data.actionReceipt?.auditId,
       );
@@ -658,6 +662,20 @@ describe.skipIf(!process.env.DATABASE_URL)(
         "forwarder_sandbox",
         extOrderIdCoalesce,
       );
+      expect(persistedCoal?.acceptedDriverId).toBe(driverB);
+      expect(
+        persistedCoal?.driverActionAudits?.filter(
+          (entry) => entry.action === "accept",
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          driverId: driverB,
+          offerEpoch: persistedCoal?.offerEpoch,
+          actionName: "relay_driver_accept",
+          requestId: "req-r11c-pg-coal-1",
+          auditId: coalR1.data.actionReceipt?.auditId,
+        }),
+      ]);
       expect(
         persistedCoal?.driverActionAudits?.some(
           (entry) =>
