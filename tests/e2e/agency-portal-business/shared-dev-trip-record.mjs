@@ -540,6 +540,7 @@ export const LOGIN_CHECK_CODES = Object.freeze({
   API_DATA_ENVELOPE: "api-data-envelope",
   ROLE_SESSION_AGENCY_BINDING: "role-session-agency-binding",
   ROLE_SESSION_PERMISSIONS: "role-session-permissions",
+  SENSITIVE_FIELD_DETECTED_IN_RECEIPT: "sensitive-field-detected-in-receipt",
 });
 
 const VISIT_LOGIN_200_CHECK_CODES = new Set([
@@ -553,6 +554,7 @@ const SESSION_CHECK_200_CHECK_CODES = new Set([
 const SESSION_BINDING_200_CHECK_CODES = new Set([
   LOGIN_CHECK_CODES.ROLE_SESSION_AGENCY_BINDING,
   LOGIN_CHECK_CODES.ROLE_SESSION_PERMISSIONS,
+  LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT,
 ]);
 
 const ALLOWED_LOGIN_ROLES = new Set(["viewer", "exporter"]);
@@ -936,10 +938,22 @@ export async function openRole(browser, role, cfg) {
           !session.identity.roles.includes("agency_exporter")),
       "role-session-permissions",
     );
+    let roleBinding;
+    try {
+      roleBinding = extractDeidentifiedRoleBinding(role, session.identity);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT
+      ) {
+        check(false, LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT);
+      }
+      throw error;
+    }
     return {
       context,
       page,
-      roleBinding: extractDeidentifiedRoleBinding(role, session.identity),
+      roleBinding,
       httpStatus: 200,
     };
   } catch (error) {
@@ -2770,6 +2784,11 @@ export async function selfTest() {
     ["session-check", 200, LOGIN_CHECK_CODES.API_DATA_ENVELOPE],
     ["session-binding", 200, LOGIN_CHECK_CODES.ROLE_SESSION_AGENCY_BINDING],
     ["session-binding", 200, LOGIN_CHECK_CODES.ROLE_SESSION_PERMISSIONS],
+    [
+      "session-binding",
+      200,
+      LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT,
+    ],
   ]) {
     assert.equal(
       buildDeidentifiedLoginFailureReceipt({
@@ -2782,6 +2801,24 @@ export async function selfTest() {
       checkCode,
     );
   }
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "session-binding",
+      httpStatus: 200,
+      reason: LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT,
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "session-check",
+      httpStatus: 200,
+      checkCode: LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT,
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
   assert.equal(
     buildDeidentifiedLoginFailureReceipt({
       role: "viewer",

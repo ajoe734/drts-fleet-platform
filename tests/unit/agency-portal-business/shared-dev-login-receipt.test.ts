@@ -170,7 +170,9 @@ type SessionBehavior =
   | { kind: "envelope-empty" }
   | { kind: "json-throws"; errorMessage: string }
   | { kind: "agency-mismatch" }
-  | { kind: "roles-empty" };
+  | { kind: "roles-empty" }
+  | { kind: "sensitive-principal-id" }
+  | { kind: "unprojected-sensitive-email" };
 
 type LoginBehavior =
   | {
@@ -448,6 +450,10 @@ function createOfflineBrowser(
               sessionBehavior?.kind === "roles-empty"
                 ? []
                 : [`agency_${roleKey}`];
+            const principalId =
+              sessionBehavior?.kind === "sensitive-principal-id"
+                ? SYNTH_EMAIL
+                : `principal-${roleKey}`;
             return {
               status: () => 200,
               json: async () => ({
@@ -457,10 +463,13 @@ function createOfflineBrowser(
                     realm: "agency",
                     actor_type: "agency_user",
                     agency_id: agencyId,
-                    principal_id: `principal-${roleKey}`,
+                    principal_id: principalId,
                     membership_id: `membership-${roleKey}`,
                     session_id: `session-${roleKey}`,
                     roles,
+                    ...(sessionBehavior?.kind === "unprojected-sensitive-email"
+                      ? { email: SYNTH_EMAIL }
+                      : {}),
                   },
                 },
               }),
@@ -1785,6 +1794,267 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
     },
   );
 
+  it("preserves trusted sensitive-field-detected-in-receipt reason when projected role binding contains sensitive value across both entrypoints", async () => {
+    const trip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 200,
+      session: { kind: "sensitive-principal-id" },
+    });
+    const locale = await replayEntrypoint("locale", {
+      kind: "http",
+      status: 200,
+      session: { kind: "sensitive-principal-id" },
+    });
+
+    for (const [entrypoint, result] of [
+      ["trip-record", trip],
+      ["locale", locale],
+    ] as const) {
+      expect(result.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(result.report.status).toBe("fail");
+      for (const role of ["viewer", "exporter"] as const) {
+        const label =
+          entrypoint === "trip-record"
+            ? `${role}:normal-ui-login`
+            : `${role}:locale-normal-ui-login`;
+        expect(result.report.checks.find((c) => c.check === label)).toEqual({
+          check: label,
+          role,
+          step: "session-binding",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "sensitive-field-detected-in-receipt",
+          status: "fail",
+        });
+      }
+      expect(result.observed.loginSubmitCount).toEqual({
+        viewer: 1,
+        exporter: 1,
+      });
+      expect(result.observed.contextClosed).toEqual({
+        viewer: true,
+        exporter: true,
+      });
+      expect(result.observed.protectedOps).toEqual([
+        `waitForURL:${ORIGIN}/`,
+        "context.request.get:/api/auth/session",
+        `waitForURL:${ORIGIN}/`,
+        "context.request.get:/api/auth/session",
+      ]);
+      expect(
+        result.observed.protectedOps.some((op) => op.includes("/api/agency/")),
+      ).toBe(false);
+      expect(result.observed.forbiddenResponseReads).toEqual([]);
+      assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+    }
+  });
+
+  it("keeps 200 normal login passing when unprojected identity.email is present without leaking it", async () => {
+    const savedEmail = process.env.OPS_DEV_TEST_INVITEE_EMAIL;
+    const savedPassword = process.env.OPS_DEV_AGENCY_VIEWER_PASSWORD;
+    process.env.OPS_DEV_TEST_INVITEE_EMAIL = SYNTH_EMAIL;
+    process.env.OPS_DEV_AGENCY_VIEWER_PASSWORD = SYNTH_VIEWER_PASSWORD;
+    const observed: ObservedCalls = {
+      loginSubmitCount: { viewer: 0, exporter: 0 },
+      contextClosed: { viewer: false, exporter: false },
+      protectedOps: [],
+      forbiddenResponseReads: [],
+      waitForUrlCalls: [],
+    };
+    try {
+      const { createRoleContext } = createOfflineBrowser(
+        "a".repeat(40),
+        {
+          kind: "http",
+          status: 200,
+          session: { kind: "unprojected-sensitive-email" },
+        },
+        observed,
+      );
+      const browser = {
+        newContext: async () => createRoleContext(),
+      };
+      const recorded: Array<Record<string, unknown>> = [];
+      const roleBindings: Record<string, unknown> = {};
+      const record = async (
+        label: string,
+        action: () => Promise<Record<string, unknown>>,
+      ) => {
+        const facts = await action();
+        const entry = { check: label, ...facts, status: "pass" };
+        recorded.push(entry);
+        return facts;
+      };
+
+      const opened = await tripModule.recordNormalRoleLogin({
+        browser,
+        role: "viewer",
+        cfg: {
+          origin: ORIGIN,
+          runtimeSha: "a".repeat(40),
+          fixture: { agencyId: AGENCY_ID },
+        },
+        record,
+        label: "viewer:normal-ui-login",
+        roleBindings,
+      });
+
+      expect(opened).not.toBeNull();
+      expect(opened?.httpStatus).toBe(200);
+      expect(roleBindings.viewer).toMatchObject({
+        role: "viewer",
+        agencyId: AGENCY_ID,
+        principalId: "principal-viewer",
+      });
+      expect("email" in (roleBindings.viewer as Record<string, unknown>)).toBe(
+        false,
+      );
+      expect(recorded).toEqual([
+        {
+          check: "viewer:normal-ui-login",
+          role: "viewer",
+          step: "password-login",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          sessionBound: true,
+          status: "pass",
+        },
+      ]);
+      expect(observed.contextClosed.viewer).toBe(false);
+      expect(observed.loginSubmitCount.viewer).toBe(1);
+      expect(
+        auditModule.findSensitiveReceiptLeaks(roleBindings.viewer),
+      ).toEqual([]);
+      expect(auditModule.findSensitiveReceiptLeaks(recorded)).toEqual([]);
+      expect(JSON.stringify({ roleBindings, recorded })).not.toContain(
+        SYNTH_EMAIL,
+      );
+    } finally {
+      if (savedEmail === undefined)
+        delete process.env.OPS_DEV_TEST_INVITEE_EMAIL;
+      else process.env.OPS_DEV_TEST_INVITEE_EMAIL = savedEmail;
+      if (savedPassword === undefined)
+        delete process.env.OPS_DEV_AGENCY_VIEWER_PASSWORD;
+      else process.env.OPS_DEV_AGENCY_VIEWER_PASSWORD = savedPassword;
+    }
+  });
+
+  it("keeps generic reason when external goto or session.json throws sensitive-field-detected-in-receipt across both entrypoints", async () => {
+    const gotoTrip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 200,
+      visitLogin: {
+        kind: "goto-throws",
+        errorMessage: "sensitive-field-detected-in-receipt",
+      },
+    });
+    const gotoLocale = await replayEntrypoint("locale", {
+      kind: "http",
+      status: 200,
+      visitLogin: {
+        kind: "goto-throws",
+        errorMessage: "sensitive-field-detected-in-receipt",
+      },
+    });
+
+    for (const [entrypoint, result] of [
+      ["trip-record", gotoTrip],
+      ["locale", gotoLocale],
+    ] as const) {
+      expect(result.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(result.report.status).toBe("fail");
+      for (const role of ["viewer", "exporter"] as const) {
+        const label =
+          entrypoint === "trip-record"
+            ? `${role}:normal-ui-login`
+            : `${role}:locale-normal-ui-login`;
+        expect(result.report.checks.find((c) => c.check === label)).toEqual({
+          check: label,
+          role,
+          step: "visit-login",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+          status: "fail",
+        });
+      }
+      expect(result.observed.loginSubmitCount).toEqual({
+        viewer: 0,
+        exporter: 0,
+      });
+      expect(result.observed.contextClosed).toEqual({
+        viewer: true,
+        exporter: true,
+      });
+      expect(result.observed.protectedOps).toEqual([]);
+      expect(result.observed.waitForUrlCalls).toEqual([]);
+      expect(result.observed.forbiddenResponseReads).toEqual([]);
+      assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+    }
+
+    const jsonTrip = await replayEntrypoint("trip-record", {
+      kind: "http",
+      status: 200,
+      session: {
+        kind: "json-throws",
+        errorMessage: "sensitive-field-detected-in-receipt",
+      },
+    });
+    const jsonLocale = await replayEntrypoint("locale", {
+      kind: "http",
+      status: 200,
+      session: {
+        kind: "json-throws",
+        errorMessage: "sensitive-field-detected-in-receipt",
+      },
+    });
+
+    for (const [entrypoint, result] of [
+      ["trip-record", jsonTrip],
+      ["locale", jsonLocale],
+    ] as const) {
+      expect(result.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(result.report.status).toBe("fail");
+      for (const role of ["viewer", "exporter"] as const) {
+        const label =
+          entrypoint === "trip-record"
+            ? `${role}:normal-ui-login`
+            : `${role}:locale-normal-ui-login`;
+        expect(result.report.checks.find((c) => c.check === label)).toEqual({
+          check: label,
+          role,
+          step: "session-check",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+          status: "fail",
+        });
+      }
+      expect(result.observed.loginSubmitCount).toEqual({
+        viewer: 1,
+        exporter: 1,
+      });
+      expect(result.observed.contextClosed).toEqual({
+        viewer: true,
+        exporter: true,
+      });
+      expect(result.observed.protectedOps).toEqual([
+        `waitForURL:${ORIGIN}/`,
+        "context.request.get:/api/auth/session",
+        `waitForURL:${ORIGIN}/`,
+        "context.request.get:/api/auth/session",
+      ]);
+      expect(
+        result.observed.protectedOps.some((op) => op.includes("/api/agency/")),
+      ).toBe(false);
+      expect(result.observed.forbiddenResponseReads).toEqual([]);
+      assertNoSensitiveStrings(result.raw, result.report, entrypoint);
+    }
+  });
+
   it("validates trusted step+status checkCode pairs and rejects tampered/cross-step codes", () => {
     const allowedKeys = [
       "role",
@@ -1950,7 +2220,104 @@ describe("DEV-FIX-3CF69D60797543C3 shared agency login failure receipts", () => 
           reason: "role-session-permissions",
         },
       },
+      {
+        input: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 200,
+          checkCode: "sensitive-field-detected-in-receipt",
+          reason: SYNTH_VIEWER_PASSWORD,
+        },
+        expected: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "sensitive-field-detected-in-receipt",
+        },
+      },
       // Invalid / tampered / cross-step combinations
+      {
+        input: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 200,
+          reason: "sensitive-field-detected-in-receipt",
+        },
+        expected: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: 200,
+          checkCode: "sensitive-field-detected-in-receipt",
+        },
+        expected: {
+          role: "viewer",
+          step: "visit-login",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "session-check",
+          httpStatus: 200,
+          checkCode: "sensitive-field-detected-in-receipt",
+        },
+        expected: {
+          role: "viewer",
+          step: "session-check",
+          httpStatus: 200,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: null,
+          checkCode: "sensitive-field-detected-in-receipt",
+        },
+        expected: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: null,
+          hasHttpResponse: false,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
+      {
+        input: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 503,
+          checkCode: "sensitive-field-detected-in-receipt",
+        },
+        expected: {
+          role: "viewer",
+          step: "session-binding",
+          httpStatus: 503,
+          hasHttpResponse: true,
+          failureClass: "login-step-failed",
+          reason: "native-browser-or-contract-check-failed",
+        },
+      },
       {
         input: {
           role: "viewer",
