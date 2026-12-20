@@ -288,7 +288,7 @@ function aliases(obj: Json, key: string): unknown[] {
   return values;
 }
 
-function isEnabledDescriptor(descriptor: Json, action: unknown): boolean {
+function isEnabledDescriptor(descriptor: Json, action: string): boolean {
   const risks = aliases(descriptor, "riskLevel");
   return (
     descriptor.action === action &&
@@ -301,13 +301,26 @@ function isEnabledDescriptor(descriptor: Json, action: unknown): boolean {
 
 // Instructions contain only the offered action. A resource can also offer
 // other actions (e.g. unbind). Redaction may omit the entire projection.
-function contradictsAction(obj: Json, action: string, instruction = false) {
+function contradictsAction(
+  obj: Json,
+  action: string,
+  instruction = false,
+): boolean {
+  // A different instruction may name this resource but offer other actions.
+  // Check its actions only when reconciling the instruction itself.
+  if (!instruction && aliases(obj, "instructionId").length) return false;
   return aliases(obj, "availableActions").some((actions) => {
     if (!Array.isArray(actions) || (instruction && actions.length !== 1)) {
       return true;
     }
-    const matching = actions.filter((item) => item?.action === action);
-    return matching.length !== 1 || !isEnabledDescriptor(matching[0], action);
+    const matching = actions.filter(
+      (item: unknown): item is Json =>
+        !!item &&
+        typeof item === "object" &&
+        "action" in item &&
+        item.action === action,
+    );
+    return matching.length !== 1 || !isEnabledDescriptor(matching[0]!, action);
   });
 }
 
@@ -388,11 +401,16 @@ function checkPresenceResponse(
     return null;
   }
   const atDisplay = !relatedWrite && queried === timeline.shown;
+  // PlatformPresenceSummary.matchingSuppressions has a separate status.
+  const suppressionStatus =
+    aliases(obj, "suppressionId").length > 0 &&
+    (obj.status === "active" || obj.status === "released");
   if (
     platformCodes.some((code) => code !== instruction.platformCode) ||
     drivers.some((driver) => driver !== instruction.driverId) ||
     // The attachment wrapper has a separate readback status (e.g. confirmed).
     ("status" in obj &&
+      !suppressionStatus &&
       container !== "readback" &&
       !("data" in obj) &&
       (platformCodes.length > 0 || aliases(obj, "actionReceipt").length > 0) &&
@@ -525,10 +543,12 @@ function checkProofResponse(
   const { obj, meta } = layer;
   const taskIds = aliases(obj, "taskId");
   const orderIds = aliases(obj, "orderId");
-  const identifiesTask =
+  // reassignDispatch cancels the old task and keeps the order. An explicit
+  // task ID takes precedence on a query. A write must match all supplied IDs.
+  const sameTask =
+    relatedWrite ||
     taskIds.includes(instruction.taskId) ||
-    orderIds.includes(instruction.orderId);
-  const sameTask = relatedWrite || identifiesTask;
+    (!taskIds.length && orderIds.includes(instruction.orderId));
   // Only the capture and its readback can describe the proof's origin
   // implicitly. List items and platform summaries have their own identities.
   const captureOrigin =
@@ -760,14 +780,6 @@ function checkRetainedResponse(
       parseUtc,
     );
     if (issue) return issue;
-  }
-  // Other instructions and matching suppressions have their own status
-  // and actions, even when they name the same driver, task or platform.
-  if (
-    !relatedWrite &&
-    (instructionIds.length || aliases(obj, "suppressionId").length)
-  ) {
-    return null;
   }
   if (instruction.kind === "proof_required") {
     const issue = checkProofResponse(layer, instruction, timeline, parseUtc, {
