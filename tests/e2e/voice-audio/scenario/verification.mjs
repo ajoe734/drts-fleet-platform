@@ -1050,7 +1050,12 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         decision.event.utteranceStartedMs > responseStart.atMs) ||
       (decision.event.utteranceEndedMs !== undefined &&
         decision.event.utteranceEndedMs > responseStart.atMs) ||
-      !responseStartMatchesRound(responseStart, response, decision.event, readback.event) ||
+      !responseStartMatchesRound(
+        responseStart,
+        response,
+        decision.event,
+        readback.event,
+      ) ||
       (response.playbackIdHash !== undefined &&
         response.playbackIdHash !== readback.event.playbackIdHash) ||
       (response.playbackGeneration !== undefined &&
@@ -1392,8 +1397,9 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
           ({ event: receipt }) =>
             receipt.entityKind === "order" &&
             receipt.atMs >= event.atMs &&
-            ((result?.operationIdHash !== undefined &&
-              result.operationIdHash === receipt.operationIdHash) ||
+            ([event.operationIdHash, result?.operationIdHash].some(
+              (id) => id !== undefined && id === receipt.operationIdHash,
+            ) ||
               requests.some(
                 (id) =>
                   receipt.originatingRequestIdHash === id ||
@@ -1425,9 +1431,9 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
             ({ event: receipt }) =>
               receipt.entityKind === "task" &&
               receipt.atMs >= event.atMs &&
-              (([event.operationIdHash, result?.operationIdHash].some(
+              ([event.operationIdHash, result?.operationIdHash].some(
                 (id) => id !== undefined && receipt.operationIdHash === id,
-              )) ||
+              ) ||
                 requests.some(
                   (id) =>
                     receipt.originatingRequestIdHash === id ||
@@ -1487,9 +1493,9 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
             ({ event: receipt }) =>
               receipt.entityKind === "task" &&
               receipt.atMs >= event.atMs &&
-              (([event.operationIdHash, result?.operationIdHash].some(
+              ([event.operationIdHash, result?.operationIdHash].some(
                 (id) => id !== undefined && receipt.operationIdHash === id,
-              )) ||
+              ) ||
                 [event.requestIdHash, result?.requestIdHash].some(
                   (id) =>
                     id !== undefined &&
@@ -1522,8 +1528,9 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         const matched = receipts.some(
           ({ event: receipt }) =>
             receipt.entityKind === "order" &&
-            ((tool?.operationIdHash !== undefined &&
-              receipt.operationIdHash === tool.operationIdHash) ||
+            ([event.operationIdHash, tool?.operationIdHash].some(
+              (id) => id !== undefined && receipt.operationIdHash === id,
+            ) ||
               requestIds.some(
                 (id) =>
                   receipt.originatingRequestIdHash === id ||
