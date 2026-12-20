@@ -579,7 +579,8 @@ function extractToolsForCall(timeline, callIdHash) {
         startedAtMs: started?.startedAtMs ?? null,
         completedAtMs: event.atMs,
         operationIdHash: event.operationIdHash ?? null,
-        requestIdHash: event.requestIdHash,
+        requestIdHash: event.requestIdHash ?? started?.requestIdHash,
+        completedRequestIdHash: event.requestIdHash,
         workerSessionIdHash: event.workerSessionIdHash,
         startedWorkerSessionIdHash: started?.workerSessionIdHash,
         startedRequestIdHash: started?.requestIdHash,
@@ -789,8 +790,8 @@ function invalidToolIdentity(tools, sessionIdHash) {
         (tool.startedWorkerSessionIdHash !== undefined &&
           tool.startedWorkerSessionIdHash !== sessionIdHash) ||
         (tool.startedRequestIdHash !== undefined &&
-          tool.requestIdHash !== undefined &&
-          tool.startedRequestIdHash !== tool.requestIdHash),
+          tool.completedRequestIdHash !== undefined &&
+          tool.startedRequestIdHash !== tool.completedRequestIdHash),
     )
   );
 }
@@ -952,6 +953,68 @@ function callerSpeechMatches(decision, readback, sessionIdHash) {
   );
 }
 
+// A recorded readback may carry the present API request and playback order.
+// Bind those optional projections to this round, not a different tool or an
+// older readback. Independent recordings may omit either projection.
+function readbackProjectionMatches(readback, prior, tools) {
+  if (readback.presentRequestIdHash === undefined) return true;
+  return tools.some(
+    (tool) =>
+      presentMatchesReadback(tool, readback) &&
+      tool.requestIdHash === readback.presentRequestIdHash &&
+      tool.sourceIndex < readback.sourceIndex &&
+      (tool.completedAtMs ?? tool.atMs) <= readback.atMs &&
+      (!prior ||
+        (tool.startedSourceIndex > prior.sourceIndex &&
+          tool.startedAtMs >= prior.atMs)),
+  );
+}
+
+function decisionProjectionMatches(decision, readback) {
+  return (
+    (readback.playbackSequence === undefined ||
+      decision.playbackSequence === undefined ||
+      readback.playbackSequence === decision.playbackSequence) &&
+    (readback.playbackSequence === undefined ||
+      decision.utterancePlaybackSequence === undefined ||
+      readback.playbackSequence === decision.utterancePlaybackSequence) &&
+    (decision.expiresMs === undefined ||
+      (Number.isSafeInteger(decision.expiresMs) &&
+        decision.atMs < decision.expiresMs &&
+        (readback.expiresMs === undefined ||
+          decision.expiresMs === readback.expiresMs)))
+  );
+}
+
+// Only a synchronous executeAndVerifyCase witness can attest delivery of a
+// readback into an executor wait. reducer-only runTimeline results have no
+// commands and do not carry a `reason`; their complete recording stands alone.
+function executorReadbacksObserved(
+  executionResult,
+  caseId,
+  callIdHash,
+  readbacks,
+) {
+  if (!executionResult?.reason || !readbacks.length) return true;
+  if (executionResult.case_id !== caseId) return false;
+  const waits = executionResult.state?.waits ?? [];
+  return readbacks.every((readback) =>
+    waits.some(
+      (wait) =>
+        wait.status === "observed" &&
+        wait.target?.type === "proposal_presented" &&
+        wait.target.callIdHash === callIdHash &&
+        wait.target.eventRef === readback.eventRef &&
+        wait.lastObserved?.callIdHash === callIdHash &&
+        wait.lastObserved?.eventRef === readback.eventRef &&
+        wait.lastObserved?.proposalIdHash === readback.proposalIdHash &&
+        wait.lastObserved?.proposalVersion === readback.proposalVersion &&
+        wait.lastObserved?.playbackIdHash === readback.playbackIdHash &&
+        wait.lastObserved?.playbackGeneration === readback.playbackGeneration,
+    ),
+  );
+}
+
 // Optional D1 projections must agree whenever present; a receipt at the
 // start millisecond still cannot predate the accepted tool start occurrence.
 function committedReceiptMatches(
@@ -961,7 +1024,9 @@ function committedReceiptMatches(
   effectTools = [committed],
   timingMode = null,
 ) {
-  const requests = effectTools.map((tool) => tool.requestIdHash);
+  const requests = effectTools.map(
+    (tool) => tool.requestIdHash ?? tool.startedRequestIdHash,
+  );
   const recordedRequests = requests.filter((id) => id !== undefined);
   return (
     new Set(recordedRequests).size === recordedRequests.length &&
@@ -1302,6 +1367,29 @@ export function verifyConfirmationStopPoint({
     const acceptedDecisions = (timeline.acceptedOccurrences ?? [])
       .filter(({ event }) => event.type === "confirmation_decided")
       .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+    if (
+      !executorReadbacksObserved(
+        executionResult,
+        caseId,
+        callIdHash,
+        acceptedReadbacks,
+      ) ||
+      acceptedReadbacks.some(
+        (readback, index) =>
+          !readbackProjectionMatches(
+            readback,
+            acceptedReadbacks[index - 1],
+            observedTools,
+          ),
+      ) ||
+      acceptedDecisions.some((decision) => {
+        const readback = acceptedReadbacks.findLast(
+          (p) => p.sourceIndex < decision.sourceIndex,
+        );
+        return !readback || !decisionProjectionMatches(decision, readback);
+      })
+    )
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
     if (
       observedTools.some(
         (tool) =>
@@ -1703,9 +1791,12 @@ export function verifyProposalLifecycle({
         .map((event) => ({
           proposalIdHash: event.proposalIdHash,
           proposalVersion: event.proposalVersion,
+          eventRef: event.eventRef,
           sourceIndex: nextPresentedPosition(),
           playbackIdHash: event.playbackIdHash,
           playbackGeneration: event.playbackGeneration ?? null,
+          playbackSequence: event.playbackSequence,
+          presentRequestIdHash: event.presentRequestIdHash,
           atMs: event.atMs,
           expiresMs: event.expiresMs,
         }))
@@ -1825,7 +1916,8 @@ export function verifyProposalLifecycle({
           decision.playbackIdHash === version.playbackIdHash &&
           Number.isSafeInteger(decision.playbackGeneration) &&
           decision.playbackGeneration === version.playbackGeneration &&
-          callerSpeechMatches(decision, version, call?.sessionIdHash),
+          callerSpeechMatches(decision, version, call?.sessionIdHash) &&
+          decisionProjectionMatches(decision, version),
       ),
     );
   const hasCorrection = corrections.length > 0;
@@ -1870,22 +1962,20 @@ export function verifyProposalLifecycle({
       });
     if (event.type === "tool_call_completed") {
       const started = toolNames.get(event.toolCallIdHash);
-      acceptedTools.push({
+      const tool = {
         ...event,
         name: started?.name,
         startedAtMs: started?.atMs,
         startedSourceIndex: started?.sourceIndex,
         startedWorkerSessionIdHash: started?.workerSessionIdHash,
         startedRequestIdHash: started?.requestIdHash,
+        completedRequestIdHash: event.requestIdHash,
+        requestIdHash: event.requestIdHash ?? started?.requestIdHash,
         sourceIndex,
-      });
+      };
+      acceptedTools.push(tool);
       if (["committed", "replayed"].includes(event.outcome))
-        effectTools.push({
-          ...event,
-          name: started?.name,
-          startedAtMs: started?.atMs,
-          startedSourceIndex: started?.sourceIndex,
-        });
+        effectTools.push(tool);
       else if (started?.name === "respond_to_confirmation") {
         const matchingCorrection = corrections.some(
           (correction) =>
@@ -2000,6 +2090,20 @@ export function verifyProposalLifecycle({
     .filter(({ event }) => event.type === "confirmation_decided")
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
   const invalidEffect =
+    !executorReadbacksObserved(
+      executionResult,
+      caseId,
+      callIdHash,
+      presentedVersions,
+    ) ||
+    presentedVersions.some(
+      (version, index) =>
+        !readbackProjectionMatches(
+          version,
+          presentedVersions[index - 1],
+          acceptedTools,
+        ),
+    ) ||
     acceptedTools.some(successfulToolContradictsApi) ||
     invalidToolIdentity(acceptedTools, call?.sessionIdHash) ||
     acceptedDecisions.some((decision) => {

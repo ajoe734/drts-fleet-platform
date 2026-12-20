@@ -3514,7 +3514,18 @@ test("F6/F10 terminal witness: stopped proposal is not accepted; rejected BYE do
   valid.ready();
   valid.event(proposal.type, 60, proposal);
   valid.audio(61, "wrong");
-  assert.equal((await valid.runPromise).verification.proposal.passed, true);
+  const stoppedBeforeReadback = await valid.runPromise;
+  assert.equal(stoppedBeforeReadback.verification.proposal.passed, false);
+  // The proposal-only recording is independently usable, but a callback
+  // delivered while the executor waited for audio is not a hit on its wait.
+  assert.equal(
+    verifyProposalLifecycle({
+      callIdHash: "A",
+      proposalIdHash: "prop-b01",
+      events: [...readyEvents("A"), proposal],
+    }).passed,
+    true,
+  );
 
   for (const complete of [false, true]) {
     const d = createOfflineDriver("VA-B01", "A", {
@@ -5068,8 +5079,13 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     [6, 21],
   ]) {
     const events = structuredClone(original);
-    events[priorIndex].requestIdHash = events[effectIndex].requestIdHash = "req1";
-    assert.equal(check(events), false, `duplicate start/completion ${priorIndex}`);
+    events[priorIndex].requestIdHash = events[effectIndex].requestIdHash =
+      "req1";
+    assert.equal(
+      check(events),
+      false,
+      `duplicate start/completion ${priorIndex}`,
+    );
   }
   for (const origin of ["req2", "req1"]) {
     const events = structuredClone(original);
@@ -5078,7 +5094,7 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     if (origin === "req1") events[23].requestIdHashes = ["req1"];
     assert.equal(check(events), origin === "req1", `receipt ${origin}`);
   }
-  for (const mutate of [
+  for (const [label, mutate] of Object.entries([
     (events) => {
       events[10].requestIdHash = "present1";
       events[18].requestIdHash = "present2";
@@ -5088,17 +5104,21 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
       events[19].playbackSequence = 2;
       events[20].playbackSequence = events[20].utterancePlaybackSequence = 1;
     },
-    (events) => { events[20].expiresMs = 40; },
-  ]) {
+    (events) => {
+      events[20].expiresMs = 40;
+    },
+  ])) {
     const events = structuredClone(original);
     mutate(events);
-    assert.equal(check(events), false, "C03 conflicting v2 readback");
+    assert.equal(check(events), false, `C03 conflicting v2 readback ${label}`);
   }
   {
     const events = structuredClone(original);
     events[18].requestIdHash = events[19].presentRequestIdHash = "present2";
-    events[19].playbackSequence = events[20].playbackSequence =
-      events[20].utterancePlaybackSequence = 2;
+    events[19].playbackSequence =
+      events[20].playbackSequence =
+      events[20].utterancePlaybackSequence =
+        2;
     events[20].expiresMs = 100;
     assert.equal(check(events), true, "matching optional v2 projections");
   }
@@ -7310,11 +7330,34 @@ test("Codex d96666b: B01 executor readback, tool requests and optional readback 
     const call = pair[mode];
     call.caseId = "VA-B01";
     assert.equal(check(pair, mode), true);
-    for (const [priorIndex, effectIndex] of [[5, 15], [6, 15]]) {
+    {
       const p = c04Pair();
       p[mode].caseId = "VA-B01";
-      p[mode].events[priorIndex].requestIdHash =
-        p[mode].events[effectIndex].requestIdHash = "req1";
+      p[mode].events[5].requestIdHash = "req-start";
+      p[mode].events[6].requestIdHash = "req-finish";
+      assert.equal(
+        check(p, mode),
+        false,
+        "same tool conflicting request halves",
+      );
+      assert.equal(
+        compareExpectedTools({
+          caseId: "VA-B01",
+          callIdHash: p[mode].callIdHash,
+          events: p[mode].events,
+        }).passed,
+        false,
+      );
+    }
+    for (const [priorIndex, effectIndex] of [
+      [5, 15],
+      [6, 15],
+    ]) {
+      const p = c04Pair();
+      p[mode].caseId = "VA-B01";
+      p[mode].events[priorIndex].requestIdHash = p[mode].events[
+        effectIndex
+      ].requestIdHash = "req1";
       assert.equal(check(p, mode), false, `reused request ${priorIndex}`);
     }
     for (const mutate of [
@@ -7327,7 +7370,9 @@ test("Codex d96666b: B01 executor readback, tool requests and optional readback 
         events[13].playbackSequence = 1;
         events[14].playbackSequence = events[14].utterancePlaybackSequence = 2;
       },
-      (events) => { events[14].expiresMs = 80; },
+      (events) => {
+        events[14].expiresMs = 80;
+      },
     ]) {
       const p = c04Pair();
       p[mode].caseId = "VA-B01";
@@ -7337,11 +7382,13 @@ test("Codex d96666b: B01 executor readback, tool requests and optional readback 
     {
       const p = c04Pair();
       p[mode].caseId = "VA-B01";
-      p[mode].events[12].requestIdHash =
-        p[mode].events[13].presentRequestIdHash = "present";
+      p[mode].events[12].requestIdHash = p[
+        mode
+      ].events[13].presentRequestIdHash = "present";
       p[mode].events[13].playbackSequence =
         p[mode].events[14].playbackSequence =
-        p[mode].events[14].utterancePlaybackSequence = 1;
+        p[mode].events[14].utterancePlaybackSequence =
+          1;
       p[mode].events[14].expiresMs = 500;
       assert.equal(check(p, mode), true, "matching optional fields");
     }
@@ -7368,7 +7415,10 @@ test("Codex d96666b: B01 executor readback, tool requests and optional readback 
       false,
     );
   }
-  for (const [origin, expected] of [["req2", false], ["req1", true]]) {
+  for (const [origin, expected] of [
+    ["req2", false],
+    ["req1", true],
+  ]) {
     const p = c04Pair();
     p.confirm.caseId = "VA-B01";
     p.confirm.events[15].requestIdHash = "req1";
