@@ -139,6 +139,7 @@ function snapshot({
   missing = false,
   extra = false,
   runSuffix = "",
+  changeIdentity = "",
   failures = ["SIP_SIGNALING"],
   predecessor = null as string | null,
   skipSecondCase = false,
@@ -158,10 +159,16 @@ function snapshot({
     caseId: string,
     scope: ReturnType<typeof buildScope>,
   ) {
-    const callIdHash = hash(`${runKey}-call`);
-    const channelIdHash = hash(`${runKey}-channel`);
+    // Change only B04. Bind observations and delivery proof to the new
+    // execution before computing case, review and run manifests.
+    const identity = (field: string) =>
+      hash(
+        `${runKey}-${field}${caseId === "VA-B04" && changeIdentity === field ? "-other" : ""}`,
+      );
+    const callIdHash = identity("call");
+    const channelIdHash = identity("channel");
     const bridgeIdHash = hash(`${runKey}-bridge`);
-    const sessionIdHash = hash(`${runKey}-worker`);
+    const sessionIdHash = identity("worker");
     const providerSessionIdHash = hash(`${runKey}-provider`);
     const responseIdHash = hash(`${runKey}-response`);
 
@@ -209,7 +216,7 @@ function snapshot({
     const caller = track("caller");
     const assistant = track("assistant");
     const correlation = {
-      attemptIdHash: hash(`${runKey}-attempt`),
+      attemptIdHash: identity("attempt"),
       callIdHash,
       channelIdHash,
       workerSessionIdHash: sessionIdHash,
@@ -610,6 +617,80 @@ function attemptsFrom(dir: string): unknown[] {
   return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
     .audioAttempts;
 }
+
+it.each([
+  ["attempt", "attemptIdHash", "attempt"],
+  ["call", "callIdHash", "call"],
+  ["channel", "channelIdHash", "channel"],
+  ["worker", "workerSessionIdHash", "worker_session"],
+] as const)(
+  "detects fixed-execution drift in %s without publishing identifiers",
+  async (changeIdentity, key, category) => {
+    const audio = snapshot();
+    const alternate = snapshot({ changeIdentity });
+    const before = release(current, current, attemptsFrom(audio));
+    const after = release(current, current, attemptsFrom(alternate));
+    const same = await check(audio, before, 0);
+    const changed = await check(audio, after, 0);
+    const alternateRead = await check(alternate, after, 0);
+    const b04 = (row: { caseId: string }) => row.caseId === "VA-B04";
+    const source = same.report.cases.find(b04).attempts[0];
+    const otherSource = alternateRead.report.cases.find(b04).attempts[0];
+    expect(source.artifactsVerified).toBe(true);
+    expect(otherSource).toMatchObject({
+      candidateSha: source.candidateSha,
+      profile: source.profile,
+      scopeSha256: source.scopeSha256,
+      runIdHash: source.runIdHash,
+      attemptedAt: source.attemptedAt,
+      formalStatus: "passed",
+      harnessOutcome: "success",
+      firstFailedStage: null,
+      lastSuccessfulStage: null,
+      artifactsVerified: true,
+    });
+    expect(otherSource.correlation[key]).not.toBe(source.correlation[key]);
+    expect(otherSource.correlation).toEqual({
+      ...source.correlation,
+      [key]: otherSource.correlation[key],
+    });
+    expect(changed.report).toEqual(same.report);
+    expect(changed.finding).toEqual(same.finding);
+    const published = runCoverage([after]);
+    expect(published.status).toBe(1);
+    expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
+    expect(published.stdout).toBe(runCoverage([before]).stdout);
+    const comparison = changed.review.scopeConsistency;
+    expect(comparison.gaps).toEqual([]);
+    const row = comparison.cases.find(b04);
+    expect(row).toMatchObject({
+      status: "matched",
+      stageStatus: "matched",
+      outcomeStatus: "matched",
+      groups: [{ runBinding: "matched" }],
+    });
+    for (const marker of [
+      "correlation",
+      ...Object.keys(source.correlation),
+      ...Object.values<string>(source.correlation),
+      ...Object.values<string>(otherSource.correlation),
+    ]) {
+      expect(published.stdout).not.toContain(marker);
+      expect(JSON.stringify(comparison)).not.toContain(marker);
+    }
+    expect(JSON.stringify(changed.review) === JSON.stringify(same.review)).toBe(
+      false,
+    );
+    const control = same.review.scopeConsistency.cases.find(b04);
+    expect(control.executionStatus).toBe("matched");
+    expect(row.groups[0].acceptance).toEqual(control.groups[0].acceptance);
+    expect(row.executionStatus).toBe("mismatch");
+    expect(row.groups[0].execution).toEqual({
+      status: "mismatch",
+      differences: [{ index: 0, fields: [category] }],
+    });
+  },
+);
 
 it.each([
   ["first failure", "RTP_INGRESS", null, "OUTPUT_AUDIO", null],
