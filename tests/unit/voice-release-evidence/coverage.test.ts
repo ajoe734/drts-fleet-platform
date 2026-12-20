@@ -1941,6 +1941,20 @@ it.each([
   ],
   ["VA-L01", phone, "media_and_handoff_verified", "deployment_run_id=987"],
   ["VA-R01", d2, "negative_assertions_checked", ["workflow_run_id=123"]],
+  ["VA-R01", d2, "tool_calls_observed", ["run_attempt=1", "job_id=123"]],
+  ["VA-L01", phone, "media_and_handoff_verified", "line_ref=line1"],
+  [
+    "VA-R02",
+    db,
+    "domain_receipts_verified",
+    ["deployment_id=987", "artifact_id=42"],
+  ],
+  [
+    "VA-R02",
+    db,
+    "domain_receipts_verified",
+    ["workflow_sha=" + "c".repeat(40)],
+  ],
   [
     "VA-R02",
     db,
