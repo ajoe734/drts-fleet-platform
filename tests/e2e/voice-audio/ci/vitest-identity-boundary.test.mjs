@@ -53,6 +53,7 @@ function checkResults(collectedTests, tests, { count, issues, missing = [] }) {
     passed: count,
     failed: 0,
     skipped: 0,
+    todo: 0,
     cancelled: 0,
     missing: { modules: [], files: [], tests: missing },
     issues,
@@ -83,7 +84,7 @@ function duplicateIssues(status) {
     : ["duplicate_test", "test_not_passed", "unexpected_test"];
 }
 
-for (const status of ["skipped", "passed", "failed"]) {
+for (const status of ["skipped", "todo", "passed", "failed"]) {
   test(`a renamed ${status} Vitest duplicate voids the match in either order`, () => {
     const rows = [passed(one), { ...two, status }];
     for (const order of [rows, rows.toReversed()]) {
@@ -94,7 +95,7 @@ for (const status of ["skipped", "passed", "failed"]) {
 
 test("a third occurrence cannot restore credit or hide a non-passing match", () => {
   const rows = [passed(two), passed({ ...one, namePath: ["three"] })];
-  for (const status of ["passed", "failed", "skipped"]) {
+  for (const status of ["passed", "failed", "skipped", "todo"]) {
     checkResults([one], [...rows, { ...one, status }], {
       count: 0,
       issues: duplicateIssues(status),

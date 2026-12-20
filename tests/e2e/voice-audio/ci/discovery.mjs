@@ -188,6 +188,7 @@ export function verifyOfflineReport({ plan, planSha256 }, report) {
     passed: 0,
     failed: 0,
     skipped: 0,
+    todo: 0,
     cancelled: 0,
   };
   for (const status of cases.statuses.values()) {
@@ -195,6 +196,7 @@ export function verifyOfflineReport({ plan, planSha256 }, report) {
     if (status === "passed") totals.passed++;
     if (status === "failed") totals.failed++;
     if (status === "skipped") totals.skipped++;
+    if (status === "todo") totals.todo++;
     if (status === "cancelled") totals.cancelled++;
   }
   return {
