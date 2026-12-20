@@ -157,7 +157,8 @@ const commit = (v: string) =>
   typeof v === "string" && /^(?!0+$)[a-f0-9]{40}$/.test(v);
 const digest = (v: string) =>
   typeof v === "string" && /^(?!0+$)[a-f0-9]{64}$/.test(v);
-const run = (v: string) => typeof v === "string" && /^[1-9]\d*$/.test(v);
+const positiveIntegerString = (v: string) =>
+  typeof v === "string" && /^[1-9]\d*$/.test(v);
 function known(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -483,12 +484,58 @@ function sourceOnly(entry: string) {
   );
 }
 
+function allowsEnvironment(level: Level, environment: unknown) {
+  if (environment === "offline") return level === "D1_contract_unit";
+  if (environment === "isolated_hosted")
+    return !level.startsWith("D3") && !level.startsWith("D4");
+  return environment === "deployed";
+}
+
+// A shared record can describe several measurements. An explicit claim
+// must be possible for this case, without binding every layer to one run.
+function consistentClaim(
+  key: string,
+  value: string,
+  record: Partial<EvidenceRecord>,
+  spec: (typeof catalog.cases)[number],
+) {
+  const levels = required.get(spec.case_id)!;
+  switch (key) {
+    case "case_id":
+      return value === spec.case_id;
+    case "level":
+      return levels.some((level) => level === value);
+    case "evidence_class":
+      return levels.some((level) => classes[level] === value);
+    case "language_stratum":
+      return value === spec.stratification.language_stratum;
+    case "line_ref":
+      return value === record.scope?.line_ref;
+    case "environment":
+      return levels.some((level) => allowsEnvironment(level, value));
+    case "provider_path":
+      return (
+        levels.includes("D2_formal_composition_live_provider") &&
+        (value === "formal_composition" || value === "audio_sip")
+      );
+    case "execution":
+      return record.status !== "passed" || value === "measured";
+    case "samples":
+      return (
+        record.status !== "passed" ||
+        (positiveIntegerString(value) && Number.isSafeInteger(Number(value)))
+      );
+    default:
+      return true;
+  }
+}
+
 function recordSourceGaps(
   record: Partial<EvidenceRecord>,
   frozen: Freeze | null,
   pins: ReadonlyMap<string, string | undefined>,
   productRef: string | undefined,
-  language: string,
+  spec: (typeof catalog.cases)[number],
 ) {
   const gaps: string[] = [];
   const executed =
@@ -520,18 +567,19 @@ function recordSourceGaps(
       if (typeof entry !== "string") continue;
       const key = fieldKey(entry);
       const separator = entry.search(/[:=]/);
+      if (separator < 0) continue;
+      const value = entry.slice(separator + 1).trim();
       if (
-        (pins.has(key) || key === "product_ref") &&
-        separator >= 0 &&
-        entry.slice(separator + 1).trim() !==
-          (key === "product_ref" ? productRef : pins.get(key))
+        (pins.has(key) && value !== pins.get(key)) ||
+        (key === "product_ref" && value !== productRef) ||
+        !consistentClaim(key, value, record, spec)
       )
         gaps.push(key);
     }
   }
   const scope = record.scope;
   if (
-    !matches(scope?.language_stratum, language) ||
+    !matches(scope?.language_stratum, spec.stratification.language_stratum) ||
     !matches(scope?.product_ref, productRef) ||
     !matches(scope?.tool_schema_version, catalog.tool_contract_version) ||
     !matches(
@@ -761,16 +809,10 @@ function checkDeployment(
   const { level, environment, deployment } = receipt;
   const { frozen } = input;
   if (environment !== "deployed")
-    return (
-      !deployment &&
-      !level.startsWith("D3") &&
-      !level.startsWith("D4") &&
-      (environment === "isolated_hosted" ||
-        (environment === "offline" && level === "D1_contract_unit"))
-    );
+    return !deployment && allowsEnvironment(level, environment);
   if (
     !deployment ||
-    !run(deployment.run_id) ||
+    !positiveIntegerString(deployment.run_id) ||
     !commit(deployment.deployed_sha) ||
     !frozen ||
     !deploymentMatchesFreeze(deployment, frozen)
@@ -841,7 +883,7 @@ function receiptSourceGaps(
     // readEvents verifies each D4 event and workflow against this run.
     (r.level === "D4_pilot_cutover" &&
       !matches(r.run_id, input.cutover?.run_id)) ||
-    (executed && !run(r.run_id ?? ""))
+    (executed && !positiveIntegerString(r.run_id ?? ""))
   )
     gaps.push("source");
   if (executed && !checkDeployment(input, r)) gaps.push("deployment");
@@ -1028,7 +1070,7 @@ export function reconcileReleaseCoverage(
           frozen,
           pins,
           productFor(r.scope?.product_ref),
-          spec.stratification.language_stratum,
+          spec,
         ),
       };
     });
