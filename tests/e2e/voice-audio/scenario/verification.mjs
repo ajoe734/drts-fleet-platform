@@ -965,12 +965,14 @@ function readbackProjectionMatches(
   decisions = [],
 ) {
   if (readback.presentRequestIdHash === undefined) return true;
-  const correction = prior && decisions.find(
-    (decision) =>
-      decision.decision === "correct" &&
-      decision.sourceIndex > prior.sourceIndex &&
-      decision.sourceIndex < readback.sourceIndex,
-  );
+  const correction =
+    prior &&
+    decisions.find(
+      (decision) =>
+        decision.decision === "correct" &&
+        decision.sourceIndex > prior.sourceIndex &&
+        decision.sourceIndex < readback.sourceIndex,
+    );
   const matched = tools.some(
     (present) =>
       presentMatchesReadback(present, readback) &&
@@ -999,18 +1001,23 @@ function readbackProjectionMatches(
 // A case/round reference is optional in independent D1 recordings, but a
 // supplied reference cannot identify a different case or correction round.
 function readbackReferencesMatch(readbacks, caseId) {
-  const inferredCaseId = caseId ?? (readbacks.some(
-    (readback) => readback.eventRef?.startsWith("evt_c03_"),
-  ) ? "VA-C03" : null);
+  const inferredCaseId =
+    caseId ??
+    (readbacks.some((readback) => readback.eventRef?.startsWith("evt_c03_"))
+      ? "VA-C03"
+      : null);
   const expected = {
     "VA-B01": ["evt_b01_rb"],
     "VA-B02": ["evt_b02_rb"],
     "VA-C03": ["evt_c03_rb1", "evt_c03_rb2"],
   }[inferredCaseId];
-  return !expected || readbacks.every(
-    (readback, index) =>
-      readback.eventRef === undefined ||
-      readback.eventRef === expected[Math.min(index, expected.length - 1)],
+  return (
+    !expected ||
+    readbacks.every(
+      (readback, index) =>
+        readback.eventRef === undefined ||
+        readback.eventRef === expected[Math.min(index, expected.length - 1)],
+    )
   );
 }
 
@@ -1799,15 +1806,15 @@ export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
  */
 export function verifyProposalLifecycle(input = {}) {
   const {
-  caseId = "VA-C03",
-  callIdHash,
-  events,
-  executionResult,
-  proposalIdHash,
-  expectCorrection = false,
-  expectedFinalDecision = null,
-  requireReceiptForConfirm = true,
-  requireStaleRejectionObserved = false,
+    caseId = "VA-C03",
+    callIdHash,
+    events,
+    executionResult,
+    proposalIdHash,
+    expectCorrection = false,
+    expectedFinalDecision = null,
+    requireReceiptForConfirm = true,
+    requireStaleRejectionObserved = false,
   } = input;
   const injection = detectForbiddenInjections({
     events: executionInjectionEvidence(events, executionResult),
@@ -1965,24 +1972,25 @@ export function verifyProposalLifecycle(input = {}) {
   );
   const decisionsFollowReadback =
     distinctRecordedUtterances(lifecycleDecisions) &&
-    lifecycleDecisions.filter(
-      (event) =>
-        event.type === "confirmation_decided" && matchesProposal(event),
-    )
-    .every((decision) =>
-      presentedVersions.some(
-        (version) =>
-          version.proposalVersion === decision.proposalVersion &&
-          version.proposalIdHash === decision.proposalIdHash &&
-          decision.atMs > version.atMs &&
-          typeof decision.playbackIdHash === "string" &&
-          decision.playbackIdHash === version.playbackIdHash &&
-          Number.isSafeInteger(decision.playbackGeneration) &&
-          decision.playbackGeneration === version.playbackGeneration &&
-          callerSpeechMatches(decision, version, call?.sessionIdHash) &&
-          decisionProjectionMatches(decision, version),
-      ),
-    );
+    lifecycleDecisions
+      .filter(
+        (event) =>
+          event.type === "confirmation_decided" && matchesProposal(event),
+      )
+      .every((decision) =>
+        presentedVersions.some(
+          (version) =>
+            version.proposalVersion === decision.proposalVersion &&
+            version.proposalIdHash === decision.proposalIdHash &&
+            decision.atMs > version.atMs &&
+            typeof decision.playbackIdHash === "string" &&
+            decision.playbackIdHash === version.playbackIdHash &&
+            Number.isSafeInteger(decision.playbackGeneration) &&
+            decision.playbackGeneration === version.playbackGeneration &&
+            callerSpeechMatches(decision, version, call?.sessionIdHash) &&
+            decisionProjectionMatches(decision, version),
+        ),
+      );
   const hasCorrection = corrections.length > 0;
   const lastPresented = presentedVersions.at(-1);
   const lastCorrection = corrections.at(-1);
