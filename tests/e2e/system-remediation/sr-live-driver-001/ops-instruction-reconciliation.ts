@@ -252,6 +252,7 @@ export function checkOpsReadback(
   readback: unknown,
   readbackAt: bigint | null,
   parseUtc: ParseUtc,
+  responseLayers: unknown[] = [],
 ): string | null {
   const { screen } = detail;
   if (
@@ -272,6 +273,26 @@ export function checkOpsReadback(
     return "INVALID_OPS_READBACK";
   }
   const receipt = readback.actionReceipt;
+  // A retained API envelope must agree with its redacted receipt projection.
+  for (const layer of responseLayers) {
+    if (!layer || typeof layer !== "object") continue;
+    for (const name of ["actionReceipt", "action_receipt"]) {
+      if (!(name in layer)) continue;
+      const raw = (layer as Json)[name];
+      if (!raw || typeof raw !== "object") return "OPS_RECEIPT_MISMATCH";
+      const fields = raw as Json;
+      for (const [key, value] of Object.entries(receipt)) {
+        const snake = key.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
+        if (
+          !(key in fields || snake in fields) ||
+          (key in fields && fields[key] !== value) ||
+          (snake in fields && fields[snake] !== value)
+        ) {
+          return "OPS_RECEIPT_MISMATCH";
+        }
+      }
+    }
+  }
   const proof = screen.action === "complete";
   if (
     receipt.resourceId !== screen.resourceId ||

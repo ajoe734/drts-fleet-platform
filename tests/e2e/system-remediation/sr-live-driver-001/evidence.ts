@@ -21920,6 +21920,14 @@ export function evaluateLiveDriverEvidence(
       // Absent captures are allowed on other rows. Invalid captures already
       // have a diagnostic and cannot be joined to a server receipt.
       let opsDetail: OpsDetail | null | undefined = null;
+      if (rec.opsDetail !== undefined) {
+        pushError(
+          "INVALID_OPS_DETAIL",
+          "background_offline_sos_evidence",
+          sPath,
+          "Use only the canonical ops_detail for an operations capture.",
+        );
+      }
       if (rec.ops_detail !== undefined) {
         opsPlatforms.add(plat);
         const checked = checkOpsDetail(
@@ -23042,9 +23050,10 @@ export function evaluateLiveDriverEvidence(
             }
 
             if (
-              ref.opsDetail !== undefined &&
-              stableStringify(parsedArtifact.ops_detail ?? null) !==
-                stableStringify(ref.opsDetail)
+              parsedArtifact.opsDetail !== undefined ||
+              (ref.opsDetail !== undefined &&
+                stableStringify(parsedArtifact.ops_detail ?? null) !==
+                  stableStringify(ref.opsDetail))
             ) {
               mismatches.push("ops_detail");
             }
@@ -23115,16 +23124,21 @@ export function evaluateLiveDriverEvidence(
                     ? srMetaTsUs
                     : srAtUs
                   : (srMetaTsUs ?? srAtUs);
-              const opsIssue = ref.opsDetail
-                ? checkOpsReadback(
-                    ref.opsDetail,
-                    sr.ops_action,
-                    effectiveSrCeilingUs,
-                    parseUtcTimestampUs,
-                  )
-                : ref.opsDetail === null && sr.ops_action !== undefined
-                  ? "UNEXPECTED_OPS_READBACK"
-                  : null;
+              let opsIssue: string | null = null;
+              if (
+                sr.opsAction !== undefined ||
+                (ref.opsDetail === null && sr.ops_action !== undefined)
+              ) {
+                opsIssue = "UNEXPECTED_OPS_READBACK";
+              } else if (ref.opsDetail) {
+                opsIssue = checkOpsReadback(
+                  ref.opsDetail,
+                  sr.ops_action,
+                  effectiveSrCeilingUs,
+                  parseUtcTimestampUs,
+                  srEnvelope.payload === sr ? [sr] : [sr, srEnvelope.payload],
+                );
+              }
               if (opsIssue) {
                 pushError(
                   opsIssue,
@@ -25145,6 +25159,22 @@ export function evaluateLiveDriverEvidence(
 
       const authBind = authBindingsByPlatform.get(plat);
       const cleanupBind = cleanupBindingsByPlatform.get(plat);
+      if (authBind?.issuedAtUs != null) {
+        for (const ref of referencedFilesToCheck) {
+          if (ref.platform !== plat || !ref.opsDetail) continue;
+          const shown = parseUtcTimestampUs(
+            ref.opsDetail.instruction.observedAt,
+          );
+          if (shown !== null && shown < authBind.issuedAtUs) {
+            pushError(
+              "INVALID_OPS_TIMELINE",
+              "background_offline_sos_evidence",
+              ref.fieldPath,
+              "Operations instruction was displayed before the driver session was issued.",
+            );
+          }
+        }
+      }
       const cleanupSources = cleanupSourcesByPlatform.get(plat) ?? [];
       const normalizedAuthDriverIds = authBind
         ? Array.from(

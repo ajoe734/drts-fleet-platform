@@ -235,14 +235,19 @@ function makeOpsDetail(
 function makeOpsReadback(row: DriverScenarioRecordInput): OpsReadback {
   const proof = row.scenario === "proof_photo_capture_and_readback";
   const screen = row.ops_detail!.screen;
+  const pending = proof && screen.banner.status === "accepted";
   return {
     ...opsCapture(row),
-    state: proof ? "completed" : "offline",
+    state: pending ? "proof_pending" : proof ? "completed" : "offline",
     actionReceipt: {
       ...screen.banner,
       requestId: screen.requestId,
       actorId: screen.driverId,
-      actionName: proof ? "driver_complete_task" : "set_platform_offline",
+      actionName: pending
+        ? "driver_complete_task_proof_pending"
+        : proof
+          ? "driver_complete_task"
+          : "set_platform_offline",
       resourceType: screen.resourceType,
       resourceId: screen.resourceId,
       createdAt: row.UTC_start.slice(0, 17) + "29Z",
@@ -6117,6 +6122,212 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       driverId: "TEST-DRIVER-01",
       issuedAt: "2026-12-13T10:11:25Z",
     };
+
+    describe("SR-LIVE-DRIVER-001-DEV-2 operations evidence through the live loader", () => {
+      it("joins owned trip completion and platform offline without adding a lifecycle or recording acceptance", () => {
+        const result = runRound9Case(
+          (bundle) => {
+            expect(bundle.scenarios).toHaveLength(22);
+            delete bundle.scenarios[2]!.ops_detail;
+            const proof = bundle.scenarios[6]!;
+            proof.ops_detail = makeOpsDetail(proof, loginPayload.driverId);
+          },
+          (idx, payload) => {
+            if (idx !== 6) return false;
+            const server = payload.server_readback as Record<string, unknown>;
+            server.action_receipt = deepToSnake(
+              (server.ops_action as OpsReadback).actionReceipt,
+            );
+            return true;
+          },
+        );
+        expect(result.errors).toEqual([]);
+        expect(result.passed).toBe(true);
+        expect(Object.keys(result.gates)).toEqual(
+          ORIGINAL_REQUIRED_ACCEPTANCE_KEYS,
+        );
+        expect(result.canAutoRecordAcceptance).toBe(false);
+      });
+
+      const cases: Array<
+        [string, string, (bundle: DriverLiveEvidenceBundleInput) => void]
+      > = [
+        [
+          "accepted but pending proof",
+          "OPS_ACTION_PENDING",
+          ({ scenarios }) => {
+            const proof = scenarios[6]!;
+            proof.ops_detail = makeOpsDetail(proof, loginPayload.driverId);
+            proof.ops_detail.screen.banner.status = "accepted";
+          },
+        ],
+        [
+          "failed banner",
+          "OPS_ACTION_FAILED",
+          ({ scenarios }) => {
+            scenarios[2]!.ops_detail!.screen.banner.status = "failed";
+          },
+        ],
+        [
+          "swapped screen",
+          "OPS_CAPTURE_MISMATCH",
+          ({ scenarios }) => {
+            scenarios[2]!.ops_detail!.screen = scenarios[3]!.ops_detail!.screen;
+          },
+        ],
+        [
+          "stale instruction",
+          "INVALID_OPS_TIMELINE",
+          ({ scenarios }) => {
+            const { instruction, screen } = scenarios[2]!.ops_detail!;
+            instruction.value.expiresAt = screen.submittedAt;
+          },
+        ],
+        [
+          "cross-platform audit",
+          "REUSED_OPS_RECEIPT",
+          ({ scenarios }) => {
+            scenarios[3]!.ops_detail!.screen.banner.auditId =
+              scenarios[2]!.ops_detail!.screen.banner.auditId;
+          },
+        ],
+        [
+          "wrong platform resource on both sides",
+          "OPS_RESOURCE_MISMATCH",
+          ({ scenarios }) => {
+            scenarios[2]!.ops_detail!.screen.resourceId = "TEST-DRIVER-01:grab";
+          },
+        ],
+        [
+          "driver mismatch",
+          "PLATFORM_DRIVER_ID_MISMATCH",
+          ({ scenarios }) => {
+            scenarios[2]!.observed_server_or_recipient =
+              JSON.stringify(loginPayload);
+            scenarios[2]!.ops_detail = makeOpsDetail(
+              scenarios[2]!,
+              "TEST-DRIVER-99",
+            );
+          },
+        ],
+        [
+          "pre-login instruction",
+          "INVALID_OPS_TIMELINE",
+          ({ scenarios }) => {
+            scenarios[2]!.observed_server_or_recipient =
+              JSON.stringify(loginPayload);
+            scenarios[2]!.ops_detail!.instruction.observedAt =
+              "2026-12-13T10:11:24Z";
+          },
+        ],
+        [
+          "task mismatch",
+          "INCONSISTENT_PLATFORM_TASK_ID",
+          ({ scenarios }) => {
+            scenarios[6]!.ops_detail = makeOpsDetail(
+              scenarios[6]!,
+              loginPayload.driverId,
+            );
+            scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+              taskId: "TASK-AND-002",
+              orderId: scenarios[4]!.synthetic_task_event_ref,
+              status: "accepted",
+            });
+          },
+        ],
+        [
+          "regression after trip completion",
+          "INVALID_TASK_STATUS_TRANSITION",
+          ({ scenarios }) => {
+            scenarios[6]!.ops_detail = makeOpsDetail(
+              scenarios[6]!,
+              loginPayload.driverId,
+            );
+            scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+              taskId: "TASK-AND-001",
+              orderId: scenarios[10]!.synthetic_task_event_ref,
+              status: "on_trip",
+            });
+          },
+        ],
+      ];
+      it.each(cases)(
+        "rejects %s even when the attachment matches",
+        (_label, code, mutate) => {
+          const result = runRound9Case(mutate);
+          expect(result.errors.map((e) => e.code)).toContain(code);
+          expect(result.liveAcceptanceEligible).toBe(false);
+          expect(result.canAutoRecordAcceptance).toBe(false);
+        },
+      );
+
+      it.each([
+        ["missing", "INVALID_OPS_READBACK"],
+        ["runtime", "INVALID_OPS_READBACK"],
+        ["device", "INVALID_OPS_READBACK"],
+        ["banner", "REFERENCED_EVIDENCE_CORRELATION_MISMATCH"],
+        ["audit", "OPS_RECEIPT_MISMATCH"],
+        ["request", "OPS_RECEIPT_MISMATCH"],
+        ["unconfirmed", "OPS_RECEIPT_MISMATCH"],
+        ["failed", "OPS_RECEIPT_MISMATCH"],
+        ["contradictory", "OPS_RECEIPT_MISMATCH"],
+        ["early", "INVALID_OPS_READBACK_TIMELINE"],
+        ["leak", "SENSITIVE_DATA_LEAK"],
+      ])("rejects rehashed %s operations evidence", (change, code) => {
+        const result = runRound9Case(undefined, (idx, payload) => {
+          if (idx !== 2) return false;
+          const server = payload.server_readback as Record<string, unknown>;
+          const action = server.ops_action as OpsReadback;
+          const receipt = action.actionReceipt;
+          switch (change) {
+            case "missing":
+              delete server.ops_action;
+              break;
+            case "runtime":
+              action.observed_runtime_SHA = CHECKER_SHA;
+              break;
+            case "device":
+              action.device_alias = "driver-android-02";
+              break;
+            case "banner":
+              (payload.ops_detail as OpsDetail).screen.banner.actionId =
+                "REQ-OTHER";
+              break;
+            case "audit":
+              receipt.auditId = "AUD-IOS-go_offline";
+              break;
+            case "request":
+              receipt.requestId = "REQ-OTHER";
+              break;
+            case "unconfirmed":
+              receipt.status = "accepted";
+              break;
+            case "failed":
+              receipt.status = "failed";
+              break;
+            case "contradictory":
+              server.action_receipt = deepToSnake({
+                ...receipt,
+                status: "failed",
+              });
+              break;
+            case "early":
+              server.observed_at_utc = receipt.createdAt;
+              break;
+            case "leak":
+              Object.assign(receipt, { message: "driver-ops@example.com" });
+              break;
+          }
+          return true;
+        });
+        const codes = result.errors.map((e) => e.code);
+        expect(codes).toContain(code);
+        expect(codes).not.toContain("REFERENCED_EVIDENCE_HASH_MISMATCH");
+        expect(result.passed).toBe(false);
+        expect(result.liveAcceptanceEligible).toBe(false);
+        expect(JSON.stringify(result)).not.toContain("driver-ops@example.com");
+      });
+    });
 
     const makeBaseSosWithDriver = (driverId?: string) => ({
       event: {
