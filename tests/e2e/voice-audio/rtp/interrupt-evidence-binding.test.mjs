@@ -326,6 +326,17 @@ test("a non-enumerable cutoff claim still requires a matching measurement", () =
   }
 });
 
+test("a collector's inherited claim is checked against the same measurement", () => {
+  const input = fixture();
+  const collector = { bargeInCutoffMs: 20 };
+  input.media = Object.assign(Object.create(collector), input.media);
+  assert.equal(buildTrackEvidence(input).bargeInCutoffMs, 20);
+  collector.bargeInCutoffMs = 0;
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "interrupt_cutoff_mismatch",
+  });
+});
+
 test("a previous pass cannot replace caller speech or missing playback attribution", () => {
   const input = fixture();
   input.media.bargeInCutoffMs = 20;

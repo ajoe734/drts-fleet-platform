@@ -602,6 +602,20 @@ rejects(
   /invalid_format/,
 );
 rejects(
+  "an extra field on a controlled WAV reference",
+  ({ media }) => {
+    media.caller.wav.payload = "unexpected";
+  },
+  /unknown_field/,
+);
+rejects(
+  "a trace with valid fields on a non-plain object",
+  ({ media }) => {
+    media.assistant.trace = Object.assign(new Map(), media.assistant.trace);
+  },
+  /expected_object/,
+);
+rejects(
   "an unrelated lifecycle trace",
   ({ rtp }) => {
     rtp.trace = artifactRef(hash("other-call"));

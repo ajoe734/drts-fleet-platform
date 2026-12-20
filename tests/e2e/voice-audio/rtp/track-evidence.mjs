@@ -71,12 +71,13 @@ function snapshotList(values, path, references) {
 }
 
 function snapshotMedia(raw) {
-  // Include inherited claims as well as the collector's own manifest fields.
-  const claimed = "bargeInCutoffMs" in raw;
-  const media = snapshotRecord(raw, "media");
-  if (claimed && !Object.hasOwn(media, "bargeInCutoffMs")) {
-    media.bargeInCutoffMs = raw.bargeInCutoffMs;
-  }
+  // The collector may expose track records and the cutoff claim through
+  // getters. Keep the same lookups even when a spread would omit them.
+  const fields = new Set(Object.keys(raw));
+  fields.add("caller");
+  fields.add("assistant");
+  if ("bargeInCutoffMs" in raw) fields.add("bargeInCutoffMs");
+  const media = snapshotFields(raw, [...fields]);
   for (const role of ["caller", "assistant"]) {
     media[role] = snapshotRecord(media[role], `media.${role}`, [
       "wav",
@@ -414,6 +415,14 @@ export function buildTrackEvidence({
   const sip = snapshotRecord(rawSip, "sip", ["trace"]);
   const ari = snapshotRecord(rawAri, "ari", ["timeline"]);
   observedShape({ sip, ari }, "observed");
+  check(
+    rawRtp !== null &&
+      typeof rawRtp === "object" &&
+      rawMedia !== null &&
+      typeof rawMedia === "object",
+    "rtp",
+    "capture_correlation_mismatch",
+  );
   const rtp = snapshotFields(rawRtp, [
     "runNamespaceHash",
     "callIdHash",
@@ -423,12 +432,13 @@ export function buildTrackEvidence({
     "uaToPbx",
     "pbxToUa",
   ]);
+  const media = snapshotMedia(rawMedia);
   check(
-    rtp?.runNamespaceHash === runNamespaceHash &&
+    rtp.runNamespaceHash === runNamespaceHash &&
       rtp.callIdHash === callIdHash &&
       sip.callIdHash === callIdHash &&
       ari.callIdHash === callIdHash &&
-      rawMedia != null &&
+      media.callIdHash === callIdHash &&
       ari.channelIdHash === channelIdHash &&
       rtp.channelIdHash === channelIdHash &&
       rtp.externalMediaIdHash === ari.externalMediaIdHash &&
@@ -438,8 +448,6 @@ export function buildTrackEvidence({
   );
   rtp.trace = snapshotRecord(rtp.trace, "rtp.trace");
   controlledArtifact(rtp.trace, "rtp.trace");
-  const media = snapshotMedia(rawMedia);
-  check(media.callIdHash === callIdHash, "rtp", "capture_correlation_mismatch");
   trackRefs(callerSource)(media.caller, "media.caller");
   trackRefs(assistantSource)(media.assistant, "media.assistant");
   nat(media.callerCaptureStartedMs, "media.callerCaptureStartedMs");
