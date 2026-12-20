@@ -2295,6 +2295,10 @@ export class OwnedMobilityService
         order.referralPassengerLifecycle = {
           ...options.referralPassengerLifecyclePatch,
           quote,
+        };
+      }
+
+      this.applyServiceAreaCreationPolicy(
       order,
       this.resolveBookingSpatialAuditContext(order, identity),
       requestId,
@@ -2373,10 +2377,6 @@ export class OwnedMobilityService
         requestId,
       );
       void this.publishTenantOrderWebhook(
-        };
-      }
-
-      this.applyServiceAreaCreationPolicy(
         order,
         "order.created",
         order.createdAt,
@@ -2390,11 +2390,11 @@ export class OwnedMobilityService
         bookingId,
         serviceBucket: "business_dispatch",
         businessDispatchSubtype: order.businessDispatchSubtype!,
-    };
         dispatchSemantics: "reservation",
         status: order.status,
         replayed: false,
       };
+    };
 
     const writeReferralRoute = async (tx?: OwnedMobilityQueryExecutor) => {
       if (!options?.writeReferralNotificationRoute) return;
@@ -2450,11 +2450,11 @@ export class OwnedMobilityService
           ...(requestId ? { requestId } : {}),
         }),
         (evaluation) => {
-            ...(afterCommit ? { afterCommit } : {}),
           order.approvalState =
             this.resolveApprovalStateFromEvaluation(evaluation);
           return this.createApprovalRequestForOrder({
             tx: tx ?? null,
+            ...(afterCommit ? { afterCommit } : {}),
             order,
             evaluation,
             ...(requestId ? { requestId } : {}),
