@@ -2,14 +2,15 @@
 
 This directory implements the offline-verifiable Asterisk control and verification modules under `VOICE-E2E-ASTERISK-001` ([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) §2/§4 A0, and continuation spec C05 in `ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md`):
 
-- **Original card (`VOICE-E2E-ASTERISK-001`)**: Retains its own hosted real-PBX delivery and external acceptance. None of the offline dev cards (`DEV`, `DEV-2`, `DEV-3`, `DEV-4`) alter the original card, its candidate, `sip-ua-spike/`, the `#3866` PBX release build, RTP modules, shared `evidence/` modules, or any workflow.
+- **Original card (`VOICE-E2E-ASTERISK-001`)**: Retains its own hosted real-PBX delivery and external acceptance. None of the offline dev cards (`DEV`, `DEV-2`, `DEV-3`, `DEV-4`, `DEV-5`) alter the original card, its candidate, `sip-ua-spike/`, the `#3866` PBX release build, RTP modules, shared `evidence/` modules, or any workflow.
 - **`VOICE-E2E-ASTERISK-001-DEV` ([`readiness.mjs`](./readiness.mjs))**: Pure data judgment (`judgeReadiness` and phase checkers) for build, pre-start, in-call ARI/Stasis/Bridge/ExternalMedia, and post-hangup cleanup evidence.
 - **`VOICE-E2E-ASTERISK-001-DEV-2` ([`runtime.mjs`](./runtime.mjs), [`runtime.md`](./runtime.md))**: Controlled start/stop/cancel/inspect entry point for one isolated Asterisk process via an injected `driver`, wired directly to `checkBuild` and `checkPreStart`.
 - **`VOICE-E2E-ASTERISK-001-DEV-3` ([`lifecycle.mjs`](./lifecycle.mjs))**: UA-agnostic offline lifecycle coordinator (`runAsteriskLifecycle`) and cross-artifact evidence correlation verifier (`verifyLifecycleEvidence`), connecting `runtime.mjs` and `readiness.mjs` with injectable `ua` and `probes` adapters and verifying zero-orphan cleanup across both normal hangup and interrupted/abort paths.
 - **`VOICE-E2E-ASTERISK-001-DEV-4` ([`lifecycle.mjs`](./lifecycle.mjs), [`rtp-correlation.test.mjs`](./rtp-correlation.test.mjs))**: Tightens `checkRtpCorrelation` inside the existing `verifyLifecycleEvidence` and `runAsteriskLifecycle` entry points (no parallel verification entry point) to align with [`evidence/validate.mjs`](../evidence/validate.mjs): enforces distinct bidirectional `ssrcHash` values, exact fixed G.711 PCMU `160` bytes per received RTP packet (`BigInt` arithmetic), and ensures `lostPackets` never substitutes for received `packets` or `payloadBytes`, while preserving existing ID correlation, missing-vs-contradictory verdicts, cleanup, zero-orphan checks, and failure precedence.
+- **`VOICE-E2E-ASTERISK-001-DEV-5`** separates cancellation and process exit from measured cleanup in [`runAsteriskLifecycle`](./lifecycle.mjs). See [pre-call cancellation](#pre-call-cancellation) and the [offline verification record](#dev-5-cancellation-verification).
 
 > **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
-> Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. Every test in [`rtp-correlation.test.mjs`](./rtp-correlation.test.mjs), [`lifecycle.test.mjs`](./lifecycle.test.mjs), [`runtime.test.mjs`](./runtime.test.mjs), and [`readiness.test.mjs`](./readiness.test.mjs) runs strictly offline using injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
+> Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. Every test in [`cancellation-evidence.test.mjs`](./cancellation-evidence.test.mjs), [`rtp-correlation.test.mjs`](./rtp-correlation.test.mjs), [`lifecycle.test.mjs`](./lifecycle.test.mjs), [`runtime.test.mjs`](./runtime.test.mjs), and [`readiness.test.mjs`](./readiness.test.mjs) runs strictly offline using injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
 
 ---
 
@@ -57,7 +58,7 @@ Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `wait
 - Exports: `RUNTIME_STATUSES` (`["starting", "ready", "failed", "cancelled", "stopped"]`), `startRuntime(request)`, `cancelRuntime(runNamespaceHash)`, `stopRuntime(runNamespaceHash)`, `inspectRuntime(runNamespaceHash)`.
 - Enforces `isolation.environment === "isolated_hosted"`, single-use `runNamespaceHash`, fail-closed `foreignAtSpawn` process handle self-reporting, PID/object reuse prevention, bounded readiness wait via `checkBuild`/`checkPreStart`, and bounded idempotent `SIGTERM` -> `SIGKILL` release. See [`runtime.md`](./runtime.md) for the full state machine and race-hardening specification.
 
-### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4`)
+### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5`)
 
 - Exports:
   - `LIFECYCLE_STATUSES`: `Object.freeze(["pass", "fail", "blocked", "cancelled"])`
@@ -95,7 +96,7 @@ await runAsteriskLifecycle({
     probeHangup(ctx),       // -> Promise<hangup>
     probePostHangup(ctx),   // -> Promise<postHangup>
     teardownCall?(ctx),     // optional ARI DELETE/cleanup step before probing postHangup
-    probePostCancel?(ctx),  // optional cleanup probe on pre-call abort/cancel
+    probePostCancel?(ctx),  // -> cleanup or Promise<cleanup>, required to attest zero orphans on cancellation
   },
   signal?,          // optional AbortSignal (pre-start cancelRuntime, mid-call abortCall)
   onCallActive?,    // optional hook after probeInCall, before hangupCall/abortCall
@@ -105,8 +106,27 @@ await runAsteriskLifecycle({
 Execution guarantees:
 
 - **Zero module-level mutable state**: Concurrent invocations under distinct `runNamespaceHash` values are structurally isolated.
-- **Pre-ready cancellation**: An `AbortSignal` firing during `startRuntime` triggers `cancelRuntime(runNamespaceHash)`, never dials the UA (`uaCalled: false`), optionally runs `probePostCancel`, and settles as `"cancelled"` (or `"fail"` on `cancel_timeout` or post-cancel orphans).
+- **Pre-ready cancellation** calls `cancelRuntime(runNamespaceHash)` when the signal fires during startup. The UA stays idle. See the cancellation contract below.
 - **Guaranteed teardown & stop**: Once `startRuntime` reaches `"ready"`, `stopRuntime(runNamespaceHash)` always runs in `finally` even if `ua.*`, `onCallActive`, or `probes.*` throws; failures in `stopRuntime` surface as `status: "fail", reason: "runtime_stop_failed"`.
+
+#### Pre-call cancellation
+
+When a cancellation succeeds, `ok` is false, `status` is `cancelled`, `callOutcome` is `cancelled_before_call`, and `uaCalled` is false. The runtime fields record process state independently of the resource counters. Omitting `probePostCancel` leaves `counts: null` and **both** `zeroOrphans` flags false.
+
+| Phase          | Cancellation reason      | Runtime result                                                  | `orphanCheck.status` without a probe | `orphanCheck.reasons[0]`    |
+| -------------- | ------------------------ | --------------------------------------------------------------- | ------------------------------------ | --------------------------- |
+| `before_start` | `aborted_before_start`   | No spawn or runtime registration                                | `not_run`                            | `aborted_before_start`      |
+| `before_ready` | `cancelled_before_ready` | Start and cancel settle as `cancelled`                          | `missing_evidence`                   | `missing_post_cancel_probe` |
+| `after_ready`  | `cancelled_after_ready`  | `stopRuntime` completes before the probe, final state `stopped` | `missing_evidence`                   | `missing_post_cancel_probe` |
+
+An explicit `probePostCancel({ runNamespaceHash, candidateSha, phase })` can supply evidence in any of these phases. Return the cleanup object directly, including a controlled `trace` and all seven nonnegative safe integer counters from [`observedShape({ cleanup })`](../evidence/format.mjs). The coordinator validates a single snapshot. `orphanCheck.counts` contains the seven measured values and excludes the trace.
+
+- All seven zeroes allow `orphanCheck.status: "pass"` and both `zeroOrphans` flags to be true if the runtime never started or confirmed exit. The lifecycle outcome stays `cancelled`.
+- Positive counts produce `fail` with `post_cancel_orphans_detected`. The counts and all applicable residual codes are retained.
+- A thrown or rejected probe produces `post_cancel_probe_error`. An invalid result, including `undefined`, an incomplete count set or an invalid trace, produces `post_cancel_probe_invalid`. Both fail the lifecycle and the orphan check with null counts.
+- A startup `cancel_timeout` remains a failed start with `orphanCheck: null`, `zeroOrphans: false` and no probe. For unconfirmed cancellation or stop, `cancel_state_unconfirmed` or `runtime_stop_failed` takes precedence and even measured zeroes cannot confirm cleanup. Inspect `runtime.cancel`, `runtime.stop` and `runtime.finalStatus` for the process outcome.
+
+Once the UA has started, normal and interrupted calls continue to use `probePostHangup` and `verifyLifecycleEvidence`.
 
 ---
 
@@ -120,13 +140,13 @@ Execution guarantees:
 
 ---
 
-## Positive & Negative Verification Matrix (`lifecycle.test.mjs`)
+## Positive & Negative Verification Matrix
 
 | Scenario                                                         | Path / Trigger                                                                                                                                                                                           | Expected Outcome                                                                                                                                                                          | Covered By                 |
 | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
 | Normal call + hangup + cleanup                                   | `startRuntime` -> `ua.startCall` -> `probeInCall` -> `ua.hangupCall` -> `teardownCall` -> probes -> `stopRuntime`                                                                                        | `ok: true`, `status: "pass"`, `callOutcome: "completed"`, `zeroOrphans: true`, `finalStatus: "stopped"`                                                                                   | `lifecycle.test.mjs` §1    |
 | Mid-call interrupt / abort cleanup                               | `AbortController.abort()` inside `onCallActive` -> `ua.abortCall` -> cause `31` correlated                                                                                                               | `ok: true`, `status: "pass"`, `callOutcome: "interrupted"`, `zeroOrphans: true`, `hangupCall` not called                                                                                  | `lifecycle.test.mjs` §2    |
-| Pre-ready cancel (`cancelRuntime`)                               | `AbortController.abort()` while `probePreStart` returns `undefined`                                                                                                                                      | `status: "cancelled"`, `reason: "cancelled_before_ready"`, `uaCalled: false`, `finalStatus: "cancelled"`                                                                                  | `lifecycle.test.mjs` §3    |
+| Pre-ready cancel (`cancelRuntime`) with or without counts        | `AbortController.abort()` while `probePreStart` returns `undefined`                                                                                                                                      | `cancelled_before_ready`, `uaCalled: false`, `finalStatus: "cancelled"`, orphan verdict `pass` for measured zeroes or `missing_evidence` without a probe                                  | `lifecycle.test.mjs` §3    |
 | Post-cancel orphan / `cancel_timeout` / pre- & post-ready aborts | `probePostCancel` has `openChannels: 1`, process ignores `SIGTERM`/`SIGKILL`, pre-aborted signal, or `abortedAfterReady` (`cancelled_after_ready` stops runtime before `probePostCancel`)                | `post_cancel_orphans_detected` (`fail`), `cancel_timeout` (`fail`), `aborted_before_start` (`cancelled`, 0 spawns), `cancelled_after_ready` (`stopped` before `probePostCancel`)          | `lifecycle.test.mjs` §3    |
 | Build / pre-start version & module mismatch                      | Wrong `build.asteriskVersion`, missing `res_pjsip.so`, extra `res_timing_pthread.so`, wrong `coreVersion`, timed-out `timingTest`                                                                        | `status: "fail"` (`build_rejected` / `pre_start_rejected`), `uaCalled: false`, process never spawned or cleanly `SIGTERM`'d                                                               | `lifecycle.test.mjs` §4    |
 | Residual orphan controls (`completed` & `interrupted`)           | Non-zero `openChannels`, `openBridges`, `openExternalMedia`, `openProviderSessions`, `orphanedRecordings`, cross-run `releasedResourceIds`, `wait.timedOut`                                              | `status: "fail"`, `reason: "orphan_resources_remaining"`, `zeroOrphans: false`, `stopRuntime` still runs                                                                                  | `lifecycle.test.mjs` §5    |
@@ -145,12 +165,40 @@ Execution guarantees:
    - `lifecycle.mjs` never imports or spawns any SIP binary or library (`baresip`, `pjsua`, `sipp`, Python `caller.py`, etc.).
    - Once `VOICE-E2E-SIP-UA-SPIKE-001` finalizes the SIP UA driver, its hosted adapter only needs to implement `ua.startCall`, `ua.hangupCall`, and `ua.abortCall`, returning `sip` in `evidence/format.mjs`'s `observedShape({ sip })` format (`callIdHash`, `source: "sip_ua"`, `inviteMs`, `answeredMs`, `answerStatus`, `endedMs`, `hangupCause`, `trace`).
 2. **`VOICE-E2E-COMPOSE-001` (Unified COMPOSE Entry Point Boundary)**:
-   - [`compose/lifecycle.mjs`](../compose/lifecycle.mjs) owns cross-module resource composition (`runLifecycle` across API-DB, Asterisk/PBX, and Provider stages); COMPOSE's single entry point (`compose/run.mjs`) is the sole writer wiring the Asterisk stage to `runAsteriskLifecycle` (supplying the hosted `driver`, `ua`, `probes`, and `AbortSignal`) and feeding `verifyLifecycleEvidence` / `judgeReadiness` verdicts into the unified run evidence bundle.
+   - [`compose/lifecycle.mjs`](../compose/lifecycle.mjs) owns cross-module resource composition. The parent card's hosted Asterisk stage should pass its `driver`, `ua`, `probes` and `AbortSignal` to `runAsteriskLifecycle`. For cancellation, supply `probes.probePostCancel` with the current run's cleanup evidence and check `orphanCheck` before claiming zero orphans. COMPOSE remains the sole writer of the unified run evidence bundle.
    - `tests/e2e/voice-audio/asterisk/` never defines a second COMPOSE runner, case registry, or workflow.
 
 ---
 
 ## Offline Verification & Results
+
+### DEV-5 cancellation verification
+
+`VOICE-E2E-ASTERISK-001-DEV-5` uses the existing [fake process and virtual clock](./lifecycle.test.mjs) through the real lifecycle, runtime and readiness modules. The [counter validation suite](./cancellation-evidence.test.mjs) supplies an explicit pre-start probe without starting any process. `VOICE-E2E-ASTERISK-001` retains hosted PBX delivery and actual zero-orphan acceptance.
+
+The Asterisk tree at `0dbcf0602de306ddb539cc41a9d802386af2b00a` matched `e4e68d6f35a9473c2cb78d87d9d888e47418088b`. Reproduction commit `7bc1d0cd73ad2b54cd0f49e607c054b9756295b2` changes only the lifecycle tests. Run the first filtered test command at that revision for the two failing assertions. The corrected code and both test files are at `e370a9a3b7d9d4a5500698ca7c36c16f26456ed4`. The handoff records the final candidate including this document.
+
+For the second filter, loading the original `lifecycle.mjs` directly from `git show e4e68d6f3:tests/e2e/voice-audio/asterisk/lifecycle.mjs` with Node's module loader reproduced four failures (exit 1). These include the pre-aborted signal and a getter that reports a residual on its first read. All four passed with the corrected module (exit 0).
+
+```sh
+d=tests/e2e/voice-audio/asterisk
+timeout 30s node --test --test-name-pattern='without probePostCancel' "$d/lifecycle.test.mjs"
+timeout 30s node --test --test-name-pattern='without probePostCancel|same counter snapshot|signal is already aborted before start' "$d/lifecycle.test.mjs" "$d/cancellation-evidence.test.mjs"
+timeout 30s node --test "$d/lifecycle.test.mjs"
+timeout 30s node --test "$d/cancellation-evidence.test.mjs"
+timeout 30s node --test "$d/rtp-correlation.test.mjs"
+timeout 60s node --expose-gc --test --test-concurrency=1 "$d"/*.test.mjs
+timeout 120s node --expose-gc --test --test-concurrency=1 tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+```
+
+| Finding or acceptance                                         | Code and test                                                                | Baseline → corrected result                                                                                                                                     | Node 22.23.2 verification                                                                        | Remaining evidence                           |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------- |
+| Missing probe during startup and immediately after ready      | `runAsteriskLifecycle`, `finishCancellation`, lifecycle §3                   | Both returned `pass` and two true flags with null counts → `missing_evidence` and both flags false. Reasons and final states `cancelled` / `stopped` preserved. | Filtered cases, 2 failed (exit 1) → 2 passed (exit 0)                                            | Real process teardown on the parent card     |
+| Pre-start abort, confirmed exit, probe rejection and timeouts | `runPostCancelCheck`, lifecycle §3                                           | Unmeasured pre-start success → `not_run`. Valid zeroes pass, residuals and invalid probes fail. Cancel and stop timeouts retain failure.                        | Lifecycle 41/41 (exit 0)                                                                         | Parent hosted adapter                        |
+| Seven counters and controlled trace                           | `observedShape`, `extractCleanupCounts`, cancellation-evidence suite         | Re-reading a changing counter could hide a residual → a single validated snapshot. Missing fields, invalid types and unreadable counts fail.                    | Cancellation evidence 17/17 (exit 0)                                                             | Real counters and trace on the parent card   |
+| Normal call, interruption, PCMU and SSRC                      | Lifecycle §§1–2, `rtp-correlation.test.mjs`, Asterisk and voice-audio suites | Existing call and media checks retained                                                                                                                         | RTP 25/25, Asterisk 268/268, voice-audio Node suites 998/998 (each exit 0, no failures or skips) | Gemini review and full CI on the handoff SHA |
+
+### DEV-4 verification commands and results
 
 Commands executed in this task worktree (`tests/e2e/voice-audio/asterisk`, `VOICE-E2E-ASTERISK-001-DEV-4` on `origin/dev` `2ef6630d6036fcf5d6318ef57a92b0bcb43c2b2d` containing `738a158c8b791440c05ab741368c9642db89066a`):
 

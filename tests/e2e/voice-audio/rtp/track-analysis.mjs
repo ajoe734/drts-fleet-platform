@@ -77,29 +77,43 @@ export function unwrapSequenceNumbers(packets) {
     }
     const highestRaw =
       ((highest % SEQUENCE_MODULO) + SEQUENCE_MODULO) % SEQUENCE_MODULO;
-    const unwrapped = highest + wrapAwareDelta(raw, highestRaw, SEQUENCE_MODULO);
+    const unwrapped =
+      highest + wrapAwareDelta(raw, highestRaw, SEQUENCE_MODULO);
     if (unwrapped > highest) highest = unwrapped;
     return unwrapped;
   });
 }
 
-function requireNonDecreasingArrival(packets) {
-  for (let index = 1; index < packets.length; index += 1) {
+function checkedArrivalTicks(arrivalMs, previousMs, sampleRateHz) {
+  requireValue(Number.isFinite(arrivalMs), "invalid_arrival_time");
+  if (previousMs !== null) {
     requireValue(
-      packets[index].arrivalMs >= packets[index - 1].arrivalMs,
+      arrivalMs >= previousMs,
       "arrival_times_must_be_non_decreasing",
     );
+  } else {
+    // A non-negative start and non-decreasing order cover the whole capture.
+    requireValue(arrivalMs >= 0, "invalid_arrival_time");
   }
+  const ticks = (arrivalMs / 1000) * sampleRateHz;
+  requireValue(Number.isFinite(ticks), "arrival_ticks_overflow");
+  return ticks;
 }
 
 // Shared validation, sequence/timestamp unwrap, and duplicate/reorder
 // classification for one single-SSRC, single-direction packet array.
 function prepareTrack(packets, profile) {
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_track");
-  requireNonDecreasingArrival(packets);
 
   const ssrcSet = new Set();
+  const arrivalTicks = [];
+  let previousMs = null;
   for (const packet of packets) {
+    const arrivalMs = packet?.arrivalMs;
+    arrivalTicks.push(
+      checkedArrivalTicks(arrivalMs, previousMs, profile.sampleRateHz),
+    );
+    previousMs = arrivalMs;
     requireValue(isUintInRange(packet.ssrc, 0xffffffff), "invalid_ssrc");
     ssrcSet.add(packet.ssrc);
     requireValue(
@@ -151,6 +165,7 @@ function prepareTrack(packets, profile) {
 
   return {
     ssrc: [...ssrcSet][0],
+    arrivalTicks,
     unwrappedSeq,
     unwrappedTimestamps,
     firstArrivalIndexBySeq,
@@ -183,16 +198,21 @@ export function analyzeTrackPackets(packets, options = {}) {
     const seq = unwrappedSeq[index];
     if (firstArrivalIndexBySeq.get(seq) !== index) continue; // skip duplicates
     const timestampTicks = unwrappedTimestamps[index];
-    const arrivalTicks = (packets[index].arrivalMs / 1000) * profile.sampleRateHz;
+    const arrivalTicks = prepared.arrivalTicks[index];
     if (previous) {
       const difference = Math.abs(
-        arrivalTicks - previous.arrivalTicks - (timestampTicks - previous.timestampTicks),
+        arrivalTicks -
+          previous.arrivalTicks -
+          (timestampTicks - previous.timestampTicks),
       );
       jitterTicks += (difference - jitterTicks) / JITTER_SMOOTHING;
+      requireValue(Number.isFinite(jitterTicks), "non_finite_jitter");
     }
     previous = { timestampTicks, arrivalTicks };
   }
 
+  const jitterMs = (jitterTicks / profile.sampleRateHz) * 1000;
+  requireValue(Number.isFinite(jitterMs), "non_finite_jitter");
   return {
     ssrc: prepared.ssrc,
     minSequence,
@@ -202,7 +222,7 @@ export function analyzeTrackPackets(packets, options = {}) {
     duplicatePacketCount: prepared.duplicatePacketCount,
     reorderedPacketCount: prepared.reorderedPacketCount,
     lostPacketCount,
-    jitterMs: (jitterTicks / profile.sampleRateHz) * 1000,
+    jitterMs,
   };
 }
 
@@ -326,12 +346,19 @@ export function analyzeBidirectionalCall(packets, options = {}) {
     "invalid_roles_configuration",
   );
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_capture");
-  requireNonDecreasingArrival(packets);
 
   const byRole = new Map(roles.map((role) => [role, []]));
+  let previousMs = null;
   for (const packet of packets) {
+    // Check the merged order too. A backwards step can span two directions.
+    const arrivalMs = packet?.arrivalMs;
+    checkedArrivalTicks(arrivalMs, previousMs, profile.sampleRateHz);
+    previousMs = arrivalMs;
     const bucket = byRole.get(packet.direction);
-    requireValue(bucket !== undefined, `unknown_source_direction:${packet.direction}`);
+    requireValue(
+      bucket !== undefined,
+      `unknown_source_direction:${packet.direction}`,
+    );
     bucket.push(packet);
   }
 
