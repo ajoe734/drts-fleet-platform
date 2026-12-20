@@ -1,5 +1,8 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
-import type { VoiceOperationReceiptView } from "@drts/contracts";
+import {
+  type VoiceOperationReceiptView,
+  voiceOperationReceiptViewSchema,
+} from "@drts/contracts";
 import {
   assertRebookAttemptSequence,
   type RebookAttemptObservation,
@@ -11,29 +14,33 @@ import {
 } from "./operation-readback";
 
 type Outcome = RebookAttemptObservation["expected"];
-export type RebookProjectionObservation = {
+type Snapshot = {
   rows: RebookRows;
   cancellation: VoiceOperationReceiptView | null;
   replacement: VoiceOperationReceiptView | null;
   expected?: Outcome;
 };
+export type RebookProjectionObservation = Snapshot & RebookAttemptObservation;
+
+const projectionFields = [
+  "operationRef",
+  "effect",
+  "state",
+  "resourceRef",
+] as const;
 
 function assertReceipt(
   label: string,
   view: VoiceOperationReceiptView | null,
-  expected: Pick<
-    VoiceOperationReceiptView,
-    "operationRef" | "effect" | "state" | "resourceRef"
-  >,
+  expected: Pick<VoiceOperationReceiptView, (typeof projectionFields)[number]>,
   command?: RebookRows["receipts"][number],
 ) {
   ok(view, `${label}: missing receipt`);
-  for (const field of [
-    "operationRef",
-    "effect",
-    "state",
-    "resourceRef",
-  ] as const)
+  ok(
+    voiceOperationReceiptViewSchema.safeParse(view).success,
+    `${label}: invalid receipt`,
+  );
+  for (const field of projectionFields)
     strictEqual(view[field], expected[field], `${label}: ${field}`);
   strictEqual(
     view.resourceType,
@@ -64,7 +71,7 @@ function assertReceipt(
 
 function assertPair(
   keys: RebookKeys,
-  { rows, cancellation, replacement }: RebookProjectionObservation,
+  { rows, cancellation, replacement }: Snapshot,
   outcome: Outcome,
   label: string,
 ) {
@@ -110,15 +117,18 @@ function assertPair(
  */
 export function assertRebookOperationProjections(
   keys: RebookKeys,
-  input:
-    | RebookProjectionObservation
-    | readonly (RebookProjectionObservation & RebookAttemptObservation)[],
+  input: Snapshot | readonly RebookProjectionObservation[],
 ) {
   if ("rows" in input) {
     const outcome = classifyRebookOperations(keys, input.rows);
     if (outcome.state === "insufficient")
       throw new Error(`Rebook: ${outcome.reason}`);
-    if (input.expected !== undefined) deepStrictEqual(outcome, input.expected);
+    if (input.expected !== undefined)
+      deepStrictEqual(
+        outcome,
+        input.expected,
+        "Rebook: unexpected operation outcome",
+      );
     assertPair(keys, input, outcome, "Rebook");
     return;
   }
