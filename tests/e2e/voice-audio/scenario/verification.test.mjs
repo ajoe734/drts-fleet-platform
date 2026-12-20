@@ -4961,7 +4961,7 @@ test("late snapshot never erases rejected recorded events", () => {
   );
 });
 
-test("C03 recorded effect requires one committed tool and receipt inside its window", () => {
+test("C03 recorded effect requires one committed tool and receipt inside its window", async () => {
   const callIdHash = "c03-window";
   const v1 = {
     proposalIdHash: "p",
@@ -5042,6 +5042,66 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex #4124 d96666b: an executor stuck at the v1 readback cannot use
+  // later reducer-only readbacks as proof; independent recordings still pass.
+  {
+    const d = createOfflineDriver("VA-C03", callIdHash, {
+      verification: { proposal: opts },
+    });
+    for (const e of original.slice(0, -2)) d.event(e.type, e.atMs, e);
+    d.observer.end();
+    const result = await d.runPromise;
+    assert.equal(result.execution.reason, "missing_event");
+    assert.equal(result.verification.proposal.passed, false);
+    assert.equal(
+      verifyProposalLifecycle({
+        ...opts,
+        events: result.recordedEvents,
+        executionResult: result.execution,
+      }).passed,
+      false,
+    );
+  }
+  // A request on either half of a tool belongs to the same logical tool.
+  for (const [priorIndex, effectIndex] of [
+    [5, 21],
+    [6, 21],
+  ]) {
+    const events = structuredClone(original);
+    events[priorIndex].requestIdHash = events[effectIndex].requestIdHash = "req1";
+    assert.equal(check(events), false, `duplicate start/completion ${priorIndex}`);
+  }
+  for (const origin of ["req2", "req1"]) {
+    const events = structuredClone(original);
+    events[21].requestIdHash = "req1";
+    events[23].originatingRequestIdHash = origin;
+    if (origin === "req1") events[23].requestIdHashes = ["req1"];
+    assert.equal(check(events), origin === "req1", `receipt ${origin}`);
+  }
+  for (const mutate of [
+    (events) => {
+      events[10].requestIdHash = "present1";
+      events[18].requestIdHash = "present2";
+      events[19].presentRequestIdHash = "present1";
+    },
+    (events) => {
+      events[19].playbackSequence = 2;
+      events[20].playbackSequence = events[20].utterancePlaybackSequence = 1;
+    },
+    (events) => { events[20].expiresMs = 40; },
+  ]) {
+    const events = structuredClone(original);
+    mutate(events);
+    assert.equal(check(events), false, "C03 conflicting v2 readback");
+  }
+  {
+    const events = structuredClone(original);
+    events[18].requestIdHash = events[19].presentRequestIdHash = "present2";
+    events[19].playbackSequence = events[20].playbackSequence =
+      events[20].utterancePlaybackSequence = 2;
+    events[20].expiresMs = 100;
+    assert.equal(check(events), true, "matching optional v2 projections");
+  }
   // Codex #4124 3cb38e5: all recorded tools share the session and unique
   // requests; reply starts after the recorded caller utterance.
   for (const mutate of [
@@ -7228,6 +7288,94 @@ test("Codex 3cb38e5: C04 recorded voice, API and reducer-only execution evidence
     compareExpectedTools({ caseId: "VA-G01", callIdHash: "A", events }).passed,
     false,
   );
+});
+
+test("Codex d96666b: B01 executor readback, tool requests and optional readback fields", async () => {
+  const check = (pair, mode) => {
+    const call = pair[mode];
+    const dual = verifyC04StopPoints({
+      confirmCall: pair.confirm,
+      rejectCall: pair.reject,
+    });
+    const aggregate = verifyScenarioRun({
+      ...call,
+      confirmation: { ...call, mode },
+      requireCleanTeardown: true,
+    });
+    assert.equal(dual[`${mode}Result`].passed, aggregate.passed);
+    return aggregate.passed;
+  };
+  for (const mode of ["confirm", "reject"]) {
+    const pair = c04Pair();
+    const call = pair[mode];
+    call.caseId = "VA-B01";
+    assert.equal(check(pair, mode), true);
+    for (const [priorIndex, effectIndex] of [[5, 15], [6, 15]]) {
+      const p = c04Pair();
+      p[mode].caseId = "VA-B01";
+      p[mode].events[priorIndex].requestIdHash =
+        p[mode].events[effectIndex].requestIdHash = "req1";
+      assert.equal(check(p, mode), false, `reused request ${priorIndex}`);
+    }
+    for (const mutate of [
+      (events) => {
+        events[6].requestIdHash = "resolve";
+        events[12].requestIdHash = "present";
+        events[13].presentRequestIdHash = "resolve";
+      },
+      (events) => {
+        events[13].playbackSequence = 1;
+        events[14].playbackSequence = events[14].utterancePlaybackSequence = 2;
+      },
+      (events) => { events[14].expiresMs = 80; },
+    ]) {
+      const p = c04Pair();
+      p[mode].caseId = "VA-B01";
+      mutate(p[mode].events);
+      assert.equal(check(p, mode), false, "conflicting readback/decision");
+    }
+    {
+      const p = c04Pair();
+      p[mode].caseId = "VA-B01";
+      p[mode].events[12].requestIdHash =
+        p[mode].events[13].presentRequestIdHash = "present";
+      p[mode].events[13].playbackSequence =
+        p[mode].events[14].playbackSequence =
+        p[mode].events[14].utterancePlaybackSequence = 1;
+      p[mode].events[14].expiresMs = 500;
+      assert.equal(check(p, mode), true, "matching optional fields");
+    }
+    const d = createOfflineDriver("VA-B01", call.callIdHash, {
+      verification: { confirmation: { ...call, mode } },
+    });
+    const events = structuredClone(call.events);
+    events[13].eventRef = "evt_b02_rb";
+    for (const e of events.slice(0, -2)) {
+      if (e.atMs === 10) d.audio(6, "utt_b01_01");
+      d.event(e.type, e.atMs, e);
+    }
+    d.observer.end();
+    const result = await d.runPromise;
+    assert.equal(result.execution.reason, "missing_event");
+    assert.equal(result.verification.confirmation.passed, false);
+    assert.equal(
+      verifyConfirmationStopPoint({
+        ...call,
+        mode,
+        events: result.recordedEvents,
+        executionResult: result.execution,
+      }).passed,
+      false,
+    );
+  }
+  for (const [origin, expected] of [["req2", false], ["req1", true]]) {
+    const p = c04Pair();
+    p.confirm.caseId = "VA-B01";
+    p.confirm.events[15].requestIdHash = "req1";
+    p.confirm.events[17].originatingRequestIdHash = origin;
+    if (expected) p.confirm.events[17].requestIdHashes = ["req1"];
+    assert.equal(check(p, "confirm"), expected, `receipt origin ${origin}`);
+  }
 });
 
 test("Codex 3cb38e5: H08 cannot claim ACK when executor never reached ACK wait", async () => {
