@@ -6371,7 +6371,33 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   Object.assign(bundle.scenarios[16]!, {
                     history: [deepToSnake(conflict)],
                   });
-                else Object.assign(bundle.scenarios[20]!, { data: [conflict] });
+                else {
+                  bundle.scenarios[2]!.observed_server_or_recipient =
+                    JSON.stringify(loginPayload);
+                  bundle.scenarios[20]!.observed_server_or_recipient =
+                    JSON.stringify(
+                      toSnakeCaseApiEnvelope(
+                        {
+                          driverId: loginPayload.driverId,
+                          deviceBindings: [
+                            {
+                              bindingId: loginPayload.bindingId,
+                              deviceId: loginPayload.deviceId,
+                              issuedAt: loginPayload.issuedAt,
+                              deviceLabel: null,
+                              status: "revoked",
+                              refreshedAt: "2026-12-13T10:20:25Z",
+                              revokedAt: "2026-12-13T10:20:25Z",
+                              ...conflict,
+                            },
+                          ],
+                          updatedAt: "2026-12-13T10:20:25Z",
+                        },
+                        "REQ-CLEANUP-01",
+                        "2026-12-13T10:20:30Z",
+                      ),
+                    );
+                }
               });
               expectRejected(result, "OPS_RECEIPT_MISMATCH");
             },
