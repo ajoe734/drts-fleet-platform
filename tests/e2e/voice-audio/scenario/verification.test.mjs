@@ -1918,6 +1918,55 @@ test("F6: ACK delivered after guard deadline cannot be resurrected by old source
   }
 });
 
+test("Codex2 a3f9d4d: H08 executor waiting for target ACK cannot prove connection", async () => {
+  for (const [atMs, deadlineMs] of [
+    [99, 100],
+    [80, 200],
+  ]) {
+    const d = createOfflineDriver("VA-H08", "call-h08-guard", {
+      verification: {
+        tools: false,
+        handoff: {
+          attemptIdHash: "attempt-1",
+          expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+        },
+      },
+    });
+    d.ready();
+    d.audio(6, "utt_h08_01");
+    d.event("handoff_requested", 10, {
+      ...baseLease,
+      deadlineMs,
+      callerChannelIdHash: "caller-chan-1",
+    });
+    d.event("handoff_connected", 40, {
+      ...baseLease,
+      agentChannelIdHash: "isolated-agent-chan-1",
+    });
+    d.event("handoff_media_ack", atMs, {
+      ...baseLease,
+      agentChannelIdHash: "isolated-agent-chan-1",
+      eventRef: "other",
+    });
+    d.observer.end();
+    const r = await d.runPromise;
+    assert.equal(r.execution.reason, "missing_event");
+    assert.equal(r.execution.state.waits.at(-1).status, "waiting");
+    assert.equal(r.verification.handoff.passed, false);
+    assert.equal(r.verification.passed, false);
+    assert.equal(
+      verifyHandoffLifecycle({
+        callIdHash: "call-h08-guard",
+        attemptIdHash: "attempt-1",
+        events: r.recordedEvents,
+        executionResult: r.execution,
+        expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+      }).passed,
+      false,
+    );
+  }
+});
+
 test("F7: C04 both calls require readback, tool evidence, zero rejected effects and matching operation", () => {
   const confirm = {
     caseId: "VA-B01",
@@ -4993,6 +5042,63 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex2 a3f9d4d: final caller speech and replay requests cannot borrow
+  // the previous readback or duplicate a single request in the receipt.
+  for (const fields of [
+    { utterancePlaybackIdHash: "pb1", utterancePlaybackGeneration: 1 },
+    { utteranceStartedMs: 12, utteranceEndedMs: 16 },
+    { workerSessionIdHash: "other" },
+  ]) {
+    const events = structuredClone(original);
+    Object.assign(
+      events.find((e) => e.atMs === 40 && e.decision),
+      fields,
+    );
+    assert.equal(check(events), false, JSON.stringify(fields));
+  }
+  for (const fields of [
+    { utterancePlaybackIdHash: "pb2", utterancePlaybackGeneration: 2 },
+    { utteranceStartedMs: 33, utteranceEndedMs: 37 },
+    { workerSessionIdHash: "session-1" },
+  ]) {
+    const events = structuredClone(original);
+    Object.assign(
+      events.find((e) => e.atMs === 40 && e.decision),
+      fields,
+    );
+    assert.equal(check(events), true, JSON.stringify(fields));
+  }
+  {
+    const events = structuredClone(original);
+    const decision = events.find((e) => e.atMs === 40 && e.decision);
+    const commit = events.find(
+      (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed",
+    );
+    const receipt = events.find((e) => e.type === "receipt_committed");
+    decision.requestIdHash =
+      commit.requestIdHash =
+      receipt.originatingRequestIdHash =
+        "req1";
+    events.splice(
+      -2,
+      0,
+      ...toolPair(
+        callIdHash,
+        "t8",
+        "respond_to_confirmation",
+        41,
+        41,
+        "replayed",
+        { operationIdHash: "op", requestIdHash: "req2" },
+      ),
+    );
+    receipt.requestIdHashes = ["req1", "req2"];
+    assert.equal(check(events), true);
+    events.find(
+      (e) => e.toolCallIdHash === "t8" && e.type === "tool_call_completed",
+    ).requestIdHash = "req1";
+    assert.equal(check(events), false);
+  }
   // Codex2 8b230b: recorded receipt projections and replay requests.
   for (const [field, value] of [
     ["entityKind", "handoff"],
@@ -6310,6 +6416,122 @@ test("Codex2 8b230b: B01 receipt projection and replay requests", () => {
   assert.equal(check(pair), false);
   e[17].requestIdHashes = ["req1", "req2"];
   assert.equal(check(pair), true);
+});
+
+test("Codex2 a3f9d4d: B01 paired caller speech, source, API and request evidence", async () => {
+  const check = (pair, mode) => {
+    for (const call of Object.values(pair)) {
+      call.caseId = "VA-B01";
+      delete call.requireBookingTools;
+      delete call.requireDispatchReadback;
+    }
+    const c = pair[mode];
+    const dual = verifyC04StopPoints({
+      confirmCall: pair.confirm,
+      rejectCall: pair.reject,
+    });
+    const aggregate = verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: c.callIdHash,
+      events: c.events,
+      executionResult: c.executionResult,
+      confirmation: { ...c, mode },
+      requireCleanTeardown: !c.executionResult,
+    });
+    assert.equal(aggregate.passed, dual[`${mode}Result`].passed);
+    return aggregate.passed;
+  };
+  for (const mode of ["confirm", "reject"]) {
+    assert.equal(check(c04Pair(), mode), true);
+    const recorded = c04Pair();
+    Object.assign(recorded[mode].events[14], {
+      playbackSequence: 10,
+      utterancePlaybackSequence: 10,
+      playbackStartedMs: 65,
+      playbackEndedMs: 67,
+      utteranceStartedMs: 68,
+      utteranceEndedMs: 74,
+      playbackCompletion: "caller_leg_audible",
+      echoAssessment: "checked_non_echo",
+      source: "caller_leg_inbound_rtp",
+    });
+    Object.assign(recorded[mode].events[16], {
+      source: "formal_api",
+      origin: "provider_wire",
+      authorization: "allowed",
+      status: 200,
+    });
+    assert.equal(check(recorded, mode), true);
+    for (const fields of [
+      { playbackSequence: 11, utterancePlaybackSequence: 10 },
+      { utteranceStartedMs: 74, utteranceEndedMs: 74 },
+      { playbackStartedMs: 65, playbackEndedMs: 60 },
+      { playbackCompletion: "cancelled" },
+      { echoAssessment: "echo" },
+      { source: "text_injection" },
+    ]) {
+      const pair = c04Pair();
+      Object.assign(pair[mode].events[14], fields);
+      assert.equal(
+        check(pair, mode),
+        false,
+        `${mode}: ${JSON.stringify(fields)}`,
+      );
+    }
+    for (const fields of [
+      { source: "harness" },
+      { origin: "harness" },
+      { authorization: "denied", status: 403 },
+    ]) {
+      const pair = c04Pair();
+      Object.assign(pair[mode].events[16], fields);
+      assert.equal(
+        check(pair, mode),
+        false,
+        `${mode}: ${JSON.stringify(fields)}`,
+      );
+    }
+    const pair = c04Pair();
+    const c = pair[mode];
+    const d = createOfflineDriver("VA-B01", c.callIdHash, {
+      verification: { confirmation: { ...c, mode } },
+    });
+    for (const e of c.events.slice(0, -2)) d.event(e.type, e.atMs, e);
+    d.observer.end();
+    const r = await d.runPromise;
+    assert.equal(r.execution.reason, "missing_event");
+    assert.equal(r.execution.commands.length, 0);
+    assert.equal(r.verification.passed, false);
+    c.events = r.recordedEvents;
+    c.executionResult = r.execution;
+    assert.equal(check(pair, mode), false);
+  }
+  const replay = c04Pair();
+  const c = replay.confirm;
+  const e = c.events;
+  e[14].requestIdHash =
+    e[16].requestIdHash =
+    e[17].originatingRequestIdHash =
+      "req1";
+  e.splice(
+    -2,
+    0,
+    ...toolPair(
+      c.callIdHash,
+      "t6",
+      "respond_to_confirmation",
+      96,
+      99,
+      "replayed",
+      { operationIdHash: "op-b01-1", requestIdHash: "req2" },
+    ),
+  );
+  e[17].requestIdHashes = ["req1", "req2"];
+  assert.equal(check(replay, "confirm"), true);
+  e.find(
+    (x) => x.toolCallIdHash === "t6" && x.type === "tool_call_completed",
+  ).requestIdHash = "req1";
+  assert.equal(check(replay, "confirm"), false);
 });
 
 test("Codex2 a8c3e498: B01 operation, request and source-order receipt binding", () => {

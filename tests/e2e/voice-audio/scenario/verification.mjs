@@ -141,6 +141,7 @@ export function detectForbiddenInjections({
       event.type === "text_injected" ||
       event.textInjection === true ||
       event.origin === "text_injection" ||
+      event.source === "text_injection" ||
       event.modality === "text_injection"
     ) {
       violations.push({
@@ -156,7 +157,11 @@ export function detectForbiddenInjections({
       event.forcedByHarness === true ||
       ["harness", "harness_injected", "oracle", "oracle_injected"].includes(
         event.origin,
-      )
+      ) ||
+      (event.type?.startsWith("tool_call_") &&
+        ["harness", "harness_injected", "oracle", "oracle_injected"].includes(
+          event.source,
+        ))
     ) {
       violations.push({
         code: VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION,
@@ -578,6 +583,10 @@ function extractToolsForCall(timeline, callIdHash) {
         presentedProposal: event.presentedProposal,
         preparedProposal: event.preparedProposal,
         apiOutcome: event.apiOutcome,
+        authorization: event.authorization,
+        status: event.status,
+        source: event.source,
+        origin: event.origin,
         confirmationDecision: event.confirmationDecision,
         proposalIdHash: event.proposalIdHash,
         proposalVersion: event.proposalVersion,
@@ -639,6 +648,17 @@ export function compareExpectedTools({
     .filter((tool) => !tool.name || !expectedTools.includes(tool.name))
     .map((tool) => tool.name ?? null);
   const disallowedFailures = observedTools.filter((tool) => {
+    if (
+      ["succeeded", "committed", "replayed"].includes(tool.outcome) &&
+      ((tool.authorization !== undefined && tool.authorization !== "allowed") ||
+        (tool.status !== undefined &&
+          (!Number.isInteger(tool.status) ||
+            tool.status < 200 ||
+            tool.status >= 300)) ||
+        (tool.source !== undefined && tool.source !== "formal_api") ||
+        (tool.origin !== undefined && tool.origin !== "provider_wire"))
+    )
+      return true;
     if (tool.outcome === "failed" || tool.outcome === "denied") {
       return !tool.errorCode || !effectiveAllowedErrors.has(tool.errorCode);
     }
@@ -851,6 +871,42 @@ function recordedResponseMatches(tool, decisions, readbacks) {
   );
 }
 
+// Optional voice evidence, when supplied, must identify the same audible
+// readback and a later non-echo caller response in this call's session.
+function callerSpeechMatches(decision, readback, sessionIdHash) {
+  return (
+    (decision.workerSessionIdHash === undefined ||
+      decision.workerSessionIdHash === sessionIdHash) &&
+    (decision.source === undefined ||
+      decision.source === "caller_leg_inbound_rtp") &&
+    (decision.utterancePlaybackIdHash === undefined ||
+      decision.utterancePlaybackIdHash === readback.playbackIdHash) &&
+    (decision.utterancePlaybackGeneration === undefined ||
+      decision.utterancePlaybackGeneration === readback.playbackGeneration) &&
+    (decision.playbackSequence === undefined ||
+      decision.utterancePlaybackSequence === undefined ||
+      decision.playbackSequence === decision.utterancePlaybackSequence) &&
+    (decision.playbackCompletion === undefined ||
+      decision.playbackCompletion === "caller_leg_audible") &&
+    (decision.echoAssessment === undefined ||
+      decision.echoAssessment === "checked_non_echo") &&
+    (decision.playbackStartedMs === undefined ||
+      decision.playbackStartedMs >= readback.atMs) &&
+    (decision.playbackEndedMs === undefined ||
+      (decision.playbackEndedMs >= readback.atMs &&
+        (decision.playbackStartedMs === undefined ||
+          decision.playbackEndedMs > decision.playbackStartedMs))) &&
+    (decision.utteranceStartedMs === undefined ||
+      (decision.utteranceStartedMs > readback.atMs &&
+        (decision.playbackEndedMs === undefined ||
+          decision.utteranceStartedMs > decision.playbackEndedMs))) &&
+    (decision.utteranceEndedMs === undefined ||
+      (decision.utteranceStartedMs !== undefined &&
+        decision.utteranceEndedMs > decision.utteranceStartedMs &&
+        decision.utteranceEndedMs <= decision.atMs))
+  );
+}
+
 // Optional D1 projections must agree whenever present; a receipt at the
 // start millisecond still cannot predate the accepted tool start occurrence.
 function committedReceiptMatches(
@@ -870,6 +926,8 @@ function committedReceiptMatches(
     (receipt.requestIdHashes === undefined ||
       (Array.isArray(receipt.requestIdHashes) &&
         receipt.requestIdHashes.length === requests.length &&
+        new Set(requests).size === requests.length &&
+        new Set(receipt.requestIdHashes).size === requests.length &&
         requests.every(
           (request) =>
             typeof request === "string" &&
@@ -1039,6 +1097,22 @@ export function verifyConfirmationStopPoint({
   );
 
   const reasons = evidenceReasons(injection, timeline);
+  // A reducer can contain a complete independent B01 recording even though
+  // the executor never issued the first caller turn. Do not promote that
+  // recording to an executed C04 stop point when its guarded wait failed.
+  if (
+    caseId === "VA-B01" &&
+    executionResult?.reason === "missing_event" &&
+    executionResult.gaps?.some((gap) => gap.turn_id === "utt_b01_01") &&
+    !(executionResult.commands ?? []).some(
+      (command) =>
+        command.type === "play" &&
+        command.callIdHash === callIdHash &&
+        command.case_id === caseId &&
+        command.sessionIdHash === call?.sessionIdHash,
+    )
+  )
+    reasons.push(VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE);
   if (!timeline.hasInput) {
     reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
   } else if (!call) {
@@ -1060,22 +1134,7 @@ export function verifyConfirmationStopPoint({
       !validPlayback(decisionEvent) ||
       decisionEvent.playbackIdHash !== presentedEvent.playbackIdHash ||
       decisionEvent.playbackGeneration !== presentedEvent.playbackGeneration ||
-      (decisionEvent?.utterancePlaybackIdHash !== undefined &&
-        decisionEvent.utterancePlaybackIdHash !==
-          presentedEvent.playbackIdHash) ||
-      (decisionEvent?.utterancePlaybackGeneration !== undefined &&
-        decisionEvent.utterancePlaybackGeneration !==
-          presentedEvent.playbackGeneration) ||
-      (decisionEvent?.workerSessionIdHash !== undefined &&
-        decisionEvent.workerSessionIdHash !== call?.sessionIdHash) ||
-      (decisionEvent?.playbackEndedMs !== undefined &&
-        (decisionEvent.playbackEndedMs < presentedEvent.atMs ||
-          decisionEvent.playbackEndedMs >= decisionEvent.utteranceStartedMs)) ||
-      (decisionEvent?.utteranceStartedMs !== undefined &&
-        decisionEvent.utteranceStartedMs <= presentedEvent.atMs) ||
-      (decisionEvent?.utteranceEndedMs !== undefined &&
-        (decisionEvent.utteranceEndedMs < decisionEvent.utteranceStartedMs ||
-          decisionEvent.utteranceEndedMs > decisionEvent.atMs))
+      !callerSpeechMatches(decisionEvent, presentedEvent, call?.sessionIdHash)
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
     }
@@ -1116,7 +1175,8 @@ export function verifyConfirmationStopPoint({
           event.proposalVersion !== p.proposalVersion ||
           !validPlayback(event) ||
           event.playbackIdHash !== p.playbackIdHash ||
-          event.playbackGeneration !== p.playbackGeneration
+          event.playbackGeneration !== p.playbackGeneration ||
+          !callerSpeechMatches(event, p, call?.sessionIdHash)
         )
           reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
         if (preceding) preceding.decided = event;
@@ -1693,7 +1753,8 @@ export function verifyProposalLifecycle({
           typeof decision.playbackIdHash === "string" &&
           decision.playbackIdHash === version.playbackIdHash &&
           Number.isSafeInteger(decision.playbackGeneration) &&
-          decision.playbackGeneration === version.playbackGeneration,
+          decision.playbackGeneration === version.playbackGeneration &&
+          callerSpeechMatches(decision, version, call?.sessionIdHash),
       ),
     );
   const hasCorrection = corrections.length > 0;
@@ -2176,6 +2237,19 @@ export function verifyHandoffLifecycle({
         reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
       }
     } else if (expectedOutcome === HANDOFF_OUTCOMES.CONNECTED) {
+      // The reducer may have accepted an ACK for this attempt while the
+      // executor is still waiting for a different eventRef. Only its guarded
+      // target (not a later tap or a pending two-way audio step) decides ACK.
+      if (
+        executionResult?.reason === "missing_event" &&
+        executionResult.state?.waits?.some(
+          (wait) =>
+            wait.status === "waiting" &&
+            wait.target?.type === "handoff_media_ack" &&
+            wait.target.attemptIdHash === resolvedAttemptId,
+        )
+      )
+        reasons.push(VERIFICATION_REASONS.MISSING_BRIDGE_MEDIA_ACK);
       if (attempt.state !== "connected") {
         reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
       }
