@@ -115,9 +115,10 @@ function driver(onSend, { verify = false } = {}) {
       assert.equal(unsubscribed, 1);
       assert.equal(alarm, undefined);
       assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
-      audio(9);
+      const lateAudioAt = Math.max(9, time.now() + 1);
+      audio(lateAudioAt);
       observer.playback();
-      event("sip_bye", 10);
+      event("sip_bye", lateAudioAt + 1);
       observer.end();
       observer.error();
       controller.abort();
