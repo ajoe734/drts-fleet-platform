@@ -4654,6 +4654,148 @@ test("Codex bd77cc7: C04 correction requires one complete response/prepare/prese
   }
 });
 
+test("Gemini 189dd7405: B01 correction preserves on-demand, during-decision, and operation ownership", () => {
+  const check = (pair, mode, expected, withProposal = false) => {
+    const call = pair[mode];
+    call.caseId = "VA-B01";
+    const proposal = {
+      caseId: "VA-B01",
+      callIdHash: call.callIdHash,
+      proposalIdHash: call.events.find((e) => e.type === "proposal_presented")
+        ?.proposalIdHash,
+      expectCorrection: true,
+      expectedFinalDecision: mode,
+    };
+    assert.deepEqual(runTimeline(call.events).rejections, []);
+    const results = [
+      verifyC04StopPoints({
+        confirmCall: pair.confirm,
+        rejectCall: pair.reject,
+      }),
+      verifyConfirmationStopPoint({ ...call, mode }),
+      verifyScenarioRun({
+        ...call,
+        confirmation: { ...call, mode },
+        ...(withProposal && { proposal }),
+        requireCleanTeardown: true,
+      }),
+    ];
+    if (withProposal)
+      results.push(
+        verifyProposalLifecycle({ ...proposal, events: call.events }),
+      );
+    for (const result of results)
+      assert.equal(result.passed, expected, `${mode}: ${result.reasons}`);
+  };
+  const build = (mode) => {
+    const pair = c04Pair();
+    pair[mode] = correctedC04(pair[mode]);
+    const call = pair[mode];
+    const e = call.events;
+    e[13].atMs = 56; // v1 readback
+    Object.assign(e[14], {
+      atMs: 59,
+      utteranceStartedMs: 57,
+      utteranceEndedMs: 58,
+    });
+    e[19].atMs = 61; // v2 readback, after correction and new presentation
+    const [started, completed] = toolPair(
+      call.callIdHash,
+      "corr",
+      "respond_to_confirmation",
+      58,
+      59,
+      "succeeded",
+      {
+        proposalVersion: 1,
+        confirmationDecision: "correct",
+        apiOutcome: "ok",
+      },
+    );
+    e.splice(14, 0, started);
+    e.splice(16, 0, completed);
+    return pair;
+  };
+  for (const mode of ["confirm", "reject"]) {
+    // Response starts after the recorded utterance, before the decision,
+    // completes after it, then precedes prepare/present in the same call.
+    const during = build(mode);
+    check(during, mode, true);
+    const onDemand = build(mode);
+    const call = onDemand[mode];
+    call.events.find(
+      (e) => e.toolCallIdHash === "t3b" && e.type === "tool_call_completed",
+    ).preparedProposal = {
+      proposalIdHash: call.events.find((e) => e.type === "proposal_presented")
+        .proposalIdHash,
+      operationIdHash: "op-b01-1",
+      effect: "create_booking",
+      timingMode: "on_demand",
+    };
+    check(onDemand, mode, true, true);
+    // The only prepare/present before the correction is for the real operation.
+    // A later retry for another operation must not borrow that earlier chain.
+    if (mode === "confirm") {
+      const wrong = build(mode);
+      const events = wrong[mode].events;
+      const [responseStart, responseEnd] = events
+        .splice(14, 1)
+        .concat(events.splice(15, 1));
+      responseStart.atMs = responseEnd.atMs = 60;
+      events[14].atMs = 57;
+      delete events[14].utteranceStartedMs;
+      delete events[14].utteranceEndedMs;
+      events[15].atMs = events[16].atMs = 58;
+      events[17].atMs = events[18].atMs = 59;
+      events.find(
+        (e) => e.toolCallIdHash === "t3b" && e.type === "tool_call_completed",
+      ).preparedProposal = {
+        proposalIdHash: "prop-b01",
+        operationIdHash: "op-b01-1",
+        effect: "create_booking",
+        timingMode: "on_demand",
+      };
+      events.splice(19, 0, responseStart, responseEnd);
+      events.splice(
+        21,
+        0,
+        ...toolPair(
+          call.callIdHash,
+          "retry",
+          "prepare_booking",
+          60,
+          60,
+          "succeeded",
+          {
+            preparedProposal: {
+              proposalIdHash: "prop-b01",
+              operationIdHash: "op-WRONG",
+              effect: "create_booking",
+              timingMode: "on_demand",
+            },
+          },
+        ),
+        ...toolPair(
+          call.callIdHash,
+          "present-retry",
+          "present_confirmation",
+          60,
+          60,
+        ),
+      );
+      check(wrong, mode, false);
+      events.find(
+        (e) => e.toolCallIdHash === "retry" && e.type === "tool_call_completed",
+      ).preparedProposal.operationIdHash = "op-b01-1";
+      check(wrong, mode, true);
+      delete events.find(
+        (e) => e.toolCallIdHash === "retry" && e.type === "tool_call_completed",
+      ).preparedProposal;
+      check(wrong, mode, true);
+    }
+  }
+});
+
 test("Codex bd77cc7: H08 option cannot mask recorded caller on ACK or bridge", () => {
   const opts = {
     callIdHash: "A",
@@ -6832,8 +6974,12 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     );
   }
   const during = structuredClone(original);
-  // Equal millisecond is legal when the accepted decision precedes the tool start.
-  during.find((x) => x.atMs === 21).atMs = 20;
+  // The response may start after speech but before the decision, completing after it.
+  during.find((x) => x.atMs === 21).atMs = 19;
+  Object.assign(
+    during.find((x) => x.atMs === 20 && x.type === "confirmation_decided"),
+    { utteranceStartedMs: 14, utteranceEndedMs: 18 },
+  );
   Object.assign(
     during.find((x) => x.atMs === 22),
     {

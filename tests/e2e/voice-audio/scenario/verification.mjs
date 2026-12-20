@@ -1291,10 +1291,14 @@ function correctionResponsePrecedesNextPrepare(
   decisions,
   readbacks,
   timingMode = "on_demand",
+  operationIdHash = null,
 ) {
   return decisions
     .filter((decision) => decision.decision === "correct")
     .every((decision) => {
+      const prior = readbacks.findLast(
+        (p) => p.sourceIndex < decision.sourceIndex,
+      );
       const next = readbacks.find((p) => p.sourceIndex > decision.sourceIndex);
       if (!next) return true;
       const responses = tools.filter(
@@ -1316,10 +1320,22 @@ function correctionResponsePrecedesNextPrepare(
           (decision.requestIdHash === undefined ||
             response.requestIdHash === undefined ||
             decision.requestIdHash === response.requestIdHash) &&
-          toolFollowsEvent(response, decision) &&
+          // A response may be in flight when the decision is recorded. Its
+          // start follows the caller's prior readback/utterance, while its
+          // successful completion follows the correction decision.
+          prior &&
+          response.startedSourceIndex > prior.sourceIndex &&
+          response.startedAtMs > prior.atMs &&
+          response.sourceIndex > decision.sourceIndex &&
+          (response.completedAtMs ?? response.atMs) >= decision.atMs &&
           tools.some(
             (prepare) =>
-              prepareMatchesReadback(prepare, next, null, timingMode) &&
+              prepareMatchesReadback(
+                prepare,
+                next,
+                operationIdHash,
+                timingMode,
+              ) &&
               response.sourceIndex < prepare.startedSourceIndex &&
               (response.completedAtMs ?? response.atMs) <=
                 prepare.startedAtMs &&
@@ -1662,6 +1678,11 @@ export function verifyConfirmationStopPoint({
         acceptedDecisions,
         acceptedReadbacks,
         ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
+        receipts.find(
+          (receipt) =>
+            receipt.proposalIdHash === activeProposal?.proposalIdHash &&
+            receipt.proposalVersion === activeProposal?.lastVersion,
+        )?.operationIdHash ?? null,
       ) ||
       !executorReadbacksObserved(
         executionResult,
@@ -2466,7 +2487,8 @@ export function verifyProposalLifecycle(input = {}) {
       acceptedTools,
       acceptedDecisions,
       presentedVersions,
-      "scheduled",
+      ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
+      finalOperation,
     ) ||
     !recordedRequestOwnershipMatches(
       acceptedTools,
