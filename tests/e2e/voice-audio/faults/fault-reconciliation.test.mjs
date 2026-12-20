@@ -64,6 +64,7 @@ function harness(store) {
     trigger = schedule(),
     run = "run",
     inject,
+    reconciliationTimeoutMs,
   } = {}) =>
     executeFault(
       ledger,
@@ -76,6 +77,7 @@ function harness(store) {
         },
       },
       () => atMs,
+      { reconciliationTimeoutMs },
     );
   return { store, calls, send, restart, advance: (now) => (atMs = now) };
 }
@@ -269,6 +271,63 @@ test("interruption before insert can recover, a lost claim acknowledgement never
     assert.equal(h.calls.length, committed ? 0 : 1);
     assert.equal(store.rows.size, 1);
   }
+});
+
+test("bounded post-deadline queries cannot claim an empty key or extend an earlier attempt", async () => {
+  for (const mode of ["empty", "late", "stalled", "rejected"]) {
+    const h = harness();
+    h.advance(85);
+    const gate = Promise.withResolvers();
+    const ledger = createFaultExecutionLedger({
+      ...h.store,
+      read: () => gate.promise,
+    });
+    const record = h.send({ ledger, reconciliationTimeoutMs: 10 });
+    await Promise.resolve();
+    if (mode === "stalled") {
+      h.advance(95);
+      await awaitFaultSettlement(record, Promise.resolve(95));
+      assert.equal(record.reason, "reconciliation_timeout");
+    }
+    if (mode === "late") h.advance(95);
+    if (mode === "rejected") gate.reject(new Error("unavailable"));
+    else gate.resolve(null);
+    await record.promise;
+    assert.equal(record.status, "unknown");
+    assert.equal(record.ok, false);
+    assert.equal(record.cleanup, "timeout");
+    if (mode === "late") assert.equal(record.reason, "reconciliation_timeout");
+    assert.equal(h.store.rows.size, 0);
+    assert.equal(h.calls.length, 0);
+  }
+  const h = harness();
+  const ledger = h.restart();
+  const gate = Promise.withResolvers();
+  const record = h.send({
+    ledger,
+    reconciliationTimeoutMs: 10,
+    inject: () => gate.promise,
+  });
+  await Promise.resolve();
+  assert.equal(record.waitDeadlineMs, 80);
+  h.advance(85);
+  assert.equal(h.send({ ledger, reconciliationTimeoutMs: 10 }), record);
+  await awaitFaultSettlement(record, Promise.resolve(85));
+  gate.resolve("late");
+  await record.promise;
+  assert.equal(record.status, "unknown");
+  assert.equal(record.cleanup, "timeout");
+  assert.equal(h.calls.length, 1);
+  for (const reconciliationTimeoutMs of [
+    0,
+    -1,
+    Infinity,
+    Number.MAX_SAFE_INTEGER,
+  ])
+    assert.throws(
+      () => h.send({ reconciliationTimeoutMs }),
+      /invalid_reconciliation_timeout/,
+    );
 });
 
 test("unavailable reads, malformed grants and a mismatched claim fail closed", async () => {

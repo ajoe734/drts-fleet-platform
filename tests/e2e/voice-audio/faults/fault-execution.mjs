@@ -100,7 +100,7 @@ export function getFaultRecord(ledger, runIdHash, trigger) {
   return ledger.byKey.get(executionKey(runIdHash, snapshot)) ?? null;
 }
 
-function pendingRecord(key, trigger, nowMs) {
+function pendingRecord(key, trigger, nowMs, queryDeadlineMs = null) {
   const record = {
     key,
     status: "pending",
@@ -120,7 +120,9 @@ function pendingRecord(key, trigger, nowMs) {
     dispatchedAtMs: null,
     settledAtMs: null,
     cleanupDeadlineMs: trigger.cleanupDeadlineMs,
-    cleanup: "pending",
+    waitDeadlineMs: queryDeadlineMs ?? trigger.cleanupDeadlineMs,
+    // A post-deadline lookup can only recover proof of earlier cleanup.
+    cleanup: queryDeadlineMs === null ? "pending" : "timeout",
     outcome: null,
     error: null,
     lateResult: null,
@@ -133,6 +135,7 @@ function pendingRecord(key, trigger, nowMs) {
     claimId: null,
     dispatchedAtMs: null,
     phase: "reconciliation",
+    queryDeadlineMs,
   });
   return record;
 }
@@ -156,6 +159,7 @@ function ineligibleRecord(trigger, reason) {
     dispatchedAtMs: null,
     settledAtMs: null,
     cleanupDeadlineMs: null,
+    waitDeadlineMs: null,
     cleanup: "pending",
     outcome: null,
     error: null,
@@ -178,7 +182,7 @@ function expireUndispatched(record, settledAtMs, confirmedAtMs = settledAtMs) {
 // Shared by sweepFaultLedger (bulk) and awaitFaultSettlement (single record).
 // A late boundary result cannot overwrite the original deadline verdict.
 function markTimedOutIfPending(record, nowMs) {
-  if (nowMs < record.cleanupDeadlineMs) return;
+  if (nowMs < record.waitDeadlineMs) return;
   // A reply can settle the promise without settling cleanup. Keep its
   // diagnostic and dispatch evidence when the deadline signal arrives.
   if (record.status === "unknown" && record.cleanup === "pending") {
@@ -374,9 +378,15 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     let row = store.read(key);
     if (fn(row?.then)) row = await row;
     if (pendingAtRead && record.status === "unknown") return record;
-    if (readOnly || row !== null) return restore(record, row, time(), store);
-
     const atMs = time();
+    if (attempt.queryDeadlineMs !== null) {
+      // The read can return after its budget even before the caller's
+      // deadline signal runs. Never fall through to claim, even on null.
+      if (atMs >= attempt.queryDeadlineMs) markTimedOutIfPending(record, atMs);
+      return restore(record, row, atMs, store);
+    }
+    if (readOnly || row !== null) return restore(record, row, atMs, store);
+
     const action = attempt.cancel
       ? "cancelled"
       : atMs >= trigger.recoveryDeadlineMs
@@ -437,7 +447,7 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     else expireUndispatched(record, dispatchAtMs, confirmedAtMs);
   } catch (error) {
     record.error = error;
-    if (record.cleanup !== "timeout") {
+    if (record.status === "pending") {
       try {
         time();
       } catch {
@@ -455,8 +465,16 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
 
 // Every fresh ledger, including a replay after the deadline, goes through
 // the same durable decision. Same-ledger duplicates share the in-flight
-// promise. An unresolved attempt can only perform another read.
-export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
+// promise. An unresolved attempt can only perform another read. Opting into
+// a separate query budget after cleanup never extends a running attempt.
+export function executeFault(
+  ledger,
+  runIdHash,
+  trigger,
+  boundaries,
+  now,
+  { reconciliationTimeoutMs } = {},
+) {
   assertLedger(ledger);
   if (!id(runIdHash)) throw new TypeError("invalid_run");
   assertTrigger(trigger);
@@ -489,7 +507,17 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
   )
     return existing;
 
-  const record = pendingRecord(key, snapshot, nowMs);
+  let queryDeadlineMs = null;
+  if (reconciliationTimeoutMs !== undefined) {
+    if (!nat(reconciliationTimeoutMs) || reconciliationTimeoutMs === 0)
+      throw new RangeError("invalid_reconciliation_timeout");
+    if (nowMs >= snapshot.cleanupDeadlineMs) {
+      queryDeadlineMs = nowMs + reconciliationTimeoutMs;
+      if (!nat(queryDeadlineMs))
+        throw new RangeError("invalid_reconciliation_timeout");
+    }
+  }
+  const record = pendingRecord(key, snapshot, nowMs, queryDeadlineMs);
   if (existing) {
     const previous = attempts.get(existing);
     const attempt = attempts.get(record);
@@ -629,8 +657,8 @@ export function cancelFault(ledger, runIdHash, trigger, nowMs, reason) {
 // A formal, bounded alternative to `await record.promise` when the caller
 // cannot risk waiting on a boundary call that never settles: `deadlineSignal`
 // is a promise the caller resolves (with their own current ms reading) once
-// their own monotonic clock reaches whatever deadline they choose to race
-// against (typically `record.cleanupDeadlineMs`). This module still owns no
+// their own monotonic clock reaches `record.waitDeadlineMs`. Only a new
+// read-only query can have a deadline later than cleanup. This module owns no
 // timer -- the caller's clock is what actually advances and resolves it.
 // Both paths return the same record. The deadline handler also runs when
 // an unknown reply wins the race but leaves cleanup pending.

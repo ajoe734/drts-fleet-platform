@@ -2368,7 +2368,7 @@ async function lostHangup(store = createOfflineFaultStore()) {
   const restart = () => createLedger(store, readback);
   const initial = restart();
   let injections = 0;
-  const dispatch = (ledger, atMs, overrides = {}) => {
+  const dispatch = (ledger, atMs, overrides = {}, options) => {
     const [trigger] = scheduleFaults(
       { ...hangupPlan, ...overrides },
       [hangupAccepted],
@@ -2397,6 +2397,7 @@ async function lostHangup(store = createOfflineFaultStore()) {
         },
       },
       () => atMs,
+      options,
     );
   };
   const first = await dispatch(initial, 20).promise;
@@ -2464,19 +2465,65 @@ test("a contradictory stop cannot pin a foreign receipt's dispatch time", async 
 
 test("bounded post-deadline replay reads a timely receipt asynchronously", async () => {
   const h = await lostHangup();
+  const store = { ...h.store, read: async (key) => h.store.read(key) };
+  const ledger = createLedger(store, readback);
+  const original = h.store.read(h.first.key);
+  // An already resolved signal gives the asynchronous store no time to read.
+  const immediate = h.dispatch(ledger, 85);
+  await awaitFaultSettlement(immediate, Promise.resolve(85));
+  await immediate.promise;
+  assert.equal(immediate.reason, "reconciliation_timeout");
+  for (const current of [ledger, createLedger(store, readback)]) {
+    const record = h.dispatch(current, 85, {}, { reconciliationTimeoutMs: 10 });
+    assert.equal(record.waitDeadlineMs, 95);
+    assert.equal(record.cleanup, "timeout");
+    const deadline = new Promise((resolve) =>
+      setImmediate(resolve, record.waitDeadlineMs),
+    );
+    const result = await awaitFaultSettlement(record, deadline);
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.cleanupDeadlineMs, 80);
+    assert.equal(result.cleanup, "clean");
+    assert.equal(result.dispatchedAtMs, 20);
+    assert.equal(result.settledAtMs, 21);
+    assert.deepEqual(h.store.read(record.key), original);
+  }
+  assert.equal(immediate.cleanup, "timeout");
+  assert.equal(h.calls(), 1);
+});
+
+test("bounded post-deadline replay closes a stalled lookup and rejects late evidence", async () => {
+  const h = await lostHangup();
+  const gate = deferred();
+  let stalled = true;
   const ledger = createLedger(
-    { ...h.store, read: async (key) => h.store.read(key) },
+    {
+      ...h.store,
+      read: async (key) => (stalled ? gate.promise : h.store.read(key)),
+    },
     readback,
   );
-  const original = h.store.read(h.first.key);
-  const record = h.dispatch(ledger, 85);
-  const deadline = Promise.resolve(Math.max(85, record.cleanupDeadlineMs));
-  const result = await awaitFaultSettlement(record, deadline);
-  assert.equal(result.status, "succeeded");
-  assert.equal(result.cleanupDeadlineMs, 80);
-  assert.equal(result.dispatchedAtMs, 20);
-  assert.equal(result.settledAtMs, 21);
-  assert.deepEqual(h.store.read(record.key), original);
+  const query = (atMs) =>
+    h.dispatch(ledger, atMs, {}, { reconciliationTimeoutMs: 10 });
+  const waiting = query(85);
+  await Promise.resolve();
+  sweepFaultLedger(ledger, 90);
+  assert.equal(waiting.status, "pending");
+  assert.equal(waiting.cleanup, "timeout");
+  const bounded = await awaitFaultSettlement(waiting, Promise.resolve(95));
+  assert.equal(bounded.status, "unknown");
+  assert.equal(bounded.reason, "reconciliation_timeout");
+  assert.equal(bounded.cleanup, "timeout");
+  gate.resolve(h.store.read(h.first.key));
+  await waiting.promise;
+  assert.equal(waiting.status, "unknown");
+  stalled = false;
+  h.row.receipt.observed.cleanup.atMs = 80;
+  const late = await query(95).promise;
+  assert.equal(late.status, "unknown");
+  assert.equal(late.reason, "cleanup_timeout");
+  h.row.receipt.observed.cleanup.atMs = 71;
+  assert.equal((await query(96).promise).status, "succeeded");
   assert.equal(h.calls(), 1);
 });
 
