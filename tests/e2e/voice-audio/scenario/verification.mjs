@@ -571,6 +571,7 @@ function extractToolsForCall(timeline, callIdHash) {
         startedAtMs: event.atMs,
         workerSessionIdHash: event.workerSessionIdHash,
         requestIdHash: event.requestIdHash,
+        providerSessionIdHash: event.providerSessionIdHash,
       });
     } else if (event.type === "tool_call_completed") {
       const started = startedById.get(event.toolCallIdHash);
@@ -590,6 +591,8 @@ function extractToolsForCall(timeline, callIdHash) {
         workerSessionIdHash: event.workerSessionIdHash,
         startedWorkerSessionIdHash: started?.workerSessionIdHash,
         startedRequestIdHash: started?.requestIdHash,
+        providerSessionIdHash: event.providerSessionIdHash,
+        startedProviderSessionIdHash: started?.providerSessionIdHash,
         playbackIdHash: event.playbackIdHash,
         playbackGeneration: event.playbackGeneration,
         presentedProposal: event.presentedProposal,
@@ -703,6 +706,14 @@ export function compareExpectedTools({
   if (!allowRejectedEvents && rejectedToolEvents.length > 0) {
     reasons.push(VERIFICATION_REASONS.REJECTED_TOOL_EVENT);
   }
+  // This entry point also scores H08, which need not request confirmation or
+  // proposal verification. An ACK fences all newly started AI tools.
+  if (
+    timeline.acceptedOccurrences &&
+    bookingStartedInHandoffWait(timeline.acceptedOccurrences, callIdHash)
+  ) {
+    reasons.push(VERIFICATION_REASONS.DISALLOWED_TOOL_FAILURE);
+  }
 
   return makeOutcome(reasons, {
     caseId: caseId ?? row?.case_id ?? null,
@@ -798,6 +809,9 @@ function invalidToolIdentity(tools, sessionIdHash) {
         (tool.startedRequestIdHash !== undefined &&
           tool.completedRequestIdHash !== undefined &&
           tool.startedRequestIdHash !== tool.completedRequestIdHash) ||
+        (tool.startedProviderSessionIdHash !== undefined &&
+          tool.providerSessionIdHash !== undefined &&
+          tool.startedProviderSessionIdHash !== tool.providerSessionIdHash) ||
         (tool.completedName !== undefined &&
           tool.completedName !== tool.name) ||
         (tool.preparedProposal !== undefined &&
@@ -811,13 +825,14 @@ function invalidToolIdentity(tools, sessionIdHash) {
 function successfulToolContradictsApi(tool) {
   return (
     ["succeeded", "committed", "replayed"].includes(tool.outcome) &&
-    ((tool.apiOutcome !== undefined &&
-      tool.apiOutcome !== "ok" &&
-      !(
-        tool.name === "resolve_location" &&
-        tool.outcome === "succeeded" &&
-        tool.apiOutcome === "needs_input"
-      )) ||
+    (Boolean(tool.errorCode) ||
+      (tool.apiOutcome !== undefined &&
+        tool.apiOutcome !== "ok" &&
+        !(
+          tool.name === "resolve_location" &&
+          tool.outcome === "succeeded" &&
+          tool.apiOutcome === "needs_input"
+        )) ||
       (tool.authorization !== undefined && tool.authorization !== "allowed") ||
       (tool.status !== undefined &&
         (!Number.isInteger(tool.status) ||
@@ -2375,6 +2390,7 @@ export function verifyProposalLifecycle(input = {}) {
         sourceIndex,
         workerSessionIdHash: event.workerSessionIdHash,
         requestIdHash: event.requestIdHash,
+        providerSessionIdHash: event.providerSessionIdHash,
       });
     if (event.type === "tool_call_completed") {
       const started = toolNames.get(event.toolCallIdHash);
@@ -2385,6 +2401,7 @@ export function verifyProposalLifecycle(input = {}) {
         startedAtMs: started?.atMs,
         startedSourceIndex: started?.sourceIndex,
         startedWorkerSessionIdHash: started?.workerSessionIdHash,
+        startedProviderSessionIdHash: started?.providerSessionIdHash,
         startedRequestIdHash: started?.requestIdHash,
         completedRequestIdHash: event.requestIdHash,
         requestIdHash: event.requestIdHash ?? started?.requestIdHash,

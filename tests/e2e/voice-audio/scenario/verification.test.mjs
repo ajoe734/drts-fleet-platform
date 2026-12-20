@@ -6347,6 +6347,84 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  for (const variant of [
+    "same-provider",
+    "one-sided",
+    "different-tool-session",
+  ]) {
+    const events = structuredClone(original);
+    const [start, end] = events.filter((e) => e.toolCallIdHash === "t5");
+    start.providerSessionIdHash = "wireA";
+    if (variant !== "one-sided") end.providerSessionIdHash = "wireA";
+    if (variant === "different-tool-session")
+      events.find(
+        (e) => e.toolCallIdHash === "t6" && e.type === "tool_call_started",
+      ).providerSessionIdHash = "wireB";
+    for (const input of [
+      { events },
+      { executionResult: runTimeline(events) },
+    ]) {
+      assert.equal(runTimeline(events).rejections.length, 0);
+      assert.equal(
+        verifyProposalLifecycle({ ...opts, ...input }).passed,
+        true,
+        variant,
+      );
+      assert.equal(
+        compareExpectedTools({ caseId: "VA-C03", callIdHash, ...input }).passed,
+        true,
+        variant,
+      );
+    }
+  }
+  // Codex 79300363: a completed prepare cannot borrow another provider's
+  // session or report a rejected API error while claiming success.
+  for (const variant of ["provider", "error", "wire-error"]) {
+    const events = structuredClone(original);
+    const [start, end] = events.filter((e) => e.toolCallIdHash === "t5");
+    if (variant === "provider") {
+      start.providerSessionIdHash = "wireA";
+      end.providerSessionIdHash = "wireB";
+      start.requestIdHash = end.requestIdHash = "req";
+    } else {
+      end.errorCode = "RESOURCE_NOT_ACCESSIBLE";
+      if (variant === "wire-error")
+        Object.assign(end, {
+          apiOutcome: "ok",
+          status: 200,
+          source: "formal_api",
+          origin: "provider_wire",
+          authorization: "allowed",
+        });
+    }
+    for (const input of [
+      { events },
+      { executionResult: runTimeline(events) },
+    ]) {
+      assert.equal(runTimeline(events).rejections.length, 0);
+      assert.equal(
+        compareExpectedTools({ caseId: "VA-C03", callIdHash, ...input }).passed,
+        false,
+        variant,
+      );
+      assert.equal(
+        verifyProposalLifecycle({ ...opts, ...input }).passed,
+        false,
+        variant,
+      );
+      assert.equal(
+        verifyScenarioRun({
+          caseId: "VA-C03",
+          callIdHash,
+          ...input,
+          proposal: opts,
+          requireCleanTeardown: true,
+        }).passed,
+        false,
+        variant,
+      );
+    }
+  }
   // Codex 2c86ce6: even if present occurs after withdrawal, the successful
   // prepare cannot have started or completed while handoff held control.
   for (const [start, end, expected] of [
@@ -9155,6 +9233,145 @@ test("Codex 3cb38e5: H08 cannot claim ACK when executor never reached ACK wait",
     }).passed,
     false,
   );
+});
+
+test("Codex 79300363: H08 post-ACK tools are fenced at every entry point", () => {
+  const opts = {
+    attemptIdHash: "attempt-1",
+    expectedOutcome: "connected",
+    strictNoRejections: true,
+  };
+  const original = [
+    ...readyEvents("A"),
+    {
+      type: "handoff_requested",
+      callIdHash: "A",
+      atMs: 10,
+      ...baseLease,
+      deadlineMs: 200,
+      callerChannelIdHash: "caller",
+    },
+    {
+      type: "handoff_connected",
+      callIdHash: "A",
+      atMs: 40,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash: "A",
+      atMs: 80,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+      eventRef: "evt_h08_takeover",
+    },
+  ];
+  for (const [start, end, expected] of [
+    [81, 85, false],
+    [201, 205, false],
+    [11, 20, true],
+    [11, 85, true],
+  ]) {
+    const events = [
+      ...original,
+      ...toolPair("A", "h1", "request_handoff", 6, 7),
+      ...toolPair("A", "h2", "get_handoff_status", start, end, "succeeded", {
+        origin: "provider_wire",
+        source: "formal_api",
+        authorization: "allowed",
+        apiOutcome: "ok",
+        status: 200,
+      }),
+      { type: "sip_bye", callIdHash: "A", atMs: 210 },
+      { type: "teardown_complete", callIdHash: "A", atMs: 220 },
+    ].sort((a, b) => a.atMs - b.atMs);
+    for (const input of [
+      { events },
+      { executionResult: runTimeline(events) },
+    ]) {
+      assert.equal(runTimeline(events).rejections.length, 0);
+      const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+      assert.equal(compareExpectedTools(o).passed, expected, String(start));
+      assert.equal(
+        verifyScenarioRun({ ...o, handoff: opts, requireCleanTeardown: true })
+          .passed,
+        expected,
+        String(start),
+      );
+      assert.equal(verifyHandoffLifecycle({ ...o, ...opts }).passed, true);
+    }
+  }
+});
+
+test("Codex 79300363: C04 prepare identity and rejected API error cannot form a proposal", () => {
+  for (const mode of ["confirm", "reject"]) {
+    for (const variant of [
+      "provider",
+      "error",
+      "wire-error",
+      "same-provider",
+      "one-sided",
+      "clean",
+    ]) {
+      const pair = c04Pair();
+      const c = pair[mode];
+      const events = c.events;
+      const [start, end] = events.filter((e) => e.toolCallIdHash === "t3");
+      if (["provider", "same-provider", "one-sided"].includes(variant)) {
+        start.providerSessionIdHash = "wireA";
+        if (variant !== "one-sided")
+          end.providerSessionIdHash =
+            variant === "provider" ? "wireB" : "wireA";
+        start.requestIdHash = end.requestIdHash = "req";
+      } else if (variant === "error" || variant === "wire-error") {
+        end.errorCode = "RESOURCE_NOT_ACCESSIBLE";
+        if (variant === "wire-error")
+          Object.assign(end, {
+            apiOutcome: "ok",
+            status: 200,
+            source: "formal_api",
+            origin: "provider_wire",
+            authorization: "allowed",
+          });
+      }
+      const expected = ["same-provider", "one-sided", "clean"].includes(
+        variant,
+      );
+      for (const input of [
+        { events },
+        { executionResult: runTimeline(events) },
+      ]) {
+        assert.equal(runTimeline(events).rejections.length, 0);
+        const side = { ...c, events: undefined, ...input };
+        const sides = { ...pair, [mode]: side };
+        const o = { caseId: "VA-B01", callIdHash: c.callIdHash, ...input };
+        assert.equal(compareExpectedTools(o).passed, expected, variant);
+        assert.equal(
+          verifyC04StopPoints({
+            confirmCall: sides.confirm,
+            rejectCall: sides.reject,
+          }).passed,
+          expected,
+          variant,
+        );
+        assert.equal(
+          verifyProposalLifecycle({ ...o, expectedFinalDecision: mode }).passed,
+          expected,
+          variant,
+        );
+        assert.equal(
+          verifyScenarioRun({
+            ...o,
+            confirmation: { ...c, mode },
+            requireCleanTeardown: true,
+          }).passed,
+          expected,
+          variant,
+        );
+      }
+    }
+  }
 });
 
 test("Codex f573ca3: independent H08 ACK reference belongs to takeover, not later audio", () => {
