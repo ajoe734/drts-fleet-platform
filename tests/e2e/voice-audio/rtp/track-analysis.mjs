@@ -33,8 +33,7 @@ function isUintInRange(value, max) {
   return Number.isInteger(value) && value >= 0 && value <= max;
 }
 
-/** Validates a declared capture profile against the fixed PCMU 8 kHz / 20 ms contract. */
-export function validateTrackProfile(profile) {
+function validateProfileContract(profile, nonCanonicalFramingError) {
   const {
     payloadType,
     sampleRateHz,
@@ -63,13 +62,21 @@ export function validateTrackProfile(profile) {
   requireValue(
     packetizationMs === PCMU_TRACK_PROFILE.packetizationMs &&
       samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket,
-    "invalid_payload_sample_count",
+    nonCanonicalFramingError,
   );
   return profile;
 }
 
+/** Validates a declared capture profile against the fixed PCMU 8 kHz / 20 ms contract. */
+export function validateTrackProfile(profile) {
+  return validateProfileContract(profile, "unsupported_profile_override");
+}
+
 function mergeProfile(options) {
-  return validateTrackProfile({ ...PCMU_TRACK_PROFILE, ...options?.profile });
+  return validateProfileContract(
+    { ...PCMU_TRACK_PROFILE, ...options?.profile },
+    "invalid_payload_sample_count",
+  );
 }
 
 // Circular distance from `reference` to `current` within a fixed-width
