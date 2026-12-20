@@ -418,17 +418,50 @@ function sourcePins(frozen: Freeze | null) {
     ["checkout_sha", frozen?.merge_sha],
     ["merge_sha", frozen?.merge_sha],
     ["pr_candidate_sha", frozen?.pr_candidate_sha],
+    ["manifest_ref", frozen?.manifest_ref],
+    ["frozen_candidate_f_manifest_ref", frozen?.manifest_ref],
+    ["frozen_candidate_f_sha", frozen?.merge_sha],
+    ["deployed_product_sha256", frozen?.product_sha256],
+    ["deployment.deployed_product_sha256", frozen?.product_sha256],
     ["tool_schema_version", catalog.tool_contract_version],
   ]);
   for (const key of versionKeys) pins.set(key, frozen?.[key]);
   return pins;
 }
 
-const sourceFields = sourcePins(null);
+// Runs and artifacts belong to individual levels. A case may span several
+// of them, so only the receipt and deployment checks can bind those IDs.
+const sourceFields = new Set([
+  ...sourcePins(null).keys(),
+  "product_ref",
+  "run_id",
+  "test_run_id",
+  "workflow_run_id",
+  "deployment_run_id",
+  "deploy_run_id",
+  "deployment.run_id",
+  "deployed_sha",
+  "deployment.deployed_sha",
+  "execution",
+  "executed_at",
+  "environment",
+  "provider_path",
+  "samples",
+  "case_id",
+  "level",
+  "evidence_class",
+  "artifact.immutable_ref",
+  "artifact.sha256",
+  "artifact_sha256",
+  "artifact_ref",
+  "immutable_ref",
+  "sha256",
+  "workflow_sha256",
+  "manifest_sha256",
+]);
 
-function sourceField(entry: string) {
-  const key = entry.split(/[:=]/, 1)[0]!.trim().toLowerCase();
-  return sourceFields.has(key) ? key : undefined;
+function fieldKey(entry: string) {
+  return entry.split(/[:=]/, 1)[0]!.trim().toLowerCase();
 }
 
 function recordSourceGaps(
@@ -466,12 +499,13 @@ function recordSourceGaps(
   ]) {
     for (const entry of Array.isArray(field) ? field : [field]) {
       if (typeof entry !== "string") continue;
-      const key = sourceField(entry);
+      const key = fieldKey(entry);
       const separator = entry.search(/[:=]/);
       if (
-        key &&
+        (pins.has(key) || key === "product_ref") &&
         separator >= 0 &&
-        entry.slice(separator + 1).trim() !== pins.get(key)
+        entry.slice(separator + 1).trim() !==
+          (key === "product_ref" ? productRef : pins.get(key))
       )
         gaps.push(key);
     }
@@ -570,14 +604,21 @@ function observedTool(entry: string) {
 // Source pins are checked separately. They cannot establish that a tool,
 // negative assertion or business effect was observed.
 function observedEffect(value: unknown) {
-  return typeof value === "string" && !sourceField(value) && observed(value);
+  return (
+    typeof value === "string" &&
+    !sourceFields.has(fieldKey(value)) &&
+    observed(value)
+  );
 }
 
 function observations(
   values: string[] | undefined,
   check: (entry: string) => boolean = observed,
 ) {
-  return !!values?.some((entry) => !sourceField(entry)) && values.every(check);
+  return (
+    !!values?.some((entry) => !sourceFields.has(fieldKey(entry))) &&
+    values.every(check)
+  );
 }
 
 // These fields describe business outcomes, not test verdicts. Leave their
