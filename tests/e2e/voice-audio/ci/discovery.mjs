@@ -35,6 +35,11 @@ function testRow(fields) {
         ? vitest
         : named;
     validate(row, path);
+    // A Python TestCase.id() is opaque. Accepting dotted segments as a
+    // second spelling would give the same case two distinct test keys.
+    if (row.file.endsWith(".py")) {
+      check(row.namePath.length === 1, `${path}.namePath`, "invalid_list_size");
+    }
   };
 }
 const testKey = ({ file, namePath, testId }) =>

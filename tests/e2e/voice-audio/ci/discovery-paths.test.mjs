@@ -11,7 +11,10 @@ import {
   verifyOfflineReport,
 } from "./discovery.mjs";
 import { verifyOfflineReceipt } from "./offline-receipt.mjs";
-import { collectVitestTestIdentities } from "./offline-results.mjs";
+import {
+  collectPythonTestIdentities,
+  collectVitestTestIdentities,
+} from "./offline-results.mjs";
 
 const candidateSha = "ab".repeat(20);
 const versions = { node: "v22.23.2", vitest: "4.1.4", python: "3.12.3" };
@@ -84,7 +87,7 @@ for (const root of [
           },
         ]),
         { file: unicode, namePath: ["check"] },
-        { file: python, namePath: ["test_語音", "Call", "test_a"] },
+        ...collectPythonTestIdentities(python, ["test_語音.Call.test_a"]),
       ];
       const files = discoverOfflineFiles(trackedFiles);
       assert.deepEqual(files, [dotted, plain, python, unicode]);
