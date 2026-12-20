@@ -273,8 +273,18 @@ export class ForwarderRepository {
               ELSE EXCLUDED.record
             END
           WHERE EXCLUDED.updated_at >= ops.phase1_forwarded_orders.updated_at
-            AND (EXCLUDED.status <> 'accept_pending'
-                 OR ops.phase1_forwarded_orders.status IN ('broadcasted', 'accept_pending'))
+            -- A late ACK cannot undo a native result for its round. A new
+            -- offer must advance past the stored epoch, including audit history.
+            AND (
+              EXCLUDED.status <> 'accept_pending'
+              OR ops.phase1_forwarded_orders.status IN ('broadcasted', 'accept_pending')
+              OR CASE
+                WHEN jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
+                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$'
+                THEN (EXCLUDED.record->>'offerEpoch')::bigint
+                ELSE 0
+              END > ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+            )
             AND GREATEST(
               CASE
                 WHEN jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
