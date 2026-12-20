@@ -184,12 +184,10 @@ function checkSource(entry, controlledStore) {
         entry.noise_profile !== "synthetic_white_noise",
       "speech_stratification_required",
     );
-    if (source_type === "human_consented") {
-      check(
-        entry.accent !== "synthetic_mandarin_unspecified",
-        "human_accent_required",
-      );
-    }
+    check(
+      entry.accent !== "synthetic_mandarin_unspecified",
+      "human_accent_required",
+    );
   }
 }
 

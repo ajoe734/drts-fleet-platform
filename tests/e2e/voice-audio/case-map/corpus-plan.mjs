@@ -19,12 +19,27 @@ function check(condition, code) {
 function checkPolicy(plan, profile) {
   const { synthetic, human_holdout: human, transport } = plan.evidence_policy;
   check(
-    synthetic.purpose === "technical_path_only" &&
+    Array.isArray(synthetic.sources) &&
+      synthetic.sources.length === 2 &&
+      synthetic.sources.includes("synthetic_text_script") &&
+      synthetic.sources.includes("synthetic_tts") &&
+      synthetic.purpose === "technical_path_only" &&
       Array.isArray(synthetic.semantic_fields) &&
       synthetic.semantic_fields.length === 0 &&
       human.source_type === "human_consented" &&
       human.partition === "final_holdout" &&
-      human.requires.includes("independent_blind_review") &&
+      Array.isArray(human.requires) &&
+      [
+        "current_consent",
+        "license",
+        "deidentification",
+        "controlled_audio_sha256",
+        "independent_blind_review",
+      ].every((key) => human.requires.includes(key)) &&
+      plan.human_annotation_and_adjudication_protocol
+        .double_blind_labeling_required === true &&
+      plan.human_annotation_and_adjudication_protocol
+        .minimum_raters_per_holdout_sample >= 2 &&
       plan.governance.synthetic_audio_may_substitute_for_human_pstn === false &&
       plan.governance.current_real_human_audio_acquired === false &&
       plan.governance.current_eval_status === "not_run",
@@ -32,6 +47,7 @@ function checkPolicy(plan, profile) {
   );
   check(
     transport.d2_sip_required === profile.sip &&
+      profile.sip !== "ari_loopback" &&
       transport.ari_loopback === "diagnostic_only",
     "invalid_corpus_pbx_transport",
   );
@@ -41,6 +57,7 @@ function checkPolicy(plan, profile) {
     dialogue.same_session_across_language_switch === true &&
       dialogue.numeric_language_or_intent_menu_allowed === false &&
       dialogue.pickup.guessed_address_or_coordinates_allowed === false &&
+      Array.isArray(gates) &&
       [
         "verified_geo_candidate",
         "current_version_select",
@@ -55,6 +72,10 @@ function checkScript(seed, dimensions, languages) {
   check(
     p?.modality_origin === "synthetic_text_script" &&
       p.synthetic_or_human === "synthetic" &&
+      p.consent_and_license_status ===
+        "internal_repo_synthetic_script_no_pii__pending_human_recording_consent" &&
+      !Object.hasOwn(seed, "source_label") &&
+      !Object.hasOwn(p, "source_label") &&
       p.real_human_audio_acquired === false &&
       p.controlled_audio_uri === null &&
       p.audio_sha256 === null &&
@@ -66,7 +87,9 @@ function checkScript(seed, dimensions, languages) {
     `invalid_synthetic_provenance:${id}`,
   );
   check(
-    languages.has(seed.language_stratum) &&
+    typeof seed.script_text_reference === "string" &&
+      seed.script_text_reference.trim().length > 0 &&
+      languages.has(seed.language_stratum) &&
       dimensions.age_band.some(({ id }) => id === target.age_band) &&
       dimensions.accent_or_regional_idiom.includes(target.accent_or_idiom) &&
       dimensions.speech_rate.includes(target.speech_rate) &&
@@ -86,6 +109,16 @@ export function linkCorpusPlan(plan, cases, profile) {
   checkPolicy(plan, profile);
   const languages = new Set(
     plan.mandatory_language_strata.map((s) => s.stratum_id),
+  );
+  check(
+    languages.size === 5 &&
+      plan.mandatory_language_strata.length === languages.size &&
+      plan.mandatory_language_strata.every(
+        (s) =>
+          s.current_real_human_audio_count === 0 &&
+          s.current_sufficiency_status === "insufficient_not_acquired",
+      ),
+    "invalid_planned_language_strata",
   );
   const byId = new Map(cases.map((row) => [row.case_id, []]));
   const samples = new Set();
