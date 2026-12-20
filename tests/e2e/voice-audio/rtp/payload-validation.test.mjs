@@ -59,6 +59,14 @@ for (const [label, payload, error] of [
   ["missing payload", undefined, badBytes],
   ["short frame", new Uint8Array(159), badSize],
   ["long frame", Buffer.alloc(161), badSize],
+  [
+    "short view with shadowed sizes",
+    Object.defineProperties(new Uint8Array(1).fill(42), {
+      length: { value: 160 },
+      byteLength: { value: 160 },
+    }),
+    badSize,
+  ],
 ]) {
   const bad = packet(payload);
   test(`rejects ${label} on the first arrival in both directions`, () => {
