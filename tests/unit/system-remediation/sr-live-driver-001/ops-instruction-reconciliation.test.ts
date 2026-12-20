@@ -265,7 +265,9 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
             meta,
           ),
         ).toBeNull();
-        expect(check({ ...owned, acceptedAt: "2026-12-13T10:12:00Z" }, meta)).toBeNull();
+        expect(
+          check({ ...owned, acceptedAt: "2026-12-13T10:12:00Z" }, meta),
+        ).toBeNull();
       });
     });
 
@@ -334,21 +336,27 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
             observedAt: "2026-12-13T10:11:27Z",
             value: {
               ...row.ops_detail.instruction.value,
-              instructionId: "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required",
+              instructionId:
+                "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required",
               kind: "go_offline_required" as const,
               platformCode: "forwarder_sandbox" as const,
               taskId: null,
               orderId: null,
               effectiveAt: "2026-12-13T10:11:01Z",
-              expiresAt: undefined,
+              expiresAt: null,
               availableActions: [
-                { action: "go_offline" as const, enabled: true, riskLevel: "medium" as const },
+                {
+                  action: "go_offline" as const,
+                  enabled: true,
+                  riskLevel: "medium" as const,
+                },
               ],
             },
           },
           screen: {
             ...row.ops_detail.screen,
-            instructionId: "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required",
+            instructionId:
+              "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required",
             surface: "platform-presence" as const,
             action: "go_offline" as const,
             resourceType: "platform_presence",

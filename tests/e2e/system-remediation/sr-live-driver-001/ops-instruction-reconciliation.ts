@@ -625,6 +625,25 @@ function checkPresenceResponse(
     }
     timeline.offlineAt = offlineAt;
   }
+  // setOffline updates DB updated_at with NOW() before the controller issues
+  // the receipt and response. Do not require equality with lastOfflineAt.
+  if (container !== "readback" && !("data" in obj)) {
+    const responseAt = meta ? parseUtc(meta.timestamp) : timeline.created;
+    for (const raw of aliases(obj, "updatedAt")) {
+      const updatedAt = parseUtc(raw);
+      if (
+        updatedAt === null ||
+        updatedAt < timeline.submitted ||
+        responseAt === null ||
+        updatedAt > responseAt ||
+        (timeline.offlineUpdatedAt !== undefined &&
+          timeline.offlineUpdatedAt !== updatedAt)
+      ) {
+        return "INVALID_OPS_READBACK_TIMELINE";
+      }
+      timeline.offlineUpdatedAt = updatedAt;
+    }
+  }
   return null;
 }
 
@@ -661,6 +680,7 @@ interface OpsTimeline {
   readbackAt: bigint;
   completedAt?: bigint;
   offlineAt?: bigint;
+  offlineUpdatedAt?: bigint;
   lastIncompleteAt?: bigint;
 }
 
@@ -924,7 +944,8 @@ function checkRetainedScreen(
   const { obj, source, observedAtUs, meta } = layer;
   const { screen, instruction } = detail;
   const isOpsDetailGroup =
-    layer.container === "ops_detail" || ("screen" in obj && "instruction" in obj);
+    layer.container === "ops_detail" ||
+    ("screen" in obj && "instruction" in obj);
   const opsDetailNode = isOpsDetailGroup ? obj : (layer.opsDetail ?? null);
   const parts: Json[] = [];
   if (isOpsDetailGroup) {
@@ -1008,7 +1029,9 @@ function checkRetainedScreen(
     if (!isRecord(opsDetailNode.instruction)) return "INVALID_OPS_INSTRUCTION";
     const inst = opsDetailNode.instruction;
     if (conflictsWithOpsCapture(inst, screen)) return "OPS_CAPTURE_MISMATCH";
-    if (aliases(inst, "observedAt").some((at) => parseUtc(at) !== timeline.shown)) {
+    if (
+      aliases(inst, "observedAt").some((at) => parseUtc(at) !== timeline.shown)
+    ) {
       return "INVALID_OPS_TIMELINE";
     }
     const instIssue = checkInstructionFields(inst, detail, timeline, parseUtc);
@@ -1051,7 +1074,8 @@ function checkRetainedResponse(
   const hasAction = aliases(obj, "actionId").length > 0;
   const hasAudit = aliases(obj, "auditId").length > 0;
   const isOpsDetailGroup =
-    layer.container === "ops_detail" || ("screen" in obj && "instruction" in obj);
+    layer.container === "ops_detail" ||
+    ("screen" in obj && "instruction" in obj);
   const ui =
     isOpsDetailGroup ||
     layer.container === "screen" ||

@@ -6451,9 +6451,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               } = {},
             ) {
               return historyCase((_, __, instruction, screen) => {
-                const inst = structuredClone(
-                  instruction,
-                ) as unknown as Record<string, unknown>;
+                const inst = structuredClone(instruction) as unknown as Record<
+                  string,
+                  unknown
+                >;
                 changeInstruction(inst, screen);
                 const group = {
                   ...options.wrapperFields,
