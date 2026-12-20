@@ -6130,7 +6130,9 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         proof: { photos: ["TEST-PHOTO-AND-01"] },
         status: "completed",
       };
-      function captureProofAndOffline({ scenarios }: DriverLiveEvidenceBundleInput) {
+      function captureProofAndOffline({
+        scenarios,
+      }: DriverLiveEvidenceBundleInput) {
         const row = scenarios[6]!;
         row.ops_detail = makeOpsDetail(row, loginPayload.driverId);
         return row;
@@ -6281,9 +6283,13 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           (index) => {
             const result = runRound9Case(
               captureProofAndOffline,
-              (idx, payload) => idx === index && retainWrite(
-                payload, idx === 6 ? completedTask : loginPayload, "REQ-OTHER-001",
-              ),
+              (idx, payload) =>
+                idx === index &&
+                retainWrite(
+                  payload,
+                  idx === 6 ? completedTask : loginPayload,
+                  "REQ-OTHER-001",
+                ),
             );
             expectRejected(result, "OPS_RECEIPT_MISMATCH");
           },
@@ -6298,10 +6304,12 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           (index, resource) => {
             const result = runRound9Case(
               captureProofAndOffline,
-              (idx, payload) => idx === index && retainWrite(payload, {
-                ...(idx === 6 ? completedTask : loginPayload),
-                ...resource,
-              }),
+              (idx, payload) =>
+                idx === index &&
+                retainWrite(payload, {
+                  ...(idx === 6 ? completedTask : loginPayload),
+                  ...resource,
+                }),
             );
             expectRejected(result, "OPS_RESOURCE_MISMATCH");
           },
@@ -6358,7 +6366,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               const row = captureProof(bundle);
               row.observed_server_or_recipient = JSON.stringify(
                 toSnakeCaseApiEnvelope(
-                  { ...completedTask, completedAt: `2026-12-13T10:13:${second}Z` },
+                  {
+                    ...completedTask,
+                    completedAt: `2026-12-13T10:13:${second}Z`,
+                  },
                   "REQ-PROOF-01",
                   "2026-12-13T10:13:40Z",
                 ),
@@ -6383,9 +6394,15 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             },
             (idx, payload) => {
               if (idx !== 2 && idx !== 6) return false;
-              return retainWrite(payload, idx === 6
-                ? { ...completedTask, orderDomain: "owned", sourcePlatform: "drts" }
-                : { ...loginPayload, platformCode: "uber" }
+              return retainWrite(
+                payload,
+                idx === 6
+                  ? {
+                      ...completedTask,
+                      orderDomain: "owned",
+                      sourcePlatform: "drts",
+                    }
+                  : { ...loginPayload, platformCode: "uber" },
               );
             },
           );

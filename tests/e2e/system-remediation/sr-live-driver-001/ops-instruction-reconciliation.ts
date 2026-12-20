@@ -260,6 +260,8 @@ function checkRetainedResponse(
   { obj, meta }: ResponseLayer,
   receipt: Json,
   instruction: Instruction,
+  created: bigint,
+  parseUtc: ParseUtc,
 ): string | null {
   if (instruction.kind === "proof_required") {
     // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
@@ -273,7 +275,9 @@ function checkRetainedResponse(
       return "OPS_RESOURCE_MISMATCH";
     }
   } else if (
-    aliases(obj, "platformCode").some((code) => code !== instruction.platformCode)
+    aliases(obj, "platformCode").some(
+      (code) => code !== instruction.platformCode,
+    )
   ) {
     return "OPS_RESOURCE_MISMATCH";
   }
@@ -288,14 +292,19 @@ function checkRetainedResponse(
     const requests = meta ? aliases(meta, "requestId") : [];
     // A separate write (e.g. accepting the task) can appear in the same
     // capture. Any shared request, action or audit ID binds this copy.
-    const ids = ["actionId", "requestId", "auditId"].flatMap((key) =>
-      aliases(fields, key),
-    );
+    const actions = aliases(fields, "actionId");
+    const audits = aliases(fields, "auditId");
+    const ids = [
+      ...actions,
+      ...audits,
+      ...aliases(fields, "requestId"),
+      ...requests,
+    ];
     if (
-      ids.length > 0 &&
-      ![...ids, ...requests].some(
-        (id) => id === receipt.actionId || id === receipt.auditId,
-      ) &&
+      actions.length &&
+      audits.length &&
+      ids.every((id) => typeof id === "string" && id.trim() !== "") &&
+      !ids.some((id) => id === receipt.actionId || id === receipt.auditId) &&
       !aliases(fields, "actionName").includes(receipt.actionName)
     ) {
       continue;
@@ -310,6 +319,12 @@ function checkRetainedResponse(
       const values = aliases(fields, key);
       if (!values.length || values.some((copy) => copy !== value)) {
         return "OPS_RECEIPT_MISMATCH";
+      }
+    }
+    if (meta && "timestamp" in meta) {
+      const responded = parseUtc(meta.timestamp);
+      if (responded === null || responded < created) {
+        return "INVALID_OPS_READBACK_TIMELINE";
       }
     }
   }
@@ -345,11 +360,6 @@ export function checkOpsReadback(
     return "INVALID_OPS_READBACK";
   }
   const receipt = readback.actionReceipt;
-  // A retained API envelope must agree with its redacted receipt projection.
-  for (const layer of responseLayers) {
-    const issue = checkRetainedResponse(layer, receipt, detail.instruction.value);
-    if (issue) return issue;
-  }
   const proof = screen.action === "complete";
   if (
     receipt.resourceId !== screen.resourceId ||
@@ -378,6 +388,17 @@ export function checkOpsReadback(
     readbackAt < displayed
   ) {
     return "INVALID_OPS_READBACK_TIMELINE";
+  }
+  // Compare retained API responses only against a validated projection.
+  for (const layer of responseLayers) {
+    const issue = checkRetainedResponse(
+      layer,
+      receipt,
+      detail.instruction.value,
+      created,
+      parseUtc,
+    );
+    if (issue) return issue;
   }
   return null;
 }

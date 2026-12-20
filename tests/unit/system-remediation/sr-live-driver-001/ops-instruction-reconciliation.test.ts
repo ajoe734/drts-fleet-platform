@@ -116,14 +116,33 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
     it("checks ApiSuccessEnvelope.meta.actionReceipt and its request", () => {
       const meta = { requestId: actionReceipt.requestId, actionReceipt };
       expect(check({}, meta)).toBeNull();
-      expect(check({}, { ...meta, action_receipt: { ...actionReceipt, status: "failed" } })).toBe("OPS_RECEIPT_MISMATCH");
-      expect(check({}, { ...meta, requestId: "OTHER-01" })).toBe("OPS_RECEIPT_MISMATCH");
+      expect(
+        check(
+          {},
+          { ...meta, action_receipt: { ...actionReceipt, status: "failed" } },
+        ),
+      ).toBe("OPS_RECEIPT_MISMATCH");
+      expect(check({}, { ...meta, requestId: "OTHER-01" })).toBe(
+        "OPS_RECEIPT_MISMATCH",
+      );
     });
 
     it("requires a request ID on retained mutation metadata and checks both aliases", () => {
-      expect(check({ actionReceipt }, { timestamp: observedAt })).toBe("OPS_RECEIPT_MISMATCH");
-      expect(check({ actionReceipt }, { requestId: actionReceipt.requestId, request_id: "OTHER-01" })).toBe("OPS_RECEIPT_MISMATCH");
-      expect(check({ actionReceipt: { ...actionReceipt, audit_id: "OTHER-02" } }, null)).toBe("OPS_RECEIPT_MISMATCH");
+      expect(check({ actionReceipt }, { timestamp: observedAt })).toBe(
+        "OPS_RECEIPT_MISMATCH",
+      );
+      expect(
+        check(
+          { actionReceipt },
+          { requestId: actionReceipt.requestId, request_id: "OTHER-01" },
+        ),
+      ).toBe("OPS_RECEIPT_MISMATCH");
+      expect(
+        check(
+          { actionReceipt: { ...actionReceipt, audit_id: "OTHER-02" } },
+          null,
+        ),
+      ).toBe("OPS_RECEIPT_MISMATCH");
     });
 
     it("allows an independent query and a distinct write but rejects shared audit identity", () => {
@@ -137,7 +156,12 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       };
       expect(check({ taskId: "TASK-01" }, meta)).toBeNull();
       expect(check({ actionReceipt: other }, meta)).toBeNull();
-      expect(check({ actionReceipt: { ...other, auditId: actionReceipt.auditId } }, meta)).toBe("OPS_RECEIPT_MISMATCH");
+      expect(
+        check(
+          { actionReceipt: { ...other, auditId: actionReceipt.auditId } },
+          meta,
+        ),
+      ).toBe("OPS_RECEIPT_MISMATCH");
     });
   });
 

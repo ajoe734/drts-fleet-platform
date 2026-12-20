@@ -5134,15 +5134,20 @@ function collectOpsLayers(root: unknown, detailKey: string) {
   if (!isRecord(root)) return [];
   return collectStructuredPayloadLayers(root, [
     detailKey,
-    detailKey.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+    snakeToCamelKey(detailKey),
     "orderSummary",
     "order_summary",
-  ]).filter(({ obj, meta }) =>
-    "actionReceipt" in obj || "action_receipt" in obj ||
-    "orderDomain" in obj || "order_domain" in obj ||
-    "sourcePlatform" in obj || "source_platform" in obj ||
-    "platformCode" in obj || "platform_code" in obj ||
-    (meta && ("actionReceipt" in meta || "action_receipt" in meta)),
+  ]).filter(
+    ({ obj, meta }) =>
+      "actionReceipt" in obj ||
+      "action_receipt" in obj ||
+      "orderDomain" in obj ||
+      "order_domain" in obj ||
+      "sourcePlatform" in obj ||
+      "source_platform" in obj ||
+      "platformCode" in obj ||
+      "platform_code" in obj ||
+      (meta && ("actionReceipt" in meta || "action_receipt" in meta)),
   );
 }
 
@@ -22033,15 +22038,17 @@ export function evaluateLiveDriverEvidence(
       if (evPath && evSha) {
         referencedFilesToCheck.push({
           opsDetail,
-          opsLayers: opsDetail || SAME_ORDER_SCENARIOS.has(scenarioName as LifecycleScenarioName)
-            ? [
-                ...collectOpsLayers(rec, detailKey),
-                ...[rec.observed_client, rec.observed_server_or_recipient]
-                  .filter(isNonEmptyString)
-                  .flatMap(extractValidStructuredObservationsFromString)
-                  .flatMap(({ root }) => collectOpsLayers(root, detailKey)),
-              ]
-            : [],
+          opsLayers:
+            opsDetail ||
+            SAME_ORDER_SCENARIOS.has(scenarioName as LifecycleScenarioName)
+              ? [
+                  ...collectOpsLayers(rec, detailKey),
+                  ...[rec.observed_client, rec.observed_server_or_recipient]
+                    .filter(isNonEmptyString)
+                    .flatMap(extractValidStructuredObservationsFromString)
+                    .flatMap(({ root }) => collectOpsLayers(root, detailKey)),
+                ]
+              : [],
           path: evPath,
           expectedSha256: evSha,
           fieldPath: `${sPath}.redacted_evidence_path`,
@@ -23189,7 +23196,10 @@ export function evaluateLiveDriverEvidence(
                   "An operations readback requires a matching operations capture.",
                 );
               } else if (ref.opsDetail) {
-                ref.opsReadback = { value: sr.ops_action, atUs: effectiveSrCeilingUs };
+                ref.opsReadback = {
+                  value: sr.ops_action,
+                  atUs: effectiveSrCeilingUs,
+                };
               }
               if (
                 srAtUs !== null &&
@@ -24594,11 +24604,16 @@ export function evaluateLiveDriverEvidence(
   // before reconciling the proof write, regardless of the scenario order.
   for (const ref of referencedFilesToCheck) {
     if (!ref.opsDetail || !ref.opsReadback) continue;
-    const layers = ref.opsDetail.instruction.value.kind === "proof_required"
-      ? referencedFilesToCheck
-          .filter((other) => other.platform === ref.platform && SAME_ORDER_SCENARIOS.has(other.scenario))
-          .flatMap((other) => other.opsLayers)
-      : ref.opsLayers;
+    const layers =
+      ref.opsDetail.instruction.value.kind === "proof_required"
+        ? referencedFilesToCheck
+            .filter(
+              (other) =>
+                other.platform === ref.platform &&
+                SAME_ORDER_SCENARIOS.has(other.scenario),
+            )
+            .flatMap((other) => other.opsLayers)
+        : ref.opsLayers;
     const issue = checkOpsReadback(
       ref.opsDetail,
       ref.opsReadback.value,
@@ -25235,28 +25250,34 @@ export function evaluateLiveDriverEvidence(
         const shown = parseUtcTimestampUs(instruction.observedAt);
         if (shown === null) continue;
         if (authBind?.issuedAtUs != null && shown < authBind.issuedAtUs) {
-            pushError(
-              "INVALID_OPS_TIMELINE",
-              "background_offline_sos_evidence",
-              ref.fieldPath,
-              "Operations instruction was displayed before the driver session was issued.",
-            );
+          pushError(
+            "INVALID_OPS_TIMELINE",
+            "background_offline_sos_evidence",
+            ref.fieldPath,
+            "Operations instruction was displayed before the driver session was issued.",
+          );
         }
         if (instruction.value.kind === "proof_required") {
           // Only proof_pending can yield this instruction. A task already
           // completed when shown, or before submission, cannot support it.
           const submitted = parseUtcTimestampUs(screen.submittedAt);
+          const displayed = parseUtcTimestampUs(screen.displayedAt);
           const tooEarly = (at: bigint) =>
             at <= shown || (submitted !== null && at < submitted);
           if (
-            (minExplicitCompletedAtUs !== null && tooEarly(minExplicitCompletedAtUs)) ||
-            completedObsList.some((obs) => tooEarly(obs.observedAtUs ?? obs.endUs))
+            (minExplicitCompletedAtUs !== null &&
+              (tooEarly(minExplicitCompletedAtUs) ||
+                (displayed !== null &&
+                  minExplicitCompletedAtUs > displayed))) ||
+            completedObsList.some((obs) =>
+              tooEarly(obs.observedAtUs ?? obs.endUs),
+            )
           ) {
             pushError(
               "INVALID_TASK_STATUS_TRANSITION",
               "background_offline_sos_evidence",
               ref.fieldPath,
-              "Proof was requested or submitted after the task was already completed.",
+              "Task completion contradicts the proof instruction, submission or completed banner.",
             );
           }
         }
