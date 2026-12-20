@@ -305,3 +305,70 @@ test("an unacknowledged finish cannot expose success or overwrite the bounded ti
   assert.equal(record.cleanup, "timeout");
   assert.equal(h.calls.length, 1);
 });
+
+test("a timeout or unrecognized boundary status is never a successful acknowledgement", async () => {
+  for (const status of ["timeout", "unconfirmed", "succeeded"]) {
+    const h = harness();
+    const ledger = h.restart();
+    const first = await h.send({ ledger, inject: () => ({ status }) }).promise;
+    const confirmed = status === "succeeded";
+    assert.equal(first.status, confirmed ? "succeeded" : "unknown", status);
+    assert.equal(first.ok, confirmed);
+    const row = h.store.read(first.key);
+    assert.equal(row.completion.status, first.status);
+    if (!confirmed) assert.equal((await h.send({ ledger }).promise).ok, false);
+    assert.equal((await h.send().promise).ok, false);
+    assert.deepEqual(h.store.read(first.key), row);
+    assert.equal(h.calls.length, 1);
+  }
+});
+
+test("bounded reconciliation preserves a known dispatch while a store read stalls", async () => {
+  for (const sameLedger of [true, false]) {
+    const store = createOfflineFaultStore();
+    const { read } = store;
+    const gate = Promise.withResolvers();
+    let stalled = false;
+    store.read = (key) => (stalled ? gate.promise : read(key));
+    const h = harness(store);
+    const ledger = h.restart();
+    const first = await h.send({
+      ledger,
+      inject: () => ({ status: "unknown" }),
+    }).promise;
+    const row = read(first.key);
+    stalled = true;
+    const current = sameLedger ? ledger : h.restart();
+    const replay = h.send({ ledger: current });
+    await Promise.resolve();
+    h.advance(80);
+    await awaitFaultSettlement(replay, Promise.resolve(80));
+    assert.equal(replay.status, "unknown");
+    assert.equal(replay.firstFailedStage, "reconciliation");
+    assert.equal(replay.cleanup, "timeout");
+    assert.equal(replay.dispatchedAtMs, sameLedger ? 20 : null);
+    gate.resolve(row);
+    await replay.promise;
+    assert.equal(replay.status, "unknown");
+    stalled = false;
+    const checked = await h.send({ ledger: current }).promise;
+    assert.equal(checked.reason, "receipt_pending");
+    assert.equal(checked.dispatchedAtMs, 20);
+    assert.deepEqual(read(first.key), row);
+    assert.equal(h.calls.length, 1);
+  }
+});
+
+test("a rejected finish uses the failure time for cleanup even without a sweep", async () => {
+  const ack = Promise.withResolvers();
+  const h = harness({ ...createOfflineFaultStore(), finish: () => ack.promise });
+  const first = h.send();
+  await new Promise(setImmediate);
+  h.advance(80);
+  ack.reject(new Error("lost acknowledgement"));
+  await first.promise;
+  assert.equal(first.status, "unknown");
+  assert.equal(first.cleanup, "timeout");
+  assert.equal((await h.send().promise).ok, false);
+  assert.equal(h.calls.length, 1);
+});
