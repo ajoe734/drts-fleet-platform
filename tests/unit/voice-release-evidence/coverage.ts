@@ -485,6 +485,28 @@ function observations(values: string[] | undefined) {
   return !!values?.length && values.every(observed);
 }
 
+// These fields describe business outcomes, not test verdicts. Leave their
+// validity to reconcileEvidenceBatch, whose veto applies to every level.
+const callOutcomes = new Set([
+  "operation_terminal_receipt",
+  "preserved_late_receipt_in_agent_ui",
+  "scope_escalation_denial",
+  "callback_receipt_or_rejection",
+]);
+
+function ownerAdjudicatesOutcome(
+  spec: (typeof catalog.cases)[number],
+  entry: string,
+) {
+  const key = /^(\w+)=\s*(?:failed|blocked)\s*$/.exec(entry)?.[1];
+  return (
+    !!key &&
+    spec.full_acceptance_owner === TELEPHONY_OWNER_TASK_ID &&
+    callOutcomes.has(key) &&
+    spec.critical_evidence_keys.includes(key)
+  );
+}
+
 // The schema allows empty arrays on e.g. a cleanup audit. Require actual
 // observations on the layer exercising the tool or checking its effects.
 function effectGaps(
@@ -512,7 +534,14 @@ function effectGaps(
       (keys.includes("restored_snapshot_and_receipts") ||
         (expected_proposal_effects.length > 0 &&
           expected_tools.includes("respond_to_confirmation"))));
-  if (needsReceipt && !observations(effects?.domain_receipts_verified))
+  const receipts = effects?.domain_receipts_verified;
+  if (
+    needsReceipt &&
+    (!receipts?.length ||
+      !receipts.every(
+        (entry) => observed(entry) || ownerAdjudicatesOutcome(spec, entry),
+      ))
+  )
     gaps.push("observed_effects.domain_receipts_verified");
   const needsMedia =
     level === "D3_live_telephony_pstn" ||
@@ -773,13 +802,11 @@ export function reconcileReleaseCoverage(
       const r = raw as Partial<EvidenceRecord>;
       return {
         status: statusOf(r.status),
+        levels: Array.isArray(r.evidence_levels) ? r.evidence_levels : [],
         gaps: recordSourceGaps(r, frozen, productFor(r.scope?.product_ref)),
       };
     });
     const statuses = observations.map((o) => o.status);
-    const currentStatuses = observations
-      .filter((o) => !o.gaps.length)
-      .map((o) => o.status);
     const row = matches.length === 1 ? matches[0] : undefined;
     const gaps = row
       ? recordErrors(row)
@@ -805,7 +832,17 @@ export function reconcileReleaseCoverage(
       // Match formal evidence independently of a receipt's claimed outcome.
       // A rejection vetoes credit but cannot erase a matched negative result.
       const audioStatuses = new Set<EvidenceStatus>();
-      const reported = [...currentStatuses];
+      // A case verdict vetoes credit globally, but a failure is attributable
+      // to a particular layer only when the ledger singles it out. An empty
+      // initial not_run record explicitly covers the entire case.
+      const levelStatuses = observations.filter(({ levels, status }) =>
+        status === "not_run"
+          ? !levels.length || levels.includes(level)
+          : levels.length === 1 && levels[0] === level,
+      );
+      const reported = levelStatuses
+        .filter((o) => !o.gaps.length)
+        .map((o) => o.status);
       let skipped = false;
       for (const entry of entries) {
         const productRef = productFor(
@@ -863,7 +900,7 @@ export function reconcileReleaseCoverage(
       // peer submissions or different negative verdicts have no winner.
       const negative = new Set(reported.filter((s) => s && s !== "passed"));
       const conflict =
-        new Set(statuses).size > 1 ||
+        new Set(levelStatuses.map((o) => o.status)).size > 1 ||
         new Set(receiptStatuses).size > 1 ||
         audioStatuses.size > 1 ||
         negative.size > 1;
