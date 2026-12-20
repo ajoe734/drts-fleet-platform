@@ -44,6 +44,22 @@ test("formal loadCaseMap output projects the exact ten-step not_run plan with st
     dispatch.cases.map((entry) => entry.case_id),
     booking.cases.map((entry) => entry.case_id),
   );
+  const formalB01 = caseMap.cases.find((row) => row.case_id === "VA-B01");
+  assert.ok(formalB01);
+  assert.deepEqual(formalB01.smoke_orders, [2, 3]);
+  for (const entry of [booking.cases[0], dispatch.cases[0]]) {
+    assert.deepEqual(
+      entry.pending_approvals,
+      formalB01.unverified_approvals.d2,
+    );
+    assert.ok(entry.pending_approvals.includes("isolated_dispatch_pool"));
+    assert.ok(entry.pending_approvals.includes("live_geo_and_site_data"));
+    assert.ok(
+      entry.required_evidence_levels.includes(
+        "D2_formal_composition_live_provider",
+      ),
+    );
+  }
 
   for (const step of fromLoader) {
     assert.equal(step.execution_status, "not_run", step.id);
@@ -138,6 +154,111 @@ const rejectionCases = [
     /invalid_receipt_binding:dispatch_readback/,
   ],
 
+  // Finding 1: both steps mutated to wrong/non-booking/D1-only cases or attribution drift
+  [
+    "both step 2 and step 3 reassigned to non-booking case VA-C04",
+    (input) => {
+      input.smoke[1].d2_case_ids = ["VA-C04"];
+      input.smoke[2].d2_case_ids = ["VA-C04"];
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "both step 2 and step 3 reassigned to D1-only case VA-R04",
+    (input) => {
+      input.smoke[1].d2_case_ids = ["VA-R04"];
+      input.smoke[2].d2_case_ids = ["VA-R04"];
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "both step 2 and step 3 reassigned to another D2 booking case VA-B02",
+    (input) => {
+      input.smoke[1].d2_case_ids = ["VA-B02"];
+      input.smoke[2].d2_case_ids = ["VA-B02"];
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "both step 2 and step 3 carry extra unrelated case VA-C04",
+    (input) => {
+      input.smoke[1].d2_case_ids = ["VA-B01", "VA-C04"];
+      input.smoke[2].d2_case_ids = ["VA-B01", "VA-C04"];
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "formal VA-B01 drops step 3 from smoke_orders",
+    (input) => {
+      input.cases.find((row) => row.case_id === "VA-B01").smoke_orders = [2];
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "formal VA-B01 loses isolated_dispatch_pool approval",
+    (input) => {
+      const b01 = input.cases.find((row) => row.case_id === "VA-B01");
+      b01.unverified_approvals.d2 = b01.unverified_approvals.d2.filter(
+        (key) => key !== "isolated_dispatch_pool",
+      );
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+
+  // Finding 2: sparse arrays and empty slots on one or both sides
+  [
+    "step 2 d2_case_ids has sparse slot at index 0",
+    (input) => {
+      delete input.smoke[1].d2_case_ids[0];
+    },
+    /missing_case:booking_happy_path/,
+  ],
+  [
+    "step 3 d2_case_ids has sparse slot at index 0",
+    (input) => {
+      delete input.smoke[2].d2_case_ids[0];
+    },
+    /missing_case:dispatch_readback/,
+  ],
+  [
+    "both step 2 and step 3 d2_case_ids have sparse slot at index 0",
+    (input) => {
+      delete input.smoke[1].d2_case_ids[0];
+      delete input.smoke[2].d2_case_ids[0];
+    },
+    /missing_case:booking_happy_path/,
+  ],
+  [
+    "both step 2 and step 3 d2_case_ids have trailing sparse slot",
+    (input) => {
+      input.smoke[1].d2_case_ids.length = 2;
+      input.smoke[2].d2_case_ids.length = 2;
+    },
+    /missing_case:booking_happy_path/,
+  ],
+  [
+    "both step 2 and step 3 d2_case_ids contain explicit undefined",
+    (input) => {
+      input.smoke[1].d2_case_ids = [undefined];
+      input.smoke[2].d2_case_ids = [undefined];
+    },
+    /missing_case:undefined/,
+  ],
+  [
+    "step 3 checks has sparse slot at index 0",
+    (input) => {
+      delete input.smoke[2].checks[0];
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "step 3 checks has trailing sparse slot alongside formal reference",
+    (input) => {
+      input.smoke[2].checks.length += 1;
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+
   // Malformed receipt references on step 3
   [
     "step 3 leading-zero reference same_booking_receipt_as_step_02",
@@ -201,6 +322,59 @@ const rejectionCases = [
       input.smoke[2].checks[0] = null;
     },
     /invalid_receipt_binding:dispatch_readback/,
+  ],
+
+  // Finding 3: non-string malformed references rejected while preserving formal string contracts
+  [
+    "step 3 appends array-wrapped nonexistent receipt reference alongside valid step 2 ref",
+    (input) => {
+      input.smoke[2].checks.push(["same_booking_receipt_as_step_99"]);
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "step 4 appends array-wrapped forward receipt reference",
+    (input) => {
+      input.smoke[3].checks.push(["same_booking_receipt_as_step_5"]);
+    },
+    /invalid_receipt_binding:barge_in/,
+  ],
+  [
+    "step 3 appends array-wrapped step 2 receipt reference alongside valid step 2 ref",
+    (input) => {
+      input.smoke[2].checks.push(["same_booking_receipt_as_step_2"]);
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "step 3 appends object with toString returning receipt reference",
+    (input) => {
+      input.smoke[2].checks.push({
+        toString: () => "same_booking_receipt_as_step_2",
+      });
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "step 3 appends null alongside valid step 2 ref",
+    (input) => {
+      input.smoke[2].checks.push(null);
+    },
+    /invalid_receipt_binding:dispatch_readback/,
+  ],
+  [
+    "step 4 appends null check entry",
+    (input) => {
+      input.smoke[3].checks.push(null);
+    },
+    /invalid_receipt_binding:barge_in/,
+  ],
+  [
+    "step 3 appends formal string nonexistent step 99 alongside valid step 2 ref (preserves unknown_reference contract)",
+    (input) => {
+      input.smoke[2].checks.push("same_booking_receipt_as_step_99");
+    },
+    /unknown_reference:receipt_step_99/,
   ],
 
   // Out-of-order, nonexistent, non-booking target, and step-3 self-booking
