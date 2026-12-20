@@ -135,7 +135,11 @@ function compareScopes(row: AudioCase, scopes: Scope[], incomplete: boolean) {
 }
 
 function caseStatus(required: boolean, statuses: string[]) {
-  if (!required) return "not_applicable";
+  if (
+    !required ||
+    (statuses.length && statuses.every((status) => status === "not_applicable"))
+  )
+    return "not_applicable";
   if (statuses.includes("mismatch")) return "mismatch";
   return statuses.length && statuses.every((status) => status === "matched")
     ? "matched"
@@ -205,11 +209,7 @@ export function compareD2Scopes(
         groups.map((g) => g.stage.status),
       ),
       executionStatus: caseStatus(
-        row.requiresD2Report &&
-          !(
-            groups.length &&
-            groups.every((g) => g.execution.status === "not_applicable")
-          ),
+        row.requiresD2Report,
         groups.map((g) => g.execution.status),
       ),
       audioStatus,
