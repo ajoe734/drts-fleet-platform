@@ -529,7 +529,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
             : { state },
     };
   }
-  async function command(
+  async function issueCommand(
     state: State,
     entry: "sync" | "lost_ack" = "sync",
     replay = false,
@@ -575,9 +575,16 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
       entry,
       confirmationRows: snapshot(state),
       response,
+      trusted,
+    };
+  }
+  async function command(...args: Parameters<typeof issueCommand>) {
+    const { trusted, ...step } = await issueCommand(...args);
+    return {
+      ...step,
       readback:
-        response?.outcome === "ok"
-          ? await readRebookReplacement(pool, plan, trusted, response)
+        step.response?.outcome === "ok"
+          ? await readRebookReplacement(pool, plan, trusted, step.response)
           : null,
     } satisfies RebookEvidenceObservation;
   }
@@ -599,6 +606,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
     armed,
     pool,
     detail,
+    issueCommand,
     command,
     read,
     check,
@@ -779,6 +787,65 @@ describe("command boundaries", () => {
 });
 
 describe("per-command evidence", () => {
+  it("rejects a late retry read that would hide a change on replay", async () => {
+    const f = journey();
+    const rollback = await f.command("drafting");
+    const retry = await f.command("succeeded");
+    f.detail.requirements!.validationReference = randomUUID();
+    const replay = await f.command("succeeded", "sync", true);
+    const steps = [rollback, retry, replay];
+    expect(() => f.check(steps)).toThrow("replacement changed on replay");
+
+    async function replaceRetry() {
+      retry.readback = await readRebookReplacement(
+        f.pool,
+        f.plan,
+        { ...context, executionRef: retry.executionRef },
+        retry.response!,
+      );
+      f.check(steps);
+    }
+    await expect(replaceRetry()).rejects.toThrow(
+      "duplicate replacement readback",
+    );
+    expect(f.pool.connect).toHaveBeenCalledTimes(2);
+    expect(() => f.check(steps)).toThrow("replacement changed on replay");
+  });
+
+  it("rejects first reads taken in reverse order even when submitted in command order", async () => {
+    const f = journey();
+    const rollback = await f.command("drafting");
+    const retry = await f.issueCommand("succeeded");
+    const replay = await f.issueCommand("succeeded", "sync", true);
+    const second = await readRebookReplacement(
+      f.pool,
+      f.plan,
+      replay.trusted,
+      replay.response!,
+    );
+    const first = await readRebookReplacement(
+      f.pool,
+      f.plan,
+      retry.trusted,
+      retry.response!,
+    );
+    expect(f.pool.connect).toHaveBeenCalledTimes(2);
+    expect(() =>
+      f.check([
+        rollback,
+        { ...retry, readback: first },
+        { ...replay, readback: second },
+      ]),
+    ).toThrow("replacement readback source");
+  });
+
+  it("allows repeated verification of the original successful sequence", async () => {
+    const f = await sequence();
+    f.check(f.steps);
+    f.check(f.steps);
+    expect(f.pool.connect).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     [{ voiceSessionId: "other-session" }, "session"],
     [{ leaseEpoch: context.leaseEpoch + 1 }, "lease"],
