@@ -269,8 +269,10 @@ const binding = [
 ];
 const common = ["stage", "sourceEventId", "occurredAt", ...binding];
 const prompt = ["readbackPlaybackId", "snapshotHash", "playbackCompletedAt"];
-// voicePbxBookingReadbackEvidenceSchema.recordedThroughMs includes playback.
-const maxRecordedThroughMs = 900_000;
+// prepare_booking bounds the proposal lifetime. NativeVoiceCallRoute also
+// caps playReadback at 45 s. Both are shorter than the 900 s capture limit.
+const bookingProposalLifetimeMs = 180_000;
+const nativeReadbackTimeoutMs = 45_000;
 
 function timestamp(value) {
   const time = Date.parse(value);
@@ -309,6 +311,9 @@ function resolveCall(event, { registry, result, report, authorization }) {
   return {
     topology: authorization.profiles.find((p) => p.id === batch.candidate_id)
       .topology,
+    // eval v2 requires this pin only for openai_realtime and gemini_live
+    // and rejects it on all other profiles.
+    native: Object.hasOwn(profile, "tool_catalog_sha256"),
     measured: profile.cases.find((c) => c.scenario_id === call.scenario_id),
   };
 }
@@ -316,7 +321,7 @@ function resolveCall(event, { registry, result, report, authorization }) {
 function reconcile(context, output) {
   const read = eventReader(context);
   const sent = read("sent", []);
-  const { measured, topology } = resolveCall(sent, context);
+  const { measured, topology, native } = resolveCall(sent, context);
   const booking = sent.expected_outcome === "booked";
   requireEvidence(booking || sent.expected_outcome === "handoff_human");
   output.sent = "observed";
@@ -347,15 +352,16 @@ function reconcile(context, output) {
   );
   if (booking) {
     const playback = timestamp(received.playbackCompletedAt);
+    // The timers start before playback completes. The observed gap alone
+    // can rule out a late answer, but cannot establish the actual expiresAt.
+    const limit = native ? nativeReadbackTimeoutMs : bookingProposalLifetimeMs;
     requireEvidence(
       opaque(received.readbackPlaybackId) &&
         typeof received.snapshotHash === "string" &&
         /^[a-f0-9]{64}$/.test(received.snapshotHash) &&
         playback >= timestamp(context.report.started_at) &&
         playback < timestamp(sent.occurredAt) &&
-        // Capture starts strictly before playback completes. Even without
-        // its start time, equality would leave no room for the readback.
-        answer - playback < maxRecordedThroughMs,
+        answer - playback < limit,
     );
   }
   requireEvidence(typeof received.matchesExpectedDigit === "boolean");
