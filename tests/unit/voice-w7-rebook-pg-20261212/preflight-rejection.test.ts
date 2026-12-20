@@ -315,8 +315,16 @@ describe("VA-B11 six-person wheelchair preflight", () => {
     expect(() =>
       assertPreflightPreserved(keys, f.before, f.after),
     ).not.toThrow();
+    Reflect.deleteProperty(f.change, 0);
+    await expect(f.run()).rejects.toThrow();
     expect(f.executeToolCall).not.toHaveBeenCalled();
+  });
+
+  it("also requires new SQL evidence after the three replies", async () => {
+    const f = fixture();
+    f.after.events.splice(1);
     await expect(f.run()).rejects.toThrow("fresh request and preflight");
+    expect(f.executeToolCall).toHaveBeenCalledTimes(3);
   });
 
   it("binds the three actual replies between independent SQL reads", async () => {
@@ -374,6 +382,13 @@ describe.each([0, 1, 2] as const)("execution %i", (step) => {
     expect(f.executeToolCall).toHaveBeenCalledTimes(step + 1);
   });
 
+  it("requires the trusted context even if claims match", async () => {
+    const f = fixture();
+    Reflect.deleteProperty(f.calls[step][1], "trustedContext");
+    await expect(f.run()).rejects.toThrow();
+    expect(f.executeToolCall).toHaveBeenCalledTimes(step);
+  });
+
   it("does not accept schema-invalid data with the expected outcome", async () => {
     const f = fixture();
     Object.assign(f.results[step], { retryable: "false" });
@@ -394,6 +409,7 @@ describe.each([0, 1, 2] as const)("execution %i", (step) => {
 
   it.each([
     [{ voiceSessionId: "foreign" }, "trusted session"],
+    [{ voiceSessionId: " session" }, "trusted session"],
     [{ leaseEpoch: 2 }, "trusted lease"],
     [{ resourceScopeId: "foreign" }, "trusted scope"],
     [{ controlOwner: "human" }, "trusted owner"],
@@ -487,6 +503,19 @@ describe("VA-B11 identity and typed changes", () => {
     await expect(f.run()).rejects.toThrow("cancellation task");
   });
 
+  it("rejects a downgrade inside the port before keeping the observed call", async () => {
+    const f = fixture();
+    f.executeToolCall
+      .mockResolvedValueOnce(f.results[0])
+      .mockImplementationOnce(async (call) => {
+        Object.assign(call.args, { passenger_count: 3 });
+        return f.results[1];
+      })
+      .mockResolvedValueOnce(f.results[2]);
+    await expect(f.run()).rejects.toThrow("tool call changed");
+    expect(f.executeToolCall).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     [{ task_ref: undefined }, "missing rebook task"],
     [{ task_ref: "task_rebook_another" }, "change task"],
@@ -495,6 +524,7 @@ describe("VA-B11 identity and typed changes", () => {
     [{ requires_rebooking: false }, "replacement required"],
     [{ proposal_ref: "editable" }, "executable change"],
     [{ effect: "change_booking" }, "executable change"],
+    [{ status: "cancelled" }, "executable change"],
   ] as const)("rejects an unrelated change result %j", async (edit, reason) => {
     const f = fixture();
     Object.assign(f.results[0].data, edit);
@@ -648,5 +678,31 @@ describe("preservation and persisted attempt identity", () => {
     const f = fixture();
     f.after.receipts[0]!.payload_hash = "rewritten";
     await expect(f.run()).rejects.toThrow("receipts row lost");
+  });
+
+  it("cannot hide an extra rejected command behind a non-executing preflight", async () => {
+    const f = fixture();
+    const { intents, receipts } = f.after;
+    intents.push({
+      ...intents[0]!,
+      intent_id: "extra",
+      operation_ref: "extra-op",
+      status: "rejected",
+      target_resource_ref: null,
+      bound_order_id: null,
+    });
+    receipts.push({
+      ...receipts[0]!,
+      command_id: "extra-command",
+      intent_id: "extra",
+      order_id: null,
+      result_version: 2,
+      status: "rejected",
+      error_code: "BOOKING_REQUIREMENTS_INVALID",
+    });
+    expect(() =>
+      assertPreflightPreserved(keys, f.before, f.after),
+    ).not.toThrow();
+    await expect(f.run()).rejects.toThrow("unexpected preflight command");
   });
 });

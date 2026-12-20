@@ -33,7 +33,12 @@ function assertContext(
   const { claims, trustedContext, authorizedOrderIds, verifiedCallScope } =
     context;
   const trusted = executionSchema.parse(trustedContext);
-  strictEqual(trusted.voiceSessionId, keys.session.sid, "trusted session");
+  // The domain receives the original context, before any schema trimming.
+  strictEqual(
+    trustedContext.voiceSessionId,
+    keys.session.sid,
+    "trusted session",
+  );
   strictEqual(trusted.leaseEpoch, keys.leaseEpoch, "trusted lease");
   strictEqual(claims.voiceSessionId, keys.session.sid, "claim session");
   strictEqual(claims.leaseEpoch, keys.leaseEpoch, "claim lease");
@@ -119,6 +124,18 @@ function assertAttempt(
   preview: VoiceToolExecutionResult,
   changes: Record<string, unknown>,
 ) {
+  // #4183 also supports later retries with a rejected command. Neither
+  // prepare step of this isolated refusal should issue a command or intent.
+  strictEqual(
+    after.receipts.length,
+    before.receipts.length,
+    "unexpected preflight command",
+  );
+  strictEqual(
+    after.intents.length,
+    before.intents.length,
+    "unexpected preflight intent",
+  );
   const prior = new Set(before.events.map((e) => e.event_ref));
   const added = after.events.filter((e) => !prior.has(e.event_ref));
   strictEqual(added.length, 2, "expected fresh request and preflight");
@@ -180,9 +197,11 @@ export async function observePreflightRejection(
   const scopeId = before.sessions[0]?.resource_scope_id;
   ok(scopeId, "missing original scope");
   const executions = new Set<string>();
-  async function execute(toolCall: Invocation[0], context: Invocation[1]) {
-    const trusted = assertContext(keys, scopeId!, context, executions);
-    const raw = await ports.executeToolCall(toolCall, context);
+  const execute = async (toolCall: Invocation[0], context: Invocation[1]) => {
+    const trusted = assertContext(keys, scopeId, context, executions);
+    const sent = structuredClone(toolCall);
+    const raw = await ports.executeToolCall(sent, context);
+    deepStrictEqual(sent, toolCall, "tool call changed");
     const result = voiceToolExecutionResultSchema.parse(raw);
     strictEqual(result.tool, toolCall.name, "response tool");
     strictEqual(
@@ -191,7 +210,7 @@ export async function observePreflightRejection(
       "response execution",
     );
     return { toolCall, trusted, result };
-  }
+  };
 
   const request = voiceAgentToolCallSchema.parse(change[0]);
   ok(request.name === "prepare_booking_change", "change tool");
@@ -230,13 +249,16 @@ export async function observePreflightRejection(
     "requested version",
   );
   strictEqual(data.requires_rebooking, true, "replacement required");
+  // The port only reports the pending request and an explanatory message.
+  const requestFields = [
+    "task_ref",
+    "booking_ref",
+    "order_version",
+    "requires_rebooking",
+    "message",
+  ];
   ok(
-    !(
-      "proposal_ref" in data ||
-      "operation_ref" in data ||
-      "effect" in data ||
-      "receipt_status" in data
-    ),
+    Object.keys(data).every((key) => requestFields.includes(key)),
     "executable change",
   );
 
