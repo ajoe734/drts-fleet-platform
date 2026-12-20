@@ -691,6 +691,58 @@ it.each([
     );
 });
 
+it("finds swapped failures before a same-scope success without granting a refreeze", async () => {
+  const failures = ["OUTPUT_AUDIO", "WORKER_SESSION"];
+  const audio = snapshot({ baseline: current, failures });
+  const swapped = snapshot({
+    baseline: current,
+    failures: [...failures].reverse(),
+  });
+  const read = async (source: string) => {
+    const result = await runRefreezeReview([
+      audio,
+      release(current, current, attemptsFrom(source)),
+    ]);
+    expect(result.status).toBe(1);
+    const { refreezeReview: review, rejected } = JSON.parse(result.stdout);
+    expect(rejected).toEqual([]);
+    expect(review.scopeConsistency.gaps).toEqual([]);
+    expect(review.findings).toHaveLength(2);
+    for (const finding of review.findings)
+      expect(finding.gaps).toContain("no_new_freeze");
+    return review.scopeConsistency.cases.find(
+      (c: { caseId: string }) => c.caseId === "VA-L03",
+    );
+  };
+  const same = await read(audio);
+  expect(same.groups[0].outcome).toEqual({
+    status: "matched",
+    differences: [],
+  });
+  const changed = await read(swapped);
+  expect(changed.groups[0].acceptance).toEqual(same.groups[0].acceptance);
+  expect(changed).toMatchObject({
+    status: "matched",
+    outcomeStatus: "mismatch",
+    groups: [
+      {
+        runBinding: "matched",
+        audio: {
+          formalStatuses: ["failed", "failed", "passed"],
+          latestFormalStatus: "passed",
+        },
+        outcome: {
+          status: "mismatch",
+          differences: [
+            { index: 0, audio: "no_audio", release: "timeout" },
+            { index: 1, audio: "timeout", release: "no_audio" },
+          ],
+        },
+      },
+    ],
+  });
+});
+
 it("diagnoses fixed-history artifact gaps even when neither side fully accepts", async () => {
   const audio = snapshot();
   // Identical bundles. Only runReport can attest the local bytes in process.
@@ -896,6 +948,7 @@ it("separates run hashes from equal times and formal statuses", async () => {
       status: "mismatch",
       runBinding: "unknown",
       acceptance: { status: "unknown" },
+      outcome: { status: "unknown" },
       gaps: ["run_id_mismatch"],
     });
   }
@@ -922,12 +975,14 @@ it("does not trust the surviving history after a duplicate run rejection", async
   ).toMatchObject({
     status: "unknown",
     acceptanceStatus: "unknown",
+    outcomeStatus: "unknown",
     audioStatus: "passed",
     releaseD2: { verified: false, unexecuted: true, status: "not_run" },
     groups: [
       {
         runBinding: "unknown",
         acceptance: { status: "unknown" },
+        outcome: { status: "unknown" },
         release: { formalStatuses: ["passed"] },
       },
     ],
@@ -978,6 +1033,7 @@ it("keeps the original Audio-SIP verdict and unexecuted flag separate from match
   expect(await read([receipt, receipt])).toMatchObject({
     status: "unknown",
     acceptanceStatus: "unknown",
+    outcomeStatus: "unknown",
     gaps: ["duplicate_receipt"],
     releaseD2: { providerPath: null, receiptStatuses: ["not_run", "not_run"] },
   });
@@ -991,6 +1047,7 @@ it("keeps the original Audio-SIP verdict and unexecuted flag separate from match
   ).toMatchObject({
     status: "unknown",
     acceptanceStatus: "unknown",
+    outcomeStatus: "unknown",
     gaps: ["audio.unresolved"],
     releaseD2: { audioStatus: null },
   });
@@ -1130,6 +1187,7 @@ it("preserves the original report's input issues and never credits an incomplete
     ),
   ).toMatchObject({
     acceptanceStatus: "unknown",
+    outcomeStatus: "unknown",
     groups: [{ acceptance: { status: "unknown" } }],
   });
   expect(
@@ -1158,7 +1216,10 @@ it("retains the full denominator without attempts and propagates fatal reader er
   const empty = await runRefreezeReview([dir]);
   expect(empty.status).toBe(1);
   const rows = JSON.parse(empty.stdout).refreezeReview.scopeConsistency.cases;
-  for (const row of rows) expect(row.acceptanceStatus).toBe(row.status);
+  for (const row of rows) {
+    expect(row.acceptanceStatus).toBe(row.status);
+    expect(row.outcomeStatus).toBe(row.status);
+  }
   expect(
     rows.filter((row: { status: string }) => row.status === "unknown"),
   ).toHaveLength(77);
@@ -1198,7 +1259,8 @@ it("retains the formal diagnosis gaps when the claimed fix belongs to another ow
 it("runs the same two readers at the CLI boundary", () => {
   const entry = fileURLToPath(new URL("./refreeze-review.ts", import.meta.url));
   const audio = snapshot();
-  const freeze = release(current, current, attemptsFrom(audio));
+  const alternate = snapshot({ failures: ["RTP_INGRESS"] });
+  const freeze = release(current, current, attemptsFrom(alternate));
   const result = spawnSync(
     process.execPath,
     ["--import", "tsx", entry, audio, freeze],
@@ -1217,7 +1279,13 @@ it("runs the same two readers at the CLI boundary", () => {
         denominator: 86,
         cases: expect.arrayContaining([
           expect.objectContaining({
+            caseId: "VA-L03",
+            status: "matched",
+            outcomeStatus: "mismatch",
+          }),
+          expect.objectContaining({
             caseId: "VA-B04",
+            outcomeStatus: "matched",
             status: "matched",
             acceptanceStatus: "mismatch",
           }),

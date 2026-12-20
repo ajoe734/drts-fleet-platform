@@ -10,12 +10,14 @@ const outcomes = new Set([
   "blocked",
 ]);
 
+function isHarnessOutcome(value: unknown): value is string {
+  return typeof value === "string" && outcomes.has(value);
+}
+
 export function projectHarnessOutcome(value: unknown): {
   harnessOutcome?: string;
 } {
-  return typeof value === "string" && outcomes.has(value)
-    ? { harnessOutcome: value }
-    : {};
+  return isHarnessOutcome(value) ? { harnessOutcome: value } : {};
 }
 
 type History = {
@@ -34,9 +36,9 @@ export function compareBoundOutcomes(
     const right = pair.release.attempts[index];
     if (!left.attemptedAt || left.attemptedAt !== right?.attemptedAt)
       return unknown;
-    const audio = projectHarnessOutcome(left.harnessOutcome).harnessOutcome;
-    const release = projectHarnessOutcome(right.harnessOutcome).harnessOutcome;
-    if (!audio || !release) return unknown;
+    const audio = left.harnessOutcome;
+    const release = right.harnessOutcome;
+    if (!isHarnessOutcome(audio) || !isHarnessOutcome(release)) return unknown;
     if (audio !== release) differences.push({ index, audio, release });
   }
   return { status: differences.length ? "mismatch" : "matched", differences };
