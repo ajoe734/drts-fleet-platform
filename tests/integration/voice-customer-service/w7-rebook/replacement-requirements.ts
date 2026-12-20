@@ -156,7 +156,9 @@ export function captureReplacementPlan(
       payload.requiredCapabilities,
     );
   ok(capabilities.includes("wheelchair"), "wheelchair required");
-  return {
+  // Keep the asserted phone in memory only. A later proposal update must
+  // not alter the expected product or capabilities used for the replay.
+  return Object.freeze({
     keys: structuredClone(keys),
     taskRef: proposal.taskRef,
     product,
@@ -164,10 +166,10 @@ export function captureReplacementPlan(
     scopeVersion: scope.scopeVersion,
     policyVersion: proposal.policyVersion,
     passengerCount: payload.passengerCount,
-    capabilities,
-    qualificationHash,
-    callerPhone,
-  };
+    capabilities: Object.freeze(capabilities),
+    matchesQualification: (q: BookingQualification, r: BookingRequirements) =>
+      persistedQualificationHash(q, r, callerPhone) === qualificationHash,
+  });
 }
 
 type Plan = ReturnType<typeof captureReplacementPlan>;
@@ -246,11 +248,7 @@ function assertDetail(plan: Plan, row: ReplacementRow, orderId: string) {
     plan.capabilities,
     "required capabilities",
   );
-  strictEqual(
-    persistedQualificationHash(q, r, plan.callerPhone),
-    plan.qualificationHash,
-    "qualification changed",
-  );
+  ok(plan.matchesQualification(q, r), "qualification changed");
 }
 
 /**
@@ -272,13 +270,8 @@ export function assertReplacementRequirements(
     observations.length === 1 ? first : observations,
   );
   const seen = new Set<ReplacementRow>();
-  for (const {
-    rows,
-    expected,
-    replacement,
-    cancellation,
-    detail,
-  } of observations) {
+  for (const observation of observations) {
+    const { rows, expected, replacement, cancellation, detail } = observation;
     ok(expected.state === "succeeded", "replacement did not succeed");
     strictEqual(cancellation?.taskRef, plan.taskRef, "cancellation task");
     strictEqual(replacement?.taskRef, plan.taskRef, "replacement task");

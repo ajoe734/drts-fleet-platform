@@ -399,6 +399,26 @@ describe("replacement readback on the independent pg boundary", () => {
     assertReplacementRequirements(plan, [await observe()]);
   });
 
+  it("rejects an unrelated preflight qualification even if product and needs match", async () => {
+    const input = await observe();
+    const other = captureReplacementPlan(keys, proposal(), "another-caller");
+    expect(() => assertReplacementRequirements(other, [input])).toThrow(
+      "qualification changed",
+    );
+  });
+
+  it("propagates a failed detail read and discards the open transaction", async () => {
+    const { pool, query, release } = checkout([]);
+    query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [operations()] })
+      .mockRejectedValueOnce(new Error("detail unavailable"));
+    await expect(readReplacementSnapshot(pool, keys)).rejects.toThrow(
+      "detail unavailable",
+    );
+    expect(release).toHaveBeenCalledWith(true);
+  });
+
   it("binds the classified new order and intent without filtering on the expected product or needs", async () => {
     const { pool, query, release } = checkout([await serializedDetail()]);
     await readReplacementSnapshot(pool, keys);
@@ -560,6 +580,17 @@ describe("exact replacement order, product and qualification", () => {
     );
   });
 
+  it.each(["replacement", "cancellation"] as const)(
+    "rejects a %s view belonging to another task",
+    async (role) => {
+      const input = await observe();
+      input[role]!.taskRef = "task_rebook_2";
+      expect(() => assertReplacementRequirements(plan, [input])).toThrow(
+        role + " task",
+      );
+    },
+  );
+
   it("does not accept two copies of the same product", async () => {
     const input = await observe();
     input.rows.orders.find((o) => o.order_id === "old")!.service_product_code =
@@ -575,11 +606,8 @@ describe("durable replacement after replay", () => {
     const first = await observe();
     const replay = await observe();
     for (const rows of Object.values(replay.rows)) rows.reverse();
-    const requirements = replay.detail.requirements!;
-    replay.detail.requirements = { ...requirements };
-    delete (replay.detail.requirements as Partial<BookingRequirements>)
-      .passengerCount;
-    replay.detail.requirements.passengerCount = 6;
+    const { passengerCount, ...rest } = replay.detail.requirements!;
+    replay.detail.requirements = { ...rest, passengerCount };
     assertReplacementRequirements(plan, [first, replay, await observe()]);
   });
 
