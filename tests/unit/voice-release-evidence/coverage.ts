@@ -731,23 +731,16 @@ function effectGaps(
         )))
   )
     gaps.push("observed_effects.tool_calls_observed");
-  // A formal domain invocation requires a receipt even when the caller
-  // audit has no named tools. Keep the independent D1 audit separate.
   const keys = spec.critical_evidence_keys;
-  // The formal entry and handoff queue exercise the hosted DB even
-  // without a proposal. Other hosted scenarios can have no transaction,
-  // but an explicit contrary observation cannot establish a DB effect.
-  const hostedProvider =
-    provider &&
-    spec.required_environment.database.startsWith("hosted_postgres");
+  // When the required hosted DB has no separate D1 audit, D2 must
+  // account for its observation, even for an unchanged order or empty
+  // queue. A dedicated D1 does not replace a D2 confirmation receipt.
   const needsReceipt =
     db ||
     cohort ||
-    (hostedProvider &&
-      (keys.includes("formal_entry_boot_log") ||
-        keys.includes("knowledge_and_handoff_results") ||
-        (!spec.required_evidence_levels.includes("D1_real_db") &&
-          !!effects?.domain_receipts_verified.length))) ||
+    (provider &&
+      spec.required_environment.database.startsWith("hosted_postgres") &&
+      !spec.required_evidence_levels.includes("D1_real_db")) ||
     (provider &&
       (keys.includes("domain_service_invocation_proof") ||
         keys.includes("restored_snapshot_and_receipts") ||
