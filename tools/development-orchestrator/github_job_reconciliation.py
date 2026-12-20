@@ -53,6 +53,15 @@ DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
 FULL_CI_CHECK_NAME = "ci-integ"
 FULL_CI_WORKFLOW_NAME = "CI (integration trunk)"
 FULL_CI_WORKFLOW_PATH = ".github/workflows/ci-integ.yml"
+DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES = frozenset(
+    {
+        "candidate",
+        "changes",
+        "Unit tests",
+        "Repo classification",
+        "e2e",
+    }
+)
 
 _REPO_SLUG_RE = re.compile(r"[^/\s]+/[^/\s]+")
 _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -148,6 +157,12 @@ def _parse_positive_int_str(raw: str) -> int | None:
 def _non_empty_str(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
+    return None
+
+
+def _exact_event_str(value: Any) -> str | None:
+    if isinstance(value, str) and value and value == value.strip():
+        return value
     return None
 
 
@@ -403,12 +418,19 @@ def _extract_pr_numbers(prs: Any) -> tuple[int, ...] | None:
 
 def _workflow_context(run: dict[str, Any], is_draft: bool) -> tuple[Any, ...] | None:
     workflow_id = run.get("workflow_id")
-    event = _non_empty_str(run.get("event"))
-    branch = _non_empty_str(run.get("head_branch"))
+    raw_event = run.get("event")
+    raw_branch = run.get("head_branch")
     pr_numbers = _extract_pr_numbers(run.get("pull_requests"))
-    if not _is_positive_int(workflow_id) or not event or not branch or pr_numbers is None:
+    if (
+        not _is_positive_int(workflow_id)
+        or not isinstance(raw_event, str)
+        or not raw_event.strip()
+        or not isinstance(raw_branch, str)
+        or not raw_branch.strip()
+        or pr_numbers is None
+    ):
         return None
-    return (workflow_id, event, branch, pr_numbers, is_draft)
+    return (workflow_id, raw_event, raw_branch, pr_numbers, is_draft)
 
 
 def _strict_json_equal(a: Any, b: Any) -> bool:
@@ -424,6 +446,46 @@ def _strict_json_equal(a: Any, b: Any) -> bool:
             _strict_json_equal(x, y) for x, y in zip(a, b)
         )
     return a == b
+
+
+def _has_workflow_run_number_conflict(
+    records: list[tuple[int, int, datetime | None]],
+) -> bool:
+    """Reject duplicate or out-of-order run_number values within one workflow."""
+    by_run: dict[int, tuple[int, datetime | None]] = {}
+    for rid, run_number, created_at in records:
+        if rid in by_run:
+            prev_num, prev_created = by_run[rid]
+            if prev_num != run_number:
+                return True
+            if (
+                prev_created is not None
+                and created_at is not None
+                and prev_created != created_at
+            ):
+                return True
+            by_run[rid] = (
+                prev_num,
+                prev_created if prev_created is not None else created_at,
+            )
+        else:
+            by_run[rid] = (run_number, created_at)
+
+    seen_nums: set[int] = set()
+    for run_number, _ in by_run.values():
+        if run_number in seen_nums:
+            return True
+        seen_nums.add(run_number)
+
+    last_order_key: tuple[datetime, int] | None = None
+    for rid, (_, created_at) in sorted(by_run.items(), key=lambda item: item[1][0]):
+        if created_at is None:
+            continue
+        order_key = (created_at, rid)
+        if last_order_key is not None and order_key <= last_order_key:
+            return True
+        last_order_key = order_key
+    return False
 
 
 def _index_workflow_runs(
@@ -762,7 +824,15 @@ def _has_unassociated_pr_run_conflict(
             continue
         if other_run.get("head_sha") != head_sha or other_run.get("head_branch") != head_branch:
             continue
-        other_event = _non_empty_str(other_run.get("event"))
+        raw_other_event = other_run.get("event")
+        other_event: str | None = None
+        if raw_other_event is not None:
+            other_event = _exact_event_str(raw_other_event)
+            if other_event is None or (
+                other_event.lower() in _PR_EVENT_NAMES
+                and other_event not in _PR_EVENT_NAMES
+            ):
+                return "identity_mismatch_event"
         raw_prs = other_run.get("pull_requests")
         other_prs, _, _, pr_err = _validate_pr_entries(
             raw_prs,
@@ -833,15 +903,24 @@ def _has_unadopted_associated_pr_run_conflict(
             continue
         if other_run.get("head_sha") != head_sha or other_run.get("head_branch") != head_branch:
             continue
-        if _non_empty_str(other_run.get("event")) not in _PR_EVENT_NAMES:
-            continue
+        raw_other_event = other_run.get("event")
         other_prs = _extract_pr_numbers(other_run.get("pull_requests"))
-        if not other_prs:
-            continue
-        associated_with_this_pr = (
+        associated_with_this_pr = bool(other_prs) and (
             (pr_number is not None and pr_number in other_prs)
             or (pr_number is None and bool(set(other_prs) & set(target_pr_numbers)))
         )
+        if raw_other_event is None:
+            if associated_with_this_pr:
+                return "incomplete_workflow_context"
+            continue
+        other_event = _exact_event_str(raw_other_event)
+        if other_event is None or (
+            other_event.lower() in _PR_EVENT_NAMES
+            and other_event not in _PR_EVENT_NAMES
+        ):
+            return "identity_mismatch_event"
+        if other_event not in _PR_EVENT_NAMES:
+            continue
         if not associated_with_this_pr:
             continue
         context = _workflow_context(other_run, False)
@@ -927,7 +1006,7 @@ def _has_later_rerun_conflict(
         if other_run.get("workflow_id") != target_workflow_id:
             continue
 
-        other_event = _non_empty_str(other_run.get("event"))
+        other_event = _exact_event_str(other_run.get("event"))
         other_prs = _extract_pr_numbers(other_run.get("pull_requests"))
         same_context = other_event == target_event and other_prs == target_pr_numbers
         same_pr_stream = other_event in _PR_EVENT_NAMES and (
@@ -1053,7 +1132,7 @@ def _has_surviving_workflows_later_rerun_conflict(
         if surv_run is None:
             continue
         surv_wf_id = surv_run.get("workflow_id")
-        surv_event = _non_empty_str(surv_run.get("event"))
+        surv_event = _exact_event_str(surv_run.get("event"))
         surv_prs = _extract_pr_numbers(surv_run.get("pull_requests"))
         surv_created, surv_started, surv_updated, ts_err = _validate_run_timestamps(
             surv_run,
@@ -1302,6 +1381,11 @@ def _validate_observed_action_links_and_known_runs(
         d_wf = _non_empty_str(d_wf_raw)
         if d_wf is None or d_wf != d_run_name:
             return "identity_mismatch_workflow", {}
+        if d_run.get("event") != "pull_request":
+            return "identity_mismatch_event", {}
+        d_pr_numbers = _extract_pr_numbers(d_run.get("pull_requests"))
+        if not d_pr_numbers or (pr_number is not None and pr_number not in d_pr_numbers):
+            return "identity_mismatch_pull_requests", {}
         if d_run_id not in draft_run_ids:
             return "source_conflict_sibling_check", {}
 
@@ -1310,6 +1394,9 @@ def _validate_observed_action_links_and_known_runs(
     known_pr_numbers_by_id: dict[int, int] = {}
     known_tree_ids: set[str] = set()
     known_run_node_ids: dict[str, int] = {}
+    known_check_suite_node_by_id: dict[int, str] = {}
+    known_check_suite_id_by_node: dict[str, int] = {}
+    known_workflow_run_numbers: dict[int, list[tuple[int, int, datetime | None]]] = {}
     known_workflow_names: dict[int, str] = {}
     known_workflow_paths: dict[int, str] = {}
     known_path_workflows: dict[str, int] = {}
@@ -1381,6 +1468,27 @@ def _validate_observed_action_links_and_known_runs(
             if r_node_id in known_run_node_ids and known_run_node_ids[r_node_id] != rid:
                 return "identity_mismatch_run", {}
             known_run_node_ids[r_node_id] = rid
+        r_cs_id = run_meta.get("check_suite_id")
+        r_cs_node = run_meta.get("check_suite_node_id")
+        if r_cs_id is not None and r_cs_node is not None:
+            if (
+                r_cs_id in known_check_suite_node_by_id
+                and known_check_suite_node_by_id[r_cs_id] != r_cs_node
+            ):
+                return "identity_mismatch_run", {}
+            if (
+                r_cs_node in known_check_suite_id_by_node
+                and known_check_suite_id_by_node[r_cs_node] != r_cs_id
+            ):
+                return "identity_mismatch_run", {}
+            known_check_suite_node_by_id[r_cs_id] = r_cs_node
+            known_check_suite_id_by_node[r_cs_node] = r_cs_id
+        r_run_number = run_meta.get("run_number")
+        if _is_positive_int(r_wf_id) and r_run_number is not None:
+            wf_records = known_workflow_run_numbers.setdefault(r_wf_id, [])
+            wf_records.append((rid, r_run_number, _parse_iso_utc(run.get("created_at"))))
+            if _has_workflow_run_number_conflict(wf_records):
+                return "identity_mismatch_run", {}
 
         if rid in draft_run_ids:
             d_run_name = _non_empty_str(run.get("name"))
@@ -1388,6 +1496,11 @@ def _validate_observed_action_links_and_known_runs(
                 return "identity_mismatch_workflow", {}
             if r_path is not None and r_path != FULL_CI_WORKFLOW_PATH:
                 return "identity_mismatch_workflow", {}
+            if run.get("event") != "pull_request":
+                return "identity_mismatch_event", {}
+            d_pr_numbers = _extract_pr_numbers(run.get("pull_requests"))
+            if not d_pr_numbers or (pr_number is not None and pr_number not in d_pr_numbers):
+                return "identity_mismatch_pull_requests", {}
             for chk in draft_non_draft_checks_by_run_id.get(rid, ()):
                 chk_wf_raw = chk.get("workflowName")
                 if chk_wf_raw is not None:
@@ -1396,10 +1509,16 @@ def _validate_observed_action_links_and_known_runs(
                     chk_wf = chk_wf_raw.strip()
                     if chk_wf and chk_wf != d_run_name:
                         return "identity_mismatch_workflow", {}
+                chk_name = chk.get("name")
+                chk_status = _norm_upper(chk.get("status"))
+                chk_conclusion = _norm_upper(chk.get("conclusion"))
+                is_skipped = chk_status == "COMPLETED" and chk_conclusion == "SKIPPED"
+                if not is_skipped and chk_name not in DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES:
+                    return "draft_checkpoint_run", {}
             continue
 
         if rid in surviving_run_ids:
-            surv_event = _non_empty_str(run.get("event"))
+            surv_event = _exact_event_str(run.get("event"))
             surv_pr_numbers = _extract_pr_numbers(run.get("pull_requests"))
             if surv_event is None or surv_pr_numbers is None:
                 return "incomplete_workflow_context", {}
@@ -1683,6 +1802,9 @@ def _validate_observed_action_links_and_known_runs(
         "pr_numbers_by_id": known_pr_numbers_by_id,
         "tree_ids": known_tree_ids,
         "run_node_ids": known_run_node_ids,
+        "check_suite_node_by_id": known_check_suite_node_by_id,
+        "check_suite_id_by_node": known_check_suite_id_by_node,
+        "workflow_run_numbers": known_workflow_run_numbers,
         "workflow_names": known_workflow_names,
         "workflow_paths": known_workflow_paths,
         "path_workflows": known_path_workflows,
@@ -1951,6 +2073,15 @@ def _validate_run_identity(
             if not _is_positive_int(raw_wf_id):
                 return "identity_mismatch_workflow", {}
             workflow_id = raw_wf_id
+
+    raw_event = run.get("event")
+    if raw_event is not None:
+        exact_event = _exact_event_str(raw_event)
+        if exact_event is None or (
+            exact_event.lower() in _PR_EVENT_NAMES
+            and exact_event not in _PR_EVENT_NAMES
+        ):
+            return "identity_mismatch_event", {}
 
     attempt_hints: list[int] = []
     html_url = run.get("html_url")
@@ -2878,6 +3009,9 @@ def reconcile_contradictory_action_checks(
     seen_pr_numbers_by_id: dict[int, set[int]] = {}
     seen_tree_ids: set[str] = set()
     seen_run_node_owners: dict[str, set[int]] = {}
+    seen_check_suite_nodes_by_id: dict[int, set[str]] = {}
+    seen_check_suite_ids_by_node: dict[str, set[int]] = {}
+    seen_workflow_run_numbers: dict[int, list[tuple[int, int, datetime | None]]] = {}
     live_job_owners: dict[int, set[tuple[int, int]]] = {}
     live_job_candidates: dict[int, set[int]] = {}
     live_node_owners: dict[str, set[tuple[int, int, int]]] = {}
@@ -3006,7 +3140,7 @@ def reconcile_contradictory_action_checks(
         if obs_created_at is None:
             _reject("incomplete_workflow_context")
             continue
-        obs_event = _non_empty_str(obs_run.get("event"))
+        obs_event = _exact_event_str(obs_run.get("event"))
         if obs_event is None:
             _reject("incomplete_workflow_context")
             continue
@@ -3065,6 +3199,9 @@ def reconcile_contradictory_action_checks(
         known_pr_numbers_by_id = known_meta["pr_numbers_by_id"]
         known_tree_ids = known_meta["tree_ids"]
         known_run_node_ids = known_meta["run_node_ids"]
+        known_check_suite_node_by_id = known_meta["check_suite_node_by_id"]
+        known_check_suite_id_by_node = known_meta["check_suite_id_by_node"]
+        known_workflow_run_numbers = known_meta["workflow_run_numbers"]
         known_workflow_names = known_meta["workflow_names"]
         known_workflow_paths = known_meta["workflow_paths"]
         known_path_workflows = known_meta["path_workflows"]
@@ -3077,6 +3214,12 @@ def reconcile_contradictory_action_checks(
         seen_tree_ids.update(known_tree_ids)
         for r_node, r_owner in known_run_node_ids.items():
             seen_run_node_owners.setdefault(r_node, set()).add(r_owner)
+        for cs_id, cs_node in known_check_suite_node_by_id.items():
+            seen_check_suite_nodes_by_id.setdefault(cs_id, set()).add(cs_node)
+        for cs_node, cs_id in known_check_suite_id_by_node.items():
+            seen_check_suite_ids_by_node.setdefault(cs_node, set()).add(cs_id)
+        for wf_id, wf_entries in known_workflow_run_numbers.items():
+            seen_workflow_run_numbers.setdefault(wf_id, []).extend(wf_entries)
         if (
             obs_workflow_id in known_workflow_names
             and known_workflow_names[obs_workflow_id] != workflow_name
@@ -3121,6 +3264,34 @@ def reconcile_contradictory_action_checks(
         ):
             _reject("identity_mismatch_run")
             continue
+        obs_cs_id = obs_meta.get("check_suite_id")
+        obs_cs_node = obs_meta.get("check_suite_node_id")
+        if obs_cs_id is not None and obs_cs_node is not None:
+            seen_check_suite_nodes_by_id.setdefault(obs_cs_id, set()).add(obs_cs_node)
+            seen_check_suite_ids_by_node.setdefault(obs_cs_node, set()).add(obs_cs_id)
+            if (
+                (
+                    obs_cs_id in known_check_suite_node_by_id
+                    and known_check_suite_node_by_id[obs_cs_id] != obs_cs_node
+                )
+                or (
+                    obs_cs_node in known_check_suite_id_by_node
+                    and known_check_suite_id_by_node[obs_cs_node] != obs_cs_id
+                )
+            ):
+                _reject("identity_mismatch_run")
+                continue
+        obs_run_number = obs_meta.get("run_number")
+        if obs_run_number is not None:
+            seen_workflow_run_numbers.setdefault(obs_workflow_id, []).append(
+                (run_id, obs_run_number, obs_created_at)
+            )
+            if _has_workflow_run_number_conflict(
+                known_workflow_run_numbers.get(obs_workflow_id, [])
+                + [(run_id, obs_run_number, obs_created_at)]
+            ):
+                _reject("identity_mismatch_run")
+                continue
         unadopted_pr_err = _has_unadopted_associated_pr_run_conflict(
             runs_by_id,
             pr_number=pr_number,
@@ -3341,6 +3512,46 @@ def reconcile_contradictory_action_checks(
         ):
             _reject("identity_mismatch_run")
             continue
+        eff_cs_id = (
+            live_meta.get("check_suite_id")
+            if live_meta.get("check_suite_id") is not None
+            else obs_meta.get("check_suite_id")
+        )
+        eff_cs_node = (
+            live_meta.get("check_suite_node_id")
+            if live_meta.get("check_suite_node_id") is not None
+            else obs_meta.get("check_suite_node_id")
+        )
+        if eff_cs_id is not None and eff_cs_node is not None:
+            seen_check_suite_nodes_by_id.setdefault(eff_cs_id, set()).add(eff_cs_node)
+            seen_check_suite_ids_by_node.setdefault(eff_cs_node, set()).add(eff_cs_id)
+            if (
+                (
+                    eff_cs_id in known_check_suite_node_by_id
+                    and known_check_suite_node_by_id[eff_cs_id] != eff_cs_node
+                )
+                or (
+                    eff_cs_node in known_check_suite_id_by_node
+                    and known_check_suite_id_by_node[eff_cs_node] != eff_cs_id
+                )
+            ):
+                _reject("identity_mismatch_run")
+                continue
+        eff_run_number = (
+            live_meta.get("run_number")
+            if live_meta.get("run_number") is not None
+            else obs_meta.get("run_number")
+        )
+        if eff_run_number is not None:
+            seen_workflow_run_numbers.setdefault(obs_workflow_id, []).append(
+                (run_id, eff_run_number, obs_created_at)
+            )
+            if _has_workflow_run_number_conflict(
+                known_workflow_run_numbers.get(obs_workflow_id, [])
+                + [(run_id, eff_run_number, obs_created_at)]
+            ):
+                _reject("identity_mismatch_run")
+                continue
         live_pr_ids = live_meta.get("pr_ids", {})
         obs_pr_numbers_by_id = {pid: num for num, pid in obs_pr_ids.items()}
         if any(
@@ -3354,7 +3565,7 @@ def reconcile_contradictory_action_checks(
         ):
             _reject("identity_mismatch_pull_requests")
             continue
-        live_event = _non_empty_str(live_run.get("event"))
+        live_event = _exact_event_str(live_run.get("event"))
         if live_event != obs_event:
             _reject("identity_mismatch_event")
             continue
@@ -3628,6 +3839,16 @@ def reconcile_contradictory_action_checks(
         for v_idx in list(tentatively_verified):
             _revoke_tentative(v_idx, "identity_mismatch_sha")
     if any(len(rids) > 1 for rids in seen_run_node_owners.values()):
+        for v_idx in list(tentatively_verified):
+            _revoke_tentative(v_idx, "identity_mismatch_run")
+    if (
+        any(len(nodes) > 1 for nodes in seen_check_suite_nodes_by_id.values())
+        or any(len(ids) > 1 for ids in seen_check_suite_ids_by_node.values())
+        or any(
+            _has_workflow_run_number_conflict(entries)
+            for entries in seen_workflow_run_numbers.values()
+        )
+    ):
         for v_idx in list(tentatively_verified):
             _revoke_tentative(v_idx, "identity_mismatch_run")
     conflicting_job_candidates: set[int] = set()
