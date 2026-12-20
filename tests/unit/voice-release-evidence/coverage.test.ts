@@ -1716,6 +1716,7 @@ it.each([
   for (const line of [
     "run_id=123",
     "job_url=https://github.com/org/repo/actions/runs/123",
+    jobUrl,
     "not_applicable",
     "unknown",
     "pending",

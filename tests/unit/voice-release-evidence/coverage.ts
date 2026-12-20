@@ -457,15 +457,15 @@ const sourceFields = new Set([
   "evidence_class",
 ]);
 
-function fieldKey(entry: string) {
-  return entry.split(/[:=]/, 1)[0]!.trim().toLowerCase();
+// Only parse standalone assignments. In particular the colon in a URL
+// and the equals sign inside a tool call do not introduce source claims.
+function claim(entry: string) {
+  const match = /^([a-z][\w.-]*)\s*[:=]\s*(.*)$/i.exec(entry.trim());
+  if (!match || /^[a-z][\w+.-]*:\/\//i.test(entry.trim())) return;
+  return { key: match[1]!.toLowerCase(), value: match[2]! };
 }
 
-// The catalog also uses composite provenance names (hosted PG run/job
-// references, effective config manifests). Classify standalone field names
-// by their source components, without scanning prose or tool arguments.
-function sourceOnly(entry: string) {
-  const key = fieldKey(entry);
+function sourceField(key: string) {
   if (sourceFields.has(key)) return true;
   if (!/^[a-z][\w.-]*$/.test(key)) return false;
   return (
@@ -475,13 +475,38 @@ function sourceOnly(entry: string) {
     /(?:^|[_.-])(?:ref|url|sha|sha256|id|manifest|conclusion|run|run_attempt)$/.test(
       key,
     ) ||
-    /[_.-](?:workflow|pipeline|job|run)[_.-](?:status|result|outcome)$/.test(
+    /[_.-](?:workflow|pipeline|job|run)[_.-](?:number|attempt|status|result|outcome)$/.test(
       key,
-    ) ||
-    /^(?:status|result|outcome)\s*[:=]\s*(?:passed|success|succeeded|completed)$/i.test(
-      entry,
     )
   );
+}
+
+// A standalone reference or CI verdict has no measured subject. Keep
+// business results such as domain_workflow_trace=verified and tool calls
+// intact, including their arguments and any nested results.
+const workflowVerdict =
+  /^(?:pass(?:ed)?|success|succeeded|completed|cancelled|neutral|timed_out|action_required|stale|queued|in_progress)$/i;
+const reference =
+  /^(?:[a-z][\w+.-]*:\/\/\S*|urn:\S+|(?:[\w.-]+\/)*actions\/runs\/\S+|\d+\/\d+|[a-f\d]{40}|[a-f\d]{64})$/i;
+
+function sourceOnly(entry: string) {
+  if (reference.test(entry) || workflowVerdict.test(entry)) return true;
+  const field = claim(entry);
+  if (!field) return sourceField(entry.toLowerCase());
+  return (
+    sourceField(field.key) ||
+    (/^(?:status|result|outcome)$/.test(field.key) &&
+      workflowVerdict.test(field.value))
+  );
+}
+
+// A line is already an identifier. Only an explicit assignment to another
+// source field can be classified by its key, never a prefix or suffix of the ID.
+function validLine(value: unknown) {
+  if (!known(value) || !observed(value) || /\/actions\/runs\//i.test(value))
+    return false;
+  const field = claim(value);
+  return !field || !sourceField(field.key);
 }
 
 function allowsEnvironment(level: Level, environment: unknown) {
@@ -565,10 +590,9 @@ function recordSourceGaps(
   ]) {
     for (const entry of Array.isArray(field) ? field : [field]) {
       if (typeof entry !== "string") continue;
-      const key = fieldKey(entry);
-      const separator = entry.search(/[:=]/);
-      if (separator < 0) continue;
-      const value = entry.slice(separator + 1).trim();
+      const parsed = claim(entry);
+      if (!parsed) continue;
+      const { key, value } = parsed;
       if (
         (pins.has(key) && value !== pins.get(key)) ||
         (key === "product_ref" && value !== productRef) ||
@@ -1089,7 +1113,7 @@ export function reconcileReleaseCoverage(
       if (record?.status === "passed") {
         if (
           level === "D3_live_telephony_pstn" &&
-          !observedEffect(record.scope.line_ref)
+          !validLine(record.scope.line_ref)
         )
           missing.push("scope.line_ref");
         missing.push(...effectGaps(spec, level, record.observed_effects));
