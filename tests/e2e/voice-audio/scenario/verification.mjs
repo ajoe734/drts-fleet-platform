@@ -878,19 +878,32 @@ function distinctDecisionRequests(decisions) {
   return new Set(ids).size === ids.length;
 }
 
-// Walk accepted occurrences rather than the reducer's final attempt state:
-// a later expiry/withdrawal does not authorize an earlier confirmation or
-// newly started booking effect during handoff_wait. Late receipts for effects
-// already started before the request are not new submissions.
+// Replay accepted occurrences, not the reducer's final attempt state. Only
+// an unanswered wait expires at its deadline: a bridge ACK transfers control
+// until explicit withdrawal/termination, even past the old wait deadline.
+// Late receipts for effects started before handoff do not start new work.
 function bookingStartedInHandoffWait(occurrences, callIdHash) {
   const waits = new Map();
+  const completed = new Map(
+    occurrences
+      .filter(
+        ({ event }) =>
+          event.callIdHash === callIdHash &&
+          event.type === "tool_call_completed",
+      )
+      .map(({ event }) => [event.toolCallIdHash, event]),
+  );
   for (const { event } of occurrences) {
     if (event.callIdHash !== callIdHash) continue;
     if (event.type === "handoff_requested") {
       waits.set(event.attemptIdHash, {
         deadlineMs: event.deadlineMs,
         leaseIdHash: event.leaseIdHash,
+        connected: false,
       });
+    } else if (event.type === "handoff_media_ack") {
+      const wait = waits.get(event.attemptIdHash);
+      if (wait) wait.connected = true;
     } else if (event.type === "handoff_withdrawn") {
       const wait = waits.get(event.attemptIdHash);
       if (
@@ -899,23 +912,49 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
           event.leaseIdHash === wait.leaseIdHash)
       )
         waits.delete(event.attemptIdHash);
+    } else if (event.type === "sip_bye") {
+      waits.clear();
     } else if (
       (event.type === "confirmation_decided" && event.decision === "confirm") ||
       (event.type === "tool_call_started" &&
-        event.name === "respond_to_confirmation" &&
-        occurrences.some(
-          ({ event: completed }) =>
-            completed.callIdHash === callIdHash &&
-            completed.type === "tool_call_completed" &&
-            completed.toolCallIdHash === event.toolCallIdHash &&
-            ["committed", "replayed"].includes(completed.outcome),
-        ))
+        ((event.name === "respond_to_confirmation" &&
+          ["committed", "replayed"].includes(
+            completed.get(event.toolCallIdHash)?.outcome,
+          )) ||
+          (event.name === "present_confirmation" &&
+            completed.get(event.toolCallIdHash)?.outcome === "succeeded"))) ||
+      (event.type === "tool_call_completed" &&
+        event.name === "present_confirmation" &&
+        event.outcome === "succeeded")
     ) {
-      if ([...waits.values()].some((wait) => event.atMs < wait.deadlineMs))
+      if (
+        [...waits.values()].some(
+          (wait) => wait.connected || event.atMs < wait.deadlineMs,
+        )
+      )
         return true;
     }
   }
   return false;
+}
+
+// Compare only identities explicitly projected on accepted observations.
+// The agent's separate outbound leg is deliberately not a caller channel.
+function recordedCallIdentityMatches(occurrences, callIdHash, sessionIdHash) {
+  const events = occurrences
+    .map(({ event }) => event)
+    .filter((event) => event.callIdHash === callIdHash);
+  const callerChannels = events
+    .map((event) => event.callerChannelIdHash)
+    .filter((channel) => channel !== undefined);
+  return (
+    new Set(callerChannels).size <= 1 &&
+    events.every(
+      (event) =>
+        event.workerSessionIdHash === undefined ||
+        event.workerSessionIdHash === sessionIdHash,
+    )
+  );
 }
 
 function consistentCallerChannel(decisions) {
@@ -1239,6 +1278,44 @@ function committedReceiptMatches(
   );
 }
 
+// When a correction response is recorded with its request, the next round
+// cannot prepare before that response starts. Do not demand an unrecorded
+// response in partial D1 observations.
+function correctionResponsePrecedesNextPrepare(tools, decisions, readbacks) {
+  return decisions
+    .filter((decision) => decision.decision === "correct")
+    .every((decision) => {
+      const next = readbacks.find((p) => p.sourceIndex > decision.sourceIndex);
+      if (!next) return true;
+      const response = tools.find(
+        (tool) =>
+          tool.name === "respond_to_confirmation" &&
+          tool.requestIdHash !== undefined &&
+          tool.requestIdHash === decision.requestIdHash &&
+          tool.sourceIndex > decision.sourceIndex,
+      );
+      if (!response) return true;
+      const nextPrepares = tools.filter(
+        (prepare) =>
+          prepare.name === "prepare_booking" &&
+          prepare.startedSourceIndex > decision.sourceIndex &&
+          prepare.startedSourceIndex < next.sourceIndex &&
+          (prepare.proposalIdHash === undefined ||
+            prepare.proposalIdHash === next.proposalIdHash) &&
+          (prepare.proposalVersion === undefined ||
+            prepare.proposalVersion === next.proposalVersion),
+      );
+      return (
+        nextPrepares.length === 0 ||
+        nextPrepares.some(
+          (prepare) =>
+            response.startedSourceIndex < prepare.startedSourceIndex &&
+            response.startedAtMs <= prepare.startedAtMs,
+        )
+      );
+    });
+}
+
 function hasCausalBookingToolSequence(
   observedTools,
   occurrences,
@@ -1552,6 +1629,16 @@ export function verifyConfirmationStopPoint({
       !distinctRecordedUtterances(acceptedDecisions) ||
       !distinctDecisionRequests(acceptedDecisions) ||
       !consistentCallerChannel(acceptedDecisions) ||
+      !recordedCallIdentityMatches(
+        timeline.acceptedOccurrences ?? [],
+        callIdHash,
+        call?.sessionIdHash,
+      ) ||
+      !correctionResponsePrecedesNextPrepare(
+        observedTools,
+        acceptedDecisions,
+        acceptedReadbacks,
+      ) ||
       !executorReadbacksObserved(
         executionResult,
         caseId,
@@ -2346,6 +2433,16 @@ export function verifyProposalLifecycle(input = {}) {
     ) ||
     missingInitialOrRoundPreparation ||
     !readbackReferencesMatch(presentedVersions, input.caseId) ||
+    !recordedCallIdentityMatches(
+      timeline.acceptedOccurrences ?? [],
+      callIdHash,
+      call?.sessionIdHash,
+    ) ||
+    !correctionResponsePrecedesNextPrepare(
+      acceptedTools,
+      acceptedDecisions,
+      presentedVersions,
+    ) ||
     !recordedRequestOwnershipMatches(
       acceptedTools,
       acceptedDecisions,
@@ -2664,6 +2761,24 @@ export function verifyHandoffLifecycle({
       event.attemptIdHash === resolvedAttemptId,
   );
   const recordedCallerChannelIdHash = request?.callerChannelIdHash;
+  const ack = timeline.acceptedEvents?.find(
+    (event) =>
+      event.type === "handoff_media_ack" &&
+      event.callIdHash === callIdHash &&
+      event.attemptIdHash === resolvedAttemptId,
+  );
+  const byeAtOrBeforeAck = timeline.acceptedEvents?.some(
+    (event) =>
+      event.type === "sip_bye" &&
+      event.callIdHash === callIdHash &&
+      ack &&
+      event.atMs <= ack.atMs,
+  );
+  const wrongRecordedIdentity = !recordedCallIdentityMatches(
+    timeline.acceptedOccurrences ?? [],
+    callIdHash,
+    timeline.state.calls[callIdHash]?.sessionIdHash,
+  );
   const byeBeforeDeadline = timeline.acceptedEvents?.some(
     (event) =>
       event.type === "sip_bye" &&
@@ -2723,6 +2838,9 @@ export function verifyHandoffLifecycle({
   } else if (!attempt || attempt.callIdHash !== callIdHash) {
     reasons.push(VERIFICATION_REASONS.MISSING_HANDOFF_ATTEMPT);
   } else {
+    if (wrongRecordedIdentity) {
+      reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+    }
     if (wrongWithdrawalLease) {
       reasons.push(VERIFICATION_REASONS.HANDOFF_NOT_WITHDRAWN);
     }
@@ -2761,6 +2879,8 @@ export function verifyHandoffLifecycle({
         reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
       }
     } else if (expectedOutcome === HANDOFF_OUTCOMES.CONNECTED) {
+      if (byeAtOrBeforeAck)
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
       // Independent recordings may omit the reference, but an explicitly
       // named VA-H08 ACK must be the takeover step for this same attempt.
       if (

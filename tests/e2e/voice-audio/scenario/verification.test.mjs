@@ -4336,6 +4336,223 @@ function correctedC04(original, fresh = true) {
   return { ...original, events };
 }
 
+test("Codex 1b1ebea: H08 ACK must precede BYE and belong to recorded session", () => {
+  const take = (atMs) => [
+    {
+      type: "handoff_requested",
+      callIdHash: "A",
+      atMs,
+      deadlineMs: 200,
+      callerChannelIdHash: "caller",
+      ...baseLease,
+    },
+    {
+      type: "handoff_connected",
+      callIdHash: "A",
+      atMs: atMs + 1,
+      agentChannelIdHash: "agent",
+      ...baseLease,
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash: "A",
+      atMs: atMs + 2,
+      agentChannelIdHash: "agent",
+      ...baseLease,
+    },
+  ];
+  const opts = {
+    callIdHash: "A",
+    attemptIdHash: "attempt-1",
+    expectedOutcome: "connected",
+    strictNoRejections: true,
+  };
+  const check = (events, expected) => {
+    for (const input of [
+      { events },
+      { executionResult: runTimeline(events) },
+    ]) {
+      const direct = verifyHandoffLifecycle({ ...opts, ...input });
+      const aggregate = verifyScenarioRun({
+        caseId: "VA-H08",
+        callIdHash: "A",
+        ...input,
+        handoff: opts,
+        requireCleanTeardown: true,
+      });
+      assert.equal(direct.passed, expected, `${direct.reasons}`);
+      assert.equal(aggregate.passed, expected, `${aggregate.reasons}`);
+    }
+  };
+  const base = [
+    ...readyEvents("A"),
+    ...toolPair("A", "h1", "request_handoff", 6, 7),
+    ...toolPair("A", "h2", "get_handoff_status", 8, 9),
+    ...take(10),
+  ];
+  check(
+    [
+      ...base,
+      { type: "sip_bye", callIdHash: "A", atMs: 12 },
+      { type: "teardown_complete", callIdHash: "A", atMs: 20 },
+    ],
+    false,
+  );
+  check(
+    [
+      ...base,
+      { type: "sip_bye", callIdHash: "A", atMs: 13 },
+      { type: "teardown_complete", callIdHash: "A", atMs: 20 },
+    ],
+    true,
+  );
+  const wrongSession = structuredClone(base);
+  wrongSession.at(-1).workerSessionIdHash = "other";
+  check(
+    [
+      ...wrongSession,
+      { type: "sip_bye", callIdHash: "A", atMs: 13 },
+      { type: "teardown_complete", callIdHash: "A", atMs: 20 },
+    ],
+    false,
+  );
+  // Without a BYE, an observed ACK remains valid offline evidence.
+  assert.equal(verifyHandoffLifecycle({ ...opts, events: base }).passed, true);
+});
+
+test("Codex 1b1ebea: B01 handoff fencing, caller identity and correction response order", () => {
+  const take = (id, atMs, deadlineMs) => [
+    {
+      type: "handoff_requested",
+      callIdHash: id,
+      atMs,
+      deadlineMs,
+      callerChannelIdHash: "caller",
+      ...baseLease,
+    },
+    {
+      type: "handoff_connected",
+      callIdHash: id,
+      atMs: atMs + 1,
+      agentChannelIdHash: "agent",
+      ...baseLease,
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash: id,
+      atMs: atMs + 2,
+      agentChannelIdHash: "agent",
+      ...baseLease,
+    },
+  ];
+  const check = (pair, mode, expected, handoff) => {
+    const c = pair[mode];
+    c.caseId = "VA-B01";
+    for (const result of [
+      verifyC04StopPoints({
+        confirmCall: pair.confirm,
+        rejectCall: pair.reject,
+      }),
+      verifyConfirmationStopPoint({ ...c, mode }),
+      verifyScenarioRun({
+        ...c,
+        confirmation: { ...c, mode },
+        requireCleanTeardown: true,
+        ...(handoff && { handoff }),
+      }),
+    ])
+      assert.equal(result.passed, expected, `${mode}: ${result.reasons}`);
+  };
+  for (const mode of ["confirm", "reject"]) {
+    const id = c04Pair()[mode].callIdHash;
+    if (mode === "confirm")
+      for (const deadline of [79, 80, 105]) {
+        const p = c04Pair();
+        p[mode].events.splice(14, 0, ...take(id, 70, deadline));
+        assert.equal(runTimeline(p[mode].events).rejections.length, 0);
+        check(p, mode, false, {
+          expectedOutcome: "connected",
+          attemptIdHash: "attempt-1",
+          strictNoRejections: true,
+        });
+      }
+    const p = c04Pair();
+    p[mode].events.splice(14, 0, {
+      type: "handoff_withdrawn",
+      callIdHash: id,
+      atMs: 70,
+      ...baseLease,
+    });
+    p[mode].events.splice(11, 0, {
+      type: "handoff_requested",
+      callIdHash: id,
+      atMs: 48,
+      deadlineMs: 105,
+      ...baseLease,
+    });
+    check(p, mode, false, {
+      expectedOutcome: "withdrawn",
+      attemptIdHash: "attempt-1",
+      strictNoRejections: true,
+    });
+    const before = c04Pair();
+    before[mode].events.splice(
+      11,
+      0,
+      {
+        type: "handoff_requested",
+        callIdHash: id,
+        atMs: 47,
+        deadlineMs: 105,
+        ...baseLease,
+      },
+      { type: "handoff_withdrawn", callIdHash: id, atMs: 48, ...baseLease },
+    );
+    check(before, mode, true);
+    const wrongLeg = c04Pair();
+    wrongLeg[mode].events[14].callerChannelIdHash = "agent";
+    wrongLeg[mode].events.splice(-2, 0, ...take(id, 96, 105));
+    check(wrongLeg, mode, false, {
+      expectedOutcome: "connected",
+      attemptIdHash: "attempt-1",
+      strictNoRejections: true,
+    });
+    const corrected = c04Pair();
+    corrected[mode] = correctedC04(corrected[mode]);
+    const e = corrected[mode].events;
+    e[14].requestIdHash = "correction";
+    e[15].atMs = e[16].atMs = 58;
+    e[17].atMs = e[18].atMs = 59;
+    e.splice(
+      19,
+      0,
+      ...toolPair(id, "corr", "respond_to_confirmation", 60, 60, "succeeded", {
+        requestIdHash: "correction",
+        proposalVersion: 1,
+        apiOutcome: "ok",
+        confirmationDecision: "correct",
+      }),
+    );
+    check(corrected, mode, false);
+    const early = c04Pair();
+    early[mode] = correctedC04(early[mode]);
+    early[mode].events[14].requestIdHash = "correction";
+    early[mode].events[15].atMs = early[mode].events[16].atMs = 58;
+    early[mode].events[17].atMs = early[mode].events[18].atMs = 59;
+    early[mode].events.splice(
+      15,
+      0,
+      ...toolPair(id, "corr", "respond_to_confirmation", 58, 58, "succeeded", {
+        requestIdHash: "correction",
+        proposalVersion: 1,
+        apiOutcome: "ok",
+        confirmationDecision: "correct",
+      }),
+    );
+    check(early, mode, true);
+  }
+});
+
 test("Codex 3e9bdca: B01 cannot commit in handoff wait or reuse correction request", () => {
   const check = (p, mode, expected) => {
     const c = p[mode];
@@ -5332,13 +5549,14 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
     { type: "sip_bye", callIdHash, atMs: 42 },
     { type: "teardown_complete", callIdHash, atMs: 43 },
   ];
-  const check = (events) => {
+  const check = (events, handoff) => {
     const lifecycle = verifyProposalLifecycle({ ...opts, events });
     const aggregate = verifyScenarioRun({
       caseId: "VA-C03",
       callIdHash,
       events,
       proposal: opts,
+      ...(handoff && { handoff }),
       requireCleanTeardown: true,
     });
     assert.equal(aggregate.passed, lifecycle.passed);
@@ -5346,6 +5564,66 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex 1b1ebea: a connected handoff fences later AI booking even after
+  // its original wait deadline; withdrawing later cannot authorize a present.
+  const take = (atMs, deadlineMs) => [
+    {
+      type: "handoff_requested",
+      callIdHash,
+      atMs,
+      deadlineMs,
+      callerChannelIdHash: "caller",
+      ...baseLease,
+    },
+    {
+      type: "handoff_connected",
+      callIdHash,
+      atMs: atMs + 1,
+      agentChannelIdHash: "agent",
+      ...baseLease,
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash,
+      atMs: atMs + 2,
+      agentChannelIdHash: "agent",
+      ...baseLease,
+    },
+  ];
+  for (const deadline of [39, 40, 42]) {
+    const e = original.toSpliced(20, 0, ...take(35, deadline));
+    assert.equal(runTimeline(e).rejections.length, 0);
+    assert.equal(
+      check(e, {
+        expectedOutcome: "connected",
+        attemptIdHash: "attempt-1",
+        strictNoRejections: true,
+      }),
+      false,
+    );
+  }
+  const waitingPresent = original
+    .toSpliced(20, 0, {
+      type: "handoff_withdrawn",
+      callIdHash,
+      atMs: 35,
+      ...baseLease,
+    })
+    .toSpliced(17, 0, {
+      type: "handoff_requested",
+      callIdHash,
+      atMs: 24,
+      deadlineMs: 42,
+      ...baseLease,
+    });
+  assert.equal(
+    check(waitingPresent, {
+      expectedOutcome: "withdrawn",
+      attemptIdHash: "attempt-1",
+      strictNoRejections: true,
+    }),
+    false,
+  );
   // Codex 3e9bdca: correction cannot borrow v2 tools for v1, reuse a
   // decision request, or commit while a handoff wait is active.
   for (const [label, mutate] of [
