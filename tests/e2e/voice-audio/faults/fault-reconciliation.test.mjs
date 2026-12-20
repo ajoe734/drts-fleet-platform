@@ -1921,6 +1921,117 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
     }
   }
 
+  // The same early arrival spans three faults, optional/correct/wrong pin,
+  // voiced/silent tail and cutoffs on either side of the nominal 140 ms.
+  // Loss and reorder can use voiced 1007 at 140; jitter must first observe a
+  // new voiced frame after that packet's last transit-time change.
+  for (const kind of ["rtp_jitter", "rtp_loss", "rtp_reorder"]) {
+    for (const seq of [undefined, 1002, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 40, seq, 40);
+      for (const arrival of [136, 137, 138, 139]) {
+        for (const voiced of [true, false]) {
+          const packets = h0
+            .baseCaller()
+            .map((p, i) => ({
+              ...p,
+              arrivalMs:
+                i === 7
+                  ? arrival
+                  : i === 3 && kind === "rtp_jitter"
+                    ? 68
+                    : i === 2 && kind === "rtp_reorder"
+                      ? 70
+                      : p.arrivalMs,
+              payload:
+                (i >= 4 && i <= 6) || (i === 7 && !voiced)
+                  ? new Uint8Array(160).fill(0xff)
+                  : p.payload,
+            }))
+            .filter((_, i) => i !== 2 || kind !== "rtp_loss");
+          for (const recoveryAtMs of [arrival - 1, arrival, 140]) {
+            const expectedOk =
+              seq !== 1001 &&
+              kind !== "rtp_jitter" &&
+              voiced &&
+              recoveryAtMs === 140;
+            const expectedStage = seq === 1001 ? "fault" : "recovery";
+            await verifyBothPaths(
+              `round11:${kind}:${seq}:${arrival}:${voiced}:${recoveryAtMs}`,
+              {
+                kind,
+                sent: 40,
+                seq,
+                now: 150,
+                faultAtMs: 60,
+                recoveryAtMs,
+                callerPkts: packets,
+                calleePkts: h0.baseCallee(),
+                expectedOk,
+                expectedStage,
+                expectedReason:
+                  expectedStage === "fault"
+                    ? "invalid_fault"
+                    : "missing_recovery_proof",
+                expectedMediaReason:
+                  expectedStage === "fault"
+                    ? "unverified_rtp_fault"
+                    : kind === "rtp_jitter" && recoveryAtMs === 140
+                      ? "missing_recovery_audio"
+                      : "silent_recovery_audio",
+                verifyMedia: true,
+                eventAtMs: 40,
+              },
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // A nominal/on-time silent last frame does not alter the baseline:
+  // preceding genuine voiced audio may prove recovery; all-silent may not.
+  for (const seq of [undefined, 1002, 1001]) {
+    const h0 = buildRestartRtpHarness("rtp_jitter", 40, seq, 40);
+    for (const priorVoiced of [true, false]) {
+      const packets = h0.baseCaller().map((p, i) => ({
+        ...p,
+        arrivalMs: i === 3 ? 68 : p.arrivalMs,
+        payload:
+          i === 7 || (i >= 4 && (i !== 6 || !priorVoiced))
+            ? new Uint8Array(160).fill(0xff)
+            : p.payload,
+      }));
+      for (const recoveryAtMs of [135, 136, 137, 138, 139, 140]) {
+        const expectedStage = seq === 1001 ? "fault" : "recovery";
+        await verifyBothPaths(
+          `round11:on-time-silent:${seq}:${priorVoiced}:${recoveryAtMs}`,
+          {
+            kind: "rtp_jitter",
+            sent: 40,
+            seq,
+            now: 150,
+            faultAtMs: 60,
+            recoveryAtMs,
+            callerPkts: packets,
+            calleePkts: h0.baseCallee(),
+            expectedOk: seq !== 1001 && priorVoiced,
+            expectedStage,
+            expectedReason:
+              expectedStage === "fault"
+                ? "invalid_fault"
+                : "missing_recovery_proof",
+            expectedMediaReason:
+              expectedStage === "fault"
+                ? "unverified_rtp_fault"
+                : "silent_recovery_audio",
+            verifyMedia: true,
+            eventAtMs: 40,
+          },
+        );
+      }
+    }
+  }
+
   // Codex 1c57d067: a single pre-event offset cannot roll the last jitter
   // step back. Both paths, and an independent direct-media check, must require
   // voiced media after that step, never count its own voiced first packet.
