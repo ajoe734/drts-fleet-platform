@@ -760,6 +760,53 @@ test("retains a first timeout and a later media-only run for the same candidate/
   assert.equal(result.scopeReports[0].counts.not_run, 3);
 });
 
+test("the formal report preserves source semantic reviews independently of artifact verification", async () => {
+  const run = {
+    caseId: "VA-L03",
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    runKey: "reviewed-live",
+  };
+  const record = livePassRecord(run);
+  const input = attempt({
+    ...run,
+    evidenceClass: LIVE,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record,
+  });
+  const wav = record.execution.observed.media.assistant.wav.sha256;
+  for (const verified of [false, true]) {
+    if (verified) {
+      input.artifactVerification = await genuineArtifactVerificationFor(input);
+    }
+    const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+    assert.deepEqual(report.rejected, []);
+    const result = report.cases.find((item) => item.caseId === run.caseId);
+    const [entry] = result.attempts;
+    assert.deepEqual(entry.semanticReview, {
+      minIndependentRaters: 1,
+      raterCount: 1,
+      observedAssistantWavSha256: wav,
+      reviews: [
+        {
+          raterIdHash: hash("reviewed-live-rater"),
+          method: "independent_human",
+          verdict: "pass",
+          assistantWavSha256: wav,
+          matchesObservedAudio: true,
+        },
+      ],
+    });
+    assert.equal(entry.artifactsVerified, verified);
+    assert.equal(entry.formalStatus, "passed");
+    const [scope] = result.byScope;
+    assert.deepEqual(scope.attempts, result.attempts);
+    assert.equal(scope.gaps.includes("missing_verified_artifacts"), !verified);
+    assert.equal(scope.fullyAccepted, false);
+    assert.doesNotMatch(JSON.stringify(report), /voice-evidence:\/\/|assessment/);
+  }
+});
+
 test("the formal report binds retries and failure stages to their own run, candidate and pinned scope", () => {
   function retry(minute, candidateSha, scopeSeed, stage, missingKey) {
     const runKey = `retry-${minute}`;

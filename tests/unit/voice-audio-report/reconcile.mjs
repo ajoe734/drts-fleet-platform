@@ -10,6 +10,7 @@ import { verifyBundleArtifacts } from "../../e2e/voice-audio/evidence/store.mjs"
 import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 import { projectAttemptCorrelation } from "./attempt-correlation.mjs";
 import { buildRetestIndex, remediationFulfilled } from "./retest-history.mjs";
+import { projectSemanticReview } from "./semantic-review.mjs";
 
 // Harness-facing outcomes are strictly derived from the canonical `status`
 // (pass/fail/blocked/not_run) plus, for `fail`, the canonical
@@ -521,6 +522,7 @@ function recordAttempt(attempt, path, state, diagnostic) {
         blockerReason: record.blocker?.reason ?? null,
         blockerStage: record.blocker?.stage ?? null,
         evidenceLabel: record.evidenceLabel ?? null,
+        semanticReview: projectSemanticReview(record, planCase.minIndependentRaters),
         artifactsVerified,
         hasValidRemediation,
         remediation: remediationClaim,
@@ -724,7 +726,10 @@ function scopeReports(cases) {
  * by their exact scope. Each entry in attempts and byScope[].attempts carries
  * its validated runIdHash. Its correlation is null without execution, or
  * contains attemptIdHash and only the call, channel and worker session hashes
- * supplied for that execution. Rejections before scope binding have null
+ * supplied for that execution. semanticReview retains the plan minimum and
+ * source verdicts, even on failures. No reviews means zero raters and an
+ * empty list. Only artifactsVerified reports byte verification.
+ * Rejections before scope binding have null
  * candidateSha and profile.
  *
  * The function performs no I/O beyond reading the
