@@ -273,7 +273,8 @@ function fixture(
     report,
     executor,
     env,
-    ...batches[0]!,
+    // Exercise lookup by identity when a report has more than one profile.
+    ...batches.at(-1)!,
     at,
     sources,
   };
@@ -380,10 +381,12 @@ function scenario(
     outcome: expected,
   };
   const events = { sent, received, operation };
-  const signed = (stage: Stage) => ({
+  const signedJson = (stage: Stage, raw: string) => ({
     stage,
-    ...envelope(events[stage], keys[stage].privateKey),
+    ...signJson(raw, keys[stage].privateKey),
   });
+  const signed = (stage: Stage) =>
+    signedJson(stage, JSON.stringify(events[stage]));
   function check(
     items: ReturnType<typeof signed>[] | string = stages.map(signed),
     extra: string[] = [],
@@ -412,7 +415,7 @@ function scenario(
     );
     return result;
   }
-  return { ...f, keys, events, signed, check };
+  return { ...f, keys, events, signed, signedJson, check };
 }
 
 describe("independently signed, de-identified operation projections", () => {
@@ -463,14 +466,14 @@ describe("independently signed, de-identified operation projections", () => {
 
   it("checks the selected Asterisk call in a mixed gateway and direct SIP report", () => {
     const f = scenario("booked", "booked", {
-      profiles: ["twm_llm_twm", direct],
+      profiles: [direct, "twm_llm_twm"],
     });
     expect(f.check(undefined, [], 0).operation).toBe("matched");
   });
 
   it("rejects a direct SIP receipt even alongside a verified gateway", () => {
     const f = scenario("booked", "booked", {
-      profiles: [direct, "twm_llm_twm"],
+      profiles: ["twm_llm_twm", direct],
     });
     expect(f.check()).toMatchObject({
       sent: "observed",
@@ -604,17 +607,14 @@ describe("independently signed, de-identified operation projections", () => {
     ["call_id", "{", '{"call_id":"call-1",'],
     ["escaped call_id", "{", '{"call\\u005fid":"call-1",'],
     ["nested run_id", '"run":{', '"run":{"run_id":"999",'],
-    ["hidden field", "{", '{"sessionId":"synthetic-phone\\\":{}",'],
+    ["hidden field", "{", '{"sessionId":"synthetic-phone\\":{}",'],
   ])(
     "rejects duplicate signed fields (%s) after signature verification",
     (_, match, replacement) => {
       const f = scenario();
       const raw = JSON.stringify(f.events.received).replace(match, replacement);
       expect(JSON.parse(raw)).toEqual(f.events.received);
-      const receipt = {
-        stage: "received",
-        ...signJson(raw, f.keys.received.privateKey),
-      };
+      const receipt = f.signedJson("received", raw);
       expect(
         f.check([f.signed("sent"), receipt, f.signed("operation")]),
       ).toMatchObject({
@@ -631,10 +631,7 @@ describe("independently signed, de-identified operation projections", () => {
       '"call_id"',
       '"call\\u005fid"',
     );
-    const receipt = {
-      stage: "received",
-      ...signJson(raw, f.keys.received.privateKey),
-    };
+    const receipt = f.signedJson("received", raw);
     expect(
       f.check([f.signed("sent"), receipt, f.signed("operation")], [], 0)
         .operation,
