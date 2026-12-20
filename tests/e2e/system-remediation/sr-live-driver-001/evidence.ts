@@ -25229,18 +25229,34 @@ export function evaluateLiveDriverEvidence(
 
       const authBind = authBindingsByPlatform.get(plat);
       const cleanupBind = cleanupBindingsByPlatform.get(plat);
-      if (authBind?.issuedAtUs != null) {
-        for (const ref of referencedFilesToCheck) {
-          if (ref.platform !== plat || !ref.opsDetail) continue;
-          const shown = parseUtcTimestampUs(
-            ref.opsDetail.instruction.observedAt,
-          );
-          if (shown !== null && shown < authBind.issuedAtUs) {
+      for (const ref of referencedFilesToCheck) {
+        if (ref.platform !== plat || !ref.opsDetail) continue;
+        const { instruction, screen } = ref.opsDetail;
+        const shown = parseUtcTimestampUs(instruction.observedAt);
+        if (shown === null) continue;
+        if (authBind?.issuedAtUs != null && shown < authBind.issuedAtUs) {
             pushError(
               "INVALID_OPS_TIMELINE",
               "background_offline_sos_evidence",
               ref.fieldPath,
               "Operations instruction was displayed before the driver session was issued.",
+            );
+        }
+        if (instruction.value.kind === "proof_required") {
+          // Only proof_pending can yield this instruction. A task already
+          // completed when shown, or before submission, cannot support it.
+          const submitted = parseUtcTimestampUs(screen.submittedAt);
+          const tooEarly = (at: bigint) =>
+            at <= shown || (submitted !== null && at < submitted);
+          if (
+            (minExplicitCompletedAtUs !== null && tooEarly(minExplicitCompletedAtUs)) ||
+            completedObsList.some((obs) => tooEarly(obs.observedAtUs ?? obs.endUs))
+          ) {
+            pushError(
+              "INVALID_TASK_STATUS_TRANSITION",
+              "background_offline_sos_evidence",
+              ref.fieldPath,
+              "Proof was requested or submitted after the task was already completed.",
             );
           }
         }
