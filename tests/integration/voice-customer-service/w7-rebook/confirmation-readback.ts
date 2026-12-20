@@ -1,0 +1,212 @@
+import {
+  deepStrictEqual,
+  notStrictEqual,
+  ok,
+  strictEqual,
+} from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  nativeConfirmationUtteranceSchema,
+  type NativeConfirmationUtterance,
+} from "@drts/contracts";
+import type { VoiceProposalRecord } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import type { RebookFollowupKeys } from "./followup-readback";
+import {
+  assertRebookOperationProjections,
+  type RebookProjectionObservation,
+} from "./operation-projection";
+
+type Keys = RebookFollowupKeys & { leaseEpoch: number };
+type Role = "cancellation" | "replacement";
+type Presentation = {
+  confirmationId: string;
+  readbackPlaybackId: string;
+  proposal: Pick<
+    VoiceProposalRecord,
+    | "voiceSessionId"
+    | "intentId"
+    | "taskRef"
+    | "operationRef"
+    | "proposalId"
+    | "proposalRef"
+    | "proposalVersion"
+    | "effect"
+    | "confirmationPurpose"
+    | "payloadHash"
+    | "readbackVersion"
+    | "authoritativeReadback"
+    | "expiresAt"
+    | "status"
+  >;
+};
+
+/** Capture each presentProposalConfirmation result and its own worker answer
+ * after markProposalReadbackCompleted, BEFORE respond_to_confirmation. Never
+ * derive either identity or playback boundary from the resulting DB rows. */
+export function captureRebookConfirmation(
+  keys: Keys,
+  role: Role,
+  { proposal: p, confirmationId, readbackPlaybackId }: Presentation,
+  utterance: NativeConfirmationUtterance,
+) {
+  const cancel = role === "cancellation";
+  const effect = cancel ? "cancel_booking" : "create_booking";
+  const ref = `${cancel ? "cancel" : "new"}_${keys.attemptRef}`;
+  strictEqual(p.status, "awaiting_confirmation", "proposal already answered");
+  strictEqual(p.voiceSessionId, keys.session.sid, "presentation session");
+  strictEqual(p.taskRef, keys.taskRef, "presentation task");
+  strictEqual(p.intentId, keys[role].intentId, "presentation intent");
+  strictEqual(
+    p.operationRef,
+    keys[role].operationRef,
+    "presentation operation",
+  );
+  strictEqual(p.operationRef, `op_${ref}`, "operation attempt");
+  strictEqual(p.proposalRef, `prop_${ref}`, "proposal attempt");
+  strictEqual(p.effect, effect, "proposal effect");
+  strictEqual(p.confirmationPurpose, effect, "confirmation purpose");
+  strictEqual(p.proposalVersion, 1, "proposal version");
+  ok(
+    [
+      p.proposalId,
+      confirmationId,
+      readbackPlaybackId,
+      p.payloadHash,
+      p.authoritativeReadback,
+      p.readbackVersion,
+    ].every((value) => value?.trim()),
+    "incomplete presentation",
+  );
+  const expires_ms = Date.parse(p.expiresAt);
+  ok(Number.isFinite(expires_ms), "missing proposal expiry");
+  const answer = nativeConfirmationUtteranceSchema.parse(utterance);
+  strictEqual(answer.callerLegId, keys.session.sid, "answer session");
+  strictEqual(answer.confirmationId, confirmationId, "answer confirmation");
+  ok(
+    answer.echoFiltered && answer.playbackGeneration > 0,
+    "invalid playback answer",
+  );
+
+  // V0147 and #3887 matchesPlayback. Keep the spoken text out of diagnostics.
+  const binding = {
+    voice_session_id: p.voiceSessionId,
+    intent_id: p.intentId,
+    proposal_id: p.proposalId,
+    confirmation_purpose: effect,
+    expires_ms,
+  };
+  const readback = {
+    proposal_ref: p.proposalRef,
+    proposal_version: p.proposalVersion,
+    effect,
+    readback_version: p.readbackVersion,
+    readback_hash: createHash("sha256")
+      .update(p.authoritativeReadback)
+      .digest("hex"),
+  };
+  return Object.freeze({
+    proposal: Object.freeze({
+      ...binding,
+      ...readback,
+      task_ref: p.taskRef,
+      operation_ref: p.operationRef,
+      payload_hash: p.payloadHash,
+    }),
+    ticket: Object.freeze({
+      ...binding,
+      ...readback,
+      confirmation_id: confirmationId,
+      action: effect,
+      confirmation_method: "speech_llm",
+      lease_epoch: keys.leaseEpoch,
+      snapshot_hash: p.payloadHash,
+      readback_playback_id: readbackPlaybackId,
+      armed_after_playback_seq: String(answer.startedAfterPlaybackSeq),
+      playback_generation: answer.playbackGeneration,
+    }),
+    answer: Object.freeze(answer),
+  });
+}
+
+type Captured = ReturnType<typeof captureRebookConfirmation>;
+type Pair = Record<Role, Captured>;
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+export type RebookConfirmationRows = {
+  sessions: {
+    voice_session_id: string;
+    call_id: string;
+    lease_epoch: number;
+    active_confirmation_id: string | null;
+    confirmation_state: string;
+  }[];
+  proposals: (Mutable<Captured["proposal"]> & { status: string })[];
+  confirmations: (Mutable<Captured["ticket"]> & {
+    state: string;
+    decision: string | null;
+    confirmed_at: string | null;
+    source_utterance_refs: string[];
+    answer: NativeConfirmationUtterance | null;
+  })[];
+};
+
+// One independent statement on h.read(). Follow both ends of each binding
+// even across sessions. Never hide extra rows with a join, state filter or
+// LIMIT. The original create has its own unrelated consumed confirmation.
+const confirmationSql = `
+  WITH sessions AS (
+    SELECT voice_session_id, call_id, lease_epoch, active_confirmation_id, confirmation_state
+    FROM voice.session
+    WHERE voice_session_id = $1 OR active_confirmation_id = ANY($2::uuid[])
+  ), proposals AS (
+    SELECT voice_session_id, intent_id, task_ref, operation_ref,
+           proposal_id, proposal_ref, proposal_version, effect, confirmation_purpose,
+           payload_hash, readback_version, status,
+           encode(sha256(convert_to(authoritative_readback, 'UTF8')), 'hex') AS readback_hash,
+           extract(epoch FROM expires_at) * 1000 AS expires_ms
+    FROM voice.proposal
+    WHERE proposal_id = ANY($3::uuid[]) OR intent_id = ANY($4::uuid[])
+       OR proposal_ref = ANY($5::varchar[])
+       OR (voice_session_id = $1 AND operation_ref = ANY($6::varchar[]))
+  ), confirmations AS (
+    SELECT voice_session_id, intent_id, proposal_id, confirmation_id,
+           action, confirmation_purpose, confirmation_method, lease_epoch, snapshot_hash,
+           readback_playback_id, armed_after_playback_seq::text AS armed_after_playback_seq,
+           playback_generation, state, decision, confirmed_at, source_utterance_refs,
+           extract(epoch FROM expires_at) * 1000 AS expires_ms,
+           evidence->'proposalRef' AS proposal_ref, evidence->'proposalVersion' AS proposal_version,
+           evidence->'effect' AS effect, evidence->'readbackVersion' AS readback_version,
+           encode(sha256(convert_to(evidence->>'authoritativeReadback', 'UTF8')), 'hex') AS readback_hash,
+           evidence->'confirmationUtterance' AS answer
+    FROM voice.confirmation
+    WHERE confirmation_id = ANY($2::uuid[]) OR proposal_id = ANY($3::uuid[])
+       OR intent_id = ANY($4::uuid[]) OR evidence->>'proposalRef' = ANY($5::varchar[])
+       OR readback_playback_id = ANY($7::uuid[])
+       OR (voice_session_id = $1 AND state IN ('readback_playing', 'awaiting_answer', 'accepted'))
+  )
+  SELECT (SELECT COALESCE(jsonb_agg(s), '[]') FROM sessions s) AS sessions,
+         (SELECT COALESCE(jsonb_agg(p), '[]') FROM proposals p) AS proposals,
+         (SELECT COALESCE(jsonb_agg(c), '[]') FROM confirmations c) AS confirmations`;
+
+export async function readRebookConfirmations(
+  db: {
+    query(
+      sql: string,
+      values: unknown[],
+    ): Promise<{ rows: RebookConfirmationRows[] }>;
+  },
+  pair: Pair,
+) {
+  const steps = [pair.cancellation, pair.replacement];
+  const { rows } = await db.query(confirmationSql, [
+    pair.cancellation.proposal.voice_session_id,
+    steps.map(({ ticket }) => ticket.confirmation_id),
+    steps.map(({ proposal }) => proposal.proposal_id),
+    steps.map(({ proposal }) => proposal.intent_id),
+    steps.map(({ proposal }) => proposal.proposal_ref),
+    steps.map(({ proposal }) => proposal.operation_ref),
+    steps.map(({ ticket }) => ticket.readback_playback_id),
+  ]);
+  strictEqual(rows.length, 1, "expected one confirmation snapshot");
+  return rows[0]!;
+}
