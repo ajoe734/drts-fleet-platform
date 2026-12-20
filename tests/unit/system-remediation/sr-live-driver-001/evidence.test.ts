@@ -6124,13 +6124,37 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
     };
 
     describe("SR-LIVE-DRIVER-001-DEV-2 operations evidence through the live loader", () => {
+      const completedTask = {
+        taskId: "TASK-AND-001",
+        orderId: "TEST-ORDER-AND-001",
+        proof: { photos: ["TEST-PHOTO-AND-01"] },
+        status: "completed",
+      };
+      function captureProof({ scenarios }: DriverLiveEvidenceBundleInput) {
+        delete scenarios[2]!.ops_detail;
+        const row = scenarios[6]!;
+        row.ops_detail = makeOpsDetail(row, loginPayload.driverId);
+        return row;
+      }
+
+      function expectRejected(
+        result: ReturnType<typeof runRound9Case>,
+        code: string,
+      ) {
+        expect(result.passed).toBe(false);
+        expect(result.liveAcceptanceEligible).toBe(false);
+        expect(result.gates.background_offline_sos_evidence).toBe("fail");
+        expect(result.canAutoRecordAcceptance).toBe(false);
+        const codes = result.errors.map((e) => e.code);
+        expect(codes).toContain(code);
+        expect(codes).not.toContain("REFERENCED_EVIDENCE_HASH_MISMATCH");
+      }
+
       it("joins owned trip completion and platform offline without adding a lifecycle or recording acceptance", () => {
         const result = runRound9Case(
           (bundle) => {
             expect(bundle.scenarios).toHaveLength(22);
-            delete bundle.scenarios[2]!.ops_detail;
-            const proof = bundle.scenarios[6]!;
-            proof.ops_detail = makeOpsDetail(proof, loginPayload.driverId);
+            captureProof(bundle);
           },
           (idx, payload) => {
             if (idx !== 6) return false;
@@ -6147,6 +6171,189 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           ORIGINAL_REQUIRED_ACCEPTANCE_KEYS,
         );
         expect(result.canAutoRecordAcceptance).toBe(false);
+      });
+
+      describe("retained operations responses", () => {
+        it.each([
+          ["observed_server_or_recipient", { status: "accepted" }],
+          ["observed_server_or_recipient", { auditId: "AUD-OTHER-001" }],
+          ["observed_server_or_recipient", { resourceId: "TASK-AND-999" }],
+          ["observed_client", { requestId: "REQ-OTHER-001" }],
+        ] as const)("rejects conflicting receipt in %s %j", (field, change) => {
+          const result = runRound9Case((bundle) => {
+            const row = captureProof(bundle);
+            const receipt = makeOpsReadback(row).actionReceipt;
+            const data = {
+              ...completedTask,
+              actionReceipt: { ...receipt, ...change },
+            };
+            row[field] = JSON.stringify(
+              field === "observed_client"
+                ? {
+                    data,
+                    meta: {
+                      requestId: receipt.requestId,
+                      timestamp: row.UTC_end,
+                    },
+                  }
+                : toSnakeCaseApiEnvelope(data, receipt.requestId, row.UTC_end),
+            );
+          });
+          expectRejected(result, "OPS_RECEIPT_MISMATCH");
+        });
+
+        it("rejects conflicting receipt at the attachment root", () => {
+          const result = runRound9Case(captureProof, (idx, payload) => {
+            if (idx !== 6) return false;
+            const server = payload.server_readback as Record<string, unknown>;
+            const { actionReceipt } = server.ops_action as OpsReadback;
+            payload.actionReceipt = { ...actionReceipt, status: "failed" };
+            return true;
+          });
+          expectRejected(result, "OPS_RECEIPT_MISMATCH");
+        });
+
+        it.each([2, 6])(
+          "rejects the wrong mutation request at index %i",
+          (index) => {
+            const result = runRound9Case(
+              captureProofAndOffline,
+              (idx, payload) => {
+                if (idx !== index) return false;
+                const server = payload.server_readback as Record<
+                  string,
+                  unknown
+                >;
+                const { actionReceipt } = server.ops_action as OpsReadback;
+                Object.assign(
+                  server,
+                  toSnakeCaseApiEnvelope(
+                    {
+                      ...(idx === 6 ? completedTask : loginPayload),
+                      actionReceipt,
+                    },
+                    "REQ-OTHER-001",
+                    String(server.observed_at_utc),
+                  ),
+                );
+                return true;
+              },
+            );
+            expectRejected(result, "OPS_RECEIPT_MISMATCH");
+          },
+        );
+
+        function captureProofAndOffline(bundle: DriverLiveEvidenceBundleInput) {
+          const row = bundle.scenarios[6]!;
+          row.ops_detail = makeOpsDetail(row, loginPayload.driverId);
+        }
+
+        it.each([
+          [6, { orderDomain: "forwarded", sourcePlatform: "uber" }],
+          [6, { sourcePlatform: "uber" }],
+          [2, { platformCode: "grab" }],
+        ] as const)(
+          "rejects resource conflict at index %i %j",
+          (index, resource) => {
+            const result = runRound9Case(
+              captureProofAndOffline,
+              (idx, payload) => {
+                if (idx !== index) return false;
+                const server = payload.server_readback as Record<
+                  string,
+                  unknown
+                >;
+                const { actionReceipt } = server.ops_action as OpsReadback;
+                Object.assign(
+                  server,
+                  toSnakeCaseApiEnvelope(
+                    {
+                      ...(idx === 6 ? completedTask : loginPayload),
+                      ...resource,
+                      actionReceipt,
+                    },
+                    actionReceipt.requestId,
+                    String(server.observed_at_utc),
+                  ),
+                );
+                return true;
+              },
+            );
+            expectRejected(result, "OPS_RESOURCE_MISMATCH");
+          },
+        );
+
+        it("rejects forwarded ownership observed earlier for the same task", () => {
+          const result = runRound9Case((bundle) => {
+            captureProof(bundle);
+            bundle.scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+              taskId: completedTask.taskId,
+              orderId: completedTask.orderId,
+              status: "accepted",
+              orderDomain: "forwarded",
+              sourcePlatform: "uber",
+            });
+          });
+          expectRejected(result, "OPS_RESOURCE_MISMATCH");
+        });
+
+        it.each(["05", "27", "27.999999"])(
+          "rejects completion before proof submission at second %s",
+          (second) => {
+            const result = runRound9Case((bundle) => {
+              const row = captureProof(bundle);
+              row.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  completedTask,
+                  "REQ-PROOF-01",
+                  `2026-12-13T10:13:${second}Z`,
+                ),
+              );
+            });
+            expectRejected(result, "INVALID_TASK_STATUS_TRANSITION");
+          },
+        );
+
+        it("allows owned and uber writes alongside a later independent proof query", () => {
+          const result = runRound9Case(
+            (bundle) => {
+              captureProofAndOffline(bundle);
+              bundle.scenarios[6]!.observed_server_or_recipient =
+                JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    completedTask,
+                    "REQ-PROOF-01",
+                    "2026-12-13T10:13:40Z",
+                  ),
+                );
+            },
+            (idx, payload) => {
+              if (idx !== 2 && idx !== 6) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              const { actionReceipt } = server.ops_action as OpsReadback;
+              const data =
+                idx === 6
+                  ? {
+                      ...completedTask,
+                      orderDomain: "owned",
+                      sourcePlatform: "drts",
+                    }
+                  : { ...loginPayload, platformCode: "uber" };
+              Object.assign(
+                server,
+                toSnakeCaseApiEnvelope(
+                  { ...data, actionReceipt },
+                  actionReceipt.requestId,
+                  String(server.observed_at_utc),
+                ),
+              );
+              return true;
+            },
+          );
+          expect(result.errors).toEqual([]);
+          expect(result.passed).toBe(true);
+          expect(result.canAutoRecordAcceptance).toBe(false);
+        });
       });
 
       const cases: Array<
