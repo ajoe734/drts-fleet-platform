@@ -18,6 +18,16 @@ type FollowupContext = Pick<
   | "executionRef"
 >;
 
+function requireIndependentTransaction(repo: VoiceBookingRepository) {
+  // Check the exact DatabaseService used by repo.withTransaction. An ambient
+  // checkout turns COMMIT into RELEASE SAVEPOINT, even without an executor.
+  // The repository currently keeps that dependency private.
+  const db = repo["databaseService"];
+  if (!db || db.getActiveTransactionClient()) {
+    throw new Error("Rebook follow-up requires an independent transaction");
+  }
+}
+
 function runFollowupTransaction(
   repo: VoiceBookingRepository,
   context: FollowupContext,
@@ -69,6 +79,8 @@ export async function syncRebookFollowupAfterCreation(
   context: FollowupContext,
   verified: VerifiedRebookPreflight | null,
 ) {
+  // Reject before the recovery path can read the same uncommitted data.
+  requireIndependentTransaction(repo);
   let progress;
   try {
     progress = await runFollowupTransaction(repo, context, verified, "sync");
@@ -86,6 +98,7 @@ export async function readRebookFollowupOnReconnect(
   context: FollowupContext,
   verified: VerifiedRebookPreflight | null,
 ) {
+  requireIndependentTransaction(repo);
   const progress = await runFollowupTransaction(
     repo,
     context,
