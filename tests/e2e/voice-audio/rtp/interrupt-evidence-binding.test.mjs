@@ -664,8 +664,19 @@ for (const [observation, generations, arrivals, cutoff, missingReasons] of [
         arrivals: [...arrivals, arrivalMs],
       });
       input.sip.endedMs = 120;
-      // A retransmission cannot move the first receipt past hangup.
-      input.packets.push({ ...input.packets.at(-1), arrivalMs: 101 });
+      // A duplicate cannot extend coverage, but its own receipt must fit.
+      const duplicate = { ...input.packets.at(-1), arrivalMs: 100 };
+      input.packets.push(duplicate);
+      assert.equal(buildTrackEvidence(input).bargeInCutoffMs, cutoff);
+      duplicate.arrivalMs++;
+      assert.equal(
+        measureInterruptCutoff(input.packets, input.interruptSelector).verdict,
+        "pass",
+      );
+      assert.throws(() => buildTrackEvidence(input), {
+        code: "interrupt_window_exceeds_sip_window",
+      });
+      input.sip.endedMs++;
       assert.equal(buildTrackEvidence(input).bargeInCutoffMs, cutoff);
     }
   });
@@ -848,5 +859,117 @@ test("caller speech starts after the silent WAV prefix even with tied arrivals a
   input.sip.endedMs = 899;
   assert.throws(() => buildTrackEvidence(input), {
     code: "interrupt_window_exceeds_sip_window",
+  });
+});
+
+test("a late caller retry must fit even after the silent caller WAV prefix", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 840,
+    callerLeadIn: [40],
+    deadline: 40,
+  });
+  const speech = input.packets.find((packet) => packet.speech?.speechCandidate);
+  input.packets.push({ ...speech, arrivalMs: 81 });
+  // The ordinary caller anchor allows 60 ms. Speech starts one frame later.
+  assert.ok(buildTrackEvidence({ ...input, interruptSelector: undefined }));
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "interrupt_window_exceeds_sip_window",
+  });
+  input.sip.endedMs++;
+  assert.equal(buildTrackEvidence(input).bargeInCutoffMs, 20);
+});
+
+for (const [name, options, exactEnd] of [
+  [
+    "caller first after assistant",
+    { callerCaptureStartedMs: 100, deadline: 40 },
+    140,
+  ],
+  [
+    "assistant starts with silence",
+    {
+      silentIndex: 0,
+      firstAudioMs: 40,
+      outputFrame: 1,
+      arrivals: [0, 35, 40, 60, 110],
+    },
+    130,
+  ],
+  [
+    "assistant audio after silence",
+    {
+      silentIndex: 0,
+      firstAudioMs: 60,
+      outputFrame: 2,
+      arrivals: [0, 20, 40, 60, 100],
+    },
+    140,
+  ],
+]) {
+  test(`ordinary and interrupt captures share the same receipt limit for ${name}`, () => {
+    const input = fixture(options);
+    if (options.silentIndex === 0) {
+      input.packets.splice(1, 0, {
+        ...input.packets[0],
+        arrivalMs: 5,
+        payload: Buffer.alloc(160, 0x3c),
+      });
+    }
+    for (const interruptSelector of [undefined, input.interruptSelector]) {
+      const build = (endedMs) =>
+        buildTrackEvidence({
+          ...input,
+          interruptSelector,
+          sip: { ...input.sip, endedMs },
+        });
+      const media = build(exactEnd);
+      assert.deepEqual(media.assistant.wav, input.media.assistant.wav);
+      assert.equal(media.bargeInCutoffMs, interruptSelector ? 20 : undefined);
+      assert.throws(() => build(exactEnd - 1), {
+        code: interruptSelector
+          ? "interrupt_window_exceeds_sip_window"
+          : "arrival_span_exceeds_sip_window",
+      });
+    }
+  });
+}
+
+test("a reordered audible callee frame after a gap is a first receipt, not a duplicate", () => {
+  const input = fixture({
+    sequences: [2, 0, 3, 4, 5],
+    silentIndex: 0,
+    firstAudioMs: 60,
+    outputFrame: 3,
+    arrivals: [0, 10, 60, 80, 120],
+  });
+  delete input.interruptSelector;
+  // Sequence 0 arrives after silent sequence 2. Missing sequence 1 is
+  // zero-filled in the WAV only. First audio at case 60 leaves 110 ms to cover.
+  input.sip.endedMs = 170;
+  const media = buildTrackEvidence(input);
+  assert.equal(media.assistant.lostPackets, 1);
+  assert.deepEqual(media.assistant.wav, input.media.assistant.wav);
+  input.sip.endedMs--;
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "arrival_span_exceeds_sip_window",
+  });
+});
+
+test("answer bounds a caller-first capture even when bridge join and caller sample zero are earlier", () => {
+  const input = fixture({
+    callerCaptureStartedMs: 0,
+    callerLeadIn: [0],
+    arrivals: [20, 40, 60, 80, 130],
+  });
+  delete input.interruptSelector;
+  input.ari.bridgeJoinedMs = 8;
+  input.sip.endedMs = 140;
+  assert.deepEqual(
+    buildTrackEvidence(input).caller.wav,
+    input.media.caller.wav,
+  );
+  input.sip.endedMs--;
+  assert.throws(() => buildTrackEvidence(input), {
+    code: "arrival_span_exceeds_sip_window",
   });
 });
