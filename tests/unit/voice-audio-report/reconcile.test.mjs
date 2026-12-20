@@ -4217,18 +4217,22 @@ test("formal report binds each complete retest to its own scope and case runs", 
   const first = [await pass("VA-A03", "x", 1), await pass("VA-A04", "x", 4)];
   const second = [await pass("VA-A03", "y", 3), await pass("VA-A04", "y", 2)];
   assert.notEqual(first[0].pins.scopeSha256, second[0].pins.scopeSha256);
-  const expected = [first, second].map((runs) => ({
-    fixTaskId,
-    candidateSha: CANDIDATE_B,
-    profile: PROFILE_LIVE,
-    scopeSha256: runs[0].pins.scopeSha256,
-    cases: runs.map(({ bundle, attemptedAt }) => ({
-      caseId: bundle.cases[0].caseId,
-      runIdHash: bundle.run.runIdHash,
-      attemptedAt,
-    })),
-  }));
-  expected.sort((a, b) => a.scopeSha256.localeCompare(b.scopeSha256));
+  function expectedGroup(runs) {
+    return {
+      fixTaskId,
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+      scopeSha256: runs[0].pins.scopeSha256,
+      cases: runs.map(({ bundle, attemptedAt }) => ({
+        caseId: bundle.cases[0].caseId,
+        runIdHash: bundle.run.runIdHash,
+        attemptedAt,
+      })),
+    };
+  }
+  const expected = [first, second]
+    .map(expectedGroup)
+    .sort((a, b) => a.scopeSha256.localeCompare(b.scopeSha256));
 
   function checkReport(inputs, evidence) {
     const report = reconcileMilestoneEvidence(cases, inputs);
@@ -4249,6 +4253,7 @@ test("formal report binds each complete retest to its own scope and case runs", 
   const inputs = [original, ...first, ...second];
   const report = checkReport(inputs, expected);
   assert.deepEqual(checkReport(inputs.toReversed(), expected), report);
+  checkReport([original, ...first, second[1]], [expectedGroup(first)]);
   checkReport([original, first[0]], []);
   checkReport([original, first[0], second[1]], []);
   checkReport(
@@ -4262,6 +4267,17 @@ test("formal report binds each complete retest to its own scope and case runs", 
       { ...first[1], retestOf: { fixTaskId: "VOICE-E2E-OTHER-009" } },
     ],
     [],
+  );
+
+  // Unverified D2 evidence breaks both older groups on this candidate.
+  // Only the scope with a fresh tagged verification can recover.
+  const unverified = await pass("VA-A04", "z", 5);
+  delete unverified.artifactVerification;
+  checkReport([...inputs, unverified], []);
+  const recovered = await pass("VA-A04", "x", 6);
+  checkReport(
+    [...inputs, unverified, recovered],
+    [expectedGroup([first[0], recovered])],
   );
 });
 
