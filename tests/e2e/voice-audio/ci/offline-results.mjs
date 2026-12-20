@@ -162,13 +162,21 @@ function nodeEventKey(file, nesting, name) {
   return `${file}\u0000${nesting}\u0000${name}`;
 }
 
+function isNodeProcessExitError(error) {
+  return error?.exitCode != null || error?.signal != null;
+}
+
 // Node's FileTest enqueues first at 1:1. Its children report before the
 // file summary. The wrapper can then report a start and terminal of its
-// own (e.g. a module throw). Remove just those occurrences from all three
-// streams together: even a real test at 1:1 can have the identical title.
+// own (e.g. a module throw, non-zero exitCode, or an empty hook-only file).
+// Remove just those wrapper occurrences from all three streams together:
+// even a real test at 1:1 can have the identical title. Wrapper process-exit
+// failures are also returned so `nodeFileOutcomes` still enforces file-level
+// failure/contradiction checks without counting the wrapper as a leaf case.
 function nodeCaseEvents(events, files, cwd, isolation) {
   const wrappers = new Map();
   const synthetic = new Set();
+  const wrapperFailedFiles = new Set();
   for (const event of events) {
     const { type, data } = event;
     const file = data?.file;
@@ -182,13 +190,17 @@ function nodeCaseEvents(events, files, cwd, isolation) {
           data.type === "test" &&
           typeof data.name === "string" &&
           resolve(cwd, data.name) === file;
-        if (candidate)
-          check(
-            resolveKnownFile(files, cwd, file) !== undefined,
-            "events",
-            "unknown_file",
-          );
-        wrappers.set(file, candidate ? { enqueue: event } : null);
+        let resolvedFile;
+        if (candidate) {
+          resolvedFile = resolveKnownFile(files, cwd, file);
+          check(resolvedFile !== undefined, "events", "unknown_file");
+        }
+        wrappers.set(
+          file,
+          candidate
+            ? { enqueue: event, file: resolvedFile, openStarts: [] }
+            : null,
+        );
       } else if (wrapper) {
         wrapper.hasChildren = true;
       }
@@ -198,35 +210,59 @@ function nodeCaseEvents(events, files, cwd, isolation) {
     if (type === "test:summary") {
       synthetic.add(wrapper.enqueue);
       wrapper.summarized = true;
+      if (typeof data.counts?.tests === "number")
+        wrapper.summaryTests = data.counts.tests;
       continue;
     }
     if (!atOrigin || data.name !== wrapper.enqueue.data.name) continue;
-    if (wrapper.summarized) {
-      synthetic.add(event);
+    // Both pre-summary crashes and post-summary exits/empty wrappers emit
+    // their own complete -> start -> terminal sequence at 1:1. Track open
+    // starts at this key in lockstep so popping on a wrapper terminal never
+    // steals an earlier real 1:1 test's paired `test:start`.
+    if (type === "test:complete") {
+      if (
+        !wrapper.hasChildren ||
+        wrapper.summarized ||
+        isNodeProcessExitError(data.details?.error)
+      ) {
+        if (!data.details?.error) wrapper.completed = true;
+        synthetic.add(event);
+      }
       continue;
     }
-    // A crash before the summary carries process exit evidence. An empty
-    // file produces only the wrapper's successful lifecycle. That last
-    // stream is indistinguishable from a lone, passing 1:1 declaration
-    // under isolation:none, so allow the collector to specify that mode.
-    if (type === "test:complete") wrapper.completed = true;
-    if (type === "test:start") wrapper.start = event;
+    if (type === "test:start") {
+      wrapper.openStarts.push(event);
+      continue;
+    }
     if (type !== "test:pass" && type !== "test:fail") continue;
-    const error = data.details?.error;
-    const exited = error?.exitCode != null || error?.signal != null;
+    const exited =
+      !wrapper.terminalHandled &&
+      wrapper.openStarts.length > 0 &&
+      type === "test:fail" &&
+      nodeCaseStatus(type, data) === "failed" &&
+      isNodeProcessExitError(data.details?.error);
     const empty =
+      !wrapper.terminalHandled &&
       isolation !== "none" &&
       wrapper.completed &&
-      wrapper.start &&
+      wrapper.openStarts.length > 0 &&
       !wrapper.hasChildren &&
+      (wrapper.summaryTests === undefined || wrapper.summaryTests === 0) &&
       nodeCaseStatus(type, data) === "passed";
     if (exited || empty) {
+      wrapper.terminalHandled = true;
       synthetic.add(wrapper.enqueue);
-      synthetic.add(wrapper.start);
+      synthetic.add(wrapper.openStarts.pop());
       synthetic.add(event);
+      if (exited) wrapperFailedFiles.add(wrapper.file);
+      continue;
     }
+    if (!isNodeTopLevelHookFail(event, cwd)) wrapper.openStarts.shift();
   }
-  return events.filter((event) => !synthetic.has(event));
+  return {
+    caseEvents: events.filter((event) => !synthetic.has(event)),
+    wrapperFailedFiles,
+  };
 }
 
 // Registration-only evidence: every suite and case gets exactly one
@@ -250,79 +286,109 @@ function nodeEnqueuedTypeQueues(events, files, cwd) {
   return queues;
 }
 
-// Each entry also keeps the terminal event's own `data.details.type`
-// alongside its status, so a `test:start` whose key never got a
-// `test:enqueue` at all (a child cancelled before its parent's throwing
-// `before()` could enqueue it) can still be told apart as a leaf case
-// rather than a suite, purely from its own terminal evidence.
-function nodeTerminalStatusQueues(events, files, cwd) {
-  const queues = new Map();
-  for (const event of events) {
-    if (event.type !== "test:pass" && event.type !== "test:fail") continue;
-    const data = event?.data;
-    if (typeof data?.file !== "string" || !Number.isInteger(data?.nesting))
-      continue;
-    const file = resolveKnownFile(files, cwd, data.file);
-    check(file !== undefined, "events", "unknown_file");
-    const key = nodeEventKey(file, data.nesting, data.name);
-    const queue = queues.get(key) ?? [];
-    queue.push({
-      type: data.details?.type,
-      status: nodeCaseStatus(event.type, data),
-    });
-    queues.set(key, queue);
-  }
-  return queues;
+// A hook declared at a file's top level (outside any `describe`) that throws
+// or times out emits `test:fail` with no `test:start`, `details.type` of
+// `undefined`, `failureType: "hookFailed"`, `nesting: 0`, and `data.name`
+// resolving to `data.file`. `nodeFileOutcomes` still inspects this event and
+// rejects any contradictory passing file summary.
+function isNodeTopLevelHookFail(event, cwd) {
+  const data = event?.data;
+  return (
+    event.type === "test:fail" &&
+    data?.details?.type === undefined &&
+    data?.details?.error?.failureType === "hookFailed" &&
+    data.nesting === 0 &&
+    typeof data.name === "string" &&
+    resolve(cwd, data.name) === data.file
+  );
 }
 
-// Row identity comes from the terminal event's own `details.type` (kept iff
-// `=== "test"`) when a terminal event exists, falling back to the enqueue
-// queue's `type` only when no terminal (`test:pass`/`test:fail`) was ever
-// recorded for this exact occurrence - never the other way around. A child
-// cancelled by its parent's throwing `before()` *before it could even be
-// enqueued* still shares its `(file, nesting, name)` key with an unrelated
-// sibling occurrence that *does* get its own `test:enqueue` (e.g. a sibling
-// suite's same-named nested `describe`); since the enqueue queue only ever
-// holds that unrelated occurrence's entry while the terminal queue holds
-// this occurrence's own real evidence, preferring enqueue here would feed
-// this row the wrong type (and, worse, let it be silently skipped as a
-// "suite") purely because draining happens in `test:start` order rather
-// than by matching the right pair. Every `test:start`, whatever it turns
-// out to be, still consumes exactly one entry from *both* the type queue
-// and the status queue for its key, keeping both queues' own positions
-// advancing in lockstep even though only one of the two values decides the
-// type. A case whose process crashed before its own terminal event still
-// gets a row here, defaulted to "failed" rather than silently dropped (the
-// enqueue queue is the only source of its type in that case). Suites
-// still contribute ancestry, never a row of their own.
+// Walk `events` once in chronological order, pairing each `test:pass` or
+// `test:fail` directly with the earliest still-open `test:start` sharing its
+// `(file, nesting, name)` key. Any malformed leaf terminal event or terminal
+// event without a matching prior `test:start` is rejected outright instead of
+// being left unconsumed in a pre-collected queue and silently dropped. Non-leaf
+// `test:fail` events missing `data.file` and top-level `hookFailed` failures
+// (which carry no `test:start`) are deferred to `nodeFileOutcomes`, which
+// preserves their exact validation and contradiction checks.
+//
+// Row identity comes from the paired terminal event's own `details.type` (kept
+// iff `=== "test"`) when a terminal event exists, falling back to the enqueue
+// queue's `type` only when no terminal (`test:pass`/`test:fail`) was recorded
+// for that exact occurrence - never the other way around. A child cancelled by
+// its parent's throwing `before()` before it could be enqueued still shares
+// its `(file, nesting, name)` key with an unrelated sibling suite's nested
+// `describe`; preferring the paired terminal's own `details.type` keeps that
+// cancelled row from being mistaken for a suite while every `test:start` still
+// consumes one enqueue entry in lockstep. A case whose process crashed before
+// its own terminal event still gets a row defaulted to "failed" rather than
+// silently dropped (the enqueue queue is the only source of its type in that
+// case). Suites still contribute ancestry, never a row of their own.
 function nodeTestRows(events, files, cwd) {
   const typeQueues = nodeEnqueuedTypeQueues(events, files, cwd);
-  const statusQueues = nodeTerminalStatusQueues(events, files, cwd);
+  const openStarts = new Map();
   const ancestry = new Map();
-  const rows = [];
+  const started = [];
   for (const event of events) {
-    if (event.type !== "test:start") continue;
     const data = event?.data;
-    if (typeof data?.file !== "string" || !Number.isInteger(data?.nesting))
+    if (event.type === "test:start") {
+      if (typeof data?.file !== "string" || !Number.isInteger(data?.nesting))
+        continue;
+      const file = resolveKnownFile(files, cwd, data.file);
+      check(file !== undefined, "events", "unknown_file");
+      const stack = ancestry.get(file) ?? [];
+      stack.length = data.nesting;
+      stack[data.nesting] = data.name;
+      ancestry.set(file, stack);
+
+      const key = nodeEventKey(file, data.nesting, data.name);
+      const enqueuedType = typeQueues.get(key)?.shift();
+      const entry = {
+        file,
+        namePath: [...stack.slice(0, data.nesting), data.name],
+        enqueuedType,
+        terminal: undefined,
+      };
+      started.push(entry);
+      const queue = openStarts.get(key) ?? [];
+      queue.push(entry);
+      openStarts.set(key, queue);
       continue;
+    }
+    if (event.type !== "test:pass" && event.type !== "test:fail") continue;
+    if (
+      event.type === "test:fail" &&
+      data?.details?.type !== "test" &&
+      typeof data?.file !== "string"
+    )
+      continue;
+    check(
+      typeof data?.file === "string" &&
+        Number.isInteger(data?.nesting) &&
+        typeof data?.name === "string",
+      "events",
+      "invalid_terminal_event",
+    );
     const file = resolveKnownFile(files, cwd, data.file);
     check(file !== undefined, "events", "unknown_file");
-    const stack = ancestry.get(file) ?? [];
-    stack.length = data.nesting;
-    stack[data.nesting] = data.name;
-    ancestry.set(file, stack);
-
+    if (isNodeTopLevelHookFail(event, cwd)) continue;
     const key = nodeEventKey(file, data.nesting, data.name);
-    const enqueuedType = typeQueues.get(key)?.shift();
-    const terminal = statusQueues.get(key)?.shift();
-    const type = terminal?.type ?? enqueuedType;
+    const entry = openStarts.get(key)?.shift();
+    check(entry !== undefined, "events", "unpaired_terminal_event");
+    entry.terminal = {
+      type: data.details?.type,
+      status: nodeCaseStatus(event.type, data),
+    };
+  }
+  const rows = [];
+  for (const entry of started) {
+    const type = entry.terminal?.type ?? entry.enqueuedType;
     check(type !== undefined, "events", "unregistered_test_start");
     if (type !== "test") continue;
-
     rows.push({
-      file,
-      namePath: [...stack.slice(0, data.nesting), data.name],
-      status: terminal?.status ?? "failed",
+      file: entry.file,
+      namePath: entry.namePath,
+      status: entry.terminal?.status ?? "failed",
     });
   }
   return rows;
@@ -348,9 +414,20 @@ function nodeTestRows(events, files, cwd) {
 // keeping the last one. A file reporting more than one of its own
 // `test:summary` events is likewise unexpected, not resolved by keeping
 // the last one.
-function nodeFileOutcomes(events, files, cwd, tests) {
+// wrapper process-exit failures detected by `nodeCaseEvents` are also seeded
+// into `nonLeafFailed`, so a file whose per-file `test:summary.success` reads
+// `true` while its child process exited non-zero/signalled is rejected as
+// `contradictory_file_outcome` even in a multi-file run where another file
+// also failed.
+function nodeFileOutcomes(
+  events,
+  files,
+  cwd,
+  tests,
+  wrapperFailedFiles = new Set(),
+) {
   const outcomes = new Map();
-  const nonLeafFailed = new Set();
+  const nonLeafFailed = new Set(wrapperFailedFiles);
   let sawAggregateSummary = false;
   let aggregateFailed = false;
   for (const event of events) {
@@ -509,11 +586,13 @@ export function mapNodeTestResults(
   files,
   { cwd = process.cwd(), processOutcomeFor, isolation } = {},
 ) {
-  const tests = nodeTestRows(
-    nodeCaseEvents(events, files, cwd, isolation),
+  const { caseEvents, wrapperFailedFiles } = nodeCaseEvents(
+    events,
     files,
     cwd,
+    isolation,
   );
+  const tests = nodeTestRows(caseEvents, files, cwd);
   check(tests.length > 0, "events", "no_node_cases");
   // Default outcome comes from the run's own `test:summary` evidence: a
   // file that never reported one (crashed before Node could emit it) is
@@ -531,7 +610,13 @@ export function mapNodeTestResults(
   // without ever looking at what the caller returned; only the *result* of
   // that downgrade-only rule, never the validation itself, is skipped once
   // intrinsic evidence already shows failure.
-  const summaries = nodeFileOutcomes(events, files, cwd, tests);
+  const summaries = nodeFileOutcomes(
+    events,
+    files,
+    cwd,
+    tests,
+    wrapperFailedFiles,
+  );
   const outcomeFor = (file, index) => {
     const intrinsic = summaries.get(file) ?? "failed";
     const provided = processOutcomeFor
