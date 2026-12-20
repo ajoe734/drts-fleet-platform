@@ -39,7 +39,7 @@ function pcmFrames(samples) {
   return bytes;
 }
 
-function encodeTrack({ input, ssrc }) {
+function encodeTrack({ input, ssrc, payloadType = 0 }) {
   const frames = packetizeUlaw20ms(pcm16LeToUlaw(pcmFrames(input)));
   assert.equal(frames.length, 4);
   return frames.map((payload, index) => {
@@ -49,6 +49,7 @@ function encodeTrack({ input, ssrc }) {
       sequenceNumber: 65534 + index,
       timestamp: 0xffffff00 + index * 160,
       ssrc,
+      payloadType,
       marker: index === 0,
       payload,
     });
@@ -67,6 +68,22 @@ function capture(outbound, inbound) {
     ...inbound.map((wire, i) => receive(wire, "callee", i * 20 + 5)),
   ];
   return packets.sort((a, b) => a.arrivalMs - b.arrivalMs);
+}
+
+function checkCounts(track, { lost = 0, duplicates = 0, reordered = 0 } = {}) {
+  const { analysis, reconstruction, description } = track;
+  assert.equal(analysis.minSequence, 65534);
+  assert.equal(analysis.maxSequence, 65537);
+  assert.equal(analysis.expectedPacketCount, 4);
+  assert.equal(analysis.receivedPacketCount, 4 - lost);
+  assert.equal(analysis.lostPacketCount, lost);
+  assert.equal(analysis.packetLossRate, lost / 4);
+  assert.equal(analysis.duplicatePacketCount, duplicates);
+  assert.equal(analysis.reorderedPacketCount, reordered);
+  assert.equal(reconstruction.totalFrameCount, 4);
+  assert.equal(reconstruction.receivedFrameCount, 4 - lost);
+  assert.equal(reconstruction.filledFrameCount, lost);
+  assert.equal(description.silentFrameCount, lost);
 }
 
 function checkWav(track, samples, wavSha256) {
@@ -124,7 +141,86 @@ test("both PCMU streams wrap at the wire boundary and retain their own WAV sampl
     const track = tracks[role];
     assert.equal(track.analysis.ssrc, source.ssrc);
     assert.equal(track.analysis.jitterMs, 0);
-    assert.equal(track.analysis.packetLossRate, 0);
+    checkCounts(track);
     checkWav(track, source.decoded, source.wavSha256);
   }
+});
+
+test("each gap is silent until late packets arrive, and the first copy wins", () => {
+  const outbound = encodeTrack(caller);
+  const inbound = encodeTrack(callee);
+  // Repeat sequence 65535 with different audio to expose last-write wins.
+  const duplicate = encodeTrack({
+    ...caller,
+    input: [1000, 4000, 3000, 4000],
+  })[1];
+  const packets = capture(
+    [outbound[0], outbound[1], outbound[3], duplicate],
+    [inbound[0], inbound[3]],
+  );
+  const gap = analyzeBidirectionalCall(packets).tracks;
+  checkCounts(gap.caller, { lost: 1, duplicates: 1 });
+  checkCounts(gap.callee, { lost: 2 });
+  checkWav(
+    gap.caller,
+    [988, 1980, 0, 4092],
+    "776de79dab4231e2938db5aa9c884e5386a4526bc47e65b72fab0c820ef40f27",
+  );
+  checkWav(
+    gap.callee,
+    [-492, 0, 0, -3516],
+    "60d73ce61bc007601f8886a84005b620d2d37a759fa4eb3963b0471230492d96",
+  );
+
+  const complete = analyzeBidirectionalCall([
+    ...packets,
+    receive(outbound[2], "caller", 80),
+    receive(inbound[2], "callee", 85),
+    receive(inbound[1], "callee", 105),
+    receive(inbound[2], "callee", 125),
+  ]).tracks;
+  checkCounts(complete.caller, { duplicates: 1, reordered: 1 });
+  checkCounts(complete.callee, { duplicates: 1, reordered: 2 });
+  checkWav(complete.caller, caller.decoded, caller.wavSha256);
+  checkWav(complete.callee, callee.decoded, callee.wavSha256);
+});
+
+test("RTP carries marker and PT 8 separately, but the PCMU entry rejects PT 8", () => {
+  const inbound = encodeTrack({ ...callee, payloadType: 8 });
+  assert.equal(inbound[0][1], 0x88);
+  const packets = capture(encodeTrack(caller), inbound);
+  const firstReturn = packets.find((packet) => packet.direction === "callee");
+  assert.equal(firstReturn.marker, true);
+  assert.equal(firstReturn.payloadType, 8);
+  assert.throws(() => analyzeBidirectionalCall(packets), {
+    message: "unexpected_payload_type",
+  });
+});
+
+test("RTP rejects a short header and the PCMU entry rejects a 159-byte payload", () => {
+  const outbound = encodeTrack(caller);
+  assert.equal(decodeRtpPacket(outbound[0].subarray(0, 11)), null);
+  outbound[0] = outbound[0].subarray(0, -1);
+  const packets = capture(outbound, encodeTrack(callee));
+  assert.equal(packets[0].payload.byteLength, 159);
+  assert.throws(() => analyzeBidirectionalCall(packets), {
+    message: "invalid_payload_sample_count",
+  });
+});
+
+test("a second SSRC on the return leg invalidates the merged capture", () => {
+  const inbound = encodeTrack(callee);
+  inbound[2] = encodeTrack({ ...callee, ssrc: 0xabcdef01 })[2];
+  const packets = capture(encodeTrack(caller), inbound);
+  assert.throws(() => analyzeBidirectionalCall(packets), {
+    message: "mixed_ssrc_in_track:callee",
+  });
+});
+
+test("a fully encoded silent return cannot count as two-way audio", () => {
+  const inbound = encodeTrack({ ...callee, input: [0, 0, 0, 0] });
+  const packets = capture(encodeTrack(caller), inbound);
+  assert.throws(() => analyzeBidirectionalCall(packets), {
+    message: "empty_echo:callee",
+  });
 });
