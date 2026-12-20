@@ -672,7 +672,11 @@ test("retains a first timeout and a later media-only run for the same candidate/
     caseId: "VA-L03",
     runKey: "va-l03-attempt-1",
     attemptedAt: "2026-12-14T00:00:00.000Z",
-    record: failRecord({ runKey: "va-l03-attempt-1", stage: "PROVIDER_AUDIO" }),
+    record: failRecord({
+      runKey: "va-l03-attempt-1",
+      stage: "PROVIDER_AUDIO",
+      withCorrelation: true,
+    }),
   });
   const second = attempt({
     candidateSha: CANDIDATE_A,
@@ -697,6 +701,10 @@ test("retains a first timeout and a later media-only run for the same candidate/
   assert.equal(reconciled.attempts[0].underlyingStatus, "fail");
   assert.equal(reconciled.attempts[0].formalStatus, "failed");
   assert.equal(reconciled.attempts[0].harnessOutcome, "timeout");
+  assert.equal(
+    reconciled.attempts[0].correlation?.callIdHash,
+    first.bundle.cases[0].execution.correlation.callIdHash,
+  );
   assert.equal(reconciled.attempts[1].underlyingStatus, "pass");
   assert.equal(reconciled.attempts[1].harnessOutcome, "success");
   // The second attempt technically succeeded on the media-only path, but a
