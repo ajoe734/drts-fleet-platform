@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { createJourneyHarness } from "../../integration/voice-customer-service/w7-journey-geo/postgres-harness";
 import {
@@ -32,12 +33,17 @@ function snapshot(): PreflightRows {
     brand_id: "brand",
   };
   return {
-    sessions: [{ ...session, brand_id: "brand" }],
+    sessions: [{ ...session, brand_id: "brand", resource_scope_id: "scope" }],
     orders: [
       {
         ...order,
         voice_intent_id: "first",
         status: "created",
+        booking_actor_type: "voice_agent",
+        customer_confirmation_id: "answer",
+        record_brand_id: "brand",
+        record_scope_id: "scope",
+        qualified_product_code: "taxi_realtime",
         record_order_id: "original",
         record_status: "created",
         record_voice_session_id: "session",
@@ -78,7 +84,12 @@ function snapshot(): PreflightRows {
       },
     ],
     audits: [
-      { ...command, operation_ref: "op-first", confirmation_id: "answer" },
+      {
+        ...command,
+        operation_ref: "op-first",
+        confirmation_id: "answer",
+        resource_scope_id: "scope",
+      },
     ],
     confirmations: [
       {
@@ -88,6 +99,7 @@ function snapshot(): PreflightRows {
         intent_id: "first",
         action: "create_booking",
         state: "consumed",
+        decision: "confirm",
       },
     ],
     proposals: [{ ...operation, proposal_id: "proposal", status: "consumed" }],
@@ -239,6 +251,22 @@ describe("W7 preflight evidence", () => {
     ).not.toThrow();
   });
 
+  it("rejects loss of a prior rejection even when the original is intact", () => {
+    expect(() =>
+      assertPreflightPreserved(keys, withRejectedCommand(), rejectedPreview()),
+    ).toThrow("intents row lost");
+  });
+
+  it("checks both snapshots against the caller's original product", () => {
+    expect(() =>
+      assertPreflightPreserved(
+        { ...keys, originalProductCode: "taxi_reservation" },
+        snapshot(),
+        snapshot(),
+      ),
+    ).toThrow("product");
+  });
+
   it.each(Object.keys(snapshot()) as (keyof PreflightRows)[])(
     "requires original %s evidence on both sides even if both are equally incomplete",
     (table) => {
@@ -256,65 +284,86 @@ describe("W7 preflight evidence", () => {
     },
   );
 
-  const changes: [string, (rows: PreflightRows) => void, string][] = [
+  // Corrupt one original row at a time. Keep column names and values
+  // checked against the corresponding SQL projection.
+  type Edit = {
+    [K in keyof PreflightRows]: [K, Partial<PreflightRows[K][number]>, string];
+  }[keyof PreflightRows];
+  const edits: Edit[] = [
+    ["sessions", { brand_id: "foreign" }, "brand"],
+    ["sessions", { resource_scope_id: "other" }, "record scope"],
     [
-      "cancelled order",
-      (r) => {
-        r.orders[0]!.status = "cancelled";
-        r.orders[0]!.record_status = "cancelled";
-      },
+      "orders",
+      { status: "cancelled", record_status: "cancelled" },
       "original status",
     ],
+    ["orders", { record_status: "cancelled" }, "record status"],
+    ["orders", { record_version: null }, "record version"],
+    ["orders", { order_id: "new", record_order_id: "new" }, "original order"],
+    ["orders", { record_order_id: "new" }, "record order"],
+    ["orders", { call_id: null }, "original call"],
+    ["orders", { voice_intent_id: "next" }, "original intent"],
+    ["orders", { booking_actor_type: "human" }, "booking actor"],
+    ["orders", { customer_confirmation_id: "other" }, "original confirmation"],
+    ["orders", { record_voice_session_id: "other" }, "record session"],
+    ["orders", { record_brand_id: "other" }, "record brand"],
+    ["orders", { record_scope_id: "other" }, "record scope"],
+    ["orders", { service_product_code: null }, "product"],
+    ["orders", { record_product_code: "taxi_reservation" }, "record product"],
     [
-      "record-only cancellation",
-      (r) => (r.orders[0]!.record_status = "cancelled"),
-      "record status",
+      "orders",
+      { qualified_product_code: "taxi_reservation" },
+      "qualified product",
     ],
     [
-      "missing JSON version",
-      (r) => (r.orders[0]!.record_version = null),
-      "record version",
-    ],
-    [
-      "wrong order",
-      (r) => (r.orders[0]!.order_id = "another"),
-      "original order",
-    ],
-    [
-      "wrong record",
-      (r) => (r.orders[0]!.record_order_id = "another"),
-      "record order",
-    ],
-    ["wrong call", (r) => (r.orders[0]!.call_id = null), "original call"],
-    [
-      "wrong intent",
-      (r) => (r.orders[0]!.voice_intent_id = "next"),
-      "original intent",
-    ],
-    [
-      "wrong actor",
-      (r) => (r.orders[0]!.record_voice_session_id = "foreign"),
-      "record session",
-    ],
-    [
-      "missing product",
-      (r) => (r.orders[0]!.service_product_code = null),
-      "product",
-    ],
-    [
-      "record-only product edit",
-      (r) => (r.orders[0]!.record_product_code = "taxi_reservation"),
-      "record product",
-    ],
-    [
-      "different product",
-      (r) => {
-        r.orders[0]!.record_product_code = r.orders[0]!.service_product_code =
-          "taxi_reservation";
+      "orders",
+      {
+        service_product_code: "taxi_reservation",
+        record_product_code: "taxi_reservation",
+        qualified_product_code: "taxi_reservation",
       },
       "product",
     ],
-    ["wrong brand", (r) => (r.sessions[0]!.brand_id = "foreign"), "brand"],
+    ["intents", { operation_ref: " " }, "missing operation"],
+    ["intents", { bound_order_id: null }, "original intent"],
+    ["receipts", { brand_id: "foreign" }, "receipt association"],
+    ["receipts", { call_id: "foreign" }, "receipt association"],
+    ["receipts", { action: "cancel_booking" }, "receipt association"],
+    ["receipts", { status: "rejected" }, "original receipt"],
+    ["receipts", { result_version: 2 }, "original receipt"],
+    ["receipts", { order_id: "new" }, "original receipt"],
+    ["receipts", { payload_hash: "changed" }, "receipts row lost"],
+    ["links", { link_id: "other" }, "original evidence changed"],
+    [
+      "links",
+      { ownership_source: "grant_bound_operation" },
+      "original order link",
+    ],
+    ["links", { intent_id: "cancel" }, "original order link"],
+    ["links", { resource_ref: "new" }, "original order link"],
+    ["audits", { operation_ref: "op-next" }, "original booking audit"],
+    ["audits", { command_id: "other" }, "original booking audit"],
+    ["audits", { confirmation_id: "other" }, "original booking audit"],
+    ["audits", { resource_scope_id: "other" }, "original booking audit"],
+    ["confirmations", { proposal_id: "other" }, "original confirmation"],
+    ["confirmations", { decision: "reject" }, "original confirmation"],
+    ["proposals", { operation_ref: "op-next" }, "original proposal"],
+    ["events", { operation_ref: "op-next" }, "original creation event"],
+  ];
+  it.each(edits)("rejects edits to %s %j", (table, edit, message) => {
+    const after = rejectedPreview();
+    Object.assign(after[table][0]!, edit);
+    expect(() => assertPreflightPreserved(keys, snapshot(), after)).toThrow(
+      message,
+    );
+  });
+
+  const changes: [string, (rows: PreflightRows) => void, string][] = [
+    [
+      "duplicate original order",
+      (r) => r.orders.push({ ...r.orders[0]! }),
+      "one order",
+    ],
     [
       "extra order without command or call",
       (r) =>
@@ -326,13 +375,6 @@ describe("W7 preflight evidence", () => {
           call_id: null,
         }),
       "one order",
-    ],
-    [
-      "order replaced under the same count",
-      (r) => {
-        r.orders[0]!.record_order_id = r.orders[0]!.order_id = "new";
-      },
-      "original order",
     ],
     [
       "cancel intent alone",
@@ -380,16 +422,6 @@ describe("W7 preflight evidence", () => {
       "intent session",
     ],
     [
-      "lost intent operation",
-      (r) => (r.intents[0]!.operation_ref = " "),
-      "missing operation",
-    ],
-    [
-      "wrong intent binding",
-      (r) => (r.intents[0]!.bound_order_id = null),
-      "original intent",
-    ],
-    [
       "duplicate command",
       (r) => r.receipts.push({ ...r.receipts[0]! }),
       "duplicate command",
@@ -400,81 +432,17 @@ describe("W7 preflight evidence", () => {
       "duplicate receipt action key",
     ],
     [
-      "receipt scope",
-      (r) => (r.receipts[0]!.brand_id = "foreign"),
-      "receipt association",
-    ],
-    [
-      "receipt call",
-      (r) => (r.receipts[0]!.call_id = "foreign"),
-      "receipt association",
-    ],
-    [
-      "receipt action",
-      (r) => (r.receipts[0]!.action = "cancel_booking"),
-      "receipt association",
-    ],
-    [
-      "receipt version",
-      (r) => r.receipts[0]!.result_version++,
-      "original receipt",
-    ],
-    [
-      "receipt target",
-      (r) => (r.receipts[0]!.order_id = "new"),
-      "original receipt",
-    ],
-    [
-      "receipt payload",
-      (r) => (r.receipts[0]!.payload_hash = "changed"),
-      "receipts row lost",
-    ],
-    [
       "replaced command and audit",
       (r) => {
-        r.receipts[0]!.command_id = r.audits[0]!.command_id = "replaced";
+        r.receipts[0]!.command_id = "replaced";
+        r.audits[0]!.command_id = "replaced";
       },
-      "original evidence changed",
-    ],
-    [
-      "replaced link",
-      (r) => (r.links[0]!.link_id = "other"),
       "original evidence changed",
     ],
     [
       "duplicate link",
       (r) => r.links.push({ ...r.links[0]! }),
       "one order link",
-    ],
-    [
-      "link ownership",
-      (r) => (r.links[0]!.ownership_source = "grant_bound_operation"),
-      "original order link",
-    ],
-    [
-      "link intent",
-      (r) => (r.links[0]!.intent_id = "cancel"),
-      "original order link",
-    ],
-    [
-      "link resource",
-      (r) => (r.links[0]!.resource_ref = "new"),
-      "original order link",
-    ],
-    [
-      "audit operation",
-      (r) => (r.audits[0]!.operation_ref = "op-next"),
-      "original booking audit",
-    ],
-    [
-      "audit command",
-      (r) => (r.audits[0]!.command_id = "other"),
-      "original booking audit",
-    ],
-    [
-      "audit answer",
-      (r) => (r.audits[0]!.confirmation_id = "other"),
-      "original booking audit",
     ],
     [
       "extra audit",
@@ -494,11 +462,6 @@ describe("W7 preflight evidence", () => {
           confirmation_id: "other",
         }),
       "one confirmation",
-    ],
-    [
-      "misbound confirmation",
-      (r) => (r.confirmations[0]!.proposal_id = "other"),
-      "original confirmation",
     ],
     [
       "cancel completion",
@@ -575,6 +538,7 @@ describe("W7 preflight SQL boundary (mock query only)", () => {
     type Pool = ReturnType<ReturnType<typeof createJourneyHarness>["read"]>;
     type Reader = Parameters<typeof readPreflightSnapshot>[0];
     expectTypeOf<Pool>().toMatchTypeOf<Reader>();
+    expectTypeOf<PoolClient>().toMatchTypeOf<Reader>();
     const raw = rejectedPreview();
     raw.orders.push({ ...raw.orders[0]!, order_id: "stray" });
     const query = vi
