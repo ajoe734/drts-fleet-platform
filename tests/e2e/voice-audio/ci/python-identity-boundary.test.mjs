@@ -52,20 +52,23 @@ function checks({ plan, planSha256 }, tests) {
   ];
 }
 
-for (const [label, tests, index] of [
-  ["legacy", [legacy], 0],
-  ["mixed", [current, legacy], 1],
+// The old plan sorted the split key first. Report in the opposite order
+// to check that a valid first result cannot hide a later split ID.
+for (const [label, tests] of [
+  ["legacy", [legacy]],
+  ["mixed", [legacy, current]],
 ]) {
+  const results = tests.toReversed().map(passed);
   test(label + " Python identities cannot enter a new or rehashed plan", () => {
     const error = {
       code: "invalid_list_size",
-      path: `selection.tests[${index}].namePath`,
+      path: "selection.tests[0].namePath",
     };
     assert.throws(() => buildOfflinePlan({ ...selection, tests }), error);
     // Simulate a persisted plan from before the single-ID constraint.
     const plan = { ...snapshot.plan, tests };
     const stored = { plan, planSha256: manifestSha256(plan) };
-    for (const verify of checks(stored, tests.map(passed))) {
+    for (const verify of checks(stored, results)) {
       assert.throws(verify, error);
     }
   });
@@ -73,10 +76,10 @@ for (const [label, tests, index] of [
   test(
     label + " Python results fail even with a valid plan and artifact digest",
     () => {
-      for (const verify of checks(snapshot, tests.map(passed))) {
+      for (const verify of checks(snapshot, results)) {
         assert.throws(verify, {
           code: "invalid_list_size",
-          path: `report.tests[${index}].namePath`,
+          path: `report.tests[${results.length - 1}].namePath`,
         });
       }
     },
