@@ -220,6 +220,11 @@ test("ratio-matching non-contract framing is rejected across all profile consume
     { packetizationMs: -20, samplesPerPacket: -160 },
     { packetizationMs: 5, samplesPerPacket: 40 },
     { packetizationMs: 0.125, samplesPerPacket: 1 },
+    { packetizationMs: "20", samplesPerPacket: 160 },
+    { packetizationMs: "10", samplesPerPacket: 80 },
+    { packetizationMs: true, samplesPerPacket: 8 },
+    { packetizationMs: Infinity, samplesPerPacket: Infinity },
+    { packetizationMs: -Infinity, samplesPerPacket: -Infinity },
   ]) {
     const options = { profile: override };
     assert.throws(
@@ -252,6 +257,9 @@ test("ratio-matching non-contract framing is rejected across all profile consume
   for (const override of [
     { packetizationMs: 0, samplesPerPacket: 0 },
     { packetizationMs: -0, samplesPerPacket: -0 },
+    { packetizationMs: null, samplesPerPacket: 0 },
+    { packetizationMs: false, samplesPerPacket: 0 },
+    { packetizationMs: "", samplesPerPacket: 0 },
   ]) {
     const options = { profile: override };
     assert.throws(
@@ -288,10 +296,7 @@ test("inconsistent, non-finite, and wrong-type framing is rejected across all pr
     { packetizationMs: 0, samplesPerPacket: 160 },
     { packetizationMs: -20, samplesPerPacket: 160 },
     { packetizationMs: 20, samplesPerPacket: -160 },
-    { packetizationMs: Infinity, samplesPerPacket: Infinity },
-    { packetizationMs: -Infinity, samplesPerPacket: -Infinity },
     { packetizationMs: NaN, samplesPerPacket: NaN },
-    { packetizationMs: "20", samplesPerPacket: 160 },
     { packetizationMs: 20, samplesPerPacket: "160" },
     { packetizationMs: "20", samplesPerPacket: "160" },
     { packetizationMs: 20n, samplesPerPacket: 160 },
@@ -300,6 +305,8 @@ test("inconsistent, non-finite, and wrong-type framing is rejected across all pr
     { packetizationMs: 20, samplesPerPacket: undefined },
     { packetizationMs: null, samplesPerPacket: 160 },
     { packetizationMs: true, samplesPerPacket: 160 },
+    { packetizationMs: {}, samplesPerPacket: 160 },
+    { packetizationMs: Object.create(null), samplesPerPacket: 160 },
   ]) {
     const options = { profile: override };
     assert.throws(
@@ -328,14 +335,9 @@ test("inconsistent, non-finite, and wrong-type framing is rejected across all pr
     );
   }
 
-  // Zero-samplesPerPacket coerced/inconsistent cases skip direct describeTrackWav here
-  // and are covered in timeout-isolated child processes below.
-  for (const override of [
-    { packetizationMs: 20, samplesPerPacket: 0 },
-    { packetizationMs: null, samplesPerPacket: 0 },
-    { packetizationMs: false, samplesPerPacket: 0 },
-    { packetizationMs: "", samplesPerPacket: 0 },
-  ]) {
+  // Zero-samplesPerPacket inconsistent case skips direct describeTrackWav here
+  // and is covered in timeout-isolated child processes below.
+  for (const override of [{ packetizationMs: 20, samplesPerPacket: 0 }]) {
     const options = { profile: override };
     assert.throws(
       () => validateTrackProfile({ ...PCMU_TRACK_PROFILE, ...override }),
@@ -385,17 +387,17 @@ test("describeTrackWav rejects signed and coerced zero frame profiles without ha
     [
       "null/0",
       "{ packetizationMs: null, samplesPerPacket: 0 }",
-      "THREW:inconsistent_packetization_profile",
+      "THREW:invalid_payload_sample_count",
     ],
     [
       "false/0",
       "{ packetizationMs: false, samplesPerPacket: 0 }",
-      "THREW:inconsistent_packetization_profile",
+      "THREW:invalid_payload_sample_count",
     ],
     [
       '""/0',
       '{ packetizationMs: "", samplesPerPacket: 0 }',
-      "THREW:inconsistent_packetization_profile",
+      "THREW:invalid_payload_sample_count",
     ],
   ]) {
     const result = runIsolatedDescribeWav(expr);
@@ -425,6 +427,28 @@ test("validateTrackProfile reads framing fields once, describeTrackWav validates
   assert.equal(validateTrackProfile(profile), profile);
   assert.equal(packetizationReads, 1);
   assert.equal(samplesReads, 1);
+
+  let rejectedPacketizationReads = 0;
+  let rejectedSamplesReads = 0;
+  const rejectedProfile = {
+    payloadType: 0,
+    sampleRateHz: 8000,
+    channels: 1,
+    get packetizationMs() {
+      rejectedPacketizationReads += 1;
+      return "20";
+    },
+    get samplesPerPacket() {
+      rejectedSamplesReads += 1;
+      return 160;
+    },
+  };
+  assert.throws(
+    () => validateTrackProfile(rejectedProfile),
+    unsupportedOverride,
+  );
+  assert.equal(rejectedPacketizationReads, 1);
+  assert.equal(rejectedSamplesReads, 1);
 
   assert.throws(
     () =>
@@ -484,15 +508,26 @@ test("measurePlaybackCutoff and measureInterruptCutoff preserve unsupported_prof
   assert.deepEqual(interruptBaseline.reasons, []);
 
   // Early profile validation on empty packet arrays.
-  const tenMs = { packetizationMs: 10, samplesPerPacket: 80 };
-  assert.throws(
-    () => measurePlaybackCutoff([], {}, { profile: tenMs }),
-    unsupportedOverride,
-  );
-  assert.throws(
-    () => measureInterruptCutoff([], { cutoffDeadlineMs: 20, profile: tenMs }),
-    unsupportedOverride,
-  );
+  for (const override of [
+    { packetizationMs: 10, samplesPerPacket: 80 },
+    { packetizationMs: "20", samplesPerPacket: 160 },
+    { packetizationMs: "10", samplesPerPacket: 80 },
+    { packetizationMs: null, samplesPerPacket: 0 },
+    { packetizationMs: false, samplesPerPacket: 0 },
+    { packetizationMs: "", samplesPerPacket: 0 },
+    { packetizationMs: Infinity, samplesPerPacket: Infinity },
+    { packetizationMs: -Infinity, samplesPerPacket: -Infinity },
+  ]) {
+    assert.throws(
+      () => measurePlaybackCutoff([], {}, { profile: override }),
+      unsupportedOverride,
+    );
+    assert.throws(
+      () =>
+        measureInterruptCutoff([], { cutoffDeadlineMs: 20, profile: override }),
+      unsupportedOverride,
+    );
+  }
 
   // Ratio-matching framing-only overrides retain unsupported_profile_override.
   for (const override of [
@@ -503,6 +538,14 @@ test("measurePlaybackCutoff and measureInterruptCutoff preserve unsupported_prof
     { packetizationMs: -20, samplesPerPacket: -160 },
     { packetizationMs: 5, samplesPerPacket: 40 },
     { packetizationMs: 0.125, samplesPerPacket: 1 },
+    { packetizationMs: "20", samplesPerPacket: 160 },
+    { packetizationMs: "10", samplesPerPacket: 80 },
+    { packetizationMs: null, samplesPerPacket: 0 },
+    { packetizationMs: false, samplesPerPacket: 0 },
+    { packetizationMs: "", samplesPerPacket: 0 },
+    { packetizationMs: true, samplesPerPacket: 8 },
+    { packetizationMs: Infinity, samplesPerPacket: Infinity },
+    { packetizationMs: -Infinity, samplesPerPacket: -Infinity },
   ]) {
     assert.throws(
       () =>
@@ -520,19 +563,21 @@ test("measurePlaybackCutoff and measureInterruptCutoff preserve unsupported_prof
     );
   }
 
-  // Ratio-mismatched, non-finite, and wrong-type framing fail with inconsistent_packetization_profile.
+  // Ratio-mismatched and non-coercible wrong-type framing fail with inconsistent_packetization_profile.
   for (const override of [
     { packetizationMs: 10, samplesPerPacket: 160 },
     { packetizationMs: 20, samplesPerPacket: 320 },
     { packetizationMs: 20, samplesPerPacket: 80 },
-    { packetizationMs: "20", samplesPerPacket: 160 },
+    { packetizationMs: 20, samplesPerPacket: 0 },
     { packetizationMs: 20, samplesPerPacket: "160" },
+    { packetizationMs: "20", samplesPerPacket: "160" },
     { packetizationMs: NaN, samplesPerPacket: NaN },
-    { packetizationMs: Infinity, samplesPerPacket: Infinity },
     { packetizationMs: 20n, samplesPerPacket: 160 },
-    { packetizationMs: null, samplesPerPacket: 0 },
-    { packetizationMs: false, samplesPerPacket: 0 },
-    { packetizationMs: "", samplesPerPacket: 0 },
+    { packetizationMs: 20, samplesPerPacket: 160n },
+    { packetizationMs: undefined, samplesPerPacket: 160 },
+    { packetizationMs: 20, samplesPerPacket: undefined },
+    { packetizationMs: null, samplesPerPacket: 160 },
+    { packetizationMs: true, samplesPerPacket: 160 },
   ]) {
     assert.throws(
       () =>
