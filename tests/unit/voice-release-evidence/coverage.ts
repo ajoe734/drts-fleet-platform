@@ -606,6 +606,9 @@ type Measurement = {
   entries: string[];
   claims: Claim[];
   levels: Set<Level>;
+  // Undefined means no primary was claimed. An empty intersection means
+  // no single ledger artifact satisfies all the supplied identifiers.
+  matchingArtifacts?: EvidenceArtifact[];
 };
 
 function primaryKey(key: string) {
@@ -664,19 +667,21 @@ function measurementClaims(
       }
       const part = primaryKey(key);
       if (!part) continue;
+      const artifacts = Array.isArray(record.artifacts) ? record.artifacts : [];
+      group.matchingArtifacts = (group.matchingArtifacts ?? artifacts).filter(
+        (artifact) => artifact?.[part] === value,
+      );
       for (const receipt of receipts)
         if (receipt.artifact?.[part] === value) group.levels.add(receipt.level);
       // Dropping a receipt cannot erase a uniquely attributable ledger
       // artifact. Only explicit primary keys participate, never raw audio
       // or other attachment fields.
-      if (Array.isArray(record.artifacts)) {
-        for (const artifact of record.artifacts) {
-          if (artifact?.[part] !== value) continue;
-          const possible = levels.filter((level) =>
-            kinds[level].includes(artifact.kind),
-          );
-          if (possible.length === 1) group.levels.add(possible[0]!);
-        }
+      for (const artifact of artifacts) {
+        if (artifact?.[part] !== value) continue;
+        const possible = levels.filter((level) =>
+          kinds[level].includes(artifact.kind),
+        );
+        if (possible.length === 1) group.levels.add(possible[0]!);
       }
     }
   }
@@ -684,18 +689,44 @@ function measurementClaims(
 }
 
 // A matching ref or digest binds the whole section, including conflicting
-// claims. A different primary can be an independent attempt on the same
-// workflow. With no primary, use the test run, never the deployment run.
+// claims. Only a resolved alternative primary, a distinct D2 path or a
+// different test run can separate an unfamiliar primary from this attempt.
 function appliesToAttempt(group: Measurement, receipt: LevelReceipt | NonPass) {
-  const { levels, claims } = group;
+  const { levels, claims, matchingArtifacts } = group;
   if (levels.size && !levels.has(receipt.level)) return false;
-  const primary = claims.filter(({ key }) => primaryKey(key));
-  if (levels.size && primary.length)
-    return primary.some(
-      ({ key, value }) => receipt.artifact?.[primaryKey(key)!] === value,
-    );
+  if (levels.size && matchingArtifacts) {
+    if (
+      claims.some(({ key, value }) => {
+        const part = primaryKey(key);
+        return part && receipt.artifact?.[part] === value;
+      })
+    )
+      return true;
+    if (matchingArtifacts.some((a) => kinds[receipt.level].includes(a.kind)))
+      return false;
+    if (
+      receipt.level === "D2_formal_composition_live_provider" &&
+      receipt.provider_path
+    ) {
+      const paths = claims.filter(({ key }) => key === "provider_path");
+      if (
+        paths.length &&
+        paths.every(
+          ({ value }) =>
+            (value === "audio_sip" || value === "formal_composition") &&
+            value !== receipt.provider_path,
+        )
+      )
+        return false;
+    }
+  }
   const runs = claims.filter(({ key }) => key === "run_id");
-  return !runs.length || runs.some(({ value }) => value === receipt.run_id);
+  return (
+    !runs.length ||
+    runs.some(
+      ({ value }) => !positiveIntegerString(value) || value === receipt.run_id,
+    )
+  );
 }
 
 function measurementGaps(
@@ -714,7 +745,7 @@ function measurementGaps(
     // even when one receipt's ref and the other's digest each exist.
     if (bound && levels.size > 1) gaps.push("artifact_binding");
     if (!appliesToAttempt(group, receipt)) continue;
-    const primary = bound && claims.some(({ key }) => primaryKey(key));
+    const primary = bound && group.matchingArtifacts !== undefined;
     const deploymentBound =
       bound ||
       unique ||
@@ -781,7 +812,9 @@ function measurementGaps(
         ((key === "artifact.kind" || key === "artifact_kind") &&
           receipt.artifact?.kind !== value)
       )
-        gaps.push("artifact_binding");
+        // An unresolved primary blocks credit, but does not change the
+        // frozen source of an explicitly scoped non-run or failure.
+        resultGaps.push("artifact_binding");
       // A layer count may aggregate several runs. A primary's count may not.
       if (
         key === "samples" &&
