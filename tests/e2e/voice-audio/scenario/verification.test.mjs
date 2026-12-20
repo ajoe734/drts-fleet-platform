@@ -11284,3 +11284,74 @@ test("Codex e4e69b: H10 callback exception binds recorded request, playback and 
     }
   }
 });
+
+test("Codex ec2f4de: first response start belongs to confirmation round", () => {
+  for (const mode of ["confirm", "reject"])
+    for (const kind of ["ok", "wrong", "old", "v2"]) {
+      const pair = c04Pair();
+      const call = pair[mode];
+      const start = call.events[15];
+      call.events[16].confirmationDecision = mode;
+      start.confirmationDecision =
+        kind === "wrong" ? (mode === "confirm" ? "reject" : "confirm") : mode;
+      if (kind === "old") start.playbackIdHash = "stale";
+      if (kind === "v2") start.proposalVersion = 2;
+      const o = { ...call, caseId: "VA-B01", mode };
+      const results = [
+        verifyC04StopPoints({ confirmCall: pair.confirm, rejectCall: pair.reject }),
+        verifyConfirmationStopPoint(o),
+        verifyProposalLifecycle({ ...o, expectedFinalDecision: mode }),
+        verifyScenarioRun({ ...o, confirmation: o, requireCleanTeardown: true }),
+      ];
+      assert.equal(runTimeline(call.events).rejections.length, 0, kind);
+      for (const result of results) assert.equal(result.passed, kind === "ok", `${mode}/${kind}`);
+    }
+  for (const kind of ["ok", "wrong", "op", "version", "playback"]) {
+    const events = reviewCallbackBaseline();
+    const start = events.find((e) => e.atMs === 76);
+    if (kind === "wrong") start.confirmationDecision = "reject";
+    if (kind === "op") start.operationIdHash = "other";
+    if (kind === "version") start.proposalVersion = 2;
+    if (kind === "playback") start.playbackIdHash = "stale";
+    assertReviewResult(events, "VA-H10", kind === "ok", kind);
+  }
+});
+
+test("Codex ec2f4de: identity and presentation cannot own a task before confirmation", () => {
+  for (const kind of ["base", "identityStart", "identityEnd", "present", "presentOperation", "prior"]) {
+    const events = reviewCallbackBaseline();
+    const at = (time) => events.find((e) => e.atMs === time);
+    const identity = kind === "identityStart" || kind === "identityEnd";
+    const request = kind === "present" ? "present" : "prior";
+    if (identity) at(kind === "identityStart" ? 11 : 13).operationIdHash = "other";
+    if (kind === "presentOperation") at(50).operationIdHash = "other";
+    if (kind !== "base")
+      events.push({
+        type: "receipt_committed",
+        callIdHash: "A",
+        atMs: identity ? 12 : 51,
+        operationIdHash: "other",
+        receiptIdHash: "different",
+        entityKind: "task",
+        durableCommitCount: 1,
+        originatingRequestIdHash: request,
+        requestIdHashes: [request],
+      });
+    assertReviewResult(events, "VA-H10", ["base", "prior"].includes(kind), kind);
+  }
+});
+
+test("Codex ec2f4de: overlapping same-operation replay completes after receipt", () => {
+  for (const kind of ["base", "early", "overlap", "after"]) {
+    const events = reviewCallbackBaseline();
+    if (kind !== "base") {
+      events.push(...toolPair(
+        "A", "retry", "respond_to_confirmation",
+        kind === "after" ? 85 : 81, kind === "early" ? 82 : 86,
+        "replayed", { operationIdHash: "cb", confirmationDecision: "confirm", requestIdHash: "r" },
+      ));
+      events.find((e) => e.atMs === 83).requestIdHashes.push("r");
+    }
+    assertReviewResult(events, "VA-H10", kind !== "early", kind);
+  }
+});

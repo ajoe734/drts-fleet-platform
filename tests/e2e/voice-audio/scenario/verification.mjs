@@ -572,6 +572,12 @@ function extractToolsForCall(timeline, callIdHash) {
         workerSessionIdHash: event.workerSessionIdHash,
         requestIdHash: event.requestIdHash,
         providerSessionIdHash: event.providerSessionIdHash,
+        operationIdHash: event.operationIdHash,
+        confirmationDecision: event.confirmationDecision,
+        proposalIdHash: event.proposalIdHash,
+        proposalVersion: event.proposalVersion,
+        playbackIdHash: event.playbackIdHash,
+        playbackGeneration: event.playbackGeneration,
       });
     } else if (event.type === "tool_call_completed") {
       const started = startedById.get(event.toolCallIdHash);
@@ -591,6 +597,12 @@ function extractToolsForCall(timeline, callIdHash) {
         workerSessionIdHash: event.workerSessionIdHash,
         startedWorkerSessionIdHash: started?.workerSessionIdHash,
         startedRequestIdHash: started?.requestIdHash,
+        startedOperationIdHash: started?.operationIdHash,
+        startedConfirmationDecision: started?.confirmationDecision,
+        startedProposalIdHash: started?.proposalIdHash,
+        startedProposalVersion: started?.proposalVersion,
+        startedPlaybackIdHash: started?.playbackIdHash,
+        startedPlaybackGeneration: started?.playbackGeneration,
         providerSessionIdHash: event.providerSessionIdHash,
         startedProviderSessionIdHash: started?.providerSessionIdHash,
         playbackIdHash: event.playbackIdHash,
@@ -1038,6 +1050,7 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         decision.event.utteranceStartedMs > responseStart.atMs) ||
       (decision.event.utteranceEndedMs !== undefined &&
         decision.event.utteranceEndedMs > responseStart.atMs) ||
+      !responseStartMatchesRound(responseStart, response, decision.event, readback.event) ||
       (response.playbackIdHash !== undefined &&
         response.playbackIdHash !== readback.event.playbackIdHash) ||
       (response.playbackGeneration !== undefined &&
@@ -1272,7 +1285,8 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       replay.operationIdHash === committed.operationIdHash &&
       (start.operationIdHash === undefined ||
         start.operationIdHash === committed.operationIdHash) &&
-      start.atMs >= receipt.atMs &&
+      start.atMs >= evidence.decision.atMs &&
+      replay.atMs >= receipt.atMs &&
       replay.atMs >= start.atMs &&
       (replay.confirmationDecision === undefined ||
         replay.confirmationDecision === "confirm") &&
@@ -1411,8 +1425,9 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
             ({ event: receipt }) =>
               receipt.entityKind === "task" &&
               receipt.atMs >= event.atMs &&
-              ((result?.operationIdHash !== undefined &&
-                receipt.operationIdHash === result.operationIdHash) ||
+              (([event.operationIdHash, result?.operationIdHash].some(
+                (id) => id !== undefined && receipt.operationIdHash === id,
+              )) ||
                 requests.some(
                   (id) =>
                     receipt.originatingRequestIdHash === id ||
@@ -1427,6 +1442,37 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       return true;
     } else if (
       event.type === "tool_call_started" &&
+      event.name === "present_confirmation" &&
+      [...waits.values()].some(
+        (wait) => wait.connected || event.atMs < wait.deadlineMs,
+      ) &&
+      (() => {
+        const result = completed.get(event.toolCallIdHash);
+        const requests = [event.requestIdHash, result?.requestIdHash].filter(
+          (id) => id !== undefined,
+        );
+        return (
+          ["committed", "replayed"].includes(result?.outcome) ||
+          receipts.some(
+            ({ event: receipt }) =>
+              ["task", "order"].includes(receipt.entityKind) &&
+              receipt.atMs >= event.atMs &&
+              ([event.operationIdHash, result?.operationIdHash].some(
+                (id) => id !== undefined && receipt.operationIdHash === id,
+              ) ||
+                requests.some(
+                  (id) =>
+                    receipt.originatingRequestIdHash === id ||
+                    receiptContainsRequest(receipt, id),
+                )),
+          )
+        );
+      })()
+    ) {
+      // Readback only presents a prepared proposal; it never commits a task.
+      return true;
+    } else if (
+      event.type === "tool_call_started" &&
       event.name === "prepare_callback" &&
       [...waits.values()].some(
         (wait) => wait.connected || event.atMs < wait.deadlineMs,
@@ -1436,12 +1482,14 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         return (
           ["committed", "replayed"].includes(result?.outcome) ||
           result?.operationIdHash !== undefined ||
+          event.operationIdHash !== undefined ||
           receipts.some(
             ({ event: receipt }) =>
               receipt.entityKind === "task" &&
               receipt.atMs >= event.atMs &&
-              ((result?.operationIdHash !== undefined &&
-                receipt.operationIdHash === result.operationIdHash) ||
+              (([event.operationIdHash, result?.operationIdHash].some(
+                (id) => id !== undefined && receipt.operationIdHash === id,
+              )) ||
                 [event.requestIdHash, result?.requestIdHash].some(
                   (id) =>
                     id !== undefined &&
@@ -1641,6 +1689,23 @@ function prepareMatchesReadback(tool, readback, operationIdHash, timingMode) {
   );
 }
 
+function responseStartMatchesRound(start, response, decision, readback) {
+  return (
+    (start?.confirmationDecision === undefined ||
+      start.confirmationDecision === decision.decision) &&
+    (start?.proposalIdHash === undefined ||
+      start.proposalIdHash === readback.proposalIdHash) &&
+    (start?.proposalVersion === undefined ||
+      start.proposalVersion === readback.proposalVersion) &&
+    (start?.playbackIdHash === undefined ||
+      start.playbackIdHash === readback.playbackIdHash) &&
+    (start?.playbackGeneration === undefined ||
+      start.playbackGeneration === readback.playbackGeneration) &&
+    (start?.operationIdHash === undefined ||
+      start.operationIdHash === response.operationIdHash)
+  );
+}
+
 function recordedResponseMatches(tool, decisions, readbacks) {
   if (
     tool.name !== "respond_to_confirmation" ||
@@ -1675,7 +1740,20 @@ function recordedResponseMatches(tool, decisions, readbacks) {
     (tool.playbackIdHash !== undefined &&
       tool.playbackIdHash !== readback.playbackIdHash) ||
     (tool.playbackGeneration !== undefined &&
-      tool.playbackGeneration !== readback.playbackGeneration)
+      tool.playbackGeneration !== readback.playbackGeneration) ||
+    !responseStartMatchesRound(
+      {
+        confirmationDecision: tool.startedConfirmationDecision,
+        proposalIdHash: tool.startedProposalIdHash,
+        proposalVersion: tool.startedProposalVersion,
+        playbackIdHash: tool.startedPlaybackIdHash,
+        playbackGeneration: tool.startedPlaybackGeneration,
+        operationIdHash: tool.startedOperationIdHash,
+      },
+      tool,
+      decision,
+      readback,
+    )
   )
     return false;
   const effect = ["committed", "replayed"].includes(tool.outcome);
@@ -2978,6 +3056,12 @@ export function verifyProposalLifecycle(input = {}) {
         workerSessionIdHash: event.workerSessionIdHash,
         requestIdHash: event.requestIdHash,
         providerSessionIdHash: event.providerSessionIdHash,
+        operationIdHash: event.operationIdHash,
+        confirmationDecision: event.confirmationDecision,
+        proposalIdHash: event.proposalIdHash,
+        proposalVersion: event.proposalVersion,
+        playbackIdHash: event.playbackIdHash,
+        playbackGeneration: event.playbackGeneration,
       });
     if (event.type === "tool_call_completed") {
       const started = toolNames.get(event.toolCallIdHash);
@@ -2990,6 +3074,12 @@ export function verifyProposalLifecycle(input = {}) {
         startedWorkerSessionIdHash: started?.workerSessionIdHash,
         startedProviderSessionIdHash: started?.providerSessionIdHash,
         startedRequestIdHash: started?.requestIdHash,
+        startedOperationIdHash: started?.operationIdHash,
+        startedConfirmationDecision: started?.confirmationDecision,
+        startedProposalIdHash: started?.proposalIdHash,
+        startedProposalVersion: started?.proposalVersion,
+        startedPlaybackIdHash: started?.playbackIdHash,
+        startedPlaybackGeneration: started?.playbackGeneration,
         completedRequestIdHash: event.requestIdHash,
         requestIdHash: event.requestIdHash ?? started?.requestIdHash,
         sourceIndex,

@@ -747,3 +747,15 @@ Node v22.23.2：`timeout 135s node --test --test-reporter=tap tests/e2e/voice-au
 | H10 撤回前同操作 replay        | `voice-agent-tools.ts:936–943`、`voice-confirmation.service.ts:1047–1117`、`../evidence/validate.mjs:728–734,822–840`；將合法 replay（同工具／operation、收據後）綁唯一已驗 callback，明示 decision、proposal 版本／播放須一致，replay 不消耗第二次確認；撤回後的同 operation replay 亦不得變更確認 | @85–86 同操作 replay 原 `disallowed_tool_failure` → pass，@91–92 合法 replay pass；明示 reject、完成端／開始端版本2、開始端異 operation、錯播放、異工具、收據前 replay 維持 fail；ACK 後新啟工具維持拒絕 | hosted ACK／真重試仍須原卡驗收                 |
 
 本輪限時 scenario／關聯回歸、lint、scope／trailers 與本地／remote／PR 同 SHA 結果以交審摘要及同目錄增量 log 為準；同 SHA CI、獨立 review、merge 與母卡 hosted 外部驗收未由離線測試替代。VM 未啟 UA、PBX、DB、產品服務、browser 或 Docker。
+
+### #4124 `ec2f4deea22da6f9871e4fbf5deebd1ea48e5e7b` 退修（Codex `codex-20261220T185237Z-5deed5e7`）
+
+原卡 `VOICE-E2E-SCENARIO-001` 的 hosted 通話及外部驗收仍獨立待辦。本卡只對合成的已錄事件執行正式 reducer/verifier，不注入工具或成功紀錄。上一候選 `d010dd2`、`b841fad`、`9daa327` 原觸發由 reviewer 複核 9/9。Node v22.23.2，以 `timeout 65s node --test --test-reporter=tap --test-name-pattern='Codex ec2f4de:' tests/e2e/voice-audio/scenario/verification.test.mjs` 先跑正式三組紅測：舊 SHA **0/3、exit 1**，兩入口 reducer 無 rejection；修後 **3/3、exit 0**。增量證據位於 canonical `.local/voice-e2e-scenario-001-dev-3-ec2f4de/{red,green}.log`，不複製舊版檔案。
+
+| Finding／驗收 | 正式契約與修正位置 | ec2f4de 舊版 → 修後正反例 | 未驗／限制 |
+| --- | --- | --- | --- |
+| C04/H10 首次 response 開始端明示矛盾 | `voice-agent-tools.ts:936–949`；`verification.mjs` 的 `extractToolsForCall`、`verifyProposalLifecycle.acceptedTools` 保留開始端決定／操作／提案／播放投影；`recordedResponseMatches` 與 `callbackEvidence` 共用 `responseStartMatchesRound` 綁同輪，完成端原規則保留 | B01 confirm/reject wrong/old/v2 四入口原 pass → fail，相符開始／完成 pass；H10 wrong/op/version/playback 原誤通 → fail，相符／省略正例保留 | 真語音決定與外部 API 待 hosted |
+| H10 確認前身分／覆誦已建 task | `cases-86.json:5182–5195`、`voice-agent-tools.ts:920–935`；`bookingStartedInHandoffWait` 對身分工具與 present 的開始／完成 operation、request 與 task 收據的 origin／清單逐項核對，不把 prepare 內層提案識別當提交 | 身分開始端 operation 與 @12 task 連結、完成端同連結，present @52 request 與 @51 task 連結原 pass → fail；present 開始端 operation 連結 fail；無關 prior 與 baseline pass | task 真寫入待 hosted |
+| H10 overlapping replay | `../evidence/validate.mjs:822–840`、`voice-confirmation.service.ts:1038–1042,1081–1117`；`callbackReplayMatches` 用已錄決定及完成相對收據時刻，保留同操作、語音、ACK 及原請求約束 | @81–86 replay（@80 決定、@83 收據）原 fail → pass；@81–82 收據前完成 fail，@85–86 收據後正例 pass | 真鎖／PG 重試待 hosted |
+
+本輪整體離線回歸及 lint、scope／trailers、本地／remote／PR SHA 的最終結果以交接與同目錄增量 log 為準；本機 scoped pass 不取代同 SHA review／CI／merge 或母卡 hosted acceptance。VM 未啟產品服務、UA、PBX、DB、browser、Docker。
