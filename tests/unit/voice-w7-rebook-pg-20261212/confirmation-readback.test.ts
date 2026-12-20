@@ -30,6 +30,8 @@ const session = {
 const at = "2026-12-12T01:00:00.000Z";
 const later = "2026-12-12T01:01:00.000Z";
 const expiresAt = "2026-12-12T01:03:00.000Z";
+const originalCommand = randomUUID();
+const newCommand = randomUUID();
 const roles = ["cancellation", "replacement"] as const;
 type Role = (typeof roles)[number];
 
@@ -84,8 +86,13 @@ const pair = {
 
 // Simulated pg projections, independent of the helper's captured expectations.
 // Only #3887's consumed rebook rows persist the actual confirmationUtterance.
-function snapshot(pending: boolean): RebookConfirmationRows {
+function snapshot(
+  status: "armed" | keyof typeof outcomes,
+): RebookConfirmationRows {
+  const pending = status === "armed" || status === "drafting";
   const rows: RebookConfirmationRows = {
+    orders: [],
+    audits: [],
     sessions: [
       {
         ...session,
@@ -143,6 +150,20 @@ function snapshot(pending: boolean): RebookConfirmationRows {
       confirmed_at: role === "cancellation" ? at : pending ? null : later,
       source_utterance_refs: consumed ? [utterance.sourceUtteranceRef] : [],
       answer: consumed ? { ...utterance } : null,
+    });
+  }
+  if (status === "committed") {
+    const confirmation_id = presented.replacement.confirmationId;
+    rows.orders.push({
+      order_id: "new",
+      voice_intent_id: keys.replacement.intentId,
+      customer_confirmation_id: confirmation_id,
+    });
+    rows.audits.push({
+      order_id: "new",
+      command_id: newCommand,
+      intent_id: keys.replacement.intentId,
+      confirmation_id,
     });
   }
   return rows;
@@ -297,14 +318,12 @@ async function observe(
     expected: outcomes[status],
     cancellation: await read("cancellation"),
     replacement: await read("replacement"),
-    confirmationRows: snapshot(status === "drafting"),
+    confirmationRows: snapshot(status),
   };
 }
-const originalCommand = randomUUID();
-const newCommand = randomUUID();
 
 async function journey() {
-  const armed = snapshot(true);
+  const armed = snapshot("armed");
   const rollback = await observe("drafting");
   const retry = await observe("committed");
   const replay = await observe("committed");
@@ -346,7 +365,7 @@ describe("VA-B11 per-proposal confirmation readback", () => {
 
 describe("independent presentation and playback boundaries", () => {
   it("binds both identities in a single h.read() query and rejects missing or split results", async () => {
-    const rows = snapshot(true);
+    const rows = snapshot("armed");
     const query = vi
       .fn<Parameters<typeof readRebookConfirmations>[0]["query"]>()
       .mockResolvedValue({ rows: [rows] });
@@ -366,13 +385,15 @@ describe("independent presentation and playback boundaries", () => {
       "voice.session",
       "voice.proposal",
       "voice.confirmation",
+      "ops.phase1_owned_orders",
+      "voice.booking_audit_intent",
     ])
       expect(sql).toContain(`FROM ${table}`);
     expect(sql).toContain("active_confirmation_id");
     expect(sql).toContain("armed_after_playback_seq::text");
     expect(sql).toContain("playback_generation");
     expect(sql).not.toMatch(/\b(count|distinct|limit|insert|update|delete)\b/i);
-    for (const result of [[], [rows, snapshot(true)]]) {
+    for (const result of [[], [rows, snapshot("armed")]]) {
       query.mockResolvedValueOnce({ rows: result });
       await expect(readRebookConfirmations({ query }, pair)).rejects.toThrow(
         "one confirmation snapshot",
@@ -514,7 +535,7 @@ describe("the receipt-write fault leaves exactly the same pending answer", () =>
       const rows = rollback.confirmationRows[table];
       rows.splice(0, 1);
       expect(check).toThrow();
-      rollback.confirmationRows = snapshot(true);
+      rollback.confirmationRows = snapshot("armed");
       const original = rollback.confirmationRows[table];
       Object.assign(rollback.confirmationRows, {
         [table]: [...original, original[0]],
@@ -531,6 +552,20 @@ describe("the receipt-write fault leaves exactly the same pending answer", () =>
 });
 
 describe("terminal replacement evidence", () => {
+  it("ties the order and audit to the creation answer even with intact confirmations and receipts", async () => {
+    const { rollback, retry, replay, attempts, check } = await journey();
+    const wrong = presented.cancellation.confirmationId;
+    retry.confirmationRows.orders[0]!.customer_confirmation_id = wrong;
+    assertRebookOperationProjections(keys, attempts);
+    expect(check).toThrow("replacement order confirmation");
+    retry.confirmationRows = snapshot("committed");
+    replay.confirmationRows.audits[0]!.confirmation_id = wrong;
+    expect(check).toThrow("replacement audit confirmation");
+    replay.confirmationRows = snapshot("committed");
+    rollback.confirmationRows.orders = retry.confirmationRows.orders;
+    expect(check).toThrow("unexpected confirmed order");
+  });
+
   it.each(["rollback", "retry", "replay"] as const)(
     "retains the original cancellation after %s",
     async (stage) => {
@@ -549,7 +584,7 @@ describe("terminal replacement evidence", () => {
       const result = await journey();
       const observation = result[stage];
       const reset = () => {
-        observation.confirmationRows = snapshot(false);
+        observation.confirmationRows = snapshot("committed");
         return observation.confirmationRows.confirmations[1]!;
       };
       for (const change of [
@@ -596,7 +631,7 @@ describe("terminal replacement evidence", () => {
 
   it("keeps the classified refusal consumed and never authorizes retry", async () => {
     const failed = await observe("failed");
-    const armed = snapshot(true);
+    const armed = snapshot("armed");
     const verify = (...attempts: RebookConfirmationObservation[]) =>
       assertRebookConfirmationSequence(keys, pair, armed, attempts);
     verify(failed);
@@ -604,9 +639,9 @@ describe("terminal replacement evidence", () => {
     expect(() => verify(failed, again)).toThrow("business refusal is terminal");
     const retry = await observe("committed");
     expect(() => verify(failed, retry)).toThrow();
-    failed.confirmationRows = snapshot(true);
+    failed.confirmationRows = snapshot("armed");
     expect(() => verify(failed)).toThrow("active confirmation");
-    failed.confirmationRows = snapshot(false);
+    failed.confirmationRows = snapshot("failed");
     failed.rows.events = [];
     expect(() => verify(failed)).toThrow("indeterminate replacement outcome");
   });

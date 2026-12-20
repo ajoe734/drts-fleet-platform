@@ -148,6 +148,17 @@ export type RebookConfirmationRows = {
     source_utterance_refs: string[];
     answer: NativeConfirmationUtterance | null;
   })[];
+  orders: {
+    order_id: string;
+    voice_intent_id: string | null;
+    customer_confirmation_id: string | null;
+  }[];
+  audits: {
+    command_id: string;
+    order_id: string;
+    intent_id: string | null;
+    confirmation_id: string | null;
+  }[];
 };
 
 // One independent statement on h.read(). Follow both ends of each binding
@@ -183,10 +194,23 @@ const confirmationSql = `
        OR intent_id = ANY($4::uuid[]) OR evidence->>'proposalRef' = ANY($5::varchar[])
        OR readback_playback_id = ANY($7::uuid[])
        OR (voice_session_id = $1 AND state IN ('readback_playing', 'awaiting_answer', 'accepted'))
+  ), orders AS (
+    SELECT order_id, voice_intent_id, customer_confirmation_id
+    FROM ops.phase1_owned_orders
+    WHERE voice_intent_id = ANY($4::uuid[]) OR customer_confirmation_id = ANY($2::uuid[])
+  ), audits AS (
+    SELECT command_id, order_id, record->'intentId' AS intent_id,
+           record->'confirmationId' AS confirmation_id
+    FROM voice.booking_audit_intent
+    WHERE record->>'intentId' = ANY($4::uuid[]::text[])
+       OR record->>'confirmationId' = ANY($2::uuid[]::text[])
+       OR order_id IN (SELECT order_id FROM orders)
   )
   SELECT (SELECT COALESCE(jsonb_agg(s), '[]') FROM sessions s) AS sessions,
          (SELECT COALESCE(jsonb_agg(p), '[]') FROM proposals p) AS proposals,
-         (SELECT COALESCE(jsonb_agg(c), '[]') FROM confirmations c) AS confirmations`;
+         (SELECT COALESCE(jsonb_agg(c), '[]') FROM confirmations c) AS confirmations,
+         (SELECT COALESCE(jsonb_agg(o), '[]') FROM orders o) AS orders,
+         (SELECT COALESCE(jsonb_agg(a), '[]') FROM audits a) AS audits`;
 
 export async function readRebookConfirmations(
   db: {
@@ -282,8 +306,9 @@ function assertSnapshot(
   keys: Keys,
   pair: Pair,
   rows: RebookConfirmationRows,
-  pending: boolean,
+  observation?: RebookProjectionObservation,
 ) {
+  const pending = !observation || observation.expected.state === "drafting";
   deepStrictEqual(
     rows.sessions,
     [
@@ -309,6 +334,43 @@ function assertSnapshot(
     2,
     "expected exactly two rebook confirmations",
   );
+
+  // V0088 and V0092. Only a successful replacement can own these writes.
+  // The original order and its audit retain their original create identity.
+  if (observation?.expected.state === "succeeded") {
+    const { intent_id, confirmation_id } = pair.replacement.ticket;
+    const order_id = observation.expected.orderId;
+    const receipt = observation.rows.receipts.find(
+      (r) => r.intent_id === intent_id,
+    );
+    ok(receipt, "missing replacement command");
+    deepStrictEqual(
+      rows.orders,
+      [
+        {
+          order_id,
+          voice_intent_id: intent_id,
+          customer_confirmation_id: confirmation_id,
+        },
+      ],
+      "replacement order confirmation",
+    );
+    deepStrictEqual(
+      rows.audits,
+      [
+        {
+          command_id: receipt.command_id,
+          order_id,
+          intent_id,
+          confirmation_id,
+        },
+      ],
+      "replacement audit confirmation",
+    );
+  } else {
+    deepStrictEqual(rows.orders, [], "unexpected confirmed order");
+    deepStrictEqual(rows.audits, [], "unexpected confirmation audit");
+  }
 
   function check(role: Role, consumed: boolean) {
     const { ticket, proposal, answer } = pair[role];
@@ -391,15 +453,11 @@ export function assertRebookConfirmationSequence(
     );
   }
 
-  const before = assertSnapshot(keys, pair, armed, true);
+  const before = assertSnapshot(keys, pair, armed);
   const seen = new Set([armed.confirmations]);
   let consumedAt: string | null = null;
-  for (const {
-    expected,
-    confirmationRows,
-    cancellation,
-    replacement,
-  } of attempts) {
+  for (const attempt of attempts) {
+    const { confirmationRows, cancellation, replacement } = attempt;
     strictEqual(cancellation?.taskRef, keys.taskRef, "cancellation task");
     if (replacement)
       strictEqual(replacement.taskRef, keys.taskRef, "replacement task");
@@ -408,12 +466,7 @@ export function assertRebookConfirmationSequence(
       "reused confirmation snapshot",
     );
     seen.add(confirmationRows.confirmations);
-    const current = assertSnapshot(
-      keys,
-      pair,
-      confirmationRows,
-      expected.state === "drafting",
-    );
+    const current = assertSnapshot(keys, pair, confirmationRows, attempt);
     strictEqual(
       current.cancelledAt,
       before.cancelledAt,
