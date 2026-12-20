@@ -314,7 +314,23 @@ function contradictsAction(
   if (!instruction && "kind" in obj && aliases(obj, "instructionId").length) {
     return false;
   }
-  return aliases(obj, "availableActions").some((actions) => {
+  const descriptors = aliases(obj, "availableActions");
+  // Trip blocks an explicitly empty task-view list even with an enabled
+  // descriptor. Otherwise the backend falls back to allowedActions only
+  // when the view omits availableActions.
+  if (
+    !instruction &&
+    action === "complete" &&
+    aliases(obj, "allowedActions").some(
+      (allowed) =>
+        !Array.isArray(allowed) ||
+        allowed.length === 0 ||
+        (!descriptors.length && !allowed.includes(action)),
+    )
+  ) {
+    return true;
+  }
+  return descriptors.some((actions) => {
     if (!Array.isArray(actions) || (instruction && actions.length !== 1)) {
       return true;
     }
