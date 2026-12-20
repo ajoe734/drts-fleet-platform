@@ -1888,6 +1888,17 @@ export class PlatformPresenceService implements OnModuleInit {
     return { platformCode: records[0]!.platformCode, reason: "offline" };
   }
 
+  // Used only at the synchronous no-DB acceptance transition. Never
+  // authorize from the fallback map when the shared store is enabled.
+  isDispatchAvailableInMemory(driverId: string): boolean {
+    return (
+      !this.dbEnabled() &&
+      !this.resolveDispatchBlockingPresenceFromRecords(
+        Array.from(this.memory.get(driverId)?.values() ?? []),
+      )
+    );
+  }
+
   // Consulted by owned-fleet dispatch eligibility (listDispatchCandidates /
   // assertAssignmentEligibilityRecheck) so a driver who is busy or
   // disconnected on another bound platform is not also handed an owned

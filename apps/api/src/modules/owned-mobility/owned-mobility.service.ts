@@ -128,7 +128,6 @@ import type {
   PassengerRideTracking,
   PassengerRideDropoffRouteEstimate,
   DriverTrackingStatus,
-  ShiftRecord,
   PassengerBookingFareDisclosure,
   PassengerProfile,
   QueueCheckInCommand,
@@ -9582,9 +9581,10 @@ export class OwnedMobilityService
     task: DriverTaskRecord,
     order: OwnedOrderRecord,
     tracking: DriverTrackingStatus,
-    shifts: ShiftRecord[],
+    shiftId: string,
   ) {
     const { driverId, vehicleId } = task;
+    const shift = this.shifts?.getActiveShiftInMemory(driverId);
     const location = this.regulatoryRegistryService
       .listLatestDriverLocations()
       .find((row) => row.driverId === driverId);
@@ -9619,14 +9619,11 @@ export class OwnedMobilityService
           !binding.revokedAt &&
           Date.parse(binding.issuedAt) <= Date.parse(location.recordedAt),
       ) ||
-      !shifts.some(
-        (shift) =>
-          shift.driverId === driverId &&
-          shift.status === "active" &&
-          !shift.clockedOutAt &&
-          (!shift.vehicleId || shift.vehicleId === vehicleId) &&
-          Date.parse(shift.clockedInAt) <= Date.parse(location.recordedAt),
-      ) ||
+      shift?.shiftId !== shiftId ||
+      shift.clockedOutAt ||
+      (shift.vehicleId && shift.vehicleId !== vehicleId) ||
+      !(Date.parse(shift.clockedInAt) <= Date.parse(location.recordedAt)) ||
+      !this.platformPresenceService?.isDispatchAvailableInMemory(driverId) ||
       !this.forwarder ||
       this.forwarder
         .listOrders()
@@ -9674,10 +9671,6 @@ export class OwnedMobilityService
     );
     const forms = await this.prepareDispatchEligibility(order, [vehicleId], tx);
     this.assertDispatchComplianceGatesClear(order);
-    await this.regulatoryRegistryService.assertCurrentMatchingSuppressionClear(
-      driverId,
-      tx,
-    );
     await this.assertAssignmentEligibilityRecheck(
       order,
       task.dispatchJobId,
@@ -9722,7 +9715,9 @@ export class OwnedMobilityService
       const tracking =
         await this.regulatoryRegistryService.getDriverTrackingStatus(driverId);
       const shifts = await this.shifts.listShifts(driverId);
-      return { tracking, shifts };
+      const active = shifts.find((shift) => shift.status === "active");
+      if (!active) throw deny();
+      return { tracking, shiftId: active.shiftId };
     }
     if (
       !withinOwnedDispatchRadius(
@@ -9857,7 +9852,6 @@ export class OwnedMobilityService
               },
             );
           }
-          if (auto) await this.recheckAutomaticAcceptance(auto, bundle, tx);
           const lockedTask = bundle.task;
           this.assertOwnedDriverTaskActionAllowed(lockedTask, "accept");
           this.assertDriverTaskTransition(lockedTask, "accepted");
@@ -9869,6 +9863,7 @@ export class OwnedMobilityService
             tx,
             lockedTask.sourcePlatform,
           );
+          if (auto) await this.recheckAutomaticAcceptance(auto, bundle, tx);
           const updatedTask: DriverTaskRecord = {
             ...lockedTask,
             status: "accepted",
@@ -10018,49 +10013,33 @@ export class OwnedMobilityService
       }
       this.dispatchTraceLogs = [committed.traceLog, ...this.dispatchTraceLogs];
     } else {
-      if (auto) {
-        const dispatchJob = this.requireDispatchJob(task.dispatchJobId);
-        const availability = await this.recheckAutomaticAcceptance(auto, {
-          task,
-          assignment,
-          order,
-          dispatchJob,
-        });
-        // The no-DB cancellation path can replace objects while eligibility
-        // reads are outstanding. Fence the live references without an await.
-        if (
-          !availability ||
-          this.requireOrder(order.orderId) !== order ||
-          this.requireTask(taskId) !== task ||
-          this.getActiveDispatchAssignmentForOrder(order.orderId) !== assignment
-        )
-          throw new ApiRequestError(
-            409,
-            "AUTO_ACCEPT_INELIGIBLE",
-            "The offer changed during acceptance.",
-          );
-        this.assertLiveOwnedAvailability(
-          task,
-          order,
-          availability.tracking,
-          availability.shifts,
-        );
-        this.assertCurrentAutomaticOffer(auto, {
-          task,
-          assignment,
-          order,
-          dispatchJob,
-        });
-      }
-      if (task.status === "accepted" && assignment.status === "accepted")
-        return this.cloneTask(task);
-      this.assertDriverTaskTransition(task, "accepted");
+      const dispatchJob = auto ? this.requireDispatchJob(task.dispatchJobId) : null;
+      const availability = auto && dispatchJob
+        ? await this.recheckAutomaticAcceptance(auto, {task, assignment, order, dispatchJob})
+        : null;
+      let acceptedHere = false;
       const finalizeInMemoryAccept = () => {
         const latestTask = this.requireTask(taskId);
         const latestAssignment = this.requireAssignment(
           latestTask.assignmentId,
         );
         const latestOrder = this.requireOrder(latestTask.orderId);
+        // Suppression and all other asynchronous eligibility reads have
+        // finished. Revalidate live authorities and commit without yielding.
+        this.assertOwnedDriverTaskActionAllowed(latestTask, "accept");
+        if (auto) {
+          if (
+            !availability ||
+            !dispatchJob ||
+            latestOrder !== order ||
+            latestTask !== task ||
+            latestAssignment !== assignment ||
+            this.getActiveDispatchJobForOrder(order.orderId) !== dispatchJob ||
+            this.getActiveDispatchAssignmentForOrder(order.orderId) !== assignment
+          ) throw new ApiRequestError(409, "AUTO_ACCEPT_INELIGIBLE", "The offer changed during acceptance.");
+          this.assertLiveOwnedAvailability(task, order, availability.tracking, availability.shiftId);
+          this.assertCurrentAutomaticOffer(auto, {task, assignment, order, dispatchJob});
+        }
         this.assertDriverTaskTransition(latestTask, "accepted");
         if (
           latestTask.status === "accepted" &&
@@ -10080,6 +10059,7 @@ export class OwnedMobilityService
             },
           );
         }
+        acceptedHere = true;
         latestTask.status = "accepted";
         latestTask.acceptedAt = command.acceptedAt;
         latestAssignment.status = "accepted";
@@ -10123,6 +10103,7 @@ export class OwnedMobilityService
       ) {
         await maybeSuppressionPromise;
       }
+      if (!acceptedHere) return this.cloneTask(this.requireTask(taskId));
     }
     await this.recordAudit(
       {
