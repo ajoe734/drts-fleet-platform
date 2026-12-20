@@ -114,7 +114,11 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
     }
 
     it("checks ApiSuccessEnvelope.meta.actionReceipt and its request", () => {
-      const meta = { requestId: actionReceipt.requestId, actionReceipt };
+      const meta = {
+        requestId: actionReceipt.requestId,
+        actionReceipt,
+        timestamp: actionReceipt.createdAt,
+      };
       expect(check({}, meta)).toBeNull();
       expect(
         check(
@@ -125,6 +129,25 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       expect(check({}, { ...meta, requestId: "OTHER-01" })).toBe(
         "OPS_RECEIPT_MISMATCH",
       );
+    });
+
+    it("requires the mutation timestamp between creation and display, inclusive", () => {
+      const meta = { requestId: actionReceipt.requestId };
+      for (const timestamp of [
+        actionReceipt.createdAt,
+        row.ops_detail.screen.displayedAt,
+      ]) {
+        expect(check({ actionReceipt }, { ...meta, timestamp })).toBeNull();
+      }
+      for (const timestamp of [
+        undefined,
+        "2026-12-13T10:13:02.999999Z",
+        "2026-12-13T10:13:04.000001Z",
+      ]) {
+        expect(
+          check({ actionReceipt }, timestamp ? { ...meta, timestamp } : meta),
+        ).toBe("INVALID_OPS_READBACK_TIMELINE");
+      }
     });
 
     it("requires a request ID on retained mutation metadata and checks both aliases", () => {

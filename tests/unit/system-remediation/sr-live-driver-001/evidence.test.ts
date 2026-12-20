@@ -6199,10 +6199,14 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     data,
                     meta: {
                       requestId: receipt.requestId,
-                      timestamp: row.UTC_end,
+                      timestamp: receipt.createdAt,
                     },
                   }
-                : toSnakeCaseApiEnvelope(data, receipt.requestId, row.UTC_end),
+                : toSnakeCaseApiEnvelope(
+                    data,
+                    receipt.requestId,
+                    receipt.createdAt,
+                  ),
             );
           });
           expectRejected(result, "OPS_RECEIPT_MISMATCH");
@@ -6236,7 +6240,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             row.observed_server_or_recipient = JSON.stringify({
               data: completedTask,
               meta: {
-                timestamp: row.UTC_end,
+                timestamp: receipt.createdAt,
                 requestId: receipt.requestId,
                 actionReceipt: { ...receipt, auditId: "AUD-OTHER-001" },
               },
@@ -6272,7 +6276,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             toSnakeCaseApiEnvelope(
               { ...data, actionReceipt },
               requestId ?? actionReceipt.requestId,
-              String(server.observed_at_utc),
+              actionReceipt.createdAt,
             ),
           );
           return true;
@@ -6539,6 +6543,56 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               expect(result.passed).toBe(true);
             },
           );
+
+          it.each([
+            [true, "40"],
+            [false, "29.999999"],
+          ] as const)(
+            "checks the request timestamp even when the completed task omits the receipt (mutation %s, second %s)",
+            (mutation, second) => {
+              const result = runRound9Case((bundle) => {
+                const row = captureProof(bundle);
+                row.observed_server_or_recipient = JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    completedTask,
+                    mutation
+                      ? row.ops_detail!.screen.requestId
+                      : "REQ-QUERY-01",
+                    `2026-12-13T10:13:${second}Z`,
+                  ),
+                );
+              });
+              expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+            },
+          );
+
+          it("keeps a valid write observation distinct from its independent readback", () => {
+            const result = runRound9Case((bundle) => {
+              const row = captureProof(bundle);
+              const { actionReceipt } = makeOpsReadback(row);
+              row.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  { ...completedTask, actionReceipt },
+                  actionReceipt.requestId,
+                  "2026-12-13T10:13:29.5Z",
+                ),
+              );
+            });
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+
+          it("rejects a late platform mutation even with a valid independent readback", () => {
+            const result = runRound9Case(undefined, (idx, payload) => {
+              if (idx !== 2) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              retainWrite(payload, { ...loginPayload, platformCode: "uber" });
+              (server.meta as Record<string, unknown>).timestamp =
+                "2026-12-13T10:11:30.000001Z";
+              return true;
+            });
+            expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+          });
 
           it("rejects an early independent query even with a later attachment time", () => {
             const result = runRound9Case(captureProof, (idx, payload) => {
