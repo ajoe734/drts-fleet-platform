@@ -1,9 +1,4 @@
 export type VoiceLanguage = "cmn-TW" | "nan-TW" | "hak-TW";
-export type LanguageSelectionSource =
-  | "line_default"
-  | "customer_explicit"
-  | "verified_detector"
-  | "mixed_utterance";
 
 /**
  * VOICE-LLM-REDESIGN-20261207 / Multilingual contract (LANG-01..LANG-10):

@@ -31,14 +31,12 @@ Codex remains the independent reviewer.
   The diagnostic receive API must be consumed only by the diagnostic pipeline.
   Dialogue orchestration must invalidate uncommitted turns and reconcile already
   pending commands before resuming; the adapter does not mutate booking state.
-- `VoiceLanguageRouter` exposes verified selection prompt assets for playback
-  before ASR. `shortPrompt` is a text menu, not a translated/multilingual audio
-  asset. Configured prompt recordings require human language/accent review.
-  DTMF 3 selects Hakka without recognizing Mandarin first. Switching emits the
-  chosen model and a new provider epoch, requires EOS/drain of the old stream,
-  and invalidates old uncommitted proof epochs via
-  `acceptsUncommittedConfirmation`. The caller executes the returned transition
-  instructions and preserves confirmed draft/accepted command state.
+- `VoiceCallTurnCoordinator` selects a reply language within the current
+  session. `replyLanguagesFromEnv` reads the verified languages and
+  `resolveReplyLanguage` falls back to `cmn-TW` for an unavailable language.
+  The comparison collector tracks comprehension and output separately with
+  `evaluateLanguageCapabilityEvidence`. Verifying Taiwanese comprehension
+  and pronunciation requires recorded audio and language review.
 - TTS request fixtures retain provider model/name/textType independently of ASR
   model IDs. Hakka requires an explicit verified accent. Playback hooks execute
   clear before best-effort abort without waiting on an ACK. Clear failure is
@@ -53,18 +51,18 @@ Codex remains the independent reviewer.
 
 `tests/unit/uv-exec-011.test.ts` covers protocol ticket/readiness/frame limits,
 revision finality, drain expiry, all disconnect codes, isolated diagnostic replay,
-independent timer validation, DTMF/epoch switching, verified prompt/accent gates,
+independent timer validation, verified TTS language and accent gates,
 TTS request mapping, absent-controller cancellation evidence, clear/abort failure
 paths and production rejection.
 
 Run:
 
 ```sh
-pnpm exec vitest run tests/unit/uv-exec-011.test.ts tests/unit/uv-exec-008.test.ts tests/unit/uv-exec-009.test.ts
+timeout 120s pnpm exec vitest run tests/unit/uv-exec-011.test.ts tests/unit/uv-exec-008.test.ts tests/unit/uv-exec-009.test.ts tests/unit/voice-customer-service/language.test.ts --maxWorkers=1
 pnpm --filter @drts/voice-media-worker typecheck
 pnpm --filter @drts/voice-media-worker lint
 ```
 
-These provide local fixture evidence for `twm_protocol_fixture_evidence`,
-`language_switch_evidence` and `asr_disconnect_replay_evidence`; they are not
-formal account acceptance or same-SHA independent review evidence.
+These checks cover local `twm_protocol_fixture_evidence`,
+`asr_disconnect_replay_evidence`, reply configuration and collector behavior.
+Formal account acceptance and independent review require separate evidence.
