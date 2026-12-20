@@ -2909,14 +2909,6 @@ test("a multi-case retestScope is cleared once every named case passes, genuinel
   assert.deepEqual(reconciledL03.attempts[0].gaps, []);
 });
 
-// The retest-group view (`buildRetestIndex`'s `byCase`) only ever looks at
-// attempts explicitly tagged `retestOf` this exact fix task, so on its own
-// it cannot see a *later, untagged* attempt for the same candidate
-// SHA/profile/case -- it would still report the earlier tagged pass as
-// that group's "latest" entry for the case. The following four tests pin
-// down `remediationFulfilled`'s separate cross-check against
-// `state.latestEntryByCandidateProfileCase` (the case's true overall latest
-// attempt, tag or no tag), which is what actually prevents that blind spot.
 test("a tagged retest pass is never read as still fulfilling a remediation once a later, untagged attempt under the exact same candidate SHA/profile/case regresses to a fail", () => {
   const d1OnlyCaseMap = caseMap([
     {
@@ -3170,9 +3162,7 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
   // Later than the tagged retest, same candidate SHA/profile/case, but
   // itself an untagged *pass* -- the case has not regressed, it is simply
   // still passing under a routine subsequent run that was never submitted
-  // as an explicit retest claim. This must not be penalized the same way an
-  // untagged regression is: the cross-check only ever blocks on the overall
-  // latest attempt failing to read `passed`, never on the tag being absent.
+  // as an explicit retest claim.
   const laterUntaggedPass = attempt({
     candidateSha: CANDIDATE_B,
     profile: PROFILE_MEDIA,
@@ -3194,3 +3184,109 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
     "an untagged later pass that does not regress the case must not block a genuinely fulfilled remediation",
   );
 });
+
+for (const status of ["fail", "blocked", "not_run"]) {
+  test(`untagged ${status} invalidates a scoped pass until the same fix is retested`, async () => {
+    const cases = loadCaseMap();
+    const fixTaskId = "VOICE-E2E-FAULT-008";
+    const original = attempt({
+      caseId: "VA-A03",
+      candidateSha: CANDIDATE_A,
+      profile: PROFILE_LIVE,
+      evidenceClass: LIVE,
+      attemptedAt: "2026-12-14T00:00:00.000Z",
+      runKey: `original-${status}`,
+      record: failRecord({
+        runKey: `original-${status}`,
+        stage: "TOOL_EXECUTION",
+        withCorrelation: true,
+      }),
+      remediation: {
+        "VA-A03": {
+          owner: "VCS-CLEANUP-001",
+          fixTaskId,
+          retestScope: ["VA-A03", "VA-A04"],
+        },
+      },
+    });
+    const history = [original];
+    async function addPass(caseId, tag) {
+      const run = {
+        caseId,
+        candidateSha: CANDIDATE_B,
+        profile: PROFILE_LIVE,
+        runKey: `pass-${status}-${history.length}`,
+      };
+      const pass = attempt({
+        ...run,
+        evidenceClass: LIVE,
+        attemptedAt: `2026-12-14T0${history.length}:00:00.000Z`,
+        record: livePassRecord(run),
+        retestOf: { fixTaskId: tag },
+      });
+      pass.artifactVerification = await genuineArtifactVerificationFor(pass);
+      history.push(pass);
+    }
+    function addRegression(attemptedAt, options = {}) {
+      const runKey = `regression-${status}-${history.length}`;
+      const record = {
+        fail: () =>
+          failRecord({
+            runKey,
+            stage: "TOOL_EXECUTION",
+            withCorrelation: true,
+          }),
+        blocked: () => blockedRecord({}),
+        not_run: () => ({ version: VERSION, status: "not_run" }),
+      }[status]();
+      history.push(
+        attempt({
+          caseId: "VA-A04",
+          candidateSha: CANDIDATE_B,
+          profile: PROFILE_LIVE,
+          evidenceClass: LIVE,
+          attemptedAt,
+          runKey,
+          record,
+          ...options,
+        }),
+      );
+    }
+    function pending() {
+      const result = reconcileMilestoneEvidence(cases, history);
+      assert.deepEqual(result.rejected, []);
+      const gap = "pending_remediation_verification";
+      const a03 = result.cases.find((c) => c.caseId === "VA-A03");
+      const originalScope = a03.byScope.find(
+        (scope) => scope.candidateSha === CANDIDATE_A,
+      );
+      const pendingOnAttempt = a03.attempts[0].gaps.includes(gap);
+      assert.equal(originalScope.gaps.includes(gap), pendingOnAttempt);
+      return pendingOnAttempt;
+    }
+
+    const otherFix = "VOICE-E2E-UNRELATED-011";
+    await addPass("VA-A03", fixTaskId);
+    await addPass("VA-A04", fixTaskId);
+    assert.equal(pending(), false);
+
+    addRegression("2026-12-14T03:00:00.000Z");
+    assert.equal(pending(), true);
+    await addPass("VA-A04", otherFix);
+    assert.equal(pending(), true, "another fix cannot clear the original gap");
+    await addPass("VA-A04", fixTaskId);
+    assert.equal(pending(), false);
+
+    // A different scope can arrive late. Its 05:30 regression invalidates
+    // the 05:00 retest, even though we already saw another fix pass at 06:00.
+    await addPass("VA-A04", otherFix);
+    assert.equal(pending(), false);
+    addRegression("2026-12-14T05:30:00.000Z", {
+      scopeSeed: "-other-config",
+      retestOf: { fixTaskId: otherFix },
+    });
+    assert.equal(pending(), true);
+    await addPass("VA-A04", fixTaskId);
+    assert.equal(pending(), false);
+  });
+}
