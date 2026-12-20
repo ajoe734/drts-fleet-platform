@@ -1,8 +1,6 @@
-// VOICE-E2E-COMPOSE-001-DEV-3 under VOICE-E2E-COMPOSE-001 (execution plan
-// §4.2). The original card keeps its own delivery, its single `run.mjs`
-// entry point and external hosted acceptance; this card only adds an
-// independently verifiable, offline-tested comparison module for one part of
-// COMPOSE's job: before a call is allowed to start, check that every
+// VOICE-E2E-COMPOSE-001-DEV-3 and -DEV-4 under VOICE-E2E-COMPOSE-001
+// (execution plan §§2 and 3.2). The original card owns the single `run.mjs`
+// entry point and hosted acceptance. Before starting a call, check that every
 // cross-module resource `run.mjs` actually acquired for this run (API/Worker
 // image, PBX package/module manifest, DB schema/migration, fixture, data,
 // config, corpus, prompt, tool-schema, provider/model/region/protocol, audio
