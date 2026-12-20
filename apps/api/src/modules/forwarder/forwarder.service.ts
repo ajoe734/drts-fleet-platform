@@ -1121,7 +1121,9 @@ export class ForwarderService implements OnModuleInit {
     );
   }
 
-  private assertAcceptMirrorWriteAcknowledged(order: ForwardedOrderRecord): void {
+  private assertAcceptMirrorWriteAcknowledged(
+    order: ForwardedOrderRecord,
+  ): void {
     if (this.isMirrorWriteAckUncertain(order)) {
       throw new ApiRequestError(
         HttpStatus.BAD_GATEWAY,

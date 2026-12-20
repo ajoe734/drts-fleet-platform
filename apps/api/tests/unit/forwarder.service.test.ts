@@ -2073,17 +2073,22 @@ describe("ForwarderService", () => {
         expect(settledBeforeAck).toBe(false);
         expect(adapter.accept).toHaveBeenCalledTimes(1);
         if (writes === "both fail") {
+          const uncertain = {
+            status: 502,
+            code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+            response: { error: { details: { persisted: false } } },
+          };
           for (const result of [first, second]) {
-            await expect(result).rejects.toMatchObject({
-              status: 502,
-              code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
-              response: { error: { details: { persisted: false } } },
-            });
+            await expect(result).rejects.toMatchObject(uncertain);
           }
           expect(service.getOrder(id)).toMatchObject({
             status: "sync_failed",
             lastSyncError: { payload: { mirrorWriteAckUncertain: true } },
           });
+          await expect(
+            service.acceptForwardedOrder(id, driverId, "retry", 1),
+          ).rejects.toMatchObject(uncertain);
+          expect(adapter.accept).toHaveBeenCalledTimes(1);
           return;
         }
         if (writes === "fallback only") {
