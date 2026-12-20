@@ -1485,6 +1485,78 @@ test("executed assessment pins the original trigger across mutation, replay and 
   );
 });
 
+for (const mode of ["sync", "promise"]) {
+  for (const atMs of [79, 80, 85]) {
+    for (const status of ["succeeded", "failed", "unknown"]) {
+      test(`finish confirmation at ${atMs} ms with ${mode} storage: ${status}`, async () => {
+        const clock = mutableClock(20);
+        const deadline = deferred();
+        const store = createOfflineFaultStore(clock);
+        const { finish } = store;
+        store.finish = (...args) => {
+          clock.advanceTo(atMs);
+          if (atMs >= 80) deadline.resolve(atMs);
+          const saved = finish(...args);
+          return mode === "sync" ? saved : Promise.resolve(saved);
+        };
+        const ledger = createLedger(store, readback);
+        const [trigger] = scheduleFaults(hangupPlan, [hangupAccepted], 20);
+        let calls = 0;
+        const send = (current) =>
+          executeFaultWithClock(
+            current,
+            runIdHash,
+            trigger,
+            {
+              hangup() {
+                calls++;
+                return status === "succeeded" ? "ack" : { status };
+              },
+            },
+            clock,
+          );
+        const record = send(ledger);
+        await awaitFaultSettlement(record, deadline.promise);
+        await record.promise;
+        const { completion } = store.read(record.key);
+        assert.equal(completion.committedAtMs, atMs);
+        assert.equal(completion.settledAtMs, 20);
+        assert.equal(record.dispatchedAtMs, 20);
+        assert.equal(record.settledAtMs, 20);
+        const timely = atMs < 80;
+        assert.equal(record.status, timely ? status : "unknown", status);
+        assert.equal(record.ok, timely && status === "succeeded");
+        if (timely) {
+          assert.equal(
+            record.cleanup,
+            status === "unknown" ? "pending" : "clean",
+          );
+          assert.equal(record.lateResult, null);
+        } else {
+          assert.equal(record.cleanup, "timeout");
+          assert.equal(record.reason, "cleanup_deadline_exceeded");
+          assert.equal(record.lateResult.status, status);
+          assert.equal(record.lateResult.settledAtMs, 20);
+        }
+        clock.advanceTo(85);
+        assert.equal(
+          assessExecutedRecovery(
+            record,
+            trigger,
+            hangupObservations(),
+            85,
+            readback,
+          ).ok,
+          timely && status === "succeeded",
+        );
+        await send(ledger).promise;
+        await send(createLedger(store, readback)).promise;
+        assert.equal(calls, 1);
+      });
+    }
+  }
+}
+
 test("native Promise first reaction records on-time settlement before a competing deadline", async () => {
   for (const result of [
     "ok",
@@ -2460,6 +2532,51 @@ test("a contradictory stop cannot pin a foreign receipt's dispatch time", async 
   const restored = await h.replay(ledger, 85);
   assert.equal(restored.status, "succeeded");
   assert.equal(restored.dispatchedAtMs, 20);
+  assert.equal(h.calls(), 1);
+});
+
+for (const mode of ["sync", "promise"]) {
+  test(`dispatch claim forbids a commit timestamp on ${mode} replay`, async () => {
+    const h = await lostHangup();
+    const ledger = createLedger(
+      {
+        ...h.store,
+        read: mode === "sync" ? h.store.read : async (key) => h.store.read(key),
+      },
+      readback,
+    );
+    for (const time of [86, 19, 20, 21, 79, 80, null, "79", undefined]) {
+      h.row.committedAtMs = time;
+      const original = h.store.read(h.first.key);
+      const conflict = await h.replay(ledger, 85);
+      assert.equal(conflict.status, "unknown");
+      assert.equal(conflict.reason, "claim_mismatch");
+      assert.equal(conflict.ok, false);
+      assert.equal(conflict.cleanup, "timeout");
+      assert.deepEqual(h.store.read(h.first.key), original);
+    }
+    delete h.row.committedAtMs;
+    const restored = await h.replay(ledger, 85);
+    assert.equal(restored.status, "succeeded");
+    assert.equal(restored.dispatchedAtMs, 20);
+    assert.equal(restored.settledAtMs, 21);
+    assert.equal(h.calls(), 1);
+  });
+}
+
+test("finish confirmation after cleanup cannot earn recovery on restart", async () => {
+  const h = await lostHangup();
+  const ledger = createLedger(h.store, readback);
+  for (const time of [80, 85]) {
+    h.row.completion.committedAtMs = time;
+    const record = await h.replay(ledger, 85);
+    assert.equal(record.status, "unknown");
+    assert.equal(record.ok, false);
+    assert.equal(record.cleanup, "timeout");
+    assert.equal(record.dispatchedAtMs, 20);
+  }
+  h.row.completion.committedAtMs = 79;
+  assert.equal((await h.replay(ledger, 85)).status, "succeeded");
   assert.equal(h.calls(), 1);
 });
 
