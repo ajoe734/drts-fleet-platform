@@ -55,6 +55,8 @@ export const VERIFICATION_REASONS = Object.freeze({
   REUSED_CALL_ID_ACROSS_C04_RUNS: "reused_call_id_across_c04_runs",
   REUSED_SESSION_ACROSS_C04_RUNS: "reused_session_across_c04_runs",
   REUSED_REQUEST_ACROSS_C04_RUNS: "reused_request_across_c04_runs",
+  REUSED_PROVIDER_SESSION_ACROSS_C04_RUNS:
+    "reused_provider_session_across_c04_runs",
   REUSED_CALLER_CHANNEL_ACROSS_C04_RUNS:
     "reused_caller_channel_across_c04_runs",
   MISSING_CORRECTION: "missing_correction",
@@ -928,6 +930,17 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         waits.delete(event.attemptIdHash);
     } else if (event.type === "sip_bye") {
       waits.clear();
+    } else if (
+      event.type === "tool_call_started" &&
+      [...waits.values()].some((wait) => wait.connected) &&
+      ["succeeded", "committed", "replayed"].includes(
+        completed.get(event.toolCallIdHash)?.outcome,
+      )
+    ) {
+      // An accepted media ACK transfers the caller to the agent. Unlike an
+      // unanswered wait (where a rejection can still be returned), no new AI
+      // tool may succeed after takeover, regardless of its booking effect.
+      return true;
     } else if (
       (event.type === "confirmation_decided" && event.decision === "confirm") ||
       (event.type === "tool_call_started" &&
@@ -2069,20 +2082,19 @@ export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
     reasons.push(VERIFICATION_REASONS.REUSED_SESSION_ACROSS_C04_RUNS);
   }
   // Only compare projected cross-call identities: tool-call IDs are local to
-  // their call, whereas a caller leg and a decision's API request cannot
-  // serve as independent evidence for opposite decisions.
+  // their provider session, whereas requests, provider sessions and a caller
+  // leg cannot independently establish two different calls.
   const identitiesFor = (side) => {
     const events = (resolveTimeline(side ?? {}).acceptedEvents ?? []).filter(
       (event) => event.callIdHash === side?.callIdHash,
     );
-    const responseIds = new Set(
-      events
-        .filter(
-          (event) =>
-            event.type === "tool_call_started" &&
-            event.name === "respond_to_confirmation",
-        )
-        .map((event) => event.toolCallIdHash),
+    const correlated = events.filter((event) =>
+      [
+        "tool_call_started",
+        "tool_call_completed",
+        "confirmation_decided",
+        "receipt_committed",
+      ].includes(event.type),
     );
     return {
       callers: new Set(
@@ -2091,27 +2103,24 @@ export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
           .filter((id) => id !== undefined),
       ),
       requests: new Set(
-        events.flatMap((event) => {
-          if (event.type === "confirmation_decided")
-            return event.requestIdHash === undefined
-              ? []
-              : [event.requestIdHash];
-          if (
-            ["tool_call_started", "tool_call_completed"].includes(event.type) &&
-            responseIds.has(event.toolCallIdHash)
-          )
-            return event.requestIdHash === undefined
-              ? []
-              : [event.requestIdHash];
-          if (event.type === "receipt_committed")
-            return [
-              event.originatingRequestIdHash,
-              ...(Array.isArray(event.requestIdHashes)
-                ? event.requestIdHashes
-                : []),
-            ].filter((id) => id !== undefined);
-          return [];
-        }),
+        correlated.flatMap((event) =>
+          [
+            event.requestIdHash,
+            ...(event.type === "receipt_committed"
+              ? [
+                  event.originatingRequestIdHash,
+                  ...(Array.isArray(event.requestIdHashes)
+                    ? event.requestIdHashes
+                    : []),
+                ]
+              : []),
+          ].filter((id) => id !== undefined),
+        ),
+      ),
+      providerSessions: new Set(
+        correlated
+          .map((event) => event.providerSessionIdHash)
+          .filter((id) => id !== undefined),
       ),
     };
   };
@@ -2121,6 +2130,12 @@ export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
     reasons.push(VERIFICATION_REASONS.REUSED_CALLER_CHANNEL_ACROSS_C04_RUNS);
   if ([...confirmIds.requests].some((id) => rejectIds.requests.has(id)))
     reasons.push(VERIFICATION_REASONS.REUSED_REQUEST_ACROSS_C04_RUNS);
+  if (
+    [...confirmIds.providerSessions].some((id) =>
+      rejectIds.providerSessions.has(id),
+    )
+  )
+    reasons.push(VERIFICATION_REASONS.REUSED_PROVIDER_SESSION_ACROSS_C04_RUNS);
   return makeOutcome(reasons, {
     confirmResult,
     rejectResult,

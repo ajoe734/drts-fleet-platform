@@ -4336,6 +4336,231 @@ function correctedC04(original, fresh = true) {
   return { ...original, events };
 }
 
+test("Codex 8fea3cb: C04 cross-call tool requests and provider sessions are independent", () => {
+  const evaluate = (pair, expected, label) => {
+    for (const fromExecutor of [false, true]) {
+      const calls = Object.fromEntries(
+        Object.entries(pair).map(([mode, call]) => [
+          mode,
+          fromExecutor
+            ? {
+                ...call,
+                events: undefined,
+                executionResult: runTimeline(call.events),
+              }
+            : call,
+        ]),
+      );
+      for (const [mode, call] of Object.entries(calls)) {
+        assert.equal(runTimeline(pair[mode].events).rejections.length, 0);
+        assert.equal(
+          verifyConfirmationStopPoint({ ...call, mode, caseId: "VA-B01" })
+            .passed,
+          true,
+          label,
+        );
+      }
+      assert.equal(
+        verifyC04StopPoints({
+          confirmCall: calls.confirm,
+          rejectCall: calls.reject,
+        }).passed,
+        expected,
+        `${label} executor=${fromExecutor}`,
+      );
+    }
+  };
+  evaluate(c04Pair(), true, "missing optional IDs");
+  for (const [left, right, field] of [
+    [10, 10, "requestIdHash"],
+    [9, 9, "requestIdHash"],
+    [6, 6, "requestIdHash"],
+    [12, 12, "requestIdHash"],
+    [16, 10, "requestIdHash"],
+    [10, 10, "providerSessionIdHash"],
+  ]) {
+    const pair = c04Pair();
+    pair.confirm.events[left][field] = "shared";
+    pair.reject.events[right][field] = "shared";
+    evaluate(pair, false, `${field} ${left}/${right}`);
+    const separate = c04Pair();
+    separate.confirm.events[left][field] = "confirm-unique";
+    separate.reject.events[right][field] = "reject-unique";
+    evaluate(separate, true, `separate ${field} ${left}/${right}`);
+  }
+  const pair = c04Pair();
+  for (const [mode, call] of Object.entries(pair)) {
+    for (const event of call.events.filter((e) =>
+      ["tool_call_started", "tool_call_completed"].includes(e.type),
+    )) {
+      event.requestIdHash = `${mode}-${event.toolCallIdHash}`;
+    }
+    call.events.find(
+      (e) => e.toolCallIdHash === "t3" && e.type === "tool_call_started",
+    ).requestIdHash = "shared-t3";
+    call.events.find(
+      (e) => e.toolCallIdHash === "t3" && e.type === "tool_call_completed",
+    ).requestIdHash = "shared-t3";
+  }
+  evaluate(pair, false, "shared t3 with other tools individually correlated");
+  const distinctSessions = c04Pair();
+  for (const [mode, call] of Object.entries(distinctSessions)) {
+    for (const event of call.events.filter((e) => e.toolCallIdHash === "t3")) {
+      event.providerSessionIdHash = `provider-${mode}`;
+    }
+  }
+  evaluate(
+    distinctSessions,
+    true,
+    "same local tool ID in separate provider sessions",
+  );
+  const replay = c04Pair();
+  replay.confirm.events[9].requestIdHash = "prepare-replay";
+  replay.confirm.events[10].requestIdHash = "prepare-replay";
+  evaluate(replay, true, "single-call tool start/completion replay");
+});
+
+test("Codex 8fea3cb: ACK ends AI authority to start even a successful rejection tool", () => {
+  const handoff = {
+    attemptIdHash: "attempt-1",
+    strictNoRejections: true,
+    expectedOutcome: "connected",
+  };
+  for (const [atMs, expected] of [
+    [70, false],
+    [91, true],
+  ]) {
+    const pair = c04Pair();
+    const call = pair.reject;
+    const id = call.callIdHash;
+    Object.assign(call.events[16], {
+      origin: "provider_wire",
+      source: "formal_api",
+      authorization: "allowed",
+      apiOutcome: "ok",
+      status: 200,
+      confirmationDecision: "reject",
+    });
+    const event = (type, time) => ({
+      type,
+      atMs: time,
+      callIdHash: id,
+      ...baseLease,
+      ...(type === "handoff_requested" ? {} : { agentChannelIdHash: "agent" }),
+    });
+    call.events.push(
+      {
+        ...event("handoff_requested", atMs),
+        callerChannelIdHash: "caller",
+        deadlineMs: 105,
+      },
+      event("handoff_connected", atMs + 1),
+      event("handoff_media_ack", atMs + 2),
+    );
+    call.events.sort((a, b) => a.atMs - b.atMs);
+    assert.equal(runTimeline(call.events).rejections.length, 0);
+    assert.equal(
+      verifyHandoffLifecycle({
+        ...handoff,
+        callIdHash: id,
+        events: call.events,
+      }).passed,
+      true,
+    );
+    for (const fromExecutor of [false, true]) {
+      const data = fromExecutor
+        ? {
+            ...call,
+            events: undefined,
+            executionResult: runTimeline(call.events),
+          }
+        : call;
+      const input = { ...data, caseId: "VA-B01" };
+      assert.equal(
+        verifyC04StopPoints({ confirmCall: pair.confirm, rejectCall: data })
+          .passed,
+        expected,
+      );
+      assert.equal(
+        verifyConfirmationStopPoint({ ...input, mode: "reject" }).passed,
+        expected,
+      );
+      assert.equal(
+        verifyProposalLifecycle({ ...input, expectedFinalDecision: "reject" })
+          .passed,
+        expected,
+      );
+      assert.equal(
+        verifyScenarioRun({
+          ...input,
+          confirmation: { ...input, mode: "reject" },
+          handoff,
+          requireCleanTeardown: true,
+        }).passed,
+        expected,
+      );
+    }
+  }
+  // A successful rejection remains legal in an unanswered wait; withdrawal
+  // resumes AI service, and an earlier tool can finish after an ACK.
+  for (const [kind, times] of [
+    ["unanswered", [70, 91, 92]],
+    ["started-before-ACK", [81, 83, 84]],
+  ]) {
+    const pair = c04Pair();
+    const call = pair.reject;
+    const id = call.callIdHash;
+    const requested = {
+      type: "handoff_requested",
+      atMs: times[0],
+      callIdHash: id,
+      ...baseLease,
+      callerChannelIdHash: "caller",
+      deadlineMs: 105,
+    };
+    call.events.push(requested);
+    if (kind === "unanswered") {
+      call.events.push({
+        type: "handoff_withdrawn",
+        atMs: times[1],
+        callIdHash: id,
+        ...baseLease,
+      });
+    } else {
+      call.events.push(
+        {
+          type: "handoff_connected",
+          atMs: times[1],
+          callIdHash: id,
+          ...baseLease,
+          agentChannelIdHash: "agent",
+        },
+        {
+          type: "handoff_media_ack",
+          atMs: times[2],
+          callIdHash: id,
+          ...baseLease,
+          agentChannelIdHash: "agent",
+        },
+      );
+    }
+    call.events.sort((a, b) => a.atMs - b.atMs);
+    assert.equal(runTimeline(call.events).rejections.length, 0);
+    assert.equal(
+      verifyC04StopPoints({ confirmCall: pair.confirm, rejectCall: call })
+        .passed,
+      true,
+      kind,
+    );
+    assert.equal(
+      verifyConfirmationStopPoint({ ...call, mode: "reject", caseId: "VA-B01" })
+        .passed,
+      true,
+      kind,
+    );
+  }
+});
+
 test("Codex 2c86ce6: B01 prepare in handoff wait and C04 shared correlation fail", () => {
   const handoff = {
     expectedOutcome: "withdrawn",
