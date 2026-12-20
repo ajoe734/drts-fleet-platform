@@ -130,7 +130,7 @@ function snapshot(pending: boolean): RebookConfirmationRows {
     });
     rows.confirmations.push({
       ...binding,
-      action: p.effect,
+      action: role === "cancellation" ? "cancel_booking" : "create_booking",
       confirmation_id: confirmationId,
       confirmation_method: "speech_llm",
       snapshot_hash: p.payloadHash,
@@ -341,5 +341,273 @@ describe("VA-B11 per-proposal confirmation readback", () => {
     replay.confirmationRows.proposals.reverse();
     replay.confirmationRows.confirmations.reverse();
     check();
+  });
+});
+
+describe("independent presentation and playback boundaries", () => {
+  it("binds both identities in a single h.read() query and rejects missing or split results", async () => {
+    const rows = snapshot(true);
+    const query = vi
+      .fn<Parameters<typeof readRebookConfirmations>[0]["query"]>()
+      .mockResolvedValue({ rows: [rows] });
+    expect(await readRebookConfirmations({ query }, pair)).toEqual(rows);
+    expect(query).toHaveBeenCalledTimes(1);
+    const [sql, params] = query.mock.calls[0]!;
+    expect(params).toEqual([
+      keys.session.sid,
+      roles.map((role) => presented[role].confirmationId),
+      roles.map((role) => presented[role].proposal.proposalId),
+      roles.map((role) => keys[role].intentId),
+      roles.map((role) => presented[role].proposal.proposalRef),
+      roles.map((role) => keys[role].operationRef),
+      roles.map((role) => presented[role].readbackPlaybackId),
+    ]);
+    for (const table of [
+      "voice.session",
+      "voice.proposal",
+      "voice.confirmation",
+    ])
+      expect(sql).toContain(`FROM ${table}`);
+    expect(sql).toContain("active_confirmation_id");
+    expect(sql).toContain("armed_after_playback_seq::text");
+    expect(sql).toContain("playback_generation");
+    expect(sql).not.toMatch(/\b(count|distinct|limit|insert|update|delete)\b/i);
+    for (const result of [[], [rows, snapshot(true)]]) {
+      query.mockResolvedValueOnce({ rows: result });
+      await expect(readRebookConfirmations({ query }, pair)).rejects.toThrow(
+        "one confirmation snapshot",
+      );
+    }
+  });
+
+  it("keeps the original presentation even if caller objects are reused", () => {
+    const slot = structuredClone(presented.replacement);
+    const captured = capture("replacement", slot);
+    slot.proposal.proposalId = randomUUID();
+    slot.utterance.playbackGeneration++;
+    expect(captured).toEqual(pair.replacement);
+  });
+
+  it.each([
+    { status: "consumed" },
+    { voiceSessionId: "foreign" },
+    { effect: "cancel_booking" },
+    { intentId: keys.cancellation.intentId },
+    { operationRef: keys.cancellation.operationRef },
+    { proposalRef: "prop_new_rebook_2" },
+    { confirmationPurpose: "cancel_booking" },
+    { proposalVersion: 2 },
+    { taskRef: "task_rebook_2" },
+  ])("rejects the wrong pre-answer proposal %j", (change) => {
+    const slot = structuredClone(presented.replacement);
+    Object.assign(slot.proposal, change);
+    expect(() => capture("replacement", slot)).toThrow();
+  });
+
+  it.each([
+    { confirmationId: presented.cancellation.confirmationId },
+    { callerLegId: "foreign" },
+    { playbackGeneration: 0 },
+    { startedAfterPlaybackSeq: Number.MAX_SAFE_INTEGER + 1 },
+    { echoFiltered: false },
+  ])("rejects the wrong caller evidence %j", (change) => {
+    const slot = structuredClone(presented.replacement);
+    Object.assign(slot.utterance, change);
+    expect(() => capture("replacement", slot)).toThrow();
+  });
+
+  it.each([
+    "providerResponseId",
+    "requestId",
+    "providerItemId",
+    "providerCallId",
+    "sourceUtteranceRef",
+  ] as const)("rejects reuse of cancellation %s", async (field) => {
+    const slot = structuredClone(presented.replacement);
+    Object.assign(slot.utterance, {
+      [field]: presented.cancellation.utterance[field],
+    });
+    const { armed, attempts } = await journey();
+    const reused = { ...pair, replacement: capture("replacement", slot) };
+    expect(() =>
+      assertRebookConfirmationSequence(keys, reused, armed, attempts),
+    ).toThrow("reused");
+  });
+});
+
+describe("the receipt-write fault leaves exactly the same pending answer", () => {
+  it.each([
+    { voice_session_id: "foreign" },
+    { call_id: "foreign" },
+    { lease_epoch: 4 },
+    { active_confirmation_id: null },
+    { active_confirmation_id: presented.cancellation.confirmationId },
+    { confirmation_state: "consumed" },
+  ])("rejects a disconnected session %j", async (change) => {
+    const { rollback, check } = await journey();
+    Object.assign(rollback.confirmationRows.sessions[0]!, change);
+    expect(check).toThrow("wrong session or active confirmation");
+  });
+
+  it.each([
+    { voice_session_id: "foreign" },
+    { proposal_id: presented.cancellation.proposal.proposalId },
+    { intent_id: keys.cancellation.intentId },
+    { operation_ref: keys.cancellation.operationRef },
+    { proposal_ref: "other" },
+    { task_ref: "other" },
+    { effect: "cancel_booking" },
+    { status: "consumed" },
+    { payload_hash: "other" },
+    { expires_ms: 0 },
+  ])("rejects a misbound proposal %j", async (change) => {
+    const { rollback, check } = await journey();
+    Object.assign(rollback.confirmationRows.proposals[1]!, change);
+    expect(check).toThrow("replacement proposal");
+  });
+
+  it.each([
+    { voice_session_id: "foreign" },
+    { proposal_id: presented.cancellation.proposal.proposalId },
+    { intent_id: keys.cancellation.intentId },
+    { confirmation_id: randomUUID() },
+    { action: "create_owned_order" },
+    { confirmation_purpose: "cancel_booking" },
+    { confirmation_method: "dtmf" },
+    { lease_epoch: 4 },
+    { snapshot_hash: "changed" },
+    { expires_ms: 0 },
+    { proposal_ref: "foreign" },
+    { proposal_version: "1" },
+    { effect: "cancel_booking" },
+    { readback_version: "other" },
+    { readback_hash: "other" },
+    { state: "consumed" },
+    { decision: "confirm" },
+    { confirmed_at: at },
+    { source_utterance_refs: ["premature"] },
+    { answer: presented.replacement.utterance },
+    { readback_playback_id: presented.cancellation.readbackPlaybackId },
+    { armed_after_playback_seq: null },
+    { armed_after_playback_seq: "84" },
+    { playback_generation: 3 },
+  ])("rejects altered pending confirmation %j", async (change) => {
+    const { rollback, check } = await journey();
+    Object.assign(rollback.confirmationRows.confirmations[1]!, change);
+    expect(check).toThrow("replacement confirmation");
+  });
+
+  it("rejects coordinated playback drift even when every read agrees", async () => {
+    const { armed, attempts, check } = await journey();
+    for (const rows of [armed, ...attempts.map((a) => a.confirmationRows)]) {
+      const ticket = rows.confirmations[1]!;
+      ticket.playback_generation++;
+      if (ticket.answer) ticket.answer.playbackGeneration++;
+    }
+    expect(check).toThrow("replacement confirmation");
+  });
+
+  it.each(["sessions", "proposals", "confirmations"] as const)(
+    "rejects duplicate and missing %s, including substitution at constant count",
+    async (table) => {
+      const { rollback, check } = await journey();
+      const rows = rollback.confirmationRows[table];
+      rows.splice(0, 1);
+      expect(check).toThrow();
+      rollback.confirmationRows = snapshot(true);
+      const original = rollback.confirmationRows[table];
+      Object.assign(rollback.confirmationRows, {
+        [table]: [...original, original[0]],
+      });
+      expect(check).toThrow();
+      if (table !== "sessions") {
+        Object.assign(rollback.confirmationRows, {
+          [table]: [original[0], original[0]],
+        });
+        expect(check).toThrow();
+      }
+    },
+  );
+});
+
+describe("terminal replacement evidence", () => {
+  it.each(["rollback", "retry", "replay"] as const)(
+    "retains the original cancellation after %s",
+    async (stage) => {
+      const result = await journey();
+      const cancel = result[stage].confirmationRows.confirmations[0]!;
+      cancel.confirmed_at = later;
+      expect(result.check).toThrow("cancellation changed");
+      cancel.state = "invalidated";
+      expect(result.check).toThrow("cancellation confirmation");
+    },
+  );
+
+  it.each(["retry", "replay"] as const)(
+    "requires the same consumed confirmation, decision and cleared active slot on %s",
+    async (stage) => {
+      const result = await journey();
+      const observation = result[stage];
+      const reset = () => {
+        observation.confirmationRows = snapshot(false);
+        return observation.confirmationRows.confirmations[1]!;
+      };
+      for (const change of [
+        { confirmation_id: randomUUID() },
+        { state: "awaiting_answer" },
+        { decision: "reject" },
+        { confirmed_at: null },
+        { answer: null },
+        { source_utterance_refs: [] },
+        { playback_generation: 3 },
+        { armed_after_playback_seq: "84" },
+        { readback_playback_id: randomUUID() },
+      ]) {
+        Object.assign(reset(), change);
+        expect(result.check).toThrow("replacement confirmation");
+      }
+      reset().answer!.playbackGeneration++;
+      expect(result.check).toThrow("replacement confirmation");
+      reset();
+      observation.confirmationRows.sessions[0]!.active_confirmation_id =
+        presented.replacement.confirmationId;
+      expect(result.check).toThrow("active confirmation");
+    },
+  );
+
+  it("requires fresh readbacks without a second consumption on replay", async () => {
+    const { armed, rollback, retry, replay, check } = await journey();
+    replay.confirmationRows.confirmations[1]!.confirmed_at = at;
+    expect(check).toThrow("replacement changed on replay");
+    replay.confirmationRows = retry.confirmationRows;
+    expect(check).toThrow("reused confirmation snapshot");
+    rollback.confirmationRows = armed;
+    expect(check).toThrow("reused confirmation snapshot");
+  });
+
+  it("requires both attempts after rollback and checks their own operation evidence", async () => {
+    const { armed, rollback, retry, replay, check } = await journey();
+    expect(() =>
+      assertRebookConfirmationSequence(keys, pair, armed, [rollback, retry]),
+    ).toThrow("rollback, retry and replay");
+    replay.expected = { state: "succeeded", orderId: "old" };
+    expect(check).toThrow("unexpected operation outcome");
+  });
+
+  it("keeps the classified refusal consumed and never authorizes retry", async () => {
+    const failed = await observe("failed");
+    const armed = snapshot(true);
+    const verify = (...attempts: RebookConfirmationObservation[]) =>
+      assertRebookConfirmationSequence(keys, pair, armed, attempts);
+    verify(failed);
+    const again = await observe("failed");
+    expect(() => verify(failed, again)).toThrow("business refusal is terminal");
+    const retry = await observe("committed");
+    expect(() => verify(failed, retry)).toThrow();
+    failed.confirmationRows = snapshot(true);
+    expect(() => verify(failed)).toThrow("active confirmation");
+    failed.confirmationRows = snapshot(false);
+    failed.rows.events = [];
+    expect(() => verify(failed)).toThrow("indeterminate replacement outcome");
   });
 });
