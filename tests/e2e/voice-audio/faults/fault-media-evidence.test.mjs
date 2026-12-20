@@ -2248,3 +2248,416 @@ test("PR #4133 rework #4: clean long tail decaying full-track RFC jitter does no
   assert.equal(cleanMedia.ok, false);
   assert.equal(cleanMedia.reason, "unverified_rtp_fault");
 });
+
+// --- PR #4133 round-2 Codex rework regressions (HEAD 5fd28fb6e, Findings #1-#3) ---
+
+test("PR #4133 round-2 #1: unpinned pre-trigger delayed frames are excluded while preserving active, reorder, late trigger, and wraparound positives", () => {
+  const c = buildTrack("caller");
+  const d = buildTrack("callee");
+  const delayedPre = applyJitter(c, 1, [50]); // 1001 delayed 20 -> 70 ms
+  const nonReorderPreDelay = applyJitter(c, 1, [20]); // 1001 delayed 20 -> 40 ms
+  const delayedActive = applyJitter(c, 3, [50]); // 1003 delayed 60 -> 110 ms
+
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    const t = triggerFor(kind); // 40 ms, no sequenceNumber
+    const obsDelayedPre = buildObserved(t, {
+      mediaCapture: buildCapture(delayedPre, d),
+    });
+    const mediaPre = assessRtpFaultMedia({
+      trigger: t,
+      fault: obsDelayedPre.fault,
+      recovery: obsDelayedPre.recovery,
+      capture: obsDelayedPre.mediaCapture,
+      nowMs: NOW_MS,
+    });
+    assert.equal(mediaPre.ok, false, `unpinned:${kind}`);
+    assert.equal(mediaPre.stage, "fault", `unpinned:${kind}`);
+    assert.equal(mediaPre.reason, "unverified_rtp_fault", `unpinned:${kind}`);
+    const resPre = assessRecovery(t, obsDelayedPre, NOW_MS);
+    assert.equal(resPre.ok, false, `assess:${kind}`);
+    assert.equal(resPre.firstFailedStage, "fault", `assess:${kind}`);
+    assert.equal(resPre.reason, "invalid_fault", `assess:${kind}`);
+
+    // Clean track still fails closed
+    assert.equal(
+      assessRecovery(
+        t,
+        buildObserved(t, { mediaCapture: buildCapture(c, d) }),
+        NOW_MS,
+      ).ok,
+      false,
+      `clean:${kind}`,
+    );
+
+    // Pinned sequenceNumber=1002 still fails closed
+    const [tPin] = scheduleFaults(
+      buildPlan(kind, "caller"),
+      [
+        {
+          ...SCOPE,
+          eventId: `pin-${kind}`,
+          type: "rtp_frame",
+          direction: "caller",
+          source: "ua_to_pbx_rtp",
+          channelIdHash: CHANNEL_ID_HASH,
+          atMs: 40,
+          sequenceNumber: 1002,
+        },
+      ],
+      NOW_MS,
+    );
+    assert.equal(
+      assessRecovery(
+        tPin,
+        buildObserved(tPin, { mediaCapture: buildCapture(delayedPre, d) }),
+        NOW_MS,
+      ).ok,
+      false,
+      `pinned:${kind}`,
+    );
+  }
+
+  // Non-reordering pre-trigger delay (1001 delayed 20 -> 40 ms) rejected for rtp_jitter
+  {
+    const tJit = triggerFor("rtp_jitter");
+    const mediaNonReorder = assessRtpFaultMedia({
+      trigger: tJit,
+      fault: buildObserved(tJit).fault,
+      recovery: buildObserved(tJit).recovery,
+      capture: buildCapture(nonReorderPreDelay, d),
+      nowMs: NOW_MS,
+    });
+    assert.equal(mediaNonReorder.ok, false);
+    assert.equal(mediaNonReorder.reason, "unverified_rtp_fault");
+  }
+
+  // Genuine active delay (index 3 +50 ms) passes for rtp_jitter and rtp_reorder
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    const t = triggerFor(kind);
+    assert.equal(
+      assessRecovery(
+        t,
+        buildObserved(t, { mediaCapture: buildCapture(delayedActive, d) }),
+        NOW_MS,
+      ).ok,
+      true,
+      `active:${kind}`,
+    );
+  }
+
+  // Unpinned legitimate trigger-frame reorder and late trigger-frame arrival pass rtp_reorder and fail rtp_loss
+  const reorderedTrigger = applyReorder(c, 2, 10); // 1002 arrives at 70 ms
+  const lateTrigger = c
+    .map((p) => (p.sequenceNumber === 1002 ? { ...p, arrivalMs: 110 } : p))
+    .sort((a, b) => a.arrivalMs - b.arrivalMs);
+  for (const [label, capture] of [
+    ["reordered_trigger", reorderedTrigger],
+    ["late_trigger", lateTrigger],
+  ]) {
+    const tReorder = triggerFor("rtp_reorder");
+    assert.equal(
+      assessRecovery(
+        tReorder,
+        buildObserved(tReorder, { mediaCapture: buildCapture(capture, d) }),
+        NOW_MS,
+      ).ok,
+      true,
+      `${label}:rtp_reorder`,
+    );
+    const tLoss = triggerFor("rtp_loss");
+    assert.equal(
+      assessRecovery(
+        tLoss,
+        buildObserved(tLoss, { mediaCapture: buildCapture(capture, d) }),
+        NOW_MS,
+      ).ok,
+      false,
+      `${label}:rtp_loss`,
+    );
+  }
+
+  // 16-bit wraparound: old frame 65535 delayed to 70 ms rejected; trigger seq 0 reordered to 70 ms passes
+  const wrapBaseTs = (TS_MOD - 2 * SAMPLES_PER_PACKET) >>> 0;
+  const wrapCaller = buildTrack("caller", {
+    baseSeq: 65534,
+    baseTs: wrapBaseTs,
+  });
+  const wrapCallee = buildTrack("callee", {
+    baseSeq: 65534,
+    baseTs: wrapBaseTs,
+  });
+  const wrapPreDelay = applyJitter(wrapCaller, 1, [50]); // seq 65535: 20 -> 70 ms
+  const wrapTriggerReorder = applyReorder(wrapCaller, 2, 10); // seq 0: 40 -> 70 ms
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    const t = triggerFor(kind);
+    assert.equal(
+      assessRecovery(
+        t,
+        buildObserved(t, {
+          mediaCapture: buildCapture(wrapPreDelay, wrapCallee),
+        }),
+        NOW_MS,
+      ).ok,
+      false,
+      `wrapPreDelay:${kind}`,
+    );
+    assert.equal(
+      assessRecovery(
+        t,
+        buildObserved(t, {
+          mediaCapture: buildCapture(wrapTriggerReorder, wrapCallee),
+        }),
+        NOW_MS,
+      ).ok,
+      true,
+      `wrapTriggerReorder:${kind}`,
+    );
+  }
+
+  // Delayed pre-trigger frame PLUS genuine active impairment passes
+  for (const [kind, combined] of [
+    ["rtp_loss", applyLoss(delayedPre, 4, 1)],
+    ["rtp_jitter", applyJitter(delayedPre, 4, [8])],
+    ["rtp_reorder", applyReorder(delayedPre, 4)],
+  ]) {
+    const t = triggerFor(kind);
+    assert.equal(
+      assessRecovery(
+        t,
+        buildObserved(t, { mediaCapture: buildCapture(combined, d) }),
+        NOW_MS,
+      ).ok,
+      true,
+      `combined:${kind}`,
+    );
+  }
+});
+
+test("PR #4133 round-2 #2: opposite-direction late gap-fill packets cannot cover active-fault or recovery windows", () => {
+  const [t] = scheduleFaults(
+    {
+      ...SCOPE,
+      seed: "round2-opposite-gapfill",
+      operationRef: "operation-media",
+      startedAtMs: 10,
+      triggerTimeoutMs: 20,
+      recoveryTimeoutMs: 200,
+      cleanupTimeoutMs: 10,
+      faults: ["rtp_loss"],
+      handoff: null,
+      direction: "caller",
+      channelIdHash: CHANNEL_ID_HASH,
+    },
+    [
+      {
+        ...SCOPE,
+        eventId: "frame",
+        type: "rtp_frame",
+        direction: "caller",
+        source: "ua_to_pbx_rtp",
+        channelIdHash: CHANNEL_ID_HASH,
+        atMs: 20,
+        sequenceNumber: 1001,
+      },
+    ],
+    20,
+  );
+  const caller = buildTrack("caller", { count: 8 }).filter((_, i) => i !== 5);
+  const d = buildTrack("callee", { count: 8 });
+  const makeObs = (callee) =>
+    buildObserved(t, {
+      mediaCapture: buildCapture(caller, callee),
+      faultOverrides: { atMs: 85 },
+      recoveryOverrides: { atMs: 140 },
+      cleanupOverrides: { atMs: 145 },
+    });
+
+  for (const [label, callee] of [
+    ["0_4", [d[0], d[4]]],
+    [
+      "0_4_late1@100_late2@120",
+      [d[0], d[4], { ...d[1], arrivalMs: 100 }, { ...d[2], arrivalMs: 120 }],
+    ],
+    [
+      "0_late1@100_late2@120",
+      [d[0], { ...d[1], arrivalMs: 100 }, { ...d[2], arrivalMs: 120 }],
+    ],
+  ]) {
+    const obs = makeObs(callee);
+    const media = assessRtpFaultMedia({
+      trigger: t,
+      fault: obs.fault,
+      recovery: obs.recovery,
+      capture: obs.mediaCapture,
+      nowMs: 150,
+      dispatchedAtMs: 85,
+    });
+    assert.equal(media.ok, false, label);
+    assert.equal(media.stage, "fault", label);
+    assert.equal(media.reason, "incomplete_bidirectional_capture", label);
+    assert.equal(
+      assessRecovery(t, obs, 150, undefined, { dispatchedAtMs: 85 }).ok,
+      false,
+      `assess:${label}`,
+    );
+  }
+
+  // Valid active coverage (d[5]) with only an old late packet (d[2]@120) in recovery fails at recovery
+  {
+    const obs = makeObs([d[0], d[4], d[5], { ...d[2], arrivalMs: 120 }]);
+    const media = assessRtpFaultMedia({
+      trigger: t,
+      fault: obs.fault,
+      recovery: obs.recovery,
+      capture: obs.mediaCapture,
+      nowMs: 150,
+      dispatchedAtMs: 85,
+    });
+    assert.equal(media.ok, false);
+    assert.equal(media.faultVerified, true);
+    assert.equal(media.stage, "recovery");
+    assert.equal(media.reason, "incomplete_bidirectional_capture");
+  }
+
+  // Positive controls: full d and [d[0], d[4], d[5], d[6]] pass
+  for (const [label, callee] of [
+    ["full", d],
+    ["0_4_5_6", [d[0], d[4], d[5], d[6]]],
+  ]) {
+    const obs = makeObs(callee);
+    assert.equal(
+      assessRecovery(t, obs, 150, undefined, { dispatchedAtMs: 85 }).ok,
+      true,
+      `positive:${label}`,
+    );
+  }
+});
+
+test("PR #4133 round-2 #3: pre-trigger packet matching a new step-shift offset cannot roll back jitter recovery floor", () => {
+  const c = buildTrack("caller");
+  const d = buildTrack("callee");
+  const [t] = scheduleFaults(
+    buildPlan("rtp_jitter", "caller"),
+    [
+      {
+        ...SCOPE,
+        eventId: "f",
+        type: "rtp_frame",
+        direction: "caller",
+        source: "ua_to_pbx_rtp",
+        channelIdHash: CHANNEL_ID_HASH,
+        atMs: 40,
+        sequenceNumber: 1002,
+      },
+    ],
+    NOW_MS,
+  );
+  const stepShift = c.map((p, idx) =>
+    idx >= 7 ? { ...p, arrivalMs: p.arrivalMs + 8 } : clonePacket(p),
+  );
+  const stepSilent = stepShift.map((p) =>
+    p.arrivalMs >= 168
+      ? {
+          ...p,
+          payload: new Uint8Array(SAMPLES_PER_PACKET).fill(PCMU_SILENCE_BYTE),
+        }
+      : p,
+  );
+
+  for (const offset of [0, 7, 8, 9]) {
+    const obsSilent = buildObserved(t, {
+      mediaCapture: buildCapture(applyJitter(stepSilent, 1, [offset]), d),
+      recoveryOverrides: { atMs: 220 },
+      cleanupOverrides: { atMs: 240 },
+    });
+    const mediaSilent = assessRtpFaultMedia({
+      trigger: t,
+      fault: obsSilent.fault,
+      recovery: obsSilent.recovery,
+      capture: obsSilent.mediaCapture,
+      nowMs: NOW_MS,
+    });
+    assert.equal(mediaSilent.ok, false, `silent:${offset}`);
+    assert.equal(mediaSilent.faultVerified, true, `silent:${offset}`);
+    assert.equal(mediaSilent.stage, "recovery", `silent:${offset}`);
+    assert.equal(
+      mediaSilent.reason,
+      "silent_recovery_audio",
+      `silent:${offset}`,
+    );
+    const resSilent = assessRecovery(t, obsSilent, NOW_MS);
+    assert.equal(resSilent.ok, false, `assessSilent:${offset}`);
+    assert.equal(
+      resSilent.firstFailedStage,
+      "recovery",
+      `assessSilent:${offset}`,
+    );
+    assert.equal(
+      resSilent.reason,
+      "missing_recovery_proof",
+      `assessSilent:${offset}`,
+    );
+
+    const obsOk = buildObserved(t, {
+      mediaCapture: buildCapture(applyJitter(stepShift, 1, [offset]), d),
+      recoveryOverrides: { atMs: 220 },
+      cleanupOverrides: { atMs: 240 },
+    });
+    const mediaOk = assessRtpFaultMedia({
+      trigger: t,
+      fault: obsOk.fault,
+      recovery: obsOk.recovery,
+      capture: obsOk.mediaCapture,
+      nowMs: NOW_MS,
+    });
+    assert.equal(mediaOk.ok, true, `voiced:${offset}`);
+    assert.equal(
+      mediaOk.measured.recoveryWindow.receivedFrameCount,
+      3,
+      `voicedFrames:${offset}`,
+    );
+    assert.equal(
+      assessRecovery(t, obsOk, NOW_MS).ok,
+      true,
+      `assessOk:${offset}`,
+    );
+  }
+
+  // Pulse right on first active packet (1002 +8, then baseline) still passes
+  assert.equal(
+    assessRecovery(
+      t,
+      buildObserved(t, {
+        mediaCapture: buildCapture(applyJitter(c, 2, [8]), d),
+      }),
+      NOW_MS,
+    ).ok,
+    true,
+  );
+
+  // Pulse at 1002 (+8) -> return at 1003 (0) -> persistent shift at 1004+ (+8) ending in silence from 1005+ fails
+  const pulseThenStepSilent = c.map((p, idx) => {
+    const copy = clonePacket(p);
+    if (idx === 2 || idx >= 4) copy.arrivalMs += 8;
+    if (idx >= 5) {
+      copy.payload = new Uint8Array(SAMPLES_PER_PACKET).fill(PCMU_SILENCE_BYTE);
+    }
+    return copy;
+  });
+  const obsPulseStepSilent = buildObserved(t, {
+    mediaCapture: buildCapture(pulseThenStepSilent, d),
+    recoveryOverrides: { atMs: 220 },
+    cleanupOverrides: { atMs: 240 },
+  });
+  const mediaPulseStepSilent = assessRtpFaultMedia({
+    trigger: t,
+    fault: obsPulseStepSilent.fault,
+    recovery: obsPulseStepSilent.recovery,
+    capture: obsPulseStepSilent.mediaCapture,
+    nowMs: NOW_MS,
+  });
+  assert.equal(mediaPulseStepSilent.ok, false);
+  assert.equal(mediaPulseStepSilent.faultVerified, true);
+  assert.equal(mediaPulseStepSilent.stage, "recovery");
+  assert.equal(mediaPulseStepSilent.reason, "silent_recovery_audio");
+});

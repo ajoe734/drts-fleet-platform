@@ -267,6 +267,11 @@ function verifyOptionalTrackEvidence(
   return true;
 }
 
+function medianNumber(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor((sorted.length - 1) / 2)];
+}
+
 function extractUniqueTrackEntries(packets) {
   const unwrappedSeqs = unwrapSequenceNumbers(packets);
   const firstArrivalBySeq = new Map();
@@ -600,27 +605,89 @@ export function assessRtpFaultMedia({
     }
   }
 
-  let preActiveBaselineEntry = null;
+  const offsetOf = (entry) =>
+    entry.arrivalMs - entry.seq * profile.packetizationMs;
+  const transitDiffMs = (a, b) =>
+    Math.abs(
+      a.arrivalMs - b.arrivalMs - (a.seq - b.seq) * profile.packetizationMs,
+    );
+
+  const preActiveEntries = uniqueEntries.filter(
+    (entry) => entry.arrivalMs < activeWindowStartMs,
+  );
+  let maxPreActiveSeq = -Infinity;
+  for (const entry of preActiveEntries) {
+    if (entry.seq > maxPreActiveSeq) maxPreActiveSeq = entry.seq;
+  }
+  const preOrigin = medianNumber(preActiveEntries.map(offsetOf));
+
   const activeEntries = [];
+  let runningMaxArrivalSeq = -Infinity;
   for (const entry of uniqueEntries) {
-    if (entry.arrivalMs < activeWindowStartMs) {
-      preActiveBaselineEntry = entry;
-    }
+    const isReorderedBehindHigherSeq = entry.seq < runningMaxArrivalSeq;
+    if (entry.seq > runningMaxArrivalSeq) runningMaxArrivalSeq = entry.seq;
     if (
-      entry.arrivalMs >= activeWindowStartMs &&
-      entry.arrivalMs <= faultWindowEndMs &&
-      (triggerSeq === null || entry.seq >= triggerSeq)
-    ) {
-      activeEntries.push(entry);
+      entry.arrivalMs < activeWindowStartMs ||
+      entry.arrivalMs > faultWindowEndMs
+    )
+      continue;
+    if (triggerSeq !== null && entry.seq < triggerSeq) continue;
+    if (entry.seq <= maxPreActiveSeq) continue;
+
+    const nominalFromPre = preOrigin + entry.seq * profile.packetizationMs;
+    const otherTrackEntries = uniqueEntries.filter((other) => other !== entry);
+    const trackOrigin =
+      otherTrackEntries.length > 0
+        ? medianNumber(otherTrackEntries.map(offsetOf))
+        : preOrigin;
+    const nominalFromTrack = trackOrigin + entry.seq * profile.packetizationMs;
+    const preCutoffMs = activeWindowStartMs - JITTER_TOLERANCE_MS;
+    if (nominalFromPre < preCutoffMs && nominalFromTrack < preCutoffMs)
+      continue;
+    if (nominalFromTrack < preCutoffMs) {
+      const cleanContinuousWithPre =
+        !isReorderedBehindHigherSeq &&
+        preActiveEntries.some(
+          (pre) => transitDiffMs(entry, pre) <= MIN_EFFECTIVE_JITTER_MS,
+        );
+      if (!cleanContinuousWithPre) continue;
     }
+    activeEntries.push(entry);
   }
 
   if (activeEntries.length < 1) return fail("fault", "missing_active_window");
 
-  const otherInFaultWindow = otherUniqueEntries.filter(
-    (entry) =>
-      entry.arrivalMs >= activeWindowStartMs &&
-      entry.arrivalMs <= faultWindowEndMs,
+  const otherPreActiveEntries = otherUniqueEntries.filter(
+    (entry) => entry.arrivalMs < activeWindowStartMs,
+  );
+  let otherMaxPreActiveSeq = -Infinity;
+  for (const entry of otherPreActiveEntries) {
+    if (entry.seq > otherMaxPreActiveSeq) otherMaxPreActiveSeq = entry.seq;
+  }
+  const otherPreOrigin = medianNumber(otherPreActiveEntries.map(offsetOf));
+  const otherNominalMs = (entry) =>
+    otherPreOrigin + entry.seq * profile.packetizationMs;
+  const isOtherInClosedWindow = (entry, startMs, endMs, minExclusiveSeq) => {
+    if (
+      entry.arrivalMs < startMs ||
+      entry.arrivalMs > endMs ||
+      entry.seq <= minExclusiveSeq
+    )
+      return false;
+    const nominalMs = otherNominalMs(entry);
+    return (
+      nominalMs >= startMs - JITTER_TOLERANCE_MS &&
+      nominalMs <= endMs + JITTER_TOLERANCE_MS
+    );
+  };
+
+  const otherInFaultWindow = otherUniqueEntries.filter((entry) =>
+    isOtherInClosedWindow(
+      entry,
+      activeWindowStartMs,
+      faultWindowEndMs,
+      otherMaxPreActiveSeq,
+    ),
   );
   if (otherInFaultWindow.length < 1)
     return fail("fault", "incomplete_bidirectional_capture");
@@ -640,6 +707,7 @@ export function assessRtpFaultMedia({
     if (succ.arrivalMs > faultWindowEndMs) continue;
     for (let s = pred.seq + 1; s < succ.seq; s += 1) {
       if (triggerSeq !== null && s < triggerSeq) continue;
+      if (s <= maxPreActiveSeq) continue;
       const nominalFromPred =
         pred.arrivalMs + (s - pred.seq) * profile.packetizationMs;
       const nominalFromSucc =
@@ -659,10 +727,6 @@ export function assessRtpFaultMedia({
     }
   }
 
-  const transitDiffMs = (a, b) =>
-    Math.abs(
-      a.arrivalMs - b.arrivalMs - (a.seq - b.seq) * profile.packetizationMs,
-    );
   const activeJitterMs = activeAnalysis.jitterMs;
   let lastActiveJitterIndex = -1;
   for (let i = 1; i < activeEntries.length; i += 1) {
@@ -675,12 +739,47 @@ export function assessRtpFaultMedia({
   }
   let lastActiveJitterEntry = null;
   if (lastActiveJitterIndex !== -1) {
-    const curr = activeEntries[lastActiveJitterIndex];
-    const prev = activeEntries[lastActiveJitterIndex - 1];
-    const returnedToBaseline =
-      preActiveBaselineEntry !== null &&
-      transitDiffMs(curr, preActiveBaselineEntry) <= MIN_EFFECTIVE_JITTER_MS &&
-      transitDiffMs(prev, preActiveBaselineEntry) > MIN_EFFECTIVE_JITTER_MS;
+    const k = lastActiveJitterIndex;
+    const curr = activeEntries[k];
+    const prev = activeEntries[k - 1];
+    const sameOffset = (a, b) => transitDiffMs(a, b) <= MIN_EFFECTIVE_JITTER_MS;
+    const prevWasSteadyInActive =
+      k >= 2 && sameOffset(prev, activeEntries[k - 2]);
+    const preAnchor = preActiveEntries[0];
+    const preIsConsistent = preActiveEntries.every((entry) =>
+      sameOffset(entry, preAnchor),
+    );
+    const departingConsistentPreBaseline =
+      preIsConsistent &&
+      sameOffset(prev, preAnchor) &&
+      !sameOffset(curr, preAnchor);
+
+    let returnedToBaseline = false;
+    if (!prevWasSteadyInActive && !departingConsistentPreBaseline) {
+      if (k >= 2 && sameOffset(curr, activeEntries[k - 2])) {
+        // Direct return to the immediately preceding active packet's timing
+        // (e.g. single or repeated 1-packet jitter pulses).
+        returnedToBaseline = true;
+      } else if (
+        k >= 2 &&
+        sameOffset(curr, activeEntries[0]) &&
+        !sameOffset(prev, activeEntries[0])
+      ) {
+        // Multi-packet jitter burst inside the active window returning to the
+        // initial active-window timing (e.g. [0, +10, -4, +6, 0]).
+        returnedToBaseline = true;
+      } else if (
+        preIsConsistent &&
+        sameOffset(curr, preAnchor) &&
+        !sameOffset(activeEntries[0], preAnchor) &&
+        !sameOffset(prev, preAnchor)
+      ) {
+        // Burst starting at activeEntries[0] (e.g. scheduled-impairments
+        // [+12, -6, +8, 0] or single-packet [+8, 0]) returning to a consistent
+        // pre-active baseline.
+        returnedToBaseline = true;
+      }
+    }
     lastActiveJitterEntry = returnedToBaseline ? prev : curr;
   }
 
@@ -747,10 +846,13 @@ export function assessRtpFaultMedia({
   }
 
   const activeFaultPhaseEndMs = Math.max(fault.atMs, measuredImpairmentMs);
-  const otherActiveFaultEntries = otherUniqueEntries.filter(
-    (entry) =>
-      entry.arrivalMs >= activeWindowStartMs &&
-      entry.arrivalMs <= activeFaultPhaseEndMs,
+  const otherActiveFaultEntries = otherUniqueEntries.filter((entry) =>
+    isOtherInClosedWindow(
+      entry,
+      activeWindowStartMs,
+      activeFaultPhaseEndMs,
+      otherMaxPreActiveSeq,
+    ),
   );
   if (otherActiveFaultEntries.length < 1)
     return fail("fault", "incomplete_bidirectional_capture");
@@ -798,19 +900,44 @@ export function assessRtpFaultMedia({
     return fail("recovery", "missing_recovery_proof", true, measured);
 
   const recoveryFloorMs = activeFaultPhaseEndMs;
+  let maxSeqThroughRecoveryFloor = measuredImpairmentSeq;
+  for (const entry of uniqueEntries) {
+    if (
+      entry.arrivalMs <= recoveryFloorMs &&
+      entry.seq > maxSeqThroughRecoveryFloor
+    )
+      maxSeqThroughRecoveryFloor = entry.seq;
+  }
   const recoveryEntries = uniqueEntries.filter(
     (entry) =>
       entry.arrivalMs > recoveryFloorMs &&
       entry.arrivalMs <= recovery.atMs &&
-      entry.seq > measuredImpairmentSeq,
+      entry.seq > maxSeqThroughRecoveryFloor,
   );
   if (recoveryEntries.length === 0)
     return fail("recovery", "missing_recovery_audio", true, measured);
 
-  const otherRecoveryEntries = otherUniqueEntries.filter(
-    (entry) =>
-      entry.arrivalMs > recoveryFloorMs && entry.arrivalMs <= recovery.atMs,
-  );
+  let otherMaxPreRecoverySeq = otherMaxPreActiveSeq;
+  for (const entry of otherUniqueEntries) {
+    if (
+      entry.arrivalMs <= recoveryFloorMs &&
+      entry.seq > otherMaxPreRecoverySeq
+    )
+      otherMaxPreRecoverySeq = entry.seq;
+  }
+  const otherRecoveryEntries = otherUniqueEntries.filter((entry) => {
+    if (
+      entry.arrivalMs <= recoveryFloorMs ||
+      entry.arrivalMs > recovery.atMs ||
+      entry.seq <= otherMaxPreRecoverySeq
+    )
+      return false;
+    const nominalMs = otherNominalMs(entry);
+    return (
+      nominalMs > recoveryFloorMs + JITTER_TOLERANCE_MS &&
+      nominalMs <= recovery.atMs + JITTER_TOLERANCE_MS
+    );
+  });
   if (otherRecoveryEntries.length === 0)
     return fail("recovery", "incomplete_bidirectional_capture", true, measured);
 

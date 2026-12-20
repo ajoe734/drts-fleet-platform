@@ -1566,3 +1566,177 @@ test("restart reconciliation rejects sparse opposite coverage and invalid sequen
     assert.equal(h.calls.length, 1, label);
   }
 });
+
+test("PR #4133 round-2 #1: normal ack and restart replay reject pre-dispatch delayed frame even after higher seq arrived", async () => {
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    for (const seqNum of [1001, undefined]) {
+      const tag = `${kind}:pin=${seqNum ?? "none"}`;
+      const h0 = buildRestartRtpHarness(kind, 85, seqNum);
+      for (const [vLabel, callerPkts, expectedOk] of [
+        [
+          "c[2]=110",
+          h0
+            .baseCaller()
+            .map((p, i) => (i === 2 ? { ...p, arrivalMs: 110 } : p)),
+          false,
+        ],
+        ["clean", h0.baseCaller(), false],
+        [
+          "c[2]=70",
+          h0
+            .baseCaller()
+            .map((p, i) => (i === 2 ? { ...p, arrivalMs: 70 } : p)),
+          false,
+        ],
+        [
+          "c[5]=125",
+          h0
+            .baseCaller()
+            .map((p, i) => (i === 5 ? { ...p, arrivalMs: 125 } : p)),
+          true,
+        ],
+      ]) {
+        // Normal ack path
+        {
+          const { trigger, h, wrapCapture, makeObserved } =
+            buildRestartRtpHarness(kind, 85, seqNum);
+          const first = await h.send({ trigger }).promise;
+          assert.equal(first.status, "succeeded", `ack:${tag}:${vLabel}`);
+          const res = assessExecutedRecovery(
+            first,
+            trigger,
+            makeObserved(wrapCapture(callerPkts)),
+            150,
+          );
+          assert.equal(res.ok, expectedOk, `ack:${tag}:${vLabel}`);
+          if (!expectedOk) {
+            assert.equal(res.firstFailedStage, "fault", `ack:${tag}:${vLabel}`);
+            assert.equal(res.reason, "invalid_fault", `ack:${tag}:${vLabel}`);
+          }
+          assert.equal(h.calls.length, 1, `ack:${tag}:${vLabel}`);
+        }
+        // Restart lost_reply + receipt replay path
+        {
+          const { trigger, h, booking, wrapCapture, makeObserved } =
+            buildRestartRtpHarness(kind, 85, seqNum);
+          const first = await h.send({
+            trigger,
+            inject: () => {
+              throw new FaultExecutionUnknown("lost_reply");
+            },
+          }).promise;
+          assert.equal(first.status, "unknown", `recon:${tag}:${vLabel}`);
+          const row = h.store.rows.get(first.key);
+          row.receipt = {
+            status: "succeeded",
+            key: first.key,
+            claimId: row.claimId,
+            trigger,
+            dispatchedAtMs: 85,
+            settledAtMs: 140,
+            booking,
+            observed: makeObserved(wrapCapture(callerPkts)),
+          };
+          h.advance(150);
+          const res = await h.send({ trigger }).promise;
+          assert.equal(res.ok, expectedOk, `recon:${tag}:${vLabel}`);
+          assert.equal(
+            res.status,
+            expectedOk ? "succeeded" : "unknown",
+            `recon:${tag}:${vLabel}`,
+          );
+          if (!expectedOk) {
+            assert.equal(
+              res.firstFailedStage,
+              "reconciliation",
+              `recon:${tag}:${vLabel}`,
+            );
+            assert.equal(res.reason, "invalid_fault", `recon:${tag}:${vLabel}`);
+          }
+          assert.equal(h.calls.length, 1, `recon:${tag}:${vLabel}`);
+        }
+      }
+    }
+  }
+});
+
+test("PR #4133 round-2 #2: normal ack and restart replay reject opposite-direction late gap-fill packets", async () => {
+  const h0 = buildRestartRtpHarness("rtp_loss", 85, 1001);
+  const d = h0.baseCallee();
+  for (const [label, calleePkts, expectedOk] of [
+    ["callee_0_4", [d[0], d[4]], false],
+    [
+      "callee_0_4_late1@100_late2@120",
+      [d[0], d[4], { ...d[1], arrivalMs: 100 }, { ...d[2], arrivalMs: 120 }],
+      false,
+    ],
+    ["callee_full", d, true],
+    ["callee_0_4_5_6", [d[0], d[4], d[5], d[6]], true],
+  ]) {
+    // Normal ack path
+    {
+      const { trigger, h, baseCaller, wrapCapture, makeObserved } =
+        buildRestartRtpHarness("rtp_loss", 85, 1001);
+      const first = await h.send({ trigger }).promise;
+      assert.equal(first.status, "succeeded", `ack:${label}`);
+      const res = assessExecutedRecovery(
+        first,
+        trigger,
+        makeObserved(
+          wrapCapture(
+            baseCaller().filter((_, i) => i !== 5),
+            calleePkts,
+          ),
+        ),
+        150,
+      );
+      assert.equal(res.ok, expectedOk, `ack:${label}`);
+      if (!expectedOk) {
+        assert.equal(res.firstFailedStage, "fault", `ack:${label}`);
+        assert.equal(res.reason, "invalid_fault", `ack:${label}`);
+      }
+      assert.equal(h.calls.length, 1, `ack:${label}`);
+    }
+    // Restart lost_reply + receipt replay path
+    {
+      const { trigger, h, booking, baseCaller, wrapCapture, makeObserved } =
+        buildRestartRtpHarness("rtp_loss", 85, 1001);
+      const first = await h.send({
+        trigger,
+        inject: () => {
+          throw new FaultExecutionUnknown("lost_reply");
+        },
+      }).promise;
+      assert.equal(first.status, "unknown", `recon:${label}`);
+      const row = h.store.rows.get(first.key);
+      row.receipt = {
+        status: "succeeded",
+        key: first.key,
+        claimId: row.claimId,
+        trigger,
+        dispatchedAtMs: 85,
+        settledAtMs: 140,
+        booking,
+        observed: makeObserved(
+          wrapCapture(
+            baseCaller().filter((_, i) => i !== 5),
+            calleePkts,
+          ),
+        ),
+      };
+      h.advance(150);
+      const res = await h.send({ trigger }).promise;
+      assert.equal(res.ok, expectedOk, `recon:${label}`);
+      assert.equal(
+        res.status,
+        expectedOk ? "succeeded" : "unknown",
+        `recon:${label}`,
+      );
+      if (!expectedOk) {
+        assert.equal(res.firstFailedStage, "reconciliation", `recon:${label}`);
+        assert.equal(res.reason, "invalid_fault", `recon:${label}`);
+      }
+      assert.equal(h.calls.length, 1, `recon:${label}`);
+    }
+  }
+});
