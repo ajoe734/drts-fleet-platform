@@ -47,8 +47,14 @@ function write(name: string, value: unknown) {
 // Generate only the external artifacts. Run the unmodified hosted verifier
 // over the repository's complete holdout, both ledgers and per-call receipts.
 const direct = "openai_provider_direct_sip";
+type Profile =
+  | "openai_realtime"
+  | "gemini_live"
+  | "twm_llm_twm"
+  | typeof direct;
+const nativeProfiles = new Set<Profile>(["openai_realtime", "gemini_live"]);
 type FixtureOptions = {
-  profiles?: ("openai_realtime" | "twm_llm_twm" | typeof direct)[];
+  profiles?: Profile[];
   durationMs?: number;
 };
 function fixture(
@@ -85,7 +91,7 @@ function fixture(
     id,
     topology: id === direct ? "provider_direct_sip" : "gateway_sip",
     runtime_profile_sha256: sha(id),
-    ...(id === "openai_realtime"
+    ...(nativeProfiles.has(id)
       ? {
           tool_catalog_sha256: sha(
             JSON.stringify(JSON.parse(models.toString()).tools_catalog.tools),
@@ -100,7 +106,7 @@ function fixture(
     run,
     holdout_sha256: sha(holdout),
     policy_sha256: sha(models),
-    load_multiplier: profiles.includes("openai_realtime") ? 1 : 1.5,
+    load_multiplier: profiles.some((id) => nativeProfiles.has(id)) ? 1 : 1.5,
   };
   const audio = Object.fromEntries(ids.map((id) => [id, sha(id)]));
   const approval = {
@@ -661,28 +667,87 @@ describe("independently signed, de-identified operation projections", () => {
       });
     f.check();
   });
-  it.each([750, 900_000, 900_001, 900_750])(
-    "checks a %i ms readback-to-receipt gap inside a long report",
-    (gap) => {
+  describe("readback-to-receipt timing inside a long report", () => {
+    function booking(profiles: Profile[], gap: number, playback = 500) {
       const f = scenario("booked", "booked", {
-        profiles: ["openai_realtime"],
+        profiles,
         durationMs: 1_000_000,
       });
-      const answer = 500 + gap;
+      const answer = playback + gap;
+      for (const event of [f.events.received, f.events.operation])
+        event.playbackCompletedAt = f.at(playback);
       f.events.sent.occurredAt = f.at(answer - 250);
       f.events.received.occurredAt = f.at(answer);
       f.events.operation.occurredAt = f.at(answer + 50);
-      if (gap === 750) {
-        expect(f.check(undefined, [], 0).operation).toBe("matched");
-      } else {
+      return f;
+    }
+
+    it.each([
+      45_000, 45_001, 60_000, 180_750, 600_750, 900_000, 900_001, 900_750,
+    ])(
+      "rejects a native answer %i ms after playback even with verified usage",
+      (gap) => {
+        const f = booking(["openai_realtime"], gap);
         expect(f.check()).toMatchObject({
           sent: "observed",
           received: "unverified",
           operation: "unverified",
         });
-      }
-    },
-  );
+      },
+    );
+
+    it.each([750, 44_999])("allows a native gap of %i ms", (gap) => {
+      const f = booking(["openai_realtime"], gap);
+      expect(f.check(undefined, [], 0).operation).toBe("matched");
+    });
+
+    it("applies the native deadline to Gemini after a modular profile", () => {
+      const native = booking(["twm_llm_twm", "gemini_live"], 45_000);
+      expect(native.check()).toMatchObject({
+        sent: "observed",
+        received: "unverified",
+        operation: "unverified",
+      });
+    });
+
+    it("allows a modular answer after 60 s alongside a native profile", () => {
+      const modular = booking(["gemini_live", "twm_llm_twm"], 60_000);
+      expect(modular.check(undefined, [], 0).operation).toBe("matched");
+    });
+
+    it.each([180_000, 180_750, 600_750])(
+      "rejects a modular gap of %i ms beyond the booking proposal lifetime",
+      (gap) => {
+        const f = booking(["twm_llm_twm"], gap);
+        expect(f.check()).toMatchObject({
+          sent: "observed",
+          received: "unverified",
+          operation: "unverified",
+        });
+      },
+    );
+
+    it("allows a timely answer after late playback", () => {
+      const f = booking(["openai_realtime"], 750, 600_500);
+      expect(f.check(undefined, [], 0).operation).toBe("matched");
+    });
+
+    it("allows a delayed booking receipt after timely input", () => {
+      const f = booking(["gemini_live"], 750);
+      f.events.operation.occurredAt = f.at(900_000);
+      expect(f.check(undefined, [], 0).operation).toBe("matched");
+    });
+
+    it("does not apply the booking deadline to a human transfer", () => {
+      const f = scenario("handoff_human", "handoff_human", {
+        profiles: ["openai_realtime"],
+        durationMs: 1_000_000,
+      });
+      f.events.received.occurredAt = f.at(600_750);
+      f.events.operation.occurredAt = f.at(600_800);
+      expect(f.check(undefined, [], 0).operation).toBe("matched");
+    });
+  });
   it.each([1200, 1250, 40001])(
     "rejects effect time %s outside causal order or report window",
     (ms) => {
