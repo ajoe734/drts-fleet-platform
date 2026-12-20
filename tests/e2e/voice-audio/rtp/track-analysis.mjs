@@ -33,6 +33,25 @@ function isUintInRange(value, max) {
   return Number.isInteger(value) && value >= 0 && value <= max;
 }
 
+function matchesPacketizationRatioForErrorClassification(
+  packetizationMs,
+  sampleRateHz,
+  samplesPerPacket,
+) {
+  if (typeof samplesPerPacket !== "number") return false;
+  if (
+    typeof packetizationMs === "bigint" ||
+    typeof packetizationMs === "symbol"
+  ) {
+    return false;
+  }
+  try {
+    return (packetizationMs * sampleRateHz) / 1000 === samplesPerPacket;
+  } catch {
+    return false;
+  }
+}
+
 function validateProfileContract(profile, nonCanonicalFramingError) {
   const {
     payloadType,
@@ -53,18 +72,24 @@ function validateProfileContract(profile, nonCanonicalFramingError) {
     channels === PCMU_TRACK_PROFILE.channels,
     "unsupported_channel_count",
   );
+  // Strict accept path: only exact numeric 20 ms / 160 samples may pass.
+  if (
+    packetizationMs === PCMU_TRACK_PROFILE.packetizationMs &&
+    samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket
+  ) {
+    return profile;
+  }
+  // Rejection-only classification preserving baseline error codes without
+  // allowing coerced or non-finite values to be accepted.
   requireValue(
-    Number.isFinite(packetizationMs) &&
-      Number.isFinite(samplesPerPacket) &&
-      (packetizationMs * sampleRateHz) / 1000 === samplesPerPacket,
+    matchesPacketizationRatioForErrorClassification(
+      packetizationMs,
+      sampleRateHz,
+      samplesPerPacket,
+    ),
     "inconsistent_packetization_profile",
   );
-  requireValue(
-    packetizationMs === PCMU_TRACK_PROFILE.packetizationMs &&
-      samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket,
-    nonCanonicalFramingError,
-  );
-  return profile;
+  throw new Error(nonCanonicalFramingError);
 }
 
 /** Validates a declared capture profile against the fixed PCMU 8 kHz / 20 ms contract. */
