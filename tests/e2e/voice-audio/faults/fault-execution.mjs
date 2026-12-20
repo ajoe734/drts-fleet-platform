@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { assessRecovery, FAULT_KINDS } from "./fault-policy.mjs";
+import { authorityFields } from "./fault-authority.mjs";
+import { assessRecovery, FAULT_KINDS, scheduledSnapshot } from "./fault-policy.mjs";
 
 // This module executes a `scheduleFaults` trigger at most once per run. It
 // never schedules, injects RTP, drives a scenario timeline, or owns a
@@ -42,6 +43,17 @@ function assertTrigger(trigger) {
     throw new TypeError("invalid_trigger");
 }
 
+// Registration, cancellation and lookup consume only an unaltered schedule
+// result. In particular, changing the kind must not turn a media event into
+// an authorized tool trigger.
+function requireSnapshot(trigger) {
+  const snapshot = scheduledSnapshot(trigger);
+  if (!snapshot) throw new TypeError("invalid_trigger");
+  return snapshot;
+}
+
+const succeeded = new WeakSet();
+
 // Asynchronous dispatch cannot use a captured number as settlement evidence.
 // The caller must supply a reader for the same monotonic clock throughout.
 function readClock(now) {
@@ -58,10 +70,7 @@ function readClock(now) {
 function executionKey(runIdHash, trigger) {
   return JSON.stringify([
     runIdHash,
-    trigger.callIdHash,
-    trigger.sessionIdHash,
-    trigger.generation,
-    trigger.operationRef,
+    authorityFields(trigger),
     trigger.kind,
     trigger.triggerId,
   ]);
@@ -77,7 +86,9 @@ export function getFaultRecord(ledger, runIdHash, trigger) {
   assertLedger(ledger);
   if (!id(runIdHash)) throw new TypeError("invalid_run");
   assertTrigger(trigger);
-  return ledger.byKey.get(executionKey(runIdHash, trigger)) ?? null;
+  const snapshot = scheduledSnapshot(trigger);
+  if (!snapshot) return null;
+  return ledger.byKey.get(executionKey(runIdHash, snapshot)) ?? null;
 }
 
 function pendingRecord(key, trigger, nowMs) {
@@ -95,10 +106,7 @@ function pendingRecord(key, trigger, nowMs) {
     reason: null,
     kind: trigger.kind,
     triggerId: trigger.triggerId,
-    callIdHash: trigger.callIdHash,
-    sessionIdHash: trigger.sessionIdHash,
-    generation: trigger.generation,
-    operationRef: trigger.operationRef,
+    ...authorityFields(trigger),
     registeredAtMs: nowMs,
     dispatchedAtMs: null,
     settledAtMs: null,
@@ -195,6 +203,7 @@ function settleBoundary(record, now, outcome, rejected, error) {
     record.ok = false;
     record.reason = error?.message || "boundary_rejected";
   } else {
+    succeeded.add(record);
     record.status = "succeeded";
     record.ok = true;
     record.lastSuccessfulStage = "settled";
@@ -236,32 +245,11 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
     return record;
   }
 
-  if (
-    !id(trigger.callIdHash) ||
-    !id(trigger.sessionIdHash) ||
-    !nat(trigger.generation) ||
-    !id(trigger.operationRef) ||
-    !id(trigger.triggerId) ||
-    !nat(trigger.triggeredAtMs) ||
-    !nat(trigger.recoveryDeadlineMs) ||
-    !nat(trigger.cleanupDeadlineMs)
-  )
-    throw new TypeError("invalid_trigger");
-  if (nowMs < trigger.triggeredAtMs) throw new RangeError("clock_regression");
-
-  const boundary = boundaries[trigger.kind];
+  const snapshot = requireSnapshot(trigger);
+  if (nowMs < snapshot.triggeredAtMs) throw new RangeError("clock_regression");
+  const boundary = boundaries[snapshot.kind];
   if (!fn(boundary)) throw new TypeError("missing_boundary");
 
-  // Freeze the context this call will dispatch with before any microtask
-  // runs. The caller's own `trigger` object may be mutated afterward (for
-  // example reused for a later generation) -- the key and the boundary call
-  // must both stay pinned to what was true at registration, not to
-  // whatever the live object looks like by the time the dispatch continuation
-  // actually runs.
-  const snapshot = Object.freeze({
-    ...trigger,
-    handoff: trigger.handoff && Object.freeze({ ...trigger.handoff }),
-  });
   const key = executionKey(runIdHash, snapshot);
   // Registered (and possibly still in flight) keys are always replayed as-is
   // -- including re-evaluating a prefix whose observations already landed
@@ -354,7 +342,8 @@ export function assessExecutedRecovery(
 ) {
   if (record.status !== "succeeded" || record.firstFailedStage) return record;
   const snapshot = record.triggerSnapshot;
-  if (!snapshot) throw new TypeError("invalid_record");
+  if (!succeeded.has(record) || !scheduledSnapshot(snapshot))
+    throw new TypeError("invalid_record");
   const assessment = assessRecovery(snapshot, observed, nowMs, readback);
   if (!isDeepStrictEqual(trigger, snapshot)) {
     // A different scheduling context must not claim this occurrence's result,
@@ -422,18 +411,9 @@ export function cancelFault(ledger, runIdHash, trigger, nowMs, reason) {
   if (!id(runIdHash)) throw new TypeError("invalid_run");
   assertTrigger(trigger);
   if (!nat(nowMs)) throw new TypeError("invalid_now");
-  if (trigger.status !== "triggered") throw new TypeError("invalid_trigger");
-  if (
-    !id(trigger.callIdHash) ||
-    !id(trigger.sessionIdHash) ||
-    !nat(trigger.generation) ||
-    !id(trigger.operationRef) ||
-    !id(trigger.triggerId) ||
-    !nat(trigger.cleanupDeadlineMs)
-  )
-    throw new TypeError("invalid_trigger");
-
-  const key = executionKey(runIdHash, trigger);
+  const snapshot = requireSnapshot(trigger);
+  if (nowMs < snapshot.triggeredAtMs) throw new RangeError("clock_regression");
+  const key = executionKey(runIdHash, snapshot);
   const existing = ledger.byKey.get(key);
   if (existing) {
     if (existing.status === "pending" && existing.dispatched === false) {
@@ -447,30 +427,15 @@ export function cancelFault(ledger, runIdHash, trigger, nowMs, reason) {
     return existing;
   }
 
-  const record = {
-    key,
+  const record = pendingRecord(key, snapshot, nowMs);
+  Object.assign(record, {
     status: "cancelled",
     ok: false,
-    dispatched: false,
     lastSuccessfulStage: null,
-    firstFailedStage: null,
     reason: reason ?? "cancelled_before_dispatch",
-    kind: trigger.kind,
-    triggerId: trigger.triggerId,
-    callIdHash: trigger.callIdHash,
-    sessionIdHash: trigger.sessionIdHash,
-    generation: trigger.generation,
-    operationRef: trigger.operationRef,
-    registeredAtMs: nowMs,
-    dispatchedAtMs: null,
     settledAtMs: nowMs,
-    cleanupDeadlineMs: trigger.cleanupDeadlineMs,
-    cleanup: nowMs < trigger.cleanupDeadlineMs ? "clean" : "timeout",
-    outcome: null,
-    error: null,
-    lateResult: null,
-    promise: null,
-  };
+    cleanup: nowMs < snapshot.cleanupDeadlineMs ? "clean" : "timeout",
+  });
   record.promise = Promise.resolve(record);
   ledger.byKey.set(key, record);
   return record;
