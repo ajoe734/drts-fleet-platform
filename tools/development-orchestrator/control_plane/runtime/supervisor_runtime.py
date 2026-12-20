@@ -35,16 +35,13 @@ from approval_queue import prune_stale_approvals, resolve_approval
 from adapters.base import DeliveryRequest
 from branch_routing import route_task
 from control_plane.domain.dispatch_policy import (
-    DispatchDecision as DomainDispatchDecision,
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
-    build_dispatch_event as build_domain_dispatch_event,
     material_task_fingerprint,
     claim_snapshot,
     immediate_unlock_counts,
     transferable_acceptance,
     pending_acceptance_review,
-    ready_dispatch_signature as domain_ready_dispatch_signature,
     resolve_dispatch_target as resolve_domain_dispatch_target,
 )
 from control_plane.domain.worker_lifecycle import (
@@ -2120,17 +2117,9 @@ def _codex_models_changed(config: dict[str, Any], report: dict[str, Any]) -> boo
 def load_provider_report(config: dict[str, Any]) -> dict[str, Any]:
     try:
         supervisor_cfg = config.get("supervisor", {})
-        if supervisor_cfg.get("auto_refresh_provider_capabilities", True):
-            report = build_provider_capabilities(config)
-            write_provider_capabilities(config, report=report)
-            return report
         path = config_path(config, "provider_capabilities")
         report = load_json(path, default={}) or {}
-        # Probing every tick is too expensive, which is why auto-refresh is off.
-        # But a cache that is never refreshed can strand a healthy lane: one
-        # stale or wrong auth_ready=False removes it from dispatch with no
-        # pause, no error and no log line. Re-probe on an interval so the cache
-        # can heal itself; an undateable or missing report refreshes at once.
+        # The native poll interval must not drive provider CLI calls.
         interval = float(
             supervisor_cfg.get("provider_capabilities_refresh_interval_seconds", 900.0)
         )
@@ -3544,7 +3533,7 @@ def is_agent_dispatch_paused(
     request_metadata: dict[str, Any] | None = None,
 ) -> bool:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
-    report = provider_report or load_provider_report(config)
+    report = load_provider_report(config) if provider_report is None else provider_report
     provider_info = provider_info_for_agent(config, report, normalized)
     if provider_info.get("auth_ready") is False:
         return True
@@ -3572,10 +3561,7 @@ def is_agent_dispatch_paused(
 
 
 def _force_recovery_probe(config: dict[str, Any]) -> dict[str, Any] | None:
-    """Force a fresh provider capability probe, bypassing the cached
-    provider_capabilities.json (which is stale when
-    auto_refresh_provider_capabilities is False). Best-effort: returns None on
-    failure so a probe error never crashes the tick."""
+    """Recheck login evidence once when all dispatchable lanes are stuck."""
     try:
         report = build_provider_capabilities(config)
         write_provider_capabilities(config, report=report)
@@ -4430,12 +4416,6 @@ def prune_completed_dispatch_pauses(
     tasks = status.get("tasks", [])
     if not isinstance(tasks, list):
         return False
-    # Both call sites in control_plane/usecases/supervisor_tick.py pass config
-    # and provider_report, so reaching for load_config() only ever covered for a
-    # caller that did not -- and it covered badly: on the `{}` that a missing
-    # config used to load as, `auto_refresh_provider_capabilities` defaults on,
-    # so load_provider_report would probe every provider from a function whose
-    # job is to prune a list. Without a config there is simply no report.
     if provider_report is None:
         provider_report = load_provider_report(config) if config else {}
     task_by_id = {
@@ -6169,7 +6149,7 @@ def poll_workers(
 
     stall_after = float(config.get("supervisor", {}).get("stall_after_seconds", 300))
     now = datetime.now(timezone.utc)
-    provider_report = provider_report or load_provider_report(config)
+    provider_report = load_provider_report(config) if provider_report is None else provider_report
     workers = state.setdefault("workers", {})
     codex_exits: dict[str, WorkerFailureSignal | None] = {}
 
@@ -6811,9 +6791,6 @@ def higher_priority_ready_task_exists(
         return False
     settings = ready_dispatch_settings(config)
     policy = ReadyDispatchPolicy.from_config(config)
-    schema = config.get("schema", {})
-    owner_field = schema.get("assignee_field", "owner")
-    reviewer_field = schema.get("reviewer_field", "reviewer")
     active_task_agents: set[tuple[str, str]] = set()
     pending_task_agents: set[tuple[str, str]] = set()
     if state is not None:
@@ -8289,7 +8266,6 @@ def _approval_is_routine_safe(approval: dict[str, Any]) -> bool:
     tokens = shlex.split(command)
     if not tokens:
         return False
-    normalized = " ".join(tokens)
     if tokens[:2] == ["git", "push"]:
         disallowed = {"--force", "-f", "--force-with-lease", "--mirror", "--delete", "--all", "--tags", "--prune"}
         if any(token in disallowed for token in tokens[2:]):
@@ -10119,7 +10095,7 @@ def dispatch_ready_tasks(
     domain_policy = ReadyDispatchPolicy.from_config(config)
     active_statuses = set(ACTIVE_RUNTIME_STATUSES)
     max_dispatches_per_tick = max(1, int(settings.get("max_dispatches_per_tick", 4)))
-    provider_report = provider_report or load_provider_report(config)
+    provider_report = load_provider_report(config) if provider_report is None else provider_report
 
     agent_ids = list(config.get("agents", {}).keys())
     dispatcher_state = state.setdefault("ready_dispatcher", {})
@@ -10324,7 +10300,7 @@ def _has_any_dispatchable_lane(
     provider_report: dict[str, Any] | None = None,
 ) -> bool:
     settings = ready_dispatch_settings(config)
-    report = provider_report or load_provider_report(config)
+    report = load_provider_report(config) if provider_report is None else provider_report
     for agent_id, agent in (config.get("agents", {}) or {}).items():
         configured_display_name = str(agent.get("display_name") or agent.get("name") or agent_id).strip()
         if not configured_display_name or display_name_is_legacy_alias(configured_display_name):
@@ -10344,6 +10320,7 @@ def break_full_deadlock(
     config: dict[str, Any],
     state: dict[str, Any],
     status: dict[str, Any],
+    provider_report: dict[str, Any] | None = None,
 ) -> bool:
     """Last-resort recovery when no worker occupies a slot and no runnable queue
     event remains (suspended approval bindings are retained), backlog remains, and either
@@ -10359,7 +10336,9 @@ def break_full_deadlock(
     if not settings.get("deadlock_breaker_enabled", True):
         return False
     recovery = state.get("deadlock_recovery", {})
-    if recovery.get("operator_attention") and _has_any_dispatchable_lane(config, state):
+    if recovery.get("operator_attention") and _has_any_dispatchable_lane(
+        config, state, provider_report=provider_report
+    ):
         recovery.pop("operator_attention")
         write_activity_log(config, {
             "type": "deadlock_recovered",
@@ -10378,7 +10357,6 @@ def break_full_deadlock(
     if not chair_blocked:
         if not active_provider_pause_records(state):
             return False
-        provider_report = load_provider_report(config)
         if _has_any_dispatchable_lane(config, state, provider_report=provider_report):
             return False
 

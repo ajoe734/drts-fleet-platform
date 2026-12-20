@@ -611,7 +611,7 @@ class DiskGuardTests(unittest.TestCase):
             restored = watch_events.load_runtime_state(config)
             self.assertEqual(worktree_maintenance.active_worker_workspace_roots(restored), set(map(str, paths.values())))
             config["schema"] = {"tasks_path": "tasks", "handoffs_path": "handoffs", "task_id_field": "id"}
-            watch_events.run_scan(config, restored, replay=False, provider_capabilities={})
+            watch_events.run_scan(config, restored, replay=False)
             state_file = Path(config["paths"]["state_file"])
             saved = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertTrue(saved["last_scan_at"])
