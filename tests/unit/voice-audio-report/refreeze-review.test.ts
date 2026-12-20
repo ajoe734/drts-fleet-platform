@@ -141,6 +141,7 @@ function snapshot({
   runSuffix = "",
   failures = ["SIP_SIGNALING"],
   predecessor = null as string | null,
+  skipSecondCase = false,
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -480,7 +481,9 @@ function snapshot({
             trace: checkpoint,
           },
         }
-      : livePass(runKey, caseId, scope);
+      : skipSecondCase && caseId === "VA-B04"
+        ? { version: VERSION, status: "not_run" }
+        : livePass(runKey, caseId, scope);
     const plan = {
       version: VERSION,
       cases: [
@@ -631,11 +634,8 @@ it.each([
     const same = await check(audio, before, 0);
     const changed = await check(audio, after, 0);
     const alternateRead = await check(alternate, after, 0);
-    const caseRow = (rows: { caseId: string }[]) =>
-      rows.find((row) => row.caseId === "VA-L03");
-    const source = same.report.cases.find(
-      (row: { caseId: string }) => row.caseId === "VA-L03",
-    ).attempts[0];
+    const l03 = (row: { caseId: string }) => row.caseId === "VA-L03";
+    const source = same.report.cases.find(l03).attempts[0];
     const binding = {
       candidateSha: source.candidateSha,
       profile: source.profile,
@@ -652,25 +652,22 @@ it.each([
       lastSuccessfulStage: otherLast,
     };
     expect(source).toMatchObject({ ...binding, ...left });
-    expect(caseRow(alternateRead.report.cases)).toMatchObject({
-      attempts: [
-        expect.objectContaining({ ...binding, ...right }),
-        expect.anything(),
-      ],
-    });
+    const alternateSource = alternateRead.report.cases.find(l03).attempts[0];
+    expect(alternateSource).toMatchObject({ ...binding, ...right });
     expect(changed.report).toEqual(same.report);
     expect(changed.finding).toEqual(same.finding);
     const comparison = changed.review.scopeConsistency;
     expect(comparison.denominator).toBe(86);
     expect(comparison.gaps).toEqual([]);
-    expect(caseRow(comparison.cases)).toMatchObject({
+    const row = comparison.cases.find(l03);
+    const control = same.review.scopeConsistency.cases.find(l03);
+    expect(row).toMatchObject({
       status: "matched",
       outcomeStatus: "matched",
-      groups: [
-        expect.objectContaining({ runBinding: "matched" }),
-        expect.anything(),
-      ],
+      acceptanceStatus: control.acceptanceStatus,
     });
+    expect(row.groups[0].runBinding).toBe("matched");
+    expect(row.groups[0].acceptance).toEqual(control.groups[0].acceptance);
     const published = runCoverage([after]);
     expect(published.status).toBe(1);
     expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
@@ -679,10 +676,18 @@ it.each([
       identicalReview:
         JSON.stringify(changed.review) === JSON.stringify(same.review),
     }).toEqual({ identicalRelease: false, identicalReview: false });
-    expect(caseRow(same.review.scopeConsistency.cases)).toMatchObject({
-      stageStatus: "matched",
-    });
-    expect(caseRow(comparison.cases)).toMatchObject({
+    for (const marker of [
+      alternateSource.firstFailedTraceSha256,
+      alternateSource.lastSuccessfulTraceSha256,
+      alternateSource.correlation.attemptIdHash,
+      "voice-evidence://",
+    ]) {
+      if (marker === null) continue;
+      expect(published.stdout).not.toContain(marker);
+      expect(JSON.stringify(comparison)).not.toContain(marker);
+    }
+    expect(control.stageStatus).toBe("matched");
+    expect(row).toMatchObject({
       stageStatus: "mismatch",
       groups: [
         {
@@ -696,6 +701,31 @@ it.each([
     });
   },
 );
+
+it("retains explicit null stages for technical success and an unexecuted attempt", async () => {
+  const audio = snapshot({ skipSecondCase: true });
+  const freeze = release(current, current, attemptsFrom(audio));
+  const { review, report } = await check(audio, freeze, 1);
+  expect(report.rejected).toEqual([]);
+  expect(review.scopeConsistency.gaps).toEqual([]);
+  for (const [id, outcome] of [
+    ["VA-L03", "success"],
+    ["VA-B04", "not_executed"],
+  ]) {
+    const select = (row: { caseId: string }) => row.caseId === id;
+    expect(report.cases.find(select).attempts.at(-1)).toMatchObject({
+      harnessOutcome: outcome,
+      firstFailedStage: null,
+      lastSuccessfulStage: null,
+    });
+    const row = review.scopeConsistency.cases.find(select);
+    expect(row.stageStatus).toBe("matched");
+    expect(row.groups.at(-1).stage).toEqual({
+      status: "matched",
+      differences: [],
+    });
+  }
+});
 
 it.each([
   ["RTP_INGRESS", "no_audio"],
@@ -827,6 +857,7 @@ it("finds swapped failures before a same-scope success without granting a refree
   expect(changed).toMatchObject({
     status: "matched",
     outcomeStatus: "mismatch",
+    stageStatus: "mismatch",
     groups: [
       {
         runBinding: "matched",
@@ -839,6 +870,21 @@ it("finds swapped failures before a same-scope success without granting a refree
           differences: [
             { index: 0, audio: "no_audio", release: "timeout" },
             { index: 1, audio: "timeout", release: "no_audio" },
+          ],
+        },
+        stage: {
+          status: "mismatch",
+          differences: [
+            {
+              index: 0,
+              audio: { firstFailedStage: "OUTPUT_AUDIO" },
+              release: { firstFailedStage: "WORKER_SESSION" },
+            },
+            {
+              index: 1,
+              audio: { firstFailedStage: "WORKER_SESSION" },
+              release: { firstFailedStage: "OUTPUT_AUDIO" },
+            },
           ],
         },
       },
@@ -1052,6 +1098,7 @@ it("separates run hashes from equal times and formal statuses", async () => {
       runBinding: "unknown",
       acceptance: { status: "unknown" },
       outcome: { status: "unknown" },
+      stage: { status: "unknown" },
       gaps: ["run_id_mismatch"],
     });
   }
@@ -1079,6 +1126,7 @@ it("does not trust the surviving history after a duplicate run rejection", async
     status: "unknown",
     acceptanceStatus: "unknown",
     outcomeStatus: "unknown",
+    stageStatus: "unknown",
     audioStatus: "passed",
     releaseD2: { verified: false, unexecuted: true, status: "not_run" },
     groups: [
@@ -1291,6 +1339,7 @@ it("preserves the original report's input issues and never credits an incomplete
   ).toMatchObject({
     acceptanceStatus: "unknown",
     outcomeStatus: "unknown",
+    stageStatus: "unknown",
     groups: [{ acceptance: { status: "unknown" } }],
   });
   expect(
@@ -1322,6 +1371,7 @@ it("retains the full denominator without attempts and propagates fatal reader er
   for (const row of rows) {
     expect(row.acceptanceStatus).toBe(row.status);
     expect(row.outcomeStatus).toBe(row.status);
+    expect(row.stageStatus).toBe(row.status);
   }
   expect(
     rows.filter((row: { status: string }) => row.status === "unknown"),
@@ -1385,10 +1435,12 @@ it("runs the same two readers at the CLI boundary", () => {
             caseId: "VA-L03",
             status: "matched",
             outcomeStatus: "mismatch",
+            stageStatus: "mismatch",
           }),
           expect.objectContaining({
             caseId: "VA-B04",
             outcomeStatus: "matched",
+            stageStatus: "matched",
             status: "matched",
             acceptanceStatus: "mismatch",
           }),
