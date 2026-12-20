@@ -1026,15 +1026,21 @@ export class ForwarderService implements OnModuleInit {
       throw this.driverTaskViewNotFound(taskId);
     }
 
-    if (forwardedOrder.status === "broadcasted") {
+    // Either read can see the order row before the relay's entire batch
+    // settles. Join outside the order lock, then re-read just as the writer does.
+    const relay =
+      forwardedOrder.status === "broadcasted"
+        ? this.relayDriverAcceptForOffer(
+            "driver_accept",
+            taskId,
+            { driverId },
+            requestId,
+            initialOfferEpoch,
+          )
+        : this.findInFlightAccept(forwardedOrder, driverId, initialOfferEpoch);
+    if (relay) {
       try {
-        await this.relayDriverAcceptForOffer(
-          "driver_accept",
-          taskId,
-          { driverId },
-          requestId,
-          initialOfferEpoch,
-        );
+        await relay;
       } catch (error) {
         if (
           error instanceof ApiRequestError &&
@@ -3280,6 +3286,26 @@ export class ForwarderService implements OnModuleInit {
     );
   }
 
+  private findInFlightAccept(
+    order: ForwardedOrderRecord,
+    driverId: string,
+    offerEpoch: number,
+  ) {
+    if (
+      (order.status !== "broadcasted" &&
+        order.status !== "accept_pending" &&
+        order.status !== "sync_failed") ||
+      this.resolveRestoredOfferEpoch(order) !== offerEpoch ||
+      !this.isForwardedOrderVisibleToDriver(order, driverId)
+    ) {
+      return undefined;
+    }
+    const relay = this.inFlightDriverAcceptRelays.get(
+      JSON.stringify([order.mirrorOrderId, driverId]),
+    );
+    return relay?.offerEpoch === offerEpoch ? relay.promise : undefined;
+  }
+
   private async relayDriverAcceptForOffer(
     source: "driver_accept" | "direct",
     orderId: string,
@@ -3303,23 +3329,20 @@ export class ForwarderService implements OnModuleInit {
     }
     // Only the driver action already saw a visible broadcast for this round.
     // A direct relay still requires a live broadcast, even with an epoch.
-    const relayKey = JSON.stringify([orderId, command.driverId]);
-    const existingRelay = this.inFlightDriverAcceptRelays.get(relayKey);
+    if (source === "driver_accept" || forwardedOrder.status === "broadcasted") {
+      const existing = this.findInFlightAccept(
+        forwardedOrder,
+        command.driverId,
+        currentOfferEpoch,
+      );
+      if (existing) return existing;
+    }
     const samePendingAccept =
       source === "driver_accept" &&
       forwardedOrder.status === "accept_pending" &&
       forwardedOrder.acceptedDriverId === command.driverId &&
       this.resolveRestoredOfferEpoch(forwardedOrder) === currentOfferEpoch;
 
-    if (
-      existingRelay?.offerEpoch === currentOfferEpoch &&
-      (samePendingAccept ||
-        (forwardedOrder.status === "broadcasted" &&
-          forwardedOrder.candidateDriverIds.includes(command.driverId)))
-    ) {
-      // The row can become visible before the writer receives its ACK.
-      return existingRelay.promise;
-    }
     if (
       samePendingAccept &&
       forwardedOrder.driverActionAudits?.some(
@@ -4333,6 +4356,7 @@ export class ForwarderService implements OnModuleInit {
       });
     })();
 
+    const relayKey = JSON.stringify([orderId, command.driverId]);
     this.inFlightDriverAcceptRelays.set(relayKey, {
       offerEpoch: currentOfferEpoch,
       requestId: effectiveRequestId,
