@@ -979,12 +979,12 @@ it("preserves the H08 batch veto even if H07 also lacks a reviewer", () => {
 it("isolates malformed batch entries and retains recognizable sibling claims", () => {
   const { input, audit } = connectedCall();
   const records = input.ledger.records.filter((r) => r.case_id !== "VA-H07");
-  for (const artifacts of [
-    null,
-    {},
-    [null],
-    [null, { ...audit, sha256: "c".repeat(64) }],
-  ]) {
+  for (const [artifacts, verified] of [
+    [null, true],
+    [{}, true],
+    [[null], true],
+    [[null, { ...audit, sha256: "c".repeat(64) }], false],
+  ] as const) {
     const mixed = {
       ...input,
       ledger: {
@@ -992,9 +992,7 @@ it("isolates malformed batch entries and retains recognizable sibling claims", (
         records: [null, ...records, { case_id: "VA-H07", artifacts }],
       },
     };
-    expect(item(mixed, "VA-H08", phone).verified).toBe(
-      !(Array.isArray(artifacts) && artifacts.length > 1),
-    );
+    expect(item(mixed, "VA-H08", phone).verified).toBe(verified);
   }
 });
 
@@ -1044,20 +1042,24 @@ it("checks the D4 receipt run against the event pins independently of missing ev
   expect(item(withPins, "VA-A07", pilot).gaps).not.toContain("source");
 });
 
-it("does not attribute measured failures without provenance to F", () => {
+it.each([
+  "candidate_sha",
+  "pr_candidate_sha",
+  "checkout_sha",
+  "run_id",
+  "product_sha256",
+] as const)("does not attribute measured failures without %s to F", (key) => {
   const input = example("VA-R01");
   const r = input.receipts.find((r) => r.level === d2)!;
-  const failed = { ...r, status: "failed" as const } as Partial<LevelReceipt> &
-    Pick<LevelReceipt, "case_id" | "level"> & { status: "failed" };
-  delete failed.candidate_sha;
-  delete failed.checkout_sha;
-  delete failed.pr_candidate_sha;
+  const failed: CoverageInput["receipts"][number] = { ...r, status: "failed" };
+  delete failed[key];
   expect(item({ ...input, receipts: [failed] }, "VA-R01", d2)).toMatchObject({
     receiptStatuses: ["failed"],
     status: "unknown",
     gaps: expect.arrayContaining(["source"]),
   });
 });
+
 it("retains an executed ledger failure with missing F only in raw statuses", () => {
   const input = example("VA-R01");
   const row = input.ledger.records.find((r) => r.case_id === "VA-R01")!;
@@ -1220,4 +1222,33 @@ it("allows M06, G04 and G09 product scopes to coexist on one candidate", () => {
   )!.scope.product_ref = r.product_ref;
   expect(item(input, r.case_id, phone).gaps).toContain("scope");
   expect(item(input, "VA-G09", phone).verified).toBe(true);
+});
+
+it("matches separate scope readbacks from a shared deployment run without accepting duplicates", () => {
+  const input = languageCases();
+  for (const r of input.receipts) if (r.deployment) r.deployment.run_id = "765";
+  for (const d of input.deployments) d.run_id = "765";
+  expect(reconcileReleaseCoverage(input).verified).toBe(input.receipts.length);
+  const duplicate = input.deployments.find(
+    (d) => d.product_ref === "general_taxi",
+  )!;
+  input.deployments.push({ ...duplicate });
+  expect(item(input, "VA-M06", phone).gaps).toContain("deployment");
+  expect(item(input, "VA-G04", phone).verified).toBe(true);
+});
+
+it("does not replace a missing ledger with a positive source or lose a pinned failure", () => {
+  const input = example("VA-R01");
+  input.ledger.records = input.ledger.records.filter(
+    (r) => r.case_id !== "VA-R01",
+  );
+  const r = input.receipts.find((r) => r.level === d2)!;
+  expect(item(input, r.case_id, d2).verified).toBe(false);
+  r.status = "failed";
+  expect(item(input, r.case_id, d2)).toMatchObject({
+    verified: false,
+    status: "failed",
+    receiptStatuses: ["failed"],
+    gaps: expect.arrayContaining(["missing_record"]),
+  });
 });

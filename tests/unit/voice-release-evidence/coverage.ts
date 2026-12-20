@@ -215,7 +215,7 @@ const namedScopes = new Set(
 function productScope(
   spec: (typeof catalog.cases)[number],
   frozen: Freeze | null,
-  record: Partial<EvidenceRecord> | undefined,
+  ref: string | null | undefined,
   cutover: ReleasePins | undefined,
 ) {
   if (!frozen) return;
@@ -224,10 +224,7 @@ function productScope(
     return cutover?.scope?.product_ref ?? frozen.product_ref;
   // A manifest-wide opaque ref can be shared. A named scenario from a
   // different case cannot serve as such an alias, even if repeated verbatim.
-  if (
-    !namedScopes.has(frozen.product_ref) &&
-    record?.scope?.product_ref === frozen.product_ref
-  )
+  if (!namedScopes.has(frozen.product_ref) && ref === frozen.product_ref)
     return frozen.product_ref;
   return expected;
 }
@@ -496,6 +493,7 @@ function effectGaps(
     gaps.push("observed_effects.domain_receipts_verified");
   const needsMedia =
     level === "D3_live_telephony_pstn" ||
+    level === "D4_pilot_cutover" ||
     (provider &&
       (keys.includes("barge_in_and_playback_timeline") ||
         keys.includes("connection_generation_transition")));
@@ -735,13 +733,13 @@ export function reconcileReleaseCoverage(
   const cases = catalog.cases.map((spec) => {
     const { case_id, full_acceptance_owner: owner } = spec;
     const matches = rows.get(case_id) ?? [];
-    const productFor = (row?: Partial<EvidenceRecord>) =>
-      productScope(spec, frozen, row, input.cutover);
+    const productFor = (ref: string | null | undefined) =>
+      productScope(spec, frozen, ref, input.cutover);
     const observations = matches.map((raw) => {
       const r = raw as Partial<EvidenceRecord>;
       return {
         status: statusOf(r.status),
-        gaps: recordSourceGaps(r, frozen, productFor(r)),
+        gaps: recordSourceGaps(r, frozen, productFor(r.scope?.product_ref)),
       };
     });
     const statuses = observations.map((o) => o.status);
@@ -753,7 +751,6 @@ export function reconcileReleaseCoverage(
       ? recordErrors(row)
       : [matches.length ? "duplicate_record" : "missing_record"];
     const record = gaps.length ? undefined : (row as EvidenceRecord);
-    const productRef = productFor(record);
     gaps.push(...new Set(observations.flatMap((o) => o.gaps)));
     if (record) gaps.push(...recordGaps(spec, record, input.store));
     if (record?.artifacts.some((a) => conflicts.has(a.immutable_ref)))
@@ -777,6 +774,9 @@ export function reconcileReleaseCoverage(
       const reported = [...currentStatuses];
       let skipped = false;
       for (const entry of entries) {
+        const productRef = productFor(
+          record?.scope.product_ref ?? entry.product_ref,
+        );
         const sourceGaps = receiptSourceGaps(input, entry, frozen, productRef);
         missing.push(...sourceGaps);
         const current = !sourceGaps.length;
