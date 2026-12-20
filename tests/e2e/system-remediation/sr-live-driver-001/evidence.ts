@@ -5160,6 +5160,10 @@ function collectOpsLayers(
     if (
       "actionReceipt" in obj ||
       "action_receipt" in obj ||
+      "taskId" in obj ||
+      "task_id" in obj ||
+      "orderId" in obj ||
+      "order_id" in obj ||
       "orderDomain" in obj ||
       "order_domain" in obj ||
       "sourcePlatform" in obj ||

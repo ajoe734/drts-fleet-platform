@@ -369,30 +369,23 @@ function contradictsOfflineState(
   );
 }
 
-function contradictsCompletion(
-  { obj, container }: OpsResponseLayer,
-  instruction: Instruction,
-): boolean {
+function taskStatuses({ obj, container }: OpsResponseLayer): unknown[] {
   // The write returns DriverTaskRecord. Its status belongs to the task,
   // unlike the attachment's "confirmed" or a nested compliance gate's status.
-  const taskIds = aliases(obj, "taskId");
-  const orderIds = aliases(obj, "orderId");
-  const hasTaskStatus =
+  const statuses = ["taskStatus", "localStatus", "orderStatus"].flatMap((key) =>
+    aliases(obj, key),
+  );
+  if (
     "status" in obj &&
     container !== "readback" &&
     (container === "resource" ||
-      taskIds.length > 0 ||
-      orderIds.length > 0 ||
-      aliases(obj, "actionReceipt").length > 0);
-  return (
-    taskIds.some((id) => id !== instruction.taskId) ||
-    orderIds.some((id) => id !== instruction.orderId) ||
-    aliases(obj, "driverId").some((id) => id !== instruction.driverId) ||
-    (hasTaskStatus && obj.status !== "completed") ||
-    ["taskStatus", "localStatus", "orderStatus"].some((key) =>
-      aliases(obj, key).some((status) => status !== "completed"),
-    )
-  );
+      aliases(obj, "taskId").length > 0 ||
+      aliases(obj, "orderId").length > 0 ||
+      aliases(obj, "actionReceipt").length > 0)
+  ) {
+    statuses.push(obj.status);
+  }
+  return statuses;
 }
 
 function checkRetainedResponse(
@@ -482,14 +475,21 @@ function checkRetainedResponse(
       return "OPS_RECEIPT_MISMATCH";
     }
   }
-  if (sameCapture && instruction.kind === "proof_required") {
+  const queried =
+    meta && "timestamp" in meta ? parseUtc(meta.timestamp) : layer.observedAtUs;
+  const taskIds = aliases(obj, "taskId");
+  const orderIds = aliases(obj, "orderId");
+  const identifiesTask =
+    taskIds.includes(instruction.taskId) ||
+    orderIds.includes(instruction.orderId);
+  if (
+    instruction.kind === "proof_required" &&
+    (sameCapture || identifiesTask)
+  ) {
     // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
     // null sourcePlatform. A forwarded mirror cannot execute complete.
     // A separate PlatformPresenceRecord (including a read without a
     // receipt) describes a driver binding, not this order's origin.
-    const identifiesTask =
-      aliases(obj, "taskId").includes(instruction.taskId) ||
-      aliases(obj, "orderId").includes(instruction.orderId);
     const platforms = aliases(obj, "platformCode");
     const presenceQuery =
       aliases(obj, "driverId").length > 0 &&
@@ -501,8 +501,16 @@ function checkRetainedResponse(
         obj.status === "busy");
     const describesTask =
       relatedWrite || identifiesTask || (copies.length === 0 && !presenceQuery);
+    const statuses = taskStatuses(layer);
+    const incomplete = statuses.some((status) => status !== "completed");
     if (
-      (relatedWrite && contradictsCompletion(layer, instruction)) ||
+      ((relatedWrite || identifiesTask) &&
+        (taskIds.some((id) => id !== instruction.taskId) ||
+          orderIds.some((id) => id !== instruction.orderId) ||
+          aliases(obj, "driverId").some(
+            (id) => id !== instruction.driverId,
+          ))) ||
+      (relatedWrite && incomplete) ||
       aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
       aliases(obj, "sourcePlatform").some(
         (code) => code !== null && code !== "drts",
@@ -512,27 +520,25 @@ function checkRetainedResponse(
     ) {
       return "OPS_RESOURCE_MISMATCH";
     }
-    // A different request can independently confirm completion of this task.
-    if (
-      !relatedWrite &&
-      identifiesTask &&
-      obj.status === "completed" &&
-      meta &&
-      "timestamp" in meta
-    ) {
-      const queried = parseUtc(meta.timestamp);
-      if (queried === null || queried < displayed) {
+    // History may predate the enclosing capture. Order each query by its
+    // own timestamp and keep earlier steps of the same task's lifecycle.
+    if (!relatedWrite && identifiesTask && statuses.length) {
+      if (
+        queried === null ||
+        (queried !== undefined &&
+          queried < displayed &&
+          statuses.includes("completed"))
+      ) {
         return "INVALID_OPS_READBACK_TIMELINE";
+      }
+      if (queried != null && queried >= created && incomplete) {
+        return "INVALID_TASK_STATUS_TRANSITION";
       }
     }
   }
   if (instruction.kind === "go_offline_required") {
     // A separate request can report the same driver/platform snapshot,
     // even if retained in the history of another event.
-    const queried =
-      meta && "timestamp" in meta
-        ? parseUtc(meta.timestamp)
-        : layer.observedAtUs;
     const sameSnapshot =
       queried === readbackAt &&
       aliases(obj, "driverId").includes(instruction.driverId) &&
