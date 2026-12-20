@@ -105,7 +105,7 @@ export const captureAliases = {
     "synthetic_task_event_ref",
     "syntheticTaskEventRef",
   ],
-} satisfies Record<keyof Capture, string[]>;
+} as const satisfies Record<keyof Capture, readonly string[]>;
 const bindingKeys = Object.keys(captureAliases) as (keyof Capture)[];
 
 export function conflictsWithOpsCapture(

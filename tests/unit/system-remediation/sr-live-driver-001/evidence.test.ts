@@ -6371,7 +6371,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             }
             function write(
               actionReceipt: OpsReadback["actionReceipt"],
-              fields = {},
+              fields: Record<string, unknown> = {},
             ) {
               return envelope(
                 { ...task, ...fields, actionReceipt },
@@ -6465,6 +6465,22 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   ]),
                   "INCONSISTENT_TASK_COMPLETED_AT",
                 );
+              });
+              it("compares history with the lifecycle completion at the attachment root", () => {
+                const result = runRound9Case(captureProof, (idx, payload) => {
+                  if (idx !== 6) return false;
+                  const {
+                    ops_action: { actionReceipt },
+                  } = payload.server_readback as { ops_action: OpsReadback };
+                  payload.completed_at = "2026-12-13T10:13:28Z";
+                  payload.history = [
+                    write(actionReceipt, {
+                      completedAt: actionReceipt.createdAt,
+                    }),
+                  ];
+                  return true;
+                });
+                expectRejected(result, "INCONSISTENT_TASK_COMPLETED_AT");
               });
             });
 
