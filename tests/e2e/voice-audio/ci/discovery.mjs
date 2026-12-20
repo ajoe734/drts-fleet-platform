@@ -43,15 +43,23 @@ const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const unique = (values, path) =>
   check(new Set(values).size === values.length, path, "duplicate_identity");
 
+const roots = ["tests/e2e/voice-audio/", "tests/fixtures/voice-audio-e2e/"];
+
+function isSuitePath(file) {
+  const root = roots.find((prefix) => file.startsWith(prefix));
+  if (!root || /[\\\p{Cc}]/u.test(file)) return false;
+
+  // Keep Git's spelling for identity. Normalizing would alias distinct inputs.
+  const parts = file.slice(root.length).split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) return false;
+  return /^(?:.+\.test\.(?:mjs|ts)|test_.+\.py)$/su.test(parts.at(-1));
+}
+
 // COMPOSE supplies repository-relative paths from the pinned tree, independent
 // of collection. Only the source suites count, never their Vitest wrappers.
 export function discoverOfflineFiles(trackedFiles) {
   list(text, 1, Number.MAX_SAFE_INTEGER)(trackedFiles, "trackedFiles");
-  const files = trackedFiles.filter((file) =>
-    /^tests\/(?:e2e\/voice-audio|fixtures\/voice-audio-e2e)\/(?:[\w-]+\/)*(?:[\w.-]+\.test\.(?:mjs|ts)|test_[\w-]+\.py)$/u.test(
-      file,
-    ),
-  );
+  const files = trackedFiles.filter(isSuitePath);
   unique(files, "files");
   const offline = files.filter((file) => {
     if (/\.hosted\.test\.(?:ts|mjs)$/u.test(file)) return false;
