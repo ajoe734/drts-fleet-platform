@@ -5120,6 +5120,7 @@ function collectOpsLayers(
     value: unknown;
     parent: OpsResponseLayer["meta"];
     container: NonNullable<OpsResponseLayer["container"]>;
+    opsDetail?: Record<string, unknown>;
     presenceSummary?: Record<string, unknown>;
     taskSummary?: Record<string, unknown>;
     enclosingCaptureConflict?: boolean;
@@ -5145,6 +5146,8 @@ function collectOpsLayers(
       continue;
     }
     const obj = value as Record<string, unknown>;
+    const isOpsDetailGroup =
+      container === "ops_detail" || ("screen" in obj && "instruction" in obj);
     const meta = isRecord(obj.meta) ? obj.meta : "data" in obj ? {} : parent;
     // Keep conflicting wrapper fields on this path only. A sibling may be
     // a different request, while a nested receipt cannot shed its provenance.
@@ -5167,6 +5170,7 @@ function collectOpsLayers(
       "auditId" in obj ||
       "audit_id" in obj ||
       "banner" in obj ||
+      isOpsDetailGroup ||
       container === "screen" ||
       container === "banner" ||
       "instructionId" in obj ||
@@ -5196,11 +5200,17 @@ function collectOpsLayers(
         meta,
         source,
         enclosingCaptureConflict,
+        ...(current.opsDetail && { opsDetail: current.opsDetail }),
         ...(current.presenceSummary && {
           presenceSummary: current.presenceSummary,
         }),
         ...(current.taskSummary && { taskSummary: current.taskSummary }),
-        container: obj === attachmentReadback ? "readback" : container,
+        container:
+          obj === attachmentReadback
+            ? "readback"
+            : isOpsDetailGroup
+              ? "ops_detail"
+              : container,
         observedAtUs,
       });
     }
@@ -5227,9 +5237,18 @@ function collectOpsLayers(
           container:
             key === "data" || key === "task" || key === "order"
               ? "resource"
-              : key === "screen" || key === "banner"
-                ? key
-                : "other",
+              : key === "ops_detail" || key === "opsDetail"
+                ? "ops_detail"
+                : key === "screen" || key === "banner"
+                  ? key
+                  : "other",
+          ...((key === "screen" || key === "banner") &&
+            (isOpsDetailGroup || "instruction" in obj || current.opsDetail) && {
+              opsDetail:
+                isOpsDetailGroup || "instruction" in obj
+                  ? obj
+                  : current.opsDetail,
+            }),
           // The driver app merges both sets of presence records. Adapter
           // health belongs to the summary, never to an independent query.
           ...((key === "presences" ||

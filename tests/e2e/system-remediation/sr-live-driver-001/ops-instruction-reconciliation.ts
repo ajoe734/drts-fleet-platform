@@ -74,12 +74,13 @@ export type OpsReadback = Capture & {
 type Json = Record<string, unknown>;
 type ParseUtc = (value: unknown) => bigint | null;
 
+function isRecord(value: unknown): value is Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function hasOnlyKeys(value: unknown, keys: readonly string[]): value is Json {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    Object.keys(value).every((key) => keys.includes(key))
+    isRecord(value) && Object.keys(value).every((key) => keys.includes(key))
   );
 }
 
@@ -276,12 +277,19 @@ export function checkOpsDetail(
 
 export interface OpsResponseLayer {
   source?: Json;
+  opsDetail?: Json;
   presenceSummary?: Json;
   taskSummary?: Json;
   enclosingCaptureConflict?: boolean;
   obj: Json;
   meta: Json | null;
-  container?: "resource" | "readback" | "screen" | "banner" | "other";
+  container?:
+    | "resource"
+    | "readback"
+    | "screen"
+    | "banner"
+    | "ops_detail"
+    | "other";
   observedAtUs?: bigint | null;
 }
 
@@ -627,19 +635,15 @@ interface OpsTimeline {
   lastIncompleteAt?: bigint;
 }
 
-function checkRetainedInstruction(
+function checkInstructionFields(
   obj: Json,
   detail: OpsDetail,
-  queried: bigint | null | undefined,
   timeline: OpsTimeline,
   parseUtc: ParseUtc,
 ): string | null {
   const { value } = detail.instruction;
-  // IDs are derived from the resource and kind and can recur. A different
-  // query identifies this version only when effectiveAt also agrees.
   const effective = parseUtc(value.effectiveAt);
   const starts = aliases(obj, "effectiveAt").map(parseUtc);
-  if (queried !== timeline.shown && !starts.includes(effective)) return null;
   for (const key of [
     "instructionId",
     "kind",
@@ -672,6 +676,22 @@ function checkRetainedInstruction(
   return contradictsAction(obj, detail.screen.action, true)
     ? "OPS_ACTION_NOT_ENABLED"
     : null;
+}
+
+function checkRetainedInstruction(
+  obj: Json,
+  detail: OpsDetail,
+  queried: bigint | null | undefined,
+  timeline: OpsTimeline,
+  parseUtc: ParseUtc,
+): string | null {
+  const { value } = detail.instruction;
+  // IDs are derived from the resource and kind and can recur. A different
+  // query identifies this version only when effectiveAt also agrees.
+  const effective = parseUtc(value.effectiveAt);
+  const starts = aliases(obj, "effectiveAt").map(parseUtc);
+  if (queried !== timeline.shown && !starts.includes(effective)) return null;
+  return checkInstructionFields(obj, detail, timeline, parseUtc);
 }
 
 function checkProofResponse(
@@ -852,8 +872,9 @@ function matchesAuditIdentity(fields: Json, identity: AuditIdentity): boolean {
 }
 
 // DriverActionReceiptBanner exposes only actionId, auditId and status. Join
-// the screen and its banner before checking either projection: the request
-// can identify a replaced banner and the banner can identify a wrong screen.
+// the screen, its banner and any sibling instruction from the same ops_detail
+// group before checking any projection: the request can identify a replaced
+// banner and the banner can identify a wrong screen or swapped instruction.
 function checkRetainedScreen(
   layer: OpsResponseLayer,
   { receipt, detail, identity, timeline, parseUtc }: RetainedContext,
@@ -861,13 +882,24 @@ function checkRetainedScreen(
 ): string | null {
   const { obj, source, observedAtUs, meta } = layer;
   const { screen, instruction } = detail;
-  const parts = [obj];
-  if (
-    obj.banner &&
-    typeof obj.banner === "object" &&
-    !Array.isArray(obj.banner)
-  ) {
-    parts.push(obj.banner as Json);
+  const isOpsDetailGroup =
+    layer.container === "ops_detail" || ("screen" in obj && "instruction" in obj);
+  const opsDetailNode = isOpsDetailGroup ? obj : (layer.opsDetail ?? null);
+  const parts: Json[] = [];
+  if (isOpsDetailGroup) {
+    parts.push(obj);
+    const screenNode = isRecord(obj.screen) ? obj.screen : null;
+    if (screenNode) parts.push(screenNode);
+    const bannerNode =
+      screenNode && isRecord(screenNode.banner)
+        ? screenNode.banner
+        : isRecord(obj.banner)
+          ? obj.banner
+          : null;
+    if (bannerNode) parts.push(bannerNode);
+  } else {
+    parts.push(obj);
+    if (isRecord(obj.banner)) parts.push(obj.banner);
   }
   const ids = parts.flatMap((part) =>
     ["actionId", "auditId", "requestId"].flatMap((key) => aliases(part, key)),
@@ -876,7 +908,8 @@ function checkRetainedScreen(
   if (
     !sameCapture ||
     layer.enclosingCaptureConflict ||
-    (meta && conflictsWithOpsCapture(meta, screen))
+    (meta && conflictsWithOpsCapture(meta, screen)) ||
+    (opsDetailNode && conflictsWithOpsCapture(opsDetailNode, screen))
   ) {
     return "OPS_CAPTURE_MISMATCH";
   }
@@ -926,6 +959,33 @@ function checkRetainedScreen(
       }
     }
   }
+  if (
+    opsDetailNode &&
+    "instruction" in opsDetailNode &&
+    opsDetailNode.instruction !== undefined
+  ) {
+    if (!isRecord(opsDetailNode.instruction)) return "INVALID_OPS_INSTRUCTION";
+    const inst = opsDetailNode.instruction;
+    if (conflictsWithOpsCapture(inst, screen)) return "OPS_CAPTURE_MISMATCH";
+    if (aliases(inst, "observedAt").some((at) => parseUtc(at) !== timeline.shown)) {
+      return "INVALID_OPS_TIMELINE";
+    }
+    const instIssue = checkInstructionFields(inst, detail, timeline, parseUtc);
+    if (instIssue) return instIssue;
+    if ("value" in inst && inst.value !== undefined) {
+      if (!isRecord(inst.value)) return "INVALID_OPS_INSTRUCTION";
+      if (conflictsWithOpsCapture(inst.value, screen)) {
+        return "OPS_CAPTURE_MISMATCH";
+      }
+      const valueIssue = checkInstructionFields(
+        inst.value,
+        detail,
+        timeline,
+        parseUtc,
+      );
+      if (valueIssue) return valueIssue;
+    }
+  }
   const { displayed } = timeline;
   const end = parseUtc(source?.UTC_end);
   return (end !== null && end < displayed) ||
@@ -949,7 +1009,12 @@ function checkRetainedResponse(
   const copies = aliases(obj, "actionReceipt");
   const hasAction = aliases(obj, "actionId").length > 0;
   const hasAudit = aliases(obj, "auditId").length > 0;
-  const ui = layer.container === "screen" || layer.container === "banner";
+  const isOpsDetailGroup =
+    layer.container === "ops_detail" || ("screen" in obj && "instruction" in obj);
+  const ui =
+    isOpsDetailGroup ||
+    layer.container === "screen" ||
+    layer.container === "banner";
   const standaloneReceipt =
     !ui && hasAction && hasAudit && aliases(obj, "resourceId").length > 0;
   if (
