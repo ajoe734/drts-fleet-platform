@@ -304,12 +304,39 @@ function sameCaseIdSet(actualIds, expectedIds) {
   if (expectedIds.length === 0 || actualIds.length !== expectedIds.length) {
     return false;
   }
-  const expected = new Set(expectedIds);
-  if (expected.size !== expectedIds.length) return false;
-  for (let index = 0; index < actualIds.length; index += 1) {
-    if (!expected.has(actualIds[index])) return false;
+  const remaining = new Set(expectedIds);
+  if (remaining.size !== expectedIds.length) return false;
+  for (const id of actualIds) {
+    // Each expected ID can satisfy only one slot, even at equal lengths.
+    if (!remaining.delete(id)) return false;
   }
   return true;
+}
+
+function requireCaseCoverage(plan, byId) {
+  for (const step of plan) {
+    // Only the provider fault step has D1 support, checked with its variant.
+    if (step.id === PROVIDER_API_FAULT_STEP) continue;
+    const error = `invalid_case_coverage:${step.id}`;
+    requireValue(step.support_cases.length === 0, error);
+
+    // Receipt binding already checks both D2 selections and reverse references.
+    if (
+      step.id === BOOKING_HAPPY_PATH_STEP ||
+      step.id === DISPATCH_READBACK_STEP
+    ) {
+      continue;
+    }
+    const { d2, support } = formalCaseIdsForOrder(byId, step.order);
+    const ids = step.cases.map((entry) => entry.case_id);
+    requireValue(
+      support.length === 0 &&
+        (step.order === 1
+          ? ids.length === 0 && d2.length === 0
+          : sameCaseIdSet(ids, d2)),
+      error,
+    );
+  }
 }
 
 function denseNonEmptyCaseIds(step) {
@@ -594,6 +621,7 @@ export function buildSmokePlan(caseMap) {
     byId,
     caseMap.d2_profile?.evidence_class,
   );
+  requireCaseCoverage(plan, byId);
   for (const row of byId.values()) {
     requireValue(
       hasValidSmokeOrders(row.smoke_orders),

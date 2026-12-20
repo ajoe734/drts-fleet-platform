@@ -84,9 +84,11 @@ rejectsCoverage(4, "both directions cleared", (step, cases) => {
   cases.find((row) => row.case_id === id).smoke_orders = [];
 });
 
-rejectsCoverage(4, "unexpected D1 support", (step) => {
-  step.d1_support_case_ids = [...caseMap.smoke[8].d1_support_case_ids];
-});
+for (const order of [1, 2, 3, 4, 5, 6, 7, 8, 10]) {
+  rejectsCoverage(order, "unexpected D1 support", (step) => {
+    step.d1_support_case_ids = [...caseMap.smoke[8].d1_support_case_ids];
+  });
+}
 
 rejectsCoverage(4, "a D1-only reverse reference", (step, cases) => {
   const extra = cases.find(
