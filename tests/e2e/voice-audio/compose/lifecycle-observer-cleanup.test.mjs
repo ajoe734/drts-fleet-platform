@@ -108,3 +108,132 @@ test("cancellation in the last observer releases the only resource", async () =>
   });
   assert.deepEqual(result.cleanup, [{ id: "A", status: "released" }]);
 });
+
+test("an async final observer can cancel both acquisitions before handoff", async () => {
+  const { run, cancellation, releases } = setup("A", "B");
+  const result = await run(async ({ id }) => {
+    if (id === "B") {
+      await Promise.resolve();
+      cancellation.cancel();
+      cancellation.cancel("again");
+    }
+  });
+
+  assert.equal(result.status, "cancelled");
+  assertNoHandoff(result);
+  assert.equal(result.firstFailure.stageId, "B");
+  assert.equal(result.firstFailure.reason, "cancelled");
+  assert.deepEqual(releases, ["B", "A"]);
+});
+
+test("acquisition failure precedes failed and skipped stage observer errors", async () => {
+  const { run, stages, releases, starts } = setup("A", "B", "C");
+  const acquireError = new Error("B unavailable");
+  stages[1].acquire = () => {
+    starts.push("B");
+    return Promise.reject(acquireError);
+  };
+  const seen = [];
+  const result = await run(({ status }) => {
+    seen.push(status);
+    if (status === "failed") throw new Error("failed stage observer");
+    if (status === "skipped") return Promise.reject(new Error("skip observer"));
+  });
+
+  assert.equal(result.status, "failed");
+  assertNoHandoff(result);
+  assert.equal(result.firstFailure.stageId, "B");
+  assert.equal(result.firstFailure.reason, "acquire_rejected");
+  assert.equal(result.firstFailure.error, acquireError);
+  assert.deepEqual(seen, ["acquired", "failed", "skipped"]);
+  assert.deepEqual(starts, ["A", "B"]);
+  assert.deepEqual(releases, ["A"]);
+});
+
+test("an observer error on a skipped stage cannot mask the overall deadline", async () => {
+  const { run, scheduler, starts, releases } = setup("A", "B");
+  const result = await run(({ id }) => {
+    if (id === "A") scheduler.advance(1000);
+    else throw new Error("deadline observer");
+  });
+
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.reason, "overall_deadline_elapsed");
+  assert.deepEqual(starts, ["A"]);
+  assert.deepEqual(releases, ["A"]);
+});
+
+test("a release failure preserves the observer error and cleanup continues", async () => {
+  const { run, stages, releases } = setup("A", "B");
+  const observerError = new Error("observer");
+  const releaseError = new Error("B release");
+  stages[1].release = async (resource) => {
+    releases.push(resource);
+    throw releaseError;
+  };
+  const result = await run(({ id }) => {
+    if (id === "B") throw observerError;
+  });
+
+  assert.equal(result.status, "failed");
+  assertNoHandoff(result);
+  assert.equal(result.firstFailure.error, observerError);
+  assert.deepEqual(releases, ["B", "A"]);
+  assert.deepEqual(result.cleanup, [
+    { id: "B", status: "release_failed", error: releaseError },
+    { id: "A", status: "released" },
+  ]);
+});
+
+test("a timeout observer rejection cannot strand a late resource", async () => {
+  const { run, stages, scheduler, releases, starts } = setup("A", "B", "C");
+  const entered = Promise.withResolvers();
+  const late = Promise.withResolvers();
+  stages[1].acquire = () => {
+    starts.push("B");
+    entered.resolve();
+    return late.promise;
+  };
+  stages[0].release = (resource) => {
+    releases.push(resource);
+    // B only arrives once normal cleanup has started.
+    late.resolve("late B");
+  };
+  stages[1].release = (resource, info) => {
+    releases.push({ resource, lateArrival: info.lateArrival });
+  };
+  const pending = run(({ status }) => {
+    if (status === "timed_out") return Promise.reject(new Error("observer"));
+  });
+  await entered.promise;
+  scheduler.advance(stages[1].timeoutMs);
+  const result = await pending;
+
+  assert.equal(result.status, "failed");
+  assertNoHandoff(result);
+  assert.equal(result.firstFailure.stageId, "B");
+  assert.equal(result.firstFailure.reason, "stage_deadline_elapsed");
+  assert.deepEqual(starts, ["A", "B"]);
+  assert.deepEqual(releases, ["A", { resource: "late B", lateArrival: true }]);
+  assert.deepEqual(result.cleanup, [{ id: "A", status: "released" }]);
+  assert.deepEqual(result.lateArrivals, [
+    { id: "B", status: "late_released", settledAtMs: 100 },
+  ]);
+});
+
+test("successful observation leaves resources with the caller until dispose", async () => {
+  const { run, releases, cancellation } = setup("A", "B");
+  const result = await run(() => Promise.resolve());
+
+  assert.equal(result.status, "ready");
+  assert.equal(result.firstFailure, null);
+  assert.deepEqual(result.cleanup, []);
+  assert.deepEqual([...result.resources.values()], ["A", "B"]);
+  cancellation.cancel("after handoff");
+  assert.deepEqual(releases, []);
+  const disposing = result.dispose();
+  assert.equal(result.dispose(), disposing);
+  await disposing;
+  assert.equal(result.dispose(), disposing);
+  assert.deepEqual(releases, ["B", "A"]);
+});
