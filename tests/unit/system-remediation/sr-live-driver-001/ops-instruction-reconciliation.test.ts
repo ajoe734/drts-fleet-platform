@@ -3189,5 +3189,137 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
         ).toBe("INVALID_OPS_READBACK_TIMELINE");
       });
     });
+
+    describe("round-26 flat requestId correlation, response container traversal, and enclosing constraints", () => {
+      const retryableError = {
+        code: "UPSTREAM_UNAVAILABLE",
+        message: "retry",
+        retryable: true,
+        trace_id: "TEST-TRACE-01",
+      };
+      const terminalBody = {
+        error: {
+          ...retryableError,
+          code: "PROOF_REQUIRED",
+          retryable: false,
+        },
+      };
+
+      it("rejects flat requestId paired with another action receipt and allows matching write", () => {
+        const sample = proofCase();
+        const { readback, observedAt } = sample;
+        const receipt = readback.actionReceipt;
+        const otherReceipt = {
+          ...receipt,
+          actionId: "REQ-OTHER-01",
+          requestId: "REQ-OTHER-01",
+          auditId: "AUDIT-OTHER-01",
+          actionName: "driver_accept_task",
+        };
+        const checkLayers = (layers: Parameters<typeof checkOpsReadback>[4]) =>
+          checkOpsReadback(
+            sample.row.ops_detail,
+            readback,
+            parseUtcTimestampUs(observedAt),
+            parseUtcTimestampUs,
+            layers,
+          );
+
+        expect(
+          checkLayers([
+            {
+              obj: {
+                request_id: receipt.requestId,
+                status_code: 200,
+                timestamp: receipt.createdAt,
+                action_receipt: otherReceipt,
+              },
+              meta: null,
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            {
+              obj: {
+                requestId: receipt.requestId,
+                statusCode: 200,
+                timestamp: receipt.createdAt,
+                actionReceipt: otherReceipt,
+              },
+              meta: null,
+            },
+          ]),
+        ).toBe("OPS_RECEIPT_MISMATCH");
+        expect(
+          checkLayers([
+            {
+              obj: {
+                request_id: otherReceipt.requestId,
+                status_code: 200,
+                timestamp: receipt.createdAt,
+                action_receipt: otherReceipt,
+              },
+              meta: null,
+            },
+          ]),
+        ).toBeNull();
+        expect(
+          checkLayers([
+            {
+              obj: {
+                request_id: receipt.requestId,
+                status_code: 200,
+                timestamp: receipt.createdAt,
+                action_receipt: receipt,
+              },
+              meta: null,
+            },
+          ]),
+        ).toBeNull();
+      });
+
+      it("detects errors and retryability nested under response/httpResponse/http_response containers", () => {
+        expect(
+          hasApiEnvelopeError({
+            response: { status_code: 503, body: terminalBody },
+          }),
+        ).toBe(true);
+        expect(
+          isRetryableApiEnvelopeError({
+            response: { status_code: 503, body: terminalBody },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            response: {
+              status_code: 503,
+              body: JSON.stringify(terminalBody),
+            },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            response: JSON.stringify({ status_code: 503, body: terminalBody }),
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            httpResponse: {
+              status_code: 403,
+              body: { error: retryableError },
+            },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            http_response: {
+              status_code: 503,
+              body: { error: retryableError },
+            },
+          }),
+        ).toBe(true);
+      });
+    });
   });
 });

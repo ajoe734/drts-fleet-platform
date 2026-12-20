@@ -9338,6 +9338,658 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               });
             });
           });
+          describe("round-26 flat requestId receipt correlation, SDK-provable completion responses, same-HTTP-response constraints, and nested response terminal errors", () => {
+            const retryableError = {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "retry",
+              retryable: true,
+              trace_id: "TEST-TRACE-01",
+            };
+            const terminalBody = {
+              error: {
+                ...retryableError,
+                code: "PROOF_REQUIRED",
+                retryable: false,
+              },
+            };
+            const expectNoErrorEcho = (
+              result: ReturnType<typeof runRound9Case>,
+            ) => {
+              for (const diagnostic of [
+                JSON.stringify(result.errors),
+                JSON.stringify(result.unverifiedItems),
+                formatEvaluationFailureSummary(result),
+              ]) {
+                expect(diagnostic).not.toMatch(
+                  /PROOF_REQUIRED|TASK_ALREADY_COMPLETED|MIN_PHOTO_COUNT_NOT_MET|UPSTREAM_UNAVAILABLE|TEST-TRACE-01|proof required|retry/,
+                );
+              }
+            };
+            const runHistoryForIndex = (
+              index: 2 | 6,
+              buildHistory: (
+                receipt: OpsReadback["actionReceipt"],
+                data: Record<string, unknown>,
+                envelope: Record<string, unknown>,
+              ) => unknown[],
+            ) =>
+              runRound9Case(
+                index === 6 ? captureProof : undefined,
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  const server = payload.server_readback as {
+                    ops_action: OpsReadback;
+                  };
+                  const receipt = server.ops_action.actionReceipt;
+                  const data =
+                    index === 6
+                      ? completedTask
+                      : {
+                          driverId: loginPayload.driverId,
+                          platformCode: OFFLINE_PLATFORM,
+                          status: "offline",
+                          bindingState: "bound_offline",
+                          canReceiveOrders: false,
+                        };
+                  const envelope = {
+                    ...toSnakeCaseApiEnvelope(
+                      { ...data, actionReceipt: receipt },
+                      receipt.requestId,
+                      receipt.createdAt,
+                    ),
+                    status_code: 200,
+                  };
+                  payload.history = buildHistory(receipt, data, envelope);
+                  return true;
+                },
+              );
+            const makePriorFailure = (R: OpsReadback["actionReceipt"]) => ({
+              status_code: 503,
+              request_id: R.requestId,
+              observed_at_utc: "2026-12-13T10:13:28.5Z",
+              error: retryableError,
+            });
+            const makeOtherReceipt = (
+              R: OpsReadback["actionReceipt"],
+              index: 2 | 6,
+            ) => ({
+              ...R,
+              actionId: "REQ-OTHER-01",
+              requestId: "REQ-OTHER-01",
+              auditId: "AUDIT-OTHER-01",
+              actionName:
+                index === 2 ? "set_platform_online" : "driver_accept_task",
+            });
+
+            describe.each([2, 6] as const)(
+              "Finding 1: flat requestId carrying another action receipt at scenario index %i",
+              (index) => {
+                it("rejects mismatched flat requestId paired with another action receipt", () => {
+                  const negatives: Array<
+                    (R: OpsReadback["actionReceipt"]) => unknown[]
+                  > = [
+                    (R) => [
+                      {
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        action_receipt: deepToSnake(makeOtherReceipt(R, index)),
+                      },
+                    ],
+                    (R) => [
+                      {
+                        requestId: R.requestId,
+                        statusCode: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: makeOtherReceipt(R, index),
+                      },
+                    ],
+                    (R) => [
+                      {
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        body: {
+                          action_receipt: deepToSnake(
+                            makeOtherReceipt(R, index),
+                          ),
+                        },
+                      },
+                    ],
+                  ];
+
+                  for (const build of negatives) {
+                    const res = runHistoryForIndex(index, build);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expect(res.canAutoRecordAcceptance).toBe(false);
+                  }
+                });
+
+                it("allows independent other-action flat write and matching flat write for R", () => {
+                  const positives: Array<
+                    (R: OpsReadback["actionReceipt"]) => unknown[]
+                  > = [
+                    (R) => {
+                      const X = makeOtherReceipt(R, index);
+                      return [
+                        {
+                          request_id: X.requestId,
+                          status_code: 200,
+                          timestamp: R.createdAt,
+                          action_receipt: deepToSnake(X),
+                        },
+                      ];
+                    },
+                    (R) => {
+                      const X = makeOtherReceipt(R, index);
+                      return [
+                        {
+                          requestId: X.requestId,
+                          statusCode: 200,
+                          timestamp: R.createdAt,
+                          actionReceipt: X,
+                        },
+                      ];
+                    },
+                    (R) => [
+                      {
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        action_receipt: deepToSnake(R),
+                      },
+                    ],
+                    (R) => [
+                      {
+                        requestId: R.requestId,
+                        statusCode: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: R,
+                      },
+                    ],
+                  ];
+
+                  for (const build of positives) {
+                    expectAllowed(runHistoryForIndex(index, build));
+                  }
+                });
+              },
+            );
+
+            describe("Finding 2: array data and HTTP 204/205 cannot prove completion retry success (idx=6)", () => {
+              it("rejects data arrays, HTTP 204/205 responses, and contradictory receipts inside data arrays", () => {
+                const negatives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, data: [E.data] },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    JSON.stringify({ ...E, data: [E.data] }),
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, status_code: 204 },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, status_code: 205 },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, statusCode: "204" },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, http_status: "205" },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    {
+                      status_code: 204,
+                      request_id: R.requestId,
+                      body: E,
+                    },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    JSON.stringify({ ...E, status_code: 204 }),
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...E,
+                      data: [
+                        {
+                          ...(E.data as Record<string, unknown>),
+                          action_receipt: deepToSnake({
+                            ...R,
+                            auditId: "AUDIT-WRONG-01",
+                          }),
+                        },
+                      ],
+                    },
+                  ],
+                ];
+
+                for (const build of negatives) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                }
+              });
+
+              it("allows valid [F, E], [E, F], stringified E, and HTTP 201 completion retry responses", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [makePriorFailure(R), E],
+                  (R, __, E) => [E, makePriorFailure(R)],
+                  (R, __, E) => [makePriorFailure(R), JSON.stringify(E)],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, status_code: 201 },
+                  ],
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+            });
+
+            describe.each([2, 6] as const)(
+              "Finding 3: same HTTP response outer constraints at scenario index %i",
+              (index) => {
+                it("rejects mismatched outer requestId/error and nested data.meta overriding outer meta", () => {
+                  const negatives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    (_, __, E) => [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        status_code: 403,
+                        body: E,
+                      },
+                    ],
+                    (_, __, E) => [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        status_code: 403,
+                        body: JSON.stringify(E),
+                      },
+                    ],
+                    (_, __, E) => [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        status_code: 200,
+                        body: E,
+                      },
+                    ],
+                    (_, __, E) => [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        status_code: 200,
+                        body: JSON.stringify(E),
+                      },
+                    ],
+                    (_, __, E) => [
+                      {
+                        ...E,
+                        meta: {
+                          ...(E.meta as Record<string, unknown>),
+                          request_id: "REQ-OTHER-01",
+                        },
+                        data: {
+                          ...(E.data as Record<string, unknown>),
+                          meta: E.meta,
+                        },
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        ...E,
+                        meta: { timestamp: R.createdAt },
+                        data: {
+                          ...(E.data as Record<string, unknown>),
+                          meta: E.meta,
+                        },
+                      },
+                    ],
+                  ];
+
+                  for (const build of negatives) {
+                    const res = runHistoryForIndex(index, build);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expect(res.canAutoRecordAcceptance).toBe(false);
+                  }
+                });
+
+                it("allows independent outer failure with retry_success and same-request 200 body:E", () => {
+                  const positives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    (R, __, E) => [
+                      {
+                        status_code: 403,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 200,
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                        body: E,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 200,
+                        request_id: R.requestId,
+                        body: JSON.stringify(E),
+                      },
+                    ],
+                  ];
+
+                  for (const build of positives) {
+                    expectAllowed(runHistoryForIndex(index, build));
+                  }
+                });
+              },
+            );
+
+            describe("Finding 3 timeline and Finding 4 nested response terminal errors (idx=6)", () => {
+              it("rejects outer HTTP timestamp earlier than receipt createdAt for body:E and nested data.meta", () => {
+                const timelineNegatives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      F,
+                      {
+                        status_code: 200,
+                        request_id: R.requestId,
+                        timestamp: F.observed_at_utc,
+                        body: E,
+                      },
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      F,
+                      {
+                        status_code: 200,
+                        request_id: R.requestId,
+                        timestamp: F.observed_at_utc,
+                        body: JSON.stringify(E),
+                      },
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        ...E,
+                        meta: {
+                          ...(E.meta as Record<string, unknown>),
+                          timestamp: F.observed_at_utc,
+                        },
+                        data: {
+                          ...(E.data as Record<string, unknown>),
+                          meta: E.meta,
+                        },
+                      },
+                    ];
+                  },
+                ];
+
+                for (const build of timelineNegatives) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "INVALID_OPS_READBACK_TIMELINE");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                }
+
+                expectAllowed(
+                  runHistoryForIndex(6, (R, __, E) => [
+                    makePriorFailure(R),
+                    {
+                      status_code: 200,
+                      request_id: R.requestId,
+                      timestamp: R.createdAt,
+                      body: E,
+                    },
+                  ]),
+                );
+                expectAllowed(
+                  runHistoryForIndex(6, (R, __, E) => [
+                    makePriorFailure(R),
+                    {
+                      status_code: 200,
+                      request_id: R.requestId,
+                      body: JSON.stringify(E),
+                    },
+                  ]),
+                );
+              });
+
+              it("rejects terminal or unmatched errors when HTTP status/body are nested inside response", () => {
+                const negatives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: { status_code: 503, body: terminalBody },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: JSON.stringify(terminalBody),
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: JSON.stringify({
+                          status_code: 503,
+                          body: terminalBody,
+                        }),
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        http_response: {
+                          status_code: 503,
+                          body: terminalBody,
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: { error: F.error },
+                        },
+                      },
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 403,
+                          body: { error: F.error },
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          timestamp: R.createdAt,
+                          body: { error: F.error },
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                ];
+
+                for (const build of negatives) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("allows other-request nested response errors and retryable same-request nested response followed by E", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        observed_at_utc: F.observed_at_utc,
+                        response: { status_code: 503, body: terminalBody },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    return [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        response: { status_code: 503, body: terminalBody },
+                        retry_success: E,
+                      },
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: { error: F.error },
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: JSON.stringify({ error: F.error }),
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        timestamp: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: { error: F.error },
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+            });
+          });
           describe.each([true, false])("API snake_case=%s", (snake) => {
             function envelope(
               data: unknown,
