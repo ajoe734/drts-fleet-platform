@@ -19,6 +19,19 @@ import {
   mapVitestTestResults,
 } from "./offline-results.mjs";
 
+// Once flattened, Node and Python both use { file, namePath }. Check the
+// producing adapter against the file while that distinction is still known.
+function fromRunner(result, suffix) {
+  for (const { file } of result.files) {
+    check(
+      typeof file === "string" && file.endsWith(suffix),
+      "files",
+      "runner_file_mismatch",
+    );
+  }
+  return result;
+}
+
 // Capture live reporter objects while their methods are still available.
 // Preserve every occurrence, including repeated files and native task ids.
 export function encodeOfflineReceipt(
@@ -26,10 +39,19 @@ export function encodeOfflineReceipt(
   { node, vitest, python },
 ) {
   const results = [
-    mapNodeTestResults(node.events, node.files, node.options),
-    mapVitestTestResults(vitest.modules, vitest.options),
+    fromRunner(
+      mapNodeTestResults(node.events, node.files, node.options),
+      ".test.mjs",
+    ),
+    fromRunner(
+      mapVitestTestResults(vitest.modules, vitest.options),
+      ".test.ts",
+    ),
     ...python.map(({ file, testIds, outcome, processOutcome }) =>
-      mapPythonTestResults(file, testIds, outcome, processOutcome),
+      fromRunner(
+        mapPythonTestResults(file, testIds, outcome, processOutcome),
+        ".py",
+      ),
     ),
   ];
   return manifestBytes({

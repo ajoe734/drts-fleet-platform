@@ -403,3 +403,34 @@ test("skip, todo, cancellation, missing file summary or failed run alone blocks 
     assert.equal(result.notFound, 0);
   }
 });
+
+test("a different canonical report with the same passing cases cannot replace the stored artifact", () => {
+  const { control, bytes, snapshot } = capture();
+  const replacement = JSON.parse(bytes);
+  replacement.report.tests.reverse();
+  assert.equal(
+    verifyOfflineReport(snapshot, replacement.report).offlinePassed,
+    true,
+  );
+  assert.throws(
+    () => verifyOfflineReceipt(control, manifestBytes(replacement)),
+    /artifact_digest_mismatch/,
+  );
+});
+
+test("Python cannot fill in a missing Node file with matching title segments", () => {
+  // A Node suite Sample > test_a and a Python id Sample.test_a have the
+  // same namePath after conversion. Reject this before losing the origin.
+  assert.throws(
+    () =>
+      capture(({ python }) => {
+        python.push({
+          file: root + "/ci/another.test.mjs",
+          testIds: ["Sample.test_a"],
+          outcome: { successes: ["Sample.test_a"] },
+          processOutcome: "completed",
+        });
+      }),
+    /runner_file_mismatch/,
+  );
+});
