@@ -31,6 +31,22 @@ function matchesOwner(caseId, layer, owner) {
   );
 }
 
+// A scope must explicitly list every required case. Spreading the input
+// can fill holes from the prototype or drop cases via a custom iterator.
+function snapshotRetestScope(scope, caseId, caseEntries) {
+  if (!Array.isArray(scope)) return null;
+  const length = scope.length;
+  if (length > caseEntries.size) return null;
+  const required = new Set();
+  for (let index = 0; index < length; index++) {
+    if (!Object.hasOwn(scope, index)) return null;
+    const id = scope[index];
+    if (!caseEntries.has(id) || required.has(id)) return null;
+    required.add(id);
+  }
+  return required.has(caseId) ? [...required] : null;
+}
+
 // UAT §6. The supplied diagnosis cites validateBundle's digest of this
 // exact case, including run, pinned scope and failure or blocker evidence.
 // Owner identities are task IDs. A fix must go back to that original task.
@@ -48,8 +64,11 @@ export function reconcileRemediation(
   const layer = field("layer");
   const owner = field("owner");
   const fixTaskId = field("fixTaskId");
-  const scope = field("retestScope");
-  const retestScope = Array.isArray(scope) ? [...scope] : [];
+  const retestScope = snapshotRetestScope(
+    field("retestScope"),
+    caseId,
+    caseEntries,
+  );
   const gaps = [];
   if (missingCorrelation) gaps.push("missing_deidentified_correlation");
   if (!matchesOwner(caseId, layer, owner)) gaps.push("missing_owner");
@@ -58,13 +77,7 @@ export function reconcileRemediation(
   } else if (fixTaskId !== owner) {
     gaps.push("misrouted_fix_task");
   }
-  if (
-    !retestScope.includes(caseId) ||
-    new Set(retestScope).size !== retestScope.length ||
-    !retestScope.every((id) => caseEntries.has(id))
-  ) {
-    gaps.push("missing_retest_scope");
-  }
+  if (retestScope === null) gaps.push("missing_retest_scope");
   if (gaps.length || field("caseSha256") !== caseSha256) {
     gaps.push("unverified_remediation_routing");
     return { remediation: null, gaps };
