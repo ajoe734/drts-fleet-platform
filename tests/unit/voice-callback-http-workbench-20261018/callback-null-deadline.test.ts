@@ -51,7 +51,9 @@ function callbackService(
   return new VoiceCallbackService(undefined, db as unknown as DatabaseService);
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 it.each([
   [null, null],
@@ -84,6 +86,34 @@ it("checks SLA strictly after an actual deadline and ignores closed tasks", asyn
     task.status = status;
     expect(service.isSlaBreached(taskId)).toBe(false);
   }
+});
+
+it("orders the memory queue like the scoped voice queue", async () => {
+  vi.useFakeTimers({ now: new Date(now) });
+  const service = new VoiceCallbackService();
+  for (const [callId, priority, slaMinutes] of [
+    ["later", "normal", 20],
+    ["earlier", "normal", 10],
+    ["urgent", "urgent", 30],
+  ] as const) {
+    await service.createCallback({
+      voiceSessionId: callId,
+      resourceScopeId,
+      brandId: "brand",
+      callId,
+      contactPhone: "+886900000203",
+      consentRef: "consent",
+      reason: "callback",
+      priority,
+      slaMinutes,
+    });
+  }
+  const queue = await service.listTasksForRead({ resourceScopeId });
+  expect(queue.map((task) => task.callId)).toEqual([
+    "urgent",
+    "earlier",
+    "later",
+  ]);
 });
 
 const claim = { taskId, operatorId: "operator", expectedVersion: 1 };
