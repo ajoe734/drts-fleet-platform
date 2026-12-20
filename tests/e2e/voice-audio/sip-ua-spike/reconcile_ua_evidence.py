@@ -9,7 +9,7 @@ from audio import MIN_MARKERS, RATE
 from comparison_inputs import PJSUA2_VERSION, _strict_equal_json
 from comparison_results import (
     CANDIDATE_SHA_RE, EXPECTED_OFFICIAL_SPIKE_DRIVER, HEX_SHA256_RE,
-    PINNED_UA_VERSIONS, RUN_REPORT_FIELDS, UA_KEYS,
+    PINNED_UA_VERSIONS, RUN_REPORT_FIELDS, RUN_REPORT_MANIFEST_FIELDS, UA_KEYS,
 )
 from verify_capture import (
     PINNED_PBX_PACKAGE, RECONSTRUCTED_TRACK_NAMES, REQUIRED_TIMING_MODULE, EvidenceError, require,
@@ -17,7 +17,7 @@ from verify_capture import (
 
 
 def _fields(value, keys, label):
-    require(isinstance(value, dict) and value.keys() == set(keys), f"{label} fields mismatch")
+    require(isinstance(value, dict) and set(value) == set(keys), f"{label} fields mismatch")
 
 
 def _digest(value, label):
@@ -53,24 +53,7 @@ def _capture(record, name):
     }
 
 
-def _check_baseline(summary, candidate_sha):
-    _fields(summary, {"evidence_class", "candidate_sha", "pbx_package_sha256", "pbx_package_manifest_sha256",
-                      "pbx_package", "pcap_sha256", "pcm_profile", "trace", "ua", "pbx", "wav_sha256"},
-            "summary")
-    require(summary["evidence_class"] == "sip_pbx_media_spike", "wrong summary evidence_class")
-    require(summary["candidate_sha"] == candidate_sha, "summary candidate_sha mismatch")
-    ua = summary["ua"]
-    times = ("answer_ms", "media_ms", "bye_ms")
-    _fields(ua, {"ua_version", "interrupt_after_rx_frames", *times}, "summary.ua")
-    require(ua["ua_version"] == PJSUA2_VERSION, "PJSUA2 version mismatch")
-    frames = ua["interrupt_after_rx_frames"]
-    require(type(frames) is int and frames >= 3 and all(type(ua[k]) is int and ua[k] >= 0 for k in times),
-            "PJSUA2 requires return-triggered callback evidence")
-    require(_strict_equal_json(summary["pcm_profile"], {
-        "codec": "PCMU", "rate_hz": RATE, "ptime_ms": 20, "channels": 1,
-    }), "PJSUA2 PCM profile mismatch")
-    _check_hashes(summary["wav_sha256"], (*RECONSTRUCTED_TRACK_NAMES, "caller-first.wav",
-                  "caller-interrupt.wav", "ua-return.wav", "pbx-ingress.wav"), "summary.wav_sha256")
+def _check_pbx(summary):
     pbx = summary["pbx"]
     correlation = ("pbx_channel_sha256", "bridge_sha256", "external_media_sha256")
     _fields(pbx, {"cleanup", *correlation}, "summary.pbx")
@@ -95,7 +78,29 @@ def _check_baseline(summary, candidate_sha):
     for field, nested in (("pbx_package_sha256", "archive_sha256"),
                           ("pbx_package_manifest_sha256", "manifest_sha256")):
         require(_digest(summary[field], field) == package[nested], f"{field} mismatch")
-    return _capture(summary, "pjsua2")
+
+
+def _check_baseline(summary, candidate_sha):
+    _fields(summary, {"evidence_class", "candidate_sha", "pbx_package_sha256", "pbx_package_manifest_sha256",
+                      "pbx_package", "pcap_sha256", "pcm_profile", "trace", "ua", "pbx", "wav_sha256"},
+            "summary")
+    require(summary["evidence_class"] == "sip_pbx_media_spike", "wrong summary evidence_class")
+    require(summary["candidate_sha"] == candidate_sha, "summary candidate_sha mismatch")
+    ua = summary["ua"]
+    times = ("answer_ms", "media_ms", "bye_ms")
+    _fields(ua, {"ua_version", "interrupt_after_rx_frames", *times}, "summary.ua")
+    require(ua["ua_version"] == PJSUA2_VERSION, "PJSUA2 version mismatch")
+    frames = ua["interrupt_after_rx_frames"]
+    require(type(frames) is int and frames >= 3 and all(type(ua[k]) is int and ua[k] >= 0 for k in times),
+            "PJSUA2 requires return-triggered callback evidence")
+    require(_strict_equal_json(summary["pcm_profile"], {
+        "codec": "PCMU", "rate_hz": RATE, "ptime_ms": 20, "channels": 1,
+    }), "PJSUA2 PCM profile mismatch")
+    tracks = (*RECONSTRUCTED_TRACK_NAMES, "caller-first.wav", "caller-interrupt.wav",
+              "ua-return.wav", "pbx-ingress.wav")
+    _check_hashes(summary["wav_sha256"], tracks, "summary.wav_sha256")
+    _check_pbx(summary)
+    return _capture(summary, "pjsua2") | {"version": ua["ua_version"], "interrupt_after_rx_frames": frames}
 
 
 def _check_scheduled(record, name, candidate_sha):
@@ -109,10 +114,10 @@ def _check_scheduled(record, name, candidate_sha):
     _check_hashes(record["reconstructed_wav_sha256"], RECONSTRUCTED_TRACK_NAMES, f"{name}.reconstructed_wav_sha256")
     capture = _capture(record, name)
     require(record["call_id_sha256"] == capture["call_id_sha256"], f"{name} Call-ID disagrees with trace")
-    return capture
+    return capture | {key: record[key] for key in RUN_REPORT_MANIFEST_FIELDS}
 
 
-def reconcile_ua_evidence(summary, comparison, *, candidate_sha):
+def reconcile_ua_evidence(summary: dict, comparison: dict, *, candidate_sha: str) -> dict:
     """Check the two completed receipts without reading raw captures or awarding hosted credit."""
     require(isinstance(candidate_sha, str) and CANDIDATE_SHA_RE.fullmatch(candidate_sha),
             "expected a full lowercase candidate_sha")
@@ -144,6 +149,11 @@ def _unique_object(pairs):
     return obj
 
 
+def _load_receipt(path):
+    with path.open(encoding="utf-8") as receipt:
+        return json.load(receipt, object_pairs_hook=_unique_object)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--summary", type=Path, required=True)
@@ -151,9 +161,9 @@ def main():
     parser.add_argument("--candidate-sha", required=True)
     args = parser.parse_args()
     try:
-        summary = json.loads(args.summary.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-        comparison = json.loads(args.comparison_results.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-        result = reconcile_ua_evidence(summary, comparison, candidate_sha=args.candidate_sha)
+        result = reconcile_ua_evidence(
+            _load_receipt(args.summary), _load_receipt(args.comparison_results), candidate_sha=args.candidate_sha,
+        )
     except EvidenceError as error:
         parser.exit(1, f"UA reconciliation failed: {error}\n")
     except (OSError, ValueError, RecursionError) as error:
