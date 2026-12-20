@@ -6738,6 +6738,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               });
 
               describe("offline instruction health", () => {
+                const effectiveAt = "2026-12-13T10:11:01Z";
                 function health(
                   bindingState: string | undefined,
                   status: string | undefined,
@@ -6746,7 +6747,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     timestamp,
                     bindable = false,
                     canReceiveOrders,
-                    lastSyncAt,
+                    lastSyncAt = effectiveAt,
                     omitSync = false,
                     updatedAt,
                   }: {
@@ -6781,7 +6782,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                                 {
                                   platformCode,
                                   status,
-                                  lastSyncAt: omitSync ? undefined : lastSyncAt === undefined ? value.effectiveAt : lastSyncAt,
+                                  lastSyncAt: omitSync ? undefined : lastSyncAt,
                                 },
                               ]
                             : undefined,
@@ -6795,7 +6796,6 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 }
                 describe("presence instruction version", () => {
                   const updatedAt = "2026-12-13T10:11:26Z";
-                  const effectiveAt = "2026-12-13T10:11:01Z";
                   it("uses presence.updatedAt when lastSyncAt is explicitly null", () => {
                     expectRejected(
                       health("degraded", "down", { lastSyncAt: null, updatedAt }),
@@ -6808,6 +6808,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     { lastSyncAt: null },
                     { omitSync: true, updatedAt },
                     { lastSyncAt: null, updatedAt, timestamp: updatedAt },
+                    { lastSyncAt: null, updatedAt, platformCode: "grab" },
                   ])("keeps a possible version %j", (fields) => {
                     expectAllowed(health("degraded", "down", fields));
                   });
@@ -6925,6 +6926,8 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                           {
                             taskId: "TASK-OTHER-01",
                             orderId: "TEST-ORDER-OTHER-01",
+                            localStatus: "proof_pending",
+                            updatedAt: "2026-12-13T10:13:25Z",
                             allowedActions: [],
                           },
                         ],
@@ -6946,6 +6949,26 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   it("keeps the matching version and earlier views", () => {
                     expectAllowed(view({ updatedAt: "2026-12-13T10:13:01.000000Z" }));
                     expectAllowed(view({ updatedAt }, updatedAt));
+                  });
+                  it("checks an instruction attached to the individual task view", () => {
+                    expectRejected(
+                      historyCase((_, __, { value, observedAt }) =>
+                        envelope({
+                          taskId, orderId, localStatus: "proof_pending", updatedAt,
+                          opsInstructions: [value],
+                        }, "REQ-READ-01", observedAt),
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("does not borrow an instruction from another list at the same time", () => {
+                    expectAllowed(
+                      historyCase((_, __, { value, observedAt }) => [
+                        envelope({ items: [{ taskId, orderId, localStatus: "proof_pending", updatedAt }] },
+                          "REQ-READ-01", observedAt),
+                        envelope({ opsInstructions: [value] }, "REQ-READ-02", observedAt),
+                      ]),
+                    );
                   });
                   it("does not take updatedAt from an owned task record", () => {
                     expectAllowed(historyCase((_, __, { value, observedAt }) =>

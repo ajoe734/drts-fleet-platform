@@ -822,6 +822,14 @@ function sharesReceiptId(ids: unknown[], receipt: Json): boolean {
 // omitted tenant. Never write these values to the result or error messages.
 type AuditIdentity = Map<"actorType" | "tenantId", string | null>;
 
+interface RetainedContext {
+  receipt: Json;
+  detail: OpsDetail;
+  identity: AuditIdentity;
+  timeline: OpsTimeline;
+  parseUtc: ParseUtc;
+}
+
 function matchesAuditIdentity(fields: Json, identity: AuditIdentity): boolean {
   for (const key of ["actorType", "tenantId"] as const) {
     for (const value of aliases(fields, key)) {
@@ -840,14 +848,11 @@ function matchesAuditIdentity(fields: Json, identity: AuditIdentity): boolean {
 // can identify a replaced banner and the banner can identify a wrong screen.
 function checkRetainedScreen(
   layer: OpsResponseLayer,
-  receipt: Json,
-  { screen, instruction }: OpsDetail,
-  identity: AuditIdentity,
+  { receipt, detail, identity, timeline, parseUtc }: RetainedContext,
   sameCapture: boolean,
-  timeline: OpsTimeline,
-  parseUtc: ParseUtc,
 ): string | null {
-  const { obj, source, observedAtUs } = layer;
+  const { obj, source, observedAtUs, meta } = layer;
+  const { screen, instruction } = detail;
   const parts = [obj];
   if (obj.banner && typeof obj.banner === "object" && !Array.isArray(obj.banner)) {
     parts.push(obj.banner as Json);
@@ -856,7 +861,8 @@ function checkRetainedScreen(
     ["actionId", "auditId", "requestId"].flatMap((key) => aliases(part, key)),
   );
   if (!sharesReceiptId(ids, receipt)) return null;
-  if (!sameCapture || layer.enclosingCaptureConflict) return "OPS_CAPTURE_MISMATCH";
+  if (!sameCapture || layer.enclosingCaptureConflict ||
+      (meta && conflictsWithOpsCapture(meta, screen))) return "OPS_CAPTURE_MISMATCH";
   for (const part of parts) {
     if (conflictsWithOpsCapture(part, screen)) return "OPS_CAPTURE_MISMATCH";
     for (const key of ["instructionId", "driverId", "surface", "action", "resourceType", "resourceId"] as const) {
@@ -895,12 +901,9 @@ function checkRetainedScreen(
 
 function checkRetainedResponse(
   layer: OpsResponseLayer,
-  receipt: Json,
-  detail: OpsDetail,
-  identity: AuditIdentity,
-  timeline: OpsTimeline,
-  parseUtc: ParseUtc,
+  context: RetainedContext,
 ): string | null {
+  const { receipt, detail, identity, timeline, parseUtc } = context;
   const { created, displayed } = timeline;
   const { obj, meta, source } = layer;
   const instruction = detail.instruction.value;
@@ -911,14 +914,13 @@ function checkRetainedResponse(
   const copies = aliases(obj, "actionReceipt");
   const hasAction = aliases(obj, "actionId").length > 0;
   const hasAudit = aliases(obj, "auditId").length > 0;
-  if (layer.container === "screen" || layer.container === "banner" || "banner" in obj ||
-      ((hasAction || hasAudit) && !aliases(obj, "resourceId").length)) {
-    const issue = checkRetainedScreen(layer, receipt, detail, identity, sameCapture, timeline, parseUtc);
+  const ui = layer.container === "screen" || layer.container === "banner";
+  const standaloneReceipt = !ui && hasAction && hasAudit && aliases(obj, "resourceId").length > 0;
+  if (ui || "banner" in obj || (!standaloneReceipt && (hasAction || hasAudit))) {
+    const issue = checkRetainedScreen(layer, context, sameCapture);
     if (issue) return issue;
-  } else if (hasAction && hasAudit && aliases(obj, "resourceId").length) {
-    // History can also store the full ActionReceipt directly.
-    copies.push(obj);
   }
+  if (standaloneReceipt) copies.push(obj);
   // A nested ComplianceGateRecord also has a state and inherits the API
   // request metadata. Only compare state on the receipt and its resource.
   const carriesState =
@@ -1101,16 +1103,11 @@ export function checkOpsReadback(
     displayed,
     readbackAt,
   };
-  const identity: AuditIdentity = new Map();
+  const context: RetainedContext = {
+    receipt, detail, identity: new Map(), timeline, parseUtc,
+  };
   for (const layer of responseLayers) {
-    const issue = checkRetainedResponse(
-      layer,
-      receipt,
-      detail,
-      identity,
-      timeline,
-      parseUtc,
-    );
+    const issue = checkRetainedResponse(layer, context);
     if (issue) return issue;
   }
   // Check the observation only after classifying the retained response.
