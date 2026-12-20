@@ -7,7 +7,7 @@ import type {
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
-import { driverAcceptanceLockKey, lockAndCheckOwnedTrip, lockDriverAcceptance } from "../driver-settings/driver-acceptance-lock";
+import { driverAcceptanceLockKey, occupiedOwnedTaskSql, occupiedTaskStatuses, lockDriverAcceptance } from "../driver-settings/driver-acceptance-lock";
 
 type JsonRecordRow = {
   record: unknown;
@@ -204,23 +204,13 @@ export class ForwarderRepository {
     if (!this.isEnabled() && !executor) {
       return;
     }
-    // Keep the ACK check and write in one transaction. Provider-native
-    // status updates still take the driver lock in the UPSERT below, but
-    // must never be refused on account of a local task.
-    const pendingDriver = changes.forwardedOrders?.find(
-      (order) => order.status === "accept_pending" && order.acceptedDriverId,
-    )?.acceptedDriverId;
-    if (pendingDriver && !executor) {
-      const result = await this.withTransaction((tx) => this.persistChanges(changes, tx));
-      if (result.executed) return;
-    }
     const queryRunner = executor ?? this.databaseService!;
 
     const runOrderUpsert = async (order: ForwardedOrderRecord) => {
-      if (executor && order.status === "accept_pending" && order.acceptedDriverId &&
-          await lockAndCheckOwnedTrip(executor, order.acceptedDriverId)) {
-        throw new ForwardedOrderWriteConflictError("Driver already accepted an owned trip.");
-      }
+      // The dispatched claim has already committed before the adapter
+      // call. Recheck the driver in the ACK statement, without keeping
+      // any transaction open during provider I/O. Native sync is authoritative.
+      const ack = order.status === "accept_pending" && order.acceptedDriverId;
       const result = await queryRunner.query(
         `
           INSERT INTO ops.phase1_forwarded_orders (
@@ -234,6 +224,7 @@ export class ForwarderRepository {
           )
           SELECT $1, $2, $3, $4, $5, $6, $7::jsonb
           ${order.acceptedDriverId ? "FROM pg_advisory_xact_lock(hashtextextended($8, 0))" : ""}
+          ${ack ? `WHERE NOT EXISTS (${occupiedOwnedTaskSql("$9", "$10")})` : ""}
           ON CONFLICT (mirror_order_id) DO UPDATE SET
             platform_code = EXCLUDED.platform_code,
             external_order_id = EXCLUDED.external_order_id,
@@ -257,6 +248,8 @@ export class ForwarderRepository {
               ELSE EXCLUDED.record
             END
           WHERE EXCLUDED.updated_at >= ops.phase1_forwarded_orders.updated_at
+            AND (EXCLUDED.status <> 'accept_pending'
+                 OR ops.phase1_forwarded_orders.status IN ('broadcasted', 'accept_pending'))
             AND GREATEST(
               CASE
                 WHEN jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
@@ -474,6 +467,7 @@ export class ForwarderRepository {
           order.updatedAt,
           JSON.stringify(order),
           ...(order.acceptedDriverId ? [driverAcceptanceLockKey(order.acceptedDriverId)] : []),
+          ...(ack ? [ack, occupiedTaskStatuses] : []),
         ],
       );
       // rowCount === 0 happens when the row already existed and the

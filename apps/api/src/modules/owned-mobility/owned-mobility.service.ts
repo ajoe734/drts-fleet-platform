@@ -6208,9 +6208,9 @@ export class OwnedMobilityService
   ) {
     const original = this.requireOrder(orderId);
     const repository = this.ownedMobilityRepository;
-    // redispatchOrder already opened this job. A local caller may request
-    // its ID again before selecting the replacement driver.
-    if (!repository?.isEnabled() && original.status === "redispatch_required") {
+    // redispatchOrder and retry_dispatch can already have opened a job.
+    // Local callers may request its ID again before selecting the driver.
+    if (!repository?.isEnabled?.() && (original.status === "redispatch_required" || original.status === "ready_for_dispatch")) {
       const existing = this.getActiveDispatchJobForOrder(orderId);
       if (
         existing?.status === "matching" &&
@@ -6233,22 +6233,21 @@ export class OwnedMobilityService
       ),
       (prepared) => {
         guard();
-        if (!repository?.isEnabled()) return prepared.apply();
-        // Legacy synchronous callers open a job and immediately pass its ID
-        // to assignDispatch, which drains pending writes before locking. This
-        // path never writes an order or performs an async preference read.
-        if (
-          !options?.required &&
-          !options?.autonomous &&
-          !this.driverSettingsService &&
-          !prepared.shouldPersistOrder
-        ) {
-          this.persistChanges(
-            { ...prepared.changes, orders: [] },
-            "dispatch_order",
-          );
+        // Legacy direct callers open jobs synchronously without a settings
+        // reader. They do not run automatic offer selection. Keep the original
+        // write tracking for cancellation and the HTTP job acknowledgement.
+        if (!this.driverSettingsService && !options?.autonomous) {
+          const pending = this.persistChanges({
+            ...prepared.changes,
+            orders: prepared.shouldPersistOrder ? prepared.changes.orders : [],
+          }, "dispatch_order");
+          if (options?.required && pending) return pending.then(() => {
+            guard();
+            return prepared.apply();
+          });
           return prepared.apply();
         }
+        if (!repository?.isEnabled()) return prepared.apply();
         return Promise.all([...this.pendingWorkflowWrites])
           .then(() =>
             repository.withTransaction(async (tx) => {
@@ -13193,6 +13192,8 @@ export class OwnedMobilityService
     const guard = this.dispatchGuard(this.requireOrder(orderId));
     const prepared = await prepare(this.requireOrder(orderId));
     if (!prepared) return false;
+    guard();
+    await this.persistChangesRequired(prepared.changes, "reservation_hold_escalation");
     guard();
     prepared.apply();
     return true;
