@@ -6358,21 +6358,61 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             },
           );
 
-          it("allows an independent write and unrelated platform data with distinct IDs", () => {
-            const result = runRound9Case(
-              captureProofAndOffline,
-              (idx, payload) => {
-                if (idx !== 16) return false;
-                payload.platformCode = "grab";
-                payload.actionReceipt = {
-                  actionId: "REQ-OTHER-01",
-                  requestId: "REQ-OTHER-01",
-                  auditId: "AUD-OTHER-01",
-                  resourceType: "platform_presence",
-                  resourceId: "TEST-DRIVER-01:grab",
-                  status: "completed",
-                  actionName: "set_platform_offline",
+          it.each(["bundle", "history", "cleanup"] as const)(
+            "checks matching receipts in %s even outside entity wrappers",
+            (where) => {
+              const result = runRound9Case((bundle) => {
+                const { actionReceipt } = makeOpsReadback(bundle.scenarios[2]!);
+                const conflict = {
+                  actionReceipt: { ...actionReceipt, status: "failed" },
                 };
+                if (where === "bundle") Object.assign(bundle, conflict);
+                else if (where === "history")
+                  Object.assign(bundle.scenarios[16]!, {
+                    history: [deepToSnake(conflict)],
+                  });
+                else Object.assign(bundle.scenarios[20]!, { data: [conflict] });
+              });
+              expectRejected(result, "OPS_RECEIPT_MISMATCH");
+            },
+          );
+
+          it.each([2, 4, 16])(
+            "allows an independent write to a different platform at row %i",
+            (index) => {
+              const result = runRound9Case(
+                captureProofAndOffline,
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  payload.platformCode = "grab";
+                  payload.actionReceipt = {
+                    actionId: "REQ-OTHER-01",
+                    requestId: "REQ-OTHER-01",
+                    auditId: "AUD-OTHER-01",
+                    resourceType: "platform_presence",
+                    resourceId: "TEST-DRIVER-01:grab",
+                    status: "completed",
+                    actionName: "set_platform_offline",
+                  };
+                  return true;
+                },
+              );
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+            },
+          );
+
+          it("allows a consistent proof receipt repeated later for the same device and order", () => {
+            let receipt: OpsReadback["actionReceipt"];
+            const result = runRound9Case(
+              (bundle) => {
+                receipt = makeOpsReadback(
+                  captureProofAndOffline(bundle),
+                ).actionReceipt;
+              },
+              (idx, payload) => {
+                if (idx !== 10) return false;
+                payload.actionReceipt = receipt;
                 return true;
               },
             );
