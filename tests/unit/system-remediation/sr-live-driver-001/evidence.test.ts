@@ -8392,7 +8392,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
               it("does not generalize prior retryable attempts to offline (idx=2)", () => {
                 for (const build of [
-                  (R: OpsReadback["actionReceipt"], __: Record<string, unknown>, E: Record<string, unknown>) => [
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    __: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => [
                     {
                       status_code: 503,
                       request_id: R.requestId,
@@ -8401,7 +8405,11 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     },
                     E,
                   ],
-                  (R: OpsReadback["actionReceipt"], __: Record<string, unknown>, E: Record<string, unknown>) => [
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    __: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => [
                     {
                       status_code: 503,
                       error: retryableError,
@@ -8435,7 +8443,9 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   ) => unknown[]
                 > = [
                   // Same successful response carries error
-                  (_, __, E) => [{ ...E, status_code: 503, error: retryableError }],
+                  (_, __, E) => [
+                    { ...E, status_code: 503, error: retryableError },
+                  ],
                   (R, __, E) => [
                     {
                       status_code: 503,

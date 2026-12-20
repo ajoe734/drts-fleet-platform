@@ -282,6 +282,7 @@ export interface OpsResponseLayer {
   taskSummary?: Json;
   enclosingCaptureConflict?: boolean;
   envelopeError?: boolean;
+  envelopeErrorRetryable?: boolean;
   obj: Json;
   meta: Json | null;
   container?:
@@ -358,6 +359,105 @@ export function hasApiEnvelopeError(
     (meta != null &&
       (hasExplicitApiError(meta) || hasErrorHttpStatusCode(meta)))
   );
+}
+
+const NON_RETRYABLE_COMPLETION_ERROR_CODES = new Set<string>([
+  // Terminal completion errors (apps/driver-app/lib/api-client.ts:418-426)
+  "MIN_PHOTO_COUNT_NOT_MET",
+  "PROOF_REQUIRED",
+  "EXPENSE_PROOF_REQUIRED",
+  "TASK_ALREADY_COMPLETED",
+  // Session auth failures (apps/driver-app/lib/api-client.ts:319-334)
+  "UNAUTHORIZED",
+  "JWT_INVALID",
+  "DRIVER_DEVICE_REFRESH_INVALID",
+  "DRIVER_DEVICE_SESSION_INVALID",
+  "DRIVER_DEVICE_REUSE_DETECTED",
+  // Forbidden / auth rejections (apps/driver-app/lib/api-client.ts:336-351)
+  "FORBIDDEN",
+  "ACTION_NOT_AUTHORIZED",
+  "DRIVER_AUTH_SUSPENDED",
+  "DRIVER_AUTH_REVOKED",
+  "DRIVER_CERT_INVALID",
+  "DRIVER_DEVICE_BINDING_FORBIDDEN",
+]);
+
+function parseHttpStatusInteger(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && Number.isInteger(raw) ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return Number.parseInt(trimmed, 10);
+    }
+  }
+  return null;
+}
+
+export function isRetryableApiEnvelopeError(
+  obj: Record<string, unknown>,
+  meta?: Record<string, unknown> | null,
+): boolean {
+  if (!hasApiEnvelopeError(obj, meta)) return false;
+  const statuses: number[] = [];
+  for (const target of meta != null ? [obj, meta] : [obj]) {
+    for (const statusKey of ERROR_HTTP_STATUS_KEYS) {
+      if (!(statusKey in target) || target[statusKey] === undefined) {
+        continue;
+      }
+      const raw = target[statusKey];
+      if (raw === null) {
+        continue;
+      }
+      const parsed = parseHttpStatusInteger(raw);
+      if (
+        parsed === null ||
+        !(parsed === 408 || parsed === 429 || (parsed >= 500 && parsed <= 599))
+      ) {
+        return false;
+      }
+      statuses.push(parsed);
+    }
+  }
+  if (statuses.length > 0 && new Set(statuses).size !== 1) {
+    return false;
+  }
+  let sawRetryableError = false;
+  for (const target of meta != null ? [obj, meta] : [obj]) {
+    if (!hasExplicitApiError(target)) continue;
+    const err = target.error;
+    if (!isRecord(err) || err.retryable !== true) {
+      return false;
+    }
+    if ("code" in err && err.code !== undefined) {
+      if (
+        typeof err.code !== "string" ||
+        err.code.trim() === "" ||
+        NON_RETRYABLE_COMPLETION_ERROR_CODES.has(err.code)
+      ) {
+        return false;
+      }
+    }
+    sawRetryableError = true;
+  }
+  return statuses.length > 0 || sawRetryableError;
+}
+
+export function getSingleExplicitRequestId(
+  obj: Record<string, unknown>,
+  ownMeta?: Record<string, unknown> | null,
+): string | null {
+  const values = [
+    ...aliases(obj, "requestId"),
+    ...(ownMeta ? aliases(ownMeta, "requestId") : []),
+  ];
+  if (values.length === 0) return null;
+  if (values.some((v) => typeof v !== "string" || v.trim() === "")) {
+    return null;
+  }
+  if (new Set(values).size !== 1) return null;
+  return values[0] as string;
 }
 
 function aliases(obj: Json, key: string): unknown[] {
@@ -1505,6 +1605,8 @@ interface RetainedContext {
   identity: AuditIdentity;
   timeline: OpsTimeline;
   parseUtc: ParseUtc;
+  hasDeferredRetryableAttempt: boolean;
+  hasSuccessfulWriteResponse: boolean;
 }
 
 // platform-presence.controller.ts resolves driver_user/system to "system".
@@ -1671,6 +1773,152 @@ function checkRetainedScreen(
     : null;
 }
 
+function checkPriorRetryableCompletionAttempt(
+  layer: OpsResponseLayer,
+  context: RetainedContext,
+  sameCapture: boolean,
+  copies: unknown[],
+  ui: boolean,
+  standaloneReceipt: boolean,
+  hasAction: boolean,
+  hasAudit: boolean,
+): string | null {
+  const { detail, timeline, parseUtc } = context;
+  const { obj, meta, source } = layer;
+  const instruction = detail.instruction.value;
+  if (
+    !sameCapture ||
+    layer.enclosingCaptureConflict ||
+    conflictsWithOpsCapture(obj, detail.screen) ||
+    (meta && conflictsWithOpsCapture(meta, detail.screen))
+  ) {
+    return "OPS_CAPTURE_MISMATCH";
+  }
+  if (detail.screen.action !== "complete") {
+    return "OPS_RECEIPT_MISMATCH";
+  }
+  if (
+    copies.length > 0 ||
+    ui ||
+    standaloneReceipt ||
+    hasAction ||
+    hasAudit ||
+    "banner" in obj ||
+    layer.container === "resource" ||
+    layer.container === "readback" ||
+    ("data" in obj && obj.data !== null && obj.data !== undefined) ||
+    "state" in obj ||
+    (meta != null && "state" in meta) ||
+    aliases(obj, "status").length > 0 ||
+    aliases(obj, "localStatus").length > 0 ||
+    aliases(obj, "completedAt").length > 0 ||
+    aliases(obj, "completedAtUtc").length > 0 ||
+    (meta != null &&
+      (aliases(meta, "status").length > 0 ||
+        aliases(meta, "localStatus").length > 0))
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
+  const metaRequests = meta ? aliases(meta, "requestId") : [];
+  const objRequests = aliases(obj, "requestId");
+  const allRequests = [...metaRequests, ...objRequests];
+  if (
+    allRequests.length === 0 ||
+    allRequests.some((req) => req !== detail.screen.requestId)
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
+  if (aliases(obj, "instructionId").length > 0) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
+  if (
+    aliases(obj, "taskId").some((id) => id !== instruction.taskId) ||
+    aliases(obj, "orderId").some((id) => id !== instruction.orderId) ||
+    aliases(obj, "driverId").some((id) => id !== instruction.driverId) ||
+    aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
+    aliases(obj, "sourcePlatform").some(
+      (code) => code !== null && code !== "drts",
+    ) ||
+    aliases(obj, "platformCode").some(
+      (code) => code !== null && code !== "drts",
+    )
+  ) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
+  if (layer.envelopeError === true && layer.envelopeErrorRetryable !== true) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
+  if (
+    hasApiEnvelopeError(obj, meta) &&
+    !isRetryableApiEnvelopeError(obj, meta)
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
+  const objObservedRaw = aliases(obj, "observedAtUtc");
+  const objTsRaw = "timestamp" in obj ? [obj.timestamp] : [];
+  const metaObservedRaw = meta ? aliases(meta, "observedAtUtc") : [];
+  const metaTsRaw = meta && "timestamp" in meta ? [meta.timestamp] : [];
+  const parseAll = (raws: unknown[]): bigint[] | null => {
+    const out: bigint[] = [];
+    for (const raw of raws) {
+      const parsed = parseUtc(raw);
+      if (parsed === null) return null;
+      out.push(parsed);
+    }
+    return out;
+  };
+  const parsedObjObserved = parseAll(objObservedRaw);
+  const parsedObjTs = parseAll(objTsRaw);
+  const parsedMetaObserved = parseAll(metaObservedRaw);
+  const parsedMetaTs = parseAll(metaTsRaw);
+  if (
+    parsedObjObserved === null ||
+    parsedObjTs === null ||
+    parsedMetaObserved === null ||
+    parsedMetaTs === null ||
+    (parsedObjObserved.length > 1 && new Set(parsedObjObserved).size !== 1) ||
+    (parsedMetaObserved.length > 1 && new Set(parsedMetaObserved).size !== 1)
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
+  const end = parseUtc(source?.UTC_end);
+  const explicitTimes = [
+    ...parsedObjObserved,
+    ...parsedObjTs,
+    ...parsedMetaObserved,
+    ...parsedMetaTs,
+  ];
+  if (explicitTimes.length > 0) {
+    for (const ts of explicitTimes) {
+      if (
+        ts < timeline.submitted ||
+        ts >= timeline.created ||
+        (end !== null && ts > end) ||
+        (layer.observedAtUs != null && ts > layer.observedAtUs)
+      ) {
+        return "OPS_RECEIPT_MISMATCH";
+      }
+    }
+    if (
+      parsedMetaTs.length > 0 &&
+      parsedObjObserved.length > 0 &&
+      parsedMetaTs[0]! > parsedObjObserved[0]!
+    ) {
+      return "OPS_RECEIPT_MISMATCH";
+    }
+  } else {
+    if (
+      layer.observedAtUs == null ||
+      layer.observedAtUs < timeline.submitted ||
+      layer.observedAtUs >= timeline.created ||
+      (end !== null && layer.observedAtUs > end)
+    ) {
+      return "OPS_RECEIPT_MISMATCH";
+    }
+  }
+  return null;
+}
+
 function checkRetainedResponse(
   layer: OpsResponseLayer,
   context: RetainedContext,
@@ -1689,7 +1937,15 @@ function checkRetainedResponse(
   ) {
     return "OPS_RECEIPT_MISMATCH";
   }
+  const objRequests = aliases(obj, "requestId");
+  if (
+    objRequests.includes(detail.screen.requestId) &&
+    objRequests.some((request) => request !== detail.screen.requestId)
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
   let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
+  let matchedReceiptCopy = false;
   const copies = aliases(obj, "actionReceipt");
   const hasAction = aliases(obj, "actionId").length > 0;
   const hasAudit = aliases(obj, "auditId").length > 0;
@@ -1769,6 +2025,7 @@ function checkRetainedResponse(
       return "OPS_RECEIPT_MISMATCH";
     }
     relatedWrite = true;
+    matchedReceiptCopy = true;
   }
   if (relatedWrite) {
     if (
@@ -1790,10 +2047,21 @@ function checkRetainedResponse(
     layer.envelopeError === true || hasApiEnvelopeError(obj, meta);
   if (
     hasEnvelopeError &&
-    (relatedWrite ||
-      aliases(obj, "requestId").includes(detail.screen.requestId))
+    (relatedWrite || objRequests.includes(detail.screen.requestId))
   ) {
-    return "OPS_RECEIPT_MISMATCH";
+    const retryIssue = checkPriorRetryableCompletionAttempt(
+      layer,
+      context,
+      sameCapture,
+      copies,
+      ui,
+      standaloneReceipt,
+      hasAction,
+      hasAudit,
+    );
+    if (retryIssue) return retryIssue;
+    context.hasDeferredRetryableAttempt = true;
+    return null;
   }
   const queried =
     meta && "timestamp" in meta ? parseUtc(meta.timestamp) : layer.observedAtUs;
@@ -1832,6 +2100,9 @@ function checkRetainedResponse(
     (layer.observedAtUs != null && responded > layer.observedAtUs)
   ) {
     return "INVALID_OPS_READBACK_TIMELINE";
+  }
+  if (matchedReceiptCopy && !ui) {
+    context.hasSuccessfulWriteResponse = true;
   }
   return null;
 }
@@ -1910,10 +2181,18 @@ export function checkOpsReadback(
     identity: new Map(),
     timeline,
     parseUtc,
+    hasDeferredRetryableAttempt: false,
+    hasSuccessfulWriteResponse: false,
   };
   for (const layer of responseLayers) {
     const issue = checkRetainedResponse(layer, context);
     if (issue) return issue;
+  }
+  if (
+    context.hasDeferredRetryableAttempt &&
+    !context.hasSuccessfulWriteResponse
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
   }
   // Check the observation only after classifying the retained response.
   // A wrong request on the write is a receipt conflict, not a query.

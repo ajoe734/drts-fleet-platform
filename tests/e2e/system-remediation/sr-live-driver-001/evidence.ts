@@ -7,9 +7,11 @@ import {
   checkOpsDetail,
   checkOpsReadback,
   conflictsWithOpsCapture,
+  getSingleExplicitRequestId,
   hasApiEnvelopeError,
   hasErrorHttpStatusCode,
   isPlatformPresenceResult,
+  isRetryableApiEnvelopeError,
   matchesOpsRequest,
   type OpsDetail,
   type OpsReadback,
@@ -5084,7 +5086,8 @@ function collectOpsLayers(
     taskSummary?: Record<string, unknown>;
     enclosingCaptureConflict?: boolean;
     envelopeError?: boolean;
-    envelopeErrorScopedToMeta?: boolean;
+    envelopeErrorRequestId?: string | null;
+    envelopeErrorRetryable?: boolean;
     observedAtUs: bigint | null;
   }> = [{ value: root, parent: null, container: "other", observedAtUs: null }];
   while (pending.length) {
@@ -5111,16 +5114,39 @@ function collectOpsLayers(
       container === "ops_detail" || ("screen" in obj && "instruction" in obj);
     const ownMeta = isRecord(obj.meta) ? obj.meta : null;
     const meta = ownMeta ?? ("data" in obj ? {} : parent);
-    const ownMetaHasRequest =
-      ownMeta !== null && ("requestId" in ownMeta || "request_id" in ownMeta);
+    const ownRequestId = getSingleExplicitRequestId(obj, ownMeta);
     const inheritedEnvelopeError =
       current.envelopeError === true &&
-      !(ownMetaHasRequest && current.envelopeErrorScopedToMeta);
+      !(
+        current.envelopeErrorRequestId != null &&
+        ownRequestId !== null &&
+        ownRequestId !== current.envelopeErrorRequestId
+      );
     const ownEnvelopeError = hasApiEnvelopeError(obj, ownMeta);
     const envelopeError = inheritedEnvelopeError || ownEnvelopeError;
-    const envelopeErrorScopedToMeta = ownEnvelopeError
-      ? ownMetaHasRequest
-      : Boolean(inheritedEnvelopeError && current.envelopeErrorScopedToMeta);
+    let envelopeErrorRequestId: string | null = null;
+    if (envelopeError) {
+      if (inheritedEnvelopeError && ownEnvelopeError) {
+        envelopeErrorRequestId =
+          current.envelopeErrorRequestId != null &&
+          ownRequestId !== null &&
+          current.envelopeErrorRequestId === ownRequestId
+            ? ownRequestId
+            : null;
+      } else if (inheritedEnvelopeError) {
+        envelopeErrorRequestId = current.envelopeErrorRequestId ?? null;
+      } else {
+        envelopeErrorRequestId = ownRequestId;
+      }
+    }
+    const ownEnvelopeErrorRetryable =
+      ownEnvelopeError && isRetryableApiEnvelopeError(obj, ownMeta);
+    const inheritedEnvelopeErrorRetryable =
+      inheritedEnvelopeError && current.envelopeErrorRetryable === true;
+    const envelopeErrorRetryable = envelopeError
+      ? (!inheritedEnvelopeError || inheritedEnvelopeErrorRetryable) &&
+        (!ownEnvelopeError || ownEnvelopeErrorRetryable)
+      : false;
     // Keep conflicting wrapper fields on this path only. A sibling may be
     // a different request, while a nested receipt cannot shed its provenance.
     const enclosingCaptureConflict =
@@ -5176,6 +5202,8 @@ function collectOpsLayers(
         source,
         enclosingCaptureConflict,
         ...(envelopeError && { envelopeError }),
+        ...(envelopeError &&
+          envelopeErrorRetryable && { envelopeErrorRetryable }),
         ...(current.opsDetail && { opsDetail: current.opsDetail }),
         ...(current.presenceSummary && {
           presenceSummary: current.presenceSummary,
@@ -5234,8 +5262,10 @@ function collectOpsLayers(
           ...((key === "items" || key === "tasks") && { taskSummary: obj }),
           enclosingCaptureConflict,
           envelopeError: key === "server_readback" ? false : envelopeError,
-          envelopeErrorScopedToMeta:
-            key === "server_readback" ? false : envelopeErrorScopedToMeta,
+          envelopeErrorRequestId:
+            key === "server_readback" ? null : envelopeErrorRequestId,
+          envelopeErrorRetryable:
+            key === "server_readback" ? false : envelopeErrorRetryable,
           observedAtUs,
         });
       }

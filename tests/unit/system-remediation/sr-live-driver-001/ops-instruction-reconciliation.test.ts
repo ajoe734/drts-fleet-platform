@@ -6,6 +6,8 @@ import {
 import {
   checkOpsDetail,
   checkOpsReadback,
+  getSingleExplicitRequestId,
+  isRetryableApiEnvelopeError,
   type OpsDetail,
   type OpsReadback,
 } from "../../../e2e/system-remediation/sr-live-driver-001/ops-instruction-reconciliation";
@@ -2839,9 +2841,9 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
             requestId: "REQ-OTHER-01",
           },
         ]) {
-          expect(
-            checkLayers([{ obj: badObj, meta: null }, successLayer]),
-          ).toBe("OPS_RECEIPT_MISMATCH");
+          expect(checkLayers([{ obj: badObj, meta: null }, successLayer])).toBe(
+            "OPS_RECEIPT_MISMATCH",
+          );
         }
 
         // Propagated envelopeError without envelopeErrorRetryable fails closed
@@ -2889,6 +2891,72 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
           ],
         );
         expect(result).toBe("OPS_RECEIPT_MISMATCH");
+      });
+
+      it("classifies retryable API envelope errors and single explicit request IDs", () => {
+        expect(isRetryableApiEnvelopeError({ status_code: 503 })).toBe(true);
+        expect(isRetryableApiEnvelopeError({ status_code: 429 })).toBe(true);
+        expect(isRetryableApiEnvelopeError({ status_code: 408 })).toBe(true);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            error: retryableError,
+          }),
+        ).toBe(true);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 503,
+            error: { ...retryableError, retryable: false },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 403,
+            error: retryableError,
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError({
+            status_code: 500,
+            error: { ...retryableError, code: "TASK_ALREADY_COMPLETED" },
+          }),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError(
+            { status_code: 200 },
+            { status_code: 503 },
+          ),
+        ).toBe(false);
+        expect(
+          isRetryableApiEnvelopeError(
+            { status_code: 502 },
+            { status_code: 503 },
+          ),
+        ).toBe(false);
+
+        expect(getSingleExplicitRequestId({ request_id: "REQ-A" })).toBe(
+          "REQ-A",
+        );
+        expect(
+          getSingleExplicitRequestId(
+            { request_id: "REQ-A", requestId: "REQ-A" },
+            { request_id: "REQ-A" },
+          ),
+        ).toBe("REQ-A");
+        expect(
+          getSingleExplicitRequestId({
+            request_id: "REQ-A",
+            requestId: "REQ-B",
+          }),
+        ).toBeNull();
+        expect(
+          getSingleExplicitRequestId(
+            { request_id: "REQ-A" },
+            { request_id: "REQ-B" },
+          ),
+        ).toBeNull();
+        expect(getSingleExplicitRequestId({ request_id: "" })).toBeNull();
+        expect(getSingleExplicitRequestId({ status_code: 503 })).toBeNull();
       });
     });
   });
