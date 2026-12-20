@@ -44,7 +44,7 @@ export function captureRebookEvidencePlan(
     "prepared version",
   );
   strictEqual(binding.lease, keys.leaseEpoch, "prepared lease");
-  return Object.freeze({
+  const captured = Object.freeze({
     ...plan,
     keys: {
       ...plan.keys,
@@ -56,23 +56,30 @@ export function captureRebookEvidencePlan(
     proposalId: proposal.proposalId,
     payloadHash: proposal.payloadHash,
   });
+  histories.set(captured, { reading: false, sources: [] });
+  return captured;
 }
 
 type Plan = ReturnType<typeof captureRebookEvidencePlan>;
 type Snapshot = Awaited<ReturnType<typeof readReplacementSnapshot>>;
 type Readback = Snapshot & { executionRef: string };
 
-// Retry and replay can have identical database values. Only the reader can
-// associate the original pair with the call that actually obtained it.
-const sources = new WeakMap<
-  Readback,
-  {
-    plan: Plan;
-    response: VoiceToolExecutionResult;
-    snapshot: Snapshot;
-    atRead: Snapshot;
-  }
->();
+// Retry and replay can have identical database values. Keep the original
+// pairs in acquisition order, independent of what is submitted for review.
+type Source = {
+  readback: Readback;
+  response: VoiceToolExecutionResult;
+  snapshot: Snapshot;
+  atRead: Snapshot;
+};
+const histories = new WeakMap<Plan, { reading: boolean; sources: Source[] }>();
+
+function idleHistory(plan: Plan) {
+  const history = histories.get(plan);
+  ok(history, "unknown replacement plan");
+  ok(!history.reading, "replacement readback in progress");
+  return history;
+}
 
 /** Pass the same trusted context used for respond_to_confirmation and its
  * actual result. Keep the returned object in memory, without spreading it. */
@@ -99,18 +106,28 @@ export async function readRebookReplacement(
       response.data.receipt_status === "succeeded",
     "expected successful confirmation",
   );
+  const history = idleHistory(plan);
+  ok(
+    !history.sources.some((s) => s.response.correlation_ref === executionRef),
+    "duplicate replacement readback",
+  );
   const responseAtCall = structuredClone(response);
-  const snapshot = await readReplacementSnapshot(pool, plan.keys);
-  const readback = { ...snapshot, executionRef };
-  sources.set(readback, {
-    plan,
-    response: responseAtCall,
-    snapshot,
-    // Preserve values as well as object identities. In particular, #4197's
-    // preflight hash cannot cover the refreshed validation reference.
-    atRead: structuredClone(snapshot),
-  });
-  return readback;
+  // Serialize checkouts per plan. A failed checkout produces no evidence.
+  history.reading = true;
+  try {
+    const snapshot = await readReplacementSnapshot(pool, plan.keys);
+    const readback = { ...snapshot, executionRef };
+    history.sources.push({
+      readback,
+      response: responseAtCall,
+      snapshot,
+      // #4197's preflight hash cannot cover the refreshed validation reference.
+      atRead: structuredClone(snapshot),
+    });
+    return readback;
+  } finally {
+    history.reading = false;
+  }
 }
 
 type Command = RebookFollowupObservation &
@@ -223,6 +240,7 @@ export function assertRebookEvidenceSequence(
   );
   assertRebookConfirmationSequence(keys, pair, armed, commands);
 
+  const { sources } = idleHistory(plan);
   let nextCommand = 0;
   const successes: ReplacementObservation[] = [];
   const executions = new Set<string>();
@@ -281,9 +299,9 @@ export function assertRebookEvidenceSequence(
       executionRef,
       "replacement readback execution",
     );
-    const source = sources.get(readback);
+    const source = sources[successes.length];
     ok(
-      source?.plan === plan &&
+      source?.readback === readback &&
         source.snapshot.rows === readback.rows &&
         source.snapshot.detail === readback.detail &&
         isDeepStrictEqual(source.response, observation.response) &&
@@ -304,5 +322,10 @@ export function assertRebookEvidenceSequence(
     successes.push({ rows, expected, cancellation, replacement, detail });
   }
 
+  strictEqual(
+    successes.length,
+    sources.length,
+    "unmatched replacement readback",
+  );
   if (successes.length) assertReplacementRequirements(plan, successes);
 }
