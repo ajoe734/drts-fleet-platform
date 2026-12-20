@@ -51,14 +51,41 @@ export function assertPreflightPreserved(
   after: PreflightRows,
 ) {
   ok(before !== after, "reused snapshot");
+  const { session, original, originalOrderId, originalProductCode } = keys;
+  for (const id of [
+    session.sid,
+    session.callId,
+    session.brandId,
+    original.intentId,
+    original.operationRef,
+    originalOrderId,
+    originalProductCode,
+  ])
+    ok(id?.trim(), "missing original identity");
   for (const rows of [before, after]) {
+    const current = one(rows.sessions, "session");
+    strictEqual(current.voice_session_id, session.sid, "session");
+    strictEqual(current.call_id, session.callId, "call");
+    strictEqual(current.brand_id, session.brandId, "brand");
     const order = one(rows.orders, "order");
-    strictEqual(order.order_id, keys.originalOrderId, "original order");
+    strictEqual(order.order_id, originalOrderId, "original order");
+    strictEqual(order.call_id, session.callId, "original call");
+    strictEqual(order.voice_intent_id, original.intentId, "original intent");
     strictEqual(order.status, "created", "original status");
+    strictEqual(order.aggregate_version, 1, "original version");
+    strictEqual(order.service_product_code, originalProductCode, "product");
+    strictEqual(order.record_order_id, originalOrderId, "record order");
+    strictEqual(order.record_voice_session_id, session.sid, "record session");
+    strictEqual(order.record_status, order.status, "record status");
     strictEqual(
-      order.service_product_code,
-      keys.originalProductCode,
-      "product",
+      order.record_version,
+      order.aggregate_version,
+      "record version",
+    );
+    strictEqual(
+      order.record_product_code,
+      originalProductCode,
+      "record product",
     );
   }
 }
