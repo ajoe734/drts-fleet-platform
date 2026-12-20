@@ -9693,7 +9693,12 @@ function reviewConfirmedWait(caseId, withdrawalAt) {
   const callback = caseId === "VA-H10";
   const id = callback ? "cb" : "change";
   const proposal = buildB01ConfirmEvents(callIdHash);
-  const readback = { ...proposal[13], atMs: 60, proposalIdHash: id };
+  const readback = {
+    ...proposal[13],
+    atMs: 60,
+    proposalIdHash: id,
+    ...(callback ? { eventRef: "evt_h10_rb" } : {}),
+  };
   const decision = { ...proposal[14], atMs: 80, proposalIdHash: id };
   const receipt = {
     ...proposal[17],
@@ -10366,6 +10371,231 @@ test("Codex e4e69b: incomplete H08 query with linked order receipt fails without
       const result = await driver.runPromise;
       assert.equal(result.verification.passed, false);
     }
+  }
+});
+
+function reviewCallbackBaseline() {
+  const events = reviewConfirmedWait("VA-H10", 90);
+  const at = (t) => events.find((e) => e.atMs === t);
+  at(60).eventRef = "evt_h10_rb";
+  at(52).requestIdHash = "present";
+  at(60).presentRequestIdHash = "present";
+  at(80).requestIdHash = at(84).requestIdHash = "cbreq";
+  Object.assign(at(83), {
+    originatingRequestIdHash: "cbreq",
+    requestIdHashes: ["cbreq"],
+  });
+  Object.assign(at(80), {
+    playbackStartedMs: 55,
+    playbackEndedMs: 60,
+    utteranceStartedMs: 68,
+    utteranceEndedMs: 74,
+  });
+  at(82).atMs = 76;
+  return events;
+}
+
+function assertReviewResult(events, caseId, valid, label = caseId) {
+  events.sort((a, b) => a.atMs - b.atMs);
+  for (const input of recordedInputs(events)) {
+    const o = { caseId, callIdHash: "A", ...input };
+    assert.equal(compareExpectedTools(o).passed, valid, label);
+    assert.equal(
+      verifyScenarioRun({
+        ...o,
+        handoff: {
+          ...reviewHandoffOpts,
+          expectedOutcome: caseId === "VA-H08" ? "connected" : "withdrawn",
+        },
+        requireCleanTeardown: true,
+      }).passed,
+      valid,
+      label,
+    );
+  }
+}
+
+test("Codex a7177e5: H10 callback must use matching ordered prepare, present and readback", () => {
+  const cases = [
+    [
+      "normal with earlier presentation",
+      (e) =>
+        e.push(
+          ...toolPair("A", "early", "present_confirmation", 6, 7, "succeeded", {
+            requestIdHash: "early",
+          }),
+        ),
+      true,
+    ],
+    [
+      "later preparation retry after a valid presentation",
+      (e) => e.push(...toolPair("A", "retry", "prepare_callback", 53, 54)),
+      true,
+    ],
+    [
+      "borrowed early presentation",
+      (e, at) => {
+        at(80).playbackStartedMs = 40;
+        e.push(
+          ...toolPair("A", "early", "present_confirmation", 6, 7, "succeeded", {
+            requestIdHash: "early",
+          }),
+        );
+      },
+      false,
+    ],
+    [
+      "playback finished before presentation",
+      (e, at) => {
+        delete at(80).playbackStartedMs;
+        at(80).playbackEndedMs = 40;
+      },
+      false,
+    ],
+    [
+      "presentation began before prepare completed",
+      (e, at) => {
+        at(50).atMs = 31;
+      },
+      false,
+    ],
+    [
+      "wrong case readback",
+      (e, at) => {
+        at(60).eventRef = "evt_b01_rb";
+      },
+      false,
+    ],
+  ];
+  for (const [label, mutate, valid] of cases) {
+    const e = reviewCallbackBaseline();
+    mutate(e, (t) => e.find((x) => x.atMs === t));
+    assertReviewResult(e, "VA-H10", valid, label);
+  }
+});
+
+test("Codex a7177e5: H10 callback receipt cannot certify multiple commits or inconsistent IDs", () => {
+  const cases = [
+    [
+      "one commit without request projections",
+      (e, at) => {
+        delete at(80).requestIdHash;
+        delete at(83).originatingRequestIdHash;
+        delete at(83).requestIdHashes;
+      },
+      true,
+    ],
+    [
+      "two committed responses share one task receipt",
+      (e, at) => {
+        delete at(80).requestIdHash;
+        delete at(83).originatingRequestIdHash;
+        delete at(83).requestIdHashes;
+        e.push(
+          ...toolPair(
+            "A",
+            "second",
+            "respond_to_confirmation",
+            78,
+            85,
+            "committed",
+            {
+              operationIdHash: "cb",
+              confirmationDecision: "confirm",
+              requestIdHash: "cbreq2",
+            },
+          ),
+        );
+      },
+      false,
+    ],
+    [
+      "duplicate receipt request",
+      (e, at) => {
+        at(83).requestIdHashes.push("cbreq");
+      },
+      false,
+    ],
+    [
+      "receipt origin absent from recorded list",
+      (e, at) => {
+        delete at(84).requestIdHash;
+        delete at(80).requestIdHash;
+        at(83).originatingRequestIdHash = "elsewhere";
+      },
+      false,
+    ],
+    [
+      "borrow present receipt with no response requests",
+      (e, at) => {
+        delete at(84).requestIdHash;
+        delete at(80).requestIdHash;
+        at(83).originatingRequestIdHash = "present";
+        at(83).requestIdHashes = ["present"];
+      },
+      false,
+    ],
+    ["one valid committed response", () => {}, true],
+  ];
+  for (const [label, mutate, valid] of cases) {
+    const e = reviewCallbackBaseline();
+    mutate(e, (t) => e.find((x) => x.atMs === t));
+    assertReviewResult(e, "VA-H10", valid, label);
+  }
+});
+
+test("Codex a7177e5: malformed H08/H05 receipt lists yield structured results", async () => {
+  for (const validList of [false, true]) {
+    const e = reviewH08().filter((x) => x.atMs < 20);
+    const receipt = {
+      type: "receipt_committed",
+      callIdHash: "A",
+      atMs: 19,
+      operationIdHash: "new-order",
+      receiptIdHash: "rcpt",
+      entityKind: "order",
+      durableCommitCount: 1,
+      originatingRequestIdHash: "other",
+      requestIdHashes: validList ? ["other"] : 42,
+    };
+    e.find((x) => x.atMs === 11).requestIdHash = "q";
+    e.push(receipt);
+    e.sort((a, b) => a.atMs - b.atMs);
+    for (const input of recordedInputs(e)) {
+      const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+      const t = compareExpectedTools(o);
+      const g = verifyScenarioRun({
+        ...o,
+        handoff: reviewHandoffOpts,
+        requireCleanTeardown: true,
+      });
+      assert.equal(t.passed, false);
+      assert.equal(g.passed, false);
+      assert.ok(t.reasons.includes("open_tool_call"));
+    }
+    if (!validList) {
+      const driver = createOfflineDriver("VA-H08", "A", {
+        verification: { handoff: reviewHandoffOpts },
+      });
+      driver.ready();
+      driver.audio(6, "utt_h08_01");
+      for (const event of e.slice(5))
+        driver.event(event.type, event.atMs, event);
+      driver.observer.end();
+      const result = await driver.runPromise;
+      assert.equal(result.verification.passed, false);
+    }
+  }
+  for (const list of [42, ["cbreq"]]) {
+    const e = reviewConfirmedWait("VA-H05", 24);
+    const at = (t) => e.find((x) => x.atMs === t);
+    Object.assign(at(14), {
+      outcome: "failed",
+      errorCode: "HANDOFF_WAIT_ACTIVE",
+      requestIdHash: "prepare",
+    });
+    at(83).requestIdHashes = list;
+    assertReviewResult(e, "VA-H05", Array.isArray(list));
   }
 });
 
