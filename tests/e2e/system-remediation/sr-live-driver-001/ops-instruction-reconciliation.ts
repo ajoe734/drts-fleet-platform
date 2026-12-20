@@ -756,15 +756,31 @@ function checkProofResponse(
   return null;
 }
 
-function sharesReceiptId(obj: Json, receipt: Json): boolean {
-  return ["actionId", "auditId", "requestId"].some((key) =>
-    aliases(obj, key).some(
-      (id) =>
-        id === receipt.actionId ||
-        id === receipt.auditId ||
-        id === receipt.requestId,
-    ),
+function sharesReceiptId(ids: unknown[], receipt: Json): boolean {
+  return ids.some(
+    (id) =>
+      id === receipt.actionId ||
+      id === receipt.auditId ||
+      id === receipt.requestId,
   );
+}
+
+// Both controllers project these optional fields from one audit log. Keep
+// only explicit values for this receipt. A null tenant is distinct from an
+// omitted tenant. Never write these values to the result or error messages.
+type AuditIdentity = Map<"actorType" | "tenantId", string | null>;
+
+function matchesAuditIdentity(fields: Json, identity: AuditIdentity): boolean {
+  for (const key of ["actorType", "tenantId"] as const) {
+    for (const value of aliases(fields, key)) {
+      if (typeof value !== "string" && !(key === "tenantId" && value === null)) {
+        return false;
+      }
+      if (identity.has(key) && identity.get(key) !== value) return false;
+      identity.set(key, value);
+    }
+  }
+  return true;
 }
 
 // DriverActionReceiptBanner exposes only actionId, auditId and status. Join
@@ -774,7 +790,9 @@ function checkRetainedScreen(
   layer: OpsResponseLayer,
   receipt: Json,
   { screen, instruction }: OpsDetail,
+  identity: AuditIdentity,
   sameCapture: boolean,
+  timeline: OpsTimeline,
   parseUtc: ParseUtc,
 ): string | null {
   const { obj, source, observedAtUs } = layer;
@@ -782,7 +800,10 @@ function checkRetainedScreen(
   if (obj.banner && typeof obj.banner === "object" && !Array.isArray(obj.banner)) {
     parts.push(obj.banner as Json);
   }
-  if (!parts.some((part) => sharesReceiptId(part, receipt))) return null;
+  const ids = parts.flatMap((part) =>
+    ["actionId", "auditId", "requestId"].flatMap((key) => aliases(part, key)),
+  );
+  if (!sharesReceiptId(ids, receipt)) return null;
   if (!sameCapture || layer.enclosingCaptureConflict) return "OPS_CAPTURE_MISMATCH";
   for (const part of parts) {
     if (conflictsWithOpsCapture(part, screen)) return "OPS_CAPTURE_MISMATCH";
@@ -801,13 +822,18 @@ function checkRetainedScreen(
         return "OPS_RECEIPT_MISMATCH";
       }
     }
-    for (const key of ["submittedAt", "displayedAt"] as const) {
-      if (aliases(part, key).some((value) => parseUtc(value) !== parseUtc(screen[key]))) {
+    if (!matchesAuditIdentity(part, identity)) return "OPS_RECEIPT_MISMATCH";
+    for (const [key, time] of [
+      ["submittedAt", timeline.submitted],
+      ["displayedAt", timeline.displayed],
+      ["createdAt", timeline.created],
+    ] as const) {
+      if (aliases(part, key).some((value) => parseUtc(value) !== time)) {
         return "INVALID_OPS_TIMELINE";
       }
     }
   }
-  const displayed = parseUtc(screen.displayedAt)!;
+  const { displayed } = timeline;
   const end = parseUtc(source?.UTC_end);
   return (end !== null && end < displayed) ||
     (observedAtUs != null && observedAtUs < displayed)
@@ -819,6 +845,7 @@ function checkRetainedResponse(
   layer: OpsResponseLayer,
   receipt: Json,
   detail: OpsDetail,
+  identity: AuditIdentity,
   timeline: OpsTimeline,
   parseUtc: ParseUtc,
 ): string | null {
@@ -834,7 +861,7 @@ function checkRetainedResponse(
   const hasAudit = aliases(obj, "auditId").length > 0;
   if (layer.container === "screen" || layer.container === "banner" || "banner" in obj ||
       ((hasAction || hasAudit) && !aliases(obj, "resourceId").length)) {
-    const issue = checkRetainedScreen(layer, receipt, detail, sameCapture, parseUtc);
+    const issue = checkRetainedScreen(layer, receipt, detail, identity, sameCapture, timeline, parseUtc);
     if (issue) return issue;
   } else if (hasAction && hasAudit && aliases(obj, "resourceId").length) {
     // History can also store the full ActionReceipt directly.
@@ -863,9 +890,7 @@ function checkRetainedResponse(
       ...aliases(fields, "requestId"),
       ...requests,
     ];
-    const sharedId = sharesReceiptId(fields, receipt) ||
-      requests.some((id) => id === receipt.requestId || id === receipt.auditId);
-    if (!sharedId) {
+    if (!sharesReceiptId(ids, receipt)) {
       if (!sameCapture) continue;
       // An incomplete copy cannot establish that it belongs to another write.
       if (
@@ -890,6 +915,7 @@ function checkRetainedResponse(
         return "OPS_RECEIPT_MISMATCH";
       }
     }
+    if (!matchesAuditIdentity(fields, identity)) return "OPS_RECEIPT_MISMATCH";
     if (conflictsWithOpsCapture(fields, detail.screen)) {
       return "OPS_CAPTURE_MISMATCH";
     }
@@ -1023,11 +1049,13 @@ export function checkOpsReadback(
     displayed,
     readbackAt,
   };
+  const identity: AuditIdentity = new Map();
   for (const layer of responseLayers) {
     const issue = checkRetainedResponse(
       layer,
       receipt,
       detail,
+      identity,
       timeline,
       parseUtc,
     );
