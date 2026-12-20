@@ -4,8 +4,10 @@
  * readbacks (normalize an omitted request to null, never a missing observation).
  * Only structural discrepancies are returned. No ledger or acceptance writes.
  */
-import type { VoiceCallbackTaskView } from "../../../packages/contracts/src/voice-callback-operations";
-import { VoiceCallbackTaskIdSchema } from "../../../packages/contracts/src/voice-callback-operations";
+import {
+  type VoiceCallbackTaskView,
+  VoiceCallbackTaskIdSchema,
+} from "../../../packages/contracts/src/voice-callback-operations";
 import { VoiceCallbackStatusSchema } from "../../../packages/contracts/src/unattended-voice";
 import { voiceDatetimeOffsetRegex } from "../../../packages/contracts/src/voice-datetime";
 import {
@@ -59,8 +61,10 @@ export interface CallbackDueEvidence {
   };
   callcenter: Binding & {
     callbackTaskId: string;
-    displayedDueAt: Due;
-    showsOverdue: boolean;
+    // formatRelativeDeadline renders a direction and rounded minutes,
+    // not an ISO timestamp. Null means the UI explicitly showed no deadline.
+    observedAt: string;
+    display: { kind: "dueIn" | "overdueBy"; minutes: number } | null;
     order: readonly { callbackTaskId: string; dueAt: Due }[];
   };
   serviceSla: Sla;
@@ -107,16 +111,18 @@ function validOrder(
   target: VoiceRow,
 ): boolean {
   if (!Array.isArray(rows) || rows.length < 2) return false;
+  const targetTime = due(target.dueAt);
   const ids = new Set<string>();
   let comparablePeer = false;
   let previous:
     | { rank: number; time: Due; created: string; id: string }
     | undefined;
   for (const row of rows) {
-    const id = voice ? row?.taskId : row?.callbackTaskId;
-    const time = due(row?.dueAt);
-    const rank = voice ? priority[row?.priority as VoiceRow["priority"]] : 0;
-    const created = voice ? instant(row?.createdAt) : "";
+    if (!row || typeof row !== "object") return false;
+    const id = voice ? row.taskId : row.callbackTaskId;
+    const time = due(row.dueAt);
+    const rank = voice ? priority[row.priority as VoiceRow["priority"]] : 0;
+    const created = voice ? instant(row.createdAt) : "";
     if (
       typeof id !== "string" ||
       !id.trim() ||
@@ -131,7 +137,7 @@ function validOrder(
     ids.add(id);
     if (id === target.taskId) {
       if (
-        time !== due(target.dueAt) ||
+        time !== targetTime ||
         (voice &&
           (row.priority !== target.priority ||
             created !== instant(target.createdAt)))
@@ -139,7 +145,7 @@ function validOrder(
         return false;
     } else if (
       (!voice || row.priority === target.priority) &&
-      time !== due(target.dueAt)
+      time !== targetTime
     ) {
       comparablePeer = true;
     }
@@ -239,7 +245,8 @@ export function validateCallbackDueEvidence(
       source.case_id !== cid ||
       source.candidate_sha !== context.frozenCandidateSha ||
       source.candidate_sha !== record.candidate_sha ||
-      !source.manifest_ref?.trim() ||
+      typeof source.manifest_ref !== "string" ||
+      !source.manifest_ref.trim() ||
       source.manifest_ref !== context.frozenCandidateManifestRef
     )
       report(
@@ -266,7 +273,33 @@ export function validateCallbackDueEvidence(
   checkDue("PERSISTED_DUE", pgTime(persisted?.due_at));
   checkDue("API_DUE", api?.dueAt);
   checkDue("VOICE_CALLBACKS_DISPLAY", voiceCallbacks?.displayedDueAt);
-  checkDue("CALLCENTER_DISPLAY", callcenter?.displayedDueAt);
+  const display = callcenter?.display;
+  if (display === undefined || !instant(callcenter?.observedAt)) {
+    report(
+      "MISSING_CALLCENTER_DISPLAY",
+      "Missing callcenter relative deadline observation",
+    );
+  } else if (expected.dueAt === null) {
+    if (display !== null) {
+      report(
+        display?.kind === "overdueBy" ? "FALSE_OVERDUE" : "DUE_MISMATCH",
+        "Callcenter rendered a relative deadline for an unspecified time",
+      );
+    }
+  } else if (deadline && callcenter) {
+    const minutes = Math.round(
+      (Date.parse(expected.dueAt) - Date.parse(callcenter.observedAt)) / 60_000,
+    );
+    if (
+      display?.kind !== (minutes < 0 ? "overdueBy" : "dueIn") ||
+      display.minutes !== Math.abs(minutes)
+    ) {
+      report(
+        "DUE_MISMATCH",
+        "Callcenter relative deadline does not match its observation time",
+      );
+    }
+  }
   if (
     persisted &&
     api &&
@@ -326,22 +359,15 @@ export function validateCallbackDueEvidence(
       name === "SERVICE"
         ? sla.status !== "completed" && sla.status !== "cancelled"
         : sla.status === "pending";
-    const past = deadline != null && now > deadline;
+    const past =
+      deadline != null &&
+      expected.dueAt !== null &&
+      Date.parse(sla.checkedAt) > Date.parse(expected.dueAt);
     if (sla.status !== persisted?.status || sla.breached !== (eligible && past))
       report(
         "INVALID_" + name + "_SLA",
         name + " SLA decision conflicts with status or confirmed deadline",
       );
-    if (name === "CALLCENTER" && callcenter?.showsOverdue && !past)
-      report(
-        "FALSE_OVERDUE",
-        "Callcenter marked a callback overdue without a past deadline",
-      );
   }
-  if (typeof callcenter?.showsOverdue !== "boolean")
-    report(
-      "MISSING_OVERDUE_DISPLAY",
-      "Missing callcenter relative deadline observation",
-    );
   return violations;
 }
