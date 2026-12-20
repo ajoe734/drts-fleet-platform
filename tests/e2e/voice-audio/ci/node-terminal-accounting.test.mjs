@@ -199,8 +199,13 @@ async function collectFromDeclarations(dir, declarations) {
   return { collected, snapshot };
 }
 
-function runRealNodeFile(dir, source) {
-  writeFileSync(join(dir, nodeFile), source);
+function runRealNodeFiles(dir, fileSources, runOptions = {}) {
+  const files = Object.keys(fileSources);
+  for (const [relFile, source] of Object.entries(fileSources)) {
+    const absPath = join(dir, relFile);
+    mkdirSync(dirname(absPath), { recursive: true });
+    writeFileSync(absPath, source);
+  }
   const collector = join(
     dir,
     `collect-${Math.random().toString(36).slice(2)}.mjs`,
@@ -210,7 +215,7 @@ function runRealNodeFile(dir, source) {
     `
 import { run } from "node:test";
 const events = [];
-for await (const event of run({ files: [${JSON.stringify(nodeFile)}] })) events.push(event);
+for await (const event of run({ files: ${JSON.stringify(files)}, ...${JSON.stringify(runOptions)} })) events.push(event);
 process.stdout.write(JSON.stringify(events));
 `,
   );
@@ -224,6 +229,10 @@ process.stdout.write(JSON.stringify(events));
       timeout: 10_000,
     }),
   );
+}
+
+function runRealNodeFile(dir, source) {
+  return runRealNodeFiles(dir, { [nodeFile]: source });
 }
 
 test("normal single-case control A passes through mapNodeTestResults, verifyOfflineReport and verifyOfflineReceipt", () => {
@@ -694,4 +703,322 @@ describe("s", () => {
     verifyReport(cancelledPlan.snapshot, cancelledMapped).offlinePassed,
     false,
   );
+});
+
+test("empty hook-only file wrapper never supplies a case or credit while real 1:1 same-named test and post-summary extras keep strict semantics", (t) => {
+  const dir = createFixtureDir(t);
+  const absF = join(dir, nodeFile);
+  const emptySource = `import { after } from "node:test";\nafter(() => {});\n`;
+  const emptyEvents = runRealNodeFile(dir, emptySource);
+
+  const emptySummary = emptyEvents.find(
+    (event) => event.type === "test:summary" && event.data?.file === absF,
+  );
+  assert.ok(
+    emptySummary,
+    "Node must emit a per-file summary for hook-only file",
+  );
+  assert.equal(emptySummary.data.success, true);
+  assert.equal(emptySummary.data.counts?.tests, 0);
+  const summaryIdx = emptyEvents.indexOf(emptySummary);
+  assert.deepEqual(
+    emptyEvents
+      .slice(summaryIdx + 1)
+      .filter(
+        (event) =>
+          event.data?.file === absF &&
+          event.data?.nesting === 0 &&
+          event.data?.line === 1 &&
+          event.data?.column === 1,
+      )
+      .map((event) => event.type),
+    ["test:complete", "test:start", "test:pass"],
+  );
+
+  const singleEmptyPlan = buildSingleNodePlan(nodeFile, {
+    file: nodeFile,
+    planCwd: dir,
+  });
+  assert.throws(
+    () => mapNodeTestResults(emptyEvents, [nodeFile], { cwd: dir }),
+    { name: "EvidenceError", code: "no_node_cases" },
+  );
+  const emptyReceipt = buildReceiptPair({
+    nodeEvents: emptyEvents,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: singleEmptyPlan.collected,
+  });
+  assert.throws(() => emptyReceipt.encode(), {
+    name: "EvidenceError",
+    code: "no_node_cases",
+  });
+
+  // Multi-file: empty hook-only file must receive neither a case row nor pass credit.
+  const otherFile = `${root}/node-terminal-other.test.mjs`;
+  const multiEvents = runRealNodeFiles(
+    dir,
+    {
+      [nodeFile]: emptySource,
+      [otherFile]: `import { test } from "node:test";\ntest("ok", () => {});\n`,
+    },
+    { concurrency: 1 },
+  );
+  const multiCollected = collectNodeTestIdentities(
+    [
+      {
+        file: join(dir, nodeFile),
+        children: [{ type: "test", name: nodeFile }],
+      },
+      { file: join(dir, otherFile), children: [{ type: "test", name: "ok" }] },
+    ],
+    [nodeFile, otherFile],
+    { cwd: dir },
+  );
+  const multiSnapshot = buildOfflinePlan({
+    candidateSha,
+    files: discoverOfflineFiles([nodeFile, otherFile]),
+    tests: multiCollected,
+    missingModules: [],
+  });
+  const multiMapped = mapNodeTestResults(multiEvents, [nodeFile, otherFile], {
+    cwd: dir,
+  });
+  assert.deepEqual(multiMapped.tests, [
+    { file: otherFile, namePath: ["ok"], status: "passed" },
+  ]);
+  assert.deepEqual(multiMapped.files, [
+    { file: otherFile, status: "passed" },
+    { file: nodeFile, status: "failed" },
+  ]);
+  const multiVerdict = verifyReport(multiSnapshot, multiMapped);
+  assert.equal(multiVerdict.offlinePassed, false);
+  assert.equal(multiVerdict.passed, 1);
+  assert.deepEqual(multiVerdict.missing.tests, [
+    { file: nodeFile, namePath: [nodeFile] },
+  ]);
+  assert.deepEqual(multiVerdict.issues, ["file_not_passed", "missing_test"]);
+
+  const multiReceipt = buildReceiptPair({
+    nodeEvents: multiEvents,
+    nodeFiles: [nodeFile, otherFile],
+    nodeCwd: dir,
+    nodeCollected: multiCollected,
+  });
+  assert.equal(multiReceipt.verify(multiReceipt.encode()).offlinePassed, false);
+
+  // Positive control: a genuine 1:1 test sharing the file's relative path survives.
+  const realOneToOneSource = `test(${JSON.stringify(nodeFile)}, () => {});\nimport { test } from "node:test";\n`;
+  const realEvents = runRealNodeFile(dir, realOneToOneSource);
+  const realMapped = mapNodeTestResults(realEvents, [nodeFile], { cwd: dir });
+  assert.deepEqual(realMapped.tests, [
+    { file: nodeFile, namePath: [nodeFile], status: "passed" },
+  ]);
+  assert.deepEqual(realMapped.files, [{ file: nodeFile, status: "passed" }]);
+  assert.equal(
+    verifyReport(singleEmptyPlan.snapshot, realMapped).offlinePassed,
+    true,
+  );
+  const realReceipt = buildReceiptPair({
+    nodeEvents: realEvents,
+    nodeFiles: [nodeFile],
+    nodeCwd: dir,
+    nodeCollected: singleEmptyPlan.collected,
+  });
+  assert.equal(realReceipt.verify(realReceipt.encode()).offlinePassed, true);
+
+  // Post-summary extra skip/pass events at 1:1 must still be rejected on both streams.
+  for (const [label, stream] of [
+    ["real 1:1 stream", realEvents],
+    ["empty hook stream", emptyEvents],
+  ]) {
+    for (const [kind, extraData] of [
+      ["skip", { skip: true }],
+      ["pass", {}],
+    ]) {
+      const extra = {
+        type: "test:pass",
+        data: {
+          file: absF,
+          name: nodeFile,
+          nesting: 0,
+          line: 1,
+          column: 1,
+          details: { type: "test" },
+          ...extraData,
+        },
+      };
+      const mutated =
+        label === "real 1:1 stream"
+          ? [
+              ...stream.slice(
+                0,
+                stream.findIndex(
+                  (event) =>
+                    event.type === "test:summary" && event.data?.file === absF,
+                ) + 1,
+              ),
+              extra,
+              ...stream.slice(
+                stream.findIndex(
+                  (event) =>
+                    event.type === "test:summary" && event.data?.file === absF,
+                ) + 1,
+              ),
+            ]
+          : [...stream, extra];
+      assert.throws(
+        () => mapNodeTestResults(mutated, [nodeFile], { cwd: dir }),
+        { name: "EvidenceError", code: "unpaired_terminal_event" },
+        `${label} extra post-summary ${kind}`,
+      );
+    }
+  }
+});
+
+test("same-named 1:1 test with process.exit(2), process.exitCode=2, or top-level throw consumes only the wrapper start and never counts the wrapper as a leaf case", (t) => {
+  const dir = createFixtureDir(t);
+  const f = nodeFile;
+  const g = `${root}/node-terminal-peer.test.mjs`;
+  const absF = join(dir, f);
+  const gSource = `import { test } from "node:test";\ntest("bad", () => { throw new Error("peer fail"); });\n`;
+
+  const collected = collectNodeTestIdentities(
+    [
+      { file: join(dir, f), children: [{ type: "test", name: f }] },
+      { file: join(dir, g), children: [{ type: "test", name: "bad" }] },
+    ],
+    [f, g],
+    { cwd: dir },
+  );
+  const snapshot = buildOfflinePlan({
+    candidateSha,
+    files: discoverOfflineFiles([f, g]),
+    tests: collected,
+    missingModules: [],
+  });
+
+  // 2(a): async process.exit(2) with no per-file summary for f.
+  const exitEvents = runRealNodeFiles(
+    dir,
+    {
+      [f]: `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nsetTimeout(() => process.exit(2), 60);\n`,
+      [g]: gSource,
+    },
+    { concurrency: 1 },
+  );
+  assert.equal(
+    exitEvents.some(
+      (event) => event.type === "test:summary" && event.data?.file === absF,
+    ),
+    false,
+  );
+  assert.ok(
+    exitEvents.some(
+      (event) =>
+        event.type === "test:pass" &&
+        event.data?.file === absF &&
+        event.data?.name === f &&
+        event.data?.line === 1 &&
+        event.data?.column === 1,
+    ),
+  );
+  assert.ok(
+    exitEvents.some(
+      (event) =>
+        event.type === "test:fail" &&
+        event.data?.file === absF &&
+        event.data?.name === f &&
+        event.data?.line === 1 &&
+        event.data?.column === 1 &&
+        event.data?.details?.error?.exitCode === 2,
+    ),
+  );
+  const exitMapped = mapNodeTestResults(exitEvents, [f, g], { cwd: dir });
+  assert.deepEqual(exitMapped.tests, [
+    { file: f, namePath: [f], status: "passed" },
+    { file: g, namePath: ["bad"], status: "failed" },
+  ]);
+  assert.deepEqual(exitMapped.files, [
+    { file: g, status: "failed" },
+    { file: f, status: "failed" },
+  ]);
+  const exitVerdict = verifyReport(snapshot, exitMapped, "failed");
+  assert.equal(exitVerdict.offlinePassed, false);
+  assert.equal(exitVerdict.expected, 2);
+  assert.equal(exitVerdict.executed, 2);
+  assert.equal(exitVerdict.passed, 1);
+  assert.equal(exitVerdict.failed, 1);
+
+  // 2(b): process.exitCode = 2 leaves per-file summary.success=true followed by wrapper exit fail.
+  const exitCodeMultiEvents = runRealNodeFiles(
+    dir,
+    {
+      [f]: `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nprocess.exitCode = 2;\n`,
+      [g]: gSource,
+    },
+    { concurrency: 1 },
+  );
+  const exitCodeSummary = exitCodeMultiEvents.find(
+    (event) => event.type === "test:summary" && event.data?.file === absF,
+  );
+  assert.ok(exitCodeSummary);
+  assert.equal(exitCodeSummary.data.success, true);
+  assert.deepEqual(
+    exitCodeMultiEvents
+      .slice(exitCodeMultiEvents.indexOf(exitCodeSummary) + 1)
+      .filter(
+        (event) =>
+          event.data?.file === absF &&
+          event.data?.name === f &&
+          event.data?.line === 1 &&
+          event.data?.column === 1,
+      )
+      .map((event) => event.type),
+    ["test:complete", "test:start", "test:fail"],
+  );
+  assert.throws(
+    () => mapNodeTestResults(exitCodeMultiEvents, [f, g], { cwd: dir }),
+    { name: "EvidenceError", code: "contradictory_file_outcome" },
+  );
+
+  // Solo file with process.exitCode = 2 is also rejected via contradictory_file_outcome.
+  const exitCodeSoloEvents = runRealNodeFile(
+    dir,
+    `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nprocess.exitCode = 2;\n`,
+  );
+  assert.throws(
+    () => mapNodeTestResults(exitCodeSoloEvents, [f], { cwd: dir }),
+    { name: "EvidenceError", code: "contradictory_file_outcome" },
+  );
+  const soloPlan = buildSingleNodePlan(f, { file: f, planCwd: dir });
+  const soloReceipt = buildReceiptPair({
+    nodeEvents: exitCodeSoloEvents,
+    nodeFiles: [f],
+    nodeCwd: dir,
+    nodeCollected: soloPlan.collected,
+  });
+  assert.throws(() => soloReceipt.encode(), {
+    name: "EvidenceError",
+    code: "contradictory_file_outcome",
+  });
+
+  // Companion: top-level throw (summary.success=false) preserves the real case row and marks both files failed.
+  const throwEvents = runRealNodeFiles(
+    dir,
+    {
+      [f]: `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nthrow new Error("after test");\n`,
+      [g]: gSource,
+    },
+    { concurrency: 1 },
+  );
+  const throwMapped = mapNodeTestResults(throwEvents, [f, g], { cwd: dir });
+  assert.deepEqual(throwMapped.tests, [
+    { file: f, namePath: [f], status: "passed" },
+    { file: g, namePath: ["bad"], status: "failed" },
+  ]);
+  assert.deepEqual(throwMapped.files, [
+    { file: g, status: "failed" },
+    { file: f, status: "failed" },
+  ]);
 });

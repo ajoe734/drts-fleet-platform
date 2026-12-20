@@ -162,13 +162,21 @@ function nodeEventKey(file, nesting, name) {
   return `${file}\u0000${nesting}\u0000${name}`;
 }
 
+function isNodeProcessExitError(error) {
+  return error?.exitCode != null || error?.signal != null;
+}
+
 // Node's FileTest enqueues first at 1:1. Its children report before the
 // file summary. The wrapper can then report a start and terminal of its
-// own (e.g. a module throw). Remove just those occurrences from all three
-// streams together: even a real test at 1:1 can have the identical title.
+// own (e.g. a module throw, non-zero exitCode, or an empty hook-only file).
+// Remove just those wrapper occurrences from all three streams together:
+// even a real test at 1:1 can have the identical title. Wrapper process-exit
+// failures are also returned so `nodeFileOutcomes` still enforces file-level
+// failure/contradiction checks without counting the wrapper as a leaf case.
 function nodeCaseEvents(events, files, cwd, isolation) {
   const wrappers = new Map();
   const synthetic = new Set();
+  const wrapperFailedFiles = new Set();
   for (const event of events) {
     const { type, data } = event;
     const file = data?.file;
@@ -182,13 +190,17 @@ function nodeCaseEvents(events, files, cwd, isolation) {
           data.type === "test" &&
           typeof data.name === "string" &&
           resolve(cwd, data.name) === file;
-        if (candidate)
-          check(
-            resolveKnownFile(files, cwd, file) !== undefined,
-            "events",
-            "unknown_file",
-          );
-        wrappers.set(file, candidate ? { enqueue: event } : null);
+        let resolvedFile;
+        if (candidate) {
+          resolvedFile = resolveKnownFile(files, cwd, file);
+          check(resolvedFile !== undefined, "events", "unknown_file");
+        }
+        wrappers.set(
+          file,
+          candidate
+            ? { enqueue: event, file: resolvedFile, openStarts: [] }
+            : null,
+        );
       } else if (wrapper) {
         wrapper.hasChildren = true;
       }
@@ -198,48 +210,59 @@ function nodeCaseEvents(events, files, cwd, isolation) {
     if (type === "test:summary") {
       synthetic.add(wrapper.enqueue);
       wrapper.summarized = true;
-      wrapper.summaryPassed = data.success === true;
+      if (typeof data.counts?.tests === "number")
+        wrapper.summaryTests = data.counts.tests;
       continue;
     }
     if (!atOrigin || data.name !== wrapper.enqueue.data.name) continue;
-    if (wrapper.summarized) {
+    // Both pre-summary crashes and post-summary exits/empty wrappers emit
+    // their own complete -> start -> terminal sequence at 1:1. Track open
+    // starts at this key in lockstep so popping on a wrapper terminal never
+    // steals an earlier real 1:1 test's paired `test:start`.
+    if (type === "test:complete") {
       if (
-        type === "test:complete" ||
-        (!wrapper.summaryPassed &&
-          ((type === "test:start" && !wrapper.postStart) ||
-            (type === "test:fail" && wrapper.postStart && !wrapper.postFail)))
+        !wrapper.hasChildren ||
+        wrapper.summarized ||
+        isNodeProcessExitError(data.details?.error)
       ) {
-        if (type === "test:start") wrapper.postStart = true;
-        if (type === "test:fail") wrapper.postFail = true;
+        if (!data.details?.error) wrapper.completed = true;
         synthetic.add(event);
       }
       continue;
     }
-    // A crash before the summary carries process exit evidence. An empty
-    // file produces only the wrapper's successful lifecycle. That last
-    // stream is indistinguishable from a lone, passing 1:1 declaration
-    // under isolation:none, so allow the collector to specify that mode.
-    if (type === "test:complete") wrapper.completed = true;
-    if (type === "test:start" && !wrapper.start) wrapper.start = event;
+    if (type === "test:start") {
+      wrapper.openStarts.push(event);
+      continue;
+    }
     if (type !== "test:pass" && type !== "test:fail") continue;
-    if (wrapper.terminalHandled) continue;
-    const error = data.details?.error;
     const exited =
-      wrapper.start && (error?.exitCode != null || error?.signal != null);
+      !wrapper.terminalHandled &&
+      wrapper.openStarts.length > 0 &&
+      type === "test:fail" &&
+      nodeCaseStatus(type, data) === "failed" &&
+      isNodeProcessExitError(data.details?.error);
     const empty =
+      !wrapper.terminalHandled &&
       isolation !== "none" &&
       wrapper.completed &&
-      wrapper.start &&
+      wrapper.openStarts.length > 0 &&
       !wrapper.hasChildren &&
+      (wrapper.summaryTests === undefined || wrapper.summaryTests === 0) &&
       nodeCaseStatus(type, data) === "passed";
     if (exited || empty) {
       wrapper.terminalHandled = true;
       synthetic.add(wrapper.enqueue);
-      synthetic.add(wrapper.start);
+      synthetic.add(wrapper.openStarts.pop());
       synthetic.add(event);
+      if (exited) wrapperFailedFiles.add(wrapper.file);
+      continue;
     }
+    if (!isNodeTopLevelHookFail(event, cwd)) wrapper.openStarts.shift();
   }
-  return events.filter((event) => !synthetic.has(event));
+  return {
+    caseEvents: events.filter((event) => !synthetic.has(event)),
+    wrapperFailedFiles,
+  };
 }
 
 // Registration-only evidence: every suite and case gets exactly one
@@ -391,9 +414,20 @@ function nodeTestRows(events, files, cwd) {
 // keeping the last one. A file reporting more than one of its own
 // `test:summary` events is likewise unexpected, not resolved by keeping
 // the last one.
-function nodeFileOutcomes(events, files, cwd, tests) {
+// wrapper process-exit failures detected by `nodeCaseEvents` are also seeded
+// into `nonLeafFailed`, so a file whose per-file `test:summary.success` reads
+// `true` while its child process exited non-zero/signalled is rejected as
+// `contradictory_file_outcome` even in a multi-file run where another file
+// also failed.
+function nodeFileOutcomes(
+  events,
+  files,
+  cwd,
+  tests,
+  wrapperFailedFiles = new Set(),
+) {
   const outcomes = new Map();
-  const nonLeafFailed = new Set();
+  const nonLeafFailed = new Set(wrapperFailedFiles);
   let sawAggregateSummary = false;
   let aggregateFailed = false;
   for (const event of events) {
@@ -552,11 +586,13 @@ export function mapNodeTestResults(
   files,
   { cwd = process.cwd(), processOutcomeFor, isolation } = {},
 ) {
-  const tests = nodeTestRows(
-    nodeCaseEvents(events, files, cwd, isolation),
+  const { caseEvents, wrapperFailedFiles } = nodeCaseEvents(
+    events,
     files,
     cwd,
+    isolation,
   );
+  const tests = nodeTestRows(caseEvents, files, cwd);
   check(tests.length > 0, "events", "no_node_cases");
   // Default outcome comes from the run's own `test:summary` evidence: a
   // file that never reported one (crashed before Node could emit it) is
@@ -574,7 +610,13 @@ export function mapNodeTestResults(
   // without ever looking at what the caller returned; only the *result* of
   // that downgrade-only rule, never the validation itself, is skipped once
   // intrinsic evidence already shows failure.
-  const summaries = nodeFileOutcomes(events, files, cwd, tests);
+  const summaries = nodeFileOutcomes(
+    events,
+    files,
+    cwd,
+    tests,
+    wrapperFailedFiles,
+  );
   const outcomeFor = (file, index) => {
     const intrinsic = summaries.get(file) ?? "failed";
     const provided = processOutcomeFor
