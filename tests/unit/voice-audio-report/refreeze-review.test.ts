@@ -1,0 +1,747 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
+import type { Freeze } from "../voice-release-evidence/coverage";
+import { runRefreezeReview } from "./refreeze-review";
+import { afterEach, expect, it } from "vitest";
+
+const load = createRequire(import.meta.url);
+const { buildRetestIndex, matchRetestEvidence } = load("./retest-history.mjs");
+const manifest = readFileSync(
+  new URL(
+    "../../../docs/04-uat/voice-customer-service-release-candidate.md",
+    import.meta.url,
+  ),
+  "utf8",
+);
+// Use the manifest's baseline fields (§2) as an independent expectation
+// for the candidate history (§3). Never pin the test to one generation.
+const [current, previous, original] = [
+  ...manifest
+    .split("## 2.")[1]!
+    .split("| `merge_pr`")[0]!
+    .matchAll(/merge_sha.*?\| [*]*`([a-f0-9]{40})`/g),
+].map((match) => match[1]!) as [string, string, string];
+const other = "e".repeat(40);
+const fixTaskId = "VOICE-E2E-FAULT-001";
+const profile = "d2-live";
+const retestScope = ["VA-L03", "VA-B04"];
+
+it("reproduces the original pairing without a release freeze decision", () => {
+  const failure = {
+    candidateSha: original,
+    profile,
+    attemptedAt: "2026-12-14T01:00:00.000Z",
+    remediation: { fixTaskId, retestScope },
+  };
+  const histories = new Map(
+    retestScope.map((id, i) => [
+      id,
+      [
+        {
+          candidateSha: current,
+          profile,
+          attemptedAt: "2026-12-14T02:00:00.000Z",
+          scopeSha256: "b".repeat(64),
+          runIdHash: String(i + 1).repeat(64),
+          formalStatus: "passed",
+          artifactsVerified: true,
+          retestOfFixTaskId: fixTaskId,
+        },
+      ],
+    ]),
+  );
+  const groups = buildRetestIndex(histories, () => true);
+  const paired = matchRetestEvidence(failure, groups);
+  expect(paired).toHaveLength(1);
+  expect(paired[0].candidateSha).toBe(current);
+  expect(new Set([original, previous, current, other]).size).toBe(4);
+});
+
+const {
+  artifactRef,
+  digestBytes,
+  fixtureFor,
+  fixtureSha256,
+  LIVE,
+  manifestBytes,
+  manifestSha256,
+  providerInputDeliveryProjection,
+  VERSION,
+} = load("../../e2e/voice-audio/evidence/format.mjs");
+const { encodeWavPcm16 } = load(
+  "../../e2e/voice-audio/sip-to-llm-sim/audio-synth.mjs",
+);
+const directories: string[] = [];
+afterEach(() => {
+  for (const path of directories.splice(0))
+    rmSync(path, { recursive: true, force: true });
+});
+
+function directory() {
+  const path = mkdtempSync(join(tmpdir(), "voice-refreeze-"));
+  directories.push(path);
+  return path;
+}
+
+function release(merge_sha: string, ledgerSha = merge_sha) {
+  const frozen: Freeze = {
+    merge_sha,
+    pr_candidate_sha: other,
+    manifest_ref: "urn:test:private-freeze",
+    product_sha256: "f".repeat(64),
+    config_version: "config1",
+    data_version: "data1",
+    product_ref: "product1",
+    provider_profile_version: "provider1",
+    prompt_version: "prompt1",
+  };
+  const ledger = {
+    ...initial,
+    frozen_candidate_f_sha: ledgerSha,
+    frozen_candidate_f_manifest_ref: frozen.manifest_ref,
+  };
+  const dir = directory();
+  writeFileSync(
+    join(dir, "index.json"),
+    JSON.stringify({ version: 1, ledger, frozen, receipts: [], artifacts: [] }),
+  );
+  return dir;
+}
+
+// Synthetic controller and observations based on reconcile.test.mjs. Keep
+// real v2 pins, review receipts, input-delivery bytes and independent WAVs
+// so runReport itself must produce the complete two-case retest group.
+function snapshot({
+  baseline = original,
+  candidate = current,
+  secondProfile = profile,
+  splitScope = false,
+  misroute = false,
+  task = fixTaskId,
+  missing = false,
+  extra = false,
+} = {}) {
+  const dir = directory();
+  const objects = new Map<string, Buffer>();
+  function artifact(bytes: Buffer) {
+    const ref = artifactRef(digestBytes(bytes));
+    objects.set(ref.uri, bytes);
+    return ref;
+  }
+  const trace = (key: string) => artifact(Buffer.from(key));
+  const hash = (key: string) => digestBytes(Buffer.from(key));
+
+  function livePass(
+    runKey: string,
+    caseId: string,
+    scope: ReturnType<typeof buildScope>,
+  ) {
+    const callIdHash = hash(`${runKey}-call`);
+    const channelIdHash = hash(`${runKey}-channel`);
+    const bridgeIdHash = hash(`${runKey}-bridge`);
+    const sessionIdHash = hash(`${runKey}-worker`);
+    const providerSessionIdHash = hash(`${runKey}-provider`);
+    const responseIdHash = hash(`${runKey}-response`);
+
+    function wav(durationMs: number, sampleAt: (index: number) => number) {
+      const pcm = Buffer.alloc(durationMs * 16);
+      for (let i = 0; i < durationMs * 8; i++)
+        pcm.writeInt16LE(sampleAt(i), i * 2);
+      return encodeWavPcm16(pcm);
+    }
+    const assistantSample = (index: number) =>
+      index >= 160 && index < 320 ? 0 : index % 20 < 10 ? 988 : -988;
+    const callerSample = (index: number) => {
+      if (index >= 160 && index < 320) return 0;
+      const volume = index < 400 * 8 ? 1_980 : 2_940;
+      return index % 24 < 12 ? volume : -volume;
+    };
+    const track = (direction: string) => ({
+      channelIdHash,
+      source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+      wav:
+        direction === "caller"
+          ? artifact(wav(500, callerSample))
+          : artifact(wav(400, assistantSample)),
+      durationMs: direction === "caller" ? 500 : 400,
+      silencePpm: direction === "caller" ? 40_000 : 50_000,
+      clippedSamples: 0,
+      packets: direction === "caller" ? 24 : 19,
+      payloadBytes: direction === "caller" ? 3_840 : 3_040,
+      payloadType: 0,
+      ssrcHash: hash(`${runKey}-${direction}-ssrc`),
+      firstSequence: 65_535,
+      lastSequence: direction === "caller" ? 23 : 18,
+      firstTimestamp: 4_294_967_136,
+      lastTimestamp: direction === "caller" ? 3_680 : 2_880,
+      lostPackets: 1,
+      jitterUs: 200,
+      trace: trace(`${runKey}-${direction}-packets`),
+    });
+    const providerEvent = (kind: string, atMs: number, details = {}) => ({
+      sessionIdHash: providerSessionIdHash,
+      kind,
+      atMs,
+      ...details,
+    });
+    const caller = track("caller");
+    const assistant = track("assistant");
+    const correlation = {
+      attemptIdHash: hash(`${runKey}-attempt`),
+      callIdHash,
+      channelIdHash,
+      workerSessionIdHash: sessionIdHash,
+    };
+    const observed = {
+      sip: {
+        callIdHash,
+        source: "sip_ua",
+        inviteMs: 0,
+        answeredMs: 10,
+        answerStatus: 200,
+        endedMs: 900,
+        hangupCause: 16,
+        trace: trace(`${runKey}-sip`),
+      },
+      ari: {
+        callIdHash,
+        channelIdHash,
+        bridgeIdHash,
+        externalMediaIdHash: hash(`${runKey}-external`),
+        source: "asterisk_ari",
+        channelStartedMs: 5,
+        bridgeJoinedMs: 12,
+        externalMediaStartedMs: 11,
+        channelEndedMs: 910,
+        timeline: trace(`${runKey}-ari`),
+      },
+      worker: {
+        callIdHash,
+        channelIdHash,
+        bridgeIdHash,
+        sessionIdHash,
+        source: "worker_main",
+        readyMs: 20,
+        trace: trace(`${runKey}-worker`),
+      },
+      media: {
+        callIdHash,
+        inputs: [
+          {
+            source: "synthetic_tts",
+            wav: trace(`${runKey}-input`),
+            transcoded: trace(`${runKey}-pcmu`),
+            provenance: trace(`${runKey}-provenance`),
+            encoding: "PCMU_8000_MONO_20MS",
+            transcodeProfileSha256: hash(`${runKey}-transcode`),
+          },
+        ],
+        caller,
+        assistant,
+        callerCaptureStartedMs: 20,
+        assistantCaptureStartedMs: 102,
+        assistantOutput: {
+          providerSessionIdHash,
+          responseIdHash,
+          firstCapturedMs: 102,
+          captureEndedMs: 162,
+          pcmSha256: digestBytes(
+            objects.get(assistant.wav.uri)!.subarray(44, 44 + 60 * 16),
+          ),
+          echoAssessment: "checked_non_echo",
+          trace: trace(`${runKey}-output-alignment`),
+        },
+        firstAssistantAudioMs: 92,
+        turnLatenciesMs: [61],
+      },
+      provider: {
+        workerSessionIdHash: sessionIdHash,
+        mode: "native_live",
+        provider: "openai_realtime",
+        model: "fixture-model",
+        region: "fixture-region",
+        protocol: "fixture-protocol",
+        fallback: false,
+        events: [
+          providerEvent("session_created", 21),
+          providerEvent("input_delivered", 40, {
+            inputDeliveryIdHash: hash(`${runKey}-ingress-delivery`),
+            callerInput: {
+              firstCapturedMs: 20,
+              captureEndedMs: 40,
+              workerIngressStartedMs: 40,
+              pcmSha256: digestBytes(
+                objects.get(caller.wav.uri)!.subarray(44, 44 + 20 * 16),
+              ),
+            },
+          }),
+          providerEvent("input_committed", 41, {
+            inputDeliveryIdHash: hash(`${runKey}-ingress-delivery`),
+          }),
+          providerEvent("response_started", 82, { responseIdHash }),
+          providerEvent("audio_delta", 92, { responseIdHash }),
+          providerEvent("response_completed", 175, { responseIdHash }),
+        ],
+        timeline: trace(`${runKey}-provider`),
+      },
+      privacy: {
+        piiRedacted: true,
+        recording: "off",
+        retentionPolicy: trace(`${runKey}-retention`),
+        trace: trace(`${runKey}-redaction`),
+      },
+      cleanup: {
+        openChannels: 0,
+        openBridges: 0,
+        openExternalMedia: 0,
+        openProviderSessions: 0,
+        orphanedFixtures: 0,
+        orphanedOffers: 0,
+        orphanedRecordings: 0,
+        trace: trace(`${runKey}-cleanup`),
+      },
+
+      tools: [],
+      confirmations: [],
+      db: {
+        namespaceHash: scope.runNamespaceHash,
+        workerSessionIdHash: sessionIdHash,
+        source: "formal_postgres_postgis",
+        migrationSha256: scope.migrationSha256,
+        receipts: [],
+        unexpectedWrites: 0,
+        readback: trace(runKey + "-db"),
+      },
+      usage: {
+        providerSessions: 1,
+        inputAudioMs: 60,
+        outputAudioMs: 60,
+        inputTokens: 10,
+        outputTokens: 8,
+        billedUsdMicros: 0,
+        trace: trace(runKey + "-usage"),
+      },
+    };
+    const delivery = observed.provider.events[1]!;
+    Object.assign(delivery, {
+      inputDeliveryEvidence: artifact(
+        manifestBytes(providerInputDeliveryProjection(observed, delivery)),
+      ),
+    });
+    observed.provider.events.push(providerEvent("session_closed", 901));
+    const fixture = fixtureFor(caseId);
+    const keys: string[] = [
+      ...fixture.critical_evidence_keys,
+      ...fixture.negative_cases.map(
+        (_: unknown, i: number) => "negative_" + (i + 1),
+      ),
+    ];
+    return {
+      assertions: keys.map((key) => ({
+        key,
+        result: "pass",
+        trace: trace(runKey + "-" + key),
+      })),
+      semanticReviews: [
+        {
+          raterIdHash: hash(runKey + "-rater"),
+          method: "independent_human",
+          verdict: "pass",
+          assistantWavSha256: assistant.wav.sha256,
+          assessment: trace(runKey + "-assessment"),
+        },
+      ],
+      version: VERSION,
+      status: "pass",
+      evidenceLabel: LIVE,
+      execution: {
+        startedAt: "2026-12-14T00:10:00.000Z",
+        endedAt: "2026-12-14T00:10:01.000Z",
+        collectorIdHash: hash(`${runKey}-collector`),
+        hostedExecution: trace(`${runKey}-execution`),
+        correlation,
+        observed,
+        checkpoints: [
+          {
+            stage: "SIP_SIGNALING",
+            atMs: 10,
+            result: "pass",
+            trace: trace(`${runKey}-sip-check`),
+          },
+        ],
+      },
+    };
+  }
+
+  function buildScope(candidateSha: string, profile: string) {
+    return {
+      candidateSha,
+      candidateIdHash: hash(`${candidateSha}-${profile}-candidate`),
+      apiImageDigest: `sha256:${hash(`${candidateSha}-${profile}-api`)}`,
+      workerImageDigest: `sha256:${hash(`${candidateSha}-${profile}-worker-image`)}`,
+      pbxPackageDigest: `sha256:${hash(`${candidateSha}-${profile}-pbx`)}`,
+      pbxModuleManifest: trace(`${candidateSha}-${profile}-modules`),
+      schemaVersion: "1",
+      migrationSha256: hash(`${candidateSha}-${profile}-migration`),
+      fixtureSha256,
+      dataSha256: hash(`${candidateSha}-${profile}-data`),
+      configSha256: hash(`${candidateSha}-${profile}-config`),
+      corpusSha256: hash(`${candidateSha}-${profile}-corpus`),
+      promptSha256: hash(`${candidateSha}-${profile}-prompt`),
+      toolSchemaSha256: hash(`${candidateSha}-${profile}-tools`),
+      environment: "isolated_hosted",
+      runNamespaceHash: hash(`${candidateSha}-${profile}-namespace`),
+      evidenceClass: LIVE,
+      provider: "openai_realtime",
+      model: "fixture-model",
+      region: "fixture-region",
+      protocol: "fixture-protocol",
+      profile,
+      audioProfile: {
+        codec: "PCMU",
+        sampleRateHz: 8000,
+        channels: 1,
+        packetizationMs: 20,
+      },
+      costCeilingUsdMicros: 200,
+      executionAuthorization: trace(`${candidateSha}-${profile}-authorization`),
+      budgetReservation: trace(`${candidateSha}-${profile}-reservation`),
+      pricingSha256: hash(`${candidateSha}-${profile}-pricing`),
+    };
+  }
+
+  function attempt(
+    candidateSha: string,
+    profile: string,
+    caseId: string,
+    number: number,
+  ) {
+    const runKey = "run" + number;
+    const scope = buildScope(candidateSha, profile);
+    if (splitScope && number === 3) scope.configSha256 = hash("other-config");
+    const stage = "SIP_SIGNALING";
+    const checkpoint = number === 1 ? trace(runKey + "-checkpoint") : undefined;
+    const record =
+      number === 1
+        ? {
+            version: VERSION,
+            status: "fail",
+            execution: {
+              startedAt: "2026-12-14T00:00:00.000Z",
+              endedAt: "2026-12-14T00:00:05.000Z",
+              collectorIdHash: hash("collector"),
+              hostedExecution: trace("execution"),
+              correlation: {
+                attemptIdHash: hash("attempt"),
+                callIdHash: hash("call"),
+                channelIdHash: hash("channel"),
+                workerSessionIdHash: hash("worker"),
+              },
+              observed: {},
+              checkpoints: [
+                { stage, atMs: 0, result: "fail", trace: checkpoint },
+              ],
+            },
+            failure: {
+              firstFailedStage: stage,
+              lastSuccessfulStage: null,
+              trace: checkpoint,
+            },
+          }
+        : livePass(runKey, caseId, scope);
+    const plan = {
+      version: VERSION,
+      cases: [
+        {
+          caseId,
+          audioSource: "synthetic_tts",
+          tools: [],
+          geo: false,
+          dispatch: "none",
+          handoff: "none",
+          minIndependentRaters: 1,
+        },
+      ],
+    };
+    const pins = {
+      scopeSha256: manifestSha256(scope),
+      planSha256: manifestSha256(plan),
+    };
+    const fullRecord = {
+      ...record,
+      caseId,
+      runIdHash: hash(`${runKey}-run`),
+      scopeSha256: pins.scopeSha256,
+    };
+    const caseSha256 = manifestSha256(fullRecord);
+    const run = {
+      version: VERSION,
+      runIdHash: fullRecord.runIdHash,
+      scope,
+      planSha256: pins.planSha256,
+      cases: [
+        {
+          caseId,
+          caseSha256,
+          ...(fullRecord.status === "pass"
+            ? {
+                review: {
+                  reviewerIdHash: hash(`${runKey}-reviewer`),
+                  reviewedCaseSha256: caseSha256,
+                  candidateSha: scope.candidateSha,
+                  verdict: "approved",
+                  receipt: trace(`${runKey}-review-receipt`),
+                },
+              }
+            : {}),
+        },
+      ],
+    };
+    return {
+      candidateSha,
+      profile,
+      attemptedAt: `2026-12-14T0${number}:00:00.000Z`,
+      bundle: { run, plan, cases: [fullRecord] },
+      pins,
+      runSha256: manifestSha256(run),
+      ...(number === 1
+        ? {
+            remediation: {
+              [caseId]: {
+                layer: "harness",
+                owner: misroute ? "VOICE-E2E-RTP-001" : fixTaskId,
+                fixTaskId,
+                caseSha256,
+                retestScope,
+              },
+            },
+          }
+        : { retestOf: { fixTaskId: task } }),
+    };
+  }
+  const audioAttempts = [
+    attempt(baseline, profile, "VA-L03", 1),
+    attempt(candidate, profile, "VA-L03", 2),
+    attempt(candidate, secondProfile, "VA-B04", 3),
+    ...(extra
+      ? [
+          attempt(previous, profile, "VA-L03", 4),
+          attempt(previous, profile, "VA-B04", 5),
+        ]
+      : []),
+  ];
+  const artifacts = [...objects].map(([immutable_ref, bytes], i) => {
+    const file = "object" + i;
+    if (!missing || i !== 0) writeFileSync(join(dir, file), bytes);
+    return { immutable_ref, sha256: digestBytes(bytes), file };
+  });
+  writeFileSync(
+    join(dir, "index.json"),
+    JSON.stringify({ version: 1, audioAttempts, artifacts }),
+  );
+  return dir;
+}
+
+async function check(audio: string, freeze: string | null, exit = 1) {
+  const result = await runRefreezeReview(freeze ? [audio, freeze] : [audio]);
+  expect(result.stderr).toBe("");
+  expect(result.stdout).not.toContain("private-freeze");
+  expect(result.stdout).not.toContain("voice-evidence://");
+  const { refreezeReview, ...report } = JSON.parse(result.stdout);
+  expect(
+    result.status,
+    JSON.stringify([report.rejected, report.inputIssues, refreezeReview]),
+  ).toBe(exit);
+  expect(report.denominator).toBe(86);
+  expect(report.cases).toHaveLength(86);
+  expect(report.livePasses).toBe(0);
+  expect(report.liveAuthorized).toBe(false);
+  expect(refreezeReview.full_acceptance_pass_credit).toBe(false);
+  expect(refreezeReview.pendingHumanReview).toEqual(
+    expect.arrayContaining([
+      "severity",
+      "fix_inclusion",
+      "independent_review",
+      "signoff",
+    ]),
+  );
+  expect(refreezeReview.findings).toHaveLength(1);
+  const finding = refreezeReview.findings[0];
+  expect(finding.versionStatus).toBe(exit === 0 ? "aligned" : "unknown");
+  return { review: refreezeReview, report, finding };
+}
+
+it("keeps the exact two-case retest when only the release SHA changes", async () => {
+  const audio = snapshot();
+  const good = await check(audio, release(current), 0);
+  const unregistered = await check(audio, release(other));
+  expect(good.review).toMatchObject({
+    activeMergeSha: current,
+    releaseMergeSha: current,
+    prCandidateSha: other,
+  });
+  expect(good.finding).toMatchObject({
+    fixTaskId,
+    paired: true,
+    gaps: [],
+    groups: [{ index: 0, gaps: [] }],
+  });
+  expect(unregistered.finding).toMatchObject({
+    paired: true,
+    gaps: expect.arrayContaining(["unregistered_freeze"]),
+  });
+  expect(unregistered.report).toEqual(good.report);
+  const { runReport } = await import("./run-report.mjs" as string);
+  expect(good.report).toEqual(JSON.parse((await runReport([audio])).stdout));
+  const failure = good.report.cases.find(
+    (row: { caseId: string }) => row.caseId === "VA-L03",
+  ).attempts[0];
+  expect(failure.runIdHash).toBe(good.finding.runIdHash);
+  expect(
+    failure.retestEvidence[0].cases.map(
+      (row: { caseId: string }) => row.caseId,
+    ),
+  ).toEqual(retestScope);
+});
+
+it("does not trust an old freeze even with matching ledger and retest", async () => {
+  const audio = snapshot({ candidate: previous });
+  const old = await check(audio, release(previous));
+  expect(old.finding.paired).toBe(true);
+  expect(old.finding.gaps).toContain("superseded_freeze");
+  const now = await check(audio, release(current));
+  expect(now.finding.groups[0].gaps).toContain("superseded_retest");
+  expect(now.report).toEqual(old.report);
+});
+
+it("does not substitute a reviewed PR head for the active merge or infer an earlier freeze", async () => {
+  const frozen = release(current);
+  const pr = await check(snapshot({ candidate: other }), frozen);
+  expect(pr.finding.groups[0].gaps).toContain("unregistered_retest");
+  const unknown = await check(snapshot({ baseline: other }), frozen);
+  expect(unknown.finding.gaps).toContain("unknown_failure_baseline");
+  const same = await check(snapshot({ baseline: current }), frozen);
+  expect(same.finding.paired).toBe(false);
+  expect(same.finding.gaps).toContain("no_new_freeze");
+});
+
+it("keeps multiple complete groups and only identifies the current one", async () => {
+  const { report, finding } = await check(
+    snapshot({ extra: true }),
+    release(current),
+    0,
+  );
+  const row = report.cases.find(
+    (row: { caseId: string }) => row.caseId === "VA-L03",
+  );
+  const evidence = row.attempts[0].retestEvidence;
+  expect(evidence).toHaveLength(2);
+  expect(finding.groups).toHaveLength(2);
+  for (const { index, gaps } of finding.groups) {
+    if (evidence[index].candidateSha === current) expect(gaps).toEqual([]);
+    else expect(gaps).toContain("superseded_retest");
+  }
+});
+
+it.each([
+  { splitScope: true },
+  { secondProfile: "different-live" },
+  { task: "VOICE-E2E-RTP-001" },
+])(
+  "preserves the matcher's rejection of a split scope, profile or wrong fix %j",
+  async (options) => {
+    const { finding, report } = await check(
+      snapshot(options),
+      release(current),
+    );
+    expect(report.rejected).toEqual([]);
+    expect(finding.paired).toBe(false);
+    expect(finding.gaps).toContain("missing_complete_retest");
+    expect(finding.gaps).toContain("pending_remediation_verification");
+  },
+);
+
+it("keeps paired history unknown for missing, inconsistent and unreadable freeze data", async () => {
+  const audio = snapshot();
+  const absent = await check(audio, null);
+  expect(absent.finding.paired).toBe(true);
+  expect(absent.finding.gaps).toContain("missing_or_invalid_freeze");
+  const mismatch = await check(audio, release(current, other));
+  expect(mismatch.review.releaseMergeSha).toBeNull();
+  expect(mismatch.finding.gaps).toContain("missing_or_invalid_freeze");
+  const unreadable = await check(audio, directory(), 2);
+  expect(unreadable.finding.gaps).toContain("release_input_error");
+  expect(unreadable.report).toEqual(absent.report);
+});
+
+it("preserves the original report's input issues and never credits an incomplete snapshot", async () => {
+  const { report, finding } = await check(
+    snapshot({ missing: true }),
+    release(current),
+    2,
+  );
+  expect(report.inputIssues).not.toHaveLength(0);
+  expect(finding.gaps).toContain("audio_input_error");
+  expect(finding.gaps).toContain("unverified_failure_artifacts");
+});
+
+it("retains the full denominator without attempts and propagates fatal reader errors without paths", async () => {
+  const dir = directory();
+  expect(await runRefreezeReview([])).toMatchObject({ status: 2, stdout: "" });
+  const missing = await runRefreezeReview([dir]);
+  expect(missing.status).toBe(2);
+  expect(missing.stdout).toBe("");
+  expect(missing.stderr).not.toContain(dir);
+  writeFileSync(
+    join(dir, "index.json"),
+    JSON.stringify({ version: 1, audioAttempts: [], artifacts: [] }),
+  );
+  const withFreeze = await runRefreezeReview([dir, release(current)]);
+  expect(withFreeze.status).toBe(1);
+  expect(JSON.parse(withFreeze.stdout).refreezeReview.gaps).toEqual([
+    "no_failure_or_blocker",
+  ]);
+  const empty = await runRefreezeReview([dir]);
+  expect(empty.status).toBe(1);
+  expect(JSON.parse(empty.stdout)).toMatchObject({
+    denominator: 86,
+    counts: { not_run: 77, not_applicable: 9 },
+    refreezeReview: {
+      findings: [],
+      gaps: ["missing_or_invalid_freeze", "no_failure_or_blocker"],
+    },
+  });
+});
+
+it("retains the formal diagnosis gaps when the claimed fix belongs to another owner", async () => {
+  const { finding } = await check(
+    snapshot({ misroute: true }),
+    release(current),
+  );
+  expect(finding.fixTaskId).toBeNull();
+  expect(finding.gaps).toContain("misrouted_fix_task");
+  expect(finding.gaps).toContain("missing_verified_remediation");
+});
+
+it("runs the same two readers at the CLI boundary", () => {
+  const entry = fileURLToPath(new URL("./refreeze-review.ts", import.meta.url));
+  const result = spawnSync(
+    process.execPath,
+    ["--import", "tsx", entry, snapshot(), release(current)],
+    {
+      timeout: 20000,
+      encoding: "utf8",
+      maxBuffer: 4 * 1024 * 1024,
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    denominator: 86,
+    refreezeReview: { findings: [{ versionStatus: "aligned", fixTaskId }] },
+  });
+}, 25000);

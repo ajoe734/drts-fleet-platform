@@ -71,3 +71,53 @@ base=d0b8d82ae039088f241223b5474599a3fa6049b2
 timeout 15s python3 tools/ci/git/check_commit_trailers.py --base "$base" --head HEAD
 git diff --check "$base" HEAD
 ```
+
+## 修復重測與正式重新凍結
+
+`VOICE-E2E-REPORT-001-DEV-10` 合併後，原卡 `VOICE-E2E-REPORT-001` 的獨立覆核人員可在 `triage_retest_and_signoff` 的缺陷重驗步驟使用[唯讀核對入口](./refreeze-review.ts)。由 repo 根目錄執行，第一個目錄沿用上方私有音訊快照，第二個目錄沿用[發布證據 v1 快照](../voice-release-evidence/README.md)。兩份索引由控制端獨立提供，保持唯讀。缺少發布快照時可省略第二個參數。
+
+```sh
+timeout 60s pnpm exec tsx tests/unit/voice-audio-report/refreeze-review.ts "$PRIVATE_SNAPSHOT" "$RECEIPT_DIR"
+```
+
+`runRefreezeReview([audioDir, releaseDir])` 直接執行 `runReport` 和 [runCoverage](../voice-release-evidence/run-coverage.ts)。stdout 完整保留音訊報告，只加 `refreezeReview`。依 `caseId`、`runIdHash` 找到失敗或阻礙的原始 attempt。每項 finding 分兩步讀。
+
+1. `paired` 表示原報告已有 `retestEvidence`。沿用 [reconcileRemediation](./remediation-routing.mjs) 的案例摘要、責任 owner、修復任務及重測範圍，再由 [matchRetestEvidence](./retest-history.mjs) 核對同任務、同 profile、同一新候選與固定 scope 的整組重測。原始失敗、後續退步、個別 run、費用、全部 86 案與未決核准仍在原報告。
+2. `versionStatus: "aligned"` 表示至少一組的版本證據符合。以 `groups[].index` 回查原 attempt 的 `retestEvidence[index]`，逐組讀 `gaps`。只有缺口為空的組符合。失敗版須在[正式 manifest §3](../../../docs/04-uat/voice-customer-service-release-candidate.md) 的取代鏈上，重測版須等於該鏈唯一有效且與 §2 一致的 merge SHA，並符合 [coverage.ts](../voice-release-evidence/coverage.ts) 核實的 `Freeze` 與帳本。PR head 另列，不能替代 merge。核對以本次 checkout 的正式文件為準，覆核人須確認文件版本與來源。
+
+缺證時為 `unknown`。各層 `gaps` 分列來源、逐案及逐組原因，例如 `missing_or_invalid_freeze`（含帳本不符）、`candidate_history_unavailable`（缺件、格式改變或矛盾）、`unknown_failure_baseline`、`no_new_freeze`、`superseded_freeze`、`unregistered_freeze`、`missing_complete_retest`、`superseded_retest` 或 `freeze_sha_mismatch`。舊組與新組同時存在時保留兩者，不能拼接。輸入有錯即暫停給予版本符合判定。
+
+- 退出 0 表示有待核對的失敗或阻礙，且每一項都有符合版本的完整重測組。發布報告其他未滿足的 QA 義務仍須逐項處理。
+- 退出 1 表示缺證或沒有可核對的失敗／阻礙。省略發布目錄沿用 `--initial`。空音訊快照仍列 86 案。
+- 退出 2 表示輸入錯誤。若有 stdout，查看 `inputIssues`、`rejected` 與 `refreezeReview.gaps`。音訊索引無法讀取或參數錯誤時只有固定錯誤碼，禁止沿用舊輸出。
+
+`pendingHumanReview` 保留嚴重度、修復是否納入該版本、影響範圍、獨立覆核與簽核。原卡需人工判定 P0／P1、重凍結及重驗義務，核實執行時間與凍結先後、控制端來源和實際證據。入口不推定合併內容或授權，不寫入 manifest、帳本或驗收。維持 `liveAuthorized=false`、`livePasses=0`、`full_acceptance_pass_credit=false`。
+
+### DEV-10 交付核對
+
+本次 fetch 的 `origin/dev` 為 `cc65d9ce6be134159b83718cfbc42700289e25aa`，音訊報告與 #4176（`40f4d4fcc92708df896be0dd06c7ad7f755a3a85`）相同。指定工作樹起始乾淨，無未提交的 reconcile 草稿。比對原專用分支留存的草稿 `24d381983`（與 `dd5b3ac8f` 同 blob）、#4024 與 #4176，舊版 `withRetestVerification(history, requiresD2Report)` 已由現行分組索引、歸屬和成品核驗取代。本卡只讀現行結果，未覆蓋核對器或發布工具。
+
+首次交審。下表以 [refreeze-review.test.ts](./refreeze-review.test.ts) 和程式版 `e7add83366fd1db7fae18d5173a4aad1fd2073e3` 為準。機器證據在本卡工作樹 `.local/VOICE-E2E-REPORT-001-DEV-10/`，同版重跑結果見候選短 SHA 子目錄的 `results.log`，完整 SHA 由 handoff 記錄。
+
+| 觸發與驗收           | 正式依據與實際結果                                                                                                                                                             | 證據及限制                                                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 只換凍結 SHA         | 基準 `buildRetestIndex`、`matchRetestEvidence` 對固定集合都配對一組。新入口取同一份兩案實體快照，只替換發布 merge 及帳本對應 SHA，有效版退出 0，未登錄版退出 1，原報告逐欄一致 | `draft.log`、`repro.mjs`、`baseline.log`、`repro-test.log`，重現版 `6bd968b20`。合成收據、觀測、WAV、評審及帳本，正式驗證函式未替換 |
+| 修復與版本           | `readFreeze`、`review` 保留已取代組，拒絕 PR head 借用、舊版、自身、未知起點、錯任務、錯歸屬及跨 profile／scope。多組只有當前組符合                                            | `entry2.log` 13 過，含 CLI。建構初版多列未引用的 checkpoint，讀取器拒絕，修正合成輸入後通過                                         |
+| 分母、缺件、人工判定 | 省略凍結、帳本不合、私有檔缺失及空索引各自保留報告與原因。與 `runReport` 深比較，未授予實測或正式驗收                                                                          | 同上。未執行 hosted、通話、真人評審或 86 案獨立驗收                                                                                 |
+| 限時回歸與交審       | Node 22.23.2 音訊 246 過，Vitest 發布與新入口 467 過（含上述 13 項），工作流守門 4 過。各套 0 敗、0 略過。型別、lint、格式、trailers、差異檢查均退出 0                         | `e7add8336/results.log` 及同目錄分項紀錄。Pi 同 SHA 獨審、完整 CI 與合併由候選流程追蹤                                              |
+
+```sh
+D=tests/unit/voice-audio-report
+E=.local/VOICE-E2E-REPORT-001-DEV-10
+timeout 15s node "$E/repro.mjs"
+timeout 60s node_modules/.bin/vitest run "$D/refreeze-review.test.ts" --maxWorkers=1
+timeout 90s node --test "$D"/*.test.mjs tests/e2e/voice-audio/evidence/evidence.test.mjs tests/e2e/voice-audio/ci/upload-summary.test.mjs tests/d2/voice-customer-service/budget-and-privacy.test.mjs
+timeout 180s node_modules/.bin/vitest run "$D/refreeze-review.test.ts" tests/unit/voice-release-evidence --maxWorkers=1
+timeout 60s python3 -B -m unittest tools/ci/test_voice_audio_pr_checks.py
+timeout 90s node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --resolveJsonModule --esModuleInterop --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --isolatedModules --types node "$D"/refreeze-review*.ts
+timeout 60s node_modules/.bin/eslint --max-warnings=0 "$D"/refreeze-review*.ts
+timeout 30s node_modules/.bin/prettier --check "$D"/refreeze-review*.ts "$D/README.md"
+base=cc65d9ce6be134159b83718cfbc42700289e25aa
+timeout 15s python3 -B tools/ci/git/check_commit_trailers.py --base "$base" --head HEAD
+git diff --check "$base" HEAD
+```
