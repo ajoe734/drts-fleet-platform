@@ -3032,3 +3032,100 @@ test("C03 correction and final decision strictly follow readback; all same-call 
   ])
     assert.equal(verifyProposalLifecycle({ ...opts, events }).passed, false);
 });
+
+test("F6/F9 stopped receipt repeat cannot move an earlier rejection across correction", async () => {
+  for (const repeat of ["same", "copy", "none", "before_v2"]) {
+    const callIdHash = `receipt-${repeat}`;
+    const v1 = { proposalIdHash: "p", proposalVersion: 1, playbackIdHash: "pb1", playbackGeneration: 1 };
+    const v2 = { ...v1, proposalVersion: 2, playbackIdHash: "pb2", playbackGeneration: 2 };
+    const receipt = { type: "receipt_committed", atMs: 20, callIdHash, proposalIdHash: "p", proposalVersion: 1, operationIdHash: "op", receiptIdHash: "rc" };
+    const correction = { type: "confirmation_decided", atMs: 20, callIdHash, ...v1, decision: "correct" };
+    const d = createOfflineDriver("VA-C03", callIdHash, { verification: { tools: false, proposal: { proposalIdHash: "p", expectCorrection: true, requireStaleRejectionObserved: true } } });
+    d.ready();
+    d.event("proposal_presented", 10, { ...v1, eventRef: "evt_c03_rb1", expiresMs: 100 });
+    d.audio(12, "utt_c03_01", v1);
+    d.to(20);
+    d.observer.event(receipt);
+    d.observer.event(correction);
+    if (repeat === "before_v2") d.observer.event(receipt);
+    d.event("proposal_presented", 30, { ...v2, eventRef: "evt_c03_rb2", expiresMs: 100 });
+    d.audio(35, "wrong", v2);
+    if (repeat === "same") d.observer.event(receipt);
+    if (repeat === "copy") d.observer.event({ ...receipt });
+    const r = await d.runPromise;
+    assert.equal(r.execution.reason, "unavailable_branch");
+    assert.equal(r.verification.proposal.staleAttemptsBlocked.length, repeat === "before_v2" ? 1 : 0, repeat);
+  }
+});
+
+test("F6 repeated correction identifies the rejected delivery, not the object", async () => {
+  const callIdHash = "correct-repeat-late";
+  const v1 = { proposalIdHash: "p", proposalVersion: 1, playbackIdHash: "pb1", playbackGeneration: 1 };
+  const v2 = { ...v1, proposalVersion: 2, playbackIdHash: "pb2", playbackGeneration: 2 };
+  const correction = { type: "confirmation_decided", atMs: 20, callIdHash, ...v1, decision: "correct" };
+  const d = createOfflineDriver("VA-C03", callIdHash, { verification: { tools: false, proposal: { proposalIdHash: "p", expectCorrection: true } } });
+  d.ready();
+  d.event("proposal_presented", 10, { ...v1, eventRef: "evt_c03_rb1", expiresMs: 100 });
+  d.audio(12, "utt_c03_01", v1);
+  d.to(21);
+  d.observer.event(correction);
+  d.event("proposal_presented", 30, { ...v2, eventRef: "evt_c03_rb2", expiresMs: 100 });
+  d.to(31);
+  d.observer.event(correction);
+  d.audio(35, "utt_c03_02", v2);
+  const r = await d.runPromise;
+  assert.equal(r.execution.reason, "steps_complete");
+  assert.equal(r.verification.proposal.corrections.length, 1);
+  assert.equal(r.verification.proposal.passed, true);
+});
+
+test("direct verifiers preserve executor tap injection even with omitted or filtered events", async () => {
+  const confirm = { callIdHash: "c04-confirm-direct", events: buildB01ConfirmEvents("c04-confirm-direct"), requireBookingTools: true, requireDispatchReadback: true, sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 } };
+  const reject = { callIdHash: "c04-reject-direct", events: buildB01RejectEvents("c04-reject-direct"), requireBookingTools: true, requireDispatchReadback: true, sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 } };
+  assert.equal(verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject }).passed, true);
+  const d = createOfflineDriver("VA-B01", reject.callIdHash, { verification: { confirmation: { ...reject, mode: "reject" } } });
+  for (const event of reject.events) d.event(event.type, event.atMs, event.type === "confirmation_decided" ? { ...event, injectedConsent: true } : event);
+  const r = await d.runPromise;
+  for (const events of [undefined, [], r.recordedEvents.filter(e => !e.injectedConsent)]) {
+    const result = verifyC04StopPoints({ confirmCall: confirm, rejectCall: { ...reject, executionResult: r.execution, events } });
+    assert.equal(result.passed, false);
+    assert.ok(result.rejectResult.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_SUCCESS_INJECTION));
+  }
+  const h = createOfflineDriver("VA-H08", "ack-direct", { verification: { tools: false } });
+  h.ready();
+  h.audio(6, "utt_h08_01");
+  h.event("handoff_requested", 10, { ...baseLease, deadlineMs: 200 });
+  h.event("handoff_connected", 40, { ...baseLease, agentChannelIdHash: "isolated-agent-chan-1" });
+  h.event("handoff_media_ack", 80, { ...baseLease, agentChannelIdHash: "isolated-agent-chan-1", eventRef: "evt_h08_takeover", syntheticSuccess: true });
+  const hr = await h.runPromise;
+  for (const events of [undefined, [], hr.recordedEvents.filter(e => !e.syntheticSuccess)]) {
+    const result = verifyHandoffLifecycle({ callIdHash: "ack-direct", attemptIdHash: "attempt-1", expectedOutcome: HANDOFF_OUTCOMES.CONNECTED, executionResult: hr.execution, events });
+    assert.equal(result.passed, false);
+    assert.ok(result.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_SUCCESS_INJECTION));
+  }
+});
+
+test("C04 and C03 require complete playback generation and decision binding", () => {
+  const confirm = { callIdHash: "c04-binding-confirm", events: buildB01ConfirmEvents("c04-binding-confirm") };
+  const reject = { callIdHash: "c04-binding-reject", events: buildB01RejectEvents("c04-binding-reject") };
+  for (const target of ["confirm", "reject"]) {
+    const changed = (target === "confirm" ? confirm : reject).events.map(e => ({ ...e }));
+    for (const e of changed) {
+      if (["proposal_presented", "confirmation_decided"].includes(e.type)) delete e.playbackGeneration;
+      if (e.type === "confirmation_decided") delete e.playbackIdHash;
+    }
+    const result = verifyC04StopPoints({ confirmCall: target === "confirm" ? { ...confirm, events: changed } : confirm, rejectCall: target === "reject" ? { ...reject, events: changed } : reject });
+    assert.equal(result.passed, false, target);
+  }
+  const callIdHash = "c03-binding";
+  const v1 = { proposalIdHash: "p", proposalVersion: 1, playbackIdHash: "pb1", playbackGeneration: 1 };
+  const v2 = { ...v1, proposalVersion: 2, playbackIdHash: "pb2", playbackGeneration: 2 };
+  const events = [...readyEvents(callIdHash), { type: "proposal_presented", callIdHash, atMs: 10, ...v1, expiresMs: 100 }, { type: "confirmation_decided", callIdHash, atMs: 20, ...v1, decision: "correct" }, { type: "proposal_presented", callIdHash, atMs: 30, ...v2, expiresMs: 100 }, { type: "confirmation_decided", callIdHash, atMs: 40, ...v2, decision: "confirm" }, { type: "receipt_committed", callIdHash, atMs: 41, proposalIdHash: "p", proposalVersion: 2, operationIdHash: "op", receiptIdHash: "rc" }];
+  const opts = { callIdHash, proposalIdHash: "p", expectCorrection: true, expectedFinalDecision: "confirm" };
+  assert.equal(verifyProposalLifecycle({ ...opts, events }).passed, true);
+  for (const missing of ["playbackGeneration", "playbackIdHash"]) {
+    const changed = events.map(e => ({ ...e }));
+    for (const e of changed) if (e.type === "confirmation_decided" || (missing === "playbackGeneration" && e.type === "proposal_presented")) delete e[missing];
+    assert.equal(verifyProposalLifecycle({ ...opts, events: changed }).passed, false, missing);
+  }
+});

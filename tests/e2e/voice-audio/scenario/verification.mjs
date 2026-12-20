@@ -232,6 +232,10 @@ export function detectForbiddenInjections({
 // remain separate for injection diagnostics; never treat them as accepted.
 const executorObservations = new WeakMap();
 
+function executionInjectionEvidence(events, executionResult) {
+  return [...(events ?? []), ...(executionResult?.recordedEvidence ?? [])];
+}
+
 function resolveTimeline({ events, executionResult, callIdHash }) {
   // Omitting the scoring array cannot erase the wrapper's diagnostic tap.
   // The tap still requires the synchronous witness to attest acceptance.
@@ -262,25 +266,14 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
         insufficientEvidence: true,
       };
     }
-    const rejectedCopies = new Set();
-    if (witnessed) {
-      // Rejections carry original input references; match deliveries, not a
-      // Set of references. If the first delivery was already behind the
-      // observed clock it was rejected, not a later callback after stop.
-      for (const { event } of executionResult.rejections ?? []) {
-        const candidates = witnessed.events.filter(
-          ({ original, copy }) =>
-            original === event && !rejectedCopies.has(copy),
-        );
-        const occurrence =
-          candidates[0]?.receivedAtMs > event.atMs
-            ? candidates[0]
-            : candidates.at(-1);
-        if (occurrence) rejectedCopies.add(occurrence.copy);
-      }
-    }
+    // Each callback gives the executor its own copy. Reducer rejections hold
+    // that exact delivery; neither original references nor clocks can identify
+    // repeated callbacks (including those after finish).
+    const rejectedInputs = new Set(
+      witnessed ? (executionResult.rejections ?? []).map(({ event }) => event) : [],
+    );
     const replayEntries = witnessed
-      ? witnessed.events.filter(({ copy }) => !rejectedCopies.has(copy))
+      ? witnessed.events.filter(({ input }) => !rejectedInputs.has(input))
       : events.map((copy, rawIndex) => ({ copy, rawIndex }));
     const eligible = replayEntries.filter(
       ({ copy }) =>
@@ -304,7 +297,17 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     // deliveries inside its active wait; executor state/rejections remain
     // authoritative even when the final clock equals a recorded timestamp.
     // Independent offline recordings (without a wrapper) replay as provided.
-    if (witnessed || executionAdvanced) replayed.state = executionResult.state;
+    // Excluded synthetic decisions/ACKs cannot contribute the final snapshot.
+    const hasInjectedTap = !detectForbiddenInjections({
+      events: executionInjectionEvidence(events, executionResult),
+    }).ok;
+    if ((witnessed || executionAdvanced) && !hasInjectedTap)
+      replayed.state = executionResult.state;
+    else if (hasInjectedTap && executionAdvanced)
+      replayed.state = runTimeline(
+        [{ type: "tick", atMs: executionAtMs }],
+        replayed.state,
+      ).state;
     const acceptedOccurrences = replayed.outcomes
       .map((outcome, index) => ({ outcome, index }))
       .filter(({ outcome }) => {
@@ -353,7 +356,7 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
       })),
       rejectionOccurrences: witnessed
         ? witnessed.events
-            .filter(({ copy }) => rejectedCopies.has(copy))
+            .filter(({ input }) => rejectedInputs.has(input))
             .map(({ copy, rawIndex }) => ({
               event: copy,
               sourceIndex: rawIndex,
@@ -473,7 +476,7 @@ export function compareExpectedTools({
   allowRejectedEvents = false,
 } = {}) {
   const injection = detectForbiddenInjections({
-    events: events ?? [],
+    events: executionInjectionEvidence(events, executionResult),
     commands: executionResult?.commands ?? [],
   });
   const row = fixtureRow ?? (caseId ? fixtureFor(caseId) : null);
@@ -675,7 +678,7 @@ export function verifyConfirmationStopPoint({
   }
 
   const injection = detectForbiddenInjections({
-    events: events ?? [],
+    events: executionInjectionEvidence(events, executionResult),
     commands: executionResult?.commands ?? [],
     sideEffects,
   });
@@ -690,6 +693,16 @@ export function verifyConfirmationStopPoint({
   const decisionEvent = timeline.acceptedEvents?.find(
     (event) => event.type === "confirmation_decided" && event.decision === mode,
   );
+  const presentedEvent = timeline.acceptedEvents?.findLast(
+    (event) => event.type === "proposal_presented" &&
+      event.proposalIdHash === activeProposal?.proposalIdHash &&
+      event.proposalVersion === activeProposal?.lastVersion,
+  );
+  const validPlayback = (event) =>
+    typeof event?.playbackIdHash === "string" &&
+    event.playbackIdHash.length > 0 &&
+    Number.isSafeInteger(event.playbackGeneration) &&
+    event.playbackGeneration > 0;
 
   const stoppedBeforeConfirmation =
     mode === CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL
@@ -712,6 +725,14 @@ export function verifyConfirmationStopPoint({
   }
 
   if (mode !== CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL) {
+    if (
+      !validPlayback(presentedEvent) ||
+      !validPlayback(decisionEvent) ||
+      decisionEvent.playbackIdHash !== presentedEvent.playbackIdHash ||
+      decisionEvent.playbackGeneration !== presentedEvent.playbackGeneration
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    }
     if (
       decisionEvent &&
       activeProposal &&
@@ -950,7 +971,7 @@ export function verifyProposalLifecycle({
   requireStaleRejectionObserved = false,
 } = {}) {
   const injection = detectForbiddenInjections({
-    events: events ?? [],
+    events: executionInjectionEvidence(events, executionResult),
     commands: executionResult?.commands ?? [],
   });
   const timeline = resolveTimeline({ events, executionResult, callIdHash });
@@ -1093,6 +1114,13 @@ export function verifyProposalLifecycle({
     seenPlaybackIds.add(version.playbackIdHash);
   }
 
+  const completePlayback = presentedVersions.every(
+    (version) =>
+      typeof version.playbackIdHash === "string" &&
+      version.playbackIdHash.length > 0 &&
+      Number.isSafeInteger(version.playbackGeneration) &&
+      version.playbackGeneration > 0,
+  );
   const decisionsFollowReadback = (timeline.acceptedEvents ?? [])
     .filter(
       (event) =>
@@ -1103,7 +1131,11 @@ export function verifyProposalLifecycle({
         (version) =>
           version.proposalVersion === decision.proposalVersion &&
           version.proposalIdHash === decision.proposalIdHash &&
-          decision.atMs > version.atMs,
+          decision.atMs > version.atMs &&
+          typeof decision.playbackIdHash === "string" &&
+          decision.playbackIdHash === version.playbackIdHash &&
+          Number.isSafeInteger(decision.playbackGeneration) &&
+          decision.playbackGeneration === version.playbackGeneration,
       ),
     );
   const hasCorrection = corrections.length > 0;
@@ -1111,6 +1143,7 @@ export function verifyProposalLifecycle({
   const lastCorrection = corrections.at(-1);
   const completeCorrection =
     presentedVersions.length >= 2 &&
+    completePlayback &&
     lastCorrection !== undefined &&
     lastPresented.atMs > lastCorrection.atMs &&
     presentedVersions.every((version, index) => {
@@ -1118,13 +1151,12 @@ export function verifyProposalLifecycle({
       const previous = presentedVersions[index - 1];
       return (
         version.proposalVersion > previous.proposalVersion &&
-        (previous.playbackGeneration === null ||
-          version.playbackGeneration === null ||
-          version.playbackGeneration > previous.playbackGeneration)
+        version.playbackGeneration > previous.playbackGeneration
       );
     });
   const oldProposalInvalidated =
     !reusedPlaybackId &&
+    completePlayback &&
     staleReceipts.length === 0 &&
     (!expectCorrection ||
       (completeCorrection &&
@@ -1243,7 +1275,7 @@ export function verifyHandoffLifecycle({
     throw new TypeError(`Unknown expectedOutcome: "${expectedOutcome}"`);
   }
   const injection = detectForbiddenInjections({
-    events: events ?? [],
+    events: executionInjectionEvidence(events, executionResult),
     commands: executionResult?.commands ?? [],
   });
   const timeline = resolveTimeline({ events, executionResult, callIdHash });
@@ -1421,7 +1453,7 @@ export function verifyScenarioRun({
   requireCleanTeardown = false,
 } = {}) {
   const injection = detectForbiddenInjections({
-    events: [...(events ?? []), ...(executionResult?.recordedEvidence ?? [])],
+    events: executionInjectionEvidence(events, executionResult),
     commands: executionResult?.commands ?? [],
     sideEffects: confirmation?.sideEffects ?? null,
   });
@@ -1544,6 +1576,7 @@ export async function executeAndVerifyCase(
             ...callbacks,
             event(observation) {
               const copy = structuredClone(observation);
+              const input = structuredClone(observation);
               recordedEvents.push(copy);
               // Mirror only the executor's public guard boundary. Its reducer
               // and final state remain authoritative for acceptance/rejection.
@@ -1555,12 +1588,11 @@ export async function executeAndVerifyCase(
               ) {
                 deliveredEvents.push({
                   copy,
-                  original: observation,
+                  input,
                   rawIndex: recordedEvents.length - 1,
-                  receivedAtMs: rawClock.now(),
                 });
               }
-              callbacks.event(observation);
+              callbacks.event(input);
               // A foreign BYE or rejected withdrawal does not terminate this
               // call. The guard may finish synchronously; its disarm then
               // closes the witness window. Reducer rejections are removed
