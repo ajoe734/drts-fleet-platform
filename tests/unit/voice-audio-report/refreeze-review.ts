@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { runCoverage } from "../voice-release-evidence/run-coverage";
+import {
+  runCoverage,
+  type ReleaseReport,
+} from "../voice-release-evidence/run-coverage";
+import { compareD2Scopes, type AudioCase } from "./scope-consistency";
 
 type Result = { status: number; stdout: string; stderr: string };
 type Attempt = {
@@ -17,7 +21,7 @@ type Attempt = {
   gaps: string[];
 };
 type AudioReport = {
-  cases: { caseId: string; attempts: Attempt[] }[];
+  cases: (AudioCase & { attempts: Attempt[] })[];
 };
 
 // Only the Supervisor's candidate history establishes succession. Ignore
@@ -91,10 +95,7 @@ function candidateHistory() {
 function readFreeze(directory?: string) {
   const result = runCoverage([directory ?? "--initial"]);
   const release = result.stdout
-    ? (JSON.parse(result.stdout) as {
-        merge_sha: string | null;
-        pr_candidate_sha: string | null;
-      })
+    ? (JSON.parse(result.stdout) as ReleaseReport)
     : null;
   const merge = release?.merge_sha ?? null;
   let history;
@@ -114,6 +115,7 @@ function readFreeze(directory?: string) {
         : "unregistered_freeze",
     );
   return {
+    release,
     history,
     merge,
     pr: release?.pr_candidate_sha ?? null,
@@ -123,7 +125,8 @@ function readFreeze(directory?: string) {
 }
 
 function review(report: AudioReport, audioError: boolean, directory?: string) {
-  const { history, merge, pr, gaps, inputError } = readFreeze(directory);
+  const { release, history, merge, pr, gaps, inputError } =
+    readFreeze(directory);
   if (audioError) gaps.push("audio_input_error");
   const findings = report.cases.flatMap(({ caseId, attempts }) =>
     attempts.flatMap((entry) => {
@@ -176,6 +179,12 @@ function review(report: AudioReport, audioError: boolean, directory?: string) {
     prCandidateSha: pr,
     gaps,
     findings,
+    scopeConsistency: compareD2Scopes(
+      report.cases,
+      release,
+      audioError,
+      inputError,
+    ),
     pendingHumanReview: [
       "severity",
       "fix_inclusion",
