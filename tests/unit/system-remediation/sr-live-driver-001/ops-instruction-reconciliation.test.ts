@@ -2761,6 +2761,8 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
             layers,
           );
         const successLayer = {
+          container: "resource" as const,
+          fromEnvelopeData: true,
           obj: { actionReceipt: receipt, status_code: 200 },
           meta: { requestId: receipt.requestId, timestamp: receipt.createdAt },
         };

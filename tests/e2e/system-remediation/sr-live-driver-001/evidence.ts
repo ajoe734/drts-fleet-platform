@@ -5088,6 +5088,7 @@ function collectOpsLayers(
     envelopeError?: boolean;
     envelopeErrorRequestId?: string | null;
     envelopeErrorRetryable?: boolean;
+    fromEnvelopeData?: boolean;
     observedAtUs: bigint | null;
   }> = [{ value: root, parent: null, container: "other", observedAtUs: null }];
   while (pending.length) {
@@ -5099,7 +5100,9 @@ function collectOpsLayers(
       // conflicting metadata) and the enclosing observation just as for objects.
       for (const { root } of extractStructuredObservationsFromText(value)
         .observations) {
-        if (root) pending.push({ ...current, value: root });
+        if (root) {
+          pending.push({ ...current, value: root, fromEnvelopeData: false });
+        }
       }
       continue;
     }
@@ -5126,14 +5129,7 @@ function collectOpsLayers(
     const envelopeError = inheritedEnvelopeError || ownEnvelopeError;
     let envelopeErrorRequestId: string | null = null;
     if (envelopeError) {
-      if (inheritedEnvelopeError && ownEnvelopeError) {
-        envelopeErrorRequestId =
-          current.envelopeErrorRequestId != null &&
-          ownRequestId !== null &&
-          current.envelopeErrorRequestId === ownRequestId
-            ? ownRequestId
-            : null;
-      } else if (inheritedEnvelopeError) {
+      if (inheritedEnvelopeError) {
         envelopeErrorRequestId = current.envelopeErrorRequestId ?? null;
       } else {
         envelopeErrorRequestId = ownRequestId;
@@ -5189,7 +5185,10 @@ function collectOpsLayers(
       "can_receive_orders" in obj ||
       "opsInstructions" in obj ||
       "ops_instructions" in obj ||
-      (envelopeError && ("requestId" in obj || "request_id" in obj)) ||
+      (envelopeError &&
+        ("requestId" in obj ||
+          "request_id" in obj ||
+          (!envelopeErrorRetryable && envelopeErrorRequestId != null))) ||
       (meta &&
         ("requestId" in meta ||
           "request_id" in meta ||
@@ -5203,7 +5202,10 @@ function collectOpsLayers(
         enclosingCaptureConflict,
         ...(envelopeError && { envelopeError }),
         ...(envelopeError &&
+          envelopeErrorRequestId != null && { envelopeErrorRequestId }),
+        ...(envelopeError &&
           envelopeErrorRetryable && { envelopeErrorRetryable }),
+        ...(current.fromEnvelopeData && { fromEnvelopeData: true }),
         ...(current.opsDetail && { opsDetail: current.opsDetail }),
         ...(current.presenceSummary && {
           presenceSummary: current.presenceSummary,
@@ -5266,6 +5268,7 @@ function collectOpsLayers(
             key === "server_readback" ? null : envelopeErrorRequestId,
           envelopeErrorRetryable:
             key === "server_readback" ? false : envelopeErrorRetryable,
+          fromEnvelopeData: key === "data" && ownMeta !== null,
           observedAtUs,
         });
       }

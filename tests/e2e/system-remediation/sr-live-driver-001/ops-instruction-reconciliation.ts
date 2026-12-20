@@ -282,7 +282,9 @@ export interface OpsResponseLayer {
   taskSummary?: Json;
   enclosingCaptureConflict?: boolean;
   envelopeError?: boolean;
+  envelopeErrorRequestId?: string | null;
   envelopeErrorRetryable?: boolean;
+  fromEnvelopeData?: boolean;
   obj: Json;
   meta: Json | null;
   container?:
@@ -349,15 +351,119 @@ export function hasExplicitApiError(obj: Record<string, unknown>): boolean {
   );
 }
 
+const HTTP_BODY_KEYS = [
+  "body",
+  "rawBody",
+  "raw_body",
+  "responseBody",
+  "response_body",
+] as const;
+
+function extractJsonRecordsFromString(raw: string): Json[] {
+  const trimmed = raw.trim();
+  if (!trimmed || (!trimmed.includes("{") && !trimmed.includes("["))) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) return [parsed];
+    if (Array.isArray(parsed)) return parsed.filter(isRecord);
+    return [];
+  } catch {
+    // Fall through to balanced JSON object scanning for prefixed/mixed bodies.
+  }
+  const records: Json[] = [];
+  let inString = false;
+  let escape = false;
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}" && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed.slice(start, i + 1));
+          if (isRecord(parsed)) records.push(parsed);
+        } catch {
+          // Ignore non-JSON brace fragments.
+        }
+        start = -1;
+      }
+    }
+  }
+  return records;
+}
+
+function extractHttpBodyRecords(
+  obj: Record<string, unknown>,
+  maxDepth = 4,
+): Json[] {
+  const records: Json[] = [];
+  const visited = new Set<object>([obj]);
+  const queue: Array<{ rec: Record<string, unknown>; depth: number }> = [
+    { rec: obj, depth: 0 },
+  ];
+  while (queue.length > 0) {
+    const { rec, depth } = queue.shift()!;
+    if (depth >= maxDepth) continue;
+    for (const key of HTTP_BODY_KEYS) {
+      if (!(key in rec)) continue;
+      const value = rec[key];
+      const candidates = isRecord(value)
+        ? [value]
+        : typeof value === "string"
+          ? extractJsonRecordsFromString(value)
+          : [];
+      for (const candidate of candidates) {
+        if (visited.has(candidate)) continue;
+        visited.add(candidate);
+        records.push(candidate);
+        queue.push({ rec: candidate, depth: depth + 1 });
+      }
+    }
+  }
+  return records;
+}
+
+function collectEnvelopeErrorTargets(
+  obj: Record<string, unknown>,
+  meta?: Record<string, unknown> | null,
+): Record<string, unknown>[] {
+  const targets: Record<string, unknown>[] = [obj];
+  if (meta != null) targets.push(meta);
+  for (const bodyRec of extractHttpBodyRecords(obj)) {
+    targets.push(bodyRec);
+    if (isRecord(bodyRec.meta)) {
+      targets.push(bodyRec.meta);
+    }
+  }
+  return targets;
+}
+
 export function hasApiEnvelopeError(
   obj: Record<string, unknown>,
   meta?: Record<string, unknown> | null,
 ): boolean {
-  return (
-    hasExplicitApiError(obj) ||
-    hasErrorHttpStatusCode(obj) ||
-    (meta != null &&
-      (hasExplicitApiError(meta) || hasErrorHttpStatusCode(meta)))
+  return collectEnvelopeErrorTargets(obj, meta).some(
+    (target) => hasExplicitApiError(target) || hasErrorHttpStatusCode(target),
   );
 }
 
@@ -400,8 +506,9 @@ export function isRetryableApiEnvelopeError(
   meta?: Record<string, unknown> | null,
 ): boolean {
   if (!hasApiEnvelopeError(obj, meta)) return false;
+  const targets = collectEnvelopeErrorTargets(obj, meta);
   const statuses: number[] = [];
-  for (const target of meta != null ? [obj, meta] : [obj]) {
+  for (const target of targets) {
     for (const statusKey of ERROR_HTTP_STATUS_KEYS) {
       if (!(statusKey in target) || target[statusKey] === undefined) {
         continue;
@@ -424,7 +531,7 @@ export function isRetryableApiEnvelopeError(
     return false;
   }
   let sawRetryableError = false;
-  for (const target of meta != null ? [obj, meta] : [obj]) {
+  for (const target of targets) {
     if (!hasExplicitApiError(target)) continue;
     const err = target.error;
     if (!isRecord(err) || err.retryable !== true) {
@@ -1819,11 +1926,37 @@ function checkPriorRetryableCompletionAttempt(
   ) {
     return "OPS_RECEIPT_MISMATCH";
   }
+  for (const bodyRec of extractHttpBodyRecords(obj)) {
+    if (
+      aliases(bodyRec, "actionReceipt").length > 0 ||
+      aliases(bodyRec, "actionId").length > 0 ||
+      aliases(bodyRec, "auditId").length > 0 ||
+      "banner" in bodyRec ||
+      ("data" in bodyRec &&
+        bodyRec.data !== null &&
+        bodyRec.data !== undefined) ||
+      "state" in bodyRec ||
+      aliases(bodyRec, "status").length > 0 ||
+      aliases(bodyRec, "localStatus").length > 0 ||
+      aliases(bodyRec, "completedAt").length > 0 ||
+      aliases(bodyRec, "completedAtUtc").length > 0 ||
+      (isRecord(bodyRec.meta) &&
+        (aliases(bodyRec.meta, "actionReceipt").length > 0 ||
+          "state" in bodyRec.meta ||
+          aliases(bodyRec.meta, "status").length > 0 ||
+          aliases(bodyRec.meta, "localStatus").length > 0))
+    ) {
+      return "OPS_RECEIPT_MISMATCH";
+    }
+  }
   const metaRequests = meta ? aliases(meta, "requestId") : [];
   const objRequests = aliases(obj, "requestId");
   const allRequests = [...metaRequests, ...objRequests];
+  const scopedEnvelopeRequest =
+    allRequests.length === 0 &&
+    layer.envelopeErrorRequestId === detail.screen.requestId;
   if (
-    allRequests.length === 0 ||
+    (!scopedEnvelopeRequest && allRequests.length === 0) ||
     allRequests.some((req) => req !== detail.screen.requestId)
   ) {
     return "OPS_RECEIPT_MISMATCH";
@@ -1931,22 +2064,17 @@ function checkRetainedResponse(
   const expectedState =
     instruction.kind === "proof_required" ? "completed" : "offline";
   const metaRequests = meta ? aliases(meta, "requestId") : [];
-  if (
-    metaRequests.includes(detail.screen.requestId) &&
-    metaRequests.some((request) => request !== detail.screen.requestId)
-  ) {
-    return "OPS_RECEIPT_MISMATCH";
-  }
   const objRequests = aliases(obj, "requestId");
+  const allLayerRequests = [...metaRequests, ...objRequests];
   if (
-    objRequests.includes(detail.screen.requestId) &&
-    objRequests.some((request) => request !== detail.screen.requestId)
+    allLayerRequests.includes(detail.screen.requestId) &&
+    allLayerRequests.some((request) => request !== detail.screen.requestId)
   ) {
     return "OPS_RECEIPT_MISMATCH";
   }
   let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
-  let matchedReceiptCopy = false;
-  const copies = aliases(obj, "actionReceipt");
+  let matchedObjReceiptCopy = false;
+  const objCopies = aliases(obj, "actionReceipt");
   const hasAction = aliases(obj, "actionId").length > 0;
   const hasAudit = aliases(obj, "auditId").length > 0;
   const isOpsDetailGroup =
@@ -1966,14 +2094,23 @@ function checkRetainedResponse(
     const issue = checkRetainedScreen(layer, context, sameCapture);
     if (issue) return issue;
   }
-  if (standaloneReceipt) copies.push(obj);
+  const copyEntries: Array<{ raw: unknown; fromObjField: boolean }> =
+    objCopies.map((raw) => ({ raw, fromObjField: true }));
+  if (standaloneReceipt) {
+    copyEntries.push({ raw: obj, fromObjField: false });
+  }
   // A nested ComplianceGateRecord also has a state and inherits the API
   // request metadata. Only compare state on the receipt and its resource.
   const carriesState =
-    copies.length > 0 || layer.container !== "other" || obj.meta === meta;
+    copyEntries.length > 0 || layer.container !== "other" || obj.meta === meta;
   // ApiSuccessEnvelope also permits the receipt on meta itself.
-  if (meta) copies.push(...aliases(meta, "actionReceipt"));
-  for (const raw of copies) {
+  if (meta) {
+    for (const raw of aliases(meta, "actionReceipt")) {
+      copyEntries.push({ raw, fromObjField: false });
+    }
+  }
+  const copies = copyEntries.map((entry) => entry.raw);
+  for (const { raw, fromObjField } of copyEntries) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       if (sameCapture) return "OPS_RECEIPT_MISMATCH";
       continue;
@@ -2025,7 +2162,9 @@ function checkRetainedResponse(
       return "OPS_RECEIPT_MISMATCH";
     }
     relatedWrite = true;
-    matchedReceiptCopy = true;
+    if (fromObjField) {
+      matchedObjReceiptCopy = true;
+    }
   }
   if (relatedWrite) {
     if (
@@ -2035,6 +2174,12 @@ function checkRetainedResponse(
       (meta && conflictsWithOpsCapture(meta, detail.screen))
     ) {
       return "OPS_CAPTURE_MISMATCH";
+    }
+    if (
+      objRequests.some((request) => request !== receipt.requestId) ||
+      metaRequests.some((request) => request !== receipt.requestId)
+    ) {
+      return "OPS_RECEIPT_MISMATCH";
     }
     if (
       (carriesState && "state" in obj && obj.state !== expectedState) ||
@@ -2047,7 +2192,9 @@ function checkRetainedResponse(
     layer.envelopeError === true || hasApiEnvelopeError(obj, meta);
   if (
     hasEnvelopeError &&
-    (relatedWrite || objRequests.includes(detail.screen.requestId))
+    (relatedWrite ||
+      objRequests.includes(detail.screen.requestId) ||
+      layer.envelopeErrorRequestId === detail.screen.requestId)
   ) {
     const retryIssue = checkPriorRetryableCompletionAttempt(
       layer,
@@ -2090,18 +2237,39 @@ function checkRetainedResponse(
   // Both mutation handlers await the audited write before generating the
   // response, and both screens await the response before showing the banner.
   // A later row can repeat this receipt, but an earlier row cannot know it.
-  const responded = meta ? parseUtc(meta.timestamp) : created;
   const end = parseUtc(source?.UTC_end);
-  if (
-    responded === null ||
-    responded < created ||
-    responded > displayed ||
-    (end !== null && responded > end) ||
-    (layer.observedAtUs != null && responded > layer.observedAtUs)
-  ) {
-    return "INVALID_OPS_READBACK_TIMELINE";
+  const hasMeta = meta !== null;
+  const hasFlatTimestamp = "timestamp" in obj && obj.timestamp !== undefined;
+  const responseTimestamps: bigint[] = [];
+  if (hasMeta) {
+    const metaResponded = parseUtc(meta.timestamp);
+    if (metaResponded === null) return "INVALID_OPS_READBACK_TIMELINE";
+    responseTimestamps.push(metaResponded);
   }
-  if (matchedReceiptCopy && !ui) {
+  if (hasFlatTimestamp) {
+    const flatResponded = parseUtc(obj.timestamp);
+    if (flatResponded === null) return "INVALID_OPS_READBACK_TIMELINE";
+    responseTimestamps.push(flatResponded);
+  }
+  const timesToCheck =
+    responseTimestamps.length > 0 ? responseTimestamps : [created];
+  for (const responded of timesToCheck) {
+    if (
+      responded < created ||
+      responded > displayed ||
+      (end !== null && responded > end) ||
+      (layer.observedAtUs != null && responded > layer.observedAtUs)
+    ) {
+      return "INVALID_OPS_READBACK_TIMELINE";
+    }
+  }
+  if (
+    !ui &&
+    layer.fromEnvelopeData === true &&
+    matchedObjReceiptCopy &&
+    hasMeta &&
+    matchesOpsRequest(meta, detail.screen.requestId)
+  ) {
     context.hasSuccessfulWriteResponse = true;
   }
   return null;
