@@ -5126,6 +5126,16 @@ function collectOpsLayers(
   while (pending.length) {
     const current = pending.pop()!;
     const { value, parent, isResource } = current;
+    if (typeof value === "string") {
+      // Retained JSON can contradict a capture, never supply its required
+      // instruction, banner or readback. Keep the full envelope (including
+      // conflicting metadata) and the enclosing observation just as for objects.
+      for (const { root } of extractStructuredObservationsFromText(value)
+        .observations) {
+        if (root) pending.push({ ...current, value: root });
+      }
+      continue;
+    }
     if (!value || typeof value !== "object" || visited.has(value)) continue;
     visited.add(value);
     if (Array.isArray(value)) {
@@ -5192,7 +5202,11 @@ function collectOpsLayers(
       ) {
         continue;
       }
-      if (child && typeof child === "object") {
+      if (
+        (child && typeof child === "object") ||
+        (typeof child === "string" &&
+          (child.includes("{") || child.includes("[")))
+      ) {
         pending.push({
           value: child,
           parent: key === "server_readback" ? null : meta,
@@ -22128,17 +22142,6 @@ export function evaluateLiveDriverEvidence(
       // Retain the source even on rows without an operations capture. A
       // receipt can be repeated in either observation or a later attachment.
       collectOpsLayers(opsLayers, rec);
-      for (const text of [
-        rec.observed_client,
-        rec.observed_server_or_recipient,
-      ]) {
-        if (!isNonEmptyString(text)) continue;
-        for (const { root } of extractValidStructuredObservationsFromString(
-          text,
-        )) {
-          collectOpsLayers(opsLayers, rec, { root });
-        }
-      }
 
       if (evPath && evSha) {
         referencedFilesToCheck.push({
