@@ -91,7 +91,15 @@ function loadDirectory(directory) {
   const text = new TextDecoder("utf8", { fatal: true }).decode(
     readMember(root, "index.json"),
   );
-  const index = JSON.parse(text);
+  const index = JSON.parse(text, (key, value) => {
+    // Even optional diagnosis and retest metadata must not carry proofs.
+    check(
+      key !== "artifactVerification" && key !== "artifactsVerified",
+      "index",
+      "supplied_verification",
+    );
+    return value;
+  });
   // Index tokens contain no whitespace. Do not let duplicate JSON members
   // silently replace the controller's pins, attempt history or mappings.
   check(

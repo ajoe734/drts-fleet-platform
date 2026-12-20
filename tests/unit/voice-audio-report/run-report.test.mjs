@@ -41,7 +41,11 @@ function fixture() {
     return ref;
   }
 
-  function attempt(number = 1, candidateSha = candidate, profile = "isolated") {
+  function attempt(
+    number = 1,
+    candidateSha = candidate,
+    profile = "media_only_deterministic",
+  ) {
     const scope = {
       candidateSha,
       profile,
@@ -120,6 +124,15 @@ function fixture() {
         },
       },
       { ...base, caseId: "VA-C04", status: "not_run" },
+    ];
+    cases[0].semanticReviews = [
+      {
+        raterIdHash: hash("synthetic-rater"),
+        method: "independent_human",
+        verdict: "fail",
+        assistantWavSha256: hash("unobserved"),
+        assessment: trace("private-assessment"),
+      },
     ];
     const plan = {
       version: VERSION,
@@ -288,6 +301,10 @@ test("two runs match the formal report including failures, ownership, costs and 
   assert.equal(result.scopeReports[0].runCosts.length, 2);
   const [first, second] = history(result);
   assert.equal(first.remediation.owner, fixTaskId);
+  assert.equal(first.semanticReview.raterCount, 1);
+  assert.equal(first.semanticReview.reviews[0].verdict, "fail");
+  assert.equal(first.semanticReview.reviews[0].matchesObservedAudio, null);
+  assert.ok(!Object.hasOwn(first.semanticReview.reviews[0], "assessment"));
   assert.equal(second.retestOfFixTaskId, fixTaskId);
   assert.deepEqual(first.retestEvidence, []);
   assert.ok(first.gaps.includes("pending_remediation_verification"));
@@ -432,6 +449,7 @@ test("refuses supplied proofs, extra or conflicting mappings and non-child paths
   const original = JSON.stringify(index);
   for (const mutate of [
     (i) => (i.audioAttempts[0].artifactVerification = proof),
+    (i) => (i.audioAttempts[0].remediation["VA-L03"].artifactsVerified = true),
     (i) => (i.audioAttempts[0].bundle.summary = proof),
     (i) => (i.store = {}),
     (i) => delete i.audioAttempts[0].runSha256,
@@ -460,6 +478,17 @@ test("refuses supplied proofs, extra or conflicting mappings and non-child paths
   }
   save('{"audioAttempts":[],' + original.slice(1));
   assert.equal((await invoke(root, 2)).stdout, "");
+});
+
+test("withholds the report when a structurally valid retest tag fails privacy scanning", async (t) => {
+  const { objects, attempt } = fixture();
+  const input = { ...attempt(), retestOf: { fixTaskId: "TASK-0912345678" } };
+  const { root } = snapshot(t, objects, [input]);
+  assert.deepEqual(await invoke(root, 2), {
+    status: 2,
+    stdout: "",
+    stderr: '{"error":"privacy_denied"}\n',
+  });
 });
 
 test("rejects aliases of the root and index file even when the content matches", async (t) => {
