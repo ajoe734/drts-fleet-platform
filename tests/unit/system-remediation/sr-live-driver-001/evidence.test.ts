@@ -584,6 +584,27 @@ function makeValidBundle(): DriverLiveEvidenceBundleInput {
 }
 
 describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions", () => {
+  it("rejects a passing lifecycle with only prose and flags for the iOS ops action", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "driver-ops-"));
+    try {
+      const bundle = makeValidBundle();
+      const row = bundle.scenarios.find(
+        (s) => s.platform === "IOS" && s.scenario === "auth_and_keyboard_input",
+      )!;
+      Reflect.deleteProperty(row, "ops_detail");
+      row.observed_client += ". Operations instruction completed on screen.";
+      row.observed_server_or_recipient += ". Action receipt confirmed.";
+      const { env } = materializeEvidenceBundle(bundle, tmpDir);
+      const result = loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+      expect(result.passed).toBe(false);
+      expect(result.liveAcceptanceEligible).toBe(false);
+      expect(result.gates.background_offline_sos_evidence).toBe("fail");
+      expect(result.errors.map((e) => e.code)).toContain("MISSING_OPS_INSTRUCTION");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   describe("fail-closed loader & placeholder rejection", () => {
     it("fails closed when SR_LIVE_DRIVER_001_EVIDENCE_PATH is unset", () => {
       const evaluation = loadAndEvaluateLiveDriverEvidenceFromEnv({});
