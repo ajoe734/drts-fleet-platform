@@ -3194,3 +3194,82 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
     "an untagged later pass that does not regress the case must not block a genuinely fulfilled remediation",
   );
 });
+
+for (const status of ["fail", "blocked", "not_run"]) {
+  test(`untagged ${status} invalidates a scoped pass until the same fix is retested`, async () => {
+    const cases = loadCaseMap();
+    const fixTaskId = "VOICE-E2E-FAULT-008";
+    const original = attempt({
+      caseId: "VA-A03",
+      candidateSha: CANDIDATE_A,
+      profile: PROFILE_LIVE,
+      evidenceClass: LIVE,
+      attemptedAt: "2026-12-14T00:00:00.000Z",
+      runKey: `original-${status}`,
+      record: failRecord({
+        runKey: `original-${status}`,
+        stage: "TOOL_EXECUTION",
+        withCorrelation: true,
+      }),
+      remediation: {
+        "VA-A03": {
+          owner: "VCS-CLEANUP-001",
+          fixTaskId,
+          retestScope: ["VA-A03", "VA-A04"],
+        },
+      },
+    });
+    const history = [original];
+    async function addPass(caseId, tag) {
+      const run = {
+        caseId,
+        candidateSha: CANDIDATE_B,
+        profile: PROFILE_LIVE,
+        runKey: `pass-${status}-${history.length}`,
+      };
+      const pass = attempt({
+        ...run,
+        evidenceClass: LIVE,
+        attemptedAt: `2026-12-14T0${history.length}:00:00.000Z`,
+        record: livePassRecord(run),
+        retestOf: { fixTaskId: tag },
+      });
+      pass.artifactVerification = await genuineArtifactVerificationFor(pass);
+      history.push(pass);
+    }
+    function pending() {
+      const result = reconcileMilestoneEvidence(cases, history);
+      assert.deepEqual(result.rejected, []);
+      return result.cases
+        .find((c) => c.caseId === "VA-A03")
+        .attempts[0].gaps.includes("pending_remediation_verification");
+    }
+    await addPass("VA-A03", fixTaskId);
+    await addPass("VA-A04", fixTaskId);
+    assert.equal(pending(), false);
+
+    const runKey = `regression-${status}`;
+    const record = {
+      fail: () =>
+        failRecord({ runKey, stage: "TOOL_EXECUTION", withCorrelation: true }),
+      blocked: () => blockedRecord({}),
+      not_run: () => ({ version: VERSION, status: "not_run" }),
+    }[status]();
+    history.push(
+      attempt({
+        caseId: "VA-A04",
+        candidateSha: CANDIDATE_B,
+        profile: PROFILE_LIVE,
+        evidenceClass: LIVE,
+        attemptedAt: "2026-12-14T03:00:00.000Z",
+        runKey,
+        record,
+      }),
+    );
+    assert.equal(pending(), true);
+    await addPass("VA-A04", "VOICE-E2E-UNRELATED-011");
+    assert.equal(pending(), true, "another fix cannot clear the original gap");
+    await addPass("VA-A04", fixTaskId);
+    assert.equal(pending(), false);
+  });
+}
