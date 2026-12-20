@@ -211,7 +211,8 @@ if (import.meta.main) {
   test("a late duplicate in either direction counts towards the merged span", () => {
     for (const index of [0, 4]) {
       const input = fixture();
-      const duplicate = { ...input.packets[index], arrivalMs: 920 };
+      // At zero callee delay, assistant capture 120 also maps to case 120.
+      const duplicate = { ...input.packets[index], arrivalMs: 900 };
       input.packets.push(duplicate);
       unchanged(input);
       duplicate.arrivalMs += 0.25;
