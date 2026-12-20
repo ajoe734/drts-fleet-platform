@@ -26,8 +26,13 @@ function runFollowupTransaction(
 ) {
   const { voiceSessionId } = context;
   return repo.withTransaction(async (tx) => {
-    // Serialize writes with confirmation and ownership changes. Reconnect
-    // reads take no write lock and never accept caller-cached receipts.
+    // Read the lease, events and both receipts from one snapshot on recovery.
+    // Writes instead serialize with confirmation and ownership changes.
+    if (mode === "read") {
+      await tx.query(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+      );
+    }
     const session =
       verified &&
       (await repo.findSessionById(voiceSessionId, tx, mode === "sync"));
@@ -44,7 +49,10 @@ function runFollowupTransaction(
 
     return mode === "sync"
       ? syncRebookFollowupEvents(repo, tx, voiceSessionId, current, {
-          causationRef: context.executionRef,
+          // V0147 allows 120 characters, while executionRef allows 160.
+          // Never truncate an opaque reference into a different identifier.
+          causationRef:
+            context.executionRef.length <= 120 ? context.executionRef : null,
         })
       : readRebookFollowupProgress(repo, tx, voiceSessionId, current);
   });
