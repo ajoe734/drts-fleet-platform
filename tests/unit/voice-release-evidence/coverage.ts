@@ -456,9 +456,10 @@ const sourceFields = new Set([
 // Only parse standalone assignments. In particular the colon in a URL
 // and the equals sign inside a tool call do not introduce source claims.
 function claim(entry: string) {
-  const match = /^([a-z][\w.-]*)\s*[:=]\s*(.*)$/i.exec(entry.trim());
-  if (!match || /^[a-z][\w+.-]*:\/\//i.test(entry.trim())) return;
-  return { key: match[1]!.toLowerCase(), value: match[2]! };
+  const text = literal(entry.trim());
+  const match = /^([a-z][\w.-]*)\s*[:=]\s*(.*)$/i.exec(text);
+  if (!match || /^[a-z][\w+.-]*:\/\//i.test(text)) return;
+  return { key: match[1]!.toLowerCase(), value: literal(match[2]!) };
 }
 
 function sourceField(key: string) {
@@ -499,22 +500,44 @@ function linkTarget(value: string) {
   return /^<([^<>]+)>$/.exec(target)?.[1] ?? target;
 }
 
+// A run and job can be cited together. Consume only a complete list of
+// references and workflow conclusions. Never search prose for a verdict.
+function sourceList(value: string, allowVerdict: boolean) {
+  const tokens = value
+    .replace(/!?\[[^\]]*\]\(\S+?(?:\s+"[^"]*")?\)/g, linkTarget)
+    .split(/[\s,;|→]+/)
+    .filter(Boolean);
+  return (
+    tokens.length > 0 &&
+    tokens.every((raw, index) => {
+      const token = literal(raw);
+      const target = linkTarget(token);
+      if (reference.test(target) || workflowLink.test(target)) return true;
+      if (/^#?\d+$/.test(token))
+        return /^(?:run|job)$/i.test(tokens[index - 1] ?? "");
+      if (/^(?:run|job)$/i.test(token)) return true;
+      const field = claim(token);
+      if (field && sourceField(field.key)) return true;
+      return (
+        allowVerdict &&
+        (field
+          ? /^(?:status|result|outcome)$/.test(field.key) &&
+            workflowVerdict.test(field.value)
+          : workflowVerdict.test(token))
+      );
+    })
+  );
+}
+
 function sourceOnly(value: string) {
   const entry = literal(value);
+  if (reference.test(entry)) return true;
   const field = claim(entry);
-  const target = linkTarget(field?.value ?? entry);
-  if (
-    reference.test(entry) ||
-    reference.test(target) ||
-    workflowLink.test(target) ||
-    workflowVerdict.test(entry)
-  )
-    return true;
-  if (!field) return sourceField(entry.toLowerCase());
+  if (!field)
+    return sourceField(entry.toLowerCase()) || sourceList(entry, true);
   return (
     sourceField(field.key) ||
-    (/^(?:status|result|outcome)$/.test(field.key) &&
-      workflowVerdict.test(field.value))
+    sourceList(field.value, /^(?:status|result|outcome)$/.test(field.key))
   );
 }
 
@@ -522,7 +545,7 @@ function sourceOnly(value: string) {
 // source field can be classified by its key, never a prefix or suffix of the ID.
 function validLine(value: unknown) {
   if (!known(value) || !observed(value)) return false;
-  return claim(literal(value))
+  return claim(value)
     ? !sourceOnly(value)
     : !workflowLink.test(linkTarget(value));
 }
@@ -811,7 +834,7 @@ const unmeasured =
 // (e.g. one loser in a CAS race). Only inspect the top-level result.
 function observed(value: unknown) {
   if (!known(value)) return false;
-  const result = value.replace(/^[\w.-]+\s*[:=]\s*/, "");
+  const result = claim(value)?.value ?? literal(value);
   return (
     known(result) &&
     !unmeasured.test(result) &&
@@ -822,10 +845,10 @@ function observed(value: unknown) {
 function observedTool(entry: string) {
   // A tool can genuinely return a denial or a failed business operation.
   // Only an explicit non-execution invalidates that call here.
-  const call = /^([\w.-]+)\(.*\)\s*=\s*(.*)$/.exec(entry);
+  const call = /^([\w.-]+)\(.*\)\s*=\s*(.*)$/.exec(literal(entry));
   if (!call) return observed(entry);
   if (!known(entry)) return false;
-  const outcome = call[2]!;
+  const outcome = literal(call[2]!);
   // voiceOperationReceiptViewSchema permits these intermediate states.
   // The terminal receipt is adjudicated separately by the owner.
   if (
@@ -906,7 +929,9 @@ function effectGaps(
     (!observations(tools, observedTool) ||
       (cohort &&
         !expected_tools.every((name) =>
-          tools.some((entry) => entry.split(/[(:=]/, 1)[0]!.trim() === name),
+          tools.some(
+            (entry) => literal(entry).split(/[(:=]/, 1)[0]!.trim() === name,
+          ),
         )))
   )
     gaps.push("observed_effects.tool_calls_observed");
@@ -931,9 +956,12 @@ function effectGaps(
   const receipts =
     db &&
     spec.stratification.task_types.includes("db_migration_dry_run_and_backfill")
-      ? domain.filter(
-          (entry) => !/^migration\s*[:=]\s*dry[ _-]?run$/i.test(entry),
-        )
+      ? domain.filter((entry) => {
+          const field = claim(entry);
+          return (
+            field?.key !== "migration" || !/^dry[ _-]?run$/i.test(field.value)
+          );
+        })
       : domain;
   if (
     needsReceipt &&
@@ -941,11 +969,18 @@ function effectGaps(
       receipts,
       // A zero receipt is absent. A zero count (e.g. no duplicates) can
       // still be a valid observation.
-      (entry) =>
-        !/^(?:(?:(?:\w+_)?receipt|domain_service_invocation_proof)\s*[:=]\s*)?0$/i.test(
-          entry,
-        ) &&
-        (observed(entry) || ownerAdjudicatesOutcome(spec, entry)),
+      (entry) => {
+        const field = claim(entry);
+        if (
+          literal(entry) === "0" ||
+          (field?.value === "0" &&
+            /^(?:(?:\w+_)?receipt|domain_service_invocation_proof)$/.test(
+              field.key,
+            ))
+        )
+          return false;
+        return observed(entry) || ownerAdjudicatesOutcome(spec, entry);
+      },
     )
   )
     gaps.push("observed_effects.domain_receipts_verified");
