@@ -1706,6 +1706,16 @@ it.each([
   const scope = input.ledger.records.find((r) => r.case_id === id)!.scope;
   expect(item(input, id, phone).verified).toBe(true);
   for (const line of [
+    "tw-test-line-id",
+    "run-tw-test-line",
+    "tw-test-line-id-1",
+  ]) {
+    scope.line_ref = line;
+    expect(item(input, id, phone).verified).toBe(true);
+  }
+  for (const line of [
+    "run_id=123",
+    "job_url=https://github.com/org/repo/actions/runs/123",
     "not_applicable",
     "unknown",
     "pending",
@@ -2118,7 +2128,33 @@ it.each([
   expect(item(input, "VA-R01", contract).verified).toBe(true);
 });
 
+const jobUrl =
+  "https://github.com/ajoe734/drts-fleet-platform/actions/runs/123/job/456";
+
 it.each([
+  ["VA-R01", d2, "tool_calls_observed", [jobUrl]],
+  ["VA-R01", d2, "negative_assertions_checked", [jobUrl]],
+  ["VA-R05", d2, "media_and_handoff_verified", jobUrl],
+  ...[
+    jobUrl,
+    "hosted_pg_run_and_job_ref=" + jobUrl,
+    "123/456",
+    "github_run_number=123",
+    "github.job.id=456",
+    "actions/runs/123",
+    "success",
+    "PASSED",
+    "completed",
+    "succeeded",
+  ].map(
+    (entry) =>
+      [
+        "VA-A06",
+        db,
+        "domain_receipts_verified",
+        ["migration=dry_run", entry],
+      ] as const,
+  ),
   [
     "VA-A06",
     db,
@@ -2293,3 +2329,84 @@ it("distinguishes a domain workflow trace from a workflow verdict", () => {
   effects.domain_receipts_verified.push("domain_workflow_trace=verified");
   expect(item(input, "VA-B11", db).verified).toBe(true);
 });
+
+it.each([
+  ["fail", "failed"],
+  ["blocked", "blocked"],
+  ["not_run", "not_run"],
+] as const)(
+  "rejects relabelling the same %s audio measurement as non-SIP",
+  (status, formal) => {
+    const { input, receipt } = audioExample(status);
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === receipt.case_id,
+    )!.observed_effects!;
+    effects.domain_receipts_verified = [
+      "level=" + d2,
+      "provider_path=audio_sip",
+      "run_id=" + receipt.run_id,
+      "artifact.sha256=" + receipt.artifact.sha256,
+    ];
+    expect(item(input, receipt.case_id, d2).status).toBe(formal);
+    receipt.provider_path = "formal_composition";
+    delete receipt.audio;
+    expect(item(input, receipt.case_id, d2)).toMatchObject({
+      status: "unknown",
+      verified: false,
+      audioStatuses: [formal],
+      gaps: ["provider_path"],
+    });
+    expect(item(input, receipt.case_id, contract).verified).toBe(true);
+    effects.domain_receipts_verified = [
+      "level=" + d2,
+      "provider_path=audio_sip",
+      "run_id=456",
+      "artifact.sha256=" + hash("other"),
+    ];
+    expect(item(input, receipt.case_id, d2)).toMatchObject({
+      verified: true,
+      audioStatuses: [formal],
+    });
+  },
+);
+
+it("binds the only DB measurement to its declared environment", () => {
+  const input = example("VA-A06");
+  const receipt = input.receipts[0]!;
+  const effects = input.ledger.records.find(
+    (r) => r.case_id === receipt.case_id,
+  )!.observed_effects!;
+  const deployments = input.deployments;
+  input.deployments = [];
+  effects.domain_receipts_verified.push("environment=isolated_hosted");
+  expect(item(input, receipt.case_id, db).verified).toBe(true);
+  effects.domain_receipts_verified.pop();
+  effects.domain_receipts_verified.push("environment=deployed");
+  expect(item(input, receipt.case_id, db).gaps).toContain("environment");
+  receipt.environment = "deployed";
+  receipt.deployment = { ...deployments[0]! };
+  expect(item(input, receipt.case_id, db).gaps).toEqual(["deployment"]);
+  input.deployments = deployments;
+  expect(item(input, receipt.case_id, db).verified).toBe(true);
+});
+
+it.each([
+  "candidate_sha",
+  "config_version",
+  "data_version",
+  "prompt_version",
+  "provider_profile_version",
+  "product_ref",
+] as const)(
+  "checks embedded deployment %s against the independent readback",
+  (key) => {
+    const input = example("VA-L01");
+    const receipt = input.receipts.find((r) => r.level === phone)!;
+    const deployment = { ...input.deployments[0]! };
+    receipt.deployment = deployment;
+    expect(reconcileReleaseCoverage(input).verified).toBe(4);
+    deployment[key] = "e".repeat(40);
+    expect(item(input, receipt.case_id, phone).gaps).toEqual(["deployment"]);
+    expect(reconcileReleaseCoverage(input).verified).toBe(3);
+  },
+);
