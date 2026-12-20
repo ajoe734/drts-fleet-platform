@@ -91,6 +91,11 @@ const selectionShape = shape({
 export function buildOfflinePlan(selection) {
   selectionShape(selection, "selection");
   const { candidateSha, files, tests, missingModules } = selection;
+  check(
+    candidateSha !== "0".repeat(40),
+    "selection.candidateSha",
+    "zero_candidate_sha",
+  );
   const sortedFiles = discoverOfflineFiles(files);
   check(sortedFiles.length === files.length, "files", "non_offline_file");
   unique(tests.map(testKey), "tests");

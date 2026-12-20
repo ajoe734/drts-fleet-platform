@@ -4,7 +4,7 @@
 
 ## COMPOSE 接線
 
-由 COMPOSE 在同一候選的乾淨 checkout 取得完整檔案樹和**執行前**的收集結果，將快照保存在執行報告之外。下例的 `trackedFiles` 取自 `git ls-tree -r --name-only -z "$CANDIDATE_SHA" -- tests/e2e/voice-audio tests/fixtures/voice-audio-e2e`，以 NUL 分隔並移除末尾空項。使用完整 PR head SHA。
+由 COMPOSE 在同一候選的乾淨 checkout 取得完整檔案樹和**執行前**的收集結果，將快照保存在執行報告之外。下例的 `trackedFiles` 取自 `git ls-tree -r --name-only -z "$CANDIDATE_SHA" -- tests/e2e/voice-audio tests/fixtures/voice-audio-e2e`，以 NUL 分隔並移除末尾空項。`candidateSha` 須是完整的 PR head SHA（40 位小寫十六進位，不能全為零）。
 
 ```js
 import {
@@ -179,3 +179,30 @@ timeout 20s pnpm exec prettier --check "$ci"
 | 限時離線回歸與格式檢查                 | 本任務 6 個 `write_scopes` 檔案；未改 `offline-receipt.mjs`、`offline-receipt.md` 或共用 workflow                                                               | 基準 `todo-accounting.test.mjs` 0/8 退出 1；修正後 `todo-accounting` 8/8、指定回歸 119/119、`ci/*.test.mjs` 175/175（皆 fail/cancelled/skipped/todo=0）、語法與 prettier 檢查全過                                                                                                                                                                                                      | Node v22.23.2、Python 3.12.3；`386369677/{todo-accounting,scoped,ci}.tap`、`exit.log`（均退出 0）                                     | 完整 PR CI、Codex2 同 SHA 獨審與 dev 合併待完成  |
 
 最終候選 SHA 及同版重跑證據見本卡 handoff。Codex2 同版獨審及必要 CI 通過並合併 dev 後，母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 的 `verifyOfflineReport` 與 [verifyOfflineReceipt](offline-receipt.md) 接回 D1。本輪未啟動服務、未執行 hosted、未修改共用 workflow 或母卡。
+
+## VOICE-E2E-CI-001-DEV-16 離線候選 SHA
+
+[buildOfflinePlan](discovery.mjs) 先以 `commitSha` 檢查格式，再拒絕全零候選。`verifyOfflineReport` 會用快照重建計畫，因此兩個入口遇到全零計畫都會在計分前拋出 `EvidenceError`（`selection.candidateSha: zero_candidate_sha`）。若計畫有效，只有報告的 SHA 不同（含全零），則保留 `candidate_mismatch` 與原分母，整份報告不給分。格式及非零檢查無法證明實際 checkout，仍須由 [verifyOfflineReceipt](offline-receipt.mjs) 核對控制端候選、checkout、執行器版本及收據原始位元組。
+
+執行 `git fetch origin` 及 `git merge --ff-only origin/dev` 後，基準為 `811dca6ecd37533557144553f301d3d7683f1998`，程式與[測試](offline-candidate-sha.test.mjs)版為 `af5d60124b4d04b0fd041a58459df408553b5770`。以 `discovery.test.mjs` 的一案模擬預收和報告輸入，整批、檔案及案例均報 `passed`。計畫、摘要與核對均呼叫正式函式。Node v22.23.2 的結果存於本工作樹下的 `ev`，各修正版依 SHA 前九碼分目錄，命令與退出碼見 `exit.log`。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+ev=.local/VOICE-E2E-CI-001-DEV-16
+timeout 15s node "$ev/probe.mjs"
+timeout 20s node --test "$ci/offline-candidate-sha.test.mjs"
+timeout 60s node --test "$ci"/{discovery,offline-receipt,todo-accounting}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+timeout 12s node --check "$ci/discovery.mjs"
+timeout 12s node --check "$ci/offline-candidate-sha.test.mjs"
+timeout 20s pnpm exec prettier --check "$ci"
+```
+
+| 驗收項                        | 基準與修正結果                                                                                                                   | 證據與限制                                                                                             |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 全零候選建計畫                | 原可取得計畫及摘要，修正後 `buildOfflinePlan` 拋出 `zero_candidate_sha`。                                                        | `baseline.json`、`af5d60124/probe.json`，探針均退出 0。                                                |
+| 重算摘要的全零快照            | 另從有效計畫改寫候選，使用 `manifestSha256` 重算並同步報告。原本 `offlinePassed=true` 且通過 1/1，修正後重建計畫時拋出相同錯誤。 | 前兩案原先均未拋錯，`baseline.tap` 共 2 過 2 敗，退出 1。修正後 `af5d60124/boundary.tap` 4/4，退出 0。 |
+| 有效候選與錯版報告            | 39 個零接 `a` 通過 1/1。保持計畫摘要，報告改為 40 個 `b` 或全零，均列缺檔及缺案，應跑 1、實跑及通過均 0。                        | 同一測試第 3、4 案前後均通過。固定 SHA 為測試輸入。                                                    |
+| 收據來源、todo 計數與整體回歸 | 指定回歸 38/38，ci 目錄 179/179，失敗、取消、略過、todo 各 0。兩檔語法及目錄格式檢查通過。                                       | `af5d60124/{scoped.tap,ci.tap,*.log}`，均退出 0。                                                      |
+
+最終候選與重跑證據見本卡 handoff。Gemini 同版獨審、完整 CI 及 dev 合併由候選流程追蹤。母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 的計畫與報告驗證及[收據核對](offline-receipt.md)接回 D1。未改共用 workflow 或母卡候選，未啟動服務或代行外部驗收。
