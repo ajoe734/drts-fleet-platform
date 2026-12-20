@@ -90,29 +90,10 @@ export function assertRunnerVersion(name, expected, actual) {
 }
 
 // ---------------------------------------------------------------------
-// Node `node:test` run() events. Real behaviour (verified against Node
-// 22.23.2): every registered suite and case first fires `test:enqueue` with
-// an explicit `data.type` of `"suite"` or `"test"`. This is the *only*
-// field by that exact name (`data.type`), and `test:enqueue` is the only
-// event carrying it - but `test:start`/`test:pass`/`test:fail` carry the
-// same distinction under a *different* name, `data.details.type`, which
-// fires even for a node that never got its own `test:enqueue` at all (see
-// below); earlier revisions of this comment wrongly claimed no terminal
-// event ever carries the distinction. The whole file itself is also
-// enqueued as its own synthetic `test:enqueue` node whose `data.type` is
-// `"test"` but whose `data.name` is exactly whatever file string the
-// caller itself passed to `run({ files })` (never a real case or suite
-// name); an earlier revision of this comment wrongly claimed it never
-// gets its own `test:start` at all - a process-level failure that
-// surfaces *after* registration (a top-level `throw`, or an uncaught
-// rejection from outside any hook) really does give this synthetic node
-// its own `test:start`/`test:fail` triple, with `details.type: "test"`.
-// It is excluded below by resolving `data.name` against `cwd` and
-// comparing to this same event's own `data.file` - never by comparing
-// `data.name` to the caller's `files` string directly, which breaks the
-// moment that string and what was actually passed to `run()` differ by
-// something as small as a leading `./`. A skipped case still fires
-// `test:pass` with `data.skip` set,
+// Node `node:test` run() events (Node 22.23.2). Enqueues carry data.type,
+// terminal events carry data.details.type. The process runner also wraps
+// each file in a test of its own (see nodeCaseEvents).
+// A skipped case still fires `test:pass` with `data.skip` set,
 // and a todo case fires `test:pass` or `test:fail` with `data.todo` set;
 // either key can hold an *empty string* reason, so presence of the key -
 // not its truthiness - is what means skip/todo. A subtest cancelled by a
@@ -133,7 +114,7 @@ export function assertRunnerVersion(name, expected, actual) {
 // draining the status queue for the occurrence that happens to look like
 // a case, which would otherwise leave an unrelated occurrence's status at
 // the front of the queue for the next same-keyed `test:start` to
-// mistakenly inherit. Each file also gets its own `test:summary` event
+// mistakenly inherit. Each file process also emits a `test:summary` event
 // with `data.file` and `data.success`; a file whose process raised after
 // registering passing cases still reports every case `test:pass` but
 // `data.success: false` on that file's own summary, and a file that
@@ -181,19 +162,71 @@ function nodeEventKey(file, nesting, name) {
   return `${file}\u0000${nesting}\u0000${name}`;
 }
 
-// True for the whole file's own synthetic `test:enqueue`/`test:start` node
-// (`data.name` is whatever string the caller itself passed to
-// `run({ files })`, resolved against `cwd` to the exact same absolute path
-// this event's own `data.file` already carries) - resolved by path, never
-// by comparing `data.name` to a string from the caller's own separately
-// supplied `files` array, which can differ from what was actually passed
-// to `run()` by something as small as a leading `./`.
-function isSyntheticFileNode(data, cwd) {
-  return (
-    data.nesting === 0 &&
-    typeof data.name === "string" &&
-    resolve(cwd, data.name) === data.file
-  );
+// Node's FileTest enqueues first at 1:1. Its children report before the
+// file summary. The wrapper can then report a start and terminal of its
+// own (e.g. a module throw). Remove just those occurrences from all three
+// streams together: even a real test at 1:1 can have the identical title.
+function nodeCaseEvents(events, files, cwd, isolation) {
+  const wrappers = new Map();
+  const synthetic = new Set();
+  for (const event of events) {
+    const { type, data } = event;
+    const file = data?.file;
+    if (typeof file !== "string") continue;
+    const wrapper = wrappers.get(file);
+    const atOrigin = data.nesting === 0 && data.line === 1 && data.column === 1;
+    if (type === "test:enqueue") {
+      if (!wrappers.has(file)) {
+        const candidate =
+          atOrigin &&
+          data.type === "test" &&
+          typeof data.name === "string" &&
+          resolve(cwd, data.name) === file;
+        if (candidate)
+          check(
+            resolveKnownFile(files, cwd, file) !== undefined,
+            "events",
+            "unknown_file",
+          );
+        wrappers.set(file, candidate ? { enqueue: event } : null);
+      } else if (wrapper) {
+        wrapper.hasChildren = true;
+      }
+      continue;
+    }
+    if (!wrapper) continue;
+    if (type === "test:summary") {
+      synthetic.add(wrapper.enqueue);
+      wrapper.summarized = true;
+      continue;
+    }
+    if (!atOrigin || data.name !== wrapper.enqueue.data.name) continue;
+    if (wrapper.summarized) {
+      synthetic.add(event);
+      continue;
+    }
+    // A crash before the summary carries process exit evidence. An empty
+    // file produces only the wrapper's successful lifecycle. That last
+    // stream is indistinguishable from a lone, passing 1:1 declaration
+    // under isolation:none, so allow the collector to specify that mode.
+    if (type === "test:complete") wrapper.completed = true;
+    if (type === "test:start") wrapper.start = event;
+    if (type !== "test:pass" && type !== "test:fail") continue;
+    const error = data.details?.error;
+    const exited = error?.exitCode != null || error?.signal != null;
+    const empty =
+      isolation !== "none" &&
+      wrapper.completed &&
+      wrapper.start &&
+      !wrapper.hasChildren &&
+      nodeCaseStatus(type, data) === "passed";
+    if (exited || empty) {
+      synthetic.add(wrapper.enqueue);
+      synthetic.add(wrapper.start);
+      synthetic.add(event);
+    }
+  }
+  return events.filter((event) => !synthetic.has(event));
 }
 
 // Registration-only evidence: every suite and case gets exactly one
@@ -260,14 +293,8 @@ function nodeTerminalStatusQueues(events, files, cwd) {
 // advancing in lockstep even though only one of the two values decides the
 // type. A case whose process crashed before its own terminal event still
 // gets a row here, defaulted to "failed" rather than silently dropped (the
-// enqueue queue is the only source of its type in that case); a node
-// resolved as `type: "suite"` is never a row here, no matter how its own
-// `test:pass`/`test:fail` reads. The whole file's own synthetic node
-// (`isSyntheticFileNode`) is excluded before any of the above, even though
-// a process-level failure after registration can give it its own
-// `test:start`/`test:fail` with `details.type: "test"` - it is never a
-// case in its own right, just this file's process attributing its own
-// failure to a node named after itself.
+// enqueue queue is the only source of its type in that case). Suites
+// still contribute ancestry, never a row of their own.
 function nodeTestRows(events, files, cwd) {
   const typeQueues = nodeEnqueuedTypeQueues(events, files, cwd);
   const statusQueues = nodeTerminalStatusQueues(events, files, cwd);
@@ -280,7 +307,6 @@ function nodeTestRows(events, files, cwd) {
       continue;
     const file = resolveKnownFile(files, cwd, data.file);
     check(file !== undefined, "events", "unknown_file");
-    if (isSyntheticFileNode(data, cwd)) continue;
     const stack = ancestry.get(file) ?? [];
     stack.length = data.nesting;
     stack[data.nesting] = data.name;
@@ -322,7 +348,7 @@ function nodeTestRows(events, files, cwd) {
 // keeping the last one. A file reporting more than one of its own
 // `test:summary` events is likewise unexpected, not resolved by keeping
 // the last one.
-function nodeFileOutcomes(events, files, cwd) {
+function nodeFileOutcomes(events, files, cwd, tests) {
   const outcomes = new Map();
   const nonLeafFailed = new Set();
   let sawAggregateSummary = false;
@@ -360,7 +386,11 @@ function nodeFileOutcomes(events, files, cwd) {
     );
   if (aggregateFailed)
     check(
-      nonLeafFailed.size > 0 ||
+      // isolation:none has only an aggregate. A recorded failed case
+      // explains its failure, but cannot supply a successful file summary.
+      (outcomes.size === 0 &&
+        tests.some(({ status }) => status === "failed")) ||
+        nonLeafFailed.size > 0 ||
         [...outcomes.values()].some((outcome) => outcome !== "completed"),
       "events",
       "contradictory_file_outcome",
@@ -477,9 +507,13 @@ export function collectNodeTestIdentities(
 export function mapNodeTestResults(
   events,
   files,
-  { cwd = process.cwd(), processOutcomeFor } = {},
+  { cwd = process.cwd(), processOutcomeFor, isolation } = {},
 ) {
-  const tests = nodeTestRows(events, files, cwd);
+  const tests = nodeTestRows(
+    nodeCaseEvents(events, files, cwd, isolation),
+    files,
+    cwd,
+  );
   check(tests.length > 0, "events", "no_node_cases");
   // Default outcome comes from the run's own `test:summary` evidence: a
   // file that never reported one (crashed before Node could emit it) is
@@ -497,7 +531,7 @@ export function mapNodeTestResults(
   // without ever looking at what the caller returned; only the *result* of
   // that downgrade-only rule, never the validation itself, is skipped once
   // intrinsic evidence already shows failure.
-  const summaries = nodeFileOutcomes(events, files, cwd);
+  const summaries = nodeFileOutcomes(events, files, cwd, tests);
   const outcomeFor = (file, index) => {
     const intrinsic = summaries.get(file) ?? "failed";
     const provided = processOutcomeFor
