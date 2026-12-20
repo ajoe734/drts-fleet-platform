@@ -209,11 +209,12 @@ function orderedSteps(smoke) {
 }
 
 // Keep the formal requirements independent of the caller's mutable case map.
-// Checks belong to a step, while D2 approvals belong to a case across steps.
+// Checks and selections belong to a step, while D2 approvals follow each case.
 const { smoke: formalSmoke, cases: formalCases } = loadCaseMap();
-const REQUIRED_CHECKS = orderedSteps(formalSmoke).map(({ checks }) =>
-  Object.freeze(checks),
-);
+const REQUIRED_STEPS = orderedSteps(formalSmoke).map((step) => ({
+  checks: Object.freeze(step.checks),
+  d2: Object.freeze(step.d2_case_ids),
+}));
 const REQUIRED_D2_APPROVALS = new Map(
   formalCases.map((row) => [
     row.case_id,
@@ -222,9 +223,9 @@ const REQUIRED_D2_APPROVALS = new Map(
 );
 
 function requireStepChecks(step) {
-  const required = REQUIRED_CHECKS[step.order - 1];
+  const { checks } = REQUIRED_STEPS[step.order - 1];
   requireValue(
-    required.every((check) => step.checks.includes(check)),
+    checks.every((check) => step.checks.includes(check)),
     `missing_checks:${step.id}`,
   );
 }
@@ -309,7 +310,7 @@ function hasSmokeOrder(row, order) {
   return false;
 }
 
-function formalCaseIdsForOrder(byId, order) {
+function reverseCaseIdsForOrder(byId, order) {
   const d2 = [];
   const support = [];
   for (const row of byId.values()) {
@@ -338,6 +339,22 @@ function sameCaseIdSet(actualIds, expectedIds) {
   return true;
 }
 
+// Both directions can agree after the same case is removed or replaced.
+function matchesRequiredD2Cases(order, selectedIds, reverseIds) {
+  const required = REQUIRED_STEPS[order - 1].d2;
+  // Standalone SIP basic is the only step without a D2 selection.
+  if (order === 1) {
+    return (
+      required.length === 0 &&
+      selectedIds.length === 0 &&
+      reverseIds.length === 0
+    );
+  }
+  return (
+    sameCaseIdSet(selectedIds, required) && sameCaseIdSet(reverseIds, required)
+  );
+}
+
 function requireCaseCoverage(plan, byId) {
   for (const step of plan) {
     // Only the provider fault step can select a variant or use D1 support.
@@ -353,13 +370,10 @@ function requireCaseCoverage(plan, byId) {
     ) {
       continue;
     }
-    const { d2, support } = formalCaseIdsForOrder(byId, step.order);
+    const { d2, support } = reverseCaseIdsForOrder(byId, step.order);
     const ids = step.cases.map((entry) => entry.case_id);
     requireValue(
-      support.length === 0 &&
-        (step.order === 1
-          ? ids.length === 0 && d2.length === 0
-          : sameCaseIdSet(ids, d2)),
+      support.length === 0 && matchesRequiredD2Cases(step.order, ids, d2),
       error,
     );
   }
@@ -402,13 +416,13 @@ function sameNonEmptyBookingCases(bookingStep, dispatchStep, byId) {
       return false;
     }
   }
-  const booking = formalCaseIdsForOrder(byId, bookingStep.order);
-  const dispatch = formalCaseIdsForOrder(byId, dispatchStep.order);
+  const booking = reverseCaseIdsForOrder(byId, bookingStep.order);
+  const dispatch = reverseCaseIdsForOrder(byId, dispatchStep.order);
   return (
     booking.support.length === 0 &&
     dispatch.support.length === 0 &&
-    sameCaseIdSet(bookingIds, booking.d2) &&
-    sameCaseIdSet(dispatchIds, dispatch.d2)
+    matchesRequiredD2Cases(bookingStep.order, bookingIds, booking.d2) &&
+    matchesRequiredD2Cases(dispatchStep.order, dispatchIds, dispatch.d2)
   );
 }
 
@@ -511,7 +525,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
   );
   const [requiredCase] = fault.cases;
   const requiredRow = byId.get(requiredCase.case_id);
-  const formal = formalCaseIdsForOrder(byId, fault.order);
+  const reverse = reverseCaseIdsForOrder(byId, fault.order);
   requireValue(
     requiredCase.case_id === PROVIDER_FAULT_D2_CASE_ID &&
       requiredRow.smoke_orders?.length === 1 &&
@@ -520,11 +534,11 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
       !requiredCase.required_evidence_levels.includes(D4_PILOT) &&
       isPlainObject(requiredRow?.prerequisites?.d2) &&
       requiredRow.prerequisites.d2.profile === expectedD2Profile &&
-      sameCaseIdSet([requiredCase.case_id], formal.d2),
+      matchesRequiredD2Cases(fault.order, [requiredCase.case_id], reverse.d2),
     `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
   );
   requireValue(
-    sameCaseIdSet([support.case_id], formal.support),
+    sameCaseIdSet([support.case_id], reverse.support),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
   );
   requireD2Approvals(
