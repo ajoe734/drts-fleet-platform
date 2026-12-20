@@ -397,6 +397,7 @@ function recordSourceGaps(
   record: Partial<EvidenceRecord>,
   frozen: Freeze | null,
   productRef: string | undefined,
+  language: string,
 ) {
   const gaps: string[] = [];
   const executed =
@@ -414,8 +415,22 @@ function recordSourceGaps(
     (expected !== undefined && value === expected);
   if (!matches(record.candidate_sha, frozen?.merge_sha))
     gaps.push("candidate_sha");
+  // Fixed identifiers cannot be superseded by a later matching entry.
+  // Only the receipt channel carries candidate_version assertions.
+  const domain = record.observed_effects?.domain_receipts_verified;
+  if (
+    Array.isArray(domain) &&
+    domain.some(
+      (entry) =>
+        typeof entry === "string" &&
+        entry.startsWith("candidate_version=") &&
+        entry.slice("candidate_version=".length) !== frozen?.merge_sha,
+    )
+  )
+    gaps.push("candidate_version");
   const scope = record.scope;
   if (
+    !matches(scope?.language_stratum, language) ||
     !matches(scope?.product_ref, productRef) ||
     !matches(scope?.tool_schema_version, catalog.tool_contract_version) ||
     !matches(
@@ -805,7 +820,12 @@ export function reconcileReleaseCoverage(
       return {
         status: statusOf(r.status),
         levels: Array.isArray(r.evidence_levels) ? r.evidence_levels : [],
-        gaps: recordSourceGaps(r, frozen, productFor(r.scope?.product_ref)),
+        gaps: recordSourceGaps(
+          r,
+          frozen,
+          productFor(r.scope?.product_ref),
+          spec.stratification.language_stratum,
+        ),
       };
     });
     const statuses = observations.map((o) => o.status);
