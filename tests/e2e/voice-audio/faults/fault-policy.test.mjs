@@ -2554,3 +2554,301 @@ test("PR #4193 round-5 #1-#3: scheduleFaults pins vadRmsThreshold and assessReco
     true,
   );
 });
+
+test("PR #4193 round-6 #1-#2: assessRecovery checks full recovery-window callee arrivals regardless of seq filtering or recovery playback pinning", () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const oldId = scope.playbackIdHash;
+  const oldGen = scope.playbackGeneration;
+  const newId = "9".repeat(64);
+  const newGen = oldGen + 1;
+  const channelIdHash = "4".repeat(64);
+  const times = [0, 20, 40, 60, 80, 100];
+  const setup = (kind) => {
+    const oldFrames = times.map((_, idx) =>
+      sineMuLawPayload(440, idx * 160, 10000),
+    );
+    const newFrames = times.map((_, idx) =>
+      sineMuLawPayload(660, idx * 160, 10000),
+    );
+    const callerWave = (idx) => sineMuLawPayload(1100, idx * 160, 12000);
+    const silence = () => new Uint8Array(160).fill(0xff);
+    const mk = (direction, ssrc, idx, ms, payload, extra = {}) => ({
+      direction,
+      source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      ssrc,
+      payloadType: 0,
+      sequenceNumber: (direction === "caller" ? 2000 : 1000) + idx,
+      timestamp: (direction === "caller" ? 800000 : 500000) + idx * 160,
+      arrivalMs: ms,
+      payload,
+      ...extra,
+    });
+    const callee = times.map((ms, idx) =>
+      mk(
+        "callee",
+        2222,
+        idx,
+        ms,
+        kind === "barge_in" && ms > 60 ? newFrames[idx] : oldFrames[idx],
+        {
+          attribution: {
+            callIdHash: scope.callIdHash,
+            playbackIdHash: kind === "barge_in" && ms > 60 ? newId : oldId,
+            playbackGeneration:
+              kind === "barge_in" && ms > 60 ? newGen : oldGen,
+          },
+        },
+      ),
+    );
+    const caller = times.map((ms, idx) => {
+      if (ms === 60) {
+        return mk(
+          "caller",
+          1111,
+          idx,
+          ms,
+          kind === "echo" ? oldFrames[1].slice() : callerWave(idx),
+          {
+            speech: {
+              speechCandidate: true,
+              echoChecked: true,
+              likelyEcho: kind === "echo",
+            },
+          },
+        );
+      }
+      if (kind === "echo" && ms === 100) {
+        return mk("caller", 1111, idx, ms, callerWave(idx), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: false,
+          },
+        });
+      }
+      return mk("caller", 1111, idx, ms, silence(), {
+        speech: {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        },
+      });
+    });
+    const { data } = activeCall(
+      kind,
+      "assistant_audio_started",
+      kind === "barge_in"
+        ? { type: "barge_in", assistantPlaying: true, outputCleared: true }
+        : { type: "echo_observed" },
+      {
+        type: "audio_resumed",
+        receivedFrameCount: 2,
+        echoAssessment: "checked_non_echo",
+        ...(kind === "barge_in"
+          ? { playbackIdHash: newId, playbackGeneration: newGen }
+          : {}),
+      },
+      { channelIdHash },
+    );
+    data.mediaCapture = {
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      packets: sortPkts([...caller, ...callee]),
+    };
+    data.fault.atMs = 65;
+    data.recovery.atMs = 100;
+    data.cleanup.atMs = 110;
+    const [trigger] = scheduleFaults(
+      {
+        ...plan,
+        faults: [kind],
+        channelIdHash,
+        recoveryTimeoutMs: 120,
+        cleanupTimeoutMs: 20,
+      },
+      [
+        {
+          ...accepted,
+          type: "assistant_audio_started",
+          channelIdHash,
+        },
+      ],
+      20,
+    );
+    return { trigger, data };
+  };
+
+  for (const withCount of [true, false]) {
+    const run = (s, rec) => {
+      Object.assign(s.data.recovery, rec);
+      if (!withCount) {
+        delete s.data.recovery.receivedFrameCount;
+      }
+      sortPkts(s.data.mediaCapture.packets);
+      return assessRecovery(s.trigger, s.data, 120, readback, {
+        dispatchedAtMs: 45,
+      });
+    };
+    const assertReject = (r, label) => {
+      assert.equal(r.ok, false, label);
+      assert.equal(r.lastSuccessfulStage, "fault", label);
+      assert.equal(r.firstFailedStage, "recovery", label);
+      assert.equal(r.reason, "missing_recovery_proof", label);
+      assert.equal(r.recoveryMs, 80, label);
+      assert.equal(r.cleanup, "clean", label);
+    };
+
+    // #1 barge_in reordered new-gen replay (normal & wraparound) + clean controls
+    const applyF1 = (s) => {
+      const c = byDir(s.data.mediaCapture, "caller");
+      const d = byDir(s.data.mediaCapture, "callee");
+      d[3].arrivalMs = c[3].arrivalMs + 4;
+      d[3].attribution = {
+        callIdHash: scope.callIdHash,
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+      };
+      d[3].payload = sineMuLawPayload(660, 3 * 160, 10000);
+      return { c, d };
+    };
+    for (const [label, wrap] of [
+      ["normal", false],
+      ["wrap", true],
+    ]) {
+      const s = setup("barge_in");
+      const { c, d } = applyF1(s);
+      d[4].payload = c[3].payload.slice();
+      if (wrap) {
+        d.forEach((p, j) => {
+          p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+        });
+      }
+      swapSeqTs(d[3], d[4]);
+      assertReject(
+        run(s, withCount ? { receivedFrameCount: 1 } : {}),
+        `F1_${label}:${withCount}`,
+      );
+
+      const ctrl = setup("barge_in");
+      const { d: ctrlD } = applyF1(ctrl);
+      if (wrap) {
+        ctrlD.forEach((p, j) => {
+          p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+        });
+      }
+      swapSeqTs(ctrlD[3], ctrlD[4]);
+      assert.equal(
+        run(ctrl, withCount ? { receivedFrameCount: 1 } : {}).ok,
+        true,
+        `F1_ctrl_${label}:${withCount}`,
+      );
+    }
+
+    const prefault = setup("barge_in");
+    const { c: pfC, d: pfD } = applyF1(prefault);
+    pfD[3].payload = pfC[3].payload.slice();
+    assertReject(
+      run(prefault, withCount ? { receivedFrameCount: 2 } : {}),
+      `F1_prefault:${withCount}`,
+    );
+
+    // #2 echo pinned NEW/8 with OLD/7 replay inside (fault.atMs, recovery.atMs]
+    const applyF2 = (s, replay) => {
+      const c = byDir(s.data.mediaCapture, "caller");
+      const d = byDir(s.data.mediaCapture, "callee");
+      c[4].payload = sineMuLawPayload(900);
+      c[4].speech = {
+        speechCandidate: true,
+        echoChecked: true,
+        likelyEcho: false,
+        referencePlaybackIdHash: oldId,
+        referencePlaybackGeneration: oldGen,
+      };
+      d[4].arrivalMs += 5;
+      if (replay) {
+        d[4].payload = c[4].payload.slice();
+      }
+      d[5].attribution = {
+        callIdHash: scope.callIdHash,
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+      };
+      d[5].payload = sineMuLawPayload(660, 5 * 160, 10000);
+      d[5].arrivalMs -= 1;
+      c[5].speech.referencePlaybackIdHash = newId;
+      c[5].speech.referencePlaybackGeneration = newGen;
+      return { c, d };
+    };
+
+    const eUnpinned = setup("echo");
+    applyF2(eUnpinned, true);
+    assertReject(
+      run(eUnpinned, withCount ? { receivedFrameCount: 2 } : {}),
+      `F2_unpinned:${withCount}`,
+    );
+
+    const ePinned = setup("echo");
+    applyF2(ePinned, true);
+    assertReject(
+      run(ePinned, {
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+        ...(withCount ? { receivedFrameCount: 1 } : {}),
+      }),
+      `F2_pinned:${withCount}`,
+    );
+
+    const eClean = setup("echo");
+    applyF2(eClean, false);
+    assert.equal(
+      run(eClean, {
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+        ...(withCount ? { receivedFrameCount: 1 } : {}),
+      }).ok,
+      true,
+      `F2_ctrl_pinned_clean:${withCount}`,
+    );
+
+    const ePost = setup("echo");
+    const { c: postC, d: postD } = applyF2(ePost, false);
+    const lastD = postD[5];
+    ePost.data.mediaCapture.packets.push({
+      ...lastD,
+      sequenceNumber: (lastD.sequenceNumber + 1) & 0xffff,
+      timestamp: (lastD.timestamp + 160) >>> 0,
+      arrivalMs: 101,
+      payload: postC[4].payload.slice(),
+      attribution: {
+        callIdHash: scope.callIdHash,
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+      },
+    });
+    assert.equal(
+      run(ePost, {
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+        ...(withCount ? { receivedFrameCount: 1 } : {}),
+      }).ok,
+      true,
+      `F2_ctrl_post_window:${withCount}`,
+    );
+  }
+});

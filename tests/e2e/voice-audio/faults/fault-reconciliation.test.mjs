@@ -4569,3 +4569,270 @@ test("PR #4193 round-5 #1-#3: all three entry points enforce pinned VAD threshol
   assert.equal(post.rExec.ok, true);
   assert.equal(post.rRestart.status, "succeeded");
 });
+
+test("PR #4193 round-6 #1-#2: all three entry points reject reordered barge_in replay and pinned echo recovery replay", async () => {
+  const callIdHash = "a".repeat(64);
+  const oldId = "3".repeat(64);
+  const oldGen = 7;
+  const newId = "9".repeat(64);
+  const newGen = 8;
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const runCase = async (label, kind, mutateCap, recExtra, withCount) => {
+    const execH = buildRestartConversationHarness(kind, 45);
+    const execRecord = await execH.send().promise;
+    assert.equal(execRecord.status, "succeeded", label);
+    assert.equal(execH.calls.length, 1, label);
+
+    const restartH = buildRestartConversationHarness(kind, 45);
+    const first = restartH.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = restartH.store.rows.get(first.key);
+
+    const cap = execH.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    sortPkts(cap.packets);
+    const observed = execH.makeObserved(cap, {
+      faultAtMs: 65,
+      recoveryAtMs: 100,
+      cleanupAtMs: 110,
+    });
+    Object.assign(observed.recovery, recExtra);
+    if (!withCount) {
+      delete observed.recovery.receivedFrameCount;
+    }
+
+    const rPolicy = assessRecovery(
+      execH.trigger,
+      observed,
+      120,
+      {},
+      { dispatchedAtMs: 45 },
+    );
+    const rExec = assessExecutedRecovery(
+      execRecord,
+      execH.trigger,
+      observed,
+      120,
+      {},
+    );
+    restartH.advance(120);
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger: restartH.trigger,
+      dispatchedAtMs: 45,
+      settledAtMs: 120,
+      booking: execH.booking,
+      observed,
+    };
+    const rRestart = await restartH.send(() =>
+      Promise.reject(new Error("must_not_redispatch")),
+    ).promise;
+    assert.equal(restartH.calls.length, 1, label);
+    return { rPolicy, rExec, rRestart };
+  };
+  const applyF1Base = (cap) => {
+    const c = byDir(cap, "caller");
+    const d = byDir(cap, "callee");
+    d[3].arrivalMs = c[3].arrivalMs + 4;
+    d[3].attribution = {
+      callIdHash,
+      playbackIdHash: newId,
+      playbackGeneration: newGen,
+    };
+    d[3].payload = sineMuLawPayload(660, 3 * 160, 10000);
+    return { c, d };
+  };
+  const applyF2Base = (cap, replay) => {
+    const c = byDir(cap, "caller");
+    const d = byDir(cap, "callee");
+    c[4].payload = sineMuLawPayload(900);
+    c[4].speech = {
+      speechCandidate: true,
+      echoChecked: true,
+      likelyEcho: false,
+      referencePlaybackIdHash: oldId,
+      referencePlaybackGeneration: oldGen,
+    };
+    d[4].arrivalMs += 5;
+    if (replay) {
+      d[4].payload = c[4].payload.slice();
+    }
+    d[5].attribution = {
+      callIdHash,
+      playbackIdHash: newId,
+      playbackGeneration: newGen,
+    };
+    d[5].payload = sineMuLawPayload(660, 5 * 160, 10000);
+    d[5].arrivalMs -= 1;
+    c[5].speech.referencePlaybackIdHash = newId;
+    c[5].speech.referencePlaybackGeneration = newGen;
+    return { c, d };
+  };
+  const assertReject = (res, label) => {
+    for (const r of [res.rPolicy, res.rExec]) {
+      assert.equal(r.ok, false, label);
+      assert.equal(r.lastSuccessfulStage, "fault", label);
+      assert.equal(r.firstFailedStage, "recovery", label);
+      assert.equal(r.reason, "missing_recovery_proof", label);
+      assert.equal(r.recoveryMs, 80, label);
+      assert.equal(r.cleanup, "clean", label);
+    }
+    assert.equal(res.rRestart.status, "unknown", label);
+  };
+  const assertPass = (res, label) => {
+    assert.equal(res.rPolicy.ok, true, label);
+    assert.equal(res.rExec.ok, true, label);
+    assert.equal(res.rRestart.status, "succeeded", label);
+  };
+
+  for (const withCount of [true, false]) {
+    for (const [label, wrap] of [
+      ["normal", false],
+      ["wrap", true],
+    ]) {
+      assertReject(
+        await runCase(
+          `F1_reordered_${label}_${withCount}`,
+          "barge_in",
+          (cap) => {
+            const { c, d } = applyF1Base(cap);
+            d[4].payload = c[3].payload.slice();
+            if (wrap) {
+              d.forEach((p, j) => {
+                p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+              });
+            }
+            swapSeqTs(d[3], d[4]);
+          },
+          withCount ? { receivedFrameCount: 1 } : {},
+          withCount,
+        ),
+        `F1_reordered_${label}_${withCount}`,
+      );
+
+      assertPass(
+        await runCase(
+          `F1_ctrl_clean_${label}_${withCount}`,
+          "barge_in",
+          (cap) => {
+            const { d } = applyF1Base(cap);
+            if (wrap) {
+              d.forEach((p, j) => {
+                p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+              });
+            }
+            swapSeqTs(d[3], d[4]);
+          },
+          withCount ? { receivedFrameCount: 1 } : {},
+          withCount,
+        ),
+        `F1_ctrl_clean_${label}_${withCount}`,
+      );
+    }
+
+    assertReject(
+      await runCase(
+        `F1_prefault_${withCount}`,
+        "barge_in",
+        (cap) => {
+          const { c, d } = applyF1Base(cap);
+          d[3].payload = c[3].payload.slice();
+        },
+        withCount ? { receivedFrameCount: 2 } : {},
+        withCount,
+      ),
+      `F1_prefault_${withCount}`,
+    );
+
+    assertReject(
+      await runCase(
+        `F2_unpinned_${withCount}`,
+        "echo",
+        (cap) => {
+          applyF2Base(cap, true);
+        },
+        withCount ? { receivedFrameCount: 2 } : {},
+        withCount,
+      ),
+      `F2_unpinned_${withCount}`,
+    );
+
+    assertReject(
+      await runCase(
+        `F2_pinned_${withCount}`,
+        "echo",
+        (cap) => {
+          applyF2Base(cap, true);
+        },
+        {
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+          ...(withCount ? { receivedFrameCount: 1 } : {}),
+        },
+        withCount,
+      ),
+      `F2_pinned_${withCount}`,
+    );
+
+    assertPass(
+      await runCase(
+        `F2_ctrl_pinned_clean_${withCount}`,
+        "echo",
+        (cap) => {
+          applyF2Base(cap, false);
+        },
+        {
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+          ...(withCount ? { receivedFrameCount: 1 } : {}),
+        },
+        withCount,
+      ),
+      `F2_ctrl_pinned_clean_${withCount}`,
+    );
+
+    assertPass(
+      await runCase(
+        `F2_ctrl_post_window_${withCount}`,
+        "echo",
+        (cap) => {
+          const { c, d } = applyF2Base(cap, false);
+          const lastD = d[5];
+          cap.packets.push({
+            ...lastD,
+            sequenceNumber: (lastD.sequenceNumber + 1) & 0xffff,
+            timestamp: (lastD.timestamp + 160) >>> 0,
+            arrivalMs: 101,
+            payload: c[4].payload.slice(),
+            attribution: {
+              callIdHash,
+              playbackIdHash: newId,
+              playbackGeneration: newGen,
+            },
+          });
+        },
+        {
+          playbackIdHash: newId,
+          playbackGeneration: newGen,
+          ...(withCount ? { receivedFrameCount: 1 } : {}),
+        },
+        withCount,
+      ),
+      `F2_ctrl_post_window_${withCount}`,
+    );
+  }
+});

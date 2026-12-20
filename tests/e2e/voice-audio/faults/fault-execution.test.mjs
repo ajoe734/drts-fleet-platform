@@ -4947,3 +4947,210 @@ test("PR #4193 round-5 #1-#3: assessExecutedRecovery enforces pinned VAD thresho
   );
   assert.equal(rPost.ok, true, "barge_in_post_window_d5_replay_101");
 });
+
+test("PR #4193 round-6 #1-#2: assessExecutedRecovery rejects reordered barge_in replay and pinned echo recovery replay", async () => {
+  const oldId = scope.playbackIdHash;
+  const oldGen = scope.playbackGeneration;
+  const newId = "9".repeat(64);
+  const newGen = oldGen + 1;
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const runExec = async (kind, mutateCap, recExtra, withCount) => {
+    const fx = buildConversationDispatchFixture(kind, 45);
+    const ledger = freshLedger();
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      fx.trigger,
+      { [kind]: () => ++calls },
+      () => 45,
+    );
+    await record.promise;
+    const cap = fx.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    sortPkts(cap.packets);
+    const obs = fx.makeObserved(cap, { recoveryExtra: recExtra });
+    if (!withCount) {
+      delete obs.recovery.receivedFrameCount;
+    }
+    const res = assessExecutedRecovery(record, fx.trigger, obs, 120, readback);
+    assert.deepEqual(
+      assessExecutedRecovery(record, fx.trigger, obs, 120, readback),
+      res,
+    );
+    assert.equal(calls, 1);
+    return res;
+  };
+  const applyF1Base = (cap) => {
+    const c = byDir(cap, "caller");
+    const d = byDir(cap, "callee");
+    d[3].arrivalMs = c[3].arrivalMs + 4;
+    d[3].attribution = {
+      callIdHash: scope.callIdHash,
+      playbackIdHash: newId,
+      playbackGeneration: newGen,
+    };
+    d[3].payload = sineMuLawPayload(660, 3 * 160, 10000);
+    return { c, d };
+  };
+  const applyF2Base = (cap, replay) => {
+    const c = byDir(cap, "caller");
+    const d = byDir(cap, "callee");
+    c[4].payload = sineMuLawPayload(900);
+    c[4].speech = {
+      speechCandidate: true,
+      echoChecked: true,
+      likelyEcho: false,
+      referencePlaybackIdHash: oldId,
+      referencePlaybackGeneration: oldGen,
+    };
+    d[4].arrivalMs += 5;
+    if (replay) {
+      d[4].payload = c[4].payload.slice();
+    }
+    d[5].attribution = {
+      callIdHash: scope.callIdHash,
+      playbackIdHash: newId,
+      playbackGeneration: newGen,
+    };
+    d[5].payload = sineMuLawPayload(660, 5 * 160, 10000);
+    d[5].arrivalMs -= 1;
+    c[5].speech.referencePlaybackIdHash = newId;
+    c[5].speech.referencePlaybackGeneration = newGen;
+    return { c, d };
+  };
+  const assertReject = (r, label) => {
+    assert.equal(r.ok, false, label);
+    assert.equal(r.lastSuccessfulStage, "fault", label);
+    assert.equal(r.firstFailedStage, "recovery", label);
+    assert.equal(r.reason, "missing_recovery_proof", label);
+    assert.equal(r.recoveryMs, 80, label);
+    assert.equal(r.cleanup, "clean", label);
+  };
+
+  for (const withCount of [true, false]) {
+    for (const [label, wrap] of [
+      ["normal", false],
+      ["wrap", true],
+    ]) {
+      const rBad = await runExec(
+        "barge_in",
+        (cap) => {
+          const { c, d } = applyF1Base(cap);
+          d[4].payload = c[3].payload.slice();
+          if (wrap) {
+            d.forEach((p, j) => {
+              p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+            });
+          }
+          swapSeqTs(d[3], d[4]);
+        },
+        withCount ? { receivedFrameCount: 1 } : {},
+        withCount,
+      );
+      assertReject(rBad, `F1_${label}:${withCount}`);
+
+      const rCtrl = await runExec(
+        "barge_in",
+        (cap) => {
+          const { d } = applyF1Base(cap);
+          if (wrap) {
+            d.forEach((p, j) => {
+              p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+            });
+          }
+          swapSeqTs(d[3], d[4]);
+        },
+        withCount ? { receivedFrameCount: 1 } : {},
+        withCount,
+      );
+      assert.equal(rCtrl.ok, true, `F1_ctrl_${label}:${withCount}`);
+    }
+
+    const rPrefault = await runExec(
+      "barge_in",
+      (cap) => {
+        const { c, d } = applyF1Base(cap);
+        d[3].payload = c[3].payload.slice();
+      },
+      withCount ? { receivedFrameCount: 2 } : {},
+      withCount,
+    );
+    assertReject(rPrefault, `F1_prefault:${withCount}`);
+
+    const rEchoUnpinned = await runExec(
+      "echo",
+      (cap) => {
+        applyF2Base(cap, true);
+      },
+      withCount ? { receivedFrameCount: 2 } : {},
+      withCount,
+    );
+    assertReject(rEchoUnpinned, `F2_unpinned:${withCount}`);
+
+    const rEchoPinned = await runExec(
+      "echo",
+      (cap) => {
+        applyF2Base(cap, true);
+      },
+      {
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+        ...(withCount ? { receivedFrameCount: 1 } : {}),
+      },
+      withCount,
+    );
+    assertReject(rEchoPinned, `F2_pinned:${withCount}`);
+
+    const rEchoClean = await runExec(
+      "echo",
+      (cap) => {
+        applyF2Base(cap, false);
+      },
+      {
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+        ...(withCount ? { receivedFrameCount: 1 } : {}),
+      },
+      withCount,
+    );
+    assert.equal(rEchoClean.ok, true, `F2_ctrl_pinned_clean:${withCount}`);
+
+    const rEchoPost = await runExec(
+      "echo",
+      (cap) => {
+        const { c, d } = applyF2Base(cap, false);
+        const lastD = d[5];
+        cap.packets.push({
+          ...lastD,
+          sequenceNumber: (lastD.sequenceNumber + 1) & 0xffff,
+          timestamp: (lastD.timestamp + 160) >>> 0,
+          arrivalMs: 101,
+          payload: c[4].payload.slice(),
+          attribution: {
+            callIdHash: scope.callIdHash,
+            playbackIdHash: newId,
+            playbackGeneration: newGen,
+          },
+        });
+      },
+      {
+        playbackIdHash: newId,
+        playbackGeneration: newGen,
+        ...(withCount ? { receivedFrameCount: 1 } : {}),
+      },
+      withCount,
+    );
+    assert.equal(rEchoPost.ok, true, `F2_ctrl_post_window:${withCount}`);
+  }
+});

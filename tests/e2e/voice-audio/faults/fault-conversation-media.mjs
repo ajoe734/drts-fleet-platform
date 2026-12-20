@@ -2000,10 +2000,14 @@ function assessBargeInMedia({
   }
 
   const maxPreRecoveryCalleeSeq = maxSeqBefore(calleeEntries, fault.atMs, true);
-  const recoveryCalleeEntries = calleeEntries.filter(
+  const upToRecoveryCalleeEntries = calleeEntries.filter(
+    (entry) => entry.arrivalMs <= recovery.atMs,
+  );
+  const allRecoveryWindowCalleeEntries = upToRecoveryCalleeEntries.filter(
+    (entry) => entry.arrivalMs > fault.atMs,
+  );
+  const recoveryCalleeEntries = allRecoveryWindowCalleeEntries.filter(
     (entry) =>
-      entry.arrivalMs > fault.atMs &&
-      entry.arrivalMs <= recovery.atMs &&
       entry.seq > maxPreRecoveryCalleeSeq &&
       samePlayback(
         entry.packet.attribution,
@@ -2044,9 +2048,6 @@ function assessBargeInMedia({
 
   const maxPreRecoveryCallerSeq = maxSeqBefore(callerEntries, fault.atMs, true);
   const upToRecoveryCallerEntries = callerEntries.filter(
-    (entry) => entry.arrivalMs <= recovery.atMs,
-  );
-  const upToRecoveryCalleeEntries = calleeEntries.filter(
     (entry) => entry.arrivalMs <= recovery.atMs,
   );
   const allRecoveryWindowCallerEntries = upToRecoveryCallerEntries.filter(
@@ -2180,9 +2181,18 @@ function assessBargeInMedia({
   });
   if (recoveryEchoError) return recoveryEchoError;
 
+  const recoveryContradictionCalleeEntries = upToRecoveryCalleeEntries.filter(
+    (entry) =>
+      entry.arrivalMs > fault.atMs ||
+      samePlayback(
+        entry.packet.attribution,
+        recovery.playbackIdHash,
+        recovery.playbackGeneration,
+      ),
+  );
   if (
     hasCalleeReplayingCallerContradiction(
-      recoveryCalleeEntries,
+      recoveryContradictionCalleeEntries,
       upToRecoveryCallerEntries,
       upToRecoveryCalleeEntries,
       profile,
@@ -3009,17 +3019,17 @@ function assessEchoMedia({
   });
   if (recoveryEchoError) return recoveryEchoError;
 
-  const rawCalleeRecoveryEntries = upToRecoveryCalleeEntries.filter(
-    (entry) =>
-      entry.arrivalMs > fault.atMs &&
-      entry.arrivalMs <= recovery.atMs &&
-      entry.seq > maxPreRecoveryCalleeSeq,
+  const allRecoveryWindowCalleeEntries = upToRecoveryCalleeEntries.filter(
+    (entry) => entry.arrivalMs > fault.atMs,
+  );
+  const rawCalleeRecoveryEntries = allRecoveryWindowCalleeEntries.filter(
+    (entry) => entry.seq > maxPreRecoveryCalleeSeq,
   );
   if (rawCalleeRecoveryEntries.length === 0) {
     return makeFail("recovery", "missing_recovery_audio", true, [], measured);
   }
   if (
-    rawCalleeRecoveryEntries.some(
+    allRecoveryWindowCalleeEntries.some(
       (entry) =>
         entry.packet.attribution.playbackGeneration <
         trigger.playbackGeneration,
@@ -3204,7 +3214,7 @@ function assessEchoMedia({
 
   if (
     hasCalleeReplayingCallerContradiction(
-      calleeRecoveryEntries,
+      allRecoveryWindowCalleeEntries,
       upToRecoveryCallerEntries,
       upToRecoveryCalleeEntries,
       profile,

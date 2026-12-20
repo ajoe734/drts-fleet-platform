@@ -2762,3 +2762,205 @@ test("PR #4193 round-5 #1-#4: independent VAD threshold binding, duplicate audio
     true,
   );
 });
+
+test("PR #4193 round-6 #1-#2: full recovery-window callee replay checks stay independent of seq filtering and recovery playback pinning", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const applyF1Base = (fx) => {
+    const c = byDir(fx, "caller");
+    const d = byDir(fx, "callee");
+    d[2].arrivalMs = c[2].arrivalMs + 4;
+    d[2].attribution = buildAttr(NEW_PLAYBACK_ID, NEW_PLAYBACK_GEN);
+    d[2].payload = sineMuLawPayload(660, 2 * 160, 10000);
+    return { c, d };
+  };
+  const applyF2Base = (fx, replay) => {
+    const c = byDir(fx, "caller");
+    const d = byDir(fx, "callee");
+    c[3].payload = sineMuLawPayload(900);
+    c[3].speech = assessCallerSpeech(
+      c[3].payload,
+      buildEchoRef(d.slice(0, 3).map((p) => p.payload)),
+      {
+        referencePlaybackIdHash: OLD_PLAYBACK_ID,
+        referencePlaybackGeneration: OLD_PLAYBACK_GEN,
+      },
+    );
+    d[3].arrivalMs += 5;
+    if (replay) {
+      d[3].payload = c[3].payload.slice();
+    }
+    for (let j = 4; j <= 5; j += 1) {
+      d[j].attribution = buildAttr(NEW_PLAYBACK_ID, NEW_PLAYBACK_GEN);
+      d[j].payload = sineMuLawPayload(660, j * 160, 10000);
+    }
+    d[4].arrivalMs -= 1;
+    c[4].speech.referencePlaybackIdHash = NEW_PLAYBACK_ID;
+    c[4].speech.referencePlaybackGeneration = NEW_PLAYBACK_GEN;
+    return { c, d };
+  };
+
+  for (const withCount of [true, false]) {
+    const run = (fx, rec) => {
+      Object.assign(fx.recovery, rec);
+      if (!withCount) {
+        delete fx.recovery.receivedFrameCount;
+      }
+      fx.capture.packets = sortPackets(fx.capture.packets);
+      const r1 = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+      const r2 = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+      assert.deepEqual(r1, r2);
+      return r1;
+    };
+
+    // #1 unfiltered control
+    {
+      const fx = buildBargeInFixture();
+      const { c, d } = applyF1Base(fx);
+      d[3].payload = c[2].payload.slice();
+      const r = run(fx, withCount ? { receivedFrameCount: 3 } : {});
+      assert.equal(r.ok, false, `F1_unfiltered:${withCount}`);
+      assert.equal(r.faultVerified, true);
+      assert.equal(r.stage, "recovery");
+      assert.equal(r.reason, "contradictory_echo_observation");
+    }
+
+    // #1 reordered replay (normal & 16-bit wraparound)
+    for (const [label, wrap] of [
+      ["normal", false],
+      ["wrap", true],
+    ]) {
+      const fx = buildBargeInFixture();
+      const { c, d } = applyF1Base(fx);
+      d[3].payload = c[2].payload.slice();
+      if (wrap) {
+        d.forEach((p, j) => {
+          p.sequenceNumber = (65535 - 2 + j) & 0xffff;
+        });
+      }
+      swapSeqTs(d[2], d[3]);
+      const r = run(fx, withCount ? { receivedFrameCount: 2 } : {});
+      assert.equal(r.ok, false, `F1_reordered_${label}:${withCount}`);
+      assert.equal(r.faultVerified, true);
+      assert.equal(r.stage, "recovery");
+      assert.equal(r.reason, "contradictory_echo_observation");
+
+      // positive control: same reorder without replay
+      const ctrl = buildBargeInFixture();
+      const { d: ctrlD } = applyF1Base(ctrl);
+      if (wrap) {
+        ctrlD.forEach((p, j) => {
+          p.sequenceNumber = (65535 - 2 + j) & 0xffff;
+        });
+      }
+      swapSeqTs(ctrlD[2], ctrlD[3]);
+      assert.equal(
+        run(ctrl, withCount ? { receivedFrameCount: 2 } : {}).ok,
+        true,
+        `F1_ctrl_clean_${label}:${withCount}`,
+      );
+    }
+
+    // #1 pre-fault NEW/8 frame replaying caller barge-in
+    {
+      const fx = buildBargeInFixture();
+      const { c, d } = applyF1Base(fx);
+      d[2].payload = c[2].payload.slice();
+      const r = run(fx, withCount ? { receivedFrameCount: 3 } : {});
+      assert.equal(r.ok, false, `F1_prefault_newgen:${withCount}`);
+      assert.equal(r.faultVerified, true);
+      assert.equal(r.stage, "recovery");
+      assert.equal(r.reason, "contradictory_echo_observation");
+    }
+
+    // #2 unpinned replay control
+    {
+      const fx = buildEchoFixture();
+      applyF2Base(fx, true);
+      const r = run(fx, withCount ? { receivedFrameCount: 3 } : {});
+      assert.equal(r.ok, false, `F2_unpinned:${withCount}`);
+      assert.equal(r.faultVerified, true);
+      assert.equal(r.stage, "recovery");
+      assert.equal(r.reason, "contradictory_echo_observation");
+    }
+
+    // #2 pinned NEW/8 replay
+    {
+      const fx = buildEchoFixture();
+      applyF2Base(fx, true);
+      const r = run(fx, {
+        playbackIdHash: NEW_PLAYBACK_ID,
+        playbackGeneration: NEW_PLAYBACK_GEN,
+        ...(withCount ? { receivedFrameCount: 2 } : {}),
+      });
+      assert.equal(r.ok, false, `F2_pinned:${withCount}`);
+      assert.equal(r.faultVerified, true);
+      assert.equal(r.stage, "recovery");
+      assert.equal(r.reason, "contradictory_echo_observation");
+    }
+
+    // #2 reordered callee replay pinned NEW/8
+    {
+      const fx = buildEchoFixture();
+      const { d } = applyF2Base(fx, true);
+      swapSeqTs(d[2], d[3]);
+      const r = run(fx, {
+        playbackIdHash: NEW_PLAYBACK_ID,
+        playbackGeneration: NEW_PLAYBACK_GEN,
+        ...(withCount ? { receivedFrameCount: 2 } : {}),
+      });
+      assert.equal(r.ok, false, `F2_reordered:${withCount}`);
+      assert.equal(r.faultVerified, true);
+      assert.equal(r.stage, "recovery");
+      assert.equal(r.reason, "contradictory_echo_observation");
+    }
+
+    // #2 positive controls: clean pinned, clean unpinned, and post-window higher-seq d[6]@101
+    {
+      const ctrlPinned = buildEchoFixture();
+      applyF2Base(ctrlPinned, false);
+      assert.equal(
+        run(ctrlPinned, {
+          playbackIdHash: NEW_PLAYBACK_ID,
+          playbackGeneration: NEW_PLAYBACK_GEN,
+          ...(withCount ? { receivedFrameCount: 2 } : {}),
+        }).ok,
+        true,
+        `F2_ctrl_pinned_clean:${withCount}`,
+      );
+
+      const ctrlUnpinned = buildEchoFixture();
+      applyF2Base(ctrlUnpinned, false);
+      assert.equal(
+        run(ctrlUnpinned, withCount ? { receivedFrameCount: 3 } : {}).ok,
+        true,
+        `F2_ctrl_unpinned_clean:${withCount}`,
+      );
+
+      const ctrlPost = buildEchoFixture();
+      const { c: postC, d: postD } = applyF2Base(ctrlPost, false);
+      const lastD = postD[5];
+      ctrlPost.capture.packets.push({
+        ...lastD,
+        sequenceNumber: (lastD.sequenceNumber + 1) & 0xffff,
+        timestamp: (lastD.timestamp + 160) >>> 0,
+        arrivalMs: 101,
+        payload: postC[3].payload.slice(),
+        attribution: buildAttr(NEW_PLAYBACK_ID, NEW_PLAYBACK_GEN),
+      });
+      assert.equal(
+        run(ctrlPost, {
+          playbackIdHash: NEW_PLAYBACK_ID,
+          playbackGeneration: NEW_PLAYBACK_GEN,
+          ...(withCount ? { receivedFrameCount: 2 } : {}),
+        }).ok,
+        true,
+        `F2_ctrl_post_window:${withCount}`,
+      );
+    }
+  }
+});
