@@ -650,6 +650,11 @@ function checkPresenceResponse(
   }
   // buildAvailableActions for a bound offline presence can offer go_online
   // (possibly disabled) and unbind. Redaction may omit either or both.
+  // Any non-bound_offline binding state disables go_online.
+  const recordedBinding = timeline.offlineBinding?.get("bindingState");
+  const blocksGoOnline =
+    bindings.some((state) => state !== "bound_offline") ||
+    (recordedBinding !== undefined && recordedBinding !== "bound_offline");
   for (const actions of aliases(obj, "availableActions")) {
     if (
       !Array.isArray(actions) ||
@@ -663,6 +668,20 @@ function checkPresenceResponse(
     ) {
       return "OPS_ACTION_NOT_ENABLED";
     }
+    if (
+      actions.some(
+        (item: unknown) =>
+          !!item &&
+          typeof item === "object" &&
+          (item as Json).action === "go_online" &&
+          (item as Json).enabled === true,
+      )
+    ) {
+      timeline.offlineGoOnlineEnabled = true;
+    }
+  }
+  if (blocksGoOnline && timeline.offlineGoOnlineEnabled) {
+    return "OPS_ACTION_NOT_ENABLED";
   }
   // setOffline persists lastOfflineAt before the controller issues the receipt.
   for (const raw of aliases(obj, "lastOfflineAt")) {
@@ -671,7 +690,9 @@ function checkPresenceResponse(
       offlineAt === null ||
       offlineAt < timeline.submitted ||
       offlineAt > timeline.created ||
-      (timeline.offlineAt !== undefined && timeline.offlineAt !== offlineAt)
+      (timeline.offlineAt !== undefined && timeline.offlineAt !== offlineAt) ||
+      (typeof timeline.offlineLastOnlineAt === "bigint" &&
+        timeline.offlineLastOnlineAt > offlineAt)
     ) {
       return "INVALID_OPS_READBACK_TIMELINE";
     }
@@ -679,7 +700,7 @@ function checkPresenceResponse(
   }
   // setOffline updates DB updated_at with NOW() before the controller issues
   // the receipt and response. Do not require equality with lastOfflineAt.
-  if (container !== "readback" && !("data" in obj)) {
+  if (directWriteResource) {
     const responseAt = meta ? parseUtc(meta.timestamp) : timeline.created;
     for (const raw of aliases(obj, "updatedAt")) {
       const updatedAt = parseUtc(raw);
@@ -689,11 +710,42 @@ function checkPresenceResponse(
         responseAt === null ||
         updatedAt > responseAt ||
         (timeline.offlineUpdatedAt !== undefined &&
-          timeline.offlineUpdatedAt !== updatedAt)
+          timeline.offlineUpdatedAt !== updatedAt) ||
+        (typeof timeline.offlineLastOnlineAt === "bigint" &&
+          timeline.offlineLastOnlineAt > updatedAt)
       ) {
         return "INVALID_OPS_READBACK_TIMELINE";
       }
       timeline.offlineUpdatedAt = updatedAt;
+    }
+    // setOffline preserves any prior lastOnlineAt (nullable), which cannot be
+    // later than the offline write, audit receipt, or API response.
+    for (const raw of aliases(obj, "lastOnlineAt")) {
+      if (raw === null) {
+        if (
+          timeline.offlineLastOnlineAt !== undefined &&
+          timeline.offlineLastOnlineAt !== null
+        ) {
+          return "INVALID_OPS_READBACK_TIMELINE";
+        }
+        timeline.offlineLastOnlineAt = null;
+        continue;
+      }
+      const onlineAt = parseUtc(raw);
+      if (
+        onlineAt === null ||
+        responseAt === null ||
+        onlineAt > timeline.created ||
+        onlineAt > responseAt ||
+        (timeline.offlineAt !== undefined && onlineAt > timeline.offlineAt) ||
+        (timeline.offlineUpdatedAt !== undefined &&
+          onlineAt > timeline.offlineUpdatedAt) ||
+        (timeline.offlineLastOnlineAt !== undefined &&
+          timeline.offlineLastOnlineAt !== onlineAt)
+      ) {
+        return "INVALID_OPS_READBACK_TIMELINE";
+      }
+      timeline.offlineLastOnlineAt = onlineAt;
     }
   }
   return null;
