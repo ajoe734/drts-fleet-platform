@@ -1198,16 +1198,14 @@ function assessCalleeReplayingCaller({
   profile,
 }) {
   const targetCalleeSeqs = new Set(calleeTargetEntries.map((c) => c.seq));
-  const attributedCallee = allCalleeEntries
-    .filter((c) => c.packet.attribution)
+  const sortedNonTargetCallee = allCalleeEntries
+    .filter((c) => c.packet.attribution && !targetCalleeSeqs.has(c.seq))
     .map((c) => ({
       ...c,
       audible: isAudibleFrame(c.packet, profile),
       pcm: pcmKey(c.packet),
-    }));
-  const establishedCallee = attributedCallee.filter(
-    (c) => !targetCalleeSeqs.has(c.seq),
-  );
+    }))
+    .sort((a, b) => a.arrivalMs - b.arrivalMs || a.seq - b.seq);
 
   const candidateCallers = allCallerEntries
     .filter(
@@ -1223,13 +1221,30 @@ function assessCalleeReplayingCaller({
     ...new Set([
       ...candidateCallers.map((c) => c.arrivalMs),
       ...sortedTargetCallee.map((d) => d.arrivalMs),
+      ...sortedNonTargetCallee.map((n) => n.arrivalMs),
     ]),
   ].sort((a, b) => a - b);
 
+  const establishedCallee = [];
   const nonEchoCaller = [];
   const verdictByCalleeSeq = new Map();
   let callerIdx = 0;
   let targetIdx = 0;
+  let nonTargetIdx = 0;
+
+  const evaluateAgainstNonEchoCaller = (entry, entryPcm) => {
+    if (nonEchoCaller.length === 0) return false;
+    if (nonEchoCaller.some((c) => c.pcm === entryPcm)) return true;
+    const orderedCaller = [...nonEchoCaller].sort((a, b) => a.seq - b.seq);
+    const reverseRefs = splitContiguousSequenceRuns(orderedCaller).map(
+      (run) => {
+        const ref = new ConfirmationEchoReference();
+        for (const item of run) ref.recordSent(item.packet.payload);
+        return ref;
+      },
+    );
+    return evaluateRefList(reverseRefs, muLawToPcm16(entry.packet.payload));
+  };
 
   for (const ts of timestamps) {
     while (
@@ -1239,13 +1254,9 @@ function assessCalleeReplayingCaller({
       const entry = candidateCallers[callerIdx];
       callerIdx += 1;
       const pcm = pcmKey(entry.packet);
-      // Simultaneous target callee frames whose origin is unestablished cannot
-      // act as independent prior callee source for this caller frame.
-      const priorCallee = establishedCallee.filter(
-        (c) =>
-          c.arrivalMs < ts ||
-          (c.arrivalMs === ts && !targetCalleeSeqs.has(c.seq)),
-      );
+      // Only established callee frames strictly earlier than this caller frame
+      // (arrivalMs < ts) may act as independent prior callee source.
+      const priorCallee = establishedCallee.filter((c) => c.arrivalMs < ts);
       if (priorCallee.some((c) => c.audible && c.pcm === pcm)) continue;
       if (priorCallee.some((c) => c.audible)) {
         const orderedPriorCallee = [...priorCallee].sort(
@@ -1287,25 +1298,7 @@ function assessCalleeReplayingCaller({
         continue;
       }
       const dPcm = pcmKey(dEntry.packet);
-      let verdict;
-      if (nonEchoCaller.length === 0) {
-        verdict = false;
-      } else if (nonEchoCaller.some((c) => c.pcm === dPcm)) {
-        verdict = true;
-      } else {
-        const orderedCaller = [...nonEchoCaller].sort((a, b) => a.seq - b.seq);
-        const reverseRefs = splitContiguousSequenceRuns(orderedCaller).map(
-          (run) => {
-            const ref = new ConfirmationEchoReference();
-            for (const item of run) ref.recordSent(item.packet.payload);
-            return ref;
-          },
-        );
-        verdict = evaluateRefList(
-          reverseRefs,
-          muLawToPcm16(dEntry.packet.payload),
-        );
-      }
+      const verdict = evaluateAgainstNonEchoCaller(dEntry, dPcm);
       verdictByCalleeSeq.set(dEntry.seq, verdict);
       if (verdict === true) {
         return { status: "contradiction", verdictByCalleeSeq };
@@ -1314,6 +1307,24 @@ function assessCalleeReplayingCaller({
       // become established callee source for strictly later caller frames.
       if (verdict === false && dEntry.packet.attribution) {
         establishedAtTs.push({ ...dEntry, audible: true, pcm: dPcm });
+      }
+    }
+    while (
+      nonTargetIdx < sortedNonTargetCallee.length &&
+      sortedNonTargetCallee[nonTargetIdx].arrivalMs === ts
+    ) {
+      const nEntry = sortedNonTargetCallee[nonTargetIdx];
+      nonTargetIdx += 1;
+      if (!nEntry.audible) {
+        establishedAtTs.push(nEntry);
+        continue;
+      }
+      // Non-target callee frames become established callee source only for
+      // strictly later caller frames, and never if they replay an earlier or
+      // simultaneous non-echo caller frame.
+      const verdict = evaluateAgainstNonEchoCaller(nEntry, nEntry.pcm);
+      if (verdict !== true) {
+        establishedAtTs.push(nEntry);
       }
     }
     if (establishedAtTs.length > 0) {

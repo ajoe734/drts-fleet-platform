@@ -5442,3 +5442,103 @@ test("PR #4193 round-10 #1: lost-reply restart reconcileFault rejects recovery c
     }
   }
 });
+
+test("PR #4193 round-11 #1: lost-reply restart reconcileFault rejects callee replay after same-ms non-target old playback in both orders", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const runRestart = async (kind, label, mutateCap, withCount) => {
+    const restartH = buildRestartConversationHarness(kind, 45);
+    const first = restartH.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = restartH.store.rows.get(first.key);
+    const cap = restartH.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    const observed = restartH.makeObserved(cap, {
+      faultAtMs: 65,
+      recoveryAtMs: 100,
+      cleanupAtMs: 110,
+    });
+    if (!withCount) {
+      delete observed.recovery.receivedFrameCount;
+    }
+    restartH.advance(120);
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger: restartH.trigger,
+      dispatchedAtMs: 45,
+      settledAtMs: 120,
+      booking: restartH.booking,
+      observed,
+    };
+    const rRestart = await restartH.send(() =>
+      Promise.reject(new Error("must_not_redispatch")),
+    ).promise;
+    assert.equal(restartH.calls.length, 1, label);
+    return rRestart;
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    for (const withCount of [true, false]) {
+      for (const amp of [500, 10000]) {
+        for (const dt of [-1, 0, 1]) {
+          const orders =
+            dt === 0 ? ["caller_first", "callee_first"] : ["default"];
+          for (const order of orders) {
+            for (const replay of [true, false]) {
+              const tag = `r11_restart:${kind}:${withCount}:${amp}:${dt}:${order}:${replay}`;
+              const t = await runRestart(
+                kind,
+                tag,
+                (cap) => {
+                  const c = byDir(cap, "caller");
+                  const d = byDir(cap, "callee");
+                  const b = c[2];
+                  const a = d[2];
+                  b.arrivalMs = 50;
+                  b.payload = sineMuLawPayload(900, 0, 500);
+                  b.speech = {
+                    speechCandidate: false,
+                    echoChecked: false,
+                    likelyEcho: false,
+                  };
+                  a.arrivalMs = 50 + dt;
+                  a.payload = sineMuLawPayload(900, 0, amp);
+                  for (const p of d.slice(4)) {
+                    p.payload = replay
+                      ? b.payload.slice()
+                      : sineMuLawPayload(660);
+                  }
+                  sortPkts(cap.packets);
+                  if (dt === 0) {
+                    const j = cap.packets.indexOf(a);
+                    assert.equal(cap.packets[j + 1], b);
+                    if (order === "caller_first") {
+                      cap.packets.splice(j, 2, b, a);
+                    }
+                  }
+                },
+                withCount,
+              );
+              const pass = dt < 0 || !replay;
+              if (pass) {
+                assert.equal(t.status, "succeeded", tag);
+              } else {
+                assert.equal(t.ok, false, tag);
+                assert.equal(t.status, "unknown", tag);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+});

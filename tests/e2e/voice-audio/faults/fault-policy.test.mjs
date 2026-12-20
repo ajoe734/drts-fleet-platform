@@ -3759,3 +3759,213 @@ test("PR #4193 round-10 #1: assessRecovery rejects recovery checked_non_echo bac
     }
   }
 });
+
+test("PR #4193 round-11 #1: assessRecovery rejects callee replay after same-ms non-target old playback in both orders", () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const oldId = scope.playbackIdHash;
+  const oldGen = scope.playbackGeneration;
+  const newId = "9".repeat(64);
+  const newGen = oldGen + 1;
+  const channelIdHash = "4".repeat(64);
+  const times = [0, 20, 40, 60, 80, 100];
+
+  const setup = (kind) => {
+    const oldFrames = times.map((_, idx) =>
+      sineMuLawPayload(440, idx * 160, 10000),
+    );
+    const newFrames = times.map((_, idx) =>
+      sineMuLawPayload(660, idx * 160, 10000),
+    );
+    const callerWave = (idx) => sineMuLawPayload(1100, idx * 160, 12000);
+    const mk = (direction, ssrc, idx, ms, payload, extra = {}) => ({
+      direction,
+      source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      ssrc,
+      payloadType: 0,
+      sequenceNumber: (direction === "caller" ? 2000 : 1000) + idx,
+      timestamp: (direction === "caller" ? 800000 : 500000) + idx * 160,
+      arrivalMs: ms,
+      payload,
+      ...extra,
+    });
+    const callee = times.map((ms, idx) =>
+      mk(
+        "callee",
+        2222,
+        idx,
+        ms,
+        kind === "barge_in" && ms > 60 ? newFrames[idx] : oldFrames[idx],
+        {
+          attribution: {
+            callIdHash: scope.callIdHash,
+            playbackIdHash: kind === "barge_in" && ms > 60 ? newId : oldId,
+            playbackGeneration:
+              kind === "barge_in" && ms > 60 ? newGen : oldGen,
+          },
+        },
+      ),
+    );
+    const caller = times.map((ms, idx) => {
+      if (kind === "barge_in" && ms === 60) {
+        return mk("caller", 1111, idx, ms, callerWave(idx), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: false,
+          },
+        });
+      }
+      if (kind === "echo" && ms === 60) {
+        return mk("caller", 1111, idx, ms, oldFrames[1].slice(), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+            referencePlaybackIdHash: oldId,
+            referencePlaybackGeneration: oldGen,
+          },
+        });
+      }
+      if (kind === "echo" && ms === 100) {
+        return mk("caller", 1111, idx, ms, callerWave(idx), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: false,
+            referencePlaybackIdHash: oldId,
+            referencePlaybackGeneration: oldGen,
+          },
+        });
+      }
+      return mk("caller", 1111, idx, ms, silence(), {
+        speech: {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        },
+      });
+    });
+    const { data } = activeCall(
+      kind,
+      "assistant_audio_started",
+      kind === "barge_in"
+        ? { type: "barge_in", assistantPlaying: true, outputCleared: true }
+        : { type: "echo_observed" },
+      {
+        type: "audio_resumed",
+        receivedFrameCount: 2,
+        echoAssessment: "checked_non_echo",
+        ...(kind === "barge_in"
+          ? { playbackIdHash: newId, playbackGeneration: newGen }
+          : {}),
+      },
+      { channelIdHash },
+    );
+    data.mediaCapture = {
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      packets: sortPkts([...caller, ...callee]),
+    };
+    if (kind === "echo") {
+      delete data.recovery.playbackIdHash;
+      delete data.recovery.playbackGeneration;
+    }
+    data.fault.atMs = 65;
+    data.recovery.atMs = 100;
+    data.cleanup.atMs = 110;
+    const [trigger] = scheduleFaults(
+      {
+        ...plan,
+        faults: [kind],
+        channelIdHash,
+        recoveryTimeoutMs: 120,
+        cleanupTimeoutMs: 20,
+      },
+      [
+        {
+          ...accepted,
+          type: "assistant_audio_started",
+          channelIdHash,
+        },
+      ],
+      20,
+    );
+    return { trigger, data };
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    for (const withCount of [true, false]) {
+      for (const amp of [500, 10000]) {
+        for (const dt of [-1, 0, 1]) {
+          const orders =
+            dt === 0 ? ["caller_first", "callee_first"] : ["default"];
+          for (const order of orders) {
+            for (const replay of [true, false]) {
+              const s = setup(kind);
+              const c = byDir(s.data.mediaCapture, "caller");
+              const d = byDir(s.data.mediaCapture, "callee");
+              const b = c[2];
+              const a = d[2];
+              b.arrivalMs = 50;
+              b.payload = sineMuLawPayload(900, 0, 500);
+              b.speech = {
+                speechCandidate: false,
+                echoChecked: false,
+                likelyEcho: false,
+              };
+              a.arrivalMs = 50 + dt;
+              a.payload = sineMuLawPayload(900, 0, amp);
+              for (const p of d.slice(4)) {
+                p.payload = replay ? b.payload.slice() : sineMuLawPayload(660);
+              }
+              sortPkts(s.data.mediaCapture.packets);
+              if (dt === 0) {
+                const j = s.data.mediaCapture.packets.indexOf(a);
+                assert.equal(s.data.mediaCapture.packets[j + 1], b);
+                if (order === "caller_first") {
+                  s.data.mediaCapture.packets.splice(j, 2, b, a);
+                }
+              }
+              if (!withCount) {
+                delete s.data.recovery.receivedFrameCount;
+              }
+              const r = assessRecovery(s.trigger, s.data, 120, readback, {
+                dispatchedAtMs: 45,
+              });
+              assert.deepEqual(
+                assessRecovery(s.trigger, s.data, 120, readback, {
+                  dispatchedAtMs: 45,
+                }),
+                r,
+              );
+              const pass = dt < 0 || !replay;
+              const tag = `r11_policy:${kind}:${withCount}:${amp}:${dt}:${order}:${replay}`;
+              if (pass) {
+                assert.equal(r.ok, true, tag);
+              } else {
+                assert.equal(r.ok, false, tag);
+                assert.equal(r.firstFailedStage, "recovery", tag);
+                assert.equal(r.reason, "missing_recovery_proof", tag);
+                assert.equal(r.recoveryMs, 80, tag);
+                assert.equal(r.cleanup, "clean", tag);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+});

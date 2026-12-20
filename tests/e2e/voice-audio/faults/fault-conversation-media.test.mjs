@@ -3711,3 +3711,311 @@ test("PR #4193 round-10 #1: recovery checked_non_echo requires strictly prior re
     assert.equal(r.ok, true);
   }
 });
+
+test("PR #4193 round-11 #1: assessCalleeReplayingCaller requires strictly prior non-replay callee provenance for non-target frames", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+  const buildFx = (kind) => {
+    const times = [0, 20, 40, 60, 80, 100];
+    const oldFrames = times.map((_, i) =>
+      sineMuLawPayload(440, i * 160, 10000),
+    );
+    const newFrames = times.map((_, i) =>
+      sineMuLawPayload(660, i * 160, 10000),
+    );
+    const callerWave = (i) => sineMuLawPayload(1100, i * 160, 12000);
+    const echoRef = buildEchoRef(oldFrames.slice(0, 4));
+    const callee = times.map((ms, i) =>
+      makePacket({
+        direction: "callee",
+        ssrc: 2222,
+        seq: 1000 + i,
+        ts: 500000 + i * 160,
+        arrivalMs: ms,
+        payload: kind === "barge_in" && ms > 60 ? newFrames[i] : oldFrames[i],
+        attribution:
+          kind === "barge_in" && ms > 60
+            ? buildAttr(NEW_PLAYBACK_ID, NEW_PLAYBACK_GEN)
+            : buildAttr(OLD_PLAYBACK_ID, OLD_PLAYBACK_GEN),
+      }),
+    );
+    const caller = times.map((ms, i) => {
+      let payload = silencePayload();
+      let extra = {};
+      if (kind === "barge_in" && ms === 60) {
+        payload = callerWave(i);
+      } else if (kind === "echo" && ms === 60) {
+        payload = oldFrames[1];
+        extra = {
+          referencePlaybackIdHash: OLD_PLAYBACK_ID,
+          referencePlaybackGeneration: OLD_PLAYBACK_GEN,
+        };
+      } else if (kind === "echo" && ms === 100) {
+        payload = callerWave(i);
+        extra = {
+          referencePlaybackIdHash: OLD_PLAYBACK_ID,
+          referencePlaybackGeneration: OLD_PLAYBACK_GEN,
+        };
+      }
+      return makePacket({
+        direction: "caller",
+        ssrc: 1111,
+        seq: 2000 + i,
+        ts: 800000 + i * 160,
+        arrivalMs: ms,
+        payload,
+        speech: assessCallerSpeech(payload, echoRef, extra),
+      });
+    });
+    const trigger = buildTrigger(kind);
+    const fault =
+      kind === "barge_in"
+        ? {
+            type: "barge_in",
+            atMs: 65,
+            assistantPlaying: true,
+            outputCleared: true,
+          }
+        : { type: "echo_observed", atMs: 65 };
+    const recovery = {
+      type: "audio_resumed",
+      atMs: 100,
+      echoAssessment: "checked_non_echo",
+      receivedFrameCount: 2,
+      ...(kind === "barge_in"
+        ? {
+            playbackIdHash: NEW_PLAYBACK_ID,
+            playbackGeneration: NEW_PLAYBACK_GEN,
+          }
+        : {}),
+    };
+    const capture = {
+      callIdHash: CALL_ID_HASH,
+      sessionIdHash: SESSION_ID_HASH,
+      generation: GENERATION,
+      channelIdHash: CHANNEL_ID_HASH,
+      packets: sortPackets([...callee, ...caller]),
+    };
+    return { trigger, fault, recovery, capture };
+  };
+
+  // Core matrix: non-target old playback dt in [-1, 0, 1], both array orders at dt=0, PCM & gain variants
+  for (const kind of ["echo", "barge_in"]) {
+    for (const withCount of [true, false]) {
+      for (const amp of [500, 10000]) {
+        for (const dt of [-1, 0, 1]) {
+          const orders =
+            dt === 0 ? ["caller_first", "callee_first"] : ["default"];
+          for (const order of orders) {
+            for (const replay of [true, false]) {
+              const fx = buildFx(kind);
+              const c = byDir(fx, "caller");
+              const d = byDir(fx, "callee");
+              const b = c[2];
+              const a = d[2];
+              b.arrivalMs = 50;
+              b.payload = sineMuLawPayload(900, 0, 500);
+              const prior = buildEchoRef(d.slice(0, 2).map((p) => p.payload));
+              b.speech = assessCallerSpeech(b.payload, prior);
+              assert.equal(b.speech.speechCandidate, false);
+              assert.equal(prior.isLikelyEcho(muLawToPcm16(b.payload)), false);
+              a.arrivalMs = 50 + dt;
+              a.payload = sineMuLawPayload(900, 0, amp);
+              assert.equal(
+                buildEchoRef([a.payload]).isLikelyEcho(muLawToPcm16(b.payload)),
+                true,
+              );
+              for (const p of d.slice(4)) {
+                p.payload = replay ? b.payload.slice() : sineMuLawPayload(660);
+              }
+              fx.capture.packets = sortPackets(fx.capture.packets);
+              if (dt === 0) {
+                const j = fx.capture.packets.indexOf(a);
+                assert.equal(fx.capture.packets[j + 1], b);
+                if (order === "caller_first") {
+                  fx.capture.packets.splice(j, 2, b, a);
+                }
+              }
+              if (!withCount) delete fx.recovery.receivedFrameCount;
+              const reverse = buildEchoRef(
+                kind === "echo" ? [b.payload] : [b.payload, c[3].payload],
+              );
+              assert.equal(
+                reverse.isLikelyEcho(muLawToPcm16(d[5].payload)),
+                replay,
+              );
+              const input = { ...fx, nowMs: 120, dispatchedAtMs: 45 };
+              const r = assessConversationFaultMedia(input);
+              assert.deepEqual(r, assessConversationFaultMedia(input));
+              const pass = dt < 0 || !replay;
+              const tag = `r11_direct:${kind}:${withCount}:${amp}:${dt}:${order}:${replay}`;
+              if (pass) {
+                assert.equal(r.ok, true, tag);
+              } else {
+                assert.equal(r.ok, false, tag);
+                assert.equal(r.faultVerified, true, tag);
+                assert.equal(r.stage, "recovery", tag);
+                assert.equal(r.reason, "contradictory_echo_observation", tag);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Control: true silence caller at 50ms with 900Hz old callee at 50ms and 900Hz recovery
+    {
+      const fx = buildFx(kind);
+      const c = byDir(fx, "caller");
+      const d = byDir(fx, "callee");
+      c[2].arrivalMs = 50;
+      c[2].payload = silencePayload();
+      c[2].speech = assessCallerSpeech(
+        c[2].payload,
+        buildEchoRef(d.slice(0, 2).map((p) => p.payload)),
+      );
+      d[2].arrivalMs = 50;
+      d[2].payload = sineMuLawPayload(900, 0, 10000);
+      for (const p of d.slice(4)) {
+        p.payload = sineMuLawPayload(900, 0, 10000);
+      }
+      fx.capture.packets = sortPackets(fx.capture.packets);
+      const r = assessConversationFaultMedia({
+        ...fx,
+        nowMs: 120,
+        dispatchedAtMs: 45,
+      });
+      assert.deepEqual(
+        r,
+        assessConversationFaultMedia({ ...fx, nowMs: 120, dispatchedAtMs: 45 }),
+      );
+      assert.equal(r.ok, true, `r11_ctrl_silence:${kind}`);
+    }
+
+    // Simultaneous target-callee replay at recovery window (both array orders)
+    for (const order of ["caller_first", "callee_first"]) {
+      const fx = buildFx(kind);
+      const c = byDir(fx, "caller");
+      const d = byDir(fx, "callee");
+      if (kind === "echo") {
+        c[4].payload = sineMuLawPayload(1100, 4 * 160, 12000);
+        c[4].speech = assessCallerSpeech(
+          c[4].payload,
+          buildEchoRef(d.slice(0, 4).map((p) => p.payload)),
+          {
+            referencePlaybackIdHash: OLD_PLAYBACK_ID,
+            referencePlaybackGeneration: OLD_PLAYBACK_GEN,
+          },
+        );
+      }
+      const b = c[5];
+      const a = d[5];
+      b.arrivalMs = 100;
+      b.payload = sineMuLawPayload(900, 0, 500);
+      b.speech = assessCallerSpeech(
+        b.payload,
+        buildEchoRef(d.slice(0, 5).map((p) => p.payload)),
+      );
+      a.arrivalMs = 100;
+      a.payload = b.payload.slice();
+      fx.capture.packets = sortPackets(fx.capture.packets);
+      if (order === "caller_first") {
+        const j = fx.capture.packets.indexOf(a);
+        assert.equal(fx.capture.packets[j + 1], b);
+        fx.capture.packets.splice(j, 2, b, a);
+      }
+      const r = assessConversationFaultMedia({
+        ...fx,
+        nowMs: 120,
+        dispatchedAtMs: 45,
+      });
+      assert.deepEqual(
+        r,
+        assessConversationFaultMedia({ ...fx, nowMs: 120, dispatchedAtMs: 45 }),
+      );
+      const tag = `r11_simul_target:${kind}:${order}`;
+      assert.equal(r.ok, false, tag);
+      assert.equal(r.faultVerified, true, tag);
+      assert.equal(r.stage, "recovery", tag);
+      assert.equal(r.reason, "contradictory_echo_observation", tag);
+    }
+
+    // Non-target callee replay chaining: c[1]@40 -> d[2]@49 -> c[2]@50 -> d[4..5]
+    {
+      const fx = buildFx(kind);
+      const c = byDir(fx, "caller");
+      const d = byDir(fx, "callee");
+      c[1].arrivalMs = 40;
+      c[1].payload = sineMuLawPayload(900, 0, 500);
+      c[1].speech = assessCallerSpeech(
+        c[1].payload,
+        buildEchoRef(d.slice(0, 2).map((p) => p.payload)),
+      );
+      d[2].arrivalMs = 49;
+      d[2].payload = sineMuLawPayload(900, 0, 10000);
+      c[2].arrivalMs = 50;
+      c[2].payload = sineMuLawPayload(900, 0, 500);
+      c[2].speech = assessCallerSpeech(
+        c[2].payload,
+        buildEchoRef(d.slice(0, 3).map((p) => p.payload)),
+      );
+      for (const p of d.slice(4)) {
+        p.payload = c[2].payload.slice();
+      }
+      fx.capture.packets = sortPackets(fx.capture.packets);
+      const r = assessConversationFaultMedia({
+        ...fx,
+        nowMs: 120,
+        dispatchedAtMs: 45,
+      });
+      assert.deepEqual(
+        r,
+        assessConversationFaultMedia({ ...fx, nowMs: 120, dispatchedAtMs: 45 }),
+      );
+      const tag = `r11_chain:${kind}`;
+      assert.equal(r.ok, false, tag);
+      assert.equal(r.faultVerified, true, tag);
+      assert.equal(r.stage, "recovery", tag);
+      assert.equal(r.reason, "contradictory_echo_observation", tag);
+    }
+
+    // Non-target callee same-ms replay with later caller repeat
+    {
+      const fx = buildFx(kind);
+      const c = byDir(fx, "caller");
+      const d = byDir(fx, "callee");
+      c[2].arrivalMs = 50;
+      c[2].payload = sineMuLawPayload(900, 0, 500);
+      c[2].speech = assessCallerSpeech(
+        c[2].payload,
+        buildEchoRef(d.slice(0, 2).map((p) => p.payload)),
+      );
+      d[2].arrivalMs = 50;
+      d[2].payload = sineMuLawPayload(900, 0, 10000);
+      c[4].arrivalMs = 75;
+      c[4].payload = sineMuLawPayload(900, 0, 500);
+      c[4].speech = assessCallerSpeech(
+        c[4].payload,
+        buildEchoRef(d.slice(0, 4).map((p) => p.payload)),
+      );
+      for (const p of d.slice(4)) {
+        p.payload = c[2].payload.slice();
+      }
+      fx.capture.packets = sortPackets(fx.capture.packets);
+      const r = assessConversationFaultMedia({
+        ...fx,
+        nowMs: 120,
+        dispatchedAtMs: 45,
+      });
+      assert.deepEqual(
+        r,
+        assessConversationFaultMedia({ ...fx, nowMs: 120, dispatchedAtMs: 45 }),
+      );
+      const tag = `r11_same_ms_repeat:${kind}`;
+      assert.equal(r.ok, false, tag);
+      assert.equal(r.faultVerified, true, tag);
+      assert.equal(r.stage, "recovery", tag);
+      assert.equal(r.reason, "contradictory_echo_observation", tag);
+    }
+  }
+});

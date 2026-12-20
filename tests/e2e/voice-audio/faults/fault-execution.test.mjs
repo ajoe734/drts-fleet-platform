@@ -5665,3 +5665,102 @@ test("PR #4193 round-10 #1: assessExecutedRecovery rejects recovery checked_non_
     }
   }
 });
+
+test("PR #4193 round-11 #1: assessExecutedRecovery rejects callee replay after same-ms non-target old playback in both orders", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const runExec = async (kind, mutateCap, withCount) => {
+    const fx = buildConversationDispatchFixture(kind, 45);
+    const ledger = freshLedger();
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      fx.trigger,
+      { [kind]: () => ++calls },
+      () => 45,
+    );
+    await record.promise;
+    const cap = fx.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    const obs = fx.makeObserved(cap);
+    if (kind === "echo") {
+      delete obs.recovery.playbackIdHash;
+      delete obs.recovery.playbackGeneration;
+    }
+    if (!withCount) {
+      delete obs.recovery.receivedFrameCount;
+    }
+    const res = assessExecutedRecovery(record, fx.trigger, obs, 120, readback);
+    assert.deepEqual(
+      assessExecutedRecovery(record, fx.trigger, obs, 120, readback),
+      res,
+    );
+    assert.equal(record.dispatchedAtMs, 45);
+    assert.equal(calls, 1);
+    return res;
+  };
+
+  for (const kind of ["echo", "barge_in"]) {
+    for (const withCount of [true, false]) {
+      for (const amp of [500, 10000]) {
+        for (const dt of [-1, 0, 1]) {
+          const orders =
+            dt === 0 ? ["caller_first", "callee_first"] : ["default"];
+          for (const order of orders) {
+            for (const replay of [true, false]) {
+              const r = await runExec(
+                kind,
+                (cap) => {
+                  const c = byDir(cap, "caller");
+                  const d = byDir(cap, "callee");
+                  const b = c[2];
+                  const a = d[2];
+                  b.arrivalMs = 50;
+                  b.payload = sineMuLawPayload(900, 0, 500);
+                  b.speech = {
+                    speechCandidate: false,
+                    echoChecked: false,
+                    likelyEcho: false,
+                  };
+                  a.arrivalMs = 50 + dt;
+                  a.payload = sineMuLawPayload(900, 0, amp);
+                  for (const p of d.slice(4)) {
+                    p.payload = replay
+                      ? b.payload.slice()
+                      : sineMuLawPayload(660);
+                  }
+                  sortPkts(cap.packets);
+                  if (dt === 0) {
+                    const j = cap.packets.indexOf(a);
+                    assert.equal(cap.packets[j + 1], b);
+                    if (order === "caller_first") {
+                      cap.packets.splice(j, 2, b, a);
+                    }
+                  }
+                },
+                withCount,
+              );
+              const pass = dt < 0 || !replay;
+              const tag = `r11_exec:${kind}:${withCount}:${amp}:${dt}:${order}:${replay}`;
+              if (pass) {
+                assert.equal(r.ok, true, tag);
+              } else {
+                assert.equal(r.ok, false, tag);
+                assert.equal(r.firstFailedStage, "recovery", tag);
+                assert.equal(r.reason, "missing_recovery_proof", tag);
+                assert.equal(r.recoveryMs, 80, tag);
+                assert.equal(r.cleanup, "clean", tag);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+});
