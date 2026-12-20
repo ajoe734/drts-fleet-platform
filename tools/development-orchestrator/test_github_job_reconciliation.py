@@ -5306,6 +5306,649 @@ class GitHubJobReconciliationTests(unittest.TestCase):
                     expected_contradictory_status="IN_PROGRESS",
                 )
 
+    # ── Codex2 PR #4107 review round 8 regressions (M1–M3) ────────────────
+
+    def test_m1_cross_job_earliest_attempt_start_bound_before_prior_attempt_exemption(self) -> None:
+        base_ci, base_integ = _make_observation()["workflowRuns"]
+        _, other_ci_check, integ_check = _make_pr_view_payload()["statusCheckRollup"]
+        ci_a2_no_start = dict(base_ci, run_attempt=2)
+        integ_a2_no_start = dict(base_integ, run_attempt=2, updated_at="2026-12-16T21:16:45Z")
+        later_start = "2026-12-16T21:14:10Z"
+        ci_target_job_a2 = _make_job_payload(run_attempt=2)
+        ci_other_job_a2 = _make_job_payload(
+            run_attempt=2,
+            job_id=OTHER_CI_JOB_ID,
+            name=other_ci_check["name"],
+            started_at=later_start,
+            completed_at=other_ci_check["completedAt"],
+            steps=[
+                dict(
+                    _completed_steps()[0],
+                    started_at=later_start,
+                    completed_at=other_ci_check["completedAt"],
+                )
+            ],
+        )
+
+        def set_other_started(v: dict[str, Any]) -> None:
+            v["statusCheckRollup"][1]["startedAt"] = later_start
+
+        def set_other_started_and_drop_target_times(v: dict[str, Any]) -> None:
+            v["statusCheckRollup"][0].update(startedAt=None, completedAt=None)
+            v["statusCheckRollup"][1]["startedAt"] = later_start
+
+        old_base = dict(
+            other_ci_check,
+            detailsUrl=_make_job_url(job_id=OTHER_CI_JOB_ID - 1),
+            conclusion="FAILURE",
+        )
+        m1_negative_cases: list[tuple[str, int, dict[str, Any], str]] = [
+            (
+                "exact_m1_failure_211408_211409",
+                CI_RUN_ID,
+                {
+                    "ci_run": ci_a2_no_start,
+                    "ci_attempt_jobs": [{"total_count": 2, "jobs": [ci_target_job_a2, ci_other_job_a2]}],
+                    "extra_checks": [dict(old_base, startedAt="2026-12-16T21:14:08Z", completedAt="2026-12-16T21:14:09Z")],
+                    "pr_view_mutator": set_other_started,
+                },
+                "source_conflict_sibling_check",
+            ),
+            (
+                "m1_cancelled_211408_211409",
+                CI_RUN_ID,
+                {
+                    "ci_run": ci_a2_no_start,
+                    "ci_attempt_jobs": [{"total_count": 2, "jobs": [ci_target_job_a2, ci_other_job_a2]}],
+                    "extra_checks": [
+                        dict(
+                            old_base,
+                            startedAt="2026-12-16T21:14:08Z",
+                            completedAt="2026-12-16T21:14:09Z",
+                            conclusion="CANCELLED",
+                        )
+                    ],
+                    "pr_view_mutator": set_other_started,
+                },
+                "source_conflict_sibling_check",
+            ),
+            (
+                "m1_starts_at_earliest_211359",
+                CI_RUN_ID,
+                {
+                    "ci_run": ci_a2_no_start,
+                    "ci_attempt_jobs": [{"total_count": 2, "jobs": [ci_target_job_a2, ci_other_job_a2]}],
+                    "extra_checks": [dict(old_base, startedAt="2026-12-16T21:13:59Z", completedAt="2026-12-16T21:14:00Z")],
+                    "pr_view_mutator": set_other_started,
+                },
+                "source_conflict_sibling_check",
+            ),
+            (
+                "m1_crosses_earliest_211359",
+                CI_RUN_ID,
+                {
+                    "ci_run": ci_a2_no_start,
+                    "ci_attempt_jobs": [{"total_count": 2, "jobs": [ci_target_job_a2, ci_other_job_a2]}],
+                    "extra_checks": [dict(old_base, startedAt="2026-12-16T21:13:58Z", completedAt="2026-12-16T21:14:00Z")],
+                    "pr_view_mutator": set_other_started,
+                },
+                "source_conflict_sibling_check",
+            ),
+            (
+                "m1_target_rollup_omits_times_caught_via_attempt_jobs",
+                CI_RUN_ID,
+                {
+                    "ci_run": ci_a2_no_start,
+                    "ci_attempt_jobs": [{"total_count": 2, "jobs": [ci_target_job_a2, ci_other_job_a2]}],
+                    "extra_checks": [dict(old_base, startedAt="2026-12-16T21:14:08Z", completedAt="2026-12-16T21:14:09Z")],
+                    "pr_view_mutator": set_other_started_and_drop_target_times,
+                },
+                "source_conflict_sibling_check",
+            ),
+            (
+                "m1_retained_non_target_integ_attempt_2_no_run_started_at",
+                INTEG_RUN_ID,
+                {
+                    "integ_run": integ_a2_no_start,
+                    "extra_checks": [
+                        dict(
+                            integ_check,
+                            name="Integ helper",
+                            detailsUrl=_make_job_url(REPO, INTEG_RUN_ID, INTEG_JOB_ID + 10),
+                            startedAt="2026-12-16T21:16:40Z",
+                            completedAt="2026-12-16T21:16:45Z",
+                        ),
+                        dict(
+                            integ_check,
+                            name="Integ helper",
+                            detailsUrl=_make_job_url(REPO, INTEG_RUN_ID, INTEG_JOB_ID + 9),
+                            startedAt="2026-12-16T21:16:36Z",
+                            completedAt="2026-12-16T21:16:38Z",
+                            conclusion="FAILURE",
+                        ),
+                    ],
+                    "pr_view_mutator": lambda v: v["statusCheckRollup"][2].update(
+                        startedAt="2026-12-16T21:16:30Z",
+                        completedAt="2026-12-16T21:16:35Z",
+                    ),
+                },
+                "source_conflict_sibling_check",
+            ),
+            (
+                "m1_g1b_current_attempt_missing_from_attempt_jobs",
+                CI_RUN_ID,
+                {
+                    "ci_run": ci_a2_no_start,
+                    "ci_attempt_jobs": [{"total_count": 1, "jobs": [ci_target_job_a2]}],
+                },
+                "missing_rollup_job_in_attempt_jobs",
+            ),
+        ]
+        for label, failed_rid, kw, expected_reason in m1_negative_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(reverse_checks=rev, **kw)
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="running",
+                        expected_recovery=False,
+                        expected_verified=[False],
+                        expected_reasons=[expected_reason],
+                        failed_run_id=failed_rid,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+
+        # Positive controls: genuinely prior finished failure (21:13:57-21:13:58) and J2/L3 (21:16:00-21:16:03)
+        m1_positive_cases: list[tuple[str, int, dict[str, Any]]] = [
+            (
+                "m1_old_finished_before_211359",
+                CI_RUN_ID,
+                {
+                    "ci_run": ci_a2_no_start,
+                    "ci_attempt_jobs": [{"total_count": 2, "jobs": [ci_target_job_a2, ci_other_job_a2]}],
+                    "extra_checks": [dict(old_base, startedAt="2026-12-16T21:13:57Z", completedAt="2026-12-16T21:13:58Z")],
+                    "pr_view_mutator": set_other_started,
+                },
+            ),
+            (
+                "m1_preserves_j2_l3_integ_prior_failure",
+                INTEG_RUN_ID,
+                {
+                    "integ_run": dict(base_integ, run_attempt=2, run_started_at="2026-12-16T21:16:30Z", updated_at="2026-12-16T21:16:45Z"),
+                    "extra_checks": [
+                        dict(
+                            integ_check,
+                            detailsUrl=_make_job_url(REPO, INTEG_RUN_ID, INTEG_JOB_ID - 1),
+                            startedAt="2026-12-16T21:16:00Z",
+                            completedAt="2026-12-16T21:16:03Z",
+                            conclusion="FAILURE",
+                        )
+                    ],
+                },
+            ),
+        ]
+        for label, failed_rid, kw in m1_positive_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(reverse_checks=rev, **kw)
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="success",
+                        expected_recovery=True,
+                        expected_verified=[True],
+                        expected_reasons=["authoritative_job_completed"],
+                        failed_run_id=failed_rid,
+                    )
+
+    def test_m2_superseded_job_id_and_cross_run_tree_and_node_identity_guards(self) -> None:
+        base_ci, base_integ = _make_observation()["workflowRuns"]
+        integ_a2 = dict(
+            base_integ,
+            run_attempt=2,
+            run_started_at="2026-12-16T21:16:30Z",
+            updated_at="2026-12-16T21:16:45Z",
+        )
+        integ_check = _make_pr_view_payload()["statusCheckRollup"][2]
+
+        def make_superseded_run(conclusion: str = "failure") -> dict[str, Any]:
+            return _make_run_payload(
+                run_id=INTEG_RUN_ID - 1,
+                name=integ_a2["name"],
+                workflow_id=integ_a2["workflow_id"],
+                conclusion=conclusion,
+                updated_at="2026-12-16T21:16:21Z",
+            )
+
+        def make_superseded_check(job_id: int, conclusion: str = "FAILURE") -> dict[str, Any]:
+            return dict(
+                integ_check,
+                detailsUrl=_make_job_url(REPO, INTEG_RUN_ID - 1, job_id),
+                startedAt="2026-12-16T21:14:08Z",
+                completedAt="2026-12-16T21:14:09Z",
+                conclusion=conclusion,
+            )
+
+        def tree(ch: str) -> dict[str, str]:
+            return {"id": HEAD_SHA, "tree_id": ch * 40}
+
+        def both_contradictory(v: dict[str, Any]) -> None:
+            v["statusCheckRollup"][2]["status"] = "IN_PROGRESS"
+
+        extra_same_head_run = _make_run_payload(
+            run_id=INTEG_RUN_ID + 50,
+            workflow_id=INTEG_WORKFLOW_ID + 50,
+            name="Security",
+            created_at="2026-12-16T21:14:00Z",
+            updated_at="2026-12-16T21:16:00Z",
+        )
+
+        # Negative controls (forward & reverse)
+        bad_cases: list[tuple[str, dict[str, Any], list[bool], list[str]]] = [
+            # M2: superseded run shares job_id with recovery run
+            (
+                "exact_m2_superseded_failure_shared_job_id",
+                {
+                    "extra_runs": [make_superseded_run("failure")],
+                    "extra_checks": [make_superseded_check(INTEG_JOB_ID, "FAILURE")],
+                },
+                [False],
+                ["attempt_job_identity_mismatch"],
+            ),
+            (
+                "m2_superseded_cancelled_shared_job_id",
+                {
+                    "extra_runs": [make_superseded_run("cancelled")],
+                    "extra_checks": [make_superseded_check(INTEG_JOB_ID, "CANCELLED")],
+                },
+                [False],
+                ["attempt_job_identity_mismatch"],
+            ),
+            (
+                "m2_both_contradictory_superseded_shared_job_id",
+                {
+                    "extra_runs": [make_superseded_run("failure")],
+                    "extra_checks": [make_superseded_check(INTEG_JOB_ID, "FAILURE")],
+                    "pr_view_mutator": both_contradictory,
+                },
+                [False, False],
+                ["attempt_job_identity_mismatch", "attempt_job_identity_mismatch"],
+            ),
+            # M2b: cross-run head_commit.tree_id conflicts
+            (
+                "exact_m2b_ci_tree_a_integ_tree_b",
+                {
+                    "ci_run": dict(base_ci, head_commit=tree("a")),
+                    "integ_run": dict(integ_a2, head_commit=tree("b")),
+                },
+                [False],
+                ["identity_mismatch_sha"],
+            ),
+            (
+                "m2b_obs_ci_omits_tree_live_ci_a_integ_b",
+                {
+                    "ci_run": base_ci,
+                    "live_ci_run": dict(base_ci, head_commit=tree("a")),
+                    "integ_run": dict(integ_a2, head_commit=tree("b")),
+                },
+                [False],
+                ["identity_mismatch_sha"],
+            ),
+            (
+                "m2b_ci_omits_tree_integ_a_extra_run_b",
+                {
+                    "ci_run": base_ci,
+                    "integ_run": dict(integ_a2, head_commit=tree("a")),
+                    "extra_runs": [dict(extra_same_head_run, head_commit=tree("b"))],
+                },
+                [False],
+                ["identity_mismatch_sha"],
+            ),
+            # M2c: cross-run node_id collisions
+            (
+                "exact_m2c_ci_and_integ_share_node_id",
+                {
+                    "ci_run": dict(base_ci, node_id="R1"),
+                    "integ_run": dict(integ_a2, node_id="R1"),
+                },
+                [False],
+                ["identity_mismatch_run"],
+            ),
+            (
+                "m2c_obs_ci_omits_node_live_ci_and_integ_share_R1",
+                {
+                    "ci_run": base_ci,
+                    "live_ci_run": dict(base_ci, node_id="R1"),
+                    "integ_run": dict(integ_a2, node_id="R1"),
+                },
+                [False],
+                ["identity_mismatch_run"],
+            ),
+            (
+                "m2c_both_contradictory_obs_omit_node_lives_share_R1",
+                {
+                    "ci_run": base_ci,
+                    "live_ci_run": dict(base_ci, node_id="R1"),
+                    "integ_run": integ_a2,
+                    "live_integ_run": dict(integ_a2, node_id="R1"),
+                    "pr_view_mutator": both_contradictory,
+                },
+                [False, False],
+                ["identity_mismatch_run", "identity_mismatch_run"],
+            ),
+            (
+                "m2c_ci_omits_node_integ_and_extra_run_share_R1",
+                {
+                    "ci_run": base_ci,
+                    "integ_run": dict(integ_a2, node_id="R1"),
+                    "extra_runs": [dict(extra_same_head_run, node_id="R1")],
+                },
+                [False],
+                ["identity_mismatch_run"],
+            ),
+        ]
+        for label, kw, exp_verified, exp_reasons in bad_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(reverse_checks=rev, **kw)
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="running",
+                        expected_recovery=False,
+                        expected_verified=exp_verified,
+                        expected_reasons=exp_reasons,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+
+        # Positive controls (forward & reverse)
+        ok_cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                "m2_superseded_failure_distinct_job_id",
+                {
+                    "extra_runs": [make_superseded_run("failure")],
+                    "extra_checks": [make_superseded_check(INTEG_JOB_ID - 1, "FAILURE")],
+                },
+            ),
+            (
+                "m2_superseded_cancelled_distinct_job_id",
+                {
+                    "extra_runs": [make_superseded_run("cancelled")],
+                    "extra_checks": [make_superseded_check(INTEG_JOB_ID - 1, "CANCELLED")],
+                },
+            ),
+            (
+                "m2_superseded_failure_bare_run_url",
+                {
+                    "extra_runs": [make_superseded_run("failure")],
+                    "extra_checks": [
+                        dict(
+                            make_superseded_check(INTEG_JOB_ID - 1, "FAILURE"),
+                            detailsUrl=f"https://github.com/{REPO}/actions/runs/{INTEG_RUN_ID - 1}",
+                        )
+                    ],
+                },
+            ),
+            (
+                "m2b_matching_tree_id_a",
+                {
+                    "ci_run": dict(base_ci, head_commit=tree("a")),
+                    "integ_run": dict(integ_a2, head_commit=tree("a")),
+                },
+            ),
+            (
+                "m2b_optional_tree_omitted_on_one_run",
+                {
+                    "ci_run": dict(base_ci, head_commit=tree("a")),
+                    "integ_run": integ_a2,
+                },
+            ),
+            (
+                "m2c_distinct_run_node_ids",
+                {
+                    "ci_run": dict(base_ci, node_id="R1"),
+                    "live_ci_run": dict(base_ci, node_id="R1"),
+                    "integ_run": dict(integ_a2, node_id="R2"),
+                    "live_integ_run": dict(integ_a2, node_id="R2"),
+                },
+            ),
+            (
+                "m2c_optional_node_id_omitted_on_one_run",
+                {
+                    "ci_run": dict(base_ci, node_id="R1"),
+                    "integ_run": integ_a2,
+                },
+            ),
+        ]
+        for label, kw in ok_cases:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(reverse_checks=rev, **kw)
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="success",
+                        expected_recovery=True,
+                        expected_verified=[True],
+                        expected_reasons=["authoritative_job_completed"],
+                    )
+
+    def test_m3_mutual_missing_rollup_completed_at_deferred_authoritative_verification(self) -> None:
+        base_ci, base_integ = _make_observation()["workflowRuns"]
+        ci_with_start = dict(base_ci, run_started_at=CREATED_AT)
+        integ_a2 = dict(
+            base_integ,
+            run_attempt=2,
+            run_started_at="2026-12-16T21:16:30Z",
+            updated_at="2026-12-16T21:16:45Z",
+        )
+        integ_check = _make_pr_view_payload()["statusCheckRollup"][2]
+        default_integ_job = _make_job_payload(
+            run_id=INTEG_RUN_ID,
+            job_id=INTEG_JOB_ID,
+            run_attempt=2,
+            name=integ_check["name"],
+            workflow_name=integ_a2["name"],
+            started_at=integ_check["startedAt"],
+            completed_at=integ_check["completedAt"],
+            steps=[
+                {
+                    "name": "test",
+                    "number": 1,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": integ_check["startedAt"],
+                    "completed_at": integ_check["completedAt"],
+                }
+            ],
+        )
+
+        def both_missing_completed(v: dict[str, Any]) -> None:
+            for i in (0, 2):
+                v["statusCheckRollup"][i].update(status="IN_PROGRESS", completedAt=None)
+
+        def both_missing_both_times(v: dict[str, Any]) -> None:
+            for i in (0, 2):
+                v["statusCheckRollup"][i].update(
+                    status="IN_PROGRESS",
+                    startedAt=None,
+                    completedAt=None,
+                )
+
+        # Positive controls (forward & reverse): both contradictory rows verified authoritatively
+        for label, mutator in [
+            ("exact_m3_both_missing_completed_at", both_missing_completed),
+            ("m3_both_missing_started_and_completed_at", both_missing_both_times),
+        ]:
+            for rev in (False, True):
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_with_start,
+                        integ_run=integ_a2,
+                        pr_view_mutator=mutator,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="success",
+                        expected_recovery=True,
+                        expected_verified=[True, True],
+                        expected_reasons=["authoritative_job_completed", "authoritative_job_completed"],
+                    )
+
+        # Confirm M3 actually executes all 6 authoritative endpoint calls (3 CI + 3 ci-integ)
+        obs_m3 = _make_observation(ci_run=ci_with_start)
+        obs_m3["workflowRuns"][1] = copy.deepcopy(integ_a2)
+        both_missing_completed(obs_m3)
+        ci_fake, _ = _make_fake_gh_json(live_run=ci_with_start, attempt_number=CI_RUN_ATTEMPT)
+        integ_fake, _ = _make_fake_gh_json(
+            live_run=integ_a2,
+            run_id=INTEG_RUN_ID,
+            job_id=INTEG_JOB_ID,
+            attempt_number=2,
+            job=default_integ_job,
+            attempt_jobs=[{"total_count": 1, "jobs": [copy.deepcopy(default_integ_job)]}],
+        )
+        m3_calls: list[list[str]] = []
+
+        def counting_m3_gh(args: list[str]) -> Any:
+            m3_calls.append(list(args))
+            endpoint = args[1]
+            if str(INTEG_RUN_ID) in endpoint or str(INTEG_JOB_ID) in endpoint:
+                return integ_fake(args)
+            return ci_fake(args)
+
+        rec_m3 = reconcile_contradictory_action_checks(REPO, obs_m3, gh_json_fn=counting_m3_gh)
+        self.assertEqual(len(m3_calls), 6)
+        self.assertEqual([d["verified"] for d in rec_m3["jobReconciliation"]], [True, True])
+        self.assertEqual(
+            [d["reason"] for d in rec_m3["jobReconciliation"]],
+            ["authoritative_job_completed", "authoritative_job_completed"],
+        )
+
+        # L2b preserved: unverified COMPLETED+SUCCESS row missing completedAt blocks with 0 live calls
+        obs_l2b = _make_observation(ci_run=ci_with_start)
+        obs_l2b["workflowRuns"][1] = copy.deepcopy(integ_a2)
+        obs_l2b["statusCheckRollup"][0].update(status="IN_PROGRESS", completedAt=None)
+        obs_l2b["statusCheckRollup"][2].update(status="COMPLETED", completedAt=None)
+        l2b_calls: list[list[str]] = []
+
+        def forbid_calls(args: list[str]) -> Any:
+            l2b_calls.append(list(args))
+            raise AssertionError(f"unexpected live call: {args}")
+
+        rec_l2b = reconcile_contradictory_action_checks(REPO, obs_l2b, gh_json_fn=forbid_calls)
+        self.assertEqual(len(l2b_calls), 0)
+        self.assertEqual(github_bus.candidate_ci_status(rec_l2b)[0], "running")
+        self.assertEqual([d["verified"] for d in rec_l2b["jobReconciliation"]], [False])
+        self.assertEqual([d["reason"] for d in rec_l2b["jobReconciliation"]], ["source_conflict_timestamp"])
+
+        # Partial verification failures on M3 must revoke both rows conservatively
+        partial_failure_cases: list[tuple[str, dict[str, Any], str]] = [
+            (
+                "m3_integ_job_query_fails",
+                {"errors": {f"repos/{REPO}/actions/jobs/{INTEG_JOB_ID}": RuntimeError("boom")}},
+                "query_failed:RuntimeError",
+            ),
+            (
+                "m3_integ_job_still_in_progress",
+                {
+                    "integ_job": dict(
+                        default_integ_job,
+                        status="in_progress",
+                        conclusion=None,
+                        completed_at=None,
+                        steps=[],
+                    )
+                },
+                "job_still_running",
+            ),
+            (
+                "m3_integ_job_started_before_run_started_at",
+                {
+                    "integ_job": dict(
+                        default_integ_job,
+                        started_at="2026-12-16T21:16:20Z",
+                    )
+                },
+                "source_conflict_timestamp",
+            ),
+            (
+                "m3_live_integ_run_in_progress",
+                {"live_integ_run": dict(integ_a2, status="in_progress", conclusion=None)},
+                "run_not_completed_success",
+            ),
+        ]
+        for label, kw, integ_reason in partial_failure_cases:
+            for rev in (False, True):
+                expected_reasons = (
+                    [integ_reason, "source_conflict_timestamp"]
+                    if rev
+                    else ["source_conflict_timestamp", integ_reason]
+                )
+                with self.subTest(case=label, reverse=rev):
+                    rounds = self._run_multi_endpoint_four_rounds(
+                        ci_run=ci_with_start,
+                        integ_run=integ_a2,
+                        pr_view_mutator=both_missing_completed,
+                        reverse_checks=rev,
+                        **kw,
+                    )
+                    self._assert_multi_round_outcome(
+                        rounds,
+                        expected_after_status="running",
+                        expected_recovery=False,
+                        expected_verified=[False, False],
+                        expected_reasons=expected_reasons,
+                        expected_contradictory_status="IN_PROGRESS",
+                    )
+
+        # Unverified sibling missing completedAt alongside M3 contradictory rows still blocks both
+        extra_integ_sibling = _make_job_payload(
+            run_id=INTEG_RUN_ID,
+            job_id=INTEG_JOB_ID + 10,
+            run_attempt=2,
+            name="Other integ check",
+            workflow_name=integ_a2["name"],
+            started_at=integ_check["startedAt"],
+            completed_at=integ_check["completedAt"],
+            steps=[
+                {
+                    "name": "test",
+                    "number": 1,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": integ_check["startedAt"],
+                    "completed_at": integ_check["completedAt"],
+                }
+            ],
+        )
+        for rev in (False, True):
+            with self.subTest(case="m3_with_unverified_missing_completed_sibling", reverse=rev):
+                rounds = self._run_multi_endpoint_four_rounds(
+                    ci_run=ci_with_start,
+                    integ_run=integ_a2,
+                    pr_view_mutator=both_missing_completed,
+                    extra_checks=[
+                        dict(
+                            integ_check,
+                            name="Other integ check",
+                            status="COMPLETED",
+                            conclusion="SUCCESS",
+                            completedAt=None,
+                            detailsUrl=_make_job_url(REPO, INTEG_RUN_ID, INTEG_JOB_ID + 10),
+                        )
+                    ],
+                    integ_attempt_jobs=[
+                        {"total_count": 2, "jobs": [copy.deepcopy(default_integ_job), copy.deepcopy(extra_integ_sibling)]}
+                    ],
+                    reverse_checks=rev,
+                )
+                self._assert_multi_round_outcome(
+                    rounds,
+                    expected_after_status="running",
+                    expected_recovery=False,
+                    expected_verified=[False, False],
+                    expected_reasons=["source_conflict_timestamp", "source_conflict_timestamp"],
+                    expected_contradictory_status="IN_PROGRESS",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

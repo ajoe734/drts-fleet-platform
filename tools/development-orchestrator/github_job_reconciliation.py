@@ -942,7 +942,7 @@ def _validate_observed_action_links_and_known_runs(
     superseded_run_ids: set[int],
     draft_run_ids: set[int],
     candidate_index_set: set[int] | frozenset[int] = frozenset(),
-) -> tuple[str | None, set[int], dict[int, int], set[int]]:
+) -> tuple[str | None, dict[str, Any]]:
     """Verify repo, identity, and timestamps for adopted Actions links and known same-head runs."""
     retained_checks_by_run_id: dict[
         int, list[tuple[int, dict[str, Any], int, int | None]]
@@ -967,14 +967,20 @@ def _validate_observed_action_links_and_known_runs(
         if parsed is None:
             continue
         if parsed["repo"] is not None and parsed["repo"] != repo_slug:
-            return "identity_mismatch_repo", set(), {}, set()
+            return "identity_mismatch_repo", {}
         if parsed["repo"] is None:
-            return "invalid_job_details_url", set(), {}, set()
+            return "invalid_job_details_url", {}
         if (
             parsed["bus_run_id"] is not None
             and parsed.get("bus_valid")
             and (parsed["bus_run_id"] in draft_run_ids or parsed["bus_run_id"] in superseded_run_ids)
         ):
+            if parsed["run_id"] is not None and parsed["job_id"] is not None:
+                c_job_id = parsed["job_id"]
+                prev_run_id = seen_job_run_ids.get(c_job_id)
+                if prev_run_id is not None and prev_run_id != parsed["run_id"]:
+                    return "attempt_job_identity_mismatch", {}
+                seen_job_run_ids[c_job_id] = parsed["run_id"]
             continue
         c_run_id = parsed["run_id"]
         if parsed["attempt"] is not None and c_run_id is not None:
@@ -982,13 +988,13 @@ def _validate_observed_action_links_and_known_runs(
             if linked_run is not None:
                 linked_attempt = linked_run.get("run_attempt")
                 if _is_positive_int(linked_attempt) and parsed["attempt"] != linked_attempt:
-                    return "identity_mismatch_attempt", set(), {}, set()
+                    return "identity_mismatch_attempt", {}
         if not parsed["canonical"] or c_run_id is None or parsed["job_id"] is None:
-            return "invalid_job_details_url", set(), {}, set()
+            return "invalid_job_details_url", {}
         c_job_id = parsed["job_id"]
         prev_run_id = seen_job_run_ids.get(c_job_id)
         if prev_run_id is not None and prev_run_id != c_run_id:
-            return "attempt_job_identity_mismatch", set(), {}, set()
+            return "attempt_job_identity_mismatch", {}
         seen_job_run_ids[c_job_id] = c_run_id
         if (
             c_run_id in surviving_run_ids
@@ -999,21 +1005,42 @@ def _validate_observed_action_links_and_known_runs(
                 (chk_idx, check, c_job_id, parsed["attempt"])
             )
 
+    seen_draft_job_runs: dict[int, tuple[str | None, int | None]] = {}
     for d_repo, d_run_id, d_job_id in draft_job_links:
         if d_job_id in seen_job_run_ids:
             if d_repo is not None and d_repo != repo_slug:
-                return "identity_mismatch_repo", set(), {}, set()
+                return "identity_mismatch_repo", {}
             if d_run_id != seen_job_run_ids[d_job_id]:
-                return "attempt_job_identity_mismatch", set(), {}, set()
-            return "source_conflict_sibling_check", set(), {}, set()
+                return "attempt_job_identity_mismatch", {}
+            return "source_conflict_sibling_check", {}
+        if d_job_id in seen_draft_job_runs:
+            prev_d_repo, prev_d_run_id = seen_draft_job_runs[d_job_id]
+            if d_repo is not None and d_repo != repo_slug:
+                return "identity_mismatch_repo", {}
+            if prev_d_repo is not None and prev_d_repo != repo_slug:
+                return "identity_mismatch_repo", {}
+            if d_run_id != prev_d_run_id:
+                return "attempt_job_identity_mismatch", {}
+        else:
+            seen_draft_job_runs[d_job_id] = (d_repo, d_run_id)
 
     known_repo_ids: set[int] = set()
     known_pr_ids: dict[int, int] = {}
+    known_tree_ids: set[str] = set()
+    known_run_node_ids: dict[str, int] = {}
     deferred_g1_indices: set[int] = set()
+    deferred_ts_indices: set[int] = set()
     for rid, run in runs_by_id.items():
-        if rid == target_run_id or rid in draft_run_ids:
+        if rid == target_run_id:
             continue
         if run.get("head_sha") != head_sha or run.get("head_branch") != head_branch:
+            continue
+        if rid in draft_run_ids:
+            d_node_id = _non_empty_str(run.get("node_id"))
+            if d_node_id is not None:
+                if d_node_id in known_run_node_ids and known_run_node_ids[d_node_id] != rid:
+                    return "identity_mismatch_run", {}
+                known_run_node_ids[d_node_id] = rid
             continue
 
         run_err, run_meta = _validate_run_identity(
@@ -1028,36 +1055,45 @@ def _validate_observed_action_links_and_known_runs(
             require_html_url=False,
         )
         if run_err is not None:
-            return run_err, set(), {}, set()
+            return run_err, {}
         if run_meta.get("repo_id") is not None:
             known_repo_ids.add(run_meta["repo_id"])
             if len(known_repo_ids) > 1:
-                return "identity_mismatch_repo", set(), {}, set()
+                return "identity_mismatch_repo", {}
         for pr_num, pr_id in run_meta.get("pr_ids", {}).items():
             if pr_num in known_pr_ids and known_pr_ids[pr_num] != pr_id:
-                return "identity_mismatch_pull_requests", set(), {}, set()
+                return "identity_mismatch_pull_requests", {}
             known_pr_ids[pr_num] = pr_id
+        if run_meta.get("head_commit_tree_id") is not None:
+            known_tree_ids.add(run_meta["head_commit_tree_id"])
+            if len(known_tree_ids) > 1:
+                return "identity_mismatch_sha", {}
+        if run_meta.get("node_id") is not None:
+            r_node_id = run_meta["node_id"]
+            if r_node_id in known_run_node_ids and known_run_node_ids[r_node_id] != rid:
+                return "identity_mismatch_run", {}
+            known_run_node_ids[r_node_id] = rid
 
         if rid in surviving_run_ids:
             surv_event = _non_empty_str(run.get("event"))
             surv_pr_numbers = _extract_pr_numbers(run.get("pull_requests"))
             if surv_event is None or surv_pr_numbers is None:
-                return "incomplete_workflow_context", set(), {}, set()
+                return "incomplete_workflow_context", {}
             if surv_event in _PR_EVENT_NAMES:
                 if not surv_pr_numbers or (pr_number is not None and pr_number not in surv_pr_numbers):
-                    return "identity_mismatch_pull_requests", set(), {}, set()
+                    return "identity_mismatch_pull_requests", {}
             elif pr_number is not None and surv_pr_numbers and pr_number not in surv_pr_numbers:
-                return "identity_mismatch_pull_requests", set(), {}, set()
+                return "identity_mismatch_pull_requests", {}
             raw_run_name = run.get("name")
             surv_run_name = _non_empty_str(raw_run_name)
             if raw_run_name is not None and surv_run_name is None:
-                return "identity_mismatch_workflow", set(), {}, set()
+                return "identity_mismatch_workflow", {}
             surv_created, surv_started, surv_updated, ts_err = _validate_run_timestamps(
                 run,
                 require_created_at=True,
             )
             if ts_err is not None:
-                return ts_err, set(), {}, set()
+                return ts_err, {}
             surv_completed = _norm_upper(run.get("status")) == "COMPLETED"
             parsed_retained: list[
                 tuple[int, int, str | None, str | None, str, str, datetime | None, datetime | None]
@@ -1072,39 +1108,39 @@ def _validate_observed_action_links_and_known_runs(
                     and run_meta.get("run_attempt") is not None
                     and url_attempt != run_meta["run_attempt"]
                 ):
-                    return "identity_mismatch_attempt", set(), {}, set()
+                    return "identity_mismatch_attempt", {}
                 chk_wf_raw = chk.get("workflowName")
                 if chk_wf_raw is not None:
                     if not isinstance(chk_wf_raw, str):
-                        return "identity_mismatch_workflow", set(), {}, set()
+                        return "identity_mismatch_workflow", {}
                     chk_wf = chk_wf_raw.strip()
                     if chk_wf and surv_run_name is not None and chk_wf != surv_run_name:
-                        return "identity_mismatch_workflow", set(), {}, set()
+                        return "identity_mismatch_workflow", {}
                 chk_started: datetime | None = None
                 chk_started_raw = chk.get("startedAt")
                 if chk_started_raw not in (None, ""):
                     chk_started = _parse_iso_utc(chk_started_raw)
                     if chk_started is None:
-                        return "source_conflict_timestamp", set(), {}, set()
+                        return "source_conflict_timestamp", {}
                 chk_completed: datetime | None = None
                 chk_completed_raw = chk.get("completedAt")
                 if chk_completed_raw not in (None, ""):
                     chk_completed = _parse_iso_utc(chk_completed_raw)
                     if chk_completed is None:
-                        return "source_conflict_timestamp", set(), {}, set()
+                        return "source_conflict_timestamp", {}
                 if (
                     chk_started is not None
                     and chk_completed is not None
                     and chk_completed < chk_started
                 ):
-                    return "source_conflict_timestamp", set(), {}, set()
+                    return "source_conflict_timestamp", {}
                 for ts in (chk_started, chk_completed):
                     if ts is None:
                         continue
                     if surv_created is not None and ts < surv_created:
-                        return "source_conflict_timestamp", set(), {}, set()
+                        return "source_conflict_timestamp", {}
                     if surv_completed and surv_updated is not None and ts > surv_updated:
-                        return "source_conflict_timestamp", set(), {}, set()
+                        return "source_conflict_timestamp", {}
                 row = (
                     chk_idx,
                     chk_job_id,
@@ -1136,7 +1172,7 @@ def _validate_observed_action_links_and_known_runs(
                     or len(started_set) > 1
                     or len(completed_set) > 1
                 ):
-                    return "source_conflict_sibling_check", set(), {}, set()
+                    return "source_conflict_sibling_check", {}
                 agg_started = next(iter(started_set), None)
                 agg_completed = next(iter(completed_set), None)
                 if (
@@ -1144,7 +1180,7 @@ def _validate_observed_action_links_and_known_runs(
                     and agg_completed is not None
                     and agg_completed < agg_started
                 ):
-                    return "source_conflict_timestamp", set(), {}, set()
+                    return "source_conflict_timestamp", {}
                 rep_name = next(iter(names))
                 rep_wf = next(iter(wf_names))
                 rep_conclusion = next(iter(conclusions))
@@ -1160,7 +1196,7 @@ def _validate_observed_action_links_and_known_runs(
                     ):
                         deferred_g1_indices.update(inflight_indices)
                     else:
-                        return "source_conflict_sibling_check", set(), {}, set()
+                        return "source_conflict_sibling_check", {}
                 job_agg[jid] = (
                     rep_name,
                     rep_wf,
@@ -1195,13 +1231,13 @@ def _validate_observed_action_links_and_known_runs(
                     and surv_attempt >= 2
                     and len(summaries) <= surv_attempt
                 ):
-                    return "source_conflict_sibling_check", set(), {}, set()
+                    return "source_conflict_sibling_check", {}
                 if len({s[1] for s in summaries}) > 1:
-                    return "source_conflict_sibling_check", set(), {}, set()
+                    return "source_conflict_sibling_check", {}
                 if any(s[3] is None for s in summaries):
-                    return "source_conflict_sibling_check", set(), {}, set()
+                    return "source_conflict_sibling_check", {}
                 if len({s[3] for s in summaries}) != len(summaries):
-                    return "source_conflict_sibling_check", set(), {}, set()
+                    return "source_conflict_sibling_check", {}
                 ordered = sorted(summaries, key=lambda s: s[3])
                 for i in range(len(ordered) - 1):
                     prev_jid, _, prev_statuses, prev_started, prev_completed = ordered[i]
@@ -1215,32 +1251,70 @@ def _validate_observed_action_links_and_known_runs(
                             and (prev_started >= surv_started or prev_completed > surv_started)
                         )
                     ):
-                        return "source_conflict_sibling_check", set(), {}, set()
+                        return "source_conflict_sibling_check", {}
                     valid_prev_attempt_job_ids.add(prev_jid)
 
             is_surv_rerun = _is_positive_int(surv_attempt) and surv_attempt >= 2
             current_attempt_jids = [
                 jid for jid in job_agg if jid not in valid_prev_attempt_job_ids
             ]
+            if valid_prev_attempt_job_ids:
+                surv_current_starts: list[datetime] = []
+                if surv_started is not None:
+                    surv_current_starts.append(surv_started)
+                for jid in current_attempt_jids:
+                    _, _, _, _, agg_started, agg_completed = job_agg[jid]
+                    if agg_started is not None:
+                        surv_current_starts.append(agg_started)
+                    elif agg_completed is not None:
+                        surv_current_starts.append(agg_completed)
+                if surv_current_starts:
+                    earliest_surv_start = min(surv_current_starts)
+                    for prev_jid in valid_prev_attempt_job_ids:
+                        prev_started, prev_completed = job_agg[prev_jid][4], job_agg[prev_jid][5]
+                        if (
+                            prev_started is None
+                            or prev_completed is None
+                            or prev_started >= earliest_surv_start
+                            or prev_completed > earliest_surv_start
+                        ):
+                            return "source_conflict_sibling_check", {}
+            deferred_ts_jids: set[int] = set()
             for jid in current_attempt_jids:
                 _, _, _, rep_conclusion, agg_started, agg_completed = job_agg[jid]
                 if surv_started is not None:
                     for ts in (agg_started, agg_completed):
                         if ts is not None and ts < surv_started:
-                            return "source_conflict_timestamp", set(), {}, set()
+                            return "source_conflict_timestamp", {}
                 if is_surv_rerun or surv_started is not None:
                     if rep_conclusion != "SKIPPED" and (
                         agg_started is None or agg_completed is None
                     ):
-                        return "source_conflict_timestamp", set(), {}, set()
+                        cand_rows = {
+                            r[0] for r in by_job_id[jid] if r[0] in candidate_index_set
+                        }
+                        if cand_rows:
+                            deferred_ts_indices.update(cand_rows)
+                            deferred_ts_jids.add(jid)
+                        else:
+                            return "source_conflict_timestamp", {}
             if (is_surv_rerun or surv_started is not None) and current_attempt_jids:
                 if not any(
-                    job_agg[jid][4] is not None or job_agg[jid][5] is not None
+                    job_agg[jid][4] is not None
+                    or job_agg[jid][5] is not None
+                    or jid in deferred_ts_jids
                     for jid in current_attempt_jids
                 ):
-                    return "source_conflict_timestamp", set(), {}, set()
+                    return "source_conflict_timestamp", {}
 
-    return None, known_repo_ids, known_pr_ids, deferred_g1_indices
+    return None, {
+        "repo_ids": known_repo_ids,
+        "pr_ids": known_pr_ids,
+        "tree_ids": known_tree_ids,
+        "run_node_ids": known_run_node_ids,
+        "deferred_g1": deferred_g1_indices,
+        "deferred_ts": deferred_ts_indices,
+    }
 
 
 def _validate_target_run_sibling_checks(
@@ -1392,6 +1466,29 @@ def _validate_target_run_sibling_checks(
             ):
                 return "source_conflict_sibling_check", set(), set()
             valid_prev_attempt_job_ids.add(prev_jid)
+
+    if valid_prev_attempt_job_ids:
+        current_attempt_starts: list[datetime] = []
+        if run_started_at is not None:
+            current_attempt_starts.append(run_started_at)
+        for jid, (_, _, _, agg_started, agg_completed) in job_agg.items():
+            if jid in valid_prev_attempt_job_ids:
+                continue
+            if agg_started is not None:
+                current_attempt_starts.append(agg_started)
+            elif agg_completed is not None:
+                current_attempt_starts.append(agg_completed)
+        if current_attempt_starts:
+            earliest_current_start = min(current_attempt_starts)
+            for prev_jid in valid_prev_attempt_job_ids:
+                _, _, _, prev_started, prev_completed = job_agg[prev_jid]
+                if (
+                    prev_started is None
+                    or prev_completed is None
+                    or prev_started >= earliest_current_start
+                    or prev_completed > earliest_current_start
+                ):
+                    return "source_conflict_sibling_check", set(), set()
 
     if run_started_at is not None:
         for jid, (_, _, _, agg_started, agg_completed) in job_agg.items():
@@ -1990,9 +2087,11 @@ def _validate_attempt_other_jobs(
                 return "identity_mismatch_repo"
             return "attempt_job_identity_mismatch"
 
+    exempted_prev_job_ids: list[int] = []
     for rc_job_id in rollup_by_job_id:
         if rc_job_id not in attempt_by_id:
             if rc_job_id in valid_prev_attempt_job_ids:
+                exempted_prev_job_ids.append(rc_job_id)
                 continue
             return "missing_rollup_job_in_attempt_jobs"
 
@@ -2024,6 +2123,9 @@ def _validate_attempt_other_jobs(
 
     seen_node_ids: set[str] = {target_node_id} if target_node_id is not None else set()
     seen_job_names: set[str] = {check_name}
+    attempt_start_bounds: list[datetime] = [target_started_at]
+    if run_started_at is not None:
+        attempt_start_bounds.append(run_started_at)
     for other in attempt_jobs:
         other_id = other["id"]
         if other_id == job_id:
@@ -2137,6 +2239,11 @@ def _validate_attempt_other_jobs(
             if any(other_created > upd for upd in run_updated_ats):
                 return "source_conflict_attempt_sibling_job"
 
+        if other_started is not None:
+            attempt_start_bounds.append(other_started)
+        elif other_completed is not None:
+            attempt_start_bounds.append(other_completed)
+
         if _normalize_steps(
             other,
             job_started=other_started,
@@ -2169,6 +2276,29 @@ def _validate_attempt_other_jobs(
                 rc_completed = _parse_iso_utc(rc_completed_raw)
                 if rc_completed is None or rc_completed != other_completed:
                     return "source_conflict_attempt_sibling_job"
+
+    if exempted_prev_job_ids:
+        earliest_attempt_start = min(attempt_start_bounds)
+        for prev_jid in exempted_prev_job_ids:
+            prev_starts = [
+                parsed
+                for rc in rollup_by_job_id.get(prev_jid, ())
+                if (parsed := _parse_iso_utc(rc.get("startedAt"))) is not None
+            ]
+            prev_completes = [
+                parsed
+                for rc in rollup_by_job_id.get(prev_jid, ())
+                if (parsed := _parse_iso_utc(rc.get("completedAt"))) is not None
+            ]
+            prev_started = max(prev_starts) if prev_starts else None
+            prev_completed = max(prev_completes) if prev_completes else None
+            if (
+                prev_started is None
+                or prev_completed is None
+                or prev_started >= earliest_attempt_start
+                or prev_completed > earliest_attempt_start
+            ):
+                return "source_conflict_sibling_check"
 
     return None
 
@@ -2340,10 +2470,12 @@ def reconcile_contradictory_action_checks(
     candidate_index_set = set(candidate_indices)
     tentatively_verified: set[int] = set()
     deferred_g1_deps: dict[int, set[int]] = {}
+    deferred_ts_deps: dict[int, set[int]] = {}
     diag_pos_by_idx: dict[int, int] = {}
     seen_repo_ids: set[int] = set()
     seen_pr_ids: dict[int, set[int]] = {}
     seen_tree_ids: set[str] = set()
+    seen_run_node_owners: dict[str, set[int]] = {}
     live_job_owners: dict[int, set[tuple[int, int]]] = {}
     live_job_candidates: dict[int, set[int]] = {}
     live_node_owners: dict[str, set[tuple[int, int, int]]] = {}
@@ -2453,6 +2585,8 @@ def reconcile_contradictory_action_checks(
             seen_pr_ids.setdefault(num, set()).add(pid)
         if obs_meta.get("head_commit_tree_id") is not None:
             seen_tree_ids.add(obs_meta["head_commit_tree_id"])
+        if obs_meta.get("node_id") is not None:
+            seen_run_node_owners.setdefault(obs_meta["node_id"], set()).add(run_id)
         obs_created_at = _parse_iso_utc(obs_run.get("created_at"))
         if obs_created_at is None:
             _reject("incomplete_workflow_context")
@@ -2493,7 +2627,7 @@ def reconcile_contradictory_action_checks(
         if pr_run_err is not None:
             _reject(pr_run_err)
             continue
-        known_links_err, known_repo_ids, known_pr_ids, known_deferred_g1 = (
+        known_links_err, known_meta = (
             _validate_observed_action_links_and_known_runs(
                 checks,
                 runs_by_id,
@@ -2511,9 +2645,18 @@ def reconcile_contradictory_action_checks(
         if known_links_err is not None:
             _reject(known_links_err)
             continue
+        known_repo_ids = known_meta["repo_ids"]
+        known_pr_ids = known_meta["pr_ids"]
+        known_tree_ids = known_meta["tree_ids"]
+        known_run_node_ids = known_meta["run_node_ids"]
+        known_deferred_g1 = known_meta["deferred_g1"]
+        known_deferred_ts = known_meta["deferred_ts"]
         seen_repo_ids.update(known_repo_ids)
         for num, pid in known_pr_ids.items():
             seen_pr_ids.setdefault(num, set()).add(pid)
+        seen_tree_ids.update(known_tree_ids)
+        for r_node, r_owner in known_run_node_ids.items():
+            seen_run_node_owners.setdefault(r_node, set()).add(r_owner)
         if (
             obs_meta.get("repo_id") is not None
             and known_repo_ids
@@ -2527,6 +2670,20 @@ def reconcile_contradictory_action_checks(
             for num in obs_pr_ids
         ):
             _reject("identity_mismatch_pull_requests")
+            continue
+        if (
+            obs_meta.get("head_commit_tree_id") is not None
+            and known_tree_ids
+            and obs_meta["head_commit_tree_id"] not in known_tree_ids
+        ):
+            _reject("identity_mismatch_sha")
+            continue
+        if (
+            obs_meta.get("node_id") is not None
+            and obs_meta["node_id"] in known_run_node_ids
+            and known_run_node_ids[obs_meta["node_id"]] != run_id
+        ):
+            _reject("identity_mismatch_run")
             continue
         obs_run_status = _norm_upper(obs_run.get("status"))
         obs_run_conclusion = _norm_upper(obs_run.get("conclusion"))
@@ -2652,6 +2809,8 @@ def reconcile_contradictory_action_checks(
             seen_pr_ids.setdefault(num, set()).add(pid)
         if live_meta.get("head_commit_tree_id") is not None:
             seen_tree_ids.add(live_meta["head_commit_tree_id"])
+        if live_meta.get("node_id") is not None:
+            seen_run_node_owners.setdefault(live_meta["node_id"], set()).add(run_id)
         if (
             obs_meta.get("repo_id") is not None
             and live_meta.get("repo_id") is not None
@@ -2665,6 +2824,20 @@ def reconcile_contradictory_action_checks(
             and live_meta["repo_id"] not in known_repo_ids
         ):
             _reject("identity_mismatch_repo")
+            continue
+        if (
+            live_meta.get("head_commit_tree_id") is not None
+            and known_tree_ids
+            and live_meta["head_commit_tree_id"] not in known_tree_ids
+        ):
+            _reject("identity_mismatch_sha")
+            continue
+        if (
+            live_meta.get("node_id") is not None
+            and live_meta["node_id"] in known_run_node_ids
+            and known_run_node_ids[live_meta["node_id"]] != run_id
+        ):
+            _reject("identity_mismatch_run")
             continue
         if (
             obs_meta.get("check_suite_id") is not None
@@ -2950,6 +3123,7 @@ def reconcile_contradictory_action_checks(
         diag_pos_by_idx[idx] = len(diagnostics)
         tentatively_verified.add(idx)
         deferred_g1_deps[idx] = known_deferred_g1 | target_deferred_g1
+        deferred_ts_deps[idx] = known_deferred_ts
         diagnostics.append(
             _make_diagnostic(
                 run_id=run_id,
@@ -2983,6 +3157,9 @@ def reconcile_contradictory_action_checks(
     if len(seen_tree_ids) > 1:
         for v_idx in list(tentatively_verified):
             _revoke_tentative(v_idx, "identity_mismatch_sha")
+    if any(len(rids) > 1 for rids in seen_run_node_owners.values()):
+        for v_idx in list(tentatively_verified):
+            _revoke_tentative(v_idx, "identity_mismatch_run")
     conflicting_job_candidates: set[int] = set()
     for jid, owners in live_job_owners.items():
         if len(owners) > 1:
@@ -2997,13 +3174,14 @@ def reconcile_contradictory_action_checks(
     while changed:
         changed = False
         for idx in list(tentatively_verified):
-            deps = deferred_g1_deps.get(idx)
-            if deps and not deps.issubset(tentatively_verified):
-                tentatively_verified.remove(idx)
-                diag = diagnostics[diag_pos_by_idx[idx]]
-                diag["reconciled_status"] = diag["original_status"]
-                diag["verified"] = False
-                diag["reason"] = "source_conflict_sibling_check"
+            g1_deps = deferred_g1_deps.get(idx)
+            if g1_deps and not g1_deps.issubset(tentatively_verified):
+                _revoke_tentative(idx, "source_conflict_sibling_check")
+                changed = True
+                continue
+            ts_deps = deferred_ts_deps.get(idx)
+            if ts_deps and not ts_deps.issubset(tentatively_verified):
+                _revoke_tentative(idx, "source_conflict_timestamp")
                 changed = True
 
     for idx in candidate_indices:
