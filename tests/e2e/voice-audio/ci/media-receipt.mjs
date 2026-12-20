@@ -3,6 +3,7 @@ import {
   check,
   commitSha,
   controlledArtifact,
+  hash,
   integer,
   list,
   manifestBytes,
@@ -43,11 +44,36 @@ const returnPins = shape({
 const suppressionPins = shape({
   artifact: controlledArtifact,
   directory: supplied,
-  runner: supplied,
+  // Keep the runner envelope closed. The preflight verifier owns all
+  // version, exit status, suppression and private file content checks.
+  runner: shape({
+    candidate_sha: commitSha,
+    ua_version: supplied,
+    pbx_package_sha256: hash,
+    pbx_package_manifest_sha256: hash,
+    timerfd_sha256: hash,
+    mode: supplied,
+    peer_options: supplied,
+    caller_status: supplied,
+    peer_status: supplied,
+    capture_status: supplied,
+    file_sha256: shape({
+      "caller.log": hash,
+      "capture.log": hash,
+      "peer.ready": hash,
+      "peer.log": hash,
+      "peer.json": hash,
+      "caller-first.wav": hash,
+      "caller-interrupt.wav": hash,
+      "pbx-ingress.wav": hash,
+      "sip-rtp.pcap": hash,
+    }),
+  }),
 });
+const receiptKind = oneOf("returnAudio", "noReturn");
 const row = shape(
   {
-    kind: oneOf("returnAudio", "noReturn"),
+    kind: receiptKind,
     conclusion: supplied,
   },
   { bytes: supplied },
@@ -124,13 +150,14 @@ function diagnose(kind, identity, expected, receipts) {
   if (!matches.length) return { status: "not_found" };
   if (matches.length !== 1)
     return { status: "failed", reason: "duplicate_receipt" };
-  const [{ conclusion, bytes }] = matches;
-  if (conclusion === "skipped") return { status: "skipped" };
-  if (conclusion !== "success")
-    return { status: "failed", reason: "execution_failed" };
-  if (bytes === undefined) return { status: "not_found" };
-
   try {
+    row(matches[0], kind);
+    const [{ conclusion, bytes }] = matches;
+    if (conclusion === "skipped") return { status: "skipped" };
+    if (conclusion !== "success")
+      return { status: "failed", reason: "execution_failed" };
+    if (bytes === undefined) return { status: "not_found" };
+
     const positive = kind === "returnAudio";
     (positive ? returnPins : suppressionPins)(expected, kind);
     check(bytes instanceof Uint8Array, "artifact", "expected_bytes");
@@ -161,7 +188,7 @@ export function verifyMediaReceipt(control, receipts) {
       "control",
       "candidate_mismatch",
     );
-    list(row)(receipts, "receipts");
+    list((item, path) => receiptKind(item?.kind, path))(receipts, "receipts");
     const positive = diagnose("returnAudio", identity, returnAudio, receipts);
     const negative = diagnose("noReturn", identity, noReturn, receipts);
     return {

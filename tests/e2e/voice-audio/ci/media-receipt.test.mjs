@@ -244,3 +244,217 @@ test("a digitally silent reverse frame also satisfies the no-return contract", (
 test("actual return in a rehashed disabled PCAP defeats the timeout log", (t) => {
   expectPair(fixture(t, returned).verify(), "passed", "failed");
 });
+
+test("missing, skipped, failed and cancelled observations remain distinct from passes", (t) => {
+  const { control, receipts } = fixture(t);
+  expectPair(verifyMediaReceipt(control, []), "not_found", "not_found");
+  for (const [i, row] of receipts.entries()) {
+    const other = receipts[1 - i];
+    function check(rows, status) {
+      expectPair(
+        verifyMediaReceipt(control, rows),
+        i ? "passed" : status,
+        i ? status : "passed",
+      );
+    }
+    check([other], "not_found");
+    check([other, { kind: row.kind, conclusion: "success" }], "not_found");
+    check([other, { ...row, conclusion: "skipped" }], "skipped");
+    for (const conclusion of [
+      "failure",
+      "cancelled",
+      "timed_out",
+      null,
+      "passed",
+    ])
+      check([other, { ...row, conclusion }], "failed");
+    check([other, { ...row, bytes: "success" }], "failed");
+  }
+});
+
+test("duplicates never replace a missing role or hide another outcome", (t) => {
+  const { control, receipts } = fixture(t);
+  const [positive, negative] = receipts;
+  const verify = (...rows) => verifyMediaReceipt(control, rows);
+  expectPair(verify(positive, positive), "failed", "not_found");
+  expectPair(verify(negative, negative), "not_found", "failed");
+  expectPair(verify(...receipts, positive), "failed", "passed");
+  expectPair(
+    verify({ ...negative, conclusion: "skipped" }, ...receipts),
+    "passed",
+    "failed",
+  );
+  expectPair(
+    verify(...receipts, { ...positive, kind: "extra" }),
+    "failed",
+    "failed",
+  );
+});
+
+test("a full, nonzero candidate must match actual checkout with independent run and attempt pins", (t) => {
+  const { control, receipts } = fixture(t);
+  const verify = (changes) =>
+    verifyMediaReceipt({ ...control, ...changes }, receipts);
+  for (const key of Object.keys(identity)) {
+    for (const value of [undefined, "", 2, "0", "02"])
+      expectPair(verify({ [key]: value }), "failed", "failed");
+  }
+  for (const candidateSha of [
+    "0".repeat(40),
+    "A".repeat(40),
+    "abcdef1",
+    "f".repeat(40),
+  ])
+    expectPair(
+      verify({ candidateSha, checkoutSha: candidateSha }),
+      "failed",
+      "failed",
+    );
+  expectPair(verify({ checkoutSha: "b".repeat(40) }), "failed", "failed");
+  expectPair(verify({ workflowRunId: "2346" }), "failed", "failed");
+  expectPair(verify({ workflowRunAttempt: "3" }), "failed", "failed");
+});
+
+for (const [index, kind] of ["returnAudio", "noReturn"].entries()) {
+  const rejected = (result) =>
+    expectPair(
+      result,
+      index ? "passed" : "failed",
+      index ? "failed" : "passed",
+    );
+  test(
+    kind +
+      " rejects another checkout, run or same-SHA attempt even with a matching file digest",
+    (t) => {
+      const { seal, verify } = fixture(t);
+      for (const changes of [
+        { candidateSha: "b".repeat(40) },
+        { checkoutSha: "c".repeat(40) },
+        { workflowRunId: "2344" },
+        { workflowRunAttempt: "1" },
+        { kind: index ? "returnAudio" : "noReturn" },
+        { passed: true },
+      ]) {
+        seal(index, changes);
+        rejected(verify());
+        assert.equal(verify()[kind].reason, "receipt_mismatch");
+      }
+    },
+  );
+
+  test(
+    kind + " requires its own controlled reference and exact canonical bytes",
+    (t) => {
+      const { control, receipts, verify, seal } = fixture(t);
+      const row = receipts[index];
+      const original = row.bytes;
+      delete control[kind].artifact;
+      rejected(verify());
+      seal(index);
+      control[kind].artifact.uri = "https://example.invalid";
+      rejected(verify());
+      seal(index);
+      row.bytes = Buffer.concat([original, Buffer.from(" ")]);
+      rejected(verify());
+      assert.equal(verify()[kind].reason, "artifact_digest_mismatch");
+      control[kind].artifact = ref(row.bytes);
+      rejected(verify());
+      for (const text of [
+        original.toString().replace("{", '{"kind":"' + kind + '",'),
+        '{"status":"passed"}',
+        "not JSON",
+      ]) {
+        row.bytes = Buffer.from(text);
+        control[kind].artifact = ref(row.bytes);
+        rejected(verify());
+      }
+    },
+  );
+}
+
+test("swapping artifacts or using the positive twice fails even with replaced pins", (t) => {
+  const {
+    control,
+    receipts: [positive, negative],
+    verify,
+  } = fixture(t);
+  [positive.bytes, negative.bytes] = [negative.bytes, positive.bytes];
+  expectPair(verify(), "failed", "failed");
+  control.returnAudio.artifact = ref(positive.bytes);
+  control.noReturn.artifact = ref(negative.bytes);
+  expectPair(verify(), "failed", "failed");
+  positive.bytes = negative.bytes;
+  control.returnAudio.artifact = control.noReturn.artifact;
+  expectPair(verify(), "passed", "failed");
+});
+
+test("missing, silent, shared, corrupted and reversed tracks fail after rehashing", (t) => {
+  const {
+    packets: [caller, callee],
+    verify,
+    seal,
+  } = fixture(t);
+  for (const packets of [
+    [caller],
+    [callee],
+    [caller, { ...callee, payload: [...silence] }],
+    [caller, { ...callee, ssrc: caller.ssrc }],
+    [caller, { ...callee, payload: caller.payload }],
+    [caller, { ...callee, payload: [...pcm16LeToUlaw(tone(700))] }],
+    [caller, { ...callee, payload: Array(160).fill(256) }],
+    [
+      { ...caller, direction: "callee" },
+      { ...callee, direction: "caller" },
+    ],
+    [caller, caller, callee],
+    [caller, { ...caller, sequenceNumber: 3, timestamp: 320 }, callee],
+  ]) {
+    seal(0, { packets });
+    expectPair(verify(), "failed", "passed");
+  }
+});
+
+test("a runner claim cannot substitute for the original files, candidate or suppression", (t) => {
+  const { control, verify, seal } = fixture(t);
+  const { runner, directory } = control.noReturn;
+  for (const [key, value] of Object.entries({
+    mode: "baseline",
+    peer_options: [],
+    caller_status: 0,
+    candidate_sha: "b".repeat(40),
+  })) {
+    const original = runner[key];
+    runner[key] = value;
+    seal(1);
+    expectPair(verify(), "passed", "failed");
+    runner[key] = original;
+  }
+  seal(1);
+  writeFileSync(join(directory, "caller.log"), "private-synthetic\n");
+  expectPair(verify(), "passed", "failed");
+  writeFileSync(join(directory, "caller.log"), "duplex media: timeout\n");
+  unlinkSync(join(directory, "sip-rtp.pcap"));
+  expectPair(verify(), "passed", "failed");
+});
+
+test("a success label or extra claim cannot replace the pinned material", (t) => {
+  const { control, receipts, verify, seal } = fixture(t);
+  const { runner } = control.noReturn;
+  runner.passed = true;
+  seal(1);
+  expectPair(verify(), "passed", "failed");
+  delete runner.passed;
+  seal(1);
+  delete runner.file_sha256["caller.log"];
+  expectPair(verify(), "passed", "failed");
+  delete receipts[0].conclusion;
+  expectPair(verify(), "failed", "failed");
+  expectPair(
+    verifyMediaReceipt({ ...identity }, [
+      { kind: "returnAudio", conclusion: "success" },
+      { kind: "noReturn", conclusion: "skipped" },
+    ]),
+    "not_found",
+    "skipped",
+  );
+});
