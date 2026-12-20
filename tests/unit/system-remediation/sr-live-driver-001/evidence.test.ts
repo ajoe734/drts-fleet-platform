@@ -8318,6 +8318,601 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   });
                 });
               });
+
+              describe("round-18 cross-field consistency regressions", () => {
+                describe("offline presence summary with stale go_offline_required", () => {
+                  function offlineServerSummary(
+                    mutateData: (
+                      data: Record<string, unknown>,
+                      instruction: OpsDetail["instruction"],
+                    ) => void,
+                  ) {
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      const server = payload.server_readback as Record<
+                        string,
+                        unknown
+                      >;
+                      const instruction = (payload.ops_detail as OpsDetail)
+                        .instruction;
+                      const data: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        presences: [{ ...offline, bindingState: "degraded" }],
+                        adapterStatuses: [
+                          {
+                            platformCode: OFFLINE_PLATFORM,
+                            status: "degraded",
+                            lastSyncAt: instruction.value.effectiveAt,
+                          },
+                        ],
+                        opsInstructions: [instruction.value],
+                      };
+                      mutateData(data, instruction);
+                      Object.assign(
+                        server,
+                        envelope(
+                          data,
+                          "REQ-READ-01",
+                          server.observed_at_utc as string,
+                        ),
+                      );
+                      return true;
+                    });
+                  }
+
+                  it("rejects stale go_offline_required on offline degraded server readback", () => {
+                    expectRejected(
+                      offlineServerSummary(() => {}),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("rejects stale go_offline_required when offline presence is in bindablePlatforms", () => {
+                    expectRejected(
+                      offlineServerSummary((data) => {
+                        data.bindablePlatforms = data.presences;
+                        delete data.presences;
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("rejects stale go_offline_required on independent offline summary in history", () => {
+                    expectRejected(
+                      historyCase(
+                        (_, __, inst) =>
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                { ...offline, bindingState: "degraded" },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "degraded",
+                                  lastSyncAt: inst.value.effectiveAt,
+                                },
+                              ],
+                              opsInstructions: [inst.value],
+                            },
+                            "REQ-READ-02",
+                            "2026-12-13T10:11:45Z",
+                          ),
+                        2,
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      historyCase(
+                        (_, __, inst) =>
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                { ...offline, bindingState: "degraded" },
+                              ],
+                              opsInstructions: [
+                                {
+                                  kind: "go_offline_required",
+                                  platformCode: OFFLINE_PLATFORM,
+                                },
+                              ],
+                            },
+                            "REQ-READ-02",
+                            "2026-12-13T10:11:45Z",
+                          ),
+                        2,
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("rejects stale go_offline_required carried directly on retained setOffline write", () => {
+                    expectRejected(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        return retainWrite(payload, {
+                          ...offline,
+                          bindingState: "degraded",
+                          opsInstructions: [inst.value],
+                        });
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps empty/omitted opsInstructions, other platforms, other kinds, pre-offline snapshot, and separate queries", () => {
+                    expectAllowed(
+                      offlineServerSummary((data) => {
+                        data.opsInstructions = [];
+                      }),
+                    );
+                    expectAllowed(
+                      offlineServerSummary((data) => {
+                        delete data.opsInstructions;
+                      }),
+                    );
+                    expectAllowed(
+                      offlineServerSummary((data, inst) => {
+                        data.opsInstructions = [
+                          {
+                            ...inst.value,
+                            instructionId: `inst:platform:${loginPayload.driverId}:grab:go_offline_required`,
+                            platformCode: "grab",
+                          },
+                        ];
+                      }),
+                    );
+                    expectAllowed(
+                      offlineServerSummary((data, inst) => {
+                        data.opsInstructions = [
+                          {
+                            ...inst.value,
+                            instructionId: `inst:platform:${loginPayload.driverId}:${OFFLINE_PLATFORM}:reauth_required`,
+                            kind: "reauth_required",
+                          },
+                        ];
+                      }),
+                    );
+                    expectAllowed(
+                      historyCase(
+                        (_, __, inst) =>
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "online",
+                                  bindingState: "degraded",
+                                  canReceiveOrders: false,
+                                },
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: "grab",
+                                  status: "offline",
+                                  bindingState: "bound_offline",
+                                  canReceiveOrders: false,
+                                },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "degraded",
+                                  lastSyncAt: inst.value.effectiveAt,
+                                },
+                              ],
+                              opsInstructions: [inst.value],
+                            },
+                            "REQ-READ-01",
+                            inst.observedAt,
+                          ),
+                        2,
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase(
+                        (_, observed, inst) => [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                { ...offline, bindingState: "degraded" },
+                              ],
+                            },
+                            "REQ-READ-01",
+                            observed,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            observed,
+                          ),
+                        ],
+                        2,
+                      ),
+                    );
+                  });
+                });
+
+                describe("on_trip / non-proof_pending same-response proof_required", () => {
+                  it("rejects same-version proof_required on on_trip owned task one second before screen", () => {
+                    expectRejected(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("rejects same-response proof_required on accepted owned task and on_trip list view", () => {
+                    expectRejected(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "accepted",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                    expectRejected(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            items: [
+                              {
+                                taskId: completedTask.taskId,
+                                orderId: completedTask.orderId,
+                                driverId: loginPayload.driverId,
+                                sourcePlatform: null,
+                                localStatus: "on_trip",
+                                startedAt: inst.value.effectiveAt,
+                              },
+                            ],
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("keeps on_trip without matching instruction, earlier proof_pending with instruction, and separate queries", () => {
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [
+                              {
+                                ...inst.value,
+                                instructionId:
+                                  "inst:task:TASK-OTHER-01:proof_required",
+                                taskId: "TASK-OTHER-01",
+                                orderId: "TEST-ORDER-OTHER-01",
+                              },
+                            ],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "proof_pending",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) => [
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                        envelope(
+                          { opsInstructions: [inst.value] },
+                          "REQ-READ-02",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ]),
+                    );
+                  });
+                });
+
+                describe("offline write eligibility, reauthRequired, and blank/null accountId", () => {
+                  const offlineWithoutBinding = Object.fromEntries(
+                    Object.entries(offline).filter(
+                      ([k]) => k !== "bindingState",
+                    ),
+                  );
+                  const enabledGoOnline = {
+                    action: "go_online",
+                    enabled: true,
+                    riskLevel: "medium",
+                  };
+                  const disabledGoOnline = {
+                    action: "go_online",
+                    enabled: false,
+                    disabledReasonCode: "DRIVER_INELIGIBLE",
+                    riskLevel: "medium",
+                  };
+                  const disabledReauthGoOnline = {
+                    action: "go_online",
+                    enabled: false,
+                    disabledReasonCode: "REAUTH_REQUIRED",
+                    riskLevel: "medium",
+                  };
+                  const bindAction = {
+                    action: "bind",
+                    enabled: true,
+                    riskLevel: "medium",
+                  };
+
+                  function setOfflineWithoutBinding(
+                    fields: Record<string, unknown>,
+                  ) {
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      return retainWrite(payload, {
+                        ...offlineWithoutBinding,
+                        ...fields,
+                      });
+                    });
+                  }
+
+                  it("rejects enabled go_online when eligibility is ineligible without bindingState", () => {
+                    expectRejected(
+                      setOfflineWithoutBinding({
+                        eligibility: "ineligible",
+                        availableActions: [enabledGoOnline],
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects enabled go_online when reauthRequired is true without bindingState", () => {
+                    expectRejected(
+                      setOfflineWithoutBinding({
+                        reauthRequired: true,
+                        availableActions: [enabledGoOnline],
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it.each([
+                    { accountId: "   " },
+                    { accountId: "" },
+                    { accountId: null },
+                    { maskedAccountId: "   " },
+                    { maskedAccountId: null },
+                  ])(
+                    "rejects blank or null account identifier %j on offline write",
+                    (fields) => {
+                      expectRejected(
+                        setOffline(fields),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    },
+                  );
+
+                  it.each([
+                    {
+                      bindingState: "bound_offline",
+                      eligibility: "ineligible",
+                    },
+                    { bindingState: "bound_offline", reauthRequired: true },
+                    { bindingState: "degraded", reauthRequired: true },
+                    { bindingState: "suspended", eligibility: "eligible" },
+                    {
+                      bindingState: "reauth_required",
+                      reauthRequired: false,
+                    },
+                  ])(
+                    "rejects contradictory bindingState with eligibility/reauthRequired %j",
+                    (fields) => {
+                      expectRejected(
+                        setOffline(fields),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    },
+                  );
+
+                  it.each([
+                    { eligibility: "ineligible" },
+                    { reauthRequired: true },
+                  ])(
+                    "rejects %j and enabled go_online split across copies in either order",
+                    (flag) => {
+                      for (const reverse of [false, true]) {
+                        const a = flag;
+                        const b = { availableActions: [enabledGoOnline] };
+                        const [first, second] = reverse ? [b, a] : [a, b];
+                        expectRejected(
+                          runRound9Case(undefined, (idx, payload) => {
+                            if (idx !== 2) return false;
+                            const server = payload.server_readback as Record<
+                              string,
+                              unknown
+                            >;
+                            const { actionReceipt } =
+                              server.ops_action as OpsReadback;
+                            retainWrite(payload, {
+                              ...offlineWithoutBinding,
+                              ...first,
+                            });
+                            payload.history = [
+                              envelope(
+                                {
+                                  ...offlineWithoutBinding,
+                                  actionReceipt,
+                                  ...second,
+                                },
+                                actionReceipt.requestId,
+                                actionReceipt.createdAt,
+                              ),
+                            ];
+                            return true;
+                          }),
+                          "OPS_ACTION_NOT_ENABLED",
+                        );
+                      }
+                    },
+                  );
+
+                  it("keeps redacted omission, eligible/pending positives, legitimate disabled go_online, and independent unbound query", () => {
+                    expectAllowed(setOfflineWithoutBinding({}));
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        eligibility: "eligible",
+                        reauthRequired: false,
+                        availableActions: [enabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOffline({
+                        bindingState: "bound_offline",
+                        eligibility: "eligible",
+                        reauthRequired: false,
+                        availableActions: [enabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        eligibility: "pending",
+                        reauthRequired: false,
+                        availableActions: [enabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        eligibility: "ineligible",
+                        bindingState: "suspended",
+                        availableActions: [disabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        reauthRequired: true,
+                        bindingState: "reauth_required",
+                        availableActions: [disabledReauthGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        eligibility: "ineligible",
+                        reauthRequired: true,
+                        bindingState: "suspended",
+                        availableActions: [disabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      historyCase(
+                        (_, observed) =>
+                          envelope(
+                            {
+                              ...offlineWithoutBinding,
+                              accountId: null,
+                              maskedAccountId: null,
+                              bindingState: "not_bound",
+                              eligibility: "ineligible",
+                              reauthRequired: true,
+                              availableActions: [bindAction],
+                            },
+                            "REQ-READ-02",
+                            observed,
+                          ),
+                        2,
+                      ),
+                    );
+                  });
+                });
+              });
             });
 
             describe("terminal task query", () => {

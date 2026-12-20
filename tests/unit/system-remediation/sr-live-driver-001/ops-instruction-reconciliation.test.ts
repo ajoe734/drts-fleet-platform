@@ -1045,4 +1045,241 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
     Object.assign(sample.readback.actionReceipt, { [field]: "OTHER-002" });
     expect(issue(sample)).not.toBeNull();
   });
+
+  describe("round-18 direct checkOpsReadback regressions", () => {
+    function offlineCase() {
+      const binding = {
+        platform: "ANDROID" as const,
+        device_alias: "driver-android-01",
+        build_receipt_ref: "BUILD-AND-01",
+        source_SHA: "a".repeat(40),
+        observed_runtime_SHA: "b".repeat(40),
+        synthetic_task_event_ref: "ORDER-01",
+      };
+      const instructionId =
+        "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required";
+      const ops_detail: OpsDetail = {
+        instruction: {
+          ...binding,
+          observedAt: "2026-12-13T10:11:27Z",
+          value: {
+            instructionId,
+            kind: "go_offline_required",
+            severity: "warning",
+            driverId: "DRIVER-01",
+            platformCode: "forwarder_sandbox",
+            taskId: null,
+            orderId: null,
+            effectiveAt: "2026-12-13T10:11:25Z",
+            expiresAt: null,
+            availableActions: [
+              { action: "go_offline", enabled: true, riskLevel: "medium" },
+            ],
+          },
+        },
+        screen: {
+          ...binding,
+          instructionId,
+          surface: "platform-presence",
+          driverId: "DRIVER-01",
+          action: "go_offline",
+          resourceType: "platform_presence",
+          resourceId: "DRIVER-01:forwarder_sandbox",
+          requestId: "REQ-OFF-01",
+          submittedAt: "2026-12-13T10:11:28Z",
+          displayedAt: "2026-12-13T10:11:30Z",
+          banner: {
+            status: "completed",
+            actionId: "REQ-OFF-01",
+            auditId: "AUD-OFF-01",
+          },
+        },
+      };
+      const readback: OpsReadback = {
+        ...binding,
+        state: "offline",
+        actionReceipt: {
+          actionId: "REQ-OFF-01",
+          auditId: "AUD-OFF-01",
+          requestId: "REQ-OFF-01",
+          actorId: "DRIVER-01",
+          resourceType: "platform_presence",
+          resourceId: "DRIVER-01:forwarder_sandbox",
+          status: "completed",
+          actionName: "set_platform_offline",
+          createdAt: "2026-12-13T10:11:29Z",
+        },
+      };
+      return { ops_detail, readback, observedAt: "2026-12-13T10:11:31Z" };
+    }
+
+    it("rejects stale go_offline_required on offline presence summary and keeps empty list", () => {
+      const { ops_detail, readback, observedAt } = offlineCase();
+      const presence = {
+        driverId: "DRIVER-01",
+        platformCode: "forwarder_sandbox",
+        status: "offline",
+        bindingState: "degraded",
+        canReceiveOrders: false,
+      };
+      const meta = { requestId: "REQ-READ-01", timestamp: observedAt };
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: presence,
+              meta,
+              presenceSummary: {
+                driverId: "DRIVER-01",
+                presences: [presence],
+                opsInstructions: [ops_detail.instruction.value],
+              },
+            },
+          ],
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: presence,
+              meta,
+              presenceSummary: {
+                driverId: "DRIVER-01",
+                presences: [presence],
+                opsInstructions: [],
+              },
+            },
+          ],
+        ),
+      ).toBeNull();
+    });
+
+    it("rejects same-response proof_required on on_trip task and keeps uninstructed on_trip", () => {
+      const { row, readback, observedAt } = proofCase();
+      const inst = row.ops_detail.instruction.value;
+      const task = {
+        taskId: inst.taskId,
+        orderId: inst.orderId,
+        driverId: inst.driverId,
+        sourcePlatform: null,
+        status: "on_trip",
+        startedAt: inst.effectiveAt,
+      };
+      const meta = {
+        requestId: "REQ-READ-01",
+        timestamp: "2026-12-13T10:13:00Z",
+      };
+      expect(
+        checkOpsReadback(
+          row.ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [{ obj: { ...task, opsInstructions: [inst] }, meta }],
+        ),
+      ).toBe("INVALID_TASK_STATUS_TRANSITION");
+      expect(
+        checkOpsReadback(
+          row.ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [{ obj: task, meta }],
+        ),
+      ).toBeNull();
+    });
+
+    it("rejects ineligible/reauth/blank-account contradictions on offline write and keeps eligible positive", () => {
+      const { ops_detail, readback, observedAt } = offlineCase();
+      const meta = {
+        requestId: readback.actionReceipt.requestId,
+        timestamp: readback.actionReceipt.createdAt,
+      };
+      const base = {
+        driverId: "DRIVER-01",
+        platformCode: "forwarder_sandbox",
+        status: "offline",
+        canReceiveOrders: false,
+        actionReceipt: readback.actionReceipt,
+      };
+      const goOnline = {
+        action: "go_online",
+        enabled: true,
+        riskLevel: "medium",
+      };
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: {
+                ...base,
+                eligibility: "ineligible",
+                availableActions: [goOnline],
+              },
+              meta,
+            },
+          ],
+        ),
+      ).toBe("OPS_ACTION_NOT_ENABLED");
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: {
+                ...base,
+                reauthRequired: true,
+                availableActions: [goOnline],
+              },
+              meta,
+            },
+          ],
+        ),
+      ).toBe("OPS_ACTION_NOT_ENABLED");
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [{ obj: { ...base, accountId: "   " }, meta }],
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        checkOpsReadback(
+          ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: {
+                ...base,
+                eligibility: "eligible",
+                reauthRequired: false,
+                availableActions: [goOnline],
+              },
+              meta,
+            },
+          ],
+        ),
+      ).toBeNull();
+    });
+  });
 });
