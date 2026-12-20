@@ -397,33 +397,20 @@ test("runAsteriskLifecycle aborts an active call via abortCall, correlates non-1
   assert.ok(harness.events.includes("probes.teardownCall:interrupted"));
 });
 
-// --- 3. Pre-ready cancellation via cancelRuntime -------------------------
+// --- 3. Pre-call cancellation and cleanup evidence -----------------------
 
-test("runAsteriskLifecycle cancels mid-start without probePostCancel and cannot attest zero orphans", async () => {
-  const ns = freshNamespace();
+async function cancelMidStart(overrides = {}) {
   const controller = new AbortController();
-  const harness = createHarness(ns, {
+  const harness = createHarness(freshNamespace(), {
+    ...overrides,
     signal: controller.signal,
-    driver: { probePreStart: () => undefined },
+    driver: { probePreStart: () => undefined, ...overrides.driver },
   });
-
   const promise = runAsteriskLifecycle(harness.request);
   await new Promise((resolve) => setImmediate(resolve));
   controller.abort("cancel_before_ready");
-
-  const result = await promise;
-  assert.equal(result.ok, false);
-  assert.equal(result.status, "cancelled");
-  assert.equal(result.reason, "cancelled_before_ready");
-  assert.equal(result.callOutcome, "cancelled_before_call");
-  assert.equal(result.uaCalled, false);
-  assert.equal(result.runtime.start.status, "cancelled");
-  assert.equal(result.runtime.cancel.status, "cancelled");
-  assert.equal(result.runtime.finalStatus, "cancelled");
-  assert.deepEqual(harness.proc.calls, ["SIGTERM"]);
-  assert.deepEqual(harness.events, []);
-  assertMissingCancelEvidence(result);
-});
+  return { harness, result: await promise };
+}
 
 function assertMissingCancelEvidence(result) {
   assert.deepEqual(
@@ -440,48 +427,98 @@ function assertMissingCancelEvidence(result) {
   );
 }
 
+function assertCleanCancelEvidence(result) {
+  const counts = cleanCounters();
+  delete counts.trace;
+  assert.equal(result.zeroOrphans, true);
+  assert.deepEqual(result.orphanCheck, {
+    status: "pass",
+    zeroOrphans: true,
+    reasons: [],
+    counts,
+  });
+}
+
+test("runAsteriskLifecycle cancels mid-start without probePostCancel and cannot attest zero orphans", async () => {
+  const { harness, result } = await cancelMidStart();
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.reason, "cancelled_before_ready");
+  assert.equal(result.callOutcome, "cancelled_before_call");
+  assert.equal(result.uaCalled, false);
+  assert.equal(result.runtime.start.status, "cancelled");
+  assert.equal(result.runtime.cancel.status, "cancelled");
+  assert.equal(result.runtime.stop, null);
+  assert.equal(result.runtime.finalStatus, "cancelled");
+  assert.deepEqual(harness.proc.calls, ["SIGTERM"]);
+  assert.deepEqual(harness.events, []);
+  assertMissingCancelEvidence(result);
+});
+
+test("runAsteriskLifecycle verifies all seven counts after a confirmed mid-start cancel", async () => {
+  const observations = [];
+  const { harness, result } = await cancelMidStart({
+    probes: {
+      probePostCancel: async (ctx) => {
+        observations.push([ctx, inspectRuntime(ctx.runNamespaceHash)?.status]);
+        return cleanCounters();
+      },
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.reason, "cancelled_before_ready");
+  assert.equal(result.uaCalled, false);
+  assert.equal(result.runtime.finalStatus, "cancelled");
+  assert.deepEqual(harness.events, []);
+  assert.deepEqual(harness.proc.calls, ["SIGTERM"]);
+  assert.deepEqual(observations, [
+    [
+      {
+        runNamespaceHash: result.runNamespaceHash,
+        candidateSha: result.candidateSha,
+        phase: "before_ready",
+      },
+      "cancelled",
+    ],
+  ]);
+  assertCleanCancelEvidence(result);
+});
+
 test("runAsteriskLifecycle fails when post-cancel probe reports orphan resources after pre-ready cancel", async () => {
-  const ns = freshNamespace();
-  const controller = new AbortController();
-  const harness = createHarness(ns, {
-    signal: controller.signal,
-    driver: { probePreStart: () => undefined },
+  const { result } = await cancelMidStart({
     probes: {
       probePostCancel: async () => cleanCounters({ openChannels: 1 }),
     },
   });
-
-  const promise = runAsteriskLifecycle(harness.request);
-  await new Promise((resolve) => setImmediate(resolve));
-  controller.abort("cancel_before_ready");
-
-  const result = await promise;
   assert.equal(result.ok, false);
   assert.equal(result.status, "fail");
   assert.equal(result.reason, "post_cancel_orphans_detected");
   assert.equal(result.zeroOrphans, false);
-  assert.ok(result.orphanCheck.reasons.includes("open_channels_remaining"));
+  assert.equal(result.orphanCheck.status, "fail");
+  assert.equal(result.orphanCheck.zeroOrphans, false);
+  assert.equal(result.orphanCheck.counts.openChannels, 1);
+  assert.deepEqual(result.orphanCheck.reasons, ["open_channels_remaining"]);
+  assert.equal(result.runtime.finalStatus, "cancelled");
 });
 
 test("runAsteriskLifecycle reports cancel_timeout as fail when process never confirms exit on cancel", async () => {
-  const ns = freshNamespace();
-  const controller = new AbortController();
-  const harness = createHarness(ns, {
-    signal: controller.signal,
+  const { harness, result } = await cancelMidStart({
     processOptions: { exitOn: [] },
     stopTimeoutMs: 20,
-    driver: { probePreStart: () => undefined, stopGraceMs: 5 },
+    driver: { stopGraceMs: 5 },
   });
-
-  const promise = runAsteriskLifecycle(harness.request);
-  await new Promise((resolve) => setImmediate(resolve));
-  controller.abort("cancel_timeout_test");
-
-  const result = await promise;
   assert.equal(result.ok, false);
   assert.equal(result.status, "fail");
   assert.equal(result.reason, "cancel_timeout");
   assert.equal(result.uaCalled, false);
+  assert.equal(result.zeroOrphans, false);
+  assert.equal(result.orphanCheck, null);
+  assert.equal(result.runtime.start.reason, "cancel_timeout");
+  assert.equal(result.runtime.cancel.reason, "cancel_timeout");
+  assert.equal(result.runtime.finalStatus, "failed");
+  assert.deepEqual(harness.proc.calls, ["SIGTERM", "SIGKILL"]);
+  assert.deepEqual(harness.events, []);
 });
 
 test("runAsteriskLifecycle exits early as cancelled when signal is already aborted before start", async () => {
@@ -504,7 +541,17 @@ test("runAsteriskLifecycle exits early as cancelled when signal is already abort
   assert.equal(result.status, "cancelled");
   assert.equal(result.reason, "aborted_before_start");
   assert.equal(result.uaCalled, false);
-  assert.equal(result.zeroOrphans, true);
+  assert.equal(result.zeroOrphans, false);
+  assert.deepEqual(result.orphanCheck, {
+    status: "not_run",
+    zeroOrphans: false,
+    reasons: ["aborted_before_start"],
+    counts: null,
+  });
+  assert.equal(result.runtime.start, null);
+  assert.equal(result.runtime.finalStatus, null);
+  assert.equal(inspectRuntime(ns), undefined);
+  assert.deepEqual(harness.events, []);
   assert.equal(spawnCalls, 0);
 });
 
@@ -519,7 +566,9 @@ function abortAfterReady() {
 }
 
 test("runAsteriskLifecycle cancels after ready without probePostCancel and cannot attest zero orphans", async () => {
-  const harness = createHarness(freshNamespace(), { signal: abortAfterReady() });
+  const harness = createHarness(freshNamespace(), {
+    signal: abortAfterReady(),
+  });
   const result = await runAsteriskLifecycle(harness.request);
   assert.equal(result.ok, false);
   assert.equal(result.status, "cancelled");
@@ -559,13 +608,69 @@ test("runAsteriskLifecycle stops runtime before running probePostCancel when abo
   assert.equal(result.reason, "cancelled_after_ready");
   assert.equal(result.callOutcome, "cancelled_before_call");
   assert.equal(result.uaCalled, false);
-  assert.equal(result.zeroOrphans, true);
+  assertCleanCancelEvidence(result);
   assert.equal(result.runtime.finalStatus, "stopped");
   assert.equal(observedPhase, "after_ready");
   assert.equal(statusDuringProbe, "stopped");
   assert.deepEqual(signalsDuringProbe, ["SIGTERM"]);
   assert.deepEqual(harness.events, []);
 });
+
+for (const [reason, probePostCancel] of [
+  [
+    "post_cancel_probe_error",
+    async () => {
+      throw new Error("probe offline");
+    },
+  ],
+  ["post_cancel_probe_invalid", () => cleanCounters({ orphanedOffers: -1 })],
+]) {
+  test(`runAsteriskLifecycle preserves stopped state on ${reason} after ready`, async () => {
+    const harness = createHarness(freshNamespace(), {
+      signal: abortAfterReady(),
+      probes: { probePostCancel },
+    });
+    const result = await runAsteriskLifecycle(harness.request);
+    assert.equal(result.ok, false);
+    assert.equal(result.status, "fail");
+    assert.equal(result.reason, reason);
+    assert.equal(result.errors[0].code, reason);
+    assert.equal(result.zeroOrphans, false);
+    assert.equal(result.orphanCheck.status, "fail");
+    assert.equal(result.orphanCheck.zeroOrphans, false);
+    assert.equal(result.orphanCheck.counts, null);
+    assert.equal(result.runtime.stop.status, "stopped");
+    assert.equal(result.runtime.finalStatus, "stopped");
+    assert.deepEqual(harness.events, []);
+  });
+}
+
+for (const withProbe of [false, true]) {
+  test(`runAsteriskLifecycle preserves stop timeout after ready ${withProbe ? "with zero counts" : "without a probe"}`, async () => {
+    const harness = createHarness(freshNamespace(), {
+      signal: abortAfterReady(),
+      processOptions: { exitOn: [] },
+      stopTimeoutMs: 20,
+      driver: { stopGraceMs: 5 },
+      probes: withProbe ? { probePostCancel: () => cleanCounters() } : {},
+    });
+    const result = await runAsteriskLifecycle(harness.request);
+    assert.equal(result.status, "fail");
+    assert.equal(result.reason, "runtime_stop_failed");
+    assert.equal(result.runtime.stop.reason, "stop_timeout");
+    assert.equal(result.runtime.finalStatus, "failed");
+    assert.deepEqual(harness.proc.calls, ["SIGTERM", "SIGKILL"]);
+    assert.deepEqual(harness.events, []);
+    assert.equal(result.zeroOrphans, false);
+    assert.equal(result.orphanCheck.zeroOrphans, false);
+    if (withProbe) {
+      assert.equal(result.orphanCheck.status, "fail");
+      assert.deepEqual(result.orphanCheck.reasons, ["runtime_stop_failed"]);
+    } else {
+      assertMissingCancelEvidence(result);
+    }
+  });
+}
 
 // --- 4. Version and module mismatch rejection ----------------------------
 
