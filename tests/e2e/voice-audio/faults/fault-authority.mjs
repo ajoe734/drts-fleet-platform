@@ -132,8 +132,7 @@ export function toolHistory(plan, events, nowMs) {
     } else if (isToolEvent(event.type)) {
       if (
         event.callIdHash !== plan.callIdHash ||
-        event.sessionIdHash !== plan.sessionIdHash ||
-        event.generation !== plan.generation
+        event.sessionIdHash !== plan.sessionIdHash
       )
         continue;
       if (
@@ -141,11 +140,20 @@ export function toolHistory(plan, events, nowMs) {
         event.toolCallIdHash !== plan.toolCallIdHash
       )
         continue;
-      if (!authorizedToolEvent(plan, event)) return null;
-      // Acceptance and commit can name the same call, never two different
-      // versions of its observed dispatch.
-      if (trace && !isDeepStrictEqual(trace, event.toolEvents)) return null;
+      // Compare the actual dispatch and output across generations. An old
+      // envelope can repeat the same trace, but cannot supply a different
+      // one or authorize a trigger itself.
+      if (
+        !Array.isArray(event.toolEvents) ||
+        (trace && !isDeepStrictEqual(trace, event.toolEvents))
+      )
+        return null;
       trace = event.toolEvents;
+      if (
+        event.generation === plan.generation &&
+        !authorizedToolEvent(plan, event)
+      )
+        return null;
     } else if (
       [
         "tool_dispatched",
