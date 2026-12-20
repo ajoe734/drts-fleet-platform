@@ -8,13 +8,11 @@ import {
   checkOpsReadback,
   conflictsWithOpsCapture,
   getSingleExplicitRequestId,
-  hasApiEnvelopeError,
-  hasBodylessSuccessHttpStatus,
   hasErrorHttpStatusCode,
   HTTP_RESPONSE_CONTAINER_KEYS,
   isPlatformPresenceResult,
-  isRetryableApiEnvelopeError,
   matchesOpsRequest,
+  summarizeOpsHttpResponse,
   type OpsDetail,
   type OpsReadback,
   type OpsResponseLayer,
@@ -5075,6 +5073,28 @@ const SAME_HTTP_RESPONSE_CHILD_KEYS = new Set<string>([
   "data",
 ]);
 
+// Only transport wrappers and direct data belong to this response. Lists,
+// history, retry_success and server_readback start independent traversals.
+function collectOpsHttpResponse(root: Record<string, unknown>) {
+  const records = [root];
+  const seen = new Set<object>(records);
+  for (const record of records) {
+    for (const key of SAME_HTTP_RESPONSE_CHILD_KEYS) {
+      const value = record[key];
+      if (value == null) continue;
+      const children = typeof value === "string"
+        ? extractStructuredObservationsFromText(value).observations.map((obs) => obs.root)
+        : [value];
+      for (const child of children) {
+        if (!isRecord(child) || seen.has(child)) continue;
+        seen.add(child);
+        records.push(child);
+      }
+    }
+  }
+  return summarizeOpsHttpResponse(records, parseUtcTimestampUs);
+}
+
 function collectOpsLayers(
   layers: OpsResponseLayer[],
   source: Record<string, unknown>,
@@ -5096,18 +5116,13 @@ function collectOpsLayers(
     envelopeErrorRequestId?: string | null;
     envelopeErrorRetryable?: boolean;
     fromEnvelopeData?: boolean;
-    sameHttpResponse?: boolean;
-    enclosingRequestIds: unknown[];
-    enclosingResponseTimestamps: unknown[];
-    enclosingBodylessHttpStatus?: boolean;
+    response?: ReturnType<typeof collectOpsHttpResponse>;
     observedAtUs: bigint | null;
   }> = [
     {
       value: root,
       parent: null,
       container: "other",
-      enclosingRequestIds: [],
-      enclosingResponseTimestamps: [],
       observedAtUs: null,
     },
   ];
@@ -5140,47 +5155,17 @@ function collectOpsLayers(
     const ownMeta = isRecord(obj.meta) ? obj.meta : null;
     const meta = ownMeta ?? ("data" in obj ? {} : parent);
     const ownRequestId = getSingleExplicitRequestId(obj, ownMeta);
-    const ownRequestValues: unknown[] = [
-      ...("requestId" in obj ? [obj.requestId] : []),
-      ...("request_id" in obj ? [obj.request_id] : []),
-      ...(ownMeta
-        ? [
-            ...("requestId" in ownMeta ? [ownMeta.requestId] : []),
-            ...("request_id" in ownMeta ? [ownMeta.request_id] : []),
-          ]
-        : []),
-    ];
-    if (ownMeta !== null && ownRequestValues.length === 0) {
-      ownRequestValues.push(undefined);
-    }
-    const ownResponseTimestamps: unknown[] = [
-      ...("timestamp" in obj && obj.timestamp !== undefined
-        ? [obj.timestamp]
-        : []),
-      ...(ownMeta && "timestamp" in ownMeta && ownMeta.timestamp !== undefined
-        ? [ownMeta.timestamp]
-        : []),
-    ];
-    const nextEnclosingRequestIds = [
-      ...current.enclosingRequestIds,
-      ...ownRequestValues,
-    ];
-    const nextEnclosingResponseTimestamps = [
-      ...current.enclosingResponseTimestamps,
-      ...ownResponseTimestamps,
-    ];
-    const bodylessHttpStatus =
-      current.enclosingBodylessHttpStatus === true ||
-      hasBodylessSuccessHttpStatus(obj, ownMeta);
+    const response = current.response ?? collectOpsHttpResponse(obj);
+    const { requestIds, timestamps, bodyless } = response;
     const inheritedEnvelopeError =
       current.envelopeError === true &&
-      (current.sameHttpResponse === true ||
+      (current.response !== undefined ||
         !(
           current.envelopeErrorRequestId != null &&
           ownRequestId !== null &&
           ownRequestId !== current.envelopeErrorRequestId
         ));
-    const ownEnvelopeError = hasApiEnvelopeError(obj, ownMeta);
+    const ownEnvelopeError = response.error;
     const envelopeError = inheritedEnvelopeError || ownEnvelopeError;
     let envelopeErrorRequestId: string | null = null;
     if (envelopeError) {
@@ -5190,8 +5175,7 @@ function collectOpsLayers(
         envelopeErrorRequestId = ownRequestId;
       }
     }
-    const ownEnvelopeErrorRetryable =
-      ownEnvelopeError && isRetryableApiEnvelopeError(obj, ownMeta);
+    const ownEnvelopeErrorRetryable = response.retryable;
     const inheritedEnvelopeErrorRetryable =
       inheritedEnvelopeError && current.envelopeErrorRetryable === true;
     const envelopeErrorRetryable = envelopeError
@@ -5205,11 +5189,9 @@ function collectOpsLayers(
     // A nested history cannot contain a write newer than its enclosing
     // observation, even when the history entry has no API metadata.
     let { observedAtUs } = current;
-    for (const key of ["observed_at_utc", "observedAtUtc"]) {
-      const time = parseUtcTimestampUs(obj[key]);
-      if (time !== null && (observedAtUs === null || time < observedAtUs)) {
-        observedAtUs = time;
-      }
+    if (response.observedAtUs !== null &&
+        (observedAtUs === null || response.observedAtUs < observedAtUs)) {
+      observedAtUs = response.observedAtUs;
     }
     if (
       "actionReceipt" in obj ||
@@ -5243,7 +5225,7 @@ function collectOpsLayers(
       (envelopeError &&
         ("requestId" in obj ||
           "request_id" in obj ||
-          current.enclosingRequestIds.length > 0 ||
+          requestIds.length > 0 ||
           (!envelopeErrorRetryable && envelopeErrorRequestId != null))) ||
       (meta &&
         ("requestId" in meta ||
@@ -5262,13 +5244,13 @@ function collectOpsLayers(
         ...(envelopeError &&
           envelopeErrorRetryable && { envelopeErrorRetryable }),
         ...(current.fromEnvelopeData && { fromEnvelopeData: true }),
-        ...(current.enclosingRequestIds.length > 0 && {
-          enclosingRequestIds: current.enclosingRequestIds,
+        ...(requestIds.length > 0 && {
+          enclosingRequestIds: requestIds,
         }),
-        ...(current.enclosingResponseTimestamps.length > 0 && {
-          enclosingResponseTimestamps: current.enclosingResponseTimestamps,
+        ...(timestamps.length > 0 && {
+          enclosingResponseTimestamps: timestamps,
         }),
-        ...(bodylessHttpStatus && { enclosingBodylessHttpStatus: true }),
+        ...(bodyless && { enclosingBodylessHttpStatus: true }),
         ...(current.opsDetail && { opsDetail: current.opsDetail }),
         ...(current.presenceSummary && {
           presenceSummary: current.presenceSummary,
@@ -5300,10 +5282,11 @@ function collectOpsLayers(
         (typeof child === "string" &&
           (child.includes("{") || child.includes("[")))
       ) {
-        const isSameHttpResponseChild = SAME_HTTP_RESPONSE_CHILD_KEYS.has(key);
+        const isRetry = key === "retry_success" || key === "retrySuccess";
+        const separateResponse = isRetry || key === "server_readback";
         pending.push({
           value: child,
-          parent: key === "server_readback" ? null : meta,
+          parent: separateResponse ? null : meta,
           container:
             key === "data" || key === "task" || key === "order"
               ? "resource"
@@ -5336,18 +5319,10 @@ function collectOpsLayers(
             key === "data" &&
             ownMeta !== null &&
             isRecord(child) &&
-            !bodylessHttpStatus,
-          sameHttpResponse: isSameHttpResponseChild,
-          enclosingRequestIds: isSameHttpResponseChild
-            ? nextEnclosingRequestIds
-            : [],
-          enclosingResponseTimestamps: isSameHttpResponseChild
-            ? nextEnclosingResponseTimestamps
-            : [],
-          enclosingBodylessHttpStatus: isSameHttpResponseChild
-            ? bodylessHttpStatus
-            : false,
-          observedAtUs,
+            response.canProveWrite,
+          ...(SAME_HTTP_RESPONSE_CHILD_KEYS.has(key) && { response }),
+          // Keep the capture's bound, not the earlier attempt's observation.
+          observedAtUs: separateResponse ? current.observedAtUs : observedAtUs,
         });
       }
     }

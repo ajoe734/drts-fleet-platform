@@ -536,8 +536,10 @@ export function isRetryableApiEnvelopeError(
   obj: Record<string, unknown>,
   meta?: Record<string, unknown> | null,
 ): boolean {
-  if (!hasApiEnvelopeError(obj, meta)) return false;
-  const targets = collectEnvelopeErrorTargets(obj, meta);
+  return isRetryableErrorResponse(collectEnvelopeErrorTargets(obj, meta));
+}
+
+function isRetryableErrorResponse(targets: Json[]): boolean {
   const statuses: number[] = [];
   for (const target of targets) {
     for (const statusKey of ERROR_HTTP_STATUS_KEYS) {
@@ -580,6 +582,54 @@ export function isRetryableApiEnvelopeError(
     sawRetryableError = true;
   }
   return statuses.length > 0 || sawRetryableError;
+}
+
+// A retained HTTP response can split transport fields, envelope and DTO
+// across siblings. Evaluate every explicit constraint before using any DTO.
+export function summarizeOpsHttpResponse(records: Json[], parseUtc: ParseUtc) {
+  const requestIds = new Set<unknown>();
+  const timestamps = new Set<unknown>();
+  const statuses = new Set<number>();
+  const targets: Json[] = [];
+  let observedAtUs: bigint | null = null;
+  let error = false;
+  for (const record of records) {
+    const meta = isRecord(record.meta) ? record.meta : null;
+    if (meta && "data" in record && !aliases(meta, "requestId").length) {
+      // A nested data.meta cannot repair an incomplete envelope.
+      requestIds.add(undefined);
+    }
+    for (const target of meta ? [record, meta] : [record]) {
+      targets.push(target);
+      for (const request of aliases(target, "requestId")) requestIds.add(request);
+      if (target.timestamp !== undefined) timestamps.add(target.timestamp);
+      for (const raw of aliases(target, "observedAtUtc")) {
+        const time = parseUtc(raw);
+        if (time !== null && (observedAtUs === null || time < observedAtUs)) {
+          observedAtUs = time;
+        }
+      }
+      for (const key of ERROR_HTTP_STATUS_KEYS) {
+        const status = parseHttpStatusInteger(target[key]);
+        if (status !== null) statuses.add(status);
+      }
+      error ||= hasExplicitApiError(target) || hasErrorHttpStatusCode(target);
+    }
+  }
+  const bodyless = [...statuses].some((status) =>
+    BODYLESS_SUCCESS_HTTP_STATUS_CODES.has(status),
+  );
+  return {
+    requestIds: [...requestIds],
+    timestamps: [...timestamps],
+    observedAtUs,
+    error,
+    retryable: error && isRetryableErrorResponse(targets),
+    bodyless,
+    // A copy can still contradict the receipt, but incompatible transport
+    // statuses cannot prove a successful SDK response after an earlier failure.
+    canProveWrite: !error && !bodyless && statuses.size <= 1,
+  };
 }
 
 export function getSingleExplicitRequestId(
