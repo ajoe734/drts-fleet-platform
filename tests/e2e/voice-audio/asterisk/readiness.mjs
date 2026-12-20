@@ -319,6 +319,10 @@ export function checkInCall(inCall, path, runNamespaceHash) {
     );
   }
   const { ari } = inCall;
+  const { channelIdHash, bridgeIdHash, externalMediaIdHash } = ari;
+  if (channelIdHash === externalMediaIdHash) {
+    reasons.push("caller and ExternalMedia must have distinct channel IDs");
+  }
   if (
     !(
       ari.channelStartedMs <= ari.bridgeJoinedMs &&
@@ -334,11 +338,7 @@ export function checkInCall(inCall, path, runNamespaceHash) {
   return {
     status: "pass",
     reasons: [],
-    resourceIds: {
-      channelIdHash: ari.channelIdHash,
-      bridgeIdHash: ari.bridgeIdHash,
-      externalMediaIdHash: ari.externalMediaIdHash,
-    },
+    resourceIds: { channelIdHash, bridgeIdHash, externalMediaIdHash },
   };
 }
 
