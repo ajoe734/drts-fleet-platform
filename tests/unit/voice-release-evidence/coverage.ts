@@ -567,62 +567,96 @@ function consistentClaim(
 
 type Claim = NonNullable<ReturnType<typeof claim>>;
 
-// Keep repeated declarations. A shared array can identify several levels,
-// each with its own test run, environment and primary artifact.
-function measurementClaims(record: Partial<EvidenceRecord>) {
-  const groups: Claim[][] = [];
-  // Inspect standalone claims even on incomplete records. Never interpret
-  // tool parameters, nested business results or free text as source pins.
-  const effects = record.observed_effects;
+type Measurement = {
+  field: keyof NonNullable<EvidenceRecord["observed_effects"]>;
+  entries: string[];
+  claims: Claim[];
+  levels: Set<Level>;
+};
+
+function primaryKey(key: string) {
+  if (key === "artifact.sha256" || key === "artifact_sha256") return "sha256";
+  if (key === "artifact.immutable_ref" || key === "artifact_ref")
+    return "immutable_ref";
+}
+
+// A level or class opens a section within one observation array. Entries
+// before the first header can describe the whole case. Keep both headers
+// of a pair together, including contradictory ones, and retain every claim.
+function measurementClaims(
+  record: Partial<EvidenceRecord>,
+  levels: Level[],
+  receipts: CoverageInput["receipts"],
+) {
+  const groups: Measurement[] = [];
   for (const field of [
-    effects?.domain_receipts_verified,
-    effects?.tool_calls_observed,
-    effects?.negative_assertions_checked,
-    effects?.dialogue_summary,
-    effects?.media_and_handoff_verified,
-  ]) {
-    let group: Claim[] = [];
-    for (const entry of Array.isArray(field) ? field : [field]) {
+    "domain_receipts_verified",
+    "tool_calls_observed",
+    "negative_assertions_checked",
+    "dialogue_summary",
+    "media_and_handoff_verified",
+  ] as const) {
+    const values = record.observed_effects?.[field];
+    let group: Measurement | undefined;
+    const headers = new Set<string>();
+    for (const entry of Array.isArray(values) ? values : [values]) {
       if (typeof entry !== "string") continue;
       const parsed = claim(entry);
+      if (parsed?.key === "level" || parsed?.key === "evidence_class") {
+        if (!headers.size || headers.has(parsed.key)) {
+          group = undefined;
+          headers.clear();
+        }
+        headers.add(parsed.key);
+      }
+      if (!group) {
+        group = { field, entries: [], claims: [], levels: new Set() };
+        groups.push(group);
+      }
+      group.entries.push(entry);
       if (!parsed) continue;
-      if (parsed.key === "level" && group.some((c) => c.key === "level"))
-        group = [];
-      if (!group.length) groups.push(group);
-      group.push(parsed);
+      group.claims.push(parsed);
+      const {key, value} = parsed;
+      if (key === "level" || key === "evidence_class") {
+        for (const level of levels)
+          if ((key === "level" ? level : classes[level]) === value)
+            group.levels.add(level);
+      }
+      const part = primaryKey(key);
+      if (part)
+        for (const receipt of receipts)
+          if (receipt.artifact?.[part] === value)
+            group.levels.add(receipt.level);
     }
   }
   return groups;
 }
 
-function measurementGaps(groups: Claim[][], receipt: LevelReceipt | NonPass) {
+function measurementGaps(groups: Measurement[], receipt: LevelReceipt | NonPass) {
   const gaps: string[] = [];
-  for (const group of groups) {
-    // Only the same primary can bind a path claim. An independent SIP
-    // attempt, even in the same workflow, cannot veto another D2 probe.
-    const samePrimary = group.some(
-      ({ key, value }) =>
-        ((key === "artifact.sha256" || key === "artifact_sha256") &&
-          value === receipt.artifact?.sha256) ||
-        ((key === "artifact.immutable_ref" || key === "artifact_ref") &&
-          value === receipt.artifact?.immutable_ref),
-    );
-    const sameLevel =
-      required.get(receipt.case_id)!.length === 1 ||
-      group.some(
-        ({ key, value }) =>
-          (key === "level" && value === receipt.level) ||
-          (key === "evidence_class" && value === classes[receipt.level]),
-      );
-    for (const { key, value } of group) {
+  for (const {claims, levels} of groups) {
+    const bound = levels.has(receipt.level);
+    // All declared selectors must agree. Reject both sides of a cross-use
+    // even when one receipt's ref and the other's digest each exist.
+    if (bound && levels.size > 1) gaps.push("artifact_binding");
+    const samePrimary = claims.some(({key,value}) => {
+      const part = primaryKey(key);
+      return part && receipt.artifact?.[part] === value;
+    });
+    const unique = required.get(receipt.case_id)!.length === 1;
+    for (const { key, value } of claims) {
       if (
         key === "environment" &&
-        (sameLevel || samePrimary) &&
+        (bound || unique) &&
         receipt.environment !== undefined &&
         value !== receipt.environment
       )
         gaps.push(key);
+      // Other attempts, including an independent SIP trace, may coexist.
+      // Only this primary identifies the test run and provider path.
       if (!samePrimary) continue;
+      const part = primaryKey(key);
+      if (part && receipt.artifact?.[part] !== value) gaps.push("artifact_binding");
       if (
         key === "provider_path" &&
         receipt.level === "D2_formal_composition_live_provider" &&
@@ -637,7 +671,7 @@ function measurementGaps(groups: Claim[][], receipt: LevelReceipt | NonPass) {
 
 function recordSourceGaps(
   record: Partial<EvidenceRecord>,
-  groups: Claim[][],
+  groups: Measurement[],
   frozen: Freeze | null,
   pins: ReadonlyMap<string, string | undefined>,
   productRef: string | undefined,
@@ -659,8 +693,8 @@ function recordSourceGaps(
     (expected !== undefined && value === expected);
   if (!matches(record.candidate_sha, frozen?.merge_sha))
     gaps.push("candidate_sha");
-  for (const group of groups) {
-    for (const { key, value } of group) {
+  for (const {claims} of groups) {
+    for (const { key, value } of claims) {
       if (
         (pins.has(key) && value !== pins.get(key)) ||
         (key === "product_ref" && value !== productRef) ||
@@ -1158,9 +1192,11 @@ export function reconcileReleaseCoverage(
     const matches = rows.get(case_id) ?? [];
     const productFor = (ref: string | null | undefined) =>
       productScope(spec, frozen, ref, input.cutover);
+    const levels = required.get(case_id)!;
+    const caseReceipts = levels.flatMap((level) => groups.get(case_id + "/" + level) ?? []);
     const observations = matches.map((raw) => {
       const r = raw as Partial<EvidenceRecord>;
-      const claims = measurementClaims(r);
+      const claims = measurementClaims(r, levels, caseReceipts);
       return {
         claims,
         status: statusOf(r.status),
@@ -1188,7 +1224,7 @@ export function reconcileReleaseCoverage(
     const ownerGaps =
       checks.get(case_id) ??
       (owner === "VCS-RELEASE-001" ? ["cutover_pins"] : []);
-    const items = required.get(case_id)!.map((level) => {
+    const items = levels.map((level) => {
       const id = case_id + "/" + level;
       const entries = groups.get(id) ?? [];
       const receiptStatuses = entries.map((e) => statusOf(e.status));
