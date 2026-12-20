@@ -9527,6 +9527,27 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 );
               });
 
+              it("allows a retry beside an independently identified HTTP failure", () => {
+                expectAllowed(
+                  runHistoryForIndex(6, (R, _, E) => [
+                    makePriorFailure(R),
+                    {
+                      response: { status_code: 503, request_id: "REQ-OTHER-01" },
+                      retry_success: E,
+                    },
+                  ]),
+                );
+              });
+
+              it("checks each retained array entry without losing its own HTTP constraints", () => {
+                const result = runHistoryForIndex(6, (R, _, E) => [
+                  makePriorFailure(R),
+                  { body: [{ response: { status_code: 205 }, body: E }] },
+                ]);
+                expectRejected(result, "OPS_RECEIPT_MISMATCH");
+                expectNoErrorEcho(result);
+              });
+
               it("accepts an independent successful response for the same request", () => {
                 expectAllowed(
                   runHistoryForIndex(6, (R, _, E) => [
