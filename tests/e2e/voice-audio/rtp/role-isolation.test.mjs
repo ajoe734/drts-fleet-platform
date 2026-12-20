@@ -31,7 +31,7 @@ for (const roles of [
     for (const packet of packets) {
       Object.defineProperty(packet, "payload", {
         get() {
-          assert.fail("invalid roles must be rejected before reading audio");
+          throw new Error("audio read before role validation");
         },
       });
     }
