@@ -693,6 +693,8 @@ function measurementGaps(
   pins: ReadonlyMap<string, string | undefined>,
 ) {
   const gaps: string[] = [];
+  const verdicts: EvidenceStatus[] = [];
+  const unique = required.get(receipt.case_id)!.length === 1;
   for (const group of groups) {
     const { claims, levels } = group;
     const bound = levels.has(receipt.level);
@@ -700,7 +702,7 @@ function measurementGaps(
     // even when one receipt's ref and the other's digest each exist.
     if (bound && levels.size > 1) gaps.push("artifact_binding");
     if (!appliesToAttempt(group, receipt)) continue;
-    const unique = required.get(receipt.case_id)!.length === 1;
+    const primary = bound && claims.some(({ key }) => primaryKey(key));
     const deploymentBound =
       bound ||
       unique ||
@@ -710,6 +712,28 @@ function measurementGaps(
           value === receipt.deployment?.run_id,
       );
     for (const { key, value } of claims) {
+      // A business operation may legitimately fail. Only interpret explicit
+      // measurement verdicts, never an embedded tool or handoff outcome.
+      if (
+        (key === "human_rater_verdict" &&
+          receipt.level === "D3_human_audio_stratified") ||
+        ((bound || unique) &&
+          (key === "status" ||
+            key === "result" ||
+            key === "outcome" ||
+            key === "execution"))
+      ) {
+        if (
+          /^(?:not[ _-]?(?:run|executed|checked|verified)|skip(?:ped)?|preflight)$/i.test(
+            value,
+          )
+        )
+          verdicts.push("not_run");
+        else if (/^blocked$/i.test(value)) verdicts.push("blocked");
+        else if (/^(?:fail(?:ed|ure)?|false)$/i.test(value))
+          verdicts.push("failed");
+        else if (!observed(value)) gaps.push(key);
+      }
       if (
         key === "environment" &&
         (bound || unique) &&
@@ -740,14 +764,32 @@ function measurementGaps(
         gaps.push("deployment");
       if (!bound) continue;
       const part = primaryKey(key);
-      if (part && receipt.artifact?.[part] !== value)
+      if (
+        (part && receipt.artifact?.[part] !== value) ||
+        ((key === "artifact.kind" || key === "artifact_kind") &&
+          receipt.artifact?.kind !== value)
+      )
         gaps.push("artifact_binding");
+      // A layer count may aggregate several runs. A primary's count may not.
+      if (
+        key === "samples" &&
+        (!positiveIntegerString(value) ||
+          !Number.isSafeInteger(Number(value)) ||
+          (primary && Number(value) !== receipt.samples))
+      )
+        gaps.push(key);
+      if (
+        key === "execution" &&
+        value !== receipt.execution &&
+        !unmeasured.test(value)
+      )
+        gaps.push(key);
       if (key === "provider_path" && value !== receipt.provider_path)
         gaps.push(key);
       if (key === "run_id" && value !== receipt.run_id) gaps.push(key);
     }
   }
-  return gaps;
+  return { gaps, verdicts };
 }
 
 function recordSourceGaps(
@@ -776,7 +818,14 @@ function recordSourceGaps(
     gaps.push("candidate_sha");
   for (const { claims, levels } of groups) {
     for (const { key, value } of claims) {
-      if (levels.size && key.startsWith("deployment.")) continue;
+      if (
+        levels.size &&
+        (key.startsWith("deployment.") ||
+          ["samples", "environment", "execution", "provider_path"].includes(
+            key,
+          ))
+      )
+        continue;
       if (
         (pins.has(key) && value !== pins.get(key)) ||
         (key === "product_ref" && value !== productRef) ||
@@ -969,7 +1018,11 @@ function effectGaps(
           expected_tools.includes("respond_to_confirmation"))));
   // A hosted migration rehearsal is itself the DB scenario. Its label
   // neither invalidates nor replaces the measured reconciliation results.
-  const domain = entriesFor("domain_receipts_verified");
+  const domain = entriesFor("domain_receipts_verified").filter(
+    (entry) =>
+      level === "D3_human_audio_stratified" ||
+      claim(entry)?.key !== "human_rater_verdict",
+  );
   const receipts =
     db &&
     spec.stratification.task_types.includes("db_migration_dry_run_and_backfill")
@@ -1363,6 +1416,7 @@ export function reconcileReleaseCoverage(
           ? (audioByCase.get(case_id) ?? [])
           : [];
       const matchedAudio = new Set<EvidenceStatus>();
+      const measurementStatuses: EvidenceStatus[] = [];
       // A case verdict vetoes credit globally, but a failure is attributable
       // to a particular layer only when the ledger singles it out. An empty
       // initial not_run record explicitly covers the entire case.
@@ -1380,10 +1434,20 @@ export function reconcileReleaseCoverage(
           record?.scope.product_ref ?? entry.product_ref,
         );
         const sourceGaps = receiptSourceGaps(input, entry, frozen, productRef);
-        if (record)
-          sourceGaps.push(
-            ...measurementGaps(observations[0]!.claims, entry, pins),
+        if (record) {
+          const measurement = measurementGaps(
+            observations[0]!.claims,
+            entry,
+            pins,
           );
+          sourceGaps.push(...measurement.gaps);
+          measurementStatuses.push(...measurement.verdicts);
+          for (const verdict of measurement.verdicts) {
+            missing.push("measurement." + verdict);
+            if (!sourceGaps.length && !observations[0]!.gaps.length)
+              reported.push(verdict);
+          }
+        }
         missing.push(...sourceGaps);
         const current = !sourceGaps.length;
         if (current) {
@@ -1443,6 +1507,7 @@ export function reconcileReleaseCoverage(
         id,
         level,
         receiptStatuses,
+        measurementStatuses,
         audioStatus,
         audioScopes,
         audioStatuses: audioScopes.flatMap((scope) =>
