@@ -109,7 +109,7 @@ timeout 60s node --import 'data:text/javascript,import {registerHooks} from "nod
      - `confirm`：須經過有效 `proposal_presented`、**晚於回讀**的明確 `confirmation_decided(confirm)`、單一綁定同版本 `receipt_committed`；要求工具證據時須唯一 `committed` 提交、所有 `committed`／`replayed` 工具綁同一收據操作、收據在提交工具起訖時間內（同操作合法 replay 可保留），且完整因果工具序列；快照無工具時序不得冒充因果證據。`requireDispatchReadback` 要求明示 `orderCount=1`、`dispatchCount=1`、`driverTaskCount===1`。
      - `reject`：須實際到達 `proposal_presented` 與**晚於回讀**的明確 `confirmation_decided(reject)`，且零 `receipt_committed`、零訂單/派單副作用、不得有任何工具 committed/replayed；要求工具證據時需完整因果工具序列與成功回覆，要求讀回時須明示三個零數量（`null` 非零證據）。
      - **未到確認階段獨立標失敗**：無論 `mode` 為 `confirm` 或 `reject`，只要 `stageReached` 停在 `no_call`、`before_session_ready`、`before_proposal`、`proposal_presented_without_decision` 或 `corrected_without_final_decision`，即使零訂單／零收據，仍設 `stoppedBeforeConfirmation: true` 並輸出 `stopped_before_confirmation_stage` 與對應缺口。
-     - `verifyC04StopPoints` 要求正向確認與負向拒絕兩通各自獨立且不得共用 `callIdHash`（`reused_call_id_across_c04_runs`）。
+     - `verifyC04StopPoints` 是**完整雙通**入口：不論呼叫端省略或傳入何種選項，每側都強制 `requireBookingTools: true` 與 `requireDispatchReadback: true`；確認須有唯一提交、相符收據、明示 order/dispatch/driver task 各 1，拒絕須明示三項皆 0，缺證時僅該側失敗；不得共用 `callIdHash`（`reused_call_id_across_c04_runs`）。只要局部 D1 觀測，改用單通 `verifyConfirmationStopPoint({mode, ...})`，明傳需要的選項，不可將其通過結果當成雙通完整驗收。
 5. **`verifyProposalLifecycle({ callIdHash, events, executionResult, proposalIdHash, expectCorrection, expectedFinalDecision, ... })`**
    - 檢核回讀後更正（`decision: "correct"`）、必須有更正後完成的較新版本回讀（`atMs` 晚於最後更正）；升版並更換 `playbackIdHash`，兩版都帶 `playbackGeneration` 時嚴格遞增。無錄製更正事件時 `expectCorrection: true` 不會被純狀態快照冒充；禁止舊版或已到期提案產生收據，僅計入綁定已呈現 proposal／版本／播放的過時確認或收據拒絕；重複 `sip_bye` 不算舊提案攔截。
 6. **`verifyHandoffLifecycle({ callIdHash, attemptIdHash, events, executionResult, expectedOutcome, agentEndpoint, callerChannelIdHash, claimHumanService, executionMode, strictNoRejections })`**
@@ -142,7 +142,14 @@ import {
 //    confirmation_decided、receipt_committed、tool 與 teardown_complete 至完整錄製；
 //    然後 verifyScenarioRun({ caseId, callIdHash, events: completeRecording,
 //      fixtureRow, confirmation, requireCleanTeardown: true });
-//    C04 兩通完整獨立錄製交 verifyC04StopPoints({ confirmCall, rejectCall })。
+//    C04 兩通完整獨立錄製交 verifyC04StopPoints({ confirmCall, rejectCall })：
+//    各側 { caseId: "VA-B01", callIdHash, events, sideEffects: {
+//      orderCount: 1/0, dispatchCount: 1/0, driverTaskCount: 1/0 } }；
+//    雙通入口強制工具與三項讀回，不可只傳 events 或只傳 sideEffects。
+//    分別做單通 aggregate 時，confirmation: { mode: "confirm"/"reject",
+//      requireBookingTools: true, requireDispatchReadback: true, sideEffects }；
+//    預約 VA-B02/VA-C03 的已錄 prepare timingMode 必須為 scheduled，
+//    VA-B01 則是 on_demand。
 //    不可用 executeCase 停止後的 tap callback 補造成功。
 // 4. 結束後由 COMPOSE 呼叫 result.dispose() 逆序清理，並由 evidence/validate.mjs 的 validateBundle 驗證真實 hosted artifacts。
 ```
@@ -418,3 +425,16 @@ Node v22.23.2：`timeout 120s node --test tests/e2e/voice-audio/scenario/verific
 | PR #4093 違規已發布 subject | `check_commit_trailers.py --base origin/dev --head HEAD` 逐筆拒絕 a789c0145 的 `fix(voice-e2e): ...`；已發布 SHA 不 amend/rebase/force-push。                                             | 舊 PR 的 30 筆中唯此筆不符；須以 origin/dev 為基礎開不含違規 commit 的獨立恢復分支／草稿 PR，普通推送再交審，舊 PR 保留歷史、不作合併候選。 | 新候選同 SHA CI/review/merge 待 GitHub bus。 |
 
 原分支錨點 `850ab5994a5c223294e9bfff08b6da8961315af3` 的本輪回歸 `timeout 155s node --test tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs` **420/420**、0 fail/skip/cancel，exit 0。恢復分支基於更新後 `origin/dev` `358416e60de2666cee6a424c363f98c6c867b195`，同命令 **463/473、10 fail、0 skip/cancel、exit 1**；新增 53 案中 10 個失敗全在未改動的 `tests/e2e/voice-audio/ci/media-receipt.test.mjs`，單跑該檔 **4/14、10 fail、exit 1**；其測試及直接匯入的 `media-receipt.mjs`、`evidence/format.mjs`、`audio-synth.mjs` 均與 `origin/dev` 完全一致。恢復分支 `timeout 60s node --test tests/e2e/voice-audio/scenario/{verification,execution,timeline}.test.mjs` **122/122**、exit 0，0 fail/skip/cancel。兩檔 `node --check`、ESLint `--max-warnings=0`、Prettier 和 `git diff --check` exit 0；commit trailer、候選 scope 與 PR head 於交審前核對。**基準新增測試紅燈尚未解決，不能宣稱全回歸或 CI 通過**；所有離線資料由測試模擬，非外部 hosted acceptance。
+
+### #4124 `a8c3e498013152d22098dcf42d3d58bd774ccfad` 退修（Codex2 `codex-20261220T092931Z-080c9c34`）
+
+仍限原卡 `VOICE-E2E-SCENARIO-001` 的 D1 事後評分，不代行 SIP/PG/provider hosted 驗收。沿同卡歷史恢復分支 `pi/voice-e2e-scenario-001-dev-3-recovery` 普通提交；已發布的違規歷史分支保留、不改寫。審查來源上述 SHA 的最小正式函式 probe 四組 exit 0（舊版錯收）；本輪先寫 `verification.test.mjs` 紅測：Node v22.23.2，`timeout 30s node --test --test-reporter=dot --test-name-pattern='Codex2 a8c3e498|C03 recorded effect requires one' tests/e2e/voice-audio/scenario/verification.test.mjs` 舊版 exit 1；最初 pair 斷言誤用 `.confirm` 而非實際 `.confirmResult` 的兩筆屬測試編寫錯誤，不算紅測證據，修正測試之後才以 reviewer 已驗的正式 pair probes 與 C03/VA-C04 可重現的錯收作依據。修後同命令 **4/4**，0 fail/skip/cancel，exit 0。事件、工具輸出、指令來源以現成離線 driver 模擬，verifier/reducer/executor 未 mock。
+
+| 觸發／驗收                            | 正式符號與邊界                                                                                                                                                                     | 舊候選觸發 → 修後正反例                                                                                                                                     | 未驗／限制                                           |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| C04 雙通預設完整性                    | `verifyC04StopPoints` 強制兩側完整工具及派單讀回；`verifyConfirmationStopPoint` 保持單通局部選項。                                                                                 | README 原接線省 flags：單側缺 dispatch/task 或雙側缺讀回、工具原雙 pass → 缺證那側 fail、另一側獨立 pass；兩側都缺則皆 fail；原完整雙通 pass。              | 真 dispatch/driver task 收據待 hosted。              |
+| VA-C04 借用跨通／錯 session／遲到播放 | `verifyConfirmationStopPoint` 插話指令須同 `case_id`、`callIdHash`、`sessionIdHash`，且在通話掛斷前發出，偏移 1150 ms。                                                            | B 通真 executor 指令借 A 通原 direct/aggregate pass → fail；單改案號、session、通話或改 @1300 掛斷後皆 fail；A 通相符指令 pass；空指令 fail。               | 真媒體送達/聽到不能由 D1 指令證明。                  |
+| B01/C03 明示操作與請求、同刻來源順序  | `committedReceiptMatches` 供兩入口核已錄確認操作、提交工具、收據請求的相符欄位；受理 `sourceIndex` 限收據在提交開始之後。                                                          | 決定 `operationIdHash:other`、決定或收據 request 不同、同刻收據先於 t5/t7 開始原 pass → fail；未提供可選欄位、三方相符、同刻開始後收據及同 op replay pass。 | 真唯一 PG 收據仍由 hosted evidence v2 核實。         |
+| prepare 內層完整性、VA-B02 時態       | `prepareMatchesReadback`：整個 `preparedProposal` 可省；已提供必須有四個相符欄位；`verifyConfirmationStopPoint` 與 `verifyProposalLifecycle` 依 B02/C03 scheduled、B01 on_demand。 | `{}` 或缺 operation 原 pass → fail；B02 scheduled 原誤拒 → pass，on_demand 原誤收 → fail；完整 B01 on_demand 與 C03 scheduled、未提供投影仍 pass。          | D1 不要求本來沒有錄製的外層欄位，預約結果待 hosted。 |
+
+Node v22.23.2：`timeout 85s node --test --test-reporter=spec tests/e2e/voice-audio/scenario/{verification,execution,timeline}.test.mjs` **125/125**、0 fail/skip/cancel、exit 0；`timeout 150s node --test --test-reporter=spec tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs` **466/476**、10 fail、0 skip/cancel、exit 1。10 fail 全在未修改的 `ci/media-receipt.test.mjs`，與基準 `358416e60` 同檔（JSON payload array 與 `track-analysis.mjs` Uint8Array 邊界）；本卡**不越界修改或宣稱完整回歸通過**。兩檔 `node --check`、ESLint `--max-warnings=0`、三檔 Prettier check、`git diff --check` 均 exit 0；提交時另核 trailer、scope 與 remote/PR SHA。原卡 hosted 完整錄製、同 SHA CI/獨立審查、merge 尚待 lifecycle。

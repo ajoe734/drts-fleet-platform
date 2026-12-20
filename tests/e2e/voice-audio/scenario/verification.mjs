@@ -570,6 +570,7 @@ function extractToolsForCall(timeline, callIdHash) {
         startedAtMs: started?.startedAtMs ?? null,
         completedAtMs: event.atMs,
         operationIdHash: event.operationIdHash ?? null,
+        requestIdHash: event.requestIdHash,
         playbackIdHash: event.playbackIdHash,
         playbackGeneration: event.playbackGeneration,
         presentedProposal: event.presentedProposal,
@@ -790,15 +791,12 @@ function prepareMatchesReadback(tool, readback, operationIdHash, timingMode) {
       (prepared !== null &&
         typeof prepared === "object" &&
         !Array.isArray(prepared) &&
-        (prepared.proposalIdHash === undefined ||
-          prepared.proposalIdHash === readback.proposalIdHash) &&
-        (prepared.operationIdHash === undefined ||
-          !operationIdHash ||
-          prepared.operationIdHash === operationIdHash) &&
-        (prepared.effect === undefined ||
-          prepared.effect === "create_booking") &&
-        (prepared.timingMode === undefined ||
-          prepared.timingMode === timingMode)))
+        prepared.proposalIdHash === readback.proposalIdHash &&
+        typeof prepared.operationIdHash === "string" &&
+        prepared.operationIdHash.length > 0 &&
+        (!operationIdHash || prepared.operationIdHash === operationIdHash) &&
+        prepared.effect === "create_booking" &&
+        prepared.timingMode === timingMode))
   );
 }
 
@@ -848,6 +846,26 @@ function recordedResponseMatches(tool, decisions, readbacks) {
       ? decision.decision === "confirm"
       : decision.decision !== "confirm") &&
     (effect ? Boolean(tool.operationIdHash) : !tool.operationIdHash)
+  );
+}
+
+// Optional D1 projections must agree whenever present; a receipt at the
+// start millisecond still cannot predate the accepted tool start occurrence.
+function committedReceiptMatches(decision, committed, receipt) {
+  return (
+    (!decision?.operationIdHash ||
+      decision.operationIdHash === committed.operationIdHash) &&
+    (!decision?.requestIdHash ||
+      !committed.requestIdHash ||
+      decision.requestIdHash === committed.requestIdHash) &&
+    (!receipt.originatingRequestIdHash ||
+      ((!decision?.requestIdHash ||
+        decision.requestIdHash === receipt.originatingRequestIdHash) &&
+        (!committed.requestIdHash ||
+          committed.requestIdHash === receipt.originatingRequestIdHash))) &&
+    receipt.sourceIndex > committed.startedSourceIndex &&
+    receipt.atMs >= committed.startedAtMs &&
+    receipt.atMs <= committed.completedAtMs
   );
 }
 
@@ -1183,9 +1201,9 @@ export function verifyConfirmationStopPoint({
     );
     const committed = effectTools.filter((t) => t.outcome === "committed");
     const operationIdHash = matchingReceipts[0]?.operationIdHash;
-    const receiptEvents = timeline.acceptedEvents?.filter(
-      (event) => event.type === "receipt_committed",
-    );
+    const receiptEvents = (timeline.acceptedOccurrences ?? [])
+      .filter(({ event }) => event.type === "receipt_committed")
+      .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
     const committingTool = committed[0];
     const receiptEvent = receiptEvents?.[0];
     if (
@@ -1210,8 +1228,11 @@ export function verifyConfirmationStopPoint({
             receiptEvent.operationIdHash !== operationIdHash ||
             committingTool.startedAtMs === null ||
             committingTool.completedAtMs === null ||
-            receiptEvent.atMs < committingTool.startedAtMs ||
-            receiptEvent.atMs > committingTool.completedAtMs)) ||
+            !committedReceiptMatches(
+              decisionEvent,
+              committingTool,
+              receiptEvent,
+            ))) ||
         (requireBookingTools && !receiptEvents))
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
@@ -1239,7 +1260,7 @@ export function verifyConfirmationStopPoint({
           timeline.acceptedOccurrences ?? [],
           "confirm",
           matchingReceipts[0]?.operationIdHash,
-          caseId === "VA-C03" ? "scheduled" : "on_demand",
+          ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
         ))
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
@@ -1253,7 +1274,7 @@ export function verifyConfirmationStopPoint({
           timeline.acceptedOccurrences ?? [],
           "reject",
           null,
-          caseId === "VA-C03" ? "scheduled" : "on_demand",
+          ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
         ))
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
@@ -1318,6 +1339,20 @@ export function verifyConfirmationStopPoint({
       const matchedBargeIn = (executionResult?.commands ?? []).some(
         (cmd) =>
           cmd.type === "play" &&
+          cmd.case_id === (caseId ?? "VA-C04") &&
+          cmd.callIdHash === callIdHash &&
+          cmd.sessionIdHash === call?.sessionIdHash &&
+          typeof cmd.playbackIdHash === "string" &&
+          cmd.playbackIdHash.length > 0 &&
+          Number.isSafeInteger(cmd.playbackGeneration) &&
+          cmd.playbackGeneration > 0 &&
+          Number.isSafeInteger(cmd.atMs) &&
+          timeline.acceptedEvents?.some(
+            (event) => event.type === "session_ready" && event.atMs <= cmd.atMs,
+          ) &&
+          !timeline.acceptedEvents?.some(
+            (event) => event.type === "sip_bye" && event.atMs <= cmd.atMs,
+          ) &&
           cmd.media?.barge_in_offset_ms === expectedBargeInOffsetMs,
       );
       if (!matchedBargeIn) {
@@ -1349,13 +1384,19 @@ export function verifyConfirmationStopPoint({
  * verifies they do not share the same call identity.
  */
 export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
+  // The paired C04 contract is a complete two-call verdict. A caller needing
+  // partial D1 observations can use verifyConfirmationStopPoint directly.
   const confirmResult = verifyConfirmationStopPoint({
     ...confirmCall,
     mode: CONFIRMATION_MODES.CONFIRM,
+    requireBookingTools: true,
+    requireDispatchReadback: true,
   });
   const rejectResult = verifyConfirmationStopPoint({
     ...rejectCall,
     mode: CONFIRMATION_MODES.REJECT,
+    requireBookingTools: true,
+    requireDispatchReadback: true,
   });
 
   const reasons = [...confirmResult.reasons, ...rejectResult.reasons];
@@ -1606,6 +1647,7 @@ export function verifyProposalLifecycle({
           ...event,
           name: started?.name,
           startedAtMs: started?.atMs,
+          startedSourceIndex: started?.sourceIndex,
         });
       else if (started?.name === "respond_to_confirmation") {
         const matchingCorrection = corrections.some(
@@ -1640,11 +1682,10 @@ export function verifyProposalLifecycle({
   const committedEffects = effectTools.filter(
     (tool) => tool.outcome === "committed",
   );
-  const finalReceiptEvent = (timeline.acceptedEvents ?? []).find(
-    (event) =>
-      event.type === "receipt_committed" &&
-      event.operationIdHash === finalOperation,
-  );
+  const finalReceiptEvent = (timeline.acceptedOccurrences ?? [])
+    .filter(({ event }) => event.type === "receipt_committed")
+    .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }))
+    .find((event) => event.operationIdHash === finalOperation);
   // Complete tool recordings must show the correction reply and a fresh
   // prepare/present pair for each readback, followed by one final commit.
   // A proposal-only recording remains a valid independent lifecycle input.
@@ -1687,7 +1728,9 @@ export function verifyProposalLifecycle({
                 prepare,
                 next,
                 finalOperation,
-                caseId === "VA-C03" ? "scheduled" : "on_demand",
+                ["VA-C03", "VA-B02"].includes(caseId)
+                  ? "scheduled"
+                  : "on_demand",
               ) &&
               follows(
                 response.atMs,
@@ -1744,7 +1787,7 @@ export function verifyProposalLifecycle({
               tool,
               version,
               finalOperation,
-              caseId === "VA-C03" ? "scheduled" : "on_demand",
+              ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
             ),
         );
       })) ||
@@ -1770,8 +1813,11 @@ export function verifyProposalLifecycle({
     (effectTools.length > 0 &&
       (committedEffects.length !== 1 ||
         !finalReceiptEvent ||
-        finalReceiptEvent.atMs < committedEffects[0].startedAtMs ||
-        finalReceiptEvent.atMs > committedEffects[0].atMs)) ||
+        !committedReceiptMatches(
+          acceptedDecisions.findLast((d) => d.decision === "confirm"),
+          { ...committedEffects[0], completedAtMs: committedEffects[0].atMs },
+          finalReceiptEvent,
+        ))) ||
     (hasToolRecording &&
       presentedVersions.some((version) => {
         const prior = presentedVersions.findLast(

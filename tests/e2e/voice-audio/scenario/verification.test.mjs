@@ -4991,6 +4991,73 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex2 a8c3e498: link the recorded decision/receipt to the one submit.
+  const c03BadOperation = structuredClone(original);
+  c03BadOperation.find((e) => e.decision === "confirm").operationIdHash =
+    "other";
+  assert.equal(check(c03BadOperation), false);
+  for (const side of ["decision", "receipt"]) {
+    const seq = structuredClone(original);
+    seq.find((e) => e.decision === "confirm").requestIdHash = "req1";
+    seq.find(
+      (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed",
+    ).requestIdHash = "req1";
+    seq.find((e) => e.type === "receipt_committed").originatingRequestIdHash =
+      "req1";
+    if (side === "decision")
+      seq.find((e) => e.decision === "confirm").requestIdHash = "other";
+    else
+      seq.find((e) => e.type === "receipt_committed").originatingRequestIdHash =
+        "other";
+    assert.equal(check(seq), false, side);
+  }
+  const c03EarlyReceipt = structuredClone(original);
+  const receiptIndex = c03EarlyReceipt.findIndex(
+    (e) => e.type === "receipt_committed",
+  );
+  const receipt = c03EarlyReceipt.splice(receiptIndex, 1)[0];
+  c03EarlyReceipt.splice(
+    c03EarlyReceipt.findIndex((e) => e.toolCallIdHash === "t7"),
+    0,
+    { ...receipt, atMs: 40 },
+  );
+  assert.equal(runTimeline(c03EarlyReceipt).rejections.length, 0);
+  assert.equal(check(c03EarlyReceipt), false);
+  const c03SameInstant = structuredClone(original);
+  const sameReceipt = c03SameInstant.splice(
+    c03SameInstant.findIndex((e) => e.type === "receipt_committed"),
+    1,
+  )[0];
+  c03SameInstant.splice(
+    c03SameInstant.findIndex(
+      (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_started",
+    ) + 1,
+    0,
+    { ...sameReceipt, atMs: 40 },
+  );
+  assert.equal(check(c03SameInstant), true);
+  const c03Linked = structuredClone(original);
+  c03Linked.find((e) => e.decision === "confirm").requestIdHash = "req1";
+  c03Linked.find((e) => e.decision === "confirm").operationIdHash = "op";
+  c03Linked.find(
+    (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed",
+  ).requestIdHash = "req1";
+  c03Linked.find(
+    (e) => e.type === "receipt_committed",
+  ).originatingRequestIdHash = "req1";
+  assert.equal(check(c03Linked), true);
+  // A provided projection is complete; absence of the entire projection is optional.
+  for (const projection of [
+    {},
+    { proposalIdHash: "p", effect: "create_booking", timingMode: "scheduled" },
+  ]) {
+    const seq = structuredClone(original);
+    Object.assign(
+      seq.find((e) => e.atMs === 24),
+      { apiOutcome: "ok", preparedProposal: projection },
+    );
+    assert.equal(check(seq), false);
+  }
   // Codex2 a789c014: malformed prepare evidence must fail, never throw;
   // confirmation and proposal entry points must agree on scheduled C03.
   for (const malformed of [null, false, "not-recorded", []]) {
@@ -5940,4 +6007,229 @@ test("F9 rejected stale receipt must occur after accepted correction in recordin
       assert.equal(result.passed, i === 7, String(i));
     }
   }
+});
+
+test("Codex2 a8c3e498: C04 pair defaults require separate full evidence", () => {
+  const check = (pair) =>
+    verifyC04StopPoints({ confirmCall: pair.confirm, rejectCall: pair.reject });
+  const good = c04Pair();
+  assert.equal(check(good).passed, true);
+  for (const change of [
+    (p) => {
+      p.confirm.sideEffects.dispatchCount = 0;
+    },
+    (p) => {
+      p.confirm.sideEffects.driverTaskCount = 2;
+    },
+    (p) => {
+      delete p.confirm.sideEffects;
+    },
+    (p) => {
+      delete p.reject.sideEffects;
+    },
+    (p) => {
+      p.confirm.events = p.confirm.events.filter(
+        (e) => !e.type.startsWith("tool_call_"),
+      );
+    },
+    (p) => {
+      p.reject.events = p.reject.events.filter(
+        (e) => !e.type.startsWith("tool_call_"),
+      );
+    },
+  ]) {
+    const pair = c04Pair();
+    change(pair);
+    const result = check(pair);
+    assert.equal(result.passed, false);
+    assert.equal(
+      result.confirmResult.passed && result.rejectResult.passed,
+      false,
+    );
+    assert.equal(
+      result.confirmResult.passed || result.rejectResult.passed,
+      true,
+    );
+  }
+  for (const missing of ["readback", "tools", "both"]) {
+    const pair = c04Pair();
+    for (const call of Object.values(pair)) {
+      if (missing !== "tools") delete call.sideEffects;
+      if (missing !== "readback")
+        call.events = call.events.filter(
+          (e) => !e.type.startsWith("tool_call_"),
+        );
+    }
+    const result = check(pair);
+    assert.equal(result.confirmResult.passed, false);
+    assert.equal(result.rejectResult.passed, false);
+  }
+});
+
+test("Codex2 a8c3e498: B01 operation, request and source-order receipt binding", () => {
+  const check = (pair) => {
+    const dual = verifyC04StopPoints({
+      confirmCall: pair.confirm,
+      rejectCall: pair.reject,
+    });
+    const call = pair.confirm;
+    const aggregate = verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: call.callIdHash,
+      events: call.events,
+      confirmation: { ...call, mode: "confirm" },
+      requireCleanTeardown: true,
+    });
+    assert.equal(aggregate.passed, dual.confirmResult.passed);
+    return dual.confirmResult.passed;
+  };
+  assert.equal(check(c04Pair()), true);
+  const operation = c04Pair();
+  operation.confirm.events.find(
+    (e) => e.decision === "confirm",
+  ).operationIdHash = "other";
+  assert.equal(check(operation), false);
+  for (const side of ["decision", "receipt"]) {
+    const pair = c04Pair();
+    const e = pair.confirm.events;
+    e.find((x) => x.decision === "confirm").requestIdHash = "req1";
+    e.find(
+      (x) => x.toolCallIdHash === "t5" && x.type === "tool_call_completed",
+    ).requestIdHash = "req1";
+    e.find((x) => x.type === "receipt_committed").originatingRequestIdHash =
+      "req1";
+    assert.equal(check(pair), true);
+    if (side === "decision")
+      e.find((x) => x.decision === "confirm").requestIdHash = "other";
+    else
+      e.find((x) => x.type === "receipt_committed").originatingRequestIdHash =
+        "other";
+    assert.equal(check(pair), false, side);
+  }
+  const early = c04Pair();
+  const e = early.confirm.events;
+  const receipt = e.splice(
+    e.findIndex((x) => x.type === "receipt_committed"),
+    1,
+  )[0];
+  e.splice(
+    e.findIndex((x) => x.toolCallIdHash === "t5"),
+    0,
+    { ...receipt, atMs: 82 },
+  );
+  assert.equal(runTimeline(e).rejections.length, 0);
+  assert.equal(check(early), false);
+  const sameInstant = c04Pair();
+  const seq = sameInstant.confirm.events;
+  const sameReceipt = seq.splice(
+    seq.findIndex((x) => x.type === "receipt_committed"),
+    1,
+  )[0];
+  seq.splice(
+    seq.findIndex(
+      (x) => x.toolCallIdHash === "t5" && x.type === "tool_call_started",
+    ) + 1,
+    0,
+    { ...sameReceipt, atMs: 82 },
+  );
+  assert.equal(check(sameInstant), true);
+  for (const projection of [
+    {},
+    {
+      proposalIdHash: "prop-b01",
+      effect: "create_booking",
+      timingMode: "on_demand",
+    },
+  ]) {
+    const pair = c04Pair();
+    Object.assign(pair.confirm.events[10], {
+      apiOutcome: "ok",
+      preparedProposal: projection,
+    });
+    assert.equal(check(pair), false);
+  }
+  for (const timingMode of ["scheduled", "on_demand"]) {
+    const pair = c04Pair();
+    const call = pair.confirm;
+    call.events.forEach((x) => {
+      x.caseId = "VA-B02";
+    });
+    call.events[13].eventRef = "evt_b02_rb";
+    Object.assign(call.events[10], {
+      apiOutcome: "ok",
+      preparedProposal: {
+        proposalIdHash: "prop-b01",
+        operationIdHash: "op-b01-1",
+        effect: "create_booking",
+        timingMode,
+      },
+    });
+    const actual = verifyScenarioRun({
+      caseId: "VA-B02",
+      callIdHash: call.callIdHash,
+      events: call.events,
+      confirmation: { ...call, mode: "confirm", requireBookingTools: true },
+      proposal: { expectedFinalDecision: "confirm" },
+      requireCleanTeardown: true,
+    });
+    assert.equal(actual.passed, timingMode === "scheduled");
+  }
+});
+
+test("Codex2 a8c3e498: VA-C04 playback command belongs to the same live session", async () => {
+  const d = createOfflineDriver("VA-C04", "B", { direct: true });
+  d.ready();
+  d.audio(1160, "utt_c04_01", {
+    phase: "playing",
+    eventRef: "evt_c04_rb_start",
+    startedAtMs: 10,
+  });
+  const execution = await d.runPromise;
+  assert.equal(execution.commands.length, 1);
+  const callIdHash = "A";
+  const events = [
+    ...readyEvents(callIdHash),
+    ...toolPair(callIdHash, "x", "prepare_booking", 6, 7),
+    ...toolPair(callIdHash, "y", "present_confirmation", 8, 9),
+    { type: "sip_bye", callIdHash, atMs: 1200 },
+    { type: "teardown_complete", callIdHash, atMs: 1201 },
+  ];
+  const confirmation = {
+    mode: "barge_in_before_proposal",
+    expectedBargeInOffsetMs: 1150,
+    sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 },
+  };
+  const check = (commands) => {
+    const input = {
+      caseId: "VA-C04",
+      callIdHash,
+      events,
+      executionResult: { commands },
+      confirmation,
+    };
+    assert.equal(
+      verifyScenarioRun({ ...input, requireCleanTeardown: true }).passed,
+      verifyConfirmationStopPoint({ ...input, ...confirmation }).passed,
+    );
+    return verifyConfirmationStopPoint({ ...input, ...confirmation }).passed;
+  };
+  assert.equal(check(execution.commands), false);
+  for (const field of ["callIdHash", "sessionIdHash", "case_id", "atMs"]) {
+    const command = structuredClone(execution.commands[0]);
+    Object.assign(command, {
+      callIdHash: callIdHash,
+      sessionIdHash: "session-1",
+      case_id: "VA-C04",
+      atMs: 1160,
+    });
+    command[field] = field === "atMs" ? 1300 : "other";
+    assert.equal(check([command]), false, field);
+  }
+  const command = {
+    ...execution.commands[0],
+    callIdHash,
+    sessionIdHash: "session-1",
+  };
+  assert.equal(check([command]), true);
+  assert.equal(check([]), false);
 });
