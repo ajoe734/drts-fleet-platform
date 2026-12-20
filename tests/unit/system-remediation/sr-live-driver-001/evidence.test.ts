@@ -6597,6 +6597,56 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 it("allows online", () => {
                   expectAllowed(presence("online"));
                 });
+                function summary(fields: Record<string, unknown>) {
+                  return historyCase(
+                    (_, __, { observedAt }) =>
+                      envelope(
+                        {
+                          driverId,
+                          presences: [{ platformCode: "uber", ...fields }],
+                          adapterStatuses: [
+                            { platformCode: "uber", status: "degraded" },
+                          ],
+                        },
+                        "REQ-READ-01",
+                        observedAt,
+                      ),
+                    2,
+                  );
+                }
+                it("uses the summary driver only for its presence records", () => {
+                  expectAllowed(
+                    summary({ status: "online", bindingState: "degraded" }),
+                  );
+                  expectRejected(
+                    summary({ status: "busy" }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it("checks the presence action when online", () => {
+                  expectRejected(
+                    summary({
+                      status: "online",
+                      availableActions: [
+                        {
+                          action: "go_offline",
+                          enabled: false,
+                          riskLevel: "medium",
+                        },
+                      ],
+                    }),
+                    "OPS_ACTION_NOT_ENABLED",
+                  );
+                });
+                it("keeps another platform separate at display", () => {
+                  expectAllowed(
+                    summary({
+                      driverId,
+                      platformCode: "grab",
+                      status: "offline",
+                    }),
+                  );
+                });
                 it("allows a separate earlier query", () => {
                   expectAllowed(
                     presence("busy", "2026-12-13T10:11:26.999999Z"),
@@ -6637,6 +6687,32 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 );
                 it("allows an offline write between submission and audit", () => {
                   expectAllowed(setOffline("2026-12-13T10:11:28.5Z"));
+                });
+                it("checks aliases against audit time even when the response is later", () => {
+                  expectRejected(
+                    historyCase(({ actionReceipt }) => {
+                      const data = envelope(
+                        {
+                          ...offline,
+                          actionReceipt,
+                          lastOfflineAt: "2026-12-13T10:11:28Z",
+                        },
+                        actionReceipt.requestId,
+                        "2026-12-13T10:11:30Z",
+                      );
+                      Object.assign(data.data as Record<string, unknown>, {
+                        [snake ? "lastOfflineAt" : "last_offline_at"]:
+                          "2026-12-13T10:11:29.000001Z",
+                      });
+                      return data;
+                    }, 2),
+                    "INVALID_OPS_READBACK_TIMELINE",
+                  );
+                });
+                it("keeps the inclusive endpoints", () => {
+                  for (const sec of ["28", "29"]) {
+                    expectAllowed(setOffline(`2026-12-13T10:11:${sec}Z`));
+                  }
                 });
                 it("does not constrain an earlier independent offline query", () => {
                   expectAllowed(
