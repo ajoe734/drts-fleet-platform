@@ -2,6 +2,7 @@ import {
   check,
   controlledArtifact,
   digestBytes,
+  EvidenceError,
   hash,
   manifestBytes,
   nat,
@@ -12,6 +13,7 @@ import {
 import { verifyArtifactBytes } from "../evidence/store.mjs";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
 import { decodeWavPcm16 } from "../sip-to-llm-sim/audio-synth.mjs";
+import { measureInterruptCutoff } from "./interrupt-cutoff.mjs";
 import { analyzeBidirectionalCall } from "./track-analysis.mjs";
 
 const callerSource = "ua_to_pbx_rtp";
@@ -69,6 +71,44 @@ function checkCaptureWindow(packets, { inviteMs, answeredMs, endedMs }) {
     "packets",
     "arrival_span_exceeds_sip_window",
   );
+}
+
+function bindInterruptCutoff(result, packets, selector, sip) {
+  const path = "media.bargeInCutoffMs";
+  const claimed = Object.hasOwn(result, "bargeInCutoffMs");
+  if (!claimed && selector === undefined) return;
+  if (claimed) nat(result.bargeInCutoffMs, path);
+  check(selector != null, path, "missing_interrupt_selector");
+
+  // The meter checks both playback ID/generation pairs against per-frame
+  // attribution and the call ID against every packet, including duplicates.
+  const measured = measureInterruptCutoff(packets, selector);
+  const { verdict, reasons, bargeInCutoffMs, bargeInStartMs } = measured;
+  if (!measured.determinable || verdict !== "pass") {
+    // The media schema has no verdict field. A diagnostic number alone
+    // would lose the distinction between a failed SLA and a passing one.
+    const error = new EvidenceError(path, `interrupt_cutoff_${verdict}`);
+    error.verdict = verdict;
+    error.reasons = reasons;
+    if (verdict === "fail") error.bargeInCutoffMs = bargeInCutoffMs;
+    throw error;
+  }
+
+  // Capture and SIP clocks have independent origins. The last frame may
+  // arrive in time while its playout or the deadline falls outside the call.
+  const elapsedMs = bargeInStartMs - packets[0].arrivalMs;
+  const remainingMs = sip.endedMs - sip.inviteMs - elapsedMs;
+  check(
+    bargeInCutoffMs <= remainingMs && measured.cutoffDeadlineMs <= remainingMs,
+    path,
+    "interrupt_window_exceeds_sip_window",
+  );
+  check(
+    !claimed || result.bargeInCutoffMs === bargeInCutoffMs,
+    path,
+    "interrupt_cutoff_mismatch",
+  );
+  result.bargeInCutoffMs = bargeInCutoffMs;
 }
 
 function projectTrack(context, role, direction, counters) {
@@ -161,6 +201,7 @@ export function buildTrackEvidence({
   rtp,
   packets,
   media,
+  interruptSelector,
 }) {
   const id = createCorrelationHasher(runKey);
   hash(runNamespaceHash, "runNamespaceHash");
@@ -198,6 +239,7 @@ export function buildTrackEvidence({
   const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
   const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
   const result = { ...media, caller, assistant };
+  bindInterruptCutoff(result, packets, interruptSelector, sip);
   observedShape({ media: result }, "observed");
   const { callerCaptureStartedMs, assistantCaptureStartedMs, assistantOutput } =
     result;

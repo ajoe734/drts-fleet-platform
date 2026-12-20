@@ -471,6 +471,16 @@ function rejects(name, mutate, reason) {
   });
 }
 
+for (const cutoff of [0, 9999]) {
+  rejects(
+    `${cutoff} ms cutoff without a selector on a 900 ms call`,
+    ({ media }) => {
+      media.bargeInCutoffMs = cutoff;
+    },
+    /missing_interrupt_selector/,
+  );
+}
+
 for (const direction of ["uaToPbx", "pbxToUa"]) {
   for (const key of [
     "packets",
