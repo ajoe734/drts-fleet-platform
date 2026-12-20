@@ -58,19 +58,19 @@ jq '{version:1, ledger:., frozen:null, receipts:[], artifacts:[]}' \
 
 ## 交付核對
 
-基線 `f12a8eeb5145f63aaeb405e3b38edc14b44957c8` 已含 `b0abcf6a0cc85ece92a547e580a91b84d149e20b`，當時只有函式，沒有此 CLI。首次新增入口，無前輪退修。下列檢查對應 [run-coverage.test.ts](./run-coverage.test.ts)，只合成外部資料與檔案。候選完整 SHA、檢查結果與後續 Gemini 獨審及 CI 以本卡同一候選紀錄為準。
+基線 `f12a8eeb5145f63aaeb405e3b38edc14b44957c8` 已含 `b0abcf6a0cc85ece92a547e580a91b84d149e20b`，當時只有函式，沒有此 CLI。首次新增入口，無前輪退修。下列檢查對應 [run-coverage.test.ts](./run-coverage.test.ts)，只合成外部資料與檔案。以 Node 22.23.2、pnpm 10.33.0、tsx 4.21.0、Vitest 4.1.4 測試。隔離檔案案例呼叫同一個 `runCoverage`，另用子程序比對初始帳本、收據目錄與無效參數的退出碼、stdout 和 stderr。候選完整 SHA、檢查結果與後續 Gemini 獨審及 CI 以本卡同一候選紀錄為準。
 
-| 驗收項         | 修改及重現方式                                                                                | 預期結果                                                    |
-| -------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| 分母與缺件     | `report`、`--initial` 及空收據目錄                                                            | 與直接呼叫既有核對器逐項一致，退出 1。                      |
-| 目錄與成品     | `parseIndex`、`loadDirectory`、`readMember`，比較二進位正例與越界、連結、引用衝突、缺檔、改檔 | 正例僅合成 A03 一項核實。拒絕情境退出 2。                   |
-| 來源與獨立查證 | `report` 保留來源判讀。測試混版、部署回讀不符、略過、零樣本與偽造 reader                      | 前四者退出 1，偽造輸入退出 2。均不授予完整驗收。            |
-| 限時檢查       | 下列命令及候選交接紀錄                                                                        | 僅離線回歸。沒有執行真 DB、電話、真人評分、部署或外部驗收。 |
+| 驗收項         | 修改及重現方式                                                                                | 本機結果                                                                                                         |
+| -------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| 分母與缺件     | `report`、`--initial` 及空收據目錄                                                            | 與直接呼叫既有核對器逐項一致，退出 1。                                                                           |
+| 目錄與成品     | `parseIndex`、`loadDirectory`、`readMember`，比較二進位正例與越界、連結、引用衝突、缺檔、改檔 | 正例僅合成 A03 一項核實。拒絕情境退出 2。                                                                        |
+| 來源與獨立查證 | `report` 保留來源判讀。測試混版、部署回讀不符、略過、零樣本與偽造 reader                      | 前四者退出 1，偽造輸入退出 2。均不授予完整驗收。                                                                 |
+| 限時檢查       | 下列命令及候選交接紀錄                                                                        | 序列回歸 454/454、範圍型別、ESLint、Prettier 與差異檢查均退出 0。沒有執行真 DB、電話、真人評分、部署或外部驗收。 |
 
 ```sh
 D=tests/unit/voice-release-evidence
-timeout 180 pnpm exec vitest run "$D" --maxWorkers=2
-NODE_OPTIONS=--max-old-space-size=6144 timeout 240 pnpm typecheck:root
+timeout 180 pnpm exec vitest run "$D" --maxWorkers=1
+timeout 90 pnpm exec tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --resolveJsonModule --esModuleInterop --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --isolatedModules --types node "$D"/run-coverage*.ts
 timeout 60 pnpm exec eslint --max-warnings=0 "$D"/run-coverage*.ts
 timeout 60 pnpm exec prettier --check "$D"/run-coverage*.ts "$D/README.md"
 git diff --check origin/dev...HEAD

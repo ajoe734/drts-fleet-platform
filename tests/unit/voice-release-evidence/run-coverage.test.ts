@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
+import { runCoverage } from "./run-coverage";
 import type { EvidenceRecord } from "../voice-telephony-evidence/reconcile";
 import {
   reconcileReleaseCoverage,
@@ -33,17 +34,9 @@ afterEach(() => {
 });
 
 // Only the controlled files and the source observations are synthetic.
-// Exercise the actual Node/tsx entry, including exit code and both streams.
+// Exercise the same argument parsing, serialization and failure boundary.
 function invoke(source: string, exit: number) {
-  const result = spawnSync(
-    process.execPath,
-    ["--import", "tsx", entry, source],
-    {
-      encoding: "utf8",
-      timeout: 15_000,
-    },
-  );
-  expect(result.error).toBeUndefined();
+  const result = runCoverage([source]);
   expect(result.status, result.stderr).toBe(exit);
   expect(result.stdout + result.stderr).not.toContain(marker);
   return result;
@@ -185,6 +178,8 @@ it("loads an explicit unfrozen ledger with no receipts", () => {
 it.each([
   "valid",
   "mixed",
+  "merge",
+  "disputed",
   "deployment",
   "skipped",
   "empty",
@@ -194,6 +189,9 @@ it.each([
   (mode) => {
     const { index, receipt, input } = example();
     if (mode === "mixed") receipt.checkout_sha = "e".repeat(40);
+    if (mode === "merge") receipt.merge_sha = "f".repeat(40);
+    if (mode === "disputed")
+      index.receipts.push({ ...receipt, status: "failed" });
     if (mode === "deployment") index.deployments[0]!.data_version = "stale";
     if (mode === "skipped") receipt.execution = "skipped";
     if (mode === "empty") receipt.samples = 0;
@@ -221,8 +219,31 @@ it.each([
         }),
       );
   },
-  20_000,
 );
+
+it("keeps a verified sibling when a different receipt's bytes are missing", () => {
+  const { index, input, receipt } = example();
+  const other = {
+    ...mapping,
+    immutable_ref: "urn:fixture:missing",
+    file: "missing.bin",
+    sha256: "e".repeat(64),
+  };
+  index.artifacts.push(other);
+  index.receipts.push({
+    ...receipt,
+    case_id: "VA-L01",
+    status: "failed",
+    artifact: {
+      kind: receipt.artifact.kind,
+      immutable_ref: other.immutable_ref,
+      sha256: other.sha256,
+    },
+  });
+  const root = snapshot(index);
+  writeFileSync(join(root, file), bytes);
+  expect(check(root, input, ["artifacts[1].unreadable"]).verified).toBe(1);
+});
 
 it.each(["missing", "changed", "symlink", "unmapped"] as const)(
   "keeps per-item gaps and rejects %s bytes",
@@ -249,7 +270,6 @@ it.each(["missing", "changed", "symlink", "unmapped"] as const)(
           ];
     expect(check(root, input, issues).verified).toBe(0);
   },
-  20_000,
 );
 
 it.each([
@@ -264,48 +284,44 @@ it.each([
   ["store", "invalid_index"],
   ["json", "unreadable_input"],
   ["linked index", "unreadable_input"],
-] as const)(
-  "rejects %s input without disclosing it",
-  (mode, code) => {
-    const { index, receipt } = example();
-    const member = index.artifacts[0]!;
-    if (mode === "relative") member.file = "../" + file;
-    if (mode === "absolute") member.file = join(tmpdir(), file);
-    if (mode === "duplicate")
-      index.artifacts.push({
-        ...member,
-        file: "second.bin",
-        sha256: "a".repeat(64),
-      });
-    if (mode === "conflict") receipt.artifact.sha256 = "a".repeat(64);
-    if (mode === "uri")
-      member.immutable_ref =
-        "voice-evidence://controlled/sha256/" + "e".repeat(64);
-    if (mode === "unbound") member.immutable_ref = "urn:fixture:other";
-    if (mode === "calls")
-      Object.assign(index, {
-        calls: { "VA-H08": { independentlyReviewed: true } },
-      });
-    if (mode === "langGeo")
-      Object.assign(index, {
-        langGeo: { isConsentCurrent: true, resolveArtifact: {} },
-      });
-    if (mode === "store")
-      Object.assign(index, { store: { [immutable_ref]: sha256 } });
-    const root = snapshot(index);
-    const path = join(root, "index.json");
-    if (mode === "json") writeFileSync(path, "{" + marker);
-    if (mode === "linked index") {
-      rmSync(path);
-      writeFileSync(join(root, file), JSON.stringify(index));
-      symlinkSync(file, path);
-    }
-    const { stdout, stderr } = invoke(root, 2);
-    expect(stdout).toBe("");
-    expect(JSON.parse(stderr)).toEqual({ error: code });
-  },
-  20_000,
-);
+] as const)("rejects %s input without disclosing it", (mode, code) => {
+  const { index, receipt } = example();
+  const member = index.artifacts[0]!;
+  if (mode === "relative") member.file = "../" + file;
+  if (mode === "absolute") member.file = join(tmpdir(), file);
+  if (mode === "duplicate")
+    index.artifacts.push({
+      ...member,
+      file: "second.bin",
+      sha256: "a".repeat(64),
+    });
+  if (mode === "conflict") receipt.artifact.sha256 = "a".repeat(64);
+  if (mode === "uri")
+    member.immutable_ref =
+      "voice-evidence://controlled/sha256/" + "e".repeat(64);
+  if (mode === "unbound") member.immutable_ref = "urn:fixture:other";
+  if (mode === "calls")
+    Object.assign(index, {
+      calls: { "VA-H08": { independentlyReviewed: true } },
+    });
+  if (mode === "langGeo")
+    Object.assign(index, {
+      langGeo: { isConsentCurrent: true, resolveArtifact: {} },
+    });
+  if (mode === "store")
+    Object.assign(index, { store: { [immutable_ref]: sha256 } });
+  const root = snapshot(index);
+  const path = join(root, "index.json");
+  if (mode === "json") writeFileSync(path, "{" + marker);
+  if (mode === "linked index") {
+    rmSync(path);
+    writeFileSync(join(root, file), JSON.stringify(index));
+    symlinkSync(file, path);
+  }
+  const { stdout, stderr } = invoke(root, 2);
+  expect(stdout).toBe("");
+  expect(JSON.parse(stderr)).toEqual({ error: code });
+});
 
 it("redacts malformed source identifiers without concealing the source veto", () => {
   const { index, receipt } = example();
@@ -331,4 +347,31 @@ it("redacts malformed source identifiers without concealing the source veto", ()
       ],
     }),
   );
-}, 20_000);
+});
+
+// Check the Node/tsx adapter against the entry for partial and invalid input.
+it.each(["--initial", "directory", "--invalid"])(
+  "returns the same streams and exit status via tsx for %s",
+  (mode) => {
+    let source = mode;
+    if (mode === "directory") {
+      source = snapshot(example().index);
+      writeFileSync(join(source, file), bytes);
+    }
+    const result = spawnSync(
+      process.execPath,
+      ["--import", "tsx", entry, source],
+      {
+        encoding: "utf8",
+        timeout: 15_000,
+      },
+    );
+    expect(result.error).toBeUndefined();
+    expect({
+      status: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    }).toEqual(runCoverage([source]));
+  },
+  20_000,
+);

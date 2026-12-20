@@ -9,6 +9,7 @@ import {
   realpathSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { reconcileReleaseCoverage, type CoverageInput } from "./coverage";
 
 type ObjectRow = Record<string, unknown>;
@@ -44,7 +45,7 @@ function readMember(root: string, name: string) {
   }
 }
 
-const fields = new Set<keyof OfflineIndex>([
+const fields = new Set<string>([
   "version",
   "ledger",
   "frozen",
@@ -53,7 +54,7 @@ const fields = new Set<keyof OfflineIndex>([
   "deployments",
   "cutover",
   "audioAttempts",
-]);
+] satisfies (keyof OfflineIndex)[]);
 
 // Validate transport structure here. Leave evidence semantics (including
 // malformed ledger rows, non-passes and competing receipts) to the readers.
@@ -62,12 +63,19 @@ function parseIndex(bytes: Buffer): OfflineIndex {
     new TextDecoder("utf8", { fatal: true }).decode(bytes),
   );
   requireInput(object(value) && value.version === 1);
-  requireInput(
-    Object.keys(value).every((key) => fields.has(key as keyof OfflineIndex)),
-  );
+  requireInput(Object.keys(value).every((key) => fields.has(key)));
   requireInput(object(value.ledger) && Array.isArray(value.ledger.records));
   requireInput(value.frozen === null || object(value.frozen));
-  requireInput(Array.isArray(value.receipts) && value.receipts.every(object));
+  requireInput(
+    Array.isArray(value.receipts) &&
+      value.receipts.every(
+        (row) =>
+          object(row) &&
+          typeof row.case_id === "string" &&
+          typeof row.level === "string" &&
+          typeof row.status === "string",
+      ),
+  );
   requireInput(
     value.deployments === undefined ||
       (Array.isArray(value.deployments) && value.deployments.every(object)),
@@ -89,12 +97,12 @@ function parseIndex(bytes: Buffer): OfflineIndex {
       "unsafe_file",
     );
     requireInput(
-      typeof sha256 === "string" && /^[a-f0-9]{64}$/.test(sha256),
+      typeof sha256 === "string" && digest.test(sha256),
       "invalid_digest",
     );
     requireInput(
       typeof ref === "string" &&
-        !/\s/.test(ref) &&
+        !/[\s\\]/.test(ref) &&
         URL.canParse(ref) &&
         (ref === "voice-evidence://controlled/sha256/" + sha256 ||
           /^urn:[a-z0-9][a-z0-9-]*:[^/]/i.test(ref) ||
@@ -118,6 +126,7 @@ function loadDirectory(directory: string) {
   const store = new Map<string, Uint8Array>();
   const inputIssues: string[] = [];
   const claims = new Map<string, string>();
+  const mappings = new Set(index.artifacts.map((a) => a.immutable_ref));
   function bind(artifact: unknown, position: string) {
     requireInput(
       object(artifact) &&
@@ -133,7 +142,6 @@ function loadDirectory(directory: string) {
     claims.set(ref, sha256);
     if (!mappings.has(ref)) inputIssues.push(position + ".unmapped");
   }
-  const mappings = new Set(index.artifacts.map((a) => a.immutable_ref));
   index.ledger.records.forEach((row, i) => {
     if (object(row) && Array.isArray(row.artifacts))
       row.artifacts.forEach((a, j) => bind(a, `records[${i}].artifacts[${j}]`));
@@ -186,7 +194,7 @@ function identifier(value: unknown, pattern: RegExp) {
 function gapCode(code: string) {
   if (code.startsWith("schema:")) return "schema";
   return code
-    .replace(/\.source\..*$/, ".source")
+    .replace(/\.source\..*$/s, ".source")
     .replace(/\.[a-f0-9]{64}.*$/, "");
 }
 
@@ -237,33 +245,47 @@ function report(input?: CoverageInput) {
   };
 }
 
-function main(args: string[]) {
-  const [source] = args;
-  requireInput(
-    args.length === 1 &&
-      source &&
-      (!source.startsWith("-") || source === "--initial"),
-    "usage",
-  );
-  const { input, inputIssues } =
-    source === "--initial"
-      ? { input: undefined, inputIssues: [] }
-      : loadDirectory(source);
-  const result = report(input);
-  process.stdout.write(JSON.stringify({ ...result, inputIssues }) + "\n");
-  if (inputIssues.length) return 2;
-  return result.issues.length ||
-    result.audioRejected.length ||
-    result.unresolved.length
-    ? 1
-    : 0;
+export function runCoverage(args: string[]) {
+  try {
+    const [source] = args;
+    requireInput(
+      args.length === 1 &&
+        source &&
+        (!source.startsWith("-") || source === "--initial"),
+      "usage",
+    );
+    const { input, inputIssues } =
+      source === "--initial"
+        ? { input: undefined, inputIssues: [] }
+        : loadDirectory(source);
+    const result = report(input);
+    const incomplete =
+      result.issues.length ||
+      result.audioRejected.length ||
+      result.unresolved.length;
+    return {
+      status: inputIssues.length ? 2 : incomplete ? 1 : 0,
+      stdout: JSON.stringify({ ...result, inputIssues }) + "\n",
+      stderr: "",
+    };
+  } catch (error) {
+    // Filesystem paths, parse errors and owner exceptions are private.
+    const code =
+      error instanceof InputError ? error.message : "unreadable_input";
+    return {
+      status: 2,
+      stdout: "",
+      stderr: JSON.stringify({ error: code }) + "\n",
+    };
+  }
 }
 
-try {
-  process.exitCode = main(process.argv.slice(2));
-} catch (error) {
-  // Filesystem paths, parse errors and owner exceptions are private.
-  const code = error instanceof InputError ? error.message : "unreadable_input";
-  process.stderr.write(JSON.stringify({ error: code }) + "\n");
-  process.exitCode = 2;
+if (
+  process.argv[1] &&
+  pathToFileURL(process.argv[1]).href === import.meta.url
+) {
+  const result = runCoverage(process.argv.slice(2));
+  process.stdout.write(result.stdout);
+  process.stderr.write(result.stderr);
+  process.exitCode = result.status;
 }
