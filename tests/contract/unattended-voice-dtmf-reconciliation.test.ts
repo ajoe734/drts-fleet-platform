@@ -43,7 +43,15 @@ function write(name: string, value: unknown) {
 
 // Generate only the external artifacts. Run the unmodified hosted verifier
 // over the repository's complete holdout, both ledgers and per-call receipts.
-function fixture(outcome = "booked", native = false) {
+const direct = "openai_provider_direct_sip";
+type FixtureOptions = {
+  profiles?: ("openai_realtime" | "twm_llm_twm" | typeof direct)[];
+  durationMs?: number;
+};
+function fixture(
+  outcome = "booked",
+  { profiles = ["twm_llm_twm"], durationMs = 40000 }: FixtureOptions = {},
+) {
   const authority = pair(),
     executor = pair(),
     trust = pair();
@@ -61,7 +69,7 @@ function fixture(outcome = "booked", native = false) {
   const ids = (
     JSON.parse(holdout.toString()).scenarios as { id: string }[]
   ).map((s) => s.id);
-  const now = Date.now() - 60000;
+  const now = Date.now() - durationMs - 100000;
   const at = (ms: number) => new Date(now + ms).toISOString();
   const run = {
     repository: "ajoe734/drts-fleet-platform",
@@ -70,19 +78,18 @@ function fixture(outcome = "booked", native = false) {
     run_attempt: 2,
   };
   const models = input("models-profiles.json");
-  const catalog = native
-    ? {
-        tool_catalog_sha256: sha(
-          JSON.stringify(JSON.parse(models.toString()).tools_catalog.tools),
-        ),
-      }
-    : {};
-  const profile = {
-    ...catalog,
-    id: native ? "openai_realtime" : "twm_llm_twm",
-    topology: "gateway_sip",
-    runtime_profile_sha256: sha("runtime"),
-  };
+  const authorized = profiles.map((id) => ({
+    id,
+    topology: id === direct ? "provider_direct_sip" : "gateway_sip",
+    runtime_profile_sha256: sha(id),
+    ...(id === "openai_realtime"
+      ? {
+          tool_catalog_sha256: sha(
+            JSON.stringify(JSON.parse(models.toString()).tools_catalog.tools),
+          ),
+        }
+      : {}),
+  }));
   const base = {
     schema_version: 2,
     candidate_sha: "a".repeat(40),
@@ -90,7 +97,7 @@ function fixture(outcome = "booked", native = false) {
     run,
     holdout_sha256: sha(holdout),
     policy_sha256: sha(models),
-    load_multiplier: native ? 1 : 1.5,
+    load_multiplier: profiles.includes("openai_realtime") ? 1 : 1.5,
   };
   const audio = Object.fromEntries(ids.map((id) => [id, sha(id)]));
   const approval = {
@@ -98,9 +105,9 @@ function fixture(outcome = "booked", native = false) {
     evidence_class: "hosted_pstn_authorization",
     authorization_ref: "AUTH-UV-LIVE-DTMF-FIXTURE",
     approved_at: at(-1000),
-    expires_at: at(50000),
+    expires_at: at(durationMs + 10000),
     currency: "TWD",
-    profiles: [profile],
+    profiles: authorized,
     scenario_audio_sha256: audio,
     carrier_approval_digest: sha("c"),
     provider_approval_digest: sha("p"),
@@ -108,35 +115,46 @@ function fixture(outcome = "booked", native = false) {
     privacy_approval_digest: sha("privacy"),
   };
   const authorization_sha256 = sha(JSON.stringify(approval));
-  const calls = ids.map((scenario_id, i) => ({
-    call_id: `call-${i}`,
-    scenario_id,
-    input_audio_sha256: audio[scenario_id],
-  }));
-  const drill = { succeeded: true, elapsed_ms: 100 };
-  const measurements = {
-    ...catalog,
-    cases: calls.map(({ scenario_id, input_audio_sha256 }) => ({
-      scenario_id,
-      input_audio_sha256,
-      outcome,
-      first_audio_ms: 100,
-      barge_in_ms: null,
-      reconnect_ms: null,
-      checked_fields: 1,
-      correct_fields: 1,
-    })),
-    drills: { barge_in: drill, reconnect: drill, handoff: drill },
-  };
-  const binding = {
-    run,
-    candidate_sha: base.candidate_sha,
-    authorization_sha256,
-    candidate_id: profile.id,
-    runtime_profile_sha256: profile.runtime_profile_sha256,
-    measurement_sha256: sha(JSON.stringify(measurements)),
-  };
-  const batch_id = "batch-a";
+  const batches = authorized.map(
+    ({ id, runtime_profile_sha256, tool_catalog_sha256 }, index) => {
+      const catalog = tool_catalog_sha256 ? { tool_catalog_sha256 } : {};
+      const calls = ids.map((scenario_id, i) => ({
+        call_id: `call-${index * ids.length + i}`,
+        scenario_id,
+        input_audio_sha256: audio[scenario_id],
+      }));
+      const drill = { succeeded: true, elapsed_ms: 100 };
+      const measurements = {
+        ...catalog,
+        cases: calls.map(({ scenario_id, input_audio_sha256 }) => ({
+          scenario_id,
+          input_audio_sha256,
+          outcome,
+          first_audio_ms: 100,
+          barge_in_ms: null,
+          reconnect_ms: null,
+          checked_fields: 1,
+          correct_fields: 1,
+        })),
+        drills: { barge_in: drill, reconnect: drill, handoff: drill },
+      };
+      const binding = {
+        run,
+        candidate_sha: base.candidate_sha,
+        authorization_sha256,
+        candidate_id: id,
+        runtime_profile_sha256,
+        measurement_sha256: sha(JSON.stringify(measurements)),
+      };
+      return {
+        binding,
+        batch_id: `batch-${index}`,
+        calls,
+        measurements,
+        billing: { currency: approval.currency } as Record<string, unknown>,
+      };
+    },
+  );
   const source = (role: keyof typeof sources, name: string) => ({
     identity: `source-${role}`,
     source: name,
@@ -160,40 +178,46 @@ function fixture(outcome = "booked", native = false) {
       gcp: source("gcp", "gcp_billing_export"),
       human: source("human", "human_handling_records"),
     },
-    batches: [{ ...binding, batch_id, calls }],
+    batches: batches.map(({ binding, batch_id, calls }) => ({
+      ...binding,
+      batch_id,
+      calls,
+    })),
   };
-  const billing: Record<string, unknown> = { currency: approval.currency };
   const records = roles.flatMap((role) => {
     const { identity, source } = registry.sources[role];
-    const receipt = {
-      schema_version: 1,
-      ...binding,
-      source,
-      identity,
-      batch_id,
-      currency: approval.currency,
-      period: { start: at(0), end: at(40000) },
-      allocation: null,
-      rows: calls.map(({ call_id }) => ({
-        call_id,
-        record_id: `${role}-${call_id}`,
-        amount_micros: 1,
-      })),
-    };
-    billing[role] = envelope(
-      {
+    const receipts = batches.map(({ binding, batch_id, calls, billing }) => {
+      const receipt = {
+        schema_version: 1,
         ...binding,
         source,
-        evidence_sha256: sha(JSON.stringify(receipt)),
-        amount_micros: calls.length,
-      },
-      ledger[role].privateKey,
-    );
+        identity,
+        batch_id,
+        currency: approval.currency,
+        period: { start: at(0), end: at(durationMs) },
+        allocation: null,
+        rows: calls.map(({ call_id }) => ({
+          call_id,
+          record_id: `${role}-${call_id}`,
+          amount_micros: 1,
+        })),
+      };
+      billing[role] = envelope(
+        {
+          ...binding,
+          source,
+          evidence_sha256: sha(JSON.stringify(receipt)),
+          amount_micros: calls.length,
+        },
+        ledger[role].privateKey,
+      );
+      return envelope(receipt, sources[role].privateKey);
+    });
     return [
       `--${role}-records`,
       write(role, {
         schema_version: 1,
-        receipts: [envelope(receipt, sources[role].privateKey)],
+        receipts,
       }),
     ];
   });
@@ -202,15 +226,13 @@ function fixture(outcome = "booked", native = false) {
     evidence_class: "live_pstn",
     authorization_sha256,
     started_at: at(0),
-    finished_at: at(40000),
-    profiles: [
-      {
-        candidate_id: profile.id,
-        runtime_profile_sha256: profile.runtime_profile_sha256,
-        ...measurements,
-        billing,
-      },
-    ],
+    finished_at: at(durationMs),
+    profiles: batches.map(({ binding, measurements, billing }) => ({
+      candidate_id: binding.candidate_id,
+      runtime_profile_sha256: binding.runtime_profile_sha256,
+      ...measurements,
+      billing,
+    })),
   };
   const env: NodeJS.ProcessEnv = {
     UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY: pem(authority.publicKey),
@@ -248,9 +270,7 @@ function fixture(outcome = "booked", native = false) {
     report,
     executor,
     env,
-    binding,
-    batch_id,
-    calls,
+    ...batches[0]!,
     at,
     sources,
   };
@@ -298,8 +318,12 @@ const offline = {
   scoring_status: "pending_source_verification",
 };
 
-function scenario(expected = "booked", measured = expected, native = false) {
-  const f = fixture(measured, native);
+function scenario(
+  expected = "booked",
+  measured = expected,
+  options: FixtureOptions = {},
+) {
+  const f = fixture(measured, options);
   const keys = { sent: pair(), received: pair(), operation: pair() };
   for (const stage of stages) {
     f.env[`UNATTENDED_VOICE_DTMF_${stage.toUpperCase()}_PUBLIC_KEY`] = pem(
@@ -398,10 +422,41 @@ describe("independently signed, de-identified operation projections", () => {
   );
 
   it("binds a native profile with the committed tool catalog at nominal load", () => {
-    const f = scenario("booked", "booked", true);
+    const f = scenario("booked", "booked", { profiles: ["openai_realtime"] });
     expect(
       f.check(undefined, ["--candidate", "openai_realtime"], 0).operation,
     ).toBe("matched");
+  });
+
+  it.each(["booked", "handoff_human"])(
+    "rejects Asterisk receipts for direct SIP %s",
+    (outcome) => {
+      const f = scenario(outcome, outcome, { profiles: [direct] });
+      const selection = ["--candidate", direct];
+      const hosted = f.invoke(verifier, [
+        "--mode",
+        "reconcile",
+        "--dataset",
+        "holdout",
+        ...f.args,
+        ...selection,
+        "--output",
+        join(scratch, "verified"),
+      ]);
+      expect(hosted.status, hosted.stderr).toBe(0);
+      expect(f.check(undefined, selection)).toMatchObject({
+        sent: "observed",
+        received: "unverified",
+        operation: "unverified",
+      });
+    },
+  );
+
+  it("checks the selected Asterisk call in a mixed gateway and direct SIP report", () => {
+    const f = scenario("booked", "booked", {
+      profiles: ["twm_llm_twm", direct],
+    });
+    expect(f.check(undefined, [], 0).operation).toBe("matched");
   });
 
   it("keeps the unchanged three-drill report unverified without observations", () => {
