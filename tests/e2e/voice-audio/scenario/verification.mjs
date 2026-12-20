@@ -776,6 +776,29 @@ function presentMatchesReadback(tool, readback) {
   );
 }
 
+function prepareMatchesReadback(tool, readback, operationIdHash, timingMode) {
+  const prepared = tool.preparedProposal;
+  return (
+    tool.name === "prepare_booking" &&
+    tool.outcome === "succeeded" &&
+    (tool.apiOutcome === undefined || tool.apiOutcome === "ok") &&
+    (tool.proposalIdHash === undefined ||
+      tool.proposalIdHash === readback.proposalIdHash) &&
+    (tool.proposalVersion === undefined ||
+      tool.proposalVersion === readback.proposalVersion) &&
+    (prepared === undefined ||
+      ((prepared.proposalIdHash === undefined ||
+        prepared.proposalIdHash === readback.proposalIdHash) &&
+        (prepared.operationIdHash === undefined ||
+          !operationIdHash ||
+          prepared.operationIdHash === operationIdHash) &&
+        (prepared.effect === undefined ||
+          prepared.effect === "create_booking") &&
+        (prepared.timingMode === undefined ||
+          prepared.timingMode === timingMode)))
+  );
+}
+
 function recordedResponseMatches(tool, decisions, readbacks) {
   if (
     tool.name !== "respond_to_confirmation" ||
@@ -790,7 +813,24 @@ function recordedResponseMatches(tool, decisions, readbacks) {
   const readback = readbacks.findLast(
     (p) => p.sourceIndex < tool.startedSourceIndex && p.atMs < tool.startedAtMs,
   );
-  if (!decision || !readback || decision.sourceIndex < readback.sourceIndex)
+  if (
+    !decision ||
+    !readback ||
+    decision.sourceIndex < readback.sourceIndex ||
+    // The completed response must still belong to the round in which it
+    // started; a later readback cannot lend it a newer decision or version.
+    readbacks.some(
+      (p) =>
+        p.sourceIndex > readback.sourceIndex &&
+        p.sourceIndex < tool.sourceIndex,
+    ) ||
+    decision.proposalIdHash !== readback.proposalIdHash ||
+    decision.proposalVersion !== readback.proposalVersion ||
+    (tool.playbackIdHash !== undefined &&
+      tool.playbackIdHash !== readback.playbackIdHash) ||
+    (tool.playbackGeneration !== undefined &&
+      tool.playbackGeneration !== readback.playbackGeneration)
+  )
     return false;
   const effect = ["committed", "replayed"].includes(tool.outcome);
   return (
@@ -837,20 +877,12 @@ function hasCausalBookingToolSequence(
       );
     const pairExists = observedTools.some(
       (prepare) =>
-        prepare.name === "prepare_booking" &&
-        prepare.outcome === "succeeded" &&
-        (prepare.apiOutcome === undefined || prepare.apiOutcome === "ok") &&
-        (prepare.preparedProposal === undefined ||
-          ((prepare.preparedProposal.proposalIdHash === undefined ||
-            prepare.preparedProposal.proposalIdHash ===
-              readback.proposalIdHash) &&
-            (prepare.preparedProposal.operationIdHash === undefined ||
-              !operationIdHash ||
-              prepare.preparedProposal.operationIdHash === operationIdHash) &&
-            (prepare.preparedProposal.effect === undefined ||
-              prepare.preparedProposal.effect === "create_booking") &&
-            (prepare.preparedProposal.timingMode === undefined ||
-              prepare.preparedProposal.timingMode === "on_demand"))) &&
+        prepareMatchesReadback(
+          prepare,
+          readback,
+          operationIdHash,
+          "on_demand",
+        ) &&
         (previous
           ? correction && toolFollowsEvent(prepare, correction)
           : resolves.some(
@@ -1437,8 +1469,7 @@ export function verifyProposalLifecycle({
       if (
         !STALE_REJECTION_CODES.has(rejection.code) ||
         !["confirmation_decided", "receipt_committed"].includes(event?.type) ||
-        !targetProposalId ||
-        event.proposalIdHash !== targetProposalId
+        (proposalIdHash && event.proposalIdHash !== targetProposalId)
       )
         return false;
       const eventIndex =
@@ -1459,7 +1490,6 @@ export function verifyProposalLifecycle({
           ) ||
             presentedVersions.some(
               (newer) =>
-                newer.proposalIdHash === version.proposalIdHash &&
                 newer.proposalVersion > version.proposalVersion &&
                 occurredBefore(newer, eventIndex, event.atMs),
             ) ||
@@ -1614,12 +1644,16 @@ export function verifyProposalLifecycle({
         (response) =>
           response.name === "respond_to_confirmation" &&
           response.outcome === "succeeded" &&
-          follows(
-            correction.atMs,
-            correction.sourceIndex,
-            response.startedAtMs,
-            response.startedSourceIndex,
-          ) &&
+          response.startedAtMs >
+            presentedVersions.findLast(
+              (p) => p.sourceIndex < correction.sourceIndex,
+            )?.atMs &&
+          response.startedSourceIndex >
+            presentedVersions.findLast(
+              (p) => p.sourceIndex < correction.sourceIndex,
+            )?.sourceIndex &&
+          response.sourceIndex > correction.sourceIndex &&
+          response.atMs >= correction.atMs &&
           !response.operationIdHash &&
           (response.proposalIdHash === undefined ||
             response.proposalIdHash === correction.proposalIdHash) &&
@@ -1627,8 +1661,12 @@ export function verifyProposalLifecycle({
             response.proposalVersion === correction.proposalVersion) &&
           acceptedTools.some(
             (prepare) =>
-              prepare.name === "prepare_booking" &&
-              prepare.outcome === "succeeded" &&
+              prepareMatchesReadback(
+                prepare,
+                next,
+                finalOperation,
+                "scheduled",
+              ) &&
               follows(
                 response.atMs,
                 response.sourceIndex,
@@ -1670,6 +1708,19 @@ export function verifyProposalLifecycle({
     ) ||
     contradictoryCorrection ||
     missingRoundTools ||
+    (hasToolRecording &&
+      presentedVersions.some((version) => {
+        const previous = presentedVersions.findLast(
+          (p) => p.sourceIndex < version.sourceIndex,
+        );
+        return acceptedTools.some(
+          (tool) =>
+            tool.name === "prepare_booking" &&
+            tool.startedSourceIndex > (previous?.sourceIndex ?? -1) &&
+            tool.sourceIndex < version.sourceIndex &&
+            !prepareMatchesReadback(tool, version, finalOperation, "scheduled"),
+        );
+      })) ||
     (hasToolRecording &&
       finalProposal?.decision === "reject" &&
       (!lastPresented ||

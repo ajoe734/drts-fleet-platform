@@ -4446,6 +4446,66 @@ test("C04 corrected rounds, actual decisions, preparation and replay evidence", 
   );
 });
 
+test("C04 corrected prepare and responses belong to their recorded round", () => {
+  const check = (mode, mutate) => {
+    const pair = c04Pair();
+    pair[mode] = correctedC04(pair[mode]);
+    const c = pair[mode];
+    mutate(c.events, c);
+    assert.equal(runTimeline(c.events).rejections.length, 0);
+    const direct = verifyC04StopPoints({
+      confirmCall: pair.confirm,
+      rejectCall: pair.reject,
+    });
+    const aggregate = verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: c.callIdHash,
+      events: c.events,
+      confirmation: { ...c, mode },
+      requireCleanTeardown: true,
+    });
+    assert.equal(direct.passed, aggregate.passed);
+    return direct.passed;
+  };
+  for (const mode of ["confirm", "reject"]) {
+    for (const start of [58, 60, 96])
+      assert.equal(
+        check(mode, (e, c) => {
+          e.splice(
+            -2,
+            0,
+            ...toolPair(
+              c.callIdHash,
+              "cross-round",
+              "respond_to_confirmation",
+              start,
+              99,
+              mode === "confirm" ? "replayed" : "succeeded",
+              {
+                ...(mode === "confirm" ? { operationIdHash: "op-b01-1" } : {}),
+                apiOutcome: "ok",
+                confirmationDecision: mode,
+                proposalIdHash: e[19].proposalIdHash,
+                proposalVersion: 2,
+              },
+            ),
+          );
+          e.sort((a, b) => a.atMs - b.atMs);
+        }),
+        start === 96,
+      );
+    for (const version of [1, 2, undefined])
+      assert.equal(
+        check(mode, (e) => {
+          e[16].proposalIdHash =
+            version === 1 ? e[13].proposalIdHash : e[19].proposalIdHash;
+          e[16].proposalVersion = version;
+        }),
+        version !== 1,
+      );
+  }
+});
+
 test("C04 strict booking tools bind each accepted round and recorded outcomes", () => {
   for (const mode of ["confirm", "reject"]) {
     const check = (change) => {
@@ -5119,6 +5179,145 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
       false,
     );
   }
+  // A response cannot borrow a later round's decision/readback, even when
+  // its completion happens after the final receipt.
+  for (const start of [11, 30, 41]) {
+    const e = structuredClone(original);
+    e.splice(
+      -2,
+      0,
+      ...toolPair(
+        callIdHash,
+        "cross-round",
+        "respond_to_confirmation",
+        start,
+        41,
+        "replayed",
+        {
+          operationIdHash: "op",
+          apiOutcome: "ok",
+          confirmationDecision: "confirm",
+          proposalIdHash: "p",
+          proposalVersion: 2,
+        },
+      ),
+    );
+    e.sort((a, b) => a.atMs - b.atMs);
+    assert.equal(check(e), start === 41, `response start ${start}`);
+  }
+  for (const fields of [
+    { apiOutcome: "rejected" },
+    {
+      apiOutcome: "ok",
+      preparedProposal: {
+        proposalIdHash: "other",
+        operationIdHash: "op",
+        effect: "create_booking",
+        timingMode: "scheduled",
+      },
+    },
+    {
+      apiOutcome: "ok",
+      preparedProposal: {
+        proposalIdHash: "p",
+        operationIdHash: "other",
+        effect: "create_booking",
+        timingMode: "scheduled",
+      },
+    },
+    {
+      apiOutcome: "ok",
+      preparedProposal: {
+        proposalIdHash: "p",
+        operationIdHash: "op",
+        effect: "create_booking",
+        timingMode: "scheduled",
+      },
+    },
+  ]) {
+    const e = structuredClone(original);
+    Object.assign(
+      e.find((x) => x.atMs === 24),
+      fields,
+    );
+    assert.equal(
+      check(e),
+      fields.preparedProposal?.operationIdHash === "op" &&
+        fields.preparedProposal?.proposalIdHash === "p",
+    );
+  }
+  const during = structuredClone(original);
+  during.find((x) => x.atMs === 21).atMs = 19;
+  Object.assign(
+    during.find((x) => x.atMs === 22),
+    {
+      apiOutcome: "ok",
+      confirmationDecision: "correct",
+      proposalIdHash: "p",
+      proposalVersion: 1,
+    },
+  );
+  during.sort((a, b) => a.atMs - b.atMs);
+  assert.equal(check(during), true);
+  for (const start of [10, 19]) {
+    const bad = structuredClone(during);
+    bad.find(
+      (x) => x.toolCallIdHash === "t4" && x.type === "tool_call_started",
+    ).atMs = start;
+    if (start === 19)
+      bad.find((x) => x.atMs === 20 && x.type === "confirmation_decided").atMs =
+        23;
+    bad.sort((a, b) => a.atMs - b.atMs);
+    assert.equal(check(bad), false, `correction timing ${start}`);
+  }
+  const changedId = structuredClone(original);
+  for (const x of changedId)
+    if (x.proposalVersion === 2) x.proposalIdHash = "p2";
+  changedId.splice(
+    changedId.findIndex((x) => x.atMs === 21),
+    0,
+    { ...changedId.find((x) => x.atMs === 20), atMs: 21, decision: "confirm" },
+  );
+  const unbound = {
+    ...opts,
+    proposalIdHash: undefined,
+    requireStaleRejectionObserved: true,
+  };
+  assert.equal(
+    verifyProposalLifecycle({ ...unbound, events: changedId })
+      .staleAttemptsBlocked.length,
+    1,
+  );
+  assert.equal(
+    verifyProposalLifecycle({ ...unbound, events: changedId }).passed,
+    true,
+  );
+  assert.equal(
+    verifyScenarioRun({
+      caseId: "VA-C03",
+      callIdHash,
+      events: changedId,
+      proposal: unbound,
+      requireCleanTeardown: true,
+    }).passed,
+    true,
+  );
+  const unrelated = structuredClone(original);
+  unrelated.splice(
+    unrelated.findIndex((x) => x.atMs === 20),
+    0,
+    {
+      ...unrelated.find((x) => x.atMs === 10),
+      atMs: 11,
+      proposalIdHash: "unrelated",
+      playbackIdHash: "unrelated-playback",
+    },
+  );
+  const unrelatedResult = verifyProposalLifecycle({
+    ...unbound,
+    events: unrelated,
+  });
+  assert.equal(unrelatedResult.staleAttemptsBlocked.length, 0);
   const boundPresentation = structuredClone(original);
   Object.assign(
     boundPresentation.find(
