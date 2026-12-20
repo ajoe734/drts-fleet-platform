@@ -2799,6 +2799,99 @@ it.each([
   },
 );
 
+it.each([
+  ["level=" + human, "artifact.sha256=" + "e".repeat(64)],
+  ["level=" + human, "artifact.immutable_ref=urn:test:other"],
+  ["evidence_class=human_audio_eval", "artifact_sha256=" + "e".repeat(64)],
+  ["evidence_class=human_audio_eval", "artifact_ref=urn:test:other"],
+])(
+  "keeps an unresolved %s primary local to its layer for %s",
+  (header, primary) => {
+    const id = "VA-C06";
+    const input = example(id);
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    effects.domain_receipts_verified = ["snapshot", header, primary];
+    expect(item(input, id, human)).toMatchObject({
+      verified: false,
+      status: "unknown",
+      gaps: ["artifact_binding"],
+    });
+    for (const status of ["not_run", "blocked", "failed"]) {
+      effects.domain_receipts_verified = [
+        "snapshot",
+        header,
+        primary,
+        "human_rater_verdict=" + status,
+      ];
+      const result = reconcileReleaseCoverage(input);
+      const row = result.cases.find((c) => c.case_id === id)!;
+      expect(row.ownerGaps).toEqual([]);
+      expect(result.verified).toBe(3);
+      expect(row.items.find((i) => i.level === phone)?.verified).toBe(true);
+      expect(row.items.find((i) => i.level === human)).toMatchObject({
+        verified: false,
+        status,
+        measurementStatuses: [status],
+        gaps: expect.arrayContaining([
+          "artifact_binding",
+          "measurement." + status,
+        ]),
+      });
+      expect(result.unexecuted.includes(id + "/" + human)).toBe(
+        status === "not_run",
+      );
+    }
+  },
+);
+
+it("isolates another human sheet only when its primary claims resolve together", () => {
+  const id = "VA-C06";
+  const input = example(id);
+  const h = input.receipts.find((r) => r.level === human)!;
+  const row = input.ledger.records.find((r) => r.case_id === id)!;
+  const recording = row.artifacts.find(
+    (a) => a.kind === "controlled_audio_recording",
+  )!;
+  const other = {
+    ...row.artifacts.find((a) => a.kind === "human_rater_sheet")!,
+    immutable_ref: "urn:test:other",
+    sha256: hash("other"),
+  };
+  input.store.set(other.immutable_ref, Buffer.from("other"));
+  row.artifacts.push(other);
+  const shared = "raw_audio_ref=" + recording.immutable_ref;
+  const effects = row.observed_effects!;
+  for (const run_id of [h.run_id, "456"]) {
+    effects.domain_receipts_verified = [
+      "snapshot",
+      ...measurement(h),
+      shared,
+      "human_rater_verdict=passed",
+      ...measurement({ ...h, run_id, artifact: other }),
+      shared,
+      "human_rater_verdict=not_run",
+    ];
+    expect(reconcileReleaseCoverage(input).verified).toBe(4);
+  }
+  effects.domain_receipts_verified = [
+    "snapshot",
+    "level=" + human,
+    "artifact.immutable_ref=" + other.immutable_ref,
+    "artifact.sha256=" + "e".repeat(64),
+    "human_rater_verdict=not_run",
+  ];
+  expect(item(input, id, human)).toMatchObject({
+    verified: false,
+    unexecuted: true,
+    measurementStatuses: ["not_run"],
+  });
+  expect(reconcileReleaseCoverage(input).verified).toBe(3);
+  h.checkout_sha = "e".repeat(40);
+  expect(item(input, id, human).unexecuted).toBe(false);
+});
+
 it.each(["domain_receipts_verified", "tool_calls_observed"] as const)(
   "cannot borrow %s from another D2 attempt",
   (field) => {
