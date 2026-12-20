@@ -219,6 +219,33 @@ test("a sweep before the first read cannot rule out a previous dispatch", async 
   assert.equal(h.calls.length, 1);
 });
 
+test("a late empty read cannot start a claim after reconciliation timed out", async () => {
+  const store = createOfflineFaultStore();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const h = harness(store);
+  const ledger = createFaultExecutionLedger({
+    ...store,
+    async read(key) {
+      const row = store.read(key);
+      entered.resolve();
+      await release.promise;
+      return row;
+    },
+  });
+  const record = h.send({ ledger });
+  await entered.promise;
+  h.advance(80);
+  await awaitFaultSettlement(record, Promise.resolve(80));
+  release.resolve();
+  await record.promise;
+  assert.equal(record.reason, "reconciliation_timeout");
+  assert.equal(record.cleanup, "timeout");
+  assert.equal((await h.send({ ledger }).promise).status, "unknown");
+  assert.equal(store.rows.size, 0);
+  assert.equal(h.calls.length, 0);
+});
+
 test("interruption before insert can recover, a lost claim acknowledgement never authorizes dispatch", async () => {
   for (const committed of [false, true]) {
     const store = createOfflineFaultStore();
