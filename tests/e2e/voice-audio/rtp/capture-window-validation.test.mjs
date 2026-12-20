@@ -44,7 +44,7 @@ function packet(direction, sequenceNumber, timestamp, arrivalMs) {
   };
 }
 
-function fixture(calleeDelay = 0, commonOffset = 0) {
+export function fixture(calleeDelay = 0, commonOffset = 0) {
   const packets = [
     packet("caller", 0, 0, 40),
     packet("caller", 65535, 4294967136, 44),
@@ -165,74 +165,82 @@ function outsideCall(input) {
   });
 }
 
-test("122 ms merged capture preserves wrap, reorder, loss, jitter and WAV references", () => {
-  unchanged(fixture());
-});
+// Share the pinned vector with capture-origin-boundary without registering tests twice.
+if (import.meta.main) {
+  test("122 ms merged capture preserves wrap, reorder, loss, jitter and WAV references", () => {
+    unchanged(fixture());
+  });
 
-test("delaying only callee by 1000 ms puts 1122 ms of arrivals in a 900 ms call", () => {
-  outsideCall(fixture(1000));
-});
+  test("delaying only callee by 1000 ms puts 1122 ms of arrivals in a 900 ms call", () => {
+    outsideCall(fixture(1000));
+  });
 
-test("a fractional common capture offset is independent of the SIP clock", () => {
-  unchanged(fixture(0, 10000.25));
-  unchanged(fixture(778, 10000.25));
-  outsideCall(fixture(778.125, 10000.25));
-});
+  test("a fractional common capture offset is independent of the SIP clock", () => {
+    unchanged(fixture(0, 10000.25));
+    unchanged(fixture(758, 10000.25));
+    outsideCall(fixture(758.125, 10000.25));
+    outsideCall(fixture(778.125, 10000.25));
+  });
 
-for (const offset of [100.4, 100.9, 24.07, 88.015, 3214.1]) {
-  test(`a common ${offset} ms shift preserves the 900 ms boundary`, () => {
-    unchanged(fixture(778, offset));
-    outsideCall(fixture(778.001, offset));
+  for (const offset of [100.4, 100.9, 24.07, 88.015, 3214.1]) {
+    test(`a common ${offset} ms shift preserves the 880 ms boundary`, () => {
+      unchanged(fixture(758, offset));
+      outsideCall(fixture(758.001, offset));
+      outsideCall(fixture(778.001, offset));
+    });
+  }
+
+  test("rejects the next representable arrival after the decimal boundary", () => {
+    const input = fixture(758, 120.4);
+    unchanged(input);
+    input.packets.at(-1).arrivalMs = 1040.4000000000003;
+    outsideCall(input);
+  });
+
+  test("accepts up to the caller-to-end duration without rounding", () => {
+    unchanged(fixture(757.875));
+    unchanged(fixture(758));
+    outsideCall(fixture(758.125));
+    outsideCall(fixture(778.125));
+  });
+
+  test("a nonzero invite still allows capture time zero at the caller boundary", () => {
+    const input = fixture(758, -40);
+    input.sip.inviteMs = 5;
+    unchanged(input);
+    input.sip.endedMs--;
+    outsideCall(input);
+  });
+
+  test("a late duplicate in either direction counts towards the merged span", () => {
+    for (const index of [0, 4]) {
+      const input = fixture();
+      // At zero callee delay, assistant capture 120 also maps to case 120.
+      const duplicate = { ...input.packets[index], arrivalMs: 900 };
+      input.packets.push(duplicate);
+      unchanged(input);
+      duplicate.arrivalMs += 0.25;
+      outsideCall(input);
+    }
+  });
+
+  test("rejects the impossible span before projecting even the caller WAV", () => {
+    const input = fixture(1000);
+    input.media.caller.wav = input.media.assistant.wav;
+    outsideCall(input);
+  });
+
+  test("requires invite <= answer < end even when each WAV fits", () => {
+    const input = fixture();
+    input.sip.inviteMs = input.sip.answeredMs;
+    unchanged(input);
+    input.sip.inviteMs++;
+    assert.throws(() => buildTrackEvidence(input), {
+      code: "invalid_sip_lifecycle",
+    });
+    input.sip.answeredMs = input.sip.endedMs;
+    assert.throws(() => buildTrackEvidence(input), {
+      code: "invalid_sip_lifecycle",
+    });
   });
 }
-
-test("rejects the next representable arrival after the decimal boundary", () => {
-  const input = fixture(778, 100.4);
-  input.packets.at(-1).arrivalMs = 1040.4000000000003;
-  outsideCall(input);
-});
-
-test("accepts up to the full invite-to-end duration without rounding", () => {
-  unchanged(fixture(777.875));
-  unchanged(fixture(778));
-  outsideCall(fixture(778.125));
-});
-
-test("a nonzero invite shortens the available duration even when arrivals start at zero", () => {
-  const input = fixture(773, -40);
-  input.sip.inviteMs = 5;
-  unchanged(input);
-  input.sip.endedMs--;
-  outsideCall(input);
-});
-
-test("a late duplicate in either direction counts towards the merged span", () => {
-  for (const index of [0, 4]) {
-    const input = fixture();
-    const duplicate = { ...input.packets[index], arrivalMs: 940 };
-    input.packets.push(duplicate);
-    unchanged(input);
-    duplicate.arrivalMs += 0.25;
-    outsideCall(input);
-  }
-});
-
-test("rejects the impossible span before projecting even the caller WAV", () => {
-  const input = fixture(1000);
-  input.media.caller.wav = input.media.assistant.wav;
-  outsideCall(input);
-});
-
-test("requires invite <= answer < end even when each WAV fits", () => {
-  const input = fixture();
-  input.sip.inviteMs = input.sip.answeredMs;
-  unchanged(input);
-  input.sip.inviteMs++;
-  assert.throws(() => buildTrackEvidence(input), {
-    code: "invalid_sip_lifecycle",
-  });
-  input.sip.answeredMs = input.sip.endedMs;
-  assert.throws(() => buildTrackEvidence(input), {
-    code: "invalid_sip_lifecycle",
-  });
-});

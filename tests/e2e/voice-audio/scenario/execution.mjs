@@ -148,12 +148,15 @@ export async function executeCase({
   let disarm;
   let unsubscribe;
   let sending = false;
+  let deferredResult;
 
   function finish(reason, gaps = []) {
     if (stopped) return;
     stopped = true;
     if (pending?.mediaWait) pending.mediaWait.endedAtMs ??= state.atMs;
-    done.resolve(result(reason, gaps));
+    const outcome = result(reason, gaps);
+    if (sending) deferredResult = outcome;
+    else done.resolve(outcome);
   }
   function stopWaiting(reason) {
     const { step, mediaWait } = pending;
@@ -318,9 +321,13 @@ export async function executeCase({
     mediaWait.endedAtMs = state.atMs;
     commands.push(command);
     sending = true;
-    send(structuredClone(command));
-    sending = false;
-    if (!stopped) advance();
+    try {
+      send(structuredClone(command));
+    } finally {
+      sending = false;
+    }
+    if (deferredResult) done.resolve(deferredResult);
+    else if (!stopped) advance();
   }
 
   function guard(action) {

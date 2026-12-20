@@ -175,40 +175,64 @@ function checkCapture(packets, callIdHash, channelIdHash, withInterrupt) {
   return capture;
 }
 
-function checkCaptureWindow(packets, { inviteMs, answeredMs, endedMs }) {
+// Keep the first receipt of each unwrapped sequence in arrival order.
+// A smaller sequence can be a reordered frame, including across wrap.
+function firstArrivals(packets, direction) {
+  const track = packets.filter((packet) => packet.direction === direction);
+  const sequences = unwrapSequenceNumbers(track);
+  const seen = new Set();
+  return track.filter((_, i) => {
+    if (seen.has(sequences[i])) return false;
+    seen.add(sequences[i]);
+    return true;
+  });
+}
+
+function checkInterruptWindow(fits) {
+  check(fits, "media.bargeInCutoffMs", "interrupt_window_exceeds_sip_window");
+}
+
+function checkCaptureWindow(packets, sip, ari, media, withInterrupt) {
+  const { inviteMs, answeredMs, endedMs } = sip;
   check(
     inviteMs <= answeredMs && answeredMs < endedMs,
     "sip",
     "invalid_sip_lifecycle",
   );
-  // The analyzer has verified a nonempty, arrival-ordered merged capture.
-  // Include duplicates and compare durations since the two clocks may differ.
-  const lastMs = packets.at(-1).arrivalMs;
-  const spanMs = lastMs - packets[0].arrivalMs;
-  // A common decimal shift can round the two arrivals in opposite directions.
-  // Allow less than one representable step at lastMs, never a whole ms.
-  // Compare the excess directly so adding the bound cannot round it up.
-  const roundoffMs = Number.isInteger(spanMs)
-    ? 0
-    : lastMs * (Number.EPSILON / 2);
-  check(
-    spanMs - (endedMs - inviteMs) <= roundoffMs,
-    "packets",
-    "arrival_span_exceeds_sip_window",
-  );
-}
+  // The analyzer guarantees both tracks contain real, audible frames.
+  // Sample zero bounds the first receipt even when the earliest sequence
+  // arrives later. Loss fills the WAV only and adds no arrival constraint.
+  const caller = firstArrivals(packets, "caller");
+  const assistant = firstArrivals(packets, "callee");
+  const firstAudio = firstAudioTime(sip, media);
+  const bounds = [
+    [Math.max(inviteMs, answeredMs, ari.bridgeJoinedMs), packets[0]],
+    [media.callerCaptureStartedMs, caller[0]],
+    [media.assistantCaptureStartedMs, assistant[0]],
+    [firstAudio, assistant.find(isAudible)],
+  ];
+  // Only signed arrival differences transfer to the case clock. An anchor
+  // may follow the event being checked (e.g. first audio after onset).
+  function remainingAt(arrivalMs) {
+    const remainingFrom = ([caseMs, packet]) => {
+      const spanMs = arrivalMs - packet.arrivalMs;
+      const remainingMs = endedMs - caseMs - spanMs;
+      // A decimal translation can round the endpoints in opposite
+      // directions. Compare the excess directly, never round an integer.
+      const roundoffMs = Number.isInteger(spanMs)
+        ? 0
+        : arrivalMs * (Number.EPSILON / 2);
+      return remainingMs < 0 && -remainingMs <= roundoffMs ? 0 : remainingMs;
+    };
+    return Math.min(...bounds.map(remainingFrom));
+  }
 
-// A pass excludes loss and reordering. Keep the first arrival per sequence,
-// so array indices are WAV frame offsets even for tied arrivals and wrap.
-function firstArrivals(packets, direction) {
-  const track = packets.filter((packet) => packet.direction === direction);
-  const sequences = unwrapSequenceNumbers(track);
-  let lastSequence = -1;
-  return track.filter((_, i) => {
-    if (sequences[i] <= lastSequence) return false;
-    lastSequence = sequences[i];
-    return true;
-  });
+  // Include both directions and all retransmissions. Keep the interrupt
+  // diagnostic for a cutoff whose observation would extend past hangup.
+  const fits = remainingAt(packets.at(-1).arrivalMs) >= 0;
+  if (withInterrupt) checkInterruptWindow(fits);
+  else check(fits, "packets", "arrival_span_exceeds_sip_window");
+  return { firstAudio, caller, remainingAt };
 }
 
 function callerOnsetOffsetMs(caller, { bargeInStartMs, precisionMs }) {
@@ -236,7 +260,11 @@ function firstAudioTime(sip, media) {
   return sip.answeredMs + media.firstAssistantAudioMs;
 }
 
-function bindInterruptCutoff(result, { packets, sip, ari }, selector) {
+function bindInterruptCutoff(
+  result,
+  { packets, sip, caller, remainingAt },
+  selector,
+) {
   const path = "media.bargeInCutoffMs";
   const claimed = Object.hasOwn(result, "bargeInCutoffMs");
   if (!claimed && selector === undefined) return;
@@ -273,39 +301,21 @@ function bindInterruptCutoff(result, { packets, sip, ari }, selector) {
     throw error;
   }
 
-  const caller = firstArrivals(packets, "caller");
-  const assistant = firstArrivals(packets, "callee");
-  // A pass requires audible playback in both generations.
-  const firstAudible = assistant.find(isAudible);
-  // Only differences on the capture clock transfer to the case clock.
-  // Each event bounds onset independently, even if the arrival gap is
-  // longer than the WAV prefix. First audio can also occur after onset.
-  const remainingFrom = (caseMs, packet) =>
-    sip.endedMs - caseMs - (bargeInStartMs - packet.arrivalMs);
-  const earliestRtpMs = Math.max(
-    sip.inviteMs,
-    sip.answeredMs,
-    ari.bridgeJoinedMs,
-  );
+  // A pass excludes loss and reordering, so the caller frame index
+  // also gives the speech onset's offset from WAV sample zero.
   const remainingMs = Math.min(
-    remainingFrom(earliestRtpMs, packets[0]),
-    remainingFrom(result.callerCaptureStartedMs, caller[0]),
-    remainingFrom(result.assistantCaptureStartedMs, assistant[0]),
-    remainingFrom(firstAudioTime(sip, result), firstAudible),
+    remainingAt(bargeInStartMs),
     sip.endedMs -
       result.callerCaptureStartedMs -
       callerOnsetOffsetMs(caller, measured),
   );
-  // The meter uses first receipts for both deadline coverage and proof of
-  // new playback. Bound the last such arrival, without adding playout time
-  // for the new generation or counting a later retransmission.
-  const lastReceiptDelayMs = assistant.at(-1).arrivalMs - bargeInStartMs;
-  check(
+  // Only first receipts prove coverage. Every arrival, even a retry in
+  // either direction, must still fit after the caller's speech onset.
+  const lastReceiptDelayMs = packets.at(-1).arrivalMs - bargeInStartMs;
+  checkInterruptWindow(
     bargeInCutoffMs <= remainingMs &&
       measured.cutoffDeadlineMs <= remainingMs &&
       lastReceiptDelayMs <= remainingMs,
-    path,
-    "interrupt_window_exceeds_sip_window",
   );
   check(
     !claimed || result.bargeInCutoffMs === bargeInCutoffMs,
@@ -452,14 +462,21 @@ export function buildTrackEvidence({
   trackRefs(assistantSource)(media.assistant, "media.assistant");
   nat(media.callerCaptureStartedMs, "media.callerCaptureStartedMs");
   nat(media.assistantCaptureStartedMs, "media.assistantCaptureStartedMs");
+  const withInterrupt = interruptSelector != null;
   const packets = checkCapture(
     rawPackets,
     callIdHash,
     channelIdHash,
-    interruptSelector != null,
+    withInterrupt,
   );
   const { profile, tracks } = analyzeBidirectionalCall(packets);
-  checkCaptureWindow(packets, sip);
+  const captureWindow = checkCaptureWindow(
+    packets,
+    sip,
+    ari,
+    media,
+    withInterrupt,
+  );
   check(
     tracks.caller.description.sha256 !== tracks.callee.description.sha256,
     "media",
@@ -469,11 +486,15 @@ export function buildTrackEvidence({
   const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
   const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
   const result = { ...media, caller, assistant };
-  bindInterruptCutoff(result, { packets, sip, ari }, interruptSelector);
+  bindInterruptCutoff(
+    result,
+    { packets, sip, ...captureWindow },
+    interruptSelector,
+  );
   observedShape({ media: result }, "observed");
+  const { firstAudio } = captureWindow;
   const { callerCaptureStartedMs, assistantCaptureStartedMs, assistantOutput } =
     result;
-  const firstAudio = firstAudioTime(sip, result);
   check(
     callerCaptureStartedMs >= sip.inviteMs &&
       callerCaptureStartedMs + caller.durationMs <= sip.endedMs &&
