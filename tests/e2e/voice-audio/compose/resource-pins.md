@@ -1,17 +1,13 @@
 # Frozen scope vs. actually acquired resource, before COMPOSE starts a call
 
-`VOICE-E2E-COMPOSE-001-DEV-3` under `VOICE-E2E-COMPOSE-001`
+`VOICE-E2E-COMPOSE-001-DEV-3` and `VOICE-E2E-COMPOSE-001-DEV-4` under `VOICE-E2E-COMPOSE-001`
 ([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
-§4.2: "凍結介面與 profile，串唯一測試入口、readiness、資源隔離、teardown"). The
-original card keeps its own delivery, its single `run.mjs` entry point and
-external hosted acceptance; this card only adds an independently verifiable,
-offline-tested comparison module for one more part of that job: **before a
-call is allowed to start, check that every cross-module resource `run.mjs`
-actually acquired for this run is the exact one the controller already froze
-into the approved `run.scope`, and stop before the call — cleaning up what
-was already acquired — when it is not.**
+§§2 and 3.2). The original card owns the single `run.mjs` entry point and hosted
+acceptance. Before starting a call, COMPOSE must check acquired resources
+against the controller's approved `run.scope`. Any drift stops the run and
+triggers cleanup.
 
-It never starts Asterisk, a provider session, PostgreSQL, Docker or a
+The pin module never starts Asterisk, a provider session, PostgreSQL, Docker or a
 browser, never resolves a real digest or image itself, and never defines a
 second scope/resource registry, smoke selection or entry point. It never
 changes [`smoke-plan.mjs`](./smoke-plan.mjs), [`lifecycle.mjs`](./lifecycle.mjs),
@@ -100,7 +96,7 @@ comparison shape (a controlled-artifact reference, a nested literal object,
 and the cross-run signal, respectively). Budget and authorization fields
 (`costCeilingUsdMicros`, `executionAuthorization`, `budgetReservation`,
 `pricingSha256`, ...) are deliberately **not** compared here — that judgment
-already belongs to [`ci/preflight.mjs`](../provider/preflight.mjs) and
+already belongs to [`provider/preflight.mjs`](../provider/preflight.mjs) and
 [`ci/hosted-plan.mjs`](../ci/hosted-plan.mjs), and this module adds no second
 copy of it.
 
@@ -113,14 +109,33 @@ import { runLifecycle } from "./lifecycle.mjs";
 const stage = createPinnedResourceStage({
   id: "api_db",
   timeoutMs: 30_000,
-  approvedScope, // the real, already scopeShape-valid run.scope
-  acquireResource: (ctx) => /* the original card's own real acquire, e.g. withVoiceAudioDatabase */,
-  releaseResource: (resource, info) => /* the original card's own real release */,
-  observeResources: (resource, ctx) => /* the original card's own independent readback of what was actually acquired */,
+  approvedScope: run.scope,
+  acquireResource,
+  releaseResource,
+  observeResources,
 });
 
-const result = await runLifecycle({ runId, stages: [stage, ...], scheduler, overallTimeoutMs });
+const result = await runLifecycle({
+  runId,
+  stages: [stage, ...laterStages],
+  scheduler,
+  overallTimeoutMs,
+});
 ```
+
+`createPinnedResourceStage` fixes the baseline **when the stage is built**.
+It validates the supplied scope with `scopeShape`, deep-copies the entire
+scope with `structuredClone`, then validates the private snapshot with the
+same schema. This preserves the plain-object check and catches required
+fields lost during copying. The constructor neither modifies nor freezes
+the caller's objects. Callbacks have no access to the snapshot.
+
+Every `acquire` passes that snapshot and the independent observation to
+`compareResourcePins`. Editing the original `configSha256`, a nested
+`pbxModuleManifest` or another scope field after construction has no effect,
+including while `acquireResource` or `observeResources` is pending. Build
+a new stage for a newly approved scope. Calling `compareResourcePins`
+directly still compares its two arguments synchronously.
 
 `createPinnedResourceStage` never defines what a database or PBX channel is;
 `acquireResource`/`releaseResource` stay the original card's own stage
@@ -151,7 +166,46 @@ What happens on drift, entirely via `lifecycle.mjs`'s own existing contract:
    exactly once, in reverse order, idempotently on a repeated call — all
    unchanged `lifecycle.mjs` behavior this module only rides on top of.
 
-## Offline verification
+## Stage snapshot verification (VOICE-E2E-COMPOSE-001-DEV-4)
+
+The starting `origin/dev` was `2ef6630d6036fcf5d6318ef57a92b0bcb43c2b2d`,
+including #4050 (`1003a47942f68f24ce071f11ac8221c68e8926e9`). The fix and
+[regression tests](./resource-pin-snapshot.test.mjs) are in
+`3c78148c45e2c4879611f52448bb8dad7cb7bdfc`. The tests simulate acquisition,
+observation and release. They invoke the real stage, comparison and
+`runLifecycle` with its manual scheduler. Separate fixture instances supply
+the valid scope and readback. Promises hold each asynchronous step open
+until the test edits the original manifest in place, including its URI.
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test "$d/resource-pin-snapshot.test.mjs"
+timeout 30s node --test "$d/resource-pin-snapshot.test.mjs" "$d/resource-pins.test.mjs" "$d/lifecycle.test.mjs"
+```
+
+With Node v22.23.2 the first command against the starting implementation
+with the new test file ran 5 cases, all failed (exit 1). After the fix
+all 5 passed (exit 0). The second command passed all 36 cases (5 snapshot,
+13 pin, 18 lifecycle, exit 0). Both versions had zero skips and cancellations.
+TAP results are under `.local/voice-e2e-compose-001-dev-4/` in the supervisor
+workspace (`2ef6630d6-regression.tap`, `snapshot-fixed.tap`, `3c78148c4-compose.tap`).
+
+| Trigger                                                                           | Original behavior                               | Verified behavior                                                                                                                          |
+| --------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Constructor input with a custom prototype or a non-enumerable required pin        | Rejected the prototype, accepted the hidden pin | `scopeShape` rejects the former before copying and the incomplete snapshot before acquisition                                              |
+| Caller changes `configSha256` to match a drifted observation                      | `acquire` succeeded                             | `ResourcePinDriftError` reports `configSha256_mismatch` and the resource is released once                                                  |
+| Caller changes the manifest during acquisition or observation                     | Both runs reached `ready`                       | Both fail with `pbxModuleManifest_mismatch`. Release order is pinned, second, first, once each. The call stage is skipped with zero starts |
+| Original readback after caller edits to config, manifest, audio and authorization | Run failed                                      | Run reaches `ready`. Two disposals release once. Caller edits and readback remain intact                                                   |
+
+Codex review and CI must cover the same handoff SHA before merge to `dev`.
+After confirmed merge, `VOICE-E2E-COMPOSE-001` can pass these stages from
+the planned `run.mjs` entry point to [`runLifecycle`](./lifecycle.mjs)
+before starting a call. That card retains dedicated CI wiring,
+smoke and version checks, and authorized hosted testing of SIP/WAV, Asterisk,
+Worker, provider, API, database, dispatch and return audio on the same build.
+These offline checks exercise no live infrastructure.
+
+## Earlier offline verification (VOICE-E2E-COMPOSE-001-DEV-3, #4050)
 
 ```sh
 d=tests/e2e/voice-audio/compose
