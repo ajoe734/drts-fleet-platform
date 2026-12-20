@@ -71,6 +71,28 @@ function isPlainObject(value) {
   );
 }
 
+// Keep the verifier's observations private across awaits. structuredClone
+// alone can turn a rejected class instance into a plain record or drop a
+// non-enumerable field checked with Object.hasOwn. Preserve those distinctions
+// and read each field once, without retaining an adapter's live getters.
+function captureEvidence(value, seen = new Map()) {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value);
+  const copy = Array.isArray(value)
+    ? []
+    : Object.create(Object.getPrototypeOf(value));
+  seen.set(value, copy);
+  for (const [key, descriptor] of Object.entries(
+    Object.getOwnPropertyDescriptors(value),
+  )) {
+    Object.defineProperty(copy, key, {
+      enumerable: descriptor.enumerable,
+      value: captureEvidence(value[key], seen),
+    });
+  }
+  return copy;
+}
+
 function fn(value, path) {
   check(typeof value === "function", path, "expected_function");
 }
@@ -679,7 +701,7 @@ export async function runAsteriskLifecycle(request) {
   const wrappedDriver = wrapDriverWithPreStartCapture(
     request.driver,
     (observed) => {
-      capturedPreStart = observed;
+      capturedPreStart = captureEvidence(observed);
     },
   );
   const runtimeRequest = {
@@ -769,6 +791,7 @@ export async function runAsteriskLifecycle(request) {
   let callSession = null;
   let callOutcome = "completed";
   const errors = [];
+  let capturedBuild;
   let inCall;
   let sip;
   let rtp;
@@ -779,6 +802,7 @@ export async function runAsteriskLifecycle(request) {
     if (signal?.aborted) {
       abortedAfterReady = true;
     } else {
+      capturedBuild = captureEvidence(build);
       const preStartVerify = checkPreStart(
         capturedPreStart,
         "lifecycle.preStart",
@@ -800,7 +824,7 @@ export async function runAsteriskLifecycle(request) {
           callSession = await ua.startCall({
             runNamespaceHash,
             candidateSha,
-            preStart: capturedPreStart,
+            preStart: structuredClone(capturedPreStart),
             signal,
           });
         } catch (error) {
@@ -819,7 +843,7 @@ export async function runAsteriskLifecycle(request) {
 
         if (errors.length === 0) {
           try {
-            inCall = await probes.probeInCall(baseCtx);
+            inCall = captureEvidence(await probes.probeInCall(baseCtx));
           } catch (error) {
             errors.push({
               code: "probe_in_call_failed",
@@ -831,7 +855,8 @@ export async function runAsteriskLifecycle(request) {
             try {
               await onCallActive({
                 ...baseCtx,
-                inCall,
+                // Only observation data is copied. The UA handle stays live.
+                inCall: structuredClone(inCall),
                 inspectRuntime: () => inspectRuntime(runNamespaceHash),
               });
             } catch (error) {
@@ -851,7 +876,7 @@ export async function runAsteriskLifecycle(request) {
                   reason: signal?.reason ?? errors[0]?.code ?? "aborted",
                 })
               : await ua.hangupCall(baseCtx);
-            sip = uaResult?.sip;
+            sip = captureEvidence(uaResult?.sip);
           } catch (error) {
             errors.push({
               code: shouldAbort ? "ua_abort_failed" : "ua_hangup_failed",
@@ -874,7 +899,7 @@ export async function runAsteriskLifecycle(request) {
           }
         }
         try {
-          rtp = await probes.probeRtpCounters(postCtx);
+          rtp = captureEvidence(await probes.probeRtpCounters(postCtx));
         } catch (error) {
           errors.push({
             code: "probe_rtp_failed",
@@ -882,7 +907,7 @@ export async function runAsteriskLifecycle(request) {
           });
         }
         try {
-          hangup = await probes.probeHangup(postCtx);
+          hangup = captureEvidence(await probes.probeHangup(postCtx));
         } catch (error) {
           errors.push({
             code: "probe_hangup_failed",
@@ -890,7 +915,7 @@ export async function runAsteriskLifecycle(request) {
           });
         }
         try {
-          postHangup = await probes.probePostHangup(postCtx);
+          postHangup = captureEvidence(await probes.probePostHangup(postCtx));
         } catch (error) {
           errors.push({
             code: "probe_post_hangup_failed",
@@ -933,7 +958,7 @@ export async function runAsteriskLifecycle(request) {
     candidateSha,
     runNamespaceHash,
     callOutcome,
-    build,
+    build: capturedBuild,
     preStart: capturedPreStart,
     inCall,
     postHangup,
