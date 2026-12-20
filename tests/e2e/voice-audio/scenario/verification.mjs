@@ -233,6 +233,15 @@ export function detectForbiddenInjections({
 const executorObservations = new WeakMap();
 
 function resolveTimeline({ events, executionResult, callIdHash }) {
+  // Omitting the scoring array cannot erase the wrapper's diagnostic tap.
+  // The tap still requires the synchronous witness to attest acceptance.
+  if (events === undefined && executionResult?.recordedEvidence) {
+    return resolveTimeline({
+      events: executionResult.recordedEvidence,
+      executionResult,
+      callIdHash,
+    });
+  }
   if (events !== undefined) {
     if (!Array.isArray(events)) {
       throw new TypeError("events must be an array when provided");
@@ -389,7 +398,11 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
 function extractToolsForCall(timeline, callIdHash) {
   const call = timeline.state.calls[callIdHash] ?? null;
   if (!timeline.replayedFromEvents) {
-    const entries = Object.entries(call?.tools ?? {});
+    // A final tool snapshot has no per-call origin or injection provenance.
+    // Never count it as successful evidence when executor delivery is unknown.
+    const entries = timeline.insufficientEvidence
+      ? []
+      : Object.entries(call?.tools ?? {});
     const observedTools = [];
     const openTools = [];
     for (const [toolCallIdHash, tool] of entries) {

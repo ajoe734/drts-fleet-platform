@@ -2934,7 +2934,21 @@ test("F6 injected executor tap cannot be hidden by replacing scoring events", as
     assert.ok(
       result.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION),
     );
+    assert.ok(
+      result.tools.missingExpectedTools.includes("respond_to_confirmation"),
+      JSON.stringify(result.tools),
+    );
   }
+  const cloned = verifyScenarioRun({
+    caseId: "VA-B01",
+    callIdHash: "A",
+    events: [],
+    executionResult: structuredClone(r.execution),
+  });
+  assert.equal(cloned.passed, false);
+  assert.ok(
+    cloned.reasons.includes(VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION),
+  );
 });
 
 test("C03 correction and final decision strictly follow readback; all same-call receipts count", () => {
