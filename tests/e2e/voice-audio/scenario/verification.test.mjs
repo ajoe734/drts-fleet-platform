@@ -10704,6 +10704,160 @@ test("Codex 628f4f4: callback needs a fresh audible readback binding", () => {
   }
 });
 
+test("Codex 9daa327: H10 ACK fences new confirmation decisions, not earlier accepted work", () => {
+  for (const [ackAt, decisionAt, valid] of [
+    [75, 80, false],
+    [79, 80, false],
+    [79, 77, true],
+    [87, 80, true],
+  ]) {
+    const e = reviewCallbackBaseline();
+    e.find((x) => x.atMs === 80).atMs = decisionAt;
+    const withdrawn = e.find((x) => x.atMs === 90);
+    e.splice(
+      e.indexOf(withdrawn),
+      1,
+      ...["handoff_connected", "handoff_media_ack"].map((type, i) => ({
+        type,
+        atMs: ackAt - 1 + i,
+        callIdHash: "A",
+        ...baseLease,
+        agentChannelIdHash: "agent",
+      })),
+    );
+    e.sort((a, b) => a.atMs - b.atMs);
+    for (const input of recordedInputs(e)) {
+      const o = { caseId: "VA-H10", callIdHash: "A", ...input };
+      assert.equal(
+        compareExpectedTools(o).passed,
+        valid,
+        `ACK ${ackAt}, decision ${decisionAt}`,
+      );
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: { ...reviewHandoffOpts, expectedOutcome: "connected" },
+          requireCleanTeardown: true,
+        }).passed,
+        valid,
+        `ACK ${ackAt}, decision ${decisionAt}`,
+      );
+    }
+  }
+  assertReviewResult(reviewCallbackBaseline(), "VA-H10", true);
+});
+
+test("Codex 9daa327: H10 task receipt and committed operation are exclusive to their callback round", () => {
+  const extra = {
+    type: "receipt_committed",
+    atMs: 83,
+    callIdHash: "A",
+    operationIdHash: "other",
+    receiptIdHash: "different",
+    entityKind: "order",
+    durableCommitCount: 1,
+  };
+  for (const [label, mutate, valid] of [
+    [
+      "proposal-linked order",
+      (e) => e.push({ ...extra, proposalIdHash: "cb", proposalVersion: 1 }),
+      false,
+    ],
+    [
+      "proposal-linked second task",
+      (e) =>
+        e.push({
+          ...extra,
+          entityKind: "task",
+          proposalIdHash: "cb",
+          proposalVersion: 1,
+        }),
+      false,
+    ],
+    [
+      "same origin, response requests omitted",
+      (e, at) => {
+        delete at(80).requestIdHash;
+        delete at(84).requestIdHash;
+        e.push({ ...extra, originatingRequestIdHash: "cbreq" });
+      },
+      false,
+    ],
+    [
+      "task receipt list links the second origin",
+      (e, at) => {
+        delete at(80).requestIdHash;
+        delete at(84).requestIdHash;
+        delete at(83).originatingRequestIdHash;
+        e.push({ ...extra, originatingRequestIdHash: "cbreq" });
+      },
+      false,
+    ],
+    [
+      "unrelated earlier receipt",
+      (e, at) => {
+        delete at(80).requestIdHash;
+        delete at(84).requestIdHash;
+        e.push({ ...extra, originatingRequestIdHash: "prior" });
+      },
+      true,
+    ],
+    [
+      "identity tool commits callback operation",
+      (e, at) => {
+        Object.assign(at(13), { outcome: "committed", operationIdHash: "cb" });
+      },
+      false,
+    ],
+  ]) {
+    const e = reviewCallbackBaseline();
+    mutate(e, (t) => e.find((x) => x.atMs === t));
+    assertReviewResult(e, "VA-H10", valid, label);
+  }
+});
+
+test("Codex 9daa327: H10 rounds cannot reuse playback, utterance or receipt identities", () => {
+  for (const key of [
+    "none",
+    "playbackIdHash",
+    "utteranceIdHash",
+    "receiptIdHash",
+  ]) {
+    const e = reviewCallbackBaseline();
+    e.find((x) => x.atMs === 90).atMs = 180;
+    e.find((x) => x.atMs === 80).utteranceIdHash = "u1";
+    const repeated = structuredClone(
+      e.filter((x) => x.atMs >= 35 && x.atMs <= 84),
+    );
+    for (const x of repeated) {
+      for (const f of [
+        "atMs",
+        "playbackStartedMs",
+        "playbackEndedMs",
+        "utteranceStartedMs",
+        "utteranceEndedMs",
+      ])
+        if (f in x) x[f] += 80;
+      for (const f of [
+        "toolCallIdHash",
+        "proposalIdHash",
+        "requestIdHash",
+        "presentRequestIdHash",
+        "operationIdHash",
+        "originatingRequestIdHash",
+        "receiptIdHash",
+        "playbackIdHash",
+        "utteranceIdHash",
+      ])
+        if (f in x && f !== key) x[f] += "2";
+      if (x.requestIdHashes) x.requestIdHashes = ["cbreq2"];
+      if (x.playbackGeneration) x.playbackGeneration = 2;
+    }
+    e.push(...repeated);
+    assertReviewResult(e, "VA-H10", key === "none", key);
+  }
+});
+
 test("Codex a7177e5: malformed H08/H05 receipt lists yield structured results", async () => {
   for (const validList of [false, true]) {
     const e = reviewH08().filter((x) => x.atMs < 20);

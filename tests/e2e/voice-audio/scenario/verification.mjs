@@ -1122,6 +1122,12 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         ])
         .filter((id) => id !== undefined),
     );
+    const taskReceipt = receipts.find(
+      ({ event }) =>
+        event.operationIdHash === response.operationIdHash &&
+        event.entityKind === "task" &&
+        event.durableCommitCount === 1,
+    )?.event;
     if (
       !callbackPreparation ||
       !presentation ||
@@ -1175,10 +1181,41 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         ({ event }) =>
           event.operationIdHash === response.operationIdHash &&
           event.entityKind === "order",
+      ) ||
+      // A different tool cannot use the same durable operation before the
+      // callback was proposed, even if the receipt itself is unique.
+      [...completed.values()].some(
+        (tool) =>
+          tool !== response &&
+          tool.outcome === "committed" &&
+          tool.operationIdHash === response.operationIdHash,
+      ) ||
+      // A second receipt explicitly tied to this round (by proposal or by
+      // the matched task receipt's origin) is another business side effect.
+      receipts.some(
+        ({ event }) =>
+          event !== taskReceipt &&
+          event.operationIdHash !== response.operationIdHash &&
+          ((event.proposalIdHash !== undefined &&
+            event.proposalIdHash === readback.event.proposalIdHash &&
+            (event.proposalVersion === undefined ||
+              event.proposalVersion === readback.event.proposalVersion)) ||
+            (event.originatingRequestIdHash !== undefined &&
+              (event.originatingRequestIdHash ===
+                taskReceipt?.originatingRequestIdHash ||
+                (Array.isArray(taskReceipt?.requestIdHashes) &&
+                  taskReceipt.requestIdHashes.includes(
+                    event.originatingRequestIdHash,
+                  ))))),
       )
     )
       return null;
-    return { decision: decision.event, presentation: presentation.event };
+    return {
+      decision: decision.event,
+      presentation: presentation.event,
+      readback: readback.event,
+      receipt: taskReceipt,
+    };
   };
   const callbackDecisions = new Set();
   const callbackPresentations = new Set();
@@ -1194,7 +1231,15 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       eligibleCallbacks.filter(
         ({ evidence: other }) =>
           other.decision === evidence.decision ||
-          other.presentation === evidence.presentation,
+          other.presentation === evidence.presentation ||
+          (evidence.readback.playbackIdHash !== undefined &&
+            other.readback.playbackIdHash ===
+              evidence.readback.playbackIdHash) ||
+          (evidence.decision.utteranceIdHash !== undefined &&
+            other.decision.utteranceIdHash ===
+              evidence.decision.utteranceIdHash) ||
+          (evidence.receipt?.receiptIdHash !== undefined &&
+            other.receipt?.receiptIdHash === evidence.receipt.receiptIdHash),
       ).length !== 1
     )
       continue;
@@ -1310,7 +1355,8 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
     } else if (
       (event.type === "confirmation_decided" &&
         event.decision === "confirm" &&
-        !callbackDecisions.has(event)) ||
+        ([...waits.values()].some((wait) => wait.connected) ||
+          !callbackDecisions.has(event))) ||
       (event.type === "tool_call_started" &&
         ((event.name === "respond_to_confirmation" &&
           ["committed", "replayed"].includes(
