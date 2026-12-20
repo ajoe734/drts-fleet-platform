@@ -100,6 +100,8 @@ execution.observed.media = buildTrackEvidence({
 - `media` 須提供 `callIdHash`、`inputs`、`callerCaptureStartedMs`、`assistantCaptureStartedMs`、`firstAssistantAudioMs`、`turnLatenciesMs` 和 `assistantOutput`。兩軌起點是同一 case 時鐘的樣本零點，首音延遲相對 SIP answer。provider 回傳區間採左閉右開，`pcmSha256` 只涵蓋該區間解碼後的 PCM。適用時另傳 `confirmationReadbacks`。缺少觀測就保留失敗或阻塞原因，不補預設時間、回音判定或 provider ID。
 - `media.caller` 和 `media.assistant` 各提供 `{ source, wav, trace }`。兩個參照都用 `artifactRef`，由收集端私下保存對應 bytes。輸出用 `observedShape` 核對欄位，只交付 manifest，不含金鑰、原始 SSRC、封包或音訊。
 
+[buildTrackEvidence](./track-evidence.mjs) 只讀取一次通話識別、SIP／ARI 時間、分軌起點及媒體欄位。`snapshotMedia` 逐層複製兩軌 WAV、trace 的 `sha256` 與 `uri`，也保留輸入、確認回讀及 provider 片段的受控參照。核對 trace、計算剩餘時間、驗證 PCM 與輸出 manifest 都使用這些值。收集端之後替換參照或原地改寫欄位，不會改變已驗證的媒體。
+
 ### 插話截止的輸入與判決
 
 無插話時省略 `interruptSelector` 和 `media.bargeInCutoffMs`，輸出不含截止欄位。測插話時在 `buildTrackEvidence` 頂層提供下列 selector。收集端可省略截止值讓入口計算。若同時提供 `media.bargeInCutoffMs`，它是待核對的非負整數，含 0 在內都須與實測完全相等。
@@ -601,3 +603,17 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 沿用本節上方限時命令，第一條的 `base` 改為本輪退修候選 SHA。Node.js v22.23.2 兩檔舊版 89 通過、9 失敗（退出 1），新版 98/98。RTP Node 全套 331/331（含兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過、0 取消。新版各命令含 ESLint 9.39.4、Prettier 3.8.2 和 Python 3.12.3 測試收集（129 檔）均退出 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-16/f3-f4/` 保留 `probe-*.log`、`claim-old.log`、`f3-*.log`、`f4-*.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 及 `results.log`。
 
 驗收 5 的候選 SHA 見本卡 handoff，待 Codex2 同版獨審、完整 CI 及 dev 合併。合併後交回 `VOICE-E2E-RTP-001` 在寫入 `execution.observed.media` 前接入。真實 UA 雙向擷取、播放歸屬與外部驗收仍屬原卡，本輪僅用離線合成資料。
+
+#### F3 第二輪追蹤與時窗（Codex2，PR [#4200](https://github.com/ajoe734/drts-fleet-platform/pull/4200)）
+
+退修候選 `daed8d035722014778b64e1cc3145c1869e33581` 的封包已共用快照，但 `projectTrack` 核對後會重讀參照，`bindInterruptCutoff` 也會讀到不同的樣本零點或掛斷時間。本輪 `origin/dev` 為 `50912bda97541f451a49bec29c14b91244ee6ebb`。沿用 [同通回歸](./interrupt-evidence-binding.test.mjs) 的合成封包與正式量測器，先提交紅測 `6d2aad5a39a2be02a49de54c61a5fe4c030798c5`，再以 `64311f13ee6cb3e65ab25ed4fd52f20fae4cbc04` 修正參照及時窗，`ff599da8a0afce544be6ab336f541d95f0c4b2dc` 保留繼承的截止宣告並補驗 schema。
+
+| 情境                       | 舊版重現與修正結果                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F3 參照替換（驗收 1 至 3） | 兩份錄音均為 40 ms 截止、`silencePpm=200000`。靜音在索引 3 時量測 pass，在索引 1 時因可聽殘留 fail。舊版從第 4 次讀 WAV、第 3 次讀 trace 起換成失敗錄音，或在 selector 的 `profile` getter 內原地覆寫兩個參照，均輸出失敗錄音 `b44f9f6d…`。新版 `snapshotRecord` 複製實際欄位，宣告及推導都只輸出原錄音 `9115eb52…` 與對應 trace。失敗錄音仍拋 `interrupt_cutoff_fail`，保留 40 ms 診斷。 |
+| 時窗變動（驗收 1、2）      | caller 起點 880 ms、掛斷 900 ms，只剩 20 ms。舊版在 trace 驗證後重讀起點為 860，或在計算時讀到掛斷 920，均接受 40 ms。新版 `buildTrackEvidence` 讓兩軌、通話時窗與截止判決共用同一次觀測。兩例和固定值對照均拋 `interrupt_window_exceeds_sip_window`，起點 860 的固定值仍通過。                                                                                                           |
+| 相容性（驗收 1 至 4）      | 有無插話均核對兩軌及巢狀參照、通話識別、SIP、ARI、RTP 和媒體欄位無重讀。[分軌測試](./track-evidence.test.mjs) 保留未知欄位與非普通物件拒絕。中間版拒絕繼承截止值的收集物件，修正後接受相符的 20，拒絕不符的 0。本輪 dev 的 900 ms 無 selector 案例接受 0、9999，新版均拒絕。F1、F2、原 F3、F4、真靜音、合法零、跨通話、重排及缺尾回歸均通過。                                             |
+
+沿用 DEV-16 上方限時命令，第一條的 `base` 換成退修候選 SHA。Node.js v22.23.2 兩檔舊版 101 通過、10 失敗、0 略過（退出 1），修正後 111/111。RTP Node 全套 344/344（含兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過、0 取消。新版測試、ESLint 9.39.4、Prettier 3.8.2 及 Python 3.12.3 測試收集（129 檔）均退出 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-16/f3-round2/` 留存 `review.txt`、`probe-*.log`、`dev-baseline.log`、`red.log`、`compat-before.log`、`narrow-final.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 和 `results.log`。
+
+驗收 5 以本卡 handoff 的完整 SHA 為準，待 Codex2 同版獨審、完整 CI 和 dev 合併。合併後由 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前接入。真實雙向媒體、播放歸屬及外部驗收仍由原卡執行。
