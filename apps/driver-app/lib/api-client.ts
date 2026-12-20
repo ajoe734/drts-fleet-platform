@@ -1,4 +1,8 @@
 import { setDriverLocaleOwner } from "./driver-locale";
+import {
+  clearDriverJobsSnapshot,
+  setDriverJobsCacheSession,
+} from "./driver-jobs-cache";
 /**
  * Driver App API client factory and token lifecycle authority.
  *
@@ -17,15 +21,21 @@ import {
 import type {
   DriverCompleteTaskCommand,
   DriverDeviceProvisioningSession,
+  DriverForwardedOrderAcceptCommand,
+  DriverForwardedOrderRejectCommand,
   DriverTaskRecord,
   ForwardedDriverActionResponse,
+  UnifiedDriverTaskListResponse,
 } from "@drts/contracts";
 
 import {
+  clearStoredDriverSosActiveCase,
+  clearStoredDriverSosActiveCaseOfOtherDriver,
   hasUndeliveredSosKeptThroughSignOut,
   markStoredDriverSosSessionLost,
   noteDriverSosSessionCleared,
   noteDriverSosSignedIn,
+  setDriverSosOutboxSession,
 } from "./driver-sos-outbox";
 
 type DriverExpoExtra = {
@@ -97,6 +107,11 @@ let hydrationPromise: Promise<void> | null = null;
 let refreshPromise: Promise<DriverDeviceProvisioningSession> | null = null;
 let provisionedSession: DriverDeviceProvisioningSession | null = null;
 let driverIdentityIssue: string | null = null;
+let driverSessionEpoch = 0;
+
+export function getDriverSessionEpoch(): number {
+  return driverSessionEpoch;
+}
 
 /**
  * `session_ended`: the session expired or was revoked (automatic sign-out);
@@ -134,14 +149,28 @@ function createLocalId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function applySession(session: DriverDeviceProvisioningSession | null) {
+function applySession(
+  session: DriverDeviceProvisioningSession | null,
+  options?: { resetEpoch?: boolean },
+) {
+  const previousDriverId =
+    provisionedSession?.driverId ?? DEV_DRIVER_ID ?? null;
+  const nextDriverId = session?.driverId ?? DEV_DRIVER_ID ?? null;
+  if (options?.resetEpoch || nextDriverId !== previousDriverId) {
+    driverSessionEpoch += 1;
+  }
   provisionedSession = session;
   client = session
     ? createDriverBearerClient(API_URL, session.accessToken)
     : DEV_DRIVER_ID
       ? createDriverClient(API_URL, DEV_DRIVER_ID)
       : null;
-  setDriverLocaleOwner(session?.driverId ?? DEV_DRIVER_ID ?? null);
+  setDriverLocaleOwner(nextDriverId);
+  setDriverJobsCacheSession(nextDriverId, options);
+  setDriverSosOutboxSession(nextDriverId, {
+    sessionEpoch: driverSessionEpoch,
+    resetEpoch: options?.resetEpoch,
+  });
 }
 
 function setDriverIdentityIssue(message: string | null) {
@@ -556,14 +585,7 @@ async function shouldKeepUndeliveredSosCase(): Promise<boolean> {
 // After a sign-in: an SOS kept through an automatic sign-out belongs to the
 // driver who raised it. Discard it when someone else signs in on this device.
 async function discardSosCaseOfOtherDriver(driverId: string): Promise<void> {
-  try {
-    const stored = await readStoredSosCaseOwnership();
-    if (stored && stored.ownerDriverId !== driverId) {
-      await driverStorage.deleteItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY);
-    }
-  } catch {
-    // Best effort; the SOS screen only resends a case it can load.
-  }
+  await clearStoredDriverSosActiveCaseOfOtherDriver(driverId);
 }
 
 /**
@@ -581,12 +603,13 @@ async function clearProtectedCachedData(
     explicitLogout: !options.keepUndeliveredSos,
     keptUndeliveredSos: keepSosCase,
   });
+  clearDriverJobsSnapshot({ advanceEpoch: true });
   await Promise.allSettled([
     // A kept SOS is flagged on the device, so the sign-in screen still warns
     // after the app restarts (the in-memory note does not survive that).
     keepSosCase
       ? markStoredDriverSosSessionLost()
-      : driverStorage.deleteItemAsync(DRIVER_SOS_ACTIVE_CASE_KEY),
+      : clearStoredDriverSosActiveCase(),
     driverStorage.deleteItemAsync("drts.safetyOperator.queue"),
     driverStorage.deleteItemAsync("drts.driver.trackingSessionMarker"),
   ]);
@@ -672,8 +695,8 @@ async function clearStoredSession(
   options: { keepUndeliveredSos?: boolean } = {},
 ) {
   provisionedSession = null;
+  applySession(null, { resetEpoch: true });
   await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
-  applySession(null);
   await clearProtectedCachedData(options);
 }
 
@@ -715,10 +738,13 @@ async function clearPendingDriverTaskCompletion(): Promise<void> {
   await driverStorage.deleteItemAsync(DRIVER_PENDING_TASK_COMPLETION_KEY);
 }
 
-async function persistSession(session: DriverDeviceProvisioningSession) {
+async function persistSession(
+  session: DriverDeviceProvisioningSession,
+  options?: { resetEpoch?: boolean },
+) {
   provisionedSession = session;
   await driverStorage.setItemAsync(DRIVER_SESSION_KEY, JSON.stringify(session));
-  applySession(session);
+  applySession(session, options);
 }
 
 export function hasDriverDevOverride(): boolean {
@@ -746,7 +772,7 @@ export async function initializeDriverIdentity(): Promise<void> {
       await driverStorage.getItemAsync(DRIVER_SESSION_KEY);
     if (!storedSessionJson) {
       setDriverIdentityIssue(null);
-      applySession(null);
+      applySession(null, { resetEpoch: true });
       hydrated = true;
       return;
     }
@@ -830,7 +856,7 @@ async function registerDriverDeviceWithProof(
     deviceLabel: deviceLabel?.trim() || null,
   });
   setDriverIdentityIssue(null);
-  await persistSession(session);
+  await persistSession(session, { resetEpoch: true });
   await discardSosCaseOfOtherDriver(session.driverId);
   noteDriverSosSignedIn();
   hydrated = true;
@@ -962,16 +988,48 @@ async function sendPendingDriverTaskCompletion(
   }
 }
 
-export async function replayPendingDriverTaskCompletion(): Promise<DriverTaskRecord | null> {
+export async function replayPendingDriverTaskCompletion(options?: {
+  canSend?: (pending: PendingDriverTaskCompletion) => boolean;
+}): Promise<DriverTaskRecord | null> {
   const pending = await loadPendingDriverTaskCompletion();
-  return pending ? sendPendingDriverTaskCompletion(pending) : null;
+  if (!pending) {
+    return null;
+  }
+  if (options?.canSend && !options.canSend(pending)) {
+    return null;
+  }
+  return sendPendingDriverTaskCompletion(pending);
+}
+
+export async function listUnifiedDriverTasksWithMeta(filters?: {
+  driverId?: string;
+}): Promise<UnifiedDriverTaskListResponse> {
+  const client = getDriverClient() as ApiClient & {
+    listUnifiedDriverTasksWithMeta?: (filters?: {
+      driverId?: string;
+    }) => Promise<UnifiedDriverTaskListResponse>;
+  };
+  if (typeof client.listUnifiedDriverTasksWithMeta === "function") {
+    return await client.listUnifiedDriverTasksWithMeta(filters);
+  }
+  const items = await client.listUnifiedDriverTasks(filters);
+  return { items };
 }
 
 export async function acceptForwardedDriverOffer(
   taskId: string,
+  options?: { expectedOfferEpoch?: number | null },
 ): Promise<ForwardedDriverActionResponse> {
+  const command: DriverForwardedOrderAcceptCommand = {};
+  if (
+    typeof options?.expectedOfferEpoch === "number" &&
+    Number.isSafeInteger(options.expectedOfferEpoch) &&
+    options.expectedOfferEpoch > 0
+  ) {
+    command.expectedOfferEpoch = options.expectedOfferEpoch;
+  }
   try {
-    return await getDriverClient().acceptForwardedOrder(taskId);
+    return await getDriverClient().acceptForwardedOrder(taskId, command);
   } catch (error) {
     await recoverDriverSessionFromApiError(error);
     throw error;
@@ -981,12 +1039,21 @@ export async function acceptForwardedDriverOffer(
 export async function rejectForwardedDriverOffer(
   taskId: string,
   reason?: string | null,
+  options?: { expectedOfferEpoch?: number | null },
 ): Promise<ForwardedDriverActionResponse> {
   const trimmedReason = reason?.trim() ? reason.trim() : null;
+  const command: DriverForwardedOrderRejectCommand = {
+    reason: trimmedReason,
+  };
+  if (
+    typeof options?.expectedOfferEpoch === "number" &&
+    Number.isSafeInteger(options.expectedOfferEpoch) &&
+    options.expectedOfferEpoch > 0
+  ) {
+    command.expectedOfferEpoch = options.expectedOfferEpoch;
+  }
   try {
-    return await getDriverClient().rejectForwardedOrder(taskId, {
-      reason: trimmedReason,
-    });
+    return await getDriverClient().rejectForwardedOrder(taskId, command);
   } catch (error) {
     await recoverDriverSessionFromApiError(error);
     throw error;
@@ -1013,6 +1080,9 @@ export async function submitDriverTaskCompletion(
 
 function createDriverClientProxy(): ApiClient {
   return new Proxy({} as ApiClient, {
+    has(_target, prop) {
+      return Boolean(client && prop in client);
+    },
     get(_target, prop) {
       if (!client) {
         throw new Error(

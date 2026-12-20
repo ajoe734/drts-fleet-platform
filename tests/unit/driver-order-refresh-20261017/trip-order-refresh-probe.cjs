@@ -396,6 +396,14 @@ globalThis.fetch = async (url, options) => {
               driverActionState: "action_required",
               allowedActions:
                 scenario === "not-allowed" ? ["accept"] : ["accept", "reject"],
+              ...(scenario === "auto-forwarded-result"
+                ? {
+                    availableActions: [
+                      { action: "accept", enabled: true, riskLevel: "low" },
+                      { action: "reject", enabled: true, riskLevel: "medium" },
+                    ],
+                  }
+                : {}),
               routeLocked: false,
               fareAuthority: "drts",
               settlementAuthority: "drts",
@@ -442,6 +450,15 @@ async function press(r, label) {
     b.props.onPress();
   });
 }
+// Owned completion now opens a confirm modal before submitting.
+async function pressComplete(r) {
+  await press(r, "完成行程");
+  const confirm = button(r, "確認完成");
+  assert.equal(confirm.props.disabled, false);
+  await act(async () => {
+    confirm.props.onPress();
+  });
+}
 async function tick() {
   await Promise.resolve();
   await Promise.resolve();
@@ -473,12 +490,12 @@ async function tick() {
     if (automatic) {
       const poll = () => {
         const rows = [...intervals.values()].filter(
-          (value) => value.milliseconds === 15_000,
+          (value) => value.milliseconds === 3_000,
         );
         assert.equal(
           rows.length,
           1,
-          "mounted provisioned trip must register exactly one normal15s refresh",
+          "mounted provisioned trip must register exactly one normal3s refresh",
         );
         return rows[0];
       };
@@ -582,7 +599,7 @@ async function tick() {
         pauseNextTask = true;
         await trigger();
         assert.equal(pendingTaskResponses.length, 1);
-        await press(r, "完成行程");
+        await pressComplete(r);
         assert.equal(
           typeof releaseComplete,
           "function",
@@ -757,7 +774,7 @@ async function tick() {
           });
           assert.equal(
             [...intervals.values()].filter(
-              (timer) => timer.milliseconds === 15_000,
+              (timer) => timer.milliseconds === 3_000,
             ).length,
             0,
             `identity loss stops polling; provisioned=${api.isDriverIdentityProvisioned()}; map=${r.root.findAllByType(MapComponent).length}; clears=${observedCacheClears}; timers=${JSON.stringify([...intervals.values()].map((t) => ({ ms: t.milliseconds, body: t.callback.toString() })))}`,
