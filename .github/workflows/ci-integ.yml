@@ -100,7 +100,7 @@ permissions:
 
 concurrency:
   group: ci-integ-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}
 
 env:
   CI: true
