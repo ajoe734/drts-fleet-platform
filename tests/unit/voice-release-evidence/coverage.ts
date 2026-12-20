@@ -155,7 +155,7 @@ function known(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value === value.trim() &&
-    !/^(?:|unknown|pending|unset|null|n\/a|not_applicable)$/i.test(value)
+    !/^(?:|unknown|pending|unset|null|undefined|missing|none|absent|n\/a|not[ _-]?(?:set|available|provided|applicable))$/i.test(value)
   );
 }
 
@@ -191,7 +191,7 @@ function matchesFreeze(
       frozen.data_version,
       frozen.prompt_version,
       frozen.provider_profile_version,
-    ].every(known)
+    ].every((value) => known(value) && !unmeasured.test(value))
   );
 }
 
@@ -570,7 +570,7 @@ function recordGaps(
 }
 
 const unmeasured =
-  /^(?:not[ _-]?(?:run|executed|checked|verified|required|applicable)|skip(?:ped)?|preflight|simulated|dry[ _-]?run|mock(?:ed)?|missing|none|absent|in_memory_only)$/i;
+  /^(?:not[ _-]?(?:run|executed|checked|verified|required)|skip(?:ped)?|preflight|simulated|dry[ _-]?run|mock(?:ed)?|in_memory_only)$/i;
 
 // A simple key=value verdict may contain nested business outcomes
 // (e.g. one loser in a CAS race). Only inspect the top-level result.
