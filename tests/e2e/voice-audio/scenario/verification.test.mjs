@@ -7142,49 +7142,57 @@ test("Codex 3cb38e5: C04 recorded voice, API and reducer-only execution evidence
       true,
       "reducer outcome provides recorded events",
     );
-    for (const mutate of [
-      (e) => {
-        e[14].playbackEndedMs = 45;
-      },
-      (e) => {
-        Object.assign(e[14], {
-          playbackStartedMs: 56,
-          playbackEndedMs: 60,
-          utteranceStartedMs: 68,
-          utteranceEndedMs: 74,
-        });
-        e[15].atMs = 61;
-        [e[14], e[15]] = [e[15], e[14]];
-      },
-      (e) => {
-        e[6].requestIdHash = e[16].requestIdHash = "req1";
-      },
-      (e) => {
-        Object.assign(e[6], {
-          apiOutcome: "needs_input",
-          authorization: "allowed",
-          status: 200,
-          origin: "provider_wire",
-          source: "formal_api",
-        });
-        Object.assign(e[8], {
-          apiOutcome: "ok",
-          authorization: "allowed",
-          status: 200,
-          origin: "provider_wire",
-          source: "formal_api",
-        });
-      },
+    for (const [mutate, expected] of [
+      [
+        (e) => {
+          e[14].playbackEndedMs = 45;
+        },
+        false,
+      ],
+      [
+        (e) => {
+          Object.assign(e[14], {
+            playbackStartedMs: 56,
+            playbackEndedMs: 60,
+            utteranceStartedMs: 68,
+            utteranceEndedMs: 74,
+          });
+          e[15].atMs = 61;
+          [e[14], e[15]] = [e[15], e[14]];
+        },
+        false,
+      ],
+      [
+        (e) => {
+          e[6].requestIdHash = e[16].requestIdHash = "req1";
+        },
+        false,
+      ],
+      [
+        (e) => {
+          Object.assign(e[6], {
+            apiOutcome: "needs_input",
+            authorization: "allowed",
+            status: 200,
+            origin: "provider_wire",
+            source: "formal_api",
+          });
+          Object.assign(e[8], {
+            apiOutcome: "ok",
+            authorization: "allowed",
+            status: 200,
+            origin: "provider_wire",
+            source: "formal_api",
+          });
+        },
+        true,
+      ],
     ]) {
       const p = c04Pair();
       p[mode].caseId = "VA-B01";
       mutate(p[mode].events);
       assert.equal(runTimeline(p[mode].events).rejections.length, 0);
-      assert.equal(
-        check(p, mode),
-        mutate.toString().includes("needs_input"),
-        "B01 recorded variant",
-      );
+      assert.equal(check(p, mode), expected, "B01 recorded variant");
     }
   }
   for (const source of ["harness_injected", "oracle_injected"]) {
