@@ -5121,6 +5121,7 @@ function collectOpsLayers(
   layers: OpsResponseLayer[],
   source: Record<string, unknown>,
   root: unknown = source,
+  attachmentReadback?: unknown,
 ): void {
   const visited = new Set<object>();
   const pending: Array<{
@@ -5174,7 +5175,7 @@ function collectOpsLayers(
       // The canonical readback is validated directly and belongs to the
       // capture, independently of any query envelope beside it.
       if (
-        (key === "ops_action" && obj === source.server_readback) ||
+        (key === "ops_action" && obj === attachmentReadback) ||
         (key === "ops_detail" && obj === source) ||
         key === "meta" ||
         key === "actionReceipt" ||
@@ -15903,7 +15904,7 @@ function failBundleEvaluation(
   };
 }
 
-function inspectSyntheticAndOriginFlags(
+function inspectEvidenceProvenance(
   node: unknown,
   rootPath: string,
   requireLiveOriginAtRoot: boolean,
@@ -15913,6 +15914,7 @@ function inspectSyntheticAndOriginFlags(
     fieldPath: string,
     message: string,
   ) => void,
+  attachmentReadback?: unknown,
 ): void {
   const visit = (cur: unknown, curPath: string, isRoot: boolean): void => {
     if (typeof cur === "string") {
@@ -15939,6 +15941,19 @@ function inspectSyntheticAndOriginFlags(
     }
     if (!isRecord(cur)) {
       return;
+    }
+    // Only the hashed artifact's server_readback is checked against the
+    // screen and instruction. A scenario or history cannot supply another.
+    if (
+      cur !== attachmentReadback &&
+      ("ops_action" in cur || "opsAction" in cur)
+    ) {
+      pushError(
+        "UNEXPECTED_OPS_READBACK",
+        "background_offline_sos_evidence",
+        curPath,
+        "An operations readback must be inside the referenced attachment's server_readback.",
+      );
     }
     for (const synKey of ["isSynthetic", "is_synthetic"] as const) {
       if (synKey in cur && cur[synKey] !== undefined) {
@@ -17049,7 +17064,7 @@ export function evaluateLiveDriverEvidence(
       `Evidence taskId must equal ${ORIGINAL_TASK_ID}.`,
     );
   }
-  inspectSyntheticAndOriginFlags(input, "$", true, pushError);
+  inspectEvidenceProvenance(input, "$", true, pushError);
   const rootFlagIssue =
     inspectNegativeOrNonPhysicalObjectFlags(input) ??
     inspectNegativeScenarioDetailFlags(input);
@@ -17062,7 +17077,7 @@ export function evaluateLiveDriverEvidence(
     );
   }
   if (options.buildReceiptOverride !== undefined) {
-    inspectSyntheticAndOriginFlags(
+    inspectEvidenceProvenance(
       options.buildReceiptOverride,
       "$.buildReceiptOverride",
       false,
@@ -22713,11 +22728,12 @@ export function evaluateLiveDriverEvidence(
               }
             }
 
-            inspectSyntheticAndOriginFlags(
+            inspectEvidenceProvenance(
               parsedArtifact,
               ref.fieldPath,
               true,
               pushError,
+              parsedArtifact.server_readback,
             );
 
             const mismatches: string[] = [];
@@ -23181,7 +23197,12 @@ export function evaluateLiveDriverEvidence(
             ) {
               mismatches.push("ops_detail");
             }
-            collectOpsLayers(opsLayers, parsedArtifact);
+            collectOpsLayers(
+              opsLayers,
+              parsedArtifact,
+              parsedArtifact,
+              parsedArtifact.server_readback,
+            );
             if (parsedArtifact.server_readback === undefined) {
               unverifiedItems.push({
                 code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
