@@ -11,6 +11,7 @@ import {
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { projectHarnessOutcome } from "../voice-audio-report/outcome-consistency";
+import { projectStages } from "../voice-audio-report/stage-consistency";
 import { reconcileReleaseCoverage, type CoverageInput } from "./coverage";
 
 type ObjectRow = Record<string, unknown>;
@@ -258,6 +259,7 @@ function report(input?: CoverageInput) {
           attempts: scope.attempts.map((attempt) => ({
             runIdHash: identifier(attempt.runIdHash, digest),
             ...projectHarnessOutcome(attempt.harnessOutcome),
+            ...projectStages(attempt),
             attemptedAt: attempt.attemptedAt,
             formalStatus: attempt.formalStatus,
             gaps: attempt.gaps,

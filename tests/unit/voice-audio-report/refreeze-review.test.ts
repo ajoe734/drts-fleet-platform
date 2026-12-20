@@ -756,6 +756,8 @@ it.each([
     attemptedAt: source.attemptedAt,
     formalStatus: "failed",
     harnessOutcome: outcome,
+    firstFailedStage: stage,
+    lastSuccessfulStage: null,
     gaps: ["pending_remediation_verification"],
   });
   const sameRow = same.review.scopeConsistency.cases.find(
@@ -770,7 +772,6 @@ it.each([
   });
   for (const marker of [
     profile,
-    stage,
     "SIP_SIGNALING",
     source.correlation.callIdHash,
     source.firstFailedTraceSha256,
@@ -780,7 +781,9 @@ it.each([
   ])
     expect(published.stdout).not.toContain(marker);
   for (const marker of [
-    stage,
+    "firstFailedTraceSha256",
+    "lastSuccessfulTraceSha256",
+    "correlation",
     source.runIdHash,
     source.attemptedAt,
     source.correlation.callIdHash,

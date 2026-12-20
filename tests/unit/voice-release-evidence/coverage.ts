@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
+import type { StageFields } from "../voice-audio-report/stage-consistency";
 import { reconcileJourneyEvidence } from "../voice-journeyqa-evidence/reconcile";
 import {
   reconcileLangGeoEvidence,
@@ -342,13 +343,13 @@ type AudioScope = {
   latestFormalStatus: EvidenceStatus;
   fullyAccepted: boolean;
   gaps: string[];
-  attempts: {
+  attempts: (StageFields & {
     runIdHash: string;
     attemptedAt: string;
     formalStatus: EvidenceStatus;
     harnessOutcome?: unknown;
     gaps: string[];
-  }[];
+  })[];
 };
 
 const load = createRequire(import.meta.url);
