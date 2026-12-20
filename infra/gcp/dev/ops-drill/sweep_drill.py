@@ -60,6 +60,10 @@ def sweep(target, evidence_file, output):
         prior = obj(Path(evidence_file).read_text()) if Path(evidence_file).exists() else {}
         for key in ("target", "candidate_sha", "run_url", "run_attempt"):
             require(not prior or prior.get(key) == evidence[key], "sweep_evidence_mismatch")
+        # Defer the base check until after the inventory and Admin Activity
+        # scan. A mismatched restore receipt cannot certify this sweep, but
+        # must not suppress the safety audit on an uncertain cleanup.
+        base_matches = not prior or prior.get("base_sha") == evidence["base_sha"]
         # Include the whole restore/cleanup duration, plus a short clock/dispatch
         # margin. If restore never began, inspect the preflight margin instead.
         started = timestamp(prior.get("started_at") if prior else evidence["started_at"])
@@ -114,6 +118,7 @@ def sweep(target, evidence_file, output):
         require(not prior.get("clone_operation_id") or any(r["destination"] == target for r in safe), "own_clone_audit_not_observed")
         require(not evidence["remaining_drill_instances"], "drill_instances_remain")
         require(not evidence["unexpected_destinations"], "non_drill_create_by_drill_sa")
+        require(base_matches, "sweep_base_mismatch")
         evidence["status"] = "sweep_passed"
     except (DrillError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         evidence["failure_code"] = str(error) if isinstance(error, DrillError) else "invalid_sweep_response"

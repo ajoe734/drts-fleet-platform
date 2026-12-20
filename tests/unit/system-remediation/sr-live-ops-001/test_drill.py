@@ -781,6 +781,76 @@ class RestoreDrillTest(unittest.TestCase):
             self.assertNotIn("TOP-SECRET", output.read_text())
         self.assertFalse(self.deleted())
 
+    def test_sweep_cross_base_and_invalid_base_keep_audit_and_restore_cleanup(self):
+        self.output = self.root / "restore.json"
+        restore = self.execute(success=True)
+        self.assertEqual(restore["cleanup"]["status"], "deleted")
+        self.assertTrue(self.deleted())
+        original = json.loads(self.output.read_text())
+        sweep_file = self.root / "sweep.json"
+        for changed in ("0" * 40, None, "not-a-sha"):
+            with self.subTest(base_sha=changed):
+                prior = dict(original)
+                if changed is None:
+                    prior.pop("base_sha")
+                else:
+                    prior["base_sha"] = changed
+                drill.write(self.output, prior)
+                before = len([call for call in self.calls() if call[1:3] == ["logging", "read"]])
+                with self.assertRaisesRegex(drill.DrillError, "sweep_failed_operator_inspection_required"):
+                    sweep.sweep(self.target, self.output, sweep_file)
+                receipt = json.loads(sweep_file.read_text())
+                self.assertEqual(receipt["failure_code"], "sweep_base_mismatch")
+                self.assertEqual(receipt["status"], "sweep_failed")
+                self.assertEqual(receipt["base_sha"], original["base_sha"])
+                self.assertGreater(len([call for call in self.calls() if call[1:3] == ["logging", "read"]]), before)
+                self.assertEqual(receipt["remaining_drill_instances"], [])
+                self.assertTrue(any(r["destination"] == self.target for r in receipt["create_audit_records"]))
+        for change, value in (("candidate_sha", "0" * 40), ("run_url", "https://example.test/other"),
+                              ("run_attempt", "2")):
+            with self.subTest(identity=change):
+                drill.write(self.output, dict(original, **{change: value}))
+                with self.assertRaises(drill.DrillError):
+                    sweep.sweep(self.target, self.output, sweep_file)
+                self.assertEqual(json.loads(sweep_file.read_text())["failure_code"], "sweep_evidence_mismatch")
+        drill.write(self.output, original)
+        sweep.sweep(self.target, self.output, sweep_file)
+        self.assertEqual(json.loads(sweep_file.read_text())["status"], "sweep_passed")
+        self.assertEqual(json.loads(sweep_file.read_text())["base_sha"], original["base_sha"])
+
+    def test_live_artifact_validator_rejects_both_base_directions_and_identity_drift(self):
+        self.output = self.root / "restore.json"
+        drill.write(self.root / "readiness.json", {"candidate_sha": self.env["CANDIDATE_SHA"],
+                    "service_account": provision.SA, "checked_at": drill.iso(drill.utcnow()),
+                    "audit_sha256": "a" * 64})
+        restore = self.execute(success=True)
+        sweep_file = self.root / "sweep.json"
+        sweep.sweep(self.target, self.output, sweep_file)
+        receipt = json.loads(sweep_file.read_text())
+        self.assertEqual(live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1"),
+                         {"restore_readback": "passed", "capacity": "not_evaluated", "scheduled_restart": "not_evaluated"})
+        self.assertEqual(restore["cleanup"]["status"], "deleted")
+        self.assertTrue(self.deleted())
+        for file, original in ((self.output, restore), (sweep_file, receipt)):
+            for change, value, error in (("base_sha", "0" * 40, "base_mismatch"),
+                                         ("base_sha", None, "base_missing"),
+                                         ("base_sha", "invalid", "base_missing"),
+                                         ("candidate_sha", "0" * 40, "candidate_or_run_mismatch"),
+                                         ("run_url", "https://example.test/other", "candidate_or_run_mismatch"),
+                                         ("run_attempt", "2", "candidate_or_run_mismatch"),
+                                         ("target", "drts-dev-db-drill-123-2", "target_mismatch")):
+                with self.subTest(file=file.name, change=change, value=value):
+                    altered = dict(original)
+                    if value is None:
+                        altered.pop(change)
+                    else:
+                        altered[change] = value
+                    drill.write(file, altered)
+                    with self.assertRaisesRegex(drill.DrillError, error):
+                        live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")
+                    drill.write(file, original)
+        self.assertEqual(live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")["restore_readback"], "passed")
+
     def test_live_artifact_validator_recomputes_readback_and_never_claims_capacity(self):
         self.output = self.root / "restore.json"
         ready = {"candidate_sha": self.env["CANDIDATE_SHA"], "service_account": provision.SA,
