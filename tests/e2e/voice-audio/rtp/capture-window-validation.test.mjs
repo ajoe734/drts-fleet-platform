@@ -55,7 +55,8 @@ function fixture(calleeDelay = 0, commonOffset = 0) {
     packet("callee", 1, 240, 162),
   ];
   for (const p of packets) {
-    p.arrivalMs += commonOffset + (p.direction === "callee" ? calleeDelay : 0);
+    if (p.direction === "callee") p.arrivalMs += calleeDelay;
+    p.arrivalMs += commonOffset;
   }
   return {
     runKey,
@@ -176,6 +177,19 @@ test("a fractional common capture offset is independent of the SIP clock", () =>
   unchanged(fixture(0, 10000.25));
   unchanged(fixture(778, 10000.25));
   outsideCall(fixture(778.125, 10000.25));
+});
+
+for (const offset of [100.4, 100.9, 24.07, 88.015, 3214.1]) {
+  test(`a common ${offset} ms shift preserves the 900 ms boundary`, () => {
+    unchanged(fixture(778, offset));
+    outsideCall(fixture(778.001, offset));
+  });
+}
+
+test("rejects the next representable arrival after the decimal boundary", () => {
+  const input = fixture(778, 100.4);
+  input.packets.at(-1).arrivalMs = 1040.4000000000003;
+  outsideCall(input);
 });
 
 test("accepts up to the full invite-to-end duration without rounding", () => {

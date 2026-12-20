@@ -56,9 +56,16 @@ function checkCaptureWindow(packets, { inviteMs, answeredMs, endedMs }) {
   );
   // The analyzer has verified a nonempty, arrival-ordered merged capture.
   // Include duplicates and compare durations since the two clocks may differ.
-  const spanMs = packets.at(-1).arrivalMs - packets[0].arrivalMs;
+  const lastMs = packets.at(-1).arrivalMs;
+  const spanMs = lastMs - packets[0].arrivalMs;
+  // A common decimal shift can round the two arrivals in opposite directions.
+  // Allow less than one representable step at lastMs, never a whole ms.
+  // Compare the excess directly so adding the bound cannot round it up.
+  const roundoffMs = Number.isInteger(spanMs)
+    ? 0
+    : lastMs * (Number.EPSILON / 2);
   check(
-    spanMs <= endedMs - inviteMs,
+    spanMs - (endedMs - inviteMs) <= roundoffMs,
     "packets",
     "arrival_span_exceeds_sip_window",
   );
