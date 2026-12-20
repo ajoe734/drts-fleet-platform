@@ -6421,6 +6421,31 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 it("allows a forwarded sibling of the completed task", () => {
                   expectAllowed(list([owned, forwarded]));
                 });
+                it("keeps a cancelled predecessor after reassignment of the same order", () => {
+                  expectAllowed(
+                    list([
+                      {
+                        ...owned,
+                        taskId: "TASK-PREV-01",
+                        localStatus: "cancelled",
+                        completedAt: "2026-12-13T10:12:12Z",
+                      },
+                      owned,
+                    ]),
+                  );
+                });
+                it("does not let an instruction reference hide a task rollback", () => {
+                  expectRejected(
+                    list([
+                      {
+                        ...owned,
+                        instructionId: `inst:task:${taskId}:proof_required`,
+                        localStatus: "on_trip",
+                      },
+                    ]),
+                    "INVALID_TASK_STATUS_TRANSITION",
+                  );
+                });
                 it("checks ownership on each matching item", () => {
                   expectRejected(
                     list([owned, { ...forwarded, taskId, orderId }]),
@@ -6645,6 +6670,16 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                       platformCode: "grab",
                       status: "offline",
                     }),
+                  );
+                });
+                it("does not let an instruction reference hide a busy presence", () => {
+                  expectRejected(
+                    summary({
+                      driverId,
+                      status: "busy",
+                      instructionId: `inst:platform:${driverId}:uber:go_offline_required`,
+                    }),
+                    "OPS_RESOURCE_MISMATCH",
                   );
                 });
                 it("allows a separate earlier query", () => {
