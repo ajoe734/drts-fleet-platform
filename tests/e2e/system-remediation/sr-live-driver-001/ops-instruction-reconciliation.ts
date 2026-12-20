@@ -439,6 +439,33 @@ function includesInstruction(
   );
 }
 
+function includesTaskProofInstruction(
+  summary: Json | undefined,
+  instruction: Instruction,
+): boolean {
+  if (!summary) return false;
+  return aliases(summary, "opsInstructions").some(
+    (list) =>
+      Array.isArray(list) &&
+      list.some((item: unknown) => {
+        if (!item || typeof item !== "object") return false;
+        const entry = item as Json;
+        if (
+          aliases(entry, "instructionId").includes(instruction.instructionId)
+        ) {
+          return true;
+        }
+        const taskIds = aliases(entry, "taskId");
+        return (
+          aliases(entry, "kind").includes("proof_required") &&
+          (taskIds.includes(instruction.taskId) ||
+            (!taskIds.length &&
+              aliases(entry, "orderId").includes(instruction.orderId)))
+        );
+      }),
+  );
+}
+
 function conflictsWithInstructionVersion(
   resource: Json,
   instruction: Instruction,
@@ -819,6 +846,35 @@ function checkProofResponse(
     (relatedWrite && incomplete)
   ) {
     return "OPS_RESOURCE_MISMATCH";
+  }
+
+  // A completed task never emits proof_required or executable actions.
+  const isInstructionObj =
+    "kind" in obj && aliases(obj, "instructionId").length > 0;
+  const completedResponse =
+    statuses.includes("completed") ||
+    (relatedWrite &&
+      !isInstructionObj &&
+      layer.container !== "readback" &&
+      !("data" in obj));
+  if (
+    (completedResponse || relatedWrite) &&
+    (includesTaskProofInstruction(obj, instruction) ||
+      includesTaskProofInstruction(layer.taskSummary, instruction))
+  ) {
+    return "INVALID_TASK_STATUS_TRANSITION";
+  }
+  if (
+    completedResponse &&
+    !isInstructionObj &&
+    (aliases(obj, "availableActions").some(
+      (actions) => !Array.isArray(actions) || actions.length > 0,
+    ) ||
+      aliases(obj, "allowedActions").some(
+        (allowed) => !Array.isArray(allowed) || allowed.length > 0,
+      ))
+  ) {
+    return "OPS_ACTION_NOT_ENABLED";
   }
 
   // Historical snapshots may predate the enclosing capture or be listed
