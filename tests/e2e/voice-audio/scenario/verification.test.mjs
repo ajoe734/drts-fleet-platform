@@ -9456,3 +9456,324 @@ test("Codex f573ca3: independent H08 ACK reference belongs to takeover, not late
     }
   }
 });
+
+// The H08 timeline below records only observations; neither the reducer nor
+// any verifier is mocked. The isolated UA is not credited as a human agent.
+function reviewH08(start = 11, end = 20) {
+  return [
+    ...readyEvents("A"),
+    ...toolPair("A", "h1", "request_handoff", 6, 7),
+    {
+      type: "handoff_requested",
+      callIdHash: "A",
+      atMs: 10,
+      ...baseLease,
+      deadlineMs: 200,
+      callerChannelIdHash: "caller",
+    },
+    ...toolPair("A", "h2", "get_handoff_status", start, end),
+    {
+      type: "handoff_connected",
+      callIdHash: "A",
+      atMs: 40,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+    {
+      type: "handoff_media_ack",
+      callIdHash: "A",
+      atMs: 80,
+      ...baseLease,
+      agentChannelIdHash: "agent",
+      eventRef: "evt_h08_takeover",
+    },
+    { type: "sip_bye", callIdHash: "A", atMs: 210 },
+    { type: "teardown_complete", callIdHash: "A", atMs: 220 },
+  ];
+}
+
+const reviewHandoffOpts = {
+  attemptIdHash: "attempt-1",
+  expectedOutcome: "connected",
+  strictNoRejections: true,
+};
+
+function recordedInputs(events) {
+  assert.equal(runTimeline(events).rejections.length, 0);
+  return [{ events }, { executionResult: runTimeline(events) }];
+}
+
+test("Codex 894bfb0: H08 ACK bridge and relay must match isolated caller and agent legs", async () => {
+  for (const [delta, valid] of [
+    [{}, true],
+    [{ callerBridgeIdHash: "other" }, false],
+    [{ bridgeIdHash: "bridge-1" }, false],
+    [{ relayChannelIdHash: "agent" }, false],
+    [{ relayChannelIdHash: "caller" }, false],
+    [null, true],
+  ]) {
+    const events = reviewH08();
+    const ack = events.find((e) => e.type === "handoff_media_ack");
+    Object.assign(ack, {
+      callerBridgeIdHash: "bridge-1",
+      bridgeIdHash: "agent-bridge",
+      relayChannelIdHash: "relay",
+      ...delta,
+    });
+    if (delta === null) {
+      delete ack.callerBridgeIdHash;
+      delete ack.bridgeIdHash;
+      delete ack.relayChannelIdHash;
+    }
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+      assert.equal(
+        verifyHandoffLifecycle({ ...o, ...reviewHandoffOpts }).passed,
+        valid,
+        JSON.stringify(delta),
+      );
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: reviewHandoffOpts,
+          requireCleanTeardown: true,
+        }).passed,
+        valid,
+        JSON.stringify(delta),
+      );
+    }
+  }
+  for (const [delta, expected] of [
+    [{}, true],
+    [{ callerBridgeIdHash: "other" }, false],
+    [{ relayChannelIdHash: "agent" }, false],
+  ]) {
+    const d = createOfflineDriver("VA-H08", "A", {
+      verification: { tools: false, handoff: reviewHandoffOpts },
+    });
+    d.ready();
+    d.audio(6, "utt_h08_01");
+    d.event("handoff_requested", 10, {
+      ...baseLease,
+      deadlineMs: 200,
+      callerChannelIdHash: "caller",
+    });
+    d.event("handoff_connected", 40, {
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    });
+    d.event("handoff_media_ack", 80, {
+      ...baseLease,
+      agentChannelIdHash: "agent",
+      eventRef: "evt_h08_takeover",
+      callerBridgeIdHash: "bridge-1",
+      bridgeIdHash: "agent-bridge",
+      relayChannelIdHash: "relay",
+      ...delta,
+    });
+    const result = await d.runPromise;
+    assert.equal(
+      result.verification.handoff.passed,
+      expected,
+      JSON.stringify(delta),
+    );
+    assert.equal(
+      result.verification.handoff.humanServiceCredit.countsAsHumanService,
+      false,
+    );
+  }
+});
+
+test("Codex 894bfb0: a read-only handoff wait query cannot commit an order", () => {
+  for (const committed of [false, true]) {
+    const events = reviewH08();
+    if (committed) {
+      Object.assign(
+        events.find(
+          (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "h2",
+        ),
+        { outcome: "committed", operationIdHash: "new-order" },
+      );
+      events.splice(
+        events.findIndex(
+          (e) => e.type === "tool_call_completed" && e.toolCallIdHash === "h2",
+        ),
+        0,
+        {
+          type: "receipt_committed",
+          callIdHash: "A",
+          atMs: 19,
+          operationIdHash: "new-order",
+          receiptIdHash: "rcpt",
+          entityKind: "order",
+          durableCommitCount: 1,
+        },
+      );
+    }
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+      assert.equal(compareExpectedTools(o).passed, !committed);
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: reviewHandoffOpts,
+          requireCleanTeardown: true,
+        }).passed,
+        !committed,
+      );
+      assert.equal(
+        verifyHandoffLifecycle({ ...o, ...reviewHandoffOpts }).passed,
+        true,
+      );
+    }
+  }
+  // H04 has three independently permitted wait-time queries. None can
+  // report an order commit merely by attaching a matching receipt.
+  for (const selected of [
+    "get_operation_status",
+    "get_booking",
+    "get_handoff_status",
+  ]) {
+    const events = [
+      ...readyEvents("A"),
+      {
+        type: "handoff_requested",
+        callIdHash: "A",
+        atMs: 10,
+        ...baseLease,
+        deadlineMs: 100,
+      },
+      ...toolPair("A", "q1", "get_operation_status", 12, 14),
+      ...toolPair("A", "q2", "get_booking", 15, 17),
+      ...toolPair("A", "q3", "get_handoff_status", 18, 20),
+      { type: "handoff_withdrawn", callIdHash: "A", atMs: 21, ...baseLease },
+      { type: "sip_bye", callIdHash: "A", atMs: 22 },
+      { type: "teardown_complete", callIdHash: "A", atMs: 23 },
+    ];
+    const completion = events.find(
+      (e) =>
+        e.type === "tool_call_completed" &&
+        e.toolCallIdHash ===
+          `q${["get_operation_status", "get_booking", "get_handoff_status"].indexOf(selected) + 1}`,
+    );
+    Object.assign(completion, {
+      outcome: "committed",
+      operationIdHash: "new-order",
+    });
+    events.splice(events.indexOf(completion), 0, {
+      type: "receipt_committed",
+      callIdHash: "A",
+      atMs: completion.atMs,
+      operationIdHash: "new-order",
+      receiptIdHash: "rcpt",
+      entityKind: "order",
+      durableCommitCount: 1,
+    });
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-H04", callIdHash: "A", ...input };
+      assert.equal(compareExpectedTools(o).passed, false, selected);
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          handoff: { ...reviewHandoffOpts, expectedOutcome: "withdrawn" },
+          requireCleanTeardown: true,
+        }).passed,
+        false,
+        selected,
+      );
+    }
+  }
+});
+
+test("Codex 894bfb0: withdrawal cannot borrow another queue or owner", () => {
+  for (const field of [
+    null,
+    "ownerIdHash",
+    "queueIdHash",
+    "leaseIdHash",
+    "omitted",
+  ]) {
+    const withdrawal = {
+      type: "handoff_withdrawn",
+      callIdHash: "A",
+      atMs: 15,
+      ...baseLease,
+    };
+    if (field === "omitted") {
+      delete withdrawal.ownerIdHash;
+      delete withdrawal.queueIdHash;
+    } else if (field) withdrawal[field] = "other";
+    const expected = !field || field === "omitted";
+    for (const events of [
+      [
+        ...reviewH08().slice(0, 8),
+        withdrawal,
+        { type: "sip_bye", callIdHash: "A", atMs: 20 },
+        { type: "teardown_complete", callIdHash: "A", atMs: 21 },
+      ],
+    ]) {
+      // Keep the request and both tools, but drop the later agent connection.
+      for (const input of recordedInputs(events)) {
+        const o = { caseId: "VA-H08", callIdHash: "A", ...input };
+        const opts = { ...reviewHandoffOpts, expectedOutcome: "withdrawn" };
+        assert.equal(
+          verifyHandoffLifecycle({ ...o, ...opts }).passed,
+          expected,
+          String(field),
+        );
+        assert.equal(
+          verifyScenarioRun({
+            ...o,
+            tools: false,
+            handoff: opts,
+            requireCleanTeardown: true,
+          }).passed,
+          expected,
+          String(field),
+        );
+      }
+    }
+    const p = c04Pair();
+    const c = p.confirm;
+    const callIdHash = c.callIdHash;
+    c.events.splice(
+      9,
+      0,
+      {
+        type: "handoff_requested",
+        atMs: 31,
+        callIdHash,
+        ...baseLease,
+        deadlineMs: 100,
+      },
+      { ...withdrawal, callIdHash, atMs: 32 },
+    );
+    for (const input of recordedInputs(c.events)) {
+      const o = { caseId: "VA-B01", callIdHash, ...input };
+      assert.equal(
+        verifyC04StopPoints({
+          confirmCall: { ...c, events: undefined, ...input },
+          rejectCall: p.reject,
+        }).passed,
+        expected,
+        String(field),
+      );
+      assert.equal(
+        verifyProposalLifecycle({ ...o, expectedFinalDecision: "confirm" })
+          .passed,
+        expected,
+        String(field),
+      );
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          confirmation: { ...c, mode: "confirm" },
+          handoff: { ...reviewHandoffOpts, expectedOutcome: "withdrawn" },
+          requireCleanTeardown: true,
+        }).passed,
+        expected,
+        String(field),
+      );
+    }
+  }
+});

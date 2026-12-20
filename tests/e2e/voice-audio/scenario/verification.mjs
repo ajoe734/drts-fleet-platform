@@ -905,6 +905,27 @@ function distinctDecisionRequests(decisions) {
   return new Set(ids).size === ids.length;
 }
 
+// Optional handoff identity fields may be absent, but an explicitly different
+// lease, queue or owner cannot withdraw a different actor's attempt.
+function handoffBindingMatches(request, event) {
+  return ["leaseIdHash", "queueIdHash", "ownerIdHash"].every(
+    (key) =>
+      request?.[key] === undefined ||
+      event[key] === undefined ||
+      request[key] === event[key],
+  );
+}
+
+const HANDOFF_READ_ONLY_TOOLS = new Set([
+  "resolve_location",
+  "search_service_knowledge",
+  "list_bookings",
+  "get_booking",
+  "get_operation_status",
+  "get_customer_case",
+  "get_handoff_status",
+]);
+
 // Replay accepted occurrences, not the reducer's final attempt state. Only
 // an unanswered wait expires at its deadline: a bridge ACK transfers control
 // until explicit withdrawal/termination, even past the old wait deadline.
@@ -929,7 +950,7 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
     if (event.type === "handoff_requested") {
       waits.set(event.attemptIdHash, {
         deadlineMs: event.deadlineMs,
-        leaseIdHash: event.leaseIdHash,
+        request: event,
         connected: false,
       });
     } else if (event.type === "handoff_media_ack") {
@@ -937,14 +958,21 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
       if (wait) wait.connected = true;
     } else if (event.type === "handoff_withdrawn") {
       const wait = waits.get(event.attemptIdHash);
-      if (
-        wait &&
-        (event.leaseIdHash === undefined ||
-          event.leaseIdHash === wait.leaseIdHash)
-      )
+      if (wait && handoffBindingMatches(wait.request, event))
         waits.delete(event.attemptIdHash);
     } else if (event.type === "sip_bye") {
       waits.clear();
+    } else if (
+      event.type === "tool_call_started" &&
+      HANDOFF_READ_ONLY_TOOLS.has(event.name) &&
+      completed.get(event.toolCallIdHash)?.outcome === "committed" &&
+      [...waits.values()].some(
+        (wait) => wait.connected || event.atMs < wait.request.deadlineMs,
+      )
+    ) {
+      // A query allowed during handoff_wait cannot itself commit a new order.
+      // A receipt for work started before the wait is not a new tool call.
+      return true;
     } else if (
       event.type === "tool_call_started" &&
       [...waits.values()].some((wait) => wait.connected) &&
@@ -2938,14 +2966,32 @@ export function verifyHandoffLifecycle({
       event.atMs < attempt?.deadlineMs &&
       event.atMs >= attempt.requestedAtMs,
   );
-  const wrongWithdrawalLease = timeline.acceptedEvents?.some(
+  const wrongWithdrawalBinding = timeline.acceptedEvents?.some(
     (event) =>
       event.type === "handoff_withdrawn" &&
       event.callIdHash === callIdHash &&
       event.attemptIdHash === resolvedAttemptId &&
-      event.leaseIdHash !== undefined &&
-      event.leaseIdHash !== request?.leaseIdHash,
+      !handoffBindingMatches(request, event),
   );
+  const callerBridge = (timeline.acceptedEvents ?? []).findLast(
+    (event) =>
+      event.type === "bridge_join" &&
+      event.callIdHash === callIdHash &&
+      (!ack || event.atMs <= ack.atMs),
+  )?.bridgeIdHash;
+  const wrongAckBridge =
+    ack &&
+    ((ack.callerBridgeIdHash !== undefined &&
+      callerBridge !== undefined &&
+      ack.callerBridgeIdHash !== callerBridge) ||
+      (ack.bridgeIdHash !== undefined &&
+        (ack.bridgeIdHash === callerBridge ||
+          ack.bridgeIdHash === ack.callerBridgeIdHash)));
+  const wrongAckRelay =
+    ack?.relayChannelIdHash !== undefined &&
+    (ack.relayChannelIdHash === attempt?.agentChannelIdHash ||
+      recordedCallerChannels.includes(ack.relayChannelIdHash) ||
+      ack.relayChannelIdHash === callerChannelIdHash);
   const validChannel = (value) =>
     typeof value === "string" && value.trim().length > 0;
 
@@ -2993,8 +3039,14 @@ export function verifyHandoffLifecycle({
     if (wrongRecordedIdentity) {
       reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
     }
-    if (wrongWithdrawalLease) {
+    if (wrongWithdrawalBinding) {
       reasons.push(VERIFICATION_REASONS.HANDOFF_NOT_WITHDRAWN);
+    }
+    if (wrongAckBridge) {
+      reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+    }
+    if (wrongAckRelay) {
+      reasons.push(VERIFICATION_REASONS.NON_ISOLATED_AGENT_CHANNEL);
     }
     if (
       byeBeforeDeadline &&
