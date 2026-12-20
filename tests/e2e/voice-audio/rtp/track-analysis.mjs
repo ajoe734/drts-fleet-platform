@@ -396,15 +396,23 @@ export function isMulawClipByte(byte) {
  * `direction` label (default roles: "caller" and "callee"), `ssrc`,
  * `payloadType`, `sequenceNumber`, `timestamp`, `arrivalMs` and `payload`
  * (a 160-byte Uint8Array or Buffer, even on duplicates).
+ * Custom roles must be two distinct, nonblank strings matched verbatim.
  * Each tracks[role].analysis includes its own packetLossRate.
  * No socket, UA or codec state is created here --
  * this operates purely on the packet array already captured elsewhere.
  */
 export function analyzeBidirectionalCall(packets, options = {}) {
   const profile = mergeProfile(options);
-  const roles = options.roles ?? ["caller", "callee"];
+  const configured = options.roles ?? ["caller", "callee"];
   requireValue(
-    Array.isArray(roles) && roles.length === 2 && roles[0] !== roles[1],
+    Array.isArray(configured) && configured.length === 2,
+    "invalid_roles_configuration",
+  );
+  // Use the same two labels for validation, Map lookup and output keys.
+  const roles = [configured[0], configured[1]];
+  requireValue(
+    roles.every((role) => typeof role === "string" && role.trim().length > 0) &&
+      new Set(roles).size === 2,
     "invalid_roles_configuration",
   );
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_capture");
@@ -440,7 +448,7 @@ export function analyzeBidirectionalCall(packets, options = {}) {
     "cross_direction_ssrc_reuse",
   );
 
-  const tracks = {};
+  const tracks = new Map();
   for (const role of roles) {
     const rolePackets = byRole.get(role);
     const analysis = analyzeTrackPackets(rolePackets, { profile });
@@ -451,7 +459,7 @@ export function analyzeBidirectionalCall(packets, options = {}) {
       description.silentFrameCount < description.totalFrameCount,
       `empty_echo:${role}`,
     );
-    tracks[role] = {
+    tracks.set(role, {
       analysis,
       reconstruction: {
         minSequence: reconstruction.minSequence,
@@ -462,8 +470,9 @@ export function analyzeBidirectionalCall(packets, options = {}) {
       },
       wavBytes,
       description,
-    };
+    });
   }
 
-  return { profile, roles, tracks };
+  // Define own enumerable properties even for labels such as "__proto__".
+  return { profile, roles, tracks: Object.fromEntries(tracks) };
 }
