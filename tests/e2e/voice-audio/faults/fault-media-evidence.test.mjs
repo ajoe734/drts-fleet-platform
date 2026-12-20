@@ -2856,6 +2856,145 @@ test("PR #4133 round-3 #2: single pre-trigger offset cannot rehabilitate pulse-t
   );
 });
 
+test("PR #4133 round-4: pinned RTP time excludes old loss, jitter, reorder and recovery audio despite neighbor offsets", () => {
+  const d = buildTrack("callee");
+  const pinnedAt20 = (kind) => {
+    const [t] = scheduleFaults(
+      buildPlan(kind, "caller", { startedAtMs: 20 }),
+      [
+        {
+          ...SCOPE,
+          eventId: `at20-${kind}`,
+          type: "rtp_frame",
+          direction: "caller",
+          source: RTP_SOURCE_BY_DIRECTION.caller,
+          channelIdHash: CHANNEL_ID_HASH,
+          atMs: 20,
+          sequenceNumber: 1001,
+        },
+      ],
+      NOW_MS,
+    );
+    assert.equal(t.status, "triggered");
+    return t;
+  };
+  const assess = (t, packets, dispatchedAtMs, faultAtMs) => {
+    const o = buildObserved(t, {
+      mediaCapture: buildCapture(packets, d),
+      faultOverrides: { atMs: faultAtMs },
+      recoveryOverrides: { atMs: 180 },
+    });
+    return assessRtpFaultMedia({
+      trigger: t,
+      fault: o.fault,
+      recovery: o.recovery,
+      capture: o.mediaCapture,
+      nowMs: NOW_MS,
+      dispatchedAtMs,
+    });
+  };
+  const loss = pinnedAt20("rtp_loss");
+  for (const delta of [0, 4, 5, 6]) {
+    const shifted = buildTrack("caller").map((p, i) => ({
+      ...p,
+      arrivalMs: p.arrivalMs + ([3, 5].includes(i) ? delta : 0),
+    }));
+    assert.equal(
+      assess(loss, applyLoss(shifted, 4, 1), 85, 100).ok,
+      false,
+      `loss:${delta}`,
+    );
+    assert.equal(
+      assess(loss, applyLoss(shifted, 5, 1), 85, 100).ok,
+      true,
+      `loss-valid:${delta}`,
+    );
+  }
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    const t = pinnedAt20(kind);
+    for (const delta of [0, 1, 2]) {
+      const old = buildTrack("caller").map((p, i) => ({
+        ...p,
+        arrivalMs:
+          i === 5
+            ? kind === "rtp_jitter"
+              ? 110
+              : 130
+            : p.arrivalMs + ([0, 2, 3, 4].includes(i) ? delta : 0),
+      }));
+      assert.equal(assess(t, old, 101, 120).ok, false, `${kind}:${delta}`);
+    }
+  }
+  for (const delta of [0, 1, 2, 3]) {
+    const c = buildTrack("caller")
+      .map((p, i) => ({
+        ...p,
+        arrivalMs:
+          i === 5 ? 115 : p.arrivalMs + ([0, 2].includes(i) ? delta : 0),
+        payload: i >= 6 ? new Uint8Array(160).fill(0xff) : p.payload,
+      }))
+      .filter((_, i) => i !== 3);
+    const result = assess(loss, c, 45, 101);
+    assert.equal(result.ok, false, `recovery:${delta}`);
+    assert.equal(result.stage, "recovery", `recovery:${delta}`);
+    assert.equal(result.reason, "silent_recovery_audio", `recovery:${delta}`);
+  }
+});
+
+test("PR #4133 round-4: pinned RTP epoch preserves early neighbor and genuine trigger impairment", () => {
+  const d = buildTrack("callee");
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    const [t] = scheduleFaults(
+      buildPlan(kind),
+      [
+        {
+          ...SCOPE,
+          eventId: `round4-${kind}`,
+          type: "rtp_frame",
+          direction: "caller",
+          source: RTP_SOURCE_BY_DIRECTION.caller,
+          channelIdHash: CHANNEL_ID_HASH,
+          atMs: 40,
+          sequenceNumber: 1002,
+        },
+      ],
+      NOW_MS,
+    );
+    assert.equal(t.status, "triggered");
+    for (const preOffset of [-1, 0, 1]) {
+      const c = buildTrack("caller").map((p, i) => ({
+        ...p,
+        arrivalMs: i === 1 ? p.arrivalMs + preOffset : p.arrivalMs,
+      }));
+      const impaired =
+        kind === "rtp_loss"
+          ? applyLoss(c, 2, 1)
+          : kind === "rtp_jitter"
+            ? applyJitter(c, 2, [30])
+            : applyReorder(c, 2, 10);
+      const o = buildObserved(t, { mediaCapture: buildCapture(impaired, d) });
+      const direct = assessRtpFaultMedia({
+        trigger: t,
+        fault: o.fault,
+        recovery: o.recovery,
+        capture: o.mediaCapture,
+        nowMs: NOW_MS,
+      });
+      assert.equal(
+        direct.ok,
+        true,
+        `${kind}:preOffset=${preOffset}:media:${direct.reason}`,
+      );
+      const policy = assessRecovery(t, o, NOW_MS);
+      assert.equal(
+        policy.ok,
+        true,
+        `${kind}:preOffset=${preOffset}:policy:${policy.reason}`,
+      );
+    }
+  }
+});
+
 test("PR #4133 round-3 #3: own-direction recovery rejects nominally pre-floor delayed old audio frames", () => {
   const c = buildTrack("caller");
   const d = buildTrack("callee");

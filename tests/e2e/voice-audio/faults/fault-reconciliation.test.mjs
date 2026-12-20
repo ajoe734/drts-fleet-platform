@@ -1819,6 +1819,161 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
     }
   }
 
+  // #4133 round-4: the verified pin fixes RTP nominal time independently of
+  // neighboring arrival offsets for both the ack and receipt replay paths.
+  {
+    const h0 = buildRestartRtpHarness("rtp_loss", 85, 1001);
+    const d = h0.baseCallee();
+    for (const offset of [0, 4, 5, 6]) {
+      for (const [dropIndex, expectedOk] of [
+        [4, false],
+        [5, true],
+      ]) {
+        const callerPkts = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs: p.arrivalMs + ([3, 5].includes(i) ? offset : 0),
+          }))
+          .filter((_, i) => i !== dropIndex);
+        await verifyBothPaths(`round4:loss:drop${dropIndex}:offset${offset}`, {
+          kind: "rtp_loss",
+          sent: 85,
+          seq: 1001,
+          now: 150,
+          faultAtMs: 100,
+          callerPkts,
+          calleePkts: d,
+          expectedOk,
+          expectedStage: "fault",
+          expectedReason: "invalid_fault",
+        });
+      }
+    }
+  }
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    const h0 = buildRestartRtpHarness(kind, 101, 1001);
+    const d = h0.baseCallee();
+    for (const offset of [0, 1, 2]) {
+      const callerPkts = h0.baseCaller().map((p, i) => ({
+        ...p,
+        arrivalMs:
+          i === 5
+            ? kind === "rtp_jitter"
+              ? 110
+              : 130
+            : p.arrivalMs + ([0, 2, 3, 4].includes(i) ? offset : 0),
+      }));
+      await verifyBothPaths(`round4:${kind}:old-c5:offset${offset}`, {
+        kind,
+        sent: 101,
+        seq: 1001,
+        now: 150,
+        faultAtMs: 120,
+        callerPkts,
+        calleePkts: d,
+        expectedOk: false,
+        expectedStage: "fault",
+        expectedReason: "invalid_fault",
+      });
+    }
+  }
+  {
+    const h0 = buildRestartRtpHarness("rtp_loss", 45, 1001);
+    const d = h0.baseCallee();
+    for (const offset of [0, 1, 2, 3]) {
+      for (const voiced of [false, true]) {
+        const callerPkts = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs:
+              i === 5 ? 115 : p.arrivalMs + ([0, 2].includes(i) ? offset : 0),
+            payload:
+              !voiced && i >= 6 ? new Uint8Array(160).fill(0xff) : p.payload,
+          }))
+          .filter((_, i) => i !== 3);
+        await verifyBothPaths(
+          `round4:recovery:offset${offset}:voiced${voiced}`,
+          {
+            kind: "rtp_loss",
+            sent: 45,
+            seq: 1001,
+            now: 150,
+            faultAtMs: 101,
+            callerPkts,
+            calleePkts: d,
+            expectedOk: voiced,
+            expectedStage: "recovery",
+            expectedReason: "missing_recovery_proof",
+          },
+        );
+      }
+    }
+  }
+
+  // Nine valid early-neighbor pin controls (18 entrypoint results): actual
+  // trigger loss or delayed trigger frame, never a pre-dispatch old frame.
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    const h0 = buildRestartRtpHarness(kind, 20, 1001);
+    for (const neighborAt of [39, 40, 41]) {
+      const callerPkts = h0
+        .baseCaller()
+        .map((p, i) => ({
+          ...p,
+          arrivalMs:
+            i === 2
+              ? neighborAt
+              : i === 1 && kind !== "rtp_loss"
+                ? 50
+                : p.arrivalMs,
+        }))
+        .filter((_, i) => kind !== "rtp_loss" || i !== 1);
+      await verifyBothPaths(`round4:early:${kind}:${neighborAt}`, {
+        kind,
+        sent: 20,
+        seq: 1001,
+        now: 150,
+        faultAtMs: 60,
+        callerPkts,
+        calleePkts: h0.baseCallee(),
+        expectedOk: true,
+      });
+    }
+  }
+
+  // Six controls bring this round's 37 cases to 74 independent entrypoint
+  // results; clean media and an unrelated pin never prove a fault.
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    const h0 = buildRestartRtpHarness(kind, 85, 1001);
+    for (const [label, seq, callerPkts] of [
+      ["clean", 1001, h0.baseCaller()],
+      [
+        "wrong-pin",
+        500,
+        kind === "rtp_loss"
+          ? h0.baseCaller().filter((_, i) => i !== 5)
+          : h0.baseCaller().map((p, i) => ({
+              ...p,
+              arrivalMs: i === 5 ? 125 : p.arrivalMs,
+            })),
+      ],
+    ]) {
+      await verifyBothPaths(`round4:${kind}:${label}`, {
+        kind,
+        sent: 85,
+        seq,
+        now: 150,
+        faultAtMs: 85,
+        callerPkts,
+        calleePkts: h0.baseCallee(),
+        expectedOk: false,
+        expectedStage: "fault",
+        expectedReason: "invalid_fault",
+      });
+    }
+  }
+
   // #1: post-window tail shift (+0/+4/+5) cannot flip pre-dispatch c[4] 80 -> 110 ms
   for (const kind of ["rtp_jitter", "rtp_reorder"]) {
     const h0 = buildRestartRtpHarness(kind, 85, 1001);
