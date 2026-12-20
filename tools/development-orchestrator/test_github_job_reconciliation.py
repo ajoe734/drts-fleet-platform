@@ -2697,6 +2697,532 @@ class GitHubJobReconciliationTests(unittest.TestCase):
             expected_reason="authoritative_job_completed",
         )
 
+    # ── Codex2 PR #4107 review round 4 regressions (I1–I4) ────────────────
+
+    def test_i1_later_rerun_on_other_retained_workflow_blocks_old_success_and_preserves_controls(self) -> None:
+        earlier_integ_id = INTEG_RUN_ID - 1
+        base_integ = _make_run_payload(
+            run_id=INTEG_RUN_ID,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:57Z",
+            updated_at="2026-12-16T21:16:35Z",
+        )
+
+        # 1. Earlier-created ci-integ run rerun in-place at attempt 2 after target ci-integ succeeded
+        #    with failure / cancelled / in_progress, both without and with a same-name check.
+        for label, status, conclusion in [
+            ("failure", "completed", "failure"),
+            ("cancelled", "completed", "cancelled"),
+            ("in_progress", "in_progress", None),
+        ]:
+            rerun = _make_run_payload(
+                run_id=earlier_integ_id,
+                workflow_id=INTEG_WORKFLOW_ID,
+                name=INTEG_WORKFLOW_NAME,
+                created_at="2026-12-16T21:13:50Z",
+                updated_at="2026-12-16T21:21:00Z",
+                run_attempt=2,
+                status=status,
+                conclusion=conclusion,
+            )
+            rerun["run_started_at"] = "2026-12-16T21:20:00Z"
+            failed_id = earlier_integ_id if conclusion in ("failure", "cancelled") else None
+            with self.subTest(case=f"no_check_{label}"):
+                self._assert_e2e_four_rounds(
+                    extra_runs=[rerun],
+                    failed_run_id=failed_id,
+                    expected_after_status="running",
+                    expected_recovery=False,
+                    expected_verified=False,
+                    expected_check_status="IN_PROGRESS",
+                    expected_reason="run_superseded_by_later_rerun",
+                )
+            with self.subTest(case=f"with_same_name_check_{label}"):
+                same_name_check = {
+                    "__typename": "CheckRun",
+                    "name": "ci-integ",
+                    "workflowName": INTEG_WORKFLOW_NAME,
+                    "status": "COMPLETED" if status == "completed" else "IN_PROGRESS",
+                    "conclusion": conclusion.upper() if conclusion else None,
+                    "startedAt": "2026-12-16T21:20:05Z",
+                    "completedAt": "2026-12-16T21:20:55Z" if status == "completed" else None,
+                    "detailsUrl": _make_job_url(REPO, earlier_integ_id, INTEG_JOB_ID - 10),
+                }
+                self._assert_e2e_four_rounds(
+                    extra_runs=[rerun],
+                    extra_checks=[same_name_check],
+                    failed_run_id=failed_id,
+                    expected_after_status="running",
+                    expected_recovery=False,
+                    expected_verified=False,
+                    expected_check_status="IN_PROGRESS",
+                    expected_reason="run_superseded_by_later_rerun",
+                )
+
+        # 2. Unassociated PR run (pull_requests=[]) on ci-integ with earlier created_at and later rerun
+        unassoc_integ_rerun = _make_run_payload(
+            run_id=earlier_integ_id,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:21:00Z",
+            run_attempt=2,
+            status="completed",
+            conclusion="failure",
+        )
+        unassoc_integ_rerun["run_started_at"] = "2026-12-16T21:20:00Z"
+        unassoc_integ_rerun["pull_requests"] = []
+        self._assert_e2e_four_rounds(
+            extra_runs=[unassoc_integ_rerun],
+            expected_after_status="running",
+            expected_recovery=False,
+            expected_verified=False,
+            expected_check_status="IN_PROGRESS",
+            expected_reason="unassociated_pull_request_run",
+        )
+
+        # 3. Positive controls: genuinely earlier finished failures on ci-integ (attempt 1 and attempt 2)
+        old_integ_a1 = _make_run_payload(
+            run_id=earlier_integ_id,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:13:54Z",
+            run_attempt=1,
+            status="completed",
+            conclusion="failure",
+        )
+        self._assert_e2e_four_rounds(
+            extra_runs=[old_integ_a1],
+            failed_run_id=earlier_integ_id,
+            expected_after_status="success",
+            expected_recovery=True,
+            expected_verified=True,
+            expected_check_status="COMPLETED",
+            expected_reason="authoritative_job_completed",
+        )
+
+        old_integ_a2 = _make_run_payload(
+            run_id=earlier_integ_id,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:13:54Z",
+            run_attempt=2,
+            status="completed",
+            conclusion="failure",
+        )
+        old_integ_a2["run_started_at"] = "2026-12-16T21:13:52Z"
+        self._assert_e2e_four_rounds(
+            extra_runs=[old_integ_a2],
+            failed_run_id=earlier_integ_id,
+            expected_after_status="success",
+            expected_recovery=True,
+            expected_verified=True,
+            expected_check_status="COMPLETED",
+            expected_reason="authoritative_job_completed",
+        )
+
+        # 4. Positive control: old attempt-1 ci-integ run whose job started late must NOT overturn target
+        old_integ_late_job = _make_run_payload(
+            run_id=earlier_integ_id,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:17:00Z",
+            run_attempt=1,
+            status="completed",
+            conclusion="failure",
+        )
+        old_integ_late_check = {
+            "__typename": "CheckRun",
+            "name": "ci-integ",
+            "workflowName": INTEG_WORKFLOW_NAME,
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-16T21:16:50Z",
+            "completedAt": "2026-12-16T21:17:00Z",
+            "detailsUrl": _make_job_url(REPO, earlier_integ_id, INTEG_JOB_ID - 11),
+        }
+        self._assert_e2e_four_rounds(
+            extra_runs=[old_integ_late_job],
+            extra_checks=[old_integ_late_check],
+            failed_run_id=earlier_integ_id,
+            expected_after_status="success",
+            expected_recovery=True,
+            expected_verified=True,
+            expected_check_status="COMPLETED",
+            expected_reason="authoritative_job_completed",
+        )
+
+        # 5a. Positive control: earlier-created ci-integ attempt 2 finished cleanly completed/success
+        earlier_integ_a2_ok = _make_run_payload(
+            run_id=earlier_integ_id,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:21:00Z",
+            run_attempt=2,
+            status="completed",
+            conclusion="success",
+        )
+        earlier_integ_a2_ok["run_started_at"] = "2026-12-16T21:20:00Z"
+        self._assert_e2e_four_rounds(
+            extra_runs=[earlier_integ_a2_ok],
+            failed_run_id=earlier_integ_id,
+            expected_after_status="success",
+            expected_recovery=True,
+            expected_verified=True,
+            expected_check_status="COMPLETED",
+            expected_reason="authoritative_job_completed",
+        )
+
+        # 5b. Positive control: surviving ci-integ run itself is a normal successful attempt-2 rerun
+        #     starting after earlier attempt-2 failure
+        earlier_integ_a2_fail = _make_run_payload(
+            run_id=earlier_integ_id,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:21:00Z",
+            run_attempt=2,
+            status="completed",
+            conclusion="failure",
+        )
+        earlier_integ_a2_fail["run_started_at"] = "2026-12-16T21:20:00Z"
+        integ_a2_ok = dict(
+            base_integ,
+            run_attempt=2,
+            run_started_at="2026-12-16T21:25:00Z",
+            updated_at="2026-12-16T21:26:00Z",
+            jobs_url=f"{base_integ['url']}/attempts/2/jobs",
+            previous_attempt_url=f"{base_integ['url']}/attempts/1",
+        )
+
+        def update_integ_a2_check(pr_view: dict[str, Any]) -> None:
+            pr_view["statusCheckRollup"][2]["startedAt"] = "2026-12-16T21:25:03Z"
+            pr_view["statusCheckRollup"][2]["completedAt"] = "2026-12-16T21:25:15Z"
+
+        self._assert_e2e_four_rounds(
+            integ_run=integ_a2_ok,
+            extra_runs=[earlier_integ_a2_fail],
+            pr_view_mutator=update_integ_a2_check,
+            failed_run_id=earlier_integ_id,
+            expected_after_status="success",
+            expected_recovery=True,
+            expected_verified=True,
+            expected_check_status="COMPLETED",
+            expected_reason="authoritative_job_completed",
+        )
+
+    def test_i2_missing_or_conflicting_rerun_identity_rejected(self) -> None:
+        earlier_ci_id = CI_RUN_ID - 1
+        earlier_integ_id = INTEG_RUN_ID - 1
+
+        # 1. Exact I2 reproducer: missing run_attempt with jobs_url pointing to attempts/2/jobs
+        d = _make_run_payload(
+            run_id=earlier_ci_id,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:21:00Z",
+            conclusion="failure",
+        )
+        del d["run_attempt"]
+        d["jobs_url"] = d["url"] + "/attempts/2/jobs"
+        self._assert_e2e_four_rounds(
+            extra_runs=[d],
+            failed_run_id=earlier_ci_id,
+            expected_after_status="running",
+            expected_recovery=False,
+            expected_verified=False,
+            expected_check_status="IN_PROGRESS",
+            expected_reason="missing_run_attempt",
+        )
+
+        # 2. Missing run_attempt WITHOUT attempt URL, updated after target
+        d_no_url = _make_run_payload(
+            run_id=earlier_ci_id,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:21:00Z",
+            conclusion="failure",
+        )
+        del d_no_url["run_attempt"]
+        self._assert_e2e_four_rounds(
+            extra_runs=[d_no_url],
+            failed_run_id=earlier_ci_id,
+            expected_after_status="running",
+            expected_recovery=False,
+            expected_verified=False,
+            expected_check_status="IN_PROGRESS",
+            expected_reason="run_superseded_by_later_rerun",
+        )
+
+        # 3. I2-confirmed: explicit run_attempt=2
+        self._assert_e2e_four_rounds(
+            extra_runs=[dict(d, run_attempt=2)],
+            failed_run_id=earlier_ci_id,
+            expected_after_status="running",
+            expected_recovery=False,
+            expected_verified=False,
+            expected_check_status="IN_PROGRESS",
+            expected_reason="run_superseded_by_later_rerun",
+        )
+
+        # 4. Conflicting attempt identity cases
+        conflict_a1 = dict(d, run_attempt=1)
+        conflict_urls = dict(d, logs_url=d["url"] + "/attempts/3/logs")
+        conflict_zero = dict(d, run_attempt=0)
+        for label, bad_run in [
+            ("run_attempt_1_vs_jobs_url_2", conflict_a1),
+            ("missing_run_attempt_jobs_2_vs_logs_3", conflict_urls),
+            ("run_attempt_0", conflict_zero),
+        ]:
+            with self.subTest(case=label):
+                self._assert_e2e_four_rounds(
+                    extra_runs=[bad_run],
+                    failed_run_id=earlier_ci_id,
+                    expected_after_status="running",
+                    expected_recovery=False,
+                    expected_verified=False,
+                    expected_check_status="IN_PROGRESS",
+                    expected_reason="identity_mismatch_attempt",
+                )
+
+        # 5. Same missing run_attempt + jobs_url attempts/2/jobs on ci-integ
+        d_integ = _make_run_payload(
+            run_id=earlier_integ_id,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:21:00Z",
+            conclusion="failure",
+        )
+        del d_integ["run_attempt"]
+        d_integ["jobs_url"] = d_integ["url"] + "/attempts/2/jobs"
+        self._assert_e2e_four_rounds(
+            extra_runs=[d_integ],
+            failed_run_id=earlier_integ_id,
+            expected_after_status="running",
+            expected_recovery=False,
+            expected_verified=False,
+            expected_check_status="IN_PROGRESS",
+            expected_reason="missing_run_attempt",
+        )
+
+        # 6. Positive control: earlier failed run with explicit run_attempt=1 and non-attempt jobs_url
+        old_a1_ok = _make_run_payload(
+            run_id=earlier_ci_id,
+            created_at="2026-12-16T21:13:50Z",
+            updated_at="2026-12-16T21:13:54Z",
+            run_attempt=1,
+            conclusion="failure",
+        )
+        old_a1_ok["jobs_url"] = old_a1_ok["url"] + "/jobs"
+        self._assert_e2e_four_rounds(
+            extra_runs=[old_a1_ok],
+            failed_run_id=earlier_ci_id,
+            expected_after_status="success",
+            expected_recovery=True,
+            expected_verified=True,
+            expected_check_status="COMPLETED",
+            expected_reason="authoritative_job_completed",
+        )
+
+    def test_i3_surviving_other_workflow_identity_and_timestamp_contradictions(self) -> None:
+        base_integ = _make_run_payload(
+            run_id=INTEG_RUN_ID,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:57Z",
+            updated_at="2026-12-16T21:16:35Z",
+            run_attempt=2,
+        )
+
+        # 1. Exact I3 reproducers on surviving ci-integ attempt-2 run
+        for label, delta, expected_reason in [
+            (
+                "stale_check_before_run_started_at",
+                dict(run_started_at="2026-12-16T21:20:00Z", updated_at="2026-12-16T21:21:00Z"),
+                "source_conflict_timestamp",
+            ),
+            (
+                "head_commit_foreign_sha",
+                dict(head_commit=dict(id=FOREIGN_SHA)),
+                "identity_mismatch_sha",
+            ),
+            (
+                "run_name_vs_check_workflow_name",
+                dict(name="CI"),
+                "identity_mismatch_workflow",
+            ),
+            (
+                "previous_attempt_points_to_self",
+                dict(previous_attempt_url=base_integ["url"] + "/attempts/2"),
+                "identity_mismatch_attempt",
+            ),
+        ]:
+            with self.subTest(case=label):
+                self._assert_e2e_four_rounds(
+                    integ_run=dict(base_integ, **delta),
+                    failed_run_id=INTEG_RUN_ID,
+                    expected_after_status="running",
+                    expected_recovery=False,
+                    expected_verified=False,
+                    expected_check_status="IN_PROGRESS",
+                    expected_reason=expected_reason,
+                )
+
+        # 2. Positive control: matching ci-integ attempt-2 run and updated check timestamps
+        valid_integ_a2 = dict(
+            base_integ,
+            run_started_at="2026-12-16T21:20:00Z",
+            updated_at="2026-12-16T21:21:00Z",
+            head_commit=dict(id=HEAD_SHA),
+            previous_attempt_url=base_integ["url"] + "/attempts/1",
+        )
+
+        def update_integ_check_times(pr_view: dict[str, Any]) -> None:
+            pr_view["statusCheckRollup"][2]["startedAt"] = "2026-12-16T21:20:03Z"
+            pr_view["statusCheckRollup"][2]["completedAt"] = "2026-12-16T21:20:15Z"
+
+        self._assert_e2e_four_rounds(
+            integ_run=valid_integ_a2,
+            pr_view_mutator=update_integ_check_times,
+            failed_run_id=INTEG_RUN_ID,
+            expected_after_status="success",
+            expected_recovery=True,
+            expected_verified=True,
+            expected_check_status="COMPLETED",
+            expected_reason="authoritative_job_completed",
+        )
+
+    def test_i4_actions_url_fragments_and_invalid_ids_rejected_while_preserving_external_checks(self) -> None:
+        base_integ = _make_run_payload(
+            run_id=INTEG_RUN_ID,
+            workflow_id=INTEG_WORKFLOW_ID,
+            name=INTEG_WORKFLOW_NAME,
+            created_at="2026-12-16T21:13:57Z",
+            updated_at="2026-12-16T21:16:35Z",
+            run_attempt=2,
+        )
+
+        bad_url_cases = [
+            (
+                "foreign_job_with_fragment",
+                _make_job_url(FOREIGN_REPO, INTEG_RUN_ID, INTEG_JOB_ID) + "#step:1:1",
+                "identity_mismatch_repo",
+            ),
+            (
+                "same_repo_job_id_zero",
+                _make_job_url(REPO, INTEG_RUN_ID, 0),
+                "invalid_job_details_url",
+            ),
+            (
+                "same_repo_job_with_fragment",
+                _make_job_url(REPO, INTEG_RUN_ID, INTEG_JOB_ID) + "#step:1:1",
+                "invalid_job_details_url",
+            ),
+            (
+                "same_repo_attempt_zero",
+                f"https://github.com/{REPO}/actions/runs/{INTEG_RUN_ID}/attempts/0",
+                "invalid_job_details_url",
+            ),
+            (
+                "http_scheme_actions_job",
+                f"http://github.com/{REPO}/actions/runs/{INTEG_RUN_ID}/job/{INTEG_JOB_ID}",
+                "invalid_job_details_url",
+            ),
+            (
+                "foreign_attempt_with_fragment",
+                f"https://github.com/{FOREIGN_REPO}/actions/runs/{INTEG_RUN_ID}/attempts/2#step:1:1",
+                "identity_mismatch_repo",
+            ),
+        ]
+        for label, bad_url, expected_reason in bad_url_cases:
+            with self.subTest(case=label):
+                self._assert_e2e_four_rounds(
+                    integ_run=base_integ,
+                    failed_run_id=INTEG_RUN_ID,
+                    pr_view_mutator=lambda v, u=bad_url: v["statusCheckRollup"][2].update(detailsUrl=u),
+                    expected_after_status="running",
+                    expected_recovery=False,
+                    expected_verified=False,
+                    expected_check_status="IN_PROGRESS",
+                    expected_reason=expected_reason,
+                )
+
+        # Direct call for same-repo /runs/0/job/<id> (read-only github_bus.candidate_pr_observation
+        # attempts to fetch actions/runs/0 via recover_workflow_runs when given run_id=0).
+        with self.subTest(case="same_repo_run_id_zero"):
+            obs = _make_observation()
+            obs["statusCheckRollup"][2]["detailsUrl"] = _make_job_url(REPO, 0, INTEG_JOB_ID)
+            raw = copy.deepcopy(obs)
+            fake_gh, calls = _make_fake_gh_json()
+            rec = reconcile_contradictory_action_checks(REPO, obs, gh_json_fn=fake_gh)
+            self.assertEqual(obs, raw)
+            self.assertEqual(calls, [])
+            self.assertEqual(rec["statusCheckRollup"][0]["status"], "IN_PROGRESS")
+            self.assertFalse(rec["jobReconciliation"][0]["verified"])
+            self.assertEqual(rec["jobReconciliation"][0]["reason"], "invalid_job_details_url")
+            self.assertEqual(github_bus.candidate_ci_status(copy.deepcopy(rec))[0], "running")
+            self.assertFalse(github_bus.candidate_ci_recovery_observation_succeeded(copy.deepcopy(rec), failed_run_id=INTEG_RUN_ID)[0])
+
+        # Positive control: canonical same-repo job URL with query string + external non-Actions checks
+        self._assert_e2e_four_rounds(
+            integ_run=base_integ,
+            failed_run_id=INTEG_RUN_ID,
+            pr_view_mutator=lambda v: v["statusCheckRollup"][2].update(
+                detailsUrl=_make_job_url(REPO, INTEG_RUN_ID, INTEG_JOB_ID) + "?check_suite_focus=true"
+            ),
+            extra_checks=[
+                {
+                    "__typename": "StatusContext",
+                    "name": "codecov/project",
+                    "workflowName": "",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-16T21:14:00Z",
+                    "completedAt": "2026-12-16T21:16:20Z",
+                    "detailsUrl": f"https://app.codecov.io/gh/{FOREIGN_REPO}/pull/{PR_NUMBER}#diff",
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "External CI",
+                    "workflowName": "External",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-16T21:14:00Z",
+                    "completedAt": "2026-12-16T21:16:20Z",
+                    "detailsUrl": "https://ci.external.example/build/1#step:1:1",
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "Vercel Preview",
+                    "workflowName": "",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-16T21:14:00Z",
+                    "completedAt": "2026-12-16T21:16:20Z",
+                    "detailsUrl": "https://github.com/apps/vercel",
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "No-URL Check",
+                    "workflowName": "Manual",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-16T21:14:00Z",
+                    "completedAt": "2026-12-16T21:16:20Z",
+                    "detailsUrl": "",
+                },
+            ],
+            expected_after_status="success",
+            expected_recovery=True,
+            expected_verified=True,
+            expected_check_status="COMPLETED",
+            expected_reason="authoritative_job_completed",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
