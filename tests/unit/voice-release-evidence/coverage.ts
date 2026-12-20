@@ -482,12 +482,17 @@ function sourceField(key: string) {
 // intact, including their arguments and any nested results.
 const workflowVerdict =
   /^(?:pass(?:ed)?|success|succeeded|completed|cancelled|neutral|timed_out|action_required|stale)$/i;
+const workflowLink = /^(?:\S*\/)?actions\/runs\/\S+$/i;
 const reference =
-  /^(?:[a-z][\w+.-]*:\/\/\S*|urn:\S+|(?:[\w.-]+\/)*actions\/runs\/\S+|\d+\/\d+|[a-f\d]{40}|[a-f\d]{64})$/i;
+  /^(?:[a-z][\w+.-]*:\/\/\S*|urn:\S+|\d+\/\d+|[a-f\d]{40}|[a-f\d]{64})$/i;
 
-function sourceOnly(entry: string) {
-  if (reference.test(entry) || workflowVerdict.test(entry)) return true;
-  const field = claim(entry);
+function sourceOnly(entry: string, field = claim(entry)) {
+  if (
+    reference.test(entry) ||
+    workflowVerdict.test(entry) ||
+    workflowLink.test(field?.value ?? entry)
+  )
+    return true;
   if (!field) return sourceField(entry.toLowerCase());
   return (
     sourceField(field.key) ||
@@ -499,10 +504,9 @@ function sourceOnly(entry: string) {
 // A line is already an identifier. Only an explicit assignment to another
 // source field can be classified by its key, never a prefix or suffix of the ID.
 function validLine(value: unknown) {
-  if (!known(value) || !observed(value) || /\/actions\/runs\//i.test(value))
-    return false;
+  if (!known(value) || !observed(value)) return false;
   const field = claim(value);
-  return !field || !sourceField(field.key);
+  return field ? !sourceOnly(value, field) : !workflowLink.test(value);
 }
 
 function allowsEnvironment(level: Level, environment: unknown) {

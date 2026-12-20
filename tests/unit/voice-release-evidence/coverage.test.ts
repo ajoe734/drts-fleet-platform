@@ -1715,6 +1715,7 @@ it.each([
   }
   for (const line of [
     "run_id=123",
+    "status=success",
     "job_url=https://github.com/org/repo/actions/runs/123",
     jobUrl,
     "not_applicable",
@@ -2139,6 +2140,8 @@ it.each([
   ...[
     jobUrl,
     "hosted_pg_run_and_job_ref=" + jobUrl,
+    "evidence=" + jobUrl,
+    "proof: " + jobUrl,
     "123/456",
     "github_run_number=123",
     "github.job.id=456",
@@ -2364,7 +2367,7 @@ it.each([
     effects.domain_receipts_verified = [
       "level=" + d2,
       "provider_path=audio_sip",
-      "run_id=456",
+      "run_id=" + receipt.run_id,
       "artifact.sha256=" + hash("other"),
     ];
     expect(item(input, receipt.case_id, d2)).toMatchObject({
