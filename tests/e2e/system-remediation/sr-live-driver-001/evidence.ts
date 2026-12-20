@@ -2,6 +2,23 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { redactPii } from "../shared/pii-redactor";
+import {
+  captureAliases,
+  checkOpsDetail,
+  checkOpsReadback,
+  conflictsWithOpsCapture,
+  getSingleExplicitRequestId,
+  hasApiEnvelopeError,
+  hasBodylessSuccessHttpStatus,
+  hasErrorHttpStatusCode,
+  HTTP_RESPONSE_CONTAINER_KEYS,
+  isPlatformPresenceResult,
+  isRetryableApiEnvelopeError,
+  matchesOpsRequest,
+  type OpsDetail,
+  type OpsReadback,
+  type OpsResponseLayer,
+} from "./ops-instruction-reconciliation";
 
 export const ORIGINAL_TASK_ID = "SR-LIVE-DRIVER-001" as const;
 export const DEV_TASK_ID = "SR-LIVE-DRIVER-001-DEV" as const;
@@ -206,6 +223,7 @@ export interface SensitiveLeakFinding {
 }
 
 export interface ScenarioServerReadbackInput {
+  ops_action?: OpsReadback;
   source: string;
   receipt_id: string;
   event_ref: string;
@@ -607,6 +625,9 @@ export interface CleanupDetail {
 }
 
 export interface DriverScenarioRecordInput {
+  // Per platform, capture the jobs → presence write after login or the
+  // owned trip completion in the proof scenario, with a hashed readback.
+  ops_detail?: OpsDetail;
   platform: NativePlatform;
   device_alias: string;
   OS: string;
@@ -3758,7 +3779,7 @@ function isSubstantiveText(value: unknown, minLen = 8): boolean {
   return wordTokens.length >= 2 || cjkChars.length >= 4;
 }
 
-function isValidReferenceId(
+export function isValidReferenceId(
   value: unknown,
   options?: { allowSyntheticTaskPrefix?: boolean },
 ): value is string {
@@ -4447,49 +4468,6 @@ interface ParsedStructuredObservation {
   metaTimestampRaw: unknown;
 }
 
-function hasErrorHttpStatusCode(obj: Record<string, unknown>): boolean {
-  for (const statusKey of [
-    "status_code",
-    "statusCode",
-    "http_status",
-    "httpStatus",
-    "http_status_code",
-    "httpStatusCode",
-  ] as const) {
-    if (!(statusKey in obj) || obj[statusKey] === undefined) {
-      continue;
-    }
-    const raw = obj[statusKey];
-    if (raw === null) {
-      continue;
-    }
-    if (typeof raw === "number") {
-      if (
-        !Number.isFinite(raw) ||
-        !Number.isInteger(raw) ||
-        raw < 200 ||
-        raw >= 300
-      ) {
-        return true;
-      }
-      continue;
-    }
-    if (typeof raw === "string") {
-      const trimmed = raw.trim();
-      if (/^\d+$/.test(trimmed)) {
-        const parsed = Number.parseInt(trimmed, 10);
-        if (parsed < 200 || parsed >= 300) {
-          return true;
-        }
-        continue;
-      }
-      return true;
-    }
-    return true;
-  }
-  return false;
-}
-
 function unwrapStructuredApiEnvelope(
   root: unknown,
 ): ParsedStructuredObservation {
@@ -4823,6 +4801,7 @@ interface SosTimelineContext {
 }
 
 interface StructuredObservationContext {
+  opsDetail?: OpsDetail | null | undefined;
   platform: NativePlatform;
   deviceAlias: string;
   os: string;
@@ -4885,10 +4864,7 @@ function findScenarioBindingMetadataMismatch(
     return "platform";
   }
   if (
-    !checkOptionalStringMatch(
-      ["device_alias", "deviceAlias"],
-      expected.deviceAlias,
-    )
+    !checkOptionalStringMatch(captureAliases.device_alias, expected.deviceAlias)
   ) {
     return "device_alias";
   }
@@ -4896,22 +4872,13 @@ function findScenarioBindingMetadataMismatch(
     return "scenario";
   }
   if (
-    !checkOptionalStringMatch(
-      [
-        "source_SHA",
-        "sourceSha",
-        "source_sha",
-        "artifactSourceSha",
-        "artifact_source_sha",
-      ],
-      expected.sourceSha,
-    )
+    !checkOptionalStringMatch(captureAliases.source_SHA, expected.sourceSha)
   ) {
     return "source_SHA";
   }
   if (
     !checkOptionalStringMatch(
-      ["observed_runtime_SHA", "observedRuntimeSha", "observed_runtime_sha"],
+      captureAliases.observed_runtime_SHA,
       expected.observedRuntimeSha,
     )
   ) {
@@ -4922,7 +4889,7 @@ function findScenarioBindingMetadataMismatch(
   }
   if (
     !checkOptionalStringMatch(
-      ["build_receipt_ref", "buildReceiptRef"],
+      captureAliases.build_receipt_ref,
       expected.buildReceiptRef,
     )
   ) {
@@ -4930,7 +4897,7 @@ function findScenarioBindingMetadataMismatch(
   }
   if (
     !checkOptionalStringMatch(
-      ["synthetic_task_event_ref", "syntheticTaskEventRef"],
+      captureAliases.synthetic_task_event_ref,
       expected.syntheticTaskEventRef,
     )
   ) {
@@ -5097,6 +5064,294 @@ function collectStructuredPayloadContainers(
     }
   }
   return containers;
+}
+
+// Unlike scenario-specific payload validation, a receipt can appear anywhere
+// in a retained response, including a list or an earlier event's history.
+// Keep each nested envelope's metadata with its own data. A bare projection
+// has no envelope (null), while data without metadata cannot borrow a request.
+const SAME_HTTP_RESPONSE_CHILD_KEYS = new Set<string>([
+  ...HTTP_RESPONSE_CONTAINER_KEYS,
+  "data",
+]);
+
+function collectOpsLayers(
+  layers: OpsResponseLayer[],
+  source: Record<string, unknown>,
+  {
+    root = source,
+    attachmentReadback,
+  }: { root?: unknown; attachmentReadback?: unknown } = {},
+): void {
+  const visited = new Set<object>();
+  const pending: Array<{
+    value: unknown;
+    parent: OpsResponseLayer["meta"];
+    container: NonNullable<OpsResponseLayer["container"]>;
+    opsDetail?: Record<string, unknown>;
+    presenceSummary?: Record<string, unknown>;
+    taskSummary?: Record<string, unknown>;
+    enclosingCaptureConflict?: boolean;
+    envelopeError?: boolean;
+    envelopeErrorRequestId?: string | null;
+    envelopeErrorRetryable?: boolean;
+    fromEnvelopeData?: boolean;
+    sameHttpResponse?: boolean;
+    enclosingRequestIds: unknown[];
+    enclosingResponseTimestamps: unknown[];
+    enclosingBodylessHttpStatus?: boolean;
+    observedAtUs: bigint | null;
+  }> = [
+    {
+      value: root,
+      parent: null,
+      container: "other",
+      enclosingRequestIds: [],
+      enclosingResponseTimestamps: [],
+      observedAtUs: null,
+    },
+  ];
+  while (pending.length) {
+    const current = pending.pop()!;
+    const { value, parent, container } = current;
+    if (typeof value === "string") {
+      // Retained JSON can contradict a capture, never supply its required
+      // instruction, banner or readback. Keep the full envelope (including
+      // conflicting metadata) and the enclosing observation just as for objects.
+      for (const { root } of extractStructuredObservationsFromText(value)
+        .observations) {
+        if (root) {
+          pending.push({ ...current, value: root, fromEnvelopeData: false });
+        }
+      }
+      continue;
+    }
+    if (!value || typeof value !== "object" || visited.has(value)) continue;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        pending.push({ ...current, value: item, fromEnvelopeData: false });
+      }
+      continue;
+    }
+    const obj = value as Record<string, unknown>;
+    const isOpsDetailGroup =
+      container === "ops_detail" || ("screen" in obj && "instruction" in obj);
+    const ownMeta = isRecord(obj.meta) ? obj.meta : null;
+    const meta = ownMeta ?? ("data" in obj ? {} : parent);
+    const ownRequestId = getSingleExplicitRequestId(obj, ownMeta);
+    const ownRequestValues: unknown[] = [
+      ...("requestId" in obj ? [obj.requestId] : []),
+      ...("request_id" in obj ? [obj.request_id] : []),
+      ...(ownMeta
+        ? [
+            ...("requestId" in ownMeta ? [ownMeta.requestId] : []),
+            ...("request_id" in ownMeta ? [ownMeta.request_id] : []),
+          ]
+        : []),
+    ];
+    if (ownMeta !== null && ownRequestValues.length === 0) {
+      ownRequestValues.push(undefined);
+    }
+    const ownResponseTimestamps: unknown[] = [
+      ...("timestamp" in obj && obj.timestamp !== undefined
+        ? [obj.timestamp]
+        : []),
+      ...(ownMeta && "timestamp" in ownMeta && ownMeta.timestamp !== undefined
+        ? [ownMeta.timestamp]
+        : []),
+    ];
+    const nextEnclosingRequestIds = [
+      ...current.enclosingRequestIds,
+      ...ownRequestValues,
+    ];
+    const nextEnclosingResponseTimestamps = [
+      ...current.enclosingResponseTimestamps,
+      ...ownResponseTimestamps,
+    ];
+    const bodylessHttpStatus =
+      current.enclosingBodylessHttpStatus === true ||
+      hasBodylessSuccessHttpStatus(obj, ownMeta);
+    const inheritedEnvelopeError =
+      current.envelopeError === true &&
+      (current.sameHttpResponse === true ||
+        !(
+          current.envelopeErrorRequestId != null &&
+          ownRequestId !== null &&
+          ownRequestId !== current.envelopeErrorRequestId
+        ));
+    const ownEnvelopeError = hasApiEnvelopeError(obj, ownMeta);
+    const envelopeError = inheritedEnvelopeError || ownEnvelopeError;
+    let envelopeErrorRequestId: string | null = null;
+    if (envelopeError) {
+      if (inheritedEnvelopeError) {
+        envelopeErrorRequestId = current.envelopeErrorRequestId ?? null;
+      } else {
+        envelopeErrorRequestId = ownRequestId;
+      }
+    }
+    const ownEnvelopeErrorRetryable =
+      ownEnvelopeError && isRetryableApiEnvelopeError(obj, ownMeta);
+    const inheritedEnvelopeErrorRetryable =
+      inheritedEnvelopeError && current.envelopeErrorRetryable === true;
+    const envelopeErrorRetryable = envelopeError
+      ? (!inheritedEnvelopeError || inheritedEnvelopeErrorRetryable) &&
+        (!ownEnvelopeError || ownEnvelopeErrorRetryable)
+      : false;
+    // Keep conflicting wrapper fields on this path only. A sibling may be
+    // a different request, while a nested receipt cannot shed its provenance.
+    const enclosingCaptureConflict =
+      current.enclosingCaptureConflict || conflictsWithOpsCapture(obj, source);
+    // A nested history cannot contain a write newer than its enclosing
+    // observation, even when the history entry has no API metadata.
+    let { observedAtUs } = current;
+    for (const key of ["observed_at_utc", "observedAtUtc"]) {
+      const time = parseUtcTimestampUs(obj[key]);
+      if (time !== null && (observedAtUs === null || time < observedAtUs)) {
+        observedAtUs = time;
+      }
+    }
+    if (
+      "actionReceipt" in obj ||
+      "action_receipt" in obj ||
+      "actionId" in obj ||
+      "action_id" in obj ||
+      "auditId" in obj ||
+      "audit_id" in obj ||
+      "banner" in obj ||
+      isOpsDetailGroup ||
+      container === "screen" ||
+      container === "banner" ||
+      "instructionId" in obj ||
+      "instruction_id" in obj ||
+      "taskId" in obj ||
+      "task_id" in obj ||
+      "orderId" in obj ||
+      "order_id" in obj ||
+      "orderDomain" in obj ||
+      "order_domain" in obj ||
+      "sourcePlatform" in obj ||
+      "source_platform" in obj ||
+      "platformCode" in obj ||
+      "platform_code" in obj ||
+      "bindingState" in obj ||
+      "binding_state" in obj ||
+      "canReceiveOrders" in obj ||
+      "can_receive_orders" in obj ||
+      "opsInstructions" in obj ||
+      "ops_instructions" in obj ||
+      (envelopeError &&
+        ("requestId" in obj ||
+          "request_id" in obj ||
+          current.enclosingRequestIds.length > 0 ||
+          (!envelopeErrorRetryable && envelopeErrorRequestId != null))) ||
+      (meta &&
+        ("requestId" in meta ||
+          "request_id" in meta ||
+          "actionReceipt" in meta ||
+          "action_receipt" in meta))
+    ) {
+      layers.push({
+        obj,
+        meta,
+        source,
+        enclosingCaptureConflict,
+        ...(envelopeError && { envelopeError }),
+        ...(envelopeError &&
+          envelopeErrorRequestId != null && { envelopeErrorRequestId }),
+        ...(envelopeError &&
+          envelopeErrorRetryable && { envelopeErrorRetryable }),
+        ...(current.fromEnvelopeData && { fromEnvelopeData: true }),
+        ...(current.enclosingRequestIds.length > 0 && {
+          enclosingRequestIds: current.enclosingRequestIds,
+        }),
+        ...(current.enclosingResponseTimestamps.length > 0 && {
+          enclosingResponseTimestamps: current.enclosingResponseTimestamps,
+        }),
+        ...(bodylessHttpStatus && { enclosingBodylessHttpStatus: true }),
+        ...(current.opsDetail && { opsDetail: current.opsDetail }),
+        ...(current.presenceSummary && {
+          presenceSummary: current.presenceSummary,
+        }),
+        ...(current.taskSummary && { taskSummary: current.taskSummary }),
+        container:
+          obj === attachmentReadback
+            ? "readback"
+            : isOpsDetailGroup
+              ? "ops_detail"
+              : container,
+        observedAtUs,
+      });
+    }
+    for (const [key, child] of Object.entries(obj)) {
+      // The canonical readback is validated directly and belongs to the
+      // capture, independently of any query envelope beside it.
+      if (
+        (key === "ops_action" && obj === attachmentReadback) ||
+        (key === "ops_detail" && obj === source) ||
+        key === "meta" ||
+        key === "actionReceipt" ||
+        key === "action_receipt"
+      ) {
+        continue;
+      }
+      if (
+        (child && typeof child === "object") ||
+        (typeof child === "string" &&
+          (child.includes("{") || child.includes("[")))
+      ) {
+        const isSameHttpResponseChild = SAME_HTTP_RESPONSE_CHILD_KEYS.has(key);
+        pending.push({
+          value: child,
+          parent: key === "server_readback" ? null : meta,
+          container:
+            key === "data" || key === "task" || key === "order"
+              ? "resource"
+              : key === "ops_detail" || key === "opsDetail"
+                ? "ops_detail"
+                : key === "screen" || key === "banner"
+                  ? key
+                  : "other",
+          ...((key === "screen" || key === "banner") &&
+            (isOpsDetailGroup || "instruction" in obj || current.opsDetail) && {
+              opsDetail:
+                isOpsDetailGroup || "instruction" in obj
+                  ? obj
+                  : current.opsDetail,
+            }),
+          // The driver app merges both sets of presence records. Adapter
+          // health belongs to the summary, never to an independent query.
+          ...((key === "presences" ||
+            key === "bindablePlatforms" ||
+            key === "bindable_platforms") && { presenceSummary: obj }),
+          // Only direct task views can explain an instruction on this list.
+          ...((key === "items" || key === "tasks") && { taskSummary: obj }),
+          enclosingCaptureConflict,
+          envelopeError: key === "server_readback" ? false : envelopeError,
+          envelopeErrorRequestId:
+            key === "server_readback" ? null : envelopeErrorRequestId,
+          envelopeErrorRetryable:
+            key === "server_readback" ? false : envelopeErrorRetryable,
+          fromEnvelopeData:
+            key === "data" &&
+            ownMeta !== null &&
+            isRecord(child) &&
+            !bodylessHttpStatus,
+          sameHttpResponse: isSameHttpResponseChild,
+          enclosingRequestIds: isSameHttpResponseChild
+            ? nextEnclosingRequestIds
+            : [],
+          enclosingResponseTimestamps: isSameHttpResponseChild
+            ? nextEnclosingResponseTimestamps
+            : [],
+          enclosingBodylessHttpStatus: isSameHttpResponseChild
+            ? bodylessHttpStatus
+            : false,
+          observedAtUs,
+        });
+      }
+    }
+  }
 }
 
 function extractPushTimestampValues(
@@ -9192,6 +9447,7 @@ function inspectStructuredPayloadObject(
   ctx: StructuredObservationContext,
   metaTsUs: bigint | null,
   options?: {
+    responseMeta?: unknown;
     isAttachmentServerReadback?: boolean;
     isScenarioDetailContainer?: boolean;
     wrapperDepth?: number;
@@ -10358,6 +10614,20 @@ function inspectStructuredPayloadObject(
             ) {
               return "auth_session_not_active";
             }
+          } else if (
+            statusKey === "status" &&
+            container === payload &&
+            isPlatformPresenceResult(
+              container,
+              options?.responseMeta,
+              ctx.opsDetail,
+              hasAuthSessionOrTokenMetadata ||
+                seenAuthBindingIds.size > 0 ||
+                seenAuthDeviceIds.size > 0 ||
+                hasIdentityActor,
+            )
+          ) {
+            continue;
           } else if (!allowedAuthStatuses.has(normStatus)) {
             return "auth_session_not_active";
           }
@@ -13340,6 +13610,7 @@ function validateStructuredEnvelopeLayers(
         ctx,
         effectiveCeilingUs,
         {
+          responseMeta: obj.meta,
           isAttachmentServerReadback: false,
         },
       );
@@ -13495,7 +13766,7 @@ function validateEmbeddedScenarioContainer(
       env.payload,
       ctx,
       metaTsUs,
-      { isAttachmentServerReadback: false },
+      { isAttachmentServerReadback: false, responseMeta: container.meta },
     );
     if (dataIssue !== null) {
       return dataIssue;
@@ -13693,6 +13964,7 @@ function inspectSingleStructuredObservation(
   }
 
   return inspectStructuredPayloadObject(parsedObs.payload, ctx, metaTsUs, {
+    responseMeta: isRecord(parsedObs.root) ? parsedObs.root.meta : undefined,
     isAttachmentServerReadback: options?.isEmbeddedNonEnvelopeFragment === true,
   });
 }
@@ -14464,6 +14736,7 @@ function isSameStructuredClientServerCopy(
 }
 
 const ROW_ROOT_WRAPPER_KEYS = new Set<string>([
+  "ops_detail",
   "platform",
   "device_alias",
   "os",
@@ -14508,6 +14781,7 @@ const ATT_ROOT_WRAPPER_KEYS = new Set<string>([
 ]);
 
 const SERVER_READBACK_WRAPPER_KEYS = new Set<string>([
+  "ops_action",
   "source",
   "receipt_id",
   "event_ref",
@@ -15108,7 +15382,7 @@ function isValidUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_REGEX.test(value);
 }
 
-function parseUtcTimestampUs(value: unknown): bigint | null {
+export function parseUtcTimestampUs(value: unknown): bigint | null {
   if (typeof value !== "string") {
     return null;
   }
@@ -15789,7 +16063,7 @@ function failBundleEvaluation(
   };
 }
 
-function inspectSyntheticAndOriginFlags(
+function inspectEvidenceProvenance(
   node: unknown,
   rootPath: string,
   requireLiveOriginAtRoot: boolean,
@@ -15799,6 +16073,7 @@ function inspectSyntheticAndOriginFlags(
     fieldPath: string,
     message: string,
   ) => void,
+  attachmentReadback?: unknown,
 ): void {
   const visit = (cur: unknown, curPath: string, isRoot: boolean): void => {
     if (typeof cur === "string") {
@@ -15825,6 +16100,19 @@ function inspectSyntheticAndOriginFlags(
     }
     if (!isRecord(cur)) {
       return;
+    }
+    // Only the hashed artifact's server_readback is checked against the
+    // screen and instruction. A scenario or history cannot supply another.
+    if (
+      cur !== attachmentReadback &&
+      ("ops_action" in cur || "opsAction" in cur)
+    ) {
+      pushError(
+        "UNEXPECTED_OPS_READBACK",
+        "background_offline_sos_evidence",
+        curPath,
+        "An operations readback must be inside the referenced attachment's server_readback.",
+      );
     }
     for (const synKey of ["isSynthetic", "is_synthetic"] as const) {
       if (synKey in cur && cur[synKey] !== undefined) {
@@ -16935,7 +17223,7 @@ export function evaluateLiveDriverEvidence(
       `Evidence taskId must equal ${ORIGINAL_TASK_ID}.`,
     );
   }
-  inspectSyntheticAndOriginFlags(input, "$", true, pushError);
+  inspectEvidenceProvenance(input, "$", true, pushError);
   const rootFlagIssue =
     inspectNegativeOrNonPhysicalObjectFlags(input) ??
     inspectNegativeScenarioDetailFlags(input);
@@ -16948,7 +17236,7 @@ export function evaluateLiveDriverEvidence(
     );
   }
   if (options.buildReceiptOverride !== undefined) {
-    inspectSyntheticAndOriginFlags(
+    inspectEvidenceProvenance(
       options.buildReceiptOverride,
       "$.buildReceiptOverride",
       false,
@@ -19625,6 +19913,13 @@ export function evaluateLiveDriverEvidence(
   // 5. Validate scenario records across both platforms
   const scenariosRaw = Array.isArray(input.scenarios) ? input.scenarios : null;
   const seenPlatformScenarios = new Set<string>();
+  const opsPlatforms = new Set<NativePlatform>();
+  const opsReceiptIds = new Set<string>();
+  // Scenario rows have their own device/build/event provenance below.
+  const opsLayers: OpsResponseLayer[] = [];
+  collectOpsLayers(opsLayers, input, {
+    root: { ...input, scenarios: undefined },
+  });
   const seenEvidenceHashes = new Set<string>();
   const seenEvidencePaths = new Set<string>();
   const orderRefsByPlatform = new Map<NativePlatform, string>();
@@ -20294,6 +20589,8 @@ export function evaluateLiveDriverEvidence(
     embeddedRootText: string;
   }> = [];
   const referencedFilesToCheck: Array<{
+    opsDetail: OpsDetail | null | undefined;
+    opsReadback?: { value: unknown; atUs: bigint | null };
     path: string;
     expectedSha256: string;
     fieldPath: string;
@@ -20508,6 +20805,11 @@ export function evaluateLiveDriverEvidence(
         : "";
       const detailKey =
         SCENARIO_DETAIL_KEY_MAP[scenarioName as LifecycleScenarioName];
+      const checkedOps =
+        rec.ops_detail === undefined
+          ? null
+          : checkOpsDetail(rec, parseUtcTimestampUs, isValidReferenceId);
+      const opsDetail = typeof checkedOps === "string" ? undefined : checkedOps;
       const pushDetailRec = isRecord(rec.push_detail) ? rec.push_detail : null;
       const sosDetailRec = isRecord(rec.sos_detail) ? rec.sos_detail : null;
       const navDetailRec = isRecord(rec.navigation_detail)
@@ -20631,6 +20933,7 @@ export function evaluateLiveDriverEvidence(
             const structuredIssue = inspectStructuredObservation(
               String(rec[textField]),
               {
+                opsDetail,
                 platform: plat,
                 deviceAlias: scenarioDeviceAlias,
                 os: scenarioOs,
@@ -21296,6 +21599,7 @@ export function evaluateLiveDriverEvidence(
           }
         };
         const embeddedAuthCtx: StructuredObservationContext = {
+          opsDetail,
           platform: plat,
           deviceAlias: scenarioDeviceAlias,
           os: scenarioOs,
@@ -21902,8 +22206,81 @@ export function evaluateLiveDriverEvidence(
         platRefs.add(taskRef);
       }
 
+      // Absent captures are allowed on other rows. Invalid captures already
+      // have a diagnostic and cannot be joined to a server receipt.
+      if (rec.opsDetail !== undefined) {
+        pushError(
+          "INVALID_OPS_DETAIL",
+          "background_offline_sos_evidence",
+          sPath,
+          "Use only the canonical ops_detail for an operations capture.",
+        );
+      }
+      if (checkedOps !== null) {
+        opsPlatforms.add(plat);
+        if (typeof checkedOps === "string") {
+          pushError(
+            checkedOps,
+            "background_offline_sos_evidence",
+            `${sPath}.ops_detail`,
+            `Scenario ${compositeKey} cannot establish a completed operations action (${checkedOps}).`,
+          );
+        } else {
+          const { banner, driverId } = checkedOps.screen;
+          for (const id of [banner.actionId, banner.auditId]) {
+            const key = normalizeUuidRefForComparison(id);
+            if (opsReceiptIds.has(key)) {
+              pushError(
+                "REUSED_OPS_RECEIPT",
+                "background_offline_sos_evidence",
+                `${sPath}.ops_detail`,
+                "An action or audit ID cannot identify different operations captures.",
+              );
+            }
+            opsReceiptIds.add(key);
+          }
+          const drivers = scenarioDriverIdsByPlatform.get(plat) ?? [];
+          drivers.push({
+            scenario: scenarioName as LifecycleScenarioName,
+            driverId,
+            normalizedDriverId: normalizeDriverIdentity(driverId),
+            path: `${sPath}.ops_detail`,
+          });
+          scenarioDriverIdsByPlatform.set(plat, drivers);
+          const instruction = checkedOps.instruction.value;
+          if (
+            instruction.kind === "proof_required" &&
+            instruction.taskId &&
+            instruction.orderId
+          ) {
+            explicitTaskIdsByPlatform.get(plat)?.add(instruction.taskId);
+            explicitOrderIdsByPlatform.get(plat)?.add(instruction.orderId);
+            if (utcStart !== null && utcEnd !== null) {
+              const observations = taskStatusObsByPlatform.get(plat) ?? [];
+              observations.push({
+                scenario: "proof_photo_capture_and_readback",
+                path: `${sPath}.ops_detail`,
+                status: "completed",
+                startUs: utcStart,
+                endUs: utcEnd,
+                completedAtUs: null,
+                observedAtUs: parseUtcTimestampUs(
+                  checkedOps.screen.displayedAt,
+                ),
+              });
+              taskStatusObsByPlatform.set(plat, observations);
+            }
+          }
+        }
+      }
+
+      // Retain the source even on rows without an operations capture. A
+      // receipt can be repeated in either observation or a later attachment.
+      collectOpsLayers(opsLayers, rec);
+
       if (evPath && evSha) {
         referencedFilesToCheck.push({
+          opsDetail,
           path: evPath,
           expectedSha256: evSha,
           fieldPath: `${sPath}.redacted_evidence_path`,
@@ -22074,6 +22451,14 @@ export function evaluateLiveDriverEvidence(
     ];
 
     for (const plat of REQUIRED_PLATFORMS) {
+      if (!opsPlatforms.has(plat)) {
+        pushError(
+          "MISSING_OPS_INSTRUCTION",
+          "background_offline_sos_evidence",
+          "$.scenarios",
+          `Platform ${plat} needs structured instruction, screen action and receipt evidence.`,
+        );
+      }
       for (const scenario of REQUIRED_LIFECYCLE_SCENARIOS) {
         if (!seenPlatformScenarios.has(`${plat}:${scenario}`)) {
           pushError(
@@ -22493,11 +22878,12 @@ export function evaluateLiveDriverEvidence(
               }
             }
 
-            inspectSyntheticAndOriginFlags(
+            inspectEvidenceProvenance(
               parsedArtifact,
               ref.fieldPath,
               true,
               pushError,
+              parsedArtifact.server_readback,
             );
 
             const mismatches: string[] = [];
@@ -22578,6 +22964,7 @@ export function evaluateLiveDriverEvidence(
               inspectStructuredObservation(
                 String(parsedArtifact.observed_server_or_recipient),
                 {
+                  opsDetail: ref.opsDetail,
                   platform: ref.platform,
                   deviceAlias: ref.deviceAlias,
                   os: ref.os,
@@ -22685,6 +23072,7 @@ export function evaluateLiveDriverEvidence(
                 inspectStructuredObservation(
                   String(parsedArtifact.observed_client),
                   {
+                    opsDetail: ref.opsDetail,
                     platform: ref.platform,
                     deviceAlias: ref.deviceAlias,
                     os: ref.os,
@@ -22951,6 +23339,17 @@ export function evaluateLiveDriverEvidence(
               }
             }
 
+            if (
+              parsedArtifact.opsDetail !== undefined ||
+              (ref.opsDetail !== undefined &&
+                stableStringify(parsedArtifact.ops_detail ?? null) !==
+                  stableStringify(ref.opsDetail))
+            ) {
+              mismatches.push("ops_detail");
+            }
+            collectOpsLayers(opsLayers, parsedArtifact, {
+              attachmentReadback: parsedArtifact.server_readback,
+            });
             if (parsedArtifact.server_readback === undefined) {
               unverifiedItems.push({
                 code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
@@ -23018,6 +23417,29 @@ export function evaluateLiveDriverEvidence(
                     ? srMetaTsUs
                     : srAtUs
                   : (srMetaTsUs ?? srAtUs);
+              if (
+                sr.opsAction !== undefined ||
+                (ref.opsDetail === null && sr.ops_action !== undefined)
+              ) {
+                pushError(
+                  "UNEXPECTED_OPS_READBACK",
+                  "background_offline_sos_evidence",
+                  `${ref.fieldPath}.server_readback.ops_action`,
+                  "An operations readback requires a matching operations capture.",
+                );
+              } else if (ref.opsDetail) {
+                ref.opsReadback = {
+                  value: sr.ops_action,
+                  // A retained mutation was generated before the banner.
+                  // Its timestamp cannot stand in for the later observation.
+                  atUs: matchesOpsRequest(
+                    sr.meta,
+                    ref.opsDetail.screen.requestId,
+                  )
+                    ? srAtUs
+                    : effectiveSrCeilingUs,
+                };
+              }
               if (
                 srAtUs !== null &&
                 srMetaTsUs !== null &&
@@ -23501,6 +23923,7 @@ export function evaluateLiveDriverEvidence(
                   }
                 };
                 const attEmbeddedAuthCtx: StructuredObservationContext = {
+                  opsDetail: ref.opsDetail,
                   platform: ref.platform,
                   deviceAlias: ref.deviceAlias,
                   os: ref.os,
@@ -24063,6 +24486,7 @@ export function evaluateLiveDriverEvidence(
                 }
               }
               const srObsContext: StructuredObservationContext = {
+                opsDetail: ref.opsDetail,
                 platform: ref.platform,
                 deviceAlias: ref.deviceAlias,
                 os: ref.os,
@@ -24189,7 +24613,10 @@ export function evaluateLiveDriverEvidence(
                     srEnvelope.payload,
                     srObsContext,
                     effectiveSrCeilingUs,
-                    { isAttachmentServerReadback: false },
+                    {
+                      isAttachmentServerReadback: false,
+                      responseMeta: sr.meta,
+                    },
                   )
                 : null;
               if (srDataIssue !== null) {
@@ -24415,6 +24842,40 @@ export function evaluateLiveDriverEvidence(
         "Referenced artifact files cannot be verified because evidenceRootDir was not supplied.",
       blocksLiveAcceptance: true,
     });
+  }
+
+  // Receipt identity spans the bundle. Writes must match the capture.
+  // Independent queries may contradict the same driver/platform snapshot.
+  for (const ref of referencedFilesToCheck) {
+    if (!ref.opsDetail || !ref.opsReadback) continue;
+    const issue = checkOpsReadback(
+      ref.opsDetail,
+      ref.opsReadback.value,
+      ref.opsReadback.atUs,
+      parseUtcTimestampUs,
+      opsLayers,
+      (completedAtUs) => {
+        // Include retained completion facts in the same-order checks below,
+        // alongside direct observations, acceptance, cleanup and readback.
+        const observations =
+          explicitCompletedAtByPlatform.get(ref.platform) ?? [];
+        observations.push({
+          scenario: ref.scenario,
+          path: ref.fieldPath,
+          endUs: ref.utcEndUs,
+          completedAtUs,
+        });
+        explicitCompletedAtByPlatform.set(ref.platform, observations);
+      },
+    );
+    if (issue) {
+      pushError(
+        issue,
+        "background_offline_sos_evidence",
+        `${ref.fieldPath}.server_readback.ops_action`,
+        "Operations evidence does not corroborate the screen action and receipt.",
+      );
+    }
   }
 
   if (scenariosRaw) {
@@ -25030,6 +25491,44 @@ export function evaluateLiveDriverEvidence(
 
       const authBind = authBindingsByPlatform.get(plat);
       const cleanupBind = cleanupBindingsByPlatform.get(plat);
+      for (const ref of referencedFilesToCheck) {
+        if (ref.platform !== plat || !ref.opsDetail) continue;
+        const { instruction, screen } = ref.opsDetail;
+        const shown = parseUtcTimestampUs(instruction.observedAt);
+        if (shown === null) continue;
+        if (authBind?.issuedAtUs != null && shown < authBind.issuedAtUs) {
+          pushError(
+            "INVALID_OPS_TIMELINE",
+            "background_offline_sos_evidence",
+            ref.fieldPath,
+            "Operations instruction was displayed before the driver session was issued.",
+          );
+        }
+        if (instruction.value.kind === "proof_required") {
+          // Only proof_pending can yield this instruction. A task already
+          // completed when shown, or before submission, cannot support it.
+          const submitted = parseUtcTimestampUs(screen.submittedAt);
+          const displayed = parseUtcTimestampUs(screen.displayedAt);
+          const tooEarly = (at: bigint) =>
+            at <= shown || (submitted !== null && at < submitted);
+          if (
+            (minExplicitCompletedAtUs !== null &&
+              (tooEarly(minExplicitCompletedAtUs) ||
+                (displayed !== null &&
+                  minExplicitCompletedAtUs > displayed))) ||
+            completedObsList.some((obs) =>
+              tooEarly(obs.observedAtUs ?? obs.endUs),
+            )
+          ) {
+            pushError(
+              "INVALID_TASK_STATUS_TRANSITION",
+              "background_offline_sos_evidence",
+              ref.fieldPath,
+              "Task completion contradicts the proof instruction, submission or completed banner.",
+            );
+          }
+        }
+      }
       const cleanupSources = cleanupSourcesByPlatform.get(plat) ?? [];
       const normalizedAuthDriverIds = authBind
         ? Array.from(
@@ -25078,7 +25577,7 @@ export function evaluateLiveDriverEvidence(
                 "PLATFORM_DRIVER_ID_MISMATCH",
                 "background_offline_sos_evidence",
                 drvEntry.path,
-                `Platform ${plat} scenario ${drvEntry.scenario} driverId "${drvEntry.driverId}" does not match auth_and_keyboard_input.`,
+                `Platform ${plat} scenario ${drvEntry.scenario} driverId does not match auth_and_keyboard_input.`,
               );
             }
           }

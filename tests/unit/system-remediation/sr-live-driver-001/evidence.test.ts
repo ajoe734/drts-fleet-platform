@@ -26,6 +26,10 @@ import {
   type NativePlatform,
   type UnverifiedDeclarationInput,
 } from "../../../e2e/system-remediation/sr-live-driver-001/evidence";
+import type {
+  OpsDetail,
+  OpsReadback,
+} from "../../../e2e/system-remediation/sr-live-driver-001/ops-instruction-reconciliation";
 
 const ARTIFACT_SOURCE_SHA = "0e722795dec202e960e504a8fa67526fc567ed0f";
 const CHECKER_SHA = "7edcd587e2b824aec37a3ca291ae3bf6be37bf2c";
@@ -166,6 +170,94 @@ function makeValidBuildReceipt(
   };
 }
 
+function opsCapture(row: DriverScenarioRecordInput) {
+  return {
+    platform: row.platform,
+    device_alias: row.device_alias,
+    build_receipt_ref: row.build_receipt_ref,
+    source_SHA: row.source_SHA,
+    observed_runtime_SHA: row.observed_runtime_SHA,
+    synthetic_task_event_ref: row.synthetic_task_event_ref,
+  };
+}
+
+const OFFLINE_PLATFORM = "forwarder_sandbox";
+
+function makeOpsDetail(
+  row: DriverScenarioRecordInput,
+  driverId: string,
+  platformCode = OFFLINE_PLATFORM,
+): OpsDetail {
+  const proof = row.scenario === "proof_photo_capture_and_readback";
+  const taskId = row.platform === "ANDROID" ? "TASK-AND-001" : "TASK-IOS-001";
+  const instructionId = proof
+    ? `inst:task:${taskId}:proof_required`
+    : `inst:platform:${driverId}:${platformCode}:go_offline_required`;
+  const action = proof ? "complete" : "go_offline";
+  const actionId = `REQ-${row.platform}-${action}`;
+  const time = row.UTC_start.slice(0, 17);
+  return {
+    instruction: {
+      ...opsCapture(row),
+      observedAt: time + "27Z",
+      value: {
+        driverId,
+        instructionId,
+        ...(proof
+          ? {
+              kind: "proof_required",
+              taskId,
+              orderId: row.synthetic_task_event_ref,
+            }
+          : { kind: "go_offline_required", platformCode }),
+        severity: "warning",
+        effectiveAt: time + "01Z",
+        availableActions: [{ action, enabled: true, riskLevel: "medium" }],
+      },
+    },
+    screen: {
+      ...opsCapture(row),
+      instructionId,
+      driverId,
+      action,
+      surface: proof ? "trip" : "platform-presence",
+      resourceType: proof ? "driver_task" : "platform_presence",
+      resourceId: proof ? taskId : `${driverId}:${platformCode}`,
+      submittedAt: time + "28Z",
+      displayedAt: time + "30Z",
+      requestId: actionId,
+      banner: {
+        actionId,
+        auditId: `AUD-${row.platform}-${action}`,
+        status: "completed",
+      },
+    },
+  };
+}
+
+function makeOpsReadback(row: DriverScenarioRecordInput): OpsReadback {
+  const proof = row.scenario === "proof_photo_capture_and_readback";
+  const screen = row.ops_detail!.screen;
+  const pending = proof && screen.banner.status === "accepted";
+  return {
+    ...opsCapture(row),
+    state: pending ? "proof_pending" : proof ? "completed" : "offline",
+    actionReceipt: {
+      ...screen.banner,
+      requestId: screen.requestId,
+      actorId: screen.driverId,
+      actionName: pending
+        ? "driver_complete_task_proof_pending"
+        : proof
+          ? "driver_complete_task"
+          : "set_platform_offline",
+      resourceType: screen.resourceType,
+      resourceId: screen.resourceId,
+      createdAt: row.UTC_start.slice(0, 17) + "29Z",
+    },
+  };
+}
+
 function makeScenarioRecord(
   platform: NativePlatform,
   scenario: LifecycleScenarioName,
@@ -273,6 +365,10 @@ function makeScenarioRecord(
       };
       break;
     case "auth_and_keyboard_input":
+      record.ops_detail = makeOpsDetail(
+        record,
+        isAndroid ? "TEST-DRIVER-01" : "TEST-DRIVER-02",
+      );
       record.auth_keyboard_detail = {
         registration_or_login_observed: true,
         task_list_reached_observed: true,
@@ -399,7 +495,9 @@ function makeAttachmentPayload(
     observed_client: scenario.observed_client,
     observed_server_or_recipient: scenario.observed_server_or_recipient,
     cleanup: scenario.cleanup,
+    ops_detail: scenario.ops_detail,
     server_readback: {
+      ...(scenario.ops_detail ? { ops_action: makeOpsReadback(scenario) } : {}),
       source: "cloud_run_api_readback",
       receipt_id: `SR-${scenario.platform}-${scenario.scenario.toUpperCase()}-001`,
       event_ref: scenario.synthetic_task_event_ref,
@@ -584,6 +682,29 @@ function makeValidBundle(): DriverLiveEvidenceBundleInput {
 }
 
 describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions", () => {
+  it("rejects a passing lifecycle with only prose and flags for the iOS ops action", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "driver-ops-"));
+    try {
+      const bundle = makeValidBundle();
+      const row = bundle.scenarios.find(
+        (s) => s.platform === "IOS" && s.scenario === "auth_and_keyboard_input",
+      )!;
+      delete row.ops_detail;
+      row.observed_client += ". Operations instruction completed on screen.";
+      row.observed_server_or_recipient += ". Action receipt confirmed.";
+      const { env } = materializeEvidenceBundle(bundle, tmpDir);
+      const result = loadAndEvaluateLiveDriverEvidenceFromEnv(env);
+      expect(result.passed).toBe(false);
+      expect(result.liveAcceptanceEligible).toBe(false);
+      expect(result.gates.background_offline_sos_evidence).toBe("fail");
+      expect(result.errors.map((e) => e.code)).toContain(
+        "MISSING_OPS_INSTRUCTION",
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   describe("fail-closed loader & placeholder rejection", () => {
     it("fails closed when SR_LIVE_DRIVER_001_EVIDENCE_PATH is unset", () => {
       const evaluation = loadAndEvaluateLiveDriverEvidenceFromEnv({});
@@ -6005,6 +6126,8848 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       issuedAt: "2026-12-13T10:11:25Z",
     };
 
+    describe("SR-LIVE-DRIVER-001-DEV-2 operations evidence through the live loader", () => {
+      const completedTask = {
+        taskId: "TASK-AND-001",
+        orderId: "TEST-ORDER-AND-001",
+        proof: { photos: ["TEST-PHOTO-AND-01"] },
+        status: "completed",
+      };
+      function captureProofAndOffline({
+        scenarios,
+      }: DriverLiveEvidenceBundleInput) {
+        const row = scenarios[6]!;
+        row.ops_detail = makeOpsDetail(row, loginPayload.driverId);
+        return row;
+      }
+
+      function captureProof(bundle: DriverLiveEvidenceBundleInput) {
+        delete bundle.scenarios[2]!.ops_detail;
+        return captureProofAndOffline(bundle);
+      }
+
+      function expectRejected(
+        result: ReturnType<typeof runRound9Case>,
+        code: string,
+      ) {
+        expect(result.passed).toBe(false);
+        expect(result.liveAcceptanceEligible).toBe(false);
+        expect(result.gates.background_offline_sos_evidence).toBe("fail");
+        expect(result.canAutoRecordAcceptance).toBe(false);
+        const codes = result.errors.map((e) => e.code);
+        expect(codes).toContain(code);
+        expect(codes).not.toContain("REFERENCED_EVIDENCE_HASH_MISMATCH");
+      }
+
+      it("joins owned trip completion and platform offline without adding a lifecycle or recording acceptance", () => {
+        const result = runRound9Case(
+          (bundle) => {
+            expect(bundle.scenarios).toHaveLength(22);
+            captureProof(bundle);
+          },
+          (idx, payload) => {
+            if (idx !== 6) return false;
+            const server = payload.server_readback as Record<string, unknown>;
+            server.action_receipt = deepToSnake(
+              (server.ops_action as OpsReadback).actionReceipt,
+            );
+            return true;
+          },
+        );
+        expect(result.errors).toEqual([]);
+        expect(result.passed).toBe(true);
+        expect(Object.keys(result.gates)).toEqual(
+          ORIGINAL_REQUIRED_ACCEPTANCE_KEYS,
+        );
+        expect(result.canAutoRecordAcceptance).toBe(false);
+      });
+
+      it.each(["uber", "indriver", "grab", "grab_taiwan", "line-taxi"])(
+        "rejects unsupported driver self-service on %s even with matching receipts",
+        (platformCode) => {
+          const result = runRound9Case(({ scenarios }) => {
+            for (const row of scenarios.slice(2, 4)) {
+              row.ops_detail = makeOpsDetail(
+                row,
+                row.ops_detail!.screen.driverId,
+                platformCode,
+              );
+            }
+          });
+          expectRejected(result, "OPS_RESOURCE_MISMATCH");
+        },
+      );
+
+      describe("retained operations responses", () => {
+        it.each([
+          ["observed_server_or_recipient", { status: "accepted" }],
+          ["observed_server_or_recipient", { auditId: "AUD-OTHER-001" }],
+          ["observed_server_or_recipient", { resourceId: "TASK-AND-999" }],
+          ["observed_client", { requestId: "REQ-OTHER-001" }],
+        ] as const)("rejects conflicting receipt in %s %j", (field, change) => {
+          const result = runRound9Case((bundle) => {
+            const row = captureProof(bundle);
+            const receipt = makeOpsReadback(row).actionReceipt;
+            const data = {
+              ...completedTask,
+              actionReceipt: { ...receipt, ...change },
+            };
+            row[field] = JSON.stringify(
+              field === "observed_client"
+                ? {
+                    data,
+                    meta: {
+                      requestId: receipt.requestId,
+                      timestamp: receipt.createdAt,
+                    },
+                  }
+                : toSnakeCaseApiEnvelope(
+                    data,
+                    receipt.requestId,
+                    receipt.createdAt,
+                  ),
+            );
+          });
+          expectRejected(result, "OPS_RECEIPT_MISMATCH");
+        });
+
+        it("rejects conflicting receipt at the attachment root", () => {
+          const result = runRound9Case(captureProof, (idx, payload) => {
+            if (idx !== 6) return false;
+            const server = payload.server_readback as Record<string, unknown>;
+            const { actionReceipt } = server.ops_action as OpsReadback;
+            payload.actionReceipt = { ...actionReceipt, status: "failed" };
+            return true;
+          });
+          expectRejected(result, "OPS_RECEIPT_MISMATCH");
+        });
+
+        it("rejects an incomplete receipt with just a different action ID", () => {
+          const result = runRound9Case(captureProof, (idx, payload) => {
+            if (idx !== 6) return false;
+            const server = payload.server_readback as Record<string, unknown>;
+            server.action_receipt = { action_id: "REQ-OTHER-001" };
+            return true;
+          });
+          expectRejected(result, "OPS_RECEIPT_MISMATCH");
+        });
+
+        it("checks the receipt in the API metadata of a structured observation", () => {
+          const result = runRound9Case((bundle) => {
+            const row = captureProof(bundle);
+            const receipt = makeOpsReadback(row).actionReceipt;
+            row.observed_server_or_recipient = JSON.stringify({
+              data: completedTask,
+              meta: {
+                timestamp: receipt.createdAt,
+                requestId: receipt.requestId,
+                actionReceipt: { ...receipt, auditId: "AUD-OTHER-001" },
+              },
+            });
+          });
+          expectRejected(result, "OPS_RECEIPT_MISMATCH");
+        });
+
+        it("rejects a mutation response predating its own receipt", () => {
+          const result = runRound9Case((bundle) => {
+            const row = captureProof(bundle);
+            const actionReceipt = makeOpsReadback(row).actionReceipt;
+            row.observed_server_or_recipient = JSON.stringify(
+              toSnakeCaseApiEnvelope(
+                { ...completedTask, actionReceipt },
+                actionReceipt.requestId,
+                "2026-12-13T10:13:28.999999Z",
+              ),
+            );
+          });
+          expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+        });
+
+        function retainWrite(
+          payload: Record<string, unknown>,
+          data: Record<string, unknown>,
+          meta: { requestId?: string; timestamp?: string } = {},
+        ) {
+          const server = payload.server_readback as Record<string, unknown>;
+          const { actionReceipt } = server.ops_action as OpsReadback;
+          Object.assign(
+            server,
+            toSnakeCaseApiEnvelope(
+              { ...data, actionReceipt },
+              meta.requestId ?? actionReceipt.requestId,
+              meta.timestamp ?? actionReceipt.createdAt,
+            ),
+          );
+          return true;
+        }
+
+        describe("retained history", () => {
+          type Entry = (
+            readback: OpsReadback,
+            observed: string,
+            instruction: OpsDetail["instruction"],
+            screen: OpsDetail["screen"],
+          ) => unknown;
+          function historyCase(entry: Entry, index = 6, both = false) {
+            return runRound9Case(
+              both
+                ? captureProofAndOffline
+                : index === 6
+                  ? captureProof
+                  : undefined,
+              (idx, payload) => {
+                if (idx !== index) return false;
+                const server = payload.server_readback as {
+                  ops_action: OpsReadback;
+                  observed_at_utc: string;
+                };
+                payload.history = [
+                  entry(
+                    server.ops_action,
+                    server.observed_at_utc,
+                    (payload.ops_detail as OpsDetail).instruction,
+                    (payload.ops_detail as OpsDetail).screen,
+                  ),
+                ];
+                return true;
+              },
+            );
+          }
+
+          function expectAllowed(result: ReturnType<typeof historyCase>) {
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+            expect(result.liveAcceptanceEligible).toBe(true);
+            expect(result.gates.background_offline_sos_evidence).toBe("pass");
+            expect(result.canAutoRecordAcceptance).toBe(false);
+          }
+
+          describe.each([2, 6])("retained screen at index %i", (index) => {
+            function retained(
+              fields: Record<string, unknown>,
+              banner: Record<string, unknown> = {},
+            ) {
+              return historyCase(
+                (_, __, ___, screen) => ({
+                  screen: {
+                    ...screen,
+                    ...fields,
+                    banner: { ...screen.banner, ...banner },
+                  },
+                }),
+                index,
+              );
+            }
+            it.each([
+              { status: "failed" },
+              { status: "accepted" },
+              { auditId: "AUD-OTHER-01" },
+              { actionId: "REQ-OTHER-01" },
+            ])("rejects the conflicting banner %j", (fields) => {
+              expectRejected(retained({}, fields), "OPS_RECEIPT_MISMATCH");
+            });
+            it.each([
+              { device_alias: "driver-ios-01" },
+              { observed_runtime_SHA: "f".repeat(40) },
+              { build_receipt_ref: "BUILD-OTHER-01" },
+            ])("binds banner provenance %j", (fields) => {
+              expectRejected(retained(fields), "OPS_CAPTURE_MISMATCH");
+            });
+            it.each([
+              { resourceId: "TEST-WRONG-01" },
+              { instructionId: "TEST-WRONG-01" },
+              { action: "unbind" },
+              { driverId: "TEST-DRIVER-OTHER" },
+            ])("checks the screen resource and action %j", (fields) => {
+              expectRejected(retained(fields), "OPS_RESOURCE_MISMATCH");
+            });
+            it("checks the screen request against its banner", () => {
+              expectRejected(
+                retained({ requestId: "REQ-WRONG-01" }),
+                "OPS_RECEIPT_MISMATCH",
+              );
+            });
+            it("binds a different banner by the screen request alone", () => {
+              expectRejected(
+                retained(
+                  {},
+                  { actionId: "REQ-OTHER-01", auditId: "AUD-OTHER-01" },
+                ),
+                "OPS_RECEIPT_MISMATCH",
+              );
+            });
+            it("checks a standalone snake_case banner", () => {
+              expectRejected(
+                historyCase(
+                  (_, __, ___, { banner }) =>
+                    deepToSnake({ ...banner, status: "failed" }),
+                  index,
+                ),
+                "OPS_RECEIPT_MISMATCH",
+              );
+            });
+            it("checks the provenance of a redacted screen with a short banner", () => {
+              expectRejected(
+                historyCase(
+                  (_, __, ___, { banner }) => ({
+                    screen: {
+                      deviceAlias: "driver-ios-01",
+                      banner: deepToSnake(banner),
+                    },
+                  }),
+                  index,
+                ),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+            it("keeps a matching screen with only the displayed receipt fields", () => {
+              expectAllowed(retained({}));
+            });
+            it("keeps a different action when no receipt ID matches", () => {
+              expectAllowed(
+                retained(
+                  { requestId: "REQ-OTHER-01", action: "unbind" },
+                  {
+                    actionId: "REQ-OTHER-01",
+                    auditId: "AUD-OTHER-01",
+                    status: "failed",
+                  },
+                ),
+              );
+            });
+          });
+
+          describe.each([2, 6])("retained ops_detail at index %i", (index) => {
+            function retainedDetail(
+              changeInstruction: (
+                inst: Record<string, unknown>,
+                screen: OpsDetail["screen"],
+              ) => void = () => {},
+              options: {
+                wrapperKey?: "ops_detail" | "opsDetail" | null;
+                wrapperFields?: Record<string, unknown>;
+                screenFields?: Record<string, unknown>;
+                bannerFields?: Record<string, unknown>;
+              } = {},
+            ) {
+              return historyCase((_, __, instruction, screen) => {
+                const inst = structuredClone(instruction) as unknown as Record<
+                  string,
+                  unknown
+                >;
+                changeInstruction(inst, screen);
+                const group = {
+                  ...options.wrapperFields,
+                  screen: {
+                    ...screen,
+                    ...options.screenFields,
+                    banner: { ...screen.banner, ...options.bannerFields },
+                  },
+                  instruction: inst,
+                };
+                if (options.wrapperKey === null) return group;
+                return { [options.wrapperKey ?? "ops_detail"]: group };
+              }, index);
+            }
+
+            it.each([
+              { device_alias: "driver-ios-01" },
+              { platform: "IOS" },
+              { observed_runtime_SHA: "f".repeat(40) },
+              { build_receipt_ref: "BUILD-OTHER-01" },
+              { source_SHA: "f".repeat(40) },
+              { synthetic_task_event_ref: "TEST-OTHER-01" },
+              { deviceAlias: "driver-ios-01" },
+            ])("rejects instruction provenance mismatch %j", (fields) => {
+              expectRejected(
+                retainedDetail((inst) => Object.assign(inst, fields)),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+
+            it("rejects instruction observedAt mismatch", () => {
+              expectRejected(
+                retainedDetail((inst, screen) => {
+                  inst.observedAt = screen.displayedAt;
+                }),
+                "INVALID_OPS_TIMELINE",
+              );
+            });
+
+            it("rejects instruction snake_case observed_at mismatch", () => {
+              expectRejected(
+                retainedDetail((inst, screen) => {
+                  delete inst.observedAt;
+                  inst.observed_at = screen.displayedAt;
+                }),
+                "INVALID_OPS_TIMELINE",
+              );
+            });
+
+            it("rejects instruction value.effectiveAt mismatch", () => {
+              expectRejected(
+                retainedDetail((inst, screen) => {
+                  (inst.value as Record<string, unknown>).effectiveAt =
+                    screen.displayedAt;
+                }),
+                "INVALID_OPS_TIMELINE",
+              );
+            });
+
+            it("rejects instruction value.effective_at mismatch", () => {
+              expectRejected(
+                retainedDetail((inst, screen) => {
+                  const value = inst.value as Record<string, unknown>;
+                  delete value.effectiveAt;
+                  value.effective_at = screen.displayedAt;
+                }),
+                "INVALID_OPS_TIMELINE",
+              );
+            });
+
+            it("rejects instruction value.instructionId mismatch", () => {
+              expectRejected(
+                retainedDetail((inst) => {
+                  (inst.value as Record<string, unknown>).instructionId =
+                    "inst:task:TASK-OTHER-01:proof_required";
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+            });
+
+            it("rejects instruction value.instruction_id mismatch", () => {
+              expectRejected(
+                retainedDetail((inst) => {
+                  const value = inst.value as Record<string, unknown>;
+                  delete value.instructionId;
+                  value.instruction_id =
+                    "inst:task:TASK-OTHER-01:proof_required";
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+            });
+
+            it("rejects camelCase opsDetail wrapper and bare sibling group", () => {
+              expectRejected(
+                retainedDetail(
+                  (inst) => {
+                    inst.device_alias = "driver-ios-01";
+                  },
+                  { wrapperKey: "opsDetail" },
+                ),
+                "OPS_CAPTURE_MISMATCH",
+              );
+              expectRejected(
+                retainedDetail(
+                  (inst) => {
+                    inst.device_alias = "driver-ios-01";
+                  },
+                  { wrapperKey: null },
+                ),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+
+            it("rejects ops_detail wrapper provenance conflict and failed banner", () => {
+              expectRejected(
+                retainedDetail(() => {}, {
+                  wrapperFields: { device_alias: "driver-ios-01" },
+                }),
+                "OPS_CAPTURE_MISMATCH",
+              );
+              expectRejected(
+                retainedDetail(() => {}, {
+                  bannerFields: { status: "failed" },
+                }),
+                "OPS_RECEIPT_MISMATCH",
+              );
+            });
+
+            it("keeps unmodified ops_detail and redacted projections", () => {
+              expectAllowed(retainedDetail());
+              expectAllowed(
+                historyCase(
+                  (_, __, ___, screen) => ({ ops_detail: { screen } }),
+                  index,
+                ),
+              );
+              expectAllowed(
+                historyCase(
+                  (_, __, instruction, screen) => ({
+                    ops_detail: {
+                      screen,
+                      instruction: {
+                        value: { effectiveAt: instruction.value.effectiveAt },
+                      },
+                    },
+                  }),
+                  index,
+                ),
+              );
+            });
+
+            it("keeps an unrelated action with different instruction and provenance", () => {
+              expectAllowed(
+                retainedDetail(
+                  (inst) => {
+                    inst.device_alias = "driver-ios-01";
+                    (inst.value as Record<string, unknown>).instructionId =
+                      "inst:task:TASK-OTHER-01:proof_required";
+                  },
+                  {
+                    screenFields: {
+                      requestId: "REQ-OTHER-01",
+                      action: "unbind",
+                    },
+                    bannerFields: {
+                      actionId: "REQ-OTHER-01",
+                      auditId: "AUD-OTHER-01",
+                      status: "failed",
+                    },
+                  },
+                ),
+              );
+            });
+
+            it("keeps an independent earlier instruction query", () => {
+              expectAllowed(
+                historyCase(
+                  (_, __, { value }) =>
+                    toSnakeCaseApiEnvelope(
+                      {
+                        opsInstructions: [
+                          { ...value, effectiveAt: "2026-12-13T10:10:00Z" },
+                        ],
+                      },
+                      "REQ-READ-OLD",
+                      "2026-12-13T10:10:05Z",
+                    ),
+                  index,
+                ),
+              );
+            });
+          });
+
+          describe("copy provenance", () => {
+            it.each([
+              { device_alias: "TEST-other" },
+              { platform: "IOS" },
+              { source_SHA: "f".repeat(40) },
+              { observed_runtime_SHA: "f".repeat(40) },
+              { build_receipt_ref: "TEST-other" },
+              { synthetic_task_event_ref: "TEST-other" },
+              { deviceAlias: "TEST-other" },
+              { sourceSha: "f".repeat(40) },
+              { observedRuntimeSha: "f".repeat(40) },
+              { buildReceiptRef: "TEST-other" },
+              { syntheticTaskEventRef: "TEST-other" },
+            ])("checks every supplied capture key %j", (change) => {
+              expectRejected(
+                historyCase((copy) => ({ ...copy, ...change })),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+
+            it("checks the enclosing capture of a snake_case receipt", () => {
+              expectRejected(
+                historyCase(({ actionReceipt }) => ({
+                  deviceAlias: "TEST-other",
+                  entries: [deepToSnake({ actionReceipt })],
+                })),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+
+            it.each([
+              [6, "proof_pending"],
+              [2, "online"],
+            ] as const)(
+              "checks the state of a receipt copy at index %i",
+              (index, state) => {
+                expectRejected(
+                  historyCase((copy) => ({ ...copy, state }), index),
+                  "OPS_RECEIPT_MISMATCH",
+                );
+              },
+            );
+            it.each([2, 6])("keeps a matching copy at index %i", (index) => {
+              expectAllowed(historyCase((copy) => copy, index));
+            });
+          });
+
+          const task = { ...completedTask, driverId: loginPayload.driverId };
+          const offline = {
+            driverId: loginPayload.driverId,
+            platformCode: OFFLINE_PLATFORM,
+            status: "offline",
+            bindingState: "bound_offline",
+            canReceiveOrders: false,
+          };
+          describe.each([2, 6])(
+            "retained audit identity at index %i",
+            (index) => {
+              function auditCopies(fields: Record<string, unknown>) {
+                return runRound9Case(
+                  index === 6 ? captureProof : undefined,
+                  (idx, payload) => {
+                    if (idx !== index) return false;
+                    retainWrite(payload, index === 2 ? offline : completedTask);
+                    const server = payload.server_readback as {
+                      ops_action: OpsReadback;
+                      data: { action_receipt: Record<string, unknown> };
+                    };
+                    Object.assign(server.data.action_receipt, {
+                      actor_type: "system",
+                      tenant_id: "TEST-TEN-A",
+                    });
+                    payload.history = [
+                      {
+                        actionReceipt: {
+                          ...server.ops_action.actionReceipt,
+                          ...fields,
+                        },
+                      },
+                    ];
+                    return true;
+                  },
+                );
+              }
+              it.each([
+                { actorType: "system", tenantId: "TEST-TEN-B" },
+                { actorType: "first_party_passenger", tenantId: "TEST-TEN-A" },
+                { tenantId: null },
+                { actor_type: "ops_user" },
+              ])("rejects conflicting audit fields %j", (fields) => {
+                expectRejected(auditCopies(fields), "OPS_RECEIPT_MISMATCH");
+              });
+              it.each([{}, { actorType: "system", tenantId: "TEST-TEN-A" }])(
+                "keeps omitted or matching audit fields %j",
+                (fields) => {
+                  expectAllowed(auditCopies(fields));
+                },
+              );
+            },
+          );
+          describe("round-21 presence summary driverId and write receipt actorType", () => {
+            it("rejects same-version offline instruction summaries whose driverId conflicts with the instruction", () => {
+              const other = "TEST-DRIVER-OTHER";
+              const runSummary = (
+                buildData: (
+                  inst: OpsDetail["instruction"],
+                  id: string,
+                  platformCode: string,
+                ) => Record<string, unknown>,
+                options?: {
+                  timestamp?: (observedAt: string) => string;
+                  snake?: boolean;
+                  bare?: boolean;
+                },
+              ) =>
+                runRound9Case(undefined, (idx, payload) => {
+                  if (idx !== 2) return false;
+                  const inst = (payload.ops_detail as OpsDetail).instruction;
+                  const data = buildData(
+                    inst,
+                    loginPayload.driverId,
+                    OFFLINE_PLATFORM,
+                  );
+                  const ts = options?.timestamp
+                    ? options.timestamp(inst.observedAt)
+                    : inst.observedAt;
+                  if (options?.bare) {
+                    payload.history = [data];
+                  } else if (options?.snake === false) {
+                    payload.history = [
+                      {
+                        data,
+                        meta: { requestId: "REQ-READ-01", timestamp: ts },
+                      },
+                    ];
+                  } else {
+                    payload.history = [
+                      toSnakeCaseApiEnvelope(data, "REQ-READ-01", ts),
+                    ];
+                  }
+                  return true;
+                });
+
+              const between = (observedAt: string) =>
+                observedAt.replace("27Z", "27.5Z");
+              const makeData = (
+                inst: OpsDetail["instruction"],
+                p: string,
+                opts: {
+                  summaryDriver?: string | null;
+                  extraSummary?: Record<string, unknown>;
+                  presenceDriver?: string | "omit";
+                  listKey?: "presences" | "bindablePlatforms";
+                  instructions?: Record<string, unknown>[];
+                  omitInstructions?: boolean;
+                } = {},
+              ) => {
+                const V = inst.value;
+                const A: Record<string, unknown> = {
+                  platformCode: p,
+                  status: "online",
+                  bindingState: "degraded",
+                  canReceiveOrders: false,
+                  availableActions: V.availableActions,
+                };
+                if (opts.presenceDriver !== "omit") {
+                  A.driverId = opts.presenceDriver ?? other;
+                }
+                const B = {
+                  platformCode: p,
+                  status: "degraded",
+                  lastSyncAt: V.effectiveAt,
+                };
+                const listKey = opts.listKey ?? "presences";
+                const D: Record<string, unknown> = {
+                  ...(opts.summaryDriver === undefined
+                    ? { driverId: other }
+                    : opts.summaryDriver === null
+                      ? { driverId: null }
+                      : { driverId: opts.summaryDriver }),
+                  ...opts.extraSummary,
+                  [listKey]: [A],
+                  adapterStatuses: [B],
+                  ...(opts.omitInstructions
+                    ? {}
+                    : { opsInstructions: opts.instructions ?? [V] }),
+                };
+                return D;
+              };
+
+              // Exact Codex reproductions at :27 and :27.5 (other, omitted, matching child driverId)
+              for (const timestamp of [(at: string) => at, between]) {
+                expectRejected(
+                  runSummary((inst, _id, p) => makeData(inst, p), {
+                    timestamp,
+                  }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runSummary(
+                    (inst, _id, p) =>
+                      makeData(inst, p, { presenceDriver: "omit" }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runSummary(
+                    (inst, id, p) => makeData(inst, p, { presenceDriver: id }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              }
+
+              // camelCase envelope, mixed alias, bindablePlatforms, empty presences (enveloped & bare), equivalent UTC precision (.000000Z)
+              expectRejected(
+                runSummary((inst, _id, p) => makeData(inst, p), {
+                  timestamp: between,
+                  snake: false,
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, id, p) =>
+                    makeData(inst, p, {
+                      summaryDriver: id,
+                      extraSummary: { driver_id: other },
+                      presenceDriver: id,
+                    }),
+                  { timestamp: between, snake: false },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, { listKey: "bindablePlatforms" }),
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, _id, p) => ({
+                    driverId: other,
+                    presences: [],
+                    adapterStatuses: [
+                      {
+                        platformCode: p,
+                        status: "degraded",
+                        lastSyncAt: inst.value.effectiveAt,
+                      },
+                    ],
+                    opsInstructions: [inst.value],
+                  }),
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, _id, p) => ({
+                    driverId: other,
+                    presences: [],
+                    adapterStatuses: [
+                      {
+                        platformCode: p,
+                        status: "degraded",
+                        lastSyncAt: inst.value.effectiveAt,
+                      },
+                    ],
+                    opsInstructions: [inst.value],
+                  }),
+                  { bare: true },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, {
+                      instructions: [
+                        {
+                          ...inst.value,
+                          effectiveAt: inst.value.effectiveAt.replace(
+                            "Z",
+                            ".000000Z",
+                          ),
+                        },
+                      ],
+                    }),
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+
+              // Positive controls
+              for (const timestamp of [(at: string) => at, between]) {
+                expectAllowed(
+                  runSummary(
+                    (inst, id, p) => {
+                      const d = makeData(inst, p, { presenceDriver: id });
+                      delete d.driverId;
+                      return d;
+                    },
+                    { timestamp },
+                  ),
+                );
+                expectAllowed(
+                  runSummary(
+                    (inst, _id, p) => {
+                      const d = makeData(inst, p, { presenceDriver: "omit" });
+                      delete d.driverId;
+                      return d;
+                    },
+                    { timestamp },
+                  ),
+                );
+                expectAllowed(
+                  runSummary(
+                    (inst, id, p) =>
+                      makeData(inst, p, {
+                        summaryDriver: id,
+                        presenceDriver: id,
+                      }),
+                    { timestamp },
+                  ),
+                );
+              }
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, {
+                      instructions: [
+                        {
+                          ...inst.value,
+                          instructionId: `inst:platform:${other}:${p}:go_offline_required`,
+                          driverId: other,
+                        },
+                      ],
+                    }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) => makeData(inst, p, { instructions: [] }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, { omitInstructions: true }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) =>
+                    makeData(inst, p, {
+                      instructions: [
+                        {
+                          ...inst.value,
+                          effectiveAt: "2026-12-13T10:11:00Z",
+                        },
+                      ],
+                    }),
+                  { timestamp: () => "2026-12-13T10:11:00Z" },
+                ),
+              );
+              expectAllowed(
+                runSummary(
+                  (inst, _id, p) => {
+                    const V = inst.value;
+                    return {
+                      presences: [
+                        {
+                          driverId: other,
+                          platformCode: p,
+                          status: "offline",
+                          bindingState: "degraded",
+                          canReceiveOrders: false,
+                          availableActions: [
+                            {
+                              ...V.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ],
+                        },
+                      ],
+                      adapterStatuses: [
+                        {
+                          platformCode: p,
+                          status: "degraded",
+                          lastSyncAt: V.effectiveAt,
+                        },
+                      ],
+                      opsInstructions: [V],
+                    };
+                  },
+                  { timestamp: (at) => at },
+                ),
+              );
+            });
+
+            describe.each([2, 6])(
+              "write receipt explicit actorType at index %i",
+              (index) => {
+                const runSingleCopy = (
+                  mutate: (
+                    payload: Record<string, unknown>,
+                    server: {
+                      ops_action: OpsReadback;
+                      data: { action_receipt: Record<string, unknown> };
+                    },
+                  ) => void,
+                ) =>
+                  runRound9Case(
+                    index === 6 ? captureProof : undefined,
+                    (idx, payload) => {
+                      if (idx !== index) return false;
+                      retainWrite(
+                        payload,
+                        index === 2 ? offline : completedTask,
+                      );
+                      const server = payload.server_readback as {
+                        ops_action: OpsReadback;
+                        data: { action_receipt: Record<string, unknown> };
+                      };
+                      mutate(payload, server);
+                      return true;
+                    },
+                  );
+
+                it.each(["first_party_passenger", "", "driver_user", null])(
+                  "rejects invalid single-copy actor_type %j on server_readback.data.action_receipt",
+                  (actorType) => {
+                    expectRejected(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = actorType;
+                      }),
+                      "OPS_RECEIPT_MISMATCH",
+                    );
+                  },
+                );
+
+                it.each(["first_party_passenger", ""])(
+                  "rejects invalid actorType %j in camelCase same-request history envelope",
+                  (actorType) => {
+                    expectRejected(
+                      runSingleCopy((payload, server) => {
+                        const R = server.ops_action.actionReceipt;
+                        const resource = index === 2 ? offline : completedTask;
+                        payload.history = [
+                          {
+                            data: {
+                              ...resource,
+                              actionReceipt: { ...R, actorType },
+                            },
+                            meta: {
+                              requestId: R.requestId,
+                              timestamp: R.createdAt,
+                            },
+                          },
+                        ];
+                      }),
+                      "OPS_RECEIPT_MISMATCH",
+                    );
+                  },
+                );
+
+                it("rejects first_party_passenger on meta.actionReceipt", () => {
+                  expectRejected(
+                    runSingleCopy((payload, server) => {
+                      const R = server.ops_action.actionReceipt;
+                      payload.history = [
+                        {
+                          data: {},
+                          meta: {
+                            requestId: R.requestId,
+                            timestamp: R.createdAt,
+                            actionReceipt: {
+                              ...R,
+                              actorType: "first_party_passenger",
+                            },
+                          },
+                        },
+                      ];
+                    }),
+                    "OPS_RECEIPT_MISMATCH",
+                  );
+                });
+
+                it("enforces endpoint-specific allowed actorType values and keeps omitted/unrelated positives", () => {
+                  if (index === 2) {
+                    expectRejected(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = "ops_user";
+                      }),
+                      "OPS_RECEIPT_MISMATCH",
+                    );
+                    expectAllowed(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = "system";
+                      }),
+                    );
+                  } else {
+                    expectAllowed(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = "ops_user";
+                      }),
+                    );
+                    expectAllowed(
+                      runSingleCopy((_, server) => {
+                        server.data.action_receipt.actor_type = "system";
+                      }),
+                    );
+                    expectRejected(
+                      runSingleCopy((payload, server) => {
+                        const R = server.ops_action.actionReceipt;
+                        server.data.action_receipt.actor_type = "ops_user";
+                        payload.history = [
+                          {
+                            actionReceipt: { ...R, actorType: "system" },
+                          },
+                        ];
+                      }),
+                      "OPS_RECEIPT_MISMATCH",
+                    );
+                  }
+
+                  // Omitted actorType
+                  expectAllowed(runSingleCopy(() => {}));
+                  // Unrelated request with passenger actorType
+                  expectAllowed(
+                    runSingleCopy((payload, server) => {
+                      const R = server.ops_action.actionReceipt;
+                      payload.history = [
+                        {
+                          data: {
+                            actionReceipt: {
+                              ...R,
+                              actionId: "REQ-UNRELATED-01",
+                              auditId: "AUD-UNRELATED-01",
+                              requestId: "REQ-UNRELATED-01",
+                              actionName: "unrelated_action",
+                              resourceId: "UNRELATED-RES-01",
+                              actorType: "first_party_passenger",
+                            },
+                          },
+                          meta: {
+                            requestId: "REQ-UNRELATED-01",
+                            timestamp: R.createdAt,
+                          },
+                        },
+                      ];
+                    }),
+                  );
+                });
+              },
+            );
+          });
+
+          describe("round-22 direct proof task resource and same-summary presence bindings", () => {
+            const between = (observedAt: string) =>
+              observedAt.replace("27Z", "27.5Z");
+
+            it("rejects single tasks carrying this proof_required instruction directly for another resource", () => {
+              const runProofHistory = (
+                buildData: (
+                  inst: OpsDetail["instruction"],
+                  id: string,
+                ) => Record<string, unknown>,
+                options?: {
+                  timestamp?: (observedAt: string) => string;
+                  snake?: boolean;
+                  bare?: boolean;
+                },
+              ) =>
+                runRound9Case(captureProof, (idx, payload) => {
+                  if (idx !== 6) return false;
+                  const inst = (payload.ops_detail as OpsDetail).instruction;
+                  const data = buildData(inst, loginPayload.driverId);
+                  const ts = options?.timestamp
+                    ? options.timestamp(inst.observedAt)
+                    : inst.observedAt;
+                  if (options?.bare) {
+                    payload.history = [data];
+                  } else if (options?.snake === false) {
+                    payload.history = [
+                      {
+                        data,
+                        meta: { requestId: "REQ-READ-01", timestamp: ts },
+                      },
+                    ];
+                  } else {
+                    payload.history = [
+                      toSnakeCaseApiEnvelope(data, "REQ-READ-01", ts),
+                    ];
+                  }
+                  return true;
+                });
+
+              const makeOwned = (
+                V: OpsDetail["instruction"]["value"],
+                id: string,
+                overrides: Record<string, unknown> = {},
+              ): Record<string, unknown> => ({
+                taskId: "TASK-OTHER-01",
+                orderId: V.orderId,
+                availableActions: V.availableActions,
+                driverId: id,
+                sourcePlatform: null,
+                status: "proof_pending",
+                startedAt: V.effectiveAt,
+                opsInstructions: [V],
+                ...overrides,
+              });
+              const makeView = (
+                V: OpsDetail["instruction"]["value"],
+                overrides: Record<string, unknown> = {},
+              ): Record<string, unknown> => ({
+                taskId: "TASK-OTHER-01",
+                orderId: V.orderId,
+                availableActions: V.availableActions,
+                orderDomain: "owned",
+                localStatus: "proof_pending",
+                sourcePlatform: "drts",
+                updatedAt: V.effectiveAt,
+                allowedActions: ["complete"],
+                opsInstructions: [V],
+                ...overrides,
+              });
+
+              // Exact Codex reproductions at :27 and :27.5
+              for (const timestamp of [(at: string) => at, between]) {
+                expectRejected(
+                  runProofHistory((inst, id) => makeOwned(inst.value, id), {
+                    timestamp,
+                  }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory((inst) => makeView(inst.value), {
+                    timestamp,
+                  }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst, id) =>
+                      makeOwned(inst.value, id, {
+                        orderId: "TEST-ORDER-OTHER-01",
+                      }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst) =>
+                      makeView(inst.value, {
+                        orderId: "TEST-ORDER-OTHER-01",
+                      }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst, id) => ({ items: [makeOwned(inst.value, id)] }),
+                    { timestamp },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+                expectRejected(
+                  runProofHistory(
+                    (inst) => ({ items: [makeView(inst.value)] }),
+                    { timestamp, snake: false },
+                  ),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              }
+
+              // Bare object, camel envelope, omitted taskId with wrong orderId, wrong driverId
+              expectRejected(
+                runProofHistory((inst, id) => makeOwned(inst.value, id), {
+                  timestamp: between,
+                  bare: true,
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runProofHistory((inst) => makeView(inst.value), {
+                  timestamp: between,
+                  snake: false,
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runProofHistory(
+                  (inst, id) => {
+                    const data = makeOwned(inst.value, id, {
+                      orderId: "TEST-ORDER-OTHER-01",
+                    });
+                    delete data.taskId;
+                    return data;
+                  },
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runProofHistory(
+                  (inst) =>
+                    makeOwned(inst.value, "TEST-DRIVER-OTHER", {
+                      taskId: inst.value.taskId,
+                    }),
+                  { timestamp: between },
+                ),
+                "OPS_RESOURCE_MISMATCH",
+              );
+
+              // Positive controls
+              expectAllowed(
+                runProofHistory(
+                  (inst, id) =>
+                    makeOwned(inst.value, id, { taskId: inst.value.taskId }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runProofHistory(
+                  (inst) => makeView(inst.value, { taskId: inst.value.taskId }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runProofHistory(
+                  (inst, id) =>
+                    makeOwned(inst.value, id, {
+                      opsInstructions: [
+                        {
+                          ...inst.value,
+                          instructionId:
+                            "inst:task:TASK-OTHER-01:proof_required",
+                          taskId: "TASK-OTHER-01",
+                        },
+                      ],
+                    }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runProofHistory(
+                  (inst, id) => ({
+                    taskId: "TASK-OLD-01",
+                    orderId: inst.value.orderId,
+                    driverId: id,
+                    status: "cancelled",
+                    opsInstructions: [],
+                  }),
+                  { timestamp: between },
+                ),
+              );
+              expectAllowed(
+                runProofHistory(
+                  (inst) => ({
+                    items: [
+                      makeView(inst.value, {
+                        taskId: inst.value.taskId,
+                        opsInstructions: undefined,
+                      }),
+                      {
+                        taskId: "TASK-OTHER-01",
+                        orderId: "TEST-ORDER-OTHER-01",
+                        orderDomain: "forwarded",
+                        sourcePlatform: "uber",
+                        localStatus: "on_trip",
+                      },
+                    ],
+                    opsInstructions: [inst.value],
+                  }),
+                  { timestamp: between },
+                ),
+              );
+            });
+
+            it("rejects conflicting bindings across projections in the same offline presence summary without leaking values", () => {
+              const runPresenceHistory = (
+                buildHistory: (
+                  inst: OpsDetail["instruction"],
+                  id: string,
+                  p: string,
+                ) => unknown[],
+              ) =>
+                runRound9Case(undefined, (idx, payload) => {
+                  if (idx !== 2) return false;
+                  const inst = (payload.ops_detail as OpsDetail).instruction;
+                  payload.history = buildHistory(
+                    inst,
+                    loginPayload.driverId,
+                    OFFLINE_PLATFORM,
+                  );
+                  return true;
+                });
+
+              const makePresence = (
+                V: OpsDetail["instruction"]["value"],
+                id: string,
+                p: string,
+                overrides: Record<string, unknown> = {},
+              ): Record<string, unknown> => ({
+                driverId: id,
+                platformCode: p,
+                status: "online",
+                bindingState: "degraded",
+                canReceiveOrders: false,
+                availableActions: V.availableActions,
+                accountId: "TEST-ACCOUNT-A",
+                bindingEpoch: "TEST-EPOCH-A",
+                reauthRequired: false,
+                ...overrides,
+              });
+              const makeSummary = (
+                V: OpsDetail["instruction"]["value"],
+                id: string,
+                p: string,
+                presences: Record<string, unknown>[],
+                bindablePlatforms: Record<string, unknown>[],
+                includeInstructions = true,
+              ): Record<string, unknown> => ({
+                driverId: id,
+                presences,
+                bindablePlatforms,
+                adapterStatuses: [
+                  {
+                    platformCode: p,
+                    status: "degraded",
+                    lastSyncAt: V.effectiveAt,
+                  },
+                ],
+                ...(includeInstructions ? { opsInstructions: [V] } : {}),
+              });
+              const expectNoSensitiveLeak = (
+                result: ReturnType<typeof runRound9Case>,
+              ) => {
+                const dumped = `${JSON.stringify(result.errors)}${JSON.stringify(result.unverifiedItems)}`;
+                for (const secret of [
+                  "TEST-ACCOUNT-A",
+                  "TEST-ACCOUNT-B",
+                  "TEST-EPOCH-A",
+                  "TEST-EPOCH-B",
+                ]) {
+                  expect(dumped).not.toContain(secret);
+                }
+              };
+
+              // Exact Codex reproductions at :27 and :27.5
+              for (const ts of [(at: string) => at, between]) {
+                for (const snake of [true, false]) {
+                  const epochResult = runPresenceHistory((inst, id, p) => {
+                    const A = makePresence(inst.value, id, p);
+                    const D = makeSummary(
+                      inst.value,
+                      id,
+                      p,
+                      [A],
+                      [{ ...A, bindingEpoch: "TEST-EPOCH-B" }],
+                    );
+                    return [
+                      snake
+                        ? toSnakeCaseApiEnvelope(
+                            D,
+                            "REQ-READ-01",
+                            ts(inst.observedAt),
+                          )
+                        : {
+                            data: D,
+                            meta: {
+                              requestId: "REQ-READ-01",
+                              timestamp: ts(inst.observedAt),
+                            },
+                          },
+                    ];
+                  });
+                  expectRejected(epochResult, "OPS_RESOURCE_MISMATCH");
+                  expectNoSensitiveLeak(epochResult);
+                }
+
+                const accountResult = runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const D = makeSummary(
+                    inst.value,
+                    id,
+                    p,
+                    [A],
+                    [{ ...A, accountId: "TEST-ACCOUNT-B" }],
+                  );
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      ts(inst.observedAt),
+                    ),
+                  ];
+                });
+                expectRejected(accountResult, "OPS_RESOURCE_MISMATCH");
+                expectNoSensitiveLeak(accountResult);
+
+                for (const nullFirst of [false, true]) {
+                  const nullEpochResult = runPresenceHistory((inst, id, p) => {
+                    const A = makePresence(inst.value, id, p);
+                    const N = { ...A, bindingEpoch: null };
+                    const D = makeSummary(
+                      inst.value,
+                      id,
+                      p,
+                      [nullFirst ? N : A],
+                      [nullFirst ? A : N],
+                    );
+                    return [
+                      toSnakeCaseApiEnvelope(
+                        D,
+                        "REQ-READ-01",
+                        ts(inst.observedAt),
+                      ),
+                    ];
+                  });
+                  expectRejected(nullEpochResult, "OPS_RESOURCE_MISMATCH");
+                  expectNoSensitiveLeak(nullEpochResult);
+                }
+              }
+
+              // maskedAccountId, bindingState, bare summary, duplicate presences, :27 without opsInstructions
+              for (const conflict of [
+                { maskedAccountId: "acct***B" },
+                { bindingState: "reauth_required" },
+              ]) {
+                expectRejected(
+                  runPresenceHistory((inst, id, p) => {
+                    const A = makePresence(inst.value, id, p, {
+                      maskedAccountId: "acct***A",
+                    });
+                    const D = makeSummary(
+                      inst.value,
+                      id,
+                      p,
+                      [A],
+                      [{ ...A, ...conflict }],
+                    );
+                    return [
+                      toSnakeCaseApiEnvelope(
+                        D,
+                        "REQ-READ-01",
+                        between(inst.observedAt),
+                      ),
+                    ];
+                  }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              }
+              expectRejected(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  return [
+                    makeSummary(
+                      inst.value,
+                      id,
+                      p,
+                      [A],
+                      [{ ...A, bindingEpoch: "TEST-EPOCH-B" }],
+                    ),
+                  ];
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const D = makeSummary(
+                    inst.value,
+                    id,
+                    p,
+                    [A, { ...A, bindingEpoch: "TEST-EPOCH-B" }],
+                    [],
+                  );
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+              expectRejected(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const D = makeSummary(
+                    inst.value,
+                    id,
+                    p,
+                    [A],
+                    [{ ...A, bindingEpoch: "TEST-EPOCH-B" }],
+                    false,
+                  );
+                  return [
+                    toSnakeCaseApiEnvelope(D, "REQ-READ-01", inst.observedAt),
+                  ];
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+
+              // Positive controls
+              expectAllowed(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const D = makeSummary(inst.value, id, p, [A], [{ ...A }]);
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+              );
+              expectAllowed(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p, {
+                    bindingEpoch: null,
+                  });
+                  const D = makeSummary(inst.value, id, p, [A], [{ ...A }]);
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+              );
+              expectAllowed(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const omitted: Record<string, unknown> = { ...A };
+                  delete omitted.accountId;
+                  delete omitted.bindingEpoch;
+                  const D = makeSummary(inst.value, id, p, [A], [omitted]);
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+              );
+              expectAllowed(
+                runPresenceHistory((inst, id, p) => {
+                  const A = makePresence(inst.value, id, p);
+                  const otherPlatform = makePresence(inst.value, id, "uber", {
+                    accountId: "TEST-ACCOUNT-B",
+                    bindingEpoch: "TEST-EPOCH-B",
+                  });
+                  const D = makeSummary(
+                    inst.value,
+                    id,
+                    p,
+                    [A],
+                    [{ ...A }, otherPlatform],
+                  );
+                  return [
+                    toSnakeCaseApiEnvelope(
+                      D,
+                      "REQ-READ-01",
+                      between(inst.observedAt),
+                    ),
+                  ];
+                }),
+              );
+              for (const secondTs of [(at: string) => at, between]) {
+                expectAllowed(
+                  runPresenceHistory((inst, id, p) => {
+                    const A = makePresence(inst.value, id, p);
+                    const B = {
+                      ...A,
+                      accountId: "TEST-ACCOUNT-B",
+                      bindingEpoch: "TEST-EPOCH-B",
+                    };
+                    return [
+                      toSnakeCaseApiEnvelope(
+                        makeSummary(inst.value, id, p, [A], []),
+                        "REQ-READ-01",
+                        inst.observedAt,
+                      ),
+                      toSnakeCaseApiEnvelope(
+                        makeSummary(inst.value, id, p, [B], []),
+                        "REQ-READ-02",
+                        secondTs(inst.observedAt),
+                      ),
+                    ];
+                  }),
+                );
+              }
+            });
+          });
+          describe("round-23 retained write HTTP error status and error envelope rejection", () => {
+            const explicitError = {
+              code: "ACTION_NOT_AUTHORIZED",
+              message: "Action not authorized",
+              retryable: false,
+              trace_id: "TEST-TRACE-001",
+            };
+
+            const expectNoErrorEcho = (
+              result: ReturnType<typeof runRound9Case>,
+            ) => {
+              for (const diagnostic of [
+                JSON.stringify(result.errors),
+                JSON.stringify(result.unverifiedItems),
+                formatEvaluationFailureSummary(result),
+              ]) {
+                expect(diagnostic).not.toMatch(
+                  /ACTION_NOT_AUTHORIZED|Action not authorized|TEST-TRACE-001/,
+                );
+              }
+            };
+
+            describe.each([2, 6])("at scenario index %i", (index) => {
+              const runHistory = (
+                buildHistory: (
+                  receipt: OpsReadback["actionReceipt"],
+                  data: Record<string, unknown>,
+                  envelope: Record<string, unknown>,
+                ) => unknown[],
+              ) =>
+                runRound9Case(
+                  index === 6 ? captureProof : undefined,
+                  (idx, payload) => {
+                    if (idx !== index) return false;
+                    const server = payload.server_readback as {
+                      ops_action: OpsReadback;
+                    };
+                    const receipt = server.ops_action.actionReceipt;
+                    const data =
+                      index === 6
+                        ? completedTask
+                        : {
+                            driverId: loginPayload.driverId,
+                            platformCode: OFFLINE_PLATFORM,
+                            status: "offline",
+                            bindingState: "bound_offline",
+                            canReceiveOrders: false,
+                          };
+                    const envelope = toSnakeCaseApiEnvelope(
+                      { ...data, actionReceipt: receipt },
+                      receipt.requestId,
+                      receipt.createdAt,
+                    );
+                    payload.history = buildHistory(receipt, data, envelope);
+                    return true;
+                  },
+                );
+
+              it("rejects explicit HTTP error status aliases and error fields on the same write response", () => {
+                // Exact Codex repros
+                const exactRepros: Array<
+                  (
+                    receipt: OpsReadback["actionReceipt"],
+                    data: Record<string, unknown>,
+                    envelope: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (_, __, E) => [{ ...E, status_code: 403 }],
+                  (_, __, E) => [{ ...E, status_code: 500 }],
+                  (_, __, E) => [
+                    {
+                      ...E,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        httpStatusCode: 500,
+                      },
+                    },
+                  ],
+                  (_, __, E) => [{ ...E, error: explicitError }],
+                ];
+                for (const build of exactRepros) {
+                  const res = runHistory(build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+
+                // All 6 HTTP status aliases on root (numeric, string, malformed)
+                const rootErrorPatches: Record<string, unknown>[] = [
+                  { status_code: 403 },
+                  { statusCode: 500 },
+                  { http_status: 400 },
+                  { httpStatus: "403" },
+                  { http_status_code: "500" },
+                  { httpStatusCode: 302 },
+                  { status_code: "403 Forbidden" },
+                  { status_code: 199 },
+                  { status_code: 200.5 },
+                  { status_code: true },
+                ];
+                for (const patch of rootErrorPatches) {
+                  const res = runHistory((_, __, E) => [{ ...E, ...patch }]);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+
+                // All 6 HTTP status aliases and error on meta
+                const metaErrorPatches: Record<string, unknown>[] = [
+                  { status_code: 403 },
+                  { statusCode: 500 },
+                  { http_status: "403" },
+                  { httpStatus: 503 },
+                  { http_status_code: 401 },
+                  { httpStatusCode: 500 },
+                  { error: explicitError },
+                ];
+                for (const patch of metaErrorPatches) {
+                  const res = runHistory((_, __, E) => [
+                    {
+                      ...E,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        ...patch,
+                      },
+                    },
+                  ]);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+
+                // Mixed 200 + error
+                const mixedCases: Array<
+                  (E: Record<string, unknown>) => Record<string, unknown>
+                > = [
+                  (E) => ({
+                    ...E,
+                    status_code: 200,
+                    meta: {
+                      ...(E.meta as Record<string, unknown>),
+                      httpStatusCode: 500,
+                    },
+                  }),
+                  (E) => ({
+                    ...E,
+                    status_code: 200,
+                    error: explicitError,
+                  }),
+                ];
+                for (const wrap of mixedCases) {
+                  const res = runHistory((_, __, E) => [wrap(E)]);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("rejects camelCase, error-only, meta receipt, transport-wrapped, flat, bare, and conflicting-meta error envelopes", () => {
+                const cases: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  // camelCase envelope
+                  (R, D) => [
+                    {
+                      data: { ...D, actionReceipt: R },
+                      meta: { requestId: R.requestId, timestamp: R.createdAt },
+                      statusCode: 403,
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      data: { ...D, actionReceipt: R },
+                      meta: { requestId: R.requestId, timestamp: R.createdAt },
+                      error: explicitError,
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      data: { ...D, actionReceipt: R },
+                      meta: {
+                        requestId: R.requestId,
+                        timestamp: R.createdAt,
+                        http_status_code: 500,
+                      },
+                    },
+                  ],
+                  // Error-only envelope (no data, no actionReceipt)
+                  (R) => [
+                    {
+                      error: explicitError,
+                      meta: { request_id: R.requestId, timestamp: R.createdAt },
+                    },
+                  ],
+                  (R) => [
+                    {
+                      status_code: 403,
+                      meta: { request_id: R.requestId },
+                    },
+                  ],
+                  // Receipt on meta.action_receipt
+                  (R, D) => [
+                    {
+                      data: deepToSnake(D),
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                        action_receipt: deepToSnake(R),
+                        http_status: 500,
+                      },
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      data: deepToSnake(D),
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                        action_receipt: deepToSnake(R),
+                      },
+                      status_code: 403,
+                    },
+                  ],
+                  // HTTP transport wrapper (object & JSON string)
+                  (_, __, E) => [{ method: "POST", status_code: 403, body: E }],
+                  (_, __, E) => [
+                    { statusCode: 500, response: JSON.stringify(E) },
+                  ],
+                  (_, __, E) => [JSON.stringify({ ...E, status_code: 403 })],
+                  (R, D) => [
+                    {
+                      status_code: 403,
+                      body: deepToSnake({ ...D, actionReceipt: R }),
+                    },
+                  ],
+                  // Flat error record (no meta)
+                  (R) => [
+                    {
+                      status_code: 403,
+                      request_id: R.requestId,
+                      error: explicitError,
+                    },
+                  ],
+                  (R) => [
+                    {
+                      statusCode: 500,
+                      requestId: R.requestId,
+                    },
+                  ],
+                  // Bare object with action_receipt (no meta, no data)
+                  (R, D) => [
+                    {
+                      ...(deepToSnake({ ...D, actionReceipt: R }) as Record<
+                        string,
+                        unknown
+                      >),
+                      status_code: 403,
+                    },
+                  ],
+                  // Conflicting dual-alias meta
+                  (R) => [
+                    {
+                      meta: {
+                        requestId: R.requestId,
+                        request_id: "REQ-OTHER",
+                        timestamp: R.createdAt,
+                      },
+                      status_code: 403,
+                    },
+                  ],
+                ];
+
+                for (const build of cases) {
+                  const res = runHistory(build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("allows 2xx/omitted/null/false envelopes, unrelated failed queries, independent failed retries, distinct failed writes, and unbound errors", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  // Omitted status/error
+                  (_, __, E) => [E],
+                  // 2xx statuses
+                  (_, __, E) => [{ ...E, status_code: 200 }],
+                  (_, __, E) => [{ ...E, statusCode: 201 }],
+                  (_, __, E) => [
+                    { ...E, http_status: "200", httpStatusCode: "204" },
+                  ],
+                  (_, __, E) => [
+                    {
+                      ...E,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        httpStatusCode: 200,
+                        status_code: "200",
+                      },
+                    },
+                  ],
+                  // Null / false
+                  (_, __, E) => [{ ...E, status_code: null, error: null }],
+                  (_, __, E) => [{ ...E, error: false }],
+                  // Unrelated failed query
+                  (R) => [
+                    {
+                      status_code: 500,
+                      error: {
+                        code: "UPSTREAM_UNAVAILABLE",
+                        message: "retry",
+                        retryable: true,
+                        trace_id: "TEST-TRACE-QUERY",
+                      },
+                      meta: {
+                        request_id: "REQ-QUERY-500",
+                        timestamp: R.createdAt,
+                      },
+                    },
+                  ],
+                  // Distinguishable independent failed retry (alone)
+                  (R) => [
+                    {
+                      status_code: 403,
+                      error: {
+                        code: "ACTION_NOT_AUTHORIZED",
+                        message: "Action not authorized",
+                        retryable: false,
+                        trace_id: "TEST-TRACE-RETRY",
+                      },
+                      meta: {
+                        request_id: "REQ-RETRY-01",
+                        timestamp: R.createdAt,
+                      },
+                    },
+                  ],
+                  // Independent failed retry alongside succeeding 200 write
+                  (R, __, E) => [
+                    {
+                      status_code: 403,
+                      error: {
+                        code: "ACTION_NOT_AUTHORIZED",
+                        message: "Action not authorized",
+                        retryable: false,
+                        trace_id: "TEST-TRACE-RETRY",
+                      },
+                      meta: {
+                        request_id: "REQ-RETRY-01",
+                        timestamp: R.createdAt,
+                      },
+                    },
+                    { ...E, status_code: 200 },
+                  ],
+                  // Wrapped independent failed retry
+                  (R) => [
+                    {
+                      status_code: 500,
+                      body: {
+                        error: { code: "TEMP" },
+                        meta: {
+                          request_id: "REQ-RETRY-01",
+                          timestamp: R.createdAt,
+                        },
+                      },
+                    },
+                  ],
+                  // Outer independent failed retry nesting succeeding 200 retry
+                  (R, __, E) => [
+                    {
+                      status_code: 500,
+                      meta: {
+                        request_id: "REQ-RETRY-01",
+                        timestamp: R.createdAt,
+                      },
+                      error: { code: "TEMP" },
+                      retry_success: { ...E, status_code: 200 },
+                    },
+                  ],
+                  // Distinct other-action write with its own failed receipt
+                  (R) => [
+                    {
+                      status_code: 500,
+                      error: { code: "RETRY" },
+                      meta: {
+                        request_id: "REQ-ACCEPT-01",
+                        timestamp: R.createdAt,
+                      },
+                      data: {
+                        action_receipt: {
+                          action_id: "REQ-ACCEPT-01",
+                          audit_id: "AUD-ACCEPT-01",
+                          request_id: "REQ-ACCEPT-01",
+                          action_name: "driver_accept_task",
+                          resource_type: R.resourceType,
+                          resource_id: R.resourceId,
+                          actor_id: R.actorId,
+                          status: "failed",
+                          created_at: R.createdAt,
+                        },
+                      },
+                    },
+                  ],
+                  // Unbound error entry without meta, requestId, or actionReceipt
+                  () => [{ status_code: 500, error: { code: "UNRELATED" } }],
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistory(build));
+                }
+              });
+            });
+          });
+          describe("round-24 prior retryable proof completion attempts and flat requestId error scoping", () => {
+            const retryableError = {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "retry",
+              retryable: true,
+              trace_id: "TEST-TRACE-01",
+            };
+            const retryableErrorCamel = {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "retry",
+              retryable: true,
+              traceId: "TEST-TRACE-01",
+            };
+            const expectNoErrorEcho = (
+              result: ReturnType<typeof runRound9Case>,
+            ) => {
+              for (const diagnostic of [
+                JSON.stringify(result.errors),
+                JSON.stringify(result.unverifiedItems),
+                formatEvaluationFailureSummary(result),
+              ]) {
+                expect(diagnostic).not.toMatch(
+                  /UPSTREAM_UNAVAILABLE|ACTION_NOT_AUTHORIZED|Action not authorized|TEST-TRACE-01/,
+                );
+              }
+            };
+            const runHistoryForIndex = (
+              index: 2 | 6,
+              buildHistory: (
+                receipt: OpsReadback["actionReceipt"],
+                data: Record<string, unknown>,
+                envelope: Record<string, unknown>,
+              ) => unknown[],
+            ) =>
+              runRound9Case(
+                index === 6 ? captureProof : undefined,
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  const server = payload.server_readback as {
+                    ops_action: OpsReadback;
+                  };
+                  const receipt = server.ops_action.actionReceipt;
+                  const data =
+                    index === 6
+                      ? completedTask
+                      : {
+                          driverId: loginPayload.driverId,
+                          platformCode: OFFLINE_PLATFORM,
+                          status: "offline",
+                          bindingState: "bound_offline",
+                          canReceiveOrders: false,
+                        };
+                  const envelope = {
+                    ...toSnakeCaseApiEnvelope(
+                      { ...data, actionReceipt: receipt },
+                      receipt.requestId,
+                      receipt.createdAt,
+                    ),
+                    status_code: 200,
+                  };
+                  payload.history = buildHistory(receipt, data, envelope);
+                  return true;
+                },
+              );
+
+            describe("Finding 1: prior retryable proof completion attempts (idx=6 only)", () => {
+              it("allows verifiable prior receipt-free retryable proof completion attempts alongside succeeding write response", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  // 1. Exact Codex repro: flat snake_case 503 retryable before success
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    },
+                    E,
+                  ],
+                  // 2. Swapped order
+                  (R, __, E) => [
+                    E,
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    },
+                  ],
+                  // 3. camelCase flat (both orders)
+                  (R, __, E) => [
+                    {
+                      statusCode: 503,
+                      requestId: R.requestId,
+                      observedAtUtc: "2026-12-13T10:13:28.5Z",
+                      error: retryableErrorCamel,
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    E,
+                    {
+                      statusCode: 503,
+                      requestId: R.requestId,
+                      observedAtUtc: "2026-12-13T10:13:28.5Z",
+                      error: retryableErrorCamel,
+                    },
+                  ],
+                  // 4. meta form (snake & camelCase, both orders)
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      error: retryableError,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    E,
+                    {
+                      status_code: 503,
+                      error: retryableError,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                  ],
+                  (R, __, E) => [
+                    {
+                      statusCode: 503,
+                      error: retryableErrorCamel,
+                      meta: {
+                        requestId: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    E,
+                    {
+                      statusCode: 503,
+                      error: retryableErrorCamel,
+                      meta: {
+                        requestId: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                  ],
+                  // 5. Multiple prior retryable failures
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.2Z",
+                      error: retryableError,
+                    },
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    },
+                    E,
+                  ],
+                  // 6. Gateway 503 without error body
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                    },
+                    E,
+                  ],
+                  // 7. Stringified JSON prior retryable attempt
+                  (R, __, E) => [
+                    JSON.stringify({
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    }),
+                    E,
+                  ],
+                  // 8. Wrapped retryable 503 alongside success
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      body: {
+                        error: retryableError,
+                        meta: {
+                          request_id: R.requestId,
+                          timestamp: "2026-12-13T10:13:28.5Z",
+                        },
+                      },
+                    },
+                    E,
+                  ],
+                ];
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+
+              it("does not generalize prior retryable attempts to offline (idx=2)", () => {
+                for (const build of [
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    __: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                    },
+                    E,
+                  ],
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    __: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => [
+                    {
+                      status_code: 503,
+                      error: retryableError,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                    },
+                    E,
+                  ],
+                ]) {
+                  const res = runHistoryForIndex(2, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("rejects same-response errors, receipt-bearing, non-retryable, untimed, out-of-window, incomplete, and capture-conflicting attempts", () => {
+                const basePrior = (R: OpsReadback["actionReceipt"]) => ({
+                  status_code: 503,
+                  request_id: R.requestId,
+                  observed_at_utc: "2026-12-13T10:13:28.5Z",
+                  error: retryableError,
+                });
+
+                const receiptMismatchCases: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  // Same successful response carries error
+                  (_, __, E) => [
+                    { ...E, status_code: 503, error: retryableError },
+                  ],
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      error: retryableError,
+                      retry_success: E,
+                    },
+                  ],
+                  // Prior attempt carries contradictory or matching receipt
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      action_receipt: deepToSnake({ ...R, status: "failed" }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      action_receipt: deepToSnake(R),
+                    },
+                    E,
+                  ],
+                  // Non-retryable / auth / terminal / 200+error / outer 403 wrapper
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      error: { ...retryableError, retryable: false },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [{ ...basePrior(R), status_code: 403 }, E],
+                  (R, __, E) => [{ ...basePrior(R), status_code: 401 }, E],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      status_code: 500,
+                      error: {
+                        code: "PROOF_REQUIRED",
+                        message: "retry",
+                        retryable: true,
+                        trace_id: "TEST-TRACE-01",
+                      },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      status_code: 500,
+                      error: {
+                        code: "TASK_ALREADY_COMPLETED",
+                        message: "retry",
+                        retryable: true,
+                        trace_id: "TEST-TRACE-01",
+                      },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [{ ...basePrior(R), status_code: 200 }, E],
+                  (R, __, E) => [
+                    {
+                      status_code: 403,
+                      body: {
+                        error: retryableError,
+                        meta: {
+                          request_id: R.requestId,
+                          timestamp: "2026-12-13T10:13:28.5Z",
+                        },
+                      },
+                    },
+                    E,
+                  ],
+                  // Lacking timing proof / out-of-window / conflicting dual timestamps
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: R.requestId,
+                      error: retryableError,
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      error: retryableError,
+                      meta: { request_id: R.requestId },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      observed_at_utc: "2026-12-13T10:13:27.5Z",
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      observed_at_utc: "2026-12-13T10:13:29Z",
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      observed_at_utc: "2026-12-13T10:13:29.5Z",
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...basePrior(R),
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      observedAtUtc: "2026-12-13T10:13:29Z",
+                    },
+                    E,
+                  ],
+                  // Missing subsequent successful write response or bad receipt status
+                  (R) => [basePrior(R)],
+                  (R) => [
+                    basePrior(R),
+                    {
+                      status_code: 200,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                      },
+                    },
+                  ],
+                  (R, D) => [
+                    basePrior(R),
+                    {
+                      ...toSnakeCaseApiEnvelope(
+                        { ...D, actionReceipt: { ...R, status: "accepted" } },
+                        R.requestId,
+                        R.createdAt,
+                      ),
+                      status_code: 200,
+                    },
+                  ],
+                ];
+
+                for (const build of receiptMismatchCases) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+
+                // Incomplete task status on subsequent write response
+                const incompleteRes = runHistoryForIndex(6, (R, D) => [
+                  basePrior(R),
+                  {
+                    ...toSnakeCaseApiEnvelope(
+                      { ...D, status: "proof_pending", actionReceipt: R },
+                      R.requestId,
+                      R.createdAt,
+                    ),
+                    status_code: 200,
+                  },
+                ]);
+                expectRejected(incompleteRes, "OPS_RESOURCE_MISMATCH");
+                expectNoErrorEcho(incompleteRes);
+
+                // Capture conflict on prior attempt
+                const captureRes = runHistoryForIndex(6, (R, __, E) => [
+                  { ...basePrior(R), device_alias: "other-device" },
+                  E,
+                ]);
+                expectRejected(captureRes, "OPS_CAPTURE_MISMATCH");
+                expectNoErrorEcho(captureRes);
+              });
+            });
+
+            describe.each([2, 6] as const)(
+              "Finding 2: flat requestId error scoping at scenario index %i",
+              (index) => {
+                it("allows independent outer failed attempts identified by flat request_id / requestId", () => {
+                  const positives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    // Exact Codex repro
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    // camelCase
+                    (R, __, E) => [
+                      {
+                        statusCode: 503,
+                        error: retryableErrorCamel,
+                        requestId: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    // Stringified nested success
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: JSON.stringify(E),
+                      },
+                    ],
+                    // Intermediate wrapper
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        wrapper: { retry_success: E },
+                      },
+                    ],
+                    // Matching dual aliases
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        requestId: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                  ];
+
+                  for (const build of positives) {
+                    expectAllowed(runHistoryForIndex(index, build));
+                  }
+                });
+
+                it("rejects same-request, conflicting dual-alias, flat-vs-meta conflict, empty, and unbound outer error wrappers", () => {
+                  const negatives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    // Same requestId (flat & meta)
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        meta: {
+                          request_id: R.requestId,
+                          timestamp: R.createdAt,
+                        },
+                        retry_success: E,
+                      },
+                    ],
+                    // Conflicting flat dual aliases
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        requestId: "REQ-OTHER-02",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: R.requestId,
+                        requestId: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    // Conflicting flat vs meta requestId
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        meta: {
+                          request_id: "REQ-OTHER-02",
+                          timestamp: R.createdAt,
+                        },
+                        retry_success: E,
+                      },
+                    ],
+                    // Empty requestId
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    // Unbound wrappers
+                    (_, __, E) => [{ status_code: 503, body: E }],
+                    (_, __, E) => [
+                      { status_code: 503, error: retryableError, body: E },
+                    ],
+                    // Outer unbound 503 above scoped wrapper
+                    (_, __, E) => [
+                      {
+                        status_code: 503,
+                        body: {
+                          request_id: "REQ-OTHER-01",
+                          retry_success: E,
+                        },
+                      },
+                    ],
+                  ];
+
+                  for (const build of negatives) {
+                    const res = runHistoryForIndex(index, build);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expectNoErrorEcho(res);
+                  }
+                });
+              },
+            );
+          });
+          describe("round-25 write requestId consistency, provable completion write response, and HTTP body error correlation", () => {
+            const retryableError = {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "retry",
+              retryable: true,
+              trace_id: "TEST-TRACE-01",
+            };
+            const expectNoErrorEcho = (
+              result: ReturnType<typeof runRound9Case>,
+            ) => {
+              for (const diagnostic of [
+                JSON.stringify(result.errors),
+                JSON.stringify(result.unverifiedItems),
+                formatEvaluationFailureSummary(result),
+              ]) {
+                expect(diagnostic).not.toMatch(
+                  /PROOF_REQUIRED|TASK_ALREADY_COMPLETED|MIN_PHOTO_COUNT_NOT_MET|UPSTREAM_UNAVAILABLE|TEST-TRACE-01|proof required|retry/,
+                );
+              }
+            };
+            const runHistoryForIndex = (
+              index: 2 | 6,
+              buildHistory: (
+                receipt: OpsReadback["actionReceipt"],
+                data: Record<string, unknown>,
+                envelope: Record<string, unknown>,
+              ) => unknown[],
+            ) =>
+              runRound9Case(
+                index === 6 ? captureProof : undefined,
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  const server = payload.server_readback as {
+                    ops_action: OpsReadback;
+                  };
+                  const receipt = server.ops_action.actionReceipt;
+                  const data =
+                    index === 6
+                      ? completedTask
+                      : {
+                          driverId: loginPayload.driverId,
+                          platformCode: OFFLINE_PLATFORM,
+                          status: "offline",
+                          bindingState: "bound_offline",
+                          canReceiveOrders: false,
+                        };
+                  const envelope = {
+                    ...toSnakeCaseApiEnvelope(
+                      { ...data, actionReceipt: receipt },
+                      receipt.requestId,
+                      receipt.createdAt,
+                    ),
+                    status_code: 200,
+                  };
+                  payload.history = buildHistory(receipt, data, envelope);
+                  return true;
+                },
+              );
+            const makePriorFailure = (R: OpsReadback["actionReceipt"]) => ({
+              status_code: 503,
+              request_id: R.requestId,
+              observed_at_utc: "2026-12-13T10:13:28.5Z",
+              error: retryableError,
+            });
+
+            describe.each([2, 6] as const)(
+              "Finding 1: same successful write requestId consistency at scenario index %i",
+              (index) => {
+                it("rejects contradictory flat/data requestId aliases on a matched successful write", () => {
+                  const negatives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    (_, __, E) => [{ ...E, request_id: "REQ-OTHER-01" }],
+                    (_, __, E) => [{ ...E, requestId: "REQ-OTHER-01" }],
+                    (_, __, E) => [{ ...E, request_id: "" }],
+                    (_, __, E) => [{ ...E, request_id: null }],
+                    (_, __, E) => [
+                      {
+                        ...E,
+                        data: {
+                          ...(E.data as Record<string, unknown>),
+                          request_id: "REQ-OTHER-01",
+                        },
+                      },
+                    ],
+                    (R, D) => [
+                      {
+                        ...D,
+                        request_id: "REQ-OTHER-01",
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: R,
+                      },
+                    ],
+                    (R, D) => [
+                      {
+                        ...D,
+                        requestId: "REQ-OTHER-01",
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: R,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        ...E,
+                        request_id: R.requestId,
+                        requestId: "REQ-OTHER-01",
+                      },
+                    ],
+                  ];
+
+                  for (const build of negatives) {
+                    const res = runHistoryForIndex(index, build);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expect(res.canAutoRecordAcceptance).toBe(false);
+                  }
+                  if (index === 6) {
+                    const res = runHistoryForIndex(6, (R, __, E) => [
+                      makePriorFailure(R),
+                      { ...E, request_id: "REQ-OTHER-01" },
+                    ]);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expect(res.canAutoRecordAcceptance).toBe(false);
+                  }
+                });
+
+                it("preserves matching flat requestId, omitted flat requestId, and independent outer failures", () => {
+                  const positives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    (R, __, E) => [{ ...E, request_id: R.requestId }],
+                    (R, __, E) => [{ ...E, requestId: R.requestId }],
+                    (R, __, E) => [
+                      {
+                        ...E,
+                        request_id: R.requestId,
+                        requestId: R.requestId,
+                      },
+                    ],
+                    (_, __, E) => [E],
+                    (R, D) => [
+                      {
+                        ...D,
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: R,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 503,
+                        error: retryableError,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                  ];
+
+                  for (const build of positives) {
+                    expectAllowed(runHistoryForIndex(index, build));
+                  }
+                });
+              },
+            );
+
+            describe("Finding 2: provable successful write response and flat timestamp validation (idx=6)", () => {
+              it("rejects non-envelope or receipt-less copies as proof of retry success and rejects invalid flat timestamps", () => {
+                const receiptMismatchCases: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R) => [makePriorFailure(R), R],
+                  (R) => [
+                    makePriorFailure(R),
+                    { action_receipt: deepToSnake(R) },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    {
+                      ...E,
+                      data: null,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        action_receipt: deepToSnake(R),
+                      },
+                    },
+                  ],
+                  (R, D, E) => [
+                    makePriorFailure(R),
+                    {
+                      ...E,
+                      data: deepToSnake(D),
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        action_receipt: deepToSnake(R),
+                      },
+                    },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, data: deepToSnake(R) },
+                  ],
+                  (R, D) => [
+                    makePriorFailure(R),
+                    {
+                      ...D,
+                      request_id: R.requestId,
+                      status_code: 200,
+                      timestamp: R.createdAt,
+                      actionReceipt: R,
+                    },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, data: JSON.stringify(E.data) },
+                  ],
+                ];
+
+                for (const build of receiptMismatchCases) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                }
+
+                const timelineMismatchCases: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, D) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      F,
+                      {
+                        ...D,
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: F.observed_at_utc,
+                        actionReceipt: R,
+                      },
+                    ];
+                  },
+                  (R, D) => [
+                    {
+                      ...D,
+                      request_id: R.requestId,
+                      status_code: 200,
+                      timestamp: "2026-12-13T10:13:28.5Z",
+                      actionReceipt: R,
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      ...D,
+                      request_id: R.requestId,
+                      status_code: 200,
+                      timestamp: "2026-12-13T10:13:31Z",
+                      actionReceipt: R,
+                    },
+                  ],
+                  (R, D) => [
+                    {
+                      ...D,
+                      request_id: R.requestId,
+                      status_code: 200,
+                      timestamp: "not-a-timestamp",
+                      actionReceipt: R,
+                    },
+                  ],
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [F, { ...E, timestamp: F.observed_at_utc }];
+                  },
+                ];
+
+                for (const build of timelineMismatchCases) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "INVALID_OPS_READBACK_TIMELINE");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                }
+              });
+
+              it("allows legitimate retries in both orders (object/string envelope, camelCase) and ordinary historical copies without prior failure", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [makePriorFailure(R), E],
+                  (R, __, E) => [E, makePriorFailure(R)],
+                  (R, __, E) => [makePriorFailure(R), JSON.stringify(E)],
+                  (R, __, E) => [JSON.stringify(E), makePriorFailure(R)],
+                  (R, D) => [
+                    makePriorFailure(R),
+                    {
+                      data: { ...D, actionReceipt: R },
+                      meta: {
+                        requestId: R.requestId,
+                        timestamp: R.createdAt,
+                      },
+                    },
+                  ],
+                  (R) => [R],
+                  (R) => [{ action_receipt: deepToSnake(R) }],
+                  (R, __, E) => [
+                    {
+                      ...E,
+                      data: null,
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        action_receipt: deepToSnake(R),
+                      },
+                    },
+                  ],
+                  (R, D, E) => [
+                    {
+                      ...E,
+                      data: deepToSnake(D),
+                      meta: {
+                        ...(E.meta as Record<string, unknown>),
+                        action_receipt: deepToSnake(R),
+                      },
+                    },
+                  ],
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+            });
+
+            describe("Finding 3: HTTP response body terminal error correlation (idx=6)", () => {
+              const terminalError = {
+                code: "PROOF_REQUIRED",
+                message: "proof required",
+                retryable: false,
+                trace_id: "TEST-TRACE-01",
+              };
+
+              it("rejects terminal or non-retryable errors hidden in object/string HTTP bodies without echoing details", () => {
+                const negatives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: terminalError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: JSON.stringify({ error: terminalError }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: { ...terminalError, retryable: true } },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: JSON.stringify({
+                        error: { ...terminalError, retryable: true },
+                      }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: { ...retryableError, retryable: false } },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: JSON.stringify({
+                        error: { ...retryableError, retryable: false },
+                      }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      meta: {
+                        request_id: R.requestId,
+                        timestamp: "2026-12-13T10:13:28.5Z",
+                      },
+                      body: { error: terminalError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      response_body: { error: terminalError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      rawBody: JSON.stringify({ error: terminalError }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      response: { body: { error: terminalError } },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      request_id: R.requestId,
+                      observed_at_utc: "2026-12-13T10:13:28.5Z",
+                      status_code: 200,
+                      body: { error: retryableError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: retryableError, status_code: 403 },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { action_receipt: deepToSnake(R) },
+                    },
+                    E,
+                  ],
+                ];
+
+                for (const build of negatives) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("allows retryable non-terminal body errors, bodyless/plain-text 503, and independent outer requests", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: { error: retryableError },
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: JSON.stringify({ error: retryableError }),
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    { ...makePriorFailure(R), error: undefined },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    { ...makePriorFailure(R), error: undefined, body: null },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    { ...makePriorFailure(R), error: undefined, body: "" },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      error: undefined,
+                      body: "Service Unavailable",
+                    },
+                    E,
+                  ],
+                  (R, __, E) => [
+                    {
+                      status_code: 503,
+                      request_id: "REQ-OTHER-01",
+                      timestamp: R.createdAt,
+                      body: { error: terminalError },
+                      retry_success: E,
+                    },
+                  ],
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+            });
+          });
+          describe("round-26 flat requestId receipt correlation, SDK-provable completion responses, same-HTTP-response constraints, and nested response terminal errors", () => {
+            const retryableError = {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "retry",
+              retryable: true,
+              trace_id: "TEST-TRACE-01",
+            };
+            const terminalBody = {
+              error: {
+                ...retryableError,
+                code: "PROOF_REQUIRED",
+                retryable: false,
+              },
+            };
+            const expectNoErrorEcho = (
+              result: ReturnType<typeof runRound9Case>,
+            ) => {
+              for (const diagnostic of [
+                JSON.stringify(result.errors),
+                JSON.stringify(result.unverifiedItems),
+                formatEvaluationFailureSummary(result),
+              ]) {
+                expect(diagnostic).not.toMatch(
+                  /PROOF_REQUIRED|TASK_ALREADY_COMPLETED|MIN_PHOTO_COUNT_NOT_MET|UPSTREAM_UNAVAILABLE|TEST-TRACE-01|proof required|retry/,
+                );
+              }
+            };
+            const runHistoryForIndex = (
+              index: 2 | 6,
+              buildHistory: (
+                receipt: OpsReadback["actionReceipt"],
+                data: Record<string, unknown>,
+                envelope: Record<string, unknown>,
+              ) => unknown[],
+            ) =>
+              runRound9Case(
+                index === 6 ? captureProof : undefined,
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  const server = payload.server_readback as {
+                    ops_action: OpsReadback;
+                  };
+                  const receipt = server.ops_action.actionReceipt;
+                  const data =
+                    index === 6
+                      ? completedTask
+                      : {
+                          driverId: loginPayload.driverId,
+                          platformCode: OFFLINE_PLATFORM,
+                          status: "offline",
+                          bindingState: "bound_offline",
+                          canReceiveOrders: false,
+                        };
+                  const envelope = {
+                    ...toSnakeCaseApiEnvelope(
+                      { ...data, actionReceipt: receipt },
+                      receipt.requestId,
+                      receipt.createdAt,
+                    ),
+                    status_code: 200,
+                  };
+                  payload.history = buildHistory(receipt, data, envelope);
+                  return true;
+                },
+              );
+            const makePriorFailure = (R: OpsReadback["actionReceipt"]) => ({
+              status_code: 503,
+              request_id: R.requestId,
+              observed_at_utc: "2026-12-13T10:13:28.5Z",
+              error: retryableError,
+            });
+            const makeOtherReceipt = (
+              R: OpsReadback["actionReceipt"],
+              index: 2 | 6,
+            ) => ({
+              ...R,
+              actionId: "REQ-OTHER-01",
+              requestId: "REQ-OTHER-01",
+              auditId: "AUDIT-OTHER-01",
+              actionName:
+                index === 2 ? "set_platform_online" : "driver_accept_task",
+            });
+
+            describe.each([2, 6] as const)(
+              "Finding 1: flat requestId carrying another action receipt at scenario index %i",
+              (index) => {
+                it("rejects mismatched flat requestId paired with another action receipt", () => {
+                  const negatives: Array<
+                    (R: OpsReadback["actionReceipt"]) => unknown[]
+                  > = [
+                    (R) => [
+                      {
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        action_receipt: deepToSnake(makeOtherReceipt(R, index)),
+                      },
+                    ],
+                    (R) => [
+                      {
+                        requestId: R.requestId,
+                        statusCode: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: makeOtherReceipt(R, index),
+                      },
+                    ],
+                    (R) => [
+                      {
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        body: {
+                          action_receipt: deepToSnake(
+                            makeOtherReceipt(R, index),
+                          ),
+                        },
+                      },
+                    ],
+                  ];
+
+                  for (const build of negatives) {
+                    const res = runHistoryForIndex(index, build);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expect(res.canAutoRecordAcceptance).toBe(false);
+                  }
+                });
+
+                it("allows independent other-action flat write and matching flat write for R", () => {
+                  const positives: Array<
+                    (R: OpsReadback["actionReceipt"]) => unknown[]
+                  > = [
+                    (R) => {
+                      const X = makeOtherReceipt(R, index);
+                      return [
+                        {
+                          request_id: X.requestId,
+                          status_code: 200,
+                          timestamp: R.createdAt,
+                          action_receipt: deepToSnake(X),
+                        },
+                      ];
+                    },
+                    (R) => {
+                      const X = makeOtherReceipt(R, index);
+                      return [
+                        {
+                          requestId: X.requestId,
+                          statusCode: 200,
+                          timestamp: R.createdAt,
+                          actionReceipt: X,
+                        },
+                      ];
+                    },
+                    (R) => [
+                      {
+                        request_id: R.requestId,
+                        status_code: 200,
+                        timestamp: R.createdAt,
+                        action_receipt: deepToSnake(R),
+                      },
+                    ],
+                    (R) => [
+                      {
+                        requestId: R.requestId,
+                        statusCode: 200,
+                        timestamp: R.createdAt,
+                        actionReceipt: R,
+                      },
+                    ],
+                  ];
+
+                  for (const build of positives) {
+                    expectAllowed(runHistoryForIndex(index, build));
+                  }
+                });
+              },
+            );
+
+            describe("Finding 2: array data and HTTP 204/205 cannot prove completion retry success (idx=6)", () => {
+              it("rejects data arrays, HTTP 204/205 responses, and contradictory receipts inside data arrays", () => {
+                const negatives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [makePriorFailure(R), { ...E, data: [E.data] }],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    JSON.stringify({ ...E, data: [E.data] }),
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, status_code: 204 },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, status_code: 205 },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, statusCode: "204" },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, http_status: "205" },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    {
+                      status_code: 204,
+                      request_id: R.requestId,
+                      body: E,
+                    },
+                  ],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    JSON.stringify({ ...E, status_code: 204 }),
+                  ],
+                  (R, __, E) => [
+                    {
+                      ...E,
+                      data: [
+                        {
+                          ...(E.data as Record<string, unknown>),
+                          action_receipt: deepToSnake({
+                            ...R,
+                            auditId: "AUDIT-WRONG-01",
+                          }),
+                        },
+                      ],
+                    },
+                  ],
+                ];
+
+                for (const build of negatives) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                }
+              });
+
+              it("allows valid [F, E], [E, F], stringified E, and HTTP 201 completion retry responses", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => [makePriorFailure(R), E],
+                  (R, __, E) => [E, makePriorFailure(R)],
+                  (R, __, E) => [makePriorFailure(R), JSON.stringify(E)],
+                  (R, __, E) => [
+                    makePriorFailure(R),
+                    { ...E, status_code: 201 },
+                  ],
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+            });
+
+            describe.each([2, 6] as const)(
+              "Finding 3: same HTTP response outer constraints at scenario index %i",
+              (index) => {
+                it("rejects mismatched outer requestId/error and nested data.meta overriding outer meta", () => {
+                  const negatives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    (_, __, E) => [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        status_code: 403,
+                        body: E,
+                      },
+                    ],
+                    (_, __, E) => [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        status_code: 403,
+                        body: JSON.stringify(E),
+                      },
+                    ],
+                    (_, __, E) => [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        status_code: 200,
+                        body: E,
+                      },
+                    ],
+                    (_, __, E) => [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        status_code: 200,
+                        body: JSON.stringify(E),
+                      },
+                    ],
+                    (_, __, E) => [
+                      {
+                        ...E,
+                        meta: {
+                          ...(E.meta as Record<string, unknown>),
+                          request_id: "REQ-OTHER-01",
+                        },
+                        data: {
+                          ...(E.data as Record<string, unknown>),
+                          meta: E.meta,
+                        },
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        ...E,
+                        meta: { timestamp: R.createdAt },
+                        data: {
+                          ...(E.data as Record<string, unknown>),
+                          meta: E.meta,
+                        },
+                      },
+                    ],
+                  ];
+
+                  for (const build of negatives) {
+                    const res = runHistoryForIndex(index, build);
+                    expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                    expect(res.canAutoRecordAcceptance).toBe(false);
+                  }
+                });
+
+                it("allows independent outer failure with retry_success and same-request 200 body:E", () => {
+                  const positives: Array<
+                    (
+                      R: OpsReadback["actionReceipt"],
+                      D: Record<string, unknown>,
+                      E: Record<string, unknown>,
+                    ) => unknown[]
+                  > = [
+                    (R, __, E) => [
+                      {
+                        status_code: 403,
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        retry_success: E,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 200,
+                        request_id: R.requestId,
+                        timestamp: R.createdAt,
+                        body: E,
+                      },
+                    ],
+                    (R, __, E) => [
+                      {
+                        status_code: 200,
+                        request_id: R.requestId,
+                        body: JSON.stringify(E),
+                      },
+                    ],
+                  ];
+
+                  for (const build of positives) {
+                    expectAllowed(runHistoryForIndex(index, build));
+                  }
+                });
+              },
+            );
+
+            describe("Finding 3 timeline and Finding 4 nested response terminal errors (idx=6)", () => {
+              it("rejects outer HTTP timestamp earlier than receipt createdAt for body:E and nested data.meta", () => {
+                const timelineNegatives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      F,
+                      {
+                        status_code: 200,
+                        request_id: R.requestId,
+                        timestamp: F.observed_at_utc,
+                        body: E,
+                      },
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      F,
+                      {
+                        status_code: 200,
+                        request_id: R.requestId,
+                        timestamp: F.observed_at_utc,
+                        body: JSON.stringify(E),
+                      },
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        ...E,
+                        meta: {
+                          ...(E.meta as Record<string, unknown>),
+                          timestamp: F.observed_at_utc,
+                        },
+                        data: {
+                          ...(E.data as Record<string, unknown>),
+                          meta: E.meta,
+                        },
+                      },
+                    ];
+                  },
+                ];
+
+                for (const build of timelineNegatives) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "INVALID_OPS_READBACK_TIMELINE");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                }
+
+                expectAllowed(
+                  runHistoryForIndex(6, (R, __, E) => [
+                    makePriorFailure(R),
+                    {
+                      status_code: 200,
+                      request_id: R.requestId,
+                      timestamp: R.createdAt,
+                      body: E,
+                    },
+                  ]),
+                );
+                expectAllowed(
+                  runHistoryForIndex(6, (R, __, E) => [
+                    makePriorFailure(R),
+                    {
+                      status_code: 200,
+                      request_id: R.requestId,
+                      body: JSON.stringify(E),
+                    },
+                  ]),
+                );
+              });
+
+              it("rejects terminal or unmatched errors when HTTP status/body are nested inside response", () => {
+                const negatives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: { status_code: 503, body: terminalBody },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: JSON.stringify(terminalBody),
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: JSON.stringify({
+                          status_code: 503,
+                          body: terminalBody,
+                        }),
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        http_response: {
+                          status_code: 503,
+                          body: terminalBody,
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: { error: F.error },
+                        },
+                      },
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 403,
+                          body: { error: F.error },
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          timestamp: R.createdAt,
+                          body: { error: F.error },
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                ];
+
+                for (const build of negatives) {
+                  const res = runHistoryForIndex(6, build);
+                  expectRejected(res, "OPS_RECEIPT_MISMATCH");
+                  expect(res.canAutoRecordAcceptance).toBe(false);
+                  expectNoErrorEcho(res);
+                }
+              });
+
+              it("allows other-request nested response errors and retryable same-request nested response followed by E", () => {
+                const positives: Array<
+                  (
+                    R: OpsReadback["actionReceipt"],
+                    D: Record<string, unknown>,
+                    E: Record<string, unknown>,
+                  ) => unknown[]
+                > = [
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        observed_at_utc: F.observed_at_utc,
+                        response: { status_code: 503, body: terminalBody },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    return [
+                      {
+                        request_id: "REQ-OTHER-01",
+                        timestamp: R.createdAt,
+                        response: { status_code: 503, body: terminalBody },
+                        retry_success: E,
+                      },
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: { error: F.error },
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        observed_at_utc: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: JSON.stringify({ error: F.error }),
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                  (R, __, E) => {
+                    const F = makePriorFailure(R);
+                    return [
+                      {
+                        request_id: R.requestId,
+                        timestamp: F.observed_at_utc,
+                        response: {
+                          status_code: 503,
+                          body: { error: F.error },
+                        },
+                      },
+                      E,
+                    ];
+                  },
+                ];
+
+                for (const build of positives) {
+                  expectAllowed(runHistoryForIndex(6, build));
+                }
+              });
+            });
+          });
+          describe.each([true, false])("API snake_case=%s", (snake) => {
+            function envelope(
+              data: unknown,
+              requestId: string,
+              timestamp: string,
+            ) {
+              return snake
+                ? toSnakeCaseApiEnvelope(data, requestId, timestamp)
+                : { data, meta: { requestId, timestamp } };
+            }
+            function write(
+              actionReceipt: OpsReadback["actionReceipt"],
+              fields: Record<string, unknown> = {},
+            ) {
+              return envelope(
+                { ...task, ...fields, actionReceipt },
+                actionReceipt.requestId,
+                actionReceipt.createdAt,
+              );
+            }
+
+            const { taskId, orderId, driverId } = task;
+            const identity = { taskId, orderId, driverId };
+            describe("resource snapshots", () => {
+              describe("query scope", () => {
+                const owned = {
+                  taskId,
+                  orderId,
+                  orderDomain: "owned",
+                  sourcePlatform: "drts",
+                  localStatus: "completed",
+                };
+                const forwarded = {
+                  taskId: "TASK-OTHER-01",
+                  orderId: "TEST-ORDER-OTHER-01",
+                  orderDomain: "forwarded",
+                  sourcePlatform: "uber",
+                  localStatus: "confirmed_by_platform",
+                };
+                function list(items: unknown[]) {
+                  return historyCase((_, observed) =>
+                    envelope({ items }, "REQ-READ-01", observed),
+                  );
+                }
+                it("allows a forwarded sibling of the completed task", () => {
+                  expectAllowed(list([owned, forwarded]));
+                });
+                it("keeps a cancelled predecessor after reassignment of the same order", () => {
+                  expectAllowed(
+                    list([
+                      {
+                        ...owned,
+                        taskId: "TASK-PREV-01",
+                        localStatus: "cancelled",
+                        completedAt: "2026-12-13T10:12:12Z",
+                      },
+                      owned,
+                    ]),
+                  );
+                });
+                it("does not let an instruction reference hide a task rollback", () => {
+                  expectRejected(
+                    list([
+                      {
+                        ...owned,
+                        instructionId: `inst:task:${taskId}:proof_required`,
+                        localStatus: "on_trip",
+                      },
+                    ]),
+                    "INVALID_TASK_STATUS_TRANSITION",
+                  );
+                });
+                it("checks ownership on each matching item", () => {
+                  expectRejected(
+                    list([owned, { ...forwarded, taskId, orderId }]),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+
+                function summary(status: string) {
+                  return historyCase(
+                    () =>
+                      envelope(
+                        {
+                          driverId,
+                          presences: [{ ...offline, status }],
+                          adapterStatuses: [
+                            {
+                              platformCode: OFFLINE_PLATFORM,
+                              status: "degraded",
+                            },
+                          ],
+                        },
+                        "REQ-READ-01",
+                        "2026-12-13T10:11:45Z",
+                      ),
+                    6,
+                    true,
+                  );
+                }
+                it("allows independent adapter health alongside offline presence", () => {
+                  expectAllowed(summary("offline"));
+                });
+                it("still checks simultaneous presence alongside adapter health", () => {
+                  expectRejected(summary("online"), "OPS_RESOURCE_MISMATCH");
+                });
+              });
+
+              describe("proof progression", () => {
+                it.each([
+                  ["cancelled", "10:13:27.5"],
+                  ["rejected", "10:13:27.5"],
+                  ["cancelled", "10:12:35"],
+                  ["rejected", "10:12:35"],
+                  ["on_trip", "10:13:27.5"],
+                  ["accepted", "10:13:27"],
+                ])("rejects %s at %s for this task", (status, time) => {
+                  expectRejected(
+                    historyCase(() =>
+                      envelope(
+                        { ...identity, status },
+                        "REQ-READ-01",
+                        `2026-12-13T${time}Z`,
+                      ),
+                    ),
+                    "INVALID_TASK_STATUS_TRANSITION",
+                  );
+                });
+                it("allows earlier acceptance, pending proof before submit and later completion", () => {
+                  expectAllowed(
+                    historyCase((_, observed) => [
+                      envelope(
+                        { ...identity, status: "completed" },
+                        "REQ-READ-01",
+                        observed,
+                      ),
+                      envelope(
+                        { ...identity, status: "accepted" },
+                        "REQ-READ-02",
+                        "2026-12-13T10:12:35Z",
+                      ),
+                      envelope(
+                        { ...identity, status: "proof_pending" },
+                        "REQ-READ-03",
+                        "2026-12-13T10:13:27.5Z",
+                      ),
+                    ]),
+                  );
+                });
+              });
+
+              describe("server instruction", () => {
+                function instructions(
+                  fields: Record<string, unknown>,
+                  index = 6,
+                  timestamp?: string,
+                ) {
+                  return historyCase(
+                    (_, __, { value, observedAt }) =>
+                      envelope(
+                        {
+                          ...(index === 6
+                            ? {
+                                items: [
+                                  { ...identity, status: "proof_pending" },
+                                ],
+                              }
+                            : { driverId }),
+                          opsInstructions: [{ ...value, ...fields }],
+                        },
+                        "REQ-READ-01",
+                        timestamp ?? observedAt,
+                      ),
+                    index,
+                  );
+                }
+                it("rejects an instruction expiring before submission", () => {
+                  expectRejected(
+                    instructions({ expiresAt: "2026-12-13T10:13:27.1Z" }),
+                    "INVALID_OPS_TIMELINE",
+                  );
+                });
+                it.each([
+                  [6, "complete"],
+                  [2, "go_offline"],
+                ] as const)(
+                  "rejects disabled server action at index %i",
+                  (index, action) => {
+                    expectRejected(
+                      instructions(
+                        {
+                          availableActions: [
+                            { action, enabled: false, riskLevel: "medium" },
+                          ],
+                        },
+                        index,
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  },
+                );
+                it("checks the same effective version in another query", () => {
+                  expectRejected(
+                    instructions(
+                      { availableActions: [] },
+                      6,
+                      "2026-12-13T10:13:26Z",
+                    ),
+                    "OPS_ACTION_NOT_ENABLED",
+                  );
+                });
+                it("keeps the matching list instruction", () => {
+                  expectAllowed(instructions({}));
+                });
+                it("keeps an older version of the same instruction ID", () => {
+                  expectAllowed(
+                    instructions(
+                      {
+                        effectiveAt: "2026-12-13T10:12:58Z",
+                        availableActions: [],
+                      },
+                      6,
+                      "2026-12-13T10:13:00Z",
+                    ),
+                  );
+                });
+              });
+
+              describe("offline instruction health", () => {
+                const effectiveAt = "2026-12-13T10:11:01Z";
+                function health(
+                  bindingState: string | undefined,
+                  status: string | undefined,
+                  {
+                    platformCode = OFFLINE_PLATFORM,
+                    timestamp,
+                    bindable = false,
+                    canReceiveOrders,
+                    lastSyncAt = effectiveAt,
+                    omitSync = false,
+                    updatedAt,
+                    opsInstructions,
+                  }: {
+                    platformCode?: string;
+                    timestamp?: string;
+                    bindable?: boolean;
+                    canReceiveOrders?: boolean;
+                    lastSyncAt?: string | null;
+                    omitSync?: boolean;
+                    updatedAt?: string;
+                    opsInstructions?:
+                      | unknown[]
+                      | ((
+                          value: OpsDetail["instruction"]["value"],
+                        ) => unknown[]);
+                  } = {},
+                ) {
+                  return historyCase(
+                    (_, __, { value, observedAt }) =>
+                      envelope(
+                        {
+                          driverId,
+                          [bindable ? "bindablePlatforms" : "presences"]: [
+                            {
+                              driverId,
+                              platformCode: OFFLINE_PLATFORM,
+                              status: "online",
+                              bindingState,
+                              canReceiveOrders,
+                              updatedAt,
+                              driverSelfServiceBinding: true,
+                              availableActions: value.availableActions,
+                            },
+                          ],
+                          adapterStatuses: status
+                            ? [
+                                {
+                                  platformCode,
+                                  status,
+                                  lastSyncAt: omitSync ? undefined : lastSyncAt,
+                                },
+                              ]
+                            : undefined,
+                          opsInstructions:
+                            typeof opsInstructions === "function"
+                              ? opsInstructions(value)
+                              : (opsInstructions ?? [value]),
+                        },
+                        "REQ-READ-01",
+                        timestamp ?? observedAt,
+                      ),
+                    2,
+                  );
+                }
+                describe("presence instruction version", () => {
+                  const updatedAt = "2026-12-13T10:11:26Z";
+                  it("uses presence.updatedAt when lastSyncAt is explicitly null", () => {
+                    expectRejected(
+                      health("degraded", "down", {
+                        lastSyncAt: null,
+                        updatedAt,
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it.each([
+                    { lastSyncAt: effectiveAt, updatedAt },
+                    { lastSyncAt: null, updatedAt: effectiveAt },
+                    { lastSyncAt: null },
+                    { omitSync: true, updatedAt },
+                    {
+                      lastSyncAt: null,
+                      updatedAt,
+                      timestamp: updatedAt,
+                      opsInstructions: [],
+                    },
+                    {
+                      lastSyncAt: null,
+                      updatedAt,
+                      timestamp: updatedAt,
+                      opsInstructions: (
+                        value: OpsDetail["instruction"]["value"],
+                      ) => [{ ...value, effectiveAt: updatedAt }],
+                    },
+                    {
+                      lastSyncAt: null,
+                      updatedAt: effectiveAt,
+                      timestamp: updatedAt,
+                    },
+                    { lastSyncAt: null, updatedAt, platformCode: "grab" },
+                  ])("keeps a possible version %j", (fields) => {
+                    expectAllowed(health("degraded", "down", fields));
+                  });
+                });
+                it.each(["healthy", "unknown"])(
+                  "rejects bound_online with adapter status %s",
+                  (status) => {
+                    expectRejected(
+                      health("bound_online", status),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  },
+                );
+                it.each([
+                  ["degraded", "degraded"],
+                  ["suspended", "down"],
+                  ["degraded", "unknown"],
+                  ["bound_online", undefined],
+                  [undefined, "healthy"],
+                ] as const)(
+                  "keeps possible or redacted health %s / %s",
+                  (binding, status) => {
+                    expectAllowed(health(binding, status));
+                  },
+                );
+                it("checks the bindable projection in the same summary", () => {
+                  expectRejected(
+                    health("bound_online", "healthy", { bindable: true }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it("rejects order availability during adapter degradation", () => {
+                  expectRejected(
+                    health("degraded", "down", { canReceiveOrders: true }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it("matches effectiveAt to the retained adapter sync time", () => {
+                  expectRejected(
+                    health("degraded", "down", {
+                      lastSyncAt: "2026-12-13T10:11:02Z",
+                    }),
+                    "INVALID_OPS_TIMELINE",
+                  );
+                });
+                it("does not combine a binding with another summary's adapter", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, __, { observedAt }) => [
+                        envelope(
+                          {
+                            driverId,
+                            presences: [
+                              {
+                                platformCode: OFFLINE_PLATFORM,
+                                bindingState: "bound_online",
+                              },
+                            ],
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                        envelope(
+                          {
+                            driverId,
+                            adapterStatuses: [
+                              {
+                                platformCode: OFFLINE_PLATFORM,
+                                status: "healthy",
+                              },
+                            ],
+                          },
+                          "REQ-READ-02",
+                          observedAt,
+                        ),
+                      ],
+                      2,
+                    ),
+                  );
+                });
+                it("ignores an unrelated platform's healthy adapter", () => {
+                  expectAllowed(
+                    health("bound_online", "healthy", { platformCode: "uber" }),
+                  );
+                });
+                it("ignores a prior healthy reading", () => {
+                  expectAllowed(
+                    health("bound_online", "healthy", {
+                      timestamp: "2026-12-13T10:11:26.999999Z",
+                      opsInstructions: [],
+                    }),
+                  );
+                  expectAllowed(
+                    health("degraded", "degraded", {
+                      timestamp: "2026-12-13T10:11:26.999999Z",
+                    }),
+                  );
+                });
+              });
+
+              describe("proof action projection", () => {
+                const enabled = [
+                  { action: "complete", enabled: true, riskLevel: "medium" },
+                ];
+                function view(
+                  fields: Record<string, unknown>,
+                  timestamp?: string,
+                  opsInstructions?:
+                    | unknown[]
+                    | ((value: OpsDetail["instruction"]["value"]) => unknown[]),
+                ) {
+                  return historyCase((_, __, { value, observedAt }) =>
+                    envelope(
+                      {
+                        items: [
+                          {
+                            taskId,
+                            orderId,
+                            orderDomain: "owned",
+                            sourcePlatform: "drts",
+                            localStatus: "proof_pending",
+                            ...fields,
+                          },
+                          {
+                            taskId: "TASK-OTHER-01",
+                            orderId: "TEST-ORDER-OTHER-01",
+                            localStatus: "proof_pending",
+                            updatedAt: "2026-12-13T10:13:25Z",
+                            allowedActions: [],
+                          },
+                        ],
+                        opsInstructions:
+                          typeof opsInstructions === "function"
+                            ? opsInstructions(value)
+                            : (opsInstructions ?? [value]),
+                      },
+                      "REQ-READ-01",
+                      timestamp ?? observedAt,
+                    ),
+                  );
+                }
+                describe("task view instruction version", () => {
+                  const updatedAt = "2026-12-13T10:13:26Z";
+                  it("checks updatedAt on the view that produced proof_required", () => {
+                    expectRejected(
+                      view({ updatedAt, allowedActions: ["complete"] }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("keeps the matching version and earlier views", () => {
+                    expectAllowed(
+                      view({ updatedAt: "2026-12-13T10:13:01.000000Z" }),
+                    );
+                    expectAllowed(
+                      view(
+                        { updatedAt: "2026-12-13T10:13:01.000000Z" },
+                        updatedAt,
+                      ),
+                    );
+                    expectAllowed(view({ updatedAt }, updatedAt, []));
+                    expectAllowed(
+                      view({ updatedAt }, updatedAt, (value) => [
+                        { ...value, effectiveAt: updatedAt },
+                      ]),
+                    );
+                  });
+                  it("checks an instruction attached to the individual task view", () => {
+                    expectRejected(
+                      historyCase((_, __, { value, observedAt }) =>
+                        envelope(
+                          {
+                            taskId,
+                            orderId,
+                            localStatus: "proof_pending",
+                            updatedAt,
+                            opsInstructions: [value],
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("does not borrow an instruction from another list at the same time", () => {
+                    expectAllowed(
+                      historyCase((_, __, { value, observedAt }) => [
+                        envelope(
+                          {
+                            items: [
+                              {
+                                taskId,
+                                orderId,
+                                localStatus: "proof_pending",
+                                updatedAt,
+                              },
+                            ],
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                        envelope(
+                          { opsInstructions: [value] },
+                          "REQ-READ-02",
+                          observedAt,
+                        ),
+                      ]),
+                    );
+                  });
+                  it("does not take updatedAt from an owned task record", () => {
+                    expectAllowed(
+                      historyCase((_, __, { value, observedAt }) =>
+                        envelope(
+                          {
+                            items: [
+                              {
+                                ...identity,
+                                status: "proof_pending",
+                                updatedAt,
+                              },
+                            ],
+                            opsInstructions: [value],
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                      ),
+                    );
+                  });
+                });
+                describe("owned task instruction version", () => {
+                  const baseOwned = () => ({
+                    taskId: completedTask.taskId,
+                    orderId: completedTask.orderId,
+                    driverId: loginPayload.driverId,
+                    sourcePlatform: null,
+                    status: "proof_pending",
+                  });
+                  function ownedEnvelope(
+                    fields: Record<string, unknown>,
+                    timestamp?: string,
+                    asList = false,
+                    opsInstructions?:
+                      | unknown[]
+                      | ((
+                          value: OpsDetail["instruction"]["value"],
+                        ) => unknown[]),
+                  ) {
+                    return historyCase((_, __, { value, observedAt }) => {
+                      const record = {
+                        ...baseOwned(),
+                        availableActions: value.availableActions,
+                        ...fields,
+                      };
+                      const resolvedInstructions =
+                        typeof opsInstructions === "function"
+                          ? opsInstructions(value)
+                          : (opsInstructions ?? [value]);
+                      const data = asList
+                        ? {
+                            items: [record],
+                            opsInstructions: resolvedInstructions,
+                          }
+                        : { ...record, opsInstructions: resolvedInstructions };
+                      return envelope(
+                        data,
+                        "REQ-READ-01",
+                        timestamp ?? observedAt,
+                      );
+                    });
+                  }
+                  it("rejects mismatched startedAt on DriverTaskRecord", () => {
+                    expectRejected(
+                      ownedEnvelope({
+                        startedAt: "2026-12-13T10:13:26Z",
+                        acceptedAt: "2026-12-13T10:12:35Z",
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("rejects mismatched acceptedAt when startedAt is explicitly null", () => {
+                    expectRejected(
+                      ownedEnvelope({
+                        startedAt: null,
+                        acceptedAt: "2026-12-13T10:12:35Z",
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("prefers startedAt over matching acceptedAt", () => {
+                    expectRejected(
+                      ownedEnvelope({
+                        startedAt: "2026-12-13T10:13:26Z",
+                        acceptedAt: "2026-12-13T10:13:01Z",
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("checks owned task list items with same-response opsInstructions", () => {
+                    expectRejected(
+                      ownedEnvelope(
+                        {
+                          startedAt: "2026-12-13T10:13:26Z",
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        undefined,
+                        true,
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      ownedEnvelope(
+                        {
+                          startedAt: null,
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        undefined,
+                        true,
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("keeps matching startedAt or null-startedAt acceptedAt", () => {
+                    expectAllowed(
+                      ownedEnvelope({
+                        startedAt: "2026-12-13T10:13:01Z",
+                        acceptedAt: "2026-12-13T10:12:35Z",
+                      }),
+                    );
+                    expectAllowed(
+                      ownedEnvelope({
+                        startedAt: null,
+                        acceptedAt: "2026-12-13T10:13:01Z",
+                      }),
+                    );
+                  });
+                  it("does not fall back to acceptedAt when startedAt is omitted or acceptedAt is omitted", () => {
+                    expectAllowed(
+                      ownedEnvelope({
+                        acceptedAt: "2026-12-13T10:12:35Z",
+                      }),
+                    );
+                    expectAllowed(
+                      ownedEnvelope({
+                        startedAt: null,
+                      }),
+                    );
+                  });
+                  it("does not borrow opsInstructions from a separate envelope or earlier query", () => {
+                    expectAllowed(
+                      historyCase((_, __, { value, observedAt }) => [
+                        envelope(
+                          {
+                            ...baseOwned(),
+                            startedAt: "2026-12-13T10:13:26Z",
+                            acceptedAt: "2026-12-13T10:12:35Z",
+                            availableActions: value.availableActions,
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                        envelope(
+                          { opsInstructions: [value] },
+                          "REQ-READ-02",
+                          observedAt,
+                        ),
+                      ]),
+                    );
+                    expectAllowed(
+                      ownedEnvelope(
+                        {
+                          startedAt: "2026-12-13T10:13:26Z",
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        "2026-12-13T10:13:26Z",
+                        false,
+                        [],
+                      ),
+                    );
+                    expectAllowed(
+                      ownedEnvelope(
+                        {
+                          startedAt: "2026-12-13T10:13:26Z",
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        "2026-12-13T10:13:26Z",
+                        false,
+                        (value) => [
+                          { ...value, effectiveAt: "2026-12-13T10:13:26Z" },
+                        ],
+                      ),
+                    );
+                    expectAllowed(
+                      ownedEnvelope(
+                        {
+                          startedAt: "2026-12-13T10:13:01Z",
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        "2026-12-13T10:13:26Z",
+                      ),
+                    );
+                  });
+                });
+                it.each([
+                  { allowedActions: [] },
+                  { allowedActions: ["depart"] },
+                  { allowedActions: [], availableActions: enabled },
+                  { allowedActions: ["complete"], availableActions: [] },
+                ])("rejects blocked completion %j", (fields) => {
+                  expectRejected(view(fields), "OPS_ACTION_NOT_ENABLED");
+                });
+                it.each([
+                  {},
+                  { allowedActions: ["complete"] },
+                  { allowedActions: ["depart"], availableActions: enabled },
+                ])(
+                  "allows completion with %j and an unrelated blocked sibling",
+                  (fields) => {
+                    expectAllowed(view(fields));
+                  },
+                );
+                it("allows an earlier blocked view", () => {
+                  // deriveDriverOpsInstructions cannot emit an enabled
+                  // proof_required instruction alongside allowedActions: [] in
+                  // the same response; test an earlier blocked view without one.
+                  expectAllowed(
+                    view(
+                      { allowedActions: [] },
+                      "2026-12-13T10:13:26.999999Z",
+                      [],
+                    ),
+                  );
+                });
+              });
+
+              describe("presence at instruction time", () => {
+                function presence(status: string, timestamp?: string) {
+                  return historyCase(
+                    (_, __, { observedAt }) =>
+                      envelope(
+                        {
+                          driverId,
+                          presences: [
+                            {
+                              driverId,
+                              platformCode: OFFLINE_PLATFORM,
+                              status,
+                            },
+                          ],
+                        },
+                        "REQ-READ-01",
+                        timestamp ?? observedAt,
+                      ),
+                    2,
+                  );
+                }
+                it.each(["busy", "offline"])("rejects %s", (status) => {
+                  expectRejected(presence(status), "OPS_RESOURCE_MISMATCH");
+                });
+                it("allows online", () => {
+                  expectAllowed(presence("online"));
+                });
+                function summary(fields: Record<string, unknown>) {
+                  return historyCase(
+                    (_, __, { observedAt }) =>
+                      envelope(
+                        {
+                          driverId,
+                          presences: [
+                            { platformCode: OFFLINE_PLATFORM, ...fields },
+                          ],
+                          adapterStatuses: [
+                            {
+                              platformCode: OFFLINE_PLATFORM,
+                              status: "degraded",
+                            },
+                          ],
+                        },
+                        "REQ-READ-01",
+                        observedAt,
+                      ),
+                    2,
+                  );
+                }
+                it("uses the summary driver only for its presence records", () => {
+                  expectAllowed(
+                    summary({ status: "online", bindingState: "degraded" }),
+                  );
+                  expectRejected(
+                    summary({ status: "busy" }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it("checks the presence action when online", () => {
+                  expectRejected(
+                    summary({
+                      status: "online",
+                      availableActions: [
+                        {
+                          action: "go_offline",
+                          enabled: false,
+                          riskLevel: "medium",
+                        },
+                      ],
+                    }),
+                    "OPS_ACTION_NOT_ENABLED",
+                  );
+                });
+                it("keeps another platform separate at display", () => {
+                  expectAllowed(
+                    summary({
+                      driverId,
+                      platformCode: "grab",
+                      status: "offline",
+                    }),
+                  );
+                });
+                it("does not let an instruction reference hide a busy presence", () => {
+                  expectRejected(
+                    summary({
+                      driverId,
+                      status: "busy",
+                      instructionId: `inst:platform:${driverId}:${OFFLINE_PLATFORM}:go_offline_required`,
+                    }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it("allows a separate earlier query", () => {
+                  expectAllowed(
+                    presence("busy", "2026-12-13T10:11:26.999999Z"),
+                  );
+                });
+              });
+
+              function setOffline(fields: Record<string, unknown>) {
+                return runRound9Case(undefined, (idx, payload) => {
+                  if (idx !== 2) return false;
+                  const data = { ...offline, ...fields };
+                  if (snake) return retainWrite(payload, data);
+                  const server = payload.server_readback as Record<
+                    string,
+                    unknown
+                  >;
+                  const { actionReceipt } = server.ops_action as OpsReadback;
+                  Object.assign(
+                    server,
+                    envelope(
+                      { ...data, actionReceipt },
+                      actionReceipt.requestId,
+                      actionReceipt.createdAt,
+                    ),
+                  );
+                  return true;
+                });
+              }
+
+              describe("offline response actions", () => {
+                const bind = {
+                  action: "bind",
+                  enabled: true,
+                  riskLevel: "medium",
+                };
+                const online = { ...bind, action: "go_online" };
+                const unbind = {
+                  action: "unbind",
+                  enabled: true,
+                  riskLevel: "high",
+                  requiresReason: true,
+                };
+                it.each(["go_offline", "bind"])(
+                  "rejects %s on the write",
+                  (action) => {
+                    expectRejected(
+                      setOffline({ availableActions: [{ ...bind, action }] }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  },
+                );
+                it("keeps offline actions including a disabled go_online", () => {
+                  expectAllowed(
+                    setOffline({ availableActions: [online, unbind] }),
+                  );
+                  expectAllowed(
+                    setOffline({
+                      availableActions: [{ ...online, enabled: false }, unbind],
+                    }),
+                  );
+                });
+                it("allows bind on an independent later query", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, observed) =>
+                        envelope(
+                          {
+                            ...offline,
+                            bindingState: "not_bound",
+                            availableActions: [bind],
+                          },
+                          "REQ-READ-02",
+                          observed,
+                        ),
+                      2,
+                    ),
+                  );
+                });
+              });
+
+              describe("driver self-service write", () => {
+                it("rejects disabled self-service on the write", () => {
+                  expectRejected(
+                    setOffline({ driverSelfServiceBinding: false }),
+                    "OPS_ACTION_NOT_ENABLED",
+                  );
+                });
+                it("rejects an unbound write", () => {
+                  expectRejected(
+                    setOffline({ bindingState: "not_bound" }),
+                    "OPS_RESOURCE_MISMATCH",
+                  );
+                });
+                it.each(["bound_offline", "degraded"])(
+                  "keeps a redacted %s write without account identifiers",
+                  (bindingState) => {
+                    expectAllowed(
+                      setOffline({
+                        bindingState,
+                        driverSelfServiceBinding: true,
+                      }),
+                    );
+                  },
+                );
+                it("allows a later independent unbound query", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, observed) =>
+                        envelope(
+                          {
+                            ...offline,
+                            bindingState: "not_bound",
+                            driverSelfServiceBinding: false,
+                          },
+                          "REQ-READ-01",
+                          observed,
+                        ),
+                      2,
+                    ),
+                  );
+                });
+              });
+
+              describe("meta receipt direct presence status", () => {
+                function metaReceiptWrite(
+                  status: string,
+                  camelReceipt = false,
+                ) {
+                  return historyCase(({ actionReceipt }) => {
+                    const out = envelope(
+                      {
+                        driverId: loginPayload.driverId,
+                        canReceiveOrders: false,
+                        status,
+                      },
+                      actionReceipt.requestId,
+                      actionReceipt.createdAt,
+                    );
+                    const meta = out.meta as Record<string, unknown>;
+                    if (camelReceipt) {
+                      meta.actionReceipt = actionReceipt;
+                    } else {
+                      meta.action_receipt = deepToSnake(actionReceipt);
+                    }
+                    return out;
+                  }, 2);
+                }
+                it.each(["online", "busy"])(
+                  "rejects direct %s status when receipt is on meta without platformCode",
+                  (status) => {
+                    expectRejected(
+                      metaReceiptWrite(status, false),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      metaReceiptWrite(status, true),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  },
+                );
+                it("keeps offline status with meta receipt and outer confirmed wrapper", () => {
+                  expectAllowed(metaReceiptWrite("offline", false));
+                  expectAllowed(metaReceiptWrite("offline", true));
+                });
+                it("keeps an independent query without platformCode", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, observed) =>
+                        envelope(
+                          {
+                            driverId: loginPayload.driverId,
+                            canReceiveOrders: false,
+                            status: "online",
+                          },
+                          "REQ-READ-01",
+                          observed,
+                        ),
+                      2,
+                    ),
+                  );
+                });
+                it("still rejects offline status on an auth session payload", () => {
+                  const result = runRound9Case((b) => {
+                    b.scenarios[2]!.observed_server_or_recipient =
+                      JSON.stringify(
+                        envelope(
+                          {
+                            ...loginPayload,
+                            canReceiveOrders: false,
+                            status: "offline",
+                          },
+                          "REQ-AUTH-OFF",
+                          "2026-12-13T10:11:29Z",
+                        ),
+                      );
+                  });
+                  expect(result.passed).toBe(false);
+                  expect(result.liveAcceptanceEligible).toBe(false);
+                  expect(
+                    result.errors.some((e) =>
+                      e.message.includes("auth_session_not_active"),
+                    ),
+                  ).toBe(true);
+                });
+              });
+
+              describe("offline write timestamp", () => {
+                it.each(["2026-12-13T10:11:25Z", "2026-12-13T10:11:44Z", null])(
+                  "rejects lastOfflineAt %s",
+                  (value) => {
+                    expectRejected(
+                      setOffline({ lastOfflineAt: value }),
+                      "INVALID_OPS_READBACK_TIMELINE",
+                    );
+                  },
+                );
+                it("allows an offline write between submission and audit", () => {
+                  expectAllowed(
+                    setOffline({ lastOfflineAt: "2026-12-13T10:11:28.5Z" }),
+                  );
+                });
+                it.each([
+                  "2026-12-13T10:11:45Z",
+                  "2026-12-13T10:11:29.000001Z",
+                  "2026-12-13T10:11:27.999999Z",
+                  null,
+                ])("rejects offline write updatedAt %s", (value) => {
+                  expectRejected(
+                    setOffline({
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      updatedAt: value,
+                    }),
+                    "INVALID_OPS_READBACK_TIMELINE",
+                  );
+                });
+                it("allows updatedAt within submission and response without requiring equality to lastOfflineAt", () => {
+                  expectAllowed(
+                    setOffline({
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      updatedAt: "2026-12-13T10:11:28.5Z",
+                    }),
+                  );
+                  expectAllowed(
+                    setOffline({
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      updatedAt: "2026-12-13T10:11:28.75Z",
+                    }),
+                  );
+                  expectAllowed(
+                    setOffline({
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      updatedAt: "2026-12-13T10:11:29Z",
+                    }),
+                  );
+                  expectAllowed(
+                    setOffline({ lastOfflineAt: "2026-12-13T10:11:28.5Z" }),
+                  );
+                });
+                it("does not constrain updatedAt on an independent subsequent query", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, observed) =>
+                        envelope(
+                          {
+                            ...offline,
+                            lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                            updatedAt: "2026-12-13T10:11:45Z",
+                          },
+                          "REQ-READ-01",
+                          observed,
+                        ),
+                      2,
+                    ),
+                  );
+                });
+                it("checks aliases against audit time even when the response is later", () => {
+                  expectRejected(
+                    historyCase(({ actionReceipt }) => {
+                      const data = envelope(
+                        {
+                          ...offline,
+                          actionReceipt,
+                          lastOfflineAt: "2026-12-13T10:11:28Z",
+                        },
+                        actionReceipt.requestId,
+                        "2026-12-13T10:11:30Z",
+                      );
+                      Object.assign(data.data as Record<string, unknown>, {
+                        [snake ? "lastOfflineAt" : "last_offline_at"]:
+                          "2026-12-13T10:11:29.000001Z",
+                      });
+                      return data;
+                    }, 2),
+                    "INVALID_OPS_READBACK_TIMELINE",
+                  );
+                });
+                it("keeps the inclusive endpoints", () => {
+                  for (const sec of ["28", "29"]) {
+                    expectAllowed(
+                      setOffline({ lastOfflineAt: `2026-12-13T10:11:${sec}Z` }),
+                    );
+                  }
+                });
+                it("does not constrain an earlier independent offline query", () => {
+                  expectAllowed(
+                    historyCase(
+                      () =>
+                        envelope(
+                          { ...offline, lastOfflineAt: "2026-12-13T10:11:24Z" },
+                          "REQ-READ-01",
+                          "2026-12-13T10:11:25Z",
+                        ),
+                      2,
+                    ),
+                  );
+                });
+              });
+
+              describe("round-17 cross-field consistency regressions", () => {
+                describe("completed task stale proof_required or actions", () => {
+                  function completedServerReadback(
+                    mutateData: (
+                      data: Record<string, unknown>,
+                      instruction: OpsDetail["instruction"],
+                    ) => void,
+                  ) {
+                    return runRound9Case(captureProof, (idx, payload) => {
+                      if (idx !== 6) return false;
+                      const server = payload.server_readback as Record<
+                        string,
+                        unknown
+                      >;
+                      const instruction = (payload.ops_detail as OpsDetail)
+                        .instruction;
+                      const data: Record<string, unknown> = {
+                        ...completedTask,
+                        driverId: loginPayload.driverId,
+                        sourcePlatform: null,
+                        availableActions: [],
+                        opsInstructions: [],
+                      };
+                      mutateData(data, instruction);
+                      Object.assign(
+                        server,
+                        envelope(
+                          data,
+                          "REQ-READ-01",
+                          server.observed_at_utc as string,
+                        ),
+                      );
+                      return true;
+                    });
+                  }
+
+                  it("rejects stale proof_required instruction on completed server readback", () => {
+                    expectRejected(
+                      completedServerReadback((data, inst) => {
+                        data.opsInstructions = [inst.value];
+                      }),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("rejects non-empty availableActions on completed server readback", () => {
+                    expectRejected(
+                      completedServerReadback((data, inst) => {
+                        data.availableActions = inst.value.availableActions;
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects non-empty allowedActions on completed server readback", () => {
+                    expectRejected(
+                      completedServerReadback((data) => {
+                        data.allowedActions = ["complete"];
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects stale proof_required instruction on retained completed write", () => {
+                    expectRejected(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        return retainWrite(payload, {
+                          ...completedTask,
+                          opsInstructions: [inst.value],
+                        });
+                      }),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("rejects non-empty availableActions on retained completed write", () => {
+                    expectRejected(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        return retainWrite(payload, {
+                          ...completedTask,
+                          availableActions: inst.value.availableActions,
+                        });
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects stale proof_required instruction on completed list summary", () => {
+                    expectRejected(
+                      historyCase((_, observed, inst) =>
+                        envelope(
+                          {
+                            items: [
+                              {
+                                ...completedTask,
+                                driverId: loginPayload.driverId,
+                                localStatus: "completed",
+                              },
+                            ],
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          observed,
+                        ),
+                      ),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("keeps empty arrays, omitted fields, other-task instructions, and pre-completion snapshot", () => {
+                    expectAllowed(completedServerReadback(() => {}));
+                    expectAllowed(
+                      completedServerReadback((data) => {
+                        delete data.availableActions;
+                        delete data.opsInstructions;
+                      }),
+                    );
+                    expectAllowed(
+                      completedServerReadback((data, inst) => {
+                        data.opsInstructions = [
+                          {
+                            ...inst.value,
+                            instructionId:
+                              "inst:task:TASK-OTHER-01:proof_required",
+                            taskId: "TASK-OTHER-01",
+                            orderId: "TEST-ORDER-OTHER-01",
+                          },
+                        ];
+                      }),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "proof_pending",
+                            startedAt: inst.value.effectiveAt,
+                            availableActions: inst.value.availableActions,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          inst.observedAt,
+                        ),
+                      ),
+                    );
+                  });
+                });
+
+                describe("offline write binding consistency across copies", () => {
+                  const baseOffline = {
+                    ...offline,
+                    bindingEpoch: "TEST-EPOCH-A",
+                  };
+
+                  function twoCopyOfflineWrite(
+                    first: Record<string, unknown>,
+                    second: Record<string, unknown>,
+                  ) {
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      const server = payload.server_readback as Record<
+                        string,
+                        unknown
+                      >;
+                      const { actionReceipt } =
+                        server.ops_action as OpsReadback;
+                      retainWrite(payload, { ...baseOffline, ...first });
+                      payload.history = [
+                        envelope(
+                          { ...baseOffline, actionReceipt, ...second },
+                          actionReceipt.requestId,
+                          actionReceipt.createdAt,
+                        ),
+                      ];
+                      return true;
+                    });
+                  }
+
+                  it.each([
+                    [
+                      { bindingEpoch: "TEST-EPOCH-A" },
+                      { bindingEpoch: "TEST-EPOCH-B" },
+                    ],
+                    [
+                      { accountId: "TEST-ACCOUNT-A" },
+                      { accountId: "TEST-ACCOUNT-B" },
+                    ],
+                    [
+                      { maskedAccountId: "TEST***A" },
+                      { maskedAccountId: "TEST***B" },
+                    ],
+                    [
+                      { bindingState: "bound_offline" },
+                      { bindingState: "degraded" },
+                    ],
+                  ])(
+                    "rejects conflicting bindings %j vs %j on same write",
+                    (first, second) => {
+                      expectRejected(
+                        twoCopyOfflineWrite(first, second),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    },
+                  );
+
+                  it("rejects conflicting camel/snake bindingEpoch on a single copy", () => {
+                    expectRejected(
+                      historyCase(({ actionReceipt }) => {
+                        const out = envelope(
+                          {
+                            ...baseOffline,
+                            actionReceipt,
+                          },
+                          actionReceipt.requestId,
+                          actionReceipt.createdAt,
+                        );
+                        Object.assign(out.data as Record<string, unknown>, {
+                          bindingEpoch: "TEST-EPOCH-A",
+                          binding_epoch: "TEST-EPOCH-B",
+                        });
+                        return out;
+                      }, 2),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps consistent copies, omitted binding fields, and independent later query", () => {
+                    expectAllowed(
+                      twoCopyOfflineWrite(
+                        {
+                          accountId: "TEST-ACCOUNT-A",
+                          bindingEpoch: "TEST-EPOCH-A",
+                          bindingState: "bound_offline",
+                        },
+                        {
+                          accountId: "TEST-ACCOUNT-A",
+                          bindingEpoch: "TEST-EPOCH-A",
+                          bindingState: "bound_offline",
+                        },
+                      ),
+                    );
+                    expectAllowed(
+                      twoCopyOfflineWrite(
+                        {
+                          accountId: "TEST-ACCOUNT-A",
+                          bindingEpoch: "TEST-EPOCH-A",
+                        },
+                        {},
+                      ),
+                    );
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const server = payload.server_readback as Record<
+                          string,
+                          unknown
+                        >;
+                        retainWrite(payload, {
+                          ...baseOffline,
+                          accountId: "TEST-ACCOUNT-A",
+                        });
+                        payload.history = [
+                          envelope(
+                            {
+                              ...baseOffline,
+                              accountId: "TEST-ACCOUNT-B",
+                              bindingEpoch: "TEST-EPOCH-B",
+                              bindingState: "degraded",
+                            },
+                            "REQ-READ-02",
+                            server.observed_at_utc as string,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                  });
+                });
+
+                describe("same-response owned DriverTaskRecord sourcePlatform", () => {
+                  function ownedProofRecord(
+                    sourcePlatform: string | null | undefined,
+                    asList = false,
+                  ) {
+                    return historyCase((_, __, inst) => {
+                      const record: Record<string, unknown> = {
+                        taskId: completedTask.taskId,
+                        orderId: completedTask.orderId,
+                        driverId: loginPayload.driverId,
+                        status: "proof_pending",
+                        startedAt: inst.value.effectiveAt,
+                        availableActions: inst.value.availableActions,
+                      };
+                      if (sourcePlatform !== undefined) {
+                        record.sourcePlatform = sourcePlatform;
+                      }
+                      const data = asList
+                        ? { items: [record], opsInstructions: [inst.value] }
+                        : { ...record, opsInstructions: [inst.value] };
+                      return envelope(data, "REQ-READ-01", inst.observedAt);
+                    });
+                  }
+
+                  it("rejects sourcePlatform=drts on direct and list DriverTaskRecord producing proof_required", () => {
+                    expectRejected(
+                      ownedProofRecord("drts", false),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      ownedProofRecord("drts", true),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps null/omitted sourcePlatform, UnifiedDriverTaskView owned/drts, and separate query", () => {
+                    expectAllowed(ownedProofRecord(null));
+                    expectAllowed(ownedProofRecord(undefined));
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            orderDomain: "owned",
+                            sourcePlatform: "drts",
+                            localStatus: "proof_pending",
+                            updatedAt: inst.value.effectiveAt,
+                            availableActions: inst.value.availableActions,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          inst.observedAt,
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) => [
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            status: "proof_pending",
+                            sourcePlatform: "drts",
+                            startedAt: inst.value.effectiveAt,
+                            availableActions: inst.value.availableActions,
+                          },
+                          "REQ-READ-01",
+                          inst.observedAt,
+                        ),
+                        envelope(
+                          { opsInstructions: [inst.value] },
+                          "REQ-READ-02",
+                          inst.observedAt,
+                        ),
+                      ]),
+                    );
+                  });
+                });
+
+                describe("offline write contradictory bindingState/go_online and lastOnlineAt", () => {
+                  const enabledGoOnline = [
+                    { action: "go_online", enabled: true, riskLevel: "medium" },
+                  ];
+                  const disabledGoOnline = [
+                    {
+                      action: "go_online",
+                      enabled: false,
+                      disabledReasonCode: "ADAPTER_UNAVAILABLE",
+                      riskLevel: "medium",
+                    },
+                  ];
+
+                  it.each([
+                    "degraded",
+                    "reauth_required",
+                    "suspended",
+                    "incident_hold",
+                  ])(
+                    "rejects enabled go_online when bindingState is %s",
+                    (bindingState) => {
+                      expectRejected(
+                        setOffline({
+                          bindingState,
+                          availableActions: enabledGoOnline,
+                        }),
+                        "OPS_ACTION_NOT_ENABLED",
+                      );
+                    },
+                  );
+
+                  it("rejects degraded bindingState and enabled go_online split across copies in either order", () => {
+                    const offlineWithoutBinding = Object.fromEntries(
+                      Object.entries(offline).filter(
+                        ([k]) => k !== "bindingState",
+                      ),
+                    );
+                    for (const reverse of [false, true]) {
+                      const a = { bindingState: "degraded" };
+                      const b = { availableActions: enabledGoOnline };
+                      const [first, second] = reverse ? [b, a] : [a, b];
+                      expectRejected(
+                        runRound9Case(undefined, (idx, payload) => {
+                          if (idx !== 2) return false;
+                          const server = payload.server_readback as Record<
+                            string,
+                            unknown
+                          >;
+                          const { actionReceipt } =
+                            server.ops_action as OpsReadback;
+                          retainWrite(payload, {
+                            ...offlineWithoutBinding,
+                            ...first,
+                          });
+                          payload.history = [
+                            envelope(
+                              {
+                                ...offlineWithoutBinding,
+                                actionReceipt,
+                                ...second,
+                              },
+                              actionReceipt.requestId,
+                              actionReceipt.createdAt,
+                            ),
+                          ];
+                          return true;
+                        }),
+                        "OPS_ACTION_NOT_ENABLED",
+                      );
+                    }
+                  });
+
+                  it.each([
+                    { lastOnlineAt: "2026-12-13T10:11:45Z" },
+                    { lastOnlineAt: "2026-12-13T10:11:29.000001Z" },
+                    {
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      lastOnlineAt: "2026-12-13T10:11:28.8Z",
+                    },
+                    { lastOnlineAt: "not-a-timestamp" },
+                  ])("rejects contradictory lastOnlineAt %j", (fields) => {
+                    expectRejected(
+                      setOffline(fields),
+                      "INVALID_OPS_READBACK_TIMELINE",
+                    );
+                  });
+
+                  it("keeps disabled go_online, omitted actions, null/earlier/omitted lastOnlineAt, and independent query", () => {
+                    expectAllowed(
+                      setOffline({
+                        bindingState: "degraded",
+                        availableActions: disabledGoOnline,
+                      }),
+                    );
+                    expectAllowed(setOffline({ bindingState: "degraded" }));
+                    expectAllowed(setOffline({ lastOnlineAt: null }));
+                    expectAllowed(
+                      setOffline({ lastOnlineAt: "2026-12-13T10:11:20Z" }),
+                    );
+                    expectAllowed(setOffline({}));
+                    expectAllowed(
+                      historyCase(
+                        (_, observed) =>
+                          envelope(
+                            {
+                              ...offline,
+                              bindingState: "degraded",
+                              availableActions: enabledGoOnline,
+                              lastOnlineAt: "2026-12-13T10:11:45Z",
+                            },
+                            "REQ-READ-02",
+                            observed,
+                          ),
+                        2,
+                      ),
+                    );
+                  });
+                });
+              });
+
+              describe("round-18 cross-field consistency regressions", () => {
+                describe("offline presence summary with stale go_offline_required", () => {
+                  function offlineServerSummary(
+                    mutateData: (
+                      data: Record<string, unknown>,
+                      instruction: OpsDetail["instruction"],
+                    ) => void,
+                  ) {
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      const server = payload.server_readback as Record<
+                        string,
+                        unknown
+                      >;
+                      const instruction = (payload.ops_detail as OpsDetail)
+                        .instruction;
+                      const data: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        presences: [{ ...offline, bindingState: "degraded" }],
+                        adapterStatuses: [
+                          {
+                            platformCode: OFFLINE_PLATFORM,
+                            status: "degraded",
+                            lastSyncAt: instruction.value.effectiveAt,
+                          },
+                        ],
+                        opsInstructions: [instruction.value],
+                      };
+                      mutateData(data, instruction);
+                      Object.assign(
+                        server,
+                        envelope(
+                          data,
+                          "REQ-READ-01",
+                          server.observed_at_utc as string,
+                        ),
+                      );
+                      return true;
+                    });
+                  }
+
+                  it("rejects stale go_offline_required on offline degraded server readback", () => {
+                    expectRejected(
+                      offlineServerSummary(() => {}),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("rejects stale go_offline_required when offline presence is in bindablePlatforms", () => {
+                    expectRejected(
+                      offlineServerSummary((data) => {
+                        data.bindablePlatforms = data.presences;
+                        delete data.presences;
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("rejects stale go_offline_required on independent offline summary in history", () => {
+                    expectRejected(
+                      historyCase(
+                        (_, __, inst) =>
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                { ...offline, bindingState: "degraded" },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "degraded",
+                                  lastSyncAt: inst.value.effectiveAt,
+                                },
+                              ],
+                              opsInstructions: [inst.value],
+                            },
+                            "REQ-READ-02",
+                            "2026-12-13T10:11:45Z",
+                          ),
+                        2,
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      historyCase(
+                        () =>
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                { ...offline, bindingState: "degraded" },
+                              ],
+                              opsInstructions: [
+                                {
+                                  kind: "go_offline_required",
+                                  platformCode: OFFLINE_PLATFORM,
+                                },
+                              ],
+                            },
+                            "REQ-READ-02",
+                            "2026-12-13T10:11:45Z",
+                          ),
+                        2,
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("rejects stale go_offline_required carried directly on retained setOffline write", () => {
+                    expectRejected(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        return retainWrite(payload, {
+                          ...offline,
+                          bindingState: "degraded",
+                          opsInstructions: [inst.value],
+                        });
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps empty/omitted opsInstructions, other platforms, other kinds, pre-offline snapshot, and separate queries", () => {
+                    expectAllowed(
+                      offlineServerSummary((data) => {
+                        data.opsInstructions = [];
+                      }),
+                    );
+                    expectAllowed(
+                      offlineServerSummary((data) => {
+                        delete data.opsInstructions;
+                      }),
+                    );
+                    expectAllowed(
+                      offlineServerSummary((data, inst) => {
+                        data.opsInstructions = [
+                          {
+                            ...inst.value,
+                            instructionId: `inst:platform:${loginPayload.driverId}:grab:go_offline_required`,
+                            platformCode: "grab",
+                          },
+                        ];
+                      }),
+                    );
+                    expectAllowed(
+                      offlineServerSummary((data, inst) => {
+                        data.opsInstructions = [
+                          {
+                            ...inst.value,
+                            instructionId: `inst:platform:${loginPayload.driverId}:${OFFLINE_PLATFORM}:reauth_required`,
+                            kind: "reauth_required",
+                          },
+                        ];
+                      }),
+                    );
+                    expectAllowed(
+                      historyCase(
+                        (_, __, inst) =>
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "online",
+                                  bindingState: "degraded",
+                                  canReceiveOrders: false,
+                                },
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: "grab",
+                                  status: "offline",
+                                  bindingState: "bound_offline",
+                                  canReceiveOrders: false,
+                                },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "degraded",
+                                  lastSyncAt: inst.value.effectiveAt,
+                                },
+                              ],
+                              opsInstructions: [inst.value],
+                            },
+                            "REQ-READ-01",
+                            inst.observedAt,
+                          ),
+                        2,
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase(
+                        (_, observed, inst) => [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                { ...offline, bindingState: "degraded" },
+                              ],
+                            },
+                            "REQ-READ-01",
+                            observed,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            observed,
+                          ),
+                        ],
+                        2,
+                      ),
+                    );
+                  });
+                });
+
+                describe("on_trip / non-proof_pending same-response proof_required", () => {
+                  it("rejects same-version proof_required on on_trip owned task one second before screen", () => {
+                    expectRejected(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("rejects same-response proof_required on accepted owned task and on_trip list view", () => {
+                    expectRejected(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "accepted",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                    expectRejected(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            items: [
+                              {
+                                taskId: completedTask.taskId,
+                                orderId: completedTask.orderId,
+                                driverId: loginPayload.driverId,
+                                sourcePlatform: null,
+                                localStatus: "on_trip",
+                                startedAt: inst.value.effectiveAt,
+                              },
+                            ],
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                      "INVALID_TASK_STATUS_TRANSITION",
+                    );
+                  });
+
+                  it("keeps on_trip without matching instruction, earlier proof_pending with instruction, and separate queries", () => {
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [
+                              {
+                                ...inst.value,
+                                instructionId:
+                                  "inst:task:TASK-OTHER-01:proof_required",
+                                taskId: "TASK-OTHER-01",
+                                orderId: "TEST-ORDER-OTHER-01",
+                              },
+                            ],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) =>
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "proof_pending",
+                            startedAt: inst.value.effectiveAt,
+                            opsInstructions: [inst.value],
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ),
+                    );
+                    expectAllowed(
+                      historyCase((_, __, inst) => [
+                        envelope(
+                          {
+                            taskId: completedTask.taskId,
+                            orderId: completedTask.orderId,
+                            driverId: loginPayload.driverId,
+                            sourcePlatform: null,
+                            status: "on_trip",
+                            startedAt: inst.value.effectiveAt,
+                          },
+                          "REQ-READ-01",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                        envelope(
+                          { opsInstructions: [inst.value] },
+                          "REQ-READ-02",
+                          "2026-12-13T10:13:26Z",
+                        ),
+                      ]),
+                    );
+                  });
+                });
+
+                describe("offline write eligibility, reauthRequired, and blank/null accountId", () => {
+                  const offlineWithoutBinding = Object.fromEntries(
+                    Object.entries(offline).filter(
+                      ([k]) => k !== "bindingState",
+                    ),
+                  );
+                  const enabledGoOnline = {
+                    action: "go_online",
+                    enabled: true,
+                    riskLevel: "medium",
+                  };
+                  const disabledGoOnline = {
+                    action: "go_online",
+                    enabled: false,
+                    disabledReasonCode: "DRIVER_INELIGIBLE",
+                    riskLevel: "medium",
+                  };
+                  const disabledReauthGoOnline = {
+                    action: "go_online",
+                    enabled: false,
+                    disabledReasonCode: "REAUTH_REQUIRED",
+                    riskLevel: "medium",
+                  };
+                  const bindAction = {
+                    action: "bind",
+                    enabled: true,
+                    riskLevel: "medium",
+                  };
+
+                  function setOfflineWithoutBinding(
+                    fields: Record<string, unknown>,
+                  ) {
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      return retainWrite(payload, {
+                        ...offlineWithoutBinding,
+                        ...fields,
+                      });
+                    });
+                  }
+
+                  it("rejects enabled go_online when eligibility is ineligible without bindingState", () => {
+                    expectRejected(
+                      setOfflineWithoutBinding({
+                        eligibility: "ineligible",
+                        availableActions: [enabledGoOnline],
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects enabled go_online when reauthRequired is true without bindingState", () => {
+                    expectRejected(
+                      setOfflineWithoutBinding({
+                        reauthRequired: true,
+                        availableActions: [enabledGoOnline],
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it.each([
+                    { accountId: "   " },
+                    { accountId: "" },
+                    { accountId: null },
+                    { maskedAccountId: "   " },
+                    { maskedAccountId: null },
+                  ])(
+                    "rejects blank or null account identifier %j on offline write",
+                    (fields) => {
+                      expectRejected(
+                        setOffline(fields),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    },
+                  );
+
+                  it.each([
+                    {
+                      bindingState: "bound_offline",
+                      eligibility: "ineligible",
+                    },
+                    { bindingState: "bound_offline", reauthRequired: true },
+                    { bindingState: "degraded", reauthRequired: true },
+                    { bindingState: "suspended", eligibility: "eligible" },
+                    {
+                      bindingState: "reauth_required",
+                      reauthRequired: false,
+                    },
+                  ])(
+                    "rejects contradictory bindingState with eligibility/reauthRequired %j",
+                    (fields) => {
+                      expectRejected(
+                        setOffline(fields),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    },
+                  );
+
+                  it.each([
+                    { eligibility: "ineligible" },
+                    { reauthRequired: true },
+                  ])(
+                    "rejects %j and enabled go_online split across copies in either order",
+                    (flag) => {
+                      for (const reverse of [false, true]) {
+                        const a = flag;
+                        const b = { availableActions: [enabledGoOnline] };
+                        const [first, second] = reverse ? [b, a] : [a, b];
+                        expectRejected(
+                          runRound9Case(undefined, (idx, payload) => {
+                            if (idx !== 2) return false;
+                            const server = payload.server_readback as Record<
+                              string,
+                              unknown
+                            >;
+                            const { actionReceipt } =
+                              server.ops_action as OpsReadback;
+                            retainWrite(payload, {
+                              ...offlineWithoutBinding,
+                              ...first,
+                            });
+                            payload.history = [
+                              envelope(
+                                {
+                                  ...offlineWithoutBinding,
+                                  actionReceipt,
+                                  ...second,
+                                },
+                                actionReceipt.requestId,
+                                actionReceipt.createdAt,
+                              ),
+                            ];
+                            return true;
+                          }),
+                          "OPS_ACTION_NOT_ENABLED",
+                        );
+                      }
+                    },
+                  );
+
+                  it("keeps redacted omission, eligible/pending positives, legitimate disabled go_online, and independent unbound query", () => {
+                    expectAllowed(setOfflineWithoutBinding({}));
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        eligibility: "eligible",
+                        reauthRequired: false,
+                        availableActions: [enabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOffline({
+                        bindingState: "bound_offline",
+                        eligibility: "eligible",
+                        reauthRequired: false,
+                        availableActions: [enabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        eligibility: "pending",
+                        reauthRequired: false,
+                        availableActions: [enabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        eligibility: "ineligible",
+                        bindingState: "suspended",
+                        availableActions: [disabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        reauthRequired: true,
+                        bindingState: "reauth_required",
+                        availableActions: [disabledReauthGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      setOfflineWithoutBinding({
+                        eligibility: "ineligible",
+                        reauthRequired: true,
+                        bindingState: "suspended",
+                        availableActions: [disabledGoOnline],
+                      }),
+                    );
+                    expectAllowed(
+                      historyCase(
+                        (_, observed) =>
+                          envelope(
+                            {
+                              ...offlineWithoutBinding,
+                              accountId: null,
+                              maskedAccountId: null,
+                              bindingState: "not_bound",
+                              eligibility: "ineligible",
+                              reauthRequired: true,
+                              availableActions: [bindAction],
+                            },
+                            "REQ-READ-02",
+                            observed,
+                          ),
+                        2,
+                      ),
+                    );
+                  });
+                });
+              });
+
+              describe("round-19 cross-field consistency regressions", () => {
+                describe("same-response disabled resource actions with same-version instruction", () => {
+                  function betweenShownAndSubmit(observedAt: string): string {
+                    return observedAt.replace("27Z", "27.5Z");
+                  }
+
+                  function idx2SameResponse(
+                    mutatePresence: (
+                      presence: Record<string, unknown>,
+                      instruction: OpsDetail["instruction"],
+                    ) => void,
+                    options?: {
+                      listKey?: "presences" | "bindablePlatforms";
+                      timestamp?: (observedAt: string) => string;
+                      includeInstruction?: boolean;
+                      instructionOverride?: (
+                        instruction: OpsDetail["instruction"]["value"],
+                      ) => Record<string, unknown>[];
+                    },
+                  ) {
+                    const listKey = options?.listKey ?? "presences";
+                    const includeInstruction =
+                      options?.includeInstruction ?? true;
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      const inst = (payload.ops_detail as OpsDetail)
+                        .instruction;
+                      const disabledActions = [
+                        {
+                          ...inst.value.availableActions[0]!,
+                          enabled: false,
+                          disabledReasonCode: "DRIVER_BUSY",
+                        },
+                      ];
+                      const presence: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        platformCode: OFFLINE_PLATFORM,
+                        status: "busy",
+                        bindingState: "degraded",
+                        canReceiveOrders: false,
+                        availableActions: disabledActions,
+                      };
+                      mutatePresence(presence, inst);
+                      const data: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        [listKey]: [presence],
+                        adapterStatuses: [
+                          {
+                            platformCode: OFFLINE_PLATFORM,
+                            status: "degraded",
+                            lastSyncAt: inst.value.effectiveAt,
+                          },
+                        ],
+                      };
+                      if (includeInstruction) {
+                        data.opsInstructions = options?.instructionOverride
+                          ? options.instructionOverride(inst.value)
+                          : [inst.value];
+                      }
+                      const at = options?.timestamp
+                        ? options.timestamp(inst.observedAt)
+                        : betweenShownAndSubmit(inst.observedAt);
+                      payload.history = [envelope(data, "REQ-READ-01", at)];
+                      return true;
+                    });
+                  }
+
+                  function idx6SameResponse(
+                    mutateTask: (
+                      record: Record<string, unknown>,
+                      instruction: OpsDetail["instruction"],
+                    ) => void,
+                    options?: {
+                      listKey?: "items" | "tasks";
+                      timestamp?: (observedAt: string) => string;
+                      includeInstruction?: boolean;
+                      instructionOverride?: (
+                        instruction: OpsDetail["instruction"]["value"],
+                      ) => Record<string, unknown>[];
+                    },
+                  ) {
+                    const includeInstruction =
+                      options?.includeInstruction ?? true;
+                    return runRound9Case(captureProof, (idx, payload) => {
+                      if (idx !== 6) return false;
+                      const inst = (payload.ops_detail as OpsDetail)
+                        .instruction;
+                      const disabledActions = [
+                        {
+                          ...inst.value.availableActions[0]!,
+                          enabled: false,
+                          disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                        },
+                      ];
+                      const record: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        taskId: completedTask.taskId,
+                        orderId: completedTask.orderId,
+                        sourcePlatform: null,
+                        status: "proof_pending",
+                        startedAt: inst.value.effectiveAt,
+                        availableActions: disabledActions,
+                      };
+                      mutateTask(record, inst);
+                      const data: Record<string, unknown> = options?.listKey
+                        ? { [options.listKey]: [record] }
+                        : { ...record };
+                      if (includeInstruction) {
+                        data.opsInstructions = options?.instructionOverride
+                          ? options.instructionOverride(inst.value)
+                          : [inst.value];
+                      }
+                      const at = options?.timestamp
+                        ? options.timestamp(inst.observedAt)
+                        : betweenShownAndSubmit(inst.observedAt);
+                      payload.history = [envelope(data, "REQ-READ-01", at)];
+                      return true;
+                    });
+                  }
+
+                  it("rejects idx 2 busy presence with disabled go_offline alongside same-version enabled instruction between :27 and :28", () => {
+                    expectRejected(
+                      idx2SameResponse(() => {}),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects idx 2 online presence with disabled go_offline, bindablePlatforms, busy with omitted actions, and driverSelfServiceBinding=false", () => {
+                    expectRejected(
+                      idx2SameResponse((presence) => {
+                        presence.status = "online";
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx2SameResponse(() => {}, {
+                        listKey: "bindablePlatforms",
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx2SameResponse((presence) => {
+                        delete presence.availableActions;
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2SameResponse((presence) => {
+                        presence.status = "online";
+                        delete presence.availableActions;
+                        presence.driverSelfServiceBinding = false;
+                      }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects idx 6 proof_pending task with disabled complete alongside same-version enabled instruction between :27 and :28", () => {
+                    expectRejected(
+                      idx6SameResponse(() => {}),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects idx 6 list views (items/tasks) and allowedActions: [] with same-version enabled instruction", () => {
+                    expectRejected(
+                      idx6SameResponse(() => {}, { listKey: "items" }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx6SameResponse(() => {}, { listKey: "tasks" }),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx6SameResponse(
+                        (record) => {
+                          delete record.availableActions;
+                          record.allowedActions = [];
+                        },
+                        { listKey: "items" },
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("keeps matching enabled responses, earlier unrelated snapshots, other versions/platforms/tasks, redactions, and separate queries", () => {
+                    expectAllowed(
+                      idx2SameResponse((presence, inst) => {
+                        presence.status = "online";
+                        presence.availableActions = inst.value.availableActions;
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse((record, inst) => {
+                        record.availableActions = inst.value.availableActions;
+                      }),
+                    );
+                    expectAllowed(
+                      idx2SameResponse(() => {}, {
+                        includeInstruction: false,
+                        timestamp: (at) => at.replace("27Z", "26Z"),
+                      }),
+                    );
+                    expectAllowed(
+                      idx2SameResponse(() => {}, {
+                        includeInstruction: false,
+                      }),
+                    );
+                    expectAllowed(
+                      idx2SameResponse(() => {}, {
+                        instructionOverride: () => [],
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse(() => {}, {
+                        includeInstruction: false,
+                        timestamp: (at) => at.replace("27Z", "26Z"),
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse(() => {}, {
+                        includeInstruction: false,
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse(() => {}, {
+                        instructionOverride: () => [],
+                      }),
+                    );
+                    expectAllowed(
+                      idx2SameResponse(() => {}, {
+                        timestamp: (at) => at.replace("27Z", "26Z"),
+                        instructionOverride: (value) => [
+                          {
+                            ...value,
+                            effectiveAt: "2026-12-13T10:10:00Z",
+                            availableActions: [
+                              {
+                                ...value.availableActions[0]!,
+                                enabled: false,
+                                disabledReasonCode: "DRIVER_BUSY",
+                              },
+                            ],
+                          },
+                        ],
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse(() => {}, {
+                        timestamp: (at) => at.replace("27Z", "26Z"),
+                        instructionOverride: (value) => [
+                          {
+                            ...value,
+                            effectiveAt: "2026-12-13T10:12:58Z",
+                            availableActions: [
+                              {
+                                ...value.availableActions[0]!,
+                                enabled: false,
+                                disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                              },
+                            ],
+                          },
+                        ],
+                      }),
+                    );
+                    // Other platform busy in same summary alongside matching online platform
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        payload.history = [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "online",
+                                  bindingState: "degraded",
+                                  canReceiveOrders: false,
+                                  availableActions: inst.value.availableActions,
+                                },
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: "grab",
+                                  status: "busy",
+                                  bindingState: "degraded",
+                                  canReceiveOrders: false,
+                                  availableActions: [
+                                    {
+                                      ...inst.value.availableActions[0]!,
+                                      enabled: false,
+                                      disabledReasonCode: "DRIVER_BUSY",
+                                    },
+                                  ],
+                                },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "degraded",
+                                  lastSyncAt: inst.value.effectiveAt,
+                                },
+                              ],
+                              opsInstructions: [inst.value],
+                            },
+                            "REQ-READ-01",
+                            betweenShownAndSubmit(inst.observedAt),
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Other task disabled in same list alongside matching enabled task
+                    expectAllowed(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        payload.history = [
+                          envelope(
+                            {
+                              items: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  taskId: completedTask.taskId,
+                                  orderId: completedTask.orderId,
+                                  sourcePlatform: null,
+                                  status: "proof_pending",
+                                  startedAt: inst.value.effectiveAt,
+                                  availableActions: inst.value.availableActions,
+                                },
+                                {
+                                  driverId: loginPayload.driverId,
+                                  taskId: "TASK-OTHER-01",
+                                  orderId: "TEST-ORDER-OTHER-01",
+                                  sourcePlatform: null,
+                                  status: "proof_pending",
+                                  startedAt: inst.value.effectiveAt,
+                                  availableActions: [
+                                    {
+                                      ...inst.value.availableActions[0]!,
+                                      enabled: false,
+                                      disabledReasonCode:
+                                        "DRIVER_WRITE_FORBIDDEN",
+                                    },
+                                  ],
+                                },
+                              ],
+                              opsInstructions: [inst.value],
+                            },
+                            "REQ-READ-01",
+                            betweenShownAndSubmit(inst.observedAt),
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Redacted / omitted availableActions and status
+                    expectAllowed(
+                      idx2SameResponse((presence) => {
+                        delete presence.status;
+                        delete presence.availableActions;
+                      }),
+                    );
+                    expectAllowed(
+                      idx6SameResponse((record) => {
+                        delete record.availableActions;
+                      }),
+                    );
+                    // Separate queries at :27.5Z
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        const at = betweenShownAndSubmit(inst.observedAt);
+                        payload.history = [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "busy",
+                                  bindingState: "degraded",
+                                  canReceiveOrders: false,
+                                  availableActions: [
+                                    {
+                                      ...inst.value.availableActions[0]!,
+                                      enabled: false,
+                                      disabledReasonCode: "DRIVER_BUSY",
+                                    },
+                                  ],
+                                },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "degraded",
+                                  lastSyncAt: inst.value.effectiveAt,
+                                },
+                              ],
+                            },
+                            "REQ-READ-01",
+                            at,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            at,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    expectAllowed(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        const at = betweenShownAndSubmit(inst.observedAt);
+                        payload.history = [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              taskId: completedTask.taskId,
+                              orderId: completedTask.orderId,
+                              sourcePlatform: null,
+                              status: "proof_pending",
+                              startedAt: inst.value.effectiveAt,
+                              availableActions: [
+                                {
+                                  ...inst.value.availableActions[0]!,
+                                  enabled: false,
+                                  disabledReasonCode: "DRIVER_WRITE_FORBIDDEN",
+                                },
+                              ],
+                            },
+                            "REQ-READ-01",
+                            at,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            at,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                  });
+                });
+
+                describe("same-request offline command expected binding consistency", () => {
+                  function offlineCommandCase(
+                    responseOverrides: Record<string, unknown>,
+                    commandOverrides: Record<string, unknown> | undefined,
+                    options?: {
+                      requestIdOverride?: string;
+                      omitMeta?: boolean;
+                    },
+                  ) {
+                    return runRound9Case(undefined, (idx, payload) => {
+                      if (idx !== 2) return false;
+                      const server = payload.server_readback as Record<
+                        string,
+                        unknown
+                      >;
+                      const { actionReceipt } =
+                        server.ops_action as OpsReadback;
+                      const responseData: Record<string, unknown> = {
+                        driverId: loginPayload.driverId,
+                        platformCode: OFFLINE_PLATFORM,
+                        status: "offline",
+                        bindingState: "bound_offline",
+                        canReceiveOrders: false,
+                        accountId: "TEST-ACCT-A",
+                        bindingEpoch: "TEST-EPOCH-A",
+                        actionReceipt,
+                        ...responseOverrides,
+                      };
+                      const env = envelope(
+                        responseData,
+                        options?.requestIdOverride ?? actionReceipt.requestId,
+                        actionReceipt.createdAt,
+                      );
+                      if (options?.omitMeta) {
+                        delete env.meta;
+                      }
+                      payload.history = [
+                        commandOverrides === undefined
+                          ? env
+                          : { ...env, command: commandOverrides },
+                      ];
+                      return true;
+                    });
+                  }
+
+                  it.each([
+                    [
+                      "expectedBindingEpoch mismatch",
+                      {},
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-ACCT-A",
+                        expectedBindingEpoch: "TEST-OTHER-B",
+                      },
+                    ],
+                    [
+                      "expectedAccountId mismatch",
+                      {},
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-OTHER-B",
+                        expectedBindingEpoch: "TEST-EPOCH-A",
+                      },
+                    ],
+                    [
+                      "snake expected_account_id mismatch",
+                      {},
+                      {
+                        platform_code: OFFLINE_PLATFORM,
+                        expected_account_id: "TEST-OTHER-B",
+                        expected_binding_epoch: "TEST-EPOCH-A",
+                      },
+                    ],
+                    [
+                      "snake expected_binding_epoch mismatch",
+                      {},
+                      {
+                        platform_code: OFFLINE_PLATFORM,
+                        expected_account_id: "TEST-ACCT-A",
+                        expected_binding_epoch: "TEST-OTHER-B",
+                      },
+                    ],
+                    [
+                      "non-null response epoch vs null expectedBindingEpoch",
+                      { bindingEpoch: "TEST-EPOCH-A" },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-ACCT-A",
+                        expectedBindingEpoch: null,
+                      },
+                    ],
+                    [
+                      "null response epoch vs non-null expectedBindingEpoch",
+                      { bindingEpoch: null },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-ACCT-A",
+                        expectedBindingEpoch: "TEST-EPOCH-A",
+                      },
+                    ],
+                    [
+                      "empty expectedAccountId when response omits accountId",
+                      { accountId: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "",
+                      },
+                    ],
+                    [
+                      "blank expectedAccountId when response omits accountId",
+                      { accountId: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "   ",
+                      },
+                    ],
+                    [
+                      "null expectedAccountId when response omits accountId",
+                      { accountId: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: null,
+                      },
+                    ],
+                    [
+                      "empty expectedBindingEpoch when response omits bindingEpoch",
+                      { bindingEpoch: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedBindingEpoch: "",
+                      },
+                    ],
+                    [
+                      "blank expectedBindingEpoch when response omits bindingEpoch",
+                      { bindingEpoch: undefined },
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedBindingEpoch: "   ",
+                      },
+                    ],
+                    [
+                      "command omitting platformCode still correlated by meta.requestId",
+                      {},
+                      {
+                        expectedAccountId: "TEST-OTHER-B",
+                      },
+                    ],
+                  ])(
+                    "rejects %s without leaking account or epoch values",
+                    (_label, responseOverrides, commandOverrides) => {
+                      const cleanResponse = Object.fromEntries(
+                        Object.entries(responseOverrides).filter(
+                          ([, v]) => v !== undefined,
+                        ),
+                      );
+                      const result = offlineCommandCase(
+                        cleanResponse,
+                        commandOverrides,
+                      );
+                      expectRejected(result, "OPS_RESOURCE_MISMATCH");
+                      const diagnostic = [
+                        JSON.stringify(result.errors),
+                        JSON.stringify(result.unverifiedItems),
+                        formatEvaluationFailureSummary(result),
+                      ].join("\n");
+                      expect(diagnostic).not.toMatch(
+                        /TEST-ACCT-A|TEST-EPOCH-A|TEST-OTHER-B/,
+                      );
+                    },
+                  );
+
+                  it("rejects conflicting camel and snake expectedAccountId on same command without leaking values", () => {
+                    const result = offlineCommandCase(
+                      {},
+                      {
+                        platformCode: OFFLINE_PLATFORM,
+                        expectedAccountId: "TEST-ACCT-A",
+                        expected_account_id: "TEST-OTHER-B",
+                      },
+                    );
+                    expectRejected(
+                      result,
+                      "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+                    );
+                    const diagnostic = [
+                      JSON.stringify(result.errors),
+                      JSON.stringify(result.unverifiedItems),
+                      formatEvaluationFailureSummary(result),
+                    ].join("\n");
+                    expect(diagnostic).not.toMatch(/TEST-ACCT-A|TEST-OTHER-B/);
+                  });
+
+                  it("rejects omitted accountId/bindingEpoch keys explicitly deleted on response when command is blank", () => {
+                    for (const [omitKey, cmd] of [
+                      ["accountId", { expectedAccountId: "   " }],
+                      ["bindingEpoch", { expectedBindingEpoch: "   " }],
+                    ] as const) {
+                      const result = runRound9Case(
+                        undefined,
+                        (idx, payload) => {
+                          if (idx !== 2) return false;
+                          const server = payload.server_readback as Record<
+                            string,
+                            unknown
+                          >;
+                          const { actionReceipt } =
+                            server.ops_action as OpsReadback;
+                          const data: Record<string, unknown> = {
+                            driverId: loginPayload.driverId,
+                            platformCode: OFFLINE_PLATFORM,
+                            status: "offline",
+                            bindingState: "bound_offline",
+                            canReceiveOrders: false,
+                            accountId: "TEST-ACCT-A",
+                            bindingEpoch: "TEST-EPOCH-A",
+                            actionReceipt,
+                          };
+                          delete data[omitKey];
+                          payload.history = [
+                            {
+                              ...envelope(
+                                data,
+                                actionReceipt.requestId,
+                                actionReceipt.createdAt,
+                              ),
+                              command: {
+                                platformCode: OFFLINE_PLATFORM,
+                                ...cmd,
+                              },
+                            },
+                          ];
+                          return true;
+                        },
+                      );
+                      expectRejected(result, "OPS_RESOURCE_MISMATCH");
+                    }
+                  });
+
+                  it("keeps consistent camel/snake commands, legacy null epoch, omitted command/account, and unrelated requests", () => {
+                    expectAllowed(
+                      offlineCommandCase(
+                        {},
+                        {
+                          platformCode: OFFLINE_PLATFORM,
+                          expectedAccountId: "TEST-ACCT-A",
+                          expectedBindingEpoch: "TEST-EPOCH-A",
+                        },
+                      ),
+                    );
+                    expectAllowed(
+                      offlineCommandCase(
+                        {},
+                        {
+                          platform_code: OFFLINE_PLATFORM,
+                          expected_account_id: "TEST-ACCT-A",
+                          expected_binding_epoch: "TEST-EPOCH-A",
+                        },
+                      ),
+                    );
+                    expectAllowed(
+                      offlineCommandCase(
+                        { bindingEpoch: null },
+                        {
+                          platformCode: OFFLINE_PLATFORM,
+                          expectedAccountId: "TEST-ACCT-A",
+                          expectedBindingEpoch: null,
+                        },
+                      ),
+                    );
+                    expectAllowed(offlineCommandCase({}, undefined));
+                    expectAllowed(
+                      offlineCommandCase(
+                        {},
+                        { platformCode: OFFLINE_PLATFORM },
+                      ),
+                    );
+                    // Omitted accountId with maskedAccountId present
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const server = payload.server_readback as Record<
+                          string,
+                          unknown
+                        >;
+                        const { actionReceipt } =
+                          server.ops_action as OpsReadback;
+                        payload.history = [
+                          {
+                            ...envelope(
+                              {
+                                driverId: loginPayload.driverId,
+                                platformCode: OFFLINE_PLATFORM,
+                                status: "offline",
+                                bindingState: "bound_offline",
+                                canReceiveOrders: false,
+                                maskedAccountId: "TE••••A",
+                                bindingEpoch: "TEST-EPOCH-A",
+                                actionReceipt,
+                              },
+                              actionReceipt.requestId,
+                              actionReceipt.createdAt,
+                            ),
+                            command: {
+                              platformCode: OFFLINE_PLATFORM,
+                              expectedAccountId: "TEST-ACCT-A",
+                              expectedBindingEpoch: "TEST-EPOCH-A",
+                            },
+                          },
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Different request ID carrying unrelated command
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const server = payload.server_readback as Record<
+                          string,
+                          unknown
+                        >;
+                        payload.history = [
+                          {
+                            ...envelope(
+                              {
+                                driverId: loginPayload.driverId,
+                                platformCode: OFFLINE_PLATFORM,
+                                status: "offline",
+                                bindingState: "bound_offline",
+                                canReceiveOrders: false,
+                                accountId: "TEST-ACCT-A",
+                                bindingEpoch: "TEST-EPOCH-A",
+                              },
+                              "REQ-OTHER-01",
+                              server.observed_at_utc as string,
+                            ),
+                            command: {
+                              platformCode: OFFLINE_PLATFORM,
+                              expectedAccountId: "TEST-OTHER-B",
+                              expectedBindingEpoch: "TEST-OTHER-B",
+                            },
+                          },
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Bare unassociated command without meta
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        payload.history = [
+                          {
+                            command: {
+                              platformCode: OFFLINE_PLATFORM,
+                              expectedAccountId: "TEST-OTHER-B",
+                              expectedBindingEpoch: "TEST-OTHER-B",
+                            },
+                          },
+                        ];
+                        return true;
+                      }),
+                    );
+                  });
+                });
+              });
+
+              describe("round-20 unified same-version consistency and omitted-driver display checks", () => {
+                function betweenShownAndSubmit(observedAt: string): string {
+                  return observedAt.replace("27Z", "27.5Z");
+                }
+
+                function idx2VersionCase(
+                  mutateData: (
+                    presence: Record<string, unknown>,
+                    adapter: Record<string, unknown>,
+                    data: Record<string, unknown>,
+                    inst: OpsDetail["instruction"],
+                  ) => void,
+                  options?: {
+                    listKey?: "presences" | "bindablePlatforms";
+                    timestamp?: (observedAt: string) => string;
+                    includeDriverId?: boolean;
+                    includeInstruction?: boolean;
+                    instructionOverride?: (
+                      value: OpsDetail["instruction"]["value"],
+                    ) => Record<string, unknown>[];
+                  },
+                ) {
+                  const listKey = options?.listKey ?? "presences";
+                  const includeDriverId = options?.includeDriverId ?? true;
+                  const includeInstruction =
+                    options?.includeInstruction ?? true;
+                  return runRound9Case(undefined, (idx, payload) => {
+                    if (idx !== 2) return false;
+                    const inst = (payload.ops_detail as OpsDetail).instruction;
+                    const presence: Record<string, unknown> = {
+                      ...(includeDriverId
+                        ? { driverId: loginPayload.driverId }
+                        : {}),
+                      platformCode: OFFLINE_PLATFORM,
+                      status: "online",
+                      bindingState: "degraded",
+                      canReceiveOrders: false,
+                      availableActions: inst.value.availableActions,
+                    };
+                    const adapter: Record<string, unknown> = {
+                      platformCode: OFFLINE_PLATFORM,
+                      status: "degraded",
+                      lastSyncAt: inst.value.effectiveAt,
+                    };
+                    const data: Record<string, unknown> = {
+                      ...(includeDriverId
+                        ? { driverId: loginPayload.driverId }
+                        : {}),
+                      [listKey]: [presence],
+                      adapterStatuses: [adapter],
+                    };
+                    if (includeInstruction) {
+                      data.opsInstructions = options?.instructionOverride
+                        ? options.instructionOverride(inst.value)
+                        : [inst.value];
+                    }
+                    mutateData(presence, adapter, data, inst);
+                    const at = options?.timestamp
+                      ? options.timestamp(inst.observedAt)
+                      : betweenShownAndSubmit(inst.observedAt);
+                    payload.history = [envelope(data, "REQ-READ-01", at)];
+                    return true;
+                  });
+                }
+
+                function idx6VersionCase(
+                  mutateData: (
+                    record: Record<string, unknown>,
+                    data: Record<string, unknown>,
+                    inst: OpsDetail["instruction"],
+                  ) => void,
+                  options?: {
+                    asView?: boolean;
+                    listKey?: "items" | "tasks";
+                    timestamp?: (observedAt: string) => string;
+                    includeInstruction?: boolean;
+                    instructionOverride?: (
+                      value: OpsDetail["instruction"]["value"],
+                    ) => Record<string, unknown>[];
+                  },
+                ) {
+                  const includeInstruction =
+                    options?.includeInstruction ?? true;
+                  return runRound9Case(captureProof, (idx, payload) => {
+                    if (idx !== 6) return false;
+                    const inst = (payload.ops_detail as OpsDetail).instruction;
+                    const record: Record<string, unknown> = options?.asView
+                      ? {
+                          taskId: completedTask.taskId,
+                          orderId: completedTask.orderId,
+                          driverId: loginPayload.driverId,
+                          orderDomain: "owned",
+                          localStatus: "proof_pending",
+                          sourcePlatform: "drts",
+                          updatedAt: inst.value.effectiveAt,
+                          allowedActions: ["complete"],
+                          availableActions: inst.value.availableActions,
+                        }
+                      : {
+                          taskId: completedTask.taskId,
+                          orderId: completedTask.orderId,
+                          driverId: loginPayload.driverId,
+                          sourcePlatform: null,
+                          status: "proof_pending",
+                          startedAt: inst.value.effectiveAt,
+                          availableActions: inst.value.availableActions,
+                        };
+                    const data: Record<string, unknown> = options?.listKey
+                      ? { [options.listKey]: [record] }
+                      : record;
+                    if (includeInstruction) {
+                      data.opsInstructions = options?.instructionOverride
+                        ? options.instructionOverride(inst.value)
+                        : [inst.value];
+                    }
+                    mutateData(record, data, inst);
+                    const at = options?.timestamp
+                      ? options.timestamp(inst.observedAt)
+                      : betweenShownAndSubmit(inst.observedAt);
+                    payload.history = [envelope(data, "REQ-READ-01", at)];
+                    return true;
+                  });
+                }
+
+                describe("idx 2 same-response same-version derivation consistency", () => {
+                  it("rejects mismatched lastSyncAt and null-lastSyncAt updatedAt fallback at :27.5Z", () => {
+                    expectRejected(
+                      idx2VersionCase((_, adapter) => {
+                        adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx2VersionCase((presence, adapter) => {
+                        adapter.lastSyncAt = null;
+                        presence.updatedAt = "2026-12-13T10:11:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (_, adapter) => {
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        { listKey: "bindablePlatforms" },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    // Omitted presences with adapterStatuses + same-version opsInstructions
+                    expectRejected(
+                      idx2VersionCase((_, adapter, data) => {
+                        delete data.presences;
+                        adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+
+                  it.each(["healthy", "unknown"])(
+                    "rejects bound_online with adapter status %s at :27.5Z",
+                    (status) => {
+                      expectRejected(
+                        idx2VersionCase((presence, adapter) => {
+                          presence.bindingState = "bound_online";
+                          adapter.status = status;
+                        }),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                      expectRejected(
+                        idx2VersionCase(
+                          (presence, adapter) => {
+                            presence.bindingState = "bound_online";
+                            adapter.status = status;
+                          },
+                          { listKey: "bindablePlatforms" },
+                        ),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    },
+                  );
+
+                  it("rejects canReceiveOrders=true and blank/null account identifiers at :27.5Z", () => {
+                    expectRejected(
+                      idx2VersionCase((presence) => {
+                        presence.canReceiveOrders = true;
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.canReceiveOrders = true;
+                        },
+                        { listKey: "bindablePlatforms" },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    for (const fields of [
+                      { accountId: null },
+                      { accountId: "" },
+                      { accountId: "   " },
+                      { maskedAccountId: null },
+                      { maskedAccountId: "   " },
+                    ]) {
+                      expectRejected(
+                        idx2VersionCase((presence) => {
+                          Object.assign(presence, fields);
+                        }),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    }
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.accountId = null;
+                        },
+                        { listKey: "bindablePlatforms" },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps matching same-version responses, independent snapshots, other versions, redactions, and unrelated platforms", () => {
+                    expectAllowed(idx2VersionCase(() => {}));
+                    expectAllowed(
+                      idx2VersionCase(() => {}, {
+                        timestamp: () => "2026-12-13T10:11:26Z",
+                      }),
+                    );
+                    expectAllowed(
+                      idx2VersionCase(
+                        (presence, adapter) => {
+                          presence.bindingState = "bound_online";
+                          adapter.status = "healthy";
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        { includeInstruction: false },
+                      ),
+                    );
+                    expectAllowed(
+                      idx2VersionCase(
+                        (_, adapter) => {
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        { instructionOverride: () => [] },
+                      ),
+                    );
+                    expectAllowed(
+                      idx2VersionCase(
+                        (_, adapter) => {
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        {
+                          instructionOverride: (value) => [
+                            { ...value, effectiveAt: "2026-12-13T10:11:26Z" },
+                          ],
+                        },
+                      ),
+                    );
+                    // Separate envelopes at :27.5Z
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        const at = betweenShownAndSubmit(inst.observedAt);
+                        payload.history = [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "online",
+                                  bindingState: "bound_online",
+                                  canReceiveOrders: true,
+                                  availableActions: inst.value.availableActions,
+                                },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "healthy",
+                                  lastSyncAt: "2026-12-13T10:11:26Z",
+                                },
+                              ],
+                            },
+                            "REQ-READ-01",
+                            at,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            at,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Redacted adapterStatuses / lastSyncAt / accountId / canReceiveOrders
+                    expectAllowed(
+                      idx2VersionCase((presence, _, data) => {
+                        delete data.adapterStatuses;
+                        delete presence.canReceiveOrders;
+                      }),
+                    );
+                    expectAllowed(
+                      idx2VersionCase((_, adapter) => {
+                        delete adapter.lastSyncAt;
+                      }),
+                    );
+                    // Unrelated platform healthy in adapterStatuses
+                    expectAllowed(
+                      idx2VersionCase((_, __, data) => {
+                        (
+                          data.adapterStatuses as Record<string, unknown>[]
+                        ).push({
+                          platformCode: "grab",
+                          status: "healthy",
+                          lastSyncAt: "2026-12-13T10:11:26Z",
+                        });
+                      }),
+                    );
+                  });
+                });
+
+                describe("idx 6 same-response same-version derivation consistency", () => {
+                  it("rejects mismatched owned task timestamps at :27.5Z (single and list)", () => {
+                    expectRejected(
+                      idx6VersionCase((record) => {
+                        record.startedAt = "2026-12-13T10:13:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase((record) => {
+                        record.startedAt = null;
+                        record.acceptedAt = "2026-12-13T10:13:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase((record, _, inst) => {
+                        record.startedAt = "2026-12-13T10:13:26Z";
+                        record.acceptedAt = inst.value.effectiveAt;
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.startedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { listKey: "items" },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.startedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { listKey: "tasks" },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+
+                  it("rejects non-null sourcePlatform on owned DriverTaskRecord at :27.5Z", () => {
+                    expectRejected(
+                      idx6VersionCase((record) => {
+                        record.sourcePlatform = "drts";
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.sourcePlatform = "drts";
+                        },
+                        { listKey: "items" },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("rejects mismatched UnifiedDriverTaskView updatedAt at :27.5Z (list and single)", () => {
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.updatedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { asView: true, listKey: "items" },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.updatedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { asView: true },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+
+                  it("keeps matching same-version responses, independent snapshots, other versions, omitted startedAt, and unrelated tasks", () => {
+                    expectAllowed(idx6VersionCase(() => {}));
+                    expectAllowed(
+                      idx6VersionCase(() => {}, {
+                        timestamp: () => "2026-12-13T10:13:26Z",
+                      }),
+                    );
+                    expectAllowed(
+                      idx6VersionCase(() => {}, {
+                        asView: true,
+                        listKey: "items",
+                      }),
+                    );
+                    expectAllowed(
+                      idx6VersionCase((record) => {
+                        delete record.startedAt;
+                        record.acceptedAt = "2026-12-13T10:13:26Z";
+                      }),
+                    );
+                    expectAllowed(
+                      idx6VersionCase((record) => {
+                        record.updatedAt = "2026-12-13T10:13:26Z";
+                      }),
+                    );
+                    expectAllowed(
+                      idx6VersionCase(
+                        (record) => {
+                          record.startedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { includeInstruction: false },
+                      ),
+                    );
+                    expectAllowed(
+                      idx6VersionCase(
+                        (record) => {
+                          record.updatedAt = "2026-12-13T10:13:26Z";
+                        },
+                        {
+                          asView: true,
+                          listKey: "items",
+                          instructionOverride: () => [],
+                        },
+                      ),
+                    );
+                    expectAllowed(
+                      idx6VersionCase(
+                        (record) => {
+                          record.updatedAt = "2026-12-13T10:13:26Z";
+                        },
+                        {
+                          asView: true,
+                          listKey: "items",
+                          instructionOverride: (value) => [
+                            { ...value, effectiveAt: "2026-12-13T10:13:26Z" },
+                          ],
+                        },
+                      ),
+                    );
+                    // Separate envelopes at :27.5Z
+                    expectAllowed(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        const at = betweenShownAndSubmit(inst.observedAt);
+                        payload.history = [
+                          envelope(
+                            {
+                              taskId: completedTask.taskId,
+                              orderId: completedTask.orderId,
+                              driverId: loginPayload.driverId,
+                              sourcePlatform: null,
+                              status: "proof_pending",
+                              startedAt: "2026-12-13T10:13:26Z",
+                              availableActions: inst.value.availableActions,
+                            },
+                            "REQ-READ-01",
+                            at,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            at,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Unrelated task with older updatedAt in same list
+                    expectAllowed(
+                      idx6VersionCase(
+                        (_, data) => {
+                          (data.items as Record<string, unknown>[]).push({
+                            taskId: "TASK-OTHER-01",
+                            orderId: "TEST-ORDER-OTHER-01",
+                            orderDomain: "owned",
+                            localStatus: "proof_pending",
+                            sourcePlatform: "drts",
+                            updatedAt: "2026-12-13T10:13:25Z",
+                            allowedActions: [],
+                          });
+                        },
+                        { asView: true, listKey: "items" },
+                      ),
+                    );
+                  });
+                });
+
+                describe("idx 2 omitted driverId at display time with same-version instruction", () => {
+                  const atDisplay = (observedAt: string) => observedAt;
+
+                  it("rejects disabled go_offline and offline/busy status when driverId is omitted at display time", () => {
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence, _, __, inst) => {
+                          presence.availableActions = [
+                            {
+                              ...inst.value.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ];
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.status = "offline";
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.status = "busy";
+                          delete presence.availableActions;
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.driverSelfServiceBinding = false;
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence, _, __, inst) => {
+                          presence.availableActions = [
+                            {
+                              ...inst.value.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ];
+                        },
+                        {
+                          includeDriverId: false,
+                          listKey: "bindablePlatforms",
+                          timestamp: atDisplay,
+                        },
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects canReceiveOrders, null accountId, mismatched lastSyncAt, and healthy adapter when driverId is omitted at display time", () => {
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.canReceiveOrders = true;
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.accountId = null;
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (_, adapter) => {
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence, adapter) => {
+                          presence.bindingState = "bound_online";
+                          adapter.status = "healthy";
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps matching omitted-driverId display snapshot, unrelated platform, uninstructed query, other version, and other driver", () => {
+                    expectAllowed(
+                      idx2VersionCase(() => {}, {
+                        includeDriverId: false,
+                        timestamp: atDisplay,
+                      }),
+                    );
+                    // Unrelated platform offline/disabled in same summary
+                    expectAllowed(
+                      idx2VersionCase(
+                        (_, __, data, inst) => {
+                          (data.presences as Record<string, unknown>[]).push({
+                            platformCode: "grab",
+                            status: "offline",
+                            bindingState: "bound_offline",
+                            canReceiveOrders: false,
+                            availableActions: [
+                              {
+                                ...inst.value.availableActions[0]!,
+                                enabled: false,
+                                disabledReasonCode: "DRIVER_BUSY",
+                              },
+                            ],
+                          });
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                    );
+                    // Unrelated query without opsInstructions and without driverId
+                    expectAllowed(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.status = "offline";
+                          delete presence.availableActions;
+                        },
+                        {
+                          includeDriverId: false,
+                          includeInstruction: false,
+                          timestamp: atDisplay,
+                        },
+                      ),
+                    );
+                    // Different instruction version without driverId
+                    expectAllowed(
+                      idx2VersionCase(
+                        (presence, _, __, inst) => {
+                          presence.status = "offline";
+                          presence.availableActions = [
+                            {
+                              ...inst.value.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ];
+                        },
+                        {
+                          includeDriverId: false,
+                          timestamp: () => "2026-12-13T10:11:00Z",
+                          instructionOverride: (value) => [
+                            { ...value, effectiveAt: "2026-12-13T10:11:00Z" },
+                          ],
+                        },
+                      ),
+                    );
+                    // Explicit different driverId does not trigger
+                    expectAllowed(
+                      idx2VersionCase(
+                        (presence, _, __, inst) => {
+                          presence.driverId = "TEST-DRIVER-OTHER";
+                          presence.status = "offline";
+                          presence.availableActions = [
+                            {
+                              ...inst.value.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ];
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                    );
+                  });
+                });
+              });
+            });
+
+            describe("terminal task query", () => {
+              it.each(["on_trip", "accepted", "proof_pending"])(
+                "rejects %s after completion",
+                (status) => {
+                  expectRejected(
+                    historyCase((_, observed) =>
+                      envelope({ ...task, status }, "REQ-READ-01", observed),
+                    ),
+                    "INVALID_TASK_STATUS_TRANSITION",
+                  );
+                },
+              );
+              it("rejects a rollback exactly at banner time even through a task status alias", () => {
+                expectRejected(
+                  historyCase(() =>
+                    envelope(
+                      { taskId: task.taskId, localStatus: "accepted" },
+                      "REQ-READ-01",
+                      "2026-12-13T10:13:30Z",
+                    ),
+                  ),
+                  "INVALID_TASK_STATUS_TRANSITION",
+                );
+              });
+              it("keeps earlier acceptance, simultaneous completion and other tasks", () => {
+                expectAllowed(
+                  historyCase((_, observed) => [
+                    envelope(
+                      { ...task, status: "accepted" },
+                      "REQ-ACCEPT-01",
+                      "2026-12-13T10:12:35Z",
+                    ),
+                    envelope(task, "REQ-READ-01", observed),
+                    envelope(
+                      { taskId: "TASK-OTHER-01", status: "on_trip" },
+                      "REQ-OTHER-01",
+                      observed,
+                    ),
+                  ]),
+                );
+              });
+            });
+
+            describe("completion timestamp", () => {
+              it.each([
+                "10:12:35",
+                "10:13:27.999999",
+                "10:13:29.000001",
+                "10:13:44",
+              ])(
+                "rejects completion outside submission and response at %s",
+                (time) => {
+                  expectRejected(
+                    historyCase(({ actionReceipt }) =>
+                      write(actionReceipt, {
+                        completedAt: `2026-12-13T${time}Z`,
+                      }),
+                    ),
+                    "INVALID_TASK_STATUS_TRANSITION",
+                  );
+                },
+              );
+              it("keeps completion at receipt creation", () => {
+                expectAllowed(
+                  historyCase(({ actionReceipt }) =>
+                    write(actionReceipt, {
+                      completedAt: actionReceipt.createdAt,
+                    }),
+                  ),
+                );
+              });
+              it("rejects conflicting completedAt values on the same task", () => {
+                expectRejected(
+                  historyCase(({ actionReceipt }, observed) => [
+                    write(actionReceipt, {
+                      completedAt: actionReceipt.createdAt,
+                    }),
+                    envelope(
+                      { ...task, completedAt: "2026-12-13T10:13:28Z" },
+                      "REQ-READ-01",
+                      observed,
+                    ),
+                  ]),
+                  "INCONSISTENT_TASK_COMPLETED_AT",
+                );
+              });
+              it("compares history with the lifecycle completion at the attachment root", () => {
+                const result = runRound9Case(captureProof, (idx, payload) => {
+                  if (idx !== 6) return false;
+                  const {
+                    ops_action: { actionReceipt },
+                  } = payload.server_readback as { ops_action: OpsReadback };
+                  payload.completed_at = "2026-12-13T10:13:28Z";
+                  payload.history = [
+                    write(actionReceipt, {
+                      completedAt: actionReceipt.createdAt,
+                    }),
+                  ];
+                  return true;
+                });
+                expectRejected(result, "INCONSISTENT_TASK_COMPLETED_AT");
+              });
+            });
+
+            describe("serialized response", () => {
+              it.each(["failed", "accepted"] as const)(
+                "rejects receipt status %s encoded as JSON",
+                (status) => {
+                  expectRejected(
+                    historyCase(({ actionReceipt }) =>
+                      JSON.stringify(write({ ...actionReceipt, status })),
+                    ),
+                    "OPS_RECEIPT_MISMATCH",
+                  );
+                },
+              );
+              it("checks an embedded JSON array inside an observation", () => {
+                expectRejected(
+                  historyCase(
+                    ({ actionReceipt }) =>
+                      `history ${JSON.stringify([write({ ...actionReceipt, status: "failed" })])}`,
+                  ),
+                  "OPS_RECEIPT_MISMATCH",
+                );
+              });
+              it("keeps a matching serialized receipt", () => {
+                expectAllowed(
+                  historyCase(({ actionReceipt }) =>
+                    JSON.stringify(write(actionReceipt)),
+                  ),
+                );
+              });
+              it.each([true, false])(
+                "checks standalone ActionReceipt records (serialized=%s)",
+                (serialized) => {
+                  expectRejected(
+                    historyCase(({ actionReceipt }) => {
+                      const failed = { ...actionReceipt, status: "failed" };
+                      const record = snake ? deepToSnake(failed) : failed;
+                      return serialized ? JSON.stringify(record) : record;
+                    }),
+                    "OPS_RECEIPT_MISMATCH",
+                  );
+                },
+              );
+              it("keeps matching standalone receipts for a platform write", () => {
+                expectAllowed(
+                  historyCase(
+                    ({ actionReceipt }) =>
+                      JSON.stringify(
+                        snake ? deepToSnake(actionReceipt) : actionReceipt,
+                      ),
+                    2,
+                  ),
+                );
+              });
+              it("keeps a nested gate's state separate from the task receipt", () => {
+                expectAllowed(
+                  historyCase(({ actionReceipt }) =>
+                    JSON.stringify(
+                      write(actionReceipt, {
+                        complianceGates: [{ state: "clear" }],
+                      }),
+                    ),
+                  ),
+                );
+              });
+            });
+
+            describe("independent platform query", () => {
+              function presence(fields: Record<string, unknown>) {
+                return historyCase(
+                  () =>
+                    envelope(
+                      {
+                        driverId: loginPayload.driverId,
+                        platformCode: "grab",
+                        status: "offline",
+                        bindingState: "bound_offline",
+                        canReceiveOrders: false,
+                        ...fields,
+                      },
+                      "REQ-READ-01",
+                      "2026-12-13T10:11:45Z",
+                    ),
+                  6,
+                  true,
+                );
+              }
+              it("allows a different platform in the proof attachment", () => {
+                expectAllowed(presence({}));
+              });
+              it("still rejects an online snapshot for the same platform", () => {
+                expectRejected(
+                  presence({
+                    platformCode: OFFLINE_PLATFORM,
+                    status: "online",
+                    bindingState: "bound_online",
+                    canReceiveOrders: true,
+                  }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              });
+              it("still rejects a forwarded record for the proof task", () => {
+                expectRejected(
+                  presence({ ...task, orderDomain: "forwarded" }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              });
+            });
+          });
+        });
+
+        describe("proof write result", () => {
+          it.each(["accepted", "on_trip", "proof_pending"])(
+            "rejects a completed receipt paired with task status %s",
+            (status) => {
+              const result = runRound9Case(
+                captureProof,
+                (idx, payload) =>
+                  idx === 6 &&
+                  retainWrite(payload, { ...completedTask, status }),
+              );
+              expectRejected(result, "OPS_RESOURCE_MISMATCH");
+            },
+          );
+
+          function retainHistory(
+            snake: boolean,
+            fields: Record<string, unknown>,
+          ) {
+            return runRound9Case(captureProof, (idx, payload) => {
+              if (idx !== 6) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              const { actionReceipt } = server.ops_action as OpsReadback;
+              const { requestId, createdAt: timestamp } = actionReceipt;
+              const data = {
+                ...completedTask,
+                driverId: loginPayload.driverId,
+                actionReceipt,
+                ...fields,
+              };
+              payload.history = [
+                snake
+                  ? toSnakeCaseApiEnvelope(data, requestId, timestamp)
+                  : { data, meta: { requestId, timestamp } },
+              ];
+              return true;
+            });
+          }
+
+          describe.each([true, false])("history snake_case=%s", (snake) => {
+            it.each([
+              { taskId: "TASK-AND-999" },
+              { orderId: "TEST-ORDER-AND-999" },
+              { driverId: "TEST-DRIVER-99" },
+              { status: "on_trip" },
+            ])("rejects conflicting mutation data %j", (fields) => {
+              expectRejected(
+                retainHistory(snake, fields),
+                "OPS_RESOURCE_MISMATCH",
+              );
+            });
+
+            it("accepts the same task, order, driver and completed status", () => {
+              const result = retainHistory(snake, {});
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+            });
+          });
+
+          it("keeps an earlier acceptance under a different request", () => {
+            const result = runRound9Case(captureProof, (idx, payload) => {
+              if (idx !== 6) return false;
+              payload.history = [
+                toSnakeCaseApiEnvelope(
+                  {
+                    taskId: completedTask.taskId,
+                    orderId: completedTask.orderId,
+                    status: "accepted",
+                  },
+                  "REQ-ACCEPT-01",
+                  "2026-12-13T10:12:35Z",
+                ),
+              ];
+              return retainWrite(payload, completedTask);
+            });
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+        });
+
+        describe("receipt observation bounds", () => {
+          it.each(["observedAtUtc", "observed_at_utc"])(
+            "checks the enclosing %s even when the row ends later",
+            (key) => {
+              const result = runRound9Case(captureProof, (idx, payload) => {
+                if (idx !== 6) return false;
+                const server = payload.server_readback as Record<
+                  string,
+                  unknown
+                >;
+                const { actionReceipt } = server.ops_action as OpsReadback;
+                payload.history = [
+                  {
+                    [key]: "2026-12-13T10:13:28.999999Z",
+                    entries: [{ actionReceipt }],
+                  },
+                ];
+                return true;
+              });
+              expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+            },
+          );
+
+          it.each(["server", "root", "row"])(
+            "rejects an identical receipt in the earlier order %s before creation",
+            (where) => {
+              let receipt: OpsReadback["actionReceipt"];
+              const result = runRound9Case(
+                (bundle) => {
+                  receipt = makeOpsReadback(captureProof(bundle)).actionReceipt;
+                  if (where === "row")
+                    Object.assign(bundle.scenarios[4]!, {
+                      actionReceipt: receipt,
+                    });
+                },
+                (idx, payload) => {
+                  if (idx !== 4 || where === "row") return false;
+                  const server = payload.server_readback as Record<
+                    string,
+                    unknown
+                  >;
+                  if (where === "server")
+                    server.action_receipt = deepToSnake(receipt);
+                  else payload.actionReceipt = receipt;
+                  return true;
+                },
+              );
+              expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+            },
+          );
+
+          it("keeps the identical server copy on a later readback", () => {
+            let receipt: OpsReadback["actionReceipt"];
+            const result = runRound9Case(
+              (bundle) => {
+                receipt = makeOpsReadback(captureProof(bundle)).actionReceipt;
+              },
+              (idx, payload) => {
+                if (idx !== 10) return false;
+                const server = payload.server_readback as Record<
+                  string,
+                  unknown
+                >;
+                server.action_receipt = deepToSnake(receipt);
+                return true;
+              },
+            );
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+        });
+
+        describe("offline readback query", () => {
+          it.each([
+            [2, loginPayload.driverId, "2026-12-13T10:11:45.000000Z", true],
+            [4, loginPayload.driverId, "2026-12-13T10:11:45Z", true],
+            [2, "TEST-DRIVER-99", "2026-12-13T10:11:45Z", false],
+            [2, loginPayload.driverId, "2026-12-13T10:11:44.999999Z", false],
+          ] as const)(
+            "compares a separate camelCase query in row %i for %s at %s",
+            (index, driverId, timestamp, conflict) => {
+              const result = runRound9Case(undefined, (idx, payload) => {
+                if (idx !== index) return false;
+                payload.history = [
+                  {
+                    data: {
+                      driverId,
+                      platformCode: OFFLINE_PLATFORM,
+                      canReceiveOrders: true,
+                    },
+                    meta: { requestId: "REQ-READ-01", timestamp },
+                  },
+                ];
+                return true;
+              });
+              if (conflict) expectRejected(result, "OPS_RESOURCE_MISMATCH");
+              else {
+                expect(result.errors).toEqual([]);
+                expect(result.passed).toBe(true);
+              }
+            },
+          );
+
+          function query(fields: Record<string, unknown>) {
+            return runRound9Case(undefined, (idx, payload) => {
+              if (idx !== 2) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              Object.assign(
+                server,
+                toSnakeCaseApiEnvelope(
+                  {
+                    driverId: loginPayload.driverId,
+                    platformCode: OFFLINE_PLATFORM,
+                    ...fields,
+                  },
+                  "REQ-READ-01",
+                  String(server.observed_at_utc),
+                ),
+              );
+              return true;
+            });
+          }
+
+          it.each([
+            { bindingState: "bound_online", canReceiveOrders: true },
+            { bindingState: "bound_online" },
+            { canReceiveOrders: true },
+            { status: "busy" },
+            { status: "online" },
+          ])(
+            "rejects contradictory simultaneous platform state %j",
+            (fields) => {
+              expectRejected(query(fields), "OPS_RESOURCE_MISMATCH");
+            },
+          );
+
+          it.each([
+            { bindingState: "bound_offline", canReceiveOrders: false },
+            {
+              status: "offline",
+              bindingState: "bound_offline",
+              canReceiveOrders: false,
+            },
+            {
+              platformCode: "grab",
+              status: "online",
+              bindingState: "bound_online",
+            },
+            {
+              platformCode: "grab",
+              bindingState: "bound_online",
+              canReceiveOrders: true,
+            },
+          ])(
+            "allows a consistent or independent platform record %j",
+            (fields) => {
+              const result = query(fields);
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+            },
+          );
+
+          it.each([
+            { sessionStatus: "revoked" },
+            { active: false },
+            { revoked: true },
+            { session: { status: "offline" } },
+            loginPayload,
+          ])(
+            "does not treat a session as an independent presence result %j",
+            (fields) => {
+              const result = query({
+                status: "offline",
+                bindingState: "bound_offline",
+                ...fields,
+              });
+              expectRejected(
+                result,
+                "REFERENCED_EVIDENCE_CORRELATION_MISMATCH",
+              );
+              expect(
+                result.errors.some((error) =>
+                  error.message.includes("auth_session_not_active"),
+                ),
+              ).toBe(true);
+            },
+          );
+        });
+
+        describe("unverified operations readback", () => {
+          it.each(["ops_action", "opsAction"])(
+            "requires the hashed attachment even for an identical %s copy",
+            (key) => {
+              const result = runRound9Case((bundle) => {
+                const copy = makeOpsReadback(bundle.scenarios[2]!);
+                Object.assign(bundle, { server_readback: { [key]: copy } });
+              });
+              expectRejected(result, "UNEXPECTED_OPS_READBACK");
+            },
+          );
+
+          it.each([2, 4])(
+            "rejects a failed duplicate on scenario row %i",
+            (index) => {
+              const result = runRound9Case((bundle) => {
+                const copy = makeOpsReadback(bundle.scenarios[2]!);
+                copy.actionReceipt.status = "failed";
+                Object.assign(bundle.scenarios[index]!, {
+                  server_readback: { ops_action: copy },
+                });
+              });
+              expectRejected(result, "UNEXPECTED_OPS_READBACK");
+            },
+          );
+        });
+
+        describe("bundle receipt identity", () => {
+          it.each([
+            [2, 4, "root"],
+            [2, 4, "server"],
+            [6, 7, "root"],
+            [6, 16, "server"],
+          ] as const)(
+            "rejects a failed copy from row %i in row %i %s",
+            (from, to, location) => {
+              let receipt: OpsReadback["actionReceipt"];
+              const result = runRound9Case(
+                (bundle) => {
+                  if (from === 6) captureProofAndOffline(bundle);
+                  receipt = makeOpsReadback(
+                    bundle.scenarios[from]!,
+                  ).actionReceipt;
+                },
+                (idx, payload) => {
+                  if (idx !== to) return false;
+                  const failed = { ...receipt, status: "failed" };
+                  if (location === "root") payload.actionReceipt = failed;
+                  else
+                    (
+                      payload.server_readback as Record<string, unknown>
+                    ).action_receipt = deepToSnake(failed);
+                  return true;
+                },
+              );
+              expectRejected(result, "OPS_RECEIPT_MISMATCH");
+            },
+          );
+
+          it.each(["actionId", "auditId", "requestId"] as const)(
+            "binds a different action sharing only %s in another observation",
+            (key) => {
+              const result = runRound9Case((bundle) => {
+                const { actionReceipt } = makeOpsReadback(bundle.scenarios[2]!);
+                bundle.scenarios[4]!.observed_server_or_recipient =
+                  JSON.stringify({
+                    taskId: completedTask.taskId,
+                    orderId: completedTask.orderId,
+                    status: "accepted",
+                    actionReceipt: {
+                      ...actionReceipt,
+                      actionName: "driver_accept_task",
+                      actionId: "REQ-OTHER-01",
+                      requestId: "REQ-OTHER-01",
+                      auditId: "AUD-OTHER-01",
+                      [key]: actionReceipt[key],
+                    },
+                  });
+              });
+              expectRejected(result, "OPS_RECEIPT_MISMATCH");
+            },
+          );
+
+          it.each([7, 16])(
+            "rejects an identical proof receipt attributed to another device or event at %i",
+            (index) => {
+              let receipt: OpsReadback["actionReceipt"];
+              const result = runRound9Case(
+                (bundle) => {
+                  receipt = makeOpsReadback(
+                    captureProofAndOffline(bundle),
+                  ).actionReceipt;
+                },
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  payload.actionReceipt = receipt;
+                  return true;
+                },
+              );
+              expectRejected(result, "OPS_CAPTURE_MISMATCH");
+            },
+          );
+
+          it.each(["bundle", "history"] as const)(
+            "checks matching receipts in %s even outside entity wrappers",
+            (where) => {
+              const result = runRound9Case((bundle) => {
+                const { actionReceipt } = makeOpsReadback(bundle.scenarios[2]!);
+                const conflict = {
+                  actionReceipt: { ...actionReceipt, status: "failed" },
+                };
+                if (where === "bundle") Object.assign(bundle, conflict);
+                else
+                  Object.assign(bundle.scenarios[16]!, {
+                    history: [deepToSnake(conflict)],
+                  });
+              });
+              expectRejected(result, "OPS_RECEIPT_MISMATCH");
+            },
+          );
+
+          it.each([2, 4, 16])(
+            "allows an independent write to a different platform at row %i",
+            (index) => {
+              const result = runRound9Case(
+                captureProofAndOffline,
+                (idx, payload) => {
+                  if (idx !== index) return false;
+                  payload.platformCode = "grab";
+                  payload.actionReceipt = {
+                    actionId: "REQ-OTHER-01",
+                    requestId: "REQ-OTHER-01",
+                    auditId: "AUD-OTHER-01",
+                    resourceType: "platform_presence",
+                    resourceId: "TEST-DRIVER-01:grab",
+                    status: "completed",
+                    actionName: "set_platform_offline",
+                  };
+                  return true;
+                },
+              );
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+            },
+          );
+
+          it("allows a consistent proof receipt repeated later for the same device and order", () => {
+            let receipt: OpsReadback["actionReceipt"];
+            const result = runRound9Case(
+              (bundle) => {
+                receipt = makeOpsReadback(
+                  captureProofAndOffline(bundle),
+                ).actionReceipt;
+              },
+              (idx, payload) => {
+                if (idx !== 10) return false;
+                payload.actionReceipt = receipt;
+                return true;
+              },
+            );
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+        });
+
+        describe("offline mutation state", () => {
+          function offlineResponse(fields: Record<string, unknown>) {
+            return runRound9Case(
+              undefined,
+              (idx, payload) =>
+                idx === 2 &&
+                retainWrite(
+                  payload,
+                  {
+                    driverId: loginPayload.driverId,
+                    platformCode: OFFLINE_PLATFORM,
+                    ...fields,
+                  },
+                  { timestamp: "2026-12-13T10:11:30Z" },
+                ),
+            );
+          }
+
+          it.each([
+            { bindingState: "bound_online", canReceiveOrders: true },
+            { bindingState: "bound_online" },
+            { canReceiveOrders: true },
+            { status: "online" },
+            { status: "busy" },
+          ])("rejects a contradictory platform record %j", (fields) => {
+            expectRejected(offlineResponse(fields), "OPS_RESOURCE_MISMATCH");
+          });
+
+          it.each(["bound_offline", "incident_hold"])(
+            "accepts offline platform status with %s",
+            (bindingState) => {
+              const result = offlineResponse({
+                bindingState,
+                canReceiveOrders: false,
+                status: "offline",
+              });
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+              expect(result.canAutoRecordAcceptance).toBe(false);
+            },
+          );
+
+          it("checks camelCase online flags with the write receipt on meta", () => {
+            const result = runRound9Case(undefined, (idx, payload) => {
+              if (idx !== 2) return false;
+              const server = payload.server_readback as Record<string, unknown>;
+              const { actionReceipt } = server.ops_action as OpsReadback;
+              server.meta = {
+                actionReceipt,
+                requestId: actionReceipt.requestId,
+                timestamp: "2026-12-13T10:11:30Z",
+              };
+              server.data = {
+                driverId: loginPayload.driverId,
+                platformCode: OFFLINE_PLATFORM,
+                canReceiveOrders: true,
+              };
+              return true;
+            });
+            expectRejected(result, "OPS_RESOURCE_MISMATCH");
+          });
+
+          it("keeps unrelated platform queries separate from the offline write", () => {
+            const result = runRound9Case((bundle) => {
+              bundle.scenarios[2]!.observed_server_or_recipient =
+                JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    {
+                      ...loginPayload,
+                      platformCode: "grab",
+                      bindingState: "bound_online",
+                      canReceiveOrders: true,
+                    },
+                    "REQ-LOOKUP-01",
+                    "2026-12-13T10:11:40Z",
+                  ),
+                );
+            });
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+
+          it("does not interpret offline as a valid session without a matching platform write", () => {
+            const result = runRound9Case(undefined, (idx, payload) => {
+              if (idx !== 2) return false;
+              Object.assign(
+                payload.server_readback as Record<string, unknown>,
+                toSnakeCaseApiEnvelope(
+                  {
+                    ...loginPayload,
+                    platformCode: OFFLINE_PLATFORM,
+                    status: "offline",
+                  },
+                  "REQ-LOOKUP-01",
+                  "2026-12-13T10:11:40Z",
+                ),
+              );
+              return true;
+            });
+            expectRejected(result, "REFERENCED_EVIDENCE_CORRELATION_MISMATCH");
+          });
+
+          it.each([
+            { status: "revoked" },
+            { status: "offline", sessionStatus: "expired" },
+            { status: "offline", revoked: true },
+            { status: "offline", session: { status: "offline" } },
+          ])("keeps rejecting invalid authentication %j", (fields) => {
+            const result = offlineResponse(fields);
+            expectRejected(result, "REFERENCED_EVIDENCE_CORRELATION_MISMATCH");
+            expect(
+              result.errors.some((error) =>
+                error.message.includes("auth_session_not_active"),
+              ),
+            ).toBe(true);
+          });
+        });
+
+        describe("mutation and independent readback times", () => {
+          it.each(["30.000001", "40"])(
+            "rejects an observation with the write response after display at second %s",
+            (second) => {
+              const result = runRound9Case((bundle) => {
+                const row = captureProof(bundle);
+                const { actionReceipt } = makeOpsReadback(row);
+                row.observed_server_or_recipient = JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    { ...completedTask, actionReceipt },
+                    actionReceipt.requestId,
+                    `2026-12-13T10:13:${second}Z`,
+                  ),
+                );
+              });
+              expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+            },
+          );
+
+          it.each(["29", "29.500000", "30"])(
+            "allows attachment write at second %s before later independent observation",
+            (second) => {
+              const result = runRound9Case(
+                captureProof,
+                (idx, payload) =>
+                  idx === 6 &&
+                  retainWrite(payload, completedTask, {
+                    timestamp: `2026-12-13T10:13:${second}Z`,
+                  }),
+              );
+              expect(result.errors).toEqual([]);
+              expect(result.passed).toBe(true);
+            },
+          );
+
+          it.each([
+            [true, "40"],
+            [false, "29.999999"],
+          ] as const)(
+            "checks the request timestamp even when the completed task omits the receipt (mutation %s, second %s)",
+            (mutation, second) => {
+              const result = runRound9Case((bundle) => {
+                const row = captureProof(bundle);
+                row.observed_server_or_recipient = JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    completedTask,
+                    mutation
+                      ? row.ops_detail!.screen.requestId
+                      : "REQ-QUERY-01",
+                    `2026-12-13T10:13:${second}Z`,
+                  ),
+                );
+              });
+              expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+            },
+          );
+
+          it("keeps a valid write observation distinct from its independent readback", () => {
+            const result = runRound9Case((bundle) => {
+              const row = captureProof(bundle);
+              const { actionReceipt } = makeOpsReadback(row);
+              row.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  { ...completedTask, actionReceipt },
+                  actionReceipt.requestId,
+                  "2026-12-13T10:13:29.5Z",
+                ),
+              );
+            });
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+          });
+
+          it("rejects a late platform mutation even with a valid independent readback", () => {
+            const result = runRound9Case(
+              undefined,
+              (idx, payload) =>
+                idx === 2 &&
+                retainWrite(
+                  payload,
+                  { ...loginPayload, platformCode: OFFLINE_PLATFORM },
+                  { timestamp: "2026-12-13T10:11:30.000001Z" },
+                ),
+            );
+            expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+          });
+
+          it("rejects an early independent query even with a later attachment time", () => {
+            const result = runRound9Case(captureProof, (idx, payload) => {
+              if (idx !== 6) return false;
+              Object.assign(
+                payload.server_readback as Record<string, unknown>,
+                toSnakeCaseApiEnvelope(
+                  completedTask,
+                  "REQ-QUERY-01",
+                  "2026-12-13T10:13:29.999999Z",
+                ),
+              );
+              return true;
+            });
+            expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+          });
+        });
+
+        it.each([2, 6])(
+          "rejects the wrong mutation request at index %i",
+          (index) => {
+            const result = runRound9Case(
+              captureProofAndOffline,
+              (idx, payload) =>
+                idx === index &&
+                retainWrite(payload, idx === 6 ? completedTask : loginPayload, {
+                  requestId: "REQ-OTHER-001",
+                }),
+            );
+            expectRejected(result, "OPS_RECEIPT_MISMATCH");
+          },
+        );
+
+        it("requires mutation metadata when the retained receipt is in API data", () => {
+          const result = runRound9Case(captureProof, (idx, payload) => {
+            if (idx !== 6) return false;
+            retainWrite(payload, completedTask);
+            const server = payload.server_readback as Record<string, unknown>;
+            delete server.meta;
+            return true;
+          });
+          expectRejected(result, "OPS_RECEIPT_MISMATCH");
+        });
+
+        it.each([
+          [6, { orderDomain: "forwarded", sourcePlatform: "uber" }],
+          [6, { sourcePlatform: "uber" }],
+          [2, { platformCode: "grab" }],
+        ] as const)(
+          "rejects resource conflict at index %i %j",
+          (index, resource) => {
+            const result = runRound9Case(
+              captureProofAndOffline,
+              (idx, payload) =>
+                idx === index &&
+                retainWrite(payload, {
+                  ...(idx === 6 ? completedTask : loginPayload),
+                  ...resource,
+                }),
+            );
+            expectRejected(result, "OPS_RESOURCE_MISMATCH");
+          },
+        );
+
+        it("rejects forwarded ownership observed earlier for the same task", () => {
+          const result = runRound9Case((bundle) => {
+            captureProof(bundle);
+            bundle.scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+              taskId: completedTask.taskId,
+              orderId: completedTask.orderId,
+              status: "accepted",
+              orderDomain: "forwarded",
+              sourcePlatform: "uber",
+            });
+          });
+          expectRejected(result, "OPS_RESOURCE_MISMATCH");
+        });
+
+        it("checks ownership from a later attachment for the same task", () => {
+          const result = runRound9Case(captureProof, (idx, payload) => {
+            if (idx !== 10) return false;
+            Object.assign(payload, {
+              task_id: completedTask.taskId,
+              order_id: completedTask.orderId,
+              order_domain: "forwarded",
+            });
+            return true;
+          });
+          expectRejected(result, "OPS_RESOURCE_MISMATCH");
+        });
+
+        it.each(["05", "27", "27.999999"])(
+          "rejects completion before proof submission at second %s",
+          (second) => {
+            const result = runRound9Case((bundle) => {
+              const row = captureProof(bundle);
+              row.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  completedTask,
+                  "REQ-PROOF-01",
+                  `2026-12-13T10:13:${second}Z`,
+                ),
+              );
+            });
+            expectRejected(result, "INVALID_TASK_STATUS_TRANSITION");
+          },
+        );
+
+        it.each(["05", "30.000001"])(
+          "rejects explicit task completion outside the proof write at second %s",
+          (second) => {
+            const result = runRound9Case((bundle) => {
+              const row = captureProof(bundle);
+              row.observed_server_or_recipient = JSON.stringify(
+                toSnakeCaseApiEnvelope(
+                  {
+                    ...completedTask,
+                    completedAt: `2026-12-13T10:13:${second}Z`,
+                  },
+                  "REQ-PROOF-01",
+                  "2026-12-13T10:13:40Z",
+                ),
+              );
+            });
+            expectRejected(result, "INVALID_TASK_STATUS_TRANSITION");
+          },
+        );
+
+        it("allows owned and sandbox writes alongside a later independent proof query", () => {
+          const result = runRound9Case(
+            (bundle) => {
+              captureProofAndOffline(bundle);
+              bundle.scenarios[6]!.observed_server_or_recipient =
+                JSON.stringify(
+                  toSnakeCaseApiEnvelope(
+                    completedTask,
+                    "REQ-PROOF-01",
+                    "2026-12-13T10:13:40Z",
+                  ),
+                );
+            },
+            (idx, payload) => {
+              if (idx !== 2 && idx !== 6) return false;
+              return retainWrite(
+                payload,
+                idx === 6
+                  ? {
+                      ...completedTask,
+                      orderDomain: "owned",
+                      sourcePlatform: "drts",
+                    }
+                  : { ...loginPayload, platformCode: OFFLINE_PLATFORM },
+              );
+            },
+          );
+          expect(result.errors).toEqual([]);
+          expect(result.passed).toBe(true);
+          expect(result.canAutoRecordAcceptance).toBe(false);
+        });
+      });
+
+      const cases: Array<
+        [string, string, (bundle: DriverLiveEvidenceBundleInput) => void]
+      > = [
+        [
+          "accepted but pending proof",
+          "OPS_ACTION_PENDING",
+          ({ scenarios }) => {
+            const proof = scenarios[6]!;
+            proof.ops_detail = makeOpsDetail(proof, loginPayload.driverId);
+            proof.ops_detail.screen.banner.status = "accepted";
+          },
+        ],
+        [
+          "failed banner",
+          "OPS_ACTION_FAILED",
+          ({ scenarios }) => {
+            scenarios[2]!.ops_detail!.screen.banner.status = "failed";
+          },
+        ],
+        [
+          "swapped screen",
+          "OPS_CAPTURE_MISMATCH",
+          ({ scenarios }) => {
+            scenarios[2]!.ops_detail!.screen = scenarios[3]!.ops_detail!.screen;
+          },
+        ],
+        [
+          "stale instruction",
+          "INVALID_OPS_TIMELINE",
+          ({ scenarios }) => {
+            const { instruction, screen } = scenarios[2]!.ops_detail!;
+            instruction.value.expiresAt = screen.submittedAt;
+          },
+        ],
+        [
+          "cross-platform audit",
+          "REUSED_OPS_RECEIPT",
+          ({ scenarios }) => {
+            scenarios[3]!.ops_detail!.screen.banner.auditId =
+              scenarios[2]!.ops_detail!.screen.banner.auditId;
+          },
+        ],
+        [
+          "wrong platform resource on both sides",
+          "OPS_RESOURCE_MISMATCH",
+          ({ scenarios }) => {
+            scenarios[2]!.ops_detail!.screen.resourceId = "TEST-DRIVER-01:grab";
+          },
+        ],
+        [
+          "driver mismatch",
+          "PLATFORM_DRIVER_ID_MISMATCH",
+          ({ scenarios }) => {
+            scenarios[2]!.observed_server_or_recipient =
+              JSON.stringify(loginPayload);
+            scenarios[2]!.ops_detail = makeOpsDetail(
+              scenarios[2]!,
+              "TEST-DRIVER-99",
+            );
+          },
+        ],
+        [
+          "pre-login instruction",
+          "INVALID_OPS_TIMELINE",
+          ({ scenarios }) => {
+            scenarios[2]!.observed_server_or_recipient =
+              JSON.stringify(loginPayload);
+            scenarios[2]!.ops_detail!.instruction.observedAt =
+              "2026-12-13T10:11:24Z";
+          },
+        ],
+        [
+          "task mismatch",
+          "INCONSISTENT_PLATFORM_TASK_ID",
+          ({ scenarios }) => {
+            scenarios[6]!.ops_detail = makeOpsDetail(
+              scenarios[6]!,
+              loginPayload.driverId,
+            );
+            scenarios[4]!.observed_server_or_recipient = JSON.stringify({
+              taskId: "TASK-AND-002",
+              orderId: scenarios[4]!.synthetic_task_event_ref,
+              status: "accepted",
+            });
+          },
+        ],
+        [
+          "regression after trip completion",
+          "INVALID_TASK_STATUS_TRANSITION",
+          ({ scenarios }) => {
+            scenarios[6]!.ops_detail = makeOpsDetail(
+              scenarios[6]!,
+              loginPayload.driverId,
+            );
+            scenarios[10]!.observed_server_or_recipient = JSON.stringify({
+              taskId: "TASK-AND-001",
+              orderId: scenarios[10]!.synthetic_task_event_ref,
+              status: "on_trip",
+            });
+          },
+        ],
+      ];
+      it.each(cases)(
+        "rejects %s even when the attachment matches",
+        (_label, code, mutate) => {
+          const result = runRound9Case(mutate);
+          expect(result.errors.map((e) => e.code)).toContain(code);
+          expect(result.liveAcceptanceEligible).toBe(false);
+          expect(result.canAutoRecordAcceptance).toBe(false);
+        },
+      );
+
+      it.each([
+        ["missing", "INVALID_OPS_READBACK"],
+        ["runtime", "INVALID_OPS_READBACK"],
+        ["device", "INVALID_OPS_READBACK"],
+        ["banner", "REFERENCED_EVIDENCE_CORRELATION_MISMATCH"],
+        ["audit", "OPS_RECEIPT_MISMATCH"],
+        ["request", "OPS_RECEIPT_MISMATCH"],
+        ["unconfirmed", "OPS_RECEIPT_MISMATCH"],
+        ["failed", "OPS_RECEIPT_MISMATCH"],
+        ["contradictory", "OPS_RECEIPT_MISMATCH"],
+        ["early", "INVALID_OPS_READBACK_TIMELINE"],
+        ["leak", "SENSITIVE_DATA_LEAK"],
+      ])("rejects rehashed %s operations evidence", (change, code) => {
+        const result = runRound9Case(undefined, (idx, payload) => {
+          if (idx !== 2) return false;
+          const server = payload.server_readback as Record<string, unknown>;
+          const action = server.ops_action as OpsReadback;
+          const receipt = action.actionReceipt;
+          switch (change) {
+            case "missing":
+              delete server.ops_action;
+              break;
+            case "runtime":
+              action.observed_runtime_SHA = CHECKER_SHA;
+              break;
+            case "device":
+              action.device_alias = "driver-android-02";
+              break;
+            case "banner":
+              (payload.ops_detail as OpsDetail).screen.banner.actionId =
+                "REQ-OTHER";
+              break;
+            case "audit":
+              receipt.auditId = "AUD-IOS-go_offline";
+              break;
+            case "request":
+              receipt.requestId = "REQ-OTHER";
+              break;
+            case "unconfirmed":
+              receipt.status = "accepted";
+              break;
+            case "failed":
+              receipt.status = "failed";
+              break;
+            case "contradictory":
+              server.action_receipt = deepToSnake({
+                ...receipt,
+                status: "failed",
+              });
+              break;
+            case "early":
+              server.observed_at_utc = receipt.createdAt;
+              break;
+            case "leak":
+              Object.assign(receipt, { message: "driver-ops@example.com" });
+              break;
+          }
+          return true;
+        });
+        const codes = result.errors.map((e) => e.code);
+        expect(codes).toContain(code);
+        expect(codes).not.toContain("REFERENCED_EVIDENCE_HASH_MISMATCH");
+        expect(result.passed).toBe(false);
+        expect(result.liveAcceptanceEligible).toBe(false);
+        expect(JSON.stringify(result)).not.toContain("driver-ops@example.com");
+      });
+    });
+
     const makeBaseSosWithDriver = (driverId?: string) => ({
       event: {
         sosEventId: "SOS-ANDROID-001",
@@ -7180,6 +16143,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 "2026-12-13T10:11:25Z",
               ),
             );
+            b.scenarios[3]!.ops_detail = makeOpsDetail(
+              b.scenarios[3]!,
+              iosAuth.driverId,
+            );
             b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
               toSnakeCaseApiEnvelope(
                 iosAuth,
@@ -7624,6 +16591,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           iosTimelineId: string,
         ) =>
           runRound9Case((b) => {
+            b.scenarios[3]!.ops_detail = makeOpsDetail(
+              b.scenarios[3]!,
+              iosDriverId,
+            );
             b.scenarios[18]!.observed_server_or_recipient = JSON.stringify(
               toSnakeCaseApiEnvelope(
                 makeAndroidSos(clientUuidA),
@@ -8074,6 +17045,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
         // Negative: historical Android binding in [21] iOS profile keeps bindingId TEST-BIND-AND-01 but mutates deviceId to TEST-DEVICE-C
         const negHistoryDeviceSwap = runRound9Case((b) => {
+          b.scenarios[3]!.ops_detail = makeOpsDetail(
+            b.scenarios[3]!,
+            "TEST-DRIVER-01",
+          );
           b.scenarios[2]!.observed_server_or_recipient = JSON.stringify(
             toSnakeCaseApiEnvelope(
               {
@@ -17733,6 +26708,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         ).toContain("AUTH_SESSION_CORRELATION_UNVERIFIED");
 
         const posHistoricalRevoked = runRound9Case((b) => {
+          b.scenarios[3]!.ops_detail = makeOpsDetail(
+            b.scenarios[3]!,
+            "TEST-DRIVER-01",
+          );
           b.scenarios[2]!.observed_server_or_recipient = authObsEnvStr;
           b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
             toSnakeCaseApiEnvelope(
@@ -18789,6 +27768,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         }
 
         const posHistoricalCleanupBinding = runRound9Case((b) => {
+          b.scenarios[3]!.ops_detail = makeOpsDetail(
+            b.scenarios[3]!,
+            "TEST-DRIVER-01",
+          );
           b.scenarios[2]!.observed_server_or_recipient = authObsEnvStr;
           b.scenarios[3]!.observed_server_or_recipient = JSON.stringify(
             toSnakeCaseApiEnvelope(
@@ -19772,6 +28755,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
         const makeIosTask = (extra: Record<string, unknown>) => ({
           ...taskEnvelopePayload,
+          driverId: "TEST-DRIVER-02",
           taskId: "TASK-IOS-001",
           orderId: "TEST-ORDER-IOS-001",
           acceptedAt: "2026-12-13T10:27:10Z",
