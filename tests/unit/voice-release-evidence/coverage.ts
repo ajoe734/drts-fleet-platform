@@ -16,16 +16,14 @@ import {
   selectTelephonyCases,
   type Cases86File,
   type EvidenceArtifact,
+  type EvidenceClass,
+  type EvidenceLevel,
   type EvidenceRecord,
   type EvidenceStatus,
   type ReconcileContext,
 } from "../voice-telephony-evidence/reconcile";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import schema from "../../fixtures/voice-customer-service/evidence-record.schema.json";
-import type {
-  EvidenceClass,
-  EvidenceLevel,
-} from "../voice-telephony-evidence/reconcile";
 
 const classes = {
   D1_contract_unit: "contract_unit",
@@ -77,7 +75,7 @@ export function releaseDenominator() {
   return { cases: required.size, items, byLevel };
 }
 
-type Ledger = Parameters<typeof reconcileJourneyEvidence>[0];
+type Ledger = NonNullable<Parameters<typeof reconcileJourneyEvidence>[0]>;
 type Versions = Pick<
   ReleasePins,
   "product_sha256" | "config_version" | "data_version"
@@ -119,25 +117,37 @@ export type LevelReceipt = Versions & {
   artifact: Pick<EvidenceArtifact, "immutable_ref" | "kind" | "sha256">;
   environment: "isolated_hosted" | "deployed" | "offline";
   deployment?: Deployment;
-  audio?: { scopeSha256: string; attemptedAt: string };
+  // D2 must explicitly name the path. A missing audio scope must not
+  // silently switch an Audio-SIP execution to a non-SIP provider probe.
+  provider_path?: "formal_composition" | "audio_sip";
+  audio?: { profile: string; scopeSha256: string; attemptedAt: string };
 };
+
+type NonPass = Pick<LevelReceipt, "case_id" | "level"> & {
+  status: Exclude<EvidenceStatus, "passed">;
+} & Partial<LevelReceipt>;
 
 export interface CoverageInput {
   ledger: Ledger;
   frozen: Freeze | null;
-  receipts: readonly LevelReceipt[];
+  receipts: readonly (LevelReceipt | NonPass)[];
   store: ReadonlyMap<string, Uint8Array>;
   // Independently verified deployment readbacks, keyed by the workflow run.
-  deployments?: readonly Deployment[];
+  deployments?: readonly (Deployment &
+    Omit<Versions, "product_sha256"> & {
+      candidate_sha: string;
+    })[];
   cutover?: ReleasePins;
   langGeo?: Pick<LangPins, "isConsentCurrent" | "resolveArtifact">;
   calls?: ReconcileContext["callVerificationByCase"];
   audioAttempts?: readonly unknown[];
 }
 
-const commit = /^(?!0+$)[a-f0-9]{40}$/;
-const digest = /^(?!0+$)[a-f0-9]{64}$/;
-const run = /^[1-9]\d*$/;
+const commit = (v: string) =>
+  typeof v === "string" && /^(?!0+$)[a-f0-9]{40}$/.test(v);
+const digest = (v: string) =>
+  typeof v === "string" && /^(?!0+$)[a-f0-9]{64}$/.test(v);
+const run = (v: string) => typeof v === "string" && /^[1-9]\d*$/.test(v);
 function known(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -152,12 +162,12 @@ function matchesFreeze(
 ): frozen is Freeze {
   return (
     !!frozen &&
-    commit.test(frozen.pr_candidate_sha) &&
-    commit.test(frozen.merge_sha) &&
+    commit(frozen.pr_candidate_sha) &&
+    commit(frozen.merge_sha) &&
     frozen.merge_sha === ledger.frozen_candidate_f_sha &&
     known(frozen.manifest_ref) &&
     frozen.manifest_ref === ledger.frozen_candidate_f_manifest_ref &&
-    digest.test(frozen.product_sha256) &&
+    digest(frozen.product_sha256) &&
     [
       frozen.product_ref,
       frozen.config_version,
@@ -181,7 +191,7 @@ function sameVersions(actual: Versions, expected: Freeze) {
 
 function artifactHash(store: CoverageInput["store"], ref: string) {
   const bytes = store.get(ref);
-  if (!bytes?.length) return;
+  if (!(bytes instanceof Uint8Array) || !bytes.length) return;
   return createHash("sha256").update(bytes).digest("hex");
 }
 
@@ -208,7 +218,7 @@ function ownerChecks(
   );
   const geo = reconcileLangGeoEvidence(
     ledger,
-    pins && input.langGeo ? { ...pins, ...input.langGeo } : null,
+    pins && input.langGeo ? { ...input.langGeo, ...pins } : null,
   );
   const gaps = new Map<string, string[]>();
   for (const row of [...journey.cases, ...geo.cases]) {
@@ -287,7 +297,7 @@ function audioChecks(attempts: readonly unknown[]) {
       ?.byScope.find(
         (s) =>
           s.candidateSha === receipt.candidate_sha &&
-          s.profile === receipt.provider_profile_version &&
+          s.profile === audio?.profile &&
           s.scopeSha256 === audio?.scopeSha256,
       );
     if (
@@ -296,12 +306,14 @@ function audioChecks(attempts: readonly unknown[]) {
       scope.attempts.at(-1)?.attemptedAt !== audio.attemptedAt ||
       report.rejected.length
     )
-      return ["audio.unresolved"];
-    return scope.fullyAccepted &&
+      return { status: null, gaps: ["audio.unresolved"] };
+    const gaps =
+      scope.fullyAccepted &&
       scope.latestFormalStatus === "passed" &&
       !scope.gaps.length
-      ? []
-      : ["audio." + scope.latestFormalStatus, ...scope.gaps];
+        ? []
+        : ["audio." + scope.latestFormalStatus, ...scope.gaps];
+    return { status: scope.latestFormalStatus, gaps };
   };
 }
 
@@ -349,7 +361,7 @@ function recordGaps(
   if (
     !reviewer ||
     !known(reviewer.reviewer_id) ||
-    Date.parse(reviewer.reviewed_at) < Date.parse(record.executed_at!)
+    !(Date.parse(reviewer.reviewed_at) >= Date.parse(record.executed_at!))
   )
     gaps.push("reviewer");
   if (
@@ -383,18 +395,24 @@ function checkDeployment(input: CoverageInput, receipt: LevelReceipt) {
     );
   if (
     !deployment ||
-    !run.test(deployment.run_id) ||
-    !commit.test(deployment.deployed_sha) ||
+    !run(deployment.run_id) ||
+    !commit(deployment.deployed_sha) ||
     deployment.deployed_product_sha256 !== input.frozen?.product_sha256
   )
     return false;
   const matches = input.deployments?.filter(
     (d) => d.run_id === deployment.run_id,
   );
+  const readback = matches?.length === 1 ? matches[0] : undefined;
   if (
-    matches?.length !== 1 ||
-    matches[0]?.deployed_sha !== deployment.deployed_sha ||
-    matches[0].deployed_product_sha256 !== deployment.deployed_product_sha256
+    !readback ||
+    !input.frozen ||
+    readback.candidate_sha !== input.frozen.merge_sha ||
+    readback.deployed_sha !== deployment.deployed_sha ||
+    !sameVersions(
+      { ...readback, product_sha256: readback.deployed_product_sha256 },
+      input.frozen,
+    )
   )
     return false;
   return (
@@ -404,17 +422,13 @@ function checkDeployment(input: CoverageInput, receipt: LevelReceipt) {
   );
 }
 
+// Primary evidence only. A workflow summary may accompany a provider trace,
+// but cannot supply the trace or the DB readback. Other attachments remain
+// available to the owner validators (including the shared A07/A08 workflow).
 const kinds: Record<Level, EvidenceArtifact["kind"][]> = {
-  D1_contract_unit: [
-    "static_audit_report",
-    "hosted_workflow_run",
-    "tool_execution_trace",
-  ],
+  D1_contract_unit: ["static_audit_report", "hosted_workflow_run"],
   D1_real_db: ["db_receipt_snapshot"],
-  D2_formal_composition_live_provider: [
-    "tool_execution_trace",
-    "hosted_workflow_run",
-  ],
+  D2_formal_composition_live_provider: ["tool_execution_trace"],
   D3_live_telephony_pstn: ["controlled_audio_recording", "media_handoff_proof"],
   D3_human_audio_stratified: ["human_rater_sheet"],
   D4_pilot_cutover: ["static_audit_report"],
@@ -433,10 +447,9 @@ function receiptGaps(
     r.pr_candidate_sha !== frozen.pr_candidate_sha ||
     r.checkout_sha !== frozen.merge_sha ||
     !sameVersions(r, frozen) ||
-    !run.test(r.run_id)
+    !run(r.run_id)
   )
     gaps.push("source");
-  if (r.status !== "passed") gaps.push("receipt." + r.status);
   if (
     r.execution !== "measured" ||
     !Number.isSafeInteger(r.samples) ||
@@ -469,8 +482,8 @@ function statusOf(value: unknown) {
     : null;
 }
 
-function indexBy<T>(items: readonly T[], key: (item: T) => string) {
-  const index = new Map<string, T[]>();
+function indexBy<T>(items: readonly T[], key: (item: T) => string | undefined) {
+  const index = new Map<string | undefined, T[]>();
   for (const item of items) {
     const id = key(item);
     const bucket = index.get(id) ?? [];
@@ -506,6 +519,15 @@ export function reconcileReleaseCoverage(
   const valid = ledger.records.filter(
     (raw): raw is EvidenceRecord => !recordErrors(raw).length,
   );
+  // A shared workflow attachment is legitimate only with one digest.
+  // A conflicting claim invalidates both records regardless of input order.
+  const attachments = indexBy(
+    valid.flatMap((r) => r.artifacts),
+    (a) => a.immutable_ref,
+  );
+  const conflicts = new Set<string>();
+  for (const [ref, group] of attachments)
+    if (ref && new Set(group.map((a) => a.sha256)).size > 1) conflicts.add(ref);
   const checks = ownerChecks(input, frozen, valid);
   const audio = audioChecks(input.audioAttempts ?? []);
   const groups = indexBy(receipts, (r) => {
@@ -528,6 +550,8 @@ export function reconcileReleaseCoverage(
       : [matches.length ? "duplicate_record" : "missing_record"];
     const record = gaps.length ? undefined : (row as EvidenceRecord);
     if (record) gaps.push(...recordGaps(spec, record, frozen, input.store));
+    if (record?.artifacts.some((a) => conflicts.has(a.immutable_ref)))
+      gaps.push("conflicting_ref");
     const ownerGaps =
       checks.get(case_id) ??
       (owner === "VCS-RELEASE-001" ? ["cutover_pins"] : []);
@@ -539,8 +563,11 @@ export function reconcileReleaseCoverage(
       const missing = [...gaps, ...ownerGaps];
       if (!record?.evidence_levels.includes(level))
         missing.push("missing_level");
+      let audioStatus: EvidenceStatus | null = null;
       if (!source)
         missing.push(entries.length ? "duplicate_receipt" : "missing_receipt");
+      else if (source.status !== "passed")
+        missing.push("receipt." + (statusOf(source.status) ?? "invalid"));
       else {
         missing.push(...receiptGaps(input, source, record));
         if (
@@ -548,25 +575,41 @@ export function reconcileReleaseCoverage(
           hashes.get(source.artifact?.sha256)?.length !== 1
         )
           missing.push("reused_artifact");
-        if (source.audio !== undefined)
-          missing.push(
-            ...(level === "D2_formal_composition_live_provider"
-              ? audio(source)
-              : ["audio.level"]),
-          );
+        if (level === "D2_formal_composition_live_provider") {
+          if (source.provider_path === "audio_sip") {
+            const check = audio(source);
+            audioStatus = check.status;
+            missing.push(...check.gaps);
+          } else if (
+            source.provider_path !== "formal_composition" ||
+            source.audio !== undefined
+          )
+            missing.push("provider_path");
+        } else if (
+          source.audio !== undefined ||
+          source.provider_path !== undefined
+        )
+          missing.push("audio.level");
       }
       const verified = !missing.length;
+      const reported = [...statuses, ...receiptStatuses, audioStatus];
+      const unexecuted =
+        reported.includes("not_run") ||
+        entries.some(
+          (e) => e.execution === "skipped" || e.execution === "preflight",
+        );
       return {
         id,
         level,
         receiptStatuses,
+        audioStatus,
+        unexecuted,
         verified,
         gaps: missing,
         status: verified
           ? "verified"
-          : ([...statuses, ...receiptStatuses].find(
-              (s) => s && s !== "passed",
-            ) ?? "unknown"),
+          : (reported.find((s) => s && s !== "passed") ?? "unknown"),
+        pr_candidate_sha: source?.pr_candidate_sha ?? null,
         checkout_sha: source?.checkout_sha ?? null,
         candidate_sha: source?.candidate_sha ?? null,
         run_id: source?.run_id ?? null,
@@ -587,15 +630,7 @@ export function reconcileReleaseCoverage(
     issues,
     unresolved,
     verified: items.length - unresolved.length,
-    unexecuted: cases.flatMap((c) =>
-      c.items
-        .filter(
-          (i) =>
-            c.statuses.includes("not_run") ||
-            i.receiptStatuses.includes("not_run"),
-        )
-        .map((i) => i.id),
-    ),
+    unexecuted: items.filter((i) => i.unexecuted).map((i) => i.id),
     full_acceptance_pass_credit: false as const,
     full_service_still_unverified: true as const,
   };

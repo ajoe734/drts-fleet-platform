@@ -119,6 +119,7 @@ function example(...ids: string[]) {
         run_id: "123",
         status: "passed",
         execution: "measured",
+        ...(level === d2 && { provider_path: "formal_composition" as const }),
         samples: 1,
         environment: deployed ? "deployed" : "isolated_hosted",
         ...(deployed && { deployment: { ...deployment } }),
@@ -165,7 +166,9 @@ function example(...ids: string[]) {
     frozen,
     store,
     receipts,
-    deployments: [deployment],
+    deployments: [
+      { ...frozen, ...deployment, candidate_sha: frozen.merge_sha },
+    ],
   } satisfies CoverageInput;
 }
 
@@ -414,7 +417,12 @@ it("uses the A07/A08 reconciler for event provenance, even with matching deploym
 it("does not borrow a provider pass for a missing or rejected Audio-SIP scope", () => {
   const input = example("VA-R01");
   const receipt = input.receipts.find((r) => r.level === d2)!;
+  delete receipt.provider_path;
+  expect(item(input, "VA-R01", d2).gaps).toContain("provider_path");
+  receipt.provider_path = "audio_sip";
+  expect(item(input, "VA-R01", d2).gaps).toContain("audio.unresolved");
   receipt.audio = {
+    profile: "audio-sip",
     scopeSha256: hash("scope"),
     attemptedAt: "2026-12-12T00:01:00.000Z",
   };
@@ -440,15 +448,94 @@ it("all 77 positive D2 submissions still leave both D4 cases unexecuted", () => 
   input.receipts = input.receipts.filter((r) => r.level === d2);
   expect(input.receipts.filter((r) => r.status === "passed")).toHaveLength(77);
   const report = reconcileReleaseCoverage(input);
+  const provider = report.cases
+    .flatMap((c) => c.items)
+    .filter((i) => i.level === d2);
   expect(
-    report.cases
-      .flatMap((c) => c.items)
-      .filter((i) => i.level === d2 && i.verified).length,
-  ).toBeGreaterThan(0);
+    provider.filter((i) => i.receiptStatuses[0] === "passed"),
+  ).toHaveLength(77);
+  // The synthetic ledger supplies no independent bridge or language receipts.
+  // Neither owner can be credited from provider submissions alone.
+  const eligible = catalog.cases.filter(
+    (c) =>
+      ids.includes(c.case_id) &&
+      ["VCS-JOURNEYQA-001", "VCS-INTEGRATION-001"].includes(
+        c.full_acceptance_owner,
+      ),
+  );
+  expect(provider.filter((i) => i.verified).map((i) => i.id)).toEqual(
+    eligible.map((c) => c.case_id + "/" + d2),
+  );
   for (const id of ["VA-A07", "VA-A08"]) {
     expect(report.unexecuted).toContain(id + "/" + pilot);
     expect(report.unresolved).toContain(id + "/" + pilot);
   }
   expect(report.full_service_still_unverified).toBe(true);
   expect(report.full_acceptance_pass_credit).toBe(false);
+});
+
+it("retains an explicit non-run without inventing a run ID or artifact", () => {
+  const input = example("VA-R01");
+  const result = item(
+    {
+      ...input,
+      receipts: [{ case_id: "VA-R01", level: d2, status: "not_run" }],
+    },
+    "VA-R01",
+    d2,
+  );
+  expect(result).toMatchObject({
+    status: "not_run",
+    unexecuted: true,
+    verified: false,
+    artifact_sha256: null,
+    run_id: null,
+  });
+});
+
+it("lists skipped and preflight only executions separately from unknown evidence", () => {
+  const input = example("VA-R06");
+  input.receipts.find((r) => r.level === db)!.execution = "skipped";
+  input.receipts.find((r) => r.level === d2)!.execution = "preflight";
+  input.receipts = input.receipts.filter((r) => r.level !== contract);
+  expect(
+    reconcileReleaseCoverage(input).unexecuted.filter((id) =>
+      id.startsWith("VA-R06/"),
+    ),
+  ).toEqual(["VA-R06/" + db, "VA-R06/" + d2]);
+  expect(item(input, "VA-R06", contract).status).toBe("unknown");
+});
+
+it("rejects a stale deployment readback even when product bytes match", () => {
+  const input = example("VA-L01");
+  input.deployments[0]!.config_version = "old";
+  expect(item(input, "VA-L01", phone).gaps).toContain("deployment");
+  expect(item(input, "VA-L01", d2).verified).toBe(true);
+});
+
+it("rejects a D2 trace relabeled as D1 even if the D2 receipt is omitted", () => {
+  const input = example("VA-R01");
+  const trace = input.receipts.find((r) => r.level === d2)!.artifact;
+  input.receipts = input.receipts.filter((r) => r.level === contract);
+  input.receipts[0]!.artifact = trace;
+  expect(item(input, "VA-R01", contract).gaps).toContain("artifact_binding");
+});
+
+it("distinguishes shared auxiliary evidence from contradictory references", () => {
+  const input = example("VA-A03", "VA-A06");
+  const records = input.ledger.records.filter((r) => r.status === "passed");
+  const ref = "urn:test:workflow";
+  input.store.set(ref, Buffer.from("workflow"));
+  for (const record of records)
+    record.artifacts.push({
+      immutable_ref: ref,
+      sha256: hash("workflow"),
+      pii_redacted: true,
+      kind: "hosted_workflow_run",
+      storage_tier: "github_hosted_run_artifact",
+    });
+  expect(reconcileReleaseCoverage(input).verified).toBe(2);
+  records[1]!.artifacts.at(-1)!.sha256 = hash("different");
+  expect(reconcileReleaseCoverage(input).verified).toBe(0);
+  expect(item(input, "VA-A03", contract).gaps).toContain("conflicting_ref");
 });
