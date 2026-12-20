@@ -4,6 +4,8 @@ import { assessRecovery, scheduledSnapshot } from "./fault-policy.mjs";
 
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const id = (value) => typeof value === "string" && value.trim().length > 0;
+const validCommitTime = (value, decidedAtMs, nowMs) =>
+  value === undefined || (nat(value) && decidedAtMs <= value && value <= nowMs);
 
 // Bind the three operations to one authority for the whole ledger. No
 // default process-local map: losing the ledger must never release a claim.
@@ -31,6 +33,18 @@ export function newClaim(key, trigger, atMs, action) {
     atMs,
     action,
   });
+}
+
+// Only a stop may carry the store's write time on the claim itself.
+// A dispatch grant must still match the exact proposed row.
+export function matchesFaultClaim(row, claim, nowMs) {
+  if (claim.action === "dispatch" || row?.committedAtMs === undefined)
+    return isDeepStrictEqual(row, claim);
+  const { committedAtMs, ...stored } = row;
+  return (
+    validCommitTime(committedAtMs, claim.atMs, nowMs) &&
+    isDeepStrictEqual(stored, claim)
+  );
 }
 
 export function pendingReconciliation(reason, nowMs, trigger) {
@@ -83,7 +97,7 @@ export function reconcileFault(row, expected, nowMs, readback) {
   // The decision can precede the write by an arbitrary amount. A consistent
   // read is an upper bound on commit time if the store has no timestamp.
   const stop = (status, atMs, committedAtMs = nowMs, sent = null) => {
-    if (!nat(committedAtMs) || committedAtMs < atMs || committedAtMs > nowMs)
+    if (!validCommitTime(committedAtMs, atMs, nowMs))
       return unknown("commit_time_mismatch");
     return stopped(status, atMs, trigger, committedAtMs, sent);
   };
@@ -145,6 +159,8 @@ export function reconcileFault(row, expected, nowMs, readback) {
     } else {
       if (!["succeeded", "unknown"].includes(status) || sent === null)
         return unknown("completion_mismatch");
+      if (!validCommitTime(completion.committedAtMs, end, nowMs))
+        return unknown("commit_time_mismatch");
       dispatch = dispatchedAt(sent);
       if (end >= trigger.cleanupDeadlineMs)
         return unknown("cleanup_deadline_exceeded");

@@ -7,6 +7,7 @@ import {
 } from "./fault-policy.mjs";
 import {
   bindFaultStore,
+  matchesFaultClaim,
   newClaim,
   pendingReconciliation,
   reconcileFault,
@@ -410,19 +411,7 @@ async function runAttempt(store, record, now, boundary, readOnly = false) {
     if (fn(row?.then)) row = await row;
     const dispatchAtMs = time();
     if (!acquired) return restore(record, row, dispatchAtMs, store);
-    // Only a stop may carry the store's write time on the claim itself.
-    // A dispatch grant must still match the exact proposed row.
-    const expected =
-      action !== "dispatch" && row?.committedAtMs !== undefined
-        ? { ...claim, committedAtMs: row.committedAtMs }
-        : claim;
-    if (
-      !isDeepStrictEqual(row, expected) ||
-      (row.committedAtMs !== undefined &&
-        (!nat(row.committedAtMs) ||
-          row.committedAtMs < atMs ||
-          row.committedAtMs > dispatchAtMs))
-    )
+    if (!matchesFaultClaim(row, claim, dispatchAtMs))
       throw new Error("claim_mismatch");
     if (action === "cancelled") {
       cancelRecord(record, attempt.cancel, dispatchAtMs);
