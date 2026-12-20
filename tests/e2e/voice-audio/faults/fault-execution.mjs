@@ -183,12 +183,14 @@ function expireUndispatched(record, settledAtMs, confirmedAtMs = settledAtMs) {
 
 // Without a store clock or commit stamp the stop itself is known, but only
 // a subsequent clock reading can bound when the consistent read completed.
-function observeStopCleanup(record, nowMs) {
+function observeStopCleanup(record, nowMs, snapshot = record.triggerSnapshot) {
   if (
+    attempts.get(record)?.unclocked &&
     record.cleanup === "pending" &&
     record.status !== "pending" &&
     record.status !== "unknown" &&
-    nowMs >= record.registeredAtMs
+    nowMs >= record.registeredAtMs &&
+    isDeepStrictEqual(record.triggerSnapshot, snapshot)
   )
     record.cleanup = nowMs < record.cleanupDeadlineMs ? "clean" : "timeout";
 }
@@ -518,7 +520,7 @@ export function executeFault(
 
   const key = executionKey(runIdHash, snapshot);
   const existing = ledger.byKey.get(key);
-  if (existing) observeStopCleanup(existing, nowMs);
+  if (existing) observeStopCleanup(existing, nowMs, snapshot);
   if (
     existing &&
     (existing.status !== "unknown" ||
@@ -715,6 +717,10 @@ export function sweepFaultLedger(ledger, nowMs) {
     markTimedOutIfPending(record, nowMs);
     if (pending) {
       report[record.status].push(record.key);
+      continue;
+    }
+    if (record.cleanup === "pending") {
+      report.pending.push(record.key);
       continue;
     }
     (record.cleanup === "timeout" ? report.timedOut : report.clean).push(
