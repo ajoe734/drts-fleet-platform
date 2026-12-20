@@ -1149,7 +1149,7 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
     ];
     const roundRequests = new Set(
       [
-        ...responseRequestIds,
+        ...operationRequests,
         taskReceipt?.originatingRequestIdHash,
         ...(Array.isArray(taskReceipt?.requestIdHashes)
           ? taskReceipt.requestIdHashes
@@ -1259,6 +1259,43 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
     .filter(({ event }) => event.type === "tool_call_completed")
     .map(({ event }) => ({ event, evidence: callbackEvidence(event) }))
     .filter(({ evidence }) => evidence !== null);
+  // A replay is not another confirmation. It can inherit only the verified
+  // committed response's operation/receipt and must not contradict its
+  // decision, proposal or playback. Keep the recorded receipt request list
+  // check in callbackEvidence for the complete operation, including replays.
+  const callbackReplayMatches = (replay, start, original) => {
+    const { event: committed, evidence } = original;
+    const { readback, receipt } = evidence;
+    return (
+      start?.name === "respond_to_confirmation" &&
+      replay.outcome === "replayed" &&
+      replay.operationIdHash === committed.operationIdHash &&
+      (start.operationIdHash === undefined ||
+        start.operationIdHash === committed.operationIdHash) &&
+      start.atMs >= receipt.atMs &&
+      replay.atMs >= start.atMs &&
+      (replay.confirmationDecision === undefined ||
+        replay.confirmationDecision === "confirm") &&
+      (start.confirmationDecision === undefined ||
+        start.confirmationDecision === "confirm") &&
+      (start.proposalIdHash === undefined ||
+        start.proposalIdHash === readback.proposalIdHash) &&
+      (start.proposalVersion === undefined ||
+        start.proposalVersion === readback.proposalVersion) &&
+      (start.playbackIdHash === undefined ||
+        start.playbackIdHash === readback.playbackIdHash) &&
+      (start.playbackGeneration === undefined ||
+        start.playbackGeneration === readback.playbackGeneration) &&
+      (replay.proposalIdHash === undefined ||
+        replay.proposalIdHash === readback.proposalIdHash) &&
+      (replay.proposalVersion === undefined ||
+        replay.proposalVersion === readback.proposalVersion) &&
+      (replay.playbackIdHash === undefined ||
+        replay.playbackIdHash === readback.playbackIdHash) &&
+      (replay.playbackGeneration === undefined ||
+        replay.playbackGeneration === readback.playbackGeneration)
+    );
+  };
   // A distinct operation/receipt is not a fresh authorization: one recorded
   // decision and proposal presentation can be consumed only once per round.
   for (const { event, evidence } of eligibleCallbacks) {
@@ -1282,6 +1319,33 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
     callbackPresentations.add(evidence.presentation.toolCallIdHash);
     callbackResponses.add(event);
   }
+  for (const { event } of tools) {
+    if (event.type !== "tool_call_completed" || event.outcome !== "replayed")
+      continue;
+    const start = started.get(event.toolCallIdHash);
+    const matches = eligibleCallbacks.filter(
+      (original) =>
+        callbackResponses.has(original.event) &&
+        callbackReplayMatches(event, start, original),
+    );
+    if (matches.length === 1) callbackResponses.add(event);
+  }
+  // A post-withdrawal replay of this callback's operation is still bound to
+  // its original decision; leaving handoff_wait cannot change the recorded
+  // decision/version or turn an unrelated tool into the original response.
+  if (
+    tools.some(
+      ({ event }) =>
+        event.type === "tool_call_completed" &&
+        event.outcome === "replayed" &&
+        eligibleCallbacks.some(
+          ({ event: original }) =>
+            original.operationIdHash === event.operationIdHash,
+        ) &&
+        !callbackResponses.has(event),
+    )
+  )
+    return true;
   for (const { event } of occurrences) {
     if (event.callIdHash !== callIdHash) continue;
     if (event.type === "handoff_requested") {
@@ -1326,6 +1390,40 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
     ) {
       // A newly accepted identity/callback/other AI tool may not own an order
       // during handoff_wait; unrelated receipts from older work remain valid.
+      return true;
+    } else if (
+      event.type === "tool_call_started" &&
+      [
+        "begin_identity_verification",
+        "complete_identity_verification",
+      ].includes(event.name) &&
+      [...waits.values()].some(
+        (wait) => wait.connected || event.atMs < wait.deadlineMs,
+      ) &&
+      (() => {
+        const result = completed.get(event.toolCallIdHash);
+        const requests = [event.requestIdHash, result?.requestIdHash].filter(
+          (id) => id !== undefined,
+        );
+        return (
+          ["committed", "replayed"].includes(result?.outcome) ||
+          receipts.some(
+            ({ event: receipt }) =>
+              receipt.entityKind === "task" &&
+              receipt.atMs >= event.atMs &&
+              ((result?.operationIdHash !== undefined &&
+                receipt.operationIdHash === result.operationIdHash) ||
+                requests.some(
+                  (id) =>
+                    receipt.originatingRequestIdHash === id ||
+                    receiptContainsRequest(receipt, id),
+                )),
+          )
+        );
+      })()
+    ) {
+      // Identity verification returns a challenge/contact reference; it does
+      // not submit a durable callback task before caller confirmation.
       return true;
     } else if (
       event.type === "tool_call_started" &&

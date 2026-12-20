@@ -10978,6 +10978,137 @@ test("Codex b841fad: H10 only same-tool post-commit replay matches recorded requ
   }
 });
 
+test("Codex d010dd2: identity tools cannot commit task receipts in handoff wait", () => {
+  const extra = {
+    type: "receipt_committed",
+    callIdHash: "A",
+    operationIdHash: "other",
+    receiptIdHash: "different",
+    entityKind: "task",
+    durableCommitCount: 1,
+  };
+  for (const [kind, valid] of [
+    ["id13", false],
+    ["id17", false],
+    ["linked", false],
+    ["idPrior", true],
+  ]) {
+    const e = reviewCallbackBaseline();
+    const t = kind === "id17" ? 17 : 13;
+    const tool = e.find((x) => x.atMs === t);
+    tool.requestIdHash = "q";
+    if (kind === "id13" || kind === "id17")
+      Object.assign(tool, { outcome: "committed", operationIdHash: "other" });
+    const id = kind === "idPrior" ? "prior" : "q";
+    e.push({
+      ...extra,
+      atMs: t - 1,
+      originatingRequestIdHash: id,
+      requestIdHashes: [id],
+    });
+    assertReviewResult(e, "VA-H10", valid, kind);
+  }
+});
+
+test("Codex d010dd2: replay requests remain exclusive even without task receipt list", () => {
+  const extra = {
+    type: "receipt_committed",
+    callIdHash: "A",
+    operationIdHash: "other",
+    receiptIdHash: "different",
+    entityKind: "task",
+    durableCommitCount: 1,
+  };
+  for (const [kind, valid] of [
+    ["task", false],
+    ["order", false],
+    ["prior", true],
+    ["listed", false],
+    ["absent", true],
+  ]) {
+    const e = reviewCallbackBaseline();
+    const at = (t) => e.find((x) => x.atMs === t);
+    e.push(
+      ...toolPair("A", "retry", "respond_to_confirmation", 91, 92, "replayed", {
+        operationIdHash: "cb",
+        apiOutcome: "ok",
+        confirmationDecision: "confirm",
+        proposalIdHash: "cb",
+        proposalVersion: 1,
+        requestIdHash: "r",
+      }),
+    );
+    if (
+      kind === "task" ||
+      kind === "order" ||
+      kind === "prior" ||
+      kind === "absent"
+    )
+      delete at(83).requestIdHashes;
+    else at(83).requestIdHashes.push("r");
+    if (kind !== "absent")
+      e.push({
+        ...extra,
+        atMs: 93,
+        entityKind: kind === "order" ? "order" : "task",
+        originatingRequestIdHash: "prior",
+        requestIdHashes: ["prior", kind === "prior" ? "priorRetry" : "r"],
+      });
+    assertReviewResult(e, "VA-H10", valid, kind);
+  }
+});
+
+test("Codex d010dd2: same-operation callback replay in wait is bound to original confirmation", () => {
+  for (const [kind, valid] of [
+    ["wait", true],
+    ["full", true],
+    ["reject", false],
+    ["version", false],
+    ["playback", false],
+    ["startVersion", false],
+    ["startOperation", false],
+    ["early", false],
+    ["other", false],
+  ]) {
+    const e = reviewCallbackBaseline();
+    const at = (t) => e.find((x) => x.atMs === t);
+    const start =
+      kind === "wait" || kind === "early" || kind === "other"
+        ? kind === "early"
+          ? 81
+          : 85
+        : 91;
+    e.push(
+      ...toolPair(
+        "A",
+        "retry",
+        kind === "other"
+          ? "begin_identity_verification"
+          : "respond_to_confirmation",
+        start,
+        start + 1,
+        "replayed",
+        {
+          operationIdHash: "cb",
+          apiOutcome: "ok",
+          confirmationDecision: kind === "reject" ? "reject" : "confirm",
+          proposalIdHash: "cb",
+          proposalVersion: kind === "version" ? 2 : 1,
+          ...(kind === "playback" ? { playbackIdHash: "wrong" } : {}),
+          requestIdHash: "r",
+        },
+      ),
+    );
+    const replayStart = e.find(
+      (x) => x.toolCallIdHash === "retry" && x.type === "tool_call_started",
+    );
+    if (kind === "startVersion") replayStart.proposalVersion = 2;
+    if (kind === "startOperation") replayStart.operationIdHash = "other";
+    at(83).requestIdHashes.push("r");
+    assertReviewResult(e, "VA-H10", valid, kind);
+  }
+});
+
 test("Codex a7177e5: malformed H08/H05 receipt lists yield structured results", async () => {
   for (const validList of [false, true]) {
     const e = reviewH08().filter((x) => x.atMs < 20);
