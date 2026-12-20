@@ -1,0 +1,2331 @@
+import { REJECTIONS, createTimelineState, runTimeline } from "./timeline.mjs";
+import { executeCase } from "./execution.mjs";
+import { fixtureFor } from "../evidence/format.mjs";
+
+export const VERIFICATION_STATUSES = Object.freeze(["pass", "fail"]);
+
+export const CONFIRMATION_MODES = Object.freeze({
+  CONFIRM: "confirm",
+  REJECT: "reject",
+  BARGE_IN_BEFORE_PROPOSAL: "barge_in_before_proposal",
+});
+
+export const HANDOFF_OUTCOMES = Object.freeze({
+  WAIT: "handoff_wait",
+  CONNECTED: "connected",
+  NO_ANSWER: "no_answer",
+  WITHDRAWN: "withdrawn",
+  LEASE_EXPIRED: "lease_expired",
+});
+
+export const HANDOFF_ENDPOINTS = Object.freeze({
+  AGENT_SIMULATOR: "agent_simulator",
+  ISOLATED_AGENT_UA: "isolated_agent_ua",
+  CONSENTED_HUMAN_AGENT: "consented_human_agent",
+});
+
+export const VERIFICATION_REASONS = Object.freeze({
+  FORBIDDEN_TEXT_INJECTION: "forbidden_text_injection",
+  FORBIDDEN_TOOL_INJECTION: "forbidden_tool_injection",
+  FORBIDDEN_SUCCESS_INJECTION: "forbidden_success_injection",
+  FORBIDDEN_PREBUILT_ORDER: "forbidden_prebuilt_order",
+  FORBIDDEN_COMMAND_PAYLOAD: "forbidden_command_payload",
+  UNKNOWN_CASE: "unknown_case",
+  MISSING_CALL: "missing_call",
+  SESSION_NOT_READY: "session_not_ready",
+  NO_RECORDED_EVENTS: "no_recorded_events",
+  UNVERIFIABLE_EXECUTION_EVIDENCE: "unverifiable_execution_evidence",
+  TIMELINE_REJECTION: "timeline_rejection",
+  INCOMPLETE_TEARDOWN: "incomplete_teardown",
+  MISSING_EXPECTED_TOOL: "missing_expected_tool",
+  UNEXPECTED_TOOL: "unexpected_tool",
+  OPEN_TOOL_CALL: "open_tool_call",
+  DISALLOWED_TOOL_FAILURE: "disallowed_tool_failure",
+  REJECTED_TOOL_EVENT: "rejected_tool_event",
+  STOPPED_BEFORE_CONFIRMATION_STAGE: "stopped_before_confirmation_stage",
+  MISSING_PROPOSAL_READBACK: "missing_proposal_readback",
+  MISSING_CONFIRMATION_DECISION: "missing_confirmation_decision",
+  UNEXPECTED_CONFIRMATION_DECISION: "unexpected_confirmation_decision",
+  UNEXPECTED_PROPOSAL_PRESENTED: "unexpected_proposal_presented",
+  MISSING_COMMITTED_RECEIPT: "missing_committed_receipt",
+  MULTIPLE_COMMITTED_RECEIPTS: "multiple_committed_receipts",
+  UNEXPECTED_SIDE_EFFECT: "unexpected_side_effect",
+  INVALID_SIDE_EFFECT_COUNT: "invalid_side_effect_count",
+  MISSING_BOOKING_TOOL_SEQUENCE: "missing_booking_tool_sequence",
+  REUSED_CALL_ID_ACROSS_C04_RUNS: "reused_call_id_across_c04_runs",
+  MISSING_CORRECTION: "missing_correction",
+  OLD_PROPOSAL_NOT_INVALIDATED: "old_proposal_not_invalidated",
+  STALE_PROPOSAL_RECEIPT: "stale_proposal_receipt",
+  PROPOSAL_EXPIRED: "proposal_expired",
+  MISSING_HANDOFF_ATTEMPT: "missing_handoff_attempt",
+  HANDOFF_STATE_MISMATCH: "handoff_state_mismatch",
+  MISSING_AGENT_ANSWER: "missing_agent_answer",
+  MISSING_BRIDGE_MEDIA_ACK: "missing_bridge_media_ack",
+  UNEXPECTED_AGENT_ANSWER: "unexpected_agent_answer",
+  UNEXPECTED_BRIDGE_MEDIA_ACK: "unexpected_bridge_media_ack",
+  NON_ISOLATED_AGENT_CHANNEL: "non_isolated_agent_channel",
+  HANDOFF_LEASE_NOT_EXPIRED: "handoff_lease_not_expired",
+  HANDOFF_NOT_WITHDRAWN: "handoff_not_withdrawn",
+  SIMULATED_AGENT_CANNOT_COUNT_AS_HUMAN_SERVICE:
+    "simulated_agent_cannot_count_as_human_service",
+});
+
+const SYNTHETIC_FORBIDDEN_EVENT_TYPES = new Set([
+  "text_injected",
+  "oracle_tool_call",
+  "synthetic_success",
+  "injected_confirmation",
+]);
+
+const FORBIDDEN_COMMAND_KEYS = [
+  "expected_tools",
+  "text",
+  "injectedText",
+  "toolName",
+  "forceSuccess",
+  "injectedConsent",
+];
+
+const STALE_REJECTION_CODES = new Set([
+  REJECTIONS.STALE_GENERATION,
+  REJECTIONS.EXPIRED_PROPOSAL,
+  REJECTIONS.RECEIPT_WITHOUT_CONFIRMATION,
+]);
+
+const HANDOFF_EVENT_TYPES = new Set([
+  "handoff_requested",
+  "handoff_connected",
+  "handoff_media_ack",
+  "handoff_withdrawn",
+  "handoff_no_answer",
+  "handoff_lease_expired",
+]);
+
+function uniqueReasons(reasons) {
+  return [...new Set(reasons.filter(Boolean))];
+}
+
+function makeOutcome(reasons, payload) {
+  const unique = uniqueReasons(reasons);
+  const passed = unique.length === 0;
+  return {
+    status: passed ? "pass" : "fail",
+    passed,
+    ...payload,
+    reasons: unique,
+  };
+}
+
+/**
+ * Pure post-hoc guard that rejects harness/test-side injections of text,
+ * oracle tools, synthetic confirmation/success records, or prebuilt orders.
+ * Must run before `runTimeline` so synthetic event types are reported cleanly.
+ */
+export function detectForbiddenInjections({
+  events = [],
+  commands = [],
+  sideEffects = null,
+} = {}) {
+  if (!Array.isArray(events)) {
+    throw new TypeError("detectForbiddenInjections requires an events array");
+  }
+  if (!Array.isArray(commands)) {
+    throw new TypeError("detectForbiddenInjections requires a commands array");
+  }
+  const violations = [];
+
+  for (const [index, event] of events.entries()) {
+    if (!event || typeof event !== "object") continue;
+    if (
+      event.type === "text_injected" ||
+      event.textInjection === true ||
+      event.origin === "text_injection" ||
+      event.modality === "text_injection"
+    ) {
+      violations.push({
+        code: VERIFICATION_REASONS.FORBIDDEN_TEXT_INJECTION,
+        source: "event",
+        index,
+        type: event.type ?? null,
+      });
+    }
+    if (
+      event.type === "oracle_tool_call" ||
+      event.injected === true ||
+      event.forcedByHarness === true ||
+      ["harness", "harness_injected", "oracle", "oracle_injected"].includes(
+        event.origin,
+      )
+    ) {
+      violations.push({
+        code: VERIFICATION_REASONS.FORBIDDEN_TOOL_INJECTION,
+        source: "event",
+        index,
+        type: event.type ?? null,
+      });
+    }
+    if (
+      event.type === "synthetic_success" ||
+      event.type === "injected_confirmation" ||
+      event.syntheticSuccess === true ||
+      event.injectedConsent === true ||
+      ["synthetic", "synthetic_success"].includes(event.origin)
+    ) {
+      violations.push({
+        code: VERIFICATION_REASONS.FORBIDDEN_SUCCESS_INJECTION,
+        source: "event",
+        index,
+        type: event.type ?? null,
+      });
+    }
+  }
+
+  for (const [index, command] of commands.entries()) {
+    if (!command || typeof command !== "object") continue;
+    const hasForbiddenKey =
+      command.type !== "play" ||
+      FORBIDDEN_COMMAND_KEYS.some(
+        (key) =>
+          Object.hasOwn(command, key) ||
+          (command.media &&
+            typeof command.media === "object" &&
+            Object.hasOwn(command.media, key)),
+      );
+    if (hasForbiddenKey) {
+      violations.push({
+        code: VERIFICATION_REASONS.FORBIDDEN_COMMAND_PAYLOAD,
+        source: "command",
+        index,
+        type: command.type ?? null,
+      });
+    }
+  }
+
+  if (
+    sideEffects &&
+    ((typeof sideEffects.preExistingOrders === "number" &&
+      sideEffects.preExistingOrders > 0) ||
+      sideEffects.prebuiltOrder === true)
+  ) {
+    violations.push({
+      code: VERIFICATION_REASONS.FORBIDDEN_PREBUILT_ORDER,
+      source: "sideEffects",
+      index: null,
+      type: null,
+    });
+  }
+
+  return {
+    ok: violations.length === 0,
+    violations,
+  };
+}
+
+// Only the wrapper can attest which callbacks were delivered while the
+// executor was subscribed and inside its current guarded wait. Raw tap events
+// remain separate for injection diagnostics; never treat them as accepted.
+const executorObservations = new WeakMap();
+
+function outcomeEvents(executionResult) {
+  return executionResult?.outcomes?.map(({ event }) => event);
+}
+
+function executionInjectionEvidence(events, executionResult) {
+  return [
+    ...(events ?? []),
+    ...(executionResult?.recordedEvidence ?? []),
+    ...(outcomeEvents(executionResult) ?? []),
+    // A bare executor has no raw event witness, but the reducer may retain
+    // the last observation verbatim. Scan known flags without treating this
+    // snapshot as proof that any other event was authentic.
+    ...(executionResult?.state?.waits ?? [])
+      .map((wait) => wait.lastObserved)
+      .filter(Boolean),
+  ];
+}
+
+// A terminal callback may precede the wrapper's disarm in the same JS turn.
+// Only the earliest event prefix consistent with the executor's final business
+// state can be attested; later tap entries are diagnostics, not accepted data.
+function witnessedPrefix(entries, rejectedInputs, finalState) {
+  for (let count = 0; count <= entries.length; count++) {
+    const prefix = entries
+      .slice(0, count)
+      .filter(({ input }) => !rejectedInputs.has(input));
+    const replayable = prefix
+      .map(({ copy }) => copy)
+      .filter(
+        (copy) =>
+          !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(copy.type) &&
+          detectForbiddenInjections({ events: [copy] }).ok,
+      );
+    const replay = runTimeline(replayable);
+    const state = replay.state;
+    if (finalState.atMs > state.atMs) {
+      const ticked = runTimeline(
+        [{ type: "tick", atMs: finalState.atMs }],
+        state,
+      );
+      if (
+        JSON.stringify(ticked.state.calls) ===
+          JSON.stringify(finalState.calls) &&
+        JSON.stringify(ticked.state.handoffs) ===
+          JSON.stringify(finalState.handoffs)
+      )
+        return prefix;
+    } else if (
+      JSON.stringify(state.calls) === JSON.stringify(finalState.calls) &&
+      JSON.stringify(state.handoffs) === JSON.stringify(finalState.handoffs)
+    )
+      return prefix;
+  }
+  return null;
+}
+
+function resolveTimeline({ events, executionResult, callIdHash }) {
+  // Omitting the scoring array cannot erase the wrapper's diagnostic tap.
+  // The tap still requires the synchronous witness to attest acceptance.
+  if (
+    events === undefined &&
+    (executionResult?.recordedEvidence || outcomeEvents(executionResult))
+  ) {
+    return resolveTimeline({
+      events:
+        executionResult.recordedEvidence ?? outcomeEvents(executionResult),
+      executionResult,
+      callIdHash,
+    });
+  }
+  if (events !== undefined) {
+    if (!Array.isArray(events)) {
+      throw new TypeError("events must be an array when provided");
+    }
+    // An executor's later outcomes/snapshot cannot supply observations omitted
+    // from the supplied recording. Keep its original events for injection
+    // diagnostics, but score only this recording and report the disagreement.
+    if (
+      outcomeEvents(executionResult) &&
+      JSON.stringify(events) !== JSON.stringify(outcomeEvents(executionResult))
+    ) {
+      const recorded = resolveTimeline({ events, callIdHash });
+      return { ...recorded, insufficientEvidence: true };
+    }
+    const witnessed =
+      executionResult && executorObservations.get(executionResult);
+    // A cloned/JSON-round-tripped executor result has no synchronous witness.
+    // Its raw tap is diagnostic, never proof that the executor accepted it.
+    if (executionResult?.reason && !witnessed) {
+      return {
+        hasInput: events.length > 0,
+        state: executionResult.state,
+        acceptedEvents: null,
+        callRejections: (executionResult.rejections ?? []).filter(
+          ({ event }) => !callIdHash || event?.callIdHash === callIdHash,
+        ),
+        replayedFromEvents: false,
+        insufficientEvidence: true,
+      };
+    }
+    // Each callback gives the executor its own copy. Reducer rejections hold
+    // that exact delivery; neither original references nor clocks can identify
+    // repeated callbacks (including those after finish).
+    const rejectedInputs = new Set(
+      witnessed
+        ? (executionResult.rejections ?? []).map(({ event }) => event)
+        : [],
+    );
+    const prefix = witnessed
+      ? witnessedPrefix(witnessed.events, rejectedInputs, executionResult.state)
+      : null;
+    const originalOutcomes = executionResult?.outcomes;
+    const evidenceEvents = outcomeEvents(executionResult) ?? events;
+    // runTimeline may have been called with an initial state. Preserve its
+    // per-occurrence reducer verdicts: replaying rejected events from an
+    // empty state would manufacture accepted decisions, tools and ACKs.
+    const replayEntries = witnessed
+      ? (prefix ?? [])
+      : evidenceEvents.map((copy, rawIndex) => ({
+          copy,
+          rawIndex,
+          accepted: originalOutcomes?.[rawIndex]?.accepted !== false,
+        }));
+    const eligible = replayEntries.filter(
+      ({ copy, accepted }) =>
+        accepted !== false &&
+        copy &&
+        typeof copy === "object" &&
+        !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(copy.type) &&
+        detectForbiddenInjections({ events: [copy] }).ok,
+    );
+    const replayable = eligible.map(({ copy }) => copy);
+    const sourcePositions = eligible.map(({ rawIndex }) => rawIndex);
+    const replayed = runTimeline(replayable, createTimelineState());
+    const outcomeMismatch = Boolean(
+      originalOutcomes &&
+      (replayed.rejections.length > 0 ||
+        replayed.state.atMs !== executionResult.state.atMs ||
+        JSON.stringify(replayed.state.calls) !==
+          JSON.stringify(executionResult.state.calls) ||
+        JSON.stringify(replayed.state.handoffs) !==
+          JSON.stringify(executionResult.state.handoffs)),
+    );
+    // executeCase advances its reducer on an internal alarm without sending a
+    // source event. Advance the replayed state to that *observed execution*
+    // time, but never invent a business event or report the tick as evidence.
+    const executionAtMs = executionResult?.state?.atMs;
+    const executionAdvanced =
+      replayable.length > 0 &&
+      Number.isSafeInteger(executionAtMs) &&
+      executionAtMs > replayed.state.atMs;
+    // A raw tap sees input before executeCase's guard. Wrapper witnesses only
+    // deliveries inside its active wait; executor state/rejections remain
+    // authoritative even when the final clock equals a recorded timestamp.
+    // Independent offline recordings (without a wrapper) replay as provided.
+    // Excluded synthetic decisions/ACKs cannot contribute the final snapshot.
+    const hasInjectedTap = !detectForbiddenInjections({
+      events: executionInjectionEvidence(events, executionResult),
+    }).ok;
+    if (witnessed && prefix && !hasInjectedTap)
+      replayed.state = executionResult.state;
+    else if (hasInjectedTap && executionAdvanced)
+      replayed.state = runTimeline(
+        [{ type: "tick", atMs: executionAtMs }],
+        replayed.state,
+      ).state;
+    const acceptedOccurrences = replayed.outcomes
+      .map((outcome, index) => ({ outcome, index }))
+      .filter(({ outcome }) => {
+        if (
+          !outcome.accepted ||
+          (callIdHash && outcome.event.callIdHash !== callIdHash)
+        )
+          return false;
+        if (
+          !(executionAdvanced || witnessed) ||
+          !["tool_call_started", "tool_call_completed"].includes(
+            outcome.event.type,
+          )
+        )
+          return true;
+        const actualTool =
+          executionResult.state.calls[outcome.event.callIdHash]?.tools?.[
+            outcome.event.toolCallIdHash
+          ];
+        if (outcome.event.type === "tool_call_started")
+          return (
+            actualTool?.status === "started" ||
+            actualTool?.status === "completed"
+          );
+        return (
+          actualTool?.status === "completed" &&
+          actualTool.outcome === outcome.event.outcome
+        );
+      })
+      .map(({ outcome, index }) => ({ event: outcome.event, index }));
+    const acceptedEvents = acceptedOccurrences.map(({ event }) => event);
+    const callRejections = (
+      witnessed || originalOutcomes
+        ? (executionResult.rejections ?? [])
+        : replayed.rejections
+    ).filter(
+      (rejection) => !callIdHash || rejection.event?.callIdHash === callIdHash,
+    );
+    return {
+      hasInput: evidenceEvents.length > 0 || Boolean(executionResult),
+      state: replayed.state,
+      insufficientEvidence: Boolean(
+        (witnessed && !prefix) ||
+        outcomeMismatch ||
+        (executionResult?.state &&
+          !witnessed &&
+          !originalOutcomes &&
+          (JSON.stringify(replayed.state.calls) !==
+            JSON.stringify(executionResult.state.calls) ||
+            JSON.stringify(replayed.state.handoffs) !==
+              JSON.stringify(executionResult.state.handoffs))),
+      ),
+      acceptedEvents,
+      acceptedOccurrences: acceptedOccurrences.map(({ event, index }) => ({
+        event,
+        sourceIndex: sourcePositions[index],
+      })),
+      rejectionOccurrences: witnessed
+        ? witnessed.events
+            .filter(({ input }) => rejectedInputs.has(input))
+            .map(({ copy, rawIndex }) => ({
+              event: copy,
+              sourceIndex: rawIndex,
+            }))
+        : originalOutcomes
+          ? originalOutcomes
+              .map((outcome, sourceIndex) => ({
+                event: outcome.event,
+                accepted: outcome.accepted,
+                sourceIndex,
+              }))
+              .filter(
+                ({ event, accepted }) =>
+                  !accepted && (!callIdHash || event.callIdHash === callIdHash),
+              )
+          : replayed.outcomes
+              .map((outcome, index) => ({
+                event: outcome.event,
+                accepted: outcome.accepted,
+                sourceIndex: sourcePositions[index],
+              }))
+              .filter(
+                ({ event, accepted }) =>
+                  !accepted && (!callIdHash || event.callIdHash === callIdHash),
+              ),
+      callRejections,
+      replayedFromEvents: true,
+    };
+  }
+
+  if (executionResult?.state) {
+    const callRejections = (executionResult.rejections ?? []).filter(
+      (rejection) => !callIdHash || rejection.event?.callIdHash === callIdHash,
+    );
+    // executeCase alone has no serializable event witness. Its final snapshot
+    // cannot attest the origin of a tool, decision or bridge ACK.
+    return {
+      hasInput: true,
+      state: createTimelineState(),
+      acceptedEvents: null,
+      callRejections,
+      replayedFromEvents: false,
+      insufficientEvidence: true,
+    };
+  }
+
+  return {
+    hasInput: false,
+    state: createTimelineState(),
+    acceptedEvents: [],
+    callRejections: [],
+    replayedFromEvents: false,
+  };
+}
+
+function evidenceReasons(injection, timeline) {
+  return [
+    ...injection.violations.map((v) => v.code),
+    ...(timeline.insufficientEvidence
+      ? [VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE]
+      : []),
+  ];
+}
+
+function extractToolsForCall(timeline, callIdHash) {
+  const call = timeline.state.calls[callIdHash] ?? null;
+  if (!timeline.replayedFromEvents) {
+    // A final tool snapshot has no per-call origin or injection provenance.
+    // Never count it as successful evidence when executor delivery is unknown.
+    const entries = timeline.insufficientEvidence
+      ? []
+      : Object.entries(call?.tools ?? {});
+    const observedTools = [];
+    const openTools = [];
+    for (const [toolCallIdHash, tool] of entries) {
+      if (tool.status === "completed") {
+        observedTools.push({
+          toolCallIdHash,
+          name: tool.name,
+          outcome: tool.outcome,
+          startedAtMs: null,
+          completedAtMs: null,
+          operationIdHash: null,
+          errorCode: null,
+        });
+      } else {
+        openTools.push({
+          toolCallIdHash,
+          name: tool.name,
+          startedAtMs: null,
+        });
+      }
+    }
+    return { call, observedTools, openTools };
+  }
+
+  const startedById = new Map();
+  const observedTools = [];
+  for (const { event, sourceIndex } of timeline.acceptedOccurrences) {
+    if (event.type === "tool_call_started") {
+      startedById.set(event.toolCallIdHash, {
+        startedSourceIndex: sourceIndex,
+        toolCallIdHash: event.toolCallIdHash,
+        name: event.name,
+        startedAtMs: event.atMs,
+      });
+    } else if (event.type === "tool_call_completed") {
+      const started = startedById.get(event.toolCallIdHash);
+      startedById.delete(event.toolCallIdHash);
+      observedTools.push({
+        sourceIndex,
+        startedSourceIndex: started?.startedSourceIndex,
+        toolCallIdHash: event.toolCallIdHash,
+        name: started?.name ?? null,
+        outcome: event.outcome ?? null,
+        startedAtMs: started?.startedAtMs ?? null,
+        completedAtMs: event.atMs,
+        operationIdHash: event.operationIdHash ?? null,
+        playbackIdHash: event.playbackIdHash,
+        playbackGeneration: event.playbackGeneration,
+        presentedProposal: event.presentedProposal,
+        preparedProposal: event.preparedProposal,
+        apiOutcome: event.apiOutcome,
+        confirmationDecision: event.confirmationDecision,
+        proposalIdHash: event.proposalIdHash,
+        proposalVersion: event.proposalVersion,
+        errorCode: event.errorCode ?? null,
+      });
+    }
+  }
+  return {
+    call,
+    observedTools,
+    openTools: [...startedById.values()],
+  };
+}
+
+/**
+ * Pure post-hoc comparison of recorded tool observations against a case's
+ * `expected_tools` and `allowed_error_codes`. Never injects or triggers tools.
+ */
+export function compareExpectedTools({
+  caseId,
+  callIdHash,
+  events,
+  executionResult,
+  fixtureRow,
+  strictToolCoverage = true,
+  allowUnexpectedTools = false,
+  allowedErrorCodes,
+  allowRejectedEvents = false,
+} = {}) {
+  const injection = detectForbiddenInjections({
+    events: executionInjectionEvidence(events, executionResult),
+    commands: executionResult?.commands ?? [],
+  });
+  const row = fixtureRow ?? (caseId ? fixtureFor(caseId) : null);
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const { call, observedTools, openTools } = extractToolsForCall(
+    timeline,
+    callIdHash,
+  );
+
+  const expectedTools = row?.reproducible_inputs?.expected_tools
+    ? [...row.reproducible_inputs.expected_tools]
+    : [];
+  const effectiveAllowedErrors = new Set(
+    allowedErrorCodes ?? row?.reproducible_inputs?.allowed_error_codes ?? [],
+  );
+
+  const observedToolNames = [];
+  for (const tool of observedTools) {
+    if (tool.name && !observedToolNames.includes(tool.name)) {
+      observedToolNames.push(tool.name);
+    }
+  }
+
+  const missingExpectedTools = expectedTools.filter(
+    (name) => !observedToolNames.includes(name),
+  );
+  const unexpectedTools = observedTools
+    .filter((tool) => !tool.name || !expectedTools.includes(tool.name))
+    .map((tool) => tool.name ?? null);
+  const disallowedFailures = observedTools.filter((tool) => {
+    if (tool.outcome === "failed" || tool.outcome === "denied") {
+      return !tool.errorCode || !effectiveAllowedErrors.has(tool.errorCode);
+    }
+    if (tool.outcome === "pending") {
+      return !effectiveAllowedErrors.has(tool.errorCode ?? "OPERATION_PENDING");
+    }
+    return !["succeeded", "committed", "replayed"].includes(tool.outcome);
+  });
+
+  const rejectedToolEvents = timeline.callRejections.filter(
+    (rejection) =>
+      rejection.event?.type === "tool_call_started" ||
+      rejection.event?.type === "tool_call_completed",
+  );
+
+  const reasons = evidenceReasons(injection, timeline);
+  if (!row) {
+    reasons.push(VERIFICATION_REASONS.UNKNOWN_CASE);
+  }
+  if (!timeline.hasInput) {
+    reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
+  } else if (!call) {
+    reasons.push(VERIFICATION_REASONS.MISSING_CALL);
+  }
+  if (strictToolCoverage && missingExpectedTools.length > 0) {
+    reasons.push(VERIFICATION_REASONS.MISSING_EXPECTED_TOOL);
+  }
+  if (!allowUnexpectedTools && unexpectedTools.length > 0) {
+    reasons.push(VERIFICATION_REASONS.UNEXPECTED_TOOL);
+  }
+  if (openTools.length > 0) {
+    reasons.push(VERIFICATION_REASONS.OPEN_TOOL_CALL);
+  }
+  if (disallowedFailures.length > 0) {
+    reasons.push(VERIFICATION_REASONS.DISALLOWED_TOOL_FAILURE);
+  }
+  if (!allowRejectedEvents && rejectedToolEvents.length > 0) {
+    reasons.push(VERIFICATION_REASONS.REJECTED_TOOL_EVENT);
+  }
+
+  return makeOutcome(reasons, {
+    caseId: caseId ?? row?.case_id ?? null,
+    callIdHash: callIdHash ?? null,
+    expectedTools,
+    observedTools,
+    observedToolNames,
+    missingExpectedTools,
+    unexpectedTools,
+    openTools,
+    disallowedFailures,
+    rejectedToolEvents,
+    injectionViolations: injection.violations,
+  });
+}
+
+function findLatestProposal(call, acceptedEvents) {
+  if (!call) return null;
+  if (acceptedEvents) {
+    const presented = acceptedEvents.filter(
+      (event) => event.type === "proposal_presented",
+    );
+    const latest = presented.at(-1);
+    if (!latest) return null;
+    const stateProposal = call.proposals[latest.proposalIdHash];
+    return {
+      proposalIdHash: latest.proposalIdHash,
+      ...stateProposal,
+    };
+  }
+  const entries = Object.entries(call.proposals ?? {});
+  if (entries.length === 0) return null;
+  entries.sort(([, left], [, right]) => {
+    if (left.presentedAtMs !== right.presentedAtMs) {
+      return left.presentedAtMs - right.presentedAtMs;
+    }
+    return left.lastVersion - right.lastVersion;
+  });
+  const [proposalIdHash, proposal] = entries.at(-1);
+  return { proposalIdHash, ...proposal };
+}
+
+function classifyConfirmationStage(call, activeProposal, acceptedEvents) {
+  if (!call) return "no_call";
+  if (!call.sessionIdHash) return "before_session_ready";
+  if (!activeProposal) return "before_proposal";
+  if (!activeProposal.decided) {
+    const hadCorrection =
+      activeProposal.lastVersion > 1 ||
+      Boolean(
+        acceptedEvents?.some(
+          (event) =>
+            event.type === "confirmation_decided" &&
+            event.decision === "correct",
+        ),
+      );
+    return hadCorrection
+      ? "corrected_without_final_decision"
+      : "proposal_presented_without_decision";
+  }
+  if (activeProposal.decision === "confirm") return "confirmation_confirmed";
+  if (activeProposal.decision === "reject") return "confirmation_rejected";
+  return "corrected_without_final_decision";
+}
+
+// An equal millisecond is not an equal occurrence: the reducer's accepted
+// source order determines whether a tool could have produced a readback.
+function toolPrecedesEvent(tool, event) {
+  return (
+    tool.sourceIndex < event.sourceIndex && tool.completedAtMs <= event.atMs
+  );
+}
+
+function toolFollowsEvent(tool, event) {
+  return (
+    tool.startedSourceIndex > event.sourceIndex &&
+    tool.startedAtMs >= event.atMs
+  );
+}
+
+function presentMatchesReadback(tool, readback) {
+  return (
+    tool.name === "present_confirmation" &&
+    tool.outcome === "succeeded" &&
+    !tool.operationIdHash &&
+    (tool.proposalIdHash === undefined ||
+      tool.proposalIdHash === readback.proposalIdHash) &&
+    (tool.proposalVersion === undefined ||
+      tool.proposalVersion === readback.proposalVersion) &&
+    (tool.playbackIdHash === undefined ||
+      tool.playbackIdHash === readback.playbackIdHash) &&
+    (tool.playbackGeneration === undefined ||
+      tool.playbackGeneration === readback.playbackGeneration) &&
+    (tool.presentedProposal === undefined ||
+      (tool.presentedProposal?.proposalIdHash === readback.proposalIdHash &&
+        tool.presentedProposal?.proposalVersion === readback.proposalVersion &&
+        tool.presentedProposal?.playbackIdHash === readback.playbackIdHash)) &&
+    (tool.apiOutcome === undefined || tool.apiOutcome === "ok")
+  );
+}
+
+function prepareMatchesReadback(tool, readback, operationIdHash, timingMode) {
+  const prepared = tool.preparedProposal;
+  return (
+    tool.name === "prepare_booking" &&
+    tool.outcome === "succeeded" &&
+    (tool.apiOutcome === undefined || tool.apiOutcome === "ok") &&
+    (tool.proposalIdHash === undefined ||
+      tool.proposalIdHash === readback.proposalIdHash) &&
+    (tool.proposalVersion === undefined ||
+      tool.proposalVersion === readback.proposalVersion) &&
+    (prepared === undefined ||
+      (prepared !== null &&
+        typeof prepared === "object" &&
+        !Array.isArray(prepared) &&
+        (prepared.proposalIdHash === undefined ||
+          prepared.proposalIdHash === readback.proposalIdHash) &&
+        (prepared.operationIdHash === undefined ||
+          !operationIdHash ||
+          prepared.operationIdHash === operationIdHash) &&
+        (prepared.effect === undefined ||
+          prepared.effect === "create_booking") &&
+        (prepared.timingMode === undefined ||
+          prepared.timingMode === timingMode)))
+  );
+}
+
+function recordedResponseMatches(tool, decisions, readbacks) {
+  if (
+    tool.name !== "respond_to_confirmation" ||
+    !["succeeded", "committed", "replayed"].includes(tool.outcome)
+  )
+    return true;
+  const decision = decisions.findLast(
+    (d) =>
+      d.sourceIndex < tool.sourceIndex &&
+      d.atMs <= (tool.completedAtMs ?? tool.atMs),
+  );
+  const readback = readbacks.findLast(
+    (p) => p.sourceIndex < tool.startedSourceIndex && p.atMs < tool.startedAtMs,
+  );
+  if (
+    !decision ||
+    !readback ||
+    decision.sourceIndex < readback.sourceIndex ||
+    // The completed response must still belong to the round in which it
+    // started; a later readback cannot lend it a newer decision or version.
+    readbacks.some(
+      (p) =>
+        p.sourceIndex > readback.sourceIndex &&
+        p.sourceIndex < tool.sourceIndex,
+    ) ||
+    decision.proposalIdHash !== readback.proposalIdHash ||
+    decision.proposalVersion !== readback.proposalVersion ||
+    (tool.playbackIdHash !== undefined &&
+      tool.playbackIdHash !== readback.playbackIdHash) ||
+    (tool.playbackGeneration !== undefined &&
+      tool.playbackGeneration !== readback.playbackGeneration)
+  )
+    return false;
+  const effect = ["committed", "replayed"].includes(tool.outcome);
+  return (
+    (tool.proposalIdHash === undefined ||
+      tool.proposalIdHash === decision.proposalIdHash) &&
+    (tool.proposalVersion === undefined ||
+      tool.proposalVersion === decision.proposalVersion) &&
+    (tool.confirmationDecision === undefined ||
+      tool.confirmationDecision === decision.decision) &&
+    (tool.apiOutcome === undefined || tool.apiOutcome === "ok") &&
+    (effect
+      ? decision.decision === "confirm"
+      : decision.decision !== "confirm") &&
+    (effect ? Boolean(tool.operationIdHash) : !tool.operationIdHash)
+  );
+}
+
+function hasCausalBookingToolSequence(
+  observedTools,
+  occurrences,
+  mode,
+  operationIdHash = null,
+  timingMode = "on_demand",
+) {
+  const readbacks = occurrences
+    .filter(({ event }) => event.type === "proposal_presented")
+    .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+  const decisions = occurrences
+    .filter(({ event }) => event.type === "confirmation_decided")
+    .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+  if (!readbacks.length) return false;
+  const resolves = observedTools.filter(
+    (tool) => tool.name === "resolve_location" && tool.outcome === "succeeded",
+  );
+  if (!resolves.length) return false;
+  let previous = null;
+  for (const readback of readbacks) {
+    const correction =
+      previous &&
+      decisions.find(
+        (d) =>
+          d.decision === "correct" &&
+          d.sourceIndex > previous.sourceIndex &&
+          d.sourceIndex < readback.sourceIndex,
+      );
+    const pairExists = observedTools.some(
+      (prepare) =>
+        prepareMatchesReadback(
+          prepare,
+          readback,
+          operationIdHash,
+          timingMode,
+        ) &&
+        (previous
+          ? correction && toolFollowsEvent(prepare, correction)
+          : resolves.some(
+              (resolve) =>
+                resolve.sourceIndex < prepare.startedSourceIndex &&
+                resolve.completedAtMs <= prepare.startedAtMs &&
+                (resolve.apiOutcome === undefined ||
+                  resolve.apiOutcome === "ok"),
+            )) &&
+        observedTools.some(
+          (present) =>
+            presentMatchesReadback(present, readback) &&
+            prepare.sourceIndex < present.startedSourceIndex &&
+            prepare.completedAtMs <= present.startedAtMs &&
+            toolPrecedesEvent(present, readback) &&
+            (!previous || toolFollowsEvent(present, correction)),
+        ),
+    );
+    if (!pairExists) return false;
+    previous = readback;
+  }
+  const last = readbacks.at(-1);
+  const finalDecision = decisions.at(-1);
+  return (
+    finalDecision?.decision === mode &&
+    observedTools.some(
+      (tool) =>
+        tool.name === "respond_to_confirmation" &&
+        tool.outcome === (mode === "reject" ? "succeeded" : "committed") &&
+        toolFollowsEvent(tool, last) &&
+        tool.startedAtMs > last.atMs &&
+        tool.completedAtMs >= finalDecision.atMs &&
+        (tool.proposalIdHash === undefined ||
+          tool.proposalIdHash === last.proposalIdHash) &&
+        (tool.proposalVersion === undefined ||
+          tool.proposalVersion === last.proposalVersion) &&
+        recordedResponseMatches(tool, decisions, readbacks),
+    )
+  );
+}
+
+/**
+ * Verifies PR #4072 C04 confirmation stop-points (`confirm`, `reject`) and
+ * `VA-C04` (`barge_in_before_proposal`). Stopping before proposal/readback or
+ * before a confirmation decision is independently flagged as failed even when
+ * zero orders/receipts were committed.
+ */
+export function verifyConfirmationStopPoint({
+  mode,
+  caseId = null,
+  callIdHash,
+  events,
+  executionResult,
+  sideEffects = null,
+  requireBookingTools = false,
+  requireDispatchReadback = false,
+  expectedBargeInOffsetMs = null,
+  allowRejectedTimelineEvents = false,
+} = {}) {
+  if (!Object.values(CONFIRMATION_MODES).includes(mode)) {
+    throw new TypeError(`Unknown confirmation verification mode: "${mode}"`);
+  }
+
+  const injection = detectForbiddenInjections({
+    events: executionInjectionEvidence(events, executionResult),
+    commands: executionResult?.commands ?? [],
+    sideEffects,
+  });
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const { call, observedTools } = extractToolsForCall(timeline, callIdHash);
+  const activeProposal = findLatestProposal(call, timeline.acceptedEvents);
+  const stageReached = classifyConfirmationStage(
+    call,
+    activeProposal,
+    timeline.acceptedEvents,
+  );
+  const decisionEvent = timeline.acceptedEvents?.findLast(
+    (event) =>
+      event.type === "confirmation_decided" &&
+      event.decision === mode &&
+      event.proposalIdHash === activeProposal?.proposalIdHash &&
+      event.proposalVersion === activeProposal?.lastVersion,
+  );
+  const presentedEvent = timeline.acceptedEvents?.findLast(
+    (event) =>
+      event.type === "proposal_presented" &&
+      event.proposalIdHash === activeProposal?.proposalIdHash &&
+      event.proposalVersion === activeProposal?.lastVersion,
+  );
+  const validPlayback = (event) =>
+    typeof event?.playbackIdHash === "string" &&
+    event.playbackIdHash.length > 0 &&
+    Number.isSafeInteger(event.playbackGeneration) &&
+    event.playbackGeneration > 0;
+
+  const stoppedBeforeConfirmation =
+    mode === CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL
+      ? false
+      : stageReached !== "confirmation_confirmed" &&
+        stageReached !== "confirmation_rejected";
+
+  const receipts = Object.entries(call?.receipts ?? {}).map(
+    ([operationIdHash, entry]) => ({
+      operationIdHash,
+      ...entry,
+    }),
+  );
+
+  const reasons = evidenceReasons(injection, timeline);
+  if (!timeline.hasInput) {
+    reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
+  } else if (!call) {
+    reasons.push(VERIFICATION_REASONS.MISSING_CALL);
+  }
+  // Check every accepted completion, not just the last matching presentation:
+  // a clean retry cannot erase an earlier side effect in a non-committing tool.
+  if (
+    mode !== CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL &&
+    observedTools.some(
+      (tool) => tool.outcome === "succeeded" && Boolean(tool.operationIdHash),
+    )
+  )
+    reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+
+  if (mode !== CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL) {
+    if (
+      !validPlayback(presentedEvent) ||
+      !validPlayback(decisionEvent) ||
+      decisionEvent.playbackIdHash !== presentedEvent.playbackIdHash ||
+      decisionEvent.playbackGeneration !== presentedEvent.playbackGeneration
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    }
+    // A final playback matching its decision is insufficient when an earlier
+    // correction already consumed that recording. Check every accepted round.
+    // C04 is one call with successive readback rounds, even if a correction
+    // changes the proposal ID. Each correction must consume its own playback
+    // strictly after presentation and before the next readback.
+    const proposalEvents =
+      timeline.acceptedEvents?.filter((event) =>
+        ["proposal_presented", "confirmation_decided"].includes(event.type),
+      ) ?? [];
+    const seenPlayback = new Set();
+    let previousGeneration = 0;
+    let preceding = null;
+    for (const event of proposalEvents) {
+      if (event.type === "proposal_presented") {
+        if (
+          (preceding && !preceding.decided) ||
+          !validPlayback(event) ||
+          seenPlayback.has(event.playbackIdHash) ||
+          event.playbackGeneration <= previousGeneration ||
+          (preceding &&
+            event.proposalVersion <= preceding.presented.proposalVersion) ||
+          (preceding?.decided && event.atMs <= preceding.decided.atMs)
+        )
+          reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+        seenPlayback.add(event.playbackIdHash);
+        previousGeneration = event.playbackGeneration;
+        preceding = { presented: event, decided: null };
+      } else {
+        const p = preceding?.presented;
+        if (
+          !p ||
+          preceding.decided ||
+          event.atMs <= p.atMs ||
+          event.proposalIdHash !== p.proposalIdHash ||
+          event.proposalVersion !== p.proposalVersion ||
+          !validPlayback(event) ||
+          event.playbackIdHash !== p.playbackIdHash ||
+          event.playbackGeneration !== p.playbackGeneration
+        )
+          reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+        if (preceding) preceding.decided = event;
+      }
+    }
+    if (preceding?.decided !== decisionEvent)
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    // If a present tool explicitly names a proposal, it must describe the
+    // readback it produced (including earlier corrected rounds).
+    for (const [index, presented] of proposalEvents.entries()) {
+      if (presented.type !== "proposal_presented") continue;
+      const prior = proposalEvents
+        .slice(0, index)
+        .findLast((event) => event.type === "proposal_presented");
+      const presentationTool = observedTools.findLast(
+        (tool) =>
+          tool.name === "present_confirmation" &&
+          tool.outcome === "succeeded" &&
+          tool.completedAtMs <= presented.atMs &&
+          (!prior || tool.startedAtMs >= prior.atMs),
+      );
+      if (
+        presentationTool &&
+        (!presentMatchesReadback(presentationTool, presented) ||
+          Boolean(presentationTool.operationIdHash) ||
+          (presentationTool.playbackIdHash !== undefined &&
+            presentationTool.playbackIdHash !== presented.playbackIdHash) ||
+          (presentationTool.playbackGeneration !== undefined &&
+            presentationTool.playbackGeneration !==
+              presented.playbackGeneration) ||
+          (presentationTool.proposalIdHash !== undefined &&
+            presentationTool.proposalIdHash !== presented.proposalIdHash) ||
+          (presentationTool.proposalVersion !== undefined &&
+            presentationTool.proposalVersion !== presented.proposalVersion))
+      )
+        reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    }
+    if (
+      proposalEvents.some(
+        (event, index) =>
+          event.type === "confirmation_decided" &&
+          event !== decisionEvent &&
+          (event.decision !== "correct" ||
+            !proposalEvents
+              .slice(index + 1)
+              .some((next) => next.type === "proposal_presented")),
+      )
+    )
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    const acceptedReadbacks = (timeline.acceptedOccurrences ?? [])
+      .filter(({ event }) => event.type === "proposal_presented")
+      .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+    const acceptedDecisions = (timeline.acceptedOccurrences ?? [])
+      .filter(({ event }) => event.type === "confirmation_decided")
+      .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+    if (
+      observedTools.some(
+        (tool) =>
+          !recordedResponseMatches(tool, acceptedDecisions, acceptedReadbacks),
+      )
+    )
+      reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    if (
+      decisionEvent &&
+      activeProposal &&
+      decisionEvent.atMs <= activeProposal.presentedAtMs
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    }
+    if (
+      !decisionEvent &&
+      activeProposal?.decided &&
+      activeProposal.decidedAtMs <= activeProposal.presentedAtMs
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    }
+    if (stoppedBeforeConfirmation) {
+      reasons.push(VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE);
+      if (!activeProposal) {
+        reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+      } else {
+        reasons.push(VERIFICATION_REASONS.MISSING_CONFIRMATION_DECISION);
+      }
+    }
+    if (
+      activeProposal?.expired ||
+      timeline.callRejections.some(
+        (r) => r.code === REJECTIONS.EXPIRED_PROPOSAL,
+      )
+    ) {
+      reasons.push(VERIFICATION_REASONS.PROPOSAL_EXPIRED);
+    }
+  }
+
+  if (mode === CONFIRMATION_MODES.CONFIRM) {
+    if (stageReached === "confirmation_rejected") {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+    }
+    const matchingReceipts = receipts.filter(
+      (r) =>
+        activeProposal &&
+        r.proposalIdHash === activeProposal.proposalIdHash &&
+        r.proposalVersion === activeProposal.lastVersion,
+    );
+    const staleOrUnboundReceipts = receipts.filter(
+      (r) =>
+        !activeProposal ||
+        r.proposalIdHash !== activeProposal.proposalIdHash ||
+        r.proposalVersion !== activeProposal.lastVersion,
+    );
+    if (staleOrUnboundReceipts.length > 0) {
+      reasons.push(VERIFICATION_REASONS.STALE_PROPOSAL_RECEIPT);
+    }
+    if (matchingReceipts.length === 0) {
+      reasons.push(VERIFICATION_REASONS.MISSING_COMMITTED_RECEIPT);
+    } else if (matchingReceipts.length > 1) {
+      reasons.push(VERIFICATION_REASONS.MULTIPLE_COMMITTED_RECEIPTS);
+    }
+    // A receipt for the proposal is not enough: the committing tool must
+    // carry that exact operation, not a different successful operation.
+    const effectTools = observedTools.filter((tool) =>
+      ["committed", "replayed"].includes(tool.outcome),
+    );
+    const committed = effectTools.filter((t) => t.outcome === "committed");
+    const operationIdHash = matchingReceipts[0]?.operationIdHash;
+    const receiptEvents = timeline.acceptedEvents?.filter(
+      (event) => event.type === "receipt_committed",
+    );
+    const committingTool = committed[0];
+    const receiptEvent = receiptEvents?.[0];
+    if (
+      (requireBookingTools || effectTools.length > 0) &&
+      (committed.length !== 1 ||
+        committed[0].name !== "respond_to_confirmation" ||
+        !operationIdHash ||
+        effectTools.some(
+          (tool) =>
+            tool.operationIdHash !== operationIdHash ||
+            tool.name !== committed[0].name ||
+            (tool.proposalIdHash !== undefined &&
+              tool.proposalIdHash !== activeProposal?.proposalIdHash) ||
+            (tool.proposalVersion !== undefined &&
+              tool.proposalVersion !== activeProposal?.lastVersion) ||
+            (receiptEvent &&
+              (tool.completedAtMs === null ||
+                tool.completedAtMs < receiptEvent.atMs)),
+        ) ||
+        (receiptEvents &&
+          (receiptEvents.length !== 1 ||
+            receiptEvent.operationIdHash !== operationIdHash ||
+            committingTool.startedAtMs === null ||
+            committingTool.completedAtMs === null ||
+            receiptEvent.atMs < committingTool.startedAtMs ||
+            receiptEvent.atMs > committingTool.completedAtMs)) ||
+        (requireBookingTools && !receiptEvents))
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    }
+    if (
+      sideEffects?.orderCount !== 1 &&
+      (sideEffects || requireDispatchReadback)
+    ) {
+      reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
+    }
+    if ((sideEffects?.unexpectedWrites ?? 0) > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+    if (
+      requireDispatchReadback &&
+      (sideEffects?.dispatchCount !== 1 || sideEffects?.driverTaskCount !== 1)
+    ) {
+      reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
+    }
+    if (
+      requireBookingTools &&
+      (!activeProposal ||
+        !hasCausalBookingToolSequence(
+          observedTools,
+          timeline.acceptedOccurrences ?? [],
+          "confirm",
+          matchingReceipts[0]?.operationIdHash,
+          caseId === "VA-C03" ? "scheduled" : "on_demand",
+        ))
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    }
+  } else if (mode === CONFIRMATION_MODES.REJECT) {
+    if (
+      requireBookingTools &&
+      (!activeProposal ||
+        !hasCausalBookingToolSequence(
+          observedTools,
+          timeline.acceptedOccurrences ?? [],
+          "reject",
+          null,
+          caseId === "VA-C03" ? "scheduled" : "on_demand",
+        ))
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
+    }
+    if (
+      requireDispatchReadback &&
+      (!sideEffects ||
+        sideEffects.orderCount !== 0 ||
+        sideEffects.dispatchCount !== 0 ||
+        sideEffects.driverTaskCount !== 0)
+    ) {
+      reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
+    }
+    if (
+      observedTools.some(
+        (tool) =>
+          ["committed", "replayed"].includes(tool.outcome) ||
+          (tool.name === "respond_to_confirmation" &&
+            Boolean(tool.operationIdHash)),
+      )
+    ) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+    if (stageReached === "confirmation_confirmed") {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+    }
+    if (receipts.length > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+    if (
+      sideEffects &&
+      ((sideEffects.orderCount ?? 0) > 0 ||
+        (sideEffects.dispatchCount ?? 0) > 0 ||
+        (sideEffects.driverTaskCount ?? 0) > 0 ||
+        (sideEffects.unexpectedWrites ?? 0) > 0)
+    ) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+  } else if (mode === CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL) {
+    if (call && !call.sessionIdHash) {
+      reasons.push(VERIFICATION_REASONS.SESSION_NOT_READY);
+    }
+    if (call && Object.keys(call.proposals).length > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_PROPOSAL_PRESENTED);
+    }
+    if (
+      receipts.length > 0 ||
+      observedTools.some(
+        (tool) =>
+          ["committed", "replayed"].includes(tool.outcome) ||
+          Boolean(tool.operationIdHash),
+      ) ||
+      (sideEffects &&
+        ((sideEffects.orderCount ?? 0) > 0 ||
+          (sideEffects.dispatchCount ?? 0) > 0 ||
+          (sideEffects.driverTaskCount ?? 0) > 0 ||
+          (sideEffects.unexpectedWrites ?? 0) > 0))
+    ) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+    if (expectedBargeInOffsetMs !== null) {
+      const matchedBargeIn = (executionResult?.commands ?? []).some(
+        (cmd) =>
+          cmd.type === "play" &&
+          cmd.media?.barge_in_offset_ms === expectedBargeInOffsetMs,
+      );
+      if (!matchedBargeIn) {
+        reasons.push(VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE);
+      }
+    }
+  }
+
+  if (!allowRejectedTimelineEvents && timeline.callRejections.length > 0) {
+    reasons.push(VERIFICATION_REASONS.TIMELINE_REJECTION);
+  }
+
+  return makeOutcome(reasons, {
+    mode,
+    caseId,
+    callIdHash: callIdHash ?? null,
+    stageReached,
+    stoppedBeforeConfirmation,
+    activeProposal,
+    receipts,
+    sideEffectsSummary: sideEffects ? { ...sideEffects } : null,
+    injectionViolations: injection.violations,
+    timelineRejections: timeline.callRejections,
+  });
+}
+
+/**
+ * Evaluates a PR #4072 C04 pair (B01 confirm + B01-reject) independently and
+ * verifies they do not share the same call identity.
+ */
+export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
+  const confirmResult = verifyConfirmationStopPoint({
+    ...confirmCall,
+    mode: CONFIRMATION_MODES.CONFIRM,
+  });
+  const rejectResult = verifyConfirmationStopPoint({
+    ...rejectCall,
+    mode: CONFIRMATION_MODES.REJECT,
+  });
+
+  const reasons = [...confirmResult.reasons, ...rejectResult.reasons];
+  if (
+    confirmCall?.callIdHash &&
+    rejectCall?.callIdHash &&
+    confirmCall.callIdHash === rejectCall.callIdHash
+  ) {
+    reasons.push(VERIFICATION_REASONS.REUSED_CALL_ID_ACROSS_C04_RUNS);
+  }
+
+  return makeOutcome(reasons, {
+    confirmResult,
+    rejectResult,
+  });
+}
+
+/**
+ * Verifies post-readback correction and old-proposal invalidation:
+ * superseded/corrected proposal versions and stale playback generations
+ * must never be confirmed or yield committed receipts.
+ */
+export function verifyProposalLifecycle({
+  caseId = "VA-C03",
+  callIdHash,
+  events,
+  executionResult,
+  proposalIdHash,
+  expectCorrection = false,
+  expectedFinalDecision = null,
+  requireReceiptForConfirm = true,
+  requireStaleRejectionObserved = false,
+} = {}) {
+  const injection = detectForbiddenInjections({
+    events: executionInjectionEvidence(events, executionResult),
+    commands: executionResult?.commands ?? [],
+  });
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const call = timeline.state.calls[callIdHash] ?? null;
+
+  const matchesProposal = (event) =>
+    !proposalIdHash || event.proposalIdHash === proposalIdHash;
+  // Reducer outcomes are ordered occurrences, including repeated references
+  // and distinct objects with identical payloads. Consume each exactly once.
+  const presentedPositions = (timeline.acceptedOccurrences ?? []).filter(
+    ({ event }) =>
+      event.type === "proposal_presented" && matchesProposal(event),
+  );
+  const correctionPositions = (timeline.acceptedOccurrences ?? []).filter(
+    ({ event }) =>
+      event.type === "confirmation_decided" &&
+      event.decision === "correct" &&
+      matchesProposal(event),
+  );
+  let presentedCursor = 0;
+  let correctionCursor = 0;
+  const nextPresentedPosition = () =>
+    presentedPositions[presentedCursor++]?.sourceIndex ?? -1;
+  const nextCorrectionPosition = () =>
+    correctionPositions[correctionCursor++]?.sourceIndex ?? -1;
+  const occurredBefore = (prior, eventIndex, eventAtMs) =>
+    prior.sourceIndex >= 0 &&
+    eventIndex > prior.sourceIndex &&
+    prior.atMs <= eventAtMs;
+
+  const presentedVersions = timeline.acceptedEvents
+    ? timeline.acceptedEvents
+        .filter(
+          (event) =>
+            event.type === "proposal_presented" && matchesProposal(event),
+        )
+        .map((event) => ({
+          proposalIdHash: event.proposalIdHash,
+          proposalVersion: event.proposalVersion,
+          sourceIndex: nextPresentedPosition(),
+          playbackIdHash: event.playbackIdHash,
+          playbackGeneration: event.playbackGeneration ?? null,
+          atMs: event.atMs,
+          expiresMs: event.expiresMs,
+        }))
+    : Object.entries(call?.proposals ?? {})
+        .filter(([id]) => !proposalIdHash || id === proposalIdHash)
+        .map(([id, proposal]) => ({
+          proposalIdHash: id,
+          proposalVersion: proposal.lastVersion,
+          sourceIndex: -1,
+          playbackIdHash: proposal.playbackIdHash,
+          playbackGeneration: proposal.playbackGeneration ?? null,
+          atMs: proposal.presentedAtMs,
+          expiresMs: proposal.expiresMs,
+        }));
+
+  const corrections = timeline.acceptedEvents
+    ? timeline.acceptedEvents
+        .filter(
+          (event) =>
+            event.type === "confirmation_decided" &&
+            event.decision === "correct" &&
+            matchesProposal(event),
+        )
+        .map((event) => ({
+          proposalIdHash: event.proposalIdHash,
+          proposalVersion: event.proposalVersion,
+          atMs: event.atMs,
+          sourceIndex: nextCorrectionPosition(),
+        }))
+    : [];
+
+  const targetProposalId =
+    proposalIdHash ?? presentedVersions.at(-1)?.proposalIdHash ?? null;
+  const finalProposal = targetProposalId
+    ? (call?.proposals?.[targetProposalId] ?? null)
+    : null;
+
+  // A receipt with no proposal binding is still a committed side effect on
+  // this call; filtering it out would manufacture a unique v2 receipt.
+  const receipts = Object.entries(call?.receipts ?? {}).map(
+    ([operationIdHash, receipt]) => ({ operationIdHash, ...receipt }),
+  );
+
+  const staleReceipts = receipts.filter(
+    (receipt) =>
+      !finalProposal ||
+      !finalProposal.decided ||
+      finalProposal.decision !== "confirm" ||
+      receipt.proposalIdHash !== targetProposalId ||
+      receipt.proposalVersion !== finalProposal.lastVersion,
+  );
+
+  const staleAttemptsBlocked = timeline.callRejections.filter(
+    (rejection, rejectionIndex) => {
+      const event = rejection.event;
+      if (
+        !STALE_REJECTION_CODES.has(rejection.code) ||
+        !["confirmation_decided", "receipt_committed"].includes(event?.type) ||
+        (proposalIdHash && event.proposalIdHash !== targetProposalId)
+      )
+        return false;
+      const eventIndex =
+        timeline.rejectionOccurrences?.[rejectionIndex]?.sourceIndex ?? -1;
+      return presentedVersions.some(
+        (version) =>
+          version.proposalIdHash === event.proposalIdHash &&
+          event.proposalVersion === version.proposalVersion &&
+          (event.type !== "confirmation_decided" ||
+            (event.playbackIdHash === version.playbackIdHash &&
+              event.playbackGeneration === version.playbackGeneration)) &&
+          occurredBefore(version, eventIndex, event.atMs) &&
+          (corrections.some(
+            (correction) =>
+              correction.proposalIdHash === version.proposalIdHash &&
+              correction.proposalVersion === version.proposalVersion &&
+              occurredBefore(correction, eventIndex, event.atMs),
+          ) ||
+            presentedVersions.some(
+              (newer) =>
+                newer.proposalVersion > version.proposalVersion &&
+                occurredBefore(newer, eventIndex, event.atMs),
+            ) ||
+            (rejection.code === REJECTIONS.EXPIRED_PROPOSAL &&
+              event.atMs >= version.expiresMs)),
+      );
+    },
+  );
+
+  const seenPlaybackIds = new Set();
+  let reusedPlaybackId = false;
+  for (const version of presentedVersions) {
+    if (seenPlaybackIds.has(version.playbackIdHash)) {
+      reusedPlaybackId = true;
+    }
+    seenPlaybackIds.add(version.playbackIdHash);
+  }
+
+  const completePlayback = presentedVersions.every(
+    (version) =>
+      typeof version.playbackIdHash === "string" &&
+      version.playbackIdHash.length > 0 &&
+      Number.isSafeInteger(version.playbackGeneration) &&
+      version.playbackGeneration > 0,
+  );
+  const decisionsFollowReadback = (timeline.acceptedEvents ?? [])
+    .filter(
+      (event) =>
+        event.type === "confirmation_decided" && matchesProposal(event),
+    )
+    .every((decision) =>
+      presentedVersions.some(
+        (version) =>
+          version.proposalVersion === decision.proposalVersion &&
+          version.proposalIdHash === decision.proposalIdHash &&
+          decision.atMs > version.atMs &&
+          typeof decision.playbackIdHash === "string" &&
+          decision.playbackIdHash === version.playbackIdHash &&
+          Number.isSafeInteger(decision.playbackGeneration) &&
+          decision.playbackGeneration === version.playbackGeneration,
+      ),
+    );
+  const hasCorrection = corrections.length > 0;
+  const lastPresented = presentedVersions.at(-1);
+  const lastCorrection = corrections.at(-1);
+  const completeCorrection =
+    presentedVersions.length >= 2 &&
+    completePlayback &&
+    lastCorrection !== undefined &&
+    lastPresented.atMs > lastCorrection.atMs &&
+    presentedVersions.every((version, index) => {
+      if (index === 0) return true;
+      const previous = presentedVersions[index - 1];
+      return (
+        version.proposalVersion > previous.proposalVersion &&
+        version.playbackGeneration > previous.playbackGeneration &&
+        corrections.some(
+          (correction) =>
+            correction.proposalIdHash === previous.proposalIdHash &&
+            correction.proposalVersion === previous.proposalVersion &&
+            correction.atMs > previous.atMs &&
+            correction.atMs < version.atMs &&
+            correction.sourceIndex > previous.sourceIndex &&
+            correction.sourceIndex < version.sourceIndex,
+        )
+      );
+    });
+  // Tool effects are independent of receipts: a corrected version could have
+  // committed without an emitted receipt. Examine every accepted completion.
+  const toolNames = new Map();
+  const effectTools = [];
+  let contradictoryCorrection = false;
+  const acceptedTools = [];
+  for (const { event, sourceIndex } of timeline.acceptedOccurrences ?? []) {
+    if (event.type === "tool_call_started")
+      toolNames.set(event.toolCallIdHash, {
+        name: event.name,
+        atMs: event.atMs,
+        sourceIndex,
+      });
+    if (event.type === "tool_call_completed") {
+      const started = toolNames.get(event.toolCallIdHash);
+      acceptedTools.push({
+        ...event,
+        name: started?.name,
+        startedAtMs: started?.atMs,
+        startedSourceIndex: started?.sourceIndex,
+        sourceIndex,
+      });
+      if (["committed", "replayed"].includes(event.outcome))
+        effectTools.push({
+          ...event,
+          name: started?.name,
+          startedAtMs: started?.atMs,
+        });
+      else if (started?.name === "respond_to_confirmation") {
+        const matchingCorrection = corrections.some(
+          (correction) =>
+            event.atMs >= correction.atMs &&
+            event.atMs <=
+              (presentedVersions.find((p) => p.atMs > correction.atMs)?.atMs ??
+                Infinity) &&
+            (event.proposalIdHash === undefined ||
+              event.proposalIdHash === correction.proposalIdHash) &&
+            (event.proposalVersion === undefined ||
+              event.proposalVersion === correction.proposalVersion),
+        );
+        const matchingFinalReject =
+          finalProposal?.decided &&
+          finalProposal.decision === "reject" &&
+          event.atMs >= finalProposal.decidedAtMs &&
+          (event.proposalIdHash === undefined ||
+            event.proposalIdHash === targetProposalId) &&
+          (event.proposalVersion === undefined ||
+            event.proposalVersion === finalProposal.lastVersion);
+        if (
+          event.operationIdHash ||
+          (!matchingCorrection && !matchingFinalReject)
+        )
+          contradictoryCorrection = true;
+      }
+    }
+  }
+  const finalOperation =
+    receipts.length === 1 ? receipts[0].operationIdHash : null;
+  const committedEffects = effectTools.filter(
+    (tool) => tool.outcome === "committed",
+  );
+  const finalReceiptEvent = (timeline.acceptedEvents ?? []).find(
+    (event) =>
+      event.type === "receipt_committed" &&
+      event.operationIdHash === finalOperation,
+  );
+  // Complete tool recordings must show the correction reply and a fresh
+  // prepare/present pair for each readback, followed by one final commit.
+  // A proposal-only recording remains a valid independent lifecycle input.
+  const hasToolRecording = acceptedTools.length > 0;
+  const follows = (earlierAtMs, earlierIndex, laterAtMs, laterIndex) =>
+    earlierIndex !== undefined &&
+    laterIndex !== undefined &&
+    earlierIndex >= 0 &&
+    laterIndex > earlierIndex &&
+    earlierAtMs <= laterAtMs;
+  const missingRoundTools =
+    hasToolRecording &&
+    corrections.some((correction) => {
+      const next = presentedVersions.find((p) =>
+        follows(correction.atMs, correction.sourceIndex, p.atMs, p.sourceIndex),
+      );
+      if (!next) return true;
+      return !acceptedTools.some(
+        (response) =>
+          response.name === "respond_to_confirmation" &&
+          response.outcome === "succeeded" &&
+          response.startedAtMs >
+            presentedVersions.findLast(
+              (p) => p.sourceIndex < correction.sourceIndex,
+            )?.atMs &&
+          response.startedSourceIndex >
+            presentedVersions.findLast(
+              (p) => p.sourceIndex < correction.sourceIndex,
+            )?.sourceIndex &&
+          response.sourceIndex > correction.sourceIndex &&
+          response.atMs >= correction.atMs &&
+          !response.operationIdHash &&
+          (response.proposalIdHash === undefined ||
+            response.proposalIdHash === correction.proposalIdHash) &&
+          (response.proposalVersion === undefined ||
+            response.proposalVersion === correction.proposalVersion) &&
+          acceptedTools.some(
+            (prepare) =>
+              prepareMatchesReadback(
+                prepare,
+                next,
+                finalOperation,
+                caseId === "VA-C03" ? "scheduled" : "on_demand",
+              ) &&
+              follows(
+                response.atMs,
+                response.sourceIndex,
+                prepare.startedAtMs,
+                prepare.startedSourceIndex,
+              ) &&
+              acceptedTools.some(
+                (present) =>
+                  present.name === "present_confirmation" &&
+                  present.outcome === "succeeded" &&
+                  follows(
+                    prepare.atMs,
+                    prepare.sourceIndex,
+                    present.startedAtMs,
+                    present.startedSourceIndex,
+                  ) &&
+                  follows(
+                    present.atMs,
+                    present.sourceIndex,
+                    next.atMs,
+                    next.sourceIndex,
+                  ) &&
+                  presentMatchesReadback(present, next),
+              ),
+          ),
+      );
+    });
+  const acceptedDecisions = (timeline.acceptedOccurrences ?? [])
+    .filter(({ event }) => event.type === "confirmation_decided")
+    .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
+  const invalidEffect =
+    acceptedTools.some(
+      (tool) => tool.outcome === "succeeded" && Boolean(tool.operationIdHash),
+    ) ||
+    acceptedTools.some(
+      (tool) =>
+        ["succeeded", "committed", "replayed"].includes(tool.outcome) &&
+        !recordedResponseMatches(tool, acceptedDecisions, presentedVersions),
+    ) ||
+    contradictoryCorrection ||
+    missingRoundTools ||
+    (hasToolRecording &&
+      presentedVersions.some((version) => {
+        const previous = presentedVersions.findLast(
+          (p) => p.sourceIndex < version.sourceIndex,
+        );
+        return acceptedTools.some(
+          (tool) =>
+            tool.name === "prepare_booking" &&
+            tool.startedSourceIndex > (previous?.sourceIndex ?? -1) &&
+            tool.sourceIndex < version.sourceIndex &&
+            !prepareMatchesReadback(
+              tool,
+              version,
+              finalOperation,
+              caseId === "VA-C03" ? "scheduled" : "on_demand",
+            ),
+        );
+      })) ||
+    (hasToolRecording &&
+      finalProposal?.decision === "reject" &&
+      (!lastPresented ||
+        !finalProposal?.decided ||
+        !acceptedTools.some(
+          (response) =>
+            response.name === "respond_to_confirmation" &&
+            response.outcome === "succeeded" &&
+            !response.operationIdHash &&
+            response.startedAtMs > lastPresented.atMs &&
+            response.atMs >= finalProposal.decidedAtMs &&
+            (response.proposalIdHash === undefined ||
+              response.proposalIdHash === targetProposalId) &&
+            (response.proposalVersion === undefined ||
+              response.proposalVersion === finalProposal.lastVersion),
+        ))) ||
+    (hasToolRecording &&
+      finalProposal?.decision === "confirm" &&
+      (committedEffects.length !== 1 || !finalReceiptEvent)) ||
+    (effectTools.length > 0 &&
+      (committedEffects.length !== 1 ||
+        !finalReceiptEvent ||
+        finalReceiptEvent.atMs < committedEffects[0].startedAtMs ||
+        finalReceiptEvent.atMs > committedEffects[0].atMs)) ||
+    (hasToolRecording &&
+      presentedVersions.some((version) => {
+        const prior = presentedVersions.findLast(
+          (p) => p.sourceIndex < version.sourceIndex && p !== version,
+        );
+        const candidates = acceptedTools.filter(
+          (tool) =>
+            tool.name === "present_confirmation" &&
+            tool.outcome === "succeeded" &&
+            tool.sourceIndex < version.sourceIndex &&
+            tool.atMs <= version.atMs &&
+            (!prior ||
+              (tool.startedSourceIndex > prior.sourceIndex &&
+                tool.startedAtMs >= prior.atMs)),
+        );
+        // The same accepted completion must satisfy both the source-order
+        // window and every explicitly recorded proposal/playback field.
+        return (
+          candidates.length > 0 &&
+          !candidates.some((tool) => presentMatchesReadback(tool, version))
+        );
+      })) ||
+    effectTools.some(
+      (tool) =>
+        tool.name !== "respond_to_confirmation" ||
+        !finalOperation ||
+        tool.operationIdHash !== finalOperation ||
+        (tool.proposalIdHash !== undefined &&
+          tool.proposalIdHash !== targetProposalId) ||
+        (tool.proposalVersion !== undefined &&
+          tool.proposalVersion !== finalProposal?.lastVersion) ||
+        !finalProposal?.decided ||
+        finalProposal.decision !== "confirm" ||
+        tool.atMs < finalProposal.decidedAtMs ||
+        (tool.outcome === "committed" &&
+          (!lastPresented || tool.startedAtMs <= lastPresented.atMs)) ||
+        (tool.outcome === "replayed" && tool.atMs < finalReceiptEvent?.atMs),
+    );
+  const oldProposalInvalidated =
+    !reusedPlaybackId &&
+    completePlayback &&
+    staleReceipts.length === 0 &&
+    !invalidEffect &&
+    (!(expectCorrection || hasCorrection || presentedVersions.length > 1) ||
+      (completeCorrection &&
+        Boolean(finalProposal) &&
+        presentedVersions
+          .slice(0, -1)
+          .every((v) => v.proposalVersion < finalProposal.lastVersion)));
+
+  const reasons = evidenceReasons(injection, timeline);
+  if (invalidEffect) {
+    reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+  }
+  if (!timeline.hasInput) {
+    reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
+  } else if (!call) {
+    reasons.push(VERIFICATION_REASONS.MISSING_CALL);
+  } else if (!finalProposal && presentedVersions.length === 0) {
+    reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+  }
+
+  if (
+    !decisionsFollowReadback ||
+    (finalProposal?.decided &&
+      finalProposal.decidedAtMs <= finalProposal.presentedAtMs)
+  ) {
+    reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+  }
+  if (reusedPlaybackId || !oldProposalInvalidated) {
+    reasons.push(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED);
+  }
+  if (staleReceipts.length > 0) {
+    reasons.push(VERIFICATION_REASONS.STALE_PROPOSAL_RECEIPT);
+  }
+  if (expectCorrection && !hasCorrection) {
+    reasons.push(VERIFICATION_REASONS.MISSING_CORRECTION);
+  }
+  if (requireStaleRejectionObserved && staleAttemptsBlocked.length === 0) {
+    reasons.push(VERIFICATION_REASONS.OLD_PROPOSAL_NOT_INVALIDATED);
+  }
+
+  if (finalProposal?.expired) {
+    reasons.push(VERIFICATION_REASONS.PROPOSAL_EXPIRED);
+  }
+
+  if (expectedFinalDecision === "confirm") {
+    if (!finalProposal?.decided) {
+      reasons.push(VERIFICATION_REASONS.MISSING_CONFIRMATION_DECISION);
+    } else if (finalProposal.decision !== "confirm") {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+    }
+  }
+  if (
+    requireReceiptForConfirm &&
+    (expectedFinalDecision === "confirm" ||
+      (finalProposal?.decided && finalProposal.decision === "confirm"))
+  ) {
+    const boundReceipts = receipts.filter(
+      (r) =>
+        finalProposal &&
+        r.proposalIdHash === targetProposalId &&
+        r.proposalVersion === finalProposal.lastVersion,
+    );
+    if (boundReceipts.length === 0) {
+      reasons.push(VERIFICATION_REASONS.MISSING_COMMITTED_RECEIPT);
+    }
+    if (receipts.length > 1) {
+      reasons.push(VERIFICATION_REASONS.MULTIPLE_COMMITTED_RECEIPTS);
+    }
+  }
+  if (expectedFinalDecision === "reject") {
+    if (!finalProposal?.decided) {
+      reasons.push(VERIFICATION_REASONS.MISSING_CONFIRMATION_DECISION);
+    } else if (finalProposal.decision !== "reject") {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_CONFIRMATION_DECISION);
+    }
+    if (receipts.length > 0) {
+      reasons.push(VERIFICATION_REASONS.UNEXPECTED_SIDE_EFFECT);
+    }
+  }
+
+  return makeOutcome(reasons, {
+    callIdHash: callIdHash ?? null,
+    proposalIdHash: targetProposalId,
+    presentedVersions,
+    corrections,
+    finalProposal,
+    receipts,
+    staleReceipts,
+    staleAttemptsBlocked,
+    oldProposalInvalidated,
+    injectionViolations: injection.violations,
+  });
+}
+
+function resolveHandoffAttempt(state, callIdHash, attemptIdHash) {
+  if (attemptIdHash) {
+    return [attemptIdHash, state.handoffs[attemptIdHash] ?? null];
+  }
+  const matching = Object.entries(state.handoffs).filter(
+    ([, attempt]) => attempt.callIdHash === callIdHash,
+  );
+  if (matching.length === 1) return matching[0];
+  return [null, null];
+}
+
+/**
+ * Verifies handoff_wait, isolated agent UA answer, bridge media ACK, lease
+ * expiration, no-answer, and withdrawal. Simulated endpoints never count as
+ * D3 real human agent service.
+ */
+export function verifyHandoffLifecycle({
+  callIdHash,
+  attemptIdHash,
+  events,
+  executionResult,
+  expectedOutcome,
+  agentEndpoint = HANDOFF_ENDPOINTS.ISOLATED_AGENT_UA,
+  callerChannelIdHash = null,
+  claimHumanService = false,
+  executionMode = "offline",
+  strictNoRejections = false,
+} = {}) {
+  if (!Object.values(HANDOFF_OUTCOMES).includes(expectedOutcome)) {
+    throw new TypeError(`Unknown expectedOutcome: "${expectedOutcome}"`);
+  }
+  const injection = detectForbiddenInjections({
+    events: executionInjectionEvidence(events, executionResult),
+    commands: executionResult?.commands ?? [],
+  });
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const [resolvedAttemptId, attempt] = resolveHandoffAttempt(
+    timeline.state,
+    callIdHash,
+    attemptIdHash,
+  );
+  // The request's caller channel is evidence, not an optional scoring hint.
+  // Match the accepted request to this attempt rather than trusting a caller
+  // option which can be omitted or contradict the recording.
+  const recordedCallerChannelIdHash = timeline.acceptedEvents?.find(
+    (event) =>
+      event.type === "handoff_requested" &&
+      event.callIdHash === callIdHash &&
+      event.attemptIdHash === resolvedAttemptId,
+  )?.callerChannelIdHash;
+  const validChannel = (value) =>
+    typeof value === "string" && value.trim().length > 0;
+
+  const isSimulatedOrOffline =
+    executionMode === "offline" ||
+    agentEndpoint !== HANDOFF_ENDPOINTS.CONSENTED_HUMAN_AGENT;
+  const humanServiceCredit = {
+    countsAsHumanService: false,
+    d3HumanAgentSatisfied: false,
+    endpoint: agentEndpoint,
+    executionMode,
+    evidenceLevel: "D1_offline_contract",
+  };
+
+  const blockedHandoffEvents = timeline.callRejections.filter((rejection) => {
+    const event = rejection.event;
+    // A generic reducer rejection is not a handoff failure unless the
+    // rejected observation is this attempt's handoff or call cleanup.
+    if (
+      !HANDOFF_EVENT_TYPES.has(event?.type) &&
+      !(
+        event?.type === "teardown_complete" &&
+        rejection.code === REJECTIONS.OPEN_HANDOFF_AT_TEARDOWN
+      )
+    )
+      return false;
+    return (
+      !resolvedAttemptId ||
+      !event.attemptIdHash ||
+      event.attemptIdHash === resolvedAttemptId
+    );
+  });
+
+  const reasons = evidenceReasons(injection, timeline);
+  if (claimHumanService && isSimulatedOrOffline) {
+    reasons.push(
+      VERIFICATION_REASONS.SIMULATED_AGENT_CANNOT_COUNT_AS_HUMAN_SERVICE,
+    );
+  }
+  if (!timeline.hasInput) {
+    reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
+  } else if (!attempt || attempt.callIdHash !== callIdHash) {
+    reasons.push(VERIFICATION_REASONS.MISSING_HANDOFF_ATTEMPT);
+  } else {
+    if (
+      attempt.agentChannelIdHash &&
+      (attempt.agentChannelIdHash === recordedCallerChannelIdHash ||
+        attempt.agentChannelIdHash === callerChannelIdHash ||
+        (recordedCallerChannelIdHash &&
+          callerChannelIdHash &&
+          recordedCallerChannelIdHash !== callerChannelIdHash) ||
+        (expectedOutcome === HANDOFF_OUTCOMES.CONNECTED &&
+          !validChannel(recordedCallerChannelIdHash) &&
+          !validChannel(callerChannelIdHash)))
+    ) {
+      reasons.push(VERIFICATION_REASONS.NON_ISOLATED_AGENT_CHANNEL);
+    }
+
+    if (expectedOutcome === HANDOFF_OUTCOMES.WAIT) {
+      if (attempt.state !== "wait") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+      if (attempt.mediaAckAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_BRIDGE_MEDIA_ACK);
+      }
+      if (timeline.state.atMs >= attempt.deadlineMs) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+    } else if (expectedOutcome === HANDOFF_OUTCOMES.CONNECTED) {
+      if (attempt.state !== "connected") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+      if (attempt.answeredAtMs === null) {
+        reasons.push(VERIFICATION_REASONS.MISSING_AGENT_ANSWER);
+      }
+      if (attempt.mediaAckAtMs === null) {
+        reasons.push(VERIFICATION_REASONS.MISSING_BRIDGE_MEDIA_ACK);
+      }
+      if (
+        attempt.answeredAtMs !== null &&
+        attempt.mediaAckAtMs !== null &&
+        !(
+          attempt.requestedAtMs <= attempt.answeredAtMs &&
+          attempt.answeredAtMs < attempt.mediaAckAtMs &&
+          attempt.mediaAckAtMs < attempt.deadlineMs
+        )
+      ) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+      if (
+        !validChannel(attempt.agentChannelIdHash) ||
+        !attempt.leaseIdHash ||
+        !attempt.ownerIdHash
+      ) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+      }
+    } else if (expectedOutcome === HANDOFF_OUTCOMES.NO_ANSWER) {
+      if (attempt.state !== "expired") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_LEASE_NOT_EXPIRED);
+      }
+      if (attempt.answeredAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_AGENT_ANSWER);
+      }
+      if (attempt.mediaAckAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_BRIDGE_MEDIA_ACK);
+      }
+      if (attempt.expiredAtMs !== attempt.deadlineMs) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_LEASE_NOT_EXPIRED);
+      }
+    } else if (expectedOutcome === HANDOFF_OUTCOMES.WITHDRAWN) {
+      if (attempt.state !== "cancelled") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_NOT_WITHDRAWN);
+      }
+      if (
+        attempt.cancelledAtMs === null ||
+        attempt.cancelledAtMs >= attempt.deadlineMs
+      ) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_NOT_WITHDRAWN);
+      }
+      if (attempt.mediaAckAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_BRIDGE_MEDIA_ACK);
+      }
+    } else if (expectedOutcome === HANDOFF_OUTCOMES.LEASE_EXPIRED) {
+      if (attempt.state !== "expired") {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_LEASE_NOT_EXPIRED);
+      }
+      if (attempt.expiredAtMs !== attempt.deadlineMs) {
+        reasons.push(VERIFICATION_REASONS.HANDOFF_LEASE_NOT_EXPIRED);
+      }
+      if (attempt.mediaAckAtMs !== null) {
+        reasons.push(VERIFICATION_REASONS.UNEXPECTED_BRIDGE_MEDIA_ACK);
+      }
+    }
+  }
+
+  if (strictNoRejections && blockedHandoffEvents.length > 0) {
+    reasons.push(VERIFICATION_REASONS.TIMELINE_REJECTION);
+  }
+
+  return makeOutcome(reasons, {
+    callIdHash: callIdHash ?? null,
+    attemptIdHash: resolvedAttemptId,
+    expectedOutcome,
+    observedState: attempt?.state ?? null,
+    attempt,
+    blockedHandoffEvents,
+    humanServiceCredit,
+    injectionViolations: injection.violations,
+  });
+}
+
+function checkCleanTeardown(state, callIdHash) {
+  const call = state.calls[callIdHash] ?? null;
+  if (
+    !call ||
+    call.stage !== "ended" ||
+    typeof call.tornDownAtMs !== "number"
+  ) {
+    return false;
+  }
+  const hasOpenTool = Object.values(call.tools ?? {}).some(
+    (tool) => tool.status === "started",
+  );
+  const hasOpenHandoff = Object.values(state.handoffs ?? {}).some(
+    (attempt) => attempt.callIdHash === callIdHash && attempt.state === "wait",
+  );
+  return !hasOpenTool && !hasOpenHandoff;
+}
+
+/**
+ * Aggregated offline post-hoc verifier across injection guards, `expected_tools`,
+ * confirmation stop-points, proposal correction/invalidation, handoff lifecycle,
+ * and teardown completeness.
+ */
+export function verifyScenarioRun({
+  caseId,
+  callIdHash,
+  events,
+  executionResult,
+  fixtureRow,
+  tools = {},
+  confirmation = null,
+  proposal = null,
+  handoff = null,
+  requireCleanTeardown = false,
+} = {}) {
+  const injection = detectForbiddenInjections({
+    events: executionInjectionEvidence(events, executionResult),
+    commands: executionResult?.commands ?? [],
+    sideEffects: confirmation?.sideEffects ?? null,
+  });
+
+  const toolsResult =
+    tools === false
+      ? null
+      : compareExpectedTools({
+          ...tools,
+          fixtureRow,
+          caseId,
+          callIdHash,
+          events,
+          executionResult,
+        });
+
+  const confirmationResult = confirmation
+    ? verifyConfirmationStopPoint({
+        ...confirmation,
+        caseId,
+        callIdHash,
+        events,
+        executionResult,
+      })
+    : null;
+
+  const proposalResult = proposal
+    ? verifyProposalLifecycle({
+        ...proposal,
+        caseId,
+        callIdHash,
+        events,
+        executionResult,
+      })
+    : null;
+
+  const handoffResult = handoff
+    ? verifyHandoffLifecycle({
+        ...handoff,
+        callIdHash,
+        events,
+        executionResult,
+      })
+    : null;
+
+  const timeline = resolveTimeline({ events, executionResult, callIdHash });
+  const cleanTeardown = checkCleanTeardown(timeline.state, callIdHash);
+  const evidenceMismatch =
+    executionResult?.recordedEvidence &&
+    (events === undefined ||
+      JSON.stringify(events) !==
+        JSON.stringify(executionResult.recordedEvidence));
+
+  const reasons = [
+    ...injection.violations.map((v) => v.code),
+    ...(timeline.insufficientEvidence || evidenceMismatch
+      ? [VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE]
+      : []),
+    ...(toolsResult?.reasons ?? []),
+    ...(confirmationResult?.reasons ?? []),
+    ...(proposalResult?.reasons ?? []),
+    ...(handoffResult?.reasons ?? []),
+  ];
+
+  if (requireCleanTeardown && !cleanTeardown) {
+    reasons.push(VERIFICATION_REASONS.INCOMPLETE_TEARDOWN);
+  }
+
+  return makeOutcome(reasons, {
+    caseId: caseId ?? null,
+    callIdHash: callIdHash ?? null,
+    cleanTeardown,
+    tools: toolsResult,
+    confirmation: confirmationResult,
+    proposal: proposalResult,
+    handoff: handoffResult,
+    evidenceScope: {
+      level: "D1_offline_contract",
+      countsAsHostedPass: false,
+      countsAsHumanService: false,
+    },
+  });
+}
+
+/**
+ * Runs `executeCase` with a strictly read-only event tap, then performs
+ * post-hoc `verifyScenarioRun`. Never injects `expected_tools`, text, tools,
+ * or synthetic results into `executeCase`.
+ */
+export async function executeAndVerifyCase(
+  executionOptions,
+  verificationOptions = {},
+) {
+  if (!executionOptions || typeof executionOptions !== "object") {
+    throw new TypeError("executeAndVerifyCase requires executionOptions");
+  }
+  const recordedEvents = [];
+  const deliveredEvents = [];
+  let activeWait = null;
+  let ended = false;
+  const rawClock = executionOptions.clock;
+  const guardedClock = rawClock && {
+    ...rawClock,
+    now: (...args) => rawClock.now(...args),
+    at(deadline, wake) {
+      const wait = { deadline };
+      activeWait = wait;
+      const disarm = rawClock.at(deadline, wake);
+      return () => {
+        if (activeWait === wait) activeWait = null;
+        disarm();
+      };
+    },
+  };
+  const rawSource = executionOptions.source;
+  const tappedSource = rawSource
+    ? {
+        currentPlayback: (id) => rawSource.currentPlayback(id),
+        subscribe(callbacks) {
+          return rawSource.subscribe({
+            ...callbacks,
+            event(observation) {
+              const copy = structuredClone(observation);
+              const input = structuredClone(observation);
+              recordedEvents.push(copy);
+              // Mirror only the executor's public guard boundary. Its reducer
+              // and final state remain authoritative for acceptance/rejection.
+              if (
+                !ended &&
+                activeWait &&
+                rawClock.now() < activeWait.deadline &&
+                observation.callIdHash === executionOptions.callIdHash
+              ) {
+                deliveredEvents.push({
+                  copy,
+                  input,
+                  rawIndex: recordedEvents.length - 1,
+                });
+              }
+              callbacks.event(input);
+              // A foreign BYE or rejected withdrawal does not terminate this
+              // call. The guard may finish synchronously; its disarm then
+              // closes the witness window. Reducer rejections are removed
+              // from this window after executeCase resolves.
+              if (!activeWait) ended = true;
+            },
+            end(...args) {
+              callbacks.end(...args);
+              ended = true;
+            },
+            error(...args) {
+              callbacks.error(...args);
+              ended = true;
+            },
+          });
+        },
+      }
+    : rawSource;
+
+  const execution = await executeCase({
+    ...executionOptions,
+    source: tappedSource,
+    clock: guardedClock,
+  });
+  // Serializable provenance survives structuredClone/JSON, including forbidden
+  // raw tap entries. It is diagnostic, not a claim of reducer acceptance.
+  execution.recordedEvidence = structuredClone(recordedEvents);
+  executorObservations.set(execution, { events: deliveredEvents });
+
+  const verification = verifyScenarioRun({
+    ...verificationOptions,
+    caseId: executionOptions.caseId,
+    callIdHash: executionOptions.callIdHash,
+    events: recordedEvents,
+    executionResult: execution,
+  });
+
+  return {
+    execution,
+    recordedEvents,
+    verification,
+  };
+}
