@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type {
+  ForwardedOrderAcceptRelayClaim,
+  ForwardedOrderRecord,
+} from "@drts/contracts";
+
+import type { PersistForwarderChanges } from "../../src/modules/forwarder/forwarder.repository";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
@@ -100,8 +106,12 @@ function createForwarderRepositoryMock() {
       forwardedOrders: [],
       adapterHealth: [],
     })),
-    persistChanges: vi.fn(async () => undefined),
-    findOrderByIdentity: vi.fn(async () => null),
+    persistChanges: vi.fn(
+      async (_changes: PersistForwarderChanges): Promise<void> => {},
+    ),
+    findOrderByIdentity: vi.fn(
+      async (): Promise<ForwardedOrderRecord | null> => null,
+    ),
     reportPersistenceFailure: vi.fn(),
   };
 }
@@ -1916,6 +1926,159 @@ describe("ForwarderService", () => {
       },
     );
     expect(stdBroadcast.candidateDriverIds).toEqual([driverId]);
+  });
+
+  describe("acceptForwardedOrder second repository read", () => {
+    function gate() {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    }
+
+    const driverId = "driver-001";
+    async function setup() {
+      let row: ForwardedOrderRecord | null = null;
+      const pendingVisible = gate();
+      const writeAck = gate();
+      const repository = {
+        ...createForwarderRepositoryMock(),
+        isEnabled: () => true,
+        withTransaction: async () => ({ executed: false }),
+        findOrderByMirrorId: async () => structuredClone(row),
+        claimAcceptRelay: async (claim: ForwardedOrderAcceptRelayClaim) => {
+          row!.acceptRelayClaim = {
+            ...claim,
+            state: "claimed",
+            claimedAt: row!.updatedAt,
+          };
+          return "acquired";
+        },
+        markAcceptRelayDispatched: async () => {
+          row!.acceptRelayClaim!.state = "dispatched";
+          return structuredClone(row);
+        },
+      };
+      repository.findOrderByIdentity.mockImplementation(async () =>
+        structuredClone(row),
+      );
+      repository.persistChanges.mockImplementation(
+        async ({ forwardedOrders }) => {
+          if (!forwardedOrders?.[0]) return;
+          row = structuredClone(forwardedOrders[0]);
+          if (row.status === "accept_pending") {
+            pendingVisible.release();
+            await writeAck.promise;
+          }
+        },
+      );
+      const { service, adapter } = createService({
+        eligibleDriverIds: [driverId],
+        forwarderRepository: repository,
+      });
+      const { mirrorOrderId: id } = await service.ingestExternalOrder({
+        platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+        externalOrderId: "second-read",
+        payload: { serviceBucket: "standard_taxi" },
+      });
+      await service.broadcastOrder(id, { candidateDriverIds: [driverId] });
+      return {
+        service,
+        adapter,
+        repository,
+        id,
+        pendingVisible,
+        writeAck,
+        read: () => structuredClone(row!),
+      };
+    }
+
+    it.each(["in flight", "committed"])(
+      "rejoins the same round with the first relay %s",
+      async (timing) => {
+        const {
+          service,
+          adapter,
+          repository,
+          id,
+          pendingVisible,
+          writeAck,
+          read,
+        } = await setup();
+        const entered = gate();
+        const dispatch = gate();
+        vi.mocked(adapter.accept).mockImplementationOnce(
+          async ({ externalOrderId }) => {
+            entered.release();
+            await dispatch.promise;
+            return {
+              acknowledged: true,
+              platformCode: GRAB_TAIWAN_PLATFORM_CODE,
+              externalOrderId,
+              detail: "ok",
+            };
+          },
+        );
+        const first = service.acceptForwardedOrder(id, driverId, "first", 1);
+        await entered.promise;
+        const snapshots: string[] = [];
+        repository.findOrderByIdentity
+          .mockImplementationOnce(async () => {
+            const broadcast = read();
+            snapshots.push(broadcast.status);
+            return broadcast;
+          })
+          .mockImplementationOnce(async () => {
+            dispatch.release();
+            if (timing === "committed") {
+              writeAck.release();
+              await first;
+            } else {
+              await pendingVisible.promise;
+            }
+            const pending = read();
+            snapshots.push(pending.status);
+            return pending;
+          });
+        const second = service.acceptForwardedOrder(id, driverId, "second", 1);
+        const results = Promise.allSettled([first, second]);
+        let settledBeforeAck = false;
+        if (timing === "in flight") {
+          await pendingVisible.promise;
+          // Drain the read's continuations while the writer still awaits its ACK.
+          const settled = vi.fn();
+          void second.then(settled, settled);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          settledBeforeAck = settled.mock.calls.length > 0;
+          writeAck.release();
+        }
+        await results;
+        expect(snapshots).toEqual(["broadcasted", "accept_pending"]);
+        await expect(first).resolves.toMatchObject({
+          outcome: "accept_pending",
+        });
+        await expect(second).resolves.toMatchObject({
+          outcome: "accept_pending",
+        });
+        expect(settledBeforeAck).toBe(false);
+        expect(adapter.accept).toHaveBeenCalledTimes(1);
+        const audit = service.getDriverActionAudit(id, driverId, "accept", 1);
+        expect(audit).toMatchObject({
+          requestId: "first",
+          auditId: expect.any(String),
+        });
+        expect(read().driverActionAudits).toEqual([
+          expect.objectContaining({ ...audit, action: "accept" }),
+        ]);
+        expect(service.getCanonicalAcceptRequestId(id, driverId, 1)).toBe(
+          "first",
+        );
+        await expect(
+          service.relayDriverAccept(id, { driverId }, "direct", 1),
+        ).rejects.toMatchObject({ code: "FORWARDED_ORDER_NOT_BROADCASTED" });
+      },
+    );
   });
 
   it("coalesces concurrent same-driver acceptForwardedOrder calls while preserving re-dispatch and failure recovery (R5-G)", async () => {
