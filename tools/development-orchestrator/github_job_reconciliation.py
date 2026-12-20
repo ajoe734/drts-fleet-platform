@@ -56,6 +56,16 @@ DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
 FULL_CI_CHECK_NAME = "ci-integ"
 FULL_CI_WORKFLOW_NAME = "CI (integration trunk)"
 FULL_CI_WORKFLOW_PATH = ".github/workflows/ci-integ.yml"
+REQUIRED_CI_WORKFLOW_NAME = "CI"
+REQUIRED_CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+_CANONICAL_WORKFLOW_NAME_TO_PATH = {
+    FULL_CI_WORKFLOW_NAME: FULL_CI_WORKFLOW_PATH,
+    REQUIRED_CI_WORKFLOW_NAME: REQUIRED_CI_WORKFLOW_PATH,
+}
+_CANONICAL_WORKFLOW_PATH_TO_NAME = {
+    FULL_CI_WORKFLOW_PATH: FULL_CI_WORKFLOW_NAME,
+    REQUIRED_CI_WORKFLOW_PATH: REQUIRED_CI_WORKFLOW_NAME,
+}
 REQUIRED_CI_CHECK_NAMES = frozenset(
     {
         "Commit trailers",
@@ -72,6 +82,30 @@ def _mandatory_check_invalid_conclusion_reason(name: Any) -> str | None:
     if name in REQUIRED_CI_CHECK_NAMES:
         return "invalid_required_check_conclusion"
     return None
+
+
+def _mandatory_check_expected_workflow(name: Any) -> tuple[str, str] | None:
+    if name == FULL_CI_CHECK_NAME:
+        return FULL_CI_WORKFLOW_NAME, FULL_CI_WORKFLOW_PATH
+    if name in REQUIRED_CI_CHECK_NAMES:
+        return REQUIRED_CI_WORKFLOW_NAME, REQUIRED_CI_WORKFLOW_PATH
+    return None
+
+
+def _workflow_identity_conflicts(
+    workflow_name: str | None,
+    workflow_path: str | None,
+) -> bool:
+    """True when provided workflow name and path contradict a canonical workflow."""
+    if workflow_name is None or workflow_path is None:
+        return False
+    expected_path = _CANONICAL_WORKFLOW_NAME_TO_PATH.get(workflow_name)
+    if expected_path is not None and workflow_path != expected_path:
+        return True
+    expected_name = _CANONICAL_WORKFLOW_PATH_TO_NAME.get(workflow_path)
+    if expected_name is not None and workflow_name != expected_name:
+        return True
+    return False
 DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES = frozenset(
     {
         "candidate",
@@ -237,6 +271,10 @@ _DRAFT_CHECKPOINT_CANONICAL = _normalize_check_name_for_draft_match(
     DRAFT_CHECKPOINT_CHECK_NAME
 )
 _FULL_CI_CANONICAL = _normalize_check_name_for_draft_match(FULL_CI_CHECK_NAME)
+_REQUIRED_CI_CANONICAL_TO_EXACT = {
+    _normalize_check_name_for_draft_match(name): name
+    for name in REQUIRED_CI_CHECK_NAMES
+}
 
 
 def _is_draft_checkpoint_name_variant(name: Any) -> bool:
@@ -245,13 +283,16 @@ def _is_draft_checkpoint_name_variant(name: Any) -> bool:
 
 
 def _is_ambiguous_draft_or_full_ci_name(name: Any) -> bool:
-    """True when name is a non-exact whitespace/case variant of draft or full ci-integ."""
+    """True when name is a non-exact whitespace/case variant of draft, full ci-integ, or required CI check."""
     if not isinstance(name, str):
         return False
     norm = _normalize_check_name_for_draft_match(name)
     if norm == _DRAFT_CHECKPOINT_CANONICAL and name != DRAFT_CHECKPOINT_CHECK_NAME:
         return True
     if norm == _FULL_CI_CANONICAL and name != FULL_CI_CHECK_NAME:
+        return True
+    expected_required = _REQUIRED_CI_CANONICAL_TO_EXACT.get(norm)
+    if expected_required is not None and name != expected_required:
         return True
     return False
 
@@ -1030,6 +1071,125 @@ def _has_unadopted_associated_pr_run_conflict(
     return None
 
 
+def _later_rerun_other_checks_clean(
+    other_checks: list[dict[str, Any]],
+    *,
+    other_attempt: Any,
+    other_started: datetime | None,
+) -> bool:
+    """True when a later rerun's checks are completed clean and mandatory effective rows succeeded."""
+    for c in other_checks:
+        if (
+            _norm_upper(c.get("status")) != "COMPLETED"
+            or _norm_upper(c.get("conclusion")) not in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+        ):
+            return False
+
+    non_success_mandatory = [
+        c
+        for c in other_checks
+        if _mandatory_check_invalid_conclusion_reason(c.get("name")) is not None
+        and _norm_upper(c.get("conclusion")) != "SUCCESS"
+    ]
+    if not non_success_mandatory:
+        return True
+
+    if not (_is_positive_int(other_attempt) and other_attempt >= 2 and other_started is not None):
+        return False
+
+    by_job_id: dict[
+        int,
+        tuple[
+            set[str],
+            set[str | None],
+            set[str],
+            set[datetime],
+            set[datetime],
+        ],
+    ] = {}
+    for c in other_checks:
+        if _mandatory_check_invalid_conclusion_reason(c.get("name")) is None:
+            continue
+        url_parts = _extract_job_url_parts(c.get("detailsUrl"))
+        if url_parts is None:
+            return False
+        jid = url_parts[2]
+        c_started = _parse_iso_utc(c.get("startedAt"))
+        c_completed = _parse_iso_utc(c.get("completedAt"))
+        bucket = by_job_id.setdefault(jid, (set(), set(), set(), set(), set()))
+        bucket[0].add(c["name"])
+        bucket[1].add(_non_empty_str(c.get("workflowName")))
+        bucket[2].add(_norm_upper(c.get("conclusion")))
+        if c_started is not None:
+            bucket[3].add(c_started)
+        if c_completed is not None:
+            bucket[4].add(c_completed)
+
+    job_agg: dict[
+        int,
+        tuple[str, str | None, str, datetime | None, datetime | None],
+    ] = {}
+    by_name: dict[
+        str,
+        list[tuple[int, str | None, str, datetime | None, datetime | None]],
+    ] = {}
+    for jid, (names, wf_names, conclusions, started_set, completed_set) in by_job_id.items():
+        if (
+            len(names) != 1
+            or len(wf_names) > 1
+            or len(conclusions) != 1
+            or len(started_set) > 1
+            or len(completed_set) > 1
+        ):
+            return False
+        rep_name = next(iter(names))
+        rep_wf = next(iter(wf_names), None)
+        rep_conclusion = next(iter(conclusions))
+        agg_started = next(iter(started_set), None)
+        agg_completed = next(iter(completed_set), None)
+        job_agg[jid] = (rep_name, rep_wf, rep_conclusion, agg_started, agg_completed)
+        by_name.setdefault(rep_name, []).append(
+            (jid, rep_wf, rep_conclusion, agg_started, agg_completed)
+        )
+
+    valid_prev_jids: set[int] = set()
+    for _rep_name, summaries in by_name.items():
+        if all(s[2] == "SUCCESS" for s in summaries):
+            continue
+        if len(summaries) < 2 or len(summaries) > other_attempt:
+            return False
+        if len({s[1] for s in summaries}) > 1:
+            return False
+        if any(s[3] is None for s in summaries):
+            return False
+        if len({s[3] for s in summaries}) != len(summaries):
+            return False
+        ordered = sorted(summaries, key=lambda s: s[3])  # type: ignore[arg-type, return-value]
+        for i in range(len(ordered) - 1):
+            prev_jid, _, _, prev_started, prev_completed = ordered[i]
+            next_started = ordered[i + 1][3]
+            if (
+                prev_started is None
+                or prev_completed is None
+                or next_started is None
+                or prev_completed > next_started
+                or prev_started >= other_started
+                or prev_completed > other_started
+            ):
+                return False
+            valid_prev_jids.add(prev_jid)
+        last_jid, _, last_conclusion, last_started, _ = ordered[-1]
+        if last_conclusion != "SUCCESS" or last_started is None or last_started < other_started:
+            return False
+        if last_jid in valid_prev_jids:
+            return False
+
+    for jid, (_rep_name, _rep_wf, rep_conclusion, _agg_started, _agg_completed) in job_agg.items():
+        if rep_conclusion != "SUCCESS" and jid not in valid_prev_jids:
+            return False
+    return True
+
+
 def _has_later_rerun_conflict(
     runs_by_id: dict[int, dict[str, Any]],
     checks: list[dict[str, Any]],
@@ -1130,10 +1290,10 @@ def _has_later_rerun_conflict(
             _norm_upper(other_run.get("status")) == "COMPLETED"
             and _norm_upper(other_run.get("conclusion")) == "SUCCESS"
         )
-        other_checks_clean = all(
-            _norm_upper(c.get("status")) == "COMPLETED"
-            and _norm_upper(c.get("conclusion")) in SUCCESSFUL_WORKFLOW_CONCLUSIONS
-            for c in other_checks
+        other_checks_clean = _later_rerun_other_checks_clean(
+            other_checks,
+            other_attempt=other_attempt,
+            other_started=other_started,
         )
         if not other_run_clean_success or not other_checks_clean:
             return "run_superseded_by_later_rerun"
@@ -1291,12 +1451,12 @@ def _validate_observed_action_links_and_known_runs(
                 if _is_draft_checkpoint_name_variant(raw_chk_name)
                 else "identity_mismatch_name"
             ), {}
-        is_full_ci_check = raw_chk_name == FULL_CI_CHECK_NAME
-        if is_full_ci_check and _is_non_actions_check_type(check):
+        expected_wf = _mandatory_check_expected_workflow(raw_chk_name)
+        if expected_wf is not None and _is_non_actions_check_type(check):
             return "non_actions_check_type", {}
         raw_url = check.get("detailsUrl")
         if not isinstance(raw_url, str) or not raw_url.strip():
-            if is_full_ci_check:
+            if expected_wf is not None:
                 return "invalid_job_details_url", {}
             if (
                 check.get("state") is not None
@@ -1309,7 +1469,7 @@ def _validate_observed_action_links_and_known_runs(
         url_text = raw_url.strip()
         parsed = _parse_github_actions_check_url(url_text)
         if parsed is None:
-            if is_full_ci_check:
+            if expected_wf is not None:
                 return "invalid_job_details_url", {}
             if (
                 check.get("state") is not None
@@ -1334,21 +1494,22 @@ def _validate_observed_action_links_and_known_runs(
                     linked_attempt = linked_run.get("run_attempt")
                     if _is_positive_int(linked_attempt) and parsed["attempt"] != linked_attempt:
                         return "identity_mismatch_attempt", {}
-            if is_full_ci_check:
+            if expected_wf is not None:
+                exp_wf_name, exp_wf_path = expected_wf
                 chk_wf_raw = check.get("workflowName")
                 if (
                     not isinstance(chk_wf_raw, str)
-                    or _non_empty_str(chk_wf_raw) != FULL_CI_WORKFLOW_NAME
+                    or _non_empty_str(chk_wf_raw) != exp_wf_name
                 ):
                     return "identity_mismatch_workflow", {}
                 linked_run = runs_by_id.get(parsed["bus_run_id"])
                 if linked_run is not None:
-                    if _non_empty_str(linked_run.get("name")) != FULL_CI_WORKFLOW_NAME:
+                    if _non_empty_str(linked_run.get("name")) != exp_wf_name:
                         return "identity_mismatch_workflow", {}
                     linked_raw_path = linked_run.get("path")
                     if (
                         linked_raw_path is not None
-                        and _non_empty_str(linked_raw_path) != FULL_CI_WORKFLOW_PATH
+                        and _non_empty_str(linked_raw_path) != exp_wf_path
                     ):
                         return "identity_mismatch_workflow", {}
             if parsed["run_id"] is not None and parsed["job_id"] is not None:
@@ -1385,11 +1546,12 @@ def _validate_observed_action_links_and_known_runs(
         if prev_run_id is not None and prev_run_id != c_run_id:
             return "attempt_job_identity_mismatch", {}
         seen_job_run_ids[c_job_id] = c_run_id
-        if is_full_ci_check:
+        if expected_wf is not None:
+            exp_wf_name, exp_wf_path = expected_wf
             chk_wf_raw = check.get("workflowName")
             if (
                 not isinstance(chk_wf_raw, str)
-                or _non_empty_str(chk_wf_raw) != FULL_CI_WORKFLOW_NAME
+                or _non_empty_str(chk_wf_raw) != exp_wf_name
             ):
                 return "identity_mismatch_workflow", {}
             c_run = runs_by_id.get(c_run_id)
@@ -1399,12 +1561,12 @@ def _validate_observed_action_links_and_known_runs(
                 return "identity_mismatch_sha", {}
             if c_run.get("head_branch") != head_branch:
                 return "identity_mismatch_branch", {}
-            if _non_empty_str(c_run.get("name")) != FULL_CI_WORKFLOW_NAME:
+            if _non_empty_str(c_run.get("name")) != exp_wf_name:
                 return "identity_mismatch_workflow", {}
             c_raw_path = c_run.get("path")
             if (
                 c_raw_path is not None
-                and _non_empty_str(c_raw_path) != FULL_CI_WORKFLOW_PATH
+                and _non_empty_str(c_raw_path) != exp_wf_path
             ):
                 return "identity_mismatch_workflow", {}
         if (
@@ -1498,17 +1660,7 @@ def _validate_observed_action_links_and_known_runs(
         r_wf_id = run.get("workflow_id")
         r_name = _non_empty_str(run.get("name"))
         r_path = run_meta.get("path")
-        if (
-            r_path == FULL_CI_WORKFLOW_PATH
-            and r_name is not None
-            and r_name != FULL_CI_WORKFLOW_NAME
-        ):
-            return "identity_mismatch_workflow", {}
-        if (
-            r_name == FULL_CI_WORKFLOW_NAME
-            and r_path is not None
-            and r_path != FULL_CI_WORKFLOW_PATH
-        ):
+        if _workflow_identity_conflicts(r_name, r_path):
             return "identity_mismatch_workflow", {}
         if _is_positive_int(r_wf_id):
             if r_name is not None:
@@ -2087,6 +2239,9 @@ def _validate_target_run_sibling_checks(
 
     norm_run_conclusion = _norm_upper(run_conclusion)
     for jid, (rep_name, _, _, rep_conclusion, _, _) in job_agg.items():
+        rep_expected_wf = _mandatory_check_expected_workflow(rep_name)
+        if rep_expected_wf is not None and workflow_name != rep_expected_wf[0]:
+            return "identity_mismatch_workflow", set(), set()
         if jid in valid_prev_attempt_job_ids:
             continue
         mandatory_reason = _mandatory_check_invalid_conclusion_reason(rep_name)
@@ -2871,6 +3026,9 @@ def _validate_attempt_other_jobs(
         other_conclusion = _norm_upper(other.get("conclusion"))
         if other_status != "COMPLETED" or other_conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
             return "source_conflict_attempt_sibling_job"
+        other_expected_wf = _mandatory_check_expected_workflow(other_name)
+        if other_expected_wf is not None and workflow_name != other_expected_wf[0]:
+            return "identity_mismatch_workflow"
         other_mandatory_reason = _mandatory_check_invalid_conclusion_reason(other_name)
         if other_mandatory_reason is not None:
             if other_conclusion != "SUCCESS":
@@ -3234,6 +3392,10 @@ def reconcile_contradictory_action_checks(
         if mandatory_reason is not None and check_conclusion in _NON_SUCCESS_PASSING_CONCLUSIONS:
             _reject(mandatory_reason)
             continue
+        expected_wf = _mandatory_check_expected_workflow(check_name)
+        if expected_wf is not None and workflow_name != expected_wf[0]:
+            _reject("identity_mismatch_workflow")
+            continue
 
         if url_parts is None:
             details_url = check.get("detailsUrl")
@@ -3398,8 +3560,7 @@ def reconcile_contradictory_action_checks(
             continue
         obs_path = obs_meta.get("path")
         if (
-            (obs_path == FULL_CI_WORKFLOW_PATH and workflow_name != FULL_CI_WORKFLOW_NAME)
-            or (workflow_name == FULL_CI_WORKFLOW_NAME and obs_path is not None and obs_path != FULL_CI_WORKFLOW_PATH)
+            _workflow_identity_conflicts(workflow_name, obs_path)
             or (obs_path is not None and obs_workflow_id in known_workflow_paths and known_workflow_paths[obs_workflow_id] != obs_path)
             or (obs_path is not None and obs_path in known_path_workflows and known_path_workflows[obs_path] != obs_workflow_id)
         ):
@@ -3652,8 +3813,7 @@ def reconcile_contradictory_action_checks(
             continue
         live_path = live_meta.get("path")
         if (
-            (live_path == FULL_CI_WORKFLOW_PATH and workflow_name != FULL_CI_WORKFLOW_NAME)
-            or (workflow_name == FULL_CI_WORKFLOW_NAME and live_path is not None and live_path != FULL_CI_WORKFLOW_PATH)
+            _workflow_identity_conflicts(workflow_name, live_path)
             or (live_path is not None and obs_workflow_id in known_workflow_paths and known_workflow_paths[obs_workflow_id] != live_path)
             or (live_path is not None and live_path in known_path_workflows and known_path_workflows[live_path] != obs_workflow_id)
         ):
