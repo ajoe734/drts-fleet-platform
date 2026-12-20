@@ -99,6 +99,20 @@ execution.observed.media = buildTrackEvidence({
 - `media` 須提供 `callIdHash`、`inputs`、`callerCaptureStartedMs`、`assistantCaptureStartedMs`、`firstAssistantAudioMs`、`turnLatenciesMs` 和 `assistantOutput`。兩軌起點是同一 case 時鐘的樣本零點，首音延遲相對 SIP answer。provider 回傳區間採左閉右開，`pcmSha256` 只涵蓋該區間解碼後的 PCM。適用時另傳 `confirmationReadbacks` 和 `bargeInCutoffMs`。缺少觀測就保留失敗或阻塞原因，不補預設時間、回音判定或 provider ID。
 - `media.caller` 和 `media.assistant` 各提供 `{ source, wav, trace }`。兩個參照都用 `artifactRef`，由收集端私下保存對應 bytes。輸出用 `observedShape` 核對欄位，只交付 manifest，不含金鑰、原始 SSRC、封包或音訊。
 
+### 合併擷取與通話時間
+
+雙向封包共用一個擷取起點，`arrivalMs` 是自該起點經過的非負有限毫秒數，可含小數。SIP 事件採 case 時鐘的整數毫秒，依 [observedShape](../evidence/format.mjs) 和 [validateTransport](../evidence/validate.mjs) 要求 `inviteMs <= answeredMs < endedMs`。順序不符時，`buildTrackEvidence` 拋出 `invalid_sip_lifecycle`。
+
+[analyzeBidirectionalCall](./track-analysis.mjs) 確認合併陣列非空且到達時間未倒退後，[checkCaptureWindow](./track-evidence.mjs) 在兩次 `projectTrack` 前檢查一次：
+
+```js
+packets.at(-1).arrivalMs - packets[0].arrivalMs <= sip.endedMs - sip.inviteMs;
+```
+
+首尾包含兩方向的重複包，跨度不取整。等長可接受，超界拋出 `packets: arrival_span_exceeds_sip_window`，整通不產生媒體證據。兩時鐘的起點差未知，因此只比較跨度，允許擷取時間共同平移。這是能放入同一通話的必要條件，無法證明實際對時。每軌樣本區間、首音與 provider 片段仍須通過既有 case 時鐘檢查。
+
+### 分軌投影
+
 | 分析方向 | 實測來源      | 獨立計數    | 輸出            |
 | -------- | ------------- | ----------- | --------------- |
 | caller   | ua_to_pbx_rtp | rtp.uaToPbx | media.caller    |
@@ -405,3 +419,30 @@ PR [#4185](https://github.com/ajoe734/drts-fleet-platform/pull/4185) 的 `e909c3
 - 本輪抓取的 `origin/dev` 為 `a16316f1ea3149898feb359a96a7edc73d48cd65`，包含上述前置提交 `d8f40f28d260`。三個任務檔案相對初始基準無變更。Node.js `v22.23.2` 載入此版分析器，兩種順序仍只剩 SSRC 2，角色測試 4 通過、4 失敗（退出 1）。修正版均在讀取任何封包欄位前拒絕。重跑上述限時命令，8/8 與 319/319 通過（退出 0，無略過或取消）。
 
 含本節的最終 SHA、整段提交檢查與替代 PR 見本卡 handoff。待 Codex2 獨審新候選、同版完整 CI 通過並合併 dev 後，將合併 SHA 與本節交回原卡。未啟動 UA、PBX 或服務。原卡的 hosted 雙向擷取與 C05 驗收仍須在授權環境執行。
+
+## VOICE-E2E-RTP-001-DEV-15 合併擷取時間回歸
+
+基準 `origin/dev` 為 `cdee4b77680e34f31e515b769f2db696a02b5526`。先用 [track-evidence.test.mjs](./track-evidence.test.mjs) 的 `fixture().input` 呼叫 `buildTrackEvidence`，再只把 callee 全部 `arrivalMs` 加 1000。舊版兩次都回傳相同媒體，`manifestSha256` 均為 `6088e27c89a0303acd602fed49db6ea8b37fc5775cc066cc3d4f57f3b7771bf2`。兩軌 WAV 只有 80 與 60 ms，通過逐軌檢查仍可能跨越通話邊界。
+
+[回歸測試](./capture-window-validation.test.mjs) 固定原七包、計數、WAV 與 trace 參照，直接呼叫正式入口。實作及測試版本為 `7309ef0443a859c2aa306416b65fe8f42292152c`。
+
+| 觸發情境                  | 基準與修正結果                                                                                                                                                        |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 900 ms 通話，40 至 162 ms | 122 ms 兩版皆保留完整雜湊。回繞、重排、重複與遺失向量不變，雙向抖動仍為 1656 與 125 µs。                                                                              |
+| 40 至 1162 ms             | 舊版接受 1122 ms。新版在驗證第一軌 WAV 前即拒絕，另以錯置 WAV 參照確認檢查順序。                                                                                      |
+| 邊界與擷取起點            | 899.875 和 900 ms 通過，900.125 ms 從接受改為拒絕。全體加 10000.25 ms 不改變判定。任一方向的末尾重複包把跨度延長到 900.25 ms 也拒絕。                                 |
+| SIP 時間                  | INVITE 在 5 ms，首包在擷取 0 ms，895 ms 跨度可落入 895 ms 通話。縮短通話 1 ms 後從接受改為拒絕。INVITE 可與接聽同時，晚於接聽則從接受改為拒絕。接聽與結束同時也拒絕。 |
+
+Node.js v22.23.2 在基準只加入相同測試時，第一條測試命令 1 通過、7 失敗、0 略過，退出 1。修正後各命令退出 0。新增測試 8/8，RTP Node 全套 278/278（含新增 8 項），Vitest 4.1.4 共 6/6，另驗既有 FAULT 呼叫端 35/35，均 0 失敗、0 略過。
+
+```sh
+d=tests/e2e/voice-audio/rtp
+timeout 30s node --test --test-reporter=spec "$d"/capture-window-validation.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 45s node --test --test-reporter=spec "$d"/../faults/fault-media-evidence.test.mjs
+timeout 30s node_modules/.bin/eslint "$d"/track-evidence.mjs "$d"/capture-window-validation.test.mjs --max-warnings=0
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+```
+
+本輪只用離線合成資料。最終候選 SHA 見本卡交接紀錄。待 Codex2 同版獨審、完整 CI 與 dev 合併後，將合併 SHA 和本節交回 `VOICE-E2E-RTP-001`。原卡仍須在授權環境以正式 UA 同通擷取與 SIP 事件，於產生 manifest 前呼叫 `buildTrackEvidence`，取得實測對時及外部驗收證據。
