@@ -213,11 +213,7 @@ function artifactHash(store: CoverageInput["store"], ref: string) {
 
 // Consume each owner's public result. These are additional vetoes only.
 // In particular an empty violations/issues list is never a level receipt.
-function ownerChecks(
-  input: CoverageInput,
-  frozen: Freeze | null,
-  records: EvidenceRecord[],
-) {
+function ownerChecks(input: CoverageInput, frozen: Freeze | null) {
   const { ledger, store, cutover } = input;
   const pins = frozen && {
     sha: frozen.merge_sha,
@@ -242,15 +238,19 @@ function ownerChecks(
   }
   const phoneCases = selectTelephonyCases(catalog as Cases86File);
   const phoneIds = new Set(phoneCases.map((c) => c.case_id));
-  const phone = reconcileEvidenceBatch(
-    phoneCases,
-    records.filter((r) => phoneIds.has(r.case_id)),
-    {
-      frozenCandidateSha: pins?.sha ?? null,
-      frozenCandidateManifestRef: pins?.manifestRef ?? null,
-      ...(input.calls && { callVerificationByCase: input.calls }),
-    },
-  );
+  // The batch validator checks the schema itself. Keep malformed siblings
+  // for duplicate, scope and reference checks. Its cross-record loop needs
+  // an iterable artifacts field. The original row still goes to recordErrors.
+  const phoneRecords = ledger.records.flatMap((raw) => {
+    const row = raw as EvidenceRecord | null;
+    if (!row || !phoneIds.has(row.case_id)) return [];
+    return [Array.isArray(row.artifacts) ? row : { ...row, artifacts: [] }];
+  });
+  const phone = reconcileEvidenceBatch(phoneCases, phoneRecords, {
+    frozenCandidateSha: pins?.sha ?? null,
+    frozenCandidateManifestRef: pins?.manifestRef ?? null,
+    ...(input.calls && { callVerificationByCase: input.calls }),
+  });
   for (const id of phoneIds) {
     gaps.set(
       id,
@@ -522,7 +522,35 @@ function receiptSourceGaps(
   return gaps;
 }
 
-function receiptGaps(r: LevelReceipt, record: EvidenceRecord | undefined) {
+// Language QA binds the PSTN measurement to media, while recordings are
+// inputs or rated outputs. The call verifier pins the actual bridge bytes.
+// Without a pin, a choice among multiple recordings is unresolved.
+function phonePrimary(
+  record: EvidenceRecord,
+  member: EvidenceArtifact,
+  calls: CoverageInput["calls"],
+) {
+  if (record.full_acceptance_owner === "VCS-LANGGEOQA-001")
+    return member.kind === "media_handoff_proof";
+  const call =
+    record.full_acceptance_owner === "VCS-TELEPHONY-001"
+      ? calls?.[record.case_id]
+      : undefined;
+  if (call)
+    return (
+      member.kind === "controlled_audio_recording" &&
+      call.tier === "D3_live_telephony_pstn" &&
+      call.recordingDigestMatches &&
+      member.sha256 === call.expectedRecordingSha256
+    );
+  return record.artifacts.filter((a) => a.kind === member.kind).length === 1;
+}
+
+function receiptGaps(
+  r: LevelReceipt,
+  record: EvidenceRecord | undefined,
+  calls: CoverageInput["calls"],
+) {
   const gaps: string[] = [];
   if (
     r.execution !== "measured" ||
@@ -537,10 +565,13 @@ function receiptGaps(r: LevelReceipt, record: EvidenceRecord | undefined) {
   );
   if (
     !a ||
+    !record ||
     !member ||
     member.sha256 !== a.sha256 ||
     member.kind !== a.kind ||
     !kinds[r.level].includes(a.kind) ||
+    (r.level === "D3_live_telephony_pstn" &&
+      !phonePrimary(record, member, calls)) ||
     (r.level.startsWith("D3") &&
       member.storage_tier !== "controlled_external_evidence_store")
   )
@@ -589,12 +620,18 @@ export function reconcileReleaseCoverage(
     issues.push("unexpected_record");
     return "";
   });
-  const valid = ledger.records.filter(
-    (raw): raw is EvidenceRecord => !recordErrors(raw).length,
-  );
   // A shared workflow attachment is legitimate only with one digest.
-  // A conflicting claim invalidates both records regardless of input order.
-  const artifacts = valid.flatMap((r) => r.artifacts);
+  // A malformed row can still contradict an otherwise valid claim.
+  const artifacts = ledger.records.flatMap((raw) => {
+    const claims = (raw as Partial<EvidenceRecord> | null)?.artifacts;
+    return Array.isArray(claims)
+      ? claims.filter(
+          (a) =>
+            typeof a?.immutable_ref === "string" &&
+            typeof a.sha256 === "string",
+        )
+      : [];
+  });
   const attachments = indexBy(artifacts, (a) => a.immutable_ref);
   // Only a primary must be unique. Index the ledger independently so
   // omitting a receipt cannot free its bytes for a different obligation.
@@ -602,7 +639,7 @@ export function reconcileReleaseCoverage(
   const conflicts = new Set<string>();
   for (const [ref, group] of attachments)
     if (ref && new Set(group.map((a) => a.sha256)).size > 1) conflicts.add(ref);
-  const checks = ownerChecks(input, frozen, valid);
+  const checks = ownerChecks(input, frozen);
   const audio = reconcileMilestoneEvidence(
     loadCaseMap(),
     input.audioAttempts ?? [],
@@ -687,7 +724,7 @@ export function reconcileReleaseCoverage(
       else if (source.status !== "passed")
         missing.push("receipt." + (statusOf(source.status) ?? "invalid"));
       else {
-        missing.push(...receiptGaps(source, record));
+        missing.push(...receiptGaps(source, record, input.calls));
         if (
           refs.get(source.artifact?.immutable_ref)?.length !== 1 ||
           hashes.get(source.artifact?.sha256)?.length !== 1 ||
