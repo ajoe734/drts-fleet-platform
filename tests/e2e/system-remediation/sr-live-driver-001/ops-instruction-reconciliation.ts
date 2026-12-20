@@ -325,18 +325,6 @@ function checkRetainedResponse(
 ): string | null {
   const instruction = detail.instruction.value;
   const sameCapture = !source || matchesCapture(source, detail.screen);
-  if (sameCapture && instruction.kind === "proof_required") {
-    // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
-    // null sourcePlatform. A forwarded mirror cannot execute complete.
-    if (
-      aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
-      [...aliases(obj, "sourcePlatform"), ...aliases(obj, "platformCode")].some(
-        (source) => source !== null && source !== "drts",
-      )
-    ) {
-      return "OPS_RESOURCE_MISMATCH";
-    }
-  }
   let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
   const copies = aliases(obj, "actionReceipt");
   // ApiSuccessEnvelope also permits the receipt on meta itself.
@@ -371,9 +359,11 @@ function checkRetainedResponse(
         actions.length &&
         audits.length &&
         ids.every((id) => typeof id === "string" && id.trim() !== "") &&
-        !aliases(fields, "actionName").includes(receipt.actionName)
-      )
+        (!aliases(fields, "actionName").includes(receipt.actionName) ||
+          aliases(fields, "resourceId").some((id) => id !== receipt.resourceId))
+      ) {
         continue;
+      }
     }
     if (
       (meta && requests.length === 0) ||
@@ -388,6 +378,28 @@ function checkRetainedResponse(
       }
     }
     relatedWrite = true;
+  }
+  if (sameCapture && instruction.kind === "proof_required") {
+    // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
+    // null sourcePlatform. A forwarded mirror cannot execute complete.
+    // A separate platform write does not describe the order's origin.
+    const describesTask =
+      relatedWrite ||
+      copies.length === 0 ||
+      aliases(obj, "taskId").includes(instruction.taskId) ||
+      aliases(obj, "orderId").includes(instruction.orderId);
+    if (
+      aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
+      aliases(obj, "sourcePlatform").some(
+        (code) => code !== null && code !== "drts",
+      ) ||
+      (describesTask &&
+        aliases(obj, "platformCode").some(
+          (code) => code !== null && code !== "drts",
+        ))
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
   }
   if (!relatedWrite) {
     // A different request can independently confirm completion of this task.

@@ -5081,32 +5081,11 @@ function collectStructuredPayloadContainers(
   extraNestedKeys: readonly string[] = [],
   maxDepth = 6,
 ): Record<string, unknown>[] {
-  return collectStructuredPayloadLayers(root, extraNestedKeys, maxDepth).map(
-    (layer) => layer.obj,
-  );
-}
-
-// Keep the enclosing response's metadata with its data, including through
-// entity wrappers. A nested response owns its own request ID.
-function collectStructuredPayloadLayers(
-  root: Record<string, unknown>,
-  extraNestedKeys: readonly string[] = [],
-  maxDepth = 6,
-) {
-  type Layer = {
-    obj: Record<string, unknown>;
-    meta: Record<string, unknown> | null;
-    depth: number;
-  };
-  // A bare projection has no envelope (null). An envelope with data but
-  // missing metadata has no request ID and cannot borrow one from a parent.
-  const responseMeta = (obj: Layer["obj"], parent: Layer["meta"]) =>
-    isRecord(obj.meta) ? obj.meta : "data" in obj ? {} : parent;
-  const containers: Layer[] = [];
+  const containers: Record<string, unknown>[] = [];
   const visited = new Set<Record<string, unknown>>();
   const extraSet = new Set<string>(extraNestedKeys);
-  const queue: Layer[] = [
-    { obj: root, depth: 0, meta: responseMeta(root, null) },
+  const queue: Array<{ obj: Record<string, unknown>; depth: number }> = [
+    { obj: root, depth: 0 },
   ];
   while (queue.length > 0) {
     const current = queue.shift()!;
@@ -5114,7 +5093,7 @@ function collectStructuredPayloadLayers(
       continue;
     }
     visited.add(current.obj);
-    containers.push(current);
+    containers.push(current.obj);
     if (current.depth >= maxDepth) {
       continue;
     }
@@ -5127,50 +5106,76 @@ function collectStructuredPayloadLayers(
         extraSet.has(k) ||
         PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k))
       ) {
-        queue.push({
-          obj: v,
-          depth: current.depth + 1,
-          meta: responseMeta(v, current.meta),
-        });
+        queue.push({ obj: v, depth: current.depth + 1 });
       }
     }
   }
   return containers;
 }
 
+// Unlike scenario-specific payload validation, a receipt can appear anywhere
+// in a retained response, including a list or an earlier event's history.
+// Keep each nested envelope's metadata with its own data. A bare projection
+// has no envelope (null), while data without metadata cannot borrow a request.
 function collectOpsLayers(
   root: unknown,
-  detailKey: string,
   source: Record<string, unknown>,
 ): OpsResponseLayer[] {
-  if (!isRecord(root)) return [];
-  return collectStructuredPayloadLayers(root, [
-    detailKey,
-    snakeToCamelKey(detailKey),
-    "orderSummary",
-    "order_summary",
-  ])
-    .filter(
-      ({ obj, meta }) =>
-        "actionReceipt" in obj ||
-        "action_receipt" in obj ||
-        "orderDomain" in obj ||
-        "order_domain" in obj ||
-        "sourcePlatform" in obj ||
-        "source_platform" in obj ||
-        "platformCode" in obj ||
-        "platform_code" in obj ||
-        "bindingState" in obj ||
-        "binding_state" in obj ||
-        "canReceiveOrders" in obj ||
-        "can_receive_orders" in obj ||
-        (meta &&
-          ("requestId" in meta ||
-            "request_id" in meta ||
-            "actionReceipt" in meta ||
-            "action_receipt" in meta)),
+  const layers: OpsResponseLayer[] = [];
+  const visited = new Set<object>();
+  const pending: Array<{ value: unknown; parent: OpsResponseLayer["meta"] }> = [
+    { value: root, parent: null },
+  ];
+  while (pending.length) {
+    const { value, parent } = pending.pop()!;
+    if (!value || typeof value !== "object" || visited.has(value)) continue;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) pending.push({ value: item, parent });
+      continue;
+    }
+    const obj = value as Record<string, unknown>;
+    const meta = isRecord(obj.meta) ? obj.meta : "data" in obj ? {} : parent;
+    if (
+      "actionReceipt" in obj ||
+      "action_receipt" in obj ||
+      "orderDomain" in obj ||
+      "order_domain" in obj ||
+      "sourcePlatform" in obj ||
+      "source_platform" in obj ||
+      "platformCode" in obj ||
+      "platform_code" in obj ||
+      "bindingState" in obj ||
+      "binding_state" in obj ||
+      "canReceiveOrders" in obj ||
+      "can_receive_orders" in obj ||
+      (meta &&
+        ("requestId" in meta ||
+          "request_id" in meta ||
+          "actionReceipt" in meta ||
+          "action_receipt" in meta))
     )
-    .map(({ obj, meta }) => ({ obj, meta, source }));
+      layers.push({ obj, meta, source });
+    for (const [key, child] of Object.entries(obj)) {
+      // The canonical readback is validated directly and belongs to the
+      // capture, independently of any query envelope beside it.
+      if (
+        key === "ops_action" ||
+        key === "ops_detail" ||
+        key === "meta" ||
+        key === "actionReceipt" ||
+        key === "action_receipt"
+      )
+        continue;
+      if (child && typeof child === "object") {
+        pending.push({
+          value: child,
+          parent: key === "server_readback" ? null : meta,
+        });
+      }
+    }
+  }
+  return layers;
 }
 
 function extractPushTimestampValues(
@@ -19716,7 +19721,8 @@ export function evaluateLiveDriverEvidence(
   const seenPlatformScenarios = new Set<string>();
   const opsPlatforms = new Set<NativePlatform>();
   const opsReceiptIds = new Set<string>();
-  const opsLayers: OpsResponseLayer[] = [];
+  // Scenario rows have their own device/build/event provenance below.
+  const opsLayers = collectOpsLayers({ ...input, scenarios: undefined }, input);
   const seenEvidenceHashes = new Set<string>();
   const seenEvidencePaths = new Set<string>();
   const orderRefsByPlatform = new Map<NativePlatform, string>();
@@ -22015,16 +22021,15 @@ export function evaluateLiveDriverEvidence(
       }
       if (checkedOps !== null) {
         opsPlatforms.add(plat);
-        const checked = checkedOps;
-        if (typeof checked === "string") {
+        if (typeof checkedOps === "string") {
           pushError(
-            checked,
+            checkedOps,
             "background_offline_sos_evidence",
             `${sPath}.ops_detail`,
-            `Scenario ${compositeKey} cannot establish a completed operations action (${checked}).`,
+            `Scenario ${compositeKey} cannot establish a completed operations action (${checkedOps}).`,
           );
         } else {
-          const { banner, driverId } = checked.screen;
+          const { banner, driverId } = checkedOps.screen;
           for (const id of [banner.actionId, banner.auditId]) {
             const key = normalizeUuidRefForComparison(id);
             if (opsReceiptIds.has(key)) {
@@ -22045,7 +22050,7 @@ export function evaluateLiveDriverEvidence(
             path: `${sPath}.ops_detail`,
           });
           scenarioDriverIdsByPlatform.set(plat, drivers);
-          const instruction = checked.instruction.value;
+          const instruction = checkedOps.instruction.value;
           if (
             instruction.kind === "proof_required" &&
             instruction.taskId &&
@@ -22062,7 +22067,9 @@ export function evaluateLiveDriverEvidence(
                 startUs: utcStart,
                 endUs: utcEnd,
                 completedAtUs: null,
-                observedAtUs: parseUtcTimestampUs(checked.screen.displayedAt),
+                observedAtUs: parseUtcTimestampUs(
+                  checkedOps.screen.displayedAt,
+                ),
               });
               taskStatusObsByPlatform.set(plat, observations);
             }
@@ -22072,7 +22079,7 @@ export function evaluateLiveDriverEvidence(
 
       // Retain the source even on rows without an operations capture. A
       // receipt can be repeated in either observation or a later attachment.
-      opsLayers.push(...collectOpsLayers(rec, detailKey, rec));
+      opsLayers.push(...collectOpsLayers(rec, rec));
       for (const text of [
         rec.observed_client,
         rec.observed_server_or_recipient,
@@ -22081,7 +22088,7 @@ export function evaluateLiveDriverEvidence(
         for (const { root } of extractValidStructuredObservationsFromString(
           text,
         )) {
-          opsLayers.push(...collectOpsLayers(root, detailKey, rec));
+          opsLayers.push(...collectOpsLayers(root, rec));
         }
       }
 
@@ -23153,13 +23160,7 @@ export function evaluateLiveDriverEvidence(
             ) {
               mismatches.push("ops_detail");
             }
-            opsLayers.push(
-              ...collectOpsLayers(
-                parsedArtifact,
-                ref.detailKey,
-                parsedArtifact,
-              ),
-            );
+            opsLayers.push(...collectOpsLayers(parsedArtifact, parsedArtifact));
             if (parsedArtifact.server_readback === undefined) {
               unverifiedItems.push({
                 code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
@@ -23227,9 +23228,6 @@ export function evaluateLiveDriverEvidence(
                     ? srMetaTsUs
                     : srAtUs
                   : (srMetaTsUs ?? srAtUs);
-              opsLayers.push(
-                ...collectOpsLayers(sr, ref.detailKey, parsedArtifact),
-              );
               if (
                 sr.opsAction !== undefined ||
                 (ref.opsDetail === null && sr.ops_action !== undefined)
