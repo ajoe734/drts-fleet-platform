@@ -1066,6 +1066,9 @@ export class ForwarderService implements OnModuleInit {
               ))) &&
           !this.isPersistenceUncertainError(error)
         ) {
+          // A concurrent relay may already have failed and cleared its promise.
+          // In that case our conflict carries no ACK details, but the cache does.
+          this.assertAcceptMirrorWriteAcknowledged(forwardedOrder);
           return this.buildForwardedDriverActionResponse(
             "accept",
             "sync_failed",
@@ -1109,35 +1112,28 @@ export class ForwarderService implements OnModuleInit {
       throw this.driverTaskViewNotFound(taskId);
     }
 
-    // A cached status is not proof its own write landed (see
-    // `isPersistenceUncertainError`'s doc comment): a *first* failed accept
-    // is already caught above, but a *repeated* accept call for the same
-    // still-uncertain order never goes through that catch at all (its
-    // status is no longer "broadcasted"), so it must be checked again here
-    // before this fall-through path reports success off the same
-    // unconfirmed cache entry. This must use `isMirrorWriteAckUncertain`,
-    // not a `lastSyncError.code` comparison: a confirmed degraded order
-    // whose fallback write actually landed still carries that same code as
-    // its recorded cause and must not be re-rejected on every repeat call.
-    if (this.isMirrorWriteAckUncertain(forwardedOrder)) {
-      throw new ApiRequestError(
-        HttpStatus.BAD_GATEWAY,
-        "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
-        "Forwarded order mirror state has not been durably acknowledged; manual readback/reconciliation is required before treating this accept as complete.",
-        {
-          orderId: taskId,
-          persisted: false,
-        },
-        true,
-      );
-    }
-
+    this.assertAcceptMirrorWriteAcknowledged(forwardedOrder);
     return this.buildForwardedDriverActionResponse(
       "accept",
       this.resolveForwardedOutcomeFromStatus(forwardedOrder.status),
       forwardedOrder,
       driverId,
     );
+  }
+
+  private assertAcceptMirrorWriteAcknowledged(order: ForwardedOrderRecord): void {
+    if (this.isMirrorWriteAckUncertain(order)) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_GATEWAY,
+        "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+        "Forwarded order mirror state has not been durably acknowledged; manual readback/reconciliation is required before treating this accept as complete.",
+        {
+          orderId: order.mirrorOrderId,
+          persisted: false,
+        },
+        true,
+      );
+    }
   }
 
   private resolveNonBroadcastedRejectResponse(
@@ -2850,31 +2846,15 @@ export class ForwarderService implements OnModuleInit {
   private async refreshOrderFromRepository(
     orderId: string,
   ): Promise<ForwardedOrderRecord> {
+    const repository = this.forwarderRepository;
+    if (!repository || !this.isRepositoryReadbackEnabled()) {
+      return this.requireOrder(orderId);
+    }
     const local = this.forwardedOrders.find(
       (order) => order.mirrorOrderId === orderId,
     );
-    const repository = this.forwarderRepository;
-    if (!local) {
-      if (
-        repository &&
-        this.isRepositoryReadbackEnabled() &&
-        typeof repository.findOrderByMirrorId === "function"
-      ) {
-        const discovered = await repository.findOrderByMirrorId(orderId);
-        if (discovered) {
-          const cloned = this.cloneOrder(discovered);
-          this.commitOrder(cloned);
-          this.hydrateOrderAuditState(cloned);
-          return cloned;
-        }
-      }
-      return this.requireOrder(orderId);
-    }
-    if (!repository || !this.isRepositoryReadbackEnabled()) {
-      return local;
-    }
     const persisted =
-      typeof repository.findOrderByIdentity === "function"
+      local && typeof repository.findOrderByIdentity === "function"
         ? await repository.findOrderByIdentity(
             local.platformCode,
             local.externalOrderId,
@@ -2882,10 +2862,21 @@ export class ForwarderService implements OnModuleInit {
         : typeof repository.findOrderByMirrorId === "function"
           ? await repository.findOrderByMirrorId(orderId)
           : null;
-    if (!persisted || persisted.mirrorOrderId !== local.mirrorOrderId) {
-      return local;
+    if (!persisted || persisted.mirrorOrderId !== orderId) {
+      return this.requireOrder(orderId);
     }
-    return this.mergePersistedOrderState(local, persisted);
+    // commitOrder replaces the cache entry. A relay may have recorded an
+    // unacknowledged fallback while this query held an older pending snapshot.
+    const current = this.forwardedOrders.find(
+      (order) => order.mirrorOrderId === orderId,
+    );
+    if (current) {
+      return this.mergePersistedOrderState(current, persisted);
+    }
+    const discovered = this.cloneOrder(persisted);
+    this.commitOrder(discovered);
+    this.hydrateOrderAuditState(discovered);
+    return discovered;
   }
 
   // Shared by `refreshOrderFromRepository` (one order, one query) and
