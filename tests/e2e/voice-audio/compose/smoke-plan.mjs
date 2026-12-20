@@ -315,8 +315,9 @@ function sameCaseIdSet(actualIds, expectedIds) {
 
 function requireCaseCoverage(plan, byId) {
   for (const step of plan) {
-    // Only the provider fault step has D1 support, checked with its variant.
+    // Only the provider fault step can select a variant or use D1 support.
     if (step.id === PROVIDER_API_FAULT_STEP) continue;
+    requireValue(step.variants.length === 0, `unexpected_variant:${step.id}`);
     const error = `invalid_case_coverage:${step.id}`;
     requireValue(step.support_cases.length === 0, error);
 
