@@ -25,6 +25,32 @@ const CONFIRMATION_ECHO_REFERENCE_URL = new URL(
   "../../../../apps/voice-media-worker/src/media/confirmation-echo-reference.ts",
   import.meta.url,
 );
+const NATIVE_VOICE_ROUTE_URL = new URL(
+  "../../../../apps/voice-media-worker/src/server/native-voice-route.ts",
+  import.meta.url,
+);
+
+function loadProductionDefaultVadRmsThreshold() {
+  const source = readFileSync(fileURLToPath(NATIVE_VOICE_ROUTE_URL), "utf8");
+  const match = source.match(
+    /const\s+DEFAULT_VAD_RMS_THRESHOLD\s*=\s*([0-9_]+(?:\.[0-9_]+)?)\s*;/u,
+  );
+  if (!match) {
+    throw new Error("missing_production_default_vad_rms_threshold");
+  }
+  const value = Number(match[1].replaceAll("_", ""));
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new Error("invalid_production_default_vad_rms_threshold");
+  }
+  return value;
+}
+
+const PRODUCTION_DEFAULT_VAD_RMS_THRESHOLD =
+  loadProductionDefaultVadRmsThreshold();
+
+function isValidVadRmsThreshold(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
 
 async function loadProductionEchoContract() {
   const hook = registerHooks({
@@ -69,11 +95,6 @@ async function loadProductionEchoContract() {
 
 const { muLawToPcm16, VoiceVadEchoGate, ConfirmationEchoReference } =
   await loadProductionEchoContract();
-
-const vadRmsMeter = new VoiceVadEchoGate({ speechRmsThreshold: 0 });
-function callerPcmRms(packet) {
-  return vadRmsMeter.assessPcm16(muLawToPcm16(packet.payload)).rms;
-}
 
 export const CONVERSATION_MEDIA_FAULT_KINDS = Object.freeze([
   "barge_in",
@@ -385,6 +406,7 @@ function verifyCallerEchoObservations({
   allCapturedCalleeEntries = allCalleeEntries,
   trigger,
   profile,
+  vadGate,
   stage,
   faultVerified,
   measured,
@@ -394,7 +416,7 @@ function verifyCallerEchoObservations({
     .filter((c) => c.packet.attribution && isAudibleFrame(c.packet, profile))
     .map((c) => ({ ...c, pcm: pcmKey(c.packet) }));
 
-  // Rule A: decoded PCM same-audio, opposite speechCandidate & monotone VoiceVadEchoGate RMS
+  // Rule A: formal VoiceVadEchoGate decision, same-audio consistency & monotone RMS
   const candidateByPcm = new Map();
   let minCandidateRms = Infinity;
   let maxNonCandidateRms = -Infinity;
@@ -402,7 +424,18 @@ function verifyCallerEchoObservations({
   for (const entry of allCallerEntries) {
     const speech = entry.packet.speech;
     const pcm = pcmKey(entry.packet);
-    const rms = callerPcmRms(entry.packet);
+    const pcmSamples = muLawToPcm16(entry.packet.payload);
+    const gateResult = vadGate.assessPcm16(pcmSamples);
+    const rms = gateResult.rms;
+    if (speech.speechCandidate !== gateResult.speechCandidate) {
+      return makeFail(
+        stage,
+        "contradictory_echo_observation",
+        faultVerified,
+        [],
+        measured,
+      );
+    }
     const knownCandidate = candidateByPcm.get(pcm);
     if (
       knownCandidate !== undefined &&
@@ -756,6 +789,148 @@ function verifyCallerEchoObservations({
   return null;
 }
 
+function verifyRecoveryCallerSequenceCompleteness({
+  upToRecoveryCallerEntries,
+  allCapturedCallerEntries,
+  upToRecoveryCalleeEntries,
+  allCapturedCalleeEntries,
+  maxPreRecoveryCallerSeq,
+  faultAtMs,
+  activeWindowStartMs,
+  trigger,
+  profile,
+  vadGate,
+  measured,
+  allowFallbackLatestRef = false,
+}) {
+  const sortedCaller = [...upToRecoveryCallerEntries].sort(
+    (a, b) => a.seq - b.seq,
+  );
+  for (let idx = 1; idx < sortedCaller.length; idx += 1) {
+    const prev = sortedCaller[idx - 1];
+    const next = sortedCaller[idx];
+    if (next.seq <= prev.seq + 1) continue;
+    const affectsRecoveryOrActive =
+      next.arrivalMs > faultAtMs ||
+      prev.arrivalMs > faultAtMs ||
+      next.seq - 1 > maxPreRecoveryCallerSeq ||
+      next.arrivalMs >= activeWindowStartMs;
+    if (!affectsRecoveryOrActive) continue;
+
+    const gapFrames = allCapturedCallerEntries.filter(
+      (c) => c.seq > prev.seq && c.seq < next.seq,
+    );
+
+    // Pass 1: definite residual echo in any captured gap frame takes precedence
+    for (const gap of gapFrames) {
+      const speech = gap.packet.speech;
+      if (
+        plainObject(speech) &&
+        validateSpeechObject(speech).ok &&
+        speech.likelyEcho === true
+      ) {
+        return makeFail(
+          "recovery",
+          "residual_echo_in_recovery_window",
+          true,
+          ["complete_caller_recovery_capture"],
+          measured,
+        );
+      }
+    }
+
+    // Pass 2: VAD/payload contradiction or hidden echo replay against callee
+    let hasUncheckedSpeech = false;
+    let hasInvalidSpeech = false;
+    for (const gap of gapFrames) {
+      const speech = gap.packet.speech;
+      if (!plainObject(speech) || !validateSpeechObject(speech).ok) {
+        hasInvalidSpeech = true;
+        continue;
+      }
+      const pcmSamples = muLawToPcm16(gap.packet.payload);
+      const gateResult = vadGate.assessPcm16(pcmSamples);
+      if (
+        speech.speechCandidate !== gateResult.speechCandidate ||
+        (speech.speechCandidate && !isAudibleFrame(gap.packet, profile))
+      ) {
+        return makeFail(
+          "recovery",
+          "contradictory_echo_observation",
+          true,
+          ["complete_caller_recovery_capture"],
+          measured,
+        );
+      }
+      if (speech.speechCandidate && !speech.likelyEcho) {
+        const gapPcm = pcmKey(gap.packet);
+        const calleeForGap = allCapturedCalleeEntries.filter(
+          (c) =>
+            c.packet.attribution &&
+            (c.arrivalMs <= gap.arrivalMs ||
+              upToRecoveryCalleeEntries.some((u) => u.seq === c.seq)),
+        );
+        const directMatch = calleeForGap.some(
+          (c) =>
+            isAudibleFrame(c.packet, profile) && pcmKey(c.packet) === gapPcm,
+        );
+        const ref = resolveEchoReference(
+          gap,
+          calleeForGap,
+          trigger,
+          allowFallbackLatestRef,
+        );
+        const targetRef = ref ?? latestAttributedPlayback(calleeForGap);
+        const refMatch = targetRef
+          ? analyzeCapturedEchoReference(
+              calleeForGap,
+              targetRef,
+            )?.combinedRef.isLikelyEcho(pcmSamples)
+          : undefined;
+        if (directMatch || refMatch === true) {
+          return makeFail(
+            "recovery",
+            "contradictory_echo_observation",
+            true,
+            ["complete_caller_recovery_capture"],
+            measured,
+          );
+        }
+        if (!speech.echoChecked) {
+          hasUncheckedSpeech = true;
+        }
+      }
+    }
+
+    if (hasUncheckedSpeech) {
+      return makeFail(
+        "recovery",
+        "unchecked_speech_in_recovery_window",
+        true,
+        ["complete_caller_recovery_capture", "echo_checked_recovery_frames"],
+        measured,
+      );
+    }
+    if (hasInvalidSpeech) {
+      return makeFail(
+        "recovery",
+        "missing_echo_observations",
+        true,
+        ["complete_caller_recovery_capture", "caller_vad_echo_observations"],
+        measured,
+      );
+    }
+    return makeFail(
+      "recovery",
+      "missing_echo_observations",
+      true,
+      ["complete_caller_recovery_capture", "caller_capture_in_recovery_window"],
+      measured,
+    );
+  }
+  return null;
+}
+
 function hasCalleeReplayingCallerContradiction(
   calleeTargetEntries,
   allCallerEntries,
@@ -948,6 +1123,46 @@ function missingObservationsForCutoffError(errorMessage) {
   }
 }
 
+function checkOptionalStageIdentity(
+  stageObj,
+  trigger,
+  stage,
+  faultVerified = false,
+  measured = null,
+) {
+  if (
+    Object.hasOwn(stageObj, "callIdHash") &&
+    stageObj.callIdHash !== undefined &&
+    stageObj.callIdHash !== trigger.callIdHash
+  ) {
+    return makeFail(stage, "call_mismatch", faultVerified, [], measured);
+  }
+  if (
+    Object.hasOwn(stageObj, "sessionIdHash") &&
+    stageObj.sessionIdHash !== undefined &&
+    stageObj.sessionIdHash !== trigger.sessionIdHash
+  ) {
+    return makeFail(stage, "session_mismatch", faultVerified, [], measured);
+  }
+  if (
+    Object.hasOwn(stageObj, "generation") &&
+    stageObj.generation !== undefined &&
+    stageObj.generation !== trigger.generation
+  ) {
+    return makeFail(stage, "generation_mismatch", faultVerified, [], measured);
+  }
+  if (
+    Object.hasOwn(stageObj, "triggerId") &&
+    stageObj.triggerId !== undefined &&
+    (typeof trigger.triggerId !== "string" ||
+      trigger.triggerId.trim().length === 0 ||
+      stageObj.triggerId !== trigger.triggerId)
+  ) {
+    return makeFail(stage, "trigger_mismatch", faultVerified, [], measured);
+  }
+  return null;
+}
+
 function assessBargeInMedia({
   trigger,
   fault,
@@ -957,6 +1172,7 @@ function assessBargeInMedia({
   activeWindowStartMs,
   nowMs,
   dispatchedAtMs,
+  vadGate,
 }) {
   const profile = verified.bidirectional.profile;
   const calleePackets = verified.byDirection.callee;
@@ -1421,6 +1637,7 @@ function assessBargeInMedia({
     allCapturedCalleeEntries: validCalleeEntries,
     trigger,
     profile,
+    vadGate,
     stage: "fault",
     faultVerified: false,
     measured,
@@ -1449,6 +1666,15 @@ function assessBargeInMedia({
       measured,
     );
   }
+
+  const recoveryIdentityError = checkOptionalStageIdentity(
+    recovery,
+    trigger,
+    "recovery",
+    true,
+    measured,
+  );
+  if (recoveryIdentityError) return recoveryIdentityError;
 
   if (
     Object.hasOwn(recovery, "channelIdHash") &&
@@ -1744,6 +1970,22 @@ function assessBargeInMedia({
     );
   }
 
+  const bargeInCallerGapError = verifyRecoveryCallerSequenceCompleteness({
+    upToRecoveryCallerEntries,
+    allCapturedCallerEntries: callerEntries,
+    upToRecoveryCalleeEntries,
+    allCapturedCalleeEntries: validCalleeEntries,
+    maxPreRecoveryCallerSeq,
+    faultAtMs: fault.atMs,
+    activeWindowStartMs,
+    trigger,
+    profile,
+    vadGate,
+    measured,
+    allowFallbackLatestRef: true,
+  });
+  if (bargeInCallerGapError) return bargeInCallerGapError;
+
   // Recovery-window explicit playback reference checks (include late-reordered frames)
   const latestFaultCallee = latestAttributedPlayback(faultCalleeEntries);
   for (const entry of allRecoveryWindowCallerEntries) {
@@ -1808,6 +2050,7 @@ function assessBargeInMedia({
     allCapturedCalleeEntries: validCalleeEntries,
     trigger,
     profile,
+    vadGate,
     stage: "recovery",
     faultVerified: true,
     measured,
@@ -1860,6 +2103,7 @@ function assessEchoMedia({
   activeWindowStartMs,
   nowMs,
   dispatchedAtMs,
+  vadGate,
 }) {
   const profile = verified.bidirectional.profile;
   const calleePackets = verified.byDirection.callee;
@@ -2119,6 +2363,7 @@ function assessEchoMedia({
     allCapturedCalleeEntries: allValidCalleeEntries,
     trigger,
     profile,
+    vadGate,
     stage: "fault",
     faultVerified: false,
     measured: null,
@@ -2170,6 +2415,15 @@ function assessEchoMedia({
     return makeFail("recovery", "missing_recovery", true, [], measured);
   }
   measured.windowBounds.recoveryAtMs = recovery.atMs;
+
+  const recoveryIdentityError = checkOptionalStageIdentity(
+    recovery,
+    trigger,
+    "recovery",
+    true,
+    measured,
+  );
+  if (recoveryIdentityError) return recoveryIdentityError;
 
   if (
     Object.hasOwn(recovery, "channelIdHash") &&
@@ -2420,6 +2674,24 @@ function assessEchoMedia({
     );
   }
 
+  const { uniqueEntries: allCapturedCallerEntries } =
+    dedupWrappedEntries(callerWrapped);
+  const echoCallerGapError = verifyRecoveryCallerSequenceCompleteness({
+    upToRecoveryCallerEntries,
+    allCapturedCallerEntries,
+    upToRecoveryCalleeEntries,
+    allCapturedCalleeEntries: allValidCalleeEntries,
+    maxPreRecoveryCallerSeq,
+    faultAtMs: fault.atMs,
+    activeWindowStartMs,
+    trigger,
+    profile,
+    vadGate,
+    measured,
+    allowFallbackLatestRef: false,
+  });
+  if (echoCallerGapError) return echoCallerGapError;
+
   const resolvedRefByEntry = new Map();
   const latestFaultCallee = latestAttributedPlayback(faultCalleeEntries);
   for (const entry of allRecoveryWindowCallerEntries) {
@@ -2558,6 +2830,7 @@ function assessEchoMedia({
     allCapturedCalleeEntries: allValidCalleeEntries,
     trigger,
     profile,
+    vadGate,
     stage: "recovery",
     faultVerified: true,
     measured,
@@ -2795,6 +3068,7 @@ export function assessConversationFaultMedia({
   capture,
   nowMs,
   dispatchedAtMs,
+  vadRmsThreshold,
 } = {}) {
   if (
     !isConversationMediaFault(trigger?.kind) ||
@@ -2826,6 +3100,13 @@ export function assessConversationFaultMedia({
       return makeFail("fault", "fault_before_dispatch");
     }
   }
+
+  const faultIdentityError = checkOptionalStageIdentity(
+    fault,
+    trigger,
+    "fault",
+  );
+  if (faultIdentityError) return faultIdentityError;
 
   if (
     Object.hasOwn(fault, "channelIdHash") &&
@@ -2868,6 +3149,39 @@ export function assessConversationFaultMedia({
     }
   }
 
+  const hasArgThreshold = vadRmsThreshold !== undefined;
+  const hasCaptureThreshold =
+    plainObject(capture) &&
+    Object.hasOwn(capture, "vadRmsThreshold") &&
+    capture.vadRmsThreshold !== undefined;
+  if (hasArgThreshold && !isValidVadRmsThreshold(vadRmsThreshold)) {
+    return makeFail("fault", "missing_echo_observations", false, [
+      "valid_vad_rms_threshold",
+    ]);
+  }
+  if (hasCaptureThreshold && !isValidVadRmsThreshold(capture.vadRmsThreshold)) {
+    return makeFail("fault", "missing_echo_observations", false, [
+      "valid_vad_rms_threshold",
+    ]);
+  }
+  if (
+    hasArgThreshold &&
+    hasCaptureThreshold &&
+    vadRmsThreshold !== capture.vadRmsThreshold
+  ) {
+    return makeFail("fault", "contradictory_vad_configuration", false, [
+      "valid_vad_rms_threshold",
+    ]);
+  }
+  const effectiveVadRmsThreshold = hasArgThreshold
+    ? vadRmsThreshold
+    : hasCaptureThreshold
+      ? capture.vadRmsThreshold
+      : PRODUCTION_DEFAULT_VAD_RMS_THRESHOLD;
+  const vadGate = new VoiceVadEchoGate({
+    speechRmsThreshold: effectiveVadRmsThreshold,
+  });
+
   const activeWindowStartMs =
     dispatchedAtMs !== undefined
       ? Math.max(trigger.triggeredAtMs, dispatchedAtMs)
@@ -2883,6 +3197,7 @@ export function assessConversationFaultMedia({
       activeWindowStartMs,
       nowMs,
       dispatchedAtMs,
+      vadGate,
     });
   }
   return assessEchoMedia({
@@ -2893,5 +3208,6 @@ export function assessConversationFaultMedia({
     activeWindowStartMs,
     nowMs,
     dispatchedAtMs,
+    vadGate,
   });
 }

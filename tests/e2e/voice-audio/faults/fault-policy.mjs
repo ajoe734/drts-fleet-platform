@@ -477,7 +477,13 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
     (options === null ||
       typeof options !== "object" ||
       Array.isArray(options) ||
-      (options.dispatchedAtMs !== undefined && !nat(options.dispatchedAtMs)))
+      (options.dispatchedAtMs !== undefined && !nat(options.dispatchedAtMs)) ||
+      (options.vadRmsThreshold !== undefined &&
+        !(
+          typeof options.vadRmsThreshold === "number" &&
+          Number.isFinite(options.vadRmsThreshold) &&
+          options.vadRmsThreshold > 0
+        )))
   )
     throw new TypeError("invalid_assessment");
   const { confirmation, before, fault, recovery, mediaCapture } =
@@ -583,6 +589,9 @@ export function assessRecovery(trigger, observed, nowMs, readback, options) {
       nowMs,
       ...(options?.dispatchedAtMs !== undefined && {
         dispatchedAtMs: options.dispatchedAtMs,
+      }),
+      ...(options?.vadRmsThreshold !== undefined && {
+        vadRmsThreshold: options.vadRmsThreshold,
       }),
     });
     if (!conversationMedia.faultVerified)

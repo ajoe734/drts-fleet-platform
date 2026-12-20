@@ -1632,6 +1632,197 @@ test("PR #4181 rework: assessRecovery enforces findings 1-5 for echo and barge_i
       label,
     );
   }
+
+  // Round-4 #1-#3 through assessRecovery
+  for (const kind of ["echo", "barge_in"]) {
+    // #1 positive control: amp 200 non-speech & valid custom vadRmsThreshold
+    const lowCtrl = setup(kind);
+    byDir(lowCtrl.data.mediaCapture, "caller")[3].payload = sineMuLawPayload(
+      440,
+      3 * 160,
+      200,
+    );
+    assert.equal(
+      assessRecovery(lowCtrl.trigger, lowCtrl.data, 68, readback, {
+        dispatchedAtMs: 20,
+      }).ok,
+      true,
+      `R4_1_ctrl_${kind}_low`,
+    );
+
+    const customCtrl = setup(kind);
+    customCtrl.data.mediaCapture.vadRmsThreshold = 7000;
+    byDir(customCtrl.data.mediaCapture, "caller")[3].payload = sineMuLawPayload(
+      440,
+      3 * 160,
+      5000,
+    );
+    assert.equal(
+      assessRecovery(customCtrl.trigger, customCtrl.data, 68, readback, {
+        dispatchedAtMs: 20,
+        vadRmsThreshold: 7000,
+      }).ok,
+      true,
+      `R4_1_ctrl_${kind}_custom_threshold`,
+    );
+    assert.throws(
+      () =>
+        assessRecovery(customCtrl.trigger, customCtrl.data, 68, readback, {
+          dispatchedAtMs: 20,
+          vadRmsThreshold: 0,
+        }),
+      TypeError,
+    );
+
+    // #2 positive control: post-window higher-seq echo passes
+    const postCtrl = setup(kind);
+    const postC = byDir(postCtrl.data.mediaCapture, "caller");
+    const postD = byDir(postCtrl.data.mediaCapture, "callee");
+    const lastC = postC[postC.length - 1];
+    postCtrl.data.mediaCapture.packets.push({
+      ...lastC,
+      sequenceNumber: (lastC.sequenceNumber + 1) & 0xffff,
+      timestamp: (lastC.timestamp + 160) >>> 0,
+      arrivalMs: 61,
+      payload: postD[1].payload.slice(),
+      speech: {
+        speechCandidate: true,
+        echoChecked: true,
+        likelyEcho: true,
+      },
+    });
+    sortPkts(postCtrl.data.mediaCapture.packets);
+    assert.equal(
+      assessRecovery(postCtrl.trigger, postCtrl.data, 68, readback, {
+        dispatchedAtMs: 20,
+      }).ok,
+      true,
+      `R4_2_ctrl_${kind}_post_window_higher_seq`,
+    );
+
+    // #1 and #2 rejection cases
+    for (const [label, mutate] of [
+      [
+        `R4_1_${kind}_amp9000_hidden_echo`,
+        (data) => {
+          if (kind === "echo") shiftEchoCheckedToEnd(data);
+          const c = byDir(data.mediaCapture, "caller");
+          const d = byDir(data.mediaCapture, "callee");
+          d[1].payload = sineMuLawPayload(440, 160, 9000);
+          c[2].payload = d[1].payload.slice();
+        },
+      ],
+      [
+        `R4_1_${kind}_unmod_callee_hidden_echo`,
+        (data) => {
+          if (kind === "echo") shiftEchoCheckedToEnd(data);
+          const c = byDir(data.mediaCapture, "caller");
+          const d = byDir(data.mediaCapture, "callee");
+          c[2].payload = d[1].payload.slice();
+        },
+      ],
+      [
+        `R4_2_${kind}_late_residual_echo`,
+        (data) => {
+          if (kind === "echo") shiftEchoCheckedToEnd(data);
+          const c = byDir(data.mediaCapture, "caller");
+          const d = byDir(data.mediaCapture, "callee");
+          c[2].payload = d[1].payload.slice();
+          c[2].speech = {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          };
+          c[2].arrivalMs = 61;
+          sortPkts(data.mediaCapture.packets);
+        },
+      ],
+      [
+        `R4_2_${kind}_late_residual_echo_wrap`,
+        (data) => {
+          if (kind === "echo") shiftEchoCheckedToEnd(data);
+          const c = byDir(data.mediaCapture, "caller");
+          const d = byDir(data.mediaCapture, "callee");
+          c.forEach((p, j) => {
+            p.sequenceNumber = (65535 - 1 + j) & 0xffff;
+          });
+          c[2].payload = d[1].payload.slice();
+          c[2].speech = {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          };
+          c[2].arrivalMs = 61;
+          sortPkts(data.mediaCapture.packets);
+        },
+      ],
+      [
+        `R4_2_${kind}_removed_b`,
+        (data) => {
+          if (kind === "echo") shiftEchoCheckedToEnd(data);
+          const b = byDir(data.mediaCapture, "caller")[2];
+          data.mediaCapture.packets = data.mediaCapture.packets.filter(
+            (p) => p !== b,
+          );
+        },
+      ],
+      [
+        `R4_2_${kind}_late_silent`,
+        (data) => {
+          if (kind === "echo") shiftEchoCheckedToEnd(data);
+          byDir(data.mediaCapture, "caller")[2].arrivalMs = 61;
+          sortPkts(data.mediaCapture.packets);
+        },
+      ],
+    ]) {
+      const { trigger, data } = setup(kind);
+      mutate(data);
+      const res = assessRecovery(trigger, data, 68, readback, {
+        dispatchedAtMs: 20,
+      });
+      assert.equal(res.ok, false, label);
+      assert.equal(res.lastSuccessfulStage, "fault", label);
+      assert.equal(res.firstFailedStage, "recovery", label);
+      assert.equal(res.reason, "missing_recovery_proof", label);
+      assert.equal(res.recoveryMs, 40, label);
+      assert.equal(res.cleanup, "clean", label);
+      assert.deepEqual(
+        assessRecovery(trigger, data, 68, readback, { dispatchedAtMs: 20 }),
+        res,
+        label,
+      );
+    }
+
+    // #3 policy layer retains fault/invalid_fault & recovery/invalid_recovery
+    for (const [target, expectStage, expectReason] of [
+      ["fault", "fault", "invalid_fault"],
+      ["recovery", "recovery", "invalid_recovery"],
+    ]) {
+      for (const [field, value] of [
+        ["callIdHash", "c".repeat(64)],
+        ["sessionIdHash", "f".repeat(64)],
+        ["generation", 777],
+        ["triggerId", "another-event"],
+      ]) {
+        const { trigger, data } = setup(kind);
+        data[target][field] = value;
+        const res = assessRecovery(trigger, data, 68, readback, {
+          dispatchedAtMs: 20,
+        });
+        assert.equal(res.ok, false, `R4_3_${kind}_${target}_${field}`);
+        assert.equal(
+          res.firstFailedStage,
+          expectStage,
+          `R4_3_${kind}_${target}_${field}`,
+        );
+        assert.equal(
+          res.reason,
+          expectReason,
+          `R4_3_${kind}_${target}_${field}`,
+        );
+      }
+    }
+  }
 });
 
 for (const [kind, selfReported] of [

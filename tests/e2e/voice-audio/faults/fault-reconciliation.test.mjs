@@ -4205,4 +4205,113 @@ test("PR #4181 rework: all three formal entry points enforce findings 1-5 with d
     assert.equal(rRestart.status, "unknown", label);
     assert.equal(rRestart.reason, expectReason, label);
   }
+
+  // Round-4 #1-#2 across all three formal entry points (including lost-reply restart)
+  for (const kind of ["echo", "barge_in"]) {
+    const lowRes = await runCase(`R4_1_ctrl_${kind}_low`, kind, (cap) => {
+      byDir(cap, "caller")[4].payload = sineMuLawPayload(440, 4 * 160, 200);
+    });
+    assert.equal(lowRes.rPolicy.ok, true);
+    assert.equal(lowRes.rExec.ok, true);
+    assert.equal(lowRes.rRestart.status, "succeeded");
+
+    const postRes = await runCase(
+      `R4_2_ctrl_${kind}_post_window_higher_seq`,
+      kind,
+      (cap) => {
+        const c = byDir(cap, "caller");
+        const d = byDir(cap, "callee");
+        const lastC = c[c.length - 1];
+        cap.packets.push({
+          ...lastC,
+          sequenceNumber: (lastC.sequenceNumber + 1) & 0xffff,
+          timestamp: (lastC.timestamp + 160) >>> 0,
+          arrivalMs: 101,
+          payload: d[3].payload.slice(),
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          },
+        });
+        sortPkts(cap.packets);
+      },
+    );
+    assert.equal(postRes.rPolicy.ok, true);
+    assert.equal(postRes.rExec.ok, true);
+    assert.equal(postRes.rRestart.status, "succeeded");
+
+    for (const [label, mutate] of [
+      [
+        `R4_1_${kind}_amp9000_hidden_echo`,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          d[3].payload = sineMuLawPayload(440, 3 * 160, 9000);
+          c[4].payload = d[3].payload.slice();
+        },
+      ],
+      [
+        `R4_1_${kind}_unmod_callee_hidden_echo`,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c[4].payload = d[3].payload.slice();
+        },
+      ],
+      [
+        `R4_2_${kind}_late_residual_echo`,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c[4].payload = d[3].payload.slice();
+          c[4].speech = {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          };
+          c[4].arrivalMs = 101;
+          sortPkts(cap.packets);
+        },
+      ],
+      [
+        `R4_2_${kind}_late_residual_echo_wrap`,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c.forEach((p, j) => {
+            p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+          });
+          c[4].payload = d[3].payload.slice();
+          c[4].speech = {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          };
+          c[4].arrivalMs = 101;
+          sortPkts(cap.packets);
+        },
+      ],
+      [
+        `R4_2_${kind}_removed_b`,
+        (cap) => {
+          const b = byDir(cap, "caller")[4];
+          cap.packets = cap.packets.filter((p) => p !== b);
+        },
+      ],
+    ]) {
+      const { rPolicy, rExec, rRestart } = await runCase(label, kind, mutate);
+      for (const r of [rPolicy, rExec]) {
+        assert.equal(r.ok, false, label);
+        assert.equal(r.lastSuccessfulStage, "fault", label);
+        assert.equal(r.firstFailedStage, "recovery", label);
+        assert.equal(r.reason, "missing_recovery_proof", label);
+        assert.equal(r.recoveryMs, 80, label);
+        assert.equal(r.cleanup, "clean", label);
+      }
+      assert.equal(rRestart.ok, false, label);
+      assert.equal(rRestart.status, "unknown", label);
+      assert.equal(rRestart.reason, "missing_recovery_proof", label);
+    }
+  }
 });

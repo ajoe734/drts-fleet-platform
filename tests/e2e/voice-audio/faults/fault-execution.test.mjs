@@ -4652,4 +4652,100 @@ test("PR #4181 round-2: assessExecutedRecovery enforces findings 1-5 with determ
     assert.equal(res.recoveryMs, expectRecMs, label);
     assert.equal(res.cleanup, "clean", label);
   }
+
+  // Round-4 #1-#2 through assessExecutedRecovery
+  for (const kind of ["echo", "barge_in"]) {
+    const okLow = await runExec(kind, (cap) => {
+      byDir(cap, "caller")[4].payload = sineMuLawPayload(440, 4 * 160, 200);
+    });
+    assert.equal(okLow.ok, true, `R4_1_ctrl_${kind}_low`);
+
+    const okPost = await runExec(kind, (cap) => {
+      const c = byDir(cap, "caller");
+      const d = byDir(cap, "callee");
+      const lastC = c[c.length - 1];
+      cap.packets.push({
+        ...lastC,
+        sequenceNumber: (lastC.sequenceNumber + 1) & 0xffff,
+        timestamp: (lastC.timestamp + 160) >>> 0,
+        arrivalMs: 101,
+        payload: d[3].payload.slice(),
+        speech: {
+          speechCandidate: true,
+          echoChecked: true,
+          likelyEcho: true,
+        },
+      });
+      sortPkts(cap.packets);
+    });
+    assert.equal(okPost.ok, true, `R4_2_ctrl_${kind}_post_window_higher_seq`);
+
+    for (const [label, mutate] of [
+      [
+        `R4_1_${kind}_amp9000_hidden_echo`,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          d[3].payload = sineMuLawPayload(440, 3 * 160, 9000);
+          c[4].payload = d[3].payload.slice();
+        },
+      ],
+      [
+        `R4_1_${kind}_unmod_callee_hidden_echo`,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c[4].payload = d[3].payload.slice();
+        },
+      ],
+      [
+        `R4_2_${kind}_late_residual_echo`,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c[4].payload = d[3].payload.slice();
+          c[4].speech = {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          };
+          c[4].arrivalMs = 101;
+          sortPkts(cap.packets);
+        },
+      ],
+      [
+        `R4_2_${kind}_late_residual_echo_wrap`,
+        (cap) => {
+          const c = byDir(cap, "caller");
+          const d = byDir(cap, "callee");
+          c.forEach((p, j) => {
+            p.sequenceNumber = (65535 - 3 + j) & 0xffff;
+          });
+          c[4].payload = d[3].payload.slice();
+          c[4].speech = {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          };
+          c[4].arrivalMs = 101;
+          sortPkts(cap.packets);
+        },
+      ],
+      [
+        `R4_2_${kind}_removed_b`,
+        (cap) => {
+          const b = byDir(cap, "caller")[4];
+          cap.packets = cap.packets.filter((p) => p !== b);
+        },
+      ],
+    ]) {
+      const res = await runExec(kind, mutate);
+      assert.equal(res.ok, false, label);
+      assert.equal(res.lastSuccessfulStage, "fault", label);
+      assert.equal(res.firstFailedStage, "recovery", label);
+      assert.equal(res.reason, "missing_recovery_proof", label);
+      assert.equal(res.recoveryMs, 80, label);
+      assert.equal(res.cleanup, "clean", label);
+    }
+  }
 });

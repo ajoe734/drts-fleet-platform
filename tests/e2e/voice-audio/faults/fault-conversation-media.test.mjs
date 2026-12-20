@@ -2183,3 +2183,289 @@ test("PR #4181 round-3 #1-#4: target attribution, VoiceVadEchoGate RMS monotonic
     ),
   );
 });
+
+test("PR #4193 round-4 #1-#3: VoiceVadEchoGate threshold, caller recovery seq gaps, and direct stage identity checks", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+
+  for (const [kind, buildFx] of [
+    ["echo", () => buildEchoFixture()],
+    ["barge_in", () => buildBargeInFixture()],
+  ]) {
+    // #1: amplitude 9000 hidden echo (speechCandidate=false) rejected at recovery
+    const p1Amp9000 = buildFx();
+    const p1C = byDir(p1Amp9000, "caller");
+    const p1D = byDir(p1Amp9000, "callee");
+    p1D[2].payload = sineMuLawPayload(440, 2 * 160, 9000);
+    p1C[3].payload = p1D[2].payload.slice();
+    const r1Amp9000 = assessConversationFaultMedia({
+      ...p1Amp9000,
+      nowMs: 120,
+    });
+    assert.equal(r1Amp9000.ok, false, kind);
+    assert.equal(r1Amp9000.faultVerified, true, kind);
+    assert.equal(r1Amp9000.stage, "recovery", kind);
+    assert.equal(r1Amp9000.reason, "contradictory_echo_observation", kind);
+    assert.deepEqual(
+      assessConversationFaultMedia({ ...p1Amp9000, nowMs: 120 }),
+      r1Amp9000,
+      kind,
+    );
+
+    // #1: unmodified callee frame copied into caller with speechCandidate=false rejected
+    const p1Unmod = buildFx();
+    byDir(p1Unmod, "caller")[3].payload = byDir(
+      p1Unmod,
+      "callee",
+    )[2].payload.slice();
+    const r1Unmod = assessConversationFaultMedia({ ...p1Unmod, nowMs: 120 });
+    assert.equal(r1Unmod.ok, false, kind);
+    assert.equal(r1Unmod.faultVerified, true, kind);
+    assert.equal(r1Unmod.stage, "recovery", kind);
+    assert.equal(r1Unmod.reason, "contradictory_echo_observation", kind);
+
+    // #1: honest amplitude 9000 echo rejected as residual_echo_in_recovery_window
+    const p1Honest = structuredClone(p1Amp9000);
+    const p1HonestC = byDir(p1Honest, "caller");
+    const p1HonestD = byDir(p1Honest, "callee");
+    p1HonestC[3].speech = assessCallerSpeech(
+      p1HonestC[3].payload,
+      buildEchoRef(p1HonestD.slice(0, 3).map((p) => p.payload)),
+    );
+    const r1Honest = assessConversationFaultMedia({ ...p1Honest, nowMs: 120 });
+    assert.equal(r1Honest.ok, false, kind);
+    assert.equal(r1Honest.faultVerified, true, kind);
+    assert.equal(r1Honest.stage, "recovery", kind);
+    assert.equal(r1Honest.reason, "residual_echo_in_recovery_window", kind);
+
+    // #1: amplitude 200 non-speech positive control passes
+    const p1Low = buildFx();
+    byDir(p1Low, "caller")[3].payload = sineMuLawPayload(440, 3 * 160, 200);
+    assert.equal(
+      assessConversationFaultMedia({ ...p1Low, nowMs: 120 }).ok,
+      true,
+      kind,
+    );
+
+    // #1: traceable custom vadRmsThreshold & invalid/conflicting threshold config
+    const p1Custom = buildFx();
+    p1Custom.capture.vadRmsThreshold = 7000;
+    byDir(p1Custom, "caller")[3].payload = sineMuLawPayload(440, 3 * 160, 5000);
+    assert.equal(
+      assessConversationFaultMedia({ ...p1Custom, nowMs: 120 }).ok,
+      true,
+      kind,
+    );
+    const r1CustomTooLow = assessConversationFaultMedia({
+      ...p1Custom,
+      nowMs: 120,
+      vadRmsThreshold: 7000,
+    });
+    assert.equal(r1CustomTooLow.ok, true, kind);
+    const r1Conflict = assessConversationFaultMedia({
+      ...p1Custom,
+      nowMs: 120,
+      vadRmsThreshold: 400,
+    });
+    assert.equal(r1Conflict.ok, false, kind);
+    assert.equal(r1Conflict.stage, "fault", kind);
+    assert.equal(r1Conflict.reason, "contradictory_vad_configuration", kind);
+    assert.ok(
+      r1Conflict.missingObservations.includes("valid_vad_rms_threshold"),
+      kind,
+    );
+    for (const badThreshold of [0, -1, Number.NaN, null]) {
+      const p1Bad = buildFx();
+      p1Bad.capture.vadRmsThreshold = badThreshold;
+      const rBad = assessConversationFaultMedia({ ...p1Bad, nowMs: 120 });
+      assert.equal(rBad.ok, false, kind);
+      assert.equal(rBad.stage, "fault", kind);
+      assert.equal(rBad.reason, "missing_echo_observations", kind);
+      assert.ok(
+        rBad.missingObservations.includes("valid_vad_rms_threshold"),
+        kind,
+      );
+    }
+
+    // #2: late residual echo at 101ms (normal seq & 16-bit wraparound)
+    const p2Late = buildFx();
+    const p2LateC = byDir(p2Late, "caller");
+    const p2LateD = byDir(p2Late, "callee");
+    p2LateC[3].payload = p2LateD[2].payload.slice();
+    p2LateC[3].speech = assessCallerSpeech(
+      p2LateC[3].payload,
+      buildEchoRef(p2LateD.slice(0, 3).map((p) => p.payload)),
+    );
+    p2LateC[3].arrivalMs = 101;
+    p2Late.capture.packets = sortPackets(p2Late.capture.packets);
+    const r2Late = assessConversationFaultMedia({ ...p2Late, nowMs: 120 });
+    assert.equal(r2Late.ok, false, kind);
+    assert.equal(r2Late.faultVerified, true, kind);
+    assert.equal(r2Late.stage, "recovery", kind);
+    assert.equal(r2Late.reason, "residual_echo_in_recovery_window", kind);
+    assert.ok(
+      r2Late.missingObservations.includes("complete_caller_recovery_capture"),
+      kind,
+    );
+    assert.deepEqual(
+      assessConversationFaultMedia({ ...p2Late, nowMs: 120 }),
+      r2Late,
+      kind,
+    );
+
+    const p2Wrap = buildFx();
+    const p2WrapC = byDir(p2Wrap, "caller");
+    const p2WrapD = byDir(p2Wrap, "callee");
+    p2WrapC.forEach((p, j) => {
+      p.sequenceNumber = (65535 - 2 + j) & 0xffff;
+    });
+    p2WrapC[3].payload = p2WrapD[2].payload.slice();
+    p2WrapC[3].speech = assessCallerSpeech(
+      p2WrapC[3].payload,
+      buildEchoRef(p2WrapD.slice(0, 3).map((p) => p.payload)),
+    );
+    p2WrapC[3].arrivalMs = 101;
+    p2Wrap.capture.packets = sortPackets(p2Wrap.capture.packets);
+    const r2Wrap = assessConversationFaultMedia({ ...p2Wrap, nowMs: 120 });
+    assert.equal(r2Wrap.ok, false, kind);
+    assert.equal(r2Wrap.faultVerified, true, kind);
+    assert.equal(r2Wrap.stage, "recovery", kind);
+    assert.equal(r2Wrap.reason, "residual_echo_in_recovery_window", kind);
+    assert.ok(
+      r2Wrap.missingObservations.includes("complete_caller_recovery_capture"),
+      kind,
+    );
+
+    // #2: combined late hidden echo (amp 9000, speechCandidate=false) at 101ms
+    const p2LateHidden = buildFx();
+    const p2LHC = byDir(p2LateHidden, "caller");
+    const p2LHD = byDir(p2LateHidden, "callee");
+    p2LHD[2].payload = sineMuLawPayload(440, 2 * 160, 9000);
+    p2LHC[3].payload = p2LHD[2].payload.slice();
+    p2LHC[3].arrivalMs = 101;
+    p2LateHidden.capture.packets = sortPackets(p2LateHidden.capture.packets);
+    const r2LH = assessConversationFaultMedia({ ...p2LateHidden, nowMs: 120 });
+    assert.equal(r2LH.ok, false, kind);
+    assert.equal(r2LH.faultVerified, true, kind);
+    assert.equal(r2LH.stage, "recovery", kind);
+    assert.equal(r2LH.reason, "contradictory_echo_observation", kind);
+    assert.ok(
+      r2LH.missingObservations.includes("complete_caller_recovery_capture"),
+      kind,
+    );
+
+    // #2: removed caller recovery frame
+    const p2Removed = buildFx();
+    const removedB = byDir(p2Removed, "caller")[3];
+    p2Removed.capture.packets = p2Removed.capture.packets.filter(
+      (p) => p !== removedB,
+    );
+    const r2Removed = assessConversationFaultMedia({
+      ...p2Removed,
+      nowMs: 120,
+    });
+    assert.equal(r2Removed.ok, false, kind);
+    assert.equal(r2Removed.faultVerified, true, kind);
+    assert.equal(r2Removed.stage, "recovery", kind);
+    if (kind === "echo") {
+      assert.equal(r2Removed.reason, "missing_echo_observations", kind);
+      assert.ok(
+        r2Removed.missingObservations.includes(
+          "complete_caller_recovery_capture",
+        ),
+        kind,
+      );
+    } else {
+      assert.equal(r2Removed.reason, "unverified_barge_in_recovery", kind);
+    }
+
+    // #2: late silent frame at 101ms cannot endorse recovery
+    const p2LateSilent = buildFx();
+    byDir(p2LateSilent, "caller")[3].arrivalMs = 101;
+    p2LateSilent.capture.packets = sortPackets(p2LateSilent.capture.packets);
+    const r2LateSilent = assessConversationFaultMedia({
+      ...p2LateSilent,
+      nowMs: 120,
+    });
+    assert.equal(r2LateSilent.ok, false, kind);
+    assert.equal(r2LateSilent.faultVerified, true, kind);
+    assert.equal(r2LateSilent.stage, "recovery", kind);
+    assert.equal(r2LateSilent.reason, "missing_echo_observations", kind);
+    assert.ok(
+      r2LateSilent.missingObservations.includes(
+        "complete_caller_recovery_capture",
+      ),
+      kind,
+    );
+
+    // #2 positive control: post-window echo with seq strictly above last in-window frame
+    const p2Post = buildFx();
+    const p2PostC = byDir(p2Post, "caller");
+    const p2PostD = byDir(p2Post, "callee");
+    const lastC = p2PostC[p2PostC.length - 1];
+    const postPayload = p2PostD[2].payload.slice();
+    p2Post.capture.packets = sortPackets([
+      ...p2Post.capture.packets,
+      {
+        ...lastC,
+        sequenceNumber: (lastC.sequenceNumber + 1) & 0xffff,
+        timestamp: (lastC.timestamp + 160) >>> 0,
+        arrivalMs: 101,
+        payload: postPayload,
+        speech: assessCallerSpeech(
+          postPayload,
+          buildEchoRef(p2PostD.slice(0, 3).map((p) => p.payload)),
+        ),
+      },
+    ]);
+    assert.equal(
+      assessConversationFaultMedia({ ...p2Post, nowMs: 120 }).ok,
+      true,
+      kind,
+    );
+
+    // #3: direct assessConversationFaultMedia optional stage identity mismatches (16 cases)
+    for (const [target, expectFaultVerified] of [
+      ["fault", false],
+      ["recovery", true],
+    ]) {
+      for (const [field, value, expectReason] of [
+        ["callIdHash", "c".repeat(64), "call_mismatch"],
+        ["sessionIdHash", "f".repeat(64), "session_mismatch"],
+        ["generation", 777, "generation_mismatch"],
+        ["triggerId", "another-event", "trigger_mismatch"],
+      ]) {
+        const p3 = buildFx();
+        p3[target][field] = value;
+        const r3 = assessConversationFaultMedia({ ...p3, nowMs: 120 });
+        assert.equal(r3.ok, false, `${kind}:${target}:${field}`);
+        assert.equal(
+          r3.faultVerified,
+          expectFaultVerified,
+          `${kind}:${target}:${field}`,
+        );
+        assert.equal(r3.stage, target, `${kind}:${target}:${field}`);
+        assert.equal(r3.reason, expectReason, `${kind}:${target}:${field}`);
+        assert.deepEqual(
+          assessConversationFaultMedia({ ...p3, nowMs: 120 }),
+          r3,
+          `${kind}:${target}:${field}`,
+        );
+      }
+    }
+
+    // #3 positive control: explicit matching identity fields pass
+    const p3Match = buildFx();
+    for (const target of ["fault", "recovery"]) {
+      p3Match[target].callIdHash = p3Match.trigger.callIdHash;
+      p3Match[target].sessionIdHash = p3Match.trigger.sessionIdHash;
+      p3Match[target].generation = p3Match.trigger.generation;
+      p3Match[target].triggerId = p3Match.trigger.triggerId;
+    }
+    assert.equal(
+      assessConversationFaultMedia({ ...p3Match, nowMs: 120 }).ok,
+      true,
+      kind,
+    );
+  }
+});
