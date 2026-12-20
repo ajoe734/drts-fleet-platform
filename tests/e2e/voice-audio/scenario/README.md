@@ -106,7 +106,7 @@ timeout 60s node --import 'data:text/javascript,import {registerHooks} from "nod
    - 只讀 `fixtureRow ?? fixtureFor(caseId)` 的 `expected_tools` 與 `allowed_error_codes`，在通話事後比對已接受的 `tool_call_started`／`tool_call_completed`：檢查覆蓋率（允許重複工具與與執行順序無關之集合比對）、意外工具、未關閉工具、`rejectedToolEvents`、缺失／未知 outcome 與未列入 `allowed_error_codes` 的失敗。合法結果為 `succeeded`、`committed`、`replayed`、有白名單錯誤碼的 `pending`／`failed`／`denied`；此處不宣稱 DB/API 成功。
 4. **`verifyConfirmationStopPoint({ mode, ... })` 與 `verifyC04StopPoints({ confirmCall, rejectCall })`**
    - 依 `git show ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md`（PR #4072 C04 規格）檢核：
-     - `confirm`：須經過有效 `proposal_presented`、**晚於回讀**的明確 `confirmation_decided(confirm)`、單一綁定同版本 `receipt_committed`；有 `respond_to_confirmation` committed 工具時操作 ID 須與收據一致，要求工具證據時還須完整因果工具序列及同操作提交。`requireDispatchReadback` 要求明示 `orderCount=1`、`dispatchCount=1`、`driverTaskCount>=1`。
+     - `confirm`：須經過有效 `proposal_presented`、**晚於回讀**的明確 `confirmation_decided(confirm)`、單一綁定同版本 `receipt_committed`；要求工具證據時須唯一 `committed` 提交、所有 `committed`／`replayed` 工具綁同一收據操作、收據在提交工具起訖時間內（同操作合法 replay 可保留），且完整因果工具序列；快照無工具時序不得冒充因果證據。`requireDispatchReadback` 要求明示 `orderCount=1`、`dispatchCount=1`、`driverTaskCount>=1`。
      - `reject`：須實際到達 `proposal_presented` 與**晚於回讀**的明確 `confirmation_decided(reject)`，且零 `receipt_committed`、零訂單/派單副作用、不得有任何工具 committed/replayed；要求工具證據時需完整因果工具序列與成功回覆，要求讀回時須明示三個零數量（`null` 非零證據）。
      - **未到確認階段獨立標失敗**：無論 `mode` 為 `confirm` 或 `reject`，只要 `stageReached` 停在 `no_call`、`before_session_ready`、`before_proposal`、`proposal_presented_without_decision` 或 `corrected_without_final_decision`，即使零訂單／零收據，仍設 `stoppedBeforeConfirmation: true` 並輸出 `stopped_before_confirmation_stage` 與對應缺口。
      - `verifyC04StopPoints` 要求正向確認與負向拒絕兩通各自獨立且不得共用 `callIdHash`（`reused_call_id_across_c04_runs`）。
@@ -116,7 +116,7 @@ timeout 60s node --import 'data:text/javascript,import {registerHooks} from "nod
    - 檢核 `handoff_wait`、隔離 `agentChannelIdHash` 接聽（`handoff_connected`）、同通話/attempt/lease/owner/channel 且 `answeredAtMs < mediaAckAtMs < deadlineMs` 的橋接 `handoff_media_ack`、到期無人接聽 `no_answer`、撤回 `withdrawn` 與 `lease_expired`。
    - 離線或模擬端（`agent_simulator`、`isolated_agent_ua`）永遠輸出 `humanServiceCredit: { countsAsHumanService: false, d3HumanAgentSatisfied: false, evidenceLevel: "D1_offline_contract" }`；若試圖宣告為真人服務（`claimHumanService: true`）則直接失敗。
 7. **`verifyScenarioRun(options)` 與 `executeAndVerifyCase(executionOptions, verificationOptions)`**
-   - `executeAndVerifyCase` 以唯讀 tap 包裝 `executionOptions.source` 側錄原始觀察再轉交 `executeCase`（絕不把 `verificationOptions` 或 `expected_tools` 傳入 `executeCase`），執行完成後才呼叫 `verifyScenarioRun` 輸出 `{ execution, recordedEvents, verification }`。`caseId`、`callIdHash`、`events`、`executionResult` 只能由執行器與 tap 決定：外層或 `tools`／`confirmation`／`proposal`／`handoff` 選項不可置換這四個證據身分；仍可設定評分選項。獨立離線重播完整已錄事件可直接呼叫 `verifyScenarioRun`。tap 可能收錄在執行器 guard 到期後丟棄的舊時間戳事件；當執行器時鐘超前錄製重播時間，使用實際 `execution.state` 與拒絕紀錄判定，不以原始 tap 事件補造接通。靜默鬧鐘仍由執行器狀態補足期限，不在 `recordedEvents` 增造任何業務事件。
+   - `executeAndVerifyCase` 以唯讀 tap 包裝 `executionOptions.source` 側錄原始觀察再轉交 `executeCase`（絕不把 `verificationOptions` 或 `expected_tools` 傳入 `executeCase`），執行完成後才呼叫 `verifyScenarioRun` 輸出 `{ execution, recordedEvents, verification }`。只把當前 wait 截止前、執行器尚未停止時送達的觀察作為評分候選；`recordedEvents` 保留完整原始 tap 供診斷，後續 callback 不能補成功。`caseId`、`callIdHash`、`events`、`executionResult` 只能由執行器與 tap 決定：外層或 `tools`／`confirmation`／`proposal`／`handoff` 選項不可置換這四個證據身分；仍可設定評分選項。獨立離線重播完整已錄事件可直接呼叫 `verifyScenarioRun`。tap 可能收錄 guard 到期或執行器停止後的 callback；包裝入口以 executor 的受理時窗、最終 `execution.state` 與拒絕紀錄判定，不能以 `execution.state.atMs > replayed.atMs` 猜受理。純 `verifyScenarioRun({ events })` 才能獨立驗證**另一份完整錄製**，不得把停止後的 tap 附在原 executor 上補造接通或確認。靜默鬧鐘仍由執行器狀態補足期限，不在 `recordedEvents` 增造任何業務事件。
 
 ### 與 COMPOSE 及原卡接線位置
 
@@ -127,6 +127,7 @@ import { runLifecycle } from "../compose/lifecycle.mjs";
 import { validateBundle } from "../evidence/validate.mjs";
 import {
   executeAndVerifyCase,
+  verifyScenarioRun,
   verifyC04StopPoints,
 } from "../scenario/verification.mjs";
 
@@ -134,9 +135,15 @@ import {
 // 2. 使用 execution.mjs / verification.mjs 執行並側錄事件（executeCase 不接觸 expected_tools）：
 //    const { execution, recordedEvents, verification } = await executeAndVerifyCase(
 //      { caseId, playbackIndex, callIdHash, source, clock, timeoutMs, send, signal },
-//      { tools: { fixtureRow }, confirmation, proposal, handoff, requireCleanTeardown: true },
+//      { fixtureRow, confirmation, proposal, handoff },
 //    );
-// 3. C04 成對檢核時於兩通各自獨立結束後呼叫 verifyC04StopPoints({ confirmCall, rejectCall })
+// 3. executeCase 於步驟完成或 sip_bye 即停訂閱，故此時尚無 teardown_complete，
+//    不能在上述入口要求 requireCleanTeardown: true。COMPOSE 另行持續收集真實
+//    confirmation_decided、receipt_committed、tool 與 teardown_complete 至完整錄製；
+//    然後 verifyScenarioRun({ caseId, callIdHash, events: completeRecording,
+//      fixtureRow, confirmation, requireCleanTeardown: true });
+//    C04 兩通完整獨立錄製交 verifyC04StopPoints({ confirmCall, rejectCall })。
+//    不可用 executeCase 停止後的 tap callback 補造成功。
 // 4. 結束後由 COMPOSE 呼叫 result.dispose() 逆序清理，並由 evidence/validate.mjs 的 validateBundle 驗證真實 hosted artifacts。
 ```
 
@@ -189,3 +196,17 @@ Codex 退回 #4093 `a8134e0de5acb3e62e6598bfd9adea2f440e9666`；前輪 #4089 `48
 | F9 第二次 BYE 冒充過時攔截     | `verifyProposalLifecycle` 只計特定 proposal/version/playback 綁定的 confirmation/receipt 拒絕                                                                                            | v1→v2 後兩次 `sip_bye` 原 `staleAttemptsBlocked` 非空 → fail/空；v1 過時確認與收據仍受拒且既有正例 pass                                                               | 新播放在真 provider 的觀測待原卡                                       |
 
 本輪 Node.js `v22.23.2`：`timeout 45s node --test --test-name-pattern='^F[5-9]:' tests/e2e/voice-audio/scenario/verification.test.mjs` **5/5 pass**，`timeout 60s node --test tests/e2e/voice-audio/scenario/verification.test.mjs` **22/22 pass**，`timeout 30s node --test tests/e2e/voice-audio/scenario/*.test.mjs` **80/80 pass**，`timeout 120s node --test tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs` **378/378 pass**；各 0 fail/skip/cancel，exit 0。原 17/75/373 是 #4093 結果而非新候選。`node --check`、ESLint、Prettier、diff／trailers 請以最後 closeout 同 SHA 檢查為準；CI 與 Codex 同 SHA 複核 pending。CI `50589404039` 舊版 smoke job `156099994395` failure、voice audio D1 job `156099984205` cancelled，非本輪正向證據，未在 VM 重送或啟動服務。
+
+### #4093 `0d511a837965d1a23dd96971a00556bf35e909f0` 退修：F6/F7/F9 延伸、F10 與接線
+
+Codex 以 Node v22.23.2 的正式函式 probe 對舊候選提出五組最小重現；退修詳見 `ai-status.sh show VOICE-E2E-SCENARIO-001-DEV-3`（`codex-20261220T061916Z-d595442d`），舊版 probe 各 **exit 0、負例誤 pass**。在本檔相關的 `verification.test.mjs` F6 extension／F10／F7 extension／F9 extension 呼叫正式函式；修正版限三個授權檔案。其餘 F1–F9 原樣回歸仍在同一套 unit 中。輸入源、時鐘及 sideEffects 是離線 fixture，未模擬 verifier/reducer 的產品邏輯。
+
+| Finding／驗收                                    | 呼叫路徑與修正邊界                                                                                                                                                                                                                                                        | 0d511a8 舊版 → 新測試結果                                                                                                                                                                                 | 命令、版本及限制                                                                                                                             |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| F6 到期同刻 ACK、同批 BYE、停止後補 confirmation | `executeAndVerifyCase → tappedSource/guardedClock → executorObservations → resolveTimeline`：原始 tap 只診斷；以 guard 當時活躍 wait／實際送達及 executor 終局狀態判受理，不再以 `executionAtMs > replayed.atMs` 猜事件受理；獨立完整錄製走 `verifyScenarioRun({events})` | deadline=100、100ms 送 100ms ACK 或 99ms ACK 加 BYE：原 connected/pass → fail/wait；99ms 準時 ACK pass；`observer.end()` 後同步整批完整 B01：原 pass → fail/missing_event，獨立錄製 pass；F1 靜默鬧鐘照舊 | `timeout 50s node --test tests/e2e/voice-audio/scenario/verification.test.mjs`，26/26（0 fail/skip/cancel，exit 0）；僅 D1，真 UA/PBX 待原卡 |
+| F10 時鐘超前漏計已受理 open tool                 | `resolveTimeline → extractToolsForCall → compareExpectedTools`：不得只保留 completed，已受理的 started 不論 executor final clock 是否更晚均計 open                                                                                                                        | 原 98ms end 誤 pass／openTools=[] → 97ms 受理的 extra 工具在 97ms 或 98ms end 都 fail/open_tool_call                                                                                                      | 同上，F10 case；實際工具結果待 hosted                                                                                                        |
+| F7 重複／錯操作、收據時窗與無時序快照            | `verifyConfirmationStopPoint → hasCausalBookingToolSequence`：所有 effect 工具同操作、**恰一** committed，收據在提交工具 [startedAtMs, completedAtMs] 之內；要求因果證據時無事件時序的快照不得冒充，快照決定時間仍須晚於提案回讀                                          | 增添 other 或同 op 第二 committed、other replayed，81/96ms 窗外收據原誤 pass → fail；同 op replay pass；reject 決定與讀回同 60ms、只給 `runTimeline` 快照原誤 pass → fail；雙通正常 pair pass             | 同上，F7 extension case；真 order/dispatch 數量待 hosted evidence/validate                                                                   |
+| F9 以最終版倒推「舊案攔截」                      | `verifyProposalLifecycle → staleAttemptsBlocked`：比對各版呈現、更正／替代／到期**截至被拒事件當時**，同毫秒按錄製順序；未曾呈現或未更正的收據拒絕不算                                                                                                                    | v1@10 更正@20 前 9/10/15ms 拒絕原誤算 → 空／fail；同 20ms 更正前不計、更正後計；25ms 舊版拒絕與原 F9 過時確認正例仍計                                                                                     | 同上，F9 extension case；真 provider 播放待原卡                                                                                              |
+| 接線示例與完整錄製                               | `executeAndVerifyCase` 固定 top-level `fixtureRow` 身分；`execution.mjs` 步驟完成/BYE 就停訂閱；COMPOSE 另持續收集真實決定、收據、工具與 teardown，完整錄製再離線評分                                                                                                     | 原示例 `tools:{fixtureRow}` 被 top-level undefined 覆寫，`requireCleanTeardown:true` 在停止點尚無 teardown_complete；已改文件示例與補證邊界，無須鏡像文案測試                                             | 文件內容對讀 `verification.mjs` / `execution.mjs:179,246,358–363`；後續 hosted COMPOSE／原卡驗收不在本 VM 執行                               |
+
+本輪本機執行 Node v22.23.2：`timeout 50s node --test tests/e2e/voice-audio/scenario/verification.test.mjs` **26/26 pass**、`timeout 90s node --test tests/e2e/voice-audio/scenario/*.test.mjs` **84/84 pass**、`timeout 120s node --test tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs` **382/382 pass**，皆 exit 0，無 fail/skip/cancel；`node --check`、`eslint --max-warnings=0`、`prettier --check`、`git diff --check` exit 0（最終 closeout SHA 需再核對）。未啟 SIP UA/PBX/DB/產品服務/Docker。舊候選 CI runs `50590414336` in_progress、`50590414376` queued（本輪僅查一次，非新候選證據）；同 SHA 新候選 review/CI/merge 及原卡 hosted acceptance 尚待 bus 與原卡 owner。

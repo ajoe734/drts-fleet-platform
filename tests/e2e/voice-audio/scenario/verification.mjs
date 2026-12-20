@@ -226,12 +226,19 @@ export function detectForbiddenInjections({
   };
 }
 
+// Only the wrapper can attest which callbacks were delivered while the
+// executor was subscribed and inside its current guarded wait. Raw tap events
+// remain separate for injection diagnostics; never treat them as accepted.
+const executorObservations = new WeakMap();
+
 function resolveTimeline({ events, executionResult, callIdHash }) {
   if (events !== undefined) {
     if (!Array.isArray(events)) {
       throw new TypeError("events must be an array when provided");
     }
-    const replayable = events.filter(
+    const witnessed =
+      executionResult && executorObservations.get(executionResult);
+    const replayable = (witnessed?.events ?? events).filter(
       (event) =>
         event &&
         typeof event === "object" &&
@@ -246,33 +253,42 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
       replayable.length > 0 &&
       Number.isSafeInteger(executionAtMs) &&
       executionAtMs > replayed.state.atMs;
-    // A tap sees input *before* executeCase's deadline guard. An observation
-    // carrying an earlier atMs can be discarded at delivery time; replaying
-    // the tap alone would accept it. Use the executor's actual state/rejections
-    // when its clock advanced beyond the recorded timestamps. For independent
-    // offline post-hoc input (no executor, or later appended observations),
-    // keep replay as the source of truth.
-    if (executionAdvanced) replayed.state = executionResult.state;
+    // A raw tap sees input before executeCase's guard. Wrapper witnesses only
+    // deliveries inside its active wait; executor state/rejections remain
+    // authoritative even when the final clock equals a recorded timestamp.
+    // Independent offline recordings (without a wrapper) replay as provided.
+    if (witnessed || executionAdvanced) replayed.state = executionResult.state;
     const acceptedEvents = replayed.outcomes
-      .filter(
-        (outcome) =>
-          outcome.accepted &&
-          (!callIdHash || outcome.event.callIdHash === callIdHash) &&
-          (!executionAdvanced ||
-            !["tool_call_started", "tool_call_completed"].includes(
-              outcome.event.type,
-            ) ||
-            (executionResult.state.calls[outcome.event.callIdHash]?.tools?.[
-              outcome.event.toolCallIdHash
-            ]?.status === "completed" &&
-              (outcome.event.type !== "tool_call_completed" ||
-                executionResult.state.calls[outcome.event.callIdHash].tools[
-                  outcome.event.toolCallIdHash
-                ].outcome === outcome.event.outcome))),
-      )
+      .filter((outcome) => {
+        if (
+          !outcome.accepted ||
+          (callIdHash && outcome.event.callIdHash !== callIdHash)
+        )
+          return false;
+        if (
+          !(executionAdvanced || witnessed) ||
+          !["tool_call_started", "tool_call_completed"].includes(
+            outcome.event.type,
+          )
+        )
+          return true;
+        const actualTool =
+          executionResult.state.calls[outcome.event.callIdHash]?.tools?.[
+            outcome.event.toolCallIdHash
+          ];
+        if (outcome.event.type === "tool_call_started")
+          return (
+            actualTool?.status === "started" ||
+            actualTool?.status === "completed"
+          );
+        return (
+          actualTool?.status === "completed" &&
+          actualTool.outcome === outcome.event.outcome
+        );
+      })
       .map((outcome) => outcome.event);
     const callRejections = (
-      executionAdvanced
+      executionAdvanced || witnessed
         ? (executionResult.rejections ?? [])
         : replayed.rejections
     ).filter(
@@ -549,7 +565,7 @@ function hasCausalBookingToolSequence(
     present.startedAtMs !== null &&
     present.completedAtMs !== null &&
     respond.completedAtMs !== null;
-  if (!hasTimestamps) return true;
+  if (!hasTimestamps) return false; // A snapshot cannot establish tool causality.
   const firstResolve = resolves[0];
   return (
     firstResolve.completedAtMs <= prepare.startedAtMs &&
@@ -627,6 +643,13 @@ export function verifyConfirmationStopPoint({
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
     }
+    if (
+      !decisionEvent &&
+      activeProposal?.decided &&
+      activeProposal.decidedAtMs <= activeProposal.presentedAtMs
+    ) {
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    }
     if (stoppedBeforeConfirmation) {
       reasons.push(VERIFICATION_REASONS.STOPPED_BEFORE_CONFIRMATION_STAGE);
       if (!activeProposal) {
@@ -671,18 +694,37 @@ export function verifyConfirmationStopPoint({
     }
     // A receipt for the proposal is not enough: the committing tool must
     // carry that exact operation, not a different successful operation.
-    const committingTools = observedTools.filter(
-      (tool) =>
-        tool.name === "respond_to_confirmation" &&
-        ["committed", "replayed"].includes(tool.outcome),
+    const effectTools = observedTools.filter((tool) =>
+      ["committed", "replayed"].includes(tool.outcome),
     );
+    const committed = effectTools.filter((t) => t.outcome === "committed");
+    const operationIdHash = matchingReceipts[0]?.operationIdHash;
+    const receiptEvents = timeline.acceptedEvents?.filter(
+      (event) => event.type === "receipt_committed",
+    );
+    const committingTool = committed[0];
+    const receiptEvent = receiptEvents?.[0];
     if (
-      (requireBookingTools || committingTools.length > 0) &&
-      !committingTools.some(
-        (tool) =>
-          tool.outcome === "committed" &&
-          tool.operationIdHash === matchingReceipts[0]?.operationIdHash,
-      )
+      (requireBookingTools || effectTools.length > 0) &&
+      (committed.length !== 1 ||
+        committed[0].name !== "respond_to_confirmation" ||
+        !operationIdHash ||
+        effectTools.some(
+          (tool) =>
+            tool.operationIdHash !== operationIdHash ||
+            tool.name !== committed[0].name ||
+            (receiptEvent &&
+              (tool.completedAtMs === null ||
+                tool.completedAtMs < receiptEvent.atMs)),
+        ) ||
+        (receiptEvents &&
+          (receiptEvents.length !== 1 ||
+            receiptEvent.operationIdHash !== operationIdHash ||
+            committingTool.startedAtMs === null ||
+            committingTool.completedAtMs === null ||
+            receiptEvent.atMs < committingTool.startedAtMs ||
+            receiptEvent.atMs > committingTool.completedAtMs)) ||
+        (requireBookingTools && !receiptEvents))
     ) {
       reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
     }
@@ -840,6 +882,21 @@ export function verifyProposalLifecycle({
 
   const matchesProposal = (event) =>
     !proposalIdHash || event.proposalIdHash === proposalIdHash;
+  // Rejections and accepted events retain their original payloads. The wrapper
+  // clones tap observations, so match by value when checking same-ms ordering.
+  const positionOf = (event) =>
+    Array.isArray(events)
+      ? events.findIndex(
+          (source) =>
+            source === event ||
+            JSON.stringify(source) === JSON.stringify(event),
+        )
+      : -1;
+  const occurredBefore = (prior, event) =>
+    prior.atMs < event.atMs ||
+    (prior.atMs === event.atMs &&
+      prior.sourceIndex >= 0 &&
+      positionOf(event) > prior.sourceIndex);
 
   const presentedVersions = timeline.acceptedEvents
     ? timeline.acceptedEvents
@@ -850,6 +907,7 @@ export function verifyProposalLifecycle({
         .map((event) => ({
           proposalIdHash: event.proposalIdHash,
           proposalVersion: event.proposalVersion,
+          sourceIndex: positionOf(event),
           playbackIdHash: event.playbackIdHash,
           playbackGeneration: event.playbackGeneration ?? null,
           atMs: event.atMs,
@@ -860,6 +918,7 @@ export function verifyProposalLifecycle({
         .map(([id, proposal]) => ({
           proposalIdHash: id,
           proposalVersion: proposal.lastVersion,
+          sourceIndex: -1,
           playbackIdHash: proposal.playbackIdHash,
           playbackGeneration: proposal.playbackGeneration ?? null,
           atMs: proposal.presentedAtMs,
@@ -878,6 +937,7 @@ export function verifyProposalLifecycle({
           proposalIdHash: event.proposalIdHash,
           proposalVersion: event.proposalVersion,
           atMs: event.atMs,
+          sourceIndex: positionOf(event),
         }))
     : [];
 
@@ -915,13 +975,21 @@ export function verifyProposalLifecycle({
       (version) =>
         version.proposalIdHash === event.proposalIdHash &&
         event.proposalVersion === version.proposalVersion &&
-        (event.proposalVersion < (finalProposal?.lastVersion ?? 0) ||
+        occurredBefore(version, event) &&
+        (corrections.some(
+          (correction) =>
+            correction.proposalIdHash === version.proposalIdHash &&
+            correction.proposalVersion === version.proposalVersion &&
+            occurredBefore(correction, event),
+        ) ||
+          presentedVersions.some(
+            (newer) =>
+              newer.proposalIdHash === version.proposalIdHash &&
+              newer.proposalVersion > version.proposalVersion &&
+              occurredBefore(newer, event),
+          ) ||
           (rejection.code === REJECTIONS.EXPIRED_PROPOSAL &&
-            event.atMs >= version.expiresMs) ||
-          (event.type === "confirmation_decided" &&
-            (event.playbackIdHash !== version.playbackIdHash ||
-              (version.playbackGeneration !== null &&
-                event.playbackGeneration !== version.playbackGeneration)))),
+            event.atMs >= version.expiresMs)),
     );
   });
 
@@ -1330,6 +1398,23 @@ export async function executeAndVerifyCase(
     throw new TypeError("executeAndVerifyCase requires executionOptions");
   }
   const recordedEvents = [];
+  const deliveredEvents = [];
+  let activeWait = null;
+  let ended = false;
+  const rawClock = executionOptions.clock;
+  const guardedClock = rawClock && {
+    ...rawClock,
+    now: (...args) => rawClock.now(...args),
+    at(deadline, wake) {
+      const wait = { deadline };
+      activeWait = wait;
+      const disarm = rawClock.at(deadline, wake);
+      return () => {
+        if (activeWait === wait) activeWait = null;
+        disarm();
+      };
+    },
+  };
   const rawSource = executionOptions.source;
   const tappedSource = rawSource
     ? {
@@ -1338,8 +1423,33 @@ export async function executeAndVerifyCase(
           return rawSource.subscribe({
             ...callbacks,
             event(observation) {
-              recordedEvents.push(structuredClone(observation));
+              const copy = structuredClone(observation);
+              recordedEvents.push(copy);
+              // Mirror only the executor's public guard boundary. Its reducer
+              // and final state remain authoritative for acceptance/rejection.
+              if (
+                !ended &&
+                activeWait &&
+                rawClock.now() < activeWait.deadline &&
+                observation.callIdHash === executionOptions.callIdHash
+              ) {
+                deliveredEvents.push(copy);
+              }
               callbacks.event(observation);
+              if (
+                !activeWait ||
+                observation.type === "sip_bye" ||
+                observation.type === "handoff_withdrawn"
+              )
+                ended = true;
+            },
+            end(...args) {
+              callbacks.end(...args);
+              ended = true;
+            },
+            error(...args) {
+              callbacks.error(...args);
+              ended = true;
             },
           });
         },
@@ -1349,7 +1459,9 @@ export async function executeAndVerifyCase(
   const execution = await executeCase({
     ...executionOptions,
     source: tappedSource,
+    clock: guardedClock,
   });
+  executorObservations.set(execution, { events: deliveredEvents });
 
   const verification = verifyScenarioRun({
     ...verificationOptions,

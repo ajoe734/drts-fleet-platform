@@ -6,6 +6,7 @@ import {
   compileCase,
   createMonotonicClock,
   indexPlaybackAssets,
+  runTimeline,
 } from "./timeline.mjs";
 import {
   CONFIRMATION_MODES,
@@ -380,17 +381,17 @@ test("rewriting expected_tools leaves executeCase commands identical and only ch
       "committed",
     ),
   ];
+  // Separate, independently captured full recording; do not attach events
+  // appended after executeCase stopped to the wrapper's executor result.
   const origCheck = compareExpectedTools({
     caseId: "VA-C03",
     callIdHash: "call-c03-iso",
     events: withToolEvents,
-    executionResult: execution,
   });
   const mutatedCheck = compareExpectedTools({
     caseId: "VA-C03",
     callIdHash: "call-c03-iso",
     events: withToolEvents,
-    executionResult: execution,
     fixtureRow: mutatedRow,
   });
   assert.equal(origCheck.passed, true);
@@ -921,7 +922,7 @@ test("VA-C04 barge-in before proposal passes at 1150 ms via executeAndVerifyCase
         expiresMs: 2000,
       },
     ],
-    executionResult: execution,
+    executionResult: { commands: execution.commands },
     expectedBargeInOffsetMs: 1150,
   });
   assert.equal(leaked.passed, false);
@@ -1000,7 +1001,6 @@ test("VA-C03 post-readback correction invalidates v1 and fences stale confirmati
   const lifecycle = verifyProposalLifecycle({
     callIdHash: "call-c03-corr",
     events: fullEvents,
-    executionResult: execution,
     proposalIdHash: "prop-c03",
     expectCorrection: true,
     expectedFinalDecision: "confirm",
@@ -2015,5 +2015,313 @@ test("F9: second BYE is not evidence of a blocked superseded proposal", () => {
   assert.equal(
     withStale.staleAttemptsBlocked[0].code,
     REJECTIONS.STALE_GENERATION,
+  );
+});
+
+test("F6 extension: delivery at timeout and callbacks after end never become accepted evidence", async () => {
+  for (const [deliveryMs, timestamp, extraBye, expected] of [
+    [100, 100, false, false],
+    [100, 99, true, false],
+    [99, 99, false, true],
+  ]) {
+    const d = createOfflineDriver("VA-H08", "guard-extended", {
+      timeoutMs: 90,
+      verification: {
+        tools: false,
+        handoff: {
+          attemptIdHash: "attempt-1",
+          expectedOutcome: HANDOFF_OUTCOMES.CONNECTED,
+          strictNoRejections: true,
+        },
+      },
+    });
+    d.ready();
+    d.audio(6, "utt_h08_01");
+    d.event("handoff_requested", 10, { ...baseLease, deadlineMs: 200 });
+    d.event("handoff_connected", 40, {
+      ...baseLease,
+      agentChannelIdHash: "isolated-agent-chan-1",
+    });
+    d.to(deliveryMs);
+    d.observer.event({
+      type: "handoff_media_ack",
+      atMs: timestamp,
+      callIdHash: "guard-extended",
+      ...baseLease,
+      agentChannelIdHash: "isolated-agent-chan-1",
+      eventRef: "evt_h08_takeover",
+    });
+    if (extraBye) d.event("sip_bye", 100);
+    const r = await d.runPromise;
+    assert.equal(r.verification.handoff.passed, expected);
+    assert.equal(r.verification.passed, expected);
+    assert.equal(
+      r.execution.state.handoffs["attempt-1"].state,
+      expected ? "connected" : "wait",
+    );
+  }
+
+  const d = createOfflineDriver("VA-B01", "A", {
+    verification: {
+      confirmation: {
+        mode: "confirm",
+        requireBookingTools: true,
+        requireDispatchReadback: true,
+        sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+      },
+    },
+  });
+  d.ready();
+  d.observer.end();
+  for (const event of buildB01ConfirmEvents("A").slice(5)) {
+    d.observer.event(event);
+  }
+  const r = await d.runPromise;
+  assert.equal(r.execution.reason, "missing_event");
+  assert.equal(r.recordedEvents.length > 5, true); // diagnostic raw tap retained
+  assert.equal(r.verification.confirmation.passed, false);
+  assert.equal(r.verification.passed, false);
+  assert.equal(
+    verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: "A",
+      events: buildB01ConfirmEvents("A"),
+      confirmation: { mode: "confirm" },
+    }).passed,
+    true, // independent complete recording is still verifiable
+  );
+});
+
+test("F10: accepted open tool survives executor clock advancement", async () => {
+  for (const advance of [false, true]) {
+    const d = createOfflineDriver("VA-B01", "A");
+    d.ready();
+    for (const event of buildB01ConfirmEvents("A").filter((e) =>
+      e.type.startsWith("tool_call_"),
+    )) {
+      d.event(event.type, event.atMs, event);
+    }
+    d.event("tool_call_started", 97, {
+      toolCallIdHash: "extra",
+      name: "resolve_location",
+    });
+    if (advance) d.to(98);
+    d.observer.end();
+    const r = await d.runPromise;
+    assert.equal(r.execution.state.calls.A.tools.extra.status, "started");
+    assert.equal(r.verification.passed, false);
+    assert.equal(
+      r.verification.tools.openTools.some((t) => t.toolCallIdHash === "extra"),
+      true,
+    );
+    assert.ok(
+      r.verification.tools.reasons.includes(
+        VERIFICATION_REASONS.OPEN_TOOL_CALL,
+      ),
+    );
+  }
+});
+
+test("F7 extension: single committing operation, bounded receipt, and snapshot readback", () => {
+  const confirm = {
+    caseId: "VA-B01",
+    callIdHash: "confirm-extended",
+    events: buildB01ConfirmEvents("confirm-extended"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+  };
+  const reject = {
+    caseId: "VA-B01",
+    callIdHash: "reject-extended",
+    events: buildB01RejectEvents("reject-extended"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 },
+  };
+  const pair = (events, rejectCall = reject) =>
+    verifyC04StopPoints({
+      confirmCall: { ...confirm, events },
+      rejectCall,
+    });
+  assert.equal(pair(confirm.events).passed, true);
+  for (const [outcome, operationIdHash] of [
+    ["committed", "other"],
+    ["committed", "op-b01-1"],
+    ["replayed", "other"],
+  ]) {
+    const events = structuredClone(confirm.events);
+    events.splice(
+      -2,
+      0,
+      ...toolPair(
+        confirm.callIdHash,
+        "t6",
+        "respond_to_confirmation",
+        96,
+        99,
+        outcome,
+        { operationIdHash },
+      ),
+    );
+    assert.equal(pair(events).passed, false);
+    assert.ok(
+      pair(events).confirmResult.reasons.includes(
+        VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE,
+      ),
+    );
+  }
+  const wrongEffect = structuredClone(confirm.events);
+  wrongEffect.splice(
+    -2,
+    0,
+    ...toolPair(
+      confirm.callIdHash,
+      "t6",
+      "prepare_booking",
+      96,
+      99,
+      "committed",
+      {
+        operationIdHash: "other",
+      },
+    ),
+  );
+  assert.equal(pair(wrongEffect).passed, false);
+  const replay = structuredClone(confirm.events);
+  replay.splice(
+    -2,
+    0,
+    ...toolPair(
+      confirm.callIdHash,
+      "t6",
+      "respond_to_confirmation",
+      96,
+      99,
+      "replayed",
+      { operationIdHash: "op-b01-1" },
+    ),
+  );
+  assert.equal(pair(replay).passed, true);
+  const earlyReplay = structuredClone(confirm.events);
+  earlyReplay.push(
+    ...toolPair(
+      confirm.callIdHash,
+      "t6",
+      "respond_to_confirmation",
+      90,
+      94,
+      "replayed",
+      { operationIdHash: "op-b01-1" },
+    ),
+  );
+  earlyReplay.sort((a, b) => a.atMs - b.atMs);
+  assert.equal(pair(earlyReplay).passed, false);
+  for (const atMs of [81, 96]) {
+    const events = structuredClone(confirm.events);
+    const receipt = events.find((e) => e.type === "receipt_committed");
+    receipt.atMs = atMs;
+    // Preserve chronological order to isolate the committing-tool interval.
+    events.splice(events.indexOf(receipt), 1);
+    events.push(receipt);
+    events.sort((a, b) => a.atMs - b.atMs);
+    assert.equal(pair(events).passed, false);
+  }
+  const sameTime = structuredClone(reject.events);
+  sameTime.find((e) => e.type === "confirmation_decided").atMs = 60;
+  assert.equal(
+    pair(confirm.events, {
+      ...reject,
+      events: undefined,
+      executionResult: runTimeline(sameTime),
+    }).passed,
+    false,
+  );
+});
+
+test("F9 extension: pre-correction and pre-presentation receipts are not stale attempts", () => {
+  const callIdHash = "f9-early";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  const events = [
+    ...readyEvents(callIdHash),
+    { type: "proposal_presented", atMs: 10, callIdHash, ...v1, expiresMs: 100 },
+    {
+      type: "confirmation_decided",
+      atMs: 20,
+      callIdHash,
+      ...v1,
+      decision: "correct",
+    },
+    { type: "proposal_presented", atMs: 30, callIdHash, ...v2, expiresMs: 100 },
+  ];
+  const opts = {
+    callIdHash,
+    proposalIdHash: "p",
+    expectCorrection: true,
+    requireStaleRejectionObserved: true,
+  };
+  for (const atMs of [9, 10, 15]) {
+    const attempt = {
+      type: "receipt_committed",
+      atMs,
+      callIdHash,
+      proposalIdHash: "p",
+      proposalVersion: 1,
+      operationIdHash: "op",
+      receiptIdHash: "rc",
+    };
+    const at = atMs <= 10 ? 5 : 6;
+    const result = verifyProposalLifecycle({
+      ...opts,
+      events: [...events.slice(0, at), attempt, ...events.slice(at)],
+    });
+    assert.equal(result.passed, false);
+    assert.deepEqual(result.staleAttemptsBlocked, []);
+  }
+  const sameMsAttempt = {
+    type: "receipt_committed",
+    atMs: 20,
+    callIdHash,
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    operationIdHash: "op-same",
+    receiptIdHash: "rc-same",
+  };
+  const before = verifyProposalLifecycle({
+    ...opts,
+    events: [...events.slice(0, 6), sameMsAttempt, ...events.slice(6)],
+  });
+  const after = verifyProposalLifecycle({
+    ...opts,
+    events: [...events.slice(0, 7), sameMsAttempt, ...events.slice(7)],
+  });
+  assert.equal(before.staleAttemptsBlocked.length, 0);
+  assert.equal(after.staleAttemptsBlocked.length, 1);
+  const afterCorrect = {
+    type: "receipt_committed",
+    atMs: 25,
+    callIdHash,
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    operationIdHash: "op",
+    receiptIdHash: "rc",
+  };
+  assert.equal(
+    verifyProposalLifecycle({
+      ...opts,
+      events: [...events.slice(0, -1), afterCorrect, events.at(-1)],
+    }).staleAttemptsBlocked.length,
+    1,
   );
 });
