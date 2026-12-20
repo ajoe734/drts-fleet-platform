@@ -3227,38 +3227,65 @@ for (const status of ["fail", "blocked", "not_run"]) {
       pass.artifactVerification = await genuineArtifactVerificationFor(pass);
       history.push(pass);
     }
+    function addRegression(attemptedAt, options = {}) {
+      const runKey = `regression-${status}-${history.length}`;
+      const record = {
+        fail: () =>
+          failRecord({
+            runKey,
+            stage: "TOOL_EXECUTION",
+            withCorrelation: true,
+          }),
+        blocked: () => blockedRecord({}),
+        not_run: () => ({ version: VERSION, status: "not_run" }),
+      }[status]();
+      history.push(
+        attempt({
+          caseId: "VA-A04",
+          candidateSha: CANDIDATE_B,
+          profile: PROFILE_LIVE,
+          evidenceClass: LIVE,
+          attemptedAt,
+          runKey,
+          record,
+          ...options,
+        }),
+      );
+    }
     function pending() {
       const result = reconcileMilestoneEvidence(cases, history);
       assert.deepEqual(result.rejected, []);
-      return result.cases
-        .find((c) => c.caseId === "VA-A03")
-        .attempts[0].gaps.includes("pending_remediation_verification");
+      const gap = "pending_remediation_verification";
+      const a03 = result.cases.find((c) => c.caseId === "VA-A03");
+      const originalScope = a03.byScope.find(
+        (scope) => scope.candidateSha === CANDIDATE_A,
+      );
+      const pendingOnAttempt = a03.attempts[0].gaps.includes(gap);
+      assert.equal(originalScope.gaps.includes(gap), pendingOnAttempt);
+      return pendingOnAttempt;
     }
+
+    const otherFix = "VOICE-E2E-UNRELATED-011";
     await addPass("VA-A03", fixTaskId);
     await addPass("VA-A04", fixTaskId);
     assert.equal(pending(), false);
 
-    const runKey = `regression-${status}`;
-    const record = {
-      fail: () =>
-        failRecord({ runKey, stage: "TOOL_EXECUTION", withCorrelation: true }),
-      blocked: () => blockedRecord({}),
-      not_run: () => ({ version: VERSION, status: "not_run" }),
-    }[status]();
-    history.push(
-      attempt({
-        caseId: "VA-A04",
-        candidateSha: CANDIDATE_B,
-        profile: PROFILE_LIVE,
-        evidenceClass: LIVE,
-        attemptedAt: "2026-12-14T03:00:00.000Z",
-        runKey,
-        record,
-      }),
-    );
+    addRegression("2026-12-14T03:00:00.000Z");
     assert.equal(pending(), true);
-    await addPass("VA-A04", "VOICE-E2E-UNRELATED-011");
+    await addPass("VA-A04", otherFix);
     assert.equal(pending(), true, "another fix cannot clear the original gap");
+    await addPass("VA-A04", fixTaskId);
+    assert.equal(pending(), false);
+
+    // A different scope can arrive late. Its 05:30 regression invalidates
+    // the 05:00 retest, even though we already saw another fix pass at 06:00.
+    await addPass("VA-A04", otherFix);
+    assert.equal(pending(), false);
+    addRegression("2026-12-14T05:30:00.000Z", {
+      scopeSeed: "-other-config",
+      retestOf: { fixTaskId: otherFix },
+    });
+    assert.equal(pending(), true);
     await addPass("VA-A04", fixTaskId);
     assert.equal(pending(), false);
   });

@@ -719,10 +719,10 @@ function scopeReports(cases) {
  * Pure reconciliation of per-attempt voice milestone results against the
  * existing `loadCaseMap()` denominator and the `validateBundle` evidence
  * contract. Every one of the case map's cases is always present in the
- * result, including cases with zero attempts. Every attempt for a case is
- * retained in arrival order, grouped (never merged) by the exact candidate
- * SHA/profile/scope it ran under; a later attempt never replaces or removes
- * an earlier one, and the function performs no I/O beyond reading the
+ * result, including cases with zero attempts. Attempts must arrive in
+ * increasing time order within each case and candidate SHA/profile/scope.
+ * Across scopes, accepted attempts are reported chronologically and grouped
+ * by their exact scope. The function performs no I/O beyond reading the
  * canonical case-map fixture (via `loadCaseMap()`, for denominator
  * cross-checking), and performs no scheduling, self assignment or self
  * approval.
