@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { redactPii } from "../shared/pii-redactor";
+import {
+  checkOpsDetail,
+  checkOpsReadback,
+  type OpsDetail,
+  type OpsReadback,
+} from "./ops-instruction-reconciliation";
 
 export const ORIGINAL_TASK_ID = "SR-LIVE-DRIVER-001" as const;
 export const DEV_TASK_ID = "SR-LIVE-DRIVER-001-DEV" as const;
@@ -206,6 +212,7 @@ export interface SensitiveLeakFinding {
 }
 
 export interface ScenarioServerReadbackInput {
+  ops_action?: OpsReadback;
   source: string;
   receipt_id: string;
   event_ref: string;
@@ -607,6 +614,9 @@ export interface CleanupDetail {
 }
 
 export interface DriverScenarioRecordInput {
+  // Per platform, capture the jobs → presence write after login or the
+  // owned trip completion in the proof scenario, with a hashed readback.
+  ops_detail?: OpsDetail;
   platform: NativePlatform;
   device_alias: string;
   OS: string;
@@ -19625,6 +19635,8 @@ export function evaluateLiveDriverEvidence(
   // 5. Validate scenario records across both platforms
   const scenariosRaw = Array.isArray(input.scenarios) ? input.scenarios : null;
   const seenPlatformScenarios = new Set<string>();
+  const opsPlatforms = new Set<NativePlatform>();
+  const opsReceiptIds = new Set<string>();
   const seenEvidenceHashes = new Set<string>();
   const seenEvidencePaths = new Set<string>();
   const orderRefsByPlatform = new Map<NativePlatform, string>();
@@ -20294,6 +20306,7 @@ export function evaluateLiveDriverEvidence(
     embeddedRootText: string;
   }> = [];
   const referencedFilesToCheck: Array<{
+    opsDetail: OpsDetail | null;
     path: string;
     expectedSha256: string;
     fieldPath: string;
@@ -21902,8 +21915,59 @@ export function evaluateLiveDriverEvidence(
         platRefs.add(taskRef);
       }
 
+      let opsDetail: OpsDetail | null = null;
+      if (rec.ops_detail !== undefined) {
+        const checked = checkOpsDetail(
+          rec,
+          parseUtcTimestampUs,
+          isValidReferenceId,
+        );
+        if (typeof checked === "string") {
+          pushError(
+            checked,
+            "background_offline_sos_evidence",
+            `${sPath}.ops_detail`,
+            `Scenario ${compositeKey} cannot establish a completed operations action (${checked}).`,
+          );
+        } else {
+          opsDetail = checked;
+          opsPlatforms.add(plat);
+          const { banner, driverId } = checked.screen;
+          for (const id of [banner.actionId, banner.auditId]) {
+            const key = normalizeUuidRefForComparison(id);
+            if (opsReceiptIds.has(key)) {
+              pushError(
+                "REUSED_OPS_RECEIPT",
+                "background_offline_sos_evidence",
+                `${sPath}.ops_detail`,
+                "An action or audit ID cannot identify different operations captures.",
+              );
+            }
+            opsReceiptIds.add(key);
+          }
+          const drivers = scenarioDriverIdsByPlatform.get(plat) ?? [];
+          drivers.push({
+            scenario: scenarioName as LifecycleScenarioName,
+            driverId,
+            normalizedDriverId: normalizeDriverIdentity(driverId),
+            path: `${sPath}.ops_detail`,
+          });
+          scenarioDriverIdsByPlatform.set(plat, drivers);
+          const instruction = checked.instruction.value;
+          if (
+            instruction.kind === "proof_required" &&
+            instruction.taskId &&
+            instruction.orderId
+          ) {
+            explicitTaskIdsByPlatform.get(plat)?.add(instruction.taskId);
+            explicitOrderIdsByPlatform.get(plat)?.add(instruction.orderId);
+          }
+        }
+      }
+
       if (evPath && evSha) {
         referencedFilesToCheck.push({
+          opsDetail,
           path: evPath,
           expectedSha256: evSha,
           fieldPath: `${sPath}.redacted_evidence_path`,
@@ -22074,6 +22138,14 @@ export function evaluateLiveDriverEvidence(
     ];
 
     for (const plat of REQUIRED_PLATFORMS) {
+      if (!opsPlatforms.has(plat)) {
+        pushError(
+          "MISSING_OPS_INSTRUCTION",
+          "background_offline_sos_evidence",
+          "$.scenarios",
+          `Platform ${plat} needs structured instruction, screen action and receipt evidence.`,
+        );
+      }
       for (const scenario of REQUIRED_LIFECYCLE_SCENARIOS) {
         if (!seenPlatformScenarios.has(`${plat}:${scenario}`)) {
           pushError(
@@ -22951,6 +23023,12 @@ export function evaluateLiveDriverEvidence(
               }
             }
 
+            if (
+              stableStringify(parsedArtifact.ops_detail ?? null) !==
+              stableStringify(ref.opsDetail)
+            ) {
+              mismatches.push("ops_detail");
+            }
             if (parsedArtifact.server_readback === undefined) {
               unverifiedItems.push({
                 code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
@@ -23018,6 +23096,24 @@ export function evaluateLiveDriverEvidence(
                     ? srMetaTsUs
                     : srAtUs
                   : (srMetaTsUs ?? srAtUs);
+              const opsIssue = ref.opsDetail
+                ? checkOpsReadback(
+                    ref.opsDetail,
+                    sr.ops_action,
+                    effectiveSrCeilingUs,
+                    parseUtcTimestampUs,
+                  )
+                : sr.ops_action !== undefined
+                  ? "UNEXPECTED_OPS_READBACK"
+                  : null;
+              if (opsIssue) {
+                pushError(
+                  opsIssue,
+                  "background_offline_sos_evidence",
+                  `${ref.fieldPath}.server_readback.ops_action`,
+                  "Server operations evidence does not corroborate the screen action and receipt.",
+                );
+              }
               if (
                 srAtUs !== null &&
                 srMetaTsUs !== null &&

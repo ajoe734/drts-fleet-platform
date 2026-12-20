@@ -26,6 +26,10 @@ import {
   type NativePlatform,
   type UnverifiedDeclarationInput,
 } from "../../../e2e/system-remediation/sr-live-driver-001/evidence";
+import type {
+  OpsDetail,
+  OpsReadback,
+} from "../../../e2e/system-remediation/sr-live-driver-001/ops-instruction-reconciliation";
 
 const ARTIFACT_SOURCE_SHA = "0e722795dec202e960e504a8fa67526fc567ed0f";
 const CHECKER_SHA = "7edcd587e2b824aec37a3ca291ae3bf6be37bf2c";
@@ -166,6 +170,86 @@ function makeValidBuildReceipt(
   };
 }
 
+function opsCapture(row: DriverScenarioRecordInput) {
+  return {
+    platform: row.platform,
+    device_alias: row.device_alias,
+    build_receipt_ref: row.build_receipt_ref,
+    source_SHA: row.source_SHA,
+    observed_runtime_SHA: row.observed_runtime_SHA,
+    synthetic_task_event_ref: row.synthetic_task_event_ref,
+  };
+}
+
+function makeOpsDetail(
+  row: DriverScenarioRecordInput,
+  driverId: string,
+): OpsDetail {
+  const proof = row.scenario === "proof_photo_capture_and_readback";
+  const taskId = row.platform === "ANDROID" ? "TASK-AND-001" : "TASK-IOS-001";
+  const instructionId = proof
+    ? `inst:task:${taskId}:proof_required`
+    : `inst:platform:${driverId}:uber:go_offline_required`;
+  const action = proof ? "complete" : "go_offline";
+  const actionId = `REQ-${row.platform}-${action}`;
+  const time = row.UTC_start.slice(0, 17);
+  return {
+    instruction: {
+      ...opsCapture(row),
+      observedAt: time + "02Z",
+      value: {
+        driverId,
+        instructionId,
+        ...(proof
+          ? {
+              kind: "proof_required",
+              taskId,
+              orderId: row.synthetic_task_event_ref,
+            }
+          : { kind: "go_offline_required", platformCode: "uber" }),
+        severity: "warning",
+        effectiveAt: time + "01Z",
+        availableActions: [{ action, enabled: true, riskLevel: "medium" }],
+      },
+    },
+    screen: {
+      ...opsCapture(row),
+      instructionId,
+      driverId,
+      action,
+      surface: proof ? "trip" : "platform-presence",
+      resourceType: proof ? "driver_task" : "platform_presence",
+      resourceId: proof ? taskId : `${driverId}:uber`,
+      submittedAt: time + "03Z",
+      displayedAt: time + "05Z",
+      requestId: actionId,
+      banner: {
+        actionId,
+        auditId: `AUD-${row.platform}-${action}`,
+        status: "completed",
+      },
+    },
+  };
+}
+
+function makeOpsReadback(row: DriverScenarioRecordInput): OpsReadback {
+  const proof = row.scenario === "proof_photo_capture_and_readback";
+  const screen = row.ops_detail!.screen;
+  return {
+    ...opsCapture(row),
+    state: proof ? "completed" : "offline",
+    receipt: {
+      ...screen.banner,
+      requestId: screen.requestId,
+      actorId: screen.driverId,
+      actionName: proof ? "driver_complete_task" : "set_platform_offline",
+      resourceType: screen.resourceType,
+      resourceId: screen.resourceId,
+      createdAt: row.UTC_start.slice(0, 17) + "04Z",
+    },
+  };
+}
+
 function makeScenarioRecord(
   platform: NativePlatform,
   scenario: LifecycleScenarioName,
@@ -273,6 +357,10 @@ function makeScenarioRecord(
       };
       break;
     case "auth_and_keyboard_input":
+      record.ops_detail = makeOpsDetail(
+        record,
+        isAndroid ? "TEST-DRIVER-01" : "TEST-DRIVER-02",
+      );
       record.auth_keyboard_detail = {
         registration_or_login_observed: true,
         task_list_reached_observed: true,
@@ -399,7 +487,9 @@ function makeAttachmentPayload(
     observed_client: scenario.observed_client,
     observed_server_or_recipient: scenario.observed_server_or_recipient,
     cleanup: scenario.cleanup,
+    ops_detail: scenario.ops_detail,
     server_readback: {
+      ...(scenario.ops_detail ? { ops_action: makeOpsReadback(scenario) } : {}),
       source: "cloud_run_api_readback",
       receipt_id: `SR-${scenario.platform}-${scenario.scenario.toUpperCase()}-001`,
       event_ref: scenario.synthetic_task_event_ref,
@@ -591,7 +681,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       const row = bundle.scenarios.find(
         (s) => s.platform === "IOS" && s.scenario === "auth_and_keyboard_input",
       )!;
-      Reflect.deleteProperty(row, "ops_detail");
+      delete row.ops_detail;
       row.observed_client += ". Operations instruction completed on screen.";
       row.observed_server_or_recipient += ". Action receipt confirmed.";
       const { env } = materializeEvidenceBundle(bundle, tmpDir);
@@ -599,7 +689,9 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
       expect(result.passed).toBe(false);
       expect(result.liveAcceptanceEligible).toBe(false);
       expect(result.gates.background_offline_sos_evidence).toBe("fail");
-      expect(result.errors.map((e) => e.code)).toContain("MISSING_OPS_INSTRUCTION");
+      expect(result.errors.map((e) => e.code)).toContain(
+        "MISSING_OPS_INSTRUCTION",
+      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

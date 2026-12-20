@@ -1,0 +1,301 @@
+import {
+  PLATFORM_CODES,
+  type ActionReceipt,
+  type DriverOpsInstruction,
+  type ResourceActionDescriptor,
+} from "@drts/contracts";
+import type { DriverScenarioRecordInput } from "./evidence";
+
+// The capture envelope is separate from the API DTO. Keep only the join keys
+// and the fields actually displayed by DriverActionReceiptBanner. Never copy
+// titles, messages, links, credentials or account details into this evidence.
+type Capture = Pick<
+  DriverScenarioRecordInput,
+  | "platform"
+  | "device_alias"
+  | "build_receipt_ref"
+  | "source_SHA"
+  | "observed_runtime_SHA"
+  | "synthetic_task_event_ref"
+>;
+
+type Instruction = Pick<
+  DriverOpsInstruction,
+  | "instructionId"
+  | "kind"
+  | "severity"
+  | "driverId"
+  | "platformCode"
+  | "taskId"
+  | "orderId"
+  | "effectiveAt"
+  | "expiresAt"
+  | "availableActions"
+>;
+
+export interface OpsDetail {
+  instruction: Capture & { observedAt: string; value: Instruction };
+  screen: Capture & {
+    instructionId: string;
+    driverId: string;
+    surface: "trip" | "platform-presence";
+    action: ResourceActionDescriptor["action"];
+    resourceType: string;
+    resourceId: string;
+    submittedAt: string;
+    requestId: string; // response envelope, not a label on the banner
+    displayedAt: string;
+    banner: Pick<ActionReceipt, "actionId" | "auditId" | "status">;
+  };
+}
+
+export type OpsReadback = Capture & {
+  // Resource state read back independently of the displayed receipt.
+  state: "offline" | "completed" | "proof_pending";
+  receipt: Required<
+    Pick<
+      ActionReceipt,
+      | "actionId"
+      | "auditId"
+      | "resourceType"
+      | "resourceId"
+      | "status"
+      | "requestId"
+      | "actorId"
+      | "actionName"
+      | "createdAt"
+    >
+  >;
+};
+
+type Json = Record<string, unknown>;
+type ParseUtc = (value: unknown) => bigint | null;
+
+function only(value: unknown, keys: readonly string[]): value is Json {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.keys(value).every((key) => keys.includes(key))
+  );
+}
+
+const bindingKeys = [
+  "platform",
+  "device_alias",
+  "build_receipt_ref",
+  "source_SHA",
+  "observed_runtime_SHA",
+  "synthetic_task_event_ref",
+] as const satisfies readonly (keyof Capture)[];
+
+function matchesCapture(value: Json, row: Json | Capture): boolean {
+  return bindingKeys.every(
+    (key) =>
+      typeof value[key] === "string" &&
+      value[key] !== "" &&
+      value[key] === row[key],
+  );
+}
+
+// deriveDriverOpsInstructions issues these enabled writes. In jobs a platform
+// instruction routes to platform-presence, where the driver confirms offline.
+// On trip, only an owned proof_pending task offers complete. Opening a link,
+// acknowledging a hold or accepting a forwarded offer is not either write.
+export function checkOpsDetail(
+  row: Json,
+  parseUtc: ParseUtc,
+  isReference: (value: unknown) => value is string,
+): OpsDetail | string {
+  const detail = row.ops_detail;
+  if (
+    !only(detail, ["instruction", "screen"]) ||
+    !only(detail.instruction, [...bindingKeys, "observedAt", "value"]) ||
+    !only(detail.screen, [
+      ...bindingKeys,
+      "instructionId",
+      "driverId",
+      "surface",
+      "action",
+      "resourceType",
+      "resourceId",
+      "submittedAt",
+      "requestId",
+      "displayedAt",
+      "banner",
+    ])
+  ) {
+    return "INVALID_OPS_DETAIL";
+  }
+  const { instruction, screen } = detail;
+  if (!matchesCapture(instruction, row) || !matchesCapture(screen, row)) {
+    return "OPS_CAPTURE_MISMATCH";
+  }
+  const validId = (id: unknown): id is string =>
+    isReference(id) && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id);
+  const value = instruction.value;
+  if (
+    !only(value, [
+      "instructionId",
+      "kind",
+      "severity",
+      "driverId",
+      "platformCode",
+      "taskId",
+      "orderId",
+      "effectiveAt",
+      "expiresAt",
+      "availableActions",
+    ]) ||
+    value.severity !== "warning" ||
+    !validId(value.driverId) ||
+    screen.driverId !== value.driverId ||
+    screen.instructionId !== value.instructionId
+  ) {
+    return "INVALID_OPS_INSTRUCTION";
+  }
+
+  if (value.kind === "proof_required") {
+    if (
+      row.scenario !== "proof_photo_capture_and_readback" ||
+      !validId(value.taskId) ||
+      value.orderId !== row.synthetic_task_event_ref ||
+      value.platformCode != null ||
+      value.instructionId !== `inst:task:${value.taskId}:proof_required` ||
+      screen.surface !== "trip" ||
+      screen.action !== "complete" ||
+      screen.resourceType !== "driver_task" ||
+      screen.resourceId !== value.taskId
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+  } else if (value.kind === "go_offline_required") {
+    if (
+      row.scenario !== "auth_and_keyboard_input" ||
+      !PLATFORM_CODES.some((code) => code === value.platformCode) ||
+      value.taskId != null ||
+      value.orderId != null ||
+      value.instructionId !==
+        `inst:platform:${value.driverId}:${value.platformCode}:go_offline_required` ||
+      screen.surface !== "platform-presence" ||
+      screen.action !== "go_offline" ||
+      screen.resourceType !== "platform_presence" ||
+      screen.resourceId !== `${value.driverId}:${value.platformCode}`
+    ) {
+      return "OPS_RESOURCE_MISMATCH";
+    }
+  } else {
+    return "UNSUPPORTED_OPS_INSTRUCTION";
+  }
+
+  const actions = value.availableActions;
+  if (
+    !Array.isArray(actions) ||
+    actions.length !== 1 ||
+    !only(actions[0], ["action", "enabled", "riskLevel", "requiresReason"]) ||
+    actions[0].action !== screen.action ||
+    actions[0].enabled !== true ||
+    actions[0].riskLevel !== "medium" ||
+    (actions[0].requiresReason !== undefined &&
+      actions[0].requiresReason !== false)
+  ) {
+    return "OPS_ACTION_NOT_ENABLED";
+  }
+  const effective = parseUtc(value.effectiveAt);
+  const expires = parseUtc(value.expiresAt);
+  const start = parseUtc(row.UTC_start);
+  const observed = parseUtc(instruction.observedAt);
+  const submitted = parseUtc(screen.submittedAt);
+  const displayed = parseUtc(screen.displayedAt);
+  const end = parseUtc(row.UTC_end);
+  if (
+    effective === null ||
+    start === null ||
+    observed === null ||
+    submitted === null ||
+    displayed === null ||
+    end === null ||
+    observed < start ||
+    observed < effective ||
+    submitted < observed ||
+    (value.expiresAt != null && (expires === null || submitted >= expires)) ||
+    displayed < submitted ||
+    displayed > end
+  ) {
+    return "INVALID_OPS_TIMELINE";
+  }
+  const banner = screen.banner;
+  if (
+    !only(banner, ["actionId", "auditId", "status"]) ||
+    !validId(banner.actionId) ||
+    !validId(banner.auditId) ||
+    banner.actionId.toLowerCase() === banner.auditId.toLowerCase() ||
+    screen.requestId !== banner.actionId
+  ) {
+    return "INVALID_OPS_BANNER";
+  }
+  if (banner.status === "accepted") return "OPS_ACTION_PENDING";
+  if (banner.status === "failed") return "OPS_ACTION_FAILED";
+  if (banner.status !== "completed") return "INVALID_OPS_BANNER";
+  return detail as unknown as OpsDetail;
+}
+
+// Both controllers pass resolvedRequestId as actionId and return requestId,
+// actionName, actorId and createdAt from the audit. These fields are optional
+// on generic ActionReceipt, but present on both of these driver writes.
+export function checkOpsReadback(
+  detail: OpsDetail,
+  readback: unknown,
+  readbackAt: bigint | null,
+  parseUtc: ParseUtc,
+): string | null {
+  const { screen } = detail;
+  if (
+    !only(readback, [...bindingKeys, "state", "receipt"]) ||
+    !matchesCapture(readback, screen) ||
+    !only(readback.receipt, [
+      "actionId",
+      "auditId",
+      "requestId",
+      "resourceType",
+      "resourceId",
+      "status",
+      "actorId",
+      "actionName",
+      "createdAt",
+    ])
+  ) {
+    return "INVALID_OPS_READBACK";
+  }
+  const { receipt } = readback;
+  const proof = screen.action === "complete";
+  if (
+    receipt.resourceId !== screen.resourceId ||
+    receipt.resourceType !== screen.resourceType ||
+    receipt.actorId !== screen.driverId ||
+    receipt.actionName !==
+      (proof ? "driver_complete_task" : "set_platform_offline") ||
+    readback.state !== (proof ? "completed" : "offline") ||
+    receipt.actionId !== screen.banner.actionId ||
+    receipt.auditId !== screen.banner.auditId ||
+    receipt.requestId !== screen.requestId ||
+    receipt.status !== screen.banner.status
+  ) {
+    return "OPS_RECEIPT_MISMATCH";
+  }
+  const created = parseUtc(receipt.createdAt);
+  const submitted = parseUtc(screen.submittedAt);
+  const displayed = parseUtc(screen.displayedAt);
+  if (
+    created === null ||
+    submitted === null ||
+    displayed === null ||
+    readbackAt === null ||
+    created < submitted ||
+    created > displayed ||
+    readbackAt < displayed
+  ) {
+    return "INVALID_OPS_READBACK_TIMELINE";
+  }
+  return null;
+}
