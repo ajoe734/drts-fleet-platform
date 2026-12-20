@@ -238,13 +238,26 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     }
     const witnessed =
       executionResult && executorObservations.get(executionResult);
-    const rejectedInputs = new Set(
-      executionResult?.rejections?.map((r) => r.event),
-    );
+    // Rejections belong to deliveries, not object identities: the same
+    // reference may be accepted first and rejected on its second delivery.
+    const rejectedCopies = new Set();
+    if (witnessed) {
+      const remaining = new Map();
+      for (const { event } of executionResult.rejections ?? []) {
+        remaining.set(event, (remaining.get(event) ?? 0) + 1);
+      }
+      for (let i = witnessed.events.length - 1; i >= 0; i--) {
+        const { original, copy } = witnessed.events[i];
+        if ((remaining.get(original) ?? 0) > 0) {
+          rejectedCopies.add(copy);
+          remaining.set(original, remaining.get(original) - 1);
+        }
+      }
+    }
     const replayable = (
       witnessed
         ? witnessed.events
-            .filter(({ original }) => !rejectedInputs.has(original))
+            .filter(({ copy }) => !rejectedCopies.has(copy))
             .map(({ copy }) => copy)
         : events
     ).filter(
@@ -254,6 +267,12 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
         !SYNTHETIC_FORBIDDEN_EVENT_TYPES.has(event.type),
     );
     const replayed = runTimeline(replayable, createTimelineState());
+    const sourcePositions = [];
+    let rawIndex = 0;
+    for (const event of replayable) {
+      while (rawIndex < events.length && events[rawIndex] !== event) rawIndex++;
+      sourcePositions.push(rawIndex++);
+    }
     // executeCase advances its reducer on an internal alarm without sending a
     // source event. Advance the replayed state to that *observed execution*
     // time, but never invent a business event or report the tick as evidence.
@@ -267,8 +286,9 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
     // authoritative even when the final clock equals a recorded timestamp.
     // Independent offline recordings (without a wrapper) replay as provided.
     if (witnessed || executionAdvanced) replayed.state = executionResult.state;
-    const acceptedEvents = replayed.outcomes
-      .filter((outcome) => {
+    const acceptedOccurrences = replayed.outcomes
+      .map((outcome, index) => ({ outcome, index }))
+      .filter(({ outcome }) => {
         if (
           !outcome.accepted ||
           (callIdHash && outcome.event.callIdHash !== callIdHash)
@@ -295,7 +315,8 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
           actualTool.outcome === outcome.event.outcome
         );
       })
-      .map((outcome) => outcome.event);
+      .map(({ outcome, index }) => ({ event: outcome.event, index }));
+    const acceptedEvents = acceptedOccurrences.map(({ event }) => event);
     const callRejections = (
       executionAdvanced || witnessed
         ? (executionResult.rejections ?? [])
@@ -307,6 +328,27 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
       hasInput: events.length > 0 || Boolean(executionResult),
       state: replayed.state,
       acceptedEvents,
+      acceptedOccurrences: acceptedOccurrences.map(({ event, index }) => ({
+        event,
+        sourceIndex: sourcePositions[index],
+      })),
+      rejectionOccurrences: witnessed
+        ? witnessed.events
+            .filter(({ copy }) => rejectedCopies.has(copy))
+            .map(({ copy }) => ({
+              event: copy,
+              sourceIndex: events.indexOf(copy),
+            }))
+        : replayed.outcomes
+            .map((outcome, index) => ({
+              event: outcome.event,
+              accepted: outcome.accepted,
+              sourceIndex: sourcePositions[index],
+            }))
+            .filter(
+              ({ event, accepted }) =>
+                !accepted && (!callIdHash || event.callIdHash === callIdHash),
+            ),
       callRejections,
       replayedFromEvents: true,
     };
@@ -435,9 +477,9 @@ export function compareExpectedTools({
   const missingExpectedTools = expectedTools.filter(
     (name) => !observedToolNames.includes(name),
   );
-  const unexpectedTools = observedToolNames.filter(
-    (name) => !expectedTools.includes(name),
-  );
+  const unexpectedTools = observedTools
+    .filter((tool) => !tool.name || !expectedTools.includes(tool.name))
+    .map((tool) => tool.name ?? null);
   const disallowedFailures = observedTools.filter((tool) => {
     if (tool.outcome === "failed" || tool.outcome === "denied") {
       return !tool.errorCode || !effectiveAllowedErrors.has(tool.errorCode);
@@ -750,7 +792,7 @@ export function verifyConfirmationStopPoint({
     }
     if (
       requireDispatchReadback &&
-      (sideEffects?.dispatchCount !== 1 || !(sideEffects?.driverTaskCount >= 1))
+      (sideEffects?.dispatchCount !== 1 || sideEffects?.driverTaskCount !== 1)
     ) {
       reasons.push(VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT);
     }
@@ -893,25 +935,24 @@ export function verifyProposalLifecycle({
 
   const matchesProposal = (event) =>
     !proposalIdHash || event.proposalIdHash === proposalIdHash;
-  // Preserve occurrence indices, not payload equality: identical receipts
-  // may be observed on both sides of a same-ms correction.
-  const recordedOutcomes = Array.isArray(events)
-    ? runTimeline(events, createTimelineState()).outcomes
-    : null;
-  const rejectionPositions = new Map();
-  const positionOf = (event, accepted = true) => {
-    if (!recordedOutcomes) return -1;
-    const start = accepted ? 0 : (rejectionPositions.get(event) ?? 0);
-    const index = recordedOutcomes.findIndex(
-      (outcome, i) =>
-        i >= start &&
-        outcome.accepted === accepted &&
-        (outcome.event === event ||
-          JSON.stringify(outcome.event) === JSON.stringify(event)),
-    );
-    if (!accepted && index >= 0) rejectionPositions.set(event, index + 1);
-    return index;
-  };
+  // Reducer outcomes are ordered occurrences, including repeated references
+  // and distinct objects with identical payloads. Consume each exactly once.
+  const presentedPositions = (timeline.acceptedOccurrences ?? []).filter(
+    ({ event }) =>
+      event.type === "proposal_presented" && matchesProposal(event),
+  );
+  const correctionPositions = (timeline.acceptedOccurrences ?? []).filter(
+    ({ event }) =>
+      event.type === "confirmation_decided" &&
+      event.decision === "correct" &&
+      matchesProposal(event),
+  );
+  let presentedCursor = 0;
+  let correctionCursor = 0;
+  const nextPresentedPosition = () =>
+    presentedPositions[presentedCursor++]?.sourceIndex ?? -1;
+  const nextCorrectionPosition = () =>
+    correctionPositions[correctionCursor++]?.sourceIndex ?? -1;
   const occurredBefore = (prior, eventIndex, eventAtMs) =>
     prior.atMs < eventAtMs ||
     (prior.atMs === eventAtMs &&
@@ -927,7 +968,7 @@ export function verifyProposalLifecycle({
         .map((event) => ({
           proposalIdHash: event.proposalIdHash,
           proposalVersion: event.proposalVersion,
-          sourceIndex: positionOf(event),
+          sourceIndex: nextPresentedPosition(),
           playbackIdHash: event.playbackIdHash,
           playbackGeneration: event.playbackGeneration ?? null,
           atMs: event.atMs,
@@ -957,7 +998,7 @@ export function verifyProposalLifecycle({
           proposalIdHash: event.proposalIdHash,
           proposalVersion: event.proposalVersion,
           atMs: event.atMs,
-          sourceIndex: positionOf(event),
+          sourceIndex: nextCorrectionPosition(),
         }))
     : [];
 
@@ -982,42 +1023,43 @@ export function verifyProposalLifecycle({
       receipt.proposalVersion !== finalProposal.lastVersion,
   );
 
-  const staleAttemptsBlocked = timeline.callRejections.filter((rejection) => {
-    const event = rejection.event;
-    if (
-      !STALE_REJECTION_CODES.has(rejection.code) ||
-      !["confirmation_decided", "receipt_committed"].includes(event?.type) ||
-      !targetProposalId ||
-      event.proposalIdHash !== targetProposalId
-    )
-      return false;
-    const eventIndex = positionOf(event, false);
-    return presentedVersions.some(
-      (version) =>
-        version.proposalIdHash === event.proposalIdHash &&
-        event.proposalVersion === version.proposalVersion &&
-        (event.type !== "confirmation_decided" ||
-          ((event.playbackIdHash === undefined ||
-            event.playbackIdHash === version.playbackIdHash) &&
-            (event.playbackGeneration === undefined ||
-              event.playbackGeneration === version.playbackGeneration))) &&
-        occurredBefore(version, eventIndex, event.atMs) &&
-        (corrections.some(
-          (correction) =>
-            correction.proposalIdHash === version.proposalIdHash &&
-            correction.proposalVersion === version.proposalVersion &&
-            occurredBefore(correction, eventIndex, event.atMs),
-        ) ||
-          presentedVersions.some(
-            (newer) =>
-              newer.proposalIdHash === version.proposalIdHash &&
-              newer.proposalVersion > version.proposalVersion &&
-              occurredBefore(newer, eventIndex, event.atMs),
+  const staleAttemptsBlocked = timeline.callRejections.filter(
+    (rejection, rejectionIndex) => {
+      const event = rejection.event;
+      if (
+        !STALE_REJECTION_CODES.has(rejection.code) ||
+        !["confirmation_decided", "receipt_committed"].includes(event?.type) ||
+        !targetProposalId ||
+        event.proposalIdHash !== targetProposalId
+      )
+        return false;
+      const eventIndex =
+        timeline.rejectionOccurrences?.[rejectionIndex]?.sourceIndex ?? -1;
+      return presentedVersions.some(
+        (version) =>
+          version.proposalIdHash === event.proposalIdHash &&
+          event.proposalVersion === version.proposalVersion &&
+          (event.type !== "confirmation_decided" ||
+            (event.playbackIdHash === version.playbackIdHash &&
+              event.playbackGeneration === version.playbackGeneration)) &&
+          occurredBefore(version, eventIndex, event.atMs) &&
+          (corrections.some(
+            (correction) =>
+              correction.proposalIdHash === version.proposalIdHash &&
+              correction.proposalVersion === version.proposalVersion &&
+              occurredBefore(correction, eventIndex, event.atMs),
           ) ||
-          (rejection.code === REJECTIONS.EXPIRED_PROPOSAL &&
-            event.atMs >= version.expiresMs)),
-    );
-  });
+            presentedVersions.some(
+              (newer) =>
+                newer.proposalIdHash === version.proposalIdHash &&
+                newer.proposalVersion > version.proposalVersion &&
+                occurredBefore(newer, eventIndex, event.atMs),
+            ) ||
+            (rejection.code === REJECTIONS.EXPIRED_PROPOSAL &&
+              event.atMs >= version.expiresMs)),
+      );
+    },
+  );
 
   const seenPlaybackIds = new Set();
   let reusedPlaybackId = false;

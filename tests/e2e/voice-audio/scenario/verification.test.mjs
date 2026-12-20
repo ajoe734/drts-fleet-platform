@@ -2388,6 +2388,130 @@ test("F6 follow-up: rejected late correction is not accepted replay evidence", a
   }
 });
 
+test("F6 repeated same-reference correction preserves accepted first delivery", async () => {
+  const callIdHash = "f6-same-object";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  for (const sameReference of [true, false]) {
+    const d = createOfflineDriver("VA-C03", callIdHash, {
+      verification: {
+        tools: false,
+        proposal: { proposalIdHash: "p", expectCorrection: true },
+      },
+    });
+    d.ready();
+    d.event("proposal_presented", 10, {
+      ...v1,
+      eventRef: "evt_c03_rb1",
+      expiresMs: 100,
+    });
+    d.audio(12, "utt_c03_01", v1);
+    d.to(20);
+    const correction = {
+      type: "confirmation_decided",
+      atMs: 20,
+      callIdHash,
+      ...v1,
+      decision: "correct",
+    };
+    d.observer.event(correction);
+    d.observer.event(sameReference ? correction : { ...correction });
+    d.event("proposal_presented", 30, {
+      ...v2,
+      eventRef: "evt_c03_rb2",
+      expiresMs: 100,
+    });
+    d.audio(35, "utt_c03_02", v2);
+    d.observer.end();
+    const result = await d.runPromise;
+    assert.equal(result.execution.reason, "steps_complete");
+    assert.equal(result.verification.proposal.passed, true);
+    assert.equal(result.verification.proposal.corrections.length, 1);
+    assert.equal(
+      result.execution.rejections.filter(
+        (r) => r.code === REJECTIONS.STALE_GENERATION,
+      ).length,
+      1,
+    );
+  }
+});
+
+test("C04 unique driver task readback requires exactly numeric one", () => {
+  const confirm = {
+    callIdHash: "c04-confirm",
+    events: buildB01ConfirmEvents("c04-confirm"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 1, dispatchCount: 1, driverTaskCount: 1 },
+  };
+  const reject = {
+    callIdHash: "c04-reject",
+    events: buildB01RejectEvents("c04-reject"),
+    requireBookingTools: true,
+    requireDispatchReadback: true,
+    sideEffects: { orderCount: 0, dispatchCount: 0, driverTaskCount: 0 },
+  };
+  assert.equal(
+    verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject }).passed,
+    true,
+  );
+  for (const driverTaskCount of [2, 1.5, true, "1", null]) {
+    const result = verifyC04StopPoints({
+      confirmCall: {
+        ...confirm,
+        sideEffects: { ...confirm.sideEffects, driverTaskCount },
+      },
+      rejectCall: reject,
+    });
+    assert.equal(result.passed, false);
+    assert.ok(
+      result.confirmResult.reasons.includes(
+        VERIFICATION_REASONS.INVALID_SIDE_EFFECT_COUNT,
+      ),
+    );
+  }
+  assert.equal(
+    verifyC04StopPoints({
+      confirmCall: { ...confirm, sideEffects: null },
+      rejectCall: reject,
+    }).passed,
+    false,
+  );
+});
+
+test("unknown completed tool without started name cannot evade strict coverage", () => {
+  const events = buildB01ConfirmEvents("A");
+  const bye = events.findIndex((e) => e.type === "sip_bye");
+  const extra = toolPair("A", "x", "unknown", 99, 100);
+  delete extra[0].name;
+  events.splice(bye, 0, ...extra);
+  const result = compareExpectedTools({
+    caseId: "VA-B01",
+    callIdHash: "A",
+    events,
+  });
+  assert.equal(result.passed, false);
+  assert.ok(result.reasons.includes(VERIFICATION_REASONS.UNEXPECTED_TOOL));
+  assert.equal(
+    compareExpectedTools({
+      caseId: "VA-B01",
+      callIdHash: "A",
+      events: buildB01ConfirmEvents("A"),
+    }).passed,
+    true,
+  );
+});
+
 test("F10 follow-up: foreign BYE and rejected withdrawal cannot hide open tool", async () => {
   for (const terminal of ["foreign_bye", "invalid_withdrawal"]) {
     const d = createOfflineDriver("VA-B01", "A");
@@ -2532,4 +2656,127 @@ test("F9 follow-up: stale confirmation must bind real playback; duplicate same-m
   });
   assert.equal(both.staleAttemptsBlocked.length, 1);
   assert.equal(both.passed, true);
+});
+
+test("F9 independent identical receipts use their actual input occurrence", () => {
+  const callIdHash = "f9-occurrence";
+  const v1 = {
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    playbackIdHash: "pb1",
+    playbackGeneration: 1,
+  };
+  const v2 = {
+    ...v1,
+    proposalVersion: 2,
+    playbackIdHash: "pb2",
+    playbackGeneration: 2,
+  };
+  const first = [
+    ...readyEvents(callIdHash),
+    { type: "proposal_presented", callIdHash, atMs: 10, ...v1, expiresMs: 100 },
+  ];
+  const correction = {
+    type: "confirmation_decided",
+    atMs: 20,
+    callIdHash,
+    ...v1,
+    decision: "correct",
+  };
+  const second = {
+    type: "proposal_presented",
+    atMs: 30,
+    callIdHash,
+    ...v2,
+    expiresMs: 100,
+  };
+  const receipt = {
+    type: "receipt_committed",
+    atMs: 20,
+    callIdHash,
+    proposalIdHash: "p",
+    proposalVersion: 1,
+    operationIdHash: "op",
+    receiptIdHash: "rc",
+  };
+  const opts = {
+    callIdHash,
+    proposalIdHash: "p",
+    expectCorrection: true,
+    requireStaleRejectionObserved: true,
+  };
+  for (const inputs of [
+    [receipt, correction],
+    [correction, receipt],
+    [{ ...receipt }, correction, receipt],
+    [receipt, correction, receipt],
+    [receipt, correction, { ...receipt }],
+    JSON.parse(JSON.stringify([{ ...receipt }, correction, receipt])),
+  ]) {
+    const events = [...first, ...inputs, second];
+    const result = verifyProposalLifecycle({ ...opts, events });
+    const expected =
+      inputs.length === 2 && inputs[0].type === "receipt_committed" ? 0 : 1;
+    assert.equal(result.staleAttemptsBlocked.length, expected);
+    assert.equal(result.passed, expected === 1);
+  }
+  for (const atMs of [19, 21]) {
+    const event = { ...receipt, atMs };
+    const events =
+      atMs === 19
+        ? [...first, event, correction, second]
+        : [...first, correction, event, second];
+    assert.equal(
+      verifyProposalLifecycle({ ...opts, events }).staleAttemptsBlocked.length,
+      atMs === 19 ? 0 : 1,
+    );
+  }
+  const valid = {
+    type: "confirmation_decided",
+    atMs: 35,
+    callIdHash,
+    ...v1,
+    decision: "confirm",
+  };
+  for (const missing of ["playbackIdHash", "playbackGeneration", "both"]) {
+    const attempt = { ...valid };
+    if (missing !== "playbackGeneration") delete attempt.playbackIdHash;
+    if (missing !== "playbackIdHash") delete attempt.playbackGeneration;
+    assert.equal(
+      verifyProposalLifecycle({
+        ...opts,
+        events: [...first, correction, second, attempt],
+      }).staleAttemptsBlocked.length,
+      0,
+    );
+  }
+  assert.equal(
+    verifyProposalLifecycle({
+      ...opts,
+      events: [...first, correction, second, valid],
+    }).staleAttemptsBlocked.length,
+    1,
+  );
+  for (const type of [
+    "synthetic_success",
+    "injected_confirmation",
+    "text_injected",
+    "oracle_tool_call",
+  ]) {
+    const result = verifyScenarioRun({
+      caseId: "VA-C03",
+      callIdHash,
+      events: [
+        ...first,
+        correction,
+        second,
+        valid,
+        { type, callIdHash, atMs: 40 },
+      ],
+      tools: false,
+      proposal: opts,
+    });
+    assert.equal(result.passed, false);
+    assert.ok(result.reasons.some((reason) => reason.startsWith("forbidden_")));
+  }
 });
