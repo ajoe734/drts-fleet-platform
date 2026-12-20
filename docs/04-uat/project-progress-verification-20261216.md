@@ -1,5 +1,7 @@
 # DRTS 進度複核與 Supervisor 接續結論 — 2026-12-16
 
+> **2026-12-20 後續複核：** 本頁是12/16歷史快照；目前進度與執行規格改讀[12/20最新版](project-progress-verification-20261220.md)。#4070/#4074/#4075/#4080/#4086已有後續合併，以下舊候選失敗不可當成目前未修狀態。
+
 **核對與撰寫：ChatGPT。** 本報告將本次對話結論更新到已實讀的程式、GitHub PR、CI logs 與完整叫車 artifact，再交現有 Supervisor 執行。日期：2026-12-16（Asia/Taipei）；遠端證據觀察時間：2026-12-16 12:33:27 UTC（20:33:27 台北）。
 
 ## 1. 結論與使用方式
@@ -110,4 +112,4 @@ receipt歷史用量為當輪138108 micros（US$0.138108）、當時累計809217 
 
 **文件上GitHub不等於Supervisor已派工。** 本回合沒有現場active board或dispatch收據；[接續文件第1節](../03-runbooks/project-supervisor-continuation-20261216.md#1-supervisor-第一個動作採納並讀回)要求真正Supervisor讀原卡、用既有metadata transaction採納、show讀回並回填收據。現有GitHub bus沒有文件自動匯入/assign命令。這份補充不建立第二套入口。
 
-開發單位如不同意，依[接續文件第5節](../03-runbooks/project-supervisor-continuation-20261216.md#5-回覆交審與結案)提交原finding、完整SHA、正式caller、重現與反證；可用`docs/04-uat/project-progress-feedback-20261216.md`。不需另開數字分類器、永久相容路徑或新任務看板。
+開發單位如不同意，依[接續文件第5節](../03-runbooks/project-supervisor-continuation-20261216.md#5-回覆交審與結案)提交原finding、完整SHA、正式caller、重現與反證；可用[目前書面回饋模板](project-progress-feedback-20261220.md)。不需另開數字分類器、永久相容路徑或新任務看板。

@@ -1,5 +1,7 @@
 # DRTS Supervisor 接續執行規格 — 2026-12-16
 
+> **2026-12-20 後續複核：** 本頁是12/16歷史快照；目前進度與執行規格改讀[12/20最新版](project-supervisor-continuation-20261220.md)。#4070/#4074/#4075/#4080/#4086已有後續合併，以下舊候選失敗不可當成目前未修狀態。
+
 - 撰寫、來源核對與文件整合：**ChatGPT**。日期依 Asia/Taipei。
 - 本輪程式基準：`59c65d7c50be389d734a69ec584f69de7c1b943b`。最新 PR、CI、實際 checkout、artifact 分開見[證據報告](../04-uat/project-progress-verification-20261216.md)。
 - 使用者已要求將結論寫進 GitHub，讓 Supervisor 繼續執行。下列是具體工作規格及採納要求；**本次未連上現場 runtime board，沒有偽造已指派、已啟動或已完成的收據**。
@@ -715,7 +717,7 @@ TASK_METADATA_JSON="$RECONCILED_TASK_METADATA_JSON" \
 | 適用指令 | 現有入口與執行界線 |
 | --- | --- |
 | C02、C03、C07、C09–C12 | `.github/workflows/ci-integ.yml` 的 `integration` job、`Run VOICE-R03 real PostgreSQL regression suite (no-skip gate)`；它發現 `tests/integration/voice-customer-service/*r03-*.integration.test.ts`，用正式PG逐檔執行，再拒絕零發現、skip或pending。Supervisor讀該候選實際checkout及結果，不只看整個workflow顏色。 |
-| C04 | #4054 候選的 `.github/workflows/voice-full-booking-sim.yml` 及 `tests/e2e/voice-audio/provider/full-booking/README.md`；僅既有授權hosted/預算，不能在本VM啟動容器、媒體或產品服務。 |
+| C04 | #4054 候選的 [.github/workflows/voice-full-booking-sim.yml](https://github.com/ajoe734/drts-fleet-platform/blob/39f44bd0d9db2c0c88beed81f99dee2e31ae2d54/.github/workflows/voice-full-booking-sim.yml) 及 [tests/e2e/voice-audio/provider/full-booking/README.md](https://github.com/ajoe734/drts-fleet-platform/blob/39f44bd0d9db2c0c88beed81f99dee2e31ae2d54/tests/e2e/voice-audio/provider/full-booking/README.md)；僅既有授權hosted/預算，不能在本VM啟動容器、媒體或產品服務。 |
 | C05 | `tests/e2e/voice-audio/asterisk/runtime.md`、`sip-ua-spike/`、`compose/README.md`；離線module測試與hosted真Asterisk分開給credit。 |
 | C06、C14 | `docs/04-uat/voice-d2-live-provider-harness.md`、`tests/d2/voice-customer-service/`與原case-map；實際provider觀測和原D0–D4義務逐案核對。 |
 | C08 | 原#4034專用PG gate及兩個列明的allocation invariant；正常CI不得靠豁免或放寬斷言通過。 |
@@ -725,7 +727,7 @@ TASK_METADATA_JSON="$RECONCILED_TASK_METADATA_JSON" \
 
 ## 5. 回覆、交審與結案
 
-開發單位不同意某finding，請在原task驗收文件逐項寫反證，或新增 `docs/04-uat/project-progress-feedback-20261216.md` 回鏈。本回合沒有建立假回覆檔。
+開發單位不同意某finding，請在原task驗收文件逐項寫反證，或填寫 [目前書面回饋模板](../04-uat/project-progress-feedback-20261220.md) 回鏈。12/20已建立明確待填模板，未代填團隊回覆。
 
 | 欄位 | 必填內容 |
 | --- | --- |

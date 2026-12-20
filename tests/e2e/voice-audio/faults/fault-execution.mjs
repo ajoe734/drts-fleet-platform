@@ -1,15 +1,20 @@
 import { isDeepStrictEqual } from "node:util";
-import { assessRecovery, FAULT_KINDS } from "./fault-policy.mjs";
+import { authorityFields } from "./fault-authority.mjs";
+import {
+  assessRecovery,
+  FAULT_KINDS,
+  scheduledSnapshot,
+} from "./fault-policy.mjs";
+import {
+  bindFaultStore,
+  matchesFaultClaim,
+  newClaim,
+  pendingReconciliation,
+  reconcileFault,
+} from "./fault-reconciliation.mjs";
 
-// This module executes a `scheduleFaults` trigger at most once per run. It
-// never schedules, injects RTP, drives a scenario timeline, or owns a
-// compose entrypoint -- it only guards the boundary call that `VOICE-E2E-
-// FAULT-001` (or its caller) performs for a trigger that is already
-// `status: "triggered"`. The guard lives in process memory for the life of
-// one `ledger`; it proves nothing across a process restart, so a caller that
-// needs cross-process idempotency still needs its own durable dedupe (for
-// example a DB unique constraint keyed the same way as `executionKey`
-// below) before this module is in a position to help.
+const stores = new WeakMap();
+const attempts = new WeakMap();
 
 const id = (value) => typeof value === "string" && value.trim().length > 0;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -32,8 +37,12 @@ export class FaultExecutionCancelled extends Error {
   }
 }
 
+// An adapter that lost the acknowledgement cannot classify an injection
+// as rejected. Leave its claim intact until an authoritative read resolves it.
+export class FaultExecutionUnknown extends Error {}
+
 function assertLedger(ledger) {
-  if (!ledger || !(ledger.byKey instanceof Map))
+  if (!stores.has(ledger) || !(ledger.byKey instanceof Map))
     throw new TypeError("invalid_ledger");
 }
 
@@ -41,6 +50,17 @@ function assertTrigger(trigger) {
   if (!trigger || !FAULT_KINDS.includes(trigger.kind))
     throw new TypeError("invalid_trigger");
 }
+
+// Registration, cancellation and lookup consume only an unaltered schedule
+// result. In particular, changing the kind must not turn a media event into
+// an authorized tool trigger.
+function requireSnapshot(trigger) {
+  const snapshot = scheduledSnapshot(trigger);
+  if (!snapshot) throw new TypeError("invalid_trigger");
+  return snapshot;
+}
+
+const succeeded = new WeakMap();
 
 // Asynchronous dispatch cannot use a captured number as settlement evidence.
 // The caller must supply a reader for the same monotonic clock throughout.
@@ -58,17 +78,16 @@ function readClock(now) {
 function executionKey(runIdHash, trigger) {
   return JSON.stringify([
     runIdHash,
-    trigger.callIdHash,
-    trigger.sessionIdHash,
-    trigger.generation,
-    trigger.operationRef,
+    authorityFields(trigger),
     trigger.kind,
     trigger.triggerId,
   ]);
 }
 
-export function createFaultExecutionLedger() {
-  return { byKey: new Map() };
+export function createFaultExecutionLedger(store, readback) {
+  const ledger = Object.freeze({ byKey: new Map() });
+  stores.set(ledger, bindFaultStore(store, readback));
+  return ledger;
 }
 
 // Read-only lookup. Never registers or dispatches anything, so it is safe to
@@ -77,11 +96,13 @@ export function getFaultRecord(ledger, runIdHash, trigger) {
   assertLedger(ledger);
   if (!id(runIdHash)) throw new TypeError("invalid_run");
   assertTrigger(trigger);
-  return ledger.byKey.get(executionKey(runIdHash, trigger)) ?? null;
+  const snapshot = scheduledSnapshot(trigger);
+  if (!snapshot) return null;
+  return ledger.byKey.get(executionKey(runIdHash, snapshot)) ?? null;
 }
 
-function pendingRecord(key, trigger, nowMs) {
-  return {
+function pendingRecord(key, trigger, nowMs, queryDeadlineMs = null) {
+  const record = {
     key,
     status: "pending",
     ok: null,
@@ -95,20 +116,30 @@ function pendingRecord(key, trigger, nowMs) {
     reason: null,
     kind: trigger.kind,
     triggerId: trigger.triggerId,
-    callIdHash: trigger.callIdHash,
-    sessionIdHash: trigger.sessionIdHash,
-    generation: trigger.generation,
-    operationRef: trigger.operationRef,
+    ...authorityFields(trigger),
     registeredAtMs: nowMs,
     dispatchedAtMs: null,
     settledAtMs: null,
     cleanupDeadlineMs: trigger.cleanupDeadlineMs,
-    cleanup: "pending",
+    waitDeadlineMs: queryDeadlineMs ?? trigger.cleanupDeadlineMs,
+    // A post-deadline lookup can only recover proof of earlier cleanup.
+    cleanup: queryDeadlineMs === null ? "pending" : "timeout",
     outcome: null,
     error: null,
     lateResult: null,
     promise: null,
   };
+  Object.defineProperty(record, "triggerSnapshot", { value: trigger });
+  attempts.set(record, {
+    key,
+    trigger,
+    claimId: null,
+    dispatchedAtMs: null,
+    phase: "reconciliation",
+    queryDeadlineMs,
+    superseded: new Set(),
+  });
+  return record;
 }
 
 function ineligibleRecord(trigger, reason) {
@@ -130,6 +161,7 @@ function ineligibleRecord(trigger, reason) {
     dispatchedAtMs: null,
     settledAtMs: null,
     cleanupDeadlineMs: null,
+    waitDeadlineMs: null,
     cleanup: "pending",
     outcome: null,
     error: null,
@@ -137,87 +169,333 @@ function ineligibleRecord(trigger, reason) {
   };
 }
 
-// An uncalled boundary cannot have an unknown boundary outcome. Whether a
-// sweep runs before the queued dispatch or the dispatch itself sees the late
-// clock, keep its registered key and attribute the failure to dispatch.
-function expireUndispatched(record, nowMs) {
-  if (record.status !== "pending" || record.dispatched) return false;
+// Only the verified insert winner can establish that nobody dispatched.
+// Its grant may arrive after a provisional reconciliation timeout.
+function expireUndispatched(record, settledAtMs, confirmedAtMs = settledAtMs) {
   record.status = "ineligible";
   record.ok = false;
   record.firstFailedStage = "dispatch";
   record.reason = "recovery_timeout";
-  record.settledAtMs = nowMs;
-  record.cleanup = nowMs < record.cleanupDeadlineMs ? "clean" : "timeout";
-  return true;
+  record.settledAtMs = settledAtMs;
+  record.cleanup =
+    confirmedAtMs < record.cleanupDeadlineMs ? "clean" : "timeout";
+}
+
+// Without a store clock or commit stamp the stop itself is known, but only
+// a subsequent clock reading can bound when the consistent read completed.
+function observeStopCleanup(record, nowMs, snapshot = record.triggerSnapshot) {
+  if (
+    attempts.get(record)?.unclocked &&
+    record.cleanup === "pending" &&
+    record.status !== "pending" &&
+    record.status !== "unknown" &&
+    nowMs >= record.registeredAtMs &&
+    isDeepStrictEqual(record.triggerSnapshot, snapshot)
+  )
+    record.cleanup = nowMs < record.cleanupDeadlineMs ? "clean" : "timeout";
 }
 
 // Shared by sweepFaultLedger (bulk) and awaitFaultSettlement (single record).
 // A late boundary result cannot overwrite the original deadline verdict.
 function markTimedOutIfPending(record, nowMs) {
-  if (record.status !== "pending" || nowMs < record.cleanupDeadlineMs)
-    return false;
-  if (!record.dispatched) return expireUndispatched(record, nowMs);
+  // Replays of the same pinned schedule share one cleanup deadline. A
+  // caller may still hold any earlier unknown reply, even after a later
+  // query succeeded. Retain only those awaiting cleanup until that cutoff.
+  const attempt = attempts.get(record);
+  observeStopCleanup(record, nowMs);
+  if (nowMs >= record.cleanupDeadlineMs && attempt?.superseded.size) {
+    for (const earlier of attempt.superseded) earlier.cleanup = "timeout";
+    attempt.superseded.clear();
+  }
+  if (nowMs < record.waitDeadlineMs) return;
+  // A reply can settle the promise without settling cleanup. Keep its
+  // diagnostic and dispatch evidence when the deadline signal arrives.
+  if (record.status === "unknown" && record.cleanup === "pending") {
+    record.cleanup = "timeout";
+    return;
+  }
+  if (record.status !== "pending") return;
+  // Until ownership is confirmed another worker may already have dispatched,
+  // even if our own first read was empty or hasn't started yet.
+  if (attempt.phase !== "boundary") {
+    const reason =
+      attempt.phase === "finish"
+        ? "store_unconfirmed"
+        : "reconciliation_timeout";
+    Object.assign(
+      record,
+      pendingReconciliation(reason, nowMs, attempt.trigger),
+    );
+    return;
+  }
   record.status = "unknown";
   record.ok = false;
   record.cleanup = "timeout";
   record.firstFailedStage ??= "boundary";
   record.reason ??= "cleanup_deadline_exceeded";
-  return true;
 }
 
-function settleBoundary(record, now, outcome, rejected, error) {
+function finish(store, record, status, settledAtMs) {
+  const { key, claimId, dispatchedAtMs } = attempts.get(record);
+  return store.finish(key, { claimId, status, dispatchedAtMs, settledAtMs });
+}
+
+function boundaryStatus(outcome, rejected, error) {
+  if (error instanceof FaultExecutionUnknown) return "unknown";
+  if (rejected)
+    return error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
+  const status = outcome?.status;
+  if (status === "cancelled" || status === "failed") return status;
+  // Plain return values still acknowledge the call. An explicit status
+  // must confirm success, even if the transport resolved its promise.
+  if (outcome?.ok === false || (status !== undefined && status !== "succeeded"))
+    return "unknown";
+  return "succeeded";
+}
+
+// Capture the boundary time in the first reaction. Do not expose success
+// while a durable completion acknowledgement is still outstanding.
+async function settleBoundary(store, record, now, outcome, rejected, error) {
   const settledAtMs = readClock(now);
-  // Classification is based on settlement time, not on which microtask won
-  // the race between the deadline signal and the boundary continuation.
+  if (settledAtMs < attempts.get(record).dispatchedAtMs)
+    throw new RangeError("clock_regression");
   markTimedOutIfPending(record, settledAtMs);
+  const status = boundaryStatus(outcome, rejected, error);
+  const late = { status, outcome, error, settledAtMs };
   record.settledAtMs = settledAtMs;
-  if (record.status === "unknown") {
-    // Preserve the deadline verdict and the stage reached *at that time*.
-    // The actual late result remains inspectable without granting success.
-    record.lateResult = {
-      status: rejected
-        ? error instanceof FaultExecutionCancelled
-          ? "cancelled"
-          : "failed"
-        : "succeeded",
-      outcome,
-      error,
-      settledAtMs,
-    };
+  if (record.cleanup === "timeout") record.lateResult = late;
+  let confirmed = finish(
+    store,
+    record,
+    record.cleanup === "timeout" ? "unknown" : status,
+    settledAtMs,
+  );
+  if (fn(confirmed?.then)) confirmed = await confirmed;
+  // A synchronous write can also cross the cutoff. Sample its return in
+  // this reaction, independently of the earlier boundary settlement.
+  const confirmedAtMs = readClock(now);
+  if (confirmedAtMs < settledAtMs) throw new RangeError("clock_regression");
+  markTimedOutIfPending(record, confirmedAtMs);
+  if (confirmed !== true) throw new Error("completion_not_confirmed");
+  if (record.cleanup === "timeout") {
+    record.lateResult = late;
     return record;
   }
-  record.cleanup = "clean";
-  if (rejected) {
-    record.firstFailedStage ??= "boundary";
-    record.error = error;
-    record.status =
-      error instanceof FaultExecutionCancelled ? "cancelled" : "failed";
-    record.ok = false;
-    record.reason = error?.message || "boundary_rejected";
-  } else {
-    record.status = "succeeded";
-    record.ok = true;
+
+  record.status = status;
+  record.ok = status === "succeeded";
+  record.cleanup = status === "unknown" ? "pending" : "clean";
+  if (record.ok) {
     record.lastSuccessfulStage = "settled";
     record.outcome = outcome;
+    rememberSuccess(record);
+  } else {
+    record.firstFailedStage = "boundary";
+    record.error = error;
+    record.reason =
+      status === "unknown"
+        ? "receipt_pending"
+        : error?.message || "boundary_rejected";
   }
   return record;
 }
 
-// Executes `trigger` against `boundaries[trigger.kind]` at most once for this
-// ledger. `boundaries` maps each of the nine `FAULT_KINDS` to the caller's
-// real fault-injection entry point for that kind; this function only routes
-// and deduplicates, it never builds its own scheduler and never fabricates a
-// fault observation. A trigger whose `status` is not `"triggered"` (that is
-// `"waiting"` or `"timeout"` from `scheduleFaults`) is never dispatched.
-//
-// Concurrent or sequential replay of the same trigger (same run, call,
-// session, generation, operation, kind and triggerId) always returns the
-// same record and, through it, the same promise -- the boundary runs once.
-// The returned record's `promise` always resolves (never rejects) to the
-// record itself, so callers can uniformly `await` it without a try/catch
-// just to read the outcome; the boundary's own rejection is captured in
-// `record.error` instead of being rethrown.
-export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
+function dispatch(store, record, claim, boundary, now, dispatchAtMs) {
+  const snapshot = claim.trigger;
+  const attempt = attempts.get(record);
+  attempt.phase = "boundary";
+  attempt.dispatchedAtMs = dispatchAtMs;
+  record.dispatched = true;
+  record.dispatchedAtMs = dispatchAtMs;
+  record.lastSuccessfulStage = "dispatched";
+  // Capture synchronous return (or throw) at the actual call time. Promise
+  // and thenable results instead settle when their continuation runs.
+  let result;
+  try {
+    result = boundary(snapshot, claim);
+    // Read `then` only once. Promise.resolve(result) would read it again
+    // for a foreign thenable; an accessor can return different functions
+    // on successive reads (including undefined) and silently lose a reject.
+    // Native promises already assimilated their result. Attach the first
+    // reaction directly: wrapping one in another Promise would add a
+    // microtask before reading the clock, allowing a deadline to overtake
+    // an already-observable boundary result. Foreign thenables still need
+    // Promise assimilation (including nested thenables), with their `then`
+    // getter read only once and their original receiver preserved.
+    if (result !== null && result !== undefined) {
+      const then = result.then;
+      if (fn(then)) {
+        const onFulfilled = (outcome) =>
+          settleBoundary(store, record, now, outcome, false, null);
+        const onRejected = (error) =>
+          settleBoundary(store, record, now, null, true, error);
+        if (result instanceof Promise && then === Promise.prototype.then)
+          return then.call(result, onFulfilled, onRejected);
+        return Promise.resolve({
+          then(resolve, reject) {
+            then.call(result, resolve, reject);
+          },
+        }).then(onFulfilled, onRejected);
+      }
+    }
+  } catch (error) {
+    return settleBoundary(store, record, now, null, true, error);
+  }
+  return settleBoundary(store, record, now, result, false, null);
+}
+
+function rememberSuccess(record, booking = null) {
+  const { key, dispatchedAtMs, settledAtMs } = record;
+  succeeded.set(record, { key, dispatchedAtMs, settledAtMs, booking });
+}
+
+function restore(record, row, nowMs, store) {
+  if (record.status !== "pending") return record;
+  const expected = attempts.get(record);
+  const result = reconcileFault(row, expected, nowMs, store.readback);
+  if (result.reason !== "claim_mismatch") expected.claimId ??= row.claimId;
+  if (result.dispatched) expected.dispatchedAtMs ??= result.dispatchedAtMs;
+  Object.assign(record, result);
+  if (result.ok) rememberSuccess(record, structuredClone(row.receipt.booking));
+  return record;
+}
+
+function cancelRecord(record, cancellation, confirmedAtMs) {
+  if (
+    confirmedAtMs !== undefined &&
+    cancellation.atMs < record.cleanupDeadlineMs
+  )
+    markTimedOutIfPending(record, confirmedAtMs);
+  if (record.cleanup === "timeout") {
+    record.lateResult = {
+      status: "cancelled",
+      reason: cancellation.reason,
+      settledAtMs: cancellation.atMs,
+    };
+    return;
+  }
+  record.status = "cancelled";
+  record.ok = false;
+  record.reason = cancellation.reason;
+  record.settledAtMs = cancellation.atMs;
+  if (cancellation.atMs >= record.cleanupDeadlineMs) record.cleanup = "timeout";
+  else if (confirmedAtMs !== undefined) record.cleanup = "clean";
+}
+
+// Read first so a restarted worker only queries an existing occurrence.
+// The read is never a lock. claim must insert atomically and return true
+// only to the inserter. Check its acknowledgement against the exact row,
+// then check cancellation and the clock again after the last store await.
+async function runAttempt(store, record, now, boundary, readOnly = false) {
+  const attempt = attempts.get(record);
+  const { key, trigger } = attempt;
+  let lastMs = record.registeredAtMs;
+  const time = () => {
+    const current = Math.max(
+      now ? readClock(now) : lastMs,
+      attempt.cancel?.atMs ?? 0,
+      record.cleanup === "timeout" ? trigger.cleanupDeadlineMs : 0,
+    );
+    if (current < lastMs) throw new RangeError("clock_regression");
+    lastMs = current;
+    return current;
+  };
+  try {
+    // A queued attempt can start after a sweep and still fence an expired
+    // key. A lookup interrupted by the deadline must not initiate a write.
+    const pendingAtRead = record.status === "pending";
+    let row = store.read(key);
+    if (fn(row?.then)) row = await row;
+    if (pendingAtRead && record.status === "unknown") return record;
+    const atMs = time();
+    if (attempt.queryDeadlineMs !== null) {
+      // The read can return after its budget even before the caller's
+      // deadline signal runs. Never fall through to claim, even on null.
+      if (atMs >= attempt.queryDeadlineMs) markTimedOutIfPending(record, atMs);
+      return restore(record, row, atMs, store);
+    }
+    if (readOnly || row !== null) return restore(record, row, atMs, store);
+
+    const action = attempt.cancel
+      ? "cancelled"
+      : atMs >= trigger.recoveryDeadlineMs
+        ? "ineligible"
+        : "dispatch";
+    const claim = newClaim(key, trigger, attempt.cancel?.atMs ?? atMs, action);
+    let acquired = store.claim(claim);
+    if (fn(acquired?.then)) acquired = await acquired;
+    if (typeof acquired !== "boolean") throw new Error("invalid_claim_result");
+    // Replays during a stalled claim must not pin the contender's proposed ID.
+    if (acquired) attempt.claimId = claim.claimId;
+    row = store.read(key);
+    if (fn(row?.then)) row = await row;
+    const dispatchAtMs = time();
+    if (!acquired) return restore(record, row, dispatchAtMs, store);
+    if (!matchesFaultClaim(row, claim, dispatchAtMs))
+      throw new Error("claim_mismatch");
+    if (action === "cancelled") {
+      cancelRecord(
+        record,
+        attempt.cancel,
+        now ? dispatchAtMs : row.committedAtMs,
+      );
+      return record;
+    }
+    if (action === "ineligible") {
+      expireUndispatched(record, dispatchAtMs);
+      return record;
+    }
+
+    const cancellation = attempt.cancel;
+    if (!cancellation && dispatchAtMs < trigger.recoveryDeadlineMs) {
+      if (record.status !== "pending") return record;
+      return await dispatch(store, record, claim, boundary, now, dispatchAtMs);
+    }
+
+    // The durable row still says "dispatch". Until finish confirms the
+    // change, a different ledger cannot tell that this worker stopped.
+    attempt.phase = "finish";
+    let finished = finish(
+      store,
+      record,
+      cancellation ? "cancelled" : "ineligible",
+      cancellation?.atMs ?? dispatchAtMs,
+    );
+    if (fn(finished?.then)) finished = await finished;
+    if (finished !== true) throw new Error("completion_not_confirmed");
+    const confirmedAtMs = time();
+    if (cancellation) cancelRecord(record, cancellation, confirmedAtMs);
+    else expireUndispatched(record, dispatchAtMs, confirmedAtMs);
+  } catch (error) {
+    record.error = error;
+    if (record.status === "pending") {
+      try {
+        time();
+      } catch {
+        // A failing clock cannot advance the last trusted observation.
+      }
+      Object.assign(
+        record,
+        pendingReconciliation("store_unconfirmed", lastMs, trigger),
+      );
+      record.outcome = null;
+    }
+  }
+  return record;
+}
+
+// Every fresh ledger, including a replay after the deadline, goes through
+// the same durable decision. Same-ledger duplicates share the in-flight
+// promise. An unresolved attempt can only perform another read. Opting into
+// a separate query budget after cleanup never extends a running attempt.
+export function executeFault(
+  ledger,
+  runIdHash,
+  trigger,
+  boundaries,
+  now,
+  { reconciliationTimeoutMs } = {},
+) {
   assertLedger(ledger);
   if (!id(runIdHash)) throw new TypeError("invalid_run");
   assertTrigger(trigger);
@@ -235,108 +513,50 @@ export function executeFault(ledger, runIdHash, trigger, boundaries, now) {
     record.promise = Promise.resolve(record);
     return record;
   }
-
-  if (
-    !id(trigger.callIdHash) ||
-    !id(trigger.sessionIdHash) ||
-    !nat(trigger.generation) ||
-    !id(trigger.operationRef) ||
-    !id(trigger.triggerId) ||
-    !nat(trigger.triggeredAtMs) ||
-    !nat(trigger.recoveryDeadlineMs) ||
-    !nat(trigger.cleanupDeadlineMs)
-  )
-    throw new TypeError("invalid_trigger");
-  if (nowMs < trigger.triggeredAtMs) throw new RangeError("clock_regression");
-
-  const boundary = boundaries[trigger.kind];
+  const snapshot = requireSnapshot(trigger);
+  if (nowMs < snapshot.triggeredAtMs) throw new RangeError("clock_regression");
+  const boundary = boundaries[snapshot.kind];
   if (!fn(boundary)) throw new TypeError("missing_boundary");
 
-  // Freeze the context this call will dispatch with before any microtask
-  // runs. The caller's own `trigger` object may be mutated afterward (for
-  // example reused for a later generation) -- the key and the boundary call
-  // must both stay pinned to what was true at registration, not to
-  // whatever the live object looks like by the time the dispatch continuation
-  // actually runs.
-  const snapshot = Object.freeze({
-    ...trigger,
-    handoff: trigger.handoff && Object.freeze({ ...trigger.handoff }),
-  });
   const key = executionKey(runIdHash, snapshot);
-  // Registered (and possibly still in flight) keys are always replayed as-is
-  // -- including re-evaluating a prefix whose observations already landed
-  // inside the deadline. Only a brand-new key is subject to the recovery
-  // deadline gate below.
   const existing = ledger.byKey.get(key);
-  if (existing) return existing;
+  if (existing) observeStopCleanup(existing, nowMs, snapshot);
+  if (
+    existing &&
+    (existing.status !== "unknown" ||
+      existing.reason === "cleanup_deadline_exceeded" ||
+      !isDeepStrictEqual(existing.triggerSnapshot, snapshot))
+  )
+    return existing;
 
-  // Once `nowMs` reaches the recovery deadline, no fault this call could
-  // still produce would ever be assessable as timely (assessRecovery itself
-  // rejects a fault observed at or after this same deadline), so dispatching
-  // a brand-new occurrence this late would only cause a real side effect for
-  // no possible recoverable outcome.
-  if (nowMs >= snapshot.recoveryDeadlineMs) {
-    const record = ineligibleRecord(snapshot, "recovery_timeout");
-    record.promise = Promise.resolve(record);
-    return record;
+  let queryDeadlineMs = null;
+  if (reconciliationTimeoutMs !== undefined) {
+    if (!nat(reconciliationTimeoutMs) || reconciliationTimeoutMs === 0)
+      throw new RangeError("invalid_reconciliation_timeout");
+    if (nowMs >= snapshot.cleanupDeadlineMs) {
+      queryDeadlineMs = nowMs + reconciliationTimeoutMs;
+      if (!nat(queryDeadlineMs))
+        throw new RangeError("invalid_reconciliation_timeout");
+    }
   }
-
-  const record = pendingRecord(key, snapshot, nowMs);
-  // Assessment must use the exact context sent to the boundary, not a later
-  // schedule result (or a caller-mutated object). Keep this pin immutable even
-  // though the observable record's status/cleanup fields evolve over time.
-  Object.defineProperty(record, "triggerSnapshot", { value: snapshot });
+  const record = pendingRecord(key, snapshot, nowMs, queryDeadlineMs);
+  if (existing) {
+    const previous = attempts.get(existing);
+    const attempt = attempts.get(record);
+    attempt.superseded = previous.superseded;
+    if (existing.cleanup === "pending") attempt.superseded.add(existing);
+    attempt.claimId = previous.claimId;
+    attempt.dispatchedAtMs = previous.dispatchedAtMs;
+    if (previous.dispatchedAtMs !== null) {
+      record.dispatched = true;
+      record.dispatchedAtMs = previous.dispatchedAtMs;
+      record.lastSuccessfulStage = "dispatched";
+    }
+  }
   ledger.byKey.set(key, record);
-
-  record.promise = Promise.resolve().then(() => {
-    // A cancelFault call that landed in the gap between registration and
-    // this microtask already turned the record into a tombstone; honor it
-    // and never call the boundary.
-    if (record.status !== "pending") return record;
-    const dispatchAtMs = readClock(now);
-    if (dispatchAtMs >= snapshot.recoveryDeadlineMs) {
-      expireUndispatched(record, dispatchAtMs);
-      return record;
-    }
-    record.dispatched = true;
-    record.dispatchedAtMs = dispatchAtMs;
-    record.lastSuccessfulStage = "dispatched";
-    // Capture synchronous return (or throw) at the actual call time. Promise
-    // and thenable results instead settle when their continuation runs.
-    let result;
-    try {
-      result = boundary(snapshot);
-      // Read `then` only once. Promise.resolve(result) would read it again
-      // for a foreign thenable; an accessor can return different functions
-      // on successive reads (including undefined) and silently lose a reject.
-      // Native promises already assimilated their result. Attach the first
-      // reaction directly: wrapping one in another Promise would add a
-      // microtask before reading the clock, allowing a deadline to overtake
-      // an already-observable boundary result. Foreign thenables still need
-      // Promise assimilation (including nested thenables), with their `then`
-      // getter read only once and their original receiver preserved.
-      if (result !== null && result !== undefined) {
-        const then = result.then;
-        if (fn(then)) {
-          const onFulfilled = (outcome) =>
-            settleBoundary(record, now, outcome, false, null);
-          const onRejected = (error) =>
-            settleBoundary(record, now, null, true, error);
-          if (result instanceof Promise && then === Promise.prototype.then)
-            return then.call(result, onFulfilled, onRejected);
-          return Promise.resolve({
-            then(resolve, reject) {
-              then.call(result, resolve, reject);
-            },
-          }).then(onFulfilled, onRejected);
-        }
-      }
-    } catch (error) {
-      return settleBoundary(record, now, null, true, error);
-    }
-    return settleBoundary(record, now, result, false, null);
-  });
-
+  record.promise = Promise.resolve().then(() =>
+    runAttempt(stores.get(ledger), record, now, boundary, Boolean(existing)),
+  );
   return record;
 }
 
@@ -354,7 +574,20 @@ export function assessExecutedRecovery(
 ) {
   if (record.status !== "succeeded" || record.firstFailedStage) return record;
   const snapshot = record.triggerSnapshot;
-  if (!snapshot) throw new TypeError("invalid_record");
+  const original = succeeded.get(record);
+  if (
+    !original ||
+    original.key !== record.key ||
+    original.dispatchedAtMs !== record.dispatchedAtMs ||
+    original.settledAtMs !== record.settledAtMs ||
+    !scheduledSnapshot(snapshot) ||
+    record.dispatched !== true ||
+    record.ok !== true ||
+    record.kind !== snapshot.kind ||
+    record.triggerId !== snapshot.triggerId ||
+    !isDeepStrictEqual(authorityFields(record), authorityFields(snapshot))
+  )
+    throw new TypeError("invalid_record");
   const assessment = assessRecovery(snapshot, observed, nowMs, readback);
   if (!isDeepStrictEqual(trigger, snapshot)) {
     // A different scheduling context must not claim this occurrence's result,
@@ -401,90 +634,60 @@ export function assessExecutedRecovery(
         cleanup: assessment.cleanup,
       };
   }
+  if (
+    assessment.ok &&
+    original.booking &&
+    !isDeepStrictEqual(original.booking, observed?.before?.booking)
+  ) {
+    return {
+      ...assessment,
+      ok: false,
+      lastSuccessfulStage: "trigger",
+      firstFailedStage: "baseline",
+      failureCategory: "TRANSACTION_RECEIPT",
+      reason: "receipt_mismatch",
+      recoveryMs: null,
+    };
+  }
   return assessment;
 }
 
-// Cancels one specific, still-unsettled occurrence before its boundary call
-// is known to have happened (for example the call hung up while a fault was
-// still only "triggered" in the caller's view). Cancellation is scoped to
-// this exact triggerId: a later, different triggerId for the same call and
-// kind is a different occurrence and is unaffected.
-//
-// Two distinct "too late" cases are both refused the same way: a key that
-// was never registered gets a fresh tombstone; a key that is registered but
-// genuinely not yet dispatched (the boundary call has not actually started)
-// is flipped to cancelled in place, which the queued dispatch continuation
-// in executeFault honors and skips. Once the boundary has truly been
-// dispatched (in flight or already settled), there is no "resend" here, so
-// the existing record is returned unchanged rather than overwritten.
+// Cancellation competes for the very same unique key. A local cancellation
+// during an asynchronous claim also stops this worker before dispatch.
 export function cancelFault(ledger, runIdHash, trigger, nowMs, reason) {
   assertLedger(ledger);
   if (!id(runIdHash)) throw new TypeError("invalid_run");
   assertTrigger(trigger);
   if (!nat(nowMs)) throw new TypeError("invalid_now");
-  if (trigger.status !== "triggered") throw new TypeError("invalid_trigger");
-  if (
-    !id(trigger.callIdHash) ||
-    !id(trigger.sessionIdHash) ||
-    !nat(trigger.generation) ||
-    !id(trigger.operationRef) ||
-    !id(trigger.triggerId) ||
-    !nat(trigger.cleanupDeadlineMs)
-  )
-    throw new TypeError("invalid_trigger");
-
-  const key = executionKey(runIdHash, trigger);
+  const snapshot = requireSnapshot(trigger);
+  if (nowMs < snapshot.triggeredAtMs) throw new RangeError("clock_regression");
+  const key = executionKey(runIdHash, snapshot);
   const existing = ledger.byKey.get(key);
-  if (existing) {
-    if (existing.status === "pending" && existing.dispatched === false) {
-      existing.status = "cancelled";
-      existing.ok = false;
-      existing.reason = reason ?? "cancelled_before_dispatch";
-      existing.settledAtMs = nowMs;
-      existing.cleanup =
-        nowMs < existing.cleanupDeadlineMs ? "clean" : "timeout";
-    }
-    return existing;
-  }
-
-  const record = {
-    key,
-    status: "cancelled",
-    ok: false,
-    dispatched: false,
-    lastSuccessfulStage: null,
-    firstFailedStage: null,
+  const record = existing ?? pendingRecord(key, snapshot, nowMs);
+  if (record.status !== "pending" || record.dispatched) return record;
+  const attempt = attempts.get(record);
+  attempt.cancel ??= {
+    atMs: nowMs,
     reason: reason ?? "cancelled_before_dispatch",
-    kind: trigger.kind,
-    triggerId: trigger.triggerId,
-    callIdHash: trigger.callIdHash,
-    sessionIdHash: trigger.sessionIdHash,
-    generation: trigger.generation,
-    operationRef: trigger.operationRef,
-    registeredAtMs: nowMs,
-    dispatchedAtMs: null,
-    settledAtMs: nowMs,
-    cleanupDeadlineMs: trigger.cleanupDeadlineMs,
-    cleanup: nowMs < trigger.cleanupDeadlineMs ? "clean" : "timeout",
-    outcome: null,
-    error: null,
-    lateResult: null,
-    promise: null,
   };
-  record.promise = Promise.resolve(record);
-  ledger.byKey.set(key, record);
+  if (!existing) {
+    ledger.byKey.set(key, record);
+    record.lastSuccessfulStage = null;
+    const store = stores.get(ledger);
+    attempt.unclocked = !store.now;
+    record.promise = runAttempt(store, record, store.now);
+  }
   return record;
 }
 
 // A formal, bounded alternative to `await record.promise` when the caller
 // cannot risk waiting on a boundary call that never settles: `deadlineSignal`
 // is a promise the caller resolves (with their own current ms reading) once
-// their own monotonic clock reaches whatever deadline they choose to race
-// against (typically `record.cleanupDeadlineMs`). This module still owns no
+// their own monotonic clock reaches `record.waitDeadlineMs`. Only a new
+// read-only query can have a deadline later than cleanup. This module owns no
 // timer -- the caller's clock is what actually advances and resolves it.
-// Whichever side wins, the same `record` object is returned; if the deadline
-// wins while still pending it is marked exactly as sweepFaultLedger would,
-// and a later real settlement still updates the same object in place.
+// Both paths return the same record. The deadline handler also runs when
+// an unknown reply wins the race but leaves cleanup pending.
 export function awaitFaultSettlement(record, deadlineSignal) {
   if (!record || !(record.promise instanceof Promise))
     throw new TypeError("invalid_record");
@@ -500,41 +703,26 @@ export function awaitFaultSettlement(record, deadlineSignal) {
   ]);
 }
 
-// Bounded cleanup sweep. For every settled record it fixes `cleanup` to
-// `"clean"` or `"timeout"` depending on whether settlement happened before
-// `cleanupDeadlineMs`. For a record still `"pending"` once `nowMs` reaches
-// its `cleanupDeadlineMs`, the outcome is not known -- the boundary call may
-// still complete later and could still succeed or fail -- so the record
-// moves to `"unknown"` rather than being guessed at or discarded; a late
-// boundary result is retained separately as `lateResult` without overwriting
-// the timeout verdict or its last successful stage.
-//
-// No entry is ever removed from the ledger: forgetting a key would let a
-// later replay of the exact same trigger dispatch the boundary again, which
-// is the one thing this module must never do. "Bounded" here means each
-// record's cleanup status is settled within its own `cleanupDeadlineMs`
-// window, not that the ledger's size is capped.
+// Sweep every outstanding record but report the current state once per key.
+// A later read-only query may still be pending after the cleanup cutoff.
+// Sweeping never releases a claim or discards a late boundary result.
 export function sweepFaultLedger(ledger, nowMs) {
   assertLedger(ledger);
   if (!nat(nowMs)) throw new TypeError("invalid_now");
   const report = { clean: [], timedOut: [], unknown: [], pending: [] };
   for (const record of ledger.byKey.values()) {
-    if (record.status === "pending") {
-      if (markTimedOutIfPending(record, nowMs)) {
-        (record.status === "unknown" ? report.unknown : report.timedOut).push(
-          record.key,
-        );
-      } else {
-        report.pending.push(record.key);
-      }
+    const pending =
+      record.status === "pending" ||
+      (record.status === "unknown" && record.cleanup === "pending");
+    markTimedOutIfPending(record, nowMs);
+    if (pending) {
+      report[record.status].push(record.key);
       continue;
     }
-    if (record.cleanup === "pending")
-      record.cleanup =
-        record.settledAtMs !== null &&
-        record.settledAtMs < record.cleanupDeadlineMs
-          ? "clean"
-          : "timeout";
+    if (record.cleanup === "pending") {
+      report.pending.push(record.key);
+      continue;
+    }
     (record.cleanup === "timeout" ? report.timedOut : report.clean).push(
       record.key,
     );

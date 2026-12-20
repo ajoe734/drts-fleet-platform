@@ -9,14 +9,19 @@ points so the team can answer three different questions quickly:
 
 ## Start Here
 
-- [ChatGPT progress verification and latest voice-call evidence — 2026-12-16](04-uat/project-progress-verification-20261216.md)
-  Refreshes merged versus candidate status, actual failed booking receipts, formal
-  API gaps, and cleanup boundaries; it does not claim runtime dispatch or deployment.
-- [Supervisor continuation instructions and all 43 prior-work mappings — 2026-12-16](03-runbooks/project-supervisor-continuation-20261216.md)
-  Sixteen follow-up instructions mapped to existing tasks, scoped changes, parallel
-  ownership, positive/negative acceptance and mandatory adoption readback.
-  [Machine-readable supplement](03-runbooks/project-supervisor-continuation-20261216.json)
-  is a specification, not another task board or an automatic import payload.
+- [ChatGPT current progress verification and actual voice-call evidence — 2026-12-20](04-uat/project-progress-verification-20261220.md)
+  Reconciles merged fixes, current product gaps, real call failures and missing
+  post-fix acceptance; distinguishes product work from evidence-only candidates.
+- [Supervisor continuation instructions and all 43 prior-work mappings — 2026-12-20](03-runbooks/project-supervisor-continuation-20261220.md)
+  Retains C01–C16, original tasks and M0–M5; provides concrete changes, shared-file
+  ownership, positive/negative acceptance and adoption readback.
+  [Machine-readable supplement](03-runbooks/project-supervisor-continuation-20261220.json)
+  is a specification, not another task board or automatic import payload.
+- [Developer feedback and Supervisor adoption receipt template — 2026-12-20](04-uat/project-progress-feedback-20261220.md)
+  Explicitly unfilled; no developer agreement, runtime dispatch or pass is fabricated.
+- [Historical ChatGPT verification — 2026-12-16](04-uat/project-progress-verification-20261216.md)
+  Retained for provenance; its old candidate failures are superseded by the
+  explicit corrections in the current report.
 - [ChatGPT whole-project progress review — 2026-12-13](04-uat/project-progress-review-20261213.md)
   Current source/PR/Actions review across the platform, with evidence boundaries,
   thirteen findings, and a written developer-feedback format.

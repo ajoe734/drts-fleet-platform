@@ -6,6 +6,7 @@ import {
 } from "../multi-taxi/masked-call.port";
 import { Module, OnModuleInit, forwardRef } from "@nestjs/common";
 
+import { DriverSettingsModule } from "../driver-settings/driver-settings.module";
 import { GeoModule } from "../geo/geo.module";
 import { DatabaseModule } from "../../common/db";
 import { IdempotencyModule } from "../../common/idempotency";
@@ -21,6 +22,8 @@ import { SandboxDispatchGateModule } from "../sandbox-dispatch-gate/sandbox-disp
 import { ServiceAreaModule } from "../service-area/service-area.module";
 import { ServiceProductModule } from "../service-product/service-product.module";
 import { PlatformPresenceModule } from "../platform-presence/platform-presence.module";
+import { ForwarderModule } from "../forwarder/forwarder.module";
+import { ShiftAttendanceModule } from "../shift-attendance/shift-attendance.module";
 import { TenantPartnerModule } from "../tenant-partner/tenant-partner.module";
 import { TenantPartnerService } from "../tenant-partner/tenant-partner.service";
 import { VehicleEligibilityModule } from "../vehicle-eligibility/vehicle-eligibility.module";
@@ -35,6 +38,9 @@ import { ReferralDemoTripService } from "./referral-demo-trip.service";
 
 @Module({
   imports: [
+    DriverSettingsModule,
+    forwardRef(() => ShiftAttendanceModule),
+    forwardRef(() => ForwarderModule),
     GeoModule,
     ComplaintModule,
     DatabaseModule,

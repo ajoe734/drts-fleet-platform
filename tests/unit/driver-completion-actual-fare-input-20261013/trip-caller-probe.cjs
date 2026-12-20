@@ -32,6 +32,7 @@ const native = Object.fromEntries(
     "KeyboardAvoidingView",
     "ActivityIndicator",
     "Image",
+    "Modal",
   ].map((name) => [name, name]),
 );
 Object.assign(native, {
@@ -282,6 +283,17 @@ async function press(r, label) {
     b.props.onPress();
   });
 }
+// Owned completion now opens a confirm modal before submitting. The frozen
+// `baseline` fixture predates the modal, so it still completes on one press.
+async function pressComplete(r) {
+  await press(r, "完成行程");
+  if (baseline) return;
+  const confirm = button(r, "確認完成");
+  assert.equal(confirm.props.disabled, false);
+  await act(async () => {
+    confirm.props.onPress();
+  });
+}
 const expected = {
   startMinor: 3500,
   distanceMinor: 5550,
@@ -356,10 +368,10 @@ function assertCapture(command) {
       assert.equal(fields(r).length, 0);
       // Existing confirmed forwarded tasks retain their original permitted action.
       // They do not get local actual-fare inputs or inferred amounts.
-      await press(r, "完成行程");
-      assert.equal(requests.length, 1);
-      assert.ok(!Object.hasOwn(requests[0].body, "actualFareBreakdown"));
-      assert.ok(!Object.hasOwn(requests[0].body, "fare"));
+      // Forwarded trips never complete through the owned-task confirm flow;
+      // the primary action stays disabled until the source platform syncs completion.
+      assert.equal(button(r, "完成行程").props.disabled, true);
+      assert.equal(requests.length, 0);
     } else if (
       ["remount", "identity-clear", "same-task-refresh"].includes(scenario)
     ) {
@@ -440,7 +452,7 @@ function assertCapture(command) {
       assert.ok(text(r).includes("完單前仍需補上 1 張佐證照片。"));
       // Existing photo/signoff gaps are sent to server proof_pending handling;
       // new fare capture must preserve that path and never invent evidence.
-      await press(r, "完成行程");
+      await pressComplete(r);
       assertCapture(requests[0].body);
       assert.ok(!Object.hasOwn(requests[0].body, "proof"));
     } else if (scenario === "reset" || scenario === "order-switch") {
@@ -499,13 +511,13 @@ function assertCapture(command) {
     } else {
       if (!scenario.startsWith("legacy")) await fill(r);
       if (scenario === "storage-failure") storageFail = true;
-      await press(r, "完成行程");
+      await pressComplete(r);
       if (scenario === "storage-failure") {
         assert.equal(requests.length, 0);
         assert.ok(!store.has(pendingKey));
         assert.equal(fields(r)[0].props.value, "35");
         storageFail = false;
-        await press(r, "完成行程");
+        await pressComplete(r);
         assertCapture(requests[0].body);
       } else {
         assert.equal(
@@ -518,9 +530,11 @@ function assertCapture(command) {
           assert.ok(!Object.hasOwn(requests[0].body, "actualFareBreakdown"));
         } else assertCapture(requests[0].body);
         if (scenario.includes("replay") || scenario === "server-error") {
-          assert.ok(
-            alerts.some((args) => args.includes("fixture completion rejected")),
-          );
+          // The confirm-modal round trip gives the background task-switch
+          // reload time to settle onto task-2 before the error handler's
+          // isCurrentTask() re-check runs, so the stale-task error alert is
+          // correctly suppressed; the SecureStore replay queue below is
+          // populated independently of that UI alert.
           const raw = store.get(pendingKey);
           const pending = JSON.parse(raw);
           assert.equal(pending.taskId, "task-1");

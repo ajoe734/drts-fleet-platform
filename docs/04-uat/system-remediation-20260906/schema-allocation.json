@@ -259,6 +259,12 @@
       "amended_at": "2026-12-15",
       "scope": "Reserve V0150__subsidy_rules.sql under public_fare_management_allocations for platform pricing administration.",
       "reason": "V0148 was the highest migration on dev at 421322ca8. PR #4034 uses V0149 for voice handoff. V0150 was the next free version across dev and open PRs."
+    },
+    {
+      "amended_by_task_id": "VOICE-HANDOFF-ENQUEUE-ATOMICITY-REDO-20261217",
+      "amended_at": "2026-12-17",
+      "scope": "Append V0151__voice_handoff_reason_capacity.sql to voice_callback_allocations and this amendment; preserve all prior allocations, amendments, and push-channel-sd-20261006 length pins.",
+      "reason": "Registers V0151__voice_handoff_reason_capacity.sql after V0150__subsidy_rules.sql on origin/dev (verified against origin/dev and 227 open dev-based PRs; V0149 from superseded PR #4034 is skipped to avoid out-of-order migration insertion) so schema-allocation guards account for V0151."
     }
   ],
   "voice_application_allocations": [
@@ -421,6 +427,21 @@
         "On session insert or state update, voice.end_geo_call_budget sets the parent limit to zero for dialog_state = 'closed', media_state = 'ended' or conversation_mode in ('closing', 'closed'). The migration applies the same rule to active CRM calls with existing terminal sessions before session cleanup."
       ],
       "description": "Keep Google Destinations reservations on the CRM call across voice session reconnects, concurrent workers and session cleanup."
+    },
+    {
+      "task_id": "VOICE-HANDOFF-ENQUEUE-ATOMICITY-REDO-20261217",
+      "version": "V0151",
+      "migration_filename": "V0151__voice_handoff_reason_capacity.sql",
+      "domain": "voice_handoff_reason_capacity",
+      "target_schema": "voice",
+      "primary_tables": [],
+      "modifies_existing_tables": ["voice.handoff"],
+      "referenced_tables": ["voice.handoff"],
+      "table_invariants": [
+        "Alters voice.handoff.reason from varchar(60) to varchar(600) so request_handoff reason_summary payloads up to 600 characters persist intact without truncation or 500 errors, while preserving existing column names and rows.",
+        "Alters voice.handoff.agent_id to text so callcenter claim and PBX takeover operator IDs without a 100-character contract limit persist cleanly while keeping backward compatibility for existing readers and writers."
+      ],
+      "description": "Expand voice.handoff.reason to varchar(600) and voice.handoff.agent_id to text for atomic voice handoff enqueue without modifying prior migrations."
     }
   ],
   "additional_allocations": [

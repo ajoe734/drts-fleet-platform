@@ -294,3 +294,18 @@ PY
 逐項回查 implementation_tasks 與 verification_tasks。每項問題須連結基準、候選、獨審、CI、合併與必要實測的指令結果及資源 ID。逐一記錄 134 項能力的 pass 或有來源理由的 deferred-excluded，包含未連結問題的能力。缺少實測時保留待驗，不能由歸檔狀態推定通過。
 
 尚未認定 full_system_candidate_sha 或 full_system_role_journey_evidence。
+
+## SR-ACCEPT-001-DEV-6 比對與接回紀錄（2026-12-17）
+
+本節由 `SR-ACCEPT-001-DEV-6`（owner `Gemini2`、reviewer `Claude2`）於基準 `origin/dev`（`eb22694eab4892f529301f83df3aca917da50f55`）追加，**保留上方全部 296 行已合併內容（含 107 項前置表與 44 問題→能力對應表），未覆寫任何既有草稿或已合併文字**。
+
+1. **三方比對結果**：
+   - **既有 `origin/dev`（`eb22694eab4892f529301f83df3aca917da50f55`）**：已收錄 `SR-ACCEPT-001-DEV`（PR #3890，merge `8594f3ffb7de4a255b6782b879d2346a460ae7db`）合併之本檔（296 行）。
+   - **前次交付 `SR-ACCEPT-001-DEV-5`（PR #4022，merge `e2dd20654caaec53fc2a282738672a0ef6aade13`）**：僅變更 3 個合作方帳單離線對帳測試與 fixture 檔（`overlapping-period-invoice-reconciliation.test.ts`、`partner-fare-invoice-fixture.ts`、`partner-fare-invoice-reconciliation.test.ts`），未修改 `SR-ACCEPT-001.md`。
+   - **專用工作區 `/home/lupin/.local/state/development-supervisor/work`（`work_head a9fe501a14bc84e17fd06f0c7728892095e9c16d`）**：未追蹤草稿 `docs/04-uat/system-remediation-20260906/SR-ACCEPT-001.md`（247 行，SHA256 `081d6ca08401535eb1abba2ac5254d7882e5dd9cb644c4a89dcedfe0d47c463e`）經 `diff -u` 比對，已完整內嵌於上方已合併的 296 行版本中（僅多出 `SR-ACCEPT-001-DEV` 補記之前置聲明、唯讀重核與結案邊界表）；兩者並存且前置 107（15 活動 + 88 歸檔有 merge SHA + 4 歸檔 `not_applicable`）與 44 問題映射完整保留。
+2. **母卡 `SR-ACCEPT-001` 現況快照（2026-12-17）**：
+   - `status`: `todo`、`owner`: `Claude2`、`reviewer`: `Gemini2`、`depends_on`: 20 項現行相依任務完整保留（詳見 `final-acceptance.md` §0）。
+   - `required_acceptance`: `full_system_candidate_sha`、`full_system_role_journey_evidence` 兩項皆為**未核實、待補**。
+3. **接回位置與交付範圍**：
+   - 依 `git show ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md`（C01/C15/C16）新建離線對帳總表 [final-acceptance.md](final-acceptance.md) 與離線單元測試 [final-acceptance-reconciliation.test.ts](../../../tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts)。
+   - **本交付僅完成離線彙整與對帳測試，未代行外部操作，不改原卡或其候選，保留母卡 `SR-ACCEPT-001` 全部 20 項相依與外部 live 驗收義務，不得宣稱母卡外部 live 驗收完成。**

@@ -109,7 +109,9 @@ DRIVER_FIXTURE=$(create_driver_fixture)
 CONFIRMED_SYNC_FIXTURE=$(create_sync_fixture "confirmed_by_platform" "confirmed")
 COMPLETED_SYNC_FIXTURE=$(mktemp /tmp/drts-e2e-002-completed-XXXXXX.json)
 CANCELLED_SYNC_FIXTURE=$(create_sync_fixture "cancelled_by_platform" "cancelled_by_platform")
-trap 'rm -f "$PRIMARY_INBOUND_FIXTURE" "$SECONDARY_INBOUND_FIXTURE" "$BROADCAST_FIXTURE" "$DRIVER_FIXTURE" "$CONFIRMED_SYNC_FIXTURE" "$COMPLETED_SYNC_FIXTURE" "$CANCELLED_SYNC_FIXTURE"' EXIT
+BIND_FIXTURE=""
+ONLINE_FIXTURE=""
+trap 'rm -f "$PRIMARY_INBOUND_FIXTURE" "$SECONDARY_INBOUND_FIXTURE" "$BROADCAST_FIXTURE" "$DRIVER_FIXTURE" "$CONFIRMED_SYNC_FIXTURE" "$COMPLETED_SYNC_FIXTURE" "$CANCELLED_SYNC_FIXTURE" "$BIND_FIXTURE" "$ONLINE_FIXTURE"' EXIT
 
 jq -n --arg driverId "$E2E_SEED_DRIVER_ID" \
   '{ candidateDriverIds: [$driverId] }' > "$BROADCAST_FIXTURE"
@@ -128,12 +130,78 @@ jq -n \
 PRIMARY_MIRROR_ORDER_ID=""
 SECONDARY_MIRROR_ORDER_ID=""
 
+ensure_forwarder_sandbox_driver_online() {
+  local existing_presence binding_state account_id binding_epoch online_status
+  local readback_presence readback_binding_state readback_account_id readback_online_status
+
+  log_step "1.0 — Ensure ${E2E_SEED_DRIVER_ID} is bound and online on ${FORWARDER_SANDBOX_PLATFORM}"
+  switch_actor "driver_user" "$E2E_SEED_DRIVER_ID" "$E2E_SEED_TENANT_ID"
+  http_call GET "/platform-presence"
+  assert_status "200"
+
+  existing_presence=$(echo "$RESP_BODY" | jq -c --arg p "$FORWARDER_SANDBOX_PLATFORM" \
+    '(.data.presences // []) | map(select((.platformCode // .platform_code) == $p)) | .[0] // empty' \
+    2>/dev/null || true)
+  binding_state=$(echo "$existing_presence" | jq -r '(.bindingState // .binding_state // empty)' 2>/dev/null || true)
+  account_id=$(echo "$existing_presence" | jq -r '(.accountId // .account_id // empty)' 2>/dev/null || true)
+  binding_epoch=$(echo "$existing_presence" | jq -r '(.bindingEpoch // .binding_epoch // empty)' 2>/dev/null || true)
+  online_status=$(echo "$existing_presence" | jq -r '(.status // empty)' 2>/dev/null || true)
+
+  if [[ -z "$account_id" || "$binding_state" == "not_bound" ]]; then
+    BIND_FIXTURE=$(mktemp /tmp/drts-e2e-002-bind-XXXXXX.json)
+    jq -n \
+      --arg platformCode "$FORWARDER_SANDBOX_PLATFORM" \
+      --arg accountId "sbx-e2e-002-${_E2E_RUN_ID}" \
+      '{ platformCode: $platformCode, accountId: $accountId }' > "$BIND_FIXTURE"
+    http_call POST "/platform-presence/bind" "$BIND_FIXTURE"
+    assert_status "200|201"
+    account_id=$(json_get_first ".data.accountId" ".data.account_id")
+    binding_epoch=$(json_get_first ".data.bindingEpoch" ".data.binding_epoch")
+    online_status=$(json_get ".data.status")
+  fi
+
+  if [[ "$online_status" != "online" ]]; then
+    ONLINE_FIXTURE=$(mktemp /tmp/drts-e2e-002-online-XXXXXX.json)
+    jq -n \
+      --arg platformCode "$FORWARDER_SANDBOX_PLATFORM" \
+      --arg expectedAccountId "$account_id" \
+      --arg expectedBindingEpoch "$binding_epoch" \
+      '{
+        platformCode: $platformCode,
+        expectedAccountId: $expectedAccountId,
+        expectedBindingEpoch: (if ($expectedBindingEpoch | length) > 0 then $expectedBindingEpoch else null end)
+      }' > "$ONLINE_FIXTURE"
+    http_call POST "/platform-presence/online" "$ONLINE_FIXTURE"
+    assert_status "200|201"
+  fi
+
+  http_call GET "/platform-presence"
+  assert_status "200"
+  readback_presence=$(echo "$RESP_BODY" | jq -c --arg p "$FORWARDER_SANDBOX_PLATFORM" \
+    '(.data.presences // []) | map(select((.platformCode // .platform_code) == $p)) | .[0] // empty' \
+    2>/dev/null || true)
+  readback_binding_state=$(echo "$readback_presence" | jq -r '(.bindingState // .binding_state // empty)' 2>/dev/null || true)
+  readback_account_id=$(echo "$readback_presence" | jq -r '(.accountId // .account_id // empty)' 2>/dev/null || true)
+  readback_online_status=$(echo "$readback_presence" | jq -r '(.status // empty)' 2>/dev/null || true)
+
+  if [[ -z "$readback_account_id" || "$readback_binding_state" == "not_bound" || "$readback_online_status" != "online" ]]; then
+    log_fail "Failed to confirm bound/online presence on ${FORWARDER_SANDBOX_PLATFORM} for ${E2E_SEED_DRIVER_ID}: ${readback_presence:-empty}"
+    exit 1
+  fi
+
+  save_evidence "$SCENARIO" "driver" "forwarderSandboxBindingState" "${readback_binding_state:-bound}"
+  save_evidence "$SCENARIO" "driver" "forwarderSandboxOnlineStatus" "$readback_online_status"
+  log_ok "Confirmed ${E2E_SEED_DRIVER_ID} bound (${readback_binding_state:-bound}) and online on ${FORWARDER_SANDBOX_PLATFORM}"
+
+  switch_actor "ops_user" "e2e-ops-001"
+}
+
 # ══════════════════════════════════════════════════════════════════════════════
 # LEG 1 — Ops: create primary sandbox mirror and broadcast it
 # ══════════════════════════════════════════════════════════════════════════════
 log_surface "Ops Console — sandbox forwarded mirror creation"
 
-switch_actor "ops_user" "e2e-ops-001"
+ensure_forwarder_sandbox_driver_online
 
 log_step "1.1 — POST /forwarder/orders/inbound (primary sandbox order)"
 http_call POST "/forwarder/orders/inbound" "$PRIMARY_INBOUND_FIXTURE"

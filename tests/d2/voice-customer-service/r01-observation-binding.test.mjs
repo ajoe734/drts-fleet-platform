@@ -60,11 +60,19 @@ const run = (events, overrides = {}) =>
     ...overrides,
   })[case_id];
 
+// native-provider-observation.ts's emit() always stamps the connection's
+// own fixed `provider` ("openai" here -- VA-R01 only ever reaches
+// evaluateArgumentDispatchBinding for a non-gemini_live run) on every wire
+// row. Declared here so every factory below defaults to the SAME genuine
+// value without each call site having to repeat it.
+const PROVIDER = "openai";
+
 function delta({
   callId = CALL_A,
   connectionId = CONN_A,
   turn = TURN_A,
   sequence = 1,
+  provider = PROVIDER,
 } = {}) {
   return {
     case_id,
@@ -73,6 +81,7 @@ function delta({
     connection_sha256: connectionId,
     provider_turn_sha256: turn,
     sequence,
+    ...(provider !== undefined ? { provider } : {}),
   };
 }
 
@@ -82,6 +91,7 @@ function complete({
   toolName = TOOL,
   turn = TURN_A,
   sequence = 3,
+  provider = PROVIDER,
 } = {}) {
   return {
     case_id,
@@ -91,6 +101,7 @@ function complete({
     tool_name: toolName,
     provider_turn_sha256: turn,
     sequence,
+    ...(provider !== undefined ? { provider } : {}),
   };
 }
 
@@ -118,6 +129,7 @@ function resultSent({
   toolName = TOOL,
   turn = TURN_A,
   sequence = 5,
+  provider = PROVIDER,
 } = {}) {
   return {
     case_id,
@@ -127,6 +139,7 @@ function resultSent({
     tool_name: toolName,
     provider_turn_sha256: turn,
     sequence,
+    ...(provider !== undefined ? { provider } : {}),
   };
 }
 
@@ -4617,4 +4630,60 @@ test("an API-only call sharing the SAME session+generation+apiTurn as a fully-bo
   ];
   const result = run(A, { apiObservations });
   assert.equal(result.status, "pass");
+});
+
+// --- VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F2] (PROBE_1):
+// evaluateArgumentDispatchBinding never inspected event.provider, so wire
+// rows genuinely carrying a DIFFERENT provider than the run under test
+// (e.g. 'gemini_vertex' spliced into an 'openai_realtime' run) could reach
+// a genuine pass.
+test("a wire event carrying a different provider than the run under test fails, not passes (finding, round 2, R2-F2)", () => {
+  const events = [
+    delta({ provider: "gemini_vertex" }),
+    complete({ provider: "gemini_vertex" }),
+    dispatched(),
+    apiResponseReceived(),
+    resultSent({ provider: "gemini_vertex" }),
+  ];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+});
+
+test("a single mismatched-provider row among otherwise-genuine openai rows still fails the call group (finding, round 2, R2-F2)", () => {
+  const events = [
+    delta(),
+    complete({ provider: "gemini_vertex" }),
+    dispatched(),
+    apiResponseReceived(),
+    resultSent(),
+  ];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.equal(result.status, "fail");
+});
+
+test("a run explicitly exercising gemini_vertex wire rows requires them to match (finding, round 2, R2-F2)", () => {
+  const events = [
+    delta({ provider: "gemini_vertex" }),
+    complete({ provider: "gemini_vertex" }),
+    dispatched(),
+    apiResponseReceived(),
+    resultSent({ provider: "gemini_vertex" }),
+  ];
+  const result = run(events, {
+    provider: "openai_realtime",
+    apiObservations: [apiObservationFor()],
+  });
+  assert.equal(result.status, "fail");
+});
+
+test("every provider-wire row missing event.provider stays non-pass, never a genuine pass (finding, round 2, R2-F2)", () => {
+  const events = [
+    omit(delta(), "provider"),
+    omit(complete(), "provider"),
+    dispatched(),
+    apiResponseReceived(),
+    omit(resultSent(), "provider"),
+  ];
+  const result = run(events, { apiObservations: [apiObservationFor()] });
+  assert.notEqual(result.status, "pass");
 });

@@ -191,7 +191,19 @@ function view(record: DriverTaskRecord): UnifiedDriverTaskView {
   };
 }
 
-function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function createHarness(
+  initial: DriverTaskRecord[],
+  requestedTaskId?: string,
+  onTripTiming: "immediate" | "delayed" = "immediate",
+) {
   let records = structuredClone(initial);
   let routeParams: { taskId?: string } = requestedTaskId
     ? { taskId: requestedTaskId }
@@ -201,6 +213,14 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
   const alerts = vi.fn();
   let failList = false;
   let nextListHold: { wait: Promise<void>; started: () => void } | null = null;
+  const activeHeartbeat = {
+    status: "active",
+    message: null,
+    latestUpdate: null,
+  };
+  const onTripRequested = deferred<void>();
+  const onTripResponse = deferred<typeof activeHeartbeat>();
+  const releaseOnTrip = () => onTripResponse.resolve(activeHeartbeat);
   const fetchPort = vi.fn(
     async (input: string | URL | Request, init?: RequestInit) => {
       const pathname = new URL(String(input)).pathname;
@@ -278,6 +298,7 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
     "@drts/contracts": contracts,
     "react-native": {
       ActivityIndicator: Box,
+      Modal: Box,
       Image: Box,
       ScrollView: Box,
       Pressable,
@@ -351,11 +372,19 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
       getLatestDriverLocationUpdate: () => null,
       stopDriverLocationHeartbeat: async () => undefined,
       subscribeToDriverLocationUpdates: () => () => undefined,
-      syncDriverLocationHeartbeat: async () => ({
-        status: "active",
-        message: null,
-        latestUpdate: null,
-      }),
+      syncDriverLocationHeartbeat: (
+        assignment: Pick<DriverTaskRecord, "taskId" | "status"> | null,
+      ) => {
+        if (
+          assignment?.status === "on_trip" &&
+          assignment.taskId === requestedTaskId
+        ) {
+          onTripRequested.resolve();
+          if (onTripTiming === "immediate") releaseOnTrip();
+          return onTripResponse.promise;
+        }
+        return Promise.resolve(activeHeartbeat);
+      },
     },
     "@/lib/driver-tracking-recovery": {
       subscribeTrackingDiagnostic: () => () => undefined,
@@ -407,6 +436,11 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
     requests,
     push,
     alerts,
+    onTripHeartbeat: {
+      requested: onTripRequested.promise,
+      response: onTripResponse.promise,
+      release: releaseOnTrip,
+    },
     select: (taskId: string) => {
       routeParams = { taskId };
     },
@@ -417,16 +451,10 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
       failList = true;
     },
     holdNextList: () => {
-      let release!: () => void;
-      let markStarted!: () => void;
-      const started = new Promise<void>((resolve) => {
-        markStarted = resolve;
-      });
-      const wait = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      nextListHold = { wait, started: markStarted };
-      return { started, release };
+      const started = deferred<void>();
+      const hold = deferred<void>();
+      nextListHold = { wait: hold.promise, started: started.resolve };
+      return { started: started.promise, release: hold.resolve };
     },
   };
 }
@@ -470,55 +498,69 @@ describe("Driver selected task custody through normal screens and SDK", () => {
     },
   );
 
-  it("keeps selected task and order through arrival, boarding, completion and reordered refresh", async () => {
-    const h = createHarness(
-      [
-        task("other-terminal", "completed"),
-        task("selected-active", "enroute_pickup"),
-      ],
-      "selected-active",
-    );
-    render(<h.Trip />);
-    await expectSelectedTask("selected-active");
-    expect(shownTrip("other-terminal")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "抵達上車點" }));
-    await waitFor(() =>
-      expect(
-        h.requests.some((request) =>
-          request.pathname.endsWith("/selected-active/arrived_pickup"),
-        ),
-      ).toBe(true),
-    );
-    h.reorder();
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "開始行程" })).toBeTruthy(),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "開始行程" }));
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "完成行程" })).toBeTruthy(),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "完成行程" }));
-    await waitFor(() =>
+  it.each(["immediate", "delayed"] as const)(
+    "keeps selected task and order through arrival, boarding, completion and reordered refresh with %s on_trip location",
+    async (timing) => {
+      const h = createHarness(
+        [
+          task("other-terminal", "completed"),
+          task("selected-active", "enroute_pickup"),
+        ],
+        "selected-active",
+        timing,
+      );
+      render(<h.Trip />);
+      await expectSelectedTask("selected-active");
+      expect(shownTrip("other-terminal")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "抵達上車點" }));
+      await waitFor(() =>
+        expect(
+          h.requests.some((request) =>
+            request.pathname.endsWith("/selected-active/arrived_pickup"),
+          ),
+        ).toBe(true),
+      );
+      h.reorder();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "開始行程" })).toBeTruthy(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "開始行程" }));
+      // The first on_trip render can still show the previous heartbeat as active.
+      const completeButton = () =>
+        screen.getByRole<HTMLButtonElement>("button", { name: "完成行程" });
+      await waitFor(() => h.onTripHeartbeat.requested);
+      if (timing === "delayed") {
+        await waitFor(() => expect(completeButton().disabled).toBe(true));
+      }
+      await act(async () => {
+        if (timing === "delayed") h.onTripHeartbeat.release();
+        await h.onTripHeartbeat.response;
+      });
+      await waitFor(() => expect(completeButton().disabled).toBe(false));
+      fireEvent.click(completeButton());
+      fireEvent.click(await screen.findByRole("button", { name: "確認完成" }));
+      await waitFor(() =>
+        expect(
+          h.requests
+            .filter((request) => request.method === "POST")
+            .map((request) => request.pathname),
+        ).toEqual([
+          "/api/driver/tasks/selected-active/arrived_pickup",
+          "/api/driver/tasks/selected-active/start",
+          "/api/driver/tasks/selected-active/complete",
+        ]),
+      );
+      await expectSelectedTask("selected-active");
       expect(
         h.requests
-          .filter((request) => request.method === "POST")
-          .map((request) => request.pathname),
-      ).toEqual([
-        "/api/driver/tasks/selected-active/arrived_pickup",
-        "/api/driver/tasks/selected-active/start",
-        "/api/driver/tasks/selected-active/complete",
-      ]),
-    );
-    await expectSelectedTask("selected-active");
-    expect(
-      h.requests
-        .filter((request) => request.pathname.endsWith("/order"))
-        .every(
-          (request) =>
-            request.pathname === "/api/driver/tasks/selected-active/order",
-        ),
-    ).toBe(true);
-  });
+          .filter((request) => request.pathname.endsWith("/order"))
+          .every(
+            (request) =>
+              request.pathname === "/api/driver/tasks/selected-active/order",
+          ),
+      ).toBe(true);
+    },
+  );
 
   it("preserves the existing first-task entry when no taskId is supplied", async () => {
     const h = createHarness([
@@ -557,11 +599,11 @@ describe("Driver selected task custody through normal screens and SDK", () => {
     expect(screen.queryByRole("button", { name: "抵達上車點" })).toBeNull();
     expect(screen.queryByRole("button", { name: "開始行程" })).toBeNull();
     expect(screen.queryByRole("button", { name: "完成行程" })).toBeNull();
+    // Forwarded order details now arrive embedded in task-views'
+    // orderSummary; no dedicated per-task order fetch is made for them.
     expect(
-      h.requests.some(
-        (request) => request.pathname === "/api/orders/order-forwarded-closed",
-      ),
-    ).toBe(true);
+      h.requests.some((request) => request.pathname.endsWith("/order")),
+    ).toBe(false);
     expect(h.requests.some((request) => request.method === "POST")).toBe(false);
   });
 

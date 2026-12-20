@@ -2,7 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { describe, it, expect, beforeAll, vi } from "vitest";
 
-import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+import type {
+  VoiceAgentToolCall,
+  VoiceCapabilityTokenEnvelope,
+} from "@drts/contracts";
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
@@ -12,7 +15,7 @@ import { CallcenterFrequentPlacesService } from "../../../apps/api/src/modules/c
 import type { ResolveLocationToolInput } from "../../../apps/api/src/modules/geo/voice-location.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import { VoiceBookingController } from "../../../apps/api/src/modules/voice-booking/voice-booking.controller";
-import { createVoiceBookingCreateToolPort } from "../../../apps/api/src/modules/voice-booking/voice-booking-create-tools";
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import {
   buildTrustedExecutionContext,
@@ -629,7 +632,7 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     return { repository, sessions, ari, controller };
   }
 
-  it("carries the Stasis caller through PBX admission to prepare_booking", async () => {
+  it("carries the Stasis caller through PBX admission to a confirmed booking", async () => {
     const caller = "+12025550123";
     const { repository, sessions, ari, controller } = stasisFixture(caller);
     const start = inboundStasisStart("chan-book", LINE_BINDING.dnis, caller);
@@ -637,62 +640,120 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     await controller.handleEvent(start);
     expect(ari.calls).toContain("answer:chan-book");
     const session = repository.db.sessions.get("carrier-trunk:chan-book")!;
-    // Only exercise the phone gate. Qualification, location and proposal
-    // persistence downstream are exercised against PostgreSQL in r03.
-    const qualify = vi.fn().mockResolvedValue({
-      bookingRequirements: { policyVersion: "v1" },
+    // Exercise the caller-number check in the formal domain, which runs when
+    // the booking is confirmed. Location, qualification and storage are
+    // doubles; r03-caller-number-admission covers them against PostgreSQL.
+    const stop = { address: { address: "fixture", lat: 25, lng: 121 } };
+    const qualifyResolved = vi.fn(async (_sessionId, input) => ({
+      bookingRequirements: input.requirements,
       bookingQualification: {
-        validUntil: new Date(Date.now() + 60_000).toISOString(),
+        pickup: stop,
+        dropoff: stop,
         timingMode: "on_demand",
         serviceProductCode: "taxi_realtime",
       },
-    });
-    const port = createVoiceBookingCreateToolPort({
-      sessions,
-      locations: {
-        getResolvedLocation: vi.fn().mockResolvedValue({
-          rawText: "fixture",
-          selectedCandidateId: "candidate",
-        }),
+    }));
+    const createVoiceOrder = vi.fn(async (order) => order);
+    const proposals = new Map<string, Record<string, unknown>>();
+    const ports = new VoiceDomainToolPorts(
+      {} as never,
+      undefined,
+      undefined,
+      {
+        sessions: {} as never,
+        sessionRepository: sessions,
+        contacts: {} as never,
+        repository: {
+          findSessionById: async (id: string) => ({ voiceSessionId: id }),
+          findResourceScopeById: async () => RESOURCE_SCOPE,
+          findResolvedLocationByRef: async () => stop,
+          createOrGetTaskIntent: async (input: object) => ({
+            ...input,
+            intentId: "intent",
+            status: "open",
+          }),
+          createProposal: async (input: { proposalRef: string }) => {
+            proposals.set(input.proposalRef, input);
+            return input;
+          },
+          findProposalByRef: async (ref: string) => proposals.get(ref) ?? null,
+          bindIntentResource: async () => undefined,
+          upsertCallResourceLink: async () => undefined,
+          appendApplicationEvent: async () => undefined,
+        } as never,
+        drafts: { qualifyResolved } as never,
+        confirmation: {
+          respondToProposalConfirmation: async (input: {
+            proposalRef: string;
+            onConfirmed: (
+              tx: unknown,
+              proposal: unknown,
+              confirmationId: string,
+            ) => Promise<unknown>;
+          }) => {
+            const proposal = proposals.get(input.proposalRef);
+            await input.onConfirmed(
+              { query: async () => ({ rows: [], rowCount: 0 }) },
+              proposal,
+              "confirmation",
+            );
+            return { ok: true, status: "accepted", proposal };
+          },
+        } as never,
+        credential: "fixture",
+        commands: { enqueue: async () => undefined } as never,
       },
-      draft: { qualify },
-      repository: {
-        findSessionById: vi.fn(),
-        createOrGetTaskIntent: vi
-          .fn()
-          .mockResolvedValue({ intentId: "intent" }),
-        createProposal: vi.fn().mockResolvedValue({ proposalRef: "proposal" }),
-      },
-    });
-    const prepare = (session: FakeSessionRow) =>
-      port.prepareBooking(
-        {
-          pickup_location_ref: "pickup",
-          dropoff_location_ref: "dropoff",
-          timing: { mode: "on_demand" },
-          passenger_count: 1,
-        },
-        {
-          trusted: buildTrustedExecutionContext({
+      undefined,
+      undefined,
+      { ownedMobility: { createVoiceOrder } as never },
+    );
+    const book = async (session: FakeSessionRow) => {
+      const execute = (toolCall: VoiceAgentToolCall) =>
+        ports.executeToolCall(toolCall, {
+          claims: {
+            voiceSessionId: session.voice_session_id,
+            resourceScopeId: session.resource_scope_id,
+          } as never,
+          trustedContext: buildTrustedExecutionContext({
             voiceSessionId: session.voice_session_id,
             resourceScopeId: session.resource_scope_id,
             leaseEpoch: session.lease_epoch,
             routeProfileVersion: session.route_profile_version,
             providerCallId: session.provider_call_id,
             sessionVersion: 1,
+            executionRef: randomUUID(),
           }),
-          conversationMode: "active",
-          grant: null,
-          activeTaskRef: null,
+          authorizedOrderIds: [],
+          signal: new AbortController().signal,
+        });
+      const prepared = await execute({
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: "pickup",
+          dropoff_location_ref: "dropoff",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
         },
+      });
+      expect(prepared.outcome, prepared.error_code).toBe("ok");
+      const confirmed = await execute({
+        name: "respond_to_confirmation",
+        args: {
+          proposal_ref: String(prepared.data.proposal_ref),
+          decision: "confirm",
+        },
+      });
+      expect(JSON.stringify([prepared, confirmed]).includes(caller)).toBe(
+        false,
       );
-    const result = await prepare(session);
-    expect(result.error_code).toBeUndefined();
-    expect(result.outcome).toBe("ok");
-    expect(
-      qualify.mock.calls[0]![1].requirements.passengerContact.phone === caller,
-    ).toBe(true);
-    expect(JSON.stringify(result).includes(caller)).toBe(false);
+      return confirmed;
+    };
+    const result = await book(session);
+    expect(result.outcome, result.error_code).toBe("ok");
+    expect(createVoiceOrder).toHaveBeenCalledOnce();
+    expect(createVoiceOrder.mock.calls[0]![0].passenger.phone === caller).toBe(
+      true,
+    );
 
     const hidden = inboundStasisStart(
       "chan-hidden",
@@ -702,11 +763,12 @@ describe("UV-PBX-002: VoicePbxAdmissionService (API-side admission + call-author
     hidden.channel.caller = { number: caller };
     await controller.handleEvent(hidden);
     expect(ari.calls).toContain("answer:chan-hidden");
-    const withoutPhone = await prepare(
+    const withoutPhone = await book(
       repository.db.sessions.get("carrier-trunk:chan-hidden")!,
     );
     expect(withoutPhone.error_code).toBe("IDENTITY_REQUIRED");
-    expect(qualify).toHaveBeenCalledOnce();
+    expect(qualifyResolved).toHaveBeenCalledOnce();
+    expect(createVoiceOrder).toHaveBeenCalledOnce();
   });
 
   const address = (suffix: string) => `測試路${suffix}號`;

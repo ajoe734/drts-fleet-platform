@@ -6238,6 +6238,171 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         rejected_logs = [row for row in self.read_logs() if row["type"] == "github_candidate_reconcile_rejected"]
         self.assertEqual(rejected_logs, [], "a genuine transaction failure must not be logged as an isolated defer")
 
+    def test_sync_reconciles_mixed_same_and_foreign_branch_runs_while_blocking_foreign_only(self) -> None:
+        """DEV-FIX-3E3178F52AB28C45 native sync regression: when two PRs share a
+        commit SHA, a candidate with both same-branch and foreign-branch
+        completed/success runs reconciles cleanly to success (never raising
+        Foreign-branch workflow run / unverified), a candidate with ONLY
+        foreign-branch completed/success runs is rejected as unverified and
+        blocked from auto-merge, and a candidate with same-branch failure +
+        foreign-branch success records failure with its own branch's URL."""
+        pr_mixed = f"https://github.com/{self.REPO}/pull/3894"
+        pr_foreign_only = f"https://github.com/{self.REPO}/pull/3895"
+        pr_same_fail = f"https://github.com/{self.REPO}/pull/3896"
+
+        def base_task(task_id: str, status: str, sha: str, branch: str, pr_url: str, **extra: Any) -> dict[str, Any]:
+            return {
+                "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+                "owner": "Gemini2", "reviewer": "Claude2", "status": status,
+                "depends_on": [], "artifacts": [], "acceptance": [],
+                "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+                "candidate_generation": "gen-1",
+                "candidate_sha": sha, "candidate_branch": branch, "pr_url": pr_url,
+                **extra,
+            }
+
+        t_mixed = base_task(
+            "MIXED-SAME-AND-FOREIGN", "integrating", self.SHA1, "gemini/sr-live-driver-001-dev",
+            pr_mixed, reviewed_sha=self.SHA1,
+        )
+        t_foreign_only = base_task(
+            "FOREIGN-ONLY-SUCCESS", "integrating", self.SHA2, "gemini/foreign-only",
+            pr_foreign_only, reviewed_sha=self.SHA2,
+        )
+        t_same_fail = base_task(
+            "SAME-FAIL-FOREIGN-SUCCESS", "review", self.SHA3, "gemini/same-fail",
+            pr_same_fail,
+        )
+        self.write_tasks([t_mixed, t_foreign_only, t_same_fail])
+
+        mixed_view = {
+            "url": pr_mixed, "state": "OPEN", "isDraft": False,
+            "headRefName": "gemini/sr-live-driver-001-dev", "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T23:37:08Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410743107/job/152121497643"},
+                {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:41:10Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410743258/job/152085018949"},
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T23:53:57Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748333/job/152131026518"},
+                {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036230"},
+            ],
+        }
+        mixed_runs = [{"workflow_runs": [
+            {"id": 49410748333, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": "gemini/sr-live-driver-001-dev", "head_sha": self.SHA1,
+             "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/49410748333"},
+            {"id": 49410748352, "workflow_id": 259608992, "event": "pull_request",
+             "head_branch": "gemini/sr-live-driver-001-dev", "head_sha": self.SHA1,
+             "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/49410748352"},
+            {"id": 49410743107, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": "pi/sr-live-driver-001-dev", "head_sha": self.SHA1,
+             "pull_requests": [{"number": 3971}], "created_at": "2026-12-14T22:38:05Z",
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/49410743107"},
+            {"id": 49410743258, "workflow_id": 259608992, "event": "pull_request",
+             "head_branch": "pi/sr-live-driver-001-dev", "head_sha": self.SHA1,
+             "pull_requests": [{"number": 3971}], "created_at": "2026-12-14T22:38:05Z",
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/49410743258"},
+        ]}]
+
+        foreign_only_view = {
+            "url": pr_foreign_only, "state": "OPEN", "isDraft": False,
+            "headRefName": "gemini/foreign-only", "headRefOid": self.SHA2,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T23:00:01Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9101/job/1"},
+            ],
+        }
+        foreign_only_runs = [{"workflow_runs": [
+            {"id": 9101, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": "pi/foreign-only", "head_sha": self.SHA2,
+             "pull_requests": [{"number": 3999}], "created_at": "2026-12-14T23:00:00Z",
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/9101"},
+        ]}]
+
+        same_fail_view = {
+            "url": pr_same_fail, "state": "OPEN", "isDraft": False,
+            "headRefName": "gemini/same-fail", "headRefOid": self.SHA3,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T23:05:01Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9202/job/2"},
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                 "conclusion": "FAILURE", "startedAt": "2026-12-14T23:01:01Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9201/job/1"},
+            ],
+        }
+        same_fail_runs = [{"workflow_runs": [
+            {"id": 9201, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": "gemini/same-fail", "head_sha": self.SHA3,
+             "pull_requests": [{"number": 3896}], "created_at": "2026-12-14T23:01:00Z",
+             "status": "completed", "conclusion": "failure",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/9201"},
+            {"id": 9202, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": "pi/same-fail", "head_sha": self.SHA3,
+             "pull_requests": [{"number": 3998}], "created_at": "2026-12-14T23:05:00Z",
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/9202"},
+        ]}]
+
+        self.queue_view(3894, mixed_view, mixed_view, mixed_view)
+        self.queue_actions_runs(self.SHA1, mixed_runs, mixed_runs, mixed_runs)
+        self.queue_view(3895, foreign_only_view, foreign_only_view)
+        self.queue_actions_runs(self.SHA2, foreign_only_runs, foreign_only_runs)
+        self.queue_view(3896, same_fail_view)
+        self.queue_actions_runs(self.SHA3, same_fail_runs)
+
+        self.assertTrue(self.sync())
+
+        mixed_after = self.read_task("MIXED-SAME-AND-FOREIGN")
+        self.assertEqual(mixed_after["ci_status"], "success")
+        self.assertEqual(mixed_after["ci_sha"], self.SHA1)
+        self.assertEqual(
+            mixed_after["ci_run_url"],
+            f"https://github.com/{self.REPO}/actions/runs/49410748333/job/152131026518",
+        )
+
+        foreign_after = self.read_task("FOREIGN-ONLY-SUCCESS")
+        self.assertNotIn("ci_status", foreign_after)
+        self.assertNotIn("ci_sha", foreign_after)
+
+        fail_after = self.read_task("SAME-FAIL-FOREIGN-SUCCESS")
+        self.assertEqual(fail_after["status"], "in_progress")
+        self.assertEqual(fail_after["ci_status"], "failure")
+        self.assertEqual(fail_after["ci_sha"], self.SHA3)
+        self.assertEqual(
+            fail_after["ci_run_url"],
+            f"https://github.com/{self.REPO}/actions/runs/9201/job/1",
+        )
+
+        self.assertEqual(
+            self.merge_calls,
+            [["pr", "merge", "3894", "--repo", self.REPO, "--auto", "--squash"]],
+        )
+        lookup_failed_tasks = [
+            row["task_id"] for row in self.read_logs()
+            if row["type"] == "github_candidate_workflow_run_lookup_failed"
+        ]
+        self.assertEqual(lookup_failed_tasks, ["FOREIGN-ONLY-SUCCESS", "FOREIGN-ONLY-SUCCESS"])
+        self.assertEqual(self.view_scripts, {3894: [], 3895: [], 3896: []})
+        self.assertEqual(self.actions_scripts, {self.SHA1: [], self.SHA2: [], self.SHA3: []})
+
 
 class GitHubBusProcessTests(unittest.TestCase):
     def test_run_gh_process_kills_process_group_on_timeout(self) -> None:
@@ -6541,7 +6706,9 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         mutations = [lambda o: o.update(workflowRuns=[]),
                      lambda o: o.update(workflowRunLookupFailed=True),
                      lambda o: o["workflowRuns"][1].update(head_sha="b" * 40),
-                     lambda o: o["workflowRuns"][1].update(head_branch="other"),
+                     lambda o: [r.update(head_branch="other") for r in o["workflowRuns"]],
+                     lambda o: o["workflowRuns"][1].update(head_branch=""),
+                     lambda o: o.update(headRefName=""),
                      lambda o: o["workflowRuns"][1].update(pull_requests=None),
                      lambda o: o["workflowRuns"][1].update(created_at="bad"),
                      lambda o: o["workflowRuns"][1].update(status="completed", conclusion="unknown")]
@@ -7472,6 +7639,235 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
                 self.assertEqual(
                     github_bus.candidate_ci_status(observation), ("success", latest["detailsUrl"]))
 
+    def _pr3894_shared_sha_fixture(self):
+        head = "aa12030d1082a24f15d71490deb70dc94fb19350"
+        branch = "gemini/sr-live-driver-001-dev"
+        foreign_branch = "pi/sr-live-driver-001-dev"
+        repo = "ajoe734/drts-fleet-platform"
+        pr_view = {
+            "url": f"https://github.com/{repo}/pull/3894",
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefName": branch,
+            "headRefOid": head,
+            "mergeStateStatus": "CLEAN",
+            "mergeCommit": None,
+            "statusCheckRollup": [
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T23:37:08Z",
+                 "detailsUrl": f"https://github.com/{repo}/actions/runs/49410743107/job/152121497643"},
+                {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:41:10Z",
+                 "detailsUrl": f"https://github.com/{repo}/actions/runs/49410743258/job/152085018949"},
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T23:53:57Z",
+                 "detailsUrl": f"https://github.com/{repo}/actions/runs/49410748333/job/152131026518"},
+                {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{repo}/actions/runs/49410748352/job/152085036230"},
+            ],
+        }
+        runs = [
+            {"id": 49410748333, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": branch, "head_sha": head, "pull_requests": [{"number": 3894}],
+             "created_at": "2026-12-14T22:38:07Z", "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{repo}/actions/runs/49410748333"},
+            {"id": 49410748352, "workflow_id": 259608992, "event": "pull_request",
+             "head_branch": branch, "head_sha": head, "pull_requests": [{"number": 3894}],
+             "created_at": "2026-12-14T22:38:07Z", "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{repo}/actions/runs/49410748352"},
+            {"id": 49410743107, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": foreign_branch, "head_sha": head, "pull_requests": [{"number": 3971}],
+             "created_at": "2026-12-14T22:38:05Z", "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{repo}/actions/runs/49410743107"},
+            {"id": 49410743258, "workflow_id": 259608992, "event": "pull_request",
+             "head_branch": foreign_branch, "head_sha": head, "pull_requests": [{"number": 3971}],
+             "created_at": "2026-12-14T22:38:05Z", "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{repo}/actions/runs/49410743258"},
+        ]
+        return repo, pr_view, runs
+
+    def test_mixed_same_and_foreign_branch_runs_on_shared_sha_resolve_same_branch_only(self):
+        """DEV-FIX-3E3178F52AB28C45: PR #3894 shares aa12030d with foreign-branch
+        PR #3971. Only target-branch runs and checks are retained."""
+        repo, pr_view, runs = self._pr3894_shared_sha_fixture()
+        same_ci_integ_url = f"https://github.com/{repo}/actions/runs/49410748333/job/152131026518"
+        same_change_scope_url = f"https://github.com/{repo}/actions/runs/49410748352/job/152085036230"
+
+        # Direct latest_workflow_checks + candidate_ci_status path
+        direct = {**pr_view, "number": 3894, "workflowRuns": [dict(r) for r in runs]}
+        retained_checks, latest_runs = github_bus.latest_workflow_checks(direct)
+        self.assertEqual({r["id"] for r in latest_runs}, {49410748333, 49410748352})
+        self.assertEqual({github_bus.action_run_id(c) for c in retained_checks}, {49410748333, 49410748352})
+        self.assertEqual(github_bus.candidate_ci_status(direct), ("success", same_ci_integ_url))
+        self.assertFalse(direct.get("workflowRunLookupFailed"))
+
+        # Full candidate_pr_observation -> candidate_ci_status -> recovery path
+        with mock.patch.object(github_bus, "gh_json", side_effect=[pr_view, [{"workflow_runs": runs}]]):
+            obs = github_bus.candidate_pr_observation(repo, 3894)
+        self.assertFalse(obs.get("workflowRunLookupFailed"))
+        self.assertEqual([r["id"] for r in obs["workflowRuns"]], [49410748333, 49410748352])
+        self.assertEqual([github_bus.action_run_id(c) for c in obs["statusCheckRollup"]], [49410748333, 49410748352])
+        self.assertEqual(github_bus.candidate_ci_status(obs), ("success", same_ci_integ_url))
+        recovered, recovery_url = github_bus.candidate_ci_recovery_observation_succeeded(obs)
+        self.assertTrue(recovered)
+        self.assertIn(recovery_url, {same_ci_integ_url, same_change_scope_url})
+
+    def test_same_branch_failure_or_running_is_preserved_beside_newer_foreign_branch_success(self):
+        """A newer foreign-branch success on the same SHA must never mask a
+        target-branch failure, cancellation, or in-progress run."""
+        repo, pr_view, runs = self._pr3894_shared_sha_fixture()
+        same_ci_integ_url = f"https://github.com/{repo}/actions/runs/49410748333/job/152131026518"
+
+        # Same-branch failure + newer foreign-branch success
+        fail_view = {**pr_view, "statusCheckRollup": [dict(c) for c in pr_view["statusCheckRollup"]]}
+        fail_view["statusCheckRollup"][2]["conclusion"] = "FAILURE"
+        fail_runs = [dict(r) for r in runs]
+        fail_runs[0].update(conclusion="failure")
+        fail_runs[2].update(created_at="2026-12-15T00:00:00Z")
+        with mock.patch.object(github_bus, "gh_json", side_effect=[fail_view, [{"workflow_runs": fail_runs}]]):
+            obs = github_bus.candidate_pr_observation(repo, 3894)
+        self.assertFalse(obs.get("workflowRunLookupFailed"))
+        self.assertEqual(github_bus.candidate_ci_status(obs), ("failure", same_ci_integ_url))
+
+        # Same-branch in-progress + newer foreign-branch success
+        running_view = {**pr_view, "statusCheckRollup": [dict(c) for c in pr_view["statusCheckRollup"]]}
+        running_view["statusCheckRollup"][2].update(status="IN_PROGRESS", conclusion=None)
+        running_runs = [dict(r) for r in runs]
+        running_runs[0].update(status="in_progress", conclusion=None)
+        running_runs[2].update(created_at="2026-12-15T00:00:00Z")
+        with mock.patch.object(github_bus, "gh_json", side_effect=[running_view, [{"workflow_runs": running_runs}]]):
+            obs = github_bus.candidate_pr_observation(repo, 3894)
+        self.assertFalse(obs.get("workflowRunLookupFailed"))
+        self.assertEqual(github_bus.candidate_ci_status(obs), ("running", same_ci_integ_url))
+
+    def test_same_branch_success_is_not_blocked_by_foreign_branch_failure_or_incomplete_metadata(self):
+        repo, pr_view, runs = self._pr3894_shared_sha_fixture()
+        same_ci_integ_url = f"https://github.com/{repo}/actions/runs/49410748333/job/152131026518"
+
+        # Foreign-branch failure + unobserved foreign incomplete run
+        bad_foreign_view = {**pr_view, "statusCheckRollup": [dict(c) for c in pr_view["statusCheckRollup"]]}
+        bad_foreign_view["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+        bad_foreign_runs = [dict(r) for r in runs]
+        bad_foreign_runs[2].update(conclusion="failure")
+        bad_foreign_runs.append({
+            "id": 99999, "workflow_id": 278133575, "event": "pull_request",
+            "head_branch": "pi/sr-live-driver-001-dev", "head_sha": pr_view["headRefOid"],
+            "pull_requests": None, "created_at": "bad",
+            "status": "in_progress", "conclusion": None,
+        })
+        with mock.patch.object(github_bus, "gh_json", side_effect=[bad_foreign_view, [{"workflow_runs": bad_foreign_runs}]]):
+            obs = github_bus.candidate_pr_observation(repo, 3894)
+        self.assertFalse(obs.get("workflowRunLookupFailed"))
+        self.assertEqual(github_bus.candidate_ci_status(obs), ("success", same_ci_integ_url))
+
+    def test_foreign_branch_only_success_is_strictly_rejected(self):
+        """A foreign-branch success must never act as passing evidence when no
+        target-branch runs exist, even alongside passing external checks."""
+        repo, pr_view, runs = self._pr3894_shared_sha_fixture()
+        foreign_only_checks = [dict(c) for c in pr_view["statusCheckRollup"][:2]]
+        foreign_only_runs = [dict(r) for r in runs[2:]]
+
+        for extra_checks in ([], [{"name": "external", "status": "COMPLETED", "conclusion": "SUCCESS",
+                                   "detailsUrl": "https://ci.example.invalid/check/1"}]):
+            with self.subTest(has_external=bool(extra_checks)):
+                view = {**pr_view, "statusCheckRollup": foreign_only_checks + extra_checks}
+                direct = {**view, "number": 3894, "workflowRuns": [dict(r) for r in foreign_only_runs]}
+                with self.assertRaisesRegex(ValueError, "Foreign-branch workflow run"):
+                    github_bus.latest_workflow_checks(direct)
+                self.assertEqual(github_bus.candidate_ci_status(direct), ("running", ""))
+                self.assertTrue(direct.get("workflowRunLookupFailed"))
+                self.assertEqual(github_bus.candidate_ci_recovery_observation_succeeded(direct), (False, ""))
+
+                with mock.patch.object(github_bus, "gh_json", side_effect=[view, [{"workflow_runs": foreign_only_runs}]]):
+                    obs = github_bus.candidate_pr_observation(repo, 3894)
+                self.assertTrue(obs.get("workflowRunLookupFailed"))
+                self.assertEqual(obs["workflowRuns"], [])
+                self.assertEqual(github_bus.candidate_ci_status(obs), ("running", ""))
+
+    def test_same_branch_draft_checkpoint_cannot_borrow_foreign_full_ci_integ(self):
+        repo, pr_view, runs = self._pr3894_shared_sha_fixture()
+        draft_check = {
+            "workflowName": "CI (integration trunk)",
+            "name": github_bus.DRAFT_CHECKPOINT_CHECK_NAME,
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-14T23:50:00Z",
+            "detailsUrl": f"https://github.com/{repo}/actions/runs/49410748333/job/152131026518",
+        }
+        view = {
+            **pr_view,
+            "statusCheckRollup": [
+                pr_view["statusCheckRollup"][0],  # foreign ci-integ
+                draft_check,                        # same-branch draft checkpoint
+                pr_view["statusCheckRollup"][3],   # same-branch Change scope
+            ],
+        }
+        with mock.patch.object(github_bus, "gh_json", side_effect=[view, [{"workflow_runs": runs}]]):
+            obs = github_bus.candidate_pr_observation(repo, 3894)
+        self.assertFalse(obs.get("workflowRunLookupFailed"))
+        self.assertEqual(github_bus.candidate_ci_status(obs), ("running", ""))
+
+    def test_observed_foreign_success_with_unobserved_same_branch_pr_run_never_passes(self):
+        repo, pr_view, runs = self._pr3894_shared_sha_fixture()
+        foreign_only_checks = [dict(c) for c in pr_view["statusCheckRollup"][:2]]
+        foreign_runs = [dict(r) for r in runs[2:]]
+        for status, conclusion, expected in (
+            ("queued", None, "running"),
+            ("completed", "failure", "failure"),
+            ("completed", "success", "running"),
+        ):
+            with self.subTest(status=status, conclusion=conclusion):
+                unobserved_same_run = {
+                    **runs[0],
+                    "status": status,
+                    "conclusion": conclusion,
+                }
+                view = {**pr_view, "statusCheckRollup": [dict(c) for c in foreign_only_checks]}
+                all_runs = [dict(r) for r in foreign_runs] + [unobserved_same_run]
+                with mock.patch.object(github_bus, "gh_json", side_effect=[view, [{"workflow_runs": all_runs}]]):
+                    obs = github_bus.candidate_pr_observation(repo, 3894)
+                self.assertFalse(obs.get("workflowRunLookupFailed"))
+                self.assertEqual(obs["statusCheckRollup"], [])
+                self.assertEqual([r["id"] for r in obs["workflowRuns"]], [49410748333])
+                self.assertEqual(github_bus.candidate_ci_status(obs)[0], expected)
+
+    def test_foreign_branch_run_with_foreign_head_sha_still_fails_validation(self):
+        repo, pr_view, runs = self._pr3894_shared_sha_fixture()
+        bad_runs = [dict(r) for r in runs]
+        bad_runs[2]["head_sha"] = "b" * 40
+        direct = {**pr_view, "number": 3894, "workflowRuns": bad_runs}
+        with self.assertRaisesRegex(ValueError, "Missing or foreign-head workflow run"):
+            github_bus.latest_workflow_checks(direct)
+        with mock.patch.object(github_bus, "gh_json", side_effect=[pr_view, [{"workflow_runs": bad_runs}]]):
+            obs = github_bus.candidate_pr_observation(repo, 3894)
+        self.assertTrue(obs.get("workflowRunLookupFailed"))
+        self.assertEqual(github_bus.candidate_ci_status(obs), ("running", ""))
+
+    def test_ci_recovery_rejects_foreign_failed_run_id_and_preserves_same_branch_recovery(self):
+        repo, pr_view, runs = self._pr3894_shared_sha_fixture()
+        failed_same = {
+            **runs[0],
+            "id": 49410748000,
+            "created_at": "2026-12-14T22:30:00Z",
+            "status": "completed",
+            "conclusion": "failure",
+            "html_url": f"https://github.com/{repo}/actions/runs/49410748000",
+        }
+        all_runs = [failed_same, *[dict(r) for r in runs]]
+        with mock.patch.object(github_bus, "gh_json", side_effect=[pr_view, [{"workflow_runs": all_runs}]]):
+            obs = github_bus.candidate_pr_observation(repo, 3894)
+        self.assertEqual(
+            github_bus.candidate_ci_recovery_observation_succeeded(obs, failed_run_id=49410748000),
+            (True, f"https://github.com/{repo}/actions/runs/49410748333/job/152131026518"),
+        )
+        # Foreign run id must never satisfy required_run_id, even on direct observation
+        direct = {**pr_view, "number": 3894, "workflowRuns": [dict(r) for r in runs]}
+        self.assertEqual(
+            github_bus.candidate_ci_recovery_observation_succeeded(direct, failed_run_id=49410743107),
+            (False, ""),
+        )
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -7547,6 +7943,7 @@ class UiE2EReleaseTests(unittest.TestCase):
         for name, target, change in (
             ("new push", self.observation, {"headRefOid": "b" * 40}),
             ("run of another SHA", self.run, {"head_sha": "b" * 40}),
+            ("run of another branch", self.run, {"head_branch": "other/branch"}),
             ("stale approval", self.task, {"reviewed_sha": "b" * 40}),
             ("finished run", self.run, {"status": "completed", "conclusion": "success"}),
             ("other workflow", self.run, {"path": ".github/workflows/deploy-prod.yml"}),

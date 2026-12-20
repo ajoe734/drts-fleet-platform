@@ -7,6 +7,7 @@ import type {
   CrossAppResourceLink,
   DriverLocationSnapshot,
   DriverMatchingSuppression,
+  DriverOpsInstruction,
   DriverRegistryRecord,
   DriverStatementRecord,
   DriverTaskRecord,
@@ -866,15 +867,53 @@ export default async function DriverDetailPage({
     openDriverIncidents.find((incident) => incident.severity === "critical") ??
     null;
   const sosActive = Boolean(sosIncident);
+  const nowMs = Date.now();
+  const isDriverSuppressionActive = (
+    suppression: DriverMatchingSuppression | null | undefined,
+  ): suppression is DriverMatchingSuppression => {
+    if (
+      !suppression ||
+      suppression.driverId !== driverId ||
+      suppression.status !== "active" ||
+      suppression.releasedAt
+    ) {
+      return false;
+    }
+    if (suppression.expiresAt) {
+      const expiresMs = Date.parse(suppression.expiresAt);
+      if (!Number.isNaN(expiresMs) && expiresMs <= nowMs) {
+        return false;
+      }
+    }
+    return true;
+  };
   const suppressionIncident =
-    driverIncidents.find((incident) => readSuppression(incident)?.active) ??
+    driverIncidents.find((incident) =>
+      isDriverSuppressionActive(readSuppression(incident)),
+    ) ?? null;
+  const presenceActiveSuppression =
+    presenceSummary?.matchingSuppressions?.find(isDriverSuppressionActive) ??
+    null;
+  const registryActiveSuppression =
+    (driver.matchingSuppressions?.find(isDriverSuppressionActive) ??
+      (isDriverSuppressionActive(driver.matchingSuppression)
+        ? driver.matchingSuppression
+        : null)) ||
     null;
   const activeSuppression: DriverMatchingSuppression | null =
-    suppressionIncident ? readSuppression(suppressionIncident) : null;
+    (suppressionIncident ? readSuppression(suppressionIncident) : null) ??
+    presenceActiveSuppression ??
+    registryActiveSuppression;
   const suppressionIncidentId =
-    activeSuppression?.sourceIncidentId ??
+    (activeSuppression?.suppressionId.startsWith("incident:")
+      ? activeSuppression.suppressionId.slice("incident:".length)
+      : null) ??
     suppressionIncident?.incidentId ??
     null;
+  const driverOpsInstructions: DriverOpsInstruction[] = [
+    ...(presenceSummary?.opsInstructions ?? []),
+    ...driverIncidents.flatMap((incident) => incident.opsInstructions ?? []),
+  ];
   const sosIncidentHref = sosIncident
     ? `/incidents/${encodeURIComponent(sosIncident.incidentId)}`
     : undefined;
@@ -1096,11 +1135,15 @@ export default async function DriverDetailPage({
       id: "suppression",
       tone: "warn",
       eyebrow: detailT(locale, "activity.matchingSuppression"),
-      title: formatOpsCodeLabel(locale, activeSuppression.reasonCode),
-      timestamp: detailT(locale, "ttlUntil", {
-        value: formatDateTime(locale, activeSuppression.expiresAt),
-      }),
-      detail: detailT(locale, "activity.suppressionDetail"),
+      title: formatOpsCodeLabel(locale, activeSuppression.reason),
+      timestamp: activeSuppression.expiresAt
+        ? detailT(locale, "ttlUntil", {
+            value: formatDateTime(locale, activeSuppression.expiresAt),
+          })
+        : formatDateTime(locale, activeSuppression.createdAt),
+      detail:
+        activeSuppression.reasonMessage ||
+        detailT(locale, "activity.suppressionDetail"),
       ...(suppressionIncidentHref
         ? {
             actions: (
@@ -1114,6 +1157,24 @@ export default async function DriverDetailPage({
             ),
           }
         : {}),
+    });
+  }
+  const seenInstructionIds = new Set<string>();
+  for (const instruction of driverOpsInstructions) {
+    if (seenInstructionIds.has(instruction.instructionId)) continue;
+    seenInstructionIds.add(instruction.instructionId);
+    activityItems.push({
+      id: `instruction-${instruction.instructionId}`,
+      tone:
+        instruction.severity === "critical"
+          ? "danger"
+          : instruction.severity === "warning"
+            ? "warn"
+            : "info",
+      eyebrow: `${detailT(locale, "activity.opsInstruction")} · ${formatOpsCodeLabel(locale, instruction.kind)}`,
+      title: instruction.title,
+      timestamp: formatDateTime(locale, instruction.effectiveAt),
+      detail: instruction.message,
     });
   }
   for (const incident of openDriverIncidents.slice(0, 5)) {
@@ -1533,10 +1594,14 @@ export default async function DriverDetailPage({
             title={detailT(locale, "banner.suppressionActive")}
             body={`${formatOpsCodeLabel(
               locale,
-              activeSuppression.reasonCode,
-            )} · ${detailT(locale, "ttlUntil", {
-              value: formatDateTime(locale, activeSuppression.expiresAt),
-            })}`}
+              activeSuppression.reason,
+            )} · ${activeSuppression.reasonMessage}${
+              activeSuppression.expiresAt
+                ? ` · ${detailT(locale, "ttlUntil", {
+                    value: formatDateTime(locale, activeSuppression.expiresAt),
+                  })}`
+                : ""
+            }`}
             actions={
               suppressionIncidentHref
                 ? renderDriverAction(

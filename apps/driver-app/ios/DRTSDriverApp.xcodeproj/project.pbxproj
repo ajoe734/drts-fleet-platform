@@ -112,6 +112,7 @@
 				13B07F871A680F5B00A75B9A /* Sources */,
 				13B07F8C1A680F5B00A75B9A /* Frameworks */,
 				13B07F8E1A680F5B00A75B9A /* Resources */,
+				DA452AD80000000000000006 /* Configure driver push */,
 				00DD1BFF1BD5951E006B06BC /* Bundle React Native code and images */,
 				800E24972A6A228C8D4807E9 /* [CP] Copy Pods Resources */,
 			);
@@ -170,6 +171,24 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		DA452AD80000000000000006 /* Configure driver push */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PODS_ROOT)/DRTSDriverPush/enabled",
+				"$(PROJECT_DIR)/../app.config.ts",
+			);
+			name = "Configure driver push";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\n. \"$PROJECT_DIR/.xcode.env\"\nif [ -f \"$PROJECT_DIR/.xcode.env.local\" ]; then\n  . \"$PROJECT_DIR/.xcode.env.local\"\nfi\ncd \"$PROJECT_DIR/..\"\n\"$NODE_BINARY\" --require tsx/cjs --eval \"require('./app.config.ts').bundleDriverIosPush(process.argv[1], process.argv[2])\" \"$PODS_ROOT/DRTSDriverPush\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\n";
+			showEnvVarsInLog = 0;
+		};
 		00DD1BFF1BD5951E006B06BC /* Bundle React Native code and images */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -277,6 +296,9 @@
 				VERSIONING_SYSTEM = "apple-generic";
 				TARGETED_DEVICE_FAMILY = "1";
 				CODE_SIGN_ENTITLEMENTS = DRTSDriverApp/DRTSDriverApp.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphone*]" = Pods/DRTSDriverPush/DRTSDriverApp.entitlements;
+				"INFOPLIST_FILE[sdk=iphone*]" = Pods/DRTSDriverPush/Info.plist;
+				DRTS_APS_ENVIRONMENT = development;
 			};
 			name = Debug;
 		};
@@ -305,6 +327,9 @@
 				VERSIONING_SYSTEM = "apple-generic";
 				TARGETED_DEVICE_FAMILY = "1";
 				CODE_SIGN_ENTITLEMENTS = DRTSDriverApp/DRTSDriverApp.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphone*]" = Pods/DRTSDriverPush/DRTSDriverApp.entitlements;
+				"INFOPLIST_FILE[sdk=iphone*]" = Pods/DRTSDriverPush/Info.plist;
+				DRTS_APS_ENVIRONMENT = production;
 			};
 			name = Release;
 		};
