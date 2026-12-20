@@ -5042,6 +5042,78 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex #4124 3c073cf: decision must follow completed readback, not
+  // the start of playback; a non-contradictory recorded playback is valid.
+  for (const [field, value] of [
+    ["utteranceStartedMs", 41],
+    ["playbackEndedMs", 41],
+  ]) {
+    const events = structuredClone(original);
+    events.find((e) => e.decision === "confirm")[field] = value;
+    assert.equal(check(events), false, field);
+  }
+  {
+    const events = structuredClone(original);
+    Object.assign(
+      events.find((e) => e.decision === "confirm"),
+      {
+        playbackStartedMs: 27,
+        playbackEndedMs: 30,
+        utteranceStartedMs: 33,
+        utteranceEndedMs: 37,
+      },
+    );
+    assert.equal(check(events), true);
+    events.find((e) => e.decision === "confirm").playbackStartedMs = 25;
+    assert.equal(
+      check(events),
+      false,
+      "playback starts before presentation completes",
+    );
+  }
+  for (const fields of [
+    { authorization: "denied", status: 403 },
+    { apiOutcome: "rejected", authorization: "allowed", status: 200 },
+  ]) {
+    const events = structuredClone(original);
+    Object.assign(
+      events.find(
+        (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed",
+      ),
+      fields,
+    );
+    assert.equal(check(events), false, JSON.stringify(fields));
+  }
+  {
+    const events = structuredClone(original);
+    const decision = events.find((e) => e.decision === "confirm");
+    const commit = events.find(
+      (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed",
+    );
+    const receipt = events.find((e) => e.type === "receipt_committed");
+    decision.requestIdHash =
+      commit.requestIdHash =
+      receipt.originatingRequestIdHash =
+        "req1";
+    events.splice(
+      -2,
+      0,
+      ...toolPair(
+        callIdHash,
+        "t8",
+        "respond_to_confirmation",
+        41,
+        41,
+        "replayed",
+        { operationIdHash: "op", requestIdHash: "req1" },
+      ),
+    );
+    assert.equal(
+      check(events),
+      false,
+      "duplicate request without receipt list",
+    );
+  }
   // Codex2 a3f9d4d: final caller speech and replay requests cannot borrow
   // the previous readback or duplicate a single request in the receipt.
   for (const fields of [
@@ -6447,8 +6519,8 @@ test("Codex2 a3f9d4d: B01 paired caller speech, source, API and request evidence
     Object.assign(recorded[mode].events[14], {
       playbackSequence: 10,
       utterancePlaybackSequence: 10,
-      playbackStartedMs: 65,
-      playbackEndedMs: 67,
+      playbackStartedMs: 56,
+      playbackEndedMs: 60,
       utteranceStartedMs: 68,
       utteranceEndedMs: 74,
       playbackCompletion: "caller_leg_audible",
@@ -6750,4 +6822,237 @@ test("Codex2 a8c3e498: VA-C04 playback command belongs to the same live session"
     true,
   );
   assert.equal(check([]), false);
+});
+
+test("Codex 3c073cf: B01 stop, voice timing, injected receipt and tool contradictions", async () => {
+  const check = (pair, mode) => {
+    const c = pair[mode];
+    const dual = verifyC04StopPoints({
+      confirmCall: pair.confirm,
+      rejectCall: pair.reject,
+    });
+    const aggregate = verifyScenarioRun({
+      caseId: "VA-B01",
+      callIdHash: c.callIdHash,
+      events: c.events,
+      executionResult: c.executionResult,
+      confirmation: { ...c, mode },
+      requireCleanTeardown: true,
+    });
+    assert.equal(dual[mode + "Result"].passed, aggregate.passed, mode);
+    return aggregate.passed;
+  };
+  for (const mode of ["confirm", "reject"]) {
+    assert.equal(check(c04Pair(), mode), true);
+    for (const stop of ["end", "bye", "expire", "error", "late"]) {
+      const pair = c04Pair();
+      const c = pair[mode];
+      c.caseId = "VA-B01";
+      const d = createOfflineDriver("VA-B01", c.callIdHash, {
+        verification: { confirmation: { ...c, mode } },
+      });
+      for (const e of c.events.slice(0, -2)) d.event(e.type, e.atMs, e);
+      if (stop === "end") d.observer.end();
+      else if (stop === "bye") d.event("sip_bye", 110);
+      else if (stop === "expire") d.expire();
+      else if (stop === "error") d.observer.error();
+      else {
+        d.audio(100, "utt_b01_01");
+        d.observer.end();
+      }
+      const result = await d.runPromise;
+      c.events = result.recordedEvents;
+      c.executionResult = result.execution;
+      assert.equal(
+        result.verification.passed,
+        false,
+        `${mode} ${stop} wrapper`,
+      );
+      assert.equal(check(pair, mode), false, `${mode} ${stop} dual`);
+    }
+    {
+      const pair = c04Pair();
+      const c = pair[mode];
+      c.caseId = "VA-B01";
+      const d = createOfflineDriver("VA-B01", c.callIdHash, {
+        verification: { confirmation: { ...c, mode } },
+      });
+      for (const e of c.events.slice(0, 6)) d.event(e.type, e.atMs, e);
+      d.audio(11, "utt_b01_01");
+      for (const e of c.events.slice(6, -2)) d.event(e.type, e.atMs, e);
+      d.observer.end();
+      const r = await d.runPromise;
+      c.events = r.recordedEvents;
+      c.executionResult = r.execution;
+      assert.equal(
+        check(pair, mode),
+        false,
+        `${mode} caller command after first tool`,
+      );
+    }
+    for (const fields of [
+      { utteranceStartedMs: 81 },
+      { playbackEndedMs: 81 },
+      { source: "synthetic_success" },
+    ]) {
+      const pair = c04Pair();
+      Object.assign(pair[mode].events[14], fields);
+      assert.equal(
+        check(pair, mode),
+        false,
+        `${mode} ${JSON.stringify(fields)}`,
+      );
+    }
+    {
+      const pair = c04Pair();
+      Object.assign(pair[mode].events[14], {
+        playbackStartedMs: 56,
+        playbackEndedMs: 60,
+        utteranceStartedMs: 68,
+        utteranceEndedMs: 74,
+      });
+      assert.equal(check(pair, mode), true, `${mode} legitimate readback`);
+      pair[mode].events[14].playbackStartedMs = 54;
+      assert.equal(
+        check(pair, mode),
+        false,
+        `${mode} pre-presentation playback`,
+      );
+    }
+    {
+      const pair = c04Pair();
+      Object.assign(pair[mode].events[6], {
+        apiOutcome: "rejected",
+        authorization: "allowed",
+        status: 200,
+      });
+      assert.equal(check(pair, mode), false, `${mode} rejected resolve`);
+    }
+  }
+  {
+    const pair = c04Pair();
+    pair.confirm.events[17].source = "synthetic_success";
+    assert.equal(check(pair, "confirm"), false, "synthetic receipt");
+  }
+  for (const mode of ["confirm", "reject"]) {
+    const pair = c04Pair();
+    Object.assign(pair[mode].events[16], {
+      authorization: "denied",
+      status: 403,
+    });
+    assert.equal(
+      verifyConfirmationStopPoint({ ...pair[mode], mode }).passed,
+      false,
+      `direct ${mode} 403`,
+    );
+  }
+  {
+    const pair = c04Pair();
+    const e = pair.confirm.events;
+    e[14].requestIdHash =
+      e[16].requestIdHash =
+      e[17].originatingRequestIdHash =
+        "req1";
+    e.splice(
+      -2,
+      0,
+      ...toolPair(
+        pair.confirm.callIdHash,
+        "t6",
+        "respond_to_confirmation",
+        96,
+        99,
+        "replayed",
+        { operationIdHash: "op-b01-1", requestIdHash: "req1" },
+      ),
+    );
+    assert.equal(
+      check(pair, "confirm"),
+      false,
+      "duplicate req without receipt list",
+    );
+  }
+});
+
+test("Codex 3c073cf: H08 executor ACK wait and synthetic ACK are not connection", async () => {
+  for (const [atMs, deadlineMs] of [
+    [80, 200],
+    [99, 100],
+  ]) {
+    for (const stop of ["end", "expire", "bye", "error"]) {
+      const d = createOfflineDriver("VA-H08", "A", {
+        verification: {
+          tools: false,
+          handoff: { attemptIdHash: "attempt-1", expectedOutcome: "connected" },
+        },
+      });
+      d.ready();
+      d.audio(6, "utt_h08_01");
+      d.event("handoff_requested", 10, {
+        ...baseLease,
+        callerChannelIdHash: "caller",
+        deadlineMs,
+      });
+      d.event("handoff_connected", 40, {
+        ...baseLease,
+        agentChannelIdHash: "agent",
+      });
+      d.event("handoff_media_ack", atMs, {
+        ...baseLease,
+        agentChannelIdHash: "agent",
+        eventRef: "other",
+      });
+      if (stop === "end") d.observer.end();
+      else if (stop === "expire") d.expire();
+      else if (stop === "bye") d.event("sip_bye", atMs);
+      else d.observer.error();
+      const r = await d.runPromise;
+      const direct = verifyHandoffLifecycle({
+        callIdHash: "A",
+        attemptIdHash: "attempt-1",
+        expectedOutcome: "connected",
+        events: r.recordedEvents,
+        executionResult: r.execution,
+      });
+      assert.equal(direct.passed, false, `${stop} direct`);
+      assert.equal(r.verification.handoff.passed, false, `${stop} wrapper`);
+    }
+  }
+  const events = [
+    ...readyEvents("A"),
+    {
+      type: "handoff_requested",
+      atMs: 10,
+      callIdHash: "A",
+      ...baseLease,
+      callerChannelIdHash: "caller",
+      deadlineMs: 200,
+    },
+    {
+      type: "handoff_connected",
+      atMs: 40,
+      callIdHash: "A",
+      ...baseLease,
+      agentChannelIdHash: "agent",
+    },
+    {
+      type: "handoff_media_ack",
+      atMs: 80,
+      callIdHash: "A",
+      ...baseLease,
+      agentChannelIdHash: "agent",
+      eventRef: "evt_h08_takeover",
+    },
+  ];
+  const check = () =>
+    verifyHandoffLifecycle({
+      callIdHash: "A",
+      attemptIdHash: "attempt-1",
+      expectedOutcome: "connected",
+      strictNoRejections: true,
+      events,
+    }).passed;
+  assert.equal(check(), true);
+  events.at(-1).source = "synthetic_success";
+  assert.equal(check(), false);
 });

@@ -175,7 +175,8 @@ export function detectForbiddenInjections({
       event.type === "injected_confirmation" ||
       event.syntheticSuccess === true ||
       event.injectedConsent === true ||
-      ["synthetic", "synthetic_success"].includes(event.origin)
+      ["synthetic", "synthetic_success"].includes(event.origin) ||
+      ["synthetic", "synthetic_success"].includes(event.source)
     ) {
       violations.push({
         code: VERIFICATION_REASONS.FORBIDDEN_SUCCESS_INJECTION,
@@ -648,17 +649,7 @@ export function compareExpectedTools({
     .filter((tool) => !tool.name || !expectedTools.includes(tool.name))
     .map((tool) => tool.name ?? null);
   const disallowedFailures = observedTools.filter((tool) => {
-    if (
-      ["succeeded", "committed", "replayed"].includes(tool.outcome) &&
-      ((tool.authorization !== undefined && tool.authorization !== "allowed") ||
-        (tool.status !== undefined &&
-          (!Number.isInteger(tool.status) ||
-            tool.status < 200 ||
-            tool.status >= 300)) ||
-        (tool.source !== undefined && tool.source !== "formal_api") ||
-        (tool.origin !== undefined && tool.origin !== "provider_wire"))
-    )
-      return true;
+    if (successfulToolContradictsApi(tool)) return true;
     if (tool.outcome === "failed" || tool.outcome === "denied") {
       return !tool.errorCode || !effectiveAllowedErrors.has(tool.errorCode);
     }
@@ -778,10 +769,25 @@ function toolFollowsEvent(tool, event) {
   );
 }
 
+function successfulToolContradictsApi(tool) {
+  return (
+    ["succeeded", "committed", "replayed"].includes(tool.outcome) &&
+    ((tool.apiOutcome !== undefined && tool.apiOutcome !== "ok") ||
+      (tool.authorization !== undefined && tool.authorization !== "allowed") ||
+      (tool.status !== undefined &&
+        (!Number.isInteger(tool.status) ||
+          tool.status < 200 ||
+          tool.status >= 300)) ||
+      (tool.source !== undefined && tool.source !== "formal_api") ||
+      (tool.origin !== undefined && tool.origin !== "provider_wire"))
+  );
+}
+
 function presentMatchesReadback(tool, readback) {
   return (
     tool.name === "present_confirmation" &&
     tool.outcome === "succeeded" &&
+    !successfulToolContradictsApi(tool) &&
     !tool.operationIdHash &&
     (tool.proposalIdHash === undefined ||
       tool.proposalIdHash === readback.proposalIdHash) &&
@@ -804,6 +810,7 @@ function prepareMatchesReadback(tool, readback, operationIdHash, timingMode) {
   return (
     tool.name === "prepare_booking" &&
     tool.outcome === "succeeded" &&
+    !successfulToolContradictsApi(tool) &&
     (tool.apiOutcome === undefined || tool.apiOutcome === "ok") &&
     (tool.proposalIdHash === undefined ||
       tool.proposalIdHash === readback.proposalIdHash) &&
@@ -863,7 +870,7 @@ function recordedResponseMatches(tool, decisions, readbacks) {
       tool.proposalVersion === decision.proposalVersion) &&
     (tool.confirmationDecision === undefined ||
       tool.confirmationDecision === decision.decision) &&
-    (tool.apiOutcome === undefined || tool.apiOutcome === "ok") &&
+    !successfulToolContradictsApi(tool) &&
     (effect
       ? decision.decision === "confirm"
       : decision.decision !== "confirm") &&
@@ -891,13 +898,15 @@ function callerSpeechMatches(decision, readback, sessionIdHash) {
     (decision.echoAssessment === undefined ||
       decision.echoAssessment === "checked_non_echo") &&
     (decision.playbackStartedMs === undefined ||
-      decision.playbackStartedMs >= readback.atMs) &&
+      (decision.playbackStartedMs <= readback.atMs &&
+        decision.playbackStartedMs <= decision.atMs)) &&
     (decision.playbackEndedMs === undefined ||
-      (decision.playbackEndedMs >= readback.atMs &&
+      (decision.playbackEndedMs <= readback.atMs &&
         (decision.playbackStartedMs === undefined ||
           decision.playbackEndedMs > decision.playbackStartedMs))) &&
     (decision.utteranceStartedMs === undefined ||
       (decision.utteranceStartedMs > readback.atMs &&
+        decision.utteranceStartedMs <= decision.atMs &&
         (decision.playbackEndedMs === undefined ||
           decision.utteranceStartedMs > decision.playbackEndedMs))) &&
     (decision.utteranceEndedMs === undefined ||
@@ -917,7 +926,9 @@ function committedReceiptMatches(
   timingMode = null,
 ) {
   const requests = effectTools.map((tool) => tool.requestIdHash);
+  const recordedRequests = requests.filter((id) => id !== undefined);
   return (
+    new Set(recordedRequests).size === recordedRequests.length &&
     (receipt.entityKind === undefined || receipt.entityKind === "order") &&
     (receipt.durableCommitCount === undefined ||
       receipt.durableCommitCount === 1) &&
@@ -967,7 +978,10 @@ function hasCausalBookingToolSequence(
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
   if (!readbacks.length) return false;
   const resolves = observedTools.filter(
-    (tool) => tool.name === "resolve_location" && tool.outcome === "succeeded",
+    (tool) =>
+      tool.name === "resolve_location" &&
+      tool.outcome === "succeeded" &&
+      !successfulToolContradictsApi(tool),
   );
   if (!resolves.length) return false;
   let previous = null;
@@ -1017,6 +1031,7 @@ function hasCausalBookingToolSequence(
       (tool) =>
         tool.name === "respond_to_confirmation" &&
         tool.outcome === (mode === "reject" ? "succeeded" : "committed") &&
+        !successfulToolContradictsApi(tool) &&
         toolFollowsEvent(tool, last) &&
         tool.startedAtMs > last.atMs &&
         tool.completedAtMs >= finalDecision.atMs &&
@@ -1097,22 +1112,32 @@ export function verifyConfirmationStopPoint({
   );
 
   const reasons = evidenceReasons(injection, timeline);
-  // A reducer can contain a complete independent B01 recording even though
-  // the executor never issued the first caller turn. Do not promote that
-  // recording to an executed C04 stop point when its guarded wait failed.
+  // An executor recording needs its own first caller turn, issued before
+  // the recorded proposal/decision. A late command or an unrelated session
+  // cannot turn an already decided call into an executed B01 stop point.
   if (
     caseId === "VA-B01" &&
-    executionResult?.reason === "missing_event" &&
-    executionResult.gaps?.some((gap) => gap.turn_id === "utt_b01_01") &&
+    executionResult &&
     !(executionResult.commands ?? []).some(
       (command) =>
         command.type === "play" &&
         command.callIdHash === callIdHash &&
-        command.case_id === caseId &&
-        command.sessionIdHash === call?.sessionIdHash,
+        command.case_id === "VA-B01" &&
+        command.sessionIdHash === call?.sessionIdHash &&
+        Number.isSafeInteger(command.atMs) &&
+        command.atMs <
+          Math.min(
+            timeline.acceptedEvents?.find(
+              (event) => event.type === "tool_call_started",
+            )?.atMs ?? Infinity,
+            presentedEvent?.atMs ?? Infinity,
+            decisionEvent?.atMs ?? Infinity,
+          ),
     )
   )
     reasons.push(VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE);
+  if (observedTools.some(successfulToolContradictsApi))
+    reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
   if (!timeline.hasInput) {
     reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
   } else if (!call) {
@@ -1201,6 +1226,9 @@ export function verifyConfirmationStopPoint({
       if (
         presentationTool &&
         (!presentMatchesReadback(presentationTool, presented) ||
+          (proposalEvents[index + 1]?.playbackStartedMs !== undefined &&
+            proposalEvents[index + 1].playbackStartedMs <
+              presentationTool.completedAtMs) ||
           Boolean(presentationTool.operationIdHash) ||
           (presentationTool.playbackIdHash !== undefined &&
             presentationTool.playbackIdHash !== presented.playbackIdHash) ||
@@ -1507,6 +1535,7 @@ export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
   const verifySide = (side, mode) => {
     const result = verifyConfirmationStopPoint({
       ...side,
+      caseId: "VA-B01",
       mode,
       requireBookingTools: true,
       requireDispatchReadback: true,
@@ -1925,6 +1954,25 @@ export function verifyProposalLifecycle({
     .filter(({ event }) => event.type === "confirmation_decided")
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
   const invalidEffect =
+    acceptedTools.some(successfulToolContradictsApi) ||
+    acceptedDecisions.some((decision) => {
+      if (decision.playbackStartedMs === undefined) return false;
+      const readback = presentedVersions.findLast(
+        (version) =>
+          version.sourceIndex < decision.sourceIndex &&
+          version.proposalIdHash === decision.proposalIdHash &&
+          version.proposalVersion === decision.proposalVersion,
+      );
+      const present = acceptedTools.findLast(
+        (tool) =>
+          tool.name === "present_confirmation" &&
+          tool.outcome === "succeeded" &&
+          readback &&
+          tool.sourceIndex < readback.sourceIndex &&
+          presentMatchesReadback(tool, readback),
+      );
+      return present && decision.playbackStartedMs < present.atMs;
+    }) ||
     acceptedTools.some(
       (tool) => tool.outcome === "succeeded" && Boolean(tool.operationIdHash),
     ) ||
@@ -2241,12 +2289,12 @@ export function verifyHandoffLifecycle({
       // executor is still waiting for a different eventRef. Only its guarded
       // target (not a later tap or a pending two-way audio step) decides ACK.
       if (
-        executionResult?.reason === "missing_event" &&
-        executionResult.state?.waits?.some(
+        executionResult?.state?.waits?.some(
           (wait) =>
-            wait.status === "waiting" &&
             wait.target?.type === "handoff_media_ack" &&
-            wait.target.attemptIdHash === resolvedAttemptId,
+            wait.target.callIdHash === callIdHash &&
+            wait.target.attemptIdHash === resolvedAttemptId &&
+            wait.status !== "observed",
         )
       )
         reasons.push(VERIFICATION_REASONS.MISSING_BRIDGE_MEDIA_ACK);
