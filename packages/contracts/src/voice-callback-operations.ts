@@ -163,10 +163,15 @@ export function compareCallbackDeadlines(
 
 const callbackPriority = { emergency: 0, urgent: 1, normal: 2 };
 
+type VoiceCallbackSortKey = Pick<
+  VoiceCallbackTaskView,
+  "priority" | "dueAt" | "createdAt" | "taskId"
+>;
+
 // Match listTasksForRead's PostgreSQL order, including NULLS LAST per priority.
 export function compareVoiceCallbackTasks(
-  left: VoiceCallbackTaskView,
-  right: VoiceCallbackTaskView,
+  left: VoiceCallbackSortKey,
+  right: VoiceCallbackSortKey,
 ): number {
   return (
     callbackPriority[left.priority] - callbackPriority[right.priority] ||
