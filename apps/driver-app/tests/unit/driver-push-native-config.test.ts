@@ -10,9 +10,13 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { getConfig, type ExpoConfig } from "expo/config";
-import { IOSConfig, type ExportedConfig } from "expo/config-plugins";
+import {
+  AndroidConfig,
+  IOSConfig,
+  type ExportedConfig,
+} from "expo/config-plugins";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import driverAppConfig from "../../app.config";
@@ -37,7 +41,7 @@ function runNode(...args: string[]) {
 
 // Run the Node lookup from the committed project, without invoking Gradle.
 function androidBuildInput() {
-  const gradle = source("android/app/build.gradle");
+  const gradle = source("android/build.gradle");
   const script = gradle.match(
     /commandLine\("node", "--print", "([^"]+googleServicesFile[^"]+)"\)/,
   )?.[1];
@@ -179,13 +183,64 @@ describe("driver native push configuration", () => {
     expect(androidBuildInput()).toBe(androidFile);
   });
 
+  it("disables auto-init and collection in the RNFirebase libraries that own the placeholders", async () => {
+    const root = source("android/build.gradle");
+    const app = source("android/app/build.gradle");
+    expect(androidBuildInput()).toBe("");
+    expect(app).not.toContain(
+      "manifestPlaceholders.firebaseJsonAutoInitEnabled",
+    );
+    expect(root).toContain("ext.driverGoogleServicesFile = providers.exec");
+    expect(app).toContain(
+      "def driverGoogleServicesFile = rootProject.ext.driverGoogleServicesFile",
+    );
+    // AGP resolves these in each library before merging the app manifest.
+    const disabled = root.match(
+      /if \(!rootProject\.ext\.driverGoogleServicesFile\) \{([\s\S]+?)\n\}/,
+    )?.[1];
+    expect(disabled).toContain("subprojects { library ->");
+    expect(disabled).toContain(
+      "disabledPlaceholders[library.name.replaceFirst('^@', '')]",
+    );
+    expect(disabled).toContain(
+      "library.pluginManager.withPlugin('com.android.library')",
+    );
+    expect(disabled).toMatch(
+      /library\.androidComponents\.finalizeDsl \{ dsl ->\s+dsl\.defaultConfig\.manifestPlaceholders\[placeholder\] = 'false'/,
+    );
+    for (const [name, metadata] of [
+      ["messaging", "firebase_messaging_auto_init_enabled"],
+      ["app", "app_data_collection_default_enabled"],
+    ]) {
+      const moduleRoot = dirname(
+        createRequire(__filename).resolve(
+          `@react-native-firebase/${name}/package.json`,
+        ),
+      );
+      const { manifest } =
+        await AndroidConfig.Manifest.readAndroidManifestAsync(
+          join(moduleRoot, "android/src/main/AndroidManifest.xml"),
+        );
+      const entry = manifest.application?.[0]?.["meta-data"]?.find(
+        ({ $ }) => $["android:name"] === metadata,
+      );
+      const placeholder =
+        entry?.$["android:value"]?.match(/^\$\{(\w+)\}$/)?.[1];
+      expect(placeholder).toBeDefined();
+      expect(disabled).toContain(
+        `'react-native-firebase_${name}': '${placeholder}'`,
+      );
+    }
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", androidFile);
+    expect(androidBuildInput()).toBe(androidFile);
+  }, 30_000);
+
   it("selects only the first matching client for the committed Android variants", () => {
     const gradle = source("android/app/build.gradle");
     expect(gradle).toMatch(
       /if \(driverGoogleServicesFile\) \{\s+apply plugin: 'com.google.gms.google-services'/,
     );
     expect(gradle).toContain("googleServicesJsonFiles.set([servicesJson])");
-    expect(gradle).toContain('firebaseJsonAutoInitEnabled = "false"');
     expect(androidBuildInput()).toBe("");
     const json = relative(appRoot, androidFile);
     vi.stubEnv("DRIVER_GOOGLE_SERVICES_ANDROID_FILE", json);

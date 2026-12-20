@@ -4,13 +4,7 @@ apply plugin: "com.facebook.react"
 
 def projectRoot = rootDir.getAbsoluteFile().getParentFile().getAbsolutePath()
 
-// EAS builds this checked-in project. Resolve the same validated input as Expo
-// without running prebuild or copying a credential into the source tree.
-def driverGoogleServicesFile = providers.exec {
-    workingDir(projectRoot)
-    commandLine("node", "--print", "const input = require('expo/config').getConfig(process.cwd(), { skipPlugins: true }).exp.android.googleServicesFile; input ? require('node:path').resolve(input) : ''")
-}.standardOutput.asText.get().trim()
-
+def driverGoogleServicesFile = rootProject.ext.driverGoogleServicesFile
 if (driverGoogleServicesFile) {
     apply plugin: 'com.google.gms.google-services'
     def servicesJson = file(driverGoogleServicesFile)
@@ -114,9 +108,6 @@ android {
         versionCode 1
         versionName "0.1.0"
 
-        if (!driverGoogleServicesFile) {
-            manifestPlaceholders.firebaseJsonAutoInitEnabled = "false"
-        }
         resValue "string", "driver_google_maps_key", providers.environmentVariable("GOOGLE_MAPS_ANDROID_KEY").getOrElse("").trim()
         buildConfigField "String", "REACT_NATIVE_RELEASE_LEVEL", "\"${findProperty('reactNativeReleaseLevel') ?: 'stable'}\""
     }
