@@ -75,6 +75,7 @@ test("a different valid task cannot substitute for the diagnosed owner, even wit
 test("missing evidence, incomplete correlation and invalid retest scopes leave repairs pending", () => {
   const claim = diagnosis("harness", "VOICE-E2E-EVIDENCE-001");
   unverified(undefined);
+  unverified(Object.create(claim));
   unverified({ ...claim, owner: undefined });
   unverified({ ...claim, fixTaskId: undefined });
   unverified({ ...claim, caseSha256: undefined });
@@ -82,13 +83,15 @@ test("missing evidence, incomplete correlation and invalid retest scopes leave r
   assert.ok(
     unverified(claim, true).includes("missing_deidentified_correlation"),
   );
+  const sparse = [row.caseId];
+  sparse.length = 2;
   for (const retestScope of [
     undefined,
     [],
     ["VA-B02"],
     ["VA-B01", "VA-X99"],
     ["VA-B01", "VA-B01"],
-    ["VA-B01", ...Array(1)],
+    sparse,
   ]) {
     assert.ok(
       unverified({ ...claim, retestScope }).includes("missing_retest_scope"),

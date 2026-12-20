@@ -1898,16 +1898,7 @@ test("formal report never clears a misrouted fix even when its tagged live retes
       withCorrelation: true,
     }),
   });
-  const fixTaskId = "VOICE-E2E-FAULT-001";
-  failure.remediation = {
-    [caseId]: {
-      layer: "corpus",
-      owner: "VCS-JOURNEYQA-001",
-      fixTaskId,
-      caseSha256: failure.bundle.run.cases[0].caseSha256,
-      retestScope: [caseId],
-    },
-  };
+  const fixTaskId = FAULT_TASK;
   const run = {
     candidateSha: CANDIDATE_B,
     profile: PROFILE_LIVE,
@@ -1922,18 +1913,37 @@ test("formal report never clears a misrouted fix even when its tagged live retes
     retestOf: { fixTaskId },
   });
   pass.artifactVerification = await genuineArtifactVerificationFor(pass);
-  const report = reconcileMilestoneEvidence(loadCaseMap(), [failure, pass]);
-  assert.deepEqual(report.rejected, []);
-  const [original, later] = report.cases.find(
-    (item) => item.caseId === caseId,
-  ).attempts;
-  assert.equal(later.artifactsVerified, true);
-  assert.equal(later.formalStatus, "passed");
-  assert.deepEqual(original.retestEvidence, []);
-  assert.equal(original.hasValidRemediation, false);
-  assert.equal(original.remediation, null);
-  assert.ok(original.gaps.includes("unverified_remediation_routing"));
-  assert.ok(original.gaps.includes("pending_remediation_verification"));
+  const cases = loadCaseMap();
+  const caseSha256 = failure.bundle.run.cases[0].caseSha256;
+  const legacy = {
+    owner: "VCS-JOURNEYQA-001",
+    fixTaskId,
+    retestScope: [caseId],
+  };
+  for (const claim of [
+    legacy,
+    { ...legacy, layer: "corpus", caseSha256 },
+    { ...legacy, layer: "harness", owner: "VOICE-E2E-RTP-001", caseSha256 },
+    { ...legacy, layer: "private", owner: "private", caseSha256 },
+    faultClaim(caseId), // No case digest.
+  ]) {
+    const report = reconcileMilestoneEvidence(cases, [
+      { ...failure, remediation: { [caseId]: claim } },
+      pass,
+    ]);
+    assert.deepEqual(report.rejected, []);
+    assert.doesNotMatch(JSON.stringify(report), /private/);
+    const [original, later] = report.cases.find(
+      (item) => item.caseId === caseId,
+    ).attempts;
+    assert.equal(later.artifactsVerified, true);
+    assert.equal(later.formalStatus, "passed");
+    assert.deepEqual(original.retestEvidence, []);
+    assert.equal(original.hasValidRemediation, false);
+    assert.equal(original.remediation, null);
+    assert.ok(original.gaps.includes("unverified_remediation_routing"));
+    assert.ok(original.gaps.includes("pending_remediation_verification"));
+  }
 });
 
 test("a same-version pass cannot hide an earlier unresolved repair in either scope summary", async () => {
@@ -4257,10 +4267,10 @@ test("formal report binds each complete retest to its own scope and case runs", 
     record: blockedRecord({}),
     claim: { layer: "environment", owner: fixTaskId, fixTaskId, retestScope },
   });
-  async function pass(caseId, scopeSeed, hour) {
+  async function pass(caseId, scopeSeed, hour, candidateSha = CANDIDATE_B) {
     const run = {
       caseId,
-      candidateSha: CANDIDATE_B,
+      candidateSha,
       profile: PROFILE_LIVE,
       runKey: `retest-${scopeSeed}-${caseId}-${hour}`,
     };
@@ -4302,6 +4312,9 @@ test("formal report binds each complete retest to its own scope and case runs", 
     const a03 = report.cases.find((item) => item.caseId === "VA-A03");
     const blocked = a03.attempts[0];
     assert.equal(blocked.formalStatus, "blocked");
+    assert.equal(a03.owner, "VCS-CLEANUP-001");
+    assert.equal(blocked.remediation.layer, "environment");
+    assert.equal(blocked.remediation.owner, "VOICE-E2E-CI-001");
     assert.deepEqual(
       blocked.gaps,
       evidence.length ? [] : ["pending_remediation_verification"],
@@ -4317,6 +4330,8 @@ test("formal report binds each complete retest to its own scope and case runs", 
   checkReport([original, ...first, second[1]], [expectedGroup(first)]);
   checkReport([original, first[0]], []);
   checkReport([original, first[0], second[1]], []);
+  const otherVersion = await pass("VA-A04", "x", 7, "c".repeat(40));
+  checkReport([original, first[0], otherVersion], []);
   checkReport(
     [original, first[0], { ...first[1], artifactVerification: undefined }],
     [],
