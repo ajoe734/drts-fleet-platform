@@ -779,6 +779,20 @@ function pythonExecutionRows(outcome) {
   record("skipped", "skipped");
   record("expectedFailures", "todo");
   record("unexpectedSuccesses", "failed");
+
+  // A start is never a pass. Where supplied, it must agree one-for-one
+  // with the reported invocations, independent of the category ordering.
+  if (outcome?.started !== undefined) {
+    const { started } = outcome;
+    const ids = rows.map(({ id }) => id).sort();
+    check(
+      Array.isArray(started) &&
+        started.length === ids.length &&
+        [...started].sort().every((id, index) => id === ids[index]),
+      "outcome.started",
+      "python_run_mismatch",
+    );
+  }
   return { rows, fixtureFailed };
 }
 
