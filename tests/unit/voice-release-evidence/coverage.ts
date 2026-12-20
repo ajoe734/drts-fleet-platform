@@ -324,6 +324,20 @@ function ownerChecks(input: CoverageInput, frozen: Freeze | null) {
   return { gaps, geoLevels };
 }
 
+type AudioScope = {
+  candidateSha: string;
+  profile: string;
+  scopeSha256: string;
+  latestFormalStatus: EvidenceStatus;
+  fullyAccepted: boolean;
+  gaps: string[];
+  attempts: {
+    attemptedAt: string;
+    formalStatus: EvidenceStatus;
+    gaps: string[];
+  }[];
+};
+
 const load = createRequire(import.meta.url);
 const { loadCaseMap } = load("../../e2e/voice-audio/case-map/case-map.mjs");
 const { reconcileMilestoneEvidence } = load(
@@ -334,36 +348,23 @@ const { reconcileMilestoneEvidence } = load(
     attempts: readonly unknown[],
   ): {
     rejected: { index: number; path: string; code: string }[];
-    cases: {
-      caseId: string;
-      byScope: {
-        candidateSha: string;
-        profile: string;
-        scopeSha256: string;
-        latestFormalStatus: EvidenceStatus;
-        fullyAccepted: boolean;
-        gaps: string[];
-        attempts: { attemptedAt: string }[];
-      }[];
-    }[];
+    cases: { caseId: string; byScope: AudioScope[] }[];
   };
 };
 
 // D2-Audio-SIP is optional for D2. When selected, use the formal report
 // (including its private artifact attestation), never the harness outcome.
 function audioChecks(
-  report: ReturnType<typeof reconcileMilestoneEvidence>,
+  scopes: readonly AudioScope[],
   receipt: Partial<LevelReceipt>,
 ) {
   const audio = receipt.audio;
-  const scope = report.cases
-    .find((c) => c.caseId === receipt.case_id)
-    ?.byScope.find(
-      (s) =>
-        s.candidateSha === receipt.candidate_sha &&
-        s.profile === audio?.profile &&
-        s.scopeSha256 === audio?.scopeSha256,
-    );
+  const scope = scopes.find(
+    (s) =>
+      s.candidateSha === receipt.candidate_sha &&
+      s.profile === audio?.profile &&
+      s.scopeSha256 === audio?.scopeSha256,
+  );
   if (
     !audio ||
     !scope ||
@@ -778,6 +779,7 @@ export function reconcileReleaseCoverage(
     loadCaseMap(),
     input.audioAttempts ?? [],
   );
+  const audioByCase = new Map(audio.cases.map((c) => [c.caseId, c.byScope]));
   const audioRejected = audio.rejected.map(({ index, path, code }) => ({
     index,
     path,
@@ -829,9 +831,14 @@ export function reconcileReleaseCoverage(
         missing.push(...effectGaps(spec, level, record.observed_effects));
       if (!record?.evidence_levels.includes(level))
         missing.push("missing_level");
-      // Match formal evidence independently of a receipt's claimed outcome.
-      // A rejection vetoes credit but cannot erase a matched negative result.
-      const audioStatuses = new Set<EvidenceStatus>();
+      // Keep every formal attempt under its own SHA/profile/scope, even
+      // without a receipt. Only a matching latest attempt can adjudicate
+      // an Audio-SIP submission. History cannot veto a separate D2 path.
+      const audioScopes =
+        level === "D2_formal_composition_live_provider"
+          ? (audioByCase.get(case_id) ?? [])
+          : [];
+      const matchedAudio = new Set<EvidenceStatus>();
       // A case verdict vetoes credit globally, but a failure is attributable
       // to a particular layer only when the ledger singles it out. An empty
       // initial not_run record explicitly covers the entire case.
@@ -860,15 +867,15 @@ export function reconcileReleaseCoverage(
           level === "D2_formal_composition_live_provider" &&
           entry.provider_path === "audio_sip"
         ) {
-          const check = audioChecks(audio, entry);
-          if (check.status) audioStatuses.add(check.status);
+          const check = audioChecks(audioScopes, entry);
+          if (check.status) matchedAudio.add(check.status);
           if (current) reported.push(check.status);
           missing.push(...check.gaps);
           if (audioRejected.length) missing.push("audio.rejected");
         }
       }
       const audioStatus =
-        audioStatuses.size === 1 ? [...audioStatuses][0]! : null;
+        matchedAudio.size === 1 ? [...matchedAudio][0]! : null;
       if (!source)
         missing.push(entries.length ? "duplicate_receipt" : "missing_receipt");
       else if (source.status !== "passed")
@@ -902,14 +909,17 @@ export function reconcileReleaseCoverage(
       const conflict =
         new Set(levelStatuses.map((o) => o.status)).size > 1 ||
         new Set(receiptStatuses).size > 1 ||
-        audioStatuses.size > 1 ||
+        matchedAudio.size > 1 ||
         negative.size > 1;
       return {
         id,
         level,
         receiptStatuses,
         audioStatus,
-        audioStatuses: [...audioStatuses],
+        audioScopes,
+        audioStatuses: audioScopes.flatMap((scope) =>
+          scope.attempts.map((a) => a.formalStatus),
+        ),
         unexecuted,
         verified,
         gaps: [...new Set(missing)],

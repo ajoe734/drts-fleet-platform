@@ -1448,7 +1448,7 @@ it.each([false, true])(
 );
 
 it.each(["stale", "latest", "missing", "independent"])(
-  "keeps formal audio history with a %s D2 receipt",
+  "keeps formal audio history when the D2 receipt is %s",
   (binding) => {
     const { input, receipt } = audioExample("fail");
     const later = audioExample("blocked", "2026-12-15T00:00:00.000Z");
@@ -1462,6 +1462,8 @@ it.each(["stale", "latest", "missing", "independent"])(
       .find((c) => c.case_id === "VA-R01")!
       .items.find((i) => i.level === d2)!;
     expect(result).toMatchObject({
+      audioStatus: binding === "latest" ? "blocked" : null,
+      audioStatuses: ["failed", "blocked"],
       audioScopes: [
         {
           candidateSha: input.frozen.merge_sha,
@@ -1492,6 +1494,7 @@ it("retains a single formal failure with no receipt", () => {
   const { input } = audioExample("fail");
   expect(item({ ...input, receipts: [] }, "VA-R01", d2)).toMatchObject({
     verified: false,
+    audioStatuses: ["failed"],
     audioScopes: [
       { latestFormalStatus: "failed", attempts: [{ formalStatus: "failed" }] },
     ],
