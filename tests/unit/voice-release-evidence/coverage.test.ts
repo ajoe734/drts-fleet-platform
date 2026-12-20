@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
 import type {
@@ -538,4 +539,294 @@ it("distinguishes shared auxiliary evidence from contradictory references", () =
   records[1]!.artifacts.at(-1)!.sha256 = hash("different");
   expect(reconcileReleaseCoverage(input).verified).toBe(0);
   expect(item(input, "VA-A03", contract).gaps).toContain("conflicting_ref");
+});
+
+it.each([
+  ["VA-C06", phone, human],
+  ["VA-R01", d2, contract],
+] as const)(
+  "rejects %s primary bytes under another ref even without the original receipt",
+  (id, from, to) => {
+    const input = example(id);
+    const original = input.receipts.find((r) => r.level === from)!.artifact;
+    const copy = input.receipts.find((r) => r.level === to)!.artifact;
+    const row = input.ledger.records.find((r) => r.case_id === id)!;
+    const member = row.artifacts.find(
+      (a) => a.immutable_ref === copy.immutable_ref,
+    )!;
+    input.store.set(
+      copy.immutable_ref,
+      input.store.get(original.immutable_ref)!,
+    );
+    member.sha256 = copy.sha256 = original.sha256;
+    expect(item(input, id, from).gaps).toContain("reused_artifact");
+    input.receipts = input.receipts.filter((r) => r.level !== from);
+    expect(item(input, id, to).gaps).toContain("reused_artifact");
+    expect(item(input, id, from).gaps).toContain("missing_receipt");
+  },
+);
+
+it.each([
+  ["VA-R02", db, "domain_receipts_verified"],
+  ["VA-R02", db, "tool_calls_observed"],
+  ["VA-R01", d2, "tool_calls_observed"],
+] as const)(
+  "requires applicable %s %s observations in %s",
+  (id, level, key) => {
+    const input = example(id);
+    const effects = input.ledger.records.find(
+      (r) => r.case_id === id,
+    )!.observed_effects!;
+    expect(item(input, id, level).verified).toBe(true);
+    for (const values of [[], ["   "], ["pending"]]) {
+      effects[key] = values;
+      expect(item(input, id, level)).toMatchObject({
+        status: "unknown",
+        verified: false,
+        gaps: expect.arrayContaining(["observed_effects." + key]),
+      });
+    }
+    expect(item(input, id, contract).verified).toBe(true);
+  },
+);
+
+it("allows inapplicable tool and receipt observations on cleanup and tool-free D2", () => {
+  const input = example("VA-A03", "VA-A01");
+  for (const row of input.ledger.records) {
+    if (!row.observed_effects) continue;
+    row.observed_effects.tool_calls_observed = [];
+    row.observed_effects.domain_receipts_verified = [];
+  }
+  expect(reconcileReleaseCoverage(input).verified).toBe(input.receipts.length);
+});
+
+function withRef(ref: string) {
+  const input = example("VA-A03");
+  const artifact = input.receipts[0]!.artifact;
+  input.store.set(ref, input.store.get(artifact.immutable_ref)!);
+  artifact.immutable_ref = ref;
+  input.ledger.records.find(
+    (r) => r.case_id === "VA-A03",
+  )!.artifacts[0]!.immutable_ref = ref;
+  return input;
+}
+
+it.each([
+  "https://",
+  "https://?id=1",
+  "urn:test:",
+  "store://",
+  "voice-evidence://controlled/sha256/",
+])("rejects an empty artifact target %s even with matching bytes", (ref) => {
+  expect(item(withRef(ref), "VA-A03", contract).gaps).toContain("artifacts");
+});
+
+it.each([
+  "https://",
+  "urn:test:",
+  "store://#id",
+  "voice-evidence://controlled/sha256/",
+])("rejects an empty freeze target %s even when repeated", (ref) => {
+  const input = example("VA-A03");
+  input.frozen.manifest_ref = input.ledger.frozen_candidate_f_manifest_ref =
+    ref;
+  expect(reconcileReleaseCoverage(input).issues).toContain("freeze");
+  expect(reconcileReleaseCoverage(input).verified).toBe(0);
+});
+
+it("accepts a controlled primary with a matching digest and a URN manifest", () => {
+  const input = withRef(
+    "voice-evidence://controlled/sha256/" + hash("VA-A03/" + contract),
+  );
+  expect(item(input, "VA-A03", contract).verified).toBe(true);
+});
+
+it.each([
+  ["not_run", "candidate_sha"],
+  ["failed", "checkout_sha"],
+  ["blocked", "pr_candidate_sha"],
+  ["not_run", "config_version"],
+  ["failed", "product_sha256"],
+  ["blocked", "prompt_version"],
+] as const)("isolates a %s receipt with a different %s", (status, key) => {
+  const input = example("VA-R01");
+  const r = input.receipts.find((r) => r.level === d2)!;
+  r.status = status;
+  r[key] = "d".repeat(40);
+  r.execution = "skipped";
+  expect(item(input, "VA-R01", d2)).toMatchObject({
+    status: "unknown",
+    receiptStatuses: [status],
+    unexecuted: false,
+    gaps: expect.arrayContaining(["source", "receipt." + status]),
+  });
+});
+
+it("isolates a foreign ledger non-run and keeps its original status", () => {
+  const input = example("VA-R01");
+  const row = input.ledger.records.find((r) => r.case_id === "VA-R01")!;
+  row.status = "not_run";
+  row.candidate_sha = "d".repeat(40);
+  row.full_service_still_unverified = true;
+  const result = reconcileReleaseCoverage(input).cases.find(
+    (c) => c.case_id === row.case_id,
+  )!;
+  expect(result.statuses).toEqual(["not_run"]);
+  expect(result.gaps).toContain("candidate_sha");
+  expect(
+    result.items.every((i) => !i.unexecuted && i.status === "unknown"),
+  ).toBe(true);
+});
+
+// Minimal single-case bundles go through the actual Audio-SIP report and
+// its canonical case map. No synthetic report or injected verdict.
+function audioExample(status: "not_run" | "blocked" | "fail") {
+  const {
+    VERSION: version,
+    DETERMINISTIC,
+    fixtureSha256,
+    artifactRef,
+    manifestSha256,
+  } = createRequire(import.meta.url)(
+    "../../e2e/voice-audio/evidence/format.mjs",
+  );
+  const caseId = "VA-R01";
+  const input = example(caseId);
+  const receipt = input.receipts.find((r) => r.level === d2)!;
+  const candidateSha = input.frozen.merge_sha;
+  const profile = "media-only-deterministic-fixture";
+  const attemptedAt = "2026-12-14T00:00:00.000Z";
+  const scope = {
+    candidateSha,
+    profile,
+    candidateIdHash: hash("candidate"),
+    apiImageDigest: "sha256:" + hash("api"),
+    workerImageDigest: "sha256:" + hash("worker"),
+    pbxPackageDigest: "sha256:" + hash("pbx"),
+    pbxModuleManifest: artifactRef(hash("modules")),
+    schemaVersion: "1",
+    migrationSha256: hash("migration"),
+    fixtureSha256,
+    dataSha256: hash("data"),
+    configSha256: hash("config"),
+    corpusSha256: hash("corpus"),
+    promptSha256: hash("prompt"),
+    toolSchemaSha256: hash("tools"),
+    environment: "isolated_hosted",
+    runNamespaceHash: hash("namespace"),
+    evidenceClass: DETERMINISTIC,
+    provider: "deterministic",
+    model: "fixture-model",
+    region: "fixture-region",
+    protocol: "fixture-protocol",
+    audioProfile: {
+      codec: "PCMU",
+      sampleRateHz: 8000,
+      channels: 1,
+      packetizationMs: 20,
+    },
+    costCeilingUsdMicros: 0,
+  };
+  const plan = {
+    version,
+    cases: [
+      {
+        caseId,
+        audioSource: "synthetic_tts",
+        tools: [],
+        geo: false,
+        dispatch: "none",
+        handoff: "none",
+        minIndependentRaters: 0,
+      },
+    ],
+  };
+  const scopeSha256 = manifestSha256(scope);
+  const planSha256 = manifestSha256(plan);
+  const runIdHash = hash("run");
+  const stage = "SIP_SIGNALING";
+  const trace = artifactRef(hash("checkpoint"));
+  const record = {
+    version,
+    caseId,
+    status,
+    scopeSha256,
+    runIdHash,
+    ...(status === "blocked" && {
+      blocker: { stage, reason: "missing_runner", unblockEvidence: trace },
+    }),
+    ...(status === "fail" && {
+      execution: {
+        startedAt: attemptedAt,
+        endedAt: "2026-12-14T00:00:05.000Z",
+        collectorIdHash: hash("collector"),
+        hostedExecution: artifactRef(hash("execution")),
+        correlation: { attemptIdHash: hash("attempt") },
+        observed: {},
+        checkpoints: [{ stage, atMs: 0, result: "fail", trace }],
+      },
+      failure: { firstFailedStage: stage, lastSuccessfulStage: null, trace },
+    }),
+  };
+  const run = {
+    version,
+    runIdHash,
+    scope,
+    planSha256,
+    cases: [{ caseId, caseSha256: manifestSha256(record) }],
+  };
+  const attempt = {
+    candidateSha,
+    profile,
+    attemptedAt,
+    bundle: { run, plan, cases: [record] },
+    pins: { scopeSha256, planSha256 },
+  };
+  receipt.provider_path = "audio_sip";
+  receipt.audio = { profile, attemptedAt, scopeSha256 };
+  return { input: { ...input, audioAttempts: [attempt] }, receipt };
+}
+
+it.each([
+  ["not_run", "not_run"],
+  ["blocked", "blocked"],
+  ["fail", "failed"],
+] as const)(
+  "retains formal audio %s alongside a rejected attempt",
+  (underlying, formal) => {
+    const { input } = audioExample(underlying);
+    expect(item(input, "VA-R01", d2).audioStatus).toBe(formal);
+    const report = reconcileReleaseCoverage({
+      ...input,
+      audioAttempts: [...input.audioAttempts, {}],
+    });
+    const result = report.cases
+      .find((c) => c.case_id === "VA-R01")!
+      .items.find((i) => i.level === d2)!;
+    expect(result).toMatchObject({
+      audioStatus: formal,
+      status: formal,
+      receiptStatuses: ["passed"],
+      verified: false,
+      unexecuted: formal === "not_run",
+    });
+    expect(result.gaps).toContain("audio.rejected");
+    expect(report.audioRejected).toMatchObject([
+      { index: 1, code: expect.any(String) },
+    ]);
+  },
+);
+
+it("retains formal audio non-run alongside a blocked receipt", () => {
+  const { input, receipt } = audioExample("not_run");
+  receipt.status = "blocked";
+  expect(item(input, "VA-R01", d2)).toMatchObject({
+    receiptStatuses: ["blocked"],
+    audioStatus: "not_run",
+    unexecuted: true,
+    verified: false,
+    gaps: expect.arrayContaining(["receipt.blocked", "audio.not_run"]),
+  });
+  receipt.audio!.attemptedAt = "2026-12-15T00:00:00.000Z";
+  expect(item(input, "VA-R01", d2).audioStatus).toBeNull();
 });
