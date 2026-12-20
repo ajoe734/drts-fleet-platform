@@ -856,6 +856,15 @@ export function verifyConfirmationStopPoint({
   } else if (!call) {
     reasons.push(VERIFICATION_REASONS.MISSING_CALL);
   }
+  // Check every accepted completion, not just the last matching presentation:
+  // a clean retry cannot erase an earlier side effect in a non-committing tool.
+  if (
+    mode !== CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL &&
+    observedTools.some(
+      (tool) => tool.outcome === "succeeded" && Boolean(tool.operationIdHash),
+    )
+  )
+    reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
 
   if (mode !== CONFIRMATION_MODES.BARGE_IN_BEFORE_PROPOSAL) {
     if (
@@ -1443,11 +1452,12 @@ export function verifyProposalLifecycle({
   const effectTools = [];
   let contradictoryCorrection = false;
   const acceptedTools = [];
-  for (const event of timeline.acceptedEvents ?? []) {
+  for (const { event, sourceIndex } of timeline.acceptedOccurrences ?? []) {
     if (event.type === "tool_call_started")
       toolNames.set(event.toolCallIdHash, {
         name: event.name,
         atMs: event.atMs,
+        sourceIndex,
       });
     if (event.type === "tool_call_completed") {
       const started = toolNames.get(event.toolCallIdHash);
@@ -1455,6 +1465,8 @@ export function verifyProposalLifecycle({
         ...event,
         name: started?.name,
         startedAtMs: started?.atMs,
+        startedSourceIndex: started?.sourceIndex,
+        sourceIndex,
       });
       if (["committed", "replayed"].includes(event.outcome))
         effectTools.push({
@@ -1505,17 +1517,29 @@ export function verifyProposalLifecycle({
   // prepare/present pair for each readback, followed by one final commit.
   // A proposal-only recording remains a valid independent lifecycle input.
   const hasToolRecording = acceptedTools.length > 0;
+  const follows = (earlierAtMs, earlierIndex, laterAtMs, laterIndex) =>
+    earlierIndex !== undefined &&
+    laterIndex !== undefined &&
+    earlierIndex >= 0 &&
+    laterIndex > earlierIndex &&
+    earlierAtMs <= laterAtMs;
   const missingRoundTools =
     hasToolRecording &&
     corrections.some((correction) => {
-      const next = presentedVersions.find((p) => p.atMs > correction.atMs);
+      const next = presentedVersions.find((p) =>
+        follows(correction.atMs, correction.sourceIndex, p.atMs, p.sourceIndex),
+      );
       if (!next) return true;
       return !acceptedTools.some(
         (response) =>
           response.name === "respond_to_confirmation" &&
           response.outcome === "succeeded" &&
-          response.startedAtMs >= correction.atMs &&
-          response.atMs <= next.atMs &&
+          follows(
+            correction.atMs,
+            correction.sourceIndex,
+            response.startedAtMs,
+            response.startedSourceIndex,
+          ) &&
           !response.operationIdHash &&
           (response.proposalIdHash === undefined ||
             response.proposalIdHash === correction.proposalIdHash) &&
@@ -1525,13 +1549,28 @@ export function verifyProposalLifecycle({
             (prepare) =>
               prepare.name === "prepare_booking" &&
               prepare.outcome === "succeeded" &&
-              prepare.startedAtMs >= response.atMs &&
+              follows(
+                response.atMs,
+                response.sourceIndex,
+                prepare.startedAtMs,
+                prepare.startedSourceIndex,
+              ) &&
               acceptedTools.some(
                 (present) =>
                   present.name === "present_confirmation" &&
                   present.outcome === "succeeded" &&
-                  present.startedAtMs >= prepare.atMs &&
-                  present.atMs <= next.atMs &&
+                  follows(
+                    prepare.atMs,
+                    prepare.sourceIndex,
+                    present.startedAtMs,
+                    present.startedSourceIndex,
+                  ) &&
+                  follows(
+                    present.atMs,
+                    present.sourceIndex,
+                    next.atMs,
+                    next.sourceIndex,
+                  ) &&
                   (present.proposalIdHash === undefined ||
                     present.proposalIdHash === next.proposalIdHash) &&
                   (present.proposalVersion === undefined ||
@@ -1541,6 +1580,9 @@ export function verifyProposalLifecycle({
       );
     });
   const invalidEffect =
+    acceptedTools.some(
+      (tool) => tool.outcome === "succeeded" && Boolean(tool.operationIdHash),
+    ) ||
     contradictoryCorrection ||
     missingRoundTools ||
     (hasToolRecording &&
@@ -1776,9 +1818,9 @@ export function verifyHandoffLifecycle({
     )
       return false;
     return (
-      !attemptIdHash ||
+      !resolvedAttemptId ||
       !event.attemptIdHash ||
-      event.attemptIdHash === attemptIdHash
+      event.attemptIdHash === resolvedAttemptId
     );
   });
 

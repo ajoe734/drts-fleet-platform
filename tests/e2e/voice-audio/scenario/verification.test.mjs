@@ -4384,6 +4384,43 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // A later clean presentation cannot erase an earlier accepted contradictory completion.
+  for (const toolId of ["t2", "t5", "t6"]) {
+    const bad = structuredClone(original);
+    bad.find(
+      (e) => e.type === "tool_call_completed" && e.toolCallIdHash === toolId,
+    ).operationIdHash = "old-op";
+    if (toolId === "t6")
+      bad.splice(
+        bad.findIndex((e) => e.atMs === 30),
+        0,
+        ...toolPair(callIdHash, "t6b", "present_confirmation", 27, 28),
+      );
+    assert.equal(check(bad), false, toolId);
+  }
+  for (const move of ["readback-first", "present-before-prepare"]) {
+    const bad = structuredClone(original);
+    if (move === "readback-first") {
+      const i = bad.findIndex((e) => e.atMs === 30);
+      bad[i - 2].atMs = bad[i - 1].atMs = 30;
+      bad.splice(i - 2, 0, ...bad.splice(i, 1));
+    } else {
+      const pair = bad.splice(
+        bad.findIndex((e) => e.toolCallIdHash === "t6"),
+        2,
+      );
+      bad.splice(
+        bad.findIndex((e) => e.toolCallIdHash === "t4"),
+        0,
+        ...pair.map((e) => ({ ...e, atMs: 22 })),
+      );
+    }
+    assert.equal(check(bad), false, move);
+  }
+  const simultaneous = structuredClone(original);
+  const i = simultaneous.findIndex((e) => e.atMs === 30);
+  simultaneous[i - 2].atMs = simultaneous[i - 1].atMs = 30;
+  assert.equal(check(simultaneous), true);
   const replayOnly = structuredClone(original);
   replayOnly.find(
     (e) => e.toolCallIdHash === "t7" && e.type === "tool_call_completed",
@@ -4769,6 +4806,44 @@ test("C04 every correction and replay must match the active round and operation"
   assert.equal(aggregate(invalid), false);
 });
 
+test("C04 every succeeded tool completion remains side-effect free despite a clean retry", () => {
+  for (const mode of ["confirm", "reject"]) {
+    for (const index of [6, 10, 12]) {
+      const { confirm, reject } = c04Pair();
+      const call = mode === "confirm" ? confirm : reject;
+      call.events[index].operationIdHash = "old-op";
+      if (index === 12)
+        call.events.splice(
+          13,
+          0,
+          ...toolPair(call.callIdHash, "t4b", "present_confirmation", 56, 57),
+        );
+      assert.equal(runTimeline(call.events).rejections.length, 0);
+      assert.equal(
+        verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject })
+          .passed,
+        false,
+      );
+      assert.equal(
+        verifyScenarioRun({
+          caseId: "VA-B01",
+          callIdHash: call.callIdHash,
+          events: call.events,
+          confirmation: { ...call, mode },
+          requireCleanTeardown: true,
+        }).passed,
+        false,
+      );
+      delete call.events[index].operationIdHash;
+      assert.equal(
+        verifyC04StopPoints({ confirmCall: confirm, rejectCall: reject })
+          .passed,
+        true,
+      );
+    }
+  }
+});
+
 test("C04 presentation completion is side-effect free and playback-bound", () => {
   for (const mode of ["confirm", "reject"]) {
     for (const field of [
@@ -4842,6 +4917,38 @@ test("H08 strict mode counts a rejected ACK of the same attempt", () => {
     strictNoRejections: true,
   };
   assert.equal(verifyHandoffLifecycle({ ...opts, events }).passed, true);
+  const otherAttempt = events.toSpliced(-1, 0, {
+    ...events.at(-1),
+    atMs: 50,
+    attemptIdHash: "attempt-2",
+    leaseIdHash: "bad",
+  });
+  const auto = { ...opts, attemptIdHash: undefined };
+  for (const input of [
+    { events: otherAttempt },
+    { executionResult: runTimeline(otherAttempt) },
+  ]) {
+    assert.equal(verifyHandoffLifecycle({ ...auto, ...input }).passed, true);
+    assert.equal(
+      verifyScenarioRun({
+        caseId: "VA-H08",
+        callIdHash: "A",
+        tools: false,
+        handoff: auto,
+        ...input,
+      }).passed,
+      true,
+    );
+    const badLease = otherAttempt.toSpliced(-2, 1, {
+      ...otherAttempt.at(-1),
+      atMs: 50,
+      leaseIdHash: "bad",
+    });
+    assert.equal(
+      verifyHandoffLifecycle({ ...auto, events: badLease }).passed,
+      false,
+    );
+  }
   const unrelated = events.toSpliced(-1, 0, {
     type: "tool_call_started",
     name: "resolve_location",
