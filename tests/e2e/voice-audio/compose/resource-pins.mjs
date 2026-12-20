@@ -1,4 +1,4 @@
-// VOICE-E2E-COMPOSE-001-DEV-3 and -DEV-4 under VOICE-E2E-COMPOSE-001
+// VOICE-E2E-COMPOSE-001-DEV-3, -DEV-4 and -DEV-6 under VOICE-E2E-COMPOSE-001
 // (execution plan §§2 and 3.2). The original card owns the single `run.mjs`
 // entry point and hosted acceptance. Before starting a call, check that every
 // cross-module resource `run.mjs` actually acquired for this run (API/Worker
@@ -236,12 +236,38 @@ export function compareResourcePins(approvedScope, observedResources) {
 }
 
 export class ResourcePinDriftError extends Error {
-  constructor(stageId, verdict) {
-    super(`resource_pin_drift:${stageId}:${verdict.reason}`);
+  constructor(stageId, verdict, options = {}) {
+    super(
+      `resource_pin_drift:${stageId}:${verdict.reason}`,
+      Object.hasOwn(verdict, "cause") ? { cause: verdict.cause } : undefined,
+    );
     this.name = "ResourcePinDriftError";
     this.stageId = stageId;
     this.reason = verdict.reason;
     this.fields = verdict.fields;
+    const opts =
+      options !== null && typeof options === "object" ? options : null;
+    const hasOwnReleaseError =
+      opts !== null && Object.hasOwn(opts, "releaseError");
+    const hasReleaseError =
+      hasOwnReleaseError &&
+      opts.releaseError !== null &&
+      opts.releaseError !== undefined;
+    this.releaseStatus =
+      opts?.releaseStatus ?? (hasReleaseError ? "release_failed" : null);
+    const releaseError =
+      this.releaseStatus === "release_failed" && hasOwnReleaseError
+        ? opts.releaseError
+        : null;
+    // Match `Error`'s own non-enumerable `cause` descriptor so JSON/enumerable
+    // failure reports never serialize raw release error properties or thrown
+    // values, while in-process callers can still inspect `error.releaseError`.
+    Object.defineProperty(this, "releaseError", {
+      value: releaseError,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
   }
 }
 
@@ -262,13 +288,20 @@ export class ResourcePinDriftError extends Error {
  * the full scope at construction, even across both asynchronous steps.
  *
  * On drift (including `observeResources` itself throwing, i.e. "no actual
- * observation was obtained"), the just-acquired resource is released once,
- * right here, and this stage's `acquire` rejects with a
- * `ResourcePinDriftError`. `runLifecycle` then reports this stage `failed`,
- * never starts any later stage, and cleans up every earlier stage's
- * already-acquired resource in reverse order -- exactly what an ordinary
- * `acquire` rejection already does. This function never catches or retries
- * that rejection itself; it only adds the pin comparison in front of it.
+ * observation was obtained"), the just-acquired resource is released once
+ * (never retried), right here, and this stage's `acquire` rejects with a
+ * `ResourcePinDriftError`. If `releaseResource` itself throws or rejects,
+ * the primary drift verdict (`stageId`, `reason`, `fields`, plus `cause` when
+ * `observeResources` threw) is never overwritten; the release outcome is
+ * recorded separately on the same error (`releaseStatus: "release_failed"` and
+ * non-enumerable `releaseError`, matching `Error`'s `cause` so serializing
+ * `firstFailure`/`lateArrivals` to JSON preserves `releaseStatus` and the drift
+ * verdict without leaking raw release error fields or thrown values).
+ * `runLifecycle` then reports this stage `failed`, never starts any later
+ * stage, and cleans up every earlier stage's already-acquired resource in
+ * reverse order -- exactly what an ordinary `acquire` rejection already does.
+ * This function never catches or retries that rejection itself; it only adds
+ * the pin comparison in front of it.
  */
 export function createPinnedResourceStage({
   id,
@@ -316,8 +349,18 @@ export function createPinnedResourceStage({
         };
       }
       if (!verdict.consistent) {
-        await releaseResource(resource, { lateArrival: false });
-        throw new ResourcePinDriftError(id, verdict);
+        let releaseStatus = "released";
+        let releaseError = null;
+        try {
+          await releaseResource(resource, { lateArrival: false });
+        } catch (error) {
+          releaseStatus = "release_failed";
+          releaseError = error;
+        }
+        throw new ResourcePinDriftError(id, verdict, {
+          releaseStatus,
+          releaseError,
+        });
       }
       return resource;
     },
