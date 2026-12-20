@@ -20,7 +20,7 @@ platform :ios, podfile_properties['ios.deploymentTarget'] || '15.1'
 driver_google_maps_key = ENV.fetch('GOOGLE_MAPS_IOS_KEY', '').strip
 driver_push_enabled = Dir.chdir(File.expand_path('..', __dir__)) do
   resolver = "require('expo/config').getConfig(process.cwd(), { skipPlugins: true }).exp.extra.driverNativeNotifications.iosConfigured"
-  JSON.parse(Pod::Executable.execute_command('node', ['--print', resolver]).strip)
+  JSON.parse(Pod::Executable.execute_command('node', ['--print', resolver], true).strip)
 end
 
 prepare_react_native_project!
@@ -98,7 +98,7 @@ target 'DRTSDriverApp' do
     Dir.chdir(File.expand_path('..', __dir__)) do
       prepare = "require('./app.config.ts').prepareDriverIosPush(process.argv[1], JSON.parse(process.argv[2]))"
       output = installer.sandbox.root + 'DRTSDriverPush'
-      Pod::Executable.execute_command('node', ['--require', 'tsx/cjs', '--eval', prepare, output.to_s, driver_push_enabled.to_s])
+      Pod::Executable.execute_command('node', ['--require', 'tsx/cjs', '--eval', prepare, output.to_s, driver_push_enabled.to_s], true)
     end
   end
 end

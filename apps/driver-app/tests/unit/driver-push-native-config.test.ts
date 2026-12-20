@@ -35,6 +35,7 @@ function runNode(...args: string[]) {
   return execFileSync(process.execPath, args, {
     cwd: appRoot,
     encoding: "utf8",
+    stdio: "pipe",
     timeout: 15_000,
   }).trim();
 }
@@ -83,6 +84,7 @@ function iosBuild(directory: string) {
   );
   return {
     projectDir,
+    inputs,
     configurations: IOSConfig.XcodeUtils.getBuildConfigurationsForListId(
       project,
       target.buildConfigurationList,
@@ -343,6 +345,32 @@ describe("driver native push configuration", () => {
     },
     60_000,
   );
+
+  it("requires CocoaPods to propagate both resolver and signing input failures", () => {
+    const build = iosBuild(directory);
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", iosFile);
+    expect(build.install()).toBe(true);
+
+    // Exercise both Node failures without invoking pod install. A failed
+    // disable can leave the previous enabled marker in the Pods directory.
+    vi.stubEnv("DRTS_REQUIRE_LIVE_MAP", "true");
+    expect(() => build.install()).toThrow(/GOOGLE_MAPS_ANDROID_KEY/);
+    vi.stubEnv("DRTS_REQUIRE_LIVE_MAP", "false");
+    vi.stubEnv("DRIVER_GOOGLE_SERVICES_IOS_FILE", undefined);
+    const info = join(build.inputs, "Info.plist");
+    rmSync(info);
+    mkdirSync(info);
+    expect(() => build.install()).toThrow(/EISDIR/);
+    expect(readFileSync(join(build.inputs, "enabled"), "utf8")).toBe("true");
+
+    const podfile = source("ios/Podfile");
+    expect.soft(podfile).toContain(
+      "Pod::Executable.execute_command('node', ['--print', resolver], true)",
+    );
+    expect.soft(podfile).toContain(
+      "Pod::Executable.execute_command('node', ['--require', 'tsx/cjs', '--eval', prepare, output.to_s, driver_push_enabled.to_s], true)",
+    );
+  }, 30_000);
 
   it("links the Firebase pods only with iOS configuration and initializes before React", () => {
     const podfile = source("ios/Podfile");
