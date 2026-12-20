@@ -209,7 +209,9 @@ function prepareTrack(packets, profile) {
   });
 
   const firstArrivalIndexBySeq = new Map();
-  let runningMaxUnique = -Infinity;
+  // Match Map's normalization of a -0 key when tracking bounds directly.
+  let minSequence = Object.is(baseSeq, -0) ? 0 : baseSeq;
+  let maxSequence = minSequence;
   let duplicatePacketCount = 0;
   let reorderedPacketCount = 0;
   unwrappedSeq.forEach((seq, index) => {
@@ -218,8 +220,9 @@ function prepareTrack(packets, profile) {
       return;
     }
     firstArrivalIndexBySeq.set(seq, index);
-    if (seq < runningMaxUnique) reorderedPacketCount += 1;
-    else runningMaxUnique = seq;
+    if (seq < minSequence) minSequence = seq;
+    if (seq > maxSequence) maxSequence = seq;
+    else if (seq < maxSequence) reorderedPacketCount += 1;
   });
 
   return {
@@ -229,6 +232,8 @@ function prepareTrack(packets, profile) {
     unwrappedSeq,
     unwrappedTimestamps,
     firstArrivalIndexBySeq,
+    minSequence,
+    maxSequence,
     duplicatePacketCount,
     reorderedPacketCount,
   };
@@ -242,14 +247,15 @@ function prepareTrack(packets, profile) {
 export function analyzeTrackPackets(packets, options = {}) {
   const profile = mergeProfile(options);
   const prepared = prepareTrack(packets, profile);
-  const { unwrappedSeq, unwrappedTimestamps, firstArrivalIndexBySeq } =
-    prepared;
-
-  const uniqueSequences = [...firstArrivalIndexBySeq.keys()];
-  const minSequence = Math.min(...uniqueSequences);
-  const maxSequence = Math.max(...uniqueSequences);
+  const {
+    unwrappedSeq,
+    unwrappedTimestamps,
+    firstArrivalIndexBySeq,
+    minSequence,
+    maxSequence,
+  } = prepared;
   const expectedPacketCount = maxSequence - minSequence + 1;
-  const receivedPacketCount = uniqueSequences.length;
+  const receivedPacketCount = firstArrivalIndexBySeq.size;
   const lostPacketCount = expectedPacketCount - receivedPacketCount;
 
   let jitterTicks = 0;
@@ -295,20 +301,17 @@ export function analyzeTrackPackets(packets, options = {}) {
 export function reconstructTrackPcm(packets, options = {}) {
   const profile = mergeProfile(options);
   const prepared = prepareTrack(packets, profile);
-  const sequences = [...prepared.firstArrivalIndexBySeq.keys()];
-  const minSequence = Math.min(...sequences);
-  const maxSequence = Math.max(...sequences);
+  const { firstArrivalIndexBySeq, minSequence, maxSequence } = prepared;
   const totalFrameCount = maxSequence - minSequence + 1;
+  const receivedFrameCount = firstArrivalIndexBySeq.size;
   const frameBytes = profile.samplesPerPacket;
 
   const ulawBytes = new Uint8Array(totalFrameCount * frameBytes).fill(
     PCMU_SILENCE_BYTE,
   );
-  let receivedFrameCount = 0;
-  for (const [seq, arrivalIndex] of prepared.firstArrivalIndexBySeq) {
+  for (const [seq, arrivalIndex] of firstArrivalIndexBySeq) {
     const frameOffset = (seq - minSequence) * frameBytes;
     ulawBytes.set(prepared.payloads[arrivalIndex], frameOffset);
-    receivedFrameCount += 1;
   }
 
   return {
