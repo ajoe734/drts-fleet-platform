@@ -831,3 +831,46 @@ it("retains formal audio non-run alongside a blocked receipt", () => {
   receipt.audio!.attemptedAt = "2026-12-15T00:00:00.000Z";
   expect(item(input, "VA-R01", d2).audioStatus).toBeNull();
 });
+
+it("keeps matched audio evidence when duplicate receipts conflict", () => {
+  const { input, receipt } = audioExample("not_run");
+  input.receipts.push({ ...receipt, status: "blocked" });
+  expect(item(input, "VA-R01", d2)).toMatchObject({
+    receiptStatuses: ["passed", "blocked"],
+    audioStatus: "not_run",
+    unexecuted: true,
+    verified: false,
+    gaps: expect.arrayContaining(["duplicate_receipt", "audio.not_run"]),
+  });
+});
+
+it("keeps the audio result but excludes a different checkout from F", () => {
+  const { input, receipt } = audioExample("not_run");
+  receipt.checkout_sha = "d".repeat(40);
+  expect(item(input, "VA-R01", d2)).toMatchObject({
+    audioStatus: "not_run",
+    verified: false,
+    unexecuted: false,
+    status: "unknown",
+    gaps: expect.arrayContaining(["source"]),
+  });
+});
+
+it("does not attribute a mismatched ledger scope or duplicate source to F", () => {
+  const input = example("VA-R01");
+  const row = input.ledger.records.find((r) => r.case_id === "VA-R01")!;
+  row.status = "failed";
+  row.scope.prompt_version = "other";
+  input.receipts.push({
+    ...input.receipts.find((r) => r.level === d2)!,
+    status: "not_run",
+    checkout_sha: "d".repeat(40),
+  });
+  expect(item(input, "VA-R01", d2)).toMatchObject({
+    receiptStatuses: ["passed", "not_run"],
+    verified: false,
+    unexecuted: false,
+    status: "unknown",
+    gaps: expect.arrayContaining(["scope", "source", "duplicate_receipt"]),
+  });
+});

@@ -192,15 +192,17 @@ function matchesFreeze(
   );
 }
 
+const versionKeys = [
+  "product_sha256",
+  "config_version",
+  "data_version",
+  "product_ref",
+  "prompt_version",
+  "provider_profile_version",
+] as const satisfies readonly (keyof Versions)[];
+
 function sameVersions(actual: Versions, expected: Freeze) {
-  return (
-    actual.product_sha256 === expected.product_sha256 &&
-    actual.config_version === expected.config_version &&
-    actual.data_version === expected.data_version &&
-    actual.product_ref === expected.product_ref &&
-    actual.prompt_version === expected.prompt_version &&
-    actual.provider_profile_version === expected.provider_profile_version
-  );
+  return versionKeys.every((key) => actual[key] === expected[key]);
 }
 
 function artifactHash(store: CoverageInput["store"], ref: string) {
@@ -284,7 +286,7 @@ const { reconcileMilestoneEvidence } = load(
     map: unknown,
     attempts: readonly unknown[],
   ): {
-    rejected: unknown[];
+    rejected: { index: number; path: string; code: string }[];
     cases: {
       caseId: string;
       byScope: {
@@ -302,33 +304,32 @@ const { reconcileMilestoneEvidence } = load(
 
 // D2-Audio-SIP is optional for D2. When selected, use the formal report
 // (including its private artifact attestation), never the harness outcome.
-function audioChecks(attempts: readonly unknown[]) {
-  const report = reconcileMilestoneEvidence(loadCaseMap(), attempts);
-  return (receipt: LevelReceipt) => {
-    const audio = receipt.audio;
-    const scope = report.cases
-      .find((c) => c.caseId === receipt.case_id)
-      ?.byScope.find(
-        (s) =>
-          s.candidateSha === receipt.candidate_sha &&
-          s.profile === audio?.profile &&
-          s.scopeSha256 === audio?.scopeSha256,
-      );
-    if (
-      !audio ||
-      !scope ||
-      scope.attempts.at(-1)?.attemptedAt !== audio.attemptedAt ||
-      report.rejected.length
-    )
-      return { status: null, gaps: ["audio.unresolved"] };
-    const gaps =
-      scope.fullyAccepted &&
-      scope.latestFormalStatus === "passed" &&
-      !scope.gaps.length
-        ? []
-        : ["audio." + scope.latestFormalStatus, ...scope.gaps];
-    return { status: scope.latestFormalStatus, gaps };
-  };
+function audioChecks(
+  report: ReturnType<typeof reconcileMilestoneEvidence>,
+  receipt: Partial<LevelReceipt>,
+) {
+  const audio = receipt.audio;
+  const scope = report.cases
+    .find((c) => c.caseId === receipt.case_id)
+    ?.byScope.find(
+      (s) =>
+        s.candidateSha === receipt.candidate_sha &&
+        s.profile === audio?.profile &&
+        s.scopeSha256 === audio?.scopeSha256,
+    );
+  if (
+    !audio ||
+    !scope ||
+    scope.attempts.at(-1)?.attemptedAt !== audio.attemptedAt
+  )
+    return { status: null, gaps: ["audio.unresolved"] };
+  const gaps =
+    scope.fullyAccepted &&
+    scope.latestFormalStatus === "passed" &&
+    !scope.gaps.length
+      ? []
+      : ["audio." + scope.latestFormalStatus, ...scope.gaps];
+  return { status: scope.latestFormalStatus, gaps };
 }
 
 function validArtifact(a: EvidenceArtifact, store: CoverageInput["store"]) {
@@ -344,10 +345,36 @@ function validArtifact(a: EvidenceArtifact, store: CoverageInput["store"]) {
   );
 }
 
+function recordSourceGaps(
+  record: Partial<EvidenceRecord>,
+  frozen: Freeze | null,
+) {
+  const gaps: string[] = [];
+  const matches = (
+    value: string | null | undefined,
+    expected: string | undefined,
+  ) =>
+    (record.status !== "passed" && value == null) ||
+    (expected !== undefined && value === expected);
+  if (!matches(record.candidate_sha, frozen?.merge_sha))
+    gaps.push("candidate_sha");
+  const scope = record.scope;
+  if (
+    !matches(scope?.product_ref, frozen?.product_ref) ||
+    !matches(scope?.tool_schema_version, catalog.tool_contract_version) ||
+    !matches(
+      scope?.provider_profile_version,
+      frozen?.provider_profile_version,
+    ) ||
+    !matches(scope?.prompt_version, frozen?.prompt_version)
+  )
+    gaps.push("scope");
+  return gaps;
+}
+
 function recordGaps(
   spec: (typeof catalog.cases)[number],
   record: EvidenceRecord,
-  frozen: Freeze | null,
   store: CoverageInput["store"],
 ) {
   const gaps: string[] = [];
@@ -362,16 +389,7 @@ function recordGaps(
   if (!sameSet(record.required_evidence_levels, requiredLevels))
     gaps.push("required_evidence_levels");
   if (record.status !== "passed") return [...gaps, "status." + record.status];
-  if (!frozen || record.candidate_sha !== frozen.merge_sha)
-    gaps.push("candidate_sha");
-  const { scope, reviewer, observed_effects: effects } = record;
-  if (
-    scope.product_ref !== frozen?.product_ref ||
-    scope.tool_schema_version !== catalog.tool_contract_version ||
-    scope.provider_profile_version !== frozen?.provider_profile_version ||
-    scope.prompt_version !== frozen?.prompt_version
-  )
-    gaps.push("scope");
+  const { reviewer, observed_effects: effects } = record;
   if (
     !reviewer ||
     !known(reviewer.reviewer_id) ||
@@ -425,7 +443,10 @@ function effectGaps(
   return gaps;
 }
 
-function checkDeployment(input: CoverageInput, receipt: LevelReceipt) {
+function checkDeployment(
+  input: CoverageInput,
+  receipt: LevelReceipt | NonPass,
+) {
   const { level, environment, deployment } = receipt;
   if (environment !== "deployed")
     return (
@@ -476,22 +497,33 @@ const kinds: Record<Level, EvidenceArtifact["kind"][]> = {
   D4_pilot_cutover: ["static_audit_report"],
 };
 
-function receiptGaps(
+// A non-run need not have a checkout, workflow or deployment. If supplied,
+// its provenance is still binding, including on conflicting submissions.
+function receiptSourceGaps(
   input: CoverageInput,
-  r: LevelReceipt,
-  record: EvidenceRecord | undefined,
+  r: LevelReceipt | NonPass,
+  frozen: Freeze | null,
 ) {
   const gaps: string[] = [];
-  const { frozen } = input;
+  const pass = r.status === "passed";
+  const matches = (value: string | undefined, expected: string | undefined) =>
+    (!pass && value === undefined) ||
+    (expected !== undefined && value === expected);
   if (
-    !frozen ||
-    r.candidate_sha !== frozen.merge_sha ||
-    r.pr_candidate_sha !== frozen.pr_candidate_sha ||
-    r.checkout_sha !== frozen.merge_sha ||
-    !sameVersions(r, frozen) ||
-    !run(r.run_id)
+    !matches(r.candidate_sha, frozen?.merge_sha) ||
+    !matches(r.pr_candidate_sha, frozen?.pr_candidate_sha) ||
+    !matches(r.checkout_sha, frozen?.merge_sha) ||
+    !versionKeys.every((key) => matches(r[key], frozen?.[key])) ||
+    ((pass || r.run_id !== undefined) && !run(r.run_id ?? ""))
   )
     gaps.push("source");
+  if ((pass || r.deployment !== undefined) && !checkDeployment(input, r))
+    gaps.push("deployment");
+  return gaps;
+}
+
+function receiptGaps(r: LevelReceipt, record: EvidenceRecord | undefined) {
+  const gaps: string[] = [];
   if (
     r.execution !== "measured" ||
     !Number.isSafeInteger(r.samples) ||
@@ -499,7 +531,6 @@ function receiptGaps(
   )
     gaps.push("execution");
   if (r.evidence_class !== classes[r.level]) gaps.push("class");
-  if (!checkDeployment(input, r)) gaps.push("deployment");
   const a = r.artifact;
   const member = record?.artifacts.find(
     (item) => item.immutable_ref === a?.immutable_ref,
@@ -572,7 +603,15 @@ export function reconcileReleaseCoverage(
   for (const [ref, group] of attachments)
     if (ref && new Set(group.map((a) => a.sha256)).size > 1) conflicts.add(ref);
   const checks = ownerChecks(input, frozen, valid);
-  const audio = audioChecks(input.audioAttempts ?? []);
+  const audio = reconcileMilestoneEvidence(
+    loadCaseMap(),
+    input.audioAttempts ?? [],
+  );
+  const audioRejected = audio.rejected.map(({ index, path, code }) => ({
+    index,
+    path,
+    code,
+  }));
   const groups = indexBy(receipts, (r) => {
     if (!r || !required.get(r.case_id)?.includes(r.level)) {
       issues.push("unexpected_receipt");
@@ -586,13 +625,21 @@ export function reconcileReleaseCoverage(
   const cases = catalog.cases.map((spec) => {
     const { case_id, full_acceptance_owner: owner } = spec;
     const matches = rows.get(case_id) ?? [];
-    const statuses = matches.map((r) => statusOf((r as EvidenceRecord).status));
+    const observations = matches.map((raw) => {
+      const r = raw as Partial<EvidenceRecord>;
+      return { status: statusOf(r.status), gaps: recordSourceGaps(r, frozen) };
+    });
+    const statuses = observations.map((o) => o.status);
+    const currentStatuses = observations
+      .filter((o) => !o.gaps.length)
+      .map((o) => o.status);
     const row = matches.length === 1 ? matches[0] : undefined;
     const gaps = row
       ? recordErrors(row)
       : [matches.length ? "duplicate_record" : "missing_record"];
     const record = gaps.length ? undefined : (row as EvidenceRecord);
-    if (record) gaps.push(...recordGaps(spec, record, frozen, input.store));
+    gaps.push(...new Set(observations.flatMap((o) => o.gaps)));
+    if (record) gaps.push(...recordGaps(spec, record, input.store));
     if (record?.artifacts.some((a) => conflicts.has(a.immutable_ref)))
       gaps.push("conflicting_ref");
     const ownerGaps =
@@ -608,13 +655,39 @@ export function reconcileReleaseCoverage(
         missing.push(...effectGaps(spec, level, record.observed_effects));
       if (!record?.evidence_levels.includes(level))
         missing.push("missing_level");
-      let audioStatus: EvidenceStatus | null = null;
+      // Match formal evidence independently of a receipt's claimed outcome.
+      // A rejection vetoes credit but cannot erase a matched negative result.
+      const audioStatuses = new Set<EvidenceStatus>();
+      const reported = [...currentStatuses];
+      let skipped = false;
+      for (const entry of entries) {
+        const sourceGaps = receiptSourceGaps(input, entry, frozen);
+        missing.push(...sourceGaps);
+        const current = !sourceGaps.length;
+        if (current) {
+          reported.push(statusOf(entry.status));
+          skipped ||=
+            entry.execution === "skipped" || entry.execution === "preflight";
+        }
+        if (
+          level === "D2_formal_composition_live_provider" &&
+          entry.provider_path === "audio_sip"
+        ) {
+          const check = audioChecks(audio, entry);
+          if (check.status) audioStatuses.add(check.status);
+          if (current) reported.push(check.status);
+          missing.push(...check.gaps);
+          if (audioRejected.length) missing.push("audio.rejected");
+        }
+      }
+      const audioStatus =
+        audioStatuses.size === 1 ? [...audioStatuses][0]! : null;
       if (!source)
         missing.push(entries.length ? "duplicate_receipt" : "missing_receipt");
       else if (source.status !== "passed")
         missing.push("receipt." + (statusOf(source.status) ?? "invalid"));
       else {
-        missing.push(...receiptGaps(input, source, record));
+        missing.push(...receiptGaps(source, record));
         if (
           refs.get(source.artifact?.immutable_ref)?.length !== 1 ||
           hashes.get(source.artifact?.sha256)?.length !== 1 ||
@@ -622,13 +695,10 @@ export function reconcileReleaseCoverage(
         )
           missing.push("reused_artifact");
         if (level === "D2_formal_composition_live_provider") {
-          if (source.provider_path === "audio_sip") {
-            const check = audio(source);
-            audioStatus = check.status;
-            missing.push(...check.gaps);
-          } else if (
-            source.provider_path !== "formal_composition" ||
-            source.audio !== undefined
+          if (
+            source.provider_path !== "audio_sip" &&
+            (source.provider_path !== "formal_composition" ||
+              source.audio !== undefined)
           )
             missing.push("provider_path");
         } else if (
@@ -638,20 +708,16 @@ export function reconcileReleaseCoverage(
           missing.push("audio.level");
       }
       const verified = !missing.length;
-      const reported = [...statuses, ...receiptStatuses, audioStatus];
-      const unexecuted =
-        reported.includes("not_run") ||
-        entries.some(
-          (e) => e.execution === "skipped" || e.execution === "preflight",
-        );
+      const unexecuted = skipped || reported.includes("not_run");
       return {
         id,
         level,
         receiptStatuses,
         audioStatus,
+        audioStatuses: [...audioStatuses],
         unexecuted,
         verified,
-        gaps: missing,
+        gaps: [...new Set(missing)],
         status: verified
           ? "verified"
           : (reported.find((s) => s && s !== "passed") ?? "unknown"),
@@ -674,6 +740,7 @@ export function reconcileReleaseCoverage(
     merge_sha: frozen?.merge_sha ?? null,
     cases,
     issues,
+    audioRejected,
     unresolved,
     verified: items.length - unresolved.length,
     unexecuted: items.filter((i) => i.unexecuted).map((i) => i.id),
