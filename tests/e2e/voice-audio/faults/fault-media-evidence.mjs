@@ -675,11 +675,15 @@ export function assessRtpFaultMedia({
       Math.round(
         (trigger.triggeredAtMs - pre.arrivalMs) / profile.packetizationMs,
       );
-    if (candidateSeq <= pre.seq || candidateSeq < minSeq || candidateSeq > maxSeq)
+    if (
+      candidateSeq <= pre.seq ||
+      candidateSeq < minSeq ||
+      candidateSeq > maxSeq
+    )
       continue;
-    const origin = trigger.triggeredAtMs - candidateSeq * profile.packetizationMs;
-    if (Math.abs(offsetOf(pre) - origin) > EVENT_CLOCK_TOLERANCE_MS)
-      continue;
+    const origin =
+      trigger.triggeredAtMs - candidateSeq * profile.packetizationMs;
+    if (Math.abs(offsetOf(pre) - origin) > EVENT_CLOCK_TOLERANCE_MS) continue;
     if (
       entriesThroughFaultWindow.some(
         (entry) =>
@@ -689,8 +693,7 @@ export function assessRtpFaultMedia({
     )
       clockCandidates.add(candidateSeq);
   }
-  if (clockCandidates.size !== 1)
-    return fail("fault", "unverified_rtp_fault");
+  if (clockCandidates.size !== 1) return fail("fault", "unverified_rtp_fault");
   const [verifiedEventSeq] = clockCandidates;
   if (
     (triggerSeq !== null && triggerSeq !== verifiedEventSeq) ||
