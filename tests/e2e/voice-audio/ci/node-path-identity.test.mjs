@@ -168,6 +168,17 @@ test("a real first-column test and an absolute title both survive the file wrapp
   assert.equal(verify(snapshot, shared).offlinePassed, false);
 });
 
+test("explicit non-isolated collection distinguishes a lone 1:1 pass from an empty process", async (t) => {
+  const cwd = fixture(t);
+  const source = `test('${file}', () => {});`;
+  const snapshot = await collect(cwd, source);
+  const isolation = "none";
+  const events = execute(cwd, source, { files, isolation });
+  const mapped = mapNodeTestResults(events, files, { cwd, isolation });
+  assert.deepEqual(mapped.tests, [row("passed", file)]);
+  assert.deepEqual(verify(snapshot, mapped).issues, ["file_not_passed"]);
+});
+
 test("the wrapper, a suite and its failing sibling may share the absolute title", async (t) => {
   const cwd = fixture(t);
   const absolute = join(cwd, file);
@@ -193,6 +204,22 @@ test(${title}, () => { throw Error("case"); });`;
       "test_not_passed",
     ]);
   }
+});
+
+test("interruption leaves the real suite and case enqueue types in order", (t) => {
+  const cwd = fixture(t);
+  const source = `describe('${file}', () => test("inside", () => {}));
+test('${file}', () => {});`;
+  // Drop just the top-level terminals to exercise the enqueue fallback.
+  const interrupted = execute(cwd, source).filter(
+    ({ type, data }) => !(type === "test:pass" && data.nesting === 0),
+  );
+  const mapped = mapNodeTestResults(interrupted, files, { cwd });
+  assert.deepEqual(mapped.tests, [
+    row("passed", file, "inside"),
+    row("failed", file),
+  ]);
+  assert.deepEqual(mapped.files, [{ file, status: "failed" }]);
 });
 
 test("a top-level throw after an identically located pass fails the file only", async (t) => {
@@ -244,5 +271,11 @@ test("empty and crashed processes never supply a case", (t) => {
     assert.throws(() => mapNodeTestResults(events, files, { cwd }), {
       code: "no_node_cases",
     });
+    assert.throws(
+      () => mapNodeTestResults(events, ["other.test.mjs"], { cwd }),
+      {
+        code: "unknown_file",
+      },
+    );
   }
 });
