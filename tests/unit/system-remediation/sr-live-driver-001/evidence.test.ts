@@ -6437,6 +6437,216 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             });
           });
 
+          describe.each([2, 6])("retained ops_detail at index %i", (index) => {
+            function retainedDetail(
+              changeInstruction: (
+                inst: Record<string, unknown>,
+                screen: OpsDetail["screen"],
+              ) => void = () => {},
+              options: {
+                wrapperKey?: "ops_detail" | "opsDetail" | null;
+                wrapperFields?: Record<string, unknown>;
+                screenFields?: Record<string, unknown>;
+                bannerFields?: Record<string, unknown>;
+              } = {},
+            ) {
+              return historyCase((_, __, instruction, screen) => {
+                const inst = structuredClone(
+                  instruction,
+                ) as unknown as Record<string, unknown>;
+                changeInstruction(inst, screen);
+                const group = {
+                  ...options.wrapperFields,
+                  screen: {
+                    ...screen,
+                    ...options.screenFields,
+                    banner: { ...screen.banner, ...options.bannerFields },
+                  },
+                  instruction: inst,
+                };
+                if (options.wrapperKey === null) return group;
+                return { [options.wrapperKey ?? "ops_detail"]: group };
+              }, index);
+            }
+
+            it.each([
+              { device_alias: "driver-ios-01" },
+              { platform: "IOS" },
+              { observed_runtime_SHA: "f".repeat(40) },
+              { build_receipt_ref: "BUILD-OTHER-01" },
+              { source_SHA: "f".repeat(40) },
+              { synthetic_task_event_ref: "TEST-OTHER-01" },
+              { deviceAlias: "driver-ios-01" },
+            ])("rejects instruction provenance mismatch %j", (fields) => {
+              expectRejected(
+                retainedDetail((inst) => Object.assign(inst, fields)),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+
+            it("rejects instruction observedAt mismatch", () => {
+              expectRejected(
+                retainedDetail((inst, screen) => {
+                  inst.observedAt = screen.displayedAt;
+                }),
+                "INVALID_OPS_TIMELINE",
+              );
+            });
+
+            it("rejects instruction snake_case observed_at mismatch", () => {
+              expectRejected(
+                retainedDetail((inst, screen) => {
+                  delete inst.observedAt;
+                  inst.observed_at = screen.displayedAt;
+                }),
+                "INVALID_OPS_TIMELINE",
+              );
+            });
+
+            it("rejects instruction value.effectiveAt mismatch", () => {
+              expectRejected(
+                retainedDetail((inst, screen) => {
+                  (inst.value as Record<string, unknown>).effectiveAt =
+                    screen.displayedAt;
+                }),
+                "INVALID_OPS_TIMELINE",
+              );
+            });
+
+            it("rejects instruction value.effective_at mismatch", () => {
+              expectRejected(
+                retainedDetail((inst, screen) => {
+                  const value = inst.value as Record<string, unknown>;
+                  delete value.effectiveAt;
+                  value.effective_at = screen.displayedAt;
+                }),
+                "INVALID_OPS_TIMELINE",
+              );
+            });
+
+            it("rejects instruction value.instructionId mismatch", () => {
+              expectRejected(
+                retainedDetail((inst) => {
+                  (inst.value as Record<string, unknown>).instructionId =
+                    "inst:task:TASK-OTHER-01:proof_required";
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+            });
+
+            it("rejects instruction value.instruction_id mismatch", () => {
+              expectRejected(
+                retainedDetail((inst) => {
+                  const value = inst.value as Record<string, unknown>;
+                  delete value.instructionId;
+                  value.instruction_id =
+                    "inst:task:TASK-OTHER-01:proof_required";
+                }),
+                "OPS_RESOURCE_MISMATCH",
+              );
+            });
+
+            it("rejects camelCase opsDetail wrapper and bare sibling group", () => {
+              expectRejected(
+                retainedDetail(
+                  (inst) => {
+                    inst.device_alias = "driver-ios-01";
+                  },
+                  { wrapperKey: "opsDetail" },
+                ),
+                "OPS_CAPTURE_MISMATCH",
+              );
+              expectRejected(
+                retainedDetail(
+                  (inst) => {
+                    inst.device_alias = "driver-ios-01";
+                  },
+                  { wrapperKey: null },
+                ),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+
+            it("rejects ops_detail wrapper provenance conflict and failed banner", () => {
+              expectRejected(
+                retainedDetail(() => {}, {
+                  wrapperFields: { device_alias: "driver-ios-01" },
+                }),
+                "OPS_CAPTURE_MISMATCH",
+              );
+              expectRejected(
+                retainedDetail(() => {}, {
+                  bannerFields: { status: "failed" },
+                }),
+                "OPS_RECEIPT_MISMATCH",
+              );
+            });
+
+            it("keeps unmodified ops_detail and redacted projections", () => {
+              expectAllowed(retainedDetail());
+              expectAllowed(
+                historyCase(
+                  (_, __, ___, screen) => ({ ops_detail: { screen } }),
+                  index,
+                ),
+              );
+              expectAllowed(
+                historyCase(
+                  (_, __, instruction, screen) => ({
+                    ops_detail: {
+                      screen,
+                      instruction: {
+                        value: { effectiveAt: instruction.value.effectiveAt },
+                      },
+                    },
+                  }),
+                  index,
+                ),
+              );
+            });
+
+            it("keeps an unrelated action with different instruction and provenance", () => {
+              expectAllowed(
+                retainedDetail(
+                  (inst) => {
+                    inst.device_alias = "driver-ios-01";
+                    (inst.value as Record<string, unknown>).instructionId =
+                      "inst:task:TASK-OTHER-01:proof_required";
+                  },
+                  {
+                    screenFields: {
+                      requestId: "REQ-OTHER-01",
+                      action: "unbind",
+                    },
+                    bannerFields: {
+                      actionId: "REQ-OTHER-01",
+                      auditId: "AUD-OTHER-01",
+                      status: "failed",
+                    },
+                  },
+                ),
+              );
+            });
+
+            it("keeps an independent earlier instruction query", () => {
+              expectAllowed(
+                historyCase(
+                  (_, __, { value }) =>
+                    toSnakeCaseApiEnvelope(
+                      {
+                        opsInstructions: [
+                          { ...value, effectiveAt: "2026-12-13T10:10:00Z" },
+                        ],
+                      },
+                      "REQ-READ-OLD",
+                      "2026-12-13T10:10:05Z",
+                    ),
+                  index,
+                ),
+              );
+            });
+          });
+
           describe("copy provenance", () => {
             it.each([
               { device_alias: "TEST-other" },
@@ -7047,6 +7257,143 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                     );
                   });
                 });
+                describe("owned task instruction version", () => {
+                  const baseOwned = () => ({
+                    taskId: completedTask.taskId,
+                    orderId: completedTask.orderId,
+                    driverId: loginPayload.driverId,
+                    sourcePlatform: null,
+                    status: "proof_pending",
+                  });
+                  function ownedEnvelope(
+                    fields: Record<string, unknown>,
+                    timestamp?: string,
+                    asList = false,
+                  ) {
+                    return historyCase((_, __, { value, observedAt }) => {
+                      const record = {
+                        ...baseOwned(),
+                        availableActions: value.availableActions,
+                        ...fields,
+                      };
+                      const data = asList
+                        ? { items: [record], opsInstructions: [value] }
+                        : { ...record, opsInstructions: [value] };
+                      return envelope(
+                        data,
+                        "REQ-READ-01",
+                        timestamp ?? observedAt,
+                      );
+                    });
+                  }
+                  it("rejects mismatched startedAt on DriverTaskRecord", () => {
+                    expectRejected(
+                      ownedEnvelope({
+                        startedAt: "2026-12-13T10:13:26Z",
+                        acceptedAt: "2026-12-13T10:12:35Z",
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("rejects mismatched acceptedAt when startedAt is explicitly null", () => {
+                    expectRejected(
+                      ownedEnvelope({
+                        startedAt: null,
+                        acceptedAt: "2026-12-13T10:12:35Z",
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("prefers startedAt over matching acceptedAt", () => {
+                    expectRejected(
+                      ownedEnvelope({
+                        startedAt: "2026-12-13T10:13:26Z",
+                        acceptedAt: "2026-12-13T10:13:01Z",
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("checks owned task list items with same-response opsInstructions", () => {
+                    expectRejected(
+                      ownedEnvelope(
+                        {
+                          startedAt: "2026-12-13T10:13:26Z",
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        undefined,
+                        true,
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      ownedEnvelope(
+                        {
+                          startedAt: null,
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        undefined,
+                        true,
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+                  it("keeps matching startedAt or null-startedAt acceptedAt", () => {
+                    expectAllowed(
+                      ownedEnvelope({
+                        startedAt: "2026-12-13T10:13:01Z",
+                        acceptedAt: "2026-12-13T10:12:35Z",
+                      }),
+                    );
+                    expectAllowed(
+                      ownedEnvelope({
+                        startedAt: null,
+                        acceptedAt: "2026-12-13T10:13:01Z",
+                      }),
+                    );
+                  });
+                  it("does not fall back to acceptedAt when startedAt is omitted or acceptedAt is omitted", () => {
+                    expectAllowed(
+                      ownedEnvelope({
+                        acceptedAt: "2026-12-13T10:12:35Z",
+                      }),
+                    );
+                    expectAllowed(
+                      ownedEnvelope({
+                        startedAt: null,
+                      }),
+                    );
+                  });
+                  it("does not borrow opsInstructions from a separate envelope or earlier query", () => {
+                    expectAllowed(
+                      historyCase((_, __, { value, observedAt }) => [
+                        envelope(
+                          {
+                            ...baseOwned(),
+                            startedAt: "2026-12-13T10:13:26Z",
+                            acceptedAt: "2026-12-13T10:12:35Z",
+                            availableActions: value.availableActions,
+                          },
+                          "REQ-READ-01",
+                          observedAt,
+                        ),
+                        envelope(
+                          { opsInstructions: [value] },
+                          "REQ-READ-02",
+                          observedAt,
+                        ),
+                      ]),
+                    );
+                    expectAllowed(
+                      ownedEnvelope(
+                        {
+                          startedAt: "2026-12-13T10:13:26Z",
+                          acceptedAt: "2026-12-13T10:12:35Z",
+                        },
+                        "2026-12-13T10:13:26Z",
+                      ),
+                    );
+                  });
+                });
                 it.each([
                   { allowedActions: [] },
                   { allowedActions: ["depart"] },
@@ -7287,6 +7634,87 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 });
               });
 
+              describe("meta receipt direct presence status", () => {
+                function metaReceiptWrite(
+                  status: string,
+                  camelReceipt = false,
+                ) {
+                  return historyCase(({ actionReceipt }) => {
+                    const out = envelope(
+                      {
+                        driverId: loginPayload.driverId,
+                        canReceiveOrders: false,
+                        status,
+                      },
+                      actionReceipt.requestId,
+                      actionReceipt.createdAt,
+                    );
+                    const meta = out.meta as Record<string, unknown>;
+                    if (camelReceipt) {
+                      meta.actionReceipt = actionReceipt;
+                    } else {
+                      meta.action_receipt = deepToSnake(actionReceipt);
+                    }
+                    return out;
+                  }, 2);
+                }
+                it.each(["online", "busy"])(
+                  "rejects direct %s status when receipt is on meta without platformCode",
+                  (status) => {
+                    expectRejected(
+                      metaReceiptWrite(status, false),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      metaReceiptWrite(status, true),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  },
+                );
+                it("keeps offline status with meta receipt and outer confirmed wrapper", () => {
+                  expectAllowed(metaReceiptWrite("offline", false));
+                  expectAllowed(metaReceiptWrite("offline", true));
+                });
+                it("keeps an independent query without platformCode", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, observed) =>
+                        envelope(
+                          {
+                            driverId: loginPayload.driverId,
+                            canReceiveOrders: false,
+                            status: "online",
+                          },
+                          "REQ-READ-01",
+                          observed,
+                        ),
+                      2,
+                    ),
+                  );
+                });
+                it("still rejects offline status on an auth session payload", () => {
+                  const result = runRound9Case((b) => {
+                    b.scenarios[2]!.observed_server_or_recipient =
+                      JSON.stringify(
+                        envelope(
+                          {
+                            ...loginPayload,
+                            canReceiveOrders: false,
+                            status: "offline",
+                          },
+                          "REQ-AUTH-OFF",
+                          "2026-12-13T10:11:29Z",
+                        ),
+                      );
+                  });
+                  expect(result.passed).toBe(false);
+                  expect(result.liveAcceptanceEligible).toBe(false);
+                  expect(result.errors.map((e) => e.code)).toContain(
+                    "AUTH_SESSION_NOT_ACTIVE",
+                  );
+                });
+              });
+
               describe("offline write timestamp", () => {
                 it.each(["2026-12-13T10:11:25Z", "2026-12-13T10:11:44Z", null])(
                   "rejects lastOfflineAt %s",
@@ -7300,6 +7728,60 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 it("allows an offline write between submission and audit", () => {
                   expectAllowed(
                     setOffline({ lastOfflineAt: "2026-12-13T10:11:28.5Z" }),
+                  );
+                });
+                it.each([
+                  "2026-12-13T10:11:45Z",
+                  "2026-12-13T10:11:29.000001Z",
+                  "2026-12-13T10:11:27.999999Z",
+                  null,
+                ])("rejects offline write updatedAt %s", (value) => {
+                  expectRejected(
+                    setOffline({
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      updatedAt: value,
+                    }),
+                    "INVALID_OPS_READBACK_TIMELINE",
+                  );
+                });
+                it("allows updatedAt within submission and response without requiring equality to lastOfflineAt", () => {
+                  expectAllowed(
+                    setOffline({
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      updatedAt: "2026-12-13T10:11:28.5Z",
+                    }),
+                  );
+                  expectAllowed(
+                    setOffline({
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      updatedAt: "2026-12-13T10:11:28.75Z",
+                    }),
+                  );
+                  expectAllowed(
+                    setOffline({
+                      lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                      updatedAt: "2026-12-13T10:11:29Z",
+                    }),
+                  );
+                  expectAllowed(
+                    setOffline({ lastOfflineAt: "2026-12-13T10:11:28.5Z" }),
+                  );
+                });
+                it("does not constrain updatedAt on an independent subsequent query", () => {
+                  expectAllowed(
+                    historyCase(
+                      (_, observed) =>
+                        envelope(
+                          {
+                            ...offline,
+                            lastOfflineAt: "2026-12-13T10:11:28.5Z",
+                            updatedAt: "2026-12-13T10:11:45Z",
+                          },
+                          "REQ-READ-01",
+                          observed,
+                        ),
+                      2,
+                    ),
                   );
                 });
                 it("checks aliases against audit time even when the response is later", () => {

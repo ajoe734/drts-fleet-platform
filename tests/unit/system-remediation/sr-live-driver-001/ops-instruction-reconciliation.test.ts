@@ -146,6 +146,129 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       });
     });
 
+    describe("retained ops_detail sibling group", () => {
+      const { instruction, screen } = row.ops_detail;
+      function checkGroup(
+        instFields: Record<string, unknown> = {},
+        valueFields: Record<string, unknown> = {},
+        screenFields: Record<string, unknown> = {},
+        bannerFields: Record<string, unknown> = {},
+      ) {
+        return checkOpsReadback(
+          row.ops_detail,
+          readback,
+          parseUtcTimestampUs(observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              container: "ops_detail",
+              obj: {
+                screen: {
+                  ...screen,
+                  ...screenFields,
+                  banner: { ...screen.banner, ...bannerFields },
+                },
+                instruction: {
+                  ...instruction,
+                  ...instFields,
+                  value: { ...instruction.value, ...valueFields },
+                },
+              },
+              meta: null,
+            },
+          ],
+        );
+      }
+      it("rejects mismatched provenance, time and instructionId in the same ops_detail", () => {
+        expect(checkGroup({ device_alias: "driver-ios-01" })).toBe(
+          "OPS_CAPTURE_MISMATCH",
+        );
+        expect(checkGroup({ platform: "IOS" })).toBe("OPS_CAPTURE_MISMATCH");
+        expect(checkGroup({ observedAt: screen.displayedAt })).toBe(
+          "INVALID_OPS_TIMELINE",
+        );
+        expect(checkGroup({}, { effectiveAt: screen.displayedAt })).toBe(
+          "INVALID_OPS_TIMELINE",
+        );
+        expect(
+          checkGroup({}, { instructionId: "inst:task:OTHER:proof_required" }),
+        ).toBe("OPS_RESOURCE_MISMATCH");
+      });
+      it("keeps matching group and unrelated actions", () => {
+        expect(checkGroup()).toBeNull();
+        expect(
+          checkGroup(
+            { device_alias: "driver-ios-01" },
+            { instructionId: "inst:task:OTHER:proof_required" },
+            { requestId: "REQ-OTHER" },
+            { actionId: "REQ-OTHER", auditId: "AUD-OTHER", status: "failed" },
+          ),
+        ).toBeNull();
+      });
+    });
+
+    describe("owned task instruction version", () => {
+      const { value, observedAt: shownAt } = row.ops_detail.instruction;
+      const meta = { requestId: "REQ-READ", timestamp: shownAt };
+      const owned = {
+        taskId: value.taskId,
+        orderId: value.orderId,
+        driverId: value.driverId,
+        sourcePlatform: null,
+        status: "proof_pending",
+        opsInstructions: [value],
+      };
+      it("follows startedAt then explicit-null acceptedAt priority", () => {
+        expect(
+          check(
+            {
+              ...owned,
+              startedAt: "2026-12-13T10:13:00Z",
+              acceptedAt: "2026-12-13T10:12:00Z",
+            },
+            meta,
+          ),
+        ).toBe("INVALID_OPS_TIMELINE");
+        expect(
+          check(
+            {
+              ...owned,
+              startedAt: null,
+              acceptedAt: "2026-12-13T10:12:00Z",
+            },
+            meta,
+          ),
+        ).toBe("INVALID_OPS_TIMELINE");
+        expect(
+          check(
+            {
+              ...owned,
+              startedAt: "2026-12-13T10:13:00Z",
+              acceptedAt: value.effectiveAt,
+            },
+            meta,
+          ),
+        ).toBe("INVALID_OPS_TIMELINE");
+        expect(
+          check(
+            {
+              ...owned,
+              startedAt: value.effectiveAt,
+              acceptedAt: "2026-12-13T10:12:00Z",
+            },
+            meta,
+          ),
+        ).toBeNull();
+        expect(
+          check(
+            { ...owned, startedAt: null, acceptedAt: value.effectiveAt },
+            meta,
+          ),
+        ).toBeNull();
+        expect(check({ ...owned, acceptedAt: "2026-12-13T10:12:00Z" }, meta)).toBeNull();
+      });
+    });
+
     describe("retained audit identity", () => {
       const full = { ...actionReceipt, actorType: "ops_user", tenantId: null };
       it.each([{ actor_type: "system" }, { tenant_id: "TEN-02" }])(
@@ -200,6 +323,104 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       expect(check({}, { ...meta, requestId: "OTHER-01" })).toBe(
         "OPS_RECEIPT_MISMATCH",
       );
+    });
+
+    it("checks offline direct resource status with meta receipt and updatedAt bounds", () => {
+      const { ops_detail: offlineDetail } = {
+        ops_detail: {
+          ...row.ops_detail,
+          instruction: {
+            ...row.ops_detail.instruction,
+            observedAt: "2026-12-13T10:11:27Z",
+            value: {
+              ...row.ops_detail.instruction.value,
+              instructionId: "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required",
+              kind: "go_offline_required" as const,
+              platformCode: "forwarder_sandbox" as const,
+              taskId: null,
+              orderId: null,
+              effectiveAt: "2026-12-13T10:11:01Z",
+              expiresAt: undefined,
+              availableActions: [
+                { action: "go_offline" as const, enabled: true, riskLevel: "medium" as const },
+              ],
+            },
+          },
+          screen: {
+            ...row.ops_detail.screen,
+            instructionId: "inst:platform:DRIVER-01:forwarder_sandbox:go_offline_required",
+            surface: "platform-presence" as const,
+            action: "go_offline" as const,
+            resourceType: "platform_presence",
+            resourceId: "DRIVER-01:forwarder_sandbox",
+            submittedAt: "2026-12-13T10:11:28Z",
+            displayedAt: "2026-12-13T10:11:30Z",
+          },
+        },
+      };
+      const offlineReadback = {
+        ...readback,
+        state: "offline" as const,
+        actionReceipt: {
+          ...actionReceipt,
+          resourceType: "platform_presence",
+          resourceId: "DRIVER-01:forwarder_sandbox",
+          actionName: "set_platform_offline",
+          createdAt: "2026-12-13T10:11:29Z",
+        },
+      };
+      const offObservedAt = parseUtcTimestampUs("2026-12-13T10:11:45Z");
+      const meta = {
+        requestId: offlineReadback.actionReceipt.requestId,
+        timestamp: "2026-12-13T10:11:29Z",
+        actionReceipt: offlineReadback.actionReceipt,
+      };
+      const checkOffline = (data: Record<string, unknown>) =>
+        checkOpsReadback(
+          offlineDetail,
+          offlineReadback,
+          offObservedAt,
+          parseUtcTimestampUs,
+          [
+            {
+              obj: { ...data, meta },
+              meta,
+              container: "other",
+            },
+          ],
+        );
+      expect(
+        checkOffline({
+          driverId: "DRIVER-01",
+          canReceiveOrders: false,
+          status: "online",
+        }),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        checkOffline({
+          driverId: "DRIVER-01",
+          canReceiveOrders: false,
+          status: "busy",
+        }),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        checkOffline({
+          driverId: "DRIVER-01",
+          canReceiveOrders: false,
+          status: "offline",
+          lastOfflineAt: "2026-12-13T10:11:28.5Z",
+          updatedAt: "2026-12-13T10:11:45Z",
+        }),
+      ).toBe("INVALID_OPS_READBACK_TIMELINE");
+      expect(
+        checkOffline({
+          driverId: "DRIVER-01",
+          canReceiveOrders: false,
+          status: "offline",
+          lastOfflineAt: "2026-12-13T10:11:28.5Z",
+          updatedAt: "2026-12-13T10:11:28.75Z",
+        }),
+      ).toBeNull();
     });
 
     it("requires the mutation timestamp between creation and display, inclusive", () => {
