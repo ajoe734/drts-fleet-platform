@@ -549,12 +549,12 @@ function ownerAdjudicatesOutcome(
   spec: (typeof catalog.cases)[number],
   entry: string,
 ) {
+  if (spec.full_acceptance_owner !== TELEPHONY_OWNER_TASK_ID) return false;
+  if (/^real_media_activation_ack=\s*false\s*$/.test(entry))
+    return spec.critical_evidence_keys.includes("missing_activation_ack_log");
   const key = /^(\w+)=\s*(?:failed|blocked)\s*$/.exec(entry)?.[1];
   return (
-    !!key &&
-    spec.full_acceptance_owner === TELEPHONY_OWNER_TASK_ID &&
-    callOutcomes.has(key) &&
-    spec.critical_evidence_keys.includes(key)
+    !!key && callOutcomes.has(key) && spec.critical_evidence_keys.includes(key)
   );
 }
 
