@@ -5551,7 +5551,7 @@ export class ForwarderService implements OnModuleInit {
 
     this.commitOrder(draft);
 
-    const auditLog = this.recordAudit(
+    this.recordAudit(
       {
         actorId: acceptedDriverId ?? null,
         actorType: acceptedDriverId ? "ops_user" : "system",
@@ -5575,20 +5575,10 @@ export class ForwarderService implements OnModuleInit {
         : requestId,
     );
     if (acceptedDriverId && offerEpoch !== undefined && auditId) {
-      this.recordDriverActionAudit(
-        draft.mirrorOrderId,
-        offerEpoch,
-        acceptedDriverId,
-        "accept",
-        auditLog ?? {
-          auditId,
-          requestId: effectiveAuditRequestId,
-          actionName: "mark_forwarder_sync_failed",
-          actorType: "ops_user",
-          tenantId: null,
-          createdAt: failedAt,
-        },
-      );
+      // The failure event has its own audit ID. A failed pending write may
+      // already have bound this round to relay_driver_accept. Use the same
+      // binding as a cold read of the fallback row for the driver's receipt.
+      this.hydrateOrderAuditState(draft);
     }
 
     return { order: draft, persisted };
