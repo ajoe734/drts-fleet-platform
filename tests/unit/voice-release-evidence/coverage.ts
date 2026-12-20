@@ -486,11 +486,21 @@ const workflowLink = /^(?:https?:\/\/|\/)?(?:[\w.-]+\/)*actions\/runs\/\S+$/i;
 const reference =
   /^(?:[a-z][\w+.-]*:\/\/\S*|urn:\S+|\d+\/\d+|[a-f\d]{40}|[a-f\d]{64})$/i;
 
+// Only unwrap a whole link or inline literal, never a URL embedded in
+// an observation (for example a query parameter of a tool invocation).
+function standaloneReference(value: string) {
+  const link = /^!?\[[^\]]*\]\((\S+?)(?:\s+"[^"]*")?\)$/.exec(value);
+  const target = link?.[1] ?? value;
+  const literal = /^(?:<([^<>]+)>|`([^`]+)`)$/.exec(target);
+  const ref = literal?.[1] ?? literal?.[2] ?? target;
+  return reference.test(ref) || workflowLink.test(ref);
+}
+
 function sourceOnly(entry: string, field = claim(entry)) {
   if (
-    reference.test(entry) ||
-    workflowVerdict.test(entry) ||
-    workflowLink.test(field?.value ?? entry)
+    standaloneReference(entry) ||
+    (field && standaloneReference(field.value)) ||
+    workflowVerdict.test(entry)
   )
     return true;
   if (!field) return sourceField(entry.toLowerCase());
@@ -857,7 +867,13 @@ function effectGaps(
     (provider &&
       (keys.includes("barge_in_and_playback_timeline") ||
         keys.includes("connection_generation_transition")));
-  if (needsMedia && !observedEffect(effects?.media_and_handoff_verified))
+  const media = effects?.media_and_handoff_verified;
+  // In the telephony schema this is the withdrawn handoff state. The
+  // owner still vetoes incompatible bridge, takeover or callback evidence.
+  const withdrawn =
+    spec.full_acceptance_owner === TELEPHONY_OWNER_TASK_ID &&
+    media === "status=cancelled";
+  if (needsMedia && !withdrawn && !observedEffect(media))
     gaps.push("observed_effects.media_and_handoff_verified");
   return gaps;
 }
