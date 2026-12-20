@@ -391,6 +391,47 @@ interface ResponseContext {
   queried: bigint | null | undefined;
 }
 
+// deriveDriverOpsInstructions accepts either a degraded binding or a
+// degraded/down adapter. Both projections must be present to rule out both
+// causes. Never borrow health from a different summary at the same time.
+function checkOfflineInstructionHealth(
+  summary: Json,
+  bindings: unknown[],
+  instruction: Instruction,
+  parseUtc: ParseUtc,
+): string | null {
+  for (const statuses of aliases(summary, "adapterStatuses")) {
+    if (!Array.isArray(statuses)) continue;
+    for (const entry of statuses as unknown[]) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const adapter = entry as Json;
+      if (
+        !aliases(adapter, "platformCode").includes(instruction.platformCode)
+      ) {
+        continue;
+      }
+      if (
+        "status" in adapter &&
+        adapter.status !== "degraded" &&
+        adapter.status !== "down" &&
+        bindings.some((state) => state !== "degraded")
+      ) {
+        return "OPS_RESOURCE_MISMATCH";
+      }
+      // A non-null lastSyncAt takes precedence over the presence timestamp.
+      if (
+        aliases(adapter, "lastSyncAt").some(
+          (at) =>
+            at != null && parseUtc(at) !== parseUtc(instruction.effectiveAt),
+        )
+      ) {
+        return "INVALID_OPS_TIMELINE";
+      }
+    }
+  }
+  return null;
+}
+
 function checkPresenceResponse(
   { obj, container, presenceSummary }: OpsResponseLayer,
   instruction: Instruction,
@@ -430,6 +471,11 @@ function checkPresenceResponse(
     return "OPS_RESOURCE_MISMATCH";
   }
   const bindings = aliases(obj, "bindingState");
+  // Neither an unhealthy presence prompting go_offline_required nor the
+  // resulting offline record can receive orders.
+  if (aliases(obj, "canReceiveOrders").some((flag) => flag !== false)) {
+    return "OPS_RESOURCE_MISMATCH";
+  }
   // Both the enabled action and setOffline require a bound account with
   // self-service enabled. A subsequent query may already reflect an unbind.
   if (atDisplay || relatedWrite) {
@@ -447,10 +493,16 @@ function checkPresenceResponse(
     if (contradictsAction(obj, "go_offline")) {
       return "OPS_ACTION_NOT_ENABLED";
     }
-  } else if (
-    bindings.some((state) => !offlineBindingStates.has(state)) ||
-    aliases(obj, "canReceiveOrders").some((flag) => flag !== false)
-  ) {
+    return presenceSummary
+      ? checkOfflineInstructionHealth(
+          presenceSummary,
+          bindings,
+          instruction,
+          parseUtc,
+        )
+      : null;
+  }
+  if (bindings.some((state) => !offlineBindingStates.has(state))) {
     return "OPS_RESOURCE_MISMATCH";
   }
 

@@ -5223,8 +5223,11 @@ function collectOpsLayers(
           value: child,
           parent: key === "server_readback" ? null : meta,
           isResource: key === "data" || key === "task" || key === "order",
-          // The summary identifies its presence rows, never adapter health.
-          ...(key === "presences" && { presenceSummary: obj }),
+          // The driver app merges both sets of presence records. Adapter
+          // health belongs to the summary, never to an independent query.
+          ...((key === "presences" ||
+            key === "bindablePlatforms" ||
+            key === "bindable_platforms") && { presenceSummary: obj }),
           enclosingCaptureConflict,
           observedAtUs,
         });
