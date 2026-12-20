@@ -24,6 +24,10 @@
 
 同一前綴須保留 [C07](../../../../tools/voice-d2-live-provider/prepared-case-caller.mjs) 的 `provider_schema_rejected` 事件與 `toolCallIdHash`。同一 session 被拒的 ID 不可重用，新 ID 可獨立通過。相同 call 的矛盾 API 觀測、另一次派送或舊代輸出不得靠過濾或只取第一筆隱藏。每個目標事件附上同一工具的完整紀錄，額外的派送或結果以獨立事件保留，不可把原紀錄再複製一遍。計畫缺證會拋 `invalid_fault_plan`，事件缺證或衝突無法觸發工具故障。
 
+呼叫 `scheduleFaults(plan, events, nowMs)` 時須傳入完整觀測序列，保留其他代次與同時刻的事件。`toolHistory` 檢查所有 `atMs <= nowMs` 的紀錄。同一通話、同一 session 中，完整事件只要 `operationRef` 或 `toolCallIdHash` 任一相同，就須逐列符合計畫且整條 `toolEvents` 一致。只有外層代次不同、內嵌紀錄完全相同的重播不會增加派送，也不能自行觸發。兩個識別都不同的操作獨立排程。
+
+若內嵌紀錄有舊代派送或輸出，或同一工具 ID 另見獨立的 `tool_dispatched`、`tool_execution`、`api_response_received`、`tool_result_sent`，`toolHistory` 就回傳 `null`。受理與提交的四種故障一併維持 `waiting`，到期轉為 `timeout`。`executeFault` 回傳 `ineligible`，不登記也不呼叫邊界。媒體故障仍依各自的觀測排程。
+
 [公開 provider 證據](../provider/native-tool-events.md) 已省略 turn，且現有私人投影未輸出 item 摘要。Gemini 的陣列也無法證實 delta 或 wire turn。這些來源單獨使用均不足。母卡須在授權 hosted 連線取得可信的原始關聯，區分 Gemini 加入代次前後的 call ID，無法觀測的義務保留 `not_run`／`unsupported`，不得合成紀錄補足。離線測試的 turn 等識別均為合成向量。
 
 ## 從事件決定觸發位置
@@ -754,4 +758,32 @@ Node.js v22.23.2，日誌位於主工作區 `.local/voice-e2e-fault-001-dev-7/`�
 timeout -k 5s 90s node --test --test-reporter=spec tests/e2e/voice-audio/faults/fault-handoff-boundary.test.mjs
 timeout -k 5s 240s node --test --test-reporter=spec tests/e2e/voice-audio/faults/*.test.mjs
 timeout -k 5s 90s node --test --test-reporter=spec tests/e2e/voice-audio/evidence/evidence.test.mjs
+```
+
+### VOICE-E2E-FAULT-001-DEV-8 跨代工具紀錄
+
+起步時 `git fetch origin` 後的 `origin/dev` 與工作樹同為 `80f3b0794c3f794e2dee5c0f1650676cb9d50629`，已用 `git merge-base --is-ancestor` 確認包含 `8151f1458bcdc807bb4962a07c4446d71f14bfea`。合併後由原卡 `VOICE-E2E-FAULT-001` 在 `VOICE-E2E-COMPOSE-001` 的 `scheduleFaults → executeFault → assessExecutedRecovery` 接回。原卡保留 hosted 故障注入、實際通話和持久收據驗收。
+
+[跨代測例](./fault-authority-generation.test.mjs) 沿用 [observed](./fault-authority.test.mjs) 的合成來源，固定 20 ms、第 3 代受理與第 2 代提交。兩者通話、session、操作與工具 ID 相同，提交的每筆內嵌列也都是第 2 代。測例把排程所有列送入正式 [executeFault](./fault-execution.mjs) 並等待結算，以離線儲存、固定時鐘及計數函式代替外部邊界。
+
+| 驗收項         | 正式路徑與前後結果                                                                                                                                                                                                          | 證據及限制                                                                            |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| 同時刻兩種順序 | 基準版 [toolHistory](./fault-authority.mjs) 先略過第 2 代，兩個順序都誤觸發並派送 `hangup` 和 `worker_restart`。修後 `authorizedToolTrace` 逐列核對，兩種順序、受理與提交代次對調、舊收據尚待回覆均零觸發、零登記、零派送。 | `baseline-probe.log`、`probe-after.log`、`baseline.log`、`scoped.log`。只計離線邊界。 |
+| 獨立與內嵌紀錄 | [scheduleFaults](./fault-policy.mjs) 先查完整前綴再選觸發。中途版 `93f966f55` 已阻擋混合紀錄，但單筆舊收據回傳 `[]`。修後與獨立舊輸出同為 `null`，帳本均拒絕。                                                              | `history-red.log` 14 過、1 敗，退出 1。`history-after.log`、`scoped.log` 修後退出 0。 |
+| 前綴與隔離     | 21 ms 的矛盾在 20 ms 不影響受理，21 ms 重算時阻擋，30 ms 到期。其他通話、session、無關操作與工具不影響原結果。同代受理和提交各觸發兩種，合併觸發四種。混合排程只保留獨立的 `rtp_loss`。                                     | `scoped.log`。每個前綴使用獨立帳本，不回溯撤銷先前派送。                              |
+| 離線回歸       | 同一組 15 項在基準版 5 過、10 敗，退出 1。修後 15 過，包含於故障全套 308 過。另跑 RTP 排程與證據 126 過。修後各套均 0 敗、0 取消、0 略過、0 todo，退出 0。                                                                  | `faults.log`、`related.log`。Gemini 同 SHA 獨審、完整 CI 與 dev 合併由候選流程記錄。  |
+
+實作與測試版本 `be510efae91107aa1af87327dfb4d07a4810302c`，最終候選 SHA 見交接紀錄。Node.js v22.23.2、ESLint 9.39.4、Prettier 3.8.2。語法、lint、格式及 `git diff --check` 均退出 0。主工作區 `.local/voice-e2e-fault-001-dev-8/` 留存日誌與 `load-base.mjs`。基準比較以 `git show` 載入 `80f3b0794` 的 `fault-authority.mjs` 和 `fault-policy.mjs`，保留新版測例與相同帳本。
+
+從工作樹根目錄執行。首個測試命令使用主工作區的載入鉤子重現缺陷，預期退出 1。其餘命令驗證修正版。
+
+```sh
+faults=tests/e2e/voice-audio/faults
+evidence=/home/lupin/workspace/drts-fleet-platform/.local/voice-e2e-fault-001-dev-8
+VERSION=80f3b0794c3f794e2dee5c0f1650676cb9d50629 timeout -k 5s 60s node --import "$evidence/load-base.mjs" --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
+timeout -k 5s 240s node --test --test-reporter=spec "$faults"/*.test.mjs
+timeout -k 5s 90s node --test --test-reporter=spec tests/e2e/voice-audio/{rtp/scheduled-impairments,evidence/evidence}.test.mjs
+timeout -k 5s 60s pnpm exec eslint --max-warnings=0 "$faults"/fault-{authority,policy,authority-generation.test}.mjs
+timeout -k 5s 60s pnpm exec prettier --check "$faults"/fault-{authority,policy,authority-generation.test}.mjs "$faults/README.md"
 ```
