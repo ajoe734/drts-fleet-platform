@@ -29,6 +29,8 @@ const result = await executeCase({
 5. `send(command)` 是同步接收端，負責接收一次 `play`，失敗時拋錯。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
 6. `AbortSignal`、同通話掛斷、撤回、來源 `end()` 或 `error()` 都會停止後續指令。停止後的舊回呼無效。執行器只撤銷自己的等待和訂閱。COMPOSE 處理整體資源清理，FAULT 負責故障執行。
 
+`send` 內同步呼叫 `playback()` 時，執行器仍立即讀取當下快照，沿用同通話、時間、播放識別及世代檢查。有效的 `cancelled` 使該識別永久失效，較新世代會阻擋其他識別的舊世代快照。這些通知不會改寫已結束的 `mediaWait`、重入發送或排入下一輪。`send` 返回且執行器仍在運作時才推進步驟。下一輪須在等待開始後再收到可用的播放通知，仍受原提案期限限制。
+
 | 案例步驟               | 必要觀測與停止條件                                                                                                                                                                                                                    |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 完整回讀、更正、追問   | `proposal_presented` 必須有世代。直接回覆的快照要符合 `proposalIdHash`、`proposalVersion`、`playbackIdHash` 和世代。追問後的新播音仍受原提案、世代與期限約束。已決定或被取代的提案不可繼續。一般澄清用快照的 `eventRef` 對齊問題。    |
@@ -37,6 +39,38 @@ const result = await executeCase({
 | 未有正式觀測對應的步驟 | `unsupported_event_ref` 列出步號與參照，例如 H08 的 `evt_h08_two_way`。不推測探測、故障、人工或稽核結果。                                                                                                                             |
 
 回傳的 `reason` 說明停止位置。`steps_complete` 只表示步驟走完。`commands` 是發出的指令，`state.waits` 與 `mediaWaits` 保留起迄、到期與最後觀測。來源先結束時，尚未完成的正式等待維持 reducer 原值，`runTimeline([], state).gaps` 列出缺事件。`rejections` 保留同通話被拒的觀測。資料僅供行程內診斷，勿將原始觀測公開。介面違約或接收端例外會使 Promise 拒絕，呼叫端應保留失敗。
+
+## VA-C10 同步取消與世代回歸
+
+`VOICE-E2E-SCENARIO-001-DEV-4` 以 `origin/dev` 的 `44b8658d0e20488ae534fe1949aab732c11dd68a` 為基準，包含 [#4030](https://github.com/ajoe734/drts-fleet-platform/pull/4030) 的執行器及 [#4124](https://github.com/ajoe734/drts-fleet-platform/pull/4124) 的事後檢核。[新測試](./execution-reentrant-cancellation.test.mjs) 呼叫正式 `executeCase`、編譯器和 reducer，僅用可推進的時鐘、觀測來源、指令接收端和測試素材識別替代外部設備與缺件。原卡 `VOICE-E2E-SCENARIO-001` 從上方 `executeCase` 介面接回，[事後檢核](./verification.mjs) 的 `executeAndVerifyCase` 沿用此入口。COMPOSE 接線與原卡交付不變。
+
+6 ms 呈現提案，7 ms 送出 `utt_c10_01`。兩組取消都在 8 ms 通知 `clarification` 已取消，三組都於 9 ms 通知同識別 `completed` 並結束來源。基準的 `playback()` 一見 `sending` 就返回，漏讀同步通知。修正後先更新 `latestGeneration` 和 `retired`，再擋下重入。三組皆為 `missing_event`、零筆 reducer 拒絕，須看命令和停在哪一輪才能區分結果。
+
+| 通知時機               | 舊版 → 修正版命令數 | 修正版第二輪等待（開始、結束、最後觀測，ms） | 來源結束時尚缺 |
+| ---------------------- | ------------------- | -------------------------------------------- | -------------- |
+| 無取消                 | 2 → 2               | 7、9、9，同識別完成並送出第二段              | `utt_c10_03`   |
+| 在 `send` 返回後取消   | 1 → 1               | 7、9、8，最後觀測為取消                      | `utt_c10_02`   |
+| 在第一段 `send` 內取消 | 2 → 1               | 8、9、無，取消發生於下一輪等待前             | `utt_c10_02`   |
+
+最小重現錨點 `90861ec98638c245b88fa601a18acd18a3ed6e41` 在舊版通過 2/4，退出 1。程式與完整測試錨點為 `4ef648b690ca64dd3652037ef79dfe07e653ccb3`。以下使用 Node.js 22.23.2，從儲存庫根目錄執行。第一項僅在測試行程以 `git show` 載入基準執行器。新舊測試皆無取消、略過或待辦。
+
+| 驗收與依據                            | 結果與限制                                                                                                                                                                                           |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `playback` 的同步取消、世代和重複通知 | 同一組 10 項在基準通過 7 項，失敗 3 項，退出 1。除表中誤播，舊版收到第 2 代仍送第 1 代，重複取消後還選到舊識別。修正版 10/10，收到第 2 代後第 1 代無法再觸發播放。重複取消的案例只接受有效的新識別。 |
+| 已送出的命令與等待、`guard` 和清理    | 同步完成不能重送或預送。跨通話、過舊與未來快照不影響有效播放。到期、abort、來源錯誤各只留 7 ms 首段，解除訂閱一次，移除鬧鐘及 abort 監聽。                                                           |
+| 既有取消、逾時、C04 插話及事後檢核    | scenario 含新增測試 196/196，退出 0。另以 [既有 driver](./execution.test.mjs) 核對 C04 等待 5–1160 ms，在 1150 ms 偏移送一次，若先取消則零次。C03 自 6 ms 等待，16 ms 到期或 12 ms 中止均零次。      |
+| 交接與範圍                            | 下列修正版測試與靜態檢查均退出 0。最終候選 SHA、Codex 獨審、同 SHA CI 及合併由本卡交接流程記錄。僅驗 D1，未啟動產品、UA、PBX、容器或 hosted 通話，外部驗收留給原卡。                                 |
+
+```sh
+S=tests/e2e/voice-audio/scenario
+VERSION=44b8658d0e20488ae534fe1949aab732c11dd68a timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$S/execution-reentrant-cancellation.test.mjs"
+timeout 30s node --test --test-reporter=spec "$S/execution-reentrant-cancellation.test.mjs"
+timeout 105s node --test --test-reporter=spec "$S"/*.test.mjs
+timeout 15s node --check "$S/execution.mjs"
+timeout 15s node --check "$S/execution-reentrant-cancellation.test.mjs"
+timeout 60s node_modules/.bin/eslint "$S" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$S"
+```
 
 ## 接線前的三個反例
 
