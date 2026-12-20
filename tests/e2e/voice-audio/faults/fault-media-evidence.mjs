@@ -564,6 +564,20 @@ export function assessRtpFaultMedia({
     minSeq,
     maxSeq,
   );
+  // An independently received frame at the event instant fixes its RTP
+  // sequence even when the scheduling event omitted sequenceNumber. A single
+  // pre-dispatch frame must not be recycled as both baseline and trigger.
+  const eventEntries = entriesBySeq.filter(
+    (entry) => entry.arrivalMs === trigger.triggeredAtMs,
+  );
+  if (
+    eventEntries.length > 1 ||
+    (eventEntries.length === 1 &&
+      triggerSeq !== null &&
+      eventEntries[0].seq !== triggerSeq)
+  )
+    return fail("fault", "unverified_rtp_fault");
+  const eventSeq = eventEntries[0]?.seq ?? triggerSeq;
   if (trigger.sequenceNumber !== undefined) {
     if (triggerSeq === null || triggerSeq < minSeq || triggerSeq > maxSeq)
       return fail("fault", "unverified_rtp_fault");
@@ -651,7 +665,7 @@ export function assessRtpFaultMedia({
   // or unsupported clocks cannot establish a measured fault.
   const clockGroups = [];
   for (const entry of entriesThroughFaultWindow) {
-    if (entry.seq === triggerSeq) continue;
+    if (entry.seq === eventSeq) continue;
     const origin = offsetOf(entry);
     let group = clockGroups.find(
       (candidate) =>
@@ -681,19 +695,54 @@ export function assessRtpFaultMedia({
       };
     })
     .filter(
-      ({ eventSeq, earliest, entries, origin }) =>
-        eventSeq >= minSeq &&
-        eventSeq <= maxSeq &&
+      ({ eventSeq: candidateSeq, earliest, entries, origin }) =>
+        candidateSeq >= minSeq &&
+        candidateSeq <= maxSeq &&
         earliest <= fault.atMs &&
+        (eventSeq === null || candidateSeq === eventSeq) &&
         (triggerSeq !== null ||
           entries.some(
             (entry) =>
               entry.arrivalMs < activeWindowStartMs &&
               Math.abs(offsetOf(entry) - origin) <= MIN_EFFECTIVE_JITTER_MS,
-          )),
+          ) ||
+          (eventEntries.length === 1 &&
+            preEntries.some(
+              (entry) =>
+                entry.seq < eventSeq &&
+                Math.abs(
+                  offsetOf(entry) -
+                    (trigger.triggeredAtMs -
+                      eventSeq * profile.packetizationMs),
+                ) <
+                  profile.packetizationMs / 2,
+            ))),
     )
     .sort((a, b) => a.residual - b.residual || a.earliest - b.earliest);
-  const clock = clockCandidates[0];
+  const anchoredOrigin =
+    eventSeq === null
+      ? null
+      : trigger.triggeredAtMs - eventSeq * profile.packetizationMs;
+  const independentPreAnchor =
+    eventEntries.length === 1 &&
+    preEntries.some(
+      (entry) =>
+        entry.seq < eventSeq &&
+        Math.abs(offsetOf(entry) - anchoredOrigin) <
+          profile.packetizationMs / 2,
+    );
+  // A verified event frame plus a distinct earlier frame already establish
+  // the epoch. A legitimate reordered active run may have no two later
+  // packets sharing that epoch (e.g. 1003@40, 1002@50, 1004@60).
+  const clock =
+    clockCandidates[0] ??
+    (independentPreAnchor
+      ? {
+          eventSeq,
+          residual: 0,
+          origin: anchoredOrigin,
+        }
+      : null);
   if (!clock || clock.residual >= profile.packetizationMs / 2)
     return fail("fault", "unverified_rtp_fault");
   if (
@@ -707,10 +756,9 @@ export function assessRtpFaultMedia({
         profile.packetizationMs / 2)
   )
     return fail("fault", "unverified_rtp_fault");
+  const verifiedEventSeq = eventSeq ?? clock.eventSeq;
   const nominalOrigin =
-    triggerSeq === null
-      ? clock.origin
-      : trigger.triggeredAtMs - triggerSeq * profile.packetizationMs;
+    trigger.triggeredAtMs - verifiedEventSeq * profile.packetizationMs;
   const nominalMs = (seq) => nominalOrigin + seq * profile.packetizationMs;
   const verifiedPreBaseline = findMajorityOffset(preActiveEntries);
 
@@ -721,7 +769,7 @@ export function assessRtpFaultMedia({
       entry.arrivalMs > faultWindowEndMs
     )
       continue;
-    if (triggerSeq !== null && entry.seq < triggerSeq) continue;
+    if (entry.seq < verifiedEventSeq) continue;
     if (entry.seq <= maxPreActiveSeq) continue;
     const mediaTime = nominalMs(entry.seq);
     if (
@@ -783,7 +831,7 @@ export function assessRtpFaultMedia({
     if (succ.seq - pred.seq <= 1) continue;
     if (succ.arrivalMs > faultWindowEndMs) continue;
     for (let s = pred.seq + 1; s < succ.seq; s += 1) {
-      if (triggerSeq !== null && s < triggerSeq) continue;
+      if (s < verifiedEventSeq) continue;
       if (s <= maxPreActiveSeq) continue;
       const lossTime = nominalMs(s);
       if (

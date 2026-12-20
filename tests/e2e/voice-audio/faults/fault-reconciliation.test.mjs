@@ -9,6 +9,7 @@ import {
   FaultExecutionUnknown,
   sweepFaultLedger,
 } from "./fault-execution.mjs";
+import { assessRtpFaultMedia } from "./fault-media-evidence.mjs";
 import { scheduleFaults } from "./fault-policy.mjs";
 import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 
@@ -1755,8 +1756,38 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       expectedOk,
       expectedStage,
       expectedReason,
+      verifyMedia = false,
     },
   ) {
+    if (verifyMedia) {
+      const { trigger, wrapCapture, makeObserved } = buildRestartRtpHarness(
+        kind,
+        sent,
+        seq,
+      );
+      const observed = makeObserved(wrapCapture(callerPkts, calleePkts), {
+        faultAtMs,
+      });
+      const media = assessRtpFaultMedia({
+        trigger,
+        fault: observed.fault,
+        recovery: observed.recovery,
+        capture: observed.mediaCapture,
+        dispatchedAtMs: sent,
+        nowMs: now,
+      });
+      assert.equal(media.ok, expectedOk, `media:${label}`);
+      if (!expectedOk) {
+        assert.equal(media.stage, expectedStage, `media:${label}`);
+        assert.equal(
+          media.reason,
+          expectedStage === "recovery"
+            ? "silent_recovery_audio"
+            : "unverified_rtp_fault",
+          `media:${label}`,
+        );
+      }
+    }
     // Normal ack path
     {
       const { trigger, h, wrapCapture, makeObserved } = buildRestartRtpHarness(
@@ -2057,6 +2088,122 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         calleePkts: h0.baseCallee(),
         expectedOk: true,
       });
+    }
+  }
+
+  // Codex PR #4165 0e108f48: event c[1] is 1001@20 in every case.
+  // A drifted pre-window or a late pre-dispatch group must not move c[4]
+  // into the active window or c[5] beyond the recovery floor.
+  for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
+    for (const seq of [undefined, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 81, seq);
+      for (const delta of [0, 1, 2]) {
+        for (const epsilon of [0, -1]) {
+          for (const valid of [false, true]) {
+            const callerPkts = h0
+              .baseCaller()
+              .map((p, i) => ({
+                ...p,
+                arrivalMs:
+                  valid && i === 5
+                    ? kind === "rtp_loss"
+                      ? p.arrivalMs + epsilon
+                      : kind === "rtp_jitter"
+                        ? 110
+                        : 130
+                    : !valid && i === 4 && kind !== "rtp_loss"
+                      ? kind === "rtp_jitter"
+                        ? 90
+                        : 110
+                      : p.arrivalMs +
+                        ([0, 2, 3].includes(i) ? delta : i >= 5 ? epsilon : 0),
+              }))
+              .filter(
+                (_, i) => !(kind === "rtp_loss" && i === (valid ? 5 : 4)),
+              );
+            await verifyBothPaths(
+              `round6:early:${kind}:${seq}:${delta}:${epsilon}:${valid}`,
+              {
+                kind,
+                sent: 81,
+                seq,
+                now: 150,
+                faultAtMs: 100,
+                callerPkts,
+                calleePkts: h0.baseCallee(),
+                expectedOk: valid,
+                expectedStage: "fault",
+                expectedReason: "invalid_fault",
+                verifyMedia: true,
+              },
+            );
+          }
+        }
+      }
+    }
+    for (const seq of [1000, undefined, 1001]) {
+      const h0 = buildRestartRtpHarness(kind, 85, seq);
+      for (const delta of [0, 1, 2]) {
+        const callerPkts = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs:
+              i === 0
+                ? delta
+                : [2, 3].includes(i)
+                  ? p.arrivalMs + 20
+                  : i === 4 && kind !== "rtp_loss"
+                    ? kind === "rtp_jitter"
+                      ? 90
+                      : 110
+                    : p.arrivalMs - (i >= 5 ? 1 : 0),
+          }))
+          .filter((_, i) => kind !== "rtp_loss" || i !== 4);
+        await verifyBothPaths(`round6:wrong-clock:${kind}:${seq}:${delta}`, {
+          kind,
+          sent: 85,
+          seq,
+          now: 150,
+          faultAtMs: 100,
+          callerPkts,
+          calleePkts: h0.baseCallee(),
+          expectedOk: false,
+          expectedStage: "fault",
+          expectedReason: "invalid_fault",
+          verifyMedia: true,
+        });
+      }
+    }
+  }
+  for (const seq of [undefined, 1001]) {
+    const h0 = buildRestartRtpHarness("rtp_loss", 20, seq);
+    for (const delta of [0, 1, 2]) {
+      for (const voiced of [false, true]) {
+        const callerPkts = h0
+          .baseCaller()
+          .map((p, i) => ({
+            ...p,
+            arrivalMs:
+              i === 5 ? 115 : p.arrivalMs + ([0, 2].includes(i) ? delta : 0),
+            payload:
+              !voiced && i >= 6 ? new Uint8Array(160).fill(0xff) : p.payload,
+          }))
+          .filter((_, i) => i !== 3);
+        await verifyBothPaths(`round6:recovery:${seq}:${delta}:${voiced}`, {
+          kind: "rtp_loss",
+          sent: 20,
+          seq,
+          now: 150,
+          faultAtMs: 100,
+          callerPkts,
+          calleePkts: h0.baseCallee(),
+          expectedOk: voiced,
+          expectedStage: "recovery",
+          expectedReason: "missing_recovery_proof",
+          verifyMedia: true,
+        });
+      }
     }
   }
 
