@@ -399,15 +399,12 @@ test("runAsteriskLifecycle aborts an active call via abortCall, correlates non-1
 
 // --- 3. Pre-ready cancellation via cancelRuntime -------------------------
 
-test("runAsteriskLifecycle cancels mid-start via cancelRuntime without invoking UA", async () => {
+test("runAsteriskLifecycle cancels mid-start without probePostCancel and cannot attest zero orphans", async () => {
   const ns = freshNamespace();
   const controller = new AbortController();
   const harness = createHarness(ns, {
     signal: controller.signal,
     driver: { probePreStart: () => undefined },
-    probes: {
-      probePostCancel: async () => cleanCounters(),
-    },
   });
 
   const promise = runAsteriskLifecycle(harness.request);
@@ -420,13 +417,28 @@ test("runAsteriskLifecycle cancels mid-start via cancelRuntime without invoking 
   assert.equal(result.reason, "cancelled_before_ready");
   assert.equal(result.callOutcome, "cancelled_before_call");
   assert.equal(result.uaCalled, false);
-  assert.equal(result.zeroOrphans, true);
   assert.equal(result.runtime.start.status, "cancelled");
   assert.equal(result.runtime.cancel.status, "cancelled");
   assert.equal(result.runtime.finalStatus, "cancelled");
   assert.deepEqual(harness.proc.calls, ["SIGTERM"]);
   assert.deepEqual(harness.events, []);
+  assertMissingCancelEvidence(result);
 });
+
+function assertMissingCancelEvidence(result) {
+  assert.deepEqual(
+    { zeroOrphans: result.zeroOrphans, orphanCheck: result.orphanCheck },
+    {
+      zeroOrphans: false,
+      orphanCheck: {
+        status: "missing_evidence",
+        zeroOrphans: false,
+        reasons: ["missing_post_cancel_probe"],
+        counts: null,
+      },
+    },
+  );
+}
 
 test("runAsteriskLifecycle fails when post-cancel probe reports orphan resources after pre-ready cancel", async () => {
   const ns = freshNamespace();
@@ -496,15 +508,36 @@ test("runAsteriskLifecycle exits early as cancelled when signal is already abort
   assert.equal(spawnCalls, 0);
 });
 
-test("runAsteriskLifecycle stops runtime before running probePostCancel when aborted right after ready", async () => {
-  const ns = freshNamespace();
-  const signal = {
+function abortAfterReady() {
+  return {
     aborted: false,
     addEventListener() {},
     removeEventListener() {
       this.aborted = true;
     },
   };
+}
+
+test("runAsteriskLifecycle cancels after ready without probePostCancel and cannot attest zero orphans", async () => {
+  const harness = createHarness(freshNamespace(), { signal: abortAfterReady() });
+  const result = await runAsteriskLifecycle(harness.request);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.reason, "cancelled_after_ready");
+  assert.equal(result.callOutcome, "cancelled_before_call");
+  assert.equal(result.uaCalled, false);
+  assert.equal(result.runtime.start.status, "ready");
+  assert.equal(result.runtime.cancel, null);
+  assert.equal(result.runtime.stop.status, "stopped");
+  assert.equal(result.runtime.finalStatus, "stopped");
+  assert.deepEqual(harness.proc.calls, ["SIGTERM"]);
+  assert.deepEqual(harness.events, []);
+  assertMissingCancelEvidence(result);
+});
+
+test("runAsteriskLifecycle stops runtime before running probePostCancel when aborted right after ready", async () => {
+  const ns = freshNamespace();
+  const signal = abortAfterReady();
   let observedPhase = null;
   let statusDuringProbe = null;
   let signalsDuringProbe = null;
