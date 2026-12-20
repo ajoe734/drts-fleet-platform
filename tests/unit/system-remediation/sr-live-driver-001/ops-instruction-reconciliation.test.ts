@@ -1563,4 +1563,179 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
       ).toBeNull();
     });
   });
+
+  describe("round-20 unified same-version consistency and omitted-driver display checks", () => {
+    it("rejects contradictory same-version presence data at non-shown and omitted-driverId display timestamps", () => {
+      const offline = offlineCase();
+      const offlineInst = offline.ops_detail.instruction.value;
+      const shownAt = offline.ops_detail.instruction.observedAt;
+      const midOffline = shownAt.replace("27Z", "27.5Z");
+      const basePresence = {
+        driverId: offlineInst.driverId,
+        platformCode: offlineInst.platformCode,
+        status: "online",
+        bindingState: "degraded",
+        canReceiveOrders: false,
+        availableActions: offlineInst.availableActions,
+      };
+      const baseAdapter = {
+        platformCode: offlineInst.platformCode,
+        status: "degraded",
+        lastSyncAt: offlineInst.effectiveAt,
+      };
+      const runOffline = (
+        presence: Record<string, unknown>,
+        adapter: Record<string, unknown>,
+        timestamp: string,
+        omitSummaryDriver = false,
+      ) =>
+        checkOpsReadback(
+          offline.ops_detail,
+          offline.readback,
+          parseUtcTimestampUs(offline.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj: presence,
+              meta: { requestId: "REQ-READ-01", timestamp },
+              presenceSummary: {
+                ...(omitSummaryDriver
+                  ? {}
+                  : { driverId: offlineInst.driverId }),
+                presences: [presence],
+                adapterStatuses: [adapter],
+                opsInstructions: [offlineInst],
+              },
+            },
+          ],
+        );
+
+      expect(
+        runOffline(
+          basePresence,
+          { ...baseAdapter, lastSyncAt: "2026-12-13T10:11:26Z" },
+          midOffline,
+        ),
+      ).toBe("INVALID_OPS_TIMELINE");
+      expect(
+        runOffline(
+          { ...basePresence, bindingState: "bound_online" },
+          { ...baseAdapter, status: "healthy" },
+          midOffline,
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        runOffline({ ...basePresence, canReceiveOrders: true }, baseAdapter, midOffline),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        runOffline({ ...basePresence, accountId: null }, baseAdapter, midOffline),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(runOffline(basePresence, baseAdapter, midOffline)).toBeNull();
+
+      const noDriverPresence: Record<string, unknown> = { ...basePresence };
+      delete noDriverPresence.driverId;
+      expect(
+        runOffline(
+          {
+            ...noDriverPresence,
+            availableActions: [
+              {
+                ...offlineInst.availableActions[0]!,
+                enabled: false,
+                disabledReasonCode: "DRIVER_BUSY",
+              },
+            ],
+          },
+          baseAdapter,
+          shownAt,
+          true,
+        ),
+      ).toBe("OPS_ACTION_NOT_ENABLED");
+      expect(
+        runOffline(
+          { ...noDriverPresence, status: "offline" },
+          baseAdapter,
+          shownAt,
+          true,
+        ),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        runOffline(noDriverPresence, baseAdapter, shownAt, true),
+      ).toBeNull();
+    });
+
+    it("rejects contradictory same-version proof task timestamps and sourcePlatform at non-shown timestamp", () => {
+      const proof = proofCase();
+      const proofInst = proof.row.ops_detail.instruction.value;
+      const midProof = "2026-12-13T10:13:01.5Z";
+      const runProof = (
+        obj: Record<string, unknown>,
+        taskSummary?: Record<string, unknown>,
+      ) =>
+        checkOpsReadback(
+          proof.row.ops_detail,
+          proof.readback,
+          parseUtcTimestampUs(proof.observedAt),
+          parseUtcTimestampUs,
+          [
+            {
+              obj,
+              meta: { requestId: "REQ-READ-01", timestamp: midProof },
+              ...(taskSummary ? { taskSummary } : {}),
+            },
+          ],
+        );
+
+      const owned = {
+        driverId: proofInst.driverId,
+        taskId: proofInst.taskId,
+        orderId: proofInst.orderId,
+        sourcePlatform: null,
+        status: "proof_pending",
+        startedAt: proofInst.effectiveAt,
+        availableActions: proofInst.availableActions,
+      };
+      expect(
+        runProof({
+          ...owned,
+          startedAt: "2026-12-13T10:13:26Z",
+          opsInstructions: [proofInst],
+        }),
+      ).toBe("INVALID_OPS_TIMELINE");
+      expect(
+        runProof({
+          ...owned,
+          sourcePlatform: "drts",
+          opsInstructions: [proofInst],
+        }),
+      ).toBe("OPS_RESOURCE_MISMATCH");
+      expect(
+        runProof({ ...owned, opsInstructions: [proofInst] }),
+      ).toBeNull();
+
+      const viewItem = {
+        driverId: proofInst.driverId,
+        taskId: proofInst.taskId,
+        orderId: proofInst.orderId,
+        orderDomain: "owned",
+        localStatus: "proof_pending",
+        sourcePlatform: "drts",
+        updatedAt: "2026-12-13T10:13:26Z",
+        allowedActions: ["complete"],
+        availableActions: proofInst.availableActions,
+      };
+      expect(
+        runProof(viewItem, { items: [viewItem], opsInstructions: [proofInst] }),
+      ).toBe("INVALID_OPS_TIMELINE");
+      expect(
+        runProof(
+          { ...viewItem, updatedAt: proofInst.effectiveAt },
+          {
+            items: [{ ...viewItem, updatedAt: proofInst.effectiveAt }],
+            opsInstructions: [proofInst],
+          },
+        ),
+      ).toBeNull();
+    });
+  });
 });

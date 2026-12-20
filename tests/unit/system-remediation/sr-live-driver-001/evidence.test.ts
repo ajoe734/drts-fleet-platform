@@ -9742,6 +9742,715 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   });
                 });
               });
+
+              describe("round-20 unified same-version consistency and omitted-driver display checks", () => {
+                function betweenShownAndSubmit(observedAt: string): string {
+                  return observedAt.replace("27Z", "27.5Z");
+                }
+
+                function idx2VersionCase(
+                  mutateData: (
+                    presence: Record<string, unknown>,
+                    adapter: Record<string, unknown>,
+                    data: Record<string, unknown>,
+                    inst: OpsDetail["instruction"],
+                  ) => void,
+                  options?: {
+                    listKey?: "presences" | "bindablePlatforms";
+                    timestamp?: (observedAt: string) => string;
+                    includeDriverId?: boolean;
+                    includeInstruction?: boolean;
+                    instructionOverride?: (
+                      value: OpsDetail["instruction"]["value"],
+                    ) => Record<string, unknown>[];
+                  },
+                ) {
+                  const listKey = options?.listKey ?? "presences";
+                  const includeDriverId = options?.includeDriverId ?? true;
+                  const includeInstruction =
+                    options?.includeInstruction ?? true;
+                  return runRound9Case(undefined, (idx, payload) => {
+                    if (idx !== 2) return false;
+                    const inst = (payload.ops_detail as OpsDetail).instruction;
+                    const presence: Record<string, unknown> = {
+                      ...(includeDriverId
+                        ? { driverId: loginPayload.driverId }
+                        : {}),
+                      platformCode: OFFLINE_PLATFORM,
+                      status: "online",
+                      bindingState: "degraded",
+                      canReceiveOrders: false,
+                      availableActions: inst.value.availableActions,
+                    };
+                    const adapter: Record<string, unknown> = {
+                      platformCode: OFFLINE_PLATFORM,
+                      status: "degraded",
+                      lastSyncAt: inst.value.effectiveAt,
+                    };
+                    const data: Record<string, unknown> = {
+                      ...(includeDriverId
+                        ? { driverId: loginPayload.driverId }
+                        : {}),
+                      [listKey]: [presence],
+                      adapterStatuses: [adapter],
+                    };
+                    if (includeInstruction) {
+                      data.opsInstructions = options?.instructionOverride
+                        ? options.instructionOverride(inst.value)
+                        : [inst.value];
+                    }
+                    mutateData(presence, adapter, data, inst);
+                    const at = options?.timestamp
+                      ? options.timestamp(inst.observedAt)
+                      : betweenShownAndSubmit(inst.observedAt);
+                    payload.history = [envelope(data, "REQ-READ-01", at)];
+                    return true;
+                  });
+                }
+
+                function idx6VersionCase(
+                  mutateData: (
+                    record: Record<string, unknown>,
+                    data: Record<string, unknown>,
+                    inst: OpsDetail["instruction"],
+                  ) => void,
+                  options?: {
+                    asView?: boolean;
+                    listKey?: "items" | "tasks";
+                    timestamp?: (observedAt: string) => string;
+                    includeInstruction?: boolean;
+                    instructionOverride?: (
+                      value: OpsDetail["instruction"]["value"],
+                    ) => Record<string, unknown>[];
+                  },
+                ) {
+                  const includeInstruction =
+                    options?.includeInstruction ?? true;
+                  return runRound9Case(captureProof, (idx, payload) => {
+                    if (idx !== 6) return false;
+                    const inst = (payload.ops_detail as OpsDetail).instruction;
+                    const record: Record<string, unknown> = options?.asView
+                      ? {
+                          taskId: completedTask.taskId,
+                          orderId: completedTask.orderId,
+                          driverId: loginPayload.driverId,
+                          orderDomain: "owned",
+                          localStatus: "proof_pending",
+                          sourcePlatform: "drts",
+                          updatedAt: inst.value.effectiveAt,
+                          allowedActions: ["complete"],
+                          availableActions: inst.value.availableActions,
+                        }
+                      : {
+                          taskId: completedTask.taskId,
+                          orderId: completedTask.orderId,
+                          driverId: loginPayload.driverId,
+                          sourcePlatform: null,
+                          status: "proof_pending",
+                          startedAt: inst.value.effectiveAt,
+                          availableActions: inst.value.availableActions,
+                        };
+                    const data: Record<string, unknown> = options?.listKey
+                      ? { [options.listKey]: [record] }
+                      : { ...record };
+                    if (includeInstruction) {
+                      data.opsInstructions = options?.instructionOverride
+                        ? options.instructionOverride(inst.value)
+                        : [inst.value];
+                    }
+                    mutateData(record, data, inst);
+                    const at = options?.timestamp
+                      ? options.timestamp(inst.observedAt)
+                      : betweenShownAndSubmit(inst.observedAt);
+                    payload.history = [envelope(data, "REQ-READ-01", at)];
+                    return true;
+                  });
+                }
+
+                describe("idx 2 same-response same-version derivation consistency", () => {
+                  it("rejects mismatched lastSyncAt and null-lastSyncAt updatedAt fallback at :27.5Z", () => {
+                    expectRejected(
+                      idx2VersionCase((_, adapter) => {
+                        adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx2VersionCase((presence, adapter) => {
+                        adapter.lastSyncAt = null;
+                        presence.updatedAt = "2026-12-13T10:11:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (_, adapter) => {
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        { listKey: "bindablePlatforms" },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    // Omitted presences with adapterStatuses + same-version opsInstructions
+                    expectRejected(
+                      idx2VersionCase((_, adapter, data) => {
+                        delete data.presences;
+                        adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+
+                  it.each(["healthy", "unknown"])(
+                    "rejects bound_online with adapter status %s at :27.5Z",
+                    (status) => {
+                      expectRejected(
+                        idx2VersionCase((presence, adapter) => {
+                          presence.bindingState = "bound_online";
+                          adapter.status = status;
+                        }),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                      expectRejected(
+                        idx2VersionCase(
+                          (presence, adapter) => {
+                            presence.bindingState = "bound_online";
+                            adapter.status = status;
+                          },
+                          { listKey: "bindablePlatforms" },
+                        ),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    },
+                  );
+
+                  it("rejects canReceiveOrders=true and blank/null account identifiers at :27.5Z", () => {
+                    expectRejected(
+                      idx2VersionCase((presence) => {
+                        presence.canReceiveOrders = true;
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.canReceiveOrders = true;
+                        },
+                        { listKey: "bindablePlatforms" },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    for (const fields of [
+                      { accountId: null },
+                      { accountId: "" },
+                      { accountId: "   " },
+                      { maskedAccountId: null },
+                      { maskedAccountId: "   " },
+                    ]) {
+                      expectRejected(
+                        idx2VersionCase((presence) => {
+                          Object.assign(presence, fields);
+                        }),
+                        "OPS_RESOURCE_MISMATCH",
+                      );
+                    }
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.accountId = null;
+                        },
+                        { listKey: "bindablePlatforms" },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps matching same-version responses, independent snapshots, other versions, redactions, and unrelated platforms", () => {
+                    expectAllowed(idx2VersionCase(() => {}));
+                    expectAllowed(
+                      idx2VersionCase(() => {}, {
+                        timestamp: () => "2026-12-13T10:11:26Z",
+                      }),
+                    );
+                    expectAllowed(
+                      idx2VersionCase(
+                        (presence, adapter) => {
+                          presence.bindingState = "bound_online";
+                          adapter.status = "healthy";
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        { includeInstruction: false },
+                      ),
+                    );
+                    expectAllowed(
+                      idx2VersionCase(
+                        (_, adapter) => {
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        { instructionOverride: () => [] },
+                      ),
+                    );
+                    expectAllowed(
+                      idx2VersionCase(
+                        (_, adapter) => {
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        {
+                          instructionOverride: (value) => [
+                            { ...value, effectiveAt: "2026-12-13T10:11:26Z" },
+                          ],
+                        },
+                      ),
+                    );
+                    // Separate envelopes at :27.5Z
+                    expectAllowed(
+                      runRound9Case(undefined, (idx, payload) => {
+                        if (idx !== 2) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        const at = betweenShownAndSubmit(inst.observedAt);
+                        payload.history = [
+                          envelope(
+                            {
+                              driverId: loginPayload.driverId,
+                              presences: [
+                                {
+                                  driverId: loginPayload.driverId,
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "online",
+                                  bindingState: "bound_online",
+                                  canReceiveOrders: true,
+                                  availableActions: inst.value.availableActions,
+                                },
+                              ],
+                              adapterStatuses: [
+                                {
+                                  platformCode: OFFLINE_PLATFORM,
+                                  status: "healthy",
+                                  lastSyncAt: "2026-12-13T10:11:26Z",
+                                },
+                              ],
+                            },
+                            "REQ-READ-01",
+                            at,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            at,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Redacted adapterStatuses / lastSyncAt / accountId / canReceiveOrders
+                    expectAllowed(
+                      idx2VersionCase((presence, _, data) => {
+                        delete data.adapterStatuses;
+                        delete presence.canReceiveOrders;
+                      }),
+                    );
+                    expectAllowed(
+                      idx2VersionCase((_, adapter) => {
+                        delete adapter.lastSyncAt;
+                      }),
+                    );
+                    // Unrelated platform healthy in adapterStatuses
+                    expectAllowed(
+                      idx2VersionCase((_, __, data) => {
+                        (
+                          data.adapterStatuses as Record<string, unknown>[]
+                        ).push({
+                          platformCode: "grab",
+                          status: "healthy",
+                          lastSyncAt: "2026-12-13T10:11:26Z",
+                        });
+                      }),
+                    );
+                  });
+                });
+
+                describe("idx 6 same-response same-version derivation consistency", () => {
+                  it("rejects mismatched owned task timestamps at :27.5Z (single and list)", () => {
+                    expectRejected(
+                      idx6VersionCase((record) => {
+                        record.startedAt = "2026-12-13T10:13:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase((record) => {
+                        record.startedAt = null;
+                        record.acceptedAt = "2026-12-13T10:13:26Z";
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase((record, _, inst) => {
+                        record.startedAt = "2026-12-13T10:13:26Z";
+                        record.acceptedAt = inst.value.effectiveAt;
+                      }),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.startedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { listKey: "items" },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.startedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { listKey: "tasks" },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+
+                  it("rejects non-null sourcePlatform on owned DriverTaskRecord at :27.5Z", () => {
+                    expectRejected(
+                      idx6VersionCase((record) => {
+                        record.sourcePlatform = "drts";
+                      }),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.sourcePlatform = "drts";
+                        },
+                        { listKey: "items" },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("rejects mismatched UnifiedDriverTaskView updatedAt at :27.5Z (list and single)", () => {
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.updatedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { asView: true, listKey: "items" },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx6VersionCase(
+                        (record) => {
+                          record.updatedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { asView: true },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                  });
+
+                  it("keeps matching same-version responses, independent snapshots, other versions, omitted startedAt, and unrelated tasks", () => {
+                    expectAllowed(idx6VersionCase(() => {}));
+                    expectAllowed(
+                      idx6VersionCase(() => {}, {
+                        timestamp: () => "2026-12-13T10:13:26Z",
+                      }),
+                    );
+                    expectAllowed(
+                      idx6VersionCase(() => {}, {
+                        asView: true,
+                        listKey: "items",
+                      }),
+                    );
+                    expectAllowed(
+                      idx6VersionCase((record) => {
+                        delete record.startedAt;
+                        record.acceptedAt = "2026-12-13T10:13:26Z";
+                      }),
+                    );
+                    expectAllowed(
+                      idx6VersionCase((record) => {
+                        record.updatedAt = "2026-12-13T10:13:26Z";
+                      }),
+                    );
+                    expectAllowed(
+                      idx6VersionCase(
+                        (record) => {
+                          record.startedAt = "2026-12-13T10:13:26Z";
+                        },
+                        { includeInstruction: false },
+                      ),
+                    );
+                    expectAllowed(
+                      idx6VersionCase(
+                        (record) => {
+                          record.updatedAt = "2026-12-13T10:13:26Z";
+                        },
+                        {
+                          asView: true,
+                          listKey: "items",
+                          instructionOverride: () => [],
+                        },
+                      ),
+                    );
+                    expectAllowed(
+                      idx6VersionCase(
+                        (record) => {
+                          record.updatedAt = "2026-12-13T10:13:26Z";
+                        },
+                        {
+                          asView: true,
+                          listKey: "items",
+                          instructionOverride: (value) => [
+                            { ...value, effectiveAt: "2026-12-13T10:13:26Z" },
+                          ],
+                        },
+                      ),
+                    );
+                    // Separate envelopes at :27.5Z
+                    expectAllowed(
+                      runRound9Case(captureProof, (idx, payload) => {
+                        if (idx !== 6) return false;
+                        const inst = (payload.ops_detail as OpsDetail)
+                          .instruction;
+                        const at = betweenShownAndSubmit(inst.observedAt);
+                        payload.history = [
+                          envelope(
+                            {
+                              taskId: completedTask.taskId,
+                              orderId: completedTask.orderId,
+                              driverId: loginPayload.driverId,
+                              sourcePlatform: null,
+                              status: "proof_pending",
+                              startedAt: "2026-12-13T10:13:26Z",
+                              availableActions: inst.value.availableActions,
+                            },
+                            "REQ-READ-01",
+                            at,
+                          ),
+                          envelope(
+                            { opsInstructions: [inst.value] },
+                            "REQ-READ-02",
+                            at,
+                          ),
+                        ];
+                        return true;
+                      }),
+                    );
+                    // Unrelated task with older updatedAt in same list
+                    expectAllowed(
+                      idx6VersionCase(
+                        (_, data) => {
+                          (data.items as Record<string, unknown>[]).push({
+                            taskId: "TASK-OTHER-01",
+                            orderId: "TEST-ORDER-OTHER-01",
+                            orderDomain: "owned",
+                            localStatus: "proof_pending",
+                            sourcePlatform: "drts",
+                            updatedAt: "2026-12-13T10:13:25Z",
+                            allowedActions: [],
+                          });
+                        },
+                        { asView: true, listKey: "items" },
+                      ),
+                    );
+                  });
+                });
+
+                describe("idx 2 omitted driverId at display time with same-version instruction", () => {
+                  const atDisplay = (observedAt: string) => observedAt;
+
+                  it("rejects disabled go_offline and offline/busy status when driverId is omitted at display time", () => {
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence, _, __, inst) => {
+                          presence.availableActions = [
+                            {
+                              ...inst.value.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ];
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.status = "offline";
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.status = "busy";
+                          delete presence.availableActions;
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.driverSelfServiceBinding = false;
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence, _, __, inst) => {
+                          presence.availableActions = [
+                            {
+                              ...inst.value.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ];
+                        },
+                        {
+                          includeDriverId: false,
+                          listKey: "bindablePlatforms",
+                          timestamp: atDisplay,
+                        },
+                      ),
+                      "OPS_ACTION_NOT_ENABLED",
+                    );
+                  });
+
+                  it("rejects canReceiveOrders, null accountId, mismatched lastSyncAt, and healthy adapter when driverId is omitted at display time", () => {
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.canReceiveOrders = true;
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.accountId = null;
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (_, adapter) => {
+                          adapter.lastSyncAt = "2026-12-13T10:11:26Z";
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "INVALID_OPS_TIMELINE",
+                    );
+                    expectRejected(
+                      idx2VersionCase(
+                        (presence, adapter) => {
+                          presence.bindingState = "bound_online";
+                          adapter.status = "healthy";
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                      "OPS_RESOURCE_MISMATCH",
+                    );
+                  });
+
+                  it("keeps matching omitted-driverId display snapshot, unrelated platform, uninstructed query, other version, and other driver", () => {
+                    expectAllowed(
+                      idx2VersionCase(() => {}, {
+                        includeDriverId: false,
+                        timestamp: atDisplay,
+                      }),
+                    );
+                    // Unrelated platform offline/disabled in same summary
+                    expectAllowed(
+                      idx2VersionCase(
+                        (_, __, data, inst) => {
+                          (data.presences as Record<string, unknown>[]).push({
+                            platformCode: "grab",
+                            status: "offline",
+                            bindingState: "bound_offline",
+                            canReceiveOrders: false,
+                            availableActions: [
+                              {
+                                ...inst.value.availableActions[0]!,
+                                enabled: false,
+                                disabledReasonCode: "DRIVER_BUSY",
+                              },
+                            ],
+                          });
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                    );
+                    // Unrelated query without opsInstructions and without driverId
+                    expectAllowed(
+                      idx2VersionCase(
+                        (presence) => {
+                          presence.status = "offline";
+                          delete presence.availableActions;
+                        },
+                        {
+                          includeDriverId: false,
+                          includeInstruction: false,
+                          timestamp: atDisplay,
+                        },
+                      ),
+                    );
+                    // Different instruction version without driverId
+                    expectAllowed(
+                      idx2VersionCase(
+                        (presence, _, __, inst) => {
+                          presence.status = "offline";
+                          presence.availableActions = [
+                            {
+                              ...inst.value.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ];
+                        },
+                        {
+                          includeDriverId: false,
+                          timestamp: atDisplay,
+                          instructionOverride: (value) => [
+                            { ...value, effectiveAt: "2026-12-13T10:11:00Z" },
+                          ],
+                        },
+                      ),
+                    );
+                    // Explicit different driverId does not trigger
+                    expectAllowed(
+                      idx2VersionCase(
+                        (presence, _, __, inst) => {
+                          presence.driverId = "TEST-DRIVER-OTHER";
+                          presence.status = "offline";
+                          presence.availableActions = [
+                            {
+                              ...inst.value.availableActions[0]!,
+                              enabled: false,
+                              disabledReasonCode: "DRIVER_BUSY",
+                            },
+                          ];
+                        },
+                        { includeDriverId: false, timestamp: atDisplay },
+                      ),
+                    );
+                  });
+                });
+              });
             });
 
             describe("terminal task query", () => {
