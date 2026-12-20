@@ -675,6 +675,13 @@ export function assessRtpFaultMedia({
   const nominalOrigin =
     trigger.triggeredAtMs - verifiedEventSeq * profile.packetizationMs;
   const nominalMs = (seq) => nominalOrigin + seq * profile.packetizationMs;
+  // A packet is available by a window cutoff only when both the capture
+  // arrival and the independently verified RTP media clock are in that window.
+  // Use the same upper bound for fault attribution and recovery audio: an
+  // early arrival cannot prove recovery before its own nominal media time.
+  const isOwnThroughEnd = (entry, endMs) =>
+    entry.arrivalMs <= endMs &&
+    nominalMs(entry.seq) <= endMs + JITTER_TOLERANCE_MS;
   // The independently identified event packet can corroborate a preceding
   // baseline even if dispatch coincides with the event and it is not yet in
   // preActiveEntries. Do not count the same packet twice, nor a late event:
@@ -695,17 +702,13 @@ export function assessRtpFaultMedia({
   for (const entry of uniqueEntries) {
     if (
       entry.arrivalMs < activeWindowStartMs ||
-      entry.arrivalMs > faultWindowEndMs
+      !isOwnThroughEnd(entry, faultWindowEndMs)
     )
       continue;
     if (entry.seq < verifiedEventSeq) continue;
     if (entry.seq <= maxPreActiveSeq) continue;
     const mediaTime = nominalMs(entry.seq);
-    if (
-      mediaTime < activeWindowStartMs - JITTER_TOLERANCE_MS ||
-      mediaTime > faultWindowEndMs + JITTER_TOLERANCE_MS
-    )
-      continue;
+    if (mediaTime < activeWindowStartMs - JITTER_TOLERANCE_MS) continue;
     activeEntries.push(entry);
   }
 
@@ -940,17 +943,14 @@ export function assessRtpFaultMedia({
     )
       maxSeqThroughRecoveryFloor = entry.seq;
   }
-  const ownNominalMs = (entry) => nominalMs(entry.seq);
   const recoveryEntries = uniqueEntries.filter((entry) => {
     if (
       entry.arrivalMs <= recoveryFloorMs ||
-      entry.arrivalMs > recovery.atMs ||
+      !isOwnThroughEnd(entry, recovery.atMs) ||
       entry.seq <= maxSeqThroughRecoveryFloor
     )
       return false;
-    const nominalMs = ownNominalMs(entry);
-    if (!(nominalMs > recoveryFloorMs + JITTER_TOLERANCE_MS)) return false;
-    return true;
+    return nominalMs(entry.seq) > recoveryFloorMs + JITTER_TOLERANCE_MS;
   });
   if (recoveryEntries.length === 0)
     return fail("recovery", "missing_recovery_audio", true, measured);

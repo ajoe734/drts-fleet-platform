@@ -1759,6 +1759,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       seq,
       now,
       faultAtMs,
+      recoveryAtMs = 140,
       callerPkts,
       calleePkts,
       expectedOk,
@@ -1781,6 +1782,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
       );
       const observed = makeObserved(wrapCapture(callerPkts, calleePkts), {
         faultAtMs,
+        recoveryAtMs,
         faultExtra,
       });
       const media = assessRtpFaultMedia({
@@ -1831,6 +1833,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         trigger,
         makeObserved(wrapCapture(callerPkts, calleePkts), {
           faultAtMs,
+          recoveryAtMs,
           faultExtra,
         }),
         now,
@@ -1864,6 +1867,7 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         booking,
         observed: makeObserved(wrapCapture(callerPkts, calleePkts), {
           faultAtMs,
+          recoveryAtMs,
           faultExtra,
         }),
       };
@@ -1880,6 +1884,40 @@ test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window is
         assert.equal(res.reason, expectedReason, `recon:${label}`);
       }
       assert.equal(h.calls.length, 1, `recon:${label}`);
+    }
+  }
+
+  // Codex f9af8b5: an early-arriving voiced packet whose nominal RTP time
+  // is beyond the recovery cutoff cannot be the only proof of recovery. The
+  // exact same capture must fail at 138, 139 and 140 for distinct reasons.
+  {
+    const h0 = buildRestartRtpHarness("rtp_jitter", 40, 1002, 40);
+    const callerPkts = h0.baseCaller().map((p, i) => ({
+      ...p,
+      arrivalMs: i === 3 ? 68 : i === 7 ? 139 : p.arrivalMs,
+      payload: i >= 4 && i <= 6 ? new Uint8Array(160).fill(0xff) : p.payload,
+    }));
+    for (const [recoveryAtMs, expectedMediaReason] of [
+      [138, "silent_recovery_audio"],
+      [139, "silent_recovery_audio"],
+      [140, "missing_recovery_audio"],
+    ]) {
+      await verifyBothPaths(`round11:early-voiced:${recoveryAtMs}`, {
+        kind: "rtp_jitter",
+        sent: 40,
+        seq: 1002,
+        now: 150,
+        faultAtMs: 60,
+        recoveryAtMs,
+        callerPkts,
+        calleePkts: h0.baseCallee(),
+        expectedOk: false,
+        expectedStage: "recovery",
+        expectedReason: "missing_recovery_proof",
+        expectedMediaReason,
+        verifyMedia: true,
+        eventAtMs: 40,
+      });
     }
   }
 
