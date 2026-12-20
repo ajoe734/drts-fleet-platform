@@ -172,7 +172,7 @@ function checkSipCorrelation(sip, inCallCheck, inCall) {
     return { ...phaseError(error), sipValid: false };
   }
   const reasons = [];
-  if (!(sip.inviteMs <= sip.answeredMs && sip.answeredMs <= sip.endedMs)) {
+  if (!(sip.inviteMs <= sip.answeredMs && sip.answeredMs < sip.endedMs)) {
     reasons.push("sip_timeline_non_monotonic");
   }
   if (sip.hangupCause <= 0) {
@@ -183,9 +183,12 @@ function checkSipCorrelation(sip, inCallCheck, inCall) {
     if (sip.callIdHash !== ari.callIdHash) {
       reasons.push("sip_ari_call_id_mismatch");
     }
+    // checkInCall already orders channel start <= bridge <= ExternalMedia.
+    // On the shared execution clock, all three must precede SIP end.
     if (
-      sip.inviteMs > ari.channelEndedMs ||
-      ari.channelStartedMs > sip.endedMs
+      ari.channelStartedMs < sip.inviteMs ||
+      ari.externalMediaStartedMs >= sip.endedMs ||
+      ari.channelEndedMs < sip.endedMs
     ) {
       reasons.push("sip_ari_timeline_disjoint");
     }
