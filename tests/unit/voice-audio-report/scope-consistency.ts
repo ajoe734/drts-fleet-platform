@@ -3,6 +3,7 @@ import {
   type ReleaseReport,
 } from "../voice-release-evidence/run-coverage";
 import { compareBoundAcceptance } from "./acceptance-consistency";
+import { compareBoundExecutions } from "./correlation-consistency";
 import { compareBoundOutcomes } from "./outcome-consistency";
 import { compareBoundStages, type StageFields } from "./stage-consistency";
 
@@ -17,6 +18,7 @@ type History = {
     attemptedAt: string;
     formalStatus: string;
     harnessOutcome?: unknown;
+    correlation?: unknown;
     gaps: string[];
   })[];
 };
@@ -102,6 +104,7 @@ function compareGroup(group: Group, incomplete: boolean) {
     acceptance: compareBoundAcceptance(bound),
     outcome: compareBoundOutcomes(bound),
     stage: compareBoundStages(bound),
+    execution: compareBoundExecutions(bound),
     gaps,
     audio: a ? summarize(a) : null,
     release: r ? summarize(r) : null,
@@ -200,6 +203,14 @@ export function compareD2Scopes(
       stageStatus: caseStatus(
         row.requiresD2Report,
         groups.map((g) => g.stage.status),
+      ),
+      executionStatus: caseStatus(
+        row.requiresD2Report &&
+          !(
+            groups.length &&
+            groups.every((g) => g.execution.status === "not_applicable")
+          ),
+        groups.map((g) => g.execution.status),
       ),
       audioStatus,
       releaseD2: item
