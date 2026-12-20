@@ -5094,11 +5094,15 @@ function collectStructuredPayloadLayers(
     meta: Record<string, unknown> | null;
     depth: number;
   };
+  // A bare projection has no envelope (null). An envelope with data but
+  // missing metadata has no request ID and cannot borrow one from a parent.
+  const responseMeta = (obj: Layer["obj"], parent: Layer["meta"]) =>
+    isRecord(obj.meta) ? obj.meta : "data" in obj ? {} : parent;
   const containers: Layer[] = [];
   const visited = new Set<Record<string, unknown>>();
   const extraSet = new Set<string>(extraNestedKeys);
   const queue: Layer[] = [
-    { obj: root, depth: 0, meta: isRecord(root.meta) ? root.meta : null },
+    { obj: root, depth: 0, meta: responseMeta(root, null) },
   ];
   while (queue.length > 0) {
     const current = queue.shift()!;
@@ -5122,7 +5126,7 @@ function collectStructuredPayloadLayers(
         queue.push({
           obj: v,
           depth: current.depth + 1,
-          meta: isRecord(v.meta) ? v.meta : current.meta,
+          meta: responseMeta(v, current.meta),
         });
       }
     }

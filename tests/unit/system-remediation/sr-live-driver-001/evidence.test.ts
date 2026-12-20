@@ -6295,6 +6295,17 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           },
         );
 
+        it("requires mutation metadata when the retained receipt is in API data", () => {
+          const result = runRound9Case(captureProof, (idx, payload) => {
+            if (idx !== 6) return false;
+            retainWrite(payload, completedTask);
+            const server = payload.server_readback as Record<string, unknown>;
+            delete server.meta;
+            return true;
+          });
+          expectRejected(result, "OPS_RECEIPT_MISMATCH");
+        });
+
         it.each([
           [6, { orderDomain: "forwarded", sourcePlatform: "uber" }],
           [6, { sourcePlatform: "uber" }],
