@@ -406,12 +406,10 @@ function checkProofResponse(
   {
     sameCapture,
     relatedWrite,
-    hasReceipt,
     queried,
   }: {
     sameCapture: boolean;
     relatedWrite: boolean;
-    hasReceipt: boolean;
     queried: bigint | null | undefined;
   },
 ): string | null {
@@ -421,20 +419,16 @@ function checkProofResponse(
   const identifiesTask =
     taskIds.includes(instruction.taskId) ||
     orderIds.includes(instruction.orderId);
-  if (!sameCapture && !identifiesTask) return null;
-
-  // A PlatformPresenceRecord (including a read without a receipt)
-  // describes a driver binding independently of the order's origin.
-  const platforms = aliases(obj, "platformCode");
-  const presenceQuery =
-    aliases(obj, "driverId").length > 0 &&
-    PLATFORM_CODES.some((code) => platforms.includes(code)) &&
-    (aliases(obj, "bindingState").length > 0 ||
-      aliases(obj, "canReceiveOrders").length > 0 ||
-      obj.status === "offline" ||
-      obj.status === "online" ||
-      obj.status === "busy");
   const sameTask = relatedWrite || identifiesTask;
+  // Only the capture and its readback can describe the proof's origin
+  // implicitly. List items and platform summaries have their own identities.
+  const captureOrigin =
+    sameCapture &&
+    (obj === layer.source || layer.container === "readback") &&
+    !taskIds.length &&
+    !orderIds.length;
+  if (!sameTask && !captureOrigin) return null;
+
   // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have
   // a null sourcePlatform. A forwarded mirror cannot execute complete.
   if (
@@ -442,8 +436,10 @@ function checkProofResponse(
     aliases(obj, "sourcePlatform").some(
       (code) => code !== null && code !== "drts",
     ) ||
-    ((sameTask || (!hasReceipt && !presenceQuery)) &&
-      platforms.some((code) => code !== null && code !== "drts"))
+    (sameTask &&
+      aliases(obj, "platformCode").some(
+        (code) => code !== null && code !== "drts",
+      ))
   ) {
     return "OPS_RESOURCE_MISMATCH";
   }
@@ -626,7 +622,6 @@ function checkRetainedResponse(
     const issue = checkProofResponse(layer, instruction, timeline, parseUtc, {
       sameCapture,
       relatedWrite,
-      hasReceipt: copies.length > 0,
       queried,
     });
     if (issue) return issue;
