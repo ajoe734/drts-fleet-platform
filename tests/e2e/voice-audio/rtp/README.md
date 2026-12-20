@@ -365,7 +365,7 @@ timeout 15s git diff --check 65c7f71423349c0529b14c843e54ba6ed1b90e9c
 
 ## VOICE-E2E-RTP-001-DEV-14 自訂角色分軌隔離
 
-本輪抓取的 `origin/dev` 為 `3accb446bfee18e5678f9ad5cdc938701cab4cd9`，已確認包含 `d8f40f28d26017c4bcc049be876678a79edaec6a`。實作與[角色回歸](./role-isolation.test.mjs)見 `67adc691eda2c8cbf2c77247fcfe41248d671336`。
+初次實作的 `origin/dev` 基準為 `3accb446bfee18e5678f9ad5cdc938701cab4cd9`，已確認包含 `d8f40f28d26017c4bcc049be876678a79edaec6a`。實作與[角色回歸](./role-isolation.test.mjs)見 `67adc691eda2c8cbf2c77247fcfe41248d671336`。
 
 原卡 `VOICE-E2E-RTP-001` 在 [buildTrackEvidence](./track-evidence.mjs) 經 `checkCapture` 核對來源後，將合併封包交給 [analyzeBidirectionalCall](./track-analysis.mjs)。[verifyReturn](../ci/media-receipt.mjs) 與 [verifyBidirectionalRtpCapture](../faults/fault-media-evidence.mjs) 也使用預設角色。三處均未傳入自訂角色。角色只在雙向分析入口驗證一次，分流與輸出共用同一對已驗證的字串。
 
@@ -395,4 +395,13 @@ Codex2 審過的 `8e365109e568bef62067f1553b326a08a9138a31` 在 [CI lint](https:
 - 本機重跑 CI 的 `timeout 300s pnpm run lint`，根目錄檢查與 27 個套件任務全部通過（退出 0，未使用快取）。
 - Node.js `v22.23.2` 以 `git show` 和 `node:module` 的 `registerHooks` 在記憶體載入上述基準的 `track-analysis.mjs`，新版角色測試仍有 4 項失敗（退出 1）。改用修正版重跑上述兩條測試命令，分別通過 8/8 和 319/319（均退出 0，無略過或取消）。
 
-待 Codex2 獨審新候選、同版完整 CI 通過並合併 dev 後，將合併 SHA 與本節交回原卡。未啟動 UA、PBX 或服務。原卡的 hosted 雙向擷取與 C05 驗收仍須在授權環境執行。
+### Codex2 退修的提交標題
+
+PR [#4185](https://github.com/ajoe734/drts-fleet-platform/pull/4185) 的 `e909c386d0075270a9315b7414d74d7d9af8e029` 在 [Commit trailers](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50666322676/job/156340188388) 失敗。三個 trailers 齊全，但 `tools/ci/git/check_commit_trailers.py` 的 `SUBJECT_RE` 不接受 `test(...)`。由於 `commits_in_range` 逐筆檢查非合併提交，在原分支追加提交仍會失敗。
+
+保留原分支與 PR，從父提交 `9dd1a6d9adf8d358bba5829761554ce5ed4b7d80` 建立 `codex/voice-e2e-rtp-001-dev-14-trailer-repair`，以任務編號開頭的標題重新提交同一份文件。修正版 `2bd2c122e15810b7c7d34dc47bb609bfe290c7d1` 保留原提交內文，與退回版本的 Git tree 相同。後續只更新本節紀錄。
+
+- Python `3.12.3` 執行 `timeout 20s python3 -B tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD`，原分支僅末筆失敗（退出 1），父提交範圍 3 筆及修正版範圍 4 筆均通過（退出 0）。`git diff --exit-code e909c386d007 2bd2c122e158` 退出 0。
+- 本輪抓取的 `origin/dev` 為 `a16316f1ea3149898feb359a96a7edc73d48cd65`，包含上述前置提交 `d8f40f28d260`。三個任務檔案相對初始基準無變更。Node.js `v22.23.2` 載入此版分析器，兩種順序仍只剩 SSRC 2，角色測試 4 通過、4 失敗（退出 1）。修正版均在讀取任何封包欄位前拒絕。重跑上述限時命令，8/8 與 319/319 通過（退出 0，無略過或取消）。
+
+含本節的最終 SHA、整段提交檢查與替代 PR 見本卡 handoff。待 Codex2 獨審新候選、同版完整 CI 通過並合併 dev 後，將合併 SHA 與本節交回原卡。未啟動 UA、PBX 或服務。原卡的 hosted 雙向擷取與 C05 驗收仍須在授權環境執行。
