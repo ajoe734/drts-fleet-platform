@@ -430,7 +430,7 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
       .map(({ outcome, index }) => ({ event: outcome.event, index }));
     const acceptedEvents = acceptedOccurrences.map(({ event }) => event);
     const callRejections = (
-      executionAdvanced || witnessed || originalOutcomes
+      witnessed || originalOutcomes
         ? (executionResult.rejections ?? [])
         : replayed.rejections
     ).filter(
@@ -573,6 +573,8 @@ function extractToolsForCall(timeline, callIdHash) {
         startedAtMs: started?.startedAtMs ?? null,
         completedAtMs: event.atMs,
         operationIdHash: event.operationIdHash ?? null,
+        proposalIdHash: event.proposalIdHash,
+        proposalVersion: event.proposalVersion,
         errorCode: event.errorCode ?? null,
       });
     }
@@ -754,7 +756,13 @@ function hasCausalBookingToolSequence(
       t.name === "respond_to_confirmation" &&
       (mode === "reject"
         ? t.outcome === "succeeded"
-        : t.outcome === "committed"),
+        : t.outcome === "committed") &&
+      t.startedAtMs > activeProposal.presentedAtMs &&
+      t.completedAtMs >= activeProposal.decidedAtMs &&
+      (t.proposalIdHash === undefined ||
+        t.proposalIdHash === activeProposal.proposalIdHash) &&
+      (t.proposalVersion === undefined ||
+        t.proposalVersion === activeProposal.lastVersion),
   );
   if (resolves.length === 0 || !prepare || !present || !respond) {
     return false;
@@ -814,8 +822,12 @@ export function verifyConfirmationStopPoint({
     activeProposal,
     timeline.acceptedEvents,
   );
-  const decisionEvent = timeline.acceptedEvents?.find(
-    (event) => event.type === "confirmation_decided" && event.decision === mode,
+  const decisionEvent = timeline.acceptedEvents?.findLast(
+    (event) =>
+      event.type === "confirmation_decided" &&
+      event.decision === mode &&
+      event.proposalIdHash === activeProposal?.proposalIdHash &&
+      event.proposalVersion === activeProposal?.lastVersion,
   );
   const presentedEvent = timeline.acceptedEvents?.findLast(
     (event) =>
@@ -860,25 +872,64 @@ export function verifyConfirmationStopPoint({
     }
     // A final playback matching its decision is insufficient when an earlier
     // correction already consumed that recording. Check every accepted round.
-    const proposalEvents = timeline.acceptedEvents?.filter(
-      (event) =>
-        ["proposal_presented", "confirmation_decided"].includes(event.type) &&
-        event.proposalIdHash === activeProposal?.proposalIdHash,
-    );
+    // C04 is one call with successive readback rounds, even if a correction
+    // changes the proposal ID. Each correction must consume its own playback
+    // strictly after presentation and before the next readback.
+    const proposalEvents =
+      timeline.acceptedEvents?.filter((event) =>
+        ["proposal_presented", "confirmation_decided"].includes(event.type),
+      ) ?? [];
     const seenPlayback = new Set();
     let previousGeneration = 0;
-    for (const event of proposalEvents ?? []) {
-      if (event.type !== "proposal_presented") continue;
-      if (
-        !validPlayback(event) ||
-        seenPlayback.has(event.playbackIdHash) ||
-        event.playbackGeneration <= previousGeneration
-      ) {
-        reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    let preceding = null;
+    for (const event of proposalEvents) {
+      if (event.type === "proposal_presented") {
+        if (
+          (preceding && !preceding.decided) ||
+          !validPlayback(event) ||
+          seenPlayback.has(event.playbackIdHash) ||
+          event.playbackGeneration <= previousGeneration ||
+          (preceding?.decided && event.atMs <= preceding.decided.atMs)
+        )
+          reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+        seenPlayback.add(event.playbackIdHash);
+        previousGeneration = event.playbackGeneration;
+        preceding = { presented: event, decided: null };
+      } else {
+        const p = preceding?.presented;
+        if (
+          !p ||
+          preceding.decided ||
+          event.atMs <= p.atMs ||
+          event.proposalIdHash !== p.proposalIdHash ||
+          event.proposalVersion !== p.proposalVersion ||
+          !validPlayback(event) ||
+          event.playbackIdHash !== p.playbackIdHash ||
+          event.playbackGeneration !== p.playbackGeneration
+        )
+          reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+        if (preceding) preceding.decided = event;
       }
-      seenPlayback.add(event.playbackIdHash);
-      previousGeneration = event.playbackGeneration;
     }
+    if (preceding?.decided !== decisionEvent)
+      reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
+    const completedResponses = observedTools.filter(
+      (t) =>
+        t.name === "respond_to_confirmation" &&
+        (t.outcome === "succeeded" || t.outcome === "committed") &&
+        t.completedAtMs >= (decisionEvent?.atMs ?? Infinity) &&
+        (t.proposalIdHash !== undefined || t.proposalVersion !== undefined),
+    );
+    if (
+      completedResponses.some(
+        (t) =>
+          (t.proposalIdHash !== undefined &&
+            t.proposalIdHash !== activeProposal?.proposalIdHash) ||
+          (t.proposalVersion !== undefined &&
+            t.proposalVersion !== activeProposal?.lastVersion),
+      )
+    )
+      reasons.push(VERIFICATION_REASONS.MISSING_BOOKING_TOOL_SEQUENCE);
     if (
       decisionEvent &&
       activeProposal &&
@@ -1147,10 +1198,9 @@ export function verifyProposalLifecycle({
   const nextCorrectionPosition = () =>
     correctionPositions[correctionCursor++]?.sourceIndex ?? -1;
   const occurredBefore = (prior, eventIndex, eventAtMs) =>
-    prior.atMs < eventAtMs ||
-    (prior.atMs === eventAtMs &&
-      prior.sourceIndex >= 0 &&
-      eventIndex > prior.sourceIndex);
+    prior.sourceIndex >= 0 &&
+    eventIndex > prior.sourceIndex &&
+    prior.atMs <= eventAtMs;
 
   const presentedVersions = timeline.acceptedEvents
     ? timeline.acceptedEvents
@@ -1307,19 +1357,48 @@ export function verifyProposalLifecycle({
   // committed without an emitted receipt. Examine every accepted completion.
   const toolNames = new Map();
   const effectTools = [];
+  let contradictoryCorrection = false;
   for (const event of timeline.acceptedEvents ?? []) {
     if (event.type === "tool_call_started")
-      toolNames.set(event.toolCallIdHash, event.name);
-    if (
-      event.type === "tool_call_completed" &&
-      ["committed", "replayed"].includes(event.outcome)
-    ) {
-      effectTools.push({ ...event, name: toolNames.get(event.toolCallIdHash) });
+      toolNames.set(event.toolCallIdHash, {
+        name: event.name,
+        atMs: event.atMs,
+      });
+    if (event.type === "tool_call_completed") {
+      const started = toolNames.get(event.toolCallIdHash);
+      if (["committed", "replayed"].includes(event.outcome))
+        effectTools.push({
+          ...event,
+          name: started?.name,
+          startedAtMs: started?.atMs,
+        });
+      else if (
+        started?.name === "respond_to_confirmation" &&
+        (event.operationIdHash ||
+          (event.proposalVersion !== undefined &&
+            event.proposalVersion !== finalProposal?.lastVersion &&
+            event.proposalVersion !== corrections.at(-1)?.proposalVersion))
+      )
+        contradictoryCorrection = true;
     }
   }
   const finalOperation =
     receipts.length === 1 ? receipts[0].operationIdHash : null;
+  const committedEffects = effectTools.filter(
+    (tool) => tool.outcome === "committed",
+  );
+  const finalReceiptEvent = (timeline.acceptedEvents ?? []).find(
+    (event) =>
+      event.type === "receipt_committed" &&
+      event.operationIdHash === finalOperation,
+  );
   const invalidEffect =
+    contradictoryCorrection ||
+    (effectTools.length > 0 &&
+      (committedEffects.length !== 1 ||
+        !finalReceiptEvent ||
+        finalReceiptEvent.atMs < committedEffects[0].startedAtMs ||
+        finalReceiptEvent.atMs > committedEffects[0].atMs)) ||
     effectTools.some(
       (tool) =>
         tool.name !== "respond_to_confirmation" ||
@@ -1332,7 +1411,7 @@ export function verifyProposalLifecycle({
         !finalProposal?.decided ||
         finalProposal.decision !== "confirm" ||
         tool.atMs < finalProposal.decidedAtMs,
-    ) || effectTools.filter((tool) => tool.outcome === "committed").length > 1;
+    );
   const oldProposalInvalidated =
     !reusedPlaybackId &&
     completePlayback &&
