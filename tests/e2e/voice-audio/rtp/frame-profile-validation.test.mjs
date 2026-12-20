@@ -198,6 +198,7 @@ test("default and explicit 20ms/160-sample profiles produce identical bidirectio
       duplicatePacketCount: 0,
       reorderedPacketCount: 0,
       lostPacketCount: 0,
+      packetLossRate: 0,
       jitterMs: 0,
     });
     assert.deepEqual(baseline.tracks[role].reconstruction, {
