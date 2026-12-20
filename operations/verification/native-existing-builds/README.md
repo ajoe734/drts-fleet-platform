@@ -28,7 +28,7 @@ Because the canonical GitHub repository `ajoe734/drts-fleet-platform` already co
    - `mode: lookup-existing`:
      - Rejects `submit: true` before execution and gates all build, configuration mutation, API health check, and TestFlight submission steps behind `(inputs.mode || 'build') == 'build'`.
      - Executes `node operations/verification/native-existing-builds/lookup.cjs guard` and `node operations/verification/native-existing-builds/lookup.cjs lookup`.
-     - Always uploads `.artifacts/native-existing-builds/driver-existing-builds-receipt.json` (`if: always() && inputs.mode == 'lookup-existing'`).
+     - Uploads only `.artifacts/native-existing-builds/driver-existing-builds-receipt.json` when the [current lookup step](#9-original-receipt-preservation) confirms a complete write, including a failure receipt.
 2. **Controlled EAS CLI `build:view` Lookup (`operations/verification/native-existing-builds/lookup.cjs`)**:
    - Enforces strict UUID validation on `DRIVER_APP_EAS_PROJECT_ID`, `LOOKUP_ANDROID_BUILD_ID`, and `LOOKUP_IOS_BUILD_ID`, and 40-char SHA validation on `LOOKUP_EXPECTED_SOURCE_SHA`.
    - Prepares an ephemeral, read-only EAS project directory in `os.tmpdir()` with `EAS_NO_VCS=1` and `EAS_PROJECT_ROOT=<projectDir>` so `NoVcsClient.getRootPathAsync()` resolves the project root directly without invoking `git rev-parse --show-toplevel` in `/tmp` or dirtying the checked-out git working tree, and strips any pre-`enableJsonOutput()` stdout warning lines in `parseEasBuildViewJsonStdout()` before `JSON.parse`.
@@ -168,7 +168,7 @@ provides no bytes to index.
 After merge, the release operator for `NATIVE-SIGNED-BUILD-READBACK-20261123`
 must still verify private input, transport, logs, retention and access controls
 before any official exact-ID readback. The [guard output](#7-cli-output-contract)
-omits IDs. The workflow still receives the inputs and uploads the original receipt.
+omits IDs. The workflow still receives the inputs and uploads each new complete original.
 Keep the exact-ID mapping, originals and failures under those controls. Only
 the index may be referenced publicly after that review.
 
@@ -382,3 +382,66 @@ dispatch input visibility, runner logs and who can access the **full
 receipt artifact** throughout retention (step 5). The workflow still uploads
 the controlled original. This offline work grants no external acceptance
 and leaves the original candidate and historical evidence in place.
+
+## 9. Original receipt preservation
+
+Use a fresh, controlled workspace for each lookup. Keep earlier originals
+intact, including failed lookups. [writeReceipt](lookup.cjs) checks redaction,
+writes the original UTF-8 bytes with the trailing newline to a private staging
+directory beside the destination, flushes and closes the file, then compares
+the bytes. It creates the final name with a hard link and removes the staging
+directory. The original has mode `0600`. A collision or lack of hard-link
+support stops publication. A forced stop may leave private staging files.
+Keep them under the same access controls and exclude them from evidence.
+
+The [workflow](../../../.github/workflows/build-driver-ios.yml) uses
+`steps.existing_build_lookup.outputs.receipt_written` to decide whether to
+upload. Only the CLI writes `receipt_written=true` to the step output after
+`writeReceipt` returns. The EAS child receives no `GITHUB_OUTPUT` path.
+The upload targets one exact file under the hidden `.artifacts` directory.
+
+| Lookup outcome                                                                                | Exit         | Upload                    |
+| --------------------------------------------------------------------------------------------- | ------------ | ------------------------- |
+| Verified signed pair or observed terminal build error                                         | 0            | Complete original         |
+| Authorization denied or incomplete lookup with a complete receipt                             | 1            | Complete failure original |
+| Guard rejection, skipped lookup, existing destination or interrupted write before publication | 1 or skipped | None                      |
+
+If the step output cannot be written, preserve the original privately.
+A file at the expected path alone cannot authorize upload.
+
+### Offline verification and handoff (§0.7)
+
+`NATIVE-SIGNED-BUILD-READBACK-20261123-DEV-5` started at `6b4154ca0`.
+The scoped files matched `origin/dev` at `f9f3fe457`, including #3933
+(`d8bc858b4`) and #3938 (`b51c07e5e`). The
+[origin tests](../../../tests/unit/native-existing-builds/receipt-origin.test.ts)
+run the real writer and CLI in isolated temporary directories. The CLI uses
+synthetic IDs and revisions, the pinned project constant, and a private PATH
+with either no npx or a fixture executable. Only the partial-write cases
+inject filesystem faults.
+
+| Check                              | Base → code at `3e314577d`                                                                                                                                                                 | Evidence and limits                                                                                                                                                                                                                        |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Repeated writes                    | Both tests from `5e8adbcd3` failed against the base (exit 1). A second direct write and a second CLI lookup each changed the first file. Both now preserve every byte.                     | [lookup.cjs](lookup.cjs) rejects existing names, including hard links and live or dangling symlinks. Exactly one of four concurrent processes published and signalled its own receipt.                                                     |
+| Upload eligibility                 | The old mode-only condition allowed a stale file. Guard failures, collisions, thrown writes and silent truncation now produce no signal. Complete failure receipts still signal on exit 1. | Tests check stdout, stderr and step outputs exactly. The [workflow test](../../../tests/unit/native-existing-builds/lookup.test.ts) checks the producer, condition and single path. No hosted upload ran.                                  |
+| Index, binding and build contracts | [Receipt CLI fixtures](../../../tests/unit/native-existing-builds/receipt-cli.test.ts) now use separate files for variants. All 11 cases retain their positive and rejection checks.       | 134 tests passed across eight files, including build and submission modes. Two downstream lookup cases passed, with 232 unrelated cases filtered out. YAML comparison confirmed unchanged inputs, permissions, build and submission steps. |
+
+Repeat with Node 22.23.2 and pnpm 10.33.0. The following checks exited 0.
+The canonical workspace keeps the commands, versions and exits under
+`.local/native-signed-build-readback-20261123-dev-5/` in
+`base-and-callers.log`, `<base>-repro.log` and `<sha>-*.log`.
+
+```bash
+tests=tests/unit/native-existing-builds
+timeout 60s pnpm exec vitest run "$tests/receipt-origin.test.ts"
+timeout 180s pnpm exec vitest run "$tests/" tests/unit/driver-native-build/driver-native-build.test.ts tests/unit/driver-native-production-order-api/driver-native-production-order-api.test.ts --maxWorkers=3
+timeout 120s pnpm exec vitest run tests/unit/system-remediation/sr-live-driver-001/evidence.test.ts -t 'lookup.cjs compareBuildViewMetadata|real lookupExistingBuilds receipts'
+timeout 30s python3 -B -m unittest tools/ci/test_workflow_timeouts.py
+```
+
+Gemini review and required CI must match the handoff SHA before merge to
+`dev`. After merge, cite the **merge SHA** and these checks in the next
+`NATIVE-SIGNED-BUILD-READBACK-20261123` report at PD-01 steps 5–6.
+Release control must still verify private inputs, transport, logs and
+access throughout artifact retention before any official readback.
+This change leaves the original candidate and external acceptance untouched.
