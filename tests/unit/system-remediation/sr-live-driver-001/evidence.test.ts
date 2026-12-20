@@ -9575,37 +9575,43 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                       ["accountId", { expectedAccountId: "   " }],
                       ["bindingEpoch", { expectedBindingEpoch: "   " }],
                     ] as const) {
-                      const result = runRound9Case(undefined, (idx, payload) => {
-                        if (idx !== 2) return false;
-                        const server = payload.server_readback as Record<
-                          string,
-                          unknown
-                        >;
-                        const { actionReceipt } =
-                          server.ops_action as OpsReadback;
-                        const data: Record<string, unknown> = {
-                          driverId: loginPayload.driverId,
-                          platformCode: OFFLINE_PLATFORM,
-                          status: "offline",
-                          bindingState: "bound_offline",
-                          canReceiveOrders: false,
-                          accountId: "TEST-ACCT-A",
-                          bindingEpoch: "TEST-EPOCH-A",
-                          actionReceipt,
-                        };
-                        delete data[omitKey];
-                        payload.history = [
-                          {
-                            ...envelope(
-                              data,
-                              actionReceipt.requestId,
-                              actionReceipt.createdAt,
-                            ),
-                            command: { platformCode: OFFLINE_PLATFORM, ...cmd },
-                          },
-                        ];
-                        return true;
-                      });
+                      const result = runRound9Case(
+                        undefined,
+                        (idx, payload) => {
+                          if (idx !== 2) return false;
+                          const server = payload.server_readback as Record<
+                            string,
+                            unknown
+                          >;
+                          const { actionReceipt } =
+                            server.ops_action as OpsReadback;
+                          const data: Record<string, unknown> = {
+                            driverId: loginPayload.driverId,
+                            platformCode: OFFLINE_PLATFORM,
+                            status: "offline",
+                            bindingState: "bound_offline",
+                            canReceiveOrders: false,
+                            accountId: "TEST-ACCT-A",
+                            bindingEpoch: "TEST-EPOCH-A",
+                            actionReceipt,
+                          };
+                          delete data[omitKey];
+                          payload.history = [
+                            {
+                              ...envelope(
+                                data,
+                                actionReceipt.requestId,
+                                actionReceipt.createdAt,
+                              ),
+                              command: {
+                                platformCode: OFFLINE_PLATFORM,
+                                ...cmd,
+                              },
+                            },
+                          ];
+                          return true;
+                        },
+                      );
                       expectRejected(result, "OPS_RESOURCE_MISMATCH");
                     }
                   });

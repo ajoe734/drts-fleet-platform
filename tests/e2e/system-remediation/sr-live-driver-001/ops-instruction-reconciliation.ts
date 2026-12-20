@@ -816,10 +816,7 @@ function checkPresenceResponse(
         if (normalized === "") {
           return "OPS_RESOURCE_MISMATCH";
         }
-        if (
-          binding.has(bindingKey) &&
-          binding.get(bindingKey) !== normalized
-        ) {
+        if (binding.has(bindingKey) && binding.get(bindingKey) !== normalized) {
           return "OPS_RESOURCE_MISMATCH";
         }
         binding.set(bindingKey, normalized);

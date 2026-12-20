@@ -1113,7 +1113,6 @@ describe("redacted DriverOpsInstruction and ActionReceipt joins", () => {
   }
 
   describe("round-18 direct checkOpsReadback regressions", () => {
-
     it("rejects stale go_offline_required on offline presence summary and keeps empty list", () => {
       const { ops_detail, readback, observedAt } = offlineCase();
       const presence = {
