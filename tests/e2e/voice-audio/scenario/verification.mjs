@@ -54,6 +54,9 @@ export const VERIFICATION_REASONS = Object.freeze({
   MISSING_BOOKING_TOOL_SEQUENCE: "missing_booking_tool_sequence",
   REUSED_CALL_ID_ACROSS_C04_RUNS: "reused_call_id_across_c04_runs",
   REUSED_SESSION_ACROSS_C04_RUNS: "reused_session_across_c04_runs",
+  REUSED_REQUEST_ACROSS_C04_RUNS: "reused_request_across_c04_runs",
+  REUSED_CALLER_CHANNEL_ACROSS_C04_RUNS:
+    "reused_caller_channel_across_c04_runs",
   MISSING_CORRECTION: "missing_correction",
   OLD_PROPOSAL_NOT_INVALIDATED: "old_proposal_not_invalidated",
   STALE_PROPOSAL_RECEIPT: "stale_proposal_receipt",
@@ -932,10 +935,12 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
           ["committed", "replayed"].includes(
             completed.get(event.toolCallIdHash)?.outcome,
           )) ||
-          (event.name === "present_confirmation" &&
+          (["prepare_booking", "present_confirmation"].includes(event.name) &&
             completed.get(event.toolCallIdHash)?.outcome === "succeeded"))) ||
       (event.type === "tool_call_completed" &&
-        started.get(event.toolCallIdHash)?.name === "present_confirmation" &&
+        ["prepare_booking", "present_confirmation"].includes(
+          started.get(event.toolCallIdHash)?.name,
+        ) &&
         event.outcome === "succeeded")
     ) {
       if (
@@ -2063,6 +2068,59 @@ export function verifyC04StopPoints({ confirmCall, rejectCall } = {}) {
   if (confirmSession && confirmSession === sessionFor(rejectCall)) {
     reasons.push(VERIFICATION_REASONS.REUSED_SESSION_ACROSS_C04_RUNS);
   }
+  // Only compare projected cross-call identities: tool-call IDs are local to
+  // their call, whereas a caller leg and a decision's API request cannot
+  // serve as independent evidence for opposite decisions.
+  const identitiesFor = (side) => {
+    const events = (resolveTimeline(side ?? {}).acceptedEvents ?? []).filter(
+      (event) => event.callIdHash === side?.callIdHash,
+    );
+    const responseIds = new Set(
+      events
+        .filter(
+          (event) =>
+            event.type === "tool_call_started" &&
+            event.name === "respond_to_confirmation",
+        )
+        .map((event) => event.toolCallIdHash),
+    );
+    return {
+      callers: new Set(
+        events
+          .map((event) => event.callerChannelIdHash)
+          .filter((id) => id !== undefined),
+      ),
+      requests: new Set(
+        events.flatMap((event) => {
+          if (event.type === "confirmation_decided")
+            return event.requestIdHash === undefined
+              ? []
+              : [event.requestIdHash];
+          if (
+            ["tool_call_started", "tool_call_completed"].includes(event.type) &&
+            responseIds.has(event.toolCallIdHash)
+          )
+            return event.requestIdHash === undefined
+              ? []
+              : [event.requestIdHash];
+          if (event.type === "receipt_committed")
+            return [
+              event.originatingRequestIdHash,
+              ...(Array.isArray(event.requestIdHashes)
+                ? event.requestIdHashes
+                : []),
+            ].filter((id) => id !== undefined);
+          return [];
+        }),
+      ),
+    };
+  };
+  const confirmIds = identitiesFor(confirmCall);
+  const rejectIds = identitiesFor(rejectCall);
+  if ([...confirmIds.callers].some((id) => rejectIds.callers.has(id)))
+    reasons.push(VERIFICATION_REASONS.REUSED_CALLER_CHANNEL_ACROSS_C04_RUNS);
+  if ([...confirmIds.requests].some((id) => rejectIds.requests.has(id)))
+    reasons.push(VERIFICATION_REASONS.REUSED_REQUEST_ACROSS_C04_RUNS);
   return makeOutcome(reasons, {
     confirmResult,
     rejectResult,

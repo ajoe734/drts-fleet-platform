@@ -4336,6 +4336,120 @@ function correctedC04(original, fresh = true) {
   return { ...original, events };
 }
 
+test("Codex 2c86ce6: B01 prepare in handoff wait and C04 shared correlation fail", () => {
+  const handoff = {
+    expectedOutcome: "withdrawn",
+    attemptIdHash: "attempt-1",
+    strictNoRejections: true,
+  };
+  const wait = (id, start, end) => [
+    {
+      type: "handoff_requested",
+      callIdHash: id,
+      atMs: start,
+      ...baseLease,
+      deadlineMs: 105,
+    },
+    { type: "handoff_withdrawn", callIdHash: id, atMs: end, ...baseLease },
+  ];
+  for (const mode of ["confirm", "reject"]) {
+    for (const [start, end, expected] of [
+      [31, 46, false],
+      [31, 34, true],
+    ]) {
+      const pair = c04Pair();
+      const call = pair[mode];
+      call.events.push(...wait(call.callIdHash, start, end));
+      call.events.sort((a, b) => a.atMs - b.atMs);
+      const input = { ...call, mode, caseId: "VA-B01" };
+      assert.equal(runTimeline(call.events).rejections.length, 0);
+      for (const fromExecutor of [false, true]) {
+        const data = fromExecutor
+          ? {
+              ...input,
+              events: undefined,
+              executionResult: runTimeline(call.events),
+            }
+          : input;
+        assert.equal(verifyConfirmationStopPoint(data).passed, expected);
+        assert.equal(
+          verifyProposalLifecycle({ ...data, expectedFinalDecision: mode })
+            .passed,
+          expected,
+        );
+        assert.equal(
+          verifyScenarioRun({
+            ...data,
+            confirmation: data,
+            handoff,
+            requireCleanTeardown: true,
+          }).passed,
+          expected,
+        );
+      }
+      assert.equal(
+        verifyC04StopPoints({
+          confirmCall: pair.confirm,
+          rejectCall: pair.reject,
+        }).passed,
+        expected,
+      );
+    }
+  }
+  for (const kind of ["completion", "started", "caller"]) {
+    const pair = c04Pair();
+    for (const call of Object.values(pair)) {
+      if (kind === "caller") call.events[14].callerChannelIdHash = "leg-shared";
+      else {
+        call.events[14].requestIdHash = "shared";
+        call.events[kind === "started" ? 15 : 16].requestIdHash = "shared";
+      }
+    }
+    if (kind === "completion") {
+      pair.confirm.events[17].originatingRequestIdHash = "shared";
+      pair.confirm.events[17].requestIdHashes = ["shared"];
+    }
+    assert.equal(
+      verifyConfirmationStopPoint({ ...pair.confirm, mode: "confirm" }).passed,
+      true,
+    );
+    assert.equal(
+      verifyConfirmationStopPoint({ ...pair.reject, mode: "reject" }).passed,
+      true,
+    );
+    assert.equal(
+      verifyC04StopPoints({
+        confirmCall: pair.confirm,
+        rejectCall: pair.reject,
+      }).passed,
+      false,
+      kind,
+    );
+  }
+  const baseline = c04Pair();
+  assert.equal(
+    verifyC04StopPoints({
+      confirmCall: baseline.confirm,
+      rejectCall: baseline.reject,
+    }).passed,
+    true,
+  );
+  const distinct = c04Pair();
+  for (const [mode, call] of Object.entries(distinct)) {
+    call.events[14].requestIdHash = `${mode}-only`;
+    call.events[16].requestIdHash = `${mode}-only`;
+  }
+  distinct.confirm.events[17].originatingRequestIdHash = "confirm-only";
+  distinct.confirm.events[17].requestIdHashes = ["confirm-only"];
+  assert.equal(
+    verifyC04StopPoints({
+      confirmCall: distinct.confirm,
+      rejectCall: distinct.reject,
+    }).passed,
+    true,
+  );
+});
+
 test("Codex 5da0b65: B01 rejects mismatched completion name and misplaced proposal projections", () => {
   for (const mode of ["confirm", "reject"]) {
     const verify = (pair) => {
@@ -5987,6 +6101,44 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex 2c86ce6: even if present occurs after withdrawal, the successful
+  // prepare cannot have started or completed while handoff held control.
+  for (const [start, end, expected] of [
+    [22, 24, false],
+    [21, 22, true],
+  ]) {
+    const events = structuredClone(original);
+    events.push(
+      {
+        type: "handoff_requested",
+        callIdHash,
+        atMs: start,
+        deadlineMs: 105,
+        ...baseLease,
+      },
+      { type: "handoff_withdrawn", callIdHash, atMs: end, ...baseLease },
+    );
+    events.sort((a, b) => a.atMs - b.atMs);
+    const handoff = {
+      expectedOutcome: "withdrawn",
+      attemptIdHash: "attempt-1",
+      strictNoRejections: true,
+    };
+    assert.equal(runTimeline(events).rejections.length, 0);
+    assert.equal(check(events, handoff), expected);
+    assert.equal(
+      verifyScenarioRun({
+        caseId: "VA-C03",
+        callIdHash,
+        events,
+        confirmation: { mode: "confirm", requireBookingTools: true },
+        proposal: opts,
+        handoff,
+        requireCleanTeardown: true,
+      }).passed,
+      expected,
+    );
+  }
   for (const id of ["t4", "t5", "t6", "t7"]) {
     const events = structuredClone(original);
     events.find(
