@@ -24,9 +24,8 @@ import driverAppConfig from "../../app.config";
 const appRoot = resolve(__dirname, "../..");
 const messaging = "@react-native-firebase/messaging";
 const source = (file: string) => readFileSync(join(appRoot, file), "utf8");
-const expoRequire = createRequire(
-  createRequire(__filename).resolve("expo/package.json"),
-);
+const appRequire = createRequire(__filename);
+const expoRequire = createRequire(appRequire.resolve("expo/package.json"));
 const plistParser = createRequire(expoRequire.resolve("@expo/config-plugins"))(
   "@expo/plist",
 ).default;
@@ -192,14 +191,23 @@ describe("driver native push configuration", () => {
     expect(app).not.toContain(
       "manifestPlaceholders.firebaseJsonAutoInitEnabled",
     );
-    expect(root).toContain("ext.driverGoogleServicesFile = providers.exec");
+    expect(root).toMatch(
+      /ext\.driverGoogleServicesFile = providers\.exec \{\s+workingDir\(rootDir\.parentFile\)/,
+    );
     expect(app).toContain(
       "def driverGoogleServicesFile = rootProject.ext.driverGoogleServicesFile",
     );
-    // AGP resolves these in each library before merging the app manifest.
-    const disabled = root.match(
-      /if \(!rootProject\.ext\.driverGoogleServicesFile\) \{([\s\S]+?)\n\}/,
-    )?.[1];
+    // React's root plugin can trigger :app evaluation. Register the library
+    // hooks first, before AGP resolves each library's own manifest.
+    const reactPlugin = root.indexOf(
+      'apply plugin: "com.facebook.react.rootproject"',
+    );
+    expect(reactPlugin).toBeGreaterThan(0);
+    const disabled = root
+      .slice(0, reactPlugin)
+      .match(
+        /if \(!rootProject\.ext\.driverGoogleServicesFile\) \{([\s\S]+?)\n\}/,
+      )?.[1];
     expect(disabled).toContain("subprojects { library ->");
     expect(disabled).toContain(
       "disabledPlaceholders[library.name.replaceFirst('^@', '')]",
@@ -215,9 +223,7 @@ describe("driver native push configuration", () => {
       ["app", "app_data_collection_default_enabled"],
     ]) {
       const moduleRoot = dirname(
-        createRequire(__filename).resolve(
-          `@react-native-firebase/${name}/package.json`,
-        ),
+        appRequire.resolve(`@react-native-firebase/${name}/package.json`),
       );
       const { manifest } =
         await AndroidConfig.Manifest.readAndroidManifestAsync(
@@ -362,14 +368,19 @@ describe("driver native push configuration", () => {
     mkdirSync(info);
     expect(() => build.install()).toThrow(/EISDIR/);
     expect(readFileSync(join(build.inputs, "enabled"), "utf8")).toBe("true");
+    expect(() => build.bundle()).toThrow(/Run pod install again/);
 
     const podfile = source("ios/Podfile");
-    expect.soft(podfile).toContain(
-      "Pod::Executable.execute_command('node', ['--print', resolver], true)",
-    );
-    expect.soft(podfile).toContain(
-      "Pod::Executable.execute_command('node', ['--require', 'tsx/cjs', '--eval', prepare, output.to_s, driver_push_enabled.to_s], true)",
-    );
+    expect
+      .soft(podfile)
+      .toContain(
+        "Pod::Executable.execute_command('node', ['--print', resolver], true)",
+      );
+    expect
+      .soft(podfile)
+      .toContain(
+        "Pod::Executable.execute_command('node', ['--require', 'tsx/cjs', '--eval', prepare, output.to_s, driver_push_enabled.to_s], true)",
+      );
   }, 30_000);
 
   it("links the Firebase pods only with iOS configuration and initializes before React", () => {
