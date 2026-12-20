@@ -1625,7 +1625,7 @@ it.each([
   },
 );
 
-it.each(["none", "in_memory_only", "absent", "missing"])(
+it.each(["none", "in_memory_only", "absent", "missing", "0"])(
   "rejects an explicit receipt=%s for real DB",
   (value) => {
     const input = example("VA-R02");
@@ -1663,6 +1663,16 @@ it.each([
   expect(item(input, "VA-R01", d2).verified).toBe(true);
 });
 
+it.each(["pending", "unknown", "failed"])(
+  "preserves a measured operation lookup returning %s before the terminal receipt",
+  (state) => {
+    const { input, row } = postHangup();
+    row.observed_effects!.tool_calls_observed[1] =
+      "get_operation_status(operation_ref=op_r09_01)=" + state;
+    expect(item(input, row.case_id, d2).gaps).toEqual([]);
+  },
+);
+
 it.each([
   ["VA-H08", () => connectedCall().input],
   ["VA-L01", () => example("VA-L01")],
@@ -1671,7 +1681,14 @@ it.each([
   const input = build();
   const scope = input.ledger.records.find((r) => r.case_id === id)!.scope;
   expect(item(input, id, phone).verified).toBe(true);
-  for (const line of ["not_applicable", "unknown", "pending", "none", null]) {
+  for (const line of [
+    "not_applicable",
+    "unknown",
+    "pending",
+    "none",
+    "not_required",
+    null,
+  ]) {
     scope.line_ref = line;
     expect(item(input, id, phone).gaps).toContain("scope.line_ref");
   }
