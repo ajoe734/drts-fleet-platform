@@ -489,7 +489,7 @@ function recordGaps(
 }
 
 const unmeasured =
-  /^(?:not[ _-]?(?:run|executed|checked|verified)|skip(?:ped)?|preflight|simulated|missing|none|absent|in_memory_only)$/i;
+  /^(?:not[ _-]?(?:run|executed|checked|verified|required|applicable)|skip(?:ped)?|preflight|simulated|missing|none|absent|in_memory_only)$/i;
 
 // A simple key=value verdict may contain nested business outcomes
 // (e.g. one loser in a CAS race). Only inspect the top-level result.
@@ -506,10 +506,18 @@ function observed(value: unknown) {
 function observedTool(entry: string) {
   // A tool can genuinely return a denial or a failed business operation.
   // Only an explicit non-execution invalidates that call here.
-  const outcome = /^[\w.-]+\(.*\)\s*=\s*(.*)$/.exec(entry)?.[1];
-  return outcome === undefined
-    ? observed(entry)
-    : known(entry) && known(outcome) && !unmeasured.test(outcome);
+  const call = /^([\w.-]+)\(.*\)\s*=\s*(.*)$/.exec(entry);
+  if (!call) return observed(entry);
+  if (!known(entry)) return false;
+  const outcome = call[2]!;
+  // voiceOperationReceiptViewSchema permits these intermediate states.
+  // The terminal receipt is adjudicated separately by the owner.
+  if (
+    call[1] === "get_operation_status" &&
+    (outcome === "pending" || outcome === "unknown")
+  )
+    return true;
+  return known(outcome) && !unmeasured.test(outcome);
 }
 
 // Source pins are checked separately. They cannot establish that a tool,
@@ -590,7 +598,11 @@ function effectGaps(
     needsReceipt &&
     !observations(
       receipts,
-      (entry) => observed(entry) || ownerAdjudicatesOutcome(spec, entry),
+      // A zero receipt is absent. A zero count (e.g. no duplicates) can
+      // still be a valid observation.
+      (entry) =>
+        !/^(?:receipt\s*[:=]\s*)?0$/i.test(entry) &&
+        (observed(entry) || ownerAdjudicatesOutcome(spec, entry)),
     )
   )
     gaps.push("observed_effects.domain_receipts_verified");
