@@ -139,6 +139,7 @@ function snapshot({
   missing = false,
   extra = false,
   runSuffix = "",
+  failures = ["SIP_SIGNALING"],
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -438,37 +439,37 @@ function snapshot({
     const runKey = "run" + number;
     // Hold all other scope fields fixed when varying only the profile.
     const scope = { ...buildScope(candidateSha, profile), profile: runProfile };
-    if (splitScope && number === 3) scope.configSha256 = hash("other-config");
-    const stage = "SIP_SIGNALING";
-    const checkpoint = number === 1 ? trace(runKey + "-checkpoint") : undefined;
-    const record =
-      number === 1
-        ? {
-            version: VERSION,
-            status: "fail",
-            execution: {
-              startedAt: "2026-12-14T00:00:00.000Z",
-              endedAt: "2026-12-14T00:00:05.000Z",
-              collectorIdHash: hash("collector"),
-              hostedExecution: trace("execution"),
-              correlation: {
-                attemptIdHash: hash("attempt"),
-                callIdHash: hash("call"),
-                channelIdHash: hash("channel"),
-                workerSessionIdHash: hash("worker"),
-              },
-              observed: {},
-              checkpoints: [
-                { stage, atMs: 0, result: "fail", trace: checkpoint },
-              ],
+    if (splitScope && number === failures.length + 2)
+      scope.configSha256 = hash("other-config");
+    const stage = failures[number - 1];
+    const checkpoint = stage ? trace(runKey + "-checkpoint") : undefined;
+    const record = stage
+      ? {
+          version: VERSION,
+          status: "fail",
+          execution: {
+            startedAt: "2026-12-14T00:00:00.000Z",
+            endedAt: "2026-12-14T00:00:05.000Z",
+            collectorIdHash: hash("collector"),
+            hostedExecution: trace("execution"),
+            correlation: {
+              attemptIdHash: hash("attempt"),
+              callIdHash: hash("call"),
+              channelIdHash: hash("channel"),
+              workerSessionIdHash: hash("worker"),
             },
-            failure: {
-              firstFailedStage: stage,
-              lastSuccessfulStage: null,
-              trace: checkpoint,
-            },
-          }
-        : livePass(runKey, caseId, scope);
+            observed: {},
+            checkpoints: [
+              { stage, atMs: 0, result: "fail", trace: checkpoint },
+            ],
+          },
+          failure: {
+            firstFailedStage: stage,
+            lastSuccessfulStage: null,
+            trace: checkpoint,
+          },
+        }
+      : livePass(runKey, caseId, scope);
     const plan = {
       version: VERSION,
       cases: [
@@ -524,7 +525,7 @@ function snapshot({
       bundle: { run, plan, cases: [fullRecord] },
       pins,
       runSha256: manifestSha256(run),
-      ...(number === 1
+      ...(stage
         ? {
             remediation: {
               [caseId]: {
@@ -540,13 +541,13 @@ function snapshot({
     };
   }
   const audioAttempts = [
-    attempt(baseline, profile, "VA-L03", 1),
-    attempt(candidate, profile, "VA-L03", 2),
-    attempt(candidate, secondProfile, "VA-B04", 3),
+    ...failures.map((_, i) => attempt(baseline, profile, "VA-L03", i + 1)),
+    attempt(candidate, profile, "VA-L03", failures.length + 1),
+    attempt(candidate, secondProfile, "VA-B04", failures.length + 2),
     ...(extra
       ? [
-          attempt(previous, profile, "VA-L03", 4),
-          attempt(previous, profile, "VA-B04", 5),
+          attempt(previous, profile, "VA-L03", failures.length + 3),
+          attempt(previous, profile, "VA-B04", failures.length + 4),
         ]
       : []),
   ];
@@ -595,6 +596,58 @@ function attemptsFrom(dir: string): unknown[] {
   return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
     .audioAttempts;
 }
+
+it.each([
+  ["RTP_INGRESS", "no_audio"],
+  ["PROVIDER_AUDIO", "timeout"],
+  ["PBX_MEDIA", "failed"],
+])("distinguishes fixed-run SIP_SIGNALING from %s", async (stage, outcome) => {
+  const audio = snapshot();
+  const alternate = snapshot({ failures: [stage] });
+  const before = release(current, current, attemptsFrom(audio));
+  const after = release(current, current, attemptsFrom(alternate));
+  const same = await check(audio, before, 0);
+  const changed = await check(audio, after, 0);
+  const otherSide = await check(alternate, after, 0);
+  const caseId = "VA-L03";
+  const first = (report: typeof same.report) =>
+    report.cases.find((c: { caseId: string }) => c.caseId === caseId)
+      .attempts[0];
+  const source = first(same.report);
+  expect(source).toMatchObject({
+    formalStatus: "failed",
+    harnessOutcome: "no_answer",
+    artifactsVerified: true,
+  });
+  expect(first(otherSide.report)).toMatchObject({
+    candidateSha: source.candidateSha,
+    profile: source.profile,
+    scopeSha256: source.scopeSha256,
+    runIdHash: source.runIdHash,
+    attemptedAt: source.attemptedAt,
+    formalStatus: "failed",
+    artifactsVerified: true,
+    harnessOutcome: outcome,
+  });
+  expect(changed.report).toEqual(same.report);
+  expect(changed.finding).toEqual(same.finding);
+  const row = changed.review.scopeConsistency.cases.find(
+    (c: { caseId: string }) => c.caseId === caseId,
+  );
+  expect(row.status).toBe("matched");
+  expect(row.groups[0]).toMatchObject({
+    runBinding: "matched",
+    gaps: [],
+    audio: { formalStatuses: ["failed"] },
+    release: { formalStatuses: ["failed"] },
+  });
+  const published = runCoverage([after]);
+  expect(published.status).toBe(1);
+  expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
+  expect(published).toEqual(runCoverage([before]));
+  expect(changed.review).toEqual(same.review);
+  expect(row.outcomeStatus).toBe("mismatch");
+});
 
 it("diagnoses fixed-history artifact gaps even when neither side fully accepts", async () => {
   const audio = snapshot();
