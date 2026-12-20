@@ -6470,7 +6470,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
             describe("serialized response", () => {
               it.each(["failed", "accepted"] as const)(
-                "rejects a %s receipt encoded as JSON",
+                "rejects receipt status %s encoded as JSON",
                 (status) => {
                   expectRejected(
                     historyCase(({ actionReceipt }) =>
@@ -6493,6 +6493,41 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 expectAllowed(
                   historyCase(({ actionReceipt }) =>
                     JSON.stringify(write(actionReceipt)),
+                  ),
+                );
+              });
+              it.each([true, false])(
+                "checks standalone ActionReceipt records (serialized=%s)",
+                (serialized) => {
+                  expectRejected(
+                    historyCase(({ actionReceipt }) => {
+                      const failed = { ...actionReceipt, status: "failed" };
+                      const record = snake ? deepToSnake(failed) : failed;
+                      return serialized ? JSON.stringify(record) : record;
+                    }),
+                    "OPS_RECEIPT_MISMATCH",
+                  );
+                },
+              );
+              it("keeps matching standalone receipts for a platform write", () => {
+                expectAllowed(
+                  historyCase(
+                    ({ actionReceipt }) =>
+                      JSON.stringify(
+                        snake ? deepToSnake(actionReceipt) : actionReceipt,
+                      ),
+                    2,
+                  ),
+                );
+              });
+              it("keeps a nested gate's state separate from the task receipt", () => {
+                expectAllowed(
+                  historyCase(({ actionReceipt }) =>
+                    JSON.stringify(
+                      write(actionReceipt, {
+                        complianceGates: [{ state: "cleared" }],
+                      }),
+                    ),
                   ),
                 );
               });
