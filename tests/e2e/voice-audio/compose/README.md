@@ -164,6 +164,27 @@ Step 3 must reuse step 2's booking receipt and still include
 rejects duplicate checks and exclusively selects the API-timeout variant.
 VA-R06 remains the D2 case and VA-R04 provides D1 support.
 
+## Pending approvals for selected cases
+
+At the same selection point, `buildSmokePlan(caseMap)` checks each D2 case
+against the `unverified_approvals.d2` list for its own `case_id`. The planner
+freezes these lists from the same private [case map](../case-map/case-map.mjs)
+used for the step checks. Editing the input catalog, another case, or a
+previous result cannot change the requirements.
+
+Each required key must occur exactly once. Reordering is valid and
+`pending_approvals` preserves the supplied order in a separate array for
+each selection, including both uses of VA-B01. An empty or mismatched
+list raises `missing_approval:<case-id>:d2`. Removing an item never grants
+approval. The parent `VOICE-E2E-COMPOSE-001` still needs to verify the
+actual approval receipts before execution.
+
+Catalog, receipt and step-specific diagnostics retain priority. For example,
+removing `isolated_dispatch_pool` from VA-B01 breaks the step 3 receipt
+binding. Step 9 checks VA-R06 against its own D2 list, VA-R04 against its
+D1 support requirements and the API-timeout variant against its separate
+live execution and dispatch requirements.
+
 ## How `VOICE-E2E-COMPOSE-001` wires this in
 
 Per the execution plan, COMPOSE's job is to "串唯一測試入口、readiness、資源隔離、
@@ -190,6 +211,41 @@ remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
 composition module and its interface.
 
 ## Offline verification
+
+### D2 approval coverage (`VOICE-E2E-COMPOSE-001-DEV-14`)
+
+The [coverage tests](./smoke-approval-coverage.test.mjs) enumerate the D2
+case IDs returned by [`buildSmokePlan`](./smoke-plan.mjs), count VA-B01
+once and remove one key per fresh copy of the formal input. The starting
+`origin/dev` was `a16316f1ea3149898feb359a96a7edc73d48cd65`, with the
+same planner and case map as #4184 (`32a451c3d`). The test-only commit
+`722bfac1c` reproduces the original behavior. Node v22.23.2 ran all 89
+tests there (11 passed, 78 failed, exit 1) and at `b42fd2c7f` (89 passed,
+0 failed, exit 0). Neither run skipped any tests.
+
+| Input                                                                                              | Original result                                  | Result with `requireD2Approvals`                                         |
+| -------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------ |
+| Formal plan and reordered keys                                                                     | Ten `not_run` steps with all role-specific lists | Same lists in supplied order                                             |
+| VA-B01 without `live_provider_budget`                                                              | Selected in steps 2 and 3                        | `missing_approval:VA-B01:d2`                                             |
+| All 75 single deletions across 15 cases, including the example above                               | 71 accepted, 4 rejected                          | 75 rejected, preserving the VA-B01 receipt error and three VA-R06 errors |
+| D3 substitution, duplicate replacement, Geo/SIP swap, catalog alias, empty list and two extra keys | All seven accepted                               | All seven rejected                                                       |
+| Missing step 4 approval alongside a check, D1, timeout variant or catalog error                    | Four specific diagnostics                        | Same four diagnostics                                                    |
+
+```sh
+d=tests/e2e/voice-audio
+timeout 30s node --test --test-reporter=tap "$d/compose/smoke-approval-coverage.test.mjs"
+timeout 30s node --test "$d"/compose/smoke*.test.mjs
+timeout 30s node --test "$d"/compose/*.test.mjs
+timeout 30s node --test "$d/case-map/case-map.test.mjs"
+timeout 30s node --test "$d/ci/hosted-plan.test.mjs"
+```
+
+The smoke suite passed 379/379. The full COMPOSE suite passed 449/449,
+including smoke. Case-map passed 30/30 and offline hosted-plan passed
+10/10. Each regression command exited 0 with zero skipped. After Codex
+review, CI and merge to `dev` on the submitted candidate, the parent task
+uses the existing `loadSmokePlan()` or `buildSmokePlan(caseMap)` call in
+its selection stage. Hosted execution and acceptance remain with the parent.
 
 ### Required smoke checks (`VOICE-E2E-COMPOSE-001-DEV-13`)
 
