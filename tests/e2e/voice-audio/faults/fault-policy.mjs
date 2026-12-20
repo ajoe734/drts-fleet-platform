@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import {
-  authorityFields, authorizedRecovery, authorizedToolEvent, sameAuthority, validAuthority,
+  authorityFields,
+  authorizedRecovery,
+  authorizedToolEvent,
+  sameAuthority,
+  validAuthority,
 } from "./fault-authority.mjs";
 
 // These are observations from the caller, never actions or tool results.
@@ -78,7 +82,8 @@ const scheduled = new WeakMap();
 function pinTrigger(trigger) {
   if (trigger.status === "triggered") {
     const snapshot = Object.freeze({
-      ...trigger, handoff: trigger.handoff && Object.freeze({ ...trigger.handoff }),
+      ...trigger,
+      handoff: trigger.handoff && Object.freeze({ ...trigger.handoff }),
     });
     scheduled.set(trigger, snapshot);
     scheduled.set(snapshot, snapshot);
@@ -151,10 +156,7 @@ export function scheduleFaults(plan, events, nowMs) {
     lastMs = event.atMs;
     seen.set(event.eventId, event);
     if (event.atMs < startedAtMs || event.atMs >= triggerDeadlineMs) continue;
-    if (
-      isToolEvent(event.type) && !authorizedToolEvent(plan, event)
-    )
-      continue;
+    if (isToolEvent(event.type) && !authorizedToolEvent(plan, event)) continue;
     if (!candidates.has(event.type)) candidates.set(event.type, []);
     candidates.get(event.type).push(event);
   }
@@ -178,9 +180,13 @@ export function scheduleFaults(plan, events, nowMs) {
         ...(isToolEvent(on) && {
           ...authorityFields(plan),
           replyPending: event?.replyPending === true,
-          rejectedToolCallIds: Object.freeze(event ? event.toolEvents
-            .filter(row => row.type === "provider_schema_rejected")
-            .map(row => row.toolCallIdHash) : []),
+          rejectedToolCallIds: Object.freeze(
+            event
+              ? event.toolEvents
+                  .filter((row) => row.type === "provider_schema_rejected")
+                  .map((row) => row.toolCallIdHash)
+              : [],
+          ),
         }),
         kind,
         on,
@@ -320,8 +326,10 @@ function hasClosure(booking) {
 }
 
 function originalCheckpoint(row, trigger) {
-  return inScope(row, trigger) &&
-    (!isToolFault(trigger.kind) || sameAuthority(trigger, row));
+  return (
+    inScope(row, trigger) &&
+    (!isToolFault(trigger.kind) || sameAuthority(trigger, row))
+  );
 }
 
 function verifiedReplay(trigger, observed, readback) {
@@ -482,7 +490,7 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     !before.booking ||
     (isToolFault(trigger.kind) &&
       (before.booking.operationRef !== trigger.operationRef ||
-       before.booking.receiptId !== trigger.receiptId))
+        before.booking.receiptId !== trigger.receiptId))
   )
     return fail("baseline", "missing_booking", "TRANSACTION_RECEIPT");
   lastSuccessfulStage = "baseline";

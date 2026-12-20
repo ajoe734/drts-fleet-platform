@@ -1,6 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { authorityFields } from "./fault-authority.mjs";
-import { assessRecovery, FAULT_KINDS, scheduledSnapshot } from "./fault-policy.mjs";
+import {
+  assessRecovery,
+  FAULT_KINDS,
+  scheduledSnapshot,
+} from "./fault-policy.mjs";
 
 // This module executes a `scheduleFaults` trigger at most once per run. It
 // never schedules, injects RTP, drives a scenario timeline, or owns a
