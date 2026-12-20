@@ -5075,16 +5075,22 @@ const SAME_HTTP_RESPONSE_CHILD_KEYS = new Set<string>([
 
 // Only transport wrappers and direct data belong to this response. Lists,
 // history, retry_success and server_readback start independent traversals.
-function collectOpsHttpResponse(root: Record<string, unknown>) {
+function collectOpsHttpResponse(
+  root: Record<string, unknown>,
+  enclosing: Record<string, unknown>[] = [],
+) {
   const records = [root];
   const seen = new Set<object>(records);
   for (const record of records) {
     for (const key of SAME_HTTP_RESPONSE_CHILD_KEYS) {
       const value = record[key];
       if (value == null) continue;
-      const children = typeof value === "string"
-        ? extractStructuredObservationsFromText(value).observations.map((obs) => obs.root)
-        : [value];
+      const children =
+        typeof value === "string"
+          ? extractStructuredObservationsFromText(value).observations.map(
+              (obs) => obs.root,
+            )
+          : [value];
       for (const child of children) {
         if (!isRecord(child) || seen.has(child)) continue;
         seen.add(child);
@@ -5092,7 +5098,11 @@ function collectOpsHttpResponse(root: Record<string, unknown>) {
       }
     }
   }
-  return summarizeOpsHttpResponse(records, parseUtcTimestampUs);
+  const all = enclosing.length ? [...enclosing, ...records] : records;
+  return {
+    records: all,
+    ...summarizeOpsHttpResponse(all, parseUtcTimestampUs),
+  };
 }
 
 function collectOpsLayers(
@@ -5117,6 +5127,7 @@ function collectOpsLayers(
     envelopeErrorRetryable?: boolean;
     fromEnvelopeData?: boolean;
     response?: ReturnType<typeof collectOpsHttpResponse>;
+    enclosing?: Record<string, unknown>[];
     observedAtUs: bigint | null;
   }> = [
     {
@@ -5145,7 +5156,14 @@ function collectOpsLayers(
     visited.add(value);
     if (Array.isArray(value)) {
       for (const item of value) {
-        pending.push({ ...current, value: item, fromEnvelopeData: false });
+        // Preserve enclosing transport fields, but never pool separate list entries.
+        const { response, ...rest } = current;
+        pending.push({
+          ...rest,
+          ...(response && { enclosing: response.records }),
+          value: item,
+          fromEnvelopeData: false,
+        });
       }
       continue;
     }
@@ -5155,7 +5173,8 @@ function collectOpsLayers(
     const ownMeta = isRecord(obj.meta) ? obj.meta : null;
     const meta = ownMeta ?? ("data" in obj ? {} : parent);
     const ownRequestId = getSingleExplicitRequestId(obj, ownMeta);
-    const response = current.response ?? collectOpsHttpResponse(obj);
+    const response =
+      current.response ?? collectOpsHttpResponse(obj, current.enclosing);
     const { requestIds, timestamps, bodyless } = response;
     const inheritedEnvelopeError =
       current.envelopeError === true &&
@@ -5172,7 +5191,7 @@ function collectOpsLayers(
       if (inheritedEnvelopeError) {
         envelopeErrorRequestId = current.envelopeErrorRequestId ?? null;
       } else {
-        envelopeErrorRequestId = ownRequestId;
+        envelopeErrorRequestId = response.errorRequestId;
       }
     }
     const ownEnvelopeErrorRetryable = response.retryable;
@@ -5189,8 +5208,10 @@ function collectOpsLayers(
     // A nested history cannot contain a write newer than its enclosing
     // observation, even when the history entry has no API metadata.
     let { observedAtUs } = current;
-    if (response.observedAtUs !== null &&
-        (observedAtUs === null || response.observedAtUs < observedAtUs)) {
+    if (
+      response.observedAtUs !== null &&
+      (observedAtUs === null || response.observedAtUs < observedAtUs)
+    ) {
       observedAtUs = response.observedAtUs;
     }
     if (
@@ -5282,6 +5303,7 @@ function collectOpsLayers(
         (typeof child === "string" &&
           (child.includes("{") || child.includes("[")))
       ) {
+        const sameResponse = SAME_HTTP_RESPONSE_CHILD_KEYS.has(key);
         const isRetry = key === "retry_success" || key === "retrySuccess";
         const separateResponse = isRetry || key === "server_readback";
         pending.push({
@@ -5320,9 +5342,13 @@ function collectOpsLayers(
             ownMeta !== null &&
             isRecord(child) &&
             response.canProveWrite,
-          ...(SAME_HTTP_RESPONSE_CHILD_KEYS.has(key) && { response }),
-          // Keep the capture's bound, not the earlier attempt's observation.
-          observedAtUs: separateResponse ? current.observedAtUs : observedAtUs,
+          ...(sameResponse && { response }),
+          // Reapply the shared bound within this response. The next attempt
+          // and canonical readback inherit only the surrounding capture.
+          observedAtUs:
+            sameResponse || separateResponse
+              ? current.observedAtUs
+              : observedAtUs,
         });
       }
     }

@@ -9532,7 +9532,10 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                   runHistoryForIndex(6, (R, _, E) => [
                     makePriorFailure(R),
                     {
-                      response: { status_code: 503, request_id: "REQ-OTHER-01" },
+                      response: {
+                        status_code: 503,
+                        request_id: "REQ-OTHER-01",
+                      },
                       retry_success: E,
                     },
                   ]),

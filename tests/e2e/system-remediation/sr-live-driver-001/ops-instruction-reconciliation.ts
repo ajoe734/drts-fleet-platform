@@ -601,7 +601,8 @@ export function summarizeOpsHttpResponse(records: Json[], parseUtc: ParseUtc) {
     }
     for (const target of meta ? [record, meta] : [record]) {
       targets.push(target);
-      for (const request of aliases(target, "requestId")) requestIds.add(request);
+      for (const request of aliases(target, "requestId"))
+        requestIds.add(request);
       if (target.timestamp !== undefined) timestamps.add(target.timestamp);
       for (const raw of aliases(target, "observedAtUtc")) {
         const time = parseUtc(raw);
@@ -616,11 +617,26 @@ export function summarizeOpsHttpResponse(records: Json[], parseUtc: ParseUtc) {
       error ||= hasExplicitApiError(target) || hasErrorHttpStatusCode(target);
     }
   }
+  // An unbound transport error cannot borrow a nested body's request ID
+  // to exempt a later retry. An identified nested response can stand alone.
+  const root = records[0]!;
+  const unboundError =
+    (hasExplicitApiError(root) || hasErrorHttpStatusCode(root)) &&
+    getSingleExplicitRequestId(root, isRecord(root.meta) ? root.meta : null) ===
+      null;
+  const [requestId] = requestIds;
   const bodyless = [...statuses].some((status) =>
     BODYLESS_SUCCESS_HTTP_STATUS_CODES.has(status),
   );
   return {
     requestIds: [...requestIds],
+    errorRequestId:
+      !unboundError &&
+      requestIds.size === 1 &&
+      typeof requestId === "string" &&
+      requestId.trim() !== ""
+        ? requestId
+        : null,
     timestamps: [...timestamps],
     observedAtUs,
     error,
