@@ -139,6 +139,7 @@ function snapshot({
   missing = false,
   extra = false,
   runSuffix = "",
+  failures = ["SIP_SIGNALING"],
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -438,37 +439,37 @@ function snapshot({
     const runKey = "run" + number;
     // Hold all other scope fields fixed when varying only the profile.
     const scope = { ...buildScope(candidateSha, profile), profile: runProfile };
-    if (splitScope && number === 3) scope.configSha256 = hash("other-config");
-    const stage = "SIP_SIGNALING";
-    const checkpoint = number === 1 ? trace(runKey + "-checkpoint") : undefined;
-    const record =
-      number === 1
-        ? {
-            version: VERSION,
-            status: "fail",
-            execution: {
-              startedAt: "2026-12-14T00:00:00.000Z",
-              endedAt: "2026-12-14T00:00:05.000Z",
-              collectorIdHash: hash("collector"),
-              hostedExecution: trace("execution"),
-              correlation: {
-                attemptIdHash: hash("attempt"),
-                callIdHash: hash("call"),
-                channelIdHash: hash("channel"),
-                workerSessionIdHash: hash("worker"),
-              },
-              observed: {},
-              checkpoints: [
-                { stage, atMs: 0, result: "fail", trace: checkpoint },
-              ],
+    if (splitScope && number === failures.length + 2)
+      scope.configSha256 = hash("other-config");
+    const stage = failures[number - 1];
+    const checkpoint = stage ? trace(runKey + "-checkpoint") : undefined;
+    const record = stage
+      ? {
+          version: VERSION,
+          status: "fail",
+          execution: {
+            startedAt: "2026-12-14T00:00:00.000Z",
+            endedAt: "2026-12-14T00:00:05.000Z",
+            collectorIdHash: hash("collector"),
+            hostedExecution: trace("execution"),
+            correlation: {
+              attemptIdHash: hash("attempt"),
+              callIdHash: hash("call"),
+              channelIdHash: hash("channel"),
+              workerSessionIdHash: hash("worker"),
             },
-            failure: {
-              firstFailedStage: stage,
-              lastSuccessfulStage: null,
-              trace: checkpoint,
-            },
-          }
-        : livePass(runKey, caseId, scope);
+            observed: {},
+            checkpoints: [
+              { stage, atMs: 0, result: "fail", trace: checkpoint },
+            ],
+          },
+          failure: {
+            firstFailedStage: stage,
+            lastSuccessfulStage: null,
+            trace: checkpoint,
+          },
+        }
+      : livePass(runKey, caseId, scope);
     const plan = {
       version: VERSION,
       cases: [
@@ -524,7 +525,7 @@ function snapshot({
       bundle: { run, plan, cases: [fullRecord] },
       pins,
       runSha256: manifestSha256(run),
-      ...(number === 1
+      ...(stage
         ? {
             remediation: {
               [caseId]: {
@@ -540,13 +541,13 @@ function snapshot({
     };
   }
   const audioAttempts = [
-    attempt(baseline, profile, "VA-L03", 1),
-    attempt(candidate, profile, "VA-L03", 2),
-    attempt(candidate, secondProfile, "VA-B04", 3),
+    ...failures.map((_, i) => attempt(baseline, profile, "VA-L03", i + 1)),
+    attempt(candidate, profile, "VA-L03", failures.length + 1),
+    attempt(candidate, secondProfile, "VA-B04", failures.length + 2),
     ...(extra
       ? [
-          attempt(previous, profile, "VA-L03", 4),
-          attempt(previous, profile, "VA-B04", 5),
+          attempt(previous, profile, "VA-L03", failures.length + 3),
+          attempt(previous, profile, "VA-B04", failures.length + 4),
         ]
       : []),
   ];
@@ -595,6 +596,152 @@ function attemptsFrom(dir: string): unknown[] {
   return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
     .audioAttempts;
 }
+
+it.each([
+  ["RTP_INGRESS", "no_audio"],
+  ["PROVIDER_AUDIO", "timeout"],
+  ["PBX_MEDIA", "failed"],
+])("distinguishes fixed-run SIP_SIGNALING from %s", async (stage, outcome) => {
+  const audio = snapshot();
+  const alternate = snapshot({ failures: [stage] });
+  const before = release(current, current, attemptsFrom(audio));
+  const after = release(current, current, attemptsFrom(alternate));
+  const same = await check(audio, before, 0);
+  const changed = await check(audio, after, 0);
+  const otherSide = await check(alternate, after, 0);
+  const caseId = "VA-L03";
+  const first = (report: typeof same.report) =>
+    report.cases.find((c: { caseId: string }) => c.caseId === caseId)
+      .attempts[0];
+  const source = first(same.report);
+  expect(source).toMatchObject({
+    formalStatus: "failed",
+    harnessOutcome: "no_answer",
+    artifactsVerified: true,
+  });
+  expect(first(otherSide.report)).toMatchObject({
+    candidateSha: source.candidateSha,
+    profile: source.profile,
+    scopeSha256: source.scopeSha256,
+    runIdHash: source.runIdHash,
+    attemptedAt: source.attemptedAt,
+    formalStatus: "failed",
+    artifactsVerified: true,
+    harnessOutcome: outcome,
+  });
+  expect(changed.report).toEqual(same.report);
+  expect(changed.finding).toEqual(same.finding);
+  const row = changed.review.scopeConsistency.cases.find(
+    (c: { caseId: string }) => c.caseId === caseId,
+  );
+  expect(row.status).toBe("matched");
+  expect(row.groups[0]).toMatchObject({
+    runBinding: "matched",
+    gaps: [],
+    audio: { formalStatuses: ["failed"] },
+    release: { formalStatuses: ["failed"] },
+  });
+  const published = runCoverage([after]);
+  expect(published.status).toBe(1);
+  const result = JSON.parse(published.stdout);
+  expect(result.audioRejected).toEqual([]);
+  const item = result.cases
+    .find((c: { case_id: string }) => c.case_id === caseId)
+    .items.find(
+      (i: { level: string }) =>
+        i.level === "D2_formal_composition_live_provider",
+    );
+  expect(item.audioScopes[0].attempts[0]).toEqual({
+    runIdHash: source.runIdHash,
+    attemptedAt: source.attemptedAt,
+    formalStatus: "failed",
+    harnessOutcome: outcome,
+    gaps: ["pending_remediation_verification"],
+  });
+  const sameRow = same.review.scopeConsistency.cases.find(
+    (c: { caseId: string }) => c.caseId === caseId,
+  );
+  expect(sameRow.outcomeStatus).toBe("matched");
+  expect(row.groups[0].acceptance).toEqual(sameRow.groups[0].acceptance);
+  expect(row.outcomeStatus).toBe("mismatch");
+  expect(row.groups[0].outcome).toEqual({
+    status: "mismatch",
+    differences: [{ index: 0, audio: "no_answer", release: outcome }],
+  });
+  for (const marker of [
+    profile,
+    stage,
+    "SIP_SIGNALING",
+    source.correlation.callIdHash,
+    source.firstFailedTraceSha256,
+    fixTaskId,
+    audio,
+    after,
+  ])
+    expect(published.stdout).not.toContain(marker);
+  for (const marker of [
+    stage,
+    source.runIdHash,
+    source.attemptedAt,
+    source.correlation.callIdHash,
+    source.firstFailedTraceSha256,
+  ])
+    expect(JSON.stringify(changed.review.scopeConsistency)).not.toContain(
+      marker,
+    );
+});
+
+it("finds swapped failures before a same-scope success without granting a refreeze", async () => {
+  const failures = ["OUTPUT_AUDIO", "WORKER_SESSION"];
+  const audio = snapshot({ baseline: current, failures });
+  const swapped = snapshot({
+    baseline: current,
+    failures: [...failures].reverse(),
+  });
+  const read = async (source: string) => {
+    const result = await runRefreezeReview([
+      audio,
+      release(current, current, attemptsFrom(source)),
+    ]);
+    expect(result.status).toBe(1);
+    const { refreezeReview: review, rejected } = JSON.parse(result.stdout);
+    expect(rejected).toEqual([]);
+    expect(review.scopeConsistency.gaps).toEqual([]);
+    expect(review.findings).toHaveLength(2);
+    for (const finding of review.findings)
+      expect(finding.gaps).toContain("no_new_freeze");
+    return review.scopeConsistency.cases.find(
+      (c: { caseId: string }) => c.caseId === "VA-L03",
+    );
+  };
+  const same = await read(audio);
+  expect(same.groups[0].outcome).toEqual({
+    status: "matched",
+    differences: [],
+  });
+  const changed = await read(swapped);
+  expect(changed.groups[0].acceptance).toEqual(same.groups[0].acceptance);
+  expect(changed).toMatchObject({
+    status: "matched",
+    outcomeStatus: "mismatch",
+    groups: [
+      {
+        runBinding: "matched",
+        audio: {
+          formalStatuses: ["failed", "failed", "passed"],
+          latestFormalStatus: "passed",
+        },
+        outcome: {
+          status: "mismatch",
+          differences: [
+            { index: 0, audio: "no_audio", release: "timeout" },
+            { index: 1, audio: "timeout", release: "no_audio" },
+          ],
+        },
+      },
+    ],
+  });
+});
 
 it("diagnoses fixed-history artifact gaps even when neither side fully accepts", async () => {
   const audio = snapshot();
@@ -801,6 +948,7 @@ it("separates run hashes from equal times and formal statuses", async () => {
       status: "mismatch",
       runBinding: "unknown",
       acceptance: { status: "unknown" },
+      outcome: { status: "unknown" },
       gaps: ["run_id_mismatch"],
     });
   }
@@ -827,12 +975,14 @@ it("does not trust the surviving history after a duplicate run rejection", async
   ).toMatchObject({
     status: "unknown",
     acceptanceStatus: "unknown",
+    outcomeStatus: "unknown",
     audioStatus: "passed",
     releaseD2: { verified: false, unexecuted: true, status: "not_run" },
     groups: [
       {
         runBinding: "unknown",
         acceptance: { status: "unknown" },
+        outcome: { status: "unknown" },
         release: { formalStatuses: ["passed"] },
       },
     ],
@@ -883,6 +1033,7 @@ it("keeps the original Audio-SIP verdict and unexecuted flag separate from match
   expect(await read([receipt, receipt])).toMatchObject({
     status: "unknown",
     acceptanceStatus: "unknown",
+    outcomeStatus: "unknown",
     gaps: ["duplicate_receipt"],
     releaseD2: { providerPath: null, receiptStatuses: ["not_run", "not_run"] },
   });
@@ -896,6 +1047,7 @@ it("keeps the original Audio-SIP verdict and unexecuted flag separate from match
   ).toMatchObject({
     status: "unknown",
     acceptanceStatus: "unknown",
+    outcomeStatus: "unknown",
     gaps: ["audio.unresolved"],
     releaseD2: { audioStatus: null },
   });
@@ -1035,6 +1187,7 @@ it("preserves the original report's input issues and never credits an incomplete
     ),
   ).toMatchObject({
     acceptanceStatus: "unknown",
+    outcomeStatus: "unknown",
     groups: [{ acceptance: { status: "unknown" } }],
   });
   expect(
@@ -1063,7 +1216,10 @@ it("retains the full denominator without attempts and propagates fatal reader er
   const empty = await runRefreezeReview([dir]);
   expect(empty.status).toBe(1);
   const rows = JSON.parse(empty.stdout).refreezeReview.scopeConsistency.cases;
-  for (const row of rows) expect(row.acceptanceStatus).toBe(row.status);
+  for (const row of rows) {
+    expect(row.acceptanceStatus).toBe(row.status);
+    expect(row.outcomeStatus).toBe(row.status);
+  }
   expect(
     rows.filter((row: { status: string }) => row.status === "unknown"),
   ).toHaveLength(77);
@@ -1103,7 +1259,8 @@ it("retains the formal diagnosis gaps when the claimed fix belongs to another ow
 it("runs the same two readers at the CLI boundary", () => {
   const entry = fileURLToPath(new URL("./refreeze-review.ts", import.meta.url));
   const audio = snapshot();
-  const freeze = release(current, current, attemptsFrom(audio));
+  const alternate = snapshot({ failures: ["RTP_INGRESS"] });
+  const freeze = release(current, current, attemptsFrom(alternate));
   const result = spawnSync(
     process.execPath,
     ["--import", "tsx", entry, audio, freeze],
@@ -1122,7 +1279,13 @@ it("runs the same two readers at the CLI boundary", () => {
         denominator: 86,
         cases: expect.arrayContaining([
           expect.objectContaining({
+            caseId: "VA-L03",
+            status: "matched",
+            outcomeStatus: "mismatch",
+          }),
+          expect.objectContaining({
             caseId: "VA-B04",
+            outcomeStatus: "matched",
             status: "matched",
             acceptanceStatus: "mismatch",
           }),

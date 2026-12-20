@@ -3,6 +3,7 @@ import {
   type ReleaseReport,
 } from "../voice-release-evidence/run-coverage";
 import { compareBoundAcceptance } from "./acceptance-consistency";
+import { compareBoundOutcomes } from "./outcome-consistency";
 
 type History = {
   candidateSha: string;
@@ -14,6 +15,7 @@ type History = {
     runIdHash: string | null;
     attemptedAt: string;
     formalStatus: string;
+    harnessOutcome?: unknown;
     gaps: string[];
   }[];
 };
@@ -90,13 +92,14 @@ function compareGroup(group: Group, incomplete: boolean) {
 
     if (!incomplete && unique) status = gaps.length ? "mismatch" : "matched";
   }
+  const bound =
+    runBinding === "matched" && a && r ? { audio: a, release: r } : null;
   return {
     ...identity,
     status,
     runBinding,
-    acceptance: compareBoundAcceptance(
-      runBinding === "matched" && a && r ? { audio: a, release: r } : null,
-    ),
+    acceptance: compareBoundAcceptance(bound),
+    outcome: compareBoundOutcomes(bound),
     gaps,
     audio: a ? summarize(a) : null,
     release: r ? summarize(r) : null,
@@ -187,6 +190,10 @@ export function compareD2Scopes(
       acceptanceStatus: caseStatus(
         row.requiresD2Report,
         groups.map((g) => g.acceptance.status),
+      ),
+      outcomeStatus: caseStatus(
+        row.requiresD2Report,
+        groups.map((g) => g.outcome.status),
       ),
       audioStatus,
       releaseD2: item

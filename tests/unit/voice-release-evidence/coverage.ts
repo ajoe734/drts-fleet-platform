@@ -343,8 +343,10 @@ type AudioScope = {
   fullyAccepted: boolean;
   gaps: string[];
   attempts: {
+    runIdHash: string;
     attemptedAt: string;
     formalStatus: EvidenceStatus;
+    harnessOutcome?: unknown;
     gaps: string[];
   }[];
 };
