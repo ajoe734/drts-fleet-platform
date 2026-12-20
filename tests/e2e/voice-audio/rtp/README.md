@@ -10,7 +10,7 @@
 - `tests/e2e/voice-audio/sip-to-llm-sim/sip-rtp-ua.mjs`（RTP 封包編解碼欄位：`sequenceNumber`、`timestamp`、`ssrc`、`payloadType`、`payload`）與同目錄 `audio-synth.mjs`（μ-law↔PCM16、`encodeWavPcm16`/`decodeWavPcm16`，本模組直接重用，未重寫）。
 - `tests/e2e/voice-audio/sip-ua-spike/verify_capture.py` 的 `rtp_stream`/`validate_trace`（既有 SPIKE 分析）：該函式是「乾淨基準」驗證器，任何遺失、重排或重複即直接拒絕整段擷取。本模組的差異正是把這類情況從「直接拒絕」改成「可計算的統計結果」（參見下方驗收對照），且不觸碰 SPIKE 的音調區段判定（`audio.py` 的 `has_tone`/`count_tone`）或建立第二條實際通話路徑。
 
-輸入是**單一已排序（依到達時間遞增）的合併封包陣列**，模擬一次擷取中雙向交錯到達的紀錄；每筆紀錄明確帶 `direction`、`ssrc`、`payloadType`、`sequenceNumber`、`timestamp`、`arrivalMs`、`payload`（PCMU 20 ms/160 bytes）。純函式運算，不開 socket、不綁 UA、不啟動 PBX 或服務。
+輸入是**依到達時間排序（允許同時到達）的單一合併封包陣列**，模擬一次擷取中雙向交錯到達的紀錄；每筆紀錄明確帶 `direction`、`ssrc`、`payloadType`、`sequenceNumber`、`timestamp`、`arrivalMs`、`payload`（PCMU 20 ms/160 bytes）。純函式運算，不開 socket、不綁 UA、不啟動 PBX 或服務。
 
 ## 介面
 
@@ -33,6 +33,7 @@ const result = analyzeBidirectionalCall(packets, {
 ```
 
 - `analyzeTrackPackets`／`reconstructTrackPcm` 作用於**單一方向、單一 SSRC**的封包陣列（到達順序 = 輸入陣列順序）；`analyzeBidirectionalCall` 是合併擷取的入口，依 `direction` 分流後各自呼叫前兩者，並加上跨方向檢查。
+- 每包 `payload` 必須是恰好 160 bytes 的 `Uint8Array` 或 Node.js `Buffer`，可用較大緩衝區中的 160-byte 視圖。首包及重複包均在去重前驗證。型別不符拋出 `invalid_payload_bytes`，視圖大小或 `profile.samplesPerPacket` 不符拋出 `invalid_payload_sample_count`。任一方向驗證失敗，整次呼叫拋錯，不回傳分軌 WAV。
 - 序號（16 位）與 timestamp（32 位）皆以回繞感知（wrap-aware）展開；展開後以「序號差 × 160 樣本」反推期望 timestamp 並逐包核對，任何不一致（外來或毀損封包）直接拒絕（`timestamp_inconsistent_with_sequence_at_arrival_index_*`）。
 - 統計以展開後序號去重計數：`receivedPacketCount` 僅計相異序號、`duplicatePacketCount` 計同序號重複到達、`reorderedPacketCount` 計到達時小於當時已知最大序號的「新」序號、`lostPacketCount = expectedPacketCount - receivedPacketCount`。三者互不誤記（見下方對照）。
 - `jitterMs` 採 RFC 3550 §6.4.1 平滑估計，僅在相異序號的到達序列上累加，重複到達略過不參與估計。
@@ -56,7 +57,7 @@ const result = analyzeBidirectionalCall(packets, {
 timeout 30s node --test tests/e2e/voice-audio/rtp/track-analysis.test.mjs
 ```
 
-本機（Node.js `v22.23.2`）實測 29 項全數通過（`node --test`，退出 0）。正例涵蓋：PCMU 單聲道 20 ms/160 samples 乾淨基準（含逐樣本內容雜湊以 `ulawSampleToLinear16` 獨立覆核）、16 位序號回繞、32 位 timestamp 回繞、重複、重排、遺失、重複＋重排＋遺失同時出現的單一向量、抖動（以手算 RFC 3550 公式覆核兩個案例，含重複到達不干擾抖動估計）、雙向重疊序號/timestamp 空間的來源隔離、μ-law 飽和碼削波偵測。反例涵蓋：混 SSRC、payload 長度錯誤、非 PCMU payload type、到達時間非遞增、timestamp 與序號不一致、序號/timestamp/SSRC 超界、空軌、宣告取樣率錯誤、未知方向標籤、缺一方向、同方向混 SSRC、跨方向共用 SSRC（PBX Playback 冒充 caller）、空回音、角色設定錯誤、空擷取、WAV 無法解析。
+本機（Node.js `v22.23.2`）實測 29 項全數通過（`node --test`，退出 0）。正例涵蓋：PCMU 單聲道 20 ms/160 samples 乾淨基準（含逐樣本內容雜湊以 `ulawSampleToLinear16` 獨立覆核）、16 位序號回繞、32 位 timestamp 回繞、重複、重排、遺失、重複＋重排＋遺失同時出現的單一向量、抖動（以手算 RFC 3550 公式覆核兩個案例，含重複到達不干擾抖動估計）、雙向重疊序號/timestamp 空間的來源隔離、μ-law 飽和碼削波偵測。反例涵蓋：混 SSRC、payload 長度錯誤、非 PCMU payload type、到達時間倒退、timestamp 與序號不一致、序號/timestamp/SSRC 超界、空軌、宣告取樣率錯誤、未知方向標籤、缺一方向、同方向混 SSRC、跨方向共用 SSRC（PBX Playback 冒充 caller）、空回音、角色設定錯誤、空擷取、WAV 無法解析。
 
 `eslint` 在本工作樹因既有 `node_modules`（`packages/eslint-config/base.mjs` 缺 `@eslint/js`）未完整安裝而無法執行（canonical root 同樣缺失，屬預先存在、與本次變更無關的環境問題）；改以 `node --check` 對兩個新檔案做語法靜態檢查，皆通過。`git diff --check` 對本次新增內容無空白字元錯誤。
 
@@ -146,3 +147,63 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 | 回繞、重排、重複和遺失   | `both media records` 核對兩軌所有欄位及固定 WAV 雜湊。caller 序號 65535 到 2，實收 3 包 480 bytes，遺失補 1 幀，共 80 ms。162 個零值樣本占 253125 ppm，削波 2。assistant 60 ms、2083 ppm、削波 1。                                       | 真實 UA／PBX 網路量測。                                                                  |
 | 混用來源或竄改計數與雜湊 | `93079f464` 上整軌 timestamp 加 160 仍通過，加入 `shifted RTP` 回歸時退出 1。修正 `projectTrack` 綁定序號、timestamp 範圍與計數後，時間或序號平移都被拒絕。跨通話、錯向、缺軌、共用 SSRC、複製 WAV、全靜音、錯計數及錯誤參照也逐項拒絕。 | 受控 trace 的現場來源審查。                                                              |
 | 同版交審                 | 新增 51/51，含上述案例的相關離線回歸 341/341，失敗、跳過及取消均為 0。SIP、ARI、provider、儲存及審查回執均使用合成資料。                                                                                                                 | 由候選流程追蹤 Gemini 同 SHA 審查、完整 CI 與 dev 合併。母卡保留真實收發和 hosted 驗收。 |
+
+## VOICE-E2E-RTP-001-DEV-7 到達時間與抖動
+
+原卡 `VOICE-E2E-RTP-001` 收到雙向封包後，仍由上節的 `buildTrackEvidence` 在產生 manifest 前呼叫 `analyzeBidirectionalCall`。合併擷取在分流前檢查跨方向的到達順序。單向分析與 PCM 還原均經 `prepareTrack`，在去重前逐包呼叫同一個 `checkedArrivalTicks`，包含單包、首包與重複包。
+
+`arrivalMs` 是相對擷取起點的毫秒數。依 [checkCapture](./track-evidence.mjs) 與 [requireValidPacketEnvelope](./playback-cutoff.mjs) 的非負下限，首包不得早於 0，後續不得倒退。播放截止量測另需整數毫秒，分軌分析則保留小數和相同時間。缺值、非有限數值、非 number 或負起點觸發 `invalid_arrival_time`，倒退沿用 `arrival_times_must_be_non_decreasing`。不轉型、不取整、不補預設值。換算 RTP ticks 溢位時拋出 `arrival_ticks_overflow`。分析器僅用已驗證的 ticks 更新抖動，若平滑值或換回的毫秒數不再有限，拋出 `non_finite_jitter`。
+
+### 離線回歸證據
+
+Node.js v22.23.2，基準 `origin/dev` 為 `b0a7274c0fc26f6d77a22c1bc8c93ea877451354`。僅加 [重現測試](./arrival-validation.test.mjs) 的 `0f3bd64bbbf7d6bfa0f0218d2b9f6597e585a924` 在第一條測試命令有 13 項失敗、2 項通過，退出 1。修正版本 `2ba92dec32e9046c263ca1d041987e2166e4cf7d` 下列檢查均退出 0。固定向量使用 PT0、SSRC 1111、160 bytes 的 `0x3c`，序號從 1000 起，timestamp 從 500000 起每包加 160。雙向對照的另一軌使用 SSRC 2222。
+
+```sh
+d=tests/e2e/voice-audio/rtp
+timeout 30s node --test --test-reporter=spec "$d"/arrival-validation.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/track-analysis.test.mjs "$d"/track-evidence.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 30s node_modules/.bin/eslint "$d"/arrival-validation.test.mjs "$d"/track-analysis.mjs "$d"/track-analysis.test.mjs --max-warnings=0
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+```
+
+| 驗收情境   | 舊版觀測與修正後結果                                                                                                                                                                                                 |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 單包與首包 | 單包缺欄位時舊版回傳 0 ms，PCM 計入 1 幀。新版明確拒絕，並覆蓋首包、重複包的空值、非數字與非有限值。                                                                                                                 |
+| 時序與溢位 | 舊版 `[0, Infinity]` 與 `[0, Number.MAX_VALUE]` 都回傳無限大，`["100", "20"]` 回傳 6.25 ms，三例皆還原 2 幀。新版分析與還原都拒絕。負起點 `[-0.25, 19.75]` 由接受改為拒絕。                                          |
+| 合併與分軌 | 跨方向倒退仍拒絕。`[0.25, 0.25, 20.75]` 在單向與雙向皆得到 1.203125 ms 抖動，還原實收 3 幀。                                                                                                                         |
+| 計數與證據 | [分軌分析](./track-analysis.test.mjs) 與 [證據轉換](./track-evidence.test.mjs) 在基準和修正後均通過 80/80，含 51 項證據測試。新增斷言確認兩種回繞的抖動皆為 0，重排、重複、遺失各 1 包的向量抖動為 4.6923828125 ms。 |
+| 模組回歸   | Node 共 203/203（含上述 80 項與新增 15 項），Vitest 6/6，失敗及跳過均為 0。                                                                                                                                          |
+
+本輪僅以記憶體合成封包驗證。Gemini 同一候選 SHA 獨審、完整 CI 和 dev 合併由候選流程記錄。實際收發、UA／PBX 與 hosted 驗收留給原卡，合成資料不列入外部驗收。
+
+## VOICE-E2E-RTP-001-DEV-8 負載驗證
+
+基準 `origin/dev` 為 `269294244f29ecf286a392d0f88ef1f335ea9160`，包含 #4106（`b480fdab9`）和 #4096（`0dbcf0602`）。原卡 `VOICE-E2E-RTP-001` 仍在產生 manifest 前，經 [buildTrackEvidence](./track-evidence.mjs) 的 `checkCapture` 核對來源後接入 `analyzeBidirectionalCall`。[decodeRtpPacket](../sip-to-llm-sim/sip-rtp-ua.mjs) 提供 `Uint8Array`，[播放截止量測](./playback-cutoff.mjs) 也要求 160 bytes。單向分析與還原現在由 [prepareTrack](./track-analysis.mjs) 逐包核對型別與原生視圖大小。`reconstructTrackPcm` 直接複製已驗證的首次到達視圖，沒有再次讀取封包屬性或轉換陣列。
+
+### 離線重現與驗收
+
+[固定向量](./payload-validation.test.mjs) 的 caller 和 callee 各一包，SSRC 分別為 1111、2222，PT 0，序號、timestamp、arrivalMs 均為 1。callee 使用 `Buffer.alloc(160, 60)`。caller 控制組為 `new Uint8Array(160).fill(42)`，其 `description.sha256`（PCM）為 `bbfe4ba4b10762a6205dcd596274cfddad8ae49a4d20a0e6dc4d89366ebf4eb3`，完整 `wavBytes` 的 SHA-256 為 `e24d6f39c6fba055913a24c5ef84215fb87844315beaaef5c402345cace68808`。
+
+Node.js v22.23.2 下，僅加入測試的 `7fb1c6d7b1771acdd7ad843c8c230351194989d5` 執行第一條測試命令有 22 項失敗、6 項通過，退出 1。修正版本 `ba7b9ea7ae11cb0516090b718de5e55bb08e7b29` 下列檢查均退出 0，測試無失敗、取消或跳過。
+
+```bash
+d=tests/e2e/voice-audio/rtp
+timeout 30s node --test --test-reporter=spec "$d"/payload-validation.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/track-evidence.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 30s node_modules/.bin/eslint "$d"/{track-analysis,payload-validation.test}.mjs --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$d"/{track-analysis,payload-validation.test}.mjs "$d"/README.md
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+```
+
+| 觸發情境                     | 舊版觀測與修正後結果                                                                                                                                                         |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 首包或重複包夾帶非位元組資料 | 舊版將 `new Uint16Array(160).fill(298)` 和 `Array(160).fill(-214)` 轉成與控制組相同的音訊，`{ length: 160 }` 產生 160 個削波樣本。非法重複包會被略過。新版三個入口全部拒絕。 |
+| 錯誤長度                     | 159 和 161 bytes 仍拒絕。原可藉 10 ms profile 傳入 80 bytes，或以長度屬性遮蔽 1 byte 視圖，現在均拒絕。                                                                      |
+| 合法分軌                     | 兩種位元組視圖的 PCM 與 WAV 雜湊不變。序號與時間戳回繞的向量實收 4 包，重排、重複、遺失各 1 包，補 1 幀，抖動均為 4.6923828125 ms。                                          |
+| 分軌證據與插話               | 基準 Node 203/203，修正後 231/231，含新增 28 項與既有 [track-evidence](./track-evidence.test.mjs) 51 項。插話量測 Vitest 前後均 6/6。                                        |
+
+Gemini 同一候選獨審、完整 CI 與 dev 合併由候選流程記錄。本輪只用記憶體合成封包。真實 UA／PBX 收發與 hosted 驗收留給原卡。

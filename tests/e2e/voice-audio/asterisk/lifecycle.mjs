@@ -1,7 +1,7 @@
 // UA-agnostic offline lifecycle coordinator and cross-artifact evidence
 // correlation verifier for VOICE-E2E-ASTERISK-001-DEV-3 and
 // VOICE-E2E-ASTERISK-001-DEV-4 (bidirectional distinct SSRC and fixed PCMU
-// 160 bytes/packet RTP correlation).
+// 160 bytes/packet RTP correlation) and DEV-5 (cancellation evidence).
 //
 // Reuses runtime.mjs (startRuntime/cancelRuntime/stopRuntime/inspectRuntime)
 // and readiness.mjs (checkPreStart/checkInCall/checkPostHangup/judgeReadiness)
@@ -525,49 +525,64 @@ function deriveEvidenceFailureReason(evidence) {
 
 async function runPostCancelCheck(probePostCancel, ctx) {
   if (!probePostCancel) {
-    return { ok: true, zeroOrphans: true, reasons: [], counts: null };
+    const beforeStart = ctx.phase === "before_start";
+    return {
+      status: beforeStart ? "not_run" : "missing_evidence",
+      zeroOrphans: false,
+      reasons: [
+        beforeStart ? "aborted_before_start" : "missing_post_cancel_probe",
+      ],
+      counts: null,
+    };
   }
+
   let cleanup;
   try {
     cleanup = await probePostCancel(ctx);
   } catch (error) {
     return {
-      ok: false,
+      status: "fail",
       zeroOrphans: false,
       reason: "post_cancel_probe_error",
       reasons: [`post_cancel_probe_error: ${describeError(error)}`],
       counts: null,
     };
   }
+
+  let counts;
   try {
-    observedShape({ cleanup }, "lifecycle.postCancel");
+    // Validate and report the same values, even for adapter-backed getters.
+    const path = "lifecycle.postCancel";
+    check(isPlainObject(cleanup), `${path}.cleanup`, "expected_object");
+    const snapshot = { ...cleanup };
+    observedShape({ cleanup: snapshot }, path);
+    counts = extractCleanupCounts(snapshot);
   } catch (error) {
-    if (error instanceof EvidenceError) {
-      return {
-        ok: false,
-        zeroOrphans: false,
-        reason: "post_cancel_probe_invalid",
-        reasons: [`${error.path}: ${error.code}`],
-        counts: null,
-      };
-    }
-    throw error;
+    return {
+      status: "fail",
+      zeroOrphans: false,
+      reason: "post_cancel_probe_invalid",
+      reasons: [
+        error instanceof EvidenceError
+          ? `${error.path}: ${error.code}`
+          : "post_cancel_probe_invalid",
+      ],
+      counts: null,
+    };
   }
-  const counts = extractCleanupCounts(cleanup);
+
   const reasons = [];
   for (const [key, code] of ORPHAN_COUNTER_KEYS) {
     if (counts[key] > 0) reasons.push(code);
   }
-  if (reasons.length > 0) {
-    return {
-      ok: false,
-      zeroOrphans: false,
-      reason: "post_cancel_orphans_detected",
-      reasons,
-      counts,
-    };
-  }
-  return { ok: true, zeroOrphans: true, reasons: [], counts };
+  const zeroOrphans = reasons.length === 0;
+  return {
+    status: zeroOrphans ? "pass" : "fail",
+    zeroOrphans,
+    reason: zeroOrphans ? null : "post_cancel_orphans_detected",
+    reasons,
+    counts,
+  };
 }
 
 /**
@@ -605,58 +620,56 @@ export async function runAsteriskLifecycle(request) {
     request;
   const { runNamespaceHash, candidateSha } = isolation;
 
-  if (signal?.aborted) {
-    const postCancel = await runPostCancelCheck(probes.probePostCancel, {
-      runNamespaceHash,
-      candidateSha,
-      phase: "before_start",
-    });
-    if (!postCancel.ok) {
-      return {
-        ok: false,
-        status: "fail",
-        reason: postCancel.reason,
-        errors: [
-          { code: postCancel.reason, detail: postCancel.reasons.join("; ") },
-        ],
-        candidateSha,
-        runNamespaceHash,
-        callOutcome: "cancelled_before_call",
-        uaCalled: false,
-        zeroOrphans: false,
-        runtime: { start: null, cancel: null, stop: null, finalStatus: null },
-        readiness: null,
-        phases: null,
-        correlation: null,
-        orphanCheck: {
-          status: "fail",
-          zeroOrphans: false,
-          reasons: postCancel.reasons,
-          counts: postCancel.counts,
-        },
-      };
+  // Process termination and measured cleanup are separate facts. An absent
+  // probe cannot turn cancellation into either a pass or a detected leak.
+  async function finishCancellation(
+    phase,
+    cancelReason,
+    runtime,
+    runtimeError,
+  ) {
+    const { reason: probeError, ...orphanCheck } = await runPostCancelCheck(
+      probes.probePostCancel,
+      { runNamespaceHash, candidateSha, phase },
+    );
+    const errors = [];
+    if (runtimeError) {
+      errors.push(runtimeError);
+      if (orphanCheck.status === "pass") {
+        // Counts taken before confirmed exit cannot attest final cleanup.
+        orphanCheck.status = "fail";
+        orphanCheck.zeroOrphans = false;
+        orphanCheck.reasons.push(runtimeError.code);
+      }
+    }
+    if (probeError) {
+      errors.push({ code: probeError, detail: orphanCheck.reasons.join("; ") });
     }
     return {
       ok: false,
-      status: "cancelled",
-      reason: "aborted_before_start",
-      errors: [],
+      status: errors.length ? "fail" : "cancelled",
+      reason: errors[0]?.code ?? cancelReason,
+      errors,
       candidateSha,
       runNamespaceHash,
       callOutcome: "cancelled_before_call",
       uaCalled: false,
-      zeroOrphans: true,
-      runtime: { start: null, cancel: null, stop: null, finalStatus: null },
+      zeroOrphans: orphanCheck.zeroOrphans,
+      runtime,
       readiness: null,
       phases: null,
       correlation: null,
-      orphanCheck: {
-        status: "pass",
-        zeroOrphans: true,
-        reasons: [],
-        counts: postCancel.counts,
-      },
+      orphanCheck,
     };
+  }
+
+  if (signal?.aborted) {
+    return finishCancellation("before_start", "aborted_before_start", {
+      start: null,
+      cancel: null,
+      stop: null,
+      finalStatus: null,
+    });
   }
 
   let capturedPreStart;
@@ -700,77 +713,21 @@ export async function runAsteriskLifecycle(request) {
   const afterStartSnapshot = inspectRuntime(runNamespaceHash);
 
   if (startResult.status === "cancelled") {
-    const postCancel = await runPostCancelCheck(probes.probePostCancel, {
-      runNamespaceHash,
-      candidateSha,
-      phase: "before_ready",
-    });
     const finalStatus = afterStartSnapshot?.status ?? null;
     const cancelConfirmed =
       finalStatus === "cancelled" &&
       (cancelResult === null || cancelResult.status === "cancelled");
-    if (!cancelConfirmed || !postCancel.ok) {
-      const reason = !postCancel.ok
-        ? postCancel.reason
-        : "cancel_state_unconfirmed";
-      return {
-        ok: false,
-        status: "fail",
-        reason,
-        errors: [
-          {
-            code: reason,
-            detail: postCancel.reasons.join("; ") || "cancel state unconfirmed",
+    return finishCancellation(
+      "before_ready",
+      "cancelled_before_ready",
+      { start: startResult, cancel: cancelResult, stop: null, finalStatus },
+      cancelConfirmed
+        ? null
+        : {
+            code: "cancel_state_unconfirmed",
+            detail: "cancel state unconfirmed",
           },
-        ],
-        candidateSha,
-        runNamespaceHash,
-        callOutcome: "cancelled_before_call",
-        uaCalled: false,
-        zeroOrphans: postCancel.zeroOrphans,
-        runtime: {
-          start: startResult,
-          cancel: cancelResult,
-          stop: null,
-          finalStatus,
-        },
-        readiness: null,
-        phases: null,
-        correlation: null,
-        orphanCheck: {
-          status: postCancel.ok ? "pass" : "fail",
-          zeroOrphans: postCancel.zeroOrphans,
-          reasons: postCancel.reasons,
-          counts: postCancel.counts,
-        },
-      };
-    }
-    return {
-      ok: false,
-      status: "cancelled",
-      reason: "cancelled_before_ready",
-      errors: [],
-      candidateSha,
-      runNamespaceHash,
-      callOutcome: "cancelled_before_call",
-      uaCalled: false,
-      zeroOrphans: true,
-      runtime: {
-        start: startResult,
-        cancel: cancelResult,
-        stop: null,
-        finalStatus,
-      },
-      readiness: null,
-      phases: null,
-      correlation: null,
-      orphanCheck: {
-        status: "pass",
-        zeroOrphans: true,
-        reasons: [],
-        counts: postCancel.counts,
-      },
-    };
+    );
   }
 
   if (!startResult.ok || startResult.status !== "ready") {
@@ -951,106 +908,22 @@ export async function runAsteriskLifecycle(request) {
   );
 
   if (abortedAfterReady) {
-    const postCancelAfterReady = await runPostCancelCheck(
-      probes.probePostCancel,
+    return finishCancellation(
+      "after_ready",
+      "cancelled_after_ready",
       {
-        runNamespaceHash,
-        candidateSha,
-        phase: "after_ready",
-      },
-    );
-    if (!stopOk) {
-      return {
-        ok: false,
-        status: "fail",
-        reason: "runtime_stop_failed",
-        errors: [
-          {
-            code: "runtime_stop_failed",
-            detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
-          },
-        ],
-        candidateSha,
-        runNamespaceHash,
-        callOutcome: "cancelled_before_call",
-        uaCalled: false,
-        zeroOrphans: postCancelAfterReady.zeroOrphans,
-        runtime: {
-          start: startResult,
-          cancel: cancelResult,
-          stop: stopResult,
-          finalStatus,
-        },
-        readiness: null,
-        phases: null,
-        correlation: null,
-        orphanCheck: {
-          status: postCancelAfterReady.ok ? "pass" : "fail",
-          zeroOrphans: postCancelAfterReady.zeroOrphans,
-          reasons: postCancelAfterReady.reasons,
-          counts: postCancelAfterReady.counts,
-        },
-      };
-    }
-    if (!postCancelAfterReady.ok) {
-      return {
-        ok: false,
-        status: "fail",
-        reason: postCancelAfterReady.reason,
-        errors: [
-          {
-            code: postCancelAfterReady.reason,
-            detail: postCancelAfterReady.reasons.join("; "),
-          },
-        ],
-        candidateSha,
-        runNamespaceHash,
-        callOutcome: "cancelled_before_call",
-        uaCalled: false,
-        zeroOrphans: false,
-        runtime: {
-          start: startResult,
-          cancel: cancelResult,
-          stop: stopResult,
-          finalStatus,
-        },
-        readiness: null,
-        phases: null,
-        correlation: null,
-        orphanCheck: {
-          status: "fail",
-          zeroOrphans: false,
-          reasons: postCancelAfterReady.reasons,
-          counts: postCancelAfterReady.counts,
-        },
-      };
-    }
-    return {
-      ok: false,
-      status: "cancelled",
-      reason: "cancelled_after_ready",
-      errors: [],
-      candidateSha,
-      runNamespaceHash,
-      callOutcome: "cancelled_before_call",
-      uaCalled: false,
-      zeroOrphans: true,
-      runtime: {
         start: startResult,
         cancel: cancelResult,
         stop: stopResult,
         finalStatus,
       },
-      readiness: null,
-      phases: null,
-      correlation: null,
-      orphanCheck: {
-        status: "pass",
-        zeroOrphans: true,
-        reasons: [],
-        counts: postCancelAfterReady.counts,
-      },
-    };
+      stopOk
+        ? null
+        : {
+            code: "runtime_stop_failed",
+            detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
+          },
+    );
   }
 
   const evidence = verifyLifecycleEvidence({

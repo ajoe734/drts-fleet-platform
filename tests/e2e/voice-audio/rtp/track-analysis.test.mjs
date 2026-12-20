@@ -92,6 +92,7 @@ test("16-bit sequence number wraparound is unwrapped without false loss", () => 
   assert.equal(analysis.expectedPacketCount, 6);
   assert.equal(analysis.receivedPacketCount, 6);
   assert.equal(analysis.lostPacketCount, 0);
+  assert.equal(analysis.jitterMs, 0);
 });
 
 test("32-bit RTP timestamp wraparound is consistent with sequence progression", () => {
@@ -103,6 +104,7 @@ test("32-bit RTP timestamp wraparound is consistent with sequence progression", 
   const analysis = analyzeTrackPackets(packets);
   assert.equal(analysis.lostPacketCount, 0);
   assert.equal(analysis.receivedPacketCount, 4);
+  assert.equal(analysis.jitterMs, 0);
 });
 
 test("unwrapSequenceNumbers resolves a late (reordered) arrival to its true, lower position", () => {
@@ -163,6 +165,9 @@ test("reorder, duplicate and loss are each counted independently in one capture"
   assert.equal(analysis.duplicatePacketCount, 1);
   assert.equal(analysis.reorderedPacketCount, 1);
   assert.equal(analysis.lostPacketCount, 1); // pos 3
+  // Unique arrivals at 0, 20, 40, 80 ms have absolute spacing errors
+  // of 20, 40, 20 ms. The duplicate at 60 ms must not reset the clock.
+  assert.equal(analysis.jitterMs, 4.6923828125);
 
   const reconstruction = reconstructTrackPcm(packets);
   assert.equal(reconstruction.receivedFrameCount, 4);

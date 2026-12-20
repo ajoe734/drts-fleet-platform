@@ -8,6 +8,7 @@ import {
 import { validateBundle } from "../../e2e/voice-audio/evidence/validate.mjs";
 import { verifyBundleArtifacts } from "../../e2e/voice-audio/evidence/store.mjs";
 import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
+import { projectAttemptCorrelation } from "./attempt-correlation.mjs";
 import { buildRetestIndex, remediationFulfilled } from "./retest-history.mjs";
 
 // Harness-facing outcomes are strictly derived from the canonical `status`
@@ -107,16 +108,6 @@ export function deriveFormalStatus(record, requiresD2Report) {
 
 function caseRequiresD2Report(caseEntry) {
   return caseEntry.required_evidence_levels.includes(D2_FORMAL_LEVEL);
-}
-
-function correlationGaps(record) {
-  if (!record.execution) return [];
-  const { correlation } = record.execution;
-  const missing = [];
-  if (!correlation?.callIdHash) missing.push("call_id");
-  if (!correlation?.channelIdHash) missing.push("channel_id");
-  if (!correlation?.workerSessionIdHash) missing.push("worker_session_id");
-  return missing;
 }
 
 // Remediation claims are only accepted when they are actually scoped to the
@@ -367,7 +358,7 @@ function validateCaseMapDenominator(caseMap, requireCanonicalFixture) {
   );
 }
 
-function recordAttempt(attempt, path, state) {
+function recordAttempt(attempt, path, state, diagnostic) {
   check(plainObject(attempt), path, "invalid_attempt_shape");
   const {
     candidateSha,
@@ -454,6 +445,10 @@ function recordAttempt(attempt, path, state) {
     `${path}.profile`,
     "profile_misbound",
   );
+  // Earlier rejections may contain arbitrary input in either identity field.
+  // Expose only values bound to a validated bundle, even in diagnostics.
+  diagnostic.candidateSha = candidateSha;
+  diagnostic.profile = profile;
   check(
     !state.seenRunIds.has(bundle.run.runIdHash),
     `${path}.bundle.run.runIdHash`,
@@ -477,6 +472,8 @@ function recordAttempt(attempt, path, state) {
     );
 
     const record = bundle.cases[caseIndex];
+    const { runIdHash, correlation, missingCorrelation } =
+      projectAttemptCorrelation(record);
     const harnessOutcome = deriveHarnessOutcome(record);
     const requiresD2Report = caseRequiresD2Report(caseEntry);
     const formalStatus = deriveFormalStatus(record, requiresD2Report);
@@ -491,7 +488,7 @@ function recordAttempt(attempt, path, state) {
     let hasValidRemediation = null;
     let remediationClaim = null;
     if (record.status === "fail" || record.status === "blocked") {
-      if (correlationGaps(record).length > 0) {
+      if (missingCorrelation) {
         gaps.push("missing_deidentified_correlation");
       }
       const caseRemediation = remediation?.[caseId];
@@ -513,6 +510,8 @@ function recordAttempt(attempt, path, state) {
         candidateSha,
         profile,
         scopeSha256,
+        runIdHash,
+        correlation,
         attemptedAt,
         underlyingStatus: record.status,
         formalStatus,
@@ -722,7 +721,13 @@ function scopeReports(cases) {
  * result, including cases with zero attempts. Attempts must arrive in
  * increasing time order within each case and candidate SHA/profile/scope.
  * Across scopes, accepted attempts are reported chronologically and grouped
- * by their exact scope. The function performs no I/O beyond reading the
+ * by their exact scope. Each entry in attempts and byScope[].attempts carries
+ * its validated runIdHash. Its correlation is null without execution, or
+ * contains attemptIdHash and only the call, channel and worker session hashes
+ * supplied for that execution. Rejections before scope binding have null
+ * candidateSha and profile.
+ *
+ * The function performs no I/O beyond reading the
  * canonical case-map fixture (via `loadCaseMap()`, for denominator
  * cross-checking), and performs no scheduling, self assignment or self
  * approval.
@@ -776,20 +781,12 @@ function reconcile(caseMap, attempts, requireCanonicalFixture) {
   const rejected = [];
   attempts.forEach((attempt, index) => {
     const path = `attempts[${index}]`;
+    const diagnostic = { index, candidateSha: null, profile: null };
     try {
-      recordAttempt(attempt, path, state);
+      recordAttempt(attempt, path, state, diagnostic);
     } catch (error) {
       if (!(error instanceof EvidenceError)) throw error;
-      rejected.push({
-        index,
-        candidateSha:
-          typeof attempt?.candidateSha === "string"
-            ? attempt.candidateSha
-            : null,
-        profile: typeof attempt?.profile === "string" ? attempt.profile : null,
-        path: error.path,
-        code: error.code,
-      });
+      rejected.push({ ...diagnostic, path: error.path, code: error.code });
     }
   });
 

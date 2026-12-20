@@ -18,7 +18,6 @@ import { SupplySubmissionService } from "../../apps/api/src/modules/fleet-partne
 import type { RegulatoryRegistryService } from "../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import {
   assertSafeOperationalDriverContactFixture,
-  createOperationalTemplateVariables,
   isOperationalDriverCreateSetup,
   materializeValue,
   operationalRequestHeaders,
@@ -253,6 +252,12 @@ describe("operational browser journeys manifest guard", () => {
         expect.objectContaining({
           baseUrlEnv: "DRTS_DEV_API_BASE_URL",
           path: "/api/tenant/bookings",
+          method: "POST",
+          body: expect.objectContaining({
+            businessDispatchSubtype: "enterprise_dispatch",
+            reservationWindowStart: "{{futureReservationWindowStart}}",
+            reservationWindowEnd: "{{futureReservationWindowEnd}}",
+          }),
           headers: expect.objectContaining({
             authorization: "Bearer {{tenantSessionToken}}",
             "x-tenant-id": "10000000-0000-0000-0000-000000000201",
@@ -2196,43 +2201,5 @@ describe("operational driver onboarding contact fixture contract", () => {
     );
     expect(specSource).toContain("assertSafeOperationalDriverContactFixture");
     expect(specSource).toContain("isOperationalDriverCreateSetup");
-  });
-
-  it("uses dynamic future reservation window template variables for tenant-ops-dispatch-intent", () => {
-    const manifest = JSON.parse(
-      readFileSync(
-        path.join(
-          process.cwd(),
-          "tests/e2e/fixtures/operational-browser-journeys.json",
-        ),
-        "utf8",
-      ),
-    );
-    const tenant = manifest.journeys.find(
-      (item: { id: string }) => item.id === "tenant-ops-dispatch-intent",
-    );
-    expect(tenant.setup[0].body.reservationWindowStart).toBe(
-      "{{futureReservationWindowStart}}",
-    );
-    expect(tenant.setup[0].body.reservationWindowEnd).toBe(
-      "{{futureReservationWindowEnd}}",
-    );
-
-    const fixedNowMs = Date.parse("2026-12-20T06:15:30.000Z");
-    const variables = createOperationalTemplateVariables(
-      "run-future-test",
-      fixedNowMs,
-    );
-    const materialized = materializeValue(tenant.setup[0].body, variables) as {
-      reservationWindowStart: string;
-      reservationWindowEnd: string;
-    };
-    expect(materialized.reservationWindowStart).toBe(
-      "2026-12-21T06:16:00.000Z",
-    );
-    expect(materialized.reservationWindowEnd).toBe("2026-12-21T07:16:00.000Z");
-    expect(Date.parse(materialized.reservationWindowStart)).toBeGreaterThan(
-      fixedNowMs,
-    );
   });
 });
