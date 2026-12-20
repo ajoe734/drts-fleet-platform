@@ -89,6 +89,7 @@ execution.observed.media = buildTrackEvidence({
   rtp, // probeRtpCounters 的獨立觀測
   packets,
   media, // 其餘實測欄位及兩軌的受控參照
+  interruptSelector, // 僅測插話時提供，欄位見下節
 });
 ```
 
@@ -96,8 +97,38 @@ execution.observed.media = buildTrackEvidence({
 
 - 使用 [evidence v2](../evidence/README.md) 的私密 run key、`callIdHash` 與 caller 的 `channelIdHash`。SIP、ARI、RTP、media 及 execution 的通話識別必須一致。另核對 RTP 的 namespace、caller channel 及 ARI 的 `externalMediaIdHash`。兩軌都使用 caller channel。
 - `packets` 沿用上方分析器的到達順序與欄位，每包另帶 `callIdHash`、`channelIdHash` 和實測 `source`，包括重複包。負載為 160 bytes 的 Uint8Array 或 Buffer。不可從預期角色補寫缺少的來源。
-- `media` 須提供 `callIdHash`、`inputs`、`callerCaptureStartedMs`、`assistantCaptureStartedMs`、`firstAssistantAudioMs`、`turnLatenciesMs` 和 `assistantOutput`。兩軌起點是同一 case 時鐘的樣本零點，首音延遲相對 SIP answer。provider 回傳區間採左閉右開，`pcmSha256` 只涵蓋該區間解碼後的 PCM。適用時另傳 `confirmationReadbacks` 和 `bargeInCutoffMs`。缺少觀測就保留失敗或阻塞原因，不補預設時間、回音判定或 provider ID。
+- `media` 須提供 `callIdHash`、`inputs`、`callerCaptureStartedMs`、`assistantCaptureStartedMs`、`firstAssistantAudioMs`、`turnLatenciesMs` 和 `assistantOutput`。兩軌起點是同一 case 時鐘的樣本零點，首音延遲相對 SIP answer。provider 回傳區間採左閉右開，`pcmSha256` 只涵蓋該區間解碼後的 PCM。適用時另傳 `confirmationReadbacks`。缺少觀測就保留失敗或阻塞原因，不補預設時間、回音判定或 provider ID。
 - `media.caller` 和 `media.assistant` 各提供 `{ source, wav, trace }`。兩個參照都用 `artifactRef`，由收集端私下保存對應 bytes。輸出用 `observedShape` 核對欄位，只交付 manifest，不含金鑰、原始 SSRC、封包或音訊。
+
+[buildTrackEvidence](./track-evidence.mjs) 只讀取一次通話識別、SIP／ARI 時間、分軌起點及媒體欄位。`snapshotMedia` 逐層複製兩軌 WAV、trace 的 `sha256` 與 `uri`，也保留輸入、確認回讀及 provider 片段的受控參照。核對 trace、計算剩餘時間、驗證 PCM 與輸出 manifest 都使用這些值。收集端之後替換參照或原地改寫欄位，不會改變已驗證的媒體。
+
+### 插話截止的輸入與判決
+
+無插話時省略 `interruptSelector` 和 `media.bargeInCutoffMs`，輸出不含截止欄位。測插話時在 `buildTrackEvidence` 頂層提供下列 selector。收集端可省略截止值讓入口計算。若同時提供 `media.bargeInCutoffMs`，它是待核對的非負整數，含 0 在內都須與實測完全相等。
+
+```js
+const interruptSelector = {
+  callIdHash: execution.correlation.callIdHash,
+  oldPlaybackIdHash,
+  oldPlaybackGeneration,
+  newPlaybackIdHash,
+  newPlaybackGeneration,
+  cutoffDeadlineMs,
+};
+```
+
+[checkCapture](./track-evidence.mjs) 逐包讀取一次所需欄位，核對通話、通道及來源，複製每個 160-byte 視圖。提供 selector 時也保留逐幀語音與播放歸屬的欄位值。分軌、WAV 核對、時間檢查與 [measureInterruptCutoff](./interrupt-cutoff.mjs) 共用這份快照。收集端重用緩衝區或屬性後續讀值改變，都不會改寫已取樣的幀。
+
+[bindInterruptCutoff](./track-evidence.mjs) 按 [播放選擇與逐幀契約](./playback-cutoff.mjs) 逐欄讀取 selector，包含不可列舉或繼承的屬性。新舊播放 ID 必須相異，代次為遞增正整數，期限為從插話起算的 0 至 1,000,000 整數毫秒。選填 `profile` 沿用固定 PCMU 規格，明示 PT 8 會拋出 `unsupported_profile_override`。此路徑要求整數毫秒的 `arrivalMs`，不得對小數取整補證。
+
+- caller 每包帶實測 `speech: { speechCandidate, likelyEcho, echoChecked }`，不帶播放歸屬。callee 帶 `attribution: { callIdHash, playbackIdHash, playbackGeneration }`，無歸屬的觀測須如實標明。封包、歸屬與 selector 均須屬於同一通。
+- 只有 `determinable: true` 且 `verdict: "pass"` 才能寫入實測值。從插話到掛斷的剩餘時間須容納實測截止、觀測期限及最後一個去重後的 callee 幀到達。恰好等長可接受，任一項超界就拋出 `interrupt_window_exceeds_sip_window`。
+- 依到達順序保留各序號首次收到的幀。以最後一幀的 `arrivalMs - bargeInStartMs` 檢查尾端覆蓋及新代次證據能否在掛斷前取得。新代次只須在掛斷時或之前收到，不另加 20 ms 播放時間。重送不延長有效觀測，仍計入下節的整體擷取跨度。
+- `bindInterruptCutoff` 取下列各項中最短的剩餘時間。對應到實收封包的 case 時間下界 `caseMs`，以 `sip.endedMs - caseMs - (bargeInStartMs - packet.arrivalMs)` 計算。全體到達時間共同平移不影響差值。
+  - 全體首包依 [SIP 與入橋順序](../scenario/timeline.mjs) 不能早於 INVITE、接聽及入橋。
+  - 兩軌各自的首包分別以 `callerCaptureStartedMs` 和 `assistantCaptureStartedMs` 為下界。依[分軌時間契約](../evidence/README.md#rtp-capture-and-segment-timestamps)，首個可聽 assistant 幀另以 `sip.answeredMs + firstAssistantAudioMs` 為下界。依量測器相同的 PCMU 解碼與 `describeTrackWav` 判定首音，跳過前導靜音。首音晚於插話時保留到達差的負號。
+  - caller 語音起始幀還受 WAV 樣本位置限制。從掛斷時間扣除 caller 起點及 `callerOnsetOffsetMs` 算出的非回音語音偏移。量測通過已排除丟包和重排，`firstArrivals` 對每軌展開序號並保留首次到達，故同時到達的不同幀各佔 20 ms，重複包不另計。
+- 尾端不足、重排等情況拋出 `interrupt_cutoff_blocked`。可聽殘留超時或新代次開始後仍有舊幀則拋出 `interrupt_cutoff_fail`。兩者的 `EvidenceError` 都保留 `verdict` 與 `reasons`，後者另保留診斷用的 `bargeInCutoffMs`。收集端應保留原判決，兩者都不會取得可寫入 manifest 的媒體。缺 selector、錯誤欄位或跨通話等輸入錯誤也會拋出。
 
 ### 合併擷取與通話時間
 
@@ -468,3 +499,121 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 | 離線驗證     | 上方第一條測試命令在舊實作加本輪測試後 10 通過、4 失敗、0 略過，退出 1。修後按上方命令重跑，視窗 14/14、RTP Node 284/284（含視窗）、Vitest 4.1.4 共 6/6、FAULT 35/35，各 0 失敗、0 略過，連同 ESLint 和測試收集檢查均退出 0。                   |
 
 本輪只用離線合成資料。最終候選 SHA 見本卡交接紀錄。待 Codex2 同版獨審、完整 CI 與 dev 合併後，將合併 SHA 和本節交回 `VOICE-E2E-RTP-001`。原卡仍須在授權環境以正式 UA 同通擷取與 SIP 事件，於產生 manifest 前呼叫 `buildTrackEvidence`，取得實測對時及外部驗收證據。
+
+## VOICE-E2E-RTP-001-DEV-16 同通插話截止回歸
+
+基準 `origin/dev` 為 `d98b219f79f7190e1d426adaf892c895b52208bc`，實作與測試為 `cd868f73736d29b20f308b6046ea0e7bc684216c`。在 [分軌測試](./track-evidence.test.mjs) 的 `fixture().input` 只加 `media.bargeInCutoffMs`，基準的 `buildTrackEvidence` 對 900 ms 通話原樣回傳 0 及 9999。新增 [同通回歸](./interrupt-evidence-binding.test.mjs) 使用合成語音判斷、播放標記和通話事件，以正式分軌器建立 WAV 和 trace，直接呼叫正式入口與量測器。
+
+| 觸發情境               | 基準與修正結果                                                                                                                                                                                                          |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 缺少選擇條件與數值不符 | 基準接受無 selector 的 0 和 9999。新版兩例均拋出 `missing_interrupt_selector`。實測 20 ms 時，宣告 0、19 或 9999 均拒絕。                                                                                               |
+| 同通與播放歸屬         | 基準沒檢查 selector 與巢狀歸屬。新版拒絕跨通話、錯播放 ID、錯代次、無效期限或 profile。先前的 pass 不能代替缺少的語音或播放觀測。                                                                                       |
+| 判決與觀測完整性       | 基準照收診斷數字。新版在 40 ms 插話、80 ms 末包時，期限 60 ms 可通過，61 ms 缺尾端則阻塞，晚到重複包也不能補足。重排阻塞。期限 19 ms 且可聽殘留 20 ms，或期限內出現舊代次回流，均保留 fail。靜音尾幀保留量測器的 pass。 |
+| 通話邊界               | 基準接受從首包起算到 901 ms 的播放尾端或觀測期限。首版僅檢查這段跨度，漏掉 caller 樣本時間的限制。修正見下方 F1。                                                                                                       |
+| 相容性                 | 無插話維持既有媒體與 bundle 驗證。實測 0 合法。擷取整體平移 10000 ms，輸出相同，沒有 selector、原始封包或判決欄位。                                                                                                     |
+
+首版測試（`cd868f73736d29b20f308b6046ea0e7bc684216c`）在儲存庫根目錄用 Node.js v22.23.2 跑下列對照。第一條以記憶體載入基準實作，兩個測試檔共 53 通過、14 失敗、0 略過，退出 1。修正後兩檔 67/67、RTP 全套 300/300（含前述兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過，連同 ESLint、Prettier 與測試收集檢查均退出 0。
+
+```sh
+d=tests/e2e/voice-audio/rtp
+timeout 30s node --input-type=module - <<'JS'
+import { registerHooks } from "node:module";
+import { execFileSync } from "node:child_process";
+const path = "tests/e2e/voice-audio/rtp/";
+const base = "d98b219f79f7190e1d426adaf892c895b52208bc";
+const source = execFileSync("git", ["show", base + ":" + path + "track-evidence.mjs"], { encoding: "utf8" });
+registerHooks({
+  load(url, ctx, next) {
+    if (url.endsWith("/rtp/track-evidence.mjs")) return { source, format: "module", shortCircuit: true };
+    return next(url, ctx);
+  },
+});
+await import("./" + path + "track-evidence.test.mjs");
+await import("./" + path + "interrupt-evidence-binding.test.mjs");
+JS
+timeout 30s node --test --test-reporter=spec "$d"/{track-evidence,interrupt-evidence-binding}.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 45s node --test --test-reporter=spec "$d"/../faults/fault-media-evidence.test.mjs
+timeout 30s node_modules/.bin/eslint "$d"/{track-evidence,track-evidence.test,interrupt-evidence-binding.test}.mjs --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$d"/{track-evidence,track-evidence.test,interrupt-evidence-binding.test}.mjs "$d"/README.md
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+```
+
+### Codex2 退修 F1（PR [#4200](https://github.com/ajoe734/drts-fleet-platform/pull/4200)）
+
+退修候選 `63b007db232c2f0930e960086f71bbf056f8e513`，修正與測試 `30f41785cb5016a73f5077d69304d37ce30c6a34`。本輪抓取的 `origin/dev` 為 `b9361466376580297e5e80920020bd2d21bd0420`，相對原基準未改動 voice-audio。沿用上方命令，第一條的 `base` 改為退修候選 SHA。兩版使用相同合成封包，分軌起點與受控 trace 同步設定。
+
+| 情境                              | 正式入口的對照結果                                                                                                                                                                                                          |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1 截止與期限（驗收 1、2）        | 首包到插話相隔 40 ms，caller 從 60 ms 開始，900 ms 掛斷。量測器判定 850 ms 通過，舊版原樣輸出。新版 `bindInterruptCutoff` 取 860 和 840 ms 的較小值，拒絕 850 ms。                                                          |
+| 兩個下界各自生效                  | 截止或期限為 861 ms，caller 起點 60 ms 時，舊版在 901 ms 掛斷仍放行。新版拒絕 901 和 920 ms，接受 921 ms。將起點及 trace 改為 30 ms 單驗首包跨度，900 ms 拒絕，901 ms 通過。                                                |
+| 宣告與自動推導                    | 900 ms 掛斷，分別測靜音尾幀截止 40、期限 20 ms 及截止 20、期限 40 ms。caller 從 860 ms 開始恰好通過，861 與 880 ms 均拒絕。全體封包加 10000 ms 結果相同。                                                                   |
+| 同時到達與重複                    | caller 從 840 ms 開始，靜音幀及其重複包和語音幀同時到達。語音起點為 860 ms，期限 40 ms，900 ms 掛斷通過，899 ms 由接受改為拒絕。                                                                                            |
+| 同通、判決與相容性（驗收 2 至 4） | 原有選擇條件、跨通話、宣告不符、零截止、無插話、重排、缺尾端與 fail／blocked 診斷均通過。                                                                                                                                   |
+| 離線驗證（驗收 5）                | Node.js v22.23.2 兩檔舊版 67 通過、6 失敗（退出 1），新版 73/73。RTP Node 306/306（含兩檔）、Vitest 4.1.4 共 6/6、FAULT 35/35，均無略過或取消。新版各命令含 ESLint 9.39.4、Prettier 3.8.2、Python 3.12.3 測試收集均退出 0。 |
+
+#### F1 第二輪追蹤（Codex2，驗收 1、2）
+
+退修候選 `dd3eabd09738e9ba979f927ff4d2c40d11274287` 已擋下前輪 850 ms 原例，但用 INVITE 到首包的時間下界換算插話位置時，漏掉較晚的分軌起點和首音。上表 caller 起點 30 ms 時接受 901 ms 的舊正例也屬誤收。本輪先補紅測（`e7ed61cedb95d1d10f15afe2dff72fad02ef58ba`），修正與完整測試為 `1d19c8c394a33456627103aaa0d052c942b1be0b`。抓取的 `origin/dev` 為 `44b8658d0e20488ae534fe1949aab732c11dd68a`，相對原基準未改動 RTP、evidence 或 scenario。
+
+最小重現見 [checkHangupBoundary](./interrupt-evidence-binding.test.mjs) 的三種尾幀案例。兩軌起點均為 20 ms，caller 靜音首包與 assistant 可聽首包都在擷取 0 ms，插話在 40 ms，assistant 到達序列為 `[0, 20, 40, 91, 95]`。舊版只得到 40 ms 的插話下界。[量測器](./interrupt-cutoff.mjs) 從插話起算期限，[播放截止](./playback-cutoff.mjs) 算到舊幀到達後 20 ms。首音在接聽 10 ms 後再過 10 ms，因此插話最早在 case 60 ms，還須保留 71 ms。
+
+| 情境                        | 正式入口的對照結果                                                                                                                                                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 截止與觀測期限              | 靜音舊幀截止 71、期限 20 ms，或新代次截止 20、期限 71 ms，或可聽舊幀兩者皆 71 ms。量測均為 pass。舊版接受 120、130 ms 掛斷，新版拒絕，131 ms 等長放行。                                                             |
+| 前輪界線                    | 截止或期限 861 ms，caller 起點為 30 或 60 ms。首音 20 加到達差 40，故兩組都拒絕 900、901、920 ms，接受 921 ms。                                                                                                     |
+| 各軌與入橋                  | caller 起點 30 加到達差 40，比靜音前綴 20 ms 更長，期限 71 ms 須到 141 ms。assistant 首包靜音時，起點 20 加到達差 40 仍要求 131 ms。入橋 12 加到達差 40 及期限 81 要求 133 ms。三者提早 1 ms 掛斷均由接受改為拒絕。 |
+| 首音與前導靜音              | 跳過靜音及相同序號的重送後，首音 50 加到達差 20，或首音 80 加到達差 −10，均要求 141 ms。舊版接受 140 ms，新版拒絕，141 ms 放行。                                                                                    |
+| 判決與相容性（驗收 2 至 4） | 上列邊界均覆蓋相符宣告和自動推導，擷取平移 10000 ms 結果相同。另重跑同通、代次、宣告不符、無插話、零值、同時到達、重排、缺尾端與 fail／blocked 診斷。                                                               |
+
+沿用本節上方限時命令，將第一條的 `base` 改為本輪退修候選 SHA。Node.js v22.23.2 以相同兩檔對照，舊版 71 通過、10 失敗，均為未拋出預期的超界錯誤（退出 1）。修正版兩檔 81/81、RTP 全套 314/314（含兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過、0 取消。新版命令含 ESLint 9.39.4、Prettier 3.8.2 和 Python 3.12.3 測試收集（129 檔）均退出 0。離線紀錄在工作樹 `.local/VOICE-E2E-RTP-001-DEV-16/f1-round2/` 的 `probe-*.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 和 `collection.log`。驗收 5 的同版獨審、CI 與合併仍待流程收錄。
+
+### Codex2 退修 F2（PR [#4200](https://github.com/ajoe734/drts-fleet-platform/pull/4200)）
+
+退修候選 `a6411a7b27ef8e6e9e511c237882265dee62b653`，紅測 `a42973f394b2d138748ffcadb7b81f88b458b4a7`，修正與測試 `02f78332947168075c5735f40b8a76d211f39408`。本輪抓取的 `origin/dev` 仍為 `44b8658d0e20488ae534fe1949aab732c11dd68a`。
+
+[measureInterruptCutoff](./interrupt-cutoff.mjs) 以去重後的末幀到達加 20 ms 判定尾端覆蓋，[measurePlaybackCutoff](./playback-cutoff.mjs) 以實收幀確認新播放。兩者都沒有 SIP 時窗。舊版 [bindInterruptCutoff](./track-evidence.mjs) 只核對截止與期限。新版用同一個 `remainingMs` 另查末幀到達差，涵蓋所有較早的 callee 首次到達。
+
+[回歸案例](./interrupt-evidence-binding.test.mjs) 在擷取 0 ms 收到首音，對應 case 20 ms。插話在擷取 40 ms，最早為 case 60 ms。觀測期限 60 ms 恰好到掛斷 120 ms。各例均由合成封包重建 WAV、計數和 trace。
+
+| 情境                        | 舊版與修正版的正式入口結果                                                                                                                                                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 尾端覆蓋（驗收 1、2）       | 代次 `[1,1,1,2]` 在 `[0,20,40,60]` ms 到達，只覆蓋到 80 ms，未達擷取期限 100 ms，兩版均 blocked。再加入 101 ms 的新幀，量測 pass，舊版輸出 20 ms。末幀最早在 case 121 ms 到達，新版拒絕。                                            |
+| 唯一新代次（驗收 1、2、4）  | 只有 0、20 ms 兩個舊幀時，缺新代次及插話後觀測，兩版均 blocked。唯一新幀在 101 ms 到達時，舊版輸出 0，新版拒絕。在 80 或 100 ms 到達時兩組均保留合法的 20 或 0 ms，101 ms 重送不改判決。                                             |
+| 等長、平移及較晚的語音起點  | 末幀 101 或 881 ms 時，兩組舊版均接受 120 或 900 ms 掛斷，新版拒絕，121 或 901 ms 等長放行。caller 起點 60 ms 加靜音前綴 20 ms，再等 61 ms 收到末幀，140 ms 由接受改為拒絕，141 ms 放行。均測相符宣告、自動推導及擷取平移 10000 ms。 |
+| 判決與相容性（驗收 2 至 4） | 重跑 F1、同通與代次、宣告不符、缺 selector、零值、無插話、重排及 fail／blocked 診斷。量測器的原判決和無插話路徑未變更。                                                                                                              |
+
+沿用本節上方限時命令，第一條的 `base` 改為 F2 退修候選 SHA。Node.js v22.23.2 兩檔舊版 83 通過、5 失敗（均未拋出預期的超界錯誤，退出 1），修正後 88/88。RTP Node 全套 321/321（含兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過、0 取消。修正後各命令含 ESLint 9.39.4、Prettier 3.8.2 和 Python 3.12.3 測試收集（129 檔）均退出 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-16/f2/` 保留 `probe-old.log`、`probe-new.log`、`red.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 和 `checks.log`。
+
+驗收 5 的最終候選 SHA 與 PR 見本卡 handoff，待 Codex2 同版獨審、完整 CI 和 dev 合併。原卡 `VOICE-E2E-RTP-001` 在授權環境取得真實 UA 雙向擷取後，於寫入 `execution.observed.media` 前按上節呼叫 `buildTrackEvidence`，另驗實際對時、播放歸屬及真實媒體。本輪未操作外部媒體環境，未變更原卡、FAULT 或 COMPOSE。
+
+### Codex2 退修 F3、F4（PR [#4200](https://github.com/ajoe734/drts-fleet-platform/pull/4200)）
+
+退修候選 `a92218c66a98f2cfe6e1f86939f34ef00cb0bb05`，本輪抓取的 `origin/dev` 為 `50912bda97541f451a49bec29c14b91244ee6ebb`。[同通回歸](./interrupt-evidence-binding.test.mjs) 直接呼叫正式入口和量測器。F3 測試 `3e9a2a3fd30283c99d6287d62c9e463a9703e512`，修正 `d2a5e7c70bf7fe57d106527e7435ce69a8a6c990`。F4 測試 `fd14a61549606f0515989d2e4cb9ee8d7c7c5ad5`，修正 `4e7c557e9f8bcb6605aa22cee323bb9265544d4d`。
+
+| 情境                        | 正式路徑、舊版重現與修正結果                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| F3 可聽殘留（驗收 1 至 3）  | 插話 40 ms，期限 20 ms，舊幀 60 ms 到達並播放至 80 ms。固定可聽資料的量測為 fail。若 `payload` 前五讀可聽、後續靜音，舊版讀八次，仍輸出 40 ms、原可聽 WAV 雜湊及 `silencePpm=0`。在讀 selector 時改寫原始 Buffer 也誤收。新版 `checkCapture` 只讀一次並複製位元組，兩例在宣告及推導時都拋 `interrupt_cutoff_fail`，保留 `residual_audible_playback_after_cutoff_deadline` 與診斷值 40 ms。 |
+| F3 正向對照（驗收 2、4）    | 真靜音尾幀用 Buffer 和 Uint8Array 的非零偏移視圖均通過，截止 40 ms、`silencePpm=200000`、WAV 引用相符。到達時間、語音與播放代次在首次讀取後變動，分軌、判決與時窗仍共用首次觀測。                                                                                                                                                                                                          |
+| F4 選擇條件（驗收 2）       | 自有不可列舉的 `profile` 和 class getter 明示 PT 8，量測器拒絕，舊版展開 selector 後卻輸出 20 ms。新版 `bindInterruptCutoff` 以 `snapshotFields` 保留七個選擇欄位，宣告和推導均與量測器同樣拒絕。省略 profile 或 PT 0 均通過。繼承的期限首次讀取 19 ms、隨後 60 ms，只採 19 ms 判為 fail。                                                                                                 |
+| 不可列舉的宣告（驗收 1、3） | 舊版展開 media 會遺失宣告。新版 `buildTrackEvidence` 保留宣告，0、20、9999 ms 缺 selector 均拒絕，實測 20 ms 時只接受 20。                                                                                                                                                                                                                                                                 |
+| 既有邊界（驗收 1 至 4）     | 重跑 F1、F2，含 850 ms 拒絕、130 拒絕與 131 放行、末幀 101／881 ms 對應 120／900 拒絕與 121／901 放行。保留跨通話拒絕、重送、平移、無插話、合法零、重排與缺尾 blocked。                                                                                                                                                                                                                    |
+
+沿用本節上方限時命令，第一條的 `base` 改為本輪退修候選 SHA。Node.js v22.23.2 兩檔舊版 89 通過、9 失敗（退出 1），新版 98/98。RTP Node 全套 331/331（含兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過、0 取消。新版各命令含 ESLint 9.39.4、Prettier 3.8.2 和 Python 3.12.3 測試收集（129 檔）均退出 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-16/f3-f4/` 保留 `probe-*.log`、`claim-old.log`、`f3-*.log`、`f4-*.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 及 `results.log`。
+
+驗收 5 的候選 SHA 見本卡 handoff，待 Codex2 同版獨審、完整 CI 及 dev 合併。合併後交回 `VOICE-E2E-RTP-001` 在寫入 `execution.observed.media` 前接入。真實 UA 雙向擷取、播放歸屬與外部驗收仍屬原卡，本輪僅用離線合成資料。
+
+#### F3 第二輪追蹤與時窗（Codex2，PR [#4200](https://github.com/ajoe734/drts-fleet-platform/pull/4200)）
+
+退修候選 `daed8d035722014778b64e1cc3145c1869e33581` 的封包已共用快照，但 `projectTrack` 核對後會重讀參照，`bindInterruptCutoff` 也會讀到不同的樣本零點或掛斷時間。本輪 `origin/dev` 為 `50912bda97541f451a49bec29c14b91244ee6ebb`。沿用 [同通回歸](./interrupt-evidence-binding.test.mjs) 的合成封包與正式量測器，先提交紅測 `6d2aad5a39a2be02a49de54c61a5fe4c030798c5`，再以 `64311f13ee6cb3e65ab25ed4fd52f20fae4cbc04` 修正參照及時窗，`ff599da8a0afce544be6ab336f541d95f0c4b2dc` 保留繼承的截止宣告並補驗 schema。
+
+| 情境                       | 舊版重現與修正結果                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F3 參照替換（驗收 1 至 3） | 兩份錄音均為 40 ms 截止、`silencePpm=200000`。靜音在索引 3 時量測 pass，在索引 1 時因可聽殘留 fail。舊版從第 4 次讀 WAV、第 3 次讀 trace 起換成失敗錄音，或在 selector 的 `profile` getter 內原地覆寫兩個參照，均輸出失敗錄音 `b44f9f6d…`。新版 `snapshotRecord` 複製實際欄位，宣告及推導都只輸出原錄音 `9115eb52…` 與對應 trace。失敗錄音仍拋 `interrupt_cutoff_fail`，保留 40 ms 診斷。 |
+| 時窗變動（驗收 1、2）      | caller 起點 880 ms、掛斷 900 ms，只剩 20 ms。舊版在 trace 驗證後重讀起點為 860，或在計算時讀到掛斷 920，均接受 40 ms。新版 `buildTrackEvidence` 讓兩軌、通話時窗與截止判決共用同一次觀測。兩例和固定值對照均拋 `interrupt_window_exceeds_sip_window`，起點 860 的固定值仍通過。                                                                                                           |
+| 相容性（驗收 1 至 4）      | 有無插話均核對兩軌及巢狀參照、通話識別、SIP、ARI、RTP 和媒體欄位無重讀。[分軌測試](./track-evidence.test.mjs) 保留未知欄位與非普通物件拒絕。中間版拒絕繼承截止值的收集物件，修正後接受相符的 20，拒絕不符的 0。本輪 dev 的 900 ms 無 selector 案例接受 0、9999，新版均拒絕。F1、F2、原 F3、F4、真靜音、合法零、跨通話、重排及缺尾回歸均通過。                                             |
+
+沿用 DEV-16 上方限時命令，第一條的 `base` 換成退修候選 SHA。Node.js v22.23.2 兩檔舊版 101 通過、10 失敗、0 略過（退出 1），修正後 111/111。RTP Node 全套 344/344（含兩檔）、Vitest 4.1.4 截止 6/6、FAULT 呼叫端 35/35，均 0 失敗、0 略過、0 取消。新版測試、ESLint 9.39.4、Prettier 3.8.2 及 Python 3.12.3 測試收集（129 檔）均退出 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-16/f3-round2/` 留存 `review.txt`、`probe-*.log`、`dev-baseline.log`、`red.log`、`compat-before.log`、`narrow-final.log`、`old-replay.log`、`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 和 `results.log`。
+
+驗收 5 以本卡 handoff 的完整 SHA 為準，待 Codex2 同版獨審、完整 CI 和 dev 合併。合併後由 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前接入。真實雙向媒體、播放歸屬及外部驗收仍由原卡執行。
