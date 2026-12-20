@@ -2440,6 +2440,28 @@ for (const status of ["cancelled", "ineligible", "failed"]) {
   });
 }
 
+test("a contradictory stop cannot pin a foreign receipt's dispatch time", async () => {
+  const h = await lostHangup();
+  const ledger = createLedger(h.store, readback);
+  const { receipt } = h.row;
+  h.row.completion = {
+    claimId: h.row.claimId,
+    status: "cancelled",
+    dispatchedAtMs: null,
+    settledAtMs: 70,
+  };
+  h.row.receipt = { ...receipt, claimId: "foreign", dispatchedAtMs: 21 };
+  const unknown = await h.replay(ledger, 85);
+  assert.equal(unknown.status, "unknown");
+  assert.equal(unknown.dispatchedAtMs, null);
+  h.row.receipt = receipt;
+  delete h.row.completion;
+  const restored = await h.replay(ledger, 85);
+  assert.equal(restored.status, "succeeded");
+  assert.equal(restored.dispatchedAtMs, 20);
+  assert.equal(h.calls(), 1);
+});
+
 test("bounded post-deadline replay reads a timely receipt asynchronously", async () => {
   const h = await lostHangup();
   const ledger = createLedger(

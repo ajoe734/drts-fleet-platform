@@ -43,6 +43,14 @@ export function pendingReconciliation(reason, nowMs, trigger) {
   };
 }
 
+function dispatchedAt(dispatchedAtMs) {
+  return {
+    dispatched: true,
+    dispatchedAtMs,
+    lastSuccessfulStage: "dispatched",
+  };
+}
+
 function stopped(status, atMs, trigger, committedAtMs, dispatchedAtMs = null) {
   const dispatched = dispatchedAtMs !== null;
   return {
@@ -93,6 +101,7 @@ export function reconcileFault(row, expected, nowMs, readback) {
 
   if (row.action === "cancelled" || row.action === "ineligible") {
     if (
+      dispatchedAtMs != null ||
       row.receipt != null ||
       row.completion != null ||
       (row.action === "ineligible" && row.atMs < trigger.recoveryDeadlineMs)
@@ -104,6 +113,7 @@ export function reconcileFault(row, expected, nowMs, readback) {
     return unknown("claim_mismatch");
 
   const { completion, receipt } = row;
+  let conflictingStop = false;
   const validDispatch = (atMs) =>
     nat(atMs) &&
     row.atMs <= atMs &&
@@ -116,6 +126,7 @@ export function reconcileFault(row, expected, nowMs, readback) {
       !nat(end) ||
       end < row.atMs ||
       end > nowMs ||
+      (sent === null && dispatchedAtMs != null) ||
       (sent !== null && (!validDispatch(sent) || end < sent))
     )
       return unknown("completion_mismatch");
@@ -125,17 +136,19 @@ export function reconcileFault(row, expected, nowMs, readback) {
       (status === "ineligible" &&
         sent === null &&
         end >= trigger.recoveryDeadlineMs)
-    )
-      return stop(status, end, completion.committedAtMs, sent);
-    if (!["succeeded", "unknown"].includes(status) || sent === null)
-      return unknown("completion_mismatch");
-    dispatch = {
-      dispatched: true,
-      dispatchedAtMs: sent,
-      lastSuccessfulStage: "dispatched",
-    };
-    if (end >= trigger.cleanupDeadlineMs)
-      return unknown("cleanup_deadline_exceeded");
+    ) {
+      if (receipt == null)
+        return stop(status, end, completion.committedAtMs, sent);
+      // A stop and an independent recovery receipt cannot both be the
+      // outcome. Still verify the receipt before retaining its dispatch time.
+      conflictingStop = true;
+    } else {
+      if (!["succeeded", "unknown"].includes(status) || sent === null)
+        return unknown("completion_mismatch");
+      dispatch = dispatchedAt(sent);
+      if (end >= trigger.cleanupDeadlineMs)
+        return unknown("cleanup_deadline_exceeded");
+    }
   }
 
   if (receipt == null) return unknown("receipt_pending");
@@ -150,7 +163,8 @@ export function reconcileFault(row, expected, nowMs, readback) {
     end < sent ||
     end > nowMs ||
     end >= trigger.cleanupDeadlineMs ||
-    (completion != null && completion.dispatchedAtMs !== sent) ||
+    (completion?.dispatchedAtMs != null &&
+      completion.dispatchedAtMs !== sent) ||
     (completion?.status === "succeeded" && completion.settledAtMs !== end) ||
     !booking ||
     !isDeepStrictEqual(booking, observed?.before?.booking) ||
@@ -160,6 +174,8 @@ export function reconcileFault(row, expected, nowMs, readback) {
     return unknown("receipt_mismatch");
   const assessment = assessRecovery(trigger, observed, nowMs, readback);
   if (!assessment.ok) return unknown(assessment.reason);
+  if (conflictingStop)
+    return { ...unknown("completion_mismatch"), ...dispatchedAt(sent) };
   return {
     status: "succeeded",
     ok: true,
