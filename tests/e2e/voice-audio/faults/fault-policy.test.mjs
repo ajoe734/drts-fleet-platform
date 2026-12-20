@@ -13,6 +13,7 @@ import {
   createFaultExecutionLedger,
   executeFault,
 } from "./fault-execution.mjs";
+import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
@@ -122,7 +123,7 @@ for (const [label, change] of [
   ["original", {}],
 ]) {
   test("C06 accepted source " + label, async () => {
-    const ledger = createFaultExecutionLedger();
+    const ledger = createFaultExecutionLedger(createOfflineFaultStore());
     let calls = 0;
     const event = { ...accepted, ...change };
     const dispatch = () => {
@@ -962,7 +963,7 @@ test("C06 no checkpoint may borrow a different turn, item, confirmation or recei
 
 test("C06 restore after a lost result requires a read of the original receipt, never a second write", async () => {
   const { trigger, data, check } = restored(6, true);
-  const ledger = createFaultExecutionLedger();
+  const ledger = createFaultExecutionLedger(createOfflineFaultStore());
   let calls = 0;
   const send = () =>
     executeFault(
