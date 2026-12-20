@@ -991,7 +991,9 @@ function checkProofResponse(
     return "OPS_RESOURCE_MISMATCH";
   }
 
-  // A completed task never emits proof_required or executable actions.
+  // deriveDriverOpsInstructions emits proof_required only when the task is
+  // proof_pending; any other same-response status (e.g. on_trip or completed)
+  // or a completed write cannot carry this task's proof_required instruction.
   const isInstructionObj =
     "kind" in obj && aliases(obj, "instructionId").length > 0;
   const completedResponse =
@@ -1000,8 +1002,10 @@ function checkProofResponse(
       !isInstructionObj &&
       layer.container !== "readback" &&
       !("data" in obj));
+  const nonProofPendingStatus =
+    !isInstructionObj && statuses.some((status) => status !== "proof_pending");
   if (
-    (completedResponse || relatedWrite) &&
+    (nonProofPendingStatus || completedResponse || relatedWrite) &&
     (includesTaskProofInstruction(obj, instruction) ||
       includesTaskProofInstruction(layer.taskSummary, instruction))
   ) {
