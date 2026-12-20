@@ -11,7 +11,7 @@ import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 import { projectAttemptCorrelation } from "./attempt-correlation.mjs";
 import { projectRunCost } from "./cost-review.mjs";
 import { projectFailureTrace } from "./failure-trace.mjs";
-import { buildRetestIndex, remediationFulfilled } from "./retest-history.mjs";
+import { buildRetestIndex, matchRetestEvidence } from "./retest-history.mjs";
 import { projectSemanticReview } from "./semantic-review.mjs";
 
 // Harness-facing outcomes are strictly derived from the canonical `status`
@@ -124,7 +124,7 @@ function caseRequiresD2Report(caseEntry) {
 // happens to match the canonical `VCS-<TEAM>-001` identity shape. A
 // syntactically valid but wrong owner is still a false remediation claim.
 // This still does not make the claim verified fix evidence;
-// `withRetestVerification`/`remediationFulfilled` are what actually
+// `withRetestVerification`/`matchRetestEvidence` are what actually
 // clear a fail/blocked attempt's gaps, once every case named in the claim's
 // own `retestScope` has a later, explicitly `retestOf`-tagged attempt under
 // a genuinely new candidate SHA and the same profile that actually passes
@@ -397,7 +397,7 @@ function recordAttempt(attempt, path, state, diagnostic) {
     "invalid_remediation",
   );
   // `retestOf` names the specific fix task a later attempt is retesting, so
-  // that `remediationFulfilled` never has to *infer* a relationship
+  // that `matchRetestEvidence` never has to *infer* a relationship
   // between an unrelated later pass and an earlier failure's remediation
   // claim just because they happen to share a case and profile -- it is
   // only ever read from this explicit tag.
@@ -576,10 +576,13 @@ function withRetestVerification(history, retestGroups) {
     if (entry.formalStatus !== "failed" && entry.formalStatus !== "blocked") {
       return entry;
     }
-    if (remediationFulfilled(entry, retestGroups)) return entry;
+    const retestEvidence = matchRetestEvidence(entry, retestGroups);
     return {
       ...entry,
-      gaps: [...new Set([...entry.gaps, "pending_remediation_verification"])],
+      retestEvidence,
+      gaps: retestEvidence.length
+        ? entry.gaps
+        : [...entry.gaps, "pending_remediation_verification"],
     };
   });
 }
@@ -753,6 +756,10 @@ function scopeReports(cases, runCostsByScope) {
  * supplied for that execution. firstFailedTraceSha256 and
  * lastSuccessfulTraceSha256 identify the first failure and its preceding
  * success. Each digest is null when its stage is absent.
+ * Failed and blocked attempts carry retestEvidence, one group per complete
+ * retest of the claimed fix on a new candidate with the same profile and
+ * one pinned scope. Each case points to its latest qualifying runIdHash
+ * and attemptedAt. An empty list leaves verification pending.
  * semanticReview retains the plan minimum and
  * source verdicts, even on failures. No reviews means zero raters and an
  * empty list. Only artifactsVerified reports byte verification.
