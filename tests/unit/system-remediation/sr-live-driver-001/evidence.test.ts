@@ -6267,7 +6267,7 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
         function retainWrite(
           payload: Record<string, unknown>,
           data: Record<string, unknown>,
-          requestId?: string,
+          meta: { requestId?: string; timestamp?: string } = {},
         ) {
           const server = payload.server_readback as Record<string, unknown>;
           const { actionReceipt } = server.ops_action as OpsReadback;
@@ -6275,8 +6275,8 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
             server,
             toSnakeCaseApiEnvelope(
               { ...data, actionReceipt },
-              requestId ?? actionReceipt.requestId,
-              actionReceipt.createdAt,
+              meta.requestId ?? actionReceipt.requestId,
+              meta.timestamp ?? actionReceipt.createdAt,
             ),
           );
           return true;
@@ -6422,25 +6422,20 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
 
         describe("offline mutation state", () => {
           function offlineResponse(fields: Record<string, unknown>) {
-            return runRound9Case(undefined, (idx, payload) => {
-              if (idx !== 2) return false;
-              const server = payload.server_readback as Record<string, unknown>;
-              const { actionReceipt } = server.ops_action as OpsReadback;
-              Object.assign(
-                server,
-                toSnakeCaseApiEnvelope(
+            return runRound9Case(
+              undefined,
+              (idx, payload) =>
+                idx === 2 &&
+                retainWrite(
+                  payload,
                   {
                     driverId: loginPayload.driverId,
                     platformCode: "uber",
                     ...fields,
-                    actionReceipt,
                   },
-                  actionReceipt.requestId,
-                  "2026-12-13T10:11:30Z",
+                  { timestamp: "2026-12-13T10:11:30Z" },
                 ),
-              );
-              return true;
-            });
+            );
           }
 
           it.each([
@@ -6561,23 +6556,14 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           it.each(["29", "29.500000", "30"])(
             "allows attachment write at second %s before later independent observation",
             (second) => {
-              const result = runRound9Case(captureProof, (idx, payload) => {
-                if (idx !== 6) return false;
-                const server = payload.server_readback as Record<
-                  string,
-                  unknown
-                >;
-                const { actionReceipt } = server.ops_action as OpsReadback;
-                Object.assign(
-                  server,
-                  toSnakeCaseApiEnvelope(
-                    { ...completedTask, actionReceipt },
-                    actionReceipt.requestId,
-                    `2026-12-13T10:13:${second}Z`,
-                  ),
-                );
-                return true;
-              });
+              const result = runRound9Case(
+                captureProof,
+                (idx, payload) =>
+                  idx === 6 &&
+                  retainWrite(payload, completedTask, {
+                    timestamp: `2026-12-13T10:13:${second}Z`,
+                  }),
+              );
               expect(result.errors).toEqual([]);
               expect(result.passed).toBe(true);
             },
@@ -6622,14 +6608,16 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           });
 
           it("rejects a late platform mutation even with a valid independent readback", () => {
-            const result = runRound9Case(undefined, (idx, payload) => {
-              if (idx !== 2) return false;
-              const server = payload.server_readback as Record<string, unknown>;
-              retainWrite(payload, { ...loginPayload, platformCode: "uber" });
-              (server.meta as Record<string, unknown>).timestamp =
-                "2026-12-13T10:11:30.000001Z";
-              return true;
-            });
+            const result = runRound9Case(
+              undefined,
+              (idx, payload) =>
+                idx === 2 &&
+                retainWrite(
+                  payload,
+                  { ...loginPayload, platformCode: "uber" },
+                  { timestamp: "2026-12-13T10:11:30.000001Z" },
+                ),
+            );
             expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
           });
 
@@ -6657,11 +6645,9 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
               captureProofAndOffline,
               (idx, payload) =>
                 idx === index &&
-                retainWrite(
-                  payload,
-                  idx === 6 ? completedTask : loginPayload,
-                  "REQ-OTHER-001",
-                ),
+                retainWrite(payload, idx === 6 ? completedTask : loginPayload, {
+                  requestId: "REQ-OTHER-001",
+                }),
             );
             expectRejected(result, "OPS_RECEIPT_MISMATCH");
           },

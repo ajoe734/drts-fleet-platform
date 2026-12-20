@@ -379,15 +379,15 @@ function checkRetainedResponse(
     }
     relatedWrite = true;
   }
-  if (sameCapture && instruction.kind === "proof_required") {
+  if (!sameCapture) return relatedWrite ? "OPS_CAPTURE_MISMATCH" : null;
+  if (instruction.kind === "proof_required") {
     // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
     // null sourcePlatform. A forwarded mirror cannot execute complete.
     // A separate platform write does not describe the order's origin.
-    const describesTask =
-      relatedWrite ||
-      copies.length === 0 ||
+    const identifiesTask =
       aliases(obj, "taskId").includes(instruction.taskId) ||
       aliases(obj, "orderId").includes(instruction.orderId);
+    const describesTask = relatedWrite || copies.length === 0 || identifiesTask;
     if (
       aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
       aliases(obj, "sourcePlatform").some(
@@ -400,25 +400,21 @@ function checkRetainedResponse(
     ) {
       return "OPS_RESOURCE_MISMATCH";
     }
-  }
-  if (!relatedWrite) {
     // A different request can independently confirm completion of this task.
     if (
-      sameCapture &&
-      instruction.kind === "proof_required" &&
+      !relatedWrite &&
+      identifiesTask &&
       obj.status === "completed" &&
       meta &&
-      "timestamp" in meta &&
-      (aliases(obj, "taskId").includes(instruction.taskId) ||
-        aliases(obj, "orderId").includes(instruction.orderId))
+      "timestamp" in meta
     ) {
       const queried = parseUtc(meta.timestamp);
-      if (queried === null || queried < displayed)
+      if (queried === null || queried < displayed) {
         return "INVALID_OPS_READBACK_TIMELINE";
+      }
     }
-    return null;
   }
-  if (!sameCapture) return "OPS_CAPTURE_MISMATCH";
+  if (!relatedWrite) return null;
   // Both mutation handlers await the audited write before generating the
   // response, and both screens await the response before showing the banner.
   if (meta) {

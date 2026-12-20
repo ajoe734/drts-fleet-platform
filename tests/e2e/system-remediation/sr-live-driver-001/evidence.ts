@@ -5118,10 +5118,10 @@ function collectStructuredPayloadContainers(
 // Keep each nested envelope's metadata with its own data. A bare projection
 // has no envelope (null), while data without metadata cannot borrow a request.
 function collectOpsLayers(
-  root: unknown,
+  layers: OpsResponseLayer[],
   source: Record<string, unknown>,
-): OpsResponseLayer[] {
-  const layers: OpsResponseLayer[] = [];
+  root: unknown = source,
+): void {
   const visited = new Set<object>();
   const pending: Array<{ value: unknown; parent: OpsResponseLayer["meta"] }> = [
     { value: root, parent: null },
@@ -5154,19 +5154,21 @@ function collectOpsLayers(
           "request_id" in meta ||
           "actionReceipt" in meta ||
           "action_receipt" in meta))
-    )
+    ) {
       layers.push({ obj, meta, source });
+    }
     for (const [key, child] of Object.entries(obj)) {
       // The canonical readback is validated directly and belongs to the
       // capture, independently of any query envelope beside it.
       if (
-        key === "ops_action" ||
-        key === "ops_detail" ||
+        (key === "ops_action" && obj === source.server_readback) ||
+        (key === "ops_detail" && obj === source) ||
         key === "meta" ||
         key === "actionReceipt" ||
         key === "action_receipt"
-      )
+      ) {
         continue;
+      }
       if (child && typeof child === "object") {
         pending.push({
           value: child,
@@ -5175,7 +5177,6 @@ function collectOpsLayers(
       }
     }
   }
-  return layers;
 }
 
 function extractPushTimestampValues(
@@ -19722,7 +19723,8 @@ export function evaluateLiveDriverEvidence(
   const opsPlatforms = new Set<NativePlatform>();
   const opsReceiptIds = new Set<string>();
   // Scenario rows have their own device/build/event provenance below.
-  const opsLayers = collectOpsLayers({ ...input, scenarios: undefined }, input);
+  const opsLayers: OpsResponseLayer[] = [];
+  collectOpsLayers(opsLayers, input, { ...input, scenarios: undefined });
   const seenEvidenceHashes = new Set<string>();
   const seenEvidencePaths = new Set<string>();
   const orderRefsByPlatform = new Map<NativePlatform, string>();
@@ -22079,7 +22081,7 @@ export function evaluateLiveDriverEvidence(
 
       // Retain the source even on rows without an operations capture. A
       // receipt can be repeated in either observation or a later attachment.
-      opsLayers.push(...collectOpsLayers(rec, rec));
+      collectOpsLayers(opsLayers, rec);
       for (const text of [
         rec.observed_client,
         rec.observed_server_or_recipient,
@@ -22088,7 +22090,7 @@ export function evaluateLiveDriverEvidence(
         for (const { root } of extractValidStructuredObservationsFromString(
           text,
         )) {
-          opsLayers.push(...collectOpsLayers(root, rec));
+          collectOpsLayers(opsLayers, rec, root);
         }
       }
 
@@ -23160,7 +23162,7 @@ export function evaluateLiveDriverEvidence(
             ) {
               mismatches.push("ops_detail");
             }
-            opsLayers.push(...collectOpsLayers(parsedArtifact, parsedArtifact));
+            collectOpsLayers(opsLayers, parsedArtifact);
             if (parsedArtifact.server_readback === undefined) {
               unverifiedItems.push({
                 code: "REFERENCED_EVIDENCE_READBACK_UNVERIFIABLE",
