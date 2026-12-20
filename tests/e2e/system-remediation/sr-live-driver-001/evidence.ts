@@ -5123,15 +5123,17 @@ function collectOpsLayers(
   root: unknown = source,
 ): void {
   const visited = new Set<object>();
-  const pending: Array<{ value: unknown; parent: OpsResponseLayer["meta"] }> = [
-    { value: root, parent: null },
-  ];
+  const pending: Array<{
+    value: unknown;
+    parent: OpsResponseLayer["meta"];
+    isResource: boolean;
+  }> = [{ value: root, parent: null, isResource: false }];
   while (pending.length) {
-    const { value, parent } = pending.pop()!;
+    const { value, parent, isResource } = pending.pop()!;
     if (!value || typeof value !== "object" || visited.has(value)) continue;
     visited.add(value);
     if (Array.isArray(value)) {
-      for (const item of value) pending.push({ value: item, parent });
+      for (const item of value) pending.push({ value: item, parent, isResource });
       continue;
     }
     const obj = value as Record<string, unknown>;
@@ -5155,7 +5157,7 @@ function collectOpsLayers(
           "actionReceipt" in meta ||
           "action_receipt" in meta))
     ) {
-      layers.push({ obj, meta, source });
+      layers.push({ obj, meta, source, isResource });
     }
     for (const [key, child] of Object.entries(obj)) {
       // The canonical readback is validated directly and belongs to the
@@ -5173,6 +5175,7 @@ function collectOpsLayers(
         pending.push({
           value: child,
           parent: key === "server_readback" ? null : meta,
+          isResource: key === "data" || key === "task" || key === "order",
         });
       }
     }

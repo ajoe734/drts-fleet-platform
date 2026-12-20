@@ -249,6 +249,7 @@ export interface OpsResponseLayer {
   source?: Json;
   obj: Json;
   meta: Json | null;
+  isResource?: boolean;
 }
 
 function aliases(obj: Json, key: string): unknown[] {
@@ -315,14 +316,41 @@ function contradictsOfflineWrite(obj: Json, instruction: Instruction): boolean {
   );
 }
 
+function contradictsCompletion(
+  { obj, source, isResource }: OpsResponseLayer,
+  instruction: Instruction,
+): boolean {
+  // The write returns DriverTaskRecord. Its status belongs to the task,
+  // unlike the attachment's "confirmed" or a nested compliance gate's status.
+  const taskIds = aliases(obj, "taskId");
+  const orderIds = aliases(obj, "orderId");
+  const hasTaskStatus =
+    "status" in obj &&
+    obj !== source?.server_readback &&
+    (isResource ||
+      taskIds.length > 0 ||
+      orderIds.length > 0 ||
+      aliases(obj, "actionReceipt").length > 0);
+  return (
+    taskIds.some((id) => id !== instruction.taskId) ||
+    orderIds.some((id) => id !== instruction.orderId) ||
+    aliases(obj, "driverId").some((id) => id !== instruction.driverId) ||
+    (hasTaskStatus && obj.status !== "completed") ||
+    ["taskStatus", "localStatus", "orderStatus"].some((key) =>
+      aliases(obj, key).some((status) => status !== "completed"),
+    )
+  );
+}
+
 function checkRetainedResponse(
-  { obj, meta, source }: OpsResponseLayer,
+  layer: OpsResponseLayer,
   receipt: Json,
   detail: OpsDetail,
   created: bigint,
   displayed: bigint,
   parseUtc: ParseUtc,
 ): string | null {
+  const { obj, meta, source } = layer;
   const instruction = detail.instruction.value;
   const sameCapture = !source || matchesCapture(source, detail.screen);
   let relatedWrite = matchesOpsRequest(meta, detail.screen.requestId);
@@ -389,6 +417,7 @@ function checkRetainedResponse(
       aliases(obj, "orderId").includes(instruction.orderId);
     const describesTask = relatedWrite || copies.length === 0 || identifiesTask;
     if (
+      (relatedWrite && contradictsCompletion(layer, instruction)) ||
       aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
       aliases(obj, "sourcePlatform").some(
         (code) => code !== null && code !== "drts",
