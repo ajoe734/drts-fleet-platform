@@ -106,10 +106,15 @@ execution.observed.media = buildTrackEvidence({
 [analyzeBidirectionalCall](./track-analysis.mjs) 確認合併陣列非空且到達時間未倒退後，[checkCaptureWindow](./track-evidence.mjs) 在兩次 `projectTrack` 前檢查一次：
 
 ```js
-packets.at(-1).arrivalMs - packets[0].arrivalMs <= sip.endedMs - sip.inviteMs;
+const lastMs = packets.at(-1).arrivalMs;
+const spanMs = lastMs - packets[0].arrivalMs;
+const roundoffMs = Number.isInteger(spanMs) ? 0 : lastMs * (Number.EPSILON / 2);
+spanMs - (sip.endedMs - sip.inviteMs) <= roundoffMs;
 ```
 
-首尾包含兩方向的重複包，跨度不取整。等長可接受，超界拋出 `packets: arrival_span_exceeds_sip_window`，整通不產生媒體證據。兩時鐘的起點差未知，因此只比較跨度，允許擷取時間共同平移。這是能放入同一通話的必要條件，無法證明實際對時。每軌樣本區間、首音與 provider 片段仍須通過既有 case 時鐘檢查。
+首尾包含兩方向的重複包，跨度不取整。共同平移後，首尾的小數毫秒可能各自向相反方向捨入。整數跨度直接比較。小數跨度只容許小於末包時間一個浮點間距的表示誤差，直接比較超出量，避免把誤差加到通話長度時再次捨入。等長可接受，超界拋出 `packets: arrival_span_exceeds_sip_window`，整通不產生媒體證據。
+
+兩時鐘的起點差未知，因此只比較跨度，允許擷取時間共同平移。這是能放入同一通話的必要條件，無法證明實際對時。每軌樣本區間、首音與 provider 片段仍須通過既有 case 時鐘檢查。
 
 ### 分軌投影
 
@@ -444,5 +449,22 @@ timeout 45s node --test --test-reporter=spec "$d"/../faults/fault-media-evidence
 timeout 30s node_modules/.bin/eslint "$d"/track-evidence.mjs "$d"/capture-window-validation.test.mjs --max-warnings=0
 timeout 60s python3 -B tools/ci/check_test_coverage.py
 ```
+
+### Codex2 退修 F1（PR #4194）
+
+退修候選 `01157b9de7be427acd7c42d7d0ce9a931682ea33`，修正與測試 `7e59097c88e6915fb9b3940ae55fa305ac7c459a`。本輪抓取的 `origin/dev` 為 `a376c4b9b40fdb4235229ee20cda5a43796ec604`，與上輪基準相比未變更 voice-audio。沿用原分支歷史。
+
+用 Node.js v22.23.2 在 `$d` 執行審查提供的最小重現。舊候選最後一例退出 1，修正後退出 0。
+
+```sh
+{ sed '/^test(/,$d' capture-window-validation.test.mjs; echo 'unchanged(fixture(778)); unchanged(fixture(778,100.25)); outsideCall(fixture(778.001,100.4)); unchanged(fixture(778,100.4));'; } | timeout 30s node --input-type=module -
+```
+
+| 驗收項       | 正式入口重現與修正結果                                                                                                                                                                                                                          |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1 共同平移  | 原七包先將 callee 延後 778 ms，再將全體加 100.4 或 100.9 ms。舊版 `checkCaptureWindow` 算出 `900.0000000000001` ms，兩例均誤拒。修正後兩例均保留上列媒體雜湊。另驗 24.07、88.015、3214.1 ms 平移，五種平移下 900 ms 均通過、900.001 ms 均拒絕。 |
+| F1 拒絕邊界  | 首包 140.4 ms，末包 1040.4 ms 時，超出量約 `1.137e-13` ms，落在表示誤差上限 `1.1551e-13` ms 內。末包改為下一個可表示值 `1040.4000000000003` ms 即拒絕。                                                                                         |
+| 原向量與投影 | 重跑 `track-evidence.test.mjs` 的 `fixture().input`，122 ms 保留原雜湊，1122 ms 拒絕。重排、回繞、遺失、抖動及 WAV 核對均通過。晚到重複包、SIP 順序與投影前拒絕回歸通過。                                                                       |
+| 離線驗證     | 上方第一條測試命令在舊實作加本輪測試後 10 通過、4 失敗、0 略過，退出 1。修後按上方命令重跑，視窗 14/14、RTP Node 284/284（含視窗）、Vitest 4.1.4 共 6/6、FAULT 35/35，各 0 失敗、0 略過，連同 ESLint 和測試收集檢查均退出 0。                   |
 
 本輪只用離線合成資料。最終候選 SHA 見本卡交接紀錄。待 Codex2 同版獨審、完整 CI 與 dev 合併後，將合併 SHA 和本節交回 `VOICE-E2E-RTP-001`。原卡仍須在授權環境以正式 UA 同通擷取與 SIP 事件，於產生 manifest 前呼叫 `buildTrackEvidence`，取得實測對時及外部驗收證據。
