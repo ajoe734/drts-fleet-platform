@@ -202,7 +202,9 @@ Once the UA has started, normal and interrupted calls continue to use `probePost
 
 ### DEV-8 observer isolation
 
-The base was `origin/dev` at `5621687e845d47608f97a56a9273dfe8f25c1b8d` (#4126). [The observer suite](./lifecycle-observer-isolation.test.mjs) follows [the lifecycle harness](./lifecycle.test.mjs) with an in-memory process, UA and probes. It exercises the real `runAsteriskLifecycle`, runtime, readiness and correlation checks. The only existing hook callers in [lifecycle](./lifecycle.test.mjs) and [RTP](./rtp-correlation.test.mjs) tests use runtime inspection or cancellation.
+[The observer suite](./lifecycle-observer-isolation.test.mjs) follows [the lifecycle harness](./lifecycle.test.mjs) with an in-memory process, UA and probes. It exercises the real `runAsteriskLifecycle`, runtime, readiness and correlation checks. The existing hook callers in [lifecycle](./lifecycle.test.mjs) and [RTP](./rtp-correlation.test.mjs) tests use runtime inspection or cancellation.
+
+The initial `origin/dev` base was `5621687e845d47608f97a56a9273dfe8f25c1b8d` (#4126). The branch incorporated `395af1e4034a2cdf8cb3c574a22f246fe107143c` (#4128) before handoff. Both bases have identical Asterisk and evidence trees. Loading each base's `lifecycle.mjs` from `git show` with Node's module loader yielded 4 passes and 17 failures (exit 1) against the final 21 observer tests.
 
 Run the first command at test-only commit `80ff511080c9e55a7f0c7f95befa4c369dc38375` and at fix `7106afb695ca7480a3c26804c5fd26e9920d5095` to compare the same four calls. Only `ari.callIdHash` changes after the hook awaits one event-loop turn.
 
