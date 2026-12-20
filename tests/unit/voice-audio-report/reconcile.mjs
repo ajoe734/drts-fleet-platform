@@ -11,6 +11,7 @@ import { loadCaseMap } from "../../e2e/voice-audio/case-map/case-map.mjs";
 import { projectAttemptCorrelation } from "./attempt-correlation.mjs";
 import { projectRunCost } from "./cost-review.mjs";
 import { projectFailureTrace } from "./failure-trace.mjs";
+import { reconcileRemediation } from "./remediation-routing.mjs";
 import { buildRetestIndex, matchRetestEvidence } from "./retest-history.mjs";
 import { projectSemanticReview } from "./semantic-review.mjs";
 
@@ -64,7 +65,6 @@ const FORMAL_STATUS_BY_UNDERLYING = Object.freeze({
 const D2_FORMAL_LEVEL = "D2_formal_composition_live_provider";
 
 const TASK_ID_PATTERN = /^[A-Z][A-Z0-9]*(-[A-Z0-9]+)+$/u;
-const OWNER_PATTERN = /^VCS-[A-Z]+-001$/u;
 
 function plainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -114,53 +114,6 @@ export function deriveFormalStatus(record, requiresD2Report) {
 
 function caseRequiresD2Report(caseEntry) {
   return caseEntry.required_evidence_levels.includes(D2_FORMAL_LEVEL);
-}
-
-// Remediation claims are only accepted when they are actually scoped to the
-// failing case (not an arbitrary non-empty array), reference a known case in
-// this milestone's denominator, and name the exact same owner as the case's
-// own accountable `full_acceptance_owner` from the (cross-checked, see
-// `validateCaseMapDenominator`) case map entry -- not merely a string that
-// happens to match the canonical `VCS-<TEAM>-001` identity shape. A
-// syntactically valid but wrong owner is still a false remediation claim.
-// This still does not make the claim verified fix evidence;
-// `withRetestVerification`/`matchRetestEvidence` are what actually
-// clear a fail/blocked attempt's gaps, once every case named in the claim's
-// own `retestScope` has a later, explicitly `retestOf`-tagged attempt under
-// a genuinely new candidate SHA and the same profile that actually passes
-// (and, for a case that owes this report a D2 run, also carries verified
-// artifact bytes).
-function remediationGaps(remediation, caseId, state) {
-  if (!plainObject(remediation)) {
-    return ["missing_owner", "missing_fix_task", "missing_retest_scope"];
-  }
-  const gaps = [];
-  const caseEntry = state.caseEntries.get(caseId);
-  if (
-    typeof remediation.owner !== "string" ||
-    !OWNER_PATTERN.test(remediation.owner) ||
-    remediation.owner !== caseEntry?.full_acceptance_owner
-  ) {
-    gaps.push("missing_owner");
-  }
-  if (
-    typeof remediation.fixTaskId !== "string" ||
-    !TASK_ID_PATTERN.test(remediation.fixTaskId)
-  ) {
-    gaps.push("missing_fix_task");
-  }
-  const { retestScope } = remediation;
-  if (
-    !Array.isArray(retestScope) ||
-    retestScope.length === 0 ||
-    !retestScope.every(
-      (id) => typeof id === "string" && state.caseEntries.has(id),
-    ) ||
-    !retestScope.includes(caseId)
-  ) {
-    gaps.push("missing_retest_scope");
-  }
-  return gaps;
 }
 
 function pendingApprovals(caseEntry) {
@@ -496,31 +449,16 @@ function recordAttempt(attempt, path, state, diagnostic) {
     );
     const requiresD2Report = caseRequiresD2Report(caseEntry);
     const formalStatus = deriveFormalStatus(record, requiresD2Report);
-    const gaps = [];
-    // A later pass can only ever be a credible *retest of a remediation*
-    // (see `withRetestVerification` below) when this failure itself carried
-    // a verifiable remediation claim at the time it was recorded. A failure
-    // that never named a real owner/fix task/retest scope has nothing for
-    // any later attempt to be a retest *of*; `hasValidRemediation` records
-    // that fact once, here, so it cannot be bypassed by an unrelated later
-    // pass that merely happens to share the case and profile.
-    let hasValidRemediation = null;
-    let remediationClaim = null;
-    if (record.status === "fail" || record.status === "blocked") {
-      if (missingCorrelation) {
-        gaps.push("missing_deidentified_correlation");
-      }
-      const caseRemediation = remediation?.[caseId];
-      const remediationIssues = remediationGaps(caseRemediation, caseId, state);
-      gaps.push(...remediationIssues);
-      hasValidRemediation = remediationIssues.length === 0;
-      if (hasValidRemediation) {
-        remediationClaim = {
-          fixTaskId: caseRemediation.fixTaskId,
-          retestScope: [...caseRemediation.retestScope],
-        };
-      }
-    }
+    const needsRemediation =
+      record.status === "fail" || record.status === "blocked";
+    const { remediation: remediationClaim, gaps } = needsRemediation
+      ? reconcileRemediation(
+          remediation?.[caseId],
+          bundle.run.cases[caseIndex],
+          state.caseEntries,
+          missingCorrelation,
+        )
+      : { remediation: null, gaps: [] };
 
     pendingEntries.push({
       attemptKey,
@@ -544,10 +482,12 @@ function recordAttempt(attempt, path, state, diagnostic) {
           planCase.minIndependentRaters,
         ),
         artifactsVerified,
-        hasValidRemediation,
+        hasValidRemediation: needsRemediation
+          ? remediationClaim !== null
+          : null,
         remediation: remediationClaim,
         retestOfFixTaskId,
-        gaps: [...new Set(gaps)],
+        gaps,
         bundleSummary: {
           evidenceClass: summary.evidenceClass,
           structuralLivePasses: summary.structuralLivePasses,
@@ -756,6 +696,11 @@ function scopeReports(cases, runCostsByScope) {
  * supplied for that execution. firstFailedTraceSha256 and
  * lastSuccessfulTraceSha256 identify the first failure and its preceding
  * success. Each digest is null when its stage is absent.
+ * cases[].owner always names the canonical full_acceptance_owner.
+ * On fail/blocked, attempt.remediation[caseId] supplies layer, owner,
+ * fixTaskId, caseSha256 and retestScope. Only a consistent diagnosis
+ * bound to this run's case is projected as the entry's remediation.
+ * Missing or contradictory evidence leaves it null and the fix pending.
  * Failed and blocked attempts carry retestEvidence, one group per complete
  * retest of the claimed fix on a new candidate with the same profile and
  * one pinned scope. Each case points to its latest qualifying runIdHash
