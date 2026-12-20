@@ -561,13 +561,17 @@ function byScope(caseEntry, history, requiresD2Report) {
   return order.map((key) => {
     const group = groups.get(key);
     const last = group.attempts.at(-1);
-    const needsRetest = last.formalStatus !== "passed";
-    const gaps = new Set(needsRetest ? last.gaps : []);
+    // The latest outcome and the outstanding repairs answer different
+    // questions. A same-version retry cannot retire an earlier failure.
+    const gaps = new Set(group.attempts.flatMap((entry) => entry.gaps));
+    const needsRetest =
+      last.formalStatus !== "passed" ||
+      gaps.has("pending_remediation_verification");
     // A technically-passing run against a case that owes this report a D2
     // run still has to say what stands between it and full acceptance: a
     // non-live evidence class, unverified artifact bytes, and any tier
     // (D1/D2/D3/D4) whose approvals are still pending. This is independent
-    // of `needsRetest`/`last.gaps`, which only cover fail/blocked remediation.
+    // of the individual attempts' remediation gaps.
     if (requiresD2Report && last.underlyingStatus === "pass") {
       if (last.evidenceLabel !== LIVE) {
         gaps.add("media_only_pass_is_not_live_acceptance");
@@ -581,7 +585,7 @@ function byScope(caseEntry, history, requiresD2Report) {
     }
     const isFullyAcceptedPass =
       requiresD2Report &&
-      last.formalStatus === "passed" &&
+      !needsRetest &&
       last.artifactsVerified === true &&
       pendingApprovalLevels.length === 0;
     return {
