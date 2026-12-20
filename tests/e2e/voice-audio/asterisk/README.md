@@ -2,15 +2,16 @@
 
 This directory implements the offline-verifiable Asterisk control and verification modules under `VOICE-E2E-ASTERISK-001` ([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) §2/§4 A0, and continuation spec C05 in `ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md`):
 
-- **Original card (`VOICE-E2E-ASTERISK-001`)**: Retains its own hosted real-PBX delivery and external acceptance. None of the offline dev cards (`DEV`, `DEV-2`, `DEV-3`, `DEV-4`, `DEV-5`) alter the original card, its candidate, `sip-ua-spike/`, the `#3866` PBX release build, RTP modules, shared `evidence/` modules, or any workflow.
+- **Original card (`VOICE-E2E-ASTERISK-001`)** retains hosted real-PBX delivery and external acceptance. The offline dev cards leave the original card, its candidate, `sip-ua-spike/`, the `#3866` PBX release build, RTP modules, shared `evidence/` modules and workflows unchanged.
 - **`VOICE-E2E-ASTERISK-001-DEV` ([`readiness.mjs`](./readiness.mjs))**: Pure data judgment (`judgeReadiness` and phase checkers) for build, pre-start, in-call ARI/Stasis/Bridge/ExternalMedia, and post-hangup cleanup evidence.
 - **`VOICE-E2E-ASTERISK-001-DEV-2` ([`runtime.mjs`](./runtime.mjs), [`runtime.md`](./runtime.md))**: Controlled start/stop/cancel/inspect entry point for one isolated Asterisk process via an injected `driver`, wired directly to `checkBuild` and `checkPreStart`.
 - **`VOICE-E2E-ASTERISK-001-DEV-3` ([`lifecycle.mjs`](./lifecycle.mjs))**: UA-agnostic offline lifecycle coordinator (`runAsteriskLifecycle`) and cross-artifact evidence correlation verifier (`verifyLifecycleEvidence`), connecting `runtime.mjs` and `readiness.mjs` with injectable `ua` and `probes` adapters and verifying zero-orphan cleanup across both normal hangup and interrupted/abort paths.
 - **`VOICE-E2E-ASTERISK-001-DEV-4` ([`lifecycle.mjs`](./lifecycle.mjs), [`rtp-correlation.test.mjs`](./rtp-correlation.test.mjs))**: Tightens `checkRtpCorrelation` inside the existing `verifyLifecycleEvidence` and `runAsteriskLifecycle` entry points (no parallel verification entry point) to align with [`evidence/validate.mjs`](../evidence/validate.mjs): enforces distinct bidirectional `ssrcHash` values, exact fixed G.711 PCMU `160` bytes per received RTP packet (`BigInt` arithmetic), and ensures `lostPackets` never substitutes for received `packets` or `payloadBytes`, while preserving existing ID correlation, missing-vs-contradictory verdicts, cleanup, zero-orphan checks, and failure precedence.
 - **`VOICE-E2E-ASTERISK-001-DEV-5`** separates cancellation and process exit from measured cleanup in [`runAsteriskLifecycle`](./lifecycle.mjs). See [pre-call cancellation](#pre-call-cancellation) and the [offline verification record](#dev-5-cancellation-verification).
+- **`VOICE-E2E-ASTERISK-001-DEV-6`** requires distinct caller and ExternalMedia channels in [`checkInCall`](./readiness.mjs). See the [channel identity tests](#dev-6-channel-identity-verification).
 
 > **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
-> Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. Every test in [`cancellation-evidence.test.mjs`](./cancellation-evidence.test.mjs), [`rtp-correlation.test.mjs`](./rtp-correlation.test.mjs), [`lifecycle.test.mjs`](./lifecycle.test.mjs), [`runtime.test.mjs`](./runtime.test.mjs), and [`readiness.test.mjs`](./readiness.test.mjs) runs strictly offline using injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
+> Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. Every test in [`resource-identity.test.mjs`](./resource-identity.test.mjs), [`cancellation-evidence.test.mjs`](./cancellation-evidence.test.mjs), [`rtp-correlation.test.mjs`](./rtp-correlation.test.mjs), [`lifecycle.test.mjs`](./lifecycle.test.mjs), [`runtime.test.mjs`](./runtime.test.mjs), and [`readiness.test.mjs`](./readiness.test.mjs) runs offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
 
 ---
 
@@ -50,6 +51,8 @@ This directory implements the offline-verifiable Asterisk control and verificati
   },
 }
 ```
+
+For both `completed` and `interrupted` calls, `checkInCall` requires `inCall.ari.externalMediaIdHash !== inCall.ari.channelIdHash`. This matches `validateTransport` in [`evidence/validate.mjs`](../evidence/validate.mjs) and `buildTrackEvidence` in [`rtp/track-evidence.mjs`](../rtp/track-evidence.mjs). Equal hashes produce `fail` without `resourceIds`. Even if cleanup and RTP repeat those hashes and all seven counters are zero, `checkPostHangup` cannot bind the release to a valid channel pair. Both `judgeReadiness` and `verifyLifecycleEvidence` fail, and the latter reports `orphanCheck.zeroOrphans: false`.
 
 Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `waitedMs <= timeoutMs` and `timedOut`. On a timeout the observed-instant field (`completedAtMs` / `settledAtMs`) is **forbidden** and `lastObserved` is **required** instead. `build`, `preStart`, `inCall` and `postHangup` each carry their own `runNamespaceHash`; any mismatch fails as cross-run mixing. `overallStatus`: `fail` outranks `missing_evidence`; all `missing_evidence` yields `not_run`; partial `missing_evidence` yields `blocked`; `postHangup` fails if `releasedResourceIds` cannot bind to an observed `inCall.ari` resource set.
 
@@ -171,6 +174,28 @@ Once the UA has started, normal and interrupted calls continue to use `probePost
 ---
 
 ## Offline Verification & Results
+
+### DEV-6 channel identity verification
+
+The `origin/dev` baseline was `269294244f29ecf286a392d0f88ef1f335ea9160`, including `d9e96441395dae4b67766272f5270981848b5610`. Commit `bd051b5bbffe8d1c0fcb0cb839eb68d80f1a7c3c` adds only [`resource-identity.test.mjs`](./resource-identity.test.mjs). It uses the valid execution data from [`readiness.test.mjs`](./readiness.test.mjs) with synthetic SIP, RTP and hangup observations. Run the first test command at that commit and at the fix `0f587fe395913e6ca41b774cdc367a202c6f2ded` to compare the same inputs on Node 22.23.2.
+
+```sh
+v=tests/e2e/voice-audio
+d="$v/asterisk"
+timeout 30s node --test "$d/resource-identity.test.mjs"
+timeout 60s node --expose-gc --test --test-concurrency=1 "$d"/*.test.mjs
+timeout 60s node --test "$v/compose/lifecycle.test.mjs" "$v/evidence/evidence.test.mjs" "$v/rtp/track-evidence.test.mjs"
+```
+
+| Scenario                                                                                | Code under test                                                             | Baseline → fixed                                                                                                          | Offline results                                                                         | Remaining evidence                                             |
+| --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Caller channel hash copied to ExternalMedia in ARI, released IDs and RTP, both outcomes | `checkInCall`, `judgeReadiness`, `verifyLifecycleEvidence`                  | All three passed with lifecycle `zeroOrphans: true` → all fail, no resource IDs, `zeroOrphans: false`                     | Identity suite 8 passed, 2 failed (exit 1) → 10 passed (exit 0), no skips               | Real ARI channel pair                                          |
+| Distinct IDs, matching cleanup, both outcomes                                           | `checkInCall`, `checkPostHangup`, `verifyLifecycleEvidence`                 | Both calls still pass with `zeroOrphans: true`                                                                            | 2 positive cases in the identity suite                                                  | Hosted hangup and interruption                                 |
+| Only cleanup or only RTP uses the wrong ID                                              | `checkPostHangup`, `checkRtpCorrelation`                                    | Wrong release still fails readiness and lifecycle. RTP alone still fails lifecycle with `rtp_external_media_id_mismatch`. | 4 cases in the identity suite                                                           | Hosted probes                                                  |
+| Missing ID or absent phases                                                             | `observedShape`, `checkInCall`, `judgeReadiness`, `verifyLifecycleEvidence` | Missing ARI ID still fails. Absent in-call and cleanup phases remain `missing_evidence` with overall `blocked`.           | 2 cases in the identity suite                                                           | Hosted observations                                            |
+| Offline regression                                                                      | Asterisk, COMPOSE lifecycle, evidence and RTP track tests                   | Existing checks retained                                                                                                  | Asterisk 278/278 including the 10 above, related suites 189/189 (both exit 0, no skips) | Gemini review and full CI on the handoff SHA, then `dev` merge |
+
+After merge, `VOICE-E2E-ASTERISK-001` consumes the check through [`runAsteriskLifecycle` → `verifyLifecycleEvidence`](./lifecycle.mjs). The parent card still needs hosted real SIP and bidirectional RTP/WAV capture through the production Worker, plus measured zero-orphan cleanup after hangup and interruption.
 
 ### DEV-5 cancellation verification
 
