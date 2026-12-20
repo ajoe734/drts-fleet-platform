@@ -104,6 +104,11 @@ function compare(a: string | null, b: string | null) {
   return a === null || (b !== null && a > b) ? 1 : -1;
 }
 
+function callbackUuid(value: unknown) {
+  const parsed = VoiceCallbackTaskIdSchema.safeParse(value);
+  return parsed.success ? parsed.data.toLowerCase() : undefined;
+}
+
 // listTasksForRead orders priority, due_at NULLS LAST, created_at, task_id.
 // The voice page preserves that order. The callcenter page sorts only by
 // deadline; apply the durable nulls-last semantics there without imposing
@@ -115,8 +120,8 @@ function validOrder(
 ): boolean {
   const rows = page.order;
   if (!Array.isArray(rows) || rows.length < 2) return false;
-  if (!VoiceCallbackTaskIdSchema.safeParse(target.taskId).success) return false;
-  const targetId = target.taskId.toLowerCase();
+  const targetId = callbackUuid(target.taskId);
+  if (!targetId) return false;
   const targetTime = due(target.dueAt);
   const ids = new Set<string>();
   let comparablePeer = false;
@@ -131,10 +136,10 @@ function validOrder(
     }
     const rawId = voice ? row.taskId : row.callbackTaskId;
     if (typeof rawId !== "string" || !rawId.trim()) return false;
-    const uuid = VoiceCallbackTaskIdSchema.safeParse(rawId).success;
+    const uuid = callbackUuid(rawId);
     if (voice && !uuid) return false;
     // PG compares UUID values. Opaque callcenter IDs remain case-sensitive.
-    const id = uuid ? rawId.toLowerCase() : rawId;
+    const id = uuid ?? rawId;
     const time = due(row.dueAt);
     const rank = voice ? priority[row.priority as VoiceRow["priority"]] : 0;
     const created = voice ? instant(row.createdAt) : "";
@@ -178,7 +183,8 @@ function validOrder(
 /**
  * H10 durable receipt or H11 callback winner. Carry callback_task_id=<uuid>
  * in observed_effects.domain_receipts_verified with the existing key=value
- * receipts. Do not infer identity from tool calls, contact data or list index.
+ * receipts. Every schedule_callback callback_ref must match that UUID.
+ * Do not infer identity from tool calls, contact data or list index.
  */
 export function validateCallbackDueEvidence(
   record: EvidenceRecord,
@@ -226,32 +232,47 @@ export function validateCallbackDueEvidence(
       report("CROSS_CASE_ARTIFACT_REF", "DB snapshot names another case");
   }
   const receipts = record.observed_effects?.domain_receipts_verified;
-  function confirms(key: string, values: string[], required = true) {
+  function confirms(
+    key: string,
+    accepts: (value: string) => boolean,
+    required = true,
+  ) {
     if (!Array.isArray(receipts)) return false;
-    const entries = receipts.filter(
-      (r) => typeof r === "string" && (r === key || r.startsWith(key + "=")),
-    );
-    return (
-      (!required || entries.length > 0) &&
-      entries.every((r) => values.some((v) => r === key + "=" + v))
-    );
+    const prefix = key + "=";
+    let found = false;
+    for (const entry of receipts) {
+      if (typeof entry !== "string") continue;
+      if (entry === key) return false;
+      if (!entry.startsWith(prefix)) continue;
+      if (!accepts(entry.slice(prefix.length))) return false;
+      found = true;
+    }
+    return found || !required;
+  }
+  const expectedId = callbackUuid(expected.taskId);
+  function sameCallback(id: unknown) {
+    return expectedId !== undefined && callbackUuid(id) === expectedId;
   }
   if (
-    !VoiceCallbackTaskIdSchema.safeParse(expected.taskId).success ||
-    !confirms("callback_task_id", [expected.taskId])
+    !confirms("callback_task_id", sameCallback) ||
+    !confirms("callback_ref", sameCallback, false)
   ) {
     report(
       "CALLBACK_TASK_MISMATCH",
-      "Missing or conflicting callback_task_id receipt",
+      "Missing callback_task_id or conflicting callback_task_id / callback_ref",
     );
   }
   // Each case requires its own outcome. If both are present they must
   // agree on the same callback winning, regardless of receipt order.
   if (
-    !confirms("db_durable_callback_receipt", ["succeeded"], cid === "VA-H10") ||
+    !confirms(
+      "db_durable_callback_receipt",
+      (value) => value === "succeeded",
+      cid === "VA-H10",
+    ) ||
     !confirms(
       "callback_receipt_or_rejection",
-      ["received", "scheduled", "succeeded"],
+      (value) => ["received", "scheduled", "succeeded"].includes(value),
       cid === "VA-H11",
     )
   ) {
@@ -282,7 +303,7 @@ export function validateCallbackDueEvidence(
         "CALLBACK_CANDIDATE_MISMATCH",
         layer + " is outside the frozen case, SHA or manifest",
       );
-    if (id !== expected.taskId)
+    if (!sameCallback(id))
       report("CALLBACK_TASK_MISMATCH", layer + " identifies another callback");
   }
   function checkDue(layer: string, value: unknown) {
