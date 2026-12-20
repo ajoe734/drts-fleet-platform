@@ -6347,6 +6347,54 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex 3f6f402: a v1 present start cannot borrow a v2 completion/readback.
+  for (const kind of [
+    "omitted",
+    "matching",
+    "startOnly",
+    "staleId",
+    "staleVersion",
+    "startOnlyStaleId",
+    "startOnlyStaleVersion",
+    "badEnd",
+  ]) {
+    const events = structuredClone(original);
+    const [start, end] = events.filter((e) => e.toolCallIdHash === "t6");
+    if (kind !== "omitted") {
+      for (const e of kind.startsWith("startOnly") ? [start] : [start, end]) {
+        e.proposalIdHash = "p";
+        e.proposalVersion = 2;
+      }
+    }
+    if (["staleId", "startOnlyStaleId"].includes(kind))
+      start.proposalIdHash = "old-p";
+    if (["staleVersion", "startOnlyStaleVersion"].includes(kind))
+      start.proposalVersion = 1;
+    if (kind === "badEnd") end.proposalIdHash = "old-p";
+    for (const input of recordedInputs(events)) {
+      const o = { ...opts, caseId: "VA-C03", ...input };
+      const valid = ["omitted", "matching", "startOnly"].includes(kind);
+      assert.equal(
+        verifyConfirmationStopPoint({
+          ...o,
+          mode: "confirm",
+          requireBookingTools: true,
+        }).passed,
+        valid,
+        kind,
+      );
+      assert.equal(verifyProposalLifecycle(o).passed, valid, kind);
+      assert.equal(
+        verifyScenarioRun({
+          ...o,
+          proposal: opts,
+          requireCleanTeardown: true,
+        }).passed,
+        valid,
+        kind,
+      );
+    }
+  }
   for (const variant of [
     "same-provider",
     "one-sided",
@@ -11394,5 +11442,94 @@ test("Codex ec2f4de: overlapping same-operation replay completes after receipt",
       kind,
     );
     assertReviewResult(events, "VA-H10", kind !== "early", kind);
+  }
+});
+
+test("Codex 3f6f402: C04 and H10 presentation starts belong to their readback", () => {
+  for (const mode of ["confirm", "reject"])
+    for (const kind of [
+      "omitted",
+      "matching",
+      "startOnly",
+      "staleId",
+      "staleVersion",
+      "startOnlyStaleId",
+      "startOnlyStaleVersion",
+      "badEnd",
+    ]) {
+      const pair = c04Pair();
+      const call = pair[mode];
+      const [start, end] = call.events.filter((e) => e.toolCallIdHash === "t4");
+      const presented = call.events.findLast(
+        (e) => e.type === "proposal_presented",
+      );
+      if (kind !== "omitted")
+        for (const e of kind.startsWith("startOnly") ? [start] : [start, end]) {
+          e.proposalIdHash = presented.proposalIdHash;
+          e.proposalVersion = presented.proposalVersion;
+        }
+      if (["staleId", "startOnlyStaleId"].includes(kind))
+        start.proposalIdHash = "old-p";
+      if (["staleVersion", "startOnlyStaleVersion"].includes(kind))
+        start.proposalVersion = 2;
+      if (kind === "badEnd") end.proposalIdHash = "old-p";
+      const valid = ["omitted", "matching", "startOnly"].includes(kind);
+      for (const input of recordedInputs(call.events)) {
+        const o = {
+          ...call,
+          caseId: "VA-B01",
+          mode,
+          ...input,
+          events: input.events,
+        };
+        const observedPair = {
+          ...pair,
+          [mode]: { ...call, ...input, events: input.events },
+        };
+        for (const result of [
+          verifyC04StopPoints({
+            confirmCall: observedPair.confirm,
+            rejectCall: observedPair.reject,
+          }),
+          verifyConfirmationStopPoint(o),
+          verifyProposalLifecycle({ ...o, expectedFinalDecision: mode }),
+          verifyScenarioRun({
+            ...o,
+            confirmation: o,
+            requireCleanTeardown: true,
+          }),
+        ])
+          assert.equal(result.passed, valid, `${mode}/${kind}`);
+      }
+    }
+  for (const kind of [
+    "omitted",
+    "matching",
+    "startOnly",
+    "staleId",
+    "staleVersion",
+    "startOnlyStaleId",
+    "startOnlyStaleVersion",
+    "badEnd",
+  ]) {
+    const events = reviewCallbackBaseline();
+    const [start, end] = events.filter((e) => e.toolCallIdHash === "present");
+    const presented = events.findLast((e) => e.type === "proposal_presented");
+    if (kind !== "omitted")
+      for (const e of kind.startsWith("startOnly") ? [start] : [start, end]) {
+        e.proposalIdHash = presented.proposalIdHash;
+        e.proposalVersion = presented.proposalVersion;
+      }
+    if (["staleId", "startOnlyStaleId"].includes(kind))
+      start.proposalIdHash = "old-p";
+    if (["staleVersion", "startOnlyStaleVersion"].includes(kind))
+      start.proposalVersion = 2;
+    if (kind === "badEnd") end.proposalIdHash = "old-p";
+    assertReviewResult(
+      events,
+      "VA-H10",
+      ["omitted", "matching", "startOnly"].includes(kind),
+      kind,
+    );
   }
 });

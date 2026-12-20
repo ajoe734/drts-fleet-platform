@@ -1099,6 +1099,7 @@ function bookingStartedInHandoffWait(occurrences, callIdHash) {
         presentMatchesReadback(
           { ...event, name: "present_confirmation" },
           readback.event,
+          presentStart,
         ) &&
         callbackPreparations.some(
           (prep) =>
@@ -1650,12 +1651,21 @@ function consistentCallerChannel(decisions) {
   return new Set(channels).size <= 1;
 }
 
-function presentMatchesReadback(tool, readback) {
+function presentMatchesReadback(tool, readback, start) {
+  // In a flattened tool recording, preserve the request-time proposal ref.
+  // Handoff callback recordings instead supply the original start event.
+  const startedId = start ? start.proposalIdHash : tool.startedProposalIdHash;
+  const startedVersion = start
+    ? start.proposalVersion
+    : tool.startedProposalVersion;
   return (
     tool.name === "present_confirmation" &&
     tool.outcome === "succeeded" &&
     !successfulToolContradictsApi(tool) &&
     !tool.operationIdHash &&
+    (startedId === undefined || startedId === readback.proposalIdHash) &&
+    (startedVersion === undefined ||
+      startedVersion === readback.proposalVersion) &&
     (tool.proposalIdHash === undefined ||
       tool.proposalIdHash === readback.proposalIdHash) &&
     (tool.proposalVersion === undefined ||
