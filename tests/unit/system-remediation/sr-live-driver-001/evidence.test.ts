@@ -9421,6 +9421,111 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
                 index === 2 ? "set_platform_online" : "driver_accept_task",
             });
 
+            describe("round-27 one HTTP response across sibling fields", () => {
+              describe.each([200, 201, 204, 205])("HTTP %i", (status) => {
+                it.each([false, true])(
+                  "checks the response and body together (body first and encoded=%s)",
+                  (encoded) => {
+                    const result = runHistoryForIndex(6, (R, _, E) => {
+                      const body = { data: E.data, meta: E.meta };
+                      const response = { status_code: status };
+                      const fields = encoded
+                        ? {
+                            body: JSON.stringify(body),
+                            response: JSON.stringify(response),
+                          }
+                        : { response, body };
+                      return [
+                        makePriorFailure(R),
+                        { request_id: R.requestId, ...fields },
+                      ];
+                    });
+                    if (status === 204 || status === 205) {
+                      expectRejected(result, "OPS_RECEIPT_MISMATCH");
+                      expectNoErrorEcho(result);
+                    } else {
+                      expectAllowed(result);
+                    }
+                  },
+                );
+              });
+
+              it.each([
+                { response: { status_code: 204 } },
+                {
+                  httpResponse: {
+                    rawBody: JSON.stringify({ httpStatusCode: "205" }),
+                  },
+                },
+                {
+                  http_response: JSON.stringify({ meta: { http_status: 204 } }),
+                },
+                { response: { statusCode: 403 } },
+                { response: { statusCode: 201 } },
+                { response: { requestId: "REQ-OTHER-01" } },
+                {
+                  response: JSON.stringify({
+                    meta: { request_id: "REQ-OTHER-01" },
+                  }),
+                },
+              ])(
+                "rejects conflicting response fields beside a 200 envelope %j",
+                (fields) => {
+                  const result = runHistoryForIndex(6, (R, _, E) => [
+                    makePriorFailure(R),
+                    { body: E, ...fields },
+                  ]);
+                  expectRejected(result, "OPS_RECEIPT_MISMATCH");
+                  expectNoErrorEcho(result);
+                },
+              );
+
+              it.each(["timestamp", "observed_at_utc"])(
+                "applies a sibling %s before receipt creation",
+                (key) => {
+                  const result = runHistoryForIndex(6, (R, _, E) => {
+                    const failure = makePriorFailure(R);
+                    return [
+                      failure,
+                      {
+                        httpResponse: { [key]: failure.observed_at_utc },
+                        response_body: JSON.stringify(E),
+                      },
+                    ];
+                  });
+                  expectRejected(result, "INVALID_OPS_READBACK_TIMELINE");
+                },
+              );
+
+              it("keeps other requests and independent retries separate from bodyless responses", () => {
+                expectAllowed(
+                  runHistoryForIndex(6, (R, _, E) => [
+                    makePriorFailure(R),
+                    {
+                      request_id: "REQ-OTHER-01",
+                      response: { status_code: 204 },
+                      retry_success: E,
+                    },
+                    {
+                      response: { status_code: 205 },
+                      request_id: "REQ-OTHER-02",
+                    },
+                  ]),
+                );
+              });
+
+              it("allows a later retry even when the previous attempt has its own observation time", () => {
+                expectAllowed(
+                  runHistoryForIndex(6, (R, _, E) => [
+                    {
+                      ...makePriorFailure(R),
+                      retry_success: JSON.stringify(E),
+                    },
+                  ]),
+                );
+              });
+            });
+
             describe.each([2, 6] as const)(
               "Finding 1: flat requestId carrying another action receipt at scenario index %i",
               (index) => {
