@@ -760,6 +760,73 @@ test("retains a first timeout and a later media-only run for the same candidate/
   assert.equal(result.scopeReports[0].counts.not_run, 3);
 });
 
+function costAttempt({
+  runKey,
+  amounts,
+  candidateSha = CANDIDATE_A,
+  profile = PROFILE_LIVE,
+  scopeSeed,
+  attemptedAt = "2026-12-14T00:00:00.000Z",
+  stage = "PROVIDER_AUDIO",
+}) {
+  const scope = buildScope({
+    candidateSha,
+    profile,
+    evidenceClass: LIVE,
+    scopeSeed,
+  });
+  const parts = amounts.map((amount, index) => {
+    const caseId = ["VA-L03", "VA-B04"][index];
+    const key = `${runKey}-${caseId}`;
+    const record = failRecord({ runKey: key, stage });
+    if (amount !== null) {
+      record.execution.observed.usage = {
+        providerSessions: 1,
+        inputAudioMs: 60,
+        outputAudioMs: 60,
+        inputTokens: 10,
+        outputTokens: 8,
+        billedUsdMicros: amount,
+        trace: trace(`${key}-usage`),
+      };
+    }
+    return buildBundle({ scope, caseId, runKey, record });
+  });
+  const [{ bundle, pins }, ...others] = parts;
+  for (const { bundle: other } of others) {
+    bundle.plan.cases.push(other.plan.cases[0]);
+    bundle.run.cases.push(other.run.cases[0]);
+    bundle.cases.push(other.cases[0]);
+  }
+  pins.planSha256 = manifestSha256(bundle.plan);
+  bundle.run.planSha256 = pins.planSha256;
+  return { candidateSha, profile, attemptedAt, bundle, pins };
+}
+
+test("the formal report lists a shared run cost once for two cases", () => {
+  const input = costAttempt({ runKey: "shared-cost", amounts: [70, 30] });
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+  assert.deepEqual(report.rejected, []);
+  assert.equal(report.denominator, 86);
+  const { runIdHash } = input.bundle.run;
+  for (const { caseId } of input.bundle.cases) {
+    const [entry] = report.cases.find((c) => c.caseId === caseId).attempts;
+    assert.equal(entry.runIdHash, runIdHash);
+    assert.equal(entry.bundleSummary.budgetVerified, true);
+  }
+  assert.deepEqual(report.scopeReports[0].runCosts, [
+    {
+      runIdHash,
+      attemptedAt: input.attemptedAt,
+      billedUsdMicros: 100,
+      costCeilingUsdMicros: 200,
+      casesWithUnverifiedUsage: 0,
+      budgetExceeded: false,
+      budgetVerified: true,
+    },
+  ]);
+});
+
 test("the formal report preserves source semantic reviews independently of artifact verification", async () => {
   const run = {
     caseId: "VA-L03",
