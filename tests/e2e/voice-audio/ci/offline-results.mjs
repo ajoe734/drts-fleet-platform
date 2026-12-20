@@ -222,8 +222,12 @@ function completeMatches(item, start, terminal, terminalType, nesting) {
       item.type === terminalType) &&
     (nesting === 0 ||
       item.testNumber == null ||
-      terminal?.testNumber == null ||
-      item.testNumber === terminal.testNumber)
+      (item.testNumber === start.childIndex &&
+        (terminal?.testNumber == null ||
+          item.testNumber === terminal.testNumber))) &&
+    item.hasSkip === Object.hasOwn(terminal, "skip") &&
+    item.hasTodo === Object.hasOwn(terminal, "todo") &&
+    item.hasError === Boolean(terminal?.details?.error)
   );
 }
 
@@ -370,8 +374,10 @@ function isNodeTopLevelHookFail(event, cwd) {
 // scope, and matching the parent's child index for `nesting > 0`; `nesting ===
 // 0` only enforces per-file-root uniqueness because multi-file `isolation:
 // "none"` continues top-level numbering across files), and consistency against
-// any observed `test:complete` entries for that key (`test:complete`
-// `testNumber` equality is checked only for `nesting > 0`, because in
+// any observed `test:complete` entries for that key (matching source location,
+// type, `skip`/`todo`/`error` flags, single-use consumption, and `test:complete`
+// `testNumber` vs `childIndex` for `nesting > 0` even when the terminal omits
+// `testNumber`; `nesting === 0` skips `testNumber` equality because in
 // multi-file isolated runs Node's parent runner renumbers `nesting === 0`
 // terminal events globally while child `test:complete` keeps file-local
 // numbering).
@@ -381,9 +387,13 @@ function isNodeTopLevelHookFail(event, cwd) {
 // when closed) so concurrent cross-parent suites that enqueue in reverse order
 // of `test:start` match their own typed entry instead of stealing another
 // parent's entry. `nesting === 0` shares one file-root parent so it consumes
-// strict FIFO to reject same-parent suite-to-leaf spoofing. A child cancelled
-// by its parent's throwing `before()` before it could be enqueued remains
-// accepted without an enqueue entry. Terminating a parent at depth `d`,
+// strict FIFO to reject same-parent suite-to-leaf spoofing. Nested `cancelled`
+// terminals (`status === "cancelled" && data.nesting > 0`) do not consume
+// enqueue entries so a child cancelled by its parent's throwing `before()`
+// before it could be enqueued cannot exhaust a sibling parent's sole enqueue.
+// Unfinished frames that observed child starts or a matching `test:plan`
+// resolve against `"suite"` enqueues in a first pass before remaining
+// unfinished frames fall back to any matching enqueue entry. Terminating a parent at depth `d`,
 // starting a new node at depth `<= d`, or closing the file via its per-file
 // `test:summary` closes any unclosed deeper/prior starts so a later suite can
 // never consume an earlier suite's open child start. Any `test:start` arriving
@@ -470,8 +480,26 @@ function nodeTestRows(events, files, cwd) {
           line: data.line,
           column: data.column,
           testNumber: data.testNumber,
+          hasSkip: Object.hasOwn(data, "skip"),
+          hasTodo: Object.hasOwn(data, "todo"),
+          hasError: Boolean(data.details?.error),
         });
         completed.set(key, list);
+      }
+      continue;
+    }
+    if (event.type === "test:plan") {
+      if (
+        typeof data?.file === "string" &&
+        Number.isInteger(data?.nesting) &&
+        data.nesting >= 1
+      ) {
+        const file = resolveKnownFile(files, cwd, data.file);
+        check(file !== undefined, "events", "unknown_file");
+        const plannedParent = openFrames.get(file)?.[data.nesting - 1];
+        if (plannedParent && !nodeLocationConflicts(plannedParent, data)) {
+          plannedParent.sawChildPlan = true;
+        }
       }
       continue;
     }
@@ -514,6 +542,7 @@ function nodeTestRows(events, files, cwd) {
         parentScope,
         childIndex: parentScope.startedChildren,
         startedChildren: 0,
+        sawChildPlan: false,
         seenChildTestNumbers: new Set(),
         enqueuedType: undefined,
         terminal: undefined,
@@ -554,11 +583,14 @@ function nodeTestRows(events, files, cwd) {
         !entry?.parentScope.seenChildTestNumbers.has(testNumber) &&
         (data.nesting === 0 || testNumber === entry?.childIndex));
     const completedList = entry ? completed.get(entry.key) : undefined;
+    const completedIndex =
+      completedList && completedList.length > 0
+        ? completedList.findIndex((item) =>
+            completeMatches(item, entry, data, terminalType, data.nesting),
+          )
+        : -1;
     const completeConsistent =
-      !completedList ||
-      completedList.some((item) =>
-        completeMatches(item, entry, data, terminalType, data.nesting),
-      );
+      !completedList || completedList.length === 0 || completedIndex !== -1;
     check(
       entry !== undefined &&
         entry.name === data.name &&
@@ -568,22 +600,25 @@ function nodeTestRows(events, files, cwd) {
       "events",
       "unpaired_terminal_event",
     );
-    const enqueueMatch = consumeMatchingEnqueue(
-      enqueued,
-      entry.key,
-      entry,
-      data,
-      terminalType,
-      data.nesting === 0,
-    );
-    check(
-      enqueueMatch.matched ||
-        !enqueuedFiles.has(file) ||
-        status === "cancelled",
-      "events",
-      "unpaired_terminal_event",
-    );
-    if (enqueueMatch.matched) entry.enqueuedType = enqueueMatch.item.type;
+    if (status !== "cancelled" || data.nesting === 0) {
+      const enqueueMatch = consumeMatchingEnqueue(
+        enqueued,
+        entry.key,
+        entry,
+        data,
+        terminalType,
+        data.nesting === 0,
+      );
+      check(
+        enqueueMatch.matched ||
+          !enqueuedFiles.has(file) ||
+          status === "cancelled",
+        "events",
+        "unpaired_terminal_event",
+      );
+      if (enqueueMatch.matched) entry.enqueuedType = enqueueMatch.item.type;
+    }
+    if (completedIndex !== -1) completedList.splice(completedIndex, 1);
     if (hasTestNumber) entry.parentScope.seenChildTestNumbers.add(testNumber);
     entry.terminal = {
       type: terminalType,
@@ -592,9 +627,29 @@ function nodeTestRows(events, files, cwd) {
     closeUnfinishedFrames(frames, data.nesting + 1);
     frames.length = data.nesting;
   }
+  for (const entry of started) {
+    if (
+      entry.terminal === undefined &&
+      entry.enqueuedType === undefined &&
+      (entry.startedChildren > 0 || entry.sawChildPlan)
+    ) {
+      const match = consumeMatchingEnqueue(
+        enqueued,
+        entry.key,
+        entry,
+        undefined,
+        "suite",
+        entry.nesting === 0,
+      );
+      if (match.matched) entry.enqueuedType = match.item.type;
+    }
+  }
   const rows = [];
   for (const entry of started) {
-    if (entry.terminal === undefined && entry.enqueuedType === undefined) {
+    if (
+      entry.terminal?.type === undefined &&
+      entry.enqueuedType === undefined
+    ) {
       const match = consumeMatchingEnqueue(
         enqueued,
         entry.key,
@@ -641,18 +696,23 @@ function nodeTestRows(events, files, cwd) {
 // into `nonLeafFailed`, so a file whose per-file `test:summary.success` reads
 // `true` while its child process exited non-zero/signalled is rejected as
 // `contradictory_file_outcome` even in a multi-file run where another file
-// also failed.
+// also failed. When `data.counts` is present on a per-file summary (or on the
+// aggregate summary when `isolation === "none"`), observed `passed`/`skipped`/
+// `todo` totals may never exceed the summary's reported counts.
 function nodeFileOutcomes(
   events,
   files,
   cwd,
   tests,
   wrapperFailedFiles = new Set(),
+  isolation,
 ) {
   const outcomes = new Map();
+  const summaryCounts = new Map();
   const nonLeafFailed = new Set(wrapperFailedFiles);
   let sawAggregateSummary = false;
   let aggregateFailed = false;
+  let aggregateCounts;
   for (const event of events) {
     const data = event?.data;
     if (event.type === "test:fail" && data?.details?.type !== "test") {
@@ -671,12 +731,58 @@ function nodeFileOutcomes(
       check(!sawAggregateSummary, "events", "duplicate_aggregate_summary");
       sawAggregateSummary = true;
       if (data?.success !== true) aggregateFailed = true;
+      if (
+        isolation === "none" &&
+        data?.counts &&
+        typeof data.counts === "object"
+      ) {
+        aggregateCounts = data.counts;
+      }
       continue;
     }
     const file = resolveKnownFile(files, cwd, data.file);
     check(file !== undefined, "events", "unknown_file");
     check(!outcomes.has(file), "events", "duplicate_file_summary");
     outcomes.set(file, data.success === true ? "completed" : "failed");
+    if (data?.counts && typeof data.counts === "object") {
+      summaryCounts.set(file, data.counts);
+    }
+  }
+  const countsByFile = new Map();
+  const totalCounts = { passed: 0, skipped: 0, todo: 0 };
+  for (const { file, status } of tests) {
+    let actual = countsByFile.get(file);
+    if (!actual) {
+      actual = { passed: 0, skipped: 0, todo: 0 };
+      countsByFile.set(file, actual);
+    }
+    if (status === "passed" || status === "skipped" || status === "todo") {
+      actual[status] += 1;
+      totalCounts[status] += 1;
+    }
+  }
+  for (const [file, counts] of summaryCounts) {
+    const actual = countsByFile.get(file) ?? { passed: 0, skipped: 0, todo: 0 };
+    check(
+      (typeof counts.passed !== "number" || actual.passed <= counts.passed) &&
+        (typeof counts.skipped !== "number" ||
+          actual.skipped <= counts.skipped) &&
+        (typeof counts.todo !== "number" || actual.todo <= counts.todo),
+      "events",
+      "contradictory_file_outcome",
+    );
+  }
+  if (isolation === "none" && outcomes.size === 0 && aggregateCounts) {
+    check(
+      (typeof aggregateCounts.passed !== "number" ||
+        totalCounts.passed <= aggregateCounts.passed) &&
+        (typeof aggregateCounts.skipped !== "number" ||
+          totalCounts.skipped <= aggregateCounts.skipped) &&
+        (typeof aggregateCounts.todo !== "number" ||
+          totalCounts.todo <= aggregateCounts.todo),
+      "events",
+      "contradictory_file_outcome",
+    );
   }
   for (const file of nonLeafFailed)
     check(
@@ -839,6 +945,7 @@ export function mapNodeTestResults(
     cwd,
     tests,
     wrapperFailedFiles,
+    isolation,
   );
   const outcomeFor = (file, index) => {
     const intrinsic = summaries.get(file) ?? "failed";
