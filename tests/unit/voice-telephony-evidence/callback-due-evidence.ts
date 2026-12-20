@@ -57,7 +57,7 @@ export interface CallbackDueEvidence {
   voiceCallbacks: Binding & {
     taskId: string;
     displayedDueAt: Due;
-    order: readonly VoiceRow[];
+    order: readonly (VoiceRow & Partial<Binding>)[];
   };
   callcenter: Binding & {
     callbackTaskId: string;
@@ -65,7 +65,10 @@ export interface CallbackDueEvidence {
     // not an ISO timestamp. Null means the UI explicitly showed no deadline.
     observedAt: string;
     display: { kind: "dueIn" | "overdueBy"; minutes: number } | null;
-    order: readonly { callbackTaskId: string; dueAt: Due }[];
+    order: readonly ({
+      callbackTaskId: string;
+      dueAt: Due;
+    } & Partial<Binding>)[];
   };
   serviceSla: Sla;
   callcenterSla: Sla;
@@ -106,11 +109,14 @@ function compare(a: string | null, b: string | null) {
 // deadline; apply the durable nulls-last semantics there without imposing
 // voice priority or a tie-breaker on its separate feed.
 function validOrder(
-  rows: CallbackDueEvidence["callcenter"]["order"] | readonly VoiceRow[],
+  page: CallbackDueEvidence["callcenter" | "voiceCallbacks"],
   voice: boolean,
   target: VoiceRow,
 ): boolean {
+  const rows = page.order;
   if (!Array.isArray(rows) || rows.length < 2) return false;
+  if (!VoiceCallbackTaskIdSchema.safeParse(target.taskId).success) return false;
+  const targetId = target.taskId.toLowerCase();
   const targetTime = due(target.dueAt);
   const ids = new Set<string>();
   let comparablePeer = false;
@@ -119,23 +125,29 @@ function validOrder(
     | undefined;
   for (const row of rows) {
     if (!row || typeof row !== "object") return false;
-    const id = voice ? row.taskId : row.callbackTaskId;
+    // Rows inherit the frozen page binding only where they omit it.
+    for (const key of ["case_id", "candidate_sha", "manifest_ref"] as const) {
+      if (key in row && row[key] !== page[key]) return false;
+    }
+    const rawId = voice ? row.taskId : row.callbackTaskId;
+    if (typeof rawId !== "string" || !rawId.trim()) return false;
+    const uuid = VoiceCallbackTaskIdSchema.safeParse(rawId).success;
+    if (voice && !uuid) return false;
+    // PG compares UUID values. Opaque callcenter IDs remain case-sensitive.
+    const id = uuid ? rawId.toLowerCase() : rawId;
     const time = due(row.dueAt);
     const rank = voice ? priority[row.priority as VoiceRow["priority"]] : 0;
     const created = voice ? instant(row.createdAt) : "";
     if (
-      typeof id !== "string" ||
-      !id.trim() ||
       ids.has(id) ||
       time === undefined ||
       time === epoch ||
       created === undefined ||
-      !Number.isInteger(rank) ||
-      (voice && !VoiceCallbackTaskIdSchema.safeParse(id).success)
+      !Number.isInteger(rank)
     )
       return false;
     ids.add(id);
-    if (id === target.taskId) {
+    if (id === targetId) {
       if (
         time !== targetTime ||
         (voice &&
@@ -160,7 +172,7 @@ function validOrder(
     }
     previous = { rank, time, created, id };
   }
-  return ids.has(target.taskId) && comparablePeer;
+  return ids.has(targetId) && comparablePeer;
 }
 
 /**
@@ -325,7 +337,7 @@ export function validateCallbackDueEvidence(
         "MISSING_" + name + "_ORDER",
         "Missing " + name + " observed order",
       );
-    else if (!api || !validOrder(page.order, name === "VOICE_CALLBACKS", api))
+    else if (!api || !validOrder(page, name === "VOICE_CALLBACKS", api))
       report(
         "INVALID_" + name + "_ORDER",
         name +

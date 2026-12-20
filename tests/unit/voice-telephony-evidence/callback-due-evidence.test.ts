@@ -409,26 +409,41 @@ it.each([
   },
 );
 
-it.each(["voiceCallbacks", "callcenter"] as const)(
-  "checks explicit bindings on both target and peer in %s order",
-  (page) => {
+it.each([
+  ["voiceCallbacks", "INVALID_VOICE_CALLBACKS_ORDER"],
+  ["callcenter", "INVALID_CALLCENTER_ORDER"],
+] as const)(
+  "checks explicit bindings on target and peer in %s order",
+  (page, code) => {
     const { evidence, check } = fixture();
-    const { case_id, candidate_sha, manifest_ref } = evidence[page];
-    for (const row of evidence[page].order) {
-      Object.assign(row, { case_id, candidate_sha, manifest_ref });
-      expect(check()).toEqual([]);
-      for (const conflict of [
-        { case_id: "VA-H11" },
-        { candidate_sha: "c".repeat(40) },
-        { manifest_ref: manifest_ref + "-other" },
-      ]) {
-        Object.assign(row, { case_id, candidate_sha, manifest_ref }, conflict);
-        expect(check()).toContain("INVALID_" + (page === "callcenter" ? "CALLCENTER" : "VOICE_CALLBACKS") + "_ORDER");
+    const queue = evidence[page];
+    const conflict = {
+      candidate_sha: "c".repeat(40),
+      manifest_ref: queue.manifest_ref + "-other",
+      case_id: "VA-H11",
+    };
+    for (const row of queue.order) {
+      for (const key of ["candidate_sha", "manifest_ref", "case_id"] as const) {
+        row[key] = conflict[key];
+        expect.soft(check(), key).toEqual([code]);
+        row[key] = queue[key];
+        expect(check()).toEqual([]);
       }
-      Object.assign(row, { case_id, candidate_sha, manifest_ref });
     }
   },
 );
+
+it("matches UUIDs by value for both queue targets and voice sort ties", () => {
+  const { evidence, check } = fixture(deadline);
+  const [target, peer] = evidence.voiceCallbacks.order;
+  evidence.voiceCallbacks.order = [
+    target!,
+    { ...peer!, taskId: otherId.toUpperCase(), dueAt: deadline },
+    { ...peer!, taskId: "00000000-0000-4000-8000-000000000005" },
+  ];
+  evidence.callcenter.order[0]!.callbackTaskId = taskId.toUpperCase();
+  expect(check()).toEqual([]);
+});
 
 it("rejects a voice peer that repeats the target UUID in uppercase", () => {
   const { evidence, check } = fixture();
@@ -445,7 +460,10 @@ it("distinguishes opaque callcenter IDs but rejects duplicate UUIDs", () => {
     target!,
   ];
   expect(check()).toEqual([]);
-  evidence.callcenter.order = [{ ...peer!, callbackTaskId: taskId.toUpperCase() }, target!];
+  evidence.callcenter.order = [
+    { ...peer!, callbackTaskId: taskId.toUpperCase() },
+    target!,
+  ];
   expect(check()).toEqual(["INVALID_CALLCENTER_ORDER"]);
 });
 
