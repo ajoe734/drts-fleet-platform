@@ -445,6 +445,27 @@ function conflictsWithInstructionVersion(
   );
 }
 
+// deriveDriverOpsInstructions computes owned task proof_required effectiveAt
+// as owned.startedAt ?? owned.acceptedAt ?? nowIso. Only check acceptedAt when
+// startedAt is explicitly null so an omitted (redacted) startedAt cannot drift.
+function conflictsWithOwnedInstructionVersion(
+  resource: Json,
+  instruction: Instruction,
+  parseUtc: ParseUtc,
+): boolean {
+  const effective = parseUtc(instruction.effectiveAt);
+  const started = aliases(resource, "startedAt");
+  if (!started.length) return false;
+  if (started.some((at) => at !== null)) {
+    return started.some((at) => parseUtc(at) !== effective);
+  }
+  const accepted = aliases(resource, "acceptedAt");
+  if (accepted.some((at) => at !== null)) {
+    return accepted.some((at) => parseUtc(at) !== effective);
+  }
+  return false;
+}
+
 // deriveDriverOpsInstructions accepts either a degraded binding or a
 // degraded/down adapter. Both projections must be present to rule out both
 // causes. Never borrow health from a different summary at the same time.
@@ -739,13 +760,25 @@ function checkProofResponse(
     if (contradictsAction(obj, "complete")) return "OPS_ACTION_NOT_ENABLED";
     // A UnifiedDriverTaskView derives proof_required from localStatus and
     // updatedAt. Owned task records use status and startedAt/acceptedAt.
-    if (
-      aliases(obj, "localStatus").includes("proof_pending") &&
-      (includesInstruction(obj, instruction) ||
-        includesInstruction(layer.taskSummary, instruction)) &&
-      conflictsWithInstructionVersion(obj, instruction, parseUtc)
-    ) {
-      return "INVALID_OPS_TIMELINE";
+    const sameResponseInstruction =
+      includesInstruction(obj, instruction) ||
+      includesInstruction(layer.taskSummary, instruction);
+    if (sameResponseInstruction) {
+      const localStatuses = aliases(obj, "localStatus");
+      if (
+        localStatuses.includes("proof_pending") &&
+        conflictsWithInstructionVersion(obj, instruction, parseUtc)
+      ) {
+        return "INVALID_OPS_TIMELINE";
+      }
+      if (
+        !localStatuses.length &&
+        taskStatuses(layer).includes("proof_pending") &&
+        aliases(obj, "driverId").every((id) => id === instruction.driverId) &&
+        conflictsWithOwnedInstructionVersion(obj, instruction, parseUtc)
+      ) {
+        return "INVALID_OPS_TIMELINE";
+      }
     }
   }
 
