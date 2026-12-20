@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
+import {
+  authorityFields,
+  authorizedRecovery,
+  isToolEvent,
+  toolHistory,
+  sameAuthority,
+  validAuthority,
+} from "./fault-authority.mjs";
+
 // These are observations from the caller, never actions or tool results.
 // The scheduling event is deliberately distinct from proof of the fault.
 const rules = {
@@ -55,12 +64,36 @@ const handoffPin = (value) =>
   (id(value?.handoffId) &&
     positive(value.lease) &&
     positive(value.mediaAckVersion));
-const inScope = (event, plan, generation = plan.generation) =>
-  nat(generation) &&
+const inScope = (event, plan) =>
+  nat(plan.generation) &&
   event?.callIdHash === plan.callIdHash &&
   event.sessionIdHash === plan.sessionIdHash &&
-  event.generation === generation &&
+  event.generation === plan.generation &&
   nat(event.atMs);
+
+const isToolFault = (kind) => isToolEvent(rules[kind][0]);
+
+// Only the scheduler can attest that a trigger passed the source checks.
+// Retain the immutable projection, not the observer's trace. Weak keys let
+// unregistered prefixes expire with their callers.
+const scheduled = new WeakMap();
+
+function pinTrigger(trigger) {
+  if (trigger.status === "triggered") {
+    const snapshot = Object.freeze({
+      ...trigger,
+      handoff: trigger.handoff && Object.freeze({ ...trigger.handoff }),
+    });
+    scheduled.set(trigger, snapshot);
+    scheduled.set(snapshot, snapshot);
+  }
+  return trigger;
+}
+
+export function scheduledSnapshot(trigger) {
+  const snapshot = scheduled.get(trigger);
+  return snapshot && isDeepStrictEqual(trigger, snapshot) ? snapshot : null;
+}
 
 function deadline(start, timeout) {
   if (!nat(start) || !positive(timeout) || !nat(start + timeout))
@@ -95,6 +128,8 @@ export function scheduleFaults(plan, events, nowMs) {
     !Array.isArray(faults) ||
     !faults.length ||
     new Set(faults).size !== faults.length ||
+    !faults.every((kind) => FAULT_KINDS.includes(kind)) ||
+    (faults.some(isToolFault) && !validAuthority(plan)) ||
     !handoffPin(handoff)
   )
     throw new TypeError("invalid_fault_plan");
@@ -120,18 +155,21 @@ export function scheduleFaults(plan, events, nowMs) {
     lastMs = event.atMs;
     seen.set(event.eventId, event);
     if (event.atMs < startedAtMs || event.atMs >= triggerDeadlineMs) continue;
-    if (
-      ["operation_accepted", "receipt_committed"].includes(event.type) &&
-      event.operationRef !== operationRef
-    )
+    if (isToolEvent(event.type) && event.operationRef !== operationRef)
       continue;
     if (!candidates.has(event.type)) candidates.set(event.type, []);
     candidates.get(event.type).push(event);
   }
 
+  const rejectedToolCallIds = faults.some(isToolFault)
+    ? toolHistory(plan, events, nowMs)
+    : [];
+  if (rejectedToolCallIds === null) {
+    candidates.delete("operation_accepted");
+    candidates.delete("receipt_committed");
+  }
   return faults
     .map((kind) => {
-      if (!FAULT_KINDS.includes(kind)) throw new TypeError("unknown_fault");
       const [on] = rules[kind];
       const digest = createHash("sha256")
         .update(JSON.stringify([seed, kind]))
@@ -145,7 +183,12 @@ export function scheduleFaults(plan, events, nowMs) {
       const recoveryDeadlineMs = event
         ? deadline(event.atMs, plan.recoveryTimeoutMs)
         : null;
-      return {
+      return pinTrigger({
+        ...(isToolEvent(on) && {
+          ...authorityFields(plan),
+          replyPending: event?.replyPending === true,
+          rejectedToolCallIds,
+        }),
         kind,
         on,
         occurrence,
@@ -169,7 +212,7 @@ export function scheduleFaults(plan, events, nowMs) {
           recoveryDeadlineMs ?? triggerDeadlineMs,
           plan.cleanupTimeoutMs,
         ),
-      };
+      });
     })
     .sort(
       (a, b) =>
@@ -283,6 +326,13 @@ function hasClosure(booking) {
   );
 }
 
+function originalCheckpoint(row, trigger) {
+  return (
+    inScope(row, trigger) &&
+    (!isToolFault(trigger.kind) || sameAuthority(trigger, row))
+  );
+}
+
 function verifiedReplay(trigger, observed, readback) {
   const { before, fault, closed, replay, recovery } = observed;
   if (trigger.kind !== "hangup")
@@ -295,9 +345,9 @@ function verifiedReplay(trigger, observed, readback) {
     );
 
   if (
-    !inScope(closed, trigger) ||
+    !originalCheckpoint(closed, trigger) ||
     closed.atMs < fault.atMs ||
-    !inScope(replay, trigger) ||
+    !originalCheckpoint(replay, trigger) ||
     replay.atMs < closed.atMs ||
     replay.atMs > recovery.atMs ||
     replay.operationRef !== trigger.operationRef ||
@@ -370,35 +420,11 @@ function observedRecovery(trigger, fault, recovery, booking) {
       positive(recovery.receivedFrameCount) &&
       recovery.echoAssessment === "checked_non_echo"
     );
-  switch (trigger.kind) {
-    case "provider_disconnect": {
-      const { snapshot, staleConfirmation } = recovery;
-      return (
-        snapshot?.sessionIdHash === trigger.sessionIdHash &&
-        snapshot.generation === recovery.generation &&
-        snapshot.operationRef === trigger.operationRef &&
-        snapshot.receiptId === booking.receiptId &&
-        snapshot.orderId === booking.orderId &&
-        inScope(staleConfirmation, trigger) &&
-        staleConfirmation.atMs > fault.atMs &&
-        staleConfirmation.atMs <= recovery.atMs &&
-        staleConfirmation.outcome === "rejected" &&
-        staleConfirmation.reason === "stale_generation"
-      );
-    }
-    case "worker_restart":
-      return (
-        id(recovery.workerIdHash) &&
-        recovery.workerIdHash !== fault.workerIdHash
-      );
-    case "api_timeout":
-      return (
-        recovery.lookup === "get_operation_status" &&
-        recovery.operationRef === trigger.operationRef
-      );
-    default:
-      return true;
-  }
+  if (!authorizedRecovery(trigger, fault, recovery, booking)) return false;
+  return (
+    trigger.kind !== "worker_restart" ||
+    (id(recovery.workerIdHash) && recovery.workerIdHash !== fault.workerIdHash)
+  );
 }
 
 // Pass the existing api-db/readback.ts module as the last argument. No I/O or
@@ -421,25 +447,8 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     cleanup,
   });
 
-  if (
-    trigger.status !== "triggered" ||
-    trigger.on !== rules[trigger.kind][0] ||
-    !id(trigger.callIdHash) ||
-    !id(trigger.sessionIdHash) ||
-    !id(trigger.operationRef) ||
-    !handoffPin(trigger.handoff) ||
-    !nat(trigger.startedAtMs) ||
-    !nat(trigger.triggerDeadlineMs) ||
-    !nat(trigger.recoveryDeadlineMs) ||
-    !nat(trigger.cleanupDeadlineMs) ||
-    trigger.recoveryDeadlineMs <= trigger.triggeredAtMs ||
-    trigger.cleanupDeadlineMs <= trigger.recoveryDeadlineMs ||
-    !id(trigger.triggerId) ||
-    !nat(trigger.triggeredAtMs) ||
-    trigger.triggeredAtMs > nowMs ||
-    trigger.triggeredAtMs < trigger.startedAtMs ||
-    trigger.triggeredAtMs >= trigger.triggerDeadlineMs
-  )
+  // All schedule fields, including the original bounds, are pinned together.
+  if (!scheduledSnapshot(trigger) || trigger.triggeredAtMs > nowMs)
     return fail(
       "trigger",
       nowMs >= trigger.triggerDeadlineMs
@@ -449,14 +458,17 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   lastSuccessfulStage = "trigger";
 
   if (
-    !inScope(before, trigger) ||
+    !originalCheckpoint(before, trigger) ||
     before.atMs > trigger.triggeredAtMs ||
-    !before.booking
+    !before.booking ||
+    (isToolFault(trigger.kind) &&
+      (before.booking.operationRef !== trigger.operationRef ||
+        before.booking.receiptId !== trigger.receiptId))
   )
     return fail("baseline", "missing_booking", "TRANSACTION_RECEIPT");
   lastSuccessfulStage = "baseline";
   if (
-    !inScope(confirmation, trigger) ||
+    !originalCheckpoint(confirmation, trigger) ||
     confirmation.decision !== "confirm" ||
     !id(confirmation.confirmationId) ||
     confirmation.confirmationId !== before.booking.confirmationId ||
@@ -474,7 +486,7 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   const expired = nowMs >= trigger.recoveryDeadlineMs;
   if (!fault) return fail("fault", expired ? "fault_timeout" : "missing_fault");
   if (
-    !inScope(fault, trigger) ||
+    !originalCheckpoint(fault, trigger) ||
     fault.type !== effect ||
     fault.triggerId !== trigger.triggerId ||
     fault.atMs < trigger.triggeredAtMs ||
@@ -486,12 +498,11 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     return fail("fault", "fault_timeout");
   lastSuccessfulStage = "fault";
 
-  const generation =
-    trigger.generation + (trigger.kind === "provider_disconnect" ? 1 : 0);
   if (!recovery)
     return fail("recovery", expired ? "recovery_timeout" : "missing_recovery");
   if (
-    !inScope(recovery, trigger, generation) ||
+    !nat(recovery.atMs) ||
+    (!isToolFault(trigger.kind) && !inScope(recovery, trigger)) ||
     recovery.triggerId !== trigger.triggerId ||
     recovery.type !== target ||
     recovery.atMs <= fault.atMs ||

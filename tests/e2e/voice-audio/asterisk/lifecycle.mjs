@@ -1,5 +1,7 @@
 // UA-agnostic offline lifecycle coordinator and cross-artifact evidence
-// correlation verifier for VOICE-E2E-ASTERISK-001-DEV-3.
+// correlation verifier for VOICE-E2E-ASTERISK-001-DEV-3 and
+// VOICE-E2E-ASTERISK-001-DEV-4 (bidirectional distinct SSRC and fixed PCMU
+// 160 bytes/packet RTP correlation) and DEV-5 (cancellation evidence).
 //
 // Reuses runtime.mjs (startRuntime/cancelRuntime/stopRuntime/inspectRuntime)
 // and readiness.mjs (checkPreStart/checkInCall/checkPostHangup/judgeReadiness)
@@ -43,6 +45,10 @@ export const LIFECYCLE_STATUSES = Object.freeze([
 // ITU-T Q.850 Normal Call Clearing.
 export const NORMAL_CLEARING_CAUSE = 16;
 
+// Fixed G.711 PCMU (8000 Hz, mono, 20 ms) payload size per received RTP packet,
+// matching tests/e2e/voice-audio/evidence/validate.mjs.
+export const PCMU_PAYLOAD_BYTES_PER_PACKET = 160;
+
 const ISOLATED_HOSTED = "isolated_hosted";
 
 const ORPHAN_COUNTER_KEYS = Object.freeze([
@@ -63,6 +69,34 @@ function isPlainObject(value) {
     (Object.getPrototypeOf(value) === Object.prototype ||
       Object.getPrototypeOf(value) === null)
   );
+}
+
+// Evidence consists of data records, arrays and scalars. structuredClone can
+// erase a non-enumerable field checked with Object.hasOwn or turn a rejected
+// class instance into a plain record. Keep invalid leaves invalid (null is
+// rejected, undefined means missing), and never pass executable hooks along.
+function captureEvidence(value, seen = new Map()) {
+  if (typeof value === "function") return null;
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value);
+  const array = Array.isArray(value);
+  if (!array && !isPlainObject(value)) return null;
+  const copy = array
+    ? new Array(value.length)
+    : Object.create(Object.getPrototypeOf(value));
+  seen.set(value, copy);
+  for (const [key, descriptor] of Object.entries(
+    Object.getOwnPropertyDescriptors(value),
+  )) {
+    if (array && key === "length") continue;
+    Object.defineProperty(copy, key, {
+      enumerable: descriptor.enumerable,
+      configurable: true,
+      writable: true,
+      value: captureEvidence(value[key], seen),
+    });
+  }
+  return copy;
 }
 
 function fn(value, path) {
@@ -152,6 +186,34 @@ function validateSignal(signal, path) {
   );
 }
 
+// Capture the UA's own ID before any probes run. Keep an invalid session
+// distinct from verification of a standalone record with no UA involved.
+function captureUaIdentity(session) {
+  try {
+    const callIdHash =
+      session != null && Object.hasOwn(session, "callIdHash")
+        ? session.callIdHash
+        : undefined;
+    if (callIdHash === undefined) return { reason: "ua_call_id_missing" };
+    hash(callIdHash, "lifecycle.ua.callIdHash");
+    return { callIdHash };
+  } catch {
+    // An unreadable ID must not prevent control of the live handle.
+    return { reason: "ua_call_id_invalid" };
+  }
+}
+
+function checkUaCorrelation(identity, sipCheck, sip) {
+  if (identity.reason) return { status: "fail", reasons: [identity.reason] };
+  if (!sipCheck.sipValid) {
+    return { status: sipCheck.status, reasons: ["ua_sip_unverified"] };
+  }
+  // SIP is already bound to ARI, both RTP directions and the hangup.
+  return identity.callIdHash === sip.callIdHash
+    ? { status: "pass", reasons: [] }
+    : { status: "fail", reasons: ["ua_sip_call_id_mismatch"] };
+}
+
 function checkSipCorrelation(sip, inCallCheck, inCall) {
   if (sip === undefined) {
     return {
@@ -166,7 +228,7 @@ function checkSipCorrelation(sip, inCallCheck, inCall) {
     return { ...phaseError(error), sipValid: false };
   }
   const reasons = [];
-  if (!(sip.inviteMs <= sip.answeredMs && sip.answeredMs <= sip.endedMs)) {
+  if (!(sip.inviteMs <= sip.answeredMs && sip.answeredMs < sip.endedMs)) {
     reasons.push("sip_timeline_non_monotonic");
   }
   if (sip.hangupCause <= 0) {
@@ -177,9 +239,12 @@ function checkSipCorrelation(sip, inCallCheck, inCall) {
     if (sip.callIdHash !== ari.callIdHash) {
       reasons.push("sip_ari_call_id_mismatch");
     }
+    // checkInCall already orders channel start <= bridge <= ExternalMedia.
+    // On the shared execution clock, all three must precede SIP end.
     if (
-      sip.inviteMs > ari.channelEndedMs ||
-      ari.channelStartedMs > sip.endedMs
+      ari.channelStartedMs < sip.inviteMs ||
+      ari.externalMediaStartedMs >= sip.endedMs ||
+      ari.channelEndedMs < sip.endedMs
     ) {
       reasons.push("sip_ari_timeline_disjoint");
     }
@@ -189,6 +254,18 @@ function checkSipCorrelation(sip, inCallCheck, inCall) {
     reasons,
     sipValid: true,
   };
+}
+
+function checkRtpDirection(direction, label, reasons) {
+  if (direction.packets === 0 || direction.payloadBytes === 0) {
+    reasons.push(`rtp_${label}_empty`);
+  }
+  if (
+    BigInt(direction.payloadBytes) !==
+    BigInt(direction.packets) * BigInt(PCMU_PAYLOAD_BYTES_PER_PACKET)
+  ) {
+    reasons.push(`rtp_${label}_pcmu_payload_mismatch`);
+  }
 }
 
 function checkRtpCorrelation(
@@ -211,11 +288,10 @@ function checkRtpCorrelation(
   if (rtp.runNamespaceHash !== runNamespaceHash) {
     reasons.push("rtp_run_namespace_mismatch");
   }
-  if (rtp.uaToPbx.packets === 0 || rtp.uaToPbx.payloadBytes === 0) {
-    reasons.push("rtp_ua_to_pbx_empty");
-  }
-  if (rtp.pbxToUa.packets === 0 || rtp.pbxToUa.payloadBytes === 0) {
-    reasons.push("rtp_pbx_to_ua_empty");
+  checkRtpDirection(rtp.uaToPbx, "ua_to_pbx", reasons);
+  checkRtpDirection(rtp.pbxToUa, "pbx_to_ua", reasons);
+  if (rtp.uaToPbx.ssrcHash === rtp.pbxToUa.ssrcHash) {
+    reasons.push("rtp_ssrc_not_distinct");
   }
   if (inCallCheck.status === "pass") {
     const { ari } = inCall;
@@ -363,6 +439,10 @@ function aggregateStatuses(statuses) {
  * ExternalMedia/RTP/hangup-cause correlation plus extended zero-orphan checks.
  */
 export function verifyLifecycleEvidence(record) {
+  return verifyEvidence(record, null);
+}
+
+function verifyEvidence(record, uaIdentity) {
   const path = "lifecycle";
   check(isPlainObject(record), path, "expected_object");
   commitSha(record.candidateSha, `${path}.candidateSha`);
@@ -398,6 +478,8 @@ export function verifyLifecycleEvidence(record) {
 
   const sipRaw = checkSipCorrelation(record.sip, inCallCheck, record.inCall);
   const sipCheck = { status: sipRaw.status, reasons: sipRaw.reasons };
+  const uaCheck =
+    uaIdentity && checkUaCorrelation(uaIdentity, sipRaw, record.sip);
   const rtpCheck = checkRtpCorrelation(
     record.rtp,
     runNamespaceHash,
@@ -416,8 +498,15 @@ export function verifyLifecycleEvidence(record) {
     record.sip,
   );
   const orphanCheck = checkZeroOrphans(record.postHangup, postHangupCheck);
+  if (uaCheck && uaCheck.status !== "pass" && orphanCheck.zeroOrphans) {
+    // Keep measured counts. They cannot attest cleanup of the started call.
+    orphanCheck.status = "blocked";
+    orphanCheck.zeroOrphans = false;
+    orphanCheck.reasons.push("ua_session_unverified");
+  }
 
   const correlationStatus = aggregateStatuses([
+    ...(uaCheck ? [uaCheck.status] : []),
     sipCheck.status,
     rtpCheck.status,
     hangupCheck.status,
@@ -427,9 +516,7 @@ export function verifyLifecycleEvidence(record) {
     preStartCheck.status,
     inCallCheck.status,
     postHangupCheck.status,
-    sipCheck.status,
-    rtpCheck.status,
-    hangupCheck.status,
+    correlationStatus,
     orphanCheck.status,
   ]);
 
@@ -447,6 +534,7 @@ export function verifyLifecycleEvidence(record) {
     },
     correlation: {
       status: correlationStatus,
+      ...(uaCheck ? { ua: uaCheck } : {}),
       sip: sipCheck,
       rtp: rtpCheck,
       hangup: hangupCheck,
@@ -499,6 +587,8 @@ function deriveEvidenceFailureReason(evidence) {
     return "orphan_resources_remaining";
   if (evidence.correlation.sip.status === "fail")
     return "sip_correlation_failed";
+  if (evidence.correlation.ua?.status === "fail")
+    return "ua_correlation_failed";
   if (evidence.correlation.rtp.status === "fail")
     return "rtp_correlation_failed";
   if (evidence.correlation.hangup.status === "fail")
@@ -508,49 +598,64 @@ function deriveEvidenceFailureReason(evidence) {
 
 async function runPostCancelCheck(probePostCancel, ctx) {
   if (!probePostCancel) {
-    return { ok: true, zeroOrphans: true, reasons: [], counts: null };
+    const beforeStart = ctx.phase === "before_start";
+    return {
+      status: beforeStart ? "not_run" : "missing_evidence",
+      zeroOrphans: false,
+      reasons: [
+        beforeStart ? "aborted_before_start" : "missing_post_cancel_probe",
+      ],
+      counts: null,
+    };
   }
+
   let cleanup;
   try {
     cleanup = await probePostCancel(ctx);
   } catch (error) {
     return {
-      ok: false,
+      status: "fail",
       zeroOrphans: false,
       reason: "post_cancel_probe_error",
       reasons: [`post_cancel_probe_error: ${describeError(error)}`],
       counts: null,
     };
   }
+
+  let counts;
   try {
-    observedShape({ cleanup }, "lifecycle.postCancel");
+    // Validate and report the same values, even for adapter-backed getters.
+    const path = "lifecycle.postCancel";
+    check(isPlainObject(cleanup), `${path}.cleanup`, "expected_object");
+    const snapshot = { ...cleanup };
+    observedShape({ cleanup: snapshot }, path);
+    counts = extractCleanupCounts(snapshot);
   } catch (error) {
-    if (error instanceof EvidenceError) {
-      return {
-        ok: false,
-        zeroOrphans: false,
-        reason: "post_cancel_probe_invalid",
-        reasons: [`${error.path}: ${error.code}`],
-        counts: null,
-      };
-    }
-    throw error;
+    return {
+      status: "fail",
+      zeroOrphans: false,
+      reason: "post_cancel_probe_invalid",
+      reasons: [
+        error instanceof EvidenceError
+          ? `${error.path}: ${error.code}`
+          : "post_cancel_probe_invalid",
+      ],
+      counts: null,
+    };
   }
-  const counts = extractCleanupCounts(cleanup);
+
   const reasons = [];
   for (const [key, code] of ORPHAN_COUNTER_KEYS) {
     if (counts[key] > 0) reasons.push(code);
   }
-  if (reasons.length > 0) {
-    return {
-      ok: false,
-      zeroOrphans: false,
-      reason: "post_cancel_orphans_detected",
-      reasons,
-      counts,
-    };
-  }
-  return { ok: true, zeroOrphans: true, reasons: [], counts };
+  const zeroOrphans = reasons.length === 0;
+  return {
+    status: zeroOrphans ? "pass" : "fail",
+    zeroOrphans,
+    reason: zeroOrphans ? null : "post_cancel_orphans_detected",
+    reasons,
+    counts,
+  };
 }
 
 /**
@@ -588,65 +693,63 @@ export async function runAsteriskLifecycle(request) {
     request;
   const { runNamespaceHash, candidateSha } = isolation;
 
-  if (signal?.aborted) {
-    const postCancel = await runPostCancelCheck(probes.probePostCancel, {
-      runNamespaceHash,
-      candidateSha,
-      phase: "before_start",
-    });
-    if (!postCancel.ok) {
-      return {
-        ok: false,
-        status: "fail",
-        reason: postCancel.reason,
-        errors: [
-          { code: postCancel.reason, detail: postCancel.reasons.join("; ") },
-        ],
-        candidateSha,
-        runNamespaceHash,
-        callOutcome: "cancelled_before_call",
-        uaCalled: false,
-        zeroOrphans: false,
-        runtime: { start: null, cancel: null, stop: null, finalStatus: null },
-        readiness: null,
-        phases: null,
-        correlation: null,
-        orphanCheck: {
-          status: "fail",
-          zeroOrphans: false,
-          reasons: postCancel.reasons,
-          counts: postCancel.counts,
-        },
-      };
+  // Process termination and measured cleanup are separate facts. An absent
+  // probe cannot turn cancellation into either a pass or a detected leak.
+  async function finishCancellation(
+    phase,
+    cancelReason,
+    runtime,
+    runtimeError,
+  ) {
+    const { reason: probeError, ...orphanCheck } = await runPostCancelCheck(
+      probes.probePostCancel,
+      { runNamespaceHash, candidateSha, phase },
+    );
+    const errors = [];
+    if (runtimeError) {
+      errors.push(runtimeError);
+      if (orphanCheck.status === "pass") {
+        // Counts taken before confirmed exit cannot attest final cleanup.
+        orphanCheck.status = "fail";
+        orphanCheck.zeroOrphans = false;
+        orphanCheck.reasons.push(runtimeError.code);
+      }
+    }
+    if (probeError) {
+      errors.push({ code: probeError, detail: orphanCheck.reasons.join("; ") });
     }
     return {
       ok: false,
-      status: "cancelled",
-      reason: "aborted_before_start",
-      errors: [],
+      status: errors.length ? "fail" : "cancelled",
+      reason: errors[0]?.code ?? cancelReason,
+      errors,
       candidateSha,
       runNamespaceHash,
       callOutcome: "cancelled_before_call",
       uaCalled: false,
-      zeroOrphans: true,
-      runtime: { start: null, cancel: null, stop: null, finalStatus: null },
+      zeroOrphans: orphanCheck.zeroOrphans,
+      runtime,
       readiness: null,
       phases: null,
       correlation: null,
-      orphanCheck: {
-        status: "pass",
-        zeroOrphans: true,
-        reasons: [],
-        counts: postCancel.counts,
-      },
+      orphanCheck,
     };
+  }
+
+  if (signal?.aborted) {
+    return finishCancellation("before_start", "aborted_before_start", {
+      start: null,
+      cancel: null,
+      stop: null,
+      finalStatus: null,
+    });
   }
 
   let capturedPreStart;
   const wrappedDriver = wrapDriverWithPreStartCapture(
     request.driver,
     (observed) => {
-      capturedPreStart = observed;
+      capturedPreStart = captureEvidence(observed);
     },
   );
   const runtimeRequest = {
@@ -683,77 +786,21 @@ export async function runAsteriskLifecycle(request) {
   const afterStartSnapshot = inspectRuntime(runNamespaceHash);
 
   if (startResult.status === "cancelled") {
-    const postCancel = await runPostCancelCheck(probes.probePostCancel, {
-      runNamespaceHash,
-      candidateSha,
-      phase: "before_ready",
-    });
     const finalStatus = afterStartSnapshot?.status ?? null;
     const cancelConfirmed =
       finalStatus === "cancelled" &&
       (cancelResult === null || cancelResult.status === "cancelled");
-    if (!cancelConfirmed || !postCancel.ok) {
-      const reason = !postCancel.ok
-        ? postCancel.reason
-        : "cancel_state_unconfirmed";
-      return {
-        ok: false,
-        status: "fail",
-        reason,
-        errors: [
-          {
-            code: reason,
-            detail: postCancel.reasons.join("; ") || "cancel state unconfirmed",
+    return finishCancellation(
+      "before_ready",
+      "cancelled_before_ready",
+      { start: startResult, cancel: cancelResult, stop: null, finalStatus },
+      cancelConfirmed
+        ? null
+        : {
+            code: "cancel_state_unconfirmed",
+            detail: "cancel state unconfirmed",
           },
-        ],
-        candidateSha,
-        runNamespaceHash,
-        callOutcome: "cancelled_before_call",
-        uaCalled: false,
-        zeroOrphans: postCancel.zeroOrphans,
-        runtime: {
-          start: startResult,
-          cancel: cancelResult,
-          stop: null,
-          finalStatus,
-        },
-        readiness: null,
-        phases: null,
-        correlation: null,
-        orphanCheck: {
-          status: postCancel.ok ? "pass" : "fail",
-          zeroOrphans: postCancel.zeroOrphans,
-          reasons: postCancel.reasons,
-          counts: postCancel.counts,
-        },
-      };
-    }
-    return {
-      ok: false,
-      status: "cancelled",
-      reason: "cancelled_before_ready",
-      errors: [],
-      candidateSha,
-      runNamespaceHash,
-      callOutcome: "cancelled_before_call",
-      uaCalled: false,
-      zeroOrphans: true,
-      runtime: {
-        start: startResult,
-        cancel: cancelResult,
-        stop: null,
-        finalStatus,
-      },
-      readiness: null,
-      phases: null,
-      correlation: null,
-      orphanCheck: {
-        status: "pass",
-        zeroOrphans: true,
-        reasons: [],
-        counts: postCancel.counts,
-      },
-    };
+    );
   }
 
   if (!startResult.ok || startResult.status !== "ready") {
@@ -789,9 +836,10 @@ export async function runAsteriskLifecycle(request) {
   let finalStatus = null;
   let abortedAfterReady = false;
   let uaCalled = false;
-  let callSession = null;
+  let uaIdentity = { reason: "ua_call_id_missing" };
   let callOutcome = "completed";
   const errors = [];
+  let capturedBuild;
   let inCall;
   let sip;
   let rtp;
@@ -802,6 +850,7 @@ export async function runAsteriskLifecycle(request) {
     if (signal?.aborted) {
       abortedAfterReady = true;
     } else {
+      capturedBuild = captureEvidence(build);
       const preStartVerify = checkPreStart(
         capturedPreStart,
         "lifecycle.preStart",
@@ -818,14 +867,17 @@ export async function runAsteriskLifecycle(request) {
             `inspectRuntime status was ${afterStartSnapshot?.status}`,
         });
       } else {
+        let handle;
         try {
           uaCalled = true;
-          callSession = await ua.startCall({
+          const session = await ua.startCall({
             runNamespaceHash,
             candidateSha,
-            preStart: capturedPreStart,
+            preStart: captureEvidence(capturedPreStart),
             signal,
           });
+          uaIdentity = captureUaIdentity(session);
+          handle = session?.handle;
         } catch (error) {
           errors.push({
             code: "ua_start_failed",
@@ -836,13 +888,13 @@ export async function runAsteriskLifecycle(request) {
         const baseCtx = {
           runNamespaceHash,
           candidateSha,
-          callIdHash: callSession?.callIdHash,
-          handle: callSession?.handle,
+          callIdHash: uaIdentity.callIdHash,
+          handle,
         };
 
         if (errors.length === 0) {
           try {
-            inCall = await probes.probeInCall(baseCtx);
+            inCall = captureEvidence(await probes.probeInCall({ ...baseCtx }));
           } catch (error) {
             errors.push({
               code: "probe_in_call_failed",
@@ -854,7 +906,8 @@ export async function runAsteriskLifecycle(request) {
             try {
               await onCallActive({
                 ...baseCtx,
-                inCall,
+                // Only observation data is copied. The UA handle stays live.
+                inCall: captureEvidence(inCall),
                 inspectRuntime: () => inspectRuntime(runNamespaceHash),
               });
             } catch (error) {
@@ -873,8 +926,8 @@ export async function runAsteriskLifecycle(request) {
                   ...baseCtx,
                   reason: signal?.reason ?? errors[0]?.code ?? "aborted",
                 })
-              : await ua.hangupCall(baseCtx);
-            sip = uaResult?.sip;
+              : await ua.hangupCall({ ...baseCtx });
+            sip = captureEvidence(uaResult?.sip);
           } catch (error) {
             errors.push({
               code: shouldAbort ? "ua_abort_failed" : "ua_hangup_failed",
@@ -885,10 +938,10 @@ export async function runAsteriskLifecycle(request) {
           callOutcome = "interrupted";
         }
 
-        const postCtx = { ...baseCtx, callOutcome };
+        const postContext = () => ({ ...baseCtx, callOutcome });
         if (probes.teardownCall) {
           try {
-            await probes.teardownCall(postCtx);
+            await probes.teardownCall(postContext());
           } catch (error) {
             errors.push({
               code: "teardown_call_failed",
@@ -897,7 +950,7 @@ export async function runAsteriskLifecycle(request) {
           }
         }
         try {
-          rtp = await probes.probeRtpCounters(postCtx);
+          rtp = captureEvidence(await probes.probeRtpCounters(postContext()));
         } catch (error) {
           errors.push({
             code: "probe_rtp_failed",
@@ -905,7 +958,7 @@ export async function runAsteriskLifecycle(request) {
           });
         }
         try {
-          hangup = await probes.probeHangup(postCtx);
+          hangup = captureEvidence(await probes.probeHangup(postContext()));
         } catch (error) {
           errors.push({
             code: "probe_hangup_failed",
@@ -913,7 +966,9 @@ export async function runAsteriskLifecycle(request) {
           });
         }
         try {
-          postHangup = await probes.probePostHangup(postCtx);
+          postHangup = captureEvidence(
+            await probes.probePostHangup(postContext()),
+          );
         } catch (error) {
           errors.push({
             code: "probe_post_hangup_failed",
@@ -934,120 +989,39 @@ export async function runAsteriskLifecycle(request) {
   );
 
   if (abortedAfterReady) {
-    const postCancelAfterReady = await runPostCancelCheck(
-      probes.probePostCancel,
+    return finishCancellation(
+      "after_ready",
+      "cancelled_after_ready",
       {
-        runNamespaceHash,
-        candidateSha,
-        phase: "after_ready",
-      },
-    );
-    if (!stopOk) {
-      return {
-        ok: false,
-        status: "fail",
-        reason: "runtime_stop_failed",
-        errors: [
-          {
-            code: "runtime_stop_failed",
-            detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
-          },
-        ],
-        candidateSha,
-        runNamespaceHash,
-        callOutcome: "cancelled_before_call",
-        uaCalled: false,
-        zeroOrphans: postCancelAfterReady.zeroOrphans,
-        runtime: {
-          start: startResult,
-          cancel: cancelResult,
-          stop: stopResult,
-          finalStatus,
-        },
-        readiness: null,
-        phases: null,
-        correlation: null,
-        orphanCheck: {
-          status: postCancelAfterReady.ok ? "pass" : "fail",
-          zeroOrphans: postCancelAfterReady.zeroOrphans,
-          reasons: postCancelAfterReady.reasons,
-          counts: postCancelAfterReady.counts,
-        },
-      };
-    }
-    if (!postCancelAfterReady.ok) {
-      return {
-        ok: false,
-        status: "fail",
-        reason: postCancelAfterReady.reason,
-        errors: [
-          {
-            code: postCancelAfterReady.reason,
-            detail: postCancelAfterReady.reasons.join("; "),
-          },
-        ],
-        candidateSha,
-        runNamespaceHash,
-        callOutcome: "cancelled_before_call",
-        uaCalled: false,
-        zeroOrphans: false,
-        runtime: {
-          start: startResult,
-          cancel: cancelResult,
-          stop: stopResult,
-          finalStatus,
-        },
-        readiness: null,
-        phases: null,
-        correlation: null,
-        orphanCheck: {
-          status: "fail",
-          zeroOrphans: false,
-          reasons: postCancelAfterReady.reasons,
-          counts: postCancelAfterReady.counts,
-        },
-      };
-    }
-    return {
-      ok: false,
-      status: "cancelled",
-      reason: "cancelled_after_ready",
-      errors: [],
-      candidateSha,
-      runNamespaceHash,
-      callOutcome: "cancelled_before_call",
-      uaCalled: false,
-      zeroOrphans: true,
-      runtime: {
         start: startResult,
         cancel: cancelResult,
         stop: stopResult,
         finalStatus,
       },
-      readiness: null,
-      phases: null,
-      correlation: null,
-      orphanCheck: {
-        status: "pass",
-        zeroOrphans: true,
-        reasons: [],
-        counts: postCancelAfterReady.counts,
-      },
-    };
+      stopOk
+        ? null
+        : {
+            code: "runtime_stop_failed",
+            detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
+          },
+    );
   }
 
-  const evidence = verifyLifecycleEvidence({
-    candidateSha,
-    runNamespaceHash,
-    callOutcome,
-    build,
-    preStart: capturedPreStart,
-    inCall,
-    postHangup,
-    sip,
-    rtp,
-    hangup,
-  });
+  const evidence = verifyEvidence(
+    {
+      candidateSha,
+      runNamespaceHash,
+      callOutcome,
+      build: capturedBuild,
+      preStart: capturedPreStart,
+      inCall,
+      postHangup,
+      sip,
+      rtp,
+      hangup,
+    },
+    uaIdentity,
+  );
 
   if (!stopOk) {
     errors.unshift({

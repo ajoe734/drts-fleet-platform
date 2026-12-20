@@ -8,6 +8,13 @@ import {
   scheduleFaults,
 } from "./fault-policy.mjs";
 
+import {
+  assessExecutedRecovery,
+  createFaultExecutionLedger,
+  executeFault,
+} from "./fault-execution.mjs";
+import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
+
 // Load the real synchronous replay assertion, including its recording rules.
 // Same contracts source alias as vitest.config.ts. No DB client or run fixture.
 const root = new URL("../../../../", import.meta.url);
@@ -46,7 +53,24 @@ function loadReadback() {
 const readback = loadReadback();
 
 const callIdHash = "a".repeat(64);
-const scope = { callIdHash, sessionIdHash: "b".repeat(64), generation: 3 };
+const scope = {
+  callIdHash,
+  sessionIdHash: "b".repeat(64),
+  generation: 3,
+  connectionIdHash: "c".repeat(64),
+  turnId: "utt_r09_02",
+  playbackIdHash: "3".repeat(64),
+  providerTurnIdHash: "d".repeat(64),
+  apiTurnIdHash: "e".repeat(64),
+  itemIdHash: "1".repeat(64),
+  toolCallIdHash: "2".repeat(64),
+  taskRef: "task",
+  operationRef: "operation",
+  receiptId: "receipt",
+  confirmationId: "confirmation",
+  proposalVersion: 2,
+  playbackGeneration: 7,
+};
 const plan = {
   ...scope,
   seed: "r09",
@@ -64,7 +88,63 @@ const accepted = {
   type: "operation_accepted",
   operationRef: "operation",
   atMs: 20,
+  toolEvents: [
+    { ...scope, type: "argument_delta", sequence: 1 },
+    {
+      ...scope,
+      type: "arguments_complete",
+      sequence: 2,
+      toolName: "respond_to_confirmation",
+    },
+    { ...scope, type: "tool_dispatched", toolName: "respond_to_confirmation" },
+    {
+      ...scope,
+      type: "tool_execution",
+      toolName: "respond_to_confirmation",
+      statusCode: 201,
+      outcome: "ok",
+    },
+    {
+      ...scope,
+      type: "tool_result_sent",
+      sequence: 3,
+      toolName: "respond_to_confirmation",
+    },
+  ],
 };
+
+for (const [label, change] of [
+  ["connection", { connectionIdHash: "9".repeat(64) }],
+  ["turn", { turnId: "utt_r09_01" }],
+  [
+    "connection and turn",
+    { connectionIdHash: "9".repeat(64), turnId: "utt_r09_01" },
+  ],
+  ["original", {}],
+]) {
+  test("C06 accepted source " + label, async () => {
+    const ledger = createFaultExecutionLedger(createOfflineFaultStore());
+    let calls = 0;
+    const event = { ...accepted, ...change };
+    const dispatch = () => {
+      const [trigger] = scheduleFaults(plan, [event], 20);
+      return executeFault(
+        ledger,
+        "run",
+        trigger,
+        { hangup: () => calls++ },
+        () => 20,
+      );
+    };
+    const record = dispatch();
+    await Promise.all([record.promise, dispatch().promise]);
+    const valid = label === "original";
+    assert.deepEqual(
+      [record.status, calls],
+      valid ? ["succeeded", 1] : ["ineligible", 0],
+    );
+  });
+}
 
 function observations() {
   const booking = {
@@ -130,6 +210,7 @@ function observations() {
     recovery: {
       ...scope,
       type: "receipt_reconciled",
+      dispatches: [],
       triggerId: "accepted",
       atMs: 69,
       booking: structuredClone(closed),
@@ -269,7 +350,12 @@ test("wrong scope, stale generation or another operation cannot arm a trigger", 
   const events = [
     { ...accepted, callIdHash: "another" },
     { ...accepted, generation: 2 },
-    { ...accepted, operationRef: "another", eventId: "other" },
+    {
+      ...accepted,
+      operationRef: "another",
+      toolCallIdHash: "8".repeat(64),
+      eventId: "other",
+    },
   ];
   assert.equal(scheduleFaults(plan, events, 30)[0].status, "timeout");
   assert.deepEqual(
@@ -597,19 +683,27 @@ test("all seven resource counts must be observed zero after recovery and before 
   assert.equal(hangup(data, 80).cleanup, "timeout");
 });
 
-function activeCall(kind, on, fault, recovery) {
-  const event = { ...accepted, type: on };
+function activeCall(kind, on, fault, recovery, eventChanges) {
+  const event = { ...accepted, type: on, ...eventChanges };
   const [trigger] = scheduleFaults({ ...plan, faults: [kind] }, [event], 72);
   const data = observations();
   delete data.closed;
   delete data.replay;
   Object.assign(data.fault, fault);
+  if (kind === "provider_disconnect") {
+    // The restore is a runtime read, with no new provider proposal.
+    for (const key of Object.keys(scope)) delete data.recovery[key];
+  }
   Object.assign(
     data.recovery,
     { booking: structuredClone(data.before.booking) },
     recovery,
   );
-  return { data, check: () => assessRecovery(trigger, data, 72, readback) };
+  return {
+    trigger,
+    data,
+    check: () => assessRecovery(trigger, data, 72, readback),
+  };
 }
 
 for (const [kind, on, fault] of [
@@ -652,13 +746,43 @@ for (const [kind, on, fault] of [
   );
 }
 
-test("provider reconnect needs the next generation, matching restored snapshot and rejected stale confirmation", () => {
-  const snapshot = {
+function statusRead(connection = scope) {
+  return {
+    callIdHash,
     sessionIdHash: scope.sessionIdHash,
-    generation: 4,
+    connectionIdHash: connection.connectionIdHash,
+    generation: connection.generation,
+    toolCallIdHash: "6".repeat(64),
+    atMs: 50,
+    taskRef: "task",
     operationRef: "operation",
-    orderId: "order",
     receiptId: "receipt",
+    toolName: "get_operation_status",
+    executionRef: "execution",
+    correlationRef: "execution",
+    statusCode: 201,
+    outcome: "ok",
+    effect: "create_booking",
+    status: "succeeded",
+    resourceRef: "order",
+  };
+}
+
+function restored(generation = 4, lost = false) {
+  const connection = {
+    callIdHash,
+    sessionIdHash: scope.sessionIdHash,
+    connectionIdHash: "5".repeat(64),
+    generation,
+    taskRef: scope.taskRef,
+    operationRef: scope.operationRef,
+    receiptId: scope.receiptId,
+  };
+  const snapshot = {
+    ...connection,
+    atMs: 35,
+    orderId: "order",
+    confirmationArmed: false,
   };
   const staleConfirmation = {
     ...scope,
@@ -666,16 +790,50 @@ test("provider reconnect needs the next generation, matching restored snapshot a
     outcome: "rejected",
     reason: "stale_generation",
   };
-  const { data, check } = activeCall(
+  return activeCall(
     "provider_disconnect",
     "receipt_committed",
     { type: "provider_disconnected" },
-    { type: "session_restored", generation: 4, snapshot, staleConfirmation },
+    {
+      ...connection,
+      type: "session_restored",
+      lookup: "get_operation_status",
+      reconnectedAtMs: 30,
+      snapshot,
+      staleConfirmation,
+      dispatches: [statusRead(connection)],
+      ...(lost && { lostReply: { ...scope, atMs: 22, outcome: "lost" } }),
+    },
+    lost
+      ? { replyPending: true, toolEvents: accepted.toolEvents.slice(0, -1) }
+      : {},
   );
+}
+
+test("C06 restore accepts a generation gap after a failed reconnect attempt", () => {
+  assert.equal(restored(6).check().ok, true);
+});
+
+test("C06 restore rejects a redispatched mutation even with a single durable commit", () => {
+  const { data, check } = restored();
+  assert.equal(check().ok, true);
+  data.recovery.dispatches.push({
+    ...statusRead(data.recovery),
+    toolName: "respond_to_confirmation",
+    toolCallIdHash: "7".repeat(64),
+  });
+  assert.equal(check().ok, false);
+});
+
+test("provider reconnect needs a newer generation, matching restored snapshot and rejected stale confirmation", () => {
+  const { data, check } = restored();
   assert.equal(check().ok, true);
   const good = data.recovery;
+  const { snapshot, staleConfirmation } = good;
   for (const change of [
     { type: "session_ready" },
+    { lookup: "respond_to_confirmation" },
+    { lookup: undefined },
     { generation: 3 },
     { generation: 5 },
     { snapshot: undefined },
@@ -702,6 +860,7 @@ test("timeout after commit needs the original operation status and a single dura
     {
       type: "operation_reconciled",
       lookup: "get_operation_status",
+      dispatches: [statusRead()],
       operationRef: "operation",
     },
   );
@@ -767,4 +926,230 @@ test("two equally incomplete closure observations do not prove durable cleanup",
   delete data.closed.booking.hangup.sessionVersion;
   delete data.recovery.booking.hangup.sessionVersion;
   assert.equal(hangup(data).ok, false);
+});
+
+test("C06 no checkpoint may borrow a different turn, item, confirmation or receipt", () => {
+  for (const checkpoint of [
+    "before",
+    "confirmation",
+    "closed",
+    "replay",
+    "fault",
+    "recovery",
+  ]) {
+    for (const field of Object.keys(scope)) {
+      const data = observations();
+      delete data[checkpoint][field];
+      assert.equal(hangup(data).ok, false, checkpoint + " missing " + field);
+      data[checkpoint][field] =
+        typeof scope[field] === "number" ? scope[field] + 1 : "9".repeat(64);
+      assert.equal(hangup(data).ok, false, checkpoint + " changed " + field);
+    }
+  }
+  const data = observations();
+  data.confirmation.playbackGeneration = data.before.playbackGeneration = 6;
+  assert.equal(hangup(data).ok, false);
+  const [trigger] = scheduleFaults(plan, [accepted], 20);
+  assert.equal(
+    assessRecovery(
+      { ...trigger, turnId: "wrong" },
+      observations(),
+      72,
+      readback,
+    ).firstFailedStage,
+    "trigger",
+  );
+});
+
+test("C06 restore after a lost result requires a read of the original receipt, never a second write", async () => {
+  const { trigger, data, check } = restored(6, true);
+  const ledger = createFaultExecutionLedger(createOfflineFaultStore());
+  let calls = 0;
+  const send = () =>
+    executeFault(
+      ledger,
+      "run",
+      trigger,
+      { provider_disconnect: () => calls++ },
+      () => 20,
+    );
+  const record = send();
+  await Promise.all([record.promise, send().promise]);
+  assert.equal(calls, 1);
+  const assess = () =>
+    assessExecutedRecovery(record, trigger, data, 72, readback);
+  assert.equal(assess().ok, true);
+  assert.equal(check().ok, true);
+  const good = structuredClone(data.recovery);
+  const [read] = good.dispatches;
+  for (const change of [
+    { lostReply: undefined },
+    { lostReply: { ...good.lostReply, outcome: "sent" } },
+    { lostReply: { ...good.lostReply, generation: 6 } },
+    { lostReply: { ...good.lostReply, atMs: 31 } },
+    { dispatches: undefined },
+    { dispatches: [] },
+    { dispatches: [read, read] },
+    { dispatches: [{ ...read, toolName: "list_bookings" }] },
+    {
+      dispatches: [
+        read,
+        {
+          ...read,
+          toolName: "respond_to_confirmation",
+          toolCallIdHash: "9".repeat(64),
+          status: "rejected",
+        },
+      ],
+    },
+    {
+      dispatches: [
+        read,
+        {
+          ...read,
+          toolName: "create_owned_order",
+          operationRef: "other",
+          taskRef: "other",
+          toolCallIdHash: "9".repeat(64),
+        },
+      ],
+    },
+    { booking: { ...good.booking, receiptId: "other" } },
+    { durableCommitCount: 2 },
+    { commands: [{ ...good.commands[0], commandId: "other" }] },
+  ]) {
+    data.recovery = { ...good, ...change };
+    assert.equal(assess().ok, false);
+  }
+  for (const change of [
+    { toolCallIdHash: scope.toolCallIdHash },
+    { generation: 3 },
+    { connectionIdHash: scope.connectionIdHash },
+    { sessionIdHash: "a".repeat(64) },
+    { taskRef: "other" },
+    { operationRef: "other" },
+    { receiptId: "other" },
+    { statusCode: 500 },
+    { errorCode: "STALE_GENERATION" },
+    { outcome: "rejected" },
+    { status: "pending" },
+    { executionRef: undefined, correlationRef: undefined },
+    { correlationRef: "other" },
+    { effect: "cancel_booking" },
+    { resourceRef: "other" },
+    { atMs: 34 },
+    { atMs: 70 },
+  ]) {
+    data.recovery = { ...good, dispatches: [{ ...read, ...change }] };
+    assert.equal(assess().ok, false, Object.keys(change).join(","));
+  }
+  data.recovery = good;
+  data.cleanup.atMs = 80;
+  assert.equal(
+    assessExecutedRecovery(record, trigger, data, 80, readback).reason,
+    "cleanup_timeout",
+  );
+  assert.equal(calls, 1);
+});
+
+test("C06 restore isolates interleaved task receipts and permits read-only observations", () => {
+  const { data, check } = restored();
+  const [read] = data.recovery.dispatches;
+  const other = {
+    ...read,
+    taskRef: "two",
+    operationRef: "op-two",
+    receiptId: "receipt-two",
+    resourceRef: "order-two",
+    toolCallIdHash: "7".repeat(64),
+    executionRef: "other",
+    correlationRef: "other",
+  };
+  const bookingRead = {
+    ...read,
+    toolName: "get_booking",
+    toolCallIdHash: "8".repeat(64),
+  };
+  for (const dispatches of [
+    [other, read],
+    [read, other],
+    [bookingRead, other, read],
+  ]) {
+    data.recovery.dispatches = dispatches;
+    assert.equal(check().ok, true);
+  }
+  for (const dispatches of [
+    [other],
+    [other, bookingRead],
+    [other, { ...read, taskRef: "two" }],
+    [read, { ...other, receiptId: "receipt" }],
+  ]) {
+    data.recovery.dispatches = dispatches;
+    assert.equal(check().ok, false);
+  }
+});
+
+test("C06 restored session cannot reuse a socket, generation, old output or expired proposal", () => {
+  for (const generation of [2, 3, 3.5, Number.MAX_SAFE_INTEGER + 1])
+    assert.equal(restored(generation).check().ok, false);
+  const { data, check } = restored();
+  const good = structuredClone(data.recovery);
+  const { snapshot, staleConfirmation } = good;
+  for (const change of [
+    {
+      connectionIdHash: scope.connectionIdHash,
+      snapshot: { ...snapshot, connectionIdHash: scope.connectionIdHash },
+      dispatches: [
+        { ...good.dispatches[0], connectionIdHash: scope.connectionIdHash },
+      ],
+    },
+    { reconnectedAtMs: 21 },
+    { reconnectedAtMs: 36 },
+    { reconnectedAtMs: undefined },
+    { snapshot: { ...snapshot, atMs: 29 } },
+    { snapshot: { ...snapshot, confirmationArmed: true } },
+    { snapshot: { ...snapshot, connectionIdHash: scope.connectionIdHash } },
+    { snapshot: { ...snapshot, taskRef: "two" } },
+    { staleConfirmation: { ...staleConfirmation, atMs: 29 } },
+    { staleConfirmation: { ...staleConfirmation, confirmationId: "other" } },
+    { staleConfirmation: { ...staleConfirmation, playbackGeneration: 6 } },
+    { staleConfirmation: { ...staleConfirmation, turnId: "another" } },
+    {
+      staleConfirmation: {
+        ...staleConfirmation,
+        connectionIdHash: good.connectionIdHash,
+      },
+    },
+    {
+      staleConfirmation: {
+        ...staleConfirmation,
+        toolCallIdHash: "9".repeat(64),
+      },
+    },
+  ]) {
+    data.recovery = { ...good, ...change };
+    assert.equal(check().ok, false, Object.keys(change).join(","));
+  }
+});
+
+test("C06 API timeout cannot hide a second dispatch behind an unchanged DB receipt", () => {
+  const { data, check } = activeCall(
+    "api_timeout",
+    "receipt_committed",
+    { type: "api_timeout" },
+    {
+      type: "operation_reconciled",
+      lookup: "get_operation_status",
+      dispatches: [statusRead()],
+    },
+  );
+  assert.equal(check().ok, true);
+  data.recovery.dispatches.push({
+    ...statusRead(),
+    toolName: "respond_to_confirmation",
+    toolCallIdHash: "9".repeat(64),
+  });
+  assert.equal(check().ok, false);
+  delete data.recovery.dispatches;
+  assert.equal(check().ok, false);
 });

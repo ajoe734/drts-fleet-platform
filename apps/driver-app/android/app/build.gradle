@@ -4,6 +4,19 @@ apply plugin: "com.facebook.react"
 
 def projectRoot = rootDir.getAbsoluteFile().getParentFile().getAbsolutePath()
 
+def driverGoogleServicesFile = rootProject.ext.driverGoogleServicesFile
+if (driverGoogleServicesFile) {
+    apply plugin: 'com.google.gms.google-services'
+    def servicesJson = file(driverGoogleServicesFile)
+    // Register after the plugin's onVariants action so its default search paths
+    // cannot supersede the selected file (including stale variant-local files).
+    androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+        tasks.named("process${variant.name.capitalize()}GoogleServices") {
+            googleServicesJsonFiles.set([servicesJson])
+        }
+    }
+}
+
 /**
  * This is the configuration block to customize your React Native Android app.
  * By default you don't need to apply any configuration, just uncomment the lines you need.
