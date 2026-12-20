@@ -871,6 +871,53 @@ function recordedRequestOwnershipMatches(tools, decisions, receipts = []) {
   return true;
 }
 
+function distinctDecisionRequests(decisions) {
+  const ids = decisions
+    .map((decision) => decision.requestIdHash)
+    .filter((id) => id !== undefined);
+  return new Set(ids).size === ids.length;
+}
+
+// Walk accepted occurrences rather than the reducer's final attempt state:
+// a later expiry/withdrawal does not authorize an earlier confirmation or
+// newly started booking effect during handoff_wait. Late receipts for effects
+// already started before the request are not new submissions.
+function bookingStartedInHandoffWait(occurrences, callIdHash) {
+  const waits = new Map();
+  for (const { event } of occurrences) {
+    if (event.callIdHash !== callIdHash) continue;
+    if (event.type === "handoff_requested") {
+      waits.set(event.attemptIdHash, {
+        deadlineMs: event.deadlineMs,
+        leaseIdHash: event.leaseIdHash,
+      });
+    } else if (event.type === "handoff_withdrawn") {
+      const wait = waits.get(event.attemptIdHash);
+      if (
+        wait &&
+        (event.leaseIdHash === undefined ||
+          event.leaseIdHash === wait.leaseIdHash)
+      )
+        waits.delete(event.attemptIdHash);
+    } else if (
+      (event.type === "confirmation_decided" && event.decision === "confirm") ||
+      (event.type === "tool_call_started" &&
+        event.name === "respond_to_confirmation" &&
+        occurrences.some(
+          ({ event: completed }) =>
+            completed.callIdHash === callIdHash &&
+            completed.type === "tool_call_completed" &&
+            completed.toolCallIdHash === event.toolCallIdHash &&
+            ["committed", "replayed"].includes(completed.outcome),
+        ))
+    ) {
+      if ([...waits.values()].some((wait) => event.atMs < wait.deadlineMs))
+        return true;
+    }
+  }
+  return false;
+}
+
 function consistentCallerChannel(decisions) {
   const channels = decisions
     .map((decision) => decision.callerChannelIdHash)
@@ -1503,6 +1550,7 @@ export function verifyConfirmationStopPoint({
     if (
       !readbackReferencesMatch(acceptedReadbacks, caseId) ||
       !distinctRecordedUtterances(acceptedDecisions) ||
+      !distinctDecisionRequests(acceptedDecisions) ||
       !consistentCallerChannel(acceptedDecisions) ||
       !executorReadbacksObserved(
         executionResult,
@@ -1530,6 +1578,10 @@ export function verifyConfirmationStopPoint({
     )
       reasons.push(VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK);
     if (
+      bookingStartedInHandoffWait(
+        timeline.acceptedOccurrences ?? [],
+        callIdHash,
+      ) ||
       !recordedRequestOwnershipMatches(
         observedTools,
         acceptedDecisions,
@@ -2051,6 +2103,7 @@ export function verifyProposalLifecycle(input = {}) {
   );
   const decisionsFollowReadback =
     distinctRecordedUtterances(lifecycleDecisions) &&
+    distinctDecisionRequests(lifecycleDecisions) &&
     consistentCallerChannel(lifecycleDecisions) &&
     lifecycleDecisions
       .filter(
@@ -2174,6 +2227,50 @@ export function verifyProposalLifecycle(input = {}) {
     earlierIndex >= 0 &&
     laterIndex > earlierIndex &&
     earlierAtMs <= laterAtMs;
+  // For a complete tool recording every round, including the initial one,
+  // needs a single successful prepare completed before a matching present
+  // starts, and the present must complete before that round's readback.
+  const missingInitialOrRoundPreparation =
+    hasToolRecording &&
+    presentedVersions.some((version, index) => {
+      const prior = presentedVersions[index - 1];
+      const correction =
+        prior &&
+        corrections.find(
+          (decision) =>
+            decision.sourceIndex > prior.sourceIndex &&
+            decision.sourceIndex < version.sourceIndex,
+        );
+      return !acceptedTools.some(
+        (prepare) =>
+          prepareMatchesReadback(
+            prepare,
+            version,
+            finalOperation,
+            ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
+          ) &&
+          (!prior || (correction && toolFollowsEvent(prepare, correction))) &&
+          acceptedTools.some(
+            (present) =>
+              presentMatchesReadback(present, version) &&
+              follows(
+                prepare.atMs,
+                prepare.sourceIndex,
+                present.startedAtMs,
+                present.startedSourceIndex,
+              ) &&
+              follows(
+                present.atMs,
+                present.sourceIndex,
+                version.atMs,
+                version.sourceIndex,
+              ) &&
+              (!prior || toolFollowsEvent(present, correction)) &&
+              (version.presentRequestIdHash === undefined ||
+                present.requestIdHash === version.presentRequestIdHash),
+          ),
+      );
+    });
   const missingRoundTools =
     hasToolRecording &&
     corrections.some((correction) => {
@@ -2243,6 +2340,11 @@ export function verifyProposalLifecycle(input = {}) {
     .filter(({ event }) => event.type === "confirmation_decided")
     .map(({ event, sourceIndex }) => ({ ...event, sourceIndex }));
   const invalidEffect =
+    bookingStartedInHandoffWait(
+      timeline.acceptedOccurrences ?? [],
+      callIdHash,
+    ) ||
+    missingInitialOrRoundPreparation ||
     !readbackReferencesMatch(presentedVersions, input.caseId) ||
     !recordedRequestOwnershipMatches(
       acceptedTools,
@@ -2555,12 +2657,28 @@ export function verifyHandoffLifecycle({
   // The request's caller channel is evidence, not an optional scoring hint.
   // Match the accepted request to this attempt rather than trusting a caller
   // option which can be omitted or contradict the recording.
-  const recordedCallerChannelIdHash = timeline.acceptedEvents?.find(
+  const request = timeline.acceptedEvents?.find(
     (event) =>
       event.type === "handoff_requested" &&
       event.callIdHash === callIdHash &&
       event.attemptIdHash === resolvedAttemptId,
-  )?.callerChannelIdHash;
+  );
+  const recordedCallerChannelIdHash = request?.callerChannelIdHash;
+  const byeBeforeDeadline = timeline.acceptedEvents?.some(
+    (event) =>
+      event.type === "sip_bye" &&
+      event.callIdHash === callIdHash &&
+      event.atMs < attempt?.deadlineMs &&
+      event.atMs >= attempt.requestedAtMs,
+  );
+  const wrongWithdrawalLease = timeline.acceptedEvents?.some(
+    (event) =>
+      event.type === "handoff_withdrawn" &&
+      event.callIdHash === callIdHash &&
+      event.attemptIdHash === resolvedAttemptId &&
+      event.leaseIdHash !== undefined &&
+      event.leaseIdHash !== request?.leaseIdHash,
+  );
   const validChannel = (value) =>
     typeof value === "string" && value.trim().length > 0;
 
@@ -2605,6 +2723,19 @@ export function verifyHandoffLifecycle({
   } else if (!attempt || attempt.callIdHash !== callIdHash) {
     reasons.push(VERIFICATION_REASONS.MISSING_HANDOFF_ATTEMPT);
   } else {
+    if (wrongWithdrawalLease) {
+      reasons.push(VERIFICATION_REASONS.HANDOFF_NOT_WITHDRAWN);
+    }
+    if (
+      byeBeforeDeadline &&
+      [
+        HANDOFF_OUTCOMES.WAIT,
+        HANDOFF_OUTCOMES.NO_ANSWER,
+        HANDOFF_OUTCOMES.LEASE_EXPIRED,
+      ].includes(expectedOutcome)
+    ) {
+      reasons.push(VERIFICATION_REASONS.HANDOFF_STATE_MISMATCH);
+    }
     if (
       attempt.agentChannelIdHash &&
       (attempt.agentChannelIdHash === recordedCallerChannelIdHash ||

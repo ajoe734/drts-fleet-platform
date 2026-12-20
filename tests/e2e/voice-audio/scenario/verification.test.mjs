@@ -4336,6 +4336,181 @@ function correctedC04(original, fresh = true) {
   return { ...original, events };
 }
 
+test("Codex 3e9bdca: B01 cannot commit in handoff wait or reuse correction request", () => {
+  const check = (p, mode, expected) => {
+    const c = p[mode];
+    c.caseId = "VA-B01";
+    const outcomes = [
+      verifyC04StopPoints({ confirmCall: p.confirm, rejectCall: p.reject }),
+      verifyConfirmationStopPoint({ ...c, mode }),
+      verifyScenarioRun({
+        ...c,
+        confirmation: { ...c, mode },
+        requireCleanTeardown: true,
+      }),
+    ];
+    for (const result of outcomes)
+      assert.equal(result.passed, expected, `${mode}: ${result.reasons}`);
+  };
+  for (const mode of ["confirm", "reject"]) {
+    const p = c04Pair();
+    p[mode].events.splice(14, 0, {
+      type: "handoff_requested",
+      callIdHash: p[mode].callIdHash,
+      atMs: 70,
+      ...baseLease,
+      deadlineMs: 105,
+    });
+    assert.equal(runTimeline(p[mode].events).rejections.length, 0);
+    check(p, mode, mode !== "confirm");
+    const otherCall = c04Pair();
+    otherCall[mode].events.splice(
+      5,
+      0,
+      ...readyEvents("other").map((event) => ({
+        ...event,
+        atMs: event.atMs + 4,
+      })),
+    );
+    otherCall[mode].events.splice(
+      otherCall[mode].events.findIndex(
+        (event) => event.type === "confirmation_decided",
+      ),
+      0,
+      {
+        type: "handoff_requested",
+        callIdHash: "other",
+        atMs: 70,
+        ...baseLease,
+        deadlineMs: 105,
+      },
+    );
+    assert.equal(runTimeline(otherCall[mode].events).rejections.length, 0);
+    check(otherCall, mode, true);
+    const after = c04Pair();
+    after[mode].events.splice(-2, 0, {
+      type: "handoff_requested",
+      callIdHash: after[mode].callIdHash,
+      atMs: 96,
+      ...baseLease,
+      deadlineMs: 105,
+    });
+    // No teardown while waiting; test the standalone verifier instead.
+    assert.equal(
+      verifyConfirmationStopPoint({ ...after[mode], mode }).passed,
+      true,
+    );
+    if (mode === "confirm") {
+      const lateReceipt = c04Pair();
+      lateReceipt.confirm.events.splice(17, 0, {
+        type: "handoff_requested",
+        callIdHash: lateReceipt.confirm.callIdHash,
+        atMs: 95,
+        ...baseLease,
+        deadlineMs: 105,
+      });
+      // The tool committed before the handoff; its same-ms receipt is late
+      // evidence, not a newly authorized submission.
+      assert.equal(
+        verifyConfirmationStopPoint({ ...lateReceipt.confirm, mode }).passed,
+        true,
+      );
+    }
+    const corrected = c04Pair();
+    corrected[mode] = correctedC04(corrected[mode]);
+    corrected[mode].events[14].requestIdHash = corrected[
+      mode
+    ].events[20].requestIdHash = "same";
+    corrected[mode].events.splice(
+      15,
+      0,
+      ...toolPair(
+        corrected[mode].callIdHash,
+        "extra",
+        "respond_to_confirmation",
+        58,
+        59,
+      ),
+    );
+    check(corrected, mode, false);
+    corrected[mode].events.filter(
+      (e) => e.type === "confirmation_decided",
+    )[1].requestIdHash = "final";
+    check(corrected, mode, true);
+  }
+});
+
+test("Codex 3e9bdca: H08 BYE and explicit withdrawal lease are not wait/no-answer evidence", () => {
+  const h = [
+    ...readyEvents("A"),
+    ...toolPair("A", "h1", "request_handoff", 6, 7),
+    ...toolPair("A", "h2", "get_handoff_status", 8, 9),
+    {
+      type: "handoff_requested",
+      callIdHash: "A",
+      atMs: 10,
+      ...baseLease,
+      deadlineMs: 200,
+    },
+  ];
+  const check = (events, expectedOutcome, valid, clean = false) => {
+    assert.equal(runTimeline(events).rejections.length, 0);
+    for (const input of [
+      { events },
+      { executionResult: runTimeline(events) },
+    ]) {
+      const handoff = {
+        expectedOutcome,
+        attemptIdHash: "attempt-1",
+        strictNoRejections: true,
+      };
+      for (const result of [
+        verifyHandoffLifecycle({ callIdHash: "A", ...handoff, ...input }),
+        verifyScenarioRun({
+          caseId: "VA-H08",
+          callIdHash: "A",
+          tools: false,
+          handoff,
+          ...input,
+          requireCleanTeardown: clean,
+        }),
+      ])
+        assert.equal(
+          result.passed,
+          valid,
+          `${expectedOutcome}: ${result.reasons}`,
+        );
+    }
+  };
+  check(h, "handoff_wait", true);
+  check(
+    [...h, { type: "sip_bye", callIdHash: "A", atMs: 20 }],
+    "handoff_wait",
+    false,
+  );
+  const tick = { type: "tick", atMs: 200 };
+  const bye = { type: "sip_bye", callIdHash: "A", atMs: 20 };
+  const teardown = { type: "teardown_complete", callIdHash: "A", atMs: 220 };
+  check([...h, bye, tick, teardown], "no_answer", false, true);
+  check([...h, tick, { ...bye, atMs: 210 }, teardown], "no_answer", true, true);
+  const withdrawn = {
+    type: "handoff_withdrawn",
+    callIdHash: "A",
+    atMs: 15,
+    ...baseLease,
+  };
+  check(
+    [...h, { ...withdrawn, leaseIdHash: "wrong" }, bye, teardown],
+    "withdrawn",
+    false,
+    true,
+  );
+  check([...h, withdrawn, bye, teardown], "withdrawn", true, true);
+  const implicit = { ...withdrawn };
+  delete implicit.leaseIdHash;
+  check([...h, implicit, bye, teardown], "withdrawn", true, true);
+});
+
 test("Codex e5a4030: paired and standalone B01 bind readback, utterance and present to one round", () => {
   const check = (p, mode, expected) => {
     const c = p[mode];
@@ -5171,6 +5346,52 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex 3e9bdca: correction cannot borrow v2 tools for v1, reuse a
+  // decision request, or commit while a handoff wait is active.
+  for (const [label, mutate] of [
+    [
+      "missing first prepare",
+      (e) => e.filter((x) => x.toolCallIdHash !== "t2"),
+    ],
+    [
+      "late first prepare",
+      (e) =>
+        e.toSpliced(
+          7,
+          4,
+          e[9],
+          e[10],
+          { ...e[7], atMs: 9 },
+          { ...e[8], atMs: 9, proposalIdHash: "p", proposalVersion: 1 },
+        ),
+    ],
+    [
+      "handoff before final decision",
+      (e) =>
+        e.toSpliced(20, 0, {
+          type: "handoff_requested",
+          callIdHash,
+          atMs: 35,
+          ...baseLease,
+          deadlineMs: 42,
+        }),
+    ],
+    [
+      "reused decision request",
+      (e) => {
+        e[12].requestIdHash = e[20].requestIdHash = "same";
+        return e;
+      },
+    ],
+  ]) {
+    const changed = mutate(structuredClone(original));
+    assert.equal(runTimeline(changed).rejections.length, 0, label);
+    assert.equal(check(changed), false, label);
+  }
+  const fresh = structuredClone(original);
+  fresh[12].requestIdHash = "correction";
+  fresh[20].requestIdHash = "final";
+  assert.equal(check(fresh), true);
   // Codex e5a4030: independent recordings must bind the same present tool,
   // unique caller utterances and case/round readback references.
   for (const [label, mutate] of [
