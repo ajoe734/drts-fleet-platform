@@ -186,6 +186,25 @@ level first. Step 9 keeps its dedicated errors for adding D4 to VA-R06,
 changing VA-R04's two D1 levels or promoting VA-R04 to D2. Other changes
 to the required set raise `invalid_evidence_levels:<case-id>`.
 
+## Shared D2 media and execution environment
+
+At module load, [`snapshotD2Profile`](./smoke-plan.mjs) freezes the scalar
+fields, RTP settings and transcoding requirements from the same private
+[`loadCaseMap()`](../case-map/case-map.mjs) result as the step and case
+checks. `buildSmokePlan` checks the caller's own `d2_profile` against that
+snapshot before returning a plan. A mismatch retains the step 9 scope
+error `invalid_provider_fault_scope:provider_api_fault`.
+
+- `matchesRequiredD2Environment` checks the evidence class, WAV input,
+  isolated SIP path, separate caller and assistant capture, formal worker,
+  live provider, API and database, and isolated dispatch supply. The
+  carrier PSTN flag must be the boolean `false`.
+- `rtp` must supply its own `codec` (`PCMU`), `clock_hz` (8000), `channels`
+  (1) and `packetization_ms` (20). Numeric strings fail the check.
+- `sameNonEmptySet` requires each formal `transcoding_evidence` item once.
+  The source and target formats, command and version, and input and output
+  hashes may appear in any order. The planner leaves the input unchanged.
+
 ## Live provider profile for selected D2 cases
 
 For every required D2 selection, [`buildSmokePlan`](./smoke-plan.mjs) checks
@@ -250,6 +269,49 @@ remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
 composition module and its interface.
 
 ## Offline verification
+
+### Shared D2 environment (`VOICE-E2E-COMPOSE-001-DEV-19`)
+
+The starting `origin/dev` was `a598ef10883c2c5223bbc285f4b554abc7f1fa23`,
+including #4214 (`80f3b0794c3f794e2dee5c0f1650676cb9d50629`). The
+[regression tests](./smoke-d2-environment-contract.test.mjs) call
+`buildSmokePlan` with a fresh `loadCaseMap()` for each mutation. Each single
+deletion of `input`, `rtp`, `transcoding_evidence`, `sip`, `capture`, `worker`,
+`provider`, `database`, `carrier_pstn_required` or `dispatch_supply_when_needed`
+returned ten steps on that baseline. All ten now raise the scope error.
+
+| Input                                                                        | Original planner at `e94ed3a12` | Fix at `a1cd6f454`                                                  |
+| ---------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------- |
+| Formal profile or reordered evidence                                         | Ten ordered `not_run` steps     | Identical plan                                                      |
+| Missing, inherited or array profile                                          | Two accepted                    | All rejected                                                        |
+| Missing, inherited, null or array-wrapped top-level field                    | 41 of 44 accepted               | All rejected                                                        |
+| Wrong scalar values or evidence supplied as text                             | 11 of 12 accepted               | All rejected                                                        |
+| Array with RTP fields or a missing, inherited, mistyped or changed RTP field | 17 accepted                     | All rejected                                                        |
+| Missing, duplicated, sparse, inherited, unknown or extra evidence            | 12 accepted                     | All rejected                                                        |
+| Edit a previously valid input                                                | Changed channel count accepted  | Channel change and evidence deletion rejected, fresh profile intact |
+
+Run from the repository root in Bash with Node v22.23.2.
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test --test-reporter=tap "$d/smoke-d2-environment-contract.test.mjs"
+timeout 30s node --test --test-reporter=tap "$d"/smoke-{d1-outbox-isolation,d2-profile-coverage,provider-fault-binding}.test.mjs
+timeout 30s node --test --test-reporter=tap "$d"/smoke*.test.mjs
+timeout 30s node --test --test-reporter=tap "$d"/*.test.mjs
+timeout 30s node --test --test-reporter=tap tests/e2e/voice-audio/{case-map/case-map,ci/hosted-plan}.test.mjs
+```
+
+The focused file passed 7 and failed 84 at the test-only commit (exit 1).
+All 84 failures were missing exceptions. At the fix, it passed 91/91.
+The existing per-case profile, VA-R04 outbox isolation and step 9 fault
+tests passed 217/217. Smoke passed 768/768 and COMPOSE including smoke
+passed 838/838. Case-map and offline hosted-plan passed 40/40. All five
+commands exited 0 at the fix. Both versions skipped zero tests.
+
+After independent Codex review and CI on the same candidate and merge to
+`dev`, `VOICE-E2E-COMPOSE-001` can use the check at its `run.mjs` selection
+stage through `loadSmokePlan()` or `buildSmokePlan(caseMap)`. The parent
+retains hosted execution, paid calls and external acceptance.
 
 ### D2 prerequisites by case (`VOICE-E2E-COMPOSE-001-DEV-17`)
 
