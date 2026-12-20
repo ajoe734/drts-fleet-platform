@@ -6282,6 +6282,266 @@ describe("SR-LIVE-DRIVER-001-DEV redacted evidence checker & offline regressions
           return true;
         }
 
+        describe("retained history", () => {
+          type Entry = (readback: OpsReadback, observed: string) => unknown;
+          function historyCase(entry: Entry, index = 6, both = false) {
+            return runRound9Case(
+              both
+                ? captureProofAndOffline
+                : index === 6
+                  ? captureProof
+                  : undefined,
+              (idx, payload) => {
+                if (idx !== index) return false;
+                const server = payload.server_readback as {
+                  ops_action: OpsReadback;
+                  observed_at_utc: string;
+                };
+                payload.history = [
+                  entry(server.ops_action, server.observed_at_utc),
+                ];
+                return true;
+              },
+            );
+          }
+
+          function expectAllowed(result: ReturnType<typeof historyCase>) {
+            expect(result.errors).toEqual([]);
+            expect(result.passed).toBe(true);
+            expect(result.canAutoRecordAcceptance).toBe(false);
+          }
+
+          describe("copy provenance", () => {
+            it.each([
+              { device_alias: "TEST-other" },
+              { platform: "IOS" },
+              { source_SHA: "f".repeat(40) },
+              { observed_runtime_SHA: "f".repeat(40) },
+              { build_receipt_ref: "TEST-other" },
+              { synthetic_task_event_ref: "TEST-other" },
+              { deviceAlias: "TEST-other" },
+              { sourceSha: "f".repeat(40) },
+              { observedRuntimeSha: "f".repeat(40) },
+              { buildReceiptRef: "TEST-other" },
+              { syntheticTaskEventRef: "TEST-other" },
+            ])("checks every supplied capture key %j", (change) => {
+              expectRejected(
+                historyCase((copy) => ({ ...copy, ...change })),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+
+            it("checks the enclosing capture of a snake_case receipt", () => {
+              expectRejected(
+                historyCase(({ actionReceipt }) => ({
+                  deviceAlias: "TEST-other",
+                  entries: [deepToSnake({ actionReceipt })],
+                })),
+                "OPS_CAPTURE_MISMATCH",
+              );
+            });
+
+            it.each([
+              [6, "proof_pending"],
+              [2, "online"],
+            ] as const)(
+              "checks the state of a receipt copy at index %i",
+              (index, state) => {
+                expectRejected(
+                  historyCase((copy) => ({ ...copy, state }), index),
+                  "OPS_RECEIPT_MISMATCH",
+                );
+              },
+            );
+            it.each([2, 6])("keeps a matching copy at index %i", (index) => {
+              expectAllowed(historyCase((copy) => copy, index));
+            });
+          });
+
+          const task = { ...completedTask, driverId: loginPayload.driverId };
+          describe.each([true, false])("API snake_case=%s", (snake) => {
+            function envelope(
+              data: unknown,
+              requestId: string,
+              timestamp: string,
+            ) {
+              return snake
+                ? toSnakeCaseApiEnvelope(data, requestId, timestamp)
+                : { data, meta: { requestId, timestamp } };
+            }
+            function write(
+              actionReceipt: OpsReadback["actionReceipt"],
+              fields = {},
+            ) {
+              return envelope(
+                { ...task, ...fields, actionReceipt },
+                actionReceipt.requestId,
+                actionReceipt.createdAt,
+              );
+            }
+
+            describe("terminal task query", () => {
+              it.each(["on_trip", "accepted", "proof_pending"])(
+                "rejects %s after completion",
+                (status) => {
+                  expectRejected(
+                    historyCase((_, observed) =>
+                      envelope({ ...task, status }, "REQ-READ-01", observed),
+                    ),
+                    "INVALID_TASK_STATUS_TRANSITION",
+                  );
+                },
+              );
+              it("rejects a rollback exactly at banner time even through a task status alias", () => {
+                expectRejected(
+                  historyCase(() =>
+                    envelope(
+                      { taskId: task.taskId, localStatus: "accepted" },
+                      "REQ-READ-01",
+                      "2026-12-13T10:13:30Z",
+                    ),
+                  ),
+                  "INVALID_TASK_STATUS_TRANSITION",
+                );
+              });
+              it("keeps earlier acceptance, simultaneous completion and other tasks", () => {
+                expectAllowed(
+                  historyCase((_, observed) => [
+                    envelope(
+                      { ...task, status: "accepted" },
+                      "REQ-ACCEPT-01",
+                      "2026-12-13T10:12:35Z",
+                    ),
+                    envelope(task, "REQ-READ-01", observed),
+                    envelope(
+                      { taskId: "TASK-OTHER-01", status: "on_trip" },
+                      "REQ-OTHER-01",
+                      observed,
+                    ),
+                  ]),
+                );
+              });
+            });
+
+            describe("completion timestamp", () => {
+              it.each([
+                "10:12:35",
+                "10:13:27.999999",
+                "10:13:29.000001",
+                "10:13:44",
+              ])(
+                "rejects completion outside submission and response at %s",
+                (time) => {
+                  expectRejected(
+                    historyCase(({ actionReceipt }) =>
+                      write(actionReceipt, {
+                        completedAt: `2026-12-13T${time}Z`,
+                      }),
+                    ),
+                    "INVALID_TASK_STATUS_TRANSITION",
+                  );
+                },
+              );
+              it("keeps completion at receipt creation", () => {
+                expectAllowed(
+                  historyCase(({ actionReceipt }) =>
+                    write(actionReceipt, {
+                      completedAt: actionReceipt.createdAt,
+                    }),
+                  ),
+                );
+              });
+              it("rejects conflicting completedAt values on the same task", () => {
+                expectRejected(
+                  historyCase(({ actionReceipt }, observed) => [
+                    write(actionReceipt, {
+                      completedAt: actionReceipt.createdAt,
+                    }),
+                    envelope(
+                      { ...task, completedAt: "2026-12-13T10:13:28Z" },
+                      "REQ-READ-01",
+                      observed,
+                    ),
+                  ]),
+                  "INCONSISTENT_TASK_COMPLETED_AT",
+                );
+              });
+            });
+
+            describe("serialized response", () => {
+              it.each(["failed", "accepted"] as const)(
+                "rejects a %s receipt encoded as JSON",
+                (status) => {
+                  expectRejected(
+                    historyCase(({ actionReceipt }) =>
+                      JSON.stringify(write({ ...actionReceipt, status })),
+                    ),
+                    "OPS_RECEIPT_MISMATCH",
+                  );
+                },
+              );
+              it("checks an embedded JSON array inside an observation", () => {
+                expectRejected(
+                  historyCase(
+                    ({ actionReceipt }) =>
+                      `history ${JSON.stringify([write({ ...actionReceipt, status: "failed" })])}`,
+                  ),
+                  "OPS_RECEIPT_MISMATCH",
+                );
+              });
+              it("keeps a matching serialized receipt", () => {
+                expectAllowed(
+                  historyCase(({ actionReceipt }) =>
+                    JSON.stringify(write(actionReceipt)),
+                  ),
+                );
+              });
+            });
+
+            describe("independent platform query", () => {
+              function presence(fields: Record<string, unknown>) {
+                return historyCase(
+                  () =>
+                    envelope(
+                      {
+                        driverId: loginPayload.driverId,
+                        platformCode: "grab",
+                        status: "offline",
+                        bindingState: "bound_offline",
+                        canReceiveOrders: false,
+                        ...fields,
+                      },
+                      "REQ-READ-01",
+                      "2026-12-13T10:11:45Z",
+                    ),
+                  6,
+                  true,
+                );
+              }
+              it("allows a different platform in the proof attachment", () => {
+                expectAllowed(presence({}));
+              });
+              it("still rejects an online snapshot for the same platform", () => {
+                expectRejected(
+                  presence({
+                    platformCode: "uber",
+                    status: "online",
+                    bindingState: "bound_online",
+                    canReceiveOrders: true,
+                  }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              });
+              it("still rejects a forwarded record for the proof task", () => {
+                expectRejected(
+                  presence({ ...task, orderDomain: "forwarded" }),
+                  "OPS_RESOURCE_MISMATCH",
+                );
+              });
+            });
+          });
+        });
+
         describe("proof write result", () => {
           it.each(["accepted", "on_trip", "proof_pending"])(
             "rejects a completed receipt paired with task status %s",
