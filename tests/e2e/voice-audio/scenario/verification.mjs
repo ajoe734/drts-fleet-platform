@@ -795,7 +795,8 @@ function classifyConfirmationStage(call, activeProposal, acceptedEvents) {
 // source order determines whether a tool could have produced a readback.
 function toolPrecedesEvent(tool, event) {
   return (
-    tool.sourceIndex < event.sourceIndex && tool.completedAtMs <= event.atMs
+    tool.sourceIndex < event.sourceIndex &&
+    (tool.completedAtMs ?? tool.atMs) <= event.atMs
   );
 }
 
@@ -1855,6 +1856,87 @@ function callerSpeechMatches(decision, readback, sessionIdHash) {
   );
 }
 
+// Choose the presentation once per accepted round. Every preparation and
+// correction/resolve witness must lead to this same (latest) successful tool,
+// regardless of whether the readback records its optional request hash.
+function latestSuccessfulPresent(tools, readback) {
+  return tools.findLast(
+    (tool) =>
+      tool.name === "present_confirmation" &&
+      tool.outcome === "succeeded" &&
+      !successfulToolContradictsApi(tool) &&
+      tool.sourceIndex < readback.sourceIndex &&
+      (tool.completedAtMs ?? tool.atMs) <= readback.atMs,
+  );
+}
+
+function matchingRoundPreparation(
+  tools,
+  readback,
+  prior,
+  decisions,
+  operationIdHash,
+  timingMode,
+  requireResolve = false,
+  response = null,
+) {
+  const present = latestSuccessfulPresent(tools, readback);
+  if (
+    !present ||
+    !presentMatchesReadback(present, readback) ||
+    !toolPrecedesEvent(present, readback) ||
+    (readback.presentRequestIdHash !== undefined &&
+      present.requestIdHash !== readback.presentRequestIdHash) ||
+    (prior &&
+      (present.startedSourceIndex <= prior.sourceIndex ||
+        present.startedAtMs < prior.atMs))
+  )
+    return false;
+  const correction =
+    prior &&
+    decisions.find(
+      (decision) =>
+        decision.decision === "correct" &&
+        decision.sourceIndex > prior.sourceIndex &&
+        decision.sourceIndex < readback.sourceIndex,
+    );
+  const correctionResponses = correction
+    ? tools.filter(
+        (tool) =>
+          tool.name === "respond_to_confirmation" &&
+          ["succeeded", "committed", "replayed"].includes(tool.outcome) &&
+          tool.sourceIndex > correction.sourceIndex &&
+          tool.sourceIndex < readback.sourceIndex,
+      )
+    : [];
+  return tools.some(
+    (prepare) =>
+      prepareMatchesReadback(prepare, readback, operationIdHash, timingMode) &&
+      prepare.sourceIndex < present.startedSourceIndex &&
+      (prepare.completedAtMs ?? prepare.atMs) <= present.startedAtMs &&
+      (!prior || (correction && toolFollowsEvent(prepare, correction))) &&
+      (!response ||
+        (response.sourceIndex < prepare.startedSourceIndex &&
+          (response.completedAtMs ?? response.atMs) <= prepare.startedAtMs)) &&
+      (!correctionResponses.length ||
+        correctionResponses.some(
+          (reply) =>
+            reply.sourceIndex < prepare.startedSourceIndex &&
+            (reply.completedAtMs ?? reply.atMs) <= prepare.startedAtMs,
+        )) &&
+      (!requireResolve ||
+        tools.some(
+          (resolve) =>
+            resolve.name === "resolve_location" &&
+            resolve.outcome === "succeeded" &&
+            !successfulToolContradictsApi(resolve) &&
+            (resolve.apiOutcome === undefined || resolve.apiOutcome === "ok") &&
+            resolve.sourceIndex < prepare.startedSourceIndex &&
+            resolve.completedAtMs <= prepare.startedAtMs,
+        )),
+  );
+}
+
 // A recorded readback may carry the present API request and playback order.
 // Bind those optional projections to this round, not a different tool or an
 // older readback. Independent recordings may omit either projection.
@@ -1871,14 +1953,7 @@ function readbackProjectionMatches(
   // produce its active playback. A previous present's request/preparation
   // cannot be combined with a later present's playback (even at the same ms).
   // Pure proposal recordings without tools remain valid.
-  const latestPresent = tools.findLast(
-    (tool) =>
-      tool.name === "present_confirmation" &&
-      tool.outcome === "succeeded" &&
-      !successfulToolContradictsApi(tool) &&
-      tool.sourceIndex < readback.sourceIndex &&
-      (tool.completedAtMs ?? tool.atMs) <= readback.atMs,
-  );
+  const latestPresent = latestSuccessfulPresent(tools, readback);
   if (
     latestPresent &&
     (!presentMatchesReadback(latestPresent, readback) ||
@@ -1906,30 +1981,13 @@ function readbackProjectionMatches(
   if (readback.presentRequestIdHash === undefined && !requirePreparation)
     return true;
   if (!latestPresent) return false;
-  const correction =
-    prior &&
-    decisions.find(
-      (decision) =>
-        decision.decision === "correct" &&
-        decision.sourceIndex > prior.sourceIndex &&
-        decision.sourceIndex < readback.sourceIndex,
-    );
-  return (
-    (!prior ||
-      (latestPresent.startedSourceIndex > prior.sourceIndex &&
-        latestPresent.startedAtMs >= prior.atMs)) &&
-    tools.some(
-      (prepare) =>
-        prepareMatchesReadback(
-          prepare,
-          readback,
-          operationIdHash,
-          timingMode,
-        ) &&
-        prepare.sourceIndex < latestPresent.startedSourceIndex &&
-        (prepare.completedAtMs ?? prepare.atMs) <= latestPresent.startedAtMs &&
-        (!prior || (correction && toolFollowsEvent(prepare, correction))),
-    )
+  return matchingRoundPreparation(
+    tools,
+    readback,
+    prior,
+    decisions,
+    operationIdHash,
+    timingMode,
   );
 }
 
@@ -2111,28 +2169,15 @@ function correctionResponsePrecedesNextPrepare(
           response.startedAtMs > prior.atMs &&
           response.sourceIndex > decision.sourceIndex &&
           (response.completedAtMs ?? response.atMs) >= decision.atMs &&
-          tools.some(
-            (prepare) =>
-              prepareMatchesReadback(
-                prepare,
-                next,
-                operationIdHash,
-                timingMode,
-              ) &&
-              response.sourceIndex < prepare.startedSourceIndex &&
-              (response.completedAtMs ?? response.atMs) <=
-                prepare.startedAtMs &&
-              tools.some(
-                (present) =>
-                  presentMatchesReadback(present, next) &&
-                  (next.presentRequestIdHash === undefined ||
-                    present.requestIdHash === next.presentRequestIdHash) &&
-                  prepare.sourceIndex < present.startedSourceIndex &&
-                  (prepare.completedAtMs ?? prepare.atMs) <=
-                    present.startedAtMs &&
-                  present.sourceIndex < next.sourceIndex &&
-                  (present.completedAtMs ?? present.atMs) <= next.atMs,
-              ),
+          matchingRoundPreparation(
+            tools,
+            next,
+            prior,
+            decisions,
+            operationIdHash,
+            timingMode,
+            false,
+            response,
           ),
       );
     });
@@ -2156,52 +2201,20 @@ function hasCausalBookingToolSequence(
     decisionUsesSupersededReadback(observedTools, occurrences)
   )
     return false;
-  const resolves = observedTools.filter(
-    (tool) =>
-      tool.name === "resolve_location" &&
-      tool.outcome === "succeeded" &&
-      !successfulToolContradictsApi(tool),
-  );
-  if (!resolves.length) return false;
   let previous = null;
   for (const readback of readbacks) {
-    const correction =
-      previous &&
-      decisions.find(
-        (d) =>
-          d.decision === "correct" &&
-          d.sourceIndex > previous.sourceIndex &&
-          d.sourceIndex < readback.sourceIndex,
-      );
-    const pairExists = observedTools.some(
-      (prepare) =>
-        prepareMatchesReadback(
-          prepare,
-          readback,
-          operationIdHash,
-          timingMode,
-        ) &&
-        (previous
-          ? correction && toolFollowsEvent(prepare, correction)
-          : resolves.some(
-              (resolve) =>
-                resolve.sourceIndex < prepare.startedSourceIndex &&
-                resolve.completedAtMs <= prepare.startedAtMs &&
-                (resolve.apiOutcome === undefined ||
-                  resolve.apiOutcome === "ok"),
-            )) &&
-        observedTools.some(
-          (present) =>
-            presentMatchesReadback(present, readback) &&
-            (readback.presentRequestIdHash === undefined ||
-              present.requestIdHash === readback.presentRequestIdHash) &&
-            prepare.sourceIndex < present.startedSourceIndex &&
-            prepare.completedAtMs <= present.startedAtMs &&
-            toolPrecedesEvent(present, readback) &&
-            (!previous || toolFollowsEvent(present, correction)),
-        ),
-    );
-    if (!pairExists) return false;
+    if (
+      !matchingRoundPreparation(
+        observedTools,
+        readback,
+        previous,
+        decisions,
+        operationIdHash,
+        timingMode,
+        !previous,
+      )
+    )
+      return false;
     previous = readback;
   }
   const last = readbacks.at(-1);
@@ -2490,7 +2503,11 @@ export function verifyConfirmationStopPoint({
             readback,
             acceptedReadbacks[index - 1],
             observedTools,
-            null,
+            acceptedReceipts.find(
+              (receipt) =>
+                receipt.proposalIdHash === readback.proposalIdHash &&
+                receipt.proposalVersion === readback.proposalVersion,
+            )?.operationIdHash ?? null,
             ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
             acceptedDecisions,
             requireBookingTools,
@@ -3000,6 +3017,7 @@ export function verifyProposalLifecycle(input = {}) {
             matchesProposal(event),
         )
         .map((event) => ({
+          decision: "correct",
           proposalIdHash: event.proposalIdHash,
           proposalVersion: event.proposalVersion,
           atMs: event.atMs,
@@ -3231,41 +3249,13 @@ export function verifyProposalLifecycle(input = {}) {
     hasToolRecording &&
     presentedVersions.some((version, index) => {
       const prior = presentedVersions[index - 1];
-      const correction =
-        prior &&
-        corrections.find(
-          (decision) =>
-            decision.sourceIndex > prior.sourceIndex &&
-            decision.sourceIndex < version.sourceIndex,
-        );
-      return !acceptedTools.some(
-        (prepare) =>
-          prepareMatchesReadback(
-            prepare,
-            version,
-            finalOperation,
-            ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
-          ) &&
-          (!prior || (correction && toolFollowsEvent(prepare, correction))) &&
-          acceptedTools.some(
-            (present) =>
-              presentMatchesReadback(present, version) &&
-              follows(
-                prepare.atMs,
-                prepare.sourceIndex,
-                present.startedAtMs,
-                present.startedSourceIndex,
-              ) &&
-              follows(
-                present.atMs,
-                present.sourceIndex,
-                version.atMs,
-                version.sourceIndex,
-              ) &&
-              (!prior || toolFollowsEvent(present, correction)) &&
-              (version.presentRequestIdHash === undefined ||
-                present.requestIdHash === version.presentRequestIdHash),
-          ),
+      return !matchingRoundPreparation(
+        acceptedTools,
+        version,
+        prior,
+        corrections,
+        finalOperation,
+        ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
       );
     });
   const missingRoundTools =
@@ -3294,42 +3284,17 @@ export function verifyProposalLifecycle(input = {}) {
             response.proposalIdHash === correction.proposalIdHash) &&
           (response.proposalVersion === undefined ||
             response.proposalVersion === correction.proposalVersion) &&
-          acceptedTools.some(
-            (prepare) =>
-              prepareMatchesReadback(
-                prepare,
-                next,
-                finalOperation,
-                ["VA-C03", "VA-B02"].includes(caseId)
-                  ? "scheduled"
-                  : "on_demand",
-              ) &&
-              follows(
-                response.atMs,
-                response.sourceIndex,
-                prepare.startedAtMs,
-                prepare.startedSourceIndex,
-              ) &&
-              acceptedTools.some(
-                (present) =>
-                  present.name === "present_confirmation" &&
-                  present.outcome === "succeeded" &&
-                  follows(
-                    prepare.atMs,
-                    prepare.sourceIndex,
-                    present.startedAtMs,
-                    present.startedSourceIndex,
-                  ) &&
-                  follows(
-                    present.atMs,
-                    present.sourceIndex,
-                    next.atMs,
-                    next.sourceIndex,
-                  ) &&
-                  presentMatchesReadback(present, next) &&
-                  (next.presentRequestIdHash === undefined ||
-                    present.requestIdHash === next.presentRequestIdHash),
-              ),
+          matchingRoundPreparation(
+            acceptedTools,
+            next,
+            presentedVersions.findLast(
+              (p) => p.sourceIndex < correction.sourceIndex,
+            ),
+            corrections,
+            finalOperation,
+            ["VA-C03", "VA-B02"].includes(caseId) ? "scheduled" : "on_demand",
+            false,
+            response,
           ),
       );
     });

@@ -6349,6 +6349,83 @@ test("C03 recorded effect requires one committed tool and receipt inside its win
   };
   const original = [...first, ...t4, ...second];
   assert.equal(check(original), true);
+  // Codex 99d76bd: two prepares cannot let r2 borrow r1's post-correction chain.
+  for (const kind of ["valid", "split", "bound", "omit"]) {
+    const events = structuredClone(original);
+    const readback = events.findLast((e) => e.type === "proposal_presented");
+    const proposal = {
+      proposalIdHash: readback.proposalIdHash,
+      proposalVersion: readback.proposalVersion,
+    };
+    Object.assign(events[events.indexOf(readback) - 3], {
+      apiOutcome: "ok",
+      preparedProposal: {
+        ...proposal,
+        operationIdHash: "op",
+        effect: "create_booking",
+        timingMode: "scheduled",
+      },
+    });
+    Object.assign(events[events.indexOf(readback) - 1], {
+      apiOutcome: "ok",
+      requestIdHash: "r1",
+    });
+    if (kind === "bound") readback.presentRequestIdHash = "r2";
+    if (kind !== "omit")
+      events.push(
+        ...toolPair(callIdHash, "p0", "prepare_booking", 20, 20, "succeeded", {
+          apiOutcome: "ok",
+          preparedProposal: {
+            ...proposal,
+            operationIdHash: "op",
+            effect: "create_booking",
+            timingMode: "scheduled",
+          },
+        }),
+      );
+    const [start, finish] = toolPair(
+      callIdHash,
+      "repeat",
+      "present_confirmation",
+      kind === "valid" ? 27 : 21,
+      28,
+      "succeeded",
+      {
+        apiOutcome: "ok",
+        requestIdHash: "r2",
+        presentedProposal: {
+          ...proposal,
+          playbackIdHash: readback.playbackIdHash,
+        },
+      },
+    );
+    Object.assign(start, proposal);
+    events.push(start, finish);
+    events.sort((a, b) => a.atMs - b.atMs);
+    for (const input of recordedInputs(events)) {
+      const o = { caseId: "VA-C03", callIdHash, ...input };
+      assert.equal(
+        verifyConfirmationStopPoint({
+          ...o,
+          mode: "confirm",
+          requireBookingTools: true,
+        }).passed,
+        kind === "valid",
+        `C03/${kind}/single`,
+      );
+      assert.equal(
+        verifyProposalLifecycle({ ...o, ...opts }).passed,
+        kind === "valid",
+        `C03/${kind}/lifecycle`,
+      );
+      assert.equal(
+        verifyScenarioRun({ ...o, proposal: opts, requireCleanTeardown: true })
+          .passed,
+        kind === "valid",
+        `C03/${kind}/aggregate`,
+      );
+    }
+  }
   // Codex 84b256b: a later successful presentation replaces the playback,
   // even when the prior readback and its decision still name the same version.
   for (const round of ["v1", "v2"])
@@ -11970,6 +12047,110 @@ test("Codex cade3a1: C04 latest present cannot reuse playback or borrow an earli
           valid,
           `${mode}/${kind}/lifecycle`,
         );
+        assert.equal(
+          verifyScenarioRun({
+            ...options,
+            confirmation: options,
+            requireCleanTeardown: true,
+          }).passed,
+          valid,
+          `${mode}/${kind}/aggregate`,
+        );
+      }
+    }
+});
+
+test("Codex 99d76bd: C04 latest r2 requires its own post-resolve matching prepare", () => {
+  for (const mode of ["confirm", "reject"])
+    for (const kind of ["valid", "split", "bound", "omit", "wrong"]) {
+      if (kind === "wrong" && mode !== "confirm") continue;
+      const pair = c04Pair();
+      const call = pair[mode];
+      const events = call.events;
+      const readback = events.findLast((e) => e.type === "proposal_presented");
+      const { proposalIdHash, proposalVersion, playbackIdHash } = readback;
+      const proposal = { proposalIdHash, proposalVersion };
+      const prepared = {
+        ...proposal,
+        operationIdHash: "op-b01-1",
+        effect: "create_booking",
+        timingMode: "on_demand",
+      };
+      Object.assign(events[events.indexOf(readback) - 3], {
+        apiOutcome: "ok",
+        preparedProposal: prepared,
+      });
+      Object.assign(events[events.indexOf(readback) - 1], {
+        apiOutcome: "ok",
+        requestIdHash: "r1",
+      });
+      if (kind === "bound") readback.presentRequestIdHash = "r2";
+      if (kind !== "omit")
+        events.push(
+          ...toolPair(
+            call.callIdHash,
+            "p0",
+            "prepare_booking",
+            kind === "wrong" ? 31 : 6,
+            kind === "wrong" ? 33 : 8,
+            "succeeded",
+            {
+              apiOutcome: "ok",
+              preparedProposal:
+                kind === "wrong"
+                  ? { ...prepared, operationIdHash: "other" }
+                  : prepared,
+            },
+          ),
+        );
+      const [start, finish] = toolPair(
+        call.callIdHash,
+        "repeat",
+        "present_confirmation",
+        kind === "valid" ? 56 : kind === "wrong" ? 34 : 9,
+        kind === "valid" ? 58 : kind === "wrong" ? 36 : 58,
+        "succeeded",
+        {
+          apiOutcome: "ok",
+          requestIdHash: "r2",
+          presentedProposal: { ...proposal, playbackIdHash },
+        },
+      );
+      Object.assign(start, proposal);
+      events.push(start, finish);
+      events.sort((a, b) => a.atMs - b.atMs);
+      for (const input of recordedInputs(events)) {
+        // Clear the fixture events when checking reducer-only input.
+        const options = {
+          ...call,
+          caseId: "VA-B01",
+          events: input.events,
+          executionResult: input.executionResult,
+          mode,
+          requireBookingTools: true,
+        };
+        const currentPair = { ...pair, [mode]: options };
+        const valid = kind === "valid";
+        assert.equal(
+          verifyC04StopPoints({
+            confirmCall: currentPair.confirm,
+            rejectCall: currentPair.reject,
+          }).passed,
+          valid,
+          `${mode}/${kind}/pair`,
+        );
+        assert.equal(
+          verifyConfirmationStopPoint(options).passed,
+          valid,
+          `${mode}/${kind}/single`,
+        );
+        if (kind === "valid" || kind === "omit")
+          assert.equal(
+            verifyProposalLifecycle({ ...options, expectedFinalDecision: mode })
+              .passed,
+            valid,
+            `${mode}/${kind}/lifecycle`,
+          );
         assert.equal(
           verifyScenarioRun({
             ...options,
