@@ -731,6 +731,34 @@ describe("command boundaries", () => {
 });
 
 describe("per-command evidence", () => {
+  it("rejects both details from another task with the same operations", async () => {
+    const a = await sequence();
+    const b = await sequence("task_rebook_2");
+    a.check(a.steps);
+    b.check(b.steps);
+    expect(a.keys.taskRef).not.toBe(b.keys.taskRef);
+    expect(a.keys.replacement).toEqual(b.keys.replacement);
+    expect(a.retry.readback!.detail.requirements!.validationReference).not.toBe(
+      b.retry.readback!.detail.requirements!.validationReference,
+    );
+    for (const step of ["retry", "replay"] as const)
+      a[step].readback!.detail = b[step].readback!.detail;
+    expect(() => a.check(a.steps)).toThrow();
+  });
+
+  it("rejects swapping the raw snapshots while keeping both execution labels", async () => {
+    const f = await sequence();
+    f.check(f.steps);
+    const retry = f.retry.readback!;
+    const replay = f.replay.readback!;
+    expect(retry.rows).not.toBe(replay.rows);
+    expect(retry.detail).not.toBe(replay.detail);
+    expect(retry.detail).toEqual(replay.detail);
+    [retry.rows, replay.rows] = [replay.rows, retry.rows];
+    [retry.detail, replay.detail] = [replay.detail, retry.detail];
+    expect(() => f.check(f.steps)).toThrow();
+  });
+
   it("rejects another task with the same operations, or another attempt on the same task", async () => {
     const a = await sequence();
     const task = await sequence("task_rebook_2");
