@@ -682,6 +682,7 @@ describe("command boundaries", () => {
       eventAction: "none",
     });
     f.check([rollback, pending, retry, recovered, replay, reconnect]);
+    expect(f.pool.connect).toHaveBeenCalledTimes(2);
     expect(() =>
       f.check([rollback, pending, retry, recovered, reconnect]),
     ).toThrow("expected rollback, retry and replay");
@@ -725,6 +726,16 @@ describe("command boundaries", () => {
     const read = await f.read("failed");
     f.check([refused, read]);
     f.check([refused]);
+    expect(f.pool.connect).not.toHaveBeenCalled();
+    await expect(
+      readRebookReplacement(
+        f.pool,
+        f.plan,
+        { ...context, executionRef: refused.executionRef },
+        refused.response!,
+      ),
+    ).rejects.toThrow("expected successful confirmation");
+    expect(f.pool.connect).not.toHaveBeenCalled();
     const other = await sequence();
     expect(() => f.check([refused, other.retry, other.replay])).toThrow();
     expect(() =>
@@ -768,6 +779,55 @@ describe("command boundaries", () => {
 });
 
 describe("per-command evidence", () => {
+  it.each([
+    [{ voiceSessionId: "other-session" }, "session"],
+    [{ leaseEpoch: context.leaseEpoch + 1 }, "lease"],
+    [{ executionRef: "other-execution" }, "correlation"],
+  ] as const)(
+    "rejects a mismatched trusted context (%o) before checkout",
+    async (change, reason) => {
+      const f = await sequence();
+      const trusted = {
+        ...context,
+        executionRef: f.retry.executionRef,
+        ...change,
+      };
+      await expect(
+        readRebookReplacement(f.pool, f.plan, trusted, f.retry.response!),
+      ).rejects.toThrow(`readback ${reason}`);
+      expect(f.pool.connect).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("accepts a refreshed validation reference but rejects editing it in both reads", async () => {
+    const f = journey();
+    const rollback = await f.command("drafting");
+    f.detail.requirements!.validationReference = randomUUID();
+    const retry = await f.command("succeeded");
+    const replay = await f.command("succeeded", "sync", true);
+    const steps = [rollback, retry, replay];
+    f.check(steps);
+    const other = randomUUID();
+    for (const step of [retry, replay])
+      step.readback!.detail.requirements!.validationReference = other;
+    expect(() => f.check(steps)).toThrow("replacement readback source");
+  });
+
+  it("rejects reconstructing a readback even from the original rows and detail", async () => {
+    const f = await sequence();
+    f.retry.readback = { ...f.retry.readback! };
+    expect(() => f.check(f.steps)).toThrow("replacement readback source");
+  });
+
+  it("rejects relabelling the command, response and original readback together", async () => {
+    const f = await sequence();
+    const other = randomUUID();
+    f.retry.executionRef = other;
+    f.retry.response!.correlation_ref = other;
+    f.retry.readback!.executionRef = other;
+    expect(() => f.check(f.steps)).toThrow("replacement readback source");
+  });
+
   it("rejects both details from another task with the same operations", async () => {
     const a = await sequence();
     const b = await sequence("task_rebook_2");

@@ -99,12 +99,12 @@ export async function readRebookReplacement(
       response.data.receipt_status === "succeeded",
     "expected successful confirmation",
   );
-  const result = structuredClone(response);
+  const responseAtCall = structuredClone(response);
   const snapshot = await readReplacementSnapshot(pool, plan.keys);
   const readback = { ...snapshot, executionRef };
   sources.set(readback, {
     plan,
-    response: result,
+    response: responseAtCall,
     snapshot,
     // #4197 intentionally ignores fields regenerated after preflight. Keep
     // their actual committed values private to catch edits inside the pair.
@@ -200,8 +200,8 @@ function assertResponse(
  * replacement before answering it. For each call retain the trusted executionRef,
  * actual response (null for the injected throw), independent expected outcome,
  * both receipt views, readRebookFollowupSnapshot and readRebookConfirmations.
- * On success attach await readRebookReplacement(h.read(), plan, trustedContext, response)
- * immediately, before the next call. lost_ack is the follow-up COMMIT recovery.
+ * On success call readRebookReplacement(h.read(), plan, trustedContext,
+ * response) before the next call. lost_ack is the follow-up COMMIT recovery.
  * Insert extra reads in place with entry "read". Use beforeSyncOf for #4191's
  * interval between the order transaction and its tracking write. The hosted
  * test must still demonstrate the fault and actual calls.
@@ -290,22 +290,14 @@ export function assertRebookEvidenceSequence(
         isDeepStrictEqual(source.detailAtRead, readback.detail),
       "replacement readback source",
     );
-    ok(!snapshots.has(readback.rows), "reused replacement snapshot");
-    snapshots.add(readback.rows);
+    const { rows, detail } = source.snapshot;
+    ok(!snapshots.has(rows), "reused replacement snapshot");
+    snapshots.add(rows);
     // #4191 and #4197 read operations on separate checkouts. Both must
     // describe this same commit, including command IDs, in any SQL row order.
-    assertRebookAttemptSequence(keys, [
-      observation,
-      { rows: readback.rows, expected },
-    ]);
+    assertRebookAttemptSequence(keys, [observation, { rows, expected }]);
     const { cancellation, replacement } = observation;
-    successes.push({
-      rows: readback.rows,
-      expected,
-      cancellation,
-      replacement,
-      detail: readback.detail,
-    });
+    successes.push({ rows, expected, cancellation, replacement, detail });
   }
 
   if (successes.length) assertReplacementRequirements(plan, successes);
