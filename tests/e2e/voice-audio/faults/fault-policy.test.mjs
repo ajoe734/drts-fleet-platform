@@ -857,7 +857,7 @@ function conversationCaptureForPolicy(kind, channelIdHash = "4".repeat(64)) {
     );
     caller = times.map((ms, idx) => {
       if (ms === 20) {
-        return mk("caller", 1111, idx, ms, oldFrames[1].slice(), {
+        return mk("caller", 1111, idx, ms + 1, oldFrames[1].slice(), {
           speech: {
             speechCandidate: true,
             echoChecked: true,
@@ -3370,5 +3370,174 @@ test("PR #4193 round-8 #1 & #2: scheduleFaults and assessRecovery block same-ms 
       true,
       `ctrl_no_suspicious:${kind}:${hz}:${amp}`,
     );
+  }
+});
+
+test("PR #4193 round-9 #1: scheduleFaults and assessRecovery require strictly prior callee provenance for positive likelyEcho", () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const oldId = scope.playbackIdHash;
+  const oldGen = scope.playbackGeneration;
+  const channelIdHash = "4".repeat(64);
+  const times = [0, 20, 40, 60, 80, 100];
+
+  const setup = () => {
+    const oldFrames = times.map((_, idx) =>
+      sineMuLawPayload(440, idx * 160, 10000),
+    );
+    const callerWave = (idx) => sineMuLawPayload(1100, idx * 160, 12000);
+    const mk = (direction, ssrc, idx, ms, payload, extra = {}) => ({
+      direction,
+      source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      ssrc,
+      payloadType: 0,
+      sequenceNumber: (direction === "caller" ? 2000 : 1000) + idx,
+      timestamp: (direction === "caller" ? 800000 : 500000) + idx * 160,
+      arrivalMs: ms,
+      payload,
+      ...extra,
+    });
+    const callee = times.map((ms, idx) =>
+      mk("callee", 2222, idx, ms, oldFrames[idx], {
+        attribution: {
+          callIdHash: scope.callIdHash,
+          playbackIdHash: oldId,
+          playbackGeneration: oldGen,
+        },
+      }),
+    );
+    const caller = times.map((ms, idx) => {
+      if (ms === 60) {
+        return mk("caller", 1111, idx, ms, oldFrames[1].slice(), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: true,
+          },
+        });
+      }
+      if (ms === 100) {
+        return mk("caller", 1111, idx, ms, callerWave(idx), {
+          speech: {
+            speechCandidate: true,
+            echoChecked: true,
+            likelyEcho: false,
+          },
+        });
+      }
+      return mk("caller", 1111, idx, ms, silence(), {
+        speech: {
+          speechCandidate: false,
+          echoChecked: false,
+          likelyEcho: false,
+        },
+      });
+    });
+    const { data } = activeCall(
+      "echo",
+      "assistant_audio_started",
+      { type: "echo_observed" },
+      {
+        type: "audio_resumed",
+        receivedFrameCount: 2,
+        echoAssessment: "checked_non_echo",
+      },
+      { channelIdHash },
+    );
+    data.mediaCapture = {
+      callIdHash: scope.callIdHash,
+      sessionIdHash: scope.sessionIdHash,
+      generation: scope.generation,
+      channelIdHash,
+      packets: sortPkts([...caller, ...callee]),
+    };
+    data.fault.atMs = 65;
+    data.recovery.atMs = 100;
+    data.cleanup.atMs = 110;
+    const [trigger] = scheduleFaults(
+      {
+        ...plan,
+        faults: ["echo"],
+        channelIdHash,
+        recoveryTimeoutMs: 120,
+        cleanupTimeoutMs: 20,
+      },
+      [
+        {
+          ...accepted,
+          type: "assistant_audio_started",
+          channelIdHash,
+        },
+      ],
+      20,
+    );
+    return { trigger, data };
+  };
+
+  for (const withCount of [true, false]) {
+    for (const source of ["silent", "other", "match"]) {
+      for (const offset of [-1, 0, 1, 2]) {
+        for (const flip of offset === 0 ? [false, true] : [false]) {
+          const s = setup();
+          const c = byDir(s.data.mediaCapture, "caller");
+          const d = byDir(s.data.mediaCapture, "callee");
+          const b = c[3];
+          const a = d[3];
+          a.arrivalMs += offset;
+          a.payload = sineMuLawPayload(900);
+          b.payload = a.payload.slice();
+          if (source === "silent") {
+            for (const p of d.slice(0, 3)) p.payload = silence();
+          }
+          if (source === "match") {
+            d[1].payload = b.payload.slice();
+          }
+          if (offset === 2) swapSeqTs(a, d[2]);
+          sortPkts(s.data.mediaCapture.packets);
+          if (flip) {
+            const ix = s.data.mediaCapture.packets.indexOf(a);
+            assert.equal(s.data.mediaCapture.packets[ix + 1], b);
+            s.data.mediaCapture.packets.splice(ix, 2, b, a);
+          }
+          if (!withCount) {
+            delete s.data.recovery.receivedFrameCount;
+          }
+          const r = assessRecovery(s.trigger, s.data, 120, readback, {
+            dispatchedAtMs: 45,
+          });
+          assert.deepEqual(
+            assessRecovery(s.trigger, s.data, 120, readback, {
+              dispatchedAtMs: 45,
+            }),
+            r,
+          );
+          const pass = source === "match" || offset < 0;
+          const tag = `r9_policy:${withCount}:${source}:${offset}:${flip}`;
+          if (pass) {
+            assert.equal(r.ok, true, tag);
+          } else {
+            assert.equal(r.ok, false, tag);
+            assert.equal(r.firstFailedStage, "fault", tag);
+            assert.equal(r.reason, "invalid_fault", tag);
+            assert.equal(r.recoveryMs, null, tag);
+            assert.equal(r.cleanup, "clean", tag);
+          }
+        }
+      }
+    }
   }
 });

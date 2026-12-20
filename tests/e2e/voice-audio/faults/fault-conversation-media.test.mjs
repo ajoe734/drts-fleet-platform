@@ -3339,3 +3339,140 @@ test("PR #4193 round-8 #1 & #2: same-ms target callee cannot self-bootstrap prio
     );
   }
 });
+
+test("PR #4193 round-9 #1: positive likelyEcho provenance requires strictly prior callee playback", () => {
+  const byDir = (fx, dir) =>
+    fx.capture.packets.filter((p) => p.direction === dir);
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+
+  for (const withCount of [true, false]) {
+    for (const source of ["silent", "other", "match"]) {
+      for (const offset of [-1, 0, 1, 2]) {
+        for (const flip of offset === 0 ? [false, true] : [false]) {
+          const fx = buildEchoFixture();
+          const c = byDir(fx, "caller");
+          const d = byDir(fx, "callee");
+          const b = c[2];
+          const a = d[2];
+          a.arrivalMs += offset;
+          a.payload = sineMuLawPayload(900);
+          b.payload = a.payload.slice();
+          if (source === "silent") {
+            for (const p of d.slice(0, 2)) p.payload = silencePayload();
+          }
+          if (source === "match") {
+            d[1].payload = b.payload.slice();
+          }
+          if (offset === 2) swapSeqTs(a, d[1]);
+          fx.capture.packets = sortPackets(fx.capture.packets);
+          if (flip) {
+            const ix = fx.capture.packets.indexOf(a);
+            assert.equal(fx.capture.packets[ix + 1], b);
+            fx.capture.packets.splice(ix, 2, b, a);
+          }
+          const prior = buildEchoRef(
+            d.filter((f) => f.arrivalMs < b.arrivalMs).map((p) => p.payload),
+          ).isLikelyEcho(muLawToPcm16(b.payload));
+          assert.equal(
+            prior,
+            source === "match" || offset < 0
+              ? true
+              : source === "silent"
+                ? undefined
+                : false,
+          );
+          if (!withCount) {
+            delete fx.recovery.receivedFrameCount;
+          }
+          const r = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+          assert.deepEqual(
+            assessConversationFaultMedia({ ...fx, nowMs: 120 }),
+            r,
+          );
+          const tag = `r9_echo:${withCount}:${source}:${offset}:${flip}`;
+          if (prior === true) {
+            assert.equal(r.ok, true, tag);
+          } else {
+            assert.equal(r.ok, false, tag);
+            assert.equal(r.faultVerified, false, tag);
+            assert.equal(r.recoveryVerified, false, tag);
+            assert.equal(r.stage, "fault", tag);
+            if (source === "silent" && offset >= 0) {
+              assert.equal(r.reason, "missing_echo_observations", tag);
+              assert.ok(
+                r.missingObservations.includes(
+                  "audible_assistant_playback_before_echo",
+                ),
+                tag,
+              );
+            } else if (source === "other" && offset === 1) {
+              assert.equal(r.reason, "contradictory_echo_observation", tag);
+            } else {
+              assert.equal(r.reason, "unreliable_echo_observation", tag);
+              assert.ok(
+                r.missingObservations.includes(
+                  "audible_assistant_playback_before_echo",
+                ),
+                tag,
+              );
+              assert.ok(
+                r.missingObservations.includes(
+                  "verified_echo_frame_in_fault_window",
+                ),
+                tag,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // barge_in ignored-echo control: likelyEcho=true before real onset
+  for (const mode of ["same_ms_only", "late_reordered_only", "prior_match"]) {
+    const fx = buildBargeInFixture();
+    const c = byDir(fx, "caller");
+    const d = byDir(fx, "callee");
+    const b = c[1];
+    const a = d[1];
+    const wave = sineMuLawPayload(900);
+    a.payload = wave.slice();
+    b.payload = wave.slice();
+    b.speech = {
+      speechCandidate: true,
+      echoChecked: true,
+      likelyEcho: true,
+    };
+    if (mode === "prior_match") {
+      d[0].payload = wave.slice();
+    } else if (mode === "late_reordered_only") {
+      a.arrivalMs += 2;
+      swapSeqTs(a, d[0]);
+    }
+    fx.capture.packets = sortPackets(fx.capture.packets);
+    const r = assessConversationFaultMedia({ ...fx, nowMs: 120 });
+    assert.deepEqual(assessConversationFaultMedia({ ...fx, nowMs: 120 }), r);
+    const tag = `r9_barge_in_ignored_echo:${mode}`;
+    if (mode === "prior_match") {
+      assert.equal(r.ok, true, tag);
+    } else {
+      assert.equal(r.ok, false, tag);
+      assert.equal(r.faultVerified, false, tag);
+      assert.equal(r.stage, "fault", tag);
+      assert.equal(r.reason, "unreliable_echo_observation", tag);
+      assert.ok(
+        r.missingObservations.includes(
+          "audible_assistant_playback_before_echo",
+        ),
+        tag,
+      );
+      assert.ok(
+        r.missingObservations.includes("verified_echo_frame_in_fault_window"),
+        tag,
+      );
+    }
+  }
+});

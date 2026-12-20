@@ -5241,3 +5241,95 @@ test("PR #4193 round-8 #1 & #2: lost-reply restart reconcileFault blocks same-ms
     );
   }
 });
+
+test("PR #4193 round-9 #1: lost-reply restart reconcileFault requires strictly prior callee provenance for positive likelyEcho", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const runRestart = async (label, mutateCap, withCount) => {
+    const restartH = buildRestartConversationHarness("echo", 45);
+    const first = restartH.send(() =>
+      Promise.reject(new FaultExecutionUnknown("lost")),
+    );
+    await first.promise;
+    const row = restartH.store.rows.get(first.key);
+    const cap = restartH.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    const observed = restartH.makeObserved(cap, {
+      faultAtMs: 65,
+      recoveryAtMs: 100,
+      cleanupAtMs: 110,
+    });
+    if (!withCount) {
+      delete observed.recovery.receivedFrameCount;
+    }
+    restartH.advance(120);
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger: restartH.trigger,
+      dispatchedAtMs: 45,
+      settledAtMs: 120,
+      booking: restartH.booking,
+      observed,
+    };
+    const rRestart = await restartH.send(() =>
+      Promise.reject(new Error("must_not_redispatch")),
+    ).promise;
+    assert.equal(restartH.calls.length, 1, label);
+    return rRestart;
+  };
+
+  for (const withCount of [true, false]) {
+    for (const source of ["silent", "other", "match"]) {
+      for (const offset of [-1, 0, 1, 2]) {
+        for (const flip of offset === 0 ? [false, true] : [false]) {
+          const tag = `r9_restart:${withCount}:${source}:${offset}:${flip}`;
+          const t = await runRestart(
+            tag,
+            (cap) => {
+              const c = byDir(cap, "caller");
+              const d = byDir(cap, "callee");
+              const b = c[3];
+              const a = d[3];
+              a.arrivalMs += offset;
+              a.payload = sineMuLawPayload(900);
+              b.payload = a.payload.slice();
+              if (source === "silent") {
+                for (const p of d.slice(0, 3)) p.payload = silence();
+              }
+              if (source === "match") {
+                d[1].payload = b.payload.slice();
+              }
+              if (offset === 2) swapSeqTs(a, d[2]);
+              sortPkts(cap.packets);
+              if (flip) {
+                const ix = cap.packets.indexOf(a);
+                assert.equal(cap.packets[ix + 1], b);
+                cap.packets.splice(ix, 2, b, a);
+              }
+            },
+            withCount,
+          );
+          const pass = source === "match" || offset < 0;
+          if (pass) {
+            assert.equal(t.status, "succeeded", tag);
+          } else {
+            assert.equal(t.ok, false, tag);
+            assert.equal(t.status, "unknown", tag);
+          }
+        }
+      }
+    }
+  }
+});

@@ -5473,3 +5473,87 @@ test("PR #4193 round-8 #1 & #2: assessExecutedRecovery blocks same-ms self-boots
     assert.equal(rNoSusp.ok, true, `ctrl_no_suspicious:${kind}:${hz}:${amp}`);
   }
 });
+
+test("PR #4193 round-9 #1: assessExecutedRecovery requires strictly prior callee provenance for positive likelyEcho", async () => {
+  const byDir = (cap, dir) => cap.packets.filter((p) => p.direction === dir);
+  const sortPkts = (packets) =>
+    packets.sort(
+      (a, b) =>
+        a.arrivalMs - b.arrivalMs ||
+        (a.direction < b.direction ? -1 : a.direction > b.direction ? 1 : 0),
+    );
+  const silence = () => new Uint8Array(160).fill(0xff);
+  const swapSeqTs = (a, b) => {
+    [a.sequenceNumber, b.sequenceNumber] = [b.sequenceNumber, a.sequenceNumber];
+    [a.timestamp, b.timestamp] = [b.timestamp, a.timestamp];
+  };
+  const runExec = async (mutateCap, withCount) => {
+    const fx = buildConversationDispatchFixture("echo", 45);
+    const ledger = freshLedger();
+    let calls = 0;
+    const record = executeFaultWithClock(
+      ledger,
+      runIdHash,
+      fx.trigger,
+      { echo: () => ++calls },
+      () => 45,
+    );
+    await record.promise;
+    const cap = fx.makeCapture({ faultEventMs: 60 });
+    mutateCap(cap);
+    const obs = fx.makeObserved(cap);
+    if (!withCount) {
+      delete obs.recovery.receivedFrameCount;
+    }
+    const res = assessExecutedRecovery(record, fx.trigger, obs, 120, readback);
+    assert.deepEqual(
+      assessExecutedRecovery(record, fx.trigger, obs, 120, readback),
+      res,
+    );
+    assert.equal(record.dispatchedAtMs, 45);
+    assert.equal(calls, 1);
+    return res;
+  };
+
+  for (const withCount of [true, false]) {
+    for (const source of ["silent", "other", "match"]) {
+      for (const offset of [-1, 0, 1, 2]) {
+        for (const flip of offset === 0 ? [false, true] : [false]) {
+          const r = await runExec((cap) => {
+            const c = byDir(cap, "caller");
+            const d = byDir(cap, "callee");
+            const b = c[3];
+            const a = d[3];
+            a.arrivalMs += offset;
+            a.payload = sineMuLawPayload(900);
+            b.payload = a.payload.slice();
+            if (source === "silent") {
+              for (const p of d.slice(0, 3)) p.payload = silence();
+            }
+            if (source === "match") {
+              d[1].payload = b.payload.slice();
+            }
+            if (offset === 2) swapSeqTs(a, d[2]);
+            sortPkts(cap.packets);
+            if (flip) {
+              const ix = cap.packets.indexOf(a);
+              assert.equal(cap.packets[ix + 1], b);
+              cap.packets.splice(ix, 2, b, a);
+            }
+          }, withCount);
+          const pass = source === "match" || offset < 0;
+          const tag = `r9_exec:${withCount}:${source}:${offset}:${flip}`;
+          if (pass) {
+            assert.equal(r.ok, true, tag);
+          } else {
+            assert.equal(r.ok, false, tag);
+            assert.equal(r.firstFailedStage, "fault", tag);
+            assert.equal(r.reason, "invalid_fault", tag);
+            assert.equal(r.recoveryMs, null, tag);
+            assert.equal(r.cleanup, "clean", tag);
+          }
+        }
+      }
+    }
+  }
+});

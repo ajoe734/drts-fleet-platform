@@ -640,7 +640,29 @@ function verifyCallerEchoObservations({
         }
       }
     } else {
-      if (refInfo === null) {
+      // Positive provenance for likelyEcho=true requires strictly prior callee
+      // playback; simultaneous or late-reordered frames may only reveal
+      // insufficient timing provenance or contradictions, never prove echo.
+      const calleeStrictlyBeforeEntry = allCalleeEntries.filter(
+        (c) => c.arrivalMs < entry.arrivalMs && c.packet.attribution,
+      );
+      const priorRef = resolveEchoReference(
+        entry,
+        calleeStrictlyBeforeEntry,
+        trigger,
+        allowFallbackLatestRef,
+      );
+      const latestPriorCallee = latestAttributedPlayback(
+        calleeStrictlyBeforeEntry,
+      );
+      const priorTargetRef = priorRef ?? latestPriorCallee;
+      const priorRefInfo = priorTargetRef
+        ? analyzeCapturedEchoReference(
+            calleeStrictlyBeforeEntry,
+            priorTargetRef,
+          )
+        : null;
+      if (priorRefInfo === null) {
         return makeFail(
           stage,
           "missing_echo_observations",
@@ -649,14 +671,43 @@ function verifyCallerEchoObservations({
           measured,
         );
       }
+      const priorCombinedRefs = priorRefInfo.hasSequenceGap
+        ? [
+            ...priorRefInfo.targetOnlyRefs,
+            ...buildPriorOnlyRefs(priorRefInfo.priorRunEntries),
+          ]
+        : [priorRefInfo.combinedRef];
+      const observedPriorEcho = evaluateRefList(priorCombinedRefs, pcmSamples);
+      const inEntrySeqs = new Set(calleeForEntry.map((c) => c.seq));
+      const postWindowReordered =
+        maxArrivedSeq > -Infinity
+          ? allCapturedCalleeEntries.filter(
+              (c) =>
+                c.packet.attribution &&
+                c.seq <= maxArrivedSeq &&
+                !inEntrySeqs.has(c.seq),
+            )
+          : [];
+      const widerCalleeEntries =
+        postWindowReordered.length > 0
+          ? [...calleeForEntry, ...postWindowReordered]
+          : calleeForEntry;
+      const widerRefInfo = analyzeCapturedEchoReference(
+        widerCalleeEntries,
+        priorTargetRef,
+      );
+      const nonPriorWiderCallee = widerCalleeEntries.filter(
+        (c) =>
+          c.arrivalMs >= entry.arrivalMs && isAudibleFrame(c.packet, profile),
+      );
       const requireTargetAttribution =
         speech.referencePlaybackIdHash !== undefined || trigger.kind === "echo";
       if (requireTargetAttribution) {
-        const observedTarget = evaluateRefList(
-          refInfo.targetOnlyRefs,
+        const observedPriorTarget = evaluateRefList(
+          priorRefInfo.targetOnlyRefs,
           pcmSamples,
         );
-        if (observedTarget === undefined) {
+        if (observedPriorTarget === undefined) {
           return makeFail(
             stage,
             "unreliable_echo_observation",
@@ -670,8 +721,36 @@ function verifyCallerEchoObservations({
             measured,
           );
         }
-        if (observedTarget === false) {
-          if (observedEcho === false) {
+        if (observedPriorTarget === false) {
+          const hasAudibleNonPriorTarget = nonPriorWiderCallee.some((c) =>
+            samePlayback(
+              c.packet.attribution,
+              priorTargetRef.playbackIdHash,
+              priorTargetRef.playbackGeneration,
+            ),
+          );
+          const observedWiderTarget = widerRefInfo
+            ? evaluateRefList(widerRefInfo.targetOnlyRefs, pcmSamples)
+            : false;
+          if (
+            observedWiderTarget === true ||
+            (observedWiderTarget === undefined && hasAudibleNonPriorTarget)
+          ) {
+            return makeFail(
+              stage,
+              "unreliable_echo_observation",
+              faultVerified,
+              [
+                "audible_assistant_playback_before_echo",
+                "reliable_echo_reference_observation",
+                stage === "fault"
+                  ? "verified_echo_frame_in_fault_window"
+                  : "echo_checked_recovery_frames",
+              ],
+              measured,
+            );
+          }
+          if (observedPriorEcho === false) {
             return makeFail(
               stage,
               "contradictory_echo_observation",
@@ -681,9 +760,9 @@ function verifyCallerEchoObservations({
             );
           }
           if (
-            refInfo.hasPriorHistory &&
+            priorRefInfo.hasPriorHistory &&
             evaluateRefList(
-              buildPriorOnlyRefs(refInfo.priorRunEntries),
+              buildPriorOnlyRefs(priorRefInfo.priorRunEntries),
               pcmSamples,
             ) === true
           ) {
@@ -709,7 +788,7 @@ function verifyCallerEchoObservations({
           );
         }
       } else {
-        if (observedEcho === undefined) {
+        if (observedPriorEcho === undefined) {
           return makeFail(
             stage,
             "unreliable_echo_observation",
@@ -723,7 +802,37 @@ function verifyCallerEchoObservations({
             measured,
           );
         }
-        if (observedEcho === false) {
+        if (observedPriorEcho === false) {
+          const widerCombinedRefs = widerRefInfo
+            ? widerRefInfo.hasSequenceGap
+              ? [
+                  ...widerRefInfo.targetOnlyRefs,
+                  ...buildPriorOnlyRefs(widerRefInfo.priorRunEntries),
+                ]
+              : [widerRefInfo.combinedRef]
+            : [];
+          const observedWiderEcho = evaluateRefList(
+            widerCombinedRefs,
+            pcmSamples,
+          );
+          if (
+            observedWiderEcho === true ||
+            (observedWiderEcho === undefined && nonPriorWiderCallee.length > 0)
+          ) {
+            return makeFail(
+              stage,
+              "unreliable_echo_observation",
+              faultVerified,
+              [
+                "audible_assistant_playback_before_echo",
+                "reliable_echo_reference_observation",
+                stage === "fault"
+                  ? "verified_echo_frame_in_fault_window"
+                  : "echo_checked_recovery_frames",
+              ],
+              measured,
+            );
+          }
           return makeFail(
             stage,
             "contradictory_echo_observation",
@@ -767,7 +876,7 @@ function verifyCallerEchoObservations({
         const hadNewCalleeBetween = audibleCallee.some(
           (c) =>
             c.arrivalMs > nonEchoItem.entry.arrivalMs &&
-            c.arrivalMs <= echoItem.entry.arrivalMs &&
+            c.arrivalMs < echoItem.entry.arrivalMs &&
             samePlayback(
               c.packet.attribution,
               echoItem.ref.playbackIdHash,
@@ -2547,7 +2656,7 @@ function assessEchoMedia({
         trigger.playbackIdHash,
         trigger.playbackGeneration,
       ) &&
-      entry.arrivalMs <= firstActiveEcho.arrivalMs &&
+      entry.arrivalMs < firstActiveEcho.arrivalMs &&
       isAudibleFrame(entry.packet, profile),
   );
   const hasTriggeredPlaybackActiveAtTrigger =
