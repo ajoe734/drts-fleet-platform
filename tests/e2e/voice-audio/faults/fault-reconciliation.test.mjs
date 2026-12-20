@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  assessExecutedRecovery,
   awaitFaultSettlement,
   cancelFault,
   createFaultExecutionLedger,
@@ -30,7 +31,19 @@ function schedule(overrides = {}) {
       handoff: null,
       ...overrides,
     },
-    [{ ...scope, type: "rtp_frame", eventId: "frame", atMs: 20 }],
+    [
+      {
+        ...scope,
+        type: "rtp_frame",
+        eventId: "frame",
+        direction: overrides.direction ?? "caller",
+        channelIdHash: overrides.channelIdHash ?? "4".repeat(64),
+        atMs: 20,
+        ...(overrides.sequenceNumber !== undefined
+          ? { sequenceNumber: overrides.sequenceNumber }
+          : {}),
+      },
+    ],
     20,
   )[0];
 }
@@ -65,20 +78,24 @@ function harness(store) {
     run = "run",
     inject,
     reconciliationTimeoutMs,
-  } = {}) =>
-    executeFault(
+  } = {}) => {
+    const boundary = (snapshot, claim) => {
+      calls.push(claim);
+      return inject ? inject(snapshot, claim) : "ack";
+    };
+    return executeFault(
       ledger,
       run,
       trigger,
       {
-        rtp_loss: (snapshot, claim) => {
-          calls.push(claim);
-          return inject ? inject(snapshot, claim) : "ack";
-        },
+        rtp_loss: boundary,
+        rtp_jitter: boundary,
+        rtp_reorder: boundary,
       },
       () => atMs,
       { reconciliationTimeoutMs },
     );
+  };
   return { store, calls, send, restart, advance: (now) => (atMs = now) };
 }
 
@@ -954,4 +971,965 @@ test("expiry during claim cannot report clean while finish is outstanding", asyn
     assert.equal(replay.dispatchedAtMs, null);
   }
   assert.equal(h.calls.length, 0);
+});
+
+test("restart reconciliation accepts rtp_loss receipt backed by bidirectional capture and keeps hand-filled or wrong-direction receipts unknown", async () => {
+  const trigger = schedule();
+  const h = harness();
+  const first = await h.send({
+    trigger,
+    inject: () => {
+      throw new FaultExecutionUnknown("lost_reply");
+    },
+  }).promise;
+  assert.equal(first.status, "unknown");
+  const row = h.store.rows.get(first.key);
+  const channelIdHash = "4".repeat(64);
+  const mk = (direction, ssrc, byteBase, seqOffset, arrivalMs) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash: trigger.callIdHash,
+    sessionIdHash: trigger.sessionIdHash,
+    generation: trigger.generation,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: 1000 + seqOffset,
+    timestamp: 500000 + seqOffset * 160,
+    arrivalMs,
+    payload: new Uint8Array(160).fill(byteBase + seqOffset),
+  });
+  const impairedCapture = {
+    callIdHash: trigger.callIdHash,
+    sessionIdHash: trigger.sessionIdHash,
+    generation: trigger.generation,
+    channelIdHash,
+    packets: [
+      mk("callee", 2222, 0xa0, 0, 0),
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("callee", 2222, 0xa0, 1, 20),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("callee", 2222, 0xa0, 2, 40),
+      mk("callee", 2222, 0xa0, 3, 60),
+      mk("caller", 1111, 0x20, 3, 60),
+    ],
+  };
+  const cleanCapture = {
+    ...impairedCapture,
+    packets: [
+      mk("callee", 2222, 0xa0, 0, 0),
+      mk("caller", 1111, 0x20, 0, 0),
+      mk("callee", 2222, 0xa0, 1, 20),
+      mk("caller", 1111, 0x20, 1, 20),
+      mk("callee", 2222, 0xa0, 2, 40),
+      mk("caller", 1111, 0x20, 2, 40),
+      mk("callee", 2222, 0xa0, 3, 60),
+      mk("caller", 1111, 0x20, 3, 60),
+    ],
+  };
+  const booking = {
+    action: "create_owned_order",
+    intentId: "intent",
+    operationRef: trigger.operationRef,
+    confirmationId: "confirmation",
+    proposalVersion: 2,
+    draftVersion: 1,
+    receiptId: "receipt",
+    receiptVersion: 1,
+    orderId: "order",
+    orderVersion: 1,
+    dispatchWorkId: "dispatch",
+    qualificationSha256: "3".repeat(64),
+    requirementsSha256: "4".repeat(64),
+    callState: "awaiting_dispatch",
+    hangup: null,
+  };
+  const receiptScope = {
+    callIdHash: trigger.callIdHash,
+    sessionIdHash: trigger.sessionIdHash,
+    generation: trigger.generation,
+  };
+  const makeObserved = (capture, direction = "caller") => ({
+    confirmation: {
+      ...receiptScope,
+      confirmationId: booking.confirmationId,
+      proposalVersion: booking.proposalVersion,
+      decision: "confirm",
+      playbackGeneration: 7,
+      atMs: 13,
+      expiresMs: 19,
+    },
+    before: { ...receiptScope, atMs: 20, playbackGeneration: 7, booking },
+    fault: {
+      ...receiptScope,
+      atMs: 21,
+      triggerId: trigger.triggerId,
+      type: "packet_loss",
+      direction,
+      lostPacketCount: 1,
+    },
+    recovery: {
+      ...receiptScope,
+      type: "audio_resumed",
+      triggerId: trigger.triggerId,
+      direction,
+      atMs: 65,
+      echoAssessment: "checked_non_echo",
+      booking: structuredClone(booking),
+      commands: [
+        {
+          callIdHash: trigger.callIdHash,
+          commandId: booking.receiptId,
+          intentId: booking.intentId,
+          action: booking.action,
+          status: "succeeded",
+          orderId: booking.orderId,
+          resultVersion: booking.receiptVersion,
+        },
+      ],
+      durableCommitCount: 1,
+      unexpectedWrites: 0,
+      handoff: null,
+    },
+    cleanup: {
+      callIdHash: trigger.callIdHash,
+      atMs: 71,
+      openChannels: 0,
+      openBridges: 0,
+      openExternalMedia: 0,
+      openProviderSessions: 0,
+      orphanedFixtures: 0,
+      orphanedOffers: 0,
+      orphanedRecordings: 0,
+    },
+    ...(capture !== undefined ? { mediaCapture: capture } : {}),
+  });
+  const setReceipt = (observed) => {
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger,
+      dispatchedAtMs: 20,
+      settledAtMs: 72,
+      booking,
+      observed,
+    };
+  };
+
+  h.advance(72);
+  // Hand-filled only (no capture) stays unknown
+  setReceipt(makeObserved(undefined));
+  assert.equal((await h.send({ trigger }).promise).ok, false);
+  // Clean capture stays unknown
+  setReceipt(makeObserved(cleanCapture));
+  assert.equal((await h.send({ trigger }).promise).ok, false);
+  // Wrong direction stays unknown
+  setReceipt(makeObserved(impairedCapture, "callee"));
+  assert.equal((await h.send({ trigger }).promise).ok, false);
+  // Real impaired capture succeeds after restart
+  setReceipt(makeObserved(impairedCapture));
+  const reconciled = await h.send({ trigger }).promise;
+  assert.equal(reconciled.ok, true);
+  assert.equal(reconciled.status, "succeeded");
+  assert.equal(h.calls.length, 1);
+});
+
+function buildRestartRtpHarness(kind, sentAtMs = 85, sequenceNumber) {
+  const channelIdHash = "4".repeat(64);
+  const trigger = schedule({
+    seed: `restart-${kind}-${sentAtMs}${sequenceNumber !== undefined ? `-${sequenceNumber}` : ""}`,
+    recoveryTimeoutMs: 200,
+    faults: [kind],
+    channelIdHash,
+    direction: "caller",
+    ...(sequenceNumber !== undefined ? { sequenceNumber } : {}),
+  });
+  const h = harness();
+  h.advance(sentAtMs);
+  const mk = (direction, ssrc, byteBase, seqOffset, arrivalMs) => ({
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    callIdHash: trigger.callIdHash,
+    sessionIdHash: trigger.sessionIdHash,
+    generation: trigger.generation,
+    channelIdHash,
+    ssrc,
+    payloadType: 0,
+    sequenceNumber: 1000 + seqOffset,
+    timestamp: 500000 + seqOffset * 160,
+    arrivalMs,
+    payload: new Uint8Array(160).fill(byteBase + seqOffset),
+  });
+  const baseCallee = (maxIndex = 7) =>
+    Array.from({ length: maxIndex + 1 }, (_, i) =>
+      mk("callee", 2222, 0xa0, i, i * 20),
+    );
+  const baseCaller = (maxIndex = 7) =>
+    Array.from({ length: maxIndex + 1 }, (_, i) =>
+      mk("caller", 1111, 0x20, i, i * 20),
+    );
+  const wrapCapture = (callerPackets, calleePackets = baseCallee()) => ({
+    callIdHash: trigger.callIdHash,
+    sessionIdHash: trigger.sessionIdHash,
+    generation: trigger.generation,
+    channelIdHash,
+    packets: [...calleePackets, ...callerPackets].sort(
+      (a, b) => a.arrivalMs - b.arrivalMs,
+    ),
+  });
+  const booking = {
+    action: "create_owned_order",
+    intentId: "intent",
+    operationRef: trigger.operationRef,
+    confirmationId: "confirmation",
+    proposalVersion: 2,
+    draftVersion: 1,
+    receiptId: "receipt",
+    receiptVersion: 1,
+    orderId: "order",
+    orderVersion: 1,
+    dispatchWorkId: "dispatch",
+    qualificationSha256: "3".repeat(64),
+    requirementsSha256: "4".repeat(64),
+    callState: "awaiting_dispatch",
+    hangup: null,
+  };
+  const receiptScope = {
+    callIdHash: trigger.callIdHash,
+    sessionIdHash: trigger.sessionIdHash,
+    generation: trigger.generation,
+  };
+  const faultType =
+    kind === "rtp_loss"
+      ? "packet_loss"
+      : kind === "rtp_jitter"
+        ? "packet_jitter"
+        : "packet_reorder";
+  const makeObserved = (
+    capture,
+    {
+      direction = "caller",
+      faultAtMs = sentAtMs,
+      recoveryAtMs = 140,
+      cleanupAtMs = 145,
+      faultExtra = {},
+    } = {},
+  ) => ({
+    confirmation: {
+      ...receiptScope,
+      confirmationId: booking.confirmationId,
+      proposalVersion: booking.proposalVersion,
+      decision: "confirm",
+      playbackGeneration: 7,
+      atMs: 13,
+      expiresMs: 19,
+    },
+    before: { ...receiptScope, atMs: 20, playbackGeneration: 7, booking },
+    fault: {
+      ...receiptScope,
+      atMs: faultAtMs,
+      triggerId: trigger.triggerId,
+      type: faultType,
+      direction,
+      ...faultExtra,
+    },
+    recovery: {
+      ...receiptScope,
+      type: "audio_resumed",
+      triggerId: trigger.triggerId,
+      direction,
+      atMs: recoveryAtMs,
+      echoAssessment: "checked_non_echo",
+      booking: structuredClone(booking),
+      commands: [
+        {
+          callIdHash: trigger.callIdHash,
+          commandId: booking.receiptId,
+          intentId: booking.intentId,
+          action: booking.action,
+          status: "succeeded",
+          orderId: booking.orderId,
+          resultVersion: booking.receiptVersion,
+        },
+      ],
+      durableCommitCount: 1,
+      unexpectedWrites: 0,
+      handoff: null,
+    },
+    cleanup: {
+      callIdHash: trigger.callIdHash,
+      atMs: cleanupAtMs,
+      openChannels: 0,
+      openBridges: 0,
+      openExternalMedia: 0,
+      openProviderSessions: 0,
+      orphanedFixtures: 0,
+      orphanedOffers: 0,
+      orphanedRecordings: 0,
+    },
+    ...(capture !== undefined ? { mediaCapture: capture } : {}),
+  });
+  return {
+    trigger,
+    h,
+    booking,
+    baseCaller,
+    baseCallee,
+    wrapCapture,
+    makeObserved,
+  };
+}
+
+test("restart reconciliation enforces sent dispatchedAtMs lower bound for rtp_loss across pre-dispatch, clean, wrong-direction, wrong-window, and boundary cases", async () => {
+  const {
+    trigger,
+    h,
+    booking,
+    baseCaller,
+    baseCallee,
+    wrapCapture,
+    makeObserved,
+  } = buildRestartRtpHarness("rtp_loss", 85);
+  const first = await h.send({
+    trigger,
+    inject: () => {
+      throw new FaultExecutionUnknown("lost_reply");
+    },
+  }).promise;
+  assert.equal(first.status, "unknown");
+  const row = h.store.rows.get(first.key);
+  const setReceipt = (observed) => {
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger,
+      dispatchedAtMs: 85,
+      settledAtMs: 140,
+      booking,
+      observed,
+    };
+  };
+
+  const dropAt = (index) =>
+    wrapCapture(baseCaller().filter((_, i) => i !== index));
+  const drop40ms = dropAt(2);
+  const drop80ms = dropAt(4);
+  const drop100ms = dropAt(5);
+  const clean = wrapCapture(baseCaller());
+  const calleeDrop100ms = wrapCapture(
+    baseCaller(),
+    baseCallee().filter((_, i) => i !== 5),
+  );
+  const missingPreTrigger = wrapCapture(
+    baseCaller().filter((p) => p.arrivalMs >= 20 && p.sequenceNumber !== 1005),
+    baseCallee().filter((p) => p.arrivalMs >= 20),
+  );
+  const afterRecoveryOnly = wrapCapture(
+    baseCaller(9).filter((p) => p.sequenceNumber !== 1008),
+    baseCallee(9),
+  );
+
+  h.advance(150);
+  for (const [label, obs, expectedReason] of [
+    [
+      "pre_dispatch_40ms",
+      makeObserved(drop40ms, { faultExtra: { lostPacketCount: 1 } }),
+      "invalid_fault",
+    ],
+    [
+      "clean",
+      makeObserved(clean, { faultExtra: { lostPacketCount: 1 } }),
+      "invalid_fault",
+    ],
+    [
+      "wrong_direction_obs",
+      makeObserved(drop100ms, {
+        direction: "callee",
+        faultExtra: { lostPacketCount: 1 },
+      }),
+      "invalid_fault",
+    ],
+    [
+      "wrong_direction_track",
+      makeObserved(calleeDrop100ms, { faultExtra: { lostPacketCount: 1 } }),
+      "invalid_fault",
+    ],
+    [
+      "missing_pre_trigger",
+      makeObserved(missingPreTrigger, { faultExtra: { lostPacketCount: 1 } }),
+      "invalid_fault",
+    ],
+    [
+      "after_recovery_only",
+      makeObserved(afterRecoveryOnly, { faultExtra: { lostPacketCount: 1 } }),
+      "invalid_fault",
+    ],
+    [
+      "boundary_80_before_85",
+      makeObserved(drop80ms, { faultExtra: { lostPacketCount: 1 } }),
+      "invalid_fault",
+    ],
+    [
+      "fault_at_84_before_85",
+      makeObserved(drop100ms, {
+        faultAtMs: 84,
+        faultExtra: { lostPacketCount: 1 },
+      }),
+      "receipt_mismatch",
+    ],
+  ]) {
+    setReceipt(obs);
+    const res = await h.send({ trigger }).promise;
+    assert.equal(res.ok, false, label);
+    assert.equal(res.status, "unknown", label);
+    assert.equal(res.firstFailedStage, "reconciliation", label);
+    assert.equal(res.reason, expectedReason, label);
+    assert.equal(res.dispatchedAtMs, 85, label);
+  }
+  assert.equal(h.calls.length, 1);
+
+  // 100ms post-dispatch drop reconciles cleanly
+  setReceipt(makeObserved(drop100ms, { faultExtra: { lostPacketCount: 1 } }));
+  const reconciled = await h.send({ trigger }).promise;
+  assert.equal(reconciled.ok, true);
+  assert.equal(reconciled.status, "succeeded");
+  assert.equal(reconciled.dispatchedAtMs, 85);
+  assert.equal(reconciled.cleanup, "clean");
+  assert.equal(h.calls.length, 1);
+
+  // Re-evaluating the reconciled record via assessExecutedRecovery enforces the same lower bound and booking pin
+  assert.equal(
+    assessExecutedRecovery(
+      reconciled,
+      trigger,
+      makeObserved(drop40ms, { faultExtra: { lostPacketCount: 1 } }),
+      150,
+    ).reason,
+    "invalid_fault",
+  );
+  assert.equal(
+    assessExecutedRecovery(
+      reconciled,
+      trigger,
+      makeObserved(drop100ms, { faultExtra: { lostPacketCount: 1 } }),
+      150,
+    ).ok,
+    true,
+  );
+  const swapped = makeObserved(drop100ms, {
+    faultExtra: { lostPacketCount: 1 },
+  });
+  swapped.before.booking = { ...booking, orderId: "other-order" };
+  assert.equal(
+    assessExecutedRecovery(reconciled, trigger, swapped, 150).reason,
+    "receipt_mismatch",
+  );
+
+  // Same 80ms drop reconciles when sent === 80
+  const boundary = buildRestartRtpHarness("rtp_loss", 80);
+  const bFirst = await boundary.h.send({
+    trigger: boundary.trigger,
+    inject: () => {
+      throw new FaultExecutionUnknown("lost_reply");
+    },
+  }).promise;
+  const bRow = boundary.h.store.rows.get(bFirst.key);
+  bRow.receipt = {
+    status: "succeeded",
+    key: bFirst.key,
+    claimId: bRow.claimId,
+    trigger: boundary.trigger,
+    dispatchedAtMs: 80,
+    settledAtMs: 140,
+    booking: boundary.booking,
+    observed: boundary.makeObserved(drop80ms, {
+      faultExtra: { lostPacketCount: 1 },
+    }),
+  };
+  boundary.h.advance(150);
+  const bReconciled = await boundary.h.send({ trigger: boundary.trigger })
+    .promise;
+  assert.equal(bReconciled.ok, true);
+  assert.equal(bReconciled.status, "succeeded");
+});
+
+test("restart reconciliation enforces sent dispatchedAtMs lower bound for rtp_jitter and rtp_reorder", async () => {
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    const { trigger, h, booking, baseCaller, wrapCapture, makeObserved } =
+      buildRestartRtpHarness(kind, 85);
+    const first = await h.send({
+      trigger,
+      inject: () => {
+        throw new FaultExecutionUnknown("lost_reply");
+      },
+    }).promise;
+    const row = h.store.rows.get(first.key);
+    const preCaller =
+      kind === "rtp_jitter"
+        ? baseCaller().map((p) =>
+            p.sequenceNumber === 1002 ? { ...p, arrivalMs: 48 } : p,
+          )
+        : baseCaller().map((p) =>
+            p.sequenceNumber === 1003
+              ? { ...p, arrivalMs: 40 }
+              : p.sequenceNumber === 1002
+                ? { ...p, arrivalMs: 60 }
+                : p,
+          );
+    const postCaller =
+      kind === "rtp_jitter"
+        ? baseCaller().map((p) =>
+            p.sequenceNumber === 1005 ? { ...p, arrivalMs: 108 } : p,
+          )
+        : baseCaller().map((p) =>
+            p.sequenceNumber === 1006
+              ? { ...p, arrivalMs: 100 }
+              : p.sequenceNumber === 1005
+                ? { ...p, arrivalMs: 120 }
+                : p,
+          );
+    const setReceipt = (callerPackets) => {
+      row.receipt = {
+        status: "succeeded",
+        key: first.key,
+        claimId: row.claimId,
+        trigger,
+        dispatchedAtMs: 85,
+        settledAtMs: 140,
+        booking,
+        observed: makeObserved(wrapCapture(callerPackets)),
+      };
+    };
+    h.advance(150);
+    setReceipt(preCaller);
+    const preRes = await h.send({ trigger }).promise;
+    assert.equal(preRes.ok, false, kind);
+    assert.equal(preRes.status, "unknown", kind);
+    assert.equal(preRes.reason, "invalid_fault", kind);
+    setReceipt(postCaller);
+    const postRes = await h.send({ trigger }).promise;
+    assert.equal(postRes.ok, true, kind);
+    assert.equal(postRes.status, "succeeded", kind);
+    assert.equal(h.calls.length, 1, kind);
+  }
+});
+
+test("restart reconciliation rejects sparse opposite coverage and invalid sequenceNumber pins on receipt replay", async () => {
+  for (const [label, seqNum, dropIdx, calleePick, expectedOk] of [
+    ["pin1001_sparse_callee_0_7", 1001, 5, (d) => [d[0], d[7]], false],
+    ["pin500_full", 500, 5, (d) => d, false],
+    ["pin1001_full", 1001, 5, (d) => d, true],
+    ["pin1001_callee_0_only", 1001, 5, (d) => [d[0]], false],
+    ["pin1001_pre_dispatch_drop_2", 1001, 2, (d) => d, false],
+  ]) {
+    const {
+      trigger,
+      h,
+      booking,
+      baseCaller,
+      baseCallee,
+      wrapCapture,
+      makeObserved,
+    } = buildRestartRtpHarness("rtp_loss", 85, seqNum);
+    const first = await h.send({
+      trigger,
+      inject: () => {
+        throw new FaultExecutionUnknown("lost_reply");
+      },
+    }).promise;
+    assert.equal(first.status, "unknown", label);
+    const row = h.store.rows.get(first.key);
+    const capture = wrapCapture(
+      baseCaller().filter((_, i) => i !== dropIdx),
+      calleePick(baseCallee()),
+    );
+    row.receipt = {
+      status: "succeeded",
+      key: first.key,
+      claimId: row.claimId,
+      trigger,
+      dispatchedAtMs: 85,
+      settledAtMs: 140,
+      booking,
+      observed: makeObserved(capture),
+    };
+    h.advance(150);
+    const res = await h.send({ trigger }).promise;
+    assert.equal(res.ok, expectedOk, label);
+    assert.equal(res.status, expectedOk ? "succeeded" : "unknown", label);
+    if (!expectedOk) {
+      assert.equal(res.firstFailedStage, "reconciliation", label);
+      assert.equal(res.reason, "invalid_fault", label);
+    }
+    assert.equal(h.calls.length, 1, label);
+  }
+});
+
+test("PR #4133 round-2 #1: normal ack and restart replay reject pre-dispatch delayed frame even after higher seq arrived", async () => {
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    for (const seqNum of [1001, undefined]) {
+      const tag = `${kind}:pin=${seqNum ?? "none"}`;
+      const h0 = buildRestartRtpHarness(kind, 85, seqNum);
+      for (const [vLabel, callerPkts, expectedOk] of [
+        [
+          "c[2]=110",
+          h0
+            .baseCaller()
+            .map((p, i) => (i === 2 ? { ...p, arrivalMs: 110 } : p)),
+          false,
+        ],
+        ["clean", h0.baseCaller(), false],
+        [
+          "c[2]=70",
+          h0
+            .baseCaller()
+            .map((p, i) => (i === 2 ? { ...p, arrivalMs: 70 } : p)),
+          false,
+        ],
+        [
+          "c[5]=125",
+          h0
+            .baseCaller()
+            .map((p, i) => (i === 5 ? { ...p, arrivalMs: 125 } : p)),
+          true,
+        ],
+      ]) {
+        // Normal ack path
+        {
+          const { trigger, h, wrapCapture, makeObserved } =
+            buildRestartRtpHarness(kind, 85, seqNum);
+          const first = await h.send({ trigger }).promise;
+          assert.equal(first.status, "succeeded", `ack:${tag}:${vLabel}`);
+          const res = assessExecutedRecovery(
+            first,
+            trigger,
+            makeObserved(wrapCapture(callerPkts)),
+            150,
+          );
+          assert.equal(res.ok, expectedOk, `ack:${tag}:${vLabel}`);
+          if (!expectedOk) {
+            assert.equal(res.firstFailedStage, "fault", `ack:${tag}:${vLabel}`);
+            assert.equal(res.reason, "invalid_fault", `ack:${tag}:${vLabel}`);
+          }
+          assert.equal(h.calls.length, 1, `ack:${tag}:${vLabel}`);
+        }
+        // Restart lost_reply + receipt replay path
+        {
+          const { trigger, h, booking, wrapCapture, makeObserved } =
+            buildRestartRtpHarness(kind, 85, seqNum);
+          const first = await h.send({
+            trigger,
+            inject: () => {
+              throw new FaultExecutionUnknown("lost_reply");
+            },
+          }).promise;
+          assert.equal(first.status, "unknown", `recon:${tag}:${vLabel}`);
+          const row = h.store.rows.get(first.key);
+          row.receipt = {
+            status: "succeeded",
+            key: first.key,
+            claimId: row.claimId,
+            trigger,
+            dispatchedAtMs: 85,
+            settledAtMs: 140,
+            booking,
+            observed: makeObserved(wrapCapture(callerPkts)),
+          };
+          h.advance(150);
+          const res = await h.send({ trigger }).promise;
+          assert.equal(res.ok, expectedOk, `recon:${tag}:${vLabel}`);
+          assert.equal(
+            res.status,
+            expectedOk ? "succeeded" : "unknown",
+            `recon:${tag}:${vLabel}`,
+          );
+          if (!expectedOk) {
+            assert.equal(
+              res.firstFailedStage,
+              "reconciliation",
+              `recon:${tag}:${vLabel}`,
+            );
+            assert.equal(res.reason, "invalid_fault", `recon:${tag}:${vLabel}`);
+          }
+          assert.equal(h.calls.length, 1, `recon:${tag}:${vLabel}`);
+        }
+      }
+    }
+  }
+});
+
+test("PR #4133 round-2 #2: normal ack and restart replay reject opposite-direction late gap-fill packets", async () => {
+  const h0 = buildRestartRtpHarness("rtp_loss", 85, 1001);
+  const d = h0.baseCallee();
+  for (const [label, calleePkts, expectedOk] of [
+    ["callee_0_4", [d[0], d[4]], false],
+    [
+      "callee_0_4_late1@100_late2@120",
+      [d[0], d[4], { ...d[1], arrivalMs: 100 }, { ...d[2], arrivalMs: 120 }],
+      false,
+    ],
+    ["callee_full", d, true],
+    ["callee_0_4_5_6", [d[0], d[4], d[5], d[6]], true],
+  ]) {
+    // Normal ack path
+    {
+      const { trigger, h, baseCaller, wrapCapture, makeObserved } =
+        buildRestartRtpHarness("rtp_loss", 85, 1001);
+      const first = await h.send({ trigger }).promise;
+      assert.equal(first.status, "succeeded", `ack:${label}`);
+      const res = assessExecutedRecovery(
+        first,
+        trigger,
+        makeObserved(
+          wrapCapture(
+            baseCaller().filter((_, i) => i !== 5),
+            calleePkts,
+          ),
+        ),
+        150,
+      );
+      assert.equal(res.ok, expectedOk, `ack:${label}`);
+      if (!expectedOk) {
+        assert.equal(res.firstFailedStage, "fault", `ack:${label}`);
+        assert.equal(res.reason, "invalid_fault", `ack:${label}`);
+      }
+      assert.equal(h.calls.length, 1, `ack:${label}`);
+    }
+    // Restart lost_reply + receipt replay path
+    {
+      const { trigger, h, booking, baseCaller, wrapCapture, makeObserved } =
+        buildRestartRtpHarness("rtp_loss", 85, 1001);
+      const first = await h.send({
+        trigger,
+        inject: () => {
+          throw new FaultExecutionUnknown("lost_reply");
+        },
+      }).promise;
+      assert.equal(first.status, "unknown", `recon:${label}`);
+      const row = h.store.rows.get(first.key);
+      row.receipt = {
+        status: "succeeded",
+        key: first.key,
+        claimId: row.claimId,
+        trigger,
+        dispatchedAtMs: 85,
+        settledAtMs: 140,
+        booking,
+        observed: makeObserved(
+          wrapCapture(
+            baseCaller().filter((_, i) => i !== 5),
+            calleePkts,
+          ),
+        ),
+      };
+      h.advance(150);
+      const res = await h.send({ trigger }).promise;
+      assert.equal(res.ok, expectedOk, `recon:${label}`);
+      assert.equal(
+        res.status,
+        expectedOk ? "succeeded" : "unknown",
+        `recon:${label}`,
+      );
+      if (!expectedOk) {
+        assert.equal(res.firstFailedStage, "reconciliation", `recon:${label}`);
+        assert.equal(res.reason, "invalid_fault", `recon:${label}`);
+      }
+      assert.equal(h.calls.length, 1, `recon:${label}`);
+    }
+  }
+});
+
+test("PR #4133 round-3 #1/#2/#3: normal ack and restart replay enforce window isolation, jitter baseline recovery, and own-direction recovery timing", async () => {
+  async function verifyBothPaths(
+    label,
+    {
+      kind,
+      sent,
+      seq,
+      now,
+      faultAtMs,
+      callerPkts,
+      calleePkts,
+      expectedOk,
+      expectedStage,
+      expectedReason,
+    },
+  ) {
+    // Normal ack path
+    {
+      const { trigger, h, wrapCapture, makeObserved } = buildRestartRtpHarness(
+        kind,
+        sent,
+        seq,
+      );
+      const first = await h.send({ trigger }).promise;
+      assert.equal(first.status, "succeeded", `ack:${label}`);
+      const res = assessExecutedRecovery(
+        first,
+        trigger,
+        makeObserved(wrapCapture(callerPkts, calleePkts), { faultAtMs }),
+        now,
+      );
+      assert.equal(res.ok, expectedOk, `ack:${label}`);
+      if (!expectedOk) {
+        assert.equal(res.firstFailedStage, expectedStage, `ack:${label}`);
+        assert.equal(res.reason, expectedReason, `ack:${label}`);
+      }
+      assert.equal(h.calls.length, 1, `ack:${label}`);
+    }
+    // Restart lost_reply + receipt replay path
+    {
+      const { trigger, h, booking, wrapCapture, makeObserved } =
+        buildRestartRtpHarness(kind, sent, seq);
+      const first = await h.send({
+        trigger,
+        inject: () => {
+          throw new FaultExecutionUnknown("lost_reply");
+        },
+      }).promise;
+      assert.equal(first.status, "unknown", `recon:${label}`);
+      const row = h.store.rows.get(first.key);
+      row.receipt = {
+        status: "succeeded",
+        key: first.key,
+        claimId: row.claimId,
+        trigger,
+        dispatchedAtMs: sent,
+        settledAtMs: 140,
+        booking,
+        observed: makeObserved(wrapCapture(callerPkts, calleePkts), {
+          faultAtMs,
+        }),
+      };
+      h.advance(now);
+      const res = await h.send({ trigger }).promise;
+      assert.equal(res.ok, expectedOk, `recon:${label}`);
+      assert.equal(
+        res.status,
+        expectedOk ? "succeeded" : "unknown",
+        `recon:${label}`,
+      );
+      if (!expectedOk) {
+        assert.equal(res.firstFailedStage, "reconciliation", `recon:${label}`);
+        assert.equal(res.reason, expectedReason, `recon:${label}`);
+      }
+      assert.equal(h.calls.length, 1, `recon:${label}`);
+    }
+  }
+
+  // #1: post-window tail shift (+0/+4/+5) cannot flip pre-dispatch c[4] 80 -> 110 ms
+  for (const kind of ["rtp_jitter", "rtp_reorder"]) {
+    const h0 = buildRestartRtpHarness(kind, 85, 1001);
+    const d = h0.baseCallee(15);
+    for (const tailShift of [0, 4, 5]) {
+      const cBad = h0.baseCaller(15).map((p, i) => ({
+        ...p,
+        arrivalMs: (i === 4 ? 110 : p.arrivalMs) + (i >= 8 ? tailShift : 0),
+      }));
+      await verifyBothPaths(`#1:${kind}:c4=110:tail+${tailShift}`, {
+        kind,
+        sent: 85,
+        seq: 1001,
+        now: 320,
+        faultAtMs: 85,
+        callerPkts: cBad,
+        calleePkts: d,
+        expectedOk: false,
+        expectedStage: "fault",
+        expectedReason: "invalid_fault",
+      });
+      const cGood = h0.baseCaller(15).map((p, i) => ({
+        ...p,
+        arrivalMs: (i === 5 ? 125 : p.arrivalMs) + (i >= 8 ? tailShift : 0),
+      }));
+      await verifyBothPaths(`#1:${kind}:c5=125:tail+${tailShift}`, {
+        kind,
+        sent: 85,
+        seq: 1001,
+        now: 320,
+        faultAtMs: 85,
+        callerPkts: cGood,
+        calleePkts: d,
+        expectedOk: true,
+      });
+    }
+  }
+
+  // #2: pre-trigger offset +1 cannot rehabilitate pulse-then-step silence
+  {
+    const h0 = buildRestartRtpHarness("rtp_jitter", 40, 1001);
+    const d = h0.baseCallee();
+    for (const offset of [0, 1]) {
+      const mk = (silent) =>
+        h0.baseCaller().map((p, i) => ({
+          ...p,
+          arrivalMs:
+            p.arrivalMs + (i === 1 ? offset : 0) + (i === 2 || i >= 4 ? 8 : 0),
+          payload:
+            silent && i >= 5
+              ? new Uint8Array(160).fill(0xff)
+              : new Uint8Array(p.payload),
+        }));
+      await verifyBothPaths(`#2:silent:preOffset=${offset}`, {
+        kind: "rtp_jitter",
+        sent: 40,
+        seq: 1001,
+        now: 150,
+        faultAtMs: 60,
+        callerPkts: mk(true),
+        calleePkts: d,
+        expectedOk: false,
+        expectedStage: "recovery",
+        expectedReason: "missing_recovery_proof",
+      });
+      await verifyBothPaths(`#2:voiced:preOffset=${offset}`, {
+        kind: "rtp_jitter",
+        sent: 40,
+        seq: 1001,
+        now: 150,
+        faultAtMs: 60,
+        callerPkts: mk(false),
+        calleePkts: d,
+        expectedOk: true,
+      });
+    }
+  }
+
+  // #3: rtp_loss delayed old audio frame c[5] 100 -> 115 ms cannot mask silent recovery
+  {
+    const h0 = buildRestartRtpHarness("rtp_loss", 45, 1001);
+    const d = h0.baseCallee();
+    for (const [label, delay, silent, expectedOk] of [
+      ["undelayed_silent", false, true, false],
+      ["delayed_silent", true, true, false],
+      ["undelayed_voiced", false, false, true],
+      ["delayed_voiced", true, false, true],
+    ]) {
+      const callerPkts = h0
+        .baseCaller()
+        .map((p, i) => ({
+          ...p,
+          arrivalMs: delay && i === 5 ? 115 : p.arrivalMs,
+          payload:
+            silent && (i === 6 || i === 7)
+              ? new Uint8Array(160).fill(0xff)
+              : new Uint8Array(p.payload),
+        }))
+        .filter((_, i) => i !== 3);
+      await verifyBothPaths(`#3:${label}`, {
+        kind: "rtp_loss",
+        sent: 45,
+        seq: 1001,
+        now: 150,
+        faultAtMs: 110,
+        callerPkts,
+        calleePkts: d,
+        expectedOk,
+        expectedStage: "recovery",
+        expectedReason: "missing_recovery_proof",
+      });
+    }
+  }
 });
