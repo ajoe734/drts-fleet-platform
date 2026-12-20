@@ -338,7 +338,8 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
 //
 // `onStageSettled(report)` is an optional observability hook invoked (and
 // awaited, if it returns a promise) right after each stage's report is
-// recorded and before the next stage's preconditions are checked. `run.mjs`
+// recorded and before the next stage's preconditions are checked. A hook
+// failure stops acquisition without changing the stage's own outcome. `run.mjs`
 // can use it for progress evidence; it is also the only seam from which a
 // caller can safely act between two stages (e.g. advance a test scheduler),
 // since this function otherwise never yields control between them.
@@ -380,15 +381,22 @@ export async function runLifecycle({
     firstFailure = { stageId, reason, error };
   }
 
-  async function settle(report) {
+  async function settle(report, stageError) {
+    const { id, status, reason } = report;
     stageReports.push(report);
-    if (onStageSettled) await onStageSettled(report);
+    // The stage settled first, even if reporting it also fails.
+    if (status !== "acquired") recordFailure(id, reason, stageError);
+    if (!onStageSettled) return;
+    try {
+      await onStageSettled(report);
+    } catch (error) {
+      recordFailure(id, "on_stage_settled_failed", error);
+    }
   }
 
   for (const stage of stages) {
     if (cancellation.cancelled) {
       await settle({ id: stage.id, status: "skipped", reason: "cancelled" });
-      recordFailure(stage.id, "cancelled", null);
       continue;
     }
     if (firstFailure) {
@@ -408,7 +416,6 @@ export async function runLifecycle({
         status: "skipped",
         reason: "overall_deadline_elapsed",
       });
-      recordFailure(stage.id, "overall_deadline_elapsed", null);
       continue;
     }
 
@@ -429,38 +436,28 @@ export async function runLifecycle({
       });
       await settle({ id: stage.id, status: "acquired" });
     } else {
-      await settle({
-        id: stage.id,
-        status: outcome.status,
-        reason: outcome.reason,
-      });
-      recordFailure(stage.id, outcome.reason, outcome.error ?? null);
+      await settle(
+        { id: stage.id, status: outcome.status, reason: outcome.reason },
+        outcome.error,
+      );
     }
   }
 
-  const needsCleanup = firstFailure !== null;
-  const [cleanupReports, lateSettled] = await Promise.all([
-    needsCleanup ? cleanupStack(acquiredStack) : Promise.resolve([]),
-    Promise.all(lateHandledPromises),
-  ]);
-  const lateArrivals = lateSettled.filter((entry) => entry !== null);
-
-  const status = cancellation.cancelled
-    ? "cancelled"
-    : firstFailure
-      ? "failed"
-      : "ready";
-
-  if (status === "ready") {
+  // The final observer has no next stage to check cancellation. Decide who
+  // owns the stack without yielding again. Only a lost race can arrive late.
+  if (!firstFailure && cancellation.cancelled) {
+    recordFailure(acquiredStack.at(-1).id, cancellation.reason ?? "cancelled");
+  }
+  if (!firstFailure) {
     return {
       runId,
-      status,
+      status: "ready",
       startedAtMs,
       settledAtMs: scheduler.now(),
       stages: stageReports,
       firstFailure: null,
       cleanup: [],
-      lateArrivals,
+      lateArrivals: [],
       resources: new Map(
         acquiredStack.map((entry) => [entry.id, entry.resource]),
       ),
@@ -468,15 +465,19 @@ export async function runLifecycle({
     };
   }
 
+  const [cleanupReports, lateSettled] = await Promise.all([
+    cleanupStack(acquiredStack),
+    Promise.all(lateHandledPromises),
+  ]);
   return {
     runId,
-    status,
+    status: cancellation.cancelled ? "cancelled" : "failed",
     startedAtMs,
     settledAtMs: scheduler.now(),
     stages: stageReports,
     firstFailure,
     cleanup: cleanupReports,
-    lateArrivals,
+    lateArrivals: lateSettled.filter((entry) => entry !== null),
     resources: null,
     dispose: null,
   };
