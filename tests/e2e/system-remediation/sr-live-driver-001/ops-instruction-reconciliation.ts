@@ -485,11 +485,22 @@ function checkRetainedResponse(
   if (sameCapture && instruction.kind === "proof_required") {
     // UnifiedDriverTaskView uses owned/drts. DriverTaskRecord can have a
     // null sourcePlatform. A forwarded mirror cannot execute complete.
-    // A separate platform write does not describe the order's origin.
+    // A separate PlatformPresenceRecord (including a read without a
+    // receipt) describes a driver binding, not this order's origin.
     const identifiesTask =
       aliases(obj, "taskId").includes(instruction.taskId) ||
       aliases(obj, "orderId").includes(instruction.orderId);
-    const describesTask = relatedWrite || copies.length === 0 || identifiesTask;
+    const platforms = aliases(obj, "platformCode");
+    const presenceQuery =
+      aliases(obj, "driverId").length > 0 &&
+      PLATFORM_CODES.some((code) => platforms.includes(code)) &&
+      (aliases(obj, "bindingState").length > 0 ||
+        aliases(obj, "canReceiveOrders").length > 0 ||
+        obj.status === "offline" ||
+        obj.status === "online" ||
+        obj.status === "busy");
+    const describesTask =
+      relatedWrite || identifiesTask || (copies.length === 0 && !presenceQuery);
     if (
       (relatedWrite && contradictsCompletion(layer, instruction)) ||
       aliases(obj, "orderDomain").some((domain) => domain !== "owned") ||
@@ -497,9 +508,7 @@ function checkRetainedResponse(
         (code) => code !== null && code !== "drts",
       ) ||
       (describesTask &&
-        aliases(obj, "platformCode").some(
-          (code) => code !== null && code !== "drts",
-        ))
+        platforms.some((code) => code !== null && code !== "drts"))
     ) {
       return "OPS_RESOURCE_MISMATCH";
     }
