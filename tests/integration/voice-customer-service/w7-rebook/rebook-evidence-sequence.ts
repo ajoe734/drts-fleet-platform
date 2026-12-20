@@ -56,23 +56,33 @@ export function captureRebookEvidencePlan(
     proposalId: proposal.proposalId,
     payloadHash: proposal.payloadHash,
   });
-  histories.set(captured, { reading: false, sources: [] });
+  histories.set(captured, { reading: false, commands: [] });
   return captured;
 }
 
 type Plan = ReturnType<typeof captureRebookEvidencePlan>;
+type TrustedCommand = Pick<
+  TrustedExecutionContext,
+  "voiceSessionId" | "leaseEpoch" | "executionRef"
+>;
 type Snapshot = Awaited<ReturnType<typeof readReplacementSnapshot>>;
 type Readback = Snapshot & { executionRef: string };
 
-// Retry and replay can have identical database values. Keep the original
-// pairs in acquisition order, independent of what is submitted for review.
-type Source = {
-  readback: Readback;
-  response: VoiceToolExecutionResult;
-  snapshot: Snapshot;
-  atRead: Snapshot;
+// Retry and replay can have identical database values. Each command can
+// acquire one snapshot, and only until the next command starts.
+type CapturedCommand = {
+  executionRef: string;
+  source?: {
+    readback: Readback;
+    response: VoiceToolExecutionResult;
+    snapshot: Snapshot;
+    atRead: Snapshot;
+  };
 };
-const histories = new WeakMap<Plan, { reading: boolean; sources: Source[] }>();
+const histories = new WeakMap<
+  Plan,
+  { reading: boolean; commands: CapturedCommand[] }
+>();
 
 function idleHistory(plan: Plan) {
   const history = histories.get(plan);
@@ -81,24 +91,40 @@ function idleHistory(plan: Plan) {
   return history;
 }
 
-/** Pass the same trusted context used for respond_to_confirmation and its
- * actual result. Keep the returned object in memory, without spreading it. */
-export async function readRebookReplacement(
-  pool: Parameters<typeof readReplacementSnapshot>[0],
-  plan: Plan,
-  trusted: Pick<
-    TrustedExecutionContext,
-    "voiceSessionId" | "leaseEpoch" | "executionRef"
-  >,
-  response: VoiceToolExecutionResult,
-) {
-  const { executionRef } = trusted;
+function assertContext(plan: Plan, trusted: TrustedCommand) {
   strictEqual(
     trusted.voiceSessionId,
     plan.keys.session.sid,
     "readback session",
   );
   strictEqual(trusted.leaseEpoch, plan.keys.leaseEpoch, "readback lease");
+}
+
+/** Immediately before each replacement respond_to_confirmation, including
+ * the injected throw. Reconnect and follow-up reads do not start commands. */
+export function captureRebookCommand(plan: Plan, trusted: TrustedCommand) {
+  assertContext(plan, trusted);
+  const { commands } = idleHistory(plan);
+  const { executionRef } = trusted;
+  ok(
+    executionRef?.trim() &&
+      executionRef.trim() === executionRef &&
+      !commands.some((command) => command.executionRef === executionRef),
+    "missing or repeated command execution",
+  );
+  commands.push({ executionRef });
+}
+
+/** Pass the same trusted context used for respond_to_confirmation and its
+ * actual result. Keep the returned object in memory, without spreading it. */
+export async function readRebookReplacement(
+  pool: Parameters<typeof readReplacementSnapshot>[0],
+  plan: Plan,
+  trusted: TrustedCommand,
+  response: VoiceToolExecutionResult,
+) {
+  assertContext(plan, trusted);
+  const { executionRef } = trusted;
   strictEqual(response.correlation_ref, executionRef, "readback correlation");
   ok(
     response.tool === "respond_to_confirmation" &&
@@ -107,9 +133,12 @@ export async function readRebookReplacement(
     "expected successful confirmation",
   );
   const history = idleHistory(plan);
+  const command = history.commands.find((c) => c.executionRef === executionRef);
+  ok(command, "uncaptured replacement command");
+  ok(!command.source, "duplicate replacement readback");
   ok(
-    !history.sources.some((s) => s.response.correlation_ref === executionRef),
-    "duplicate replacement readback",
+    command === history.commands.at(-1),
+    "replacement readback after next command",
   );
   const responseAtCall = structuredClone(response);
   // Serialize checkouts per plan. A failed checkout produces no evidence.
@@ -117,13 +146,13 @@ export async function readRebookReplacement(
   try {
     const snapshot = await readReplacementSnapshot(pool, plan.keys);
     const readback = { ...snapshot, executionRef };
-    history.sources.push({
+    command.source = {
       readback,
       response: responseAtCall,
       snapshot,
       // #4197's preflight hash cannot cover the refreshed validation reference.
       atRead: structuredClone(snapshot),
-    });
+    };
     return readback;
   } finally {
     history.reading = false;
@@ -214,7 +243,8 @@ function assertResponse(
 /**
  * VOICE-W7-REBOOK-PG-20261212, w7-r03-rebook.integration.test.ts:
  * use captureRebookConfirmation for both presentations and read the armed
- * replacement before answering it. For each call retain the trusted executionRef,
+ * replacement before answering it. Call captureRebookCommand(plan, trustedContext)
+ * just before each replacement answer. Retain the trusted executionRef,
  * actual response (null for the injected throw), independent expected outcome,
  * both receipt views, readRebookFollowupSnapshot and readRebookConfirmations.
  * On success call readRebookReplacement(h.read(), plan, trustedContext,
@@ -240,10 +270,9 @@ export function assertRebookEvidenceSequence(
   );
   assertRebookConfirmationSequence(keys, pair, armed, commands);
 
-  const { sources } = idleHistory(plan);
+  const { commands: captured } = idleHistory(plan);
   let nextCommand = 0;
   const successes: ReplacementObservation[] = [];
-  const executions = new Set<string>();
   const snapshots = new Set(observations.map(({ rows }) => rows));
   for (const observation of observations) {
     const { expected, executionRef } = observation;
@@ -279,18 +308,18 @@ export function assertRebookEvidenceSequence(
         !("beforeSyncOf" in observation),
       "invalid command entry",
     );
+    const command = captured[nextCommand++];
     ok(
-      executionRef?.trim() &&
-        executionRef.trim() === executionRef &&
-        !executions.has(executionRef),
-      "missing or repeated command execution",
+      command && command.executionRef === executionRef,
+      "command execution order",
     );
-    executions.add(executionRef);
-    nextCommand++;
     assertResponse(keys, observation, successes.length > 0);
     const { readback } = observation;
     if (expected.state !== "succeeded") {
-      ok(readback === null, "unexpected replacement readback");
+      ok(
+        readback === null && !command.source,
+        "unexpected replacement readback",
+      );
       continue;
     }
     ok(readback?.rows && readback.detail, "missing replacement readback");
@@ -299,7 +328,7 @@ export function assertRebookEvidenceSequence(
       executionRef,
       "replacement readback execution",
     );
-    const source = sources[successes.length];
+    const { source } = command;
     ok(
       source?.readback === readback &&
         source.snapshot.rows === readback.rows &&
@@ -322,10 +351,6 @@ export function assertRebookEvidenceSequence(
     successes.push({ rows, expected, cancellation, replacement, detail });
   }
 
-  strictEqual(
-    successes.length,
-    sources.length,
-    "unmatched replacement readback",
-  );
+  strictEqual(nextCommand, captured.length, "unreported replacement command");
   if (successes.length) assertReplacementRequirements(plan, successes);
 }

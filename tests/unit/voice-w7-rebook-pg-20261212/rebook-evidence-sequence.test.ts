@@ -30,6 +30,7 @@ import {
 } from "../../integration/voice-customer-service/w7-rebook/replacement-requirements";
 import {
   assertRebookEvidenceSequence,
+  captureRebookCommand,
   captureRebookEvidencePlan,
   readRebookReplacement,
   type RebookEvidenceObservation,
@@ -535,6 +536,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
     replay = false,
   ) {
     const trusted = { ...context, executionRef: randomUUID() };
+    captureRebookCommand(plan, trusted);
     const observation = await observe(state, entry, trusted);
     const response: VoiceToolExecutionResult | null =
       state === "drafting"
@@ -818,32 +820,28 @@ describe("per-command evidence", () => {
     expect(() => f.check(steps)).toThrow("replacement changed on replay");
   });
 
-  it("rejects first reads taken in reverse order even when submitted in command order", async () => {
+  it("rejects first reads taken in reverse order before the retry can be backfilled", async () => {
     const f = journey();
-    const rollback = await f.command("drafting");
+    await f.command("drafting");
     const retry = await f.issueCommand("succeeded");
     const replay = await f.issueCommand("succeeded", "sync", true);
-    const second = await f.collect(replay);
-    const first = await f.collect(retry);
-    expect(f.pool.connect).toHaveBeenCalledTimes(2);
-    expect(() => f.check([rollback, first, second])).toThrow(
-      "replacement readback source",
+    await f.collect(replay);
+    await expect(f.collect(retry)).rejects.toThrow(
+      "replacement readback after next command",
     );
+    expect(f.pool.connect).toHaveBeenCalledTimes(1);
   });
 
   it("rejects both first reads deferred until after replay even in retry-first order", async () => {
     const f = journey();
-    const rollback = await f.command("drafting");
+    await f.command("drafting");
     const retry = await f.issueCommand("succeeded");
     f.detail.requirements!.validationReference = randomUUID();
-    const replay = await f.issueCommand("succeeded", "sync", true);
-    const first = await f.collect(retry);
-    const second = await f.collect(replay);
-    expect(f.pool.connect).toHaveBeenCalledTimes(2);
-    expect(first.readback!.detail).toEqual(second.readback!.detail);
-    expect(() => f.check([rollback, first, second])).toThrow(
-      "replacement readback source",
+    await f.issueCommand("succeeded", "sync", true);
+    await expect(f.collect(retry)).rejects.toThrow(
+      "replacement readback after next command",
     );
+    expect(f.pool.connect).not.toHaveBeenCalled();
   });
 
   it("allows repeated verification of the original successful sequence", async () => {
@@ -899,7 +897,7 @@ describe("per-command evidence", () => {
     f.retry.executionRef = other;
     f.retry.response!.correlation_ref = other;
     f.retry.readback!.executionRef = other;
-    expect(() => f.check(f.steps)).toThrow("replacement readback source");
+    expect(() => f.check(f.steps)).toThrow("command execution order");
   });
 
   it("rejects matching in-place edits to both sets of operation rows", async () => {
