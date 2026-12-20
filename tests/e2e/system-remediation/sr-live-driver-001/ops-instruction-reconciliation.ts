@@ -244,6 +244,55 @@ export function checkOpsDetail(
   return row.ops_detail as OpsDetail;
 }
 
+interface ResponseLayer {
+  obj: Json;
+  meta: Json | null;
+}
+
+function aliases(obj: Json, key: string): unknown[] {
+  const snake = key.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
+  const values = key in obj ? [obj[key]] : [];
+  if (snake !== key && snake in obj) values.push(obj[snake]);
+  return values;
+}
+
+function checkRetainedResponse(
+  { obj, meta }: ResponseLayer,
+  receipt: Json,
+): string | null {
+  for (const raw of aliases(obj, "actionReceipt")) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return "OPS_RECEIPT_MISMATCH";
+    }
+    const fields = raw as Json;
+    const requests = meta ? aliases(meta, "requestId") : [];
+    // A separate write (e.g. accepting the task) can appear in the same
+    // capture. Any shared request, action or audit ID binds this copy.
+    const ids = ["actionId", "requestId", "auditId"].flatMap((key) =>
+      aliases(fields, key),
+    );
+    if (
+      ids.length > 0 &&
+      ![...ids, ...requests].some(
+        (id) => id === receipt.actionId || id === receipt.auditId,
+      ) &&
+      !aliases(fields, "actionName").includes(receipt.actionName)
+    ) {
+      continue;
+    }
+    if (requests.some((request) => request !== receipt.requestId)) {
+      return "OPS_RECEIPT_MISMATCH";
+    }
+    for (const [key, value] of Object.entries(receipt)) {
+      const copies = aliases(fields, key);
+      if (!copies.length || copies.some((copy) => copy !== value)) {
+        return "OPS_RECEIPT_MISMATCH";
+      }
+    }
+  }
+  return null;
+}
+
 // Both controllers pass resolvedRequestId as actionId and return requestId,
 // actionName, actorId and createdAt from the audit. These fields are optional
 // on generic ActionReceipt, but present on both of these driver writes.
@@ -252,7 +301,7 @@ export function checkOpsReadback(
   readback: unknown,
   readbackAt: bigint | null,
   parseUtc: ParseUtc,
-  responseLayers: unknown[] = [],
+  responseLayers: ResponseLayer[] = [],
 ): string | null {
   const { screen } = detail;
   if (
@@ -275,23 +324,8 @@ export function checkOpsReadback(
   const receipt = readback.actionReceipt;
   // A retained API envelope must agree with its redacted receipt projection.
   for (const layer of responseLayers) {
-    if (!layer || typeof layer !== "object") continue;
-    for (const name of ["actionReceipt", "action_receipt"]) {
-      if (!(name in layer)) continue;
-      const raw = (layer as Json)[name];
-      if (!raw || typeof raw !== "object") return "OPS_RECEIPT_MISMATCH";
-      const fields = raw as Json;
-      for (const [key, value] of Object.entries(receipt)) {
-        const snake = key.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
-        if (
-          !(key in fields || snake in fields) ||
-          (key in fields && fields[key] !== value) ||
-          (snake in fields && fields[snake] !== value)
-        ) {
-          return "OPS_RECEIPT_MISMATCH";
-        }
-      }
-    }
+    const issue = checkRetainedResponse(layer, receipt);
+    if (issue) return issue;
   }
   const proof = screen.action === "complete";
   if (

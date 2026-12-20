@@ -5077,11 +5077,28 @@ function collectStructuredPayloadContainers(
   extraNestedKeys: readonly string[] = [],
   maxDepth = 6,
 ): Record<string, unknown>[] {
-  const containers: Record<string, unknown>[] = [];
+  return collectStructuredPayloadLayers(root, extraNestedKeys, maxDepth).map(
+    (layer) => layer.obj,
+  );
+}
+
+// Keep the enclosing response's metadata with its data, including through
+// entity wrappers. A nested response owns its own request ID.
+function collectStructuredPayloadLayers(
+  root: Record<string, unknown>,
+  extraNestedKeys: readonly string[] = [],
+  maxDepth = 6,
+) {
+  type Layer = {
+    obj: Record<string, unknown>;
+    meta: Record<string, unknown> | null;
+    depth: number;
+  };
+  const containers: Layer[] = [];
   const visited = new Set<Record<string, unknown>>();
   const extraSet = new Set<string>(extraNestedKeys);
-  const queue: Array<{ obj: Record<string, unknown>; depth: number }> = [
-    { obj: root, depth: 0 },
+  const queue: Layer[] = [
+    { obj: root, depth: 0, meta: isRecord(root.meta) ? root.meta : null },
   ];
   while (queue.length > 0) {
     const current = queue.shift()!;
@@ -5089,7 +5106,7 @@ function collectStructuredPayloadContainers(
       continue;
     }
     visited.add(current.obj);
-    containers.push(current.obj);
+    containers.push(current);
     if (current.depth >= maxDepth) {
       continue;
     }
@@ -5102,7 +5119,11 @@ function collectStructuredPayloadContainers(
         extraSet.has(k) ||
         PURE_ENTITY_WRAPPER_KEYS.has(canonicalizeKeyForComparison(k))
       ) {
-        queue.push({ obj: v, depth: current.depth + 1 });
+        queue.push({
+          obj: v,
+          depth: current.depth + 1,
+          meta: isRecord(v.meta) ? v.meta : current.meta,
+        });
       }
     }
   }
@@ -20309,6 +20330,7 @@ export function evaluateLiveDriverEvidence(
   }> = [];
   const referencedFilesToCheck: Array<{
     opsDetail: OpsDetail | null | undefined;
+    opsLayers: ReturnType<typeof collectStructuredPayloadLayers>;
     path: string;
     expectedSha256: string;
     fieldPath: string;
@@ -21994,6 +22016,17 @@ export function evaluateLiveDriverEvidence(
       if (evPath && evSha) {
         referencedFilesToCheck.push({
           opsDetail,
+          opsLayers: opsDetail
+            ? [
+                ...collectStructuredPayloadLayers(rec, [detailKey]),
+                ...[rec.observed_client, rec.observed_server_or_recipient]
+                  .filter(isNonEmptyString)
+                  .flatMap(extractValidStructuredObservationsFromString)
+                  .flatMap(({ root }) =>
+                    isRecord(root) ? collectStructuredPayloadLayers(root) : [],
+                  ),
+              ]
+            : [],
           path: evPath,
           expectedSha256: evSha,
           fieldPath: `${sPath}.redacted_evidence_path`,
@@ -23136,7 +23169,11 @@ export function evaluateLiveDriverEvidence(
                   sr.ops_action,
                   effectiveSrCeilingUs,
                   parseUtcTimestampUs,
-                  srEnvelope.payload === sr ? [sr] : [sr, srEnvelope.payload],
+                  [
+                    ...ref.opsLayers,
+                    ...collectStructuredPayloadLayers(parsedArtifact, [ref.detailKey]),
+                    ...collectStructuredPayloadLayers(sr),
+                  ],
                 );
               }
               if (opsIssue) {
