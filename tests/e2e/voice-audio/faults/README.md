@@ -121,7 +121,9 @@ const results = await Promise.all(
 | `claim({ key, claimId, trigger, atMs, action })`                | 對完整鍵原子插入一次，僅插入並提交成功者回傳 `true`，已存在回傳 `false`。同鍵不得覆蓋、換主或因租期到期刪除。`action` 為 `dispatch`、`cancelled` 或 `ineligible`。`claimId` 用於關聯這一次嘗試。 |
 | `finish(key, { claimId, status, dispatchedAtMs, settledAtMs })` | 僅允許同一執行權補寫一次 `completion`，保留原紀錄與獨立收據。寫入確認才回傳 `true`。不得執行故障或重送交易。                                                                                     |
 
-取消、逾期的 `claim.atMs` 和 `completion.settledAtMs` 是決策或邊界結算時間。儲存端可在停止派送的 claim 或 completion 上另存 `committedAtMs`，以同一時鐘記錄實際持久寫入。派送用的 claim 仍須逐欄完全相符。提交時間須為非負安全整數，介於決策與讀回時間之間。離線儲存可用 `createOfflineFaultStore(() => callerClock.now())` 在寫入時取樣。缺提交時間時，僅截止前的一致讀回足以證明停止紀錄準時寫入。截止後才讀到且缺乏準時證據時，保留停止狀態與原時間，清場記 `timeout`。
+取消、逾期的 `claim.atMs` 和 `completion.settledAtMs` 是決策或邊界結算時間。儲存端可在停止派送的 claim 或 completion 上另存 `committedAtMs`，以同一時鐘記錄實際持久寫入。提交時間須為非負安全整數，介於決策與讀回時間之間。派送用的 claim 禁止附加 `committedAtMs`，即使值為空或時間合理也拒絕。重播時先分離 `completion` 與 `receipt`，沿用首次取得的逐欄核對。衝突時保留 `unknown`，可唯讀重查。
+
+儲存可另提供同一單調時鐘的 `now()`，供沒有既有執行紀錄的取消方在讀回後取樣。`createOfflineFaultStore(() => callerClock.now())` 會提供此方法，並在實際寫入時記下提交時間。若介面只提供三個儲存操作，直接取消的決策時間只能驗證當時已發生的事情。提交時間比決策晚時，須由時鐘或後續重查核實。缺提交時間時，僅截止前已讀回的證據足以證明停止紀錄準時寫入。截止後才讀到且缺乏準時證據時，保留停止狀態與原時間，清場記 `timeout`。
 
 先讀原鍵。不存在才競爭插入，插入後還要讀回完整相同的紀錄，核對取消及恢復期限，才會呼叫一次 `boundaries[trigger.kind](triggerSnapshot, claim)`。讀到既有鍵或競爭失敗只能查回原紀錄。取得前中斷且確認沒有寫入時，新帳本仍能取得。取得後即使尚未實呼就中斷，也不得重新派送，這種情況可能一次都沒派送。未知狀態不能當作未執行。
 
@@ -137,9 +139,13 @@ const results = await Promise.all(
 
 已知實呼與未派送的取消或逾期互斥。停止紀錄與獨立恢復收據並存時，也只能回 `unknown`，包括標為已派送但失敗的 completion。保留已知實呼時間，從收據取得的時間須經完整核對。資料恢復一致後，同帳本仍可唯讀重查。
 
+同步與 Promise 兩種 `finish` 都在確認後重讀時鐘。20 ms 的實呼與邊界結算不因等候寫回而改變。清場期限為 80 ms 時，79 ms 確認仍可採納邊界結果。到 80 ms 才確認，原紀錄保留 `unknown`、`timeout`，邊界結果另存 `lateResult`。重啟讀到明確逾期提交的成功或未知 completion 時，即使另有收據也不給恢復信用。
+
 ### 取消、期限與清場
 
 `cancelFault(ledger, runIdHash, trigger, nowMs, reason)` 以同鍵持久記錄取消。登記與實呼間取消，包含等候非同步取得的時間，會停止該帳本的派送。其他帳本若已取得執行權，取消方只能讀回原紀錄，不能撤回已發生的實呼。須等待回傳 record 的 `promise` 確認結果。未觸發的 `waiting`、`timeout` 不進儲存。已到 `recoveryDeadlineMs` 的新鍵保留 `ineligible`／`recovery_timeout`，不得用放寬的期限重送。
+
+首次讀取中途取消也固定原決策。若 25 ms 取消、55 ms 才讀空並提交，`claim.atMs` 及重播的 `settledAtMs` 均為 25，`committedAtMs` 為 55。直接取消且讀回時鐘與提交時間皆缺時，讀到持久停止紀錄便可確認停止，`cleanup` 仍為 `pending`。用 `sweepFaultLedger` 或同一排程的 `executeFault` 補上讀回之後的時鐘觀測。截止前可記 `clean`，到期才觀測或收到截止訊號則記 `timeout`。早於登記的掃描與修改期限的排程均不能補證。
 
 `awaitFaultSettlement(record, deadlineSignal)` 與呼叫端單調時鐘的截止訊號競速。即使先收到 `unknown`，呼叫端仍須送出截止訊號，讓原紀錄把 `cleanup` 從 `pending` 改成 `timeout`，保留原因與實呼時間。`sweepFaultLedger(ledger, nowMs)` 會一併結清同鍵重查前仍待清場的舊紀錄，每鍵只列最新狀態一次。兩者都不釋放鍵。
 
@@ -335,7 +341,27 @@ timeout -k 5s 150s env -u VOICE_AUDIO_PG_CONTROL_URL -u DATABASE_URL -u UV_BOOKI
 | #4115 再審② 停止紀錄衝突               | `reconcileFault`、`restore`、`lostHangup`、正式 `assessRecovery`                                 | `4ea8ad78f` 1 過 7 敗。修後 10/10。停止與已知實呼或獨立收據矛盾時為 unknown，保留 20 ms 實呼，修復資料後可重查。異來源與不合理提交時間無法通過，真正失敗或取消可查回   | 合成掛斷觀測，使用正式 API-DB 讀回                         |
 | #4115 再審③ 截止後非同步讀回           | 上例的 `executeFault`、`runAttempt`、`awaitFaultSettlement`                                      | `4ea8ad78f` 直接使用已到期訊號，0 過 1 敗。修後 3/3。85 ms 重查限定至 95 ms，原 80 ms 清場期限不動。可查回原收據，卡住有界返回，逾時空讀無補插                         | 有界訊號由呼叫端提供，未測網路延遲                         |
 | #4115 再審④ 批次清場漏舊紀錄           | `executeFault`、`markTimedOutIfPending`、`sweepFaultLedger`                                      | `4ea8ad78f` 0 過 1 敗。修後 2/2。即使最新查詢已成功，截止時仍結清同鍵被替換的所有 unknown，保留原因與實呼時間，每鍵只報一次                                            | 同一帳本持有舊紀錄，僅一次實呼                             |
+| #4115 三審① 同步 finish 跨截止         | `settleBoundary`、`reconcileFault`、`assessExecutedRecovery`                                     | `5a39c8f25` 12 過 7 敗。修後 19/19。20 ms 實呼及結算，79 ms 採原結果，80／85 ms 確認均保留 unknown 與 lateResult。重查拒收逾期提交，合計只送一次                       | 合成掛斷，正式 API-DB 讀回                                 |
+| #4115 三審② 派送 claim 多出提交時間    | `matchesFaultClaim`、`reconcileFault`、`lostHangup`                                              | `5a39c8f25` 0 過 2 敗。修後 2/2。同步及 Promise 重播均拒絕附加時間欄的派送權，保留 unknown、ok=false。移除異常欄後同帳本查回原收據，僅一次實呼                         | 讀回隔離儲存，未測跨主機                                   |
+| #4115 三審③ 直接取消與首次讀中取消     | `bindFaultStore`、`cancelFault`、`runAttempt`、`cancelRecord`、`observeStopCleanup`              | `5a39c8f25` 0 過 16 敗。修後 16/16。25 ms 決策、55 ms 提交分開記，79 ms 有證可結清，80／85 ms 截止。時鐘與戳記皆缺須補觀測，零實呼                                     | 控制讀寫時序，未驗 PG 提交                                 |
 | 同版獨審、CI、合併與接回               | 原卡 `VOICE-E2E-FAULT-001` 在 `VOICE-E2E-COMPOSE-001` 唯一入口注入同一交易儲存與獨立 API-DB 觀測 | 交接記錄鎖定最終候選。由 Codex 同 SHA 獨審與 GitHub bus 追蹤完整 CI 及 dev 合併                                                                                        | hosted、dev 合併及母卡外部驗收待原流程，母卡與其候選未變更 |
+
+**Codex 三審退修**（[PR #4115](https://github.com/ajoe734/drts-fleet-platform/pull/4115)）。原候選 `5a39c8f25003782c7202ce46d504cea0088fbf00`，generation `e712e2ed09234ffb92ee31913b3ee526`。本輪同步後 `origin/dev` 為 `74534bd705fe938cea150376f76ac97a7d835a32`，與 #4100 head、merge 和基準 `269294244` 的 faults 目錄相同。沿用原分支與七檔授權，本輪改五檔。
+
+先用 `2d70673f5` 的測試跑原候選，12 過 23 敗。① `3c8f7981f` 同步寫回不增加 Promise 等待，含原生 Promise 首次反應窄測 27/27。② `9d1f83a87` 統一核對派送權，含合法停止時間窄測 18/18。③ `a4a970683` 重現無時鐘即報 clean，0 過 1 敗，`ec1237fbe` 修後含原取消路徑 32/32。再用 `2f38edbec` 發現 25 ms 取消後以 24 ms 掃描會誤列 clean，15 過 1 敗，`f6a43fbdc` 修後 16/16。
+
+以最終實作與測試版 `f6a43fbdc6299451cef628e1fc5b18d6a3daa91b` 交叉核對。原實作配本輪 37 例為 **12 過 25 敗**。本輪實作配原候選全部舊測試為 **138 過 1 敗**，唯一差異在 `fault-execution.test.mjs` 的 `cancelling before any dispatch`。原例缺讀回時鐘與提交時間卻要求立即 clean。本輪保留該正例全部斷言，提供 35 ms 讀回時鐘，另驗兩者皆缺時先 pending，79 ms 有觀測可結清，80／85 ms 才觀測則 timeout。以上反例退出 1。
+
+Node.js 22.23.2、Vitest 4.1.4 實跑本輪 **37/37**、前兩輪 **24/24** 與 **17/17**、執行及對帳 **128/128**、C06 與 C07 **6/6**。範圍有重疊，均含於九類故障全套 **176/176**。scenario 與排定 RTP **64/64**、其他 RTP **197/197**、離線 API-DB **332/332**。修後各套退出 0，失敗、取消、略過及 todo 均為 0。只模擬外部邊界、儲存與時鐘。hosted、真實程序重啟、PG、跨主機、通話及交易未執行，由母卡在 COMPOSE 接回。
+
+主儲存庫 `.local/VOICE-E2E-FAULT-001-DEV-4/` 下的 `clock-*.log` 記錄版本、命令及退出碼。反例見 `clock-{repeat-old,observe-old,sweep-old,final-old,previous-tests}.log`，各處窄測見 `clock-{finish,claim,cancel,sweep}.log`，修後見 `clock-final-{review,prior,initial,narrow,callers,faults,adjacent,rtp-rest,api-db}.log`。最終候選與遠端、PR head 對照由 handoff 及 `clock-pr-head.json` 記錄，另見 `clock-{head-faults,quality,push}.log`。以下沿用文末的 `faults`、`probe`、回歸及檔案檢查命令。
+
+```bash
+clock_cases='finish confirmation|dispatch claim forbids|direct cancellation|cancellation during the first'
+IMPL_REF=5a39c8f25 TEST_REF=f6a43fbdc timeout -k 5s 60s node --import "$probe" --test --test-reporter=spec --test-name-pattern="$clock_cases" "$faults"/fault-{execution,reconciliation}.test.mjs
+IMPL_REF=f6a43fbdc TEST_REF=5a39c8f25 timeout -k 5s 160s node --import "$probe" --test --test-reporter=spec "$faults"/*.test.mjs
+timeout -k 5s 60s node --test --test-reporter=spec --test-name-pattern="$clock_cases" "$faults"/fault-{execution,reconciliation}.test.mjs
+```
 
 **Codex 再審退修**（[PR #4115](https://github.com/ajoe734/drts-fleet-platform/pull/4115)）。原候選 `4ea8ad78fe29fc623b340fba70c55c7191333390`，generation `a88ad35e58844eb6803c8f2a17fb34f1`。同步後 `origin/dev` 為 `3a701de20`，與 #4100、merge-base `269294244` 的 faults 目錄相同。先以 `3bc8cb344` 的測試重現 **5 過 13 敗**，退出 1。四項修正依序為 `7a70683e1`、`9502b0152`、`fb122f8af`、`4c3c7e1f9`。
 
