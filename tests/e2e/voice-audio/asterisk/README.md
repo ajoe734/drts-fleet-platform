@@ -12,6 +12,7 @@ This directory implements the offline-verifiable Asterisk control and verificati
 - **`VOICE-E2E-ASTERISK-001-DEV-7`** checks the measured timing module and the order of SIP and ARI events. See the [offline contract tests](#dev-7-timing-module-and-call-timeline).
 - **`VOICE-E2E-ASTERISK-001-DEV-8`** isolates the [active call observer](#active-call-observer) from the ARI record used for correlation. See the [observer tests](#dev-8-observer-isolation).
 - **`VOICE-E2E-ASTERISK-001-DEV-9`** binds the [UA session](#ua-session-identity) to the evidence for both hangup and interruption. See the [session tests](#dev-9-ua-session-correlation).
+- **`VOICE-E2E-ASTERISK-001-DEV-10`** checks the [hangup event time](#call-timeline) against the ARI channel lifetime. See the [boundary tests](#dev-10-hangup-timeline).
 
 > **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
 > Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. All `*.test.mjs` files in this directory run offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
@@ -66,7 +67,7 @@ Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `wait
 - Exports: `RUNTIME_STATUSES` (`["starting", "ready", "failed", "cancelled", "stopped"]`), `startRuntime(request)`, `cancelRuntime(runNamespaceHash)`, `stopRuntime(runNamespaceHash)`, `inspectRuntime(runNamespaceHash)`.
 - Enforces `isolation.environment === "isolated_hosted"`, single-use `runNamespaceHash`, fail-closed `foreignAtSpawn` process handle self-reporting, PID/object reuse prevention, bounded readiness wait via `checkBuild`/`checkPreStart`, and bounded idempotent `SIGTERM` -> `SIGKILL` release. See [`runtime.md`](./runtime.md) for the full state machine and race-hardening specification.
 
-### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5` / `DEV-7` / `DEV-8` / `DEV-9`)
+### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5` / `DEV-7` / `DEV-8` / `DEV-9` / `DEV-10`)
 
 - Exports:
   - `LIFECYCLE_STATUSES`: `Object.freeze(["pass", "fail", "blocked", "cancelled"])`
@@ -82,18 +83,23 @@ This pure entry point checks the supplied artifacts alone. Its input and result 
 Validates the envelope (`candidateSha`, `runNamespaceHash`, `callOutcome: "completed" | "interrupted"`), delegates phase & readiness checks to `checkPreStart`, `checkInCall`, `checkPostHangup`, and `judgeReadiness`, and performs cross-artifact correlation:
 
 1. **SIP and ARI correlation** uses `observedShape({ sip })`, requires `sip.hangupCause > 0` and `sip.callIdHash === inCall.ari.callIdHash`, and applies the [call timeline](#call-timeline) to both outcomes.
-2. **RTP counters <-> ARI/ExternalMedia/SIP correlation** (tightened in `VOICE-E2E-ASTERISK-001-DEV-4` via `checkRtpDirection` / `checkRtpCorrelation`): Validates `rtp` (`runNamespaceHash`, `callIdHash`, `channelIdHash`, `externalMediaIdHash`, `uaToPbx`, `pbxToUa`, `trace` controlled artifact), requires bidirectional non-zero media (`packets > 0 && payloadBytes > 0`, emitting `rtp_<dir>_empty`), requires exact fixed PCMU payload size per received packet (`BigInt(payloadBytes) === BigInt(packets) * BigInt(160)`, emitting `rtp_ua_to_pbx_pcmu_payload_mismatch` / `rtp_pbx_to_ua_pcmu_payload_mismatch`, avoiding safe-integer overflow and never adding `lostPackets` to received `packets`), requires distinct bidirectional SSRC identities (`uaToPbx.ssrcHash !== pbxToUa.ssrcHash`, emitting `rtp_ssrc_not_distinct`), and binds `callIdHash`, `channelIdHash`, and `externalMediaIdHash` to `inCall.ari` and `sip`. Missing `rtp` (`undefined`) remains `missing_evidence` (`blocked` in `verifyLifecycleEvidence`, `reason: "missing_evidence"` in `runAsteriskLifecycle`), distinct from contradictory RTP evidence (`fail` / `reason: "rtp_correlation_failed"`). Existing failure precedence is unchanged (`build` -> `preStart` -> `inCall` -> `orphan` -> `sip` -> `rtp` -> `hangup` -> `missing_evidence`).
-3. **Hangup cause <-> SIP/ARI correlation**: Validates `hangup` (`runNamespaceHash`, `callIdHash`, `channelIdHash`, `cause` in `0..127`, `causeText`, `initiatedBy: "ua" | "pbx" | "abort"`, `endedMs`), forbids `cause <= 0`, requires `cause === 16` and `initiatedBy !== "abort"` when `callOutcome === "completed"`, and binds `cause === sip.hangupCause`, `callIdHash`, `channelIdHash`, and post-answer/post-ExternalMedia timing.
+2. **RTP counters <-> ARI/ExternalMedia/SIP correlation** (tightened in `VOICE-E2E-ASTERISK-001-DEV-4` via `checkRtpDirection` / `checkRtpCorrelation`): Validates `rtp` (`runNamespaceHash`, `callIdHash`, `channelIdHash`, `externalMediaIdHash`, `uaToPbx`, `pbxToUa`, `trace` controlled artifact), requires bidirectional non-zero media (`packets > 0 && payloadBytes > 0`, emitting `rtp_<dir>_empty`), requires exact fixed PCMU payload size per received packet (`BigInt(payloadBytes) === BigInt(packets) * BigInt(160)`, emitting `rtp_ua_to_pbx_pcmu_payload_mismatch` / `rtp_pbx_to_ua_pcmu_payload_mismatch`, avoiding safe-integer overflow and never adding `lostPackets` to received `packets`), requires distinct bidirectional SSRC identities (`uaToPbx.ssrcHash !== pbxToUa.ssrcHash`, emitting `rtp_ssrc_not_distinct`), and binds `callIdHash`, `channelIdHash`, and `externalMediaIdHash` to `inCall.ari` and `sip`. Missing `rtp` (`undefined`) remains `missing_evidence` (`blocked` in `verifyLifecycleEvidence`, `reason: "missing_evidence"` in `runAsteriskLifecycle`), distinct from contradictory RTP evidence (`fail` / `reason: "rtp_correlation_failed"`). Existing failure precedence is unchanged (`build` -> `preStart` -> `inCall` -> `orphan` -> `sip` -> `ua` -> `rtp` -> `hangup` -> `missing_evidence`).
+3. **Hangup cause <-> SIP/ARI correlation**: Validates `hangup` (`runNamespaceHash`, `callIdHash`, `channelIdHash`, `cause` in `0..127`, `causeText`, `initiatedBy: "ua" | "pbx" | "abort"`, `endedMs`), forbids `cause <= 0`, requires `cause === 16` and `initiatedBy !== "abort"` when `callOutcome === "completed"`, and binds `cause === sip.hangupCause`, `callIdHash`, `channelIdHash`, and the [hangup event time](#call-timeline).
 4. **Extended zero-orphan verification**: Combines `checkPostHangup` (`openChannels`, `openBridges`, `openExternalMedia`, `wait.timedOut`, `releasedResourceIds`) with the remaining four `evidence/format.mjs` cleanup counters (`openProviderSessions`, `orphanedFixtures`, `orphanedOffers`, `orphanedRecordings`) so `zeroOrphans === true` only when all seven counters equal `0` and cleanup bound cleanly to `inCall`.
 
 #### Call timeline
 
-The UA and ARI probes supply integer milliseconds elapsed from the same `execution.startedAt`, as specified by the [evidence collector](../evidence/README.md#collector-interface). The coordinator passes these offsets through unchanged. Both `completed` and `interrupted` calls must satisfy both lines.
+The UA, ARI and hangup probes supply integer milliseconds elapsed from the same `execution.startedAt`, as specified by the [evidence collector](../evidence/README.md#collector-interface). The coordinator passes these offsets through unchanged. Both `completed` and `interrupted` calls must satisfy all three constraints.
 
 ```text
 sip.inviteMs <= sip.answeredMs < sip.endedMs
 sip.inviteMs <= ari.channelStartedMs <= ari.bridgeJoinedMs <= ari.externalMediaStartedMs < sip.endedMs <= ari.channelEndedMs
+max(sip.answeredMs, ari.externalMediaStartedMs) <= hangup.endedMs <= ari.channelEndedMs
 ```
+
+`probeHangup` returns the recorded hangup event for the identified call and channel. Set `hangup.endedMs` to the event's offset from `execution.startedAt`. The coordinator reads it after teardown and RTP collection, so using the probe's completion time would include observation delay. The adapter must normalize the event timestamp before returning it. A hangup at 2521 ms can follow SIP end at 2520 ms if the ARI channel remains open until 2522 ms.
+
+After `checkInCall` passes, `checkHangupCorrelation` rejects an event later than channel end with `hangup_after_channel_end`. Both entry points report `correlation.hangup.status` as `fail`. The coordinator returns `hangup_correlation_failed` unless a higher-priority failure applies. An absent hangup record alone yields `missing_hangup_evidence`, a blocked verifier and a coordinator failure with `missing_evidence`. An event missing its required `endedMs` fails validation.
 
 `checkSipCorrelation` enforces the SIP interval even when ARI evidence is absent. After `checkInCall` verifies the channel, bridge and ExternalMedia order, checking ExternalMedia against SIP end also bounds both earlier events. This preserves the bridge-before-or-at-ExternalMedia requirement while applying the shared boundaries from [`validateTransport`](../evidence/validate.mjs). The bundle validator also checks execution duration and Worker readiness.
 
@@ -210,6 +216,40 @@ Once the UA has started, normal and interrupted calls use `probePostHangup` and 
 ---
 
 ## Offline Verification & Results
+
+### DEV-10 hangup timeline
+
+The [hangup tests](./hangup-timeline.test.mjs) adapt the synthetic [UA harness](./ua-session-correlation.test.mjs). Only the process handle, UA and probes are doubles. Each case runs `verifyLifecycleEvidence` and `runAsteriskLifecycle` on the same evidence. The latter exercises the real runtime and readiness checks, including an active-call abort for `interrupted`. The probes return captured event offsets. The hosted adapter's clock conversion remains for the parent card to verify.
+
+Both SIP and ARI end at 2520 ms in the eight boundary cases. Each cell shows the verifier and coordinator verdicts in that order.
+
+| Hangup (ms) | Original, both outcomes | Fixed, completed | Fixed, interrupted |
+| ----------- | ----------------------- | ---------------- | ------------------ |
+| 2510        | pass / pass             | pass / pass      | pass / pass        |
+| 2520        | pass / pass             | pass / pass      | pass / pass        |
+| 2521        | pass / pass             | fail / fail      | fail / fail        |
+| 90000       | pass / pass             | fail / fail      | fail / fail        |
+
+Run the first command at test-only commit `78e4f80a411ec773055dc834077c285ba6f54695` on base `f0eb4fe992b8dc9493a34d863cced5c694e21df5` and at fix `13ae311b53d8f74a53f70492cbf4fdebc14365c6`. The expanded controls are at `cf080e5c820866564ae9a591961c66f8563964be`.
+
+```sh
+v=tests/e2e/voice-audio
+d="$v/asterisk"
+timeout 30s node --test --test-name-pattern='hangup timeline:' "$d/hangup-timeline.test.mjs"
+timeout 30s node --test "$d/hangup-timeline.test.mjs"
+timeout 30s node --test "$d/lifecycle-contract.test.mjs"
+timeout 60s node --expose-gc --test --test-concurrency=1 "$d"/*.test.mjs
+timeout 60s node --test "$v/compose/lifecycle.test.mjs" "$v/evidence/evidence.test.mjs" "$v/rtp/track-evidence.test.mjs"
+```
+
+| Finding or check                                            | Source and coverage                                                                                                                                                                                                   | Node 22.23.2 offline evidence                                                                                                                                                                      |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Late hangup accepted                                        | Both entry points share [`verifyEvidence` and `checkHangupCorrelation`](./lifecycle.mjs). The latter checked SIP answer and ExternalMedia start but omitted channel end.                                              | Boundary tests went from 4 passed and 4 failed (exit 1) to 8 passed (exit 0).                                                                                                                      |
+| Lower bounds, missing records, failure priority and cleanup | `checkBoth` checks the UA end method, one teardown, post-call probes, one SIGTERM, stopped state and all seven measured counts. SIP, RTP and residuals retain priority.                                               | Expanded hangup suite passed 20/20 (exit 0). Clean calls retained zero counts even with a late hangup. Two residual offers still failed cleanup.                                                   |
+| Existing SIP control with channel end 8999 ms               | [DEV-7](./lifecycle-contract.test.mjs#L166-L183) sets SIP and hangup to 9000 ms and expects hangup to pass. With hangup at 8999 ms only SIP fails. At 9000 ms both checks fail. Both retain `sip_correlation_failed`. | At `cf080e5c8` the two old hangup assertions failed, once per outcome. Contract tests passed 20/22 and all Asterisk tests passed 360/362 (both exit 1). The original base passed 342/342 (exit 0). |
+| Adjacent contracts                                          | COMPOSE lifecycle, evidence and RTP track tests                                                                                                                                                                       | 189/189 passed at `13ae311b5` (exit 0). No skips or cancellations in these runs.                                                                                                                   |
+
+Gemini review and full CI must cover the same candidate before merge to `dev`. After merge, `VOICE-E2E-ASTERISK-001` supplies the real UA and probes to `runAsteriskLifecycle` in its hosted Asterisk stage. That card retains its candidate and real SIP/PBX, bidirectional RTP/WAV and cleanup verification for both outcomes.
 
 ### DEV-9 UA session correlation
 
