@@ -206,7 +206,7 @@ function orderedSteps(smoke) {
 }
 
 // Keep the formal requirements independent of the caller's mutable case map.
-// Checks and selections belong to a step. Levels and approvals follow each case.
+// Steps own checks and selections. Cases own levels, profiles and approvals.
 const { smoke: formalSmoke, cases: formalCases } = loadCaseMap();
 const REQUIRED_STEPS = orderedSteps(formalSmoke).map((step) => ({
   checks: Object.freeze(step.checks),
@@ -217,6 +217,7 @@ const REQUIRED_CASES = new Map(
     row.case_id,
     {
       evidenceLevels: Object.freeze(row.required_evidence_levels),
+      d2Profile: row.prerequisites.d2?.profile,
       d2Approvals: Object.freeze(approvalsFor(row, "d2")),
     },
   ]),
@@ -344,6 +345,24 @@ function matchesRequiredEvidenceLevels(entry) {
     entry.required_evidence_levels,
     REQUIRED_CASES.get(entry.case_id)?.evidenceLevels,
   );
+}
+
+function requireD2Profile(row, message = `invalid_d2_profile:${row.case_id}`) {
+  const expected = REQUIRED_CASES.get(row.case_id)?.d2Profile;
+  const { prerequisites } = row;
+  const d2 = prerequisites?.d2;
+  if (
+    expected !== D2_PROFILE_EVIDENCE_CLASS ||
+    !Object.hasOwn(row, "prerequisites") ||
+    !isPlainObject(prerequisites) ||
+    !Object.hasOwn(prerequisites, "d2") ||
+    !isPlainObject(d2) ||
+    !Object.hasOwn(d2, "profile") ||
+    d2.profile !== expected
+  ) {
+    // Step 9 keeps its existing diagnostic while still identifying VA-R06.
+    throw Object.assign(new Error(message), { case_id: row.case_id });
+  }
 }
 
 // Both directions can agree after the same case is removed or replaced.
@@ -524,10 +543,8 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
   );
 
   // 2. Unique required D2 live-provider disconnect case (VA-R06)
-  requireValue(
-    fault.cases.length === 1,
-    `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
-  );
+  const faultCaseError = `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`;
+  requireValue(fault.cases.length === 1, faultCaseError);
   const [requiredCase] = fault.cases;
   const requiredRow = byId.get(requiredCase.case_id);
   const reverse = reverseCaseIdsForOrder(byId, fault.order);
@@ -537,19 +554,15 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
       requiredCase.case_id !== support.case_id &&
       requiredCase.required_evidence_levels.includes(D2_LIVE) &&
       !requiredCase.required_evidence_levels.includes(D4_PILOT) &&
-      isPlainObject(requiredRow?.prerequisites?.d2) &&
-      requiredRow.prerequisites.d2.profile === expectedD2Profile &&
       matchesRequiredD2Cases(fault.order, [requiredCase.case_id], reverse.d2),
-    `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
+    faultCaseError,
   );
+  requireD2Profile(requiredRow, faultCaseError);
   requireValue(
     sameNonEmptySet([support.case_id], reverse.support),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
   );
-  requireD2Approvals(
-    requiredCase,
-    `invalid_provider_fault_case:${PROVIDER_API_FAULT_STEP}`,
-  );
+  requireD2Approvals(requiredCase, faultCaseError);
 
   // 3. Unique selectable API-timeout D2 variant bound to VA-R04 (not VA-R06)
   requireValue(
@@ -684,13 +697,16 @@ export function buildSmokePlan(caseMap) {
   }
 
   // Check all D2 selections, including VA-R06, after the specific diagnostics.
-  // Step 9 checked its D1 support against the same source with its own error.
+  // Step 9 already checked its D2 profile and D1 support with its own errors.
   for (const step of plan) {
     for (const entry of step.cases) {
       requireValue(
         matchesRequiredEvidenceLevels(entry),
         `invalid_evidence_levels:${entry.case_id}`,
       );
+      if (step.id !== PROVIDER_API_FAULT_STEP) {
+        requireD2Profile(byId.get(entry.case_id));
+      }
     }
   }
 
