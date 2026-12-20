@@ -1882,9 +1882,9 @@ test("formal report distinguishes four repair owners for the same case and first
   assert.deepEqual(observed, claims);
 });
 
-test("formal report never clears a misrouted fix even when its tagged live retest passes", async () => {
+async function faultRetestPair() {
   const caseId = "VA-L03";
-  const runKey = "misrouted";
+  const runKey = "fault-original";
   const failure = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_LIVE,
@@ -1897,27 +1897,84 @@ test("formal report never clears a misrouted fix even when its tagged live retes
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
+    claim: faultClaim(caseId),
   });
-  const fixTaskId = FAULT_TASK;
   const run = {
     candidateSha: CANDIDATE_B,
     profile: PROFILE_LIVE,
     caseId,
-    runKey: "later",
+    runKey: "fault-retest",
   };
+  const record = livePassRecord(run);
+  record.execution.observed.usage.billedUsdMicros = 37;
   const pass = attempt({
     ...run,
     evidenceClass: LIVE,
     attemptedAt: "2026-12-14T01:00:00.000Z",
-    record: livePassRecord(run),
-    retestOf: { fixTaskId },
+    record,
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   pass.artifactVerification = await genuineArtifactVerificationFor(pass);
+  return { caseId, failure, pass };
+}
+
+for (const [index, field] of ["remediation", "retestOf"].entries()) {
+  test(`formal report treats inherited ${field} as absent`, async () => {
+    const { caseId, failure, pass } = await faultRetestPair();
+    const inputs = [failure, pass];
+    const cases = loadCaseMap();
+    const attempts = (report) =>
+      report.cases.find((item) => item.caseId === caseId).attempts;
+    const explicit = reconcileMilestoneEvidence(cases, inputs);
+    assert.deepEqual(explicit.rejected, []);
+    assert.equal(attempts(explicit)[0].retestEvidence.length, 1);
+    assert.deepEqual(attempts(explicit)[0].gaps, []);
+
+    const { [field]: value, ...omitted } = inputs[index];
+    const inherited = Object.assign(Object.create({ [field]: value }), omitted);
+    assert.equal(Object.hasOwn(inherited, field), false);
+    const report = reconcileMilestoneEvidence(
+      cases,
+      inputs.with(index, inherited),
+    );
+    assert.deepEqual(report.rejected, []);
+    const [original, later] = attempts(report);
+    assert.deepEqual(original.retestEvidence, []);
+    assert.ok(original.gaps.includes("pending_remediation_verification"));
+    if (field === "remediation") {
+      assert.equal(original.hasValidRemediation, false);
+      assert.equal(original.remediation, null);
+      assert.ok(original.gaps.includes("unverified_remediation_routing"));
+      assert.equal(later.retestOfFixTaskId, FAULT_TASK);
+    } else {
+      assert.equal(original.hasValidRemediation, true);
+      assert.equal(later.retestOfFixTaskId, null);
+    }
+    assert.equal(original.formalStatus, "failed");
+    assert.equal(later.formalStatus, "passed");
+    assert.equal(later.artifactsVerified, true);
+    assert.deepEqual(
+      [original.correlation, later.correlation],
+      inputs.map((input) => input.bundle.cases[0].execution.correlation),
+    );
+    assert.deepEqual(
+      report.scopeReports.flatMap((scope) => scope.runCosts),
+      explicit.scopeReports.flatMap((scope) => scope.runCosts),
+    );
+    assert.deepEqual(
+      report,
+      reconcileMilestoneEvidence(cases, inputs.with(index, omitted)),
+    );
+  });
+}
+
+test("formal report never clears a misrouted fix even when its tagged live retest passes", async () => {
+  const { caseId, failure, pass } = await faultRetestPair();
   const cases = loadCaseMap();
   const caseSha256 = failure.bundle.run.cases[0].caseSha256;
   const legacy = {
     owner: "VCS-JOURNEYQA-001",
-    fixTaskId,
+    fixTaskId: FAULT_TASK,
     retestScope: [caseId],
   };
   for (const claim of [
