@@ -43,7 +43,7 @@ export function pendingReconciliation(reason, nowMs, trigger) {
   };
 }
 
-function stopped(status, atMs, trigger, dispatchedAtMs = null) {
+function stopped(status, atMs, trigger, committedAtMs, dispatchedAtMs = null) {
   const dispatched = dispatchedAtMs !== null;
   return {
     status,
@@ -58,7 +58,7 @@ function stopped(status, atMs, trigger, dispatchedAtMs = null) {
     dispatched,
     dispatchedAtMs,
     settledAtMs: atMs,
-    cleanup: atMs >= trigger.cleanupDeadlineMs ? "timeout" : "clean",
+    cleanup: committedAtMs < trigger.cleanupDeadlineMs ? "clean" : "timeout",
   };
 }
 
@@ -72,6 +72,13 @@ export function reconcileFault(row, expected, nowMs, readback) {
     ...pendingReconciliation(reason, nowMs, trigger),
     ...dispatch,
   });
+  // The decision can precede the write by an arbitrary amount. A consistent
+  // read is an upper bound on commit time if the store has no timestamp.
+  const stop = (status, atMs, committedAtMs = nowMs, sent = null) => {
+    if (!nat(committedAtMs) || committedAtMs < atMs || committedAtMs > nowMs)
+      return unknown("commit_time_mismatch");
+    return stopped(status, atMs, trigger, committedAtMs, sent);
+  };
   if (
     !scheduledSnapshot(trigger) ||
     row?.key !== key ||
@@ -91,7 +98,7 @@ export function reconcileFault(row, expected, nowMs, readback) {
       (row.action === "ineligible" && row.atMs < trigger.recoveryDeadlineMs)
     )
       return unknown("claim_mismatch");
-    return stopped(row.action, row.atMs, trigger);
+    return stop(row.action, row.atMs, row.committedAtMs);
   }
   if (row.action !== "dispatch" || row.atMs >= trigger.recoveryDeadlineMs)
     return unknown("claim_mismatch");
@@ -119,7 +126,7 @@ export function reconcileFault(row, expected, nowMs, readback) {
         sent === null &&
         end >= trigger.recoveryDeadlineMs)
     )
-      return stopped(status, end, trigger, sent);
+      return stop(status, end, completion.committedAtMs, sent);
     if (!["succeeded", "unknown"].includes(status) || sent === null)
       return unknown("completion_mismatch");
     dispatch = {
@@ -170,20 +177,30 @@ export function reconcileFault(row, expected, nowMs, readback) {
 // Offline fixture only. Share one instance across fresh ledgers. Clone rows
 // so no live references cross the simulated restart. COMPOSE supplies the
 // transactional adapter shared by all workers.
-export function createOfflineFaultStore() {
+export function createOfflineFaultStore(now) {
   const rows = new Map();
+  // Sample the shared clock here, after any adapter delay, never when the
+  // caller constructs the decision. Without a clock, omit the evidence.
+  const stamp = (value) => {
+    const copy = structuredClone(value);
+    if (now) copy.committedAtMs = now();
+    return copy;
+  };
   return {
     rows,
     claim(row) {
       if (rows.has(row.key)) return false;
-      rows.set(row.key, structuredClone(row));
+      rows.set(
+        row.key,
+        row.action === "dispatch" ? structuredClone(row) : stamp(row),
+      );
       return true;
     },
     finish(key, completion) {
       const row = rows.get(key);
       if (!row || row.claimId !== completion.claimId || row.completion)
         return false;
-      row.completion = structuredClone(completion);
+      row.completion = stamp(completion);
       return true;
     },
     read(key) {

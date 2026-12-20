@@ -581,6 +581,35 @@ test("consistent stops preserve dispatched rejection and cancellation on restart
   }
 });
 
+test("stop cleanup needs a timely commit or a timely consistent read", async () => {
+  for (const direct of [true, false]) {
+    const h = harness(createOfflineFaultStore());
+    const first = direct
+      ? await cancelFault(h.restart(), "run", schedule(), 20).promise
+      : await h.send({ inject: () => ({ status: "failed" }) }).promise;
+    const row = h.store.rows.get(first.key);
+    const stop = direct ? row : row.completion;
+    assert.equal(stop.committedAtMs, undefined);
+    h.advance(79);
+    assert.equal((await h.send().promise).cleanup, "clean");
+    h.advance(85);
+    const unproven = await h.send().promise;
+    assert.equal(unproven.status, first.status);
+    assert.equal(unproven.cleanup, "timeout");
+    for (const invalid of [19, 86, null, "79"]) {
+      stop.committedAtMs = invalid;
+      const replay = await h.send().promise;
+      assert.equal(replay.status, "unknown");
+      assert.equal(replay.cleanup, "timeout");
+    }
+    stop.committedAtMs = 79;
+    assert.equal((await h.send().promise).cleanup, "clean");
+    stop.committedAtMs = 80;
+    assert.equal((await h.send().promise).cleanup, "timeout");
+    assert.equal(h.calls.length, direct ? 0 : 1);
+  }
+});
+
 for (const outcome of [
   "on time",
   "stalled",
@@ -656,7 +685,13 @@ for (const outcome of [
       assert.equal(record.lateResult.status, "cancelled");
     const row = store.read(record.key);
     assert.equal(row.completion?.status, committed ? "cancelled" : undefined);
-    if (committed) assert.equal(row.completion.settledAtMs, 25);
+    if (committed) {
+      assert.equal(row.completion.settledAtMs, 25);
+      assert.equal(
+        row.completion.committedAtMs,
+        timely ? 79 : outcome === "late without signal" ? 80 : 85,
+      );
+    }
     h.advance(85);
     for (const current of [ledger, h.restart()]) {
       const replay = await h.send({ ledger: current }).promise;
@@ -702,6 +737,7 @@ test("expiry during claim cannot report clean while finish is outstanding", asyn
   assert.equal(record.status, "ineligible");
   assert.equal(record.cleanup, "timeout");
   assert.equal(record.settledAtMs, 70);
+  assert.equal(store.read(record.key).completion.committedAtMs, 85);
   for (const current of [ledger, h.restart()]) {
     const replay = await h.send({ ledger: current }).promise;
     assert.equal(replay.status, "ineligible");
