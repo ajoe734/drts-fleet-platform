@@ -736,6 +736,34 @@ describe("VA-B11 replacement receipt fault", () => {
     expect(f.views).not.toHaveBeenCalled();
   });
 
+  it.each(["lease", "scope", "session", "execution", "brand"])(
+    "rejects a mismatched %s before arming",
+    async (field) => {
+      const f = fixture();
+      const { trustedContext, verifiedCallScope } = f.context;
+      switch (field) {
+        case "lease":
+          trustedContext.leaseEpoch++;
+          break;
+        case "scope":
+          trustedContext.resourceScopeId = "other";
+          break;
+        case "session":
+          trustedContext.voiceSessionId = "other";
+          break;
+        case "execution":
+          trustedContext.executionRef += " ";
+          break;
+        case "brand":
+          verifiedCallScope!.resourceScope.brandId = "other";
+          break;
+      }
+      await expect(f.run()).rejects.toThrow();
+      expect(f.arm).not.toHaveBeenCalled();
+      expect(f.execute).not.toHaveBeenCalled();
+    },
+  );
+
   it("rejects the cancellation answer before dispatch", async () => {
     const f = fixture();
     f.context.trustedContext.confirmationUtterance = f.pair.cancellation.answer;
@@ -842,7 +870,16 @@ describe("VA-B11 replacement receipt fault", () => {
   it("binds the domain receipt failure to the same answer and reads after ROLLBACK", async () => {
     const f = fixture();
     const connect = f.h.database.connect;
-    const { rollback, armed, rows } = await f.run();
+    const { rollback, armed, rows, failure } = await f.run();
+    expect(() => Object.assign(failure, { executionRef: "other" })).toThrow(
+      TypeError,
+    );
+    expect(failure).toEqual({
+      executionRef: trusted.executionRef,
+      toolCall: f.execute.mock.calls[0]![0],
+      write: "INSERT INTO voice.command_receipt",
+      message: "injected connection loss before write",
+    });
     expect(f.h.database.connect).toBe(connect);
     expect(f.arm).toHaveBeenCalledExactlyOnceWith(
       "INSERT INTO voice.command_receipt",

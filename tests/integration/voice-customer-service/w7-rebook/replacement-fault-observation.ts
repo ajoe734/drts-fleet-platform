@@ -31,6 +31,34 @@ const histories = new WeakMap<
   }
 >();
 
+function captureFaultCommand(
+  database: Harness["database"],
+  plan: Plan,
+  trusted: Context["trustedContext"],
+) {
+  const history = histories.get(database) ?? {
+    active: false,
+    proposals: new Set<string>(),
+    executions: new Set<string>(),
+  };
+  const execution = JSON.stringify([
+    plan.keys.session.sid,
+    trusted.executionRef,
+  ]);
+  ok(!history.active, "concurrent confirmation fault");
+  ok(
+    !history.proposals.has(plan.proposalId) &&
+      !history.executions.has(execution),
+    "repeated replacement fault",
+  );
+  captureRebookCommand(plan, trusted);
+  history.proposals.add(plan.proposalId);
+  history.executions.add(execution);
+  history.active = true;
+  histories.set(database, history);
+  return history;
+}
+
 // #3817 exposes no hit flag. Observe the rejected query on its own checkout
 // and require the very same error at the domain boundary. Never inject here.
 // VoiceDomainToolPorts.executeConfirmedProposalEffect binds the replacement
@@ -48,26 +76,11 @@ async function rejectReceiptWrite(
   let fault: Error | undefined;
   let rolledBack = false;
 
-  const history = histories.get(database) ?? {
-    active: false,
-    proposals: new Set<string>(),
-    executions: new Set<string>(),
-  };
-  const execution = JSON.stringify([
-    keys.session.sid,
-    context.trustedContext.executionRef,
-  ]);
-  ok(!history.active, "concurrent confirmation fault");
-  ok(
-    !history.proposals.has(plan.proposalId) &&
-      !history.executions.has(execution),
-    "repeated replacement fault",
-  );
-  captureRebookCommand(plan, context.trustedContext);
-  history.proposals.add(plan.proposalId);
-  history.executions.add(execution);
-  history.active = true;
-  histories.set(database, history);
+  const history = captureFaultCommand(database, plan, context.trustedContext);
+  const toolCall = Object.freeze({
+    name: "respond_to_confirmation",
+    args: Object.freeze({ proposal_ref: proposalRef, decision: "confirm" }),
+  });
   try {
     database.connect = async () => {
       const client = await connect.call(database);
@@ -105,18 +118,14 @@ async function rejectReceiptWrite(
     };
     h.failNextConfirmationWrite(receiptWrite);
     try {
-      await h.ports.executeToolCall(
-        {
-          name: "respond_to_confirmation",
-          args: { proposal_ref: proposalRef, decision: "confirm" },
-        },
-        context,
-      );
+      await h.ports.executeToolCall(toolCall, context);
     } catch (error) {
       if (!fault || error !== fault) throw error;
       strictEqual(writes, 1, "repeated receipt write");
       ok(rolledBack, "receipt transaction did not roll back");
-      return;
+      // Only these fields are needed for the hosted trace. Omit context,
+      // SQL parameters and the stack of the rejected query.
+      return { toolCall, write: receiptWrite, message: fault.message };
     }
     throw new Error("replacement returned without the injected rejection");
   } finally {
@@ -144,7 +153,8 @@ const attempts = new WeakMap<
  * After cancellation and both presentations, pass the isolated #3817 harness
  * and authorized context with the replacement answer. This helper owns the
  * first capture and dispatch. On a miss discard the journey (the harness
- * may still have an armed fault). Retry and replay use #4208 as usual.
+ * may still have an armed fault). Retain failure for the hosted trace.
+ * Retry and replay use #4208 as usual.
  */
 export async function observeReplacementFault(
   h: Harness,
@@ -162,6 +172,14 @@ export async function observeReplacementFault(
   strictEqual(claims.voiceSessionId, keys.session.sid, "claim session");
   strictEqual(claims.leaseEpoch, keys.leaseEpoch, "claim lease");
   strictEqual(claims.resourceScopeId, plan.scopeId, "claim scope");
+  if (trusted.resourceScopeId !== undefined)
+    strictEqual(trusted.resourceScopeId, plan.scopeId, "trusted scope");
+  if (context.verifiedCallScope)
+    strictEqual(
+      context.verifiedCallScope.resourceScope.brandId,
+      keys.session.brandId,
+      "verified brand",
+    );
   strictEqual(proposal.proposal_id, plan.proposalId, "prepared proposal");
   strictEqual(proposal.payload_hash, plan.payloadHash, "prepared payload");
   strictEqual(
@@ -193,12 +211,18 @@ export async function observeReplacementFault(
     "expected cross-product rebook",
   );
   const armed = await readRebookConfirmations(h.read(), pair);
+  ok(context.trustedContext === trusted, "changed trusted context");
   strictEqual(
     context.trustedContext.executionRef,
     executionRef,
     "command execution",
   );
-  await rejectReceiptWrite(h, plan, proposal.proposal_ref, context);
+  const failure = await rejectReceiptWrite(
+    h,
+    plan,
+    proposal.proposal_ref,
+    context,
+  );
   strictEqual(
     context.trustedContext.executionRef,
     executionRef,
@@ -250,7 +274,12 @@ export async function observeReplacementFault(
       "confirmation changed",
     );
   }
-  const observed = { armed, rows, rollback };
+  const observed = {
+    armed,
+    rows,
+    rollback,
+    failure: Object.freeze({ ...failure, executionRef }),
+  };
   attempts.set(plan, {
     before,
     rows,
