@@ -346,6 +346,7 @@ type AudioScope = {
   attempts: (StageFields & {
     runIdHash: string;
     correlation: unknown;
+    remediation?: unknown;
     attemptedAt: string;
     formalStatus: EvidenceStatus;
     harnessOutcome?: unknown;

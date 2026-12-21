@@ -625,7 +625,10 @@ function attemptsFrom(dir: string): unknown[] {
 
 it("detects a different valid retest scope on the same bound run without publishing routing", async () => {
   const audio = snapshot({ task: "VOICE-E2E-RTP-001" });
-  const alternate = snapshot({ task: "VOICE-E2E-RTP-001", remediationScope: ["VA-L03"] });
+  const alternate = snapshot({
+    task: "VOICE-E2E-RTP-001",
+    remediationScope: ["VA-L03"],
+  });
   const before = release(current, current, attemptsFrom(audio));
   const after = release(current, current, attemptsFrom(alternate));
   const same = await check(audio, before, 1);
@@ -636,22 +639,68 @@ it("detects a different valid retest scope on the same bound run without publish
   const other = alternateRead.report.cases.find(select).attempts[0];
   expect(failure.remediation.retestScope).toEqual(retestScope);
   expect(other.remediation.retestScope).toEqual(["VA-L03"]);
-  for (const key of ["candidateSha", "profile", "scopeSha256", "runIdHash", "attemptedAt", "formalStatus", "correlation", "harnessOutcome"])
+  for (const key of [
+    "candidateSha",
+    "profile",
+    "scopeSha256",
+    "runIdHash",
+    "attemptedAt",
+    "formalStatus",
+    "correlation",
+    "harnessOutcome",
+  ])
     expect(other[key]).toEqual(failure[key]);
   expect(other.artifactsVerified).toBe(true);
   expect(changed.report).toEqual(same.report);
   expect(changed.finding).toEqual(same.finding);
+  // All pre-existing diagnostics miss this change: only the new private
+  // projection can distinguish two accepted and otherwise equal snapshots.
+  const previousDiagnostics = (
+    value: typeof changed.review.scopeConsistency,
+  ) => {
+    const copy = structuredClone(value);
+    for (const entry of copy.cases) {
+      delete (entry as Partial<typeof entry>).remediationStatus;
+      for (const group of entry.groups)
+        delete (group as Partial<typeof group>).remediation;
+    }
+    return copy;
+  };
+  expect(previousDiagnostics(changed.review.scopeConsistency)).toEqual(
+    previousDiagnostics(same.review.scopeConsistency),
+  );
   expect(runCoverage([after]).status).toBe(1);
   expect(JSON.parse(runCoverage([after]).stdout).audioRejected).toEqual([]);
   expect(runCoverage([before]).stdout).toBe(runCoverage([after]).stdout);
   const control = same.review.scopeConsistency.cases.find(select);
   const row = changed.review.scopeConsistency.cases.find(select);
-  expect(row).toMatchObject({ status: "matched", executionStatus: "matched", remediationStatus: "mismatch" });
-  expect(row.groups[0]).toMatchObject({ runBinding: "matched", remediation: { status: "mismatch", differences: [{ index: 0, fields: ["retest_scope"] }] } });
+  expect(row).toMatchObject({
+    status: "matched",
+    executionStatus: "matched",
+    remediationStatus: "mismatch",
+  });
+  expect(row.groups[0]).toMatchObject({
+    runBinding: "matched",
+    remediation: {
+      status: "mismatch",
+      differences: [{ index: 0, fields: ["retest_scope"] }],
+    },
+  });
   expect(row.acceptanceStatus).toBe(control.acceptanceStatus);
-  expect(control.remediationStatus).toBe("matched");
-  for (const marker of [fixTaskId, "VA-B04", "retestScope", audio, after, failure.runIdHash, failure.correlation.callIdHash])
-    expect(JSON.stringify(changed.review.scopeConsistency.cases.find(select))).not.toContain(marker);
+  expect(control.groups[0].remediation.status).toBe("matched");
+  expect(control.remediationStatus).toBe("unknown");
+  for (const marker of [
+    fixTaskId,
+    "VA-B04",
+    "retestScope",
+    audio,
+    after,
+    failure.runIdHash,
+    failure.correlation.callIdHash,
+  ])
+    expect(
+      JSON.stringify(changed.review.scopeConsistency.cases.find(select)),
+    ).not.toContain(marker);
 });
 
 it.each([

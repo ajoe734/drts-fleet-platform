@@ -1,9 +1,18 @@
 // Compare only the routing accepted by reconcileRemediation for this case.
 // The release reader binds its projection to its own attempt object; its
 // public JSON intentionally contains no remediation or scope identifiers.
-type Attempt = { formalStatus: string; attemptedAt: string; remediation?: unknown };
+type Attempt = {
+  formalStatus: string;
+  attemptedAt: string;
+  remediation?: unknown;
+};
 type History = { attempts: Attempt[] };
-type Routing = { layer: string; owner: string; fixTaskId: string; retestScope: string[] };
+type Routing = {
+  layer: string;
+  owner: string;
+  fixTaskId: string;
+  retestScope: string[];
+};
 const releaseRouting = new WeakMap<Attempt, Routing | null | undefined>();
 
 function routing(value: unknown, caseId: string): Routing | null | undefined {
@@ -17,10 +26,13 @@ function routing(value: unknown, caseId: string): Routing | null | undefined {
     row.owner !== row.fixTaskId ||
     !Array.isArray(row.retestScope) ||
     !row.retestScope.length ||
-    !row.retestScope.every((id: unknown) => typeof id === "string" && id.length > 0) ||
+    !row.retestScope.every(
+      (id: unknown) => typeof id === "string" && id.length > 0,
+    ) ||
     new Set(row.retestScope).size !== row.retestScope.length ||
     !row.retestScope.includes(caseId)
-  ) return;
+  )
+    return;
   return {
     layer: row.layer as string,
     owner: row.owner as string,
@@ -59,11 +71,14 @@ export function compareBoundRemediation(
       audio.attemptedAt <= previous ||
       audio.attemptedAt !== release.attemptedAt ||
       audio.formalStatus !== release.formalStatus
-    ) return unknown;
+    )
+      return unknown;
     previous = audio.attemptedAt;
-    const required = audio.formalStatus === "failed" || audio.formalStatus === "blocked";
+    const required =
+      audio.formalStatus === "failed" || audio.formalStatus === "blocked";
     if (!required) {
-      if (audio.remediation !== null || releaseRouting.get(release) !== null) return unknown;
+      if (audio.remediation !== null || releaseRouting.get(release) !== null)
+        return unknown;
       continue;
     }
     applicable++;
@@ -76,7 +91,8 @@ export function compareBoundRemediation(
       ...(a.fixTaskId === b.fixTaskId ? [] : ["fix_task"]),
       ...(a.retestScope.length === b.retestScope.length &&
       a.retestScope.every((id) => b.retestScope.includes(id))
-        ? [] : ["retest_scope"]),
+        ? []
+        : ["retest_scope"]),
     ];
     if (fields.length) differences.push({ index, fields });
   }

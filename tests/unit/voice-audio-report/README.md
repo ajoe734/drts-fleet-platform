@@ -159,6 +159,22 @@ jq '.refreezeReview.scopeConsistency.cases[] | select(.executionStatus == "misma
 - [readFreeze](./refreeze-review.ts) 用 [runCoverage](../voice-release-evidence/run-coverage.ts) 的 `forReview` 取得同次讀取的發布投影。WeakMap 只以該次投影的 attempt 物件為鍵。公開發布 JSON 不含這些身分值，重新解析也無法還原關聯。若發布輸入錯誤或缺投影，審查捨棄發布側資料，保留獨立音訊報告與 `release_input_error`。
 - 逐組 `execution.status` 只在完整相符時給 `matched`。可比的身分有差異為 `mismatch`，兩側全程明確沒有執行為 `not_applicable`。缺欄、拒收、歷史未綁定或只剩公開 JSON 為 `unknown`。混有未執行者不給整組相符。逐案 `executionStatus` 優先列確定差異，所有組相符才給相符。無 D2 義務或所有組皆未執行為 `not_applicable`，其餘含無歷史的 D2 案為 `unknown`。診斷不改變歷史、階段、歸因、重測或驗收信用。
 
+### DEV-16 修復歸屬及重測範圍核對
+
+此增量交回原卡 `VOICE-E2E-REPORT-001` 的 `triage_retest_and_signoff`；不代行 86 案實測、真實通話、人評或外部簽核。沿用上方兩份正式快照入口。逐案讀 `refreezeReview.scopeConsistency.cases[].remediationStatus`，逐組讀 `groups[].remediation`：
+
+```sh
+jq '.refreezeReview.scopeConsistency.cases[] | select(.remediationStatus == "mismatch") | {caseId, groups: [.groups[] | select(.remediation.status == "mismatch") | .remediation.differences]}' "$REVIEW_JSON"
+```
+
+[compareGroup](./scope-consistency.ts) 先核對同案、候選、profile、scope 及完整同序且唯一的 run；[compareBoundRemediation](./remediation-consistency.ts) 只比較兩個正式核對器已接受的失敗／阻礙歸屬（`layer`、`owner`、`fixTaskId`）及 `retestScope` 的案例集合。範圍依 [reconcileRemediation](./remediation-routing.mjs) 契約核對，順序不影響集合；缺少案例綁定、歸屬或範圍時回 `unknown`，不得從失敗階段或缺件推測。未有失敗或阻礙的組為 `not_applicable`；混合可比與不適用組遵循既有逐案彙整規則。發布讀取器只以同次投影的 attempt 物件 WeakMap 保留歸屬，不修改公開發布 JSON；序列化後無法恢復私有歸屬。差異只顯示組內位置與 `layer`、`owner`、`fix_task`、`retest_scope` 類別，不顯示任務、案例集合、案例摘要、執行或通話識別。原版本判決、退出碼與零實測信用不變。
+
+| 驗收／觸發                           | 正式依據及原始判斷 → 增量結果                                                                                                                                                                                                                                                                                         | 證據與限制                                                                      |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 同案同執行不同合法範圍               | [兩目錄入口測試](./refreeze-review.test.ts) 固定候選、profile、scope、run、時間、關聯、失敗結果與後續重測，僅改 L03 失敗宣告的合法範圍（二案改為一案），其餘必要索引不變。兩份讀取器均接受。變更前 `compareD2Scopes` 未比較歸屬；測試去掉新增欄位後逐欄核對舊診斷相同；新診斷報 `retest_scope` 位置 0。               | 合成 WAV、控制端快照；保留前後 release 公開 JSON 相同及原 findings 相同的斷言。 |
+| 同值、錯案、跨次、缺證、不適用及隱私 | [投影測試](./remediation-consistency.test.ts) 核對同值及集合換序、不同合法範圍、歸屬類別、錯案／錯置、雙次交換、缺證、公開 JSON 往返失綁及無失敗組。不完整組不報相符。                                                                                                                                                | 不重建 owner 路由；正式入口測試核對輸出無原始識別。                             |
+| 回歸／交審                           | 起始 `origin/dev` 為 `5113ad7b788edf06993780ac0f2ffc68cc379acb`（已包含 #4216）。Vitest 兩目錄 557 過、Node 音訊 246 過、CI 守門 4 過；scoped TS、lint、格式檢查通過。root TS 退出 2，有 88 項非本卡 workspace exports／型別問題，無本卡診斷；命令、SHA 與退出碼見 `.local/VOICE-E2E-REPORT-001-DEV-16/results.log`。 | 候選交 Codex 同版獨審，完整 CI／merge 待 lifecycle；不代表原卡驗收。            |
+
 ### DEV-15 交付核對
 
 起始 `origin/dev` 為 `5d5b7100411007d43bef08ce72c73b5ab17dc8ad`。從已推送的 `d819a0904` 接續，合入 `f3efa90b9e392d2a50b265c765e41639b8528a5c`，兩個報告目錄在該基準與 #4209 合併版 `59cd91010dc5d5c312fbd4b28b74c3d11f18aa95` 相同。沿用正式核對器。修正前為 `1af45f2422319b3dba8126bd22b065c5f23ac82b`，補測版為 `386d40baa6b6ac2b4510f4d01b266a0d34bc58c2`，程式及測試版為 `18d97d92892e093b6a33636444b63663507d2dc3`。本輪工作樹的 `.local/VOICE-E2E-REPORT-001-DEV-15/<短 SHA>/results.log` 記錄完整 SHA、命令與退出碼。最終候選見 handoff。

@@ -261,15 +261,15 @@ function report(input?: CoverageInput) {
           attempts: scope.attempts.map((attempt) =>
             bindReleaseRemediation(
               bindReleaseExecution(
-              {
-                runIdHash: identifier(attempt.runIdHash, digest),
-                ...projectHarnessOutcome(attempt.harnessOutcome),
-                ...projectStages(attempt),
-                attemptedAt: attempt.attemptedAt,
-                formalStatus: attempt.formalStatus,
-                gaps: attempt.gaps,
-              },
-              attempt.correlation,
+                {
+                  runIdHash: identifier(attempt.runIdHash, digest),
+                  ...projectHarnessOutcome(attempt.harnessOutcome),
+                  ...projectStages(attempt),
+                  attemptedAt: attempt.attemptedAt,
+                  formalStatus: attempt.formalStatus,
+                  gaps: attempt.gaps,
+                },
+                attempt.correlation,
               ),
               attempt.remediation,
               row.case_id,

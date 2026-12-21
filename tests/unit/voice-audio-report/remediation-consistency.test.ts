@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { bindReleaseRemediation, compareBoundRemediation } from "./remediation-consistency";
+import {
+  bindReleaseRemediation,
+  compareBoundRemediation,
+} from "./remediation-consistency";
 
 const caseId = "VA-L03";
 const other = "VA-B04";
@@ -11,15 +14,12 @@ const base = {
   retestScope: [caseId, other],
 };
 const time = (i: number) => `2026-12-14T0${i}:00:00.000Z`;
-function pair(
-  a: unknown = base,
-  b: unknown = base,
-  statuses = ["failed"],
-) {
+function pair(a: unknown = base, b: unknown = base, statuses = ["failed"]) {
   const audio = statuses.map((formalStatus, i) => ({
     formalStatus,
     attemptedAt: time(i),
-    remediation: formalStatus === "failed" || formalStatus === "blocked" ? a : null,
+    remediation:
+      formalStatus === "failed" || formalStatus === "blocked" ? a : null,
   }));
   const release = statuses.map((formalStatus, i) =>
     bindReleaseRemediation(
@@ -32,19 +32,48 @@ function pair(
 }
 
 it("compares verified owner and unordered scope set without disclosing task or case names", () => {
-  expect(compareBoundRemediation(pair(base, { ...base, retestScope: [other, caseId] }), caseId))
-    .toEqual({ status: "matched", differences: [] });
-  const result = compareBoundRemediation(pair(base, { ...base, retestScope: [caseId] }), caseId);
-  expect(result).toEqual({ status: "mismatch", differences: [{ index: 0, fields: ["retest_scope"] }] });
+  expect(
+    compareBoundRemediation(
+      pair(base, { ...base, retestScope: [other, caseId] }),
+      caseId,
+    ),
+  ).toEqual({ status: "matched", differences: [] });
+  const result = compareBoundRemediation(
+    pair(base, { ...base, retestScope: [caseId] }),
+    caseId,
+  );
+  expect(result).toEqual({
+    status: "mismatch",
+    differences: [{ index: 0, fields: ["retest_scope"] }],
+  });
   expect(JSON.stringify(result)).not.toMatch(/VA-|VOICE-E2E|[a-f0-9]{64}/);
-  expect(compareBoundRemediation(pair(base, { ...base, owner: "VOICE-E2E-FAULT-001", fixTaskId: "VOICE-E2E-FAULT-001" }), caseId))
-    .toEqual({ status: "mismatch", differences: [{ index: 0, fields: ["owner", "fix_task"] }] });
+  expect(
+    compareBoundRemediation(
+      pair(base, {
+        ...base,
+        owner: "VOICE-E2E-FAULT-001",
+        fixTaskId: "VOICE-E2E-FAULT-001",
+      }),
+      caseId,
+    ),
+  ).toEqual({
+    status: "mismatch",
+    differences: [{ index: 0, fields: ["owner", "fix_task"] }],
+  });
 });
 
 it("does not infer ownership from missing, misbound or wrong-case evidence", () => {
-  for (const value of [null, { ...base, retestScope: [other] }, { ...base, owner: "WRONG" }]) {
-    expect(compareBoundRemediation(pair(base, value), caseId)).toEqual({ status: "unknown" });
-    expect(compareBoundRemediation(pair(value, base), caseId)).toEqual({ status: "unknown" });
+  for (const value of [
+    null,
+    { ...base, retestScope: [other] },
+    { ...base, owner: "WRONG" },
+  ]) {
+    expect(compareBoundRemediation(pair(base, value), caseId)).toEqual({
+      status: "unknown",
+    });
+    expect(compareBoundRemediation(pair(value, base), caseId)).toEqual({
+      status: "unknown",
+    });
   }
   const bound = pair();
   bindReleaseRemediation(bound.release.attempts[0]!, undefined, caseId);
@@ -52,8 +81,9 @@ it("does not infer ownership from missing, misbound or wrong-case evidence", () 
   bindReleaseRemediation(bound.release.attempts[0]!, base, caseId);
   // The release projection cannot be recovered by parsing its public JSON.
   const roundTrip = JSON.parse(JSON.stringify(bound.release));
-  expect(compareBoundRemediation({ audio: bound.audio, release: roundTrip }, caseId))
-    .toEqual({ status: "unknown" });
+  expect(
+    compareBoundRemediation({ audio: bound.audio, release: roundTrip }, caseId),
+  ).toEqual({ status: "unknown" });
   expect(compareBoundRemediation(null, caseId)).toEqual({ status: "unknown" });
 });
 
@@ -68,8 +98,9 @@ it("keeps ordered attempts separate; withholds partial matches and non-applicabl
   });
   bindReleaseRemediation(bound.release.attempts[1]!, null, caseId);
   expect(compareBoundRemediation(bound, caseId)).toEqual({ status: "unknown" });
-  expect(compareBoundRemediation(pair(null, null, ["passed", "not_run"]), caseId))
-    .toEqual({ status: "not_applicable" });
+  expect(
+    compareBoundRemediation(pair(null, null, ["passed", "not_run"]), caseId),
+  ).toEqual({ status: "not_applicable" });
   const cross = pair(base, base, ["failed", "blocked"]);
   cross.release.attempts.reverse();
   expect(compareBoundRemediation(cross, caseId)).toEqual({ status: "unknown" });
