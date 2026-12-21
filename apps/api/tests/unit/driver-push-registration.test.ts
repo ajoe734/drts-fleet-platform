@@ -243,7 +243,19 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
                         current.token_sha256 === tokenSha &&
                         current.driver_id === driverId &&
                         current.device_id === deviceId &&
-                        current.status === "active",
+                        (current.status === "active" ||
+                          (hasExplicitKey &&
+                            current.binding_id === bindingId &&
+                            current.status === "revoked" &&
+                            current.status_reason === "driver_unregistered" &&
+                            !targets.some(
+                              (other) =>
+                                other.provider === provider &&
+                                other.token_sha256 === tokenSha &&
+                                other.status === "active" &&
+                                (other.driver_id !== driverId ||
+                                  other.device_id !== deviceId),
+                            ))),
                     )))) ||
               (t.binding_id === bindingId &&
                 t.status === "revoked" &&
@@ -345,6 +357,55 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
         rowCount: 1,
         rows: [projectSafe(target)],
       };
+    }
+
+    if (sql.includes("AND token_sha256 <> $4")) {
+      const [driverId, deviceId, provider, tokenSha] = values as [
+        string,
+        string,
+        string,
+        string,
+      ];
+      const now = nextNow();
+      for (const t of targets) {
+        if (
+          t.driver_id === driverId &&
+          t.device_id === deviceId &&
+          t.provider === provider &&
+          t.token_sha256 !== tokenSha &&
+          (t.status === "active" ||
+            (t.status === "revoked" &&
+              t.status_reason === "driver_unregistered"))
+        ) {
+          t.status = "revoked";
+          t.status_reason = "token_rotated";
+          t.revoked_at ??= now;
+          t.updated_at = now;
+        }
+      }
+      return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
+    }
+
+    if (sql.includes("AND (driver_id <> $3 OR device_id <> $4)")) {
+      const [provider, tokenSha, driverId, deviceId] = values as [
+        string,
+        string,
+        string,
+        string,
+      ];
+      for (const t of targets) {
+        if (
+          t.provider === provider &&
+          t.token_sha256 === tokenSha &&
+          (t.driver_id !== driverId || t.device_id !== deviceId) &&
+          t.status === "revoked" &&
+          t.status_reason === "driver_unregistered"
+        ) {
+          t.status_reason = "token_rebound";
+          t.updated_at = nextNow();
+        }
+      }
+      return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
     }
 
     if (sql.includes("status_reason = 'token_rotated'")) {
