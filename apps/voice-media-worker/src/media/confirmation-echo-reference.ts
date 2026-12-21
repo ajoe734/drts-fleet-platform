@@ -838,14 +838,45 @@ export class RecentCarrierAudio {
   #next = 0;
   #length = 0;
   #source: string | number | undefined;
+  // The real playback loop hands successive chunks to the PBX leg back to
+  // back, far faster than they are actually played out (the leg itself
+  // paces the wire). Stamping a chunk with its mere hand-off time makes a
+  // long readback's trailing frames look sent long before they are truly
+  // audible, starving the 2 s near-field echo window of anything to
+  // compare against. Track the estimated playout timeline instead: each
+  // chunk starts no earlier than "now" and no earlier than the previous
+  // chunk's own estimated completion.
+  #playoutClockEnd = 0;
 
-  recordSent(source: string | number, chunk: Uint8Array): void {
-    const now = performance.now();
+  /** Estimated `performance.now()`-scale start of this chunk's actual
+   * playout to the caller. Shared by every `recordSent` call on this
+   * instance and by the `ConfirmationEchoReference` of the readback this
+   * instance is currently tracking (`beginReadback`), so history and
+   * readback timestamps stay on one timeline. */
+  estimatePlayoutStart(sampleCount: number): number {
+    const start = Math.max(performance.now(), this.#playoutClockEnd);
+    this.#playoutClockEnd = start + sampleCount / 8; // 8 kHz G.711 mu-law
+    return start;
+  }
+
+  /** A real PBX flush (barge-in, stop, or a generation/ownership change)
+   * discards whatever was handed off but never actually played; playout of
+   * whatever comes next genuinely resumes from real time, not from the
+   * stale estimate of a turn that no longer exists. */
+  resetPlayoutClock(): void {
+    this.#playoutClockEnd = 0;
+  }
+
+  recordSent(
+    source: string | number,
+    chunk: Uint8Array,
+    sentAt = performance.now(),
+  ): void {
     // Numbers identify local prompt sequences, strings provider responses.
     const start = Math.max(0, chunk.length - HISTORY_SAMPLES);
     for (let i = start; i < chunk.length; i++) {
       this.#starts[this.#next] = i === 0 && source !== this.#source ? 1 : 0;
-      this.#times[this.#next] = now;
+      this.#times[this.#next] = sentAt;
       this.#audio[this.#next] = chunk[i]!;
       this.#next = (this.#next + 1) % HISTORY_SAMPLES;
     }
@@ -890,6 +921,7 @@ export class RecentCarrierAudio {
     this.#times.fill(0);
     this.#length = this.#next = 0;
     this.#source = undefined;
+    this.resetPlayoutClock();
   }
 }
 
@@ -946,14 +978,14 @@ export class ConfirmationEchoReference {
     // no authority and shares the current comparison and storage limits.
   }
 
-  recordSent(frame: Uint8Array): void {
+  recordSent(frame: Uint8Array, sentAt = performance.now()): void {
     if (this.#disposed) return;
     if (!(frame instanceof Uint8Array) || frame.length !== FRAME) {
       // A gap or truncation destroys the correspondence with the sent leg.
       this.dispose();
       return;
     }
-    if (!this.#append(undefined, frame)) return;
+    if (!this.#append(undefined, frame, sentAt)) return;
     const pcm = this.#samples.subarray(this.#length, this.#length + FRAME);
     let sum = 0;
     let power = 0;
@@ -976,15 +1008,23 @@ export class ConfirmationEchoReference {
   /** Provider deltas can have arbitrary packet boundaries. Keep contiguous
    * samples within a response, and preserve the silence-padded edges of
    * earlier playback. Follow-up audio can never qualify a missing prompt. */
-  recordFollowUp(responseId: string, chunk: Uint8Array): boolean {
+  recordFollowUp(
+    responseId: string,
+    chunk: Uint8Array,
+    sentAt = performance.now(),
+  ): boolean {
     if (!this.#audible) {
       this.dispose();
       return false;
     }
-    return this.#append(responseId, chunk);
+    return this.#append(responseId, chunk, sentAt);
   }
 
-  #append(responseId: string | symbol | undefined, chunk: Uint8Array): boolean {
+  #append(
+    responseId: string | symbol | undefined,
+    chunk: Uint8Array,
+    sentAt = performance.now(),
+  ): boolean {
     // The PBX does not measure the pause between responses. Keep both the
     // padded edges and the contiguous transition in the same bounded scan:
     //   ... tail | silence | head | silence | tail | full new response
@@ -1006,12 +1046,11 @@ export class ConfirmationEchoReference {
       this.#length += extra;
     }
     this.#lastResponseId = responseId;
-    const now = performance.now();
     const pcm = muLawToPcm16(chunk);
     const offset = FRAME + this.#length;
     this.#samples.set(pcm, offset);
     this.#sentAt?.fill(
-      now,
+      sentAt,
       this.#length + FRAME - extra,
       offset + chunk.length,
     );
