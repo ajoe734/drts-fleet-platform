@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   OwnedOrderRecord,
   TrustedExecutionContext,
@@ -17,6 +17,7 @@ import type {
 import { VoiceDispatchProjectionService } from "../../../apps/api/src/modules/voice-booking/voice-dispatch-projection.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 
 const SID = "vs-query-1";
 const SCOPE_ID = "scope-taxi-1";
@@ -69,6 +70,10 @@ function makeRepoStub(config: {
     voiceSessionId: SID,
     callId: CALL_ID,
     resourceScopeId: SCOPE_ID,
+    routeProfileVersion: 1,
+    leaseEpoch: 1,
+    controlOwner: "ai",
+    lineBindingId: "line-1",
   };
   const intents: Partial<VoiceIntentRecord>[] = config.boundOrders.map((b) => ({
     intentId: b.intentId,
@@ -101,6 +106,8 @@ function makeRepoStub(config: {
     findResourceScopeById: async () => ({
       resourceScopeId: SCOPE_ID,
       brandId: "brand-1",
+      status: "active",
+      runtimeMapping: {},
     }),
     listSessionIntents: async () => intents as VoiceIntentRecord[],
     findIntentByOperationRef: async (_sid: string, opRef: string) =>
@@ -271,22 +278,20 @@ function makePorts(
       args: Record<string, unknown>,
       execRef: string,
     ) {
-      const authorizedOrderIds = await authorization.listAuthorizedOrderIds(
-        SID,
-        SCOPE_ID,
-      );
-      return ports.executeToolCall({ name, args } as never, {
-        claims: makeClaims(),
-        trustedContext: makeTrusted(execRef),
-        authorizedOrderIds,
-        verifiedCallScope: {
-          lineBindingId: "line-1",
-          resourceScope: {
-            brandId: "brand-1",
-            runtimeMapping: {},
-          },
+      const gateway = new VoiceToolGatewayService(
+        { authenticate: async () => makeClaims() } as never,
+        repo,
+        authorization,
+        ports,
+        {
+          headers: {},
+          deadline: Date.now() + 10_000,
+          signal: new AbortController().signal,
         },
-        signal: new AbortController().signal,
+      );
+      return gateway.executeToolCall({
+        toolCall: { name, args },
+        trustedContext: makeTrusted(execRef),
       });
     },
   };
@@ -389,6 +394,169 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
     expect(orders.get("ORD-B")?.status).toBe("created");
   });
 
+  describe("C09 list_bookings through the gateway", () => {
+    function fixture() {
+      const orders = new Map([
+        [
+          "before",
+          makeOrder({
+            orderId: "before",
+            createdAt: "2026-12-31T15:59:59.999Z",
+            status: "completed",
+          }),
+        ],
+        [
+          "b",
+          makeOrder({
+            orderId: "b",
+            createdAt: "2027-01-01T00:00+0800",
+            status: "cancelled",
+          }),
+        ],
+        ["a", makeOrder({ orderId: "a", createdAt: "2026-12-31T16:00Z" })],
+        [
+          "late",
+          makeOrder({
+            orderId: "late",
+            createdAt: "2027-01-01T15:59:59.999Z",
+            pickup: { ...makeOrder({}).pickup, address: "松山機場" },
+          }),
+        ],
+        [
+          "after",
+          makeOrder({ orderId: "after", createdAt: "2027-01-01T16:00Z" }),
+        ],
+        [
+          "expired",
+          makeOrder({
+            orderId: "expired",
+            createdAt: "2026-12-31T16:00Z",
+            status: "cancelled",
+          }),
+        ],
+      ]);
+      const read = vi.spyOn(orders, "get");
+      const repo = makeRepoStub({
+        boundOrders: [{ intentId: "intent", orderId: "before" }],
+        grantedOrderRefs: ["b", "late", "missing", "after", "a"],
+        expiredGrantOrderRefs: ["expired"],
+      });
+      const { run } = makePorts(repo, orders);
+      return {
+        read,
+        list: (args: Record<string, unknown>) =>
+          run("list_bookings", args, "exec-filter"),
+      };
+    }
+
+    it("orders by instant descending, ref ascending for ties, unknown times last", async () => {
+      const { list } = fixture();
+      const expected = ["after", "late", "a", "b", "before", "missing"].map(
+        (booking_ref) => ({ booking_ref }),
+      );
+      expect((await list({})).data.bookings).toMatchObject(expected);
+      expect((await list({})).data.bookings).toMatchObject(expected);
+    });
+
+    it("intersects inclusive Taipei dates, half-open offset instants and status without exposing missing rows", async () => {
+      const { list } = fixture();
+      expect(
+        (
+          await list({
+            from: "2026-12-31T16:00Z",
+            to: "2027-01-02T00:00+08:00",
+          })
+        ).data.bookings,
+      ).toMatchObject([
+        { booking_ref: "late" },
+        { booking_ref: "a" },
+        { booking_ref: "b" },
+      ]);
+      expect(
+        (
+          await list({
+            from: "2027-01-01",
+            to: "2027-01-01",
+            status: "created",
+          })
+        ).data.bookings,
+      ).toMatchObject([{ booking_ref: "late" }, { booking_ref: "a" }]);
+      expect(
+        (
+          await list({
+            from: "2027-01-01T23:30+08:00",
+            to: "2027-01-01",
+            hint: "信義區",
+            status: "created",
+          })
+        ).data.bookings,
+      ).toMatchObject([{ booking_ref: "late" }]);
+      expect(
+        await list({ from: "2027-01-01", status: "completed" }),
+      ).toMatchObject({ outcome: "ok", data: { bookings: [] } });
+      expect(
+        (await list({ to: "2026-12-31", status: "已完成" })).data.bookings,
+      ).toMatchObject([{ booking_ref: "before" }]);
+    });
+
+    it("resolves a single authorized trip only after all filters, using Taipei tomorrow at the year boundary", async () => {
+      const clock = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(Date.parse("2026-12-30T16:01Z"));
+      try {
+        const { list, read } = fixture();
+        const hint = "明天那一趟";
+        expect(await list({ hint })).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+        expect(await list({ hint, status: "已取消" })).toMatchObject({
+          outcome: "ok",
+          data: { bookings: [{ booking_ref: "b", status: "cancelled" }] },
+        });
+        expect(
+          await list({ hint, status: "cancelled", to: "2026-12-31" }),
+        ).toMatchObject({ outcome: "needs_input", data: { bookings: [] } });
+        expect(
+          await list({ hint: "明天下午那一趟", status: "已取消" }),
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+        expect((await list({ hint: "松山機場" })).data.bookings).toMatchObject([
+          { booking_ref: "late" },
+        ]);
+        expect((await list({ hint: "before" })).data.bookings).toMatchObject([
+          { booking_ref: "before" },
+        ]);
+        const denied = await list({ hint: "expired" });
+        expect(denied).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+        expect(denied).toEqual(await list({ hint: "不存在" }));
+        expect(read).not.toHaveBeenCalledWith("expired");
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it.each([
+      { from: "2026-02-29" },
+      { to: "2026-12-31T09:00+99:00" },
+      { from: "2027-01-02", to: "2027-01-01" },
+      { status: "未知狀態" },
+      { hint: "那一趟" },
+      { hint: "台北車站" },
+    ])("asks for clarification instead of guessing for %j", async (args) => {
+      expect(await fixture().list(args)).toMatchObject({
+        outcome: "needs_input",
+        data: { bookings: [] },
+        suggested_next_actions: ["list_bookings"],
+      });
+    });
+  });
+
   it("VA-S01: reports IDENTITY_REQUIRED when the call has no bound or granted bookings yet", async () => {
     const repo = makeRepoStub({ boundOrders: [] });
     const { run } = makePorts(repo);
@@ -397,7 +565,9 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
     expect(list.outcome).toBe("needs_identity");
     expect(list.error_code).toBe("IDENTITY_REQUIRED");
     expect(list.data.bookings).toEqual([]);
-    expect(list.suggested_next_actions).toContain("begin_identity_verification");
+    expect(list.suggested_next_actions).toContain(
+      "begin_identity_verification",
+    );
   });
 
   it("VA-R04/R08: list_bookings keeps an unreadable authorized order as status unknown, and get_booking fails closed with RESOURCE_NOT_ACCESSIBLE", async () => {
