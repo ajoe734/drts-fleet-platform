@@ -105,37 +105,43 @@ for (const elapsed of [4, 5, 6]) {
   });
 }
 
-test("a late final stage cannot transfer ownership within the overall budget", async () => {
-  const { options, scheduler, releases } = setup({ A: 4, B: 5 });
-  scheduler.advance(20);
+test("timely fulfillment remains valid when timer cleanup crosses the deadline", async () => {
+  const { options, scheduler, releases } = setup({ A: 4 });
+  const clear = scheduler.clearTimer;
+  scheduler.clearTimer = (token) => {
+    clear(token);
+    scheduler.advance(2);
+  };
   const result = await runLifecycle(options);
 
-  assertTimeout(result, "B");
-  assert.equal(result.settledAtMs, 29);
-  assert.deepEqual(result.cleanup, [{ id: "A", status: "released" }]);
-  assert.deepEqual(result.lateArrivals, [
-    { id: "B", status: "late_released", settledAtMs: 29 },
-  ]);
-  assert.deepEqual(releases, [
-    { resource: "B", lateArrival: true },
-    { resource: "A", lateArrival: false },
-  ]);
+  assert.equal(result.settledAtMs, 6);
+  assert.equal(result.status, "ready");
+  assert.deepEqual(result.lateArrivals, []);
+  await result.dispose();
+  assert.deepEqual(releases, [{ resource: "A", lateArrival: false }]);
 });
 
-test("the overall deadline shortens a running stage even with delayed timers", async () => {
-  const { options, releases } = setup({ A: 4, B: 2 });
-  const result = await runLifecycle({ ...options, overallTimeoutMs: 6 });
+for (const [limit, overallTimeoutMs, duration] of [
+  ["stage", 100, 5],
+  ["overall", 6, 2],
+]) {
+  test(`final B fulfills at its effective ${limit} deadline with delayed timers`, async () => {
+    const { options, scheduler, releases } = setup({ A: 4, B: duration });
+    scheduler.advance(20);
+    const result = await runLifecycle({ ...options, overallTimeoutMs });
 
-  assertTimeout(result, "B");
-  assert.deepEqual(result.cleanup, [{ id: "A", status: "released" }]);
-  assert.deepEqual(result.lateArrivals, [
-    { id: "B", status: "late_released", settledAtMs: 6 },
-  ]);
-  assert.deepEqual(releases, [
-    { resource: "B", lateArrival: true },
-    { resource: "A", lateArrival: false },
-  ]);
-});
+    assertTimeout(result, "B");
+    assert.equal(result.settledAtMs, 24 + duration);
+    assert.deepEqual(result.cleanup, [{ id: "A", status: "released" }]);
+    assert.deepEqual(result.lateArrivals, [
+      { id: "B", status: "late_released", settledAtMs: 24 + duration },
+    ]);
+    assert.deepEqual(releases, [
+      { resource: "B", lateArrival: true },
+      { resource: "A", lateArrival: false },
+    ]);
+  });
+}
 
 test("late and earlier release failures and a rejecting observer preserve the timeout", async () => {
   const { options, calls, releases } = setup({ A: 1, B: 1, C: 6, D: 0 });
@@ -194,15 +200,23 @@ for (const via of ["timer", "cancellation"]) {
     );
     const started = Promise.withResolvers();
     const pending = Promise.withResolvers();
+    const observed = Promise.withResolvers();
     options.stages[0].acquire = () => {
       calls.push("A");
       started.resolve();
       return pending.promise;
     };
-    const run = runLifecycle({ ...options, cancellation });
+    const run = runLifecycle({
+      ...options,
+      cancellation,
+      onStageSettled: (report) => observed.resolve(report),
+    });
     await started.promise;
     if (via === "cancellation") cancellation.cancel("stop");
     scheduler.advance(6);
+    const report = await observed.promise;
+    assert.equal(report.id, "A");
+    assert.equal(report.status, via === "timer" ? "timed_out" : "cancelled");
     pending.resolve("A");
     const result = await run;
 
