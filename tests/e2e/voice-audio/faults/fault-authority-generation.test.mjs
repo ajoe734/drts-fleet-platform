@@ -135,6 +135,31 @@ for (const [order, pair] of [
     await check(pair(accepted, pending), []);
   });
 
+  for (const [reason, change] of [
+    ["another operation", { operationRef: "other" }],
+    ["another tool", { toolCallIdHash: "9".repeat(64) }],
+    [
+      "another receipt and connection",
+      { receiptId: "other-receipt", connectionIdHash: "f".repeat(64) },
+    ],
+    ["zero generation", { generation: 0 }],
+    ["undefined generation", { generation: undefined }],
+  ]) {
+    test(`C06 an identical trace cannot hide ${reason} on replay, ${order}`, async () => {
+      for (const current of [accepted, committed]) {
+        const extra = {
+          ...current,
+          eventId: "extra",
+          generation: 2,
+          ...change,
+        };
+        const events = pair(current, extra);
+        assert.equal(toolHistory(plan, events, 20), null);
+        await check(events, []);
+      }
+    });
+  }
+
   test(`C06 standalone stale dispatch, API and output evidence also block both triggers, ${order}`, async () => {
     for (const type of [
       "tool_dispatched",
