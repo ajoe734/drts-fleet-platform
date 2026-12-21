@@ -62,7 +62,9 @@ function collect(
   for (const scope of scopes) {
     if (
       !scope ||
+      typeof scope.candidateSha !== "string" ||
       !/^[a-f0-9]{40}$/.test(scope.candidateSha) ||
+      typeof scope.scopeSha256 !== "string" ||
       !/^[a-f0-9]{64}$/.test(scope.scopeSha256) ||
       typeof scope.profile !== "string" ||
       !scope.profile ||
@@ -82,6 +84,7 @@ function collect(
     for (const cost of scope.runCosts) {
       if (
         !cost ||
+        typeof cost.runIdHash !== "string" ||
         !/^[a-f0-9]{64}$/.test(cost.runIdHash) ||
         typeof cost.attemptedAt !== "string" ||
         !cost.attemptedAt ||
@@ -142,8 +145,8 @@ export function compareRunCosts(
   releaseRejected: boolean,
 ) {
   const gaps: string[] = [];
-  if (audioError) gaps.push("audio_input_error");
-  if (!release) gaps.push("release_input_error");
+  if (audioError || !Array.isArray(audio)) gaps.push("audio_input_error");
+  if (!Array.isArray(release)) gaps.push("release_input_error");
   if (releaseRejected) gaps.push("release_audio_rejected");
   const byScope = new Map<string, Group>();
   if (!gaps.length && release) {
