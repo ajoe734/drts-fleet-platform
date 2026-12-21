@@ -265,6 +265,12 @@
       "amended_at": "2026-12-17",
       "scope": "Append V0151__voice_handoff_reason_capacity.sql to voice_callback_allocations and this amendment; preserve all prior allocations, amendments, and push-channel-sd-20261006 length pins.",
       "reason": "Registers V0151__voice_handoff_reason_capacity.sql after V0150__subsidy_rules.sql on origin/dev (verified against origin/dev and 227 open dev-based PRs; V0149 from superseded PR #4034 is skipped to avoid out-of-order migration insertion) so schema-allocation guards account for V0151."
+    },
+    {
+      "amended_by_task_id": "DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-6",
+      "amended_at": "2026-12-21",
+      "scope": "Append V0152__driver_push_device_targets.sql to driver_push_allocations and this amendment; preserve all existing reservations, length pins and collision guards.",
+      "reason": "Registers the driver push target and idempotency request tables delivered by PR #4277. V0152 follows V0151 on origin/dev bdc5955a34c36902631ab49f0a3843e17495b085; V0078 remains the device-binding authority. Both highest-migration collectors must include this new group without relaxing uniqueness or exact-filename assertions."
     }
   ],
   "voice_application_allocations": [
@@ -1303,6 +1309,26 @@
       "table_invariants": [
         "admin.audit_logs.actor_ref: nullable varchar(255) holding the verbatim actor identifier. actor_id stays uuid; real principal IDs are principal_<uuid> and were stored as NULL there. Additive column only; existing rows and the V0080 append-only triggers are unchanged."
       ]
+    }
+  ],
+  "driver_push_allocations": [
+    {
+      "task_id": "DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-6",
+      "version": "V0152",
+      "migration_filename": "V0152__driver_push_device_targets.sql",
+      "domain": "driver_push_device_targets",
+      "target_schema": "iam",
+      "primary_tables": [
+        "iam.driver_push_device_targets",
+        "iam.driver_push_registration_requests"
+      ],
+      "referenced_tables": ["iam.driver_device_bindings"],
+      "table_invariants": [
+        "iam.driver_push_device_targets.binding_id references the V0078 iam.driver_device_bindings(binding_id) with ON DELETE CASCADE; push tokens do not change authentication credentials.",
+        "Partial unique indexes allow only one active target per binding_id and one active (provider, token_sha256) across bindings, while keeping revoked and invalidated history for stale replay checks.",
+        "iam.driver_push_registration_requests has PRIMARY KEY (driver_id, request_id), a SHA-256 request fingerprint, target_id and binding_id foreign keys with ON DELETE CASCADE; raw tokens are not stored in this request ledger."
+      ],
+      "description": "司機現役裝置推播 token 目標與登錄冪等請求紀錄，依 V0078 裝置綁定權威核對。"
     }
   ],
   "driver_onboarding_allocations": [
