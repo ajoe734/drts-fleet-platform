@@ -371,6 +371,11 @@ function checkHangupCorrelation(
     if (hangup.endedMs < ari.externalMediaStartedMs) {
       reasons.push("hangup_before_external_media_start");
     }
+    // The event and channel end share the execution clock, even if the
+    // probe retrieves the hangup after teardown.
+    if (hangup.endedMs > ari.channelEndedMs) {
+      reasons.push("hangup_after_channel_end");
+    }
   }
   return {
     status: reasons.length ? "fail" : "pass",

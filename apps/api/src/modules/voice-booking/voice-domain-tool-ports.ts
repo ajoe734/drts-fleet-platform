@@ -11,7 +11,11 @@ import {
   type VoiceResolvedLocation,
   type VoiceToolErrorCode,
   type VoiceToolExecutionResult,
+  DEFAULT_PRODUCT_TIMEZONE,
+  OWNED_ORDER_STATUSES,
   bookingTimingSchema,
+  convertCalendarRangeToInstantRange,
+  voiceAbsoluteTimeSchema,
   verificationTargetSchema,
   voiceAgentToolCallSchema,
   voiceToolErrorCodeSchema,
@@ -486,6 +490,87 @@ class ConfirmedEffectRejectedError extends Error {
     }
   }
 }
+
+interface BookingInstant {
+  secondStartMs: number;
+  fraction: string;
+}
+
+function bookingPickupTime(order: OwnedOrderRecord | null) {
+  const pickup = originalPickupTime(order);
+  if (!order || pickup.timing_mode !== "scheduled" || !pickup.requested_at)
+    return pickup;
+
+  // Rebooking validates the window and qualification at millisecond precision
+  // and normalizes to UTC. Preserve finer digits for both booking reads.
+  const window = order.reservationWindowStart;
+  const requested = order.bookingQualification?.requestedAt;
+  const subMs = (value: string) =>
+    value.match(/\.\d{3}(\d+)/)?.[1]?.replace(/0+$/, "") ?? "";
+  if (window && requested && subMs(window) !== subMs(requested))
+    return { timing_mode: null, requested_at: null };
+  const extra = subMs(window ?? requested ?? "");
+  return {
+    ...pickup,
+    requested_at: pickup.requested_at.replace(/Z$/, `${extra}Z`),
+  };
+}
+
+function bookingInstant(value: string): BookingInstant | null {
+  // Date.parse handles the offset but loses precision beyond milliseconds.
+  // Keep the decimal digits separate, including for stored requested_at values.
+  const fraction = value.match(/\.(\d+)/)?.[1] ?? "";
+  const secondStartMs = Date.parse(value.replace(/\.\d+/, ""));
+  return Number.isFinite(secondStartMs) ? { secondStartMs, fraction } : null;
+}
+
+function compareBookingInstants(a: BookingInstant, b: BookingInstant): number {
+  if (a.secondStartMs !== b.secondStartMs)
+    return a.secondStartMs - b.secondStartMs;
+  const precision = Math.max(a.fraction.length, b.fraction.length);
+  const left = a.fraction.padEnd(precision, "0");
+  const right = b.fraction.padEnd(precision, "0");
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function bookingQueryBoundary(value: string, side: "from" | "to") {
+  if (value.length !== 10) {
+    return voiceAbsoluteTimeSchema.safeParse(value).success
+      ? bookingInstant(value)
+      : null;
+  }
+  // Date.parse alone silently rolls impossible dates into the next month.
+  if (!voiceAbsoluteTimeSchema.safeParse(`${value}T00:00Z`).success)
+    return null;
+  const range = convertCalendarRangeToInstantRange(value, value);
+  return bookingInstant(side === "from" ? range.dateFrom : range.dateTo);
+}
+
+const taipeiDay = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: DEFAULT_PRODUCT_TIMEZONE,
+});
+
+const relativeDays = new Map([
+  ["昨天", -1],
+  ["今天", 0],
+  ["明天", 1],
+  ["後天", 2],
+]);
+
+function relativeBookingDay(hint: string): string | undefined {
+  // Only a complete day reference may select a day. Never discard additional
+  // clues (e.g. 明天下午) and accidentally select a different trip.
+  const offset = relativeDays.get(hint.replace(/的?那一?[趟筆]$/, ""));
+  return offset === undefined
+    ? undefined
+    : taipeiDay.format(Date.now() + offset * 86_400_000);
+}
+
+const bookingStatuses = new Set<string>([
+  ...OWNED_ORDER_STATUSES,
+  "active",
+  "unknown",
+]);
 
 function assertValidScheduledWindowIso(
   pickupAt: string,
@@ -1675,7 +1760,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   private async handleListBookings(
-    _args: Extract<VoiceAgentToolCall, { name: "list_bookings" }>["args"],
+    args: Extract<VoiceAgentToolCall, { name: "list_bookings" }>["args"],
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
   ): Promise<VoiceToolExecutionResult> {
     const corr = context.trustedContext.executionRef;
@@ -1695,43 +1780,131 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 (!g.expiresAt || Date.parse(g.expiresAt) > Date.now()),
             )
           : false;
-      if (hasActiveBookingGrant) {
-        return this.ok("list_bookings", { bookings: [] }, corr);
+      if (!hasActiveBookingGrant) {
+        return {
+          tool: "list_bookings",
+          outcome: "needs_identity",
+          error_code: "IDENTITY_REQUIRED",
+          error_message:
+            "No bookings are bound to this call yet; complete identity verification to look up historical bookings.",
+          data: { bookings: [] },
+          suggested_next_actions: ["begin_identity_verification"],
+          correlation_ref: corr,
+        };
       }
-      return {
-        tool: "list_bookings",
-        outcome: "needs_identity",
-        error_code: "IDENTITY_REQUIRED",
-        error_message:
-          "No bookings are bound to this call yet; complete identity verification to look up historical bookings.",
-        data: { bookings: [] },
-        suggested_next_actions: ["begin_identity_verification"],
-        correlation_ref: corr,
-      };
     }
 
-    const items: Array<Record<string, unknown>> = [];
+    const clarify = (message: string): VoiceToolExecutionResult => ({
+      tool: "list_bookings",
+      outcome: "needs_input",
+      error_message: message,
+      data: { bookings: [] },
+      suggested_next_actions: ["list_bookings"],
+      correlation_ref: corr,
+    });
+    const from =
+      args.from === undefined
+        ? undefined
+        : bookingQueryBoundary(args.from, "from");
+    const to =
+      args.to === undefined ? undefined : bookingQueryBoundary(args.to, "to");
+    if (
+      from === null ||
+      to === null ||
+      (from && to && compareBookingInstants(from, to) >= 0)
+    )
+      return clarify("Please clarify the booking date or time range.");
+
+    const status =
+      args.status === "已取消"
+        ? "cancelled"
+        : args.status === "已完成"
+          ? "completed"
+          : args.status?.toLowerCase();
+    if (status !== undefined && !bookingStatuses.has(status)) {
+      return clarify("Please clarify the booking status.");
+    }
+    const hint = args.hint;
+    const day = hint && relativeBookingDay(hint);
+    const items = [];
     for (const orderId of context.authorizedOrderIds) {
-      const order = this.domain?.ownedMobility
-        ? await this.domain.ownedMobility
-            .getOrderForRead(orderId)
-            .catch(() => null)
+      let order: OwnedOrderRecord | undefined;
+      try {
+        order = await this.domain?.ownedMobility?.getOrderForRead(orderId);
+      } catch (error) {
+        // A partial read can make an ambiguous hint look unique. Only a
+        // confirmed missing order can be ruled out without reading its fields.
+        const missing =
+          error instanceof ApiRequestError &&
+          error.getStatus() === 404 &&
+          error.code === "ORDER_NOT_FOUND";
+        if (!missing && (hint || status || args.from || args.to)) {
+          return {
+            ...this.unavailable(
+              "list_bookings",
+              "Unable to check all bookings. Please retry.",
+              corr,
+              { bookings: [] },
+            ),
+            retryable: true,
+          };
+        }
+      }
+      if (hint && !order) continue;
+      const pickup = bookingPickupTime(order ?? null);
+      const time = pickup.requested_at
+        ? bookingInstant(pickup.requested_at)
         : null;
+      if (from && (!time || compareBookingInstants(time, from) < 0)) continue;
+      if (to && (!time || compareBookingInstants(time, to) >= 0)) continue;
+      if (hint) {
+        const matches = day
+          ? time && taipeiDay.format(time.secondStartMs) === day
+          : orderId === hint ||
+            order?.pickup?.address?.includes(hint) ||
+            order?.dropoff?.address?.includes(hint);
+        if (!matches) continue;
+      }
+      // Dispatch projection can require another database transaction.
+      if (status && order && order.status !== status) continue;
       const proj = this.dispatchProjection
         ? await this.dispatchProjection
             .projectDispatch(orderId)
             .catch(() => null)
         : null;
+      const projectedStatus = order?.status ?? (proj ? "active" : "unknown");
+      if (!order && status && projectedStatus !== status) continue;
       items.push({
-        booking_ref: orderId,
-        status: order?.status ?? (proj ? "active" : "unknown"),
-        dispatch_announcement: proj?.announcement ?? null,
-        pickup_address: order?.pickup?.address ?? null,
-        dropoff_address: order?.dropoff?.address ?? null,
-        ...originalPickupTime(order),
+        time,
+        booking: {
+          booking_ref: orderId,
+          status: projectedStatus,
+          dispatch_announcement: proj?.announcement ?? null,
+          pickup_address: order?.pickup?.address ?? null,
+          dropoff_address: order?.dropoff?.address ?? null,
+          ...pickup,
+        },
       });
     }
-    return this.ok("list_bookings", { bookings: items }, corr);
+    if (hint && items.length !== 1) {
+      return clarify("Please clarify which trip by pickup time or location.");
+    }
+    items.sort((a, b) => {
+      if (a.time && b.time) {
+        const byTime = compareBookingInstants(b.time, a.time);
+        if (byTime) return byTime;
+      } else if (a.time || b.time) {
+        return a.time ? -1 : 1;
+      }
+      const left = a.booking.booking_ref;
+      const right = b.booking.booking_ref;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return this.ok(
+      "list_bookings",
+      { bookings: items.map((item) => item.booking) },
+      corr,
+    );
   }
 
   private async handleGetBooking(
@@ -1788,7 +1961,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         dispatch_announcement: proj?.announcement ?? null,
         pickup_address: order?.pickup?.address ?? null,
         dropoff_address: order?.dropoff?.address ?? null,
-        ...originalPickupTime(order),
+        ...bookingPickupTime(order),
         data_as_of: new Date().toISOString(),
       },
       corr,

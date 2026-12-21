@@ -231,6 +231,7 @@ function reconciledDispatches(trigger, fault, recovery, booking) {
     ...trigger.rejectedToolCallIds,
   ]);
   const statusExecutions = new Set();
+  const creationReceipts = new Map([[booking.orderId, booking.receiptId]]);
   const restored = trigger.kind === "provider_disconnect";
   let reconciled = false;
   let last = restored ? recovery.snapshot.atMs : fault.atMs;
@@ -262,20 +263,27 @@ function reconciledDispatches(trigger, fault, recovery, booking) {
         return false;
       statusExecutions.add(executionRef);
     }
+    // A fresh status execution can read the same durable command again.
+    // Check every successful creation against its order before isolating
+    // tasks, even when none of the transaction identifiers overlap.
+    const createdOrder =
+      statusRead &&
+      successful(row) &&
+      row.outcome === "ok" &&
+      row.effect === "create_booking" &&
+      row.status === "succeeded" &&
+      id(row.resourceRef);
+    if (createdOrder) {
+      const receipt = creationReceipts.get(row.resourceRef);
+      if (receipt !== undefined && receipt !== row.receiptId) return false;
+      creationReceipts.set(row.resourceRef, row.receiptId);
+    }
     // Other tasks can legitimately complete on the same call. Partial
     // overlap is evidence of a splice, not a reason to ignore the row.
     if (!transaction.some((key) => row[key] === trigger[key])) continue;
     if (!sameTransaction(trigger, row)) return false;
     if (["get_booking", "list_bookings"].includes(row.toolName)) continue;
-    if (
-      !statusRead ||
-      !successful(row) ||
-      row.outcome !== "ok" ||
-      row.effect !== "create_booking" ||
-      row.status !== "succeeded" ||
-      row.resourceRef !== booking.orderId
-    )
-      return false;
+    if (!createdOrder || row.resourceRef !== booking.orderId) return false;
     reconciled = true;
   }
   return (

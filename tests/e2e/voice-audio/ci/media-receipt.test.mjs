@@ -24,6 +24,9 @@ import { verifyMediaReceipt } from "./media-receipt.mjs";
 const identity = {
   candidateSha: "a".repeat(40),
   checkoutSha: "a".repeat(40),
+  workerSha: "a".repeat(40),
+  apiSha: "a".repeat(40),
+  schemaSha: "a".repeat(40),
   workflowRunId: "2345",
   workflowRunAttempt: "2",
 };
@@ -291,7 +294,7 @@ test("duplicates never replace a missing role or hide another outcome", (t) => {
   );
 });
 
-test("a full, nonzero candidate must match actual checkout with independent run and attempt pins", (t) => {
+test("a full, nonzero candidate must match checkout and all component SHAs with independent run and attempt pins", (t) => {
   const { control, receipts } = fixture(t);
   const verify = (changes) =>
     verifyMediaReceipt({ ...control, ...changes }, receipts);
@@ -306,11 +309,18 @@ test("a full, nonzero candidate must match actual checkout with independent run 
     "f".repeat(40),
   ])
     expectPair(
-      verify({ candidateSha, checkoutSha: candidateSha }),
+      verify({
+        candidateSha,
+        checkoutSha: candidateSha,
+        workerSha: candidateSha,
+        apiSha: candidateSha,
+        schemaSha: candidateSha,
+      }),
       "failed",
       "failed",
     );
-  expectPair(verify({ checkoutSha: "b".repeat(40) }), "failed", "failed");
+  for (const key of ["checkoutSha", "workerSha", "apiSha", "schemaSha"])
+    expectPair(verify({ [key]: "b".repeat(40) }), "failed", "failed");
   expectPair(verify({ workflowRunId: "2346" }), "failed", "failed");
   expectPair(verify({ workflowRunAttempt: "3" }), "failed", "failed");
 });
@@ -330,6 +340,9 @@ for (const [index, kind] of ["returnAudio", "noReturn"].entries()) {
       for (const changes of [
         { candidateSha: "b".repeat(40) },
         { checkoutSha: "c".repeat(40) },
+        { workerSha: "c".repeat(40) },
+        { apiSha: "c".repeat(40) },
+        { schemaSha: "c".repeat(40) },
         { workflowRunId: "2344" },
         { workflowRunAttempt: "1" },
         { kind: index ? "returnAudio" : "noReturn" },

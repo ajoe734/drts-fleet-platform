@@ -14,6 +14,9 @@ import { verifyMediaReceipt } from "./media-receipt.mjs";
 const identity = {
   candidateSha: "a".repeat(40),
   checkoutSha: "a".repeat(40),
+  workerSha: "a".repeat(40),
+  apiSha: "a".repeat(40),
+  schemaSha: "a".repeat(40),
   workflowRunId: "2345",
   workflowRunAttempt: "2",
 };
