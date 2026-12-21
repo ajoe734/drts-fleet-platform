@@ -1,9 +1,9 @@
 import type { CrossAppResourceLink } from "@drts/contracts";
 import { CanvasBtn as Btn } from "@drts/ui-web";
-import { rocTheme } from "@/lib/roc-theme";
-import { crossAppHref } from "@/lib/roc-cross-app-links";
-import type { Locale } from "@/lib/translations";
-import { t } from "@/lib/translations";
+import { rocTheme } from "../lib/roc-theme";
+import { crossAppHref } from "../lib/roc-cross-app-links";
+import type { Locale } from "../lib/translations";
+import { t } from "../lib/translations";
 
 export function RocInvestigationLink({
   link,

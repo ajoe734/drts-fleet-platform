@@ -1,8 +1,9 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   VoiceDispatchProjectionViewSchema,
+  type AutonomousDispatchOfferResult,
   type AutonomousDispatchTimeoutCommand,
   type DriverAcceptTaskCommand,
   type DriverRejectTaskCommand,
@@ -525,6 +526,32 @@ describe("UV-EXEC-016: Autonomous Dispatch Executor & Voice Projection Integrati
   });
 
   describe("3. late_timeout_noop_evidence (Safe Timeout Fences)", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-09-09T17:00:00Z"));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function expireOffer(
+      offer: AutonomousDispatchOfferResult,
+    ): AutonomousDispatchTimeoutCommand {
+      if (!offer.assignmentId || !offer.acceptanceDeadline) {
+        throw new Error("Expected a timed dispatch offer");
+      }
+      vi.setSystemTime(Date.parse(offer.acceptanceDeadline) + 1);
+      return {
+        targetJobId: offer.dispatchJobId,
+        round: offer.round,
+        targetAssignmentId: offer.assignmentId,
+        assignmentVersion: offer.round,
+        acceptanceDeadline: offer.acceptanceDeadline,
+        orderId: offer.orderId,
+      };
+    }
+
     it("treats late timeout on already accepted offer as safe superseded_or_no_op and preserves occupied capacity", async () => {
       const { executor, createOrder } = createHarness();
       const order = createOrder();
@@ -534,20 +561,11 @@ describe("UV-EXEC-016: Autonomous Dispatch Executor & Voice Projection Integrati
 
       // Driver accepts
       await executor.handleDriverAccept(offer.taskId!, {
-        acceptedAt: "2026-09-09T17:01:00Z",
+        acceptedAt: new Date().toISOString(),
       });
 
       // Expired timer fires for the already accepted assignment
-      const timeoutCommand: AutonomousDispatchTimeoutCommand = {
-        targetJobId: offer.dispatchJobId,
-        round: 1,
-        targetAssignmentId: offer.assignmentId!,
-        assignmentVersion: 1,
-        acceptanceDeadline: "2026-09-09T17:00:30Z",
-        orderId: order.orderId,
-      };
-
-      const timeoutResult = await executor.handleOfferTimeout(timeoutCommand);
+      const timeoutResult = await executor.handleOfferTimeout(expireOffer(offer));
       expect(timeoutResult.outcome).toBe("superseded_or_no_op");
       expect(timeoutResult.reason).toBe("offer_already_accepted");
 
@@ -578,17 +596,11 @@ describe("UV-EXEC-016: Autonomous Dispatch Executor & Voice Projection Integrati
       expect(offerRound2.assignmentId).not.toBe(offerRound1.assignmentId);
 
       // Now late timer for Round 1 fires with targetAssignmentId = Round 1
-      const oldTimeoutCommand: AutonomousDispatchTimeoutCommand = {
-        targetJobId: offerRound1.dispatchJobId,
-        round: 1,
-        targetAssignmentId: offerRound1.assignmentId!,
-        assignmentVersion: 1,
-        acceptanceDeadline: "2026-09-09T17:00:30Z",
-        orderId: order.orderId,
-      };
-
-      const timeoutResult = await executor.handleOfferTimeout(oldTimeoutCommand);
+      const timeoutResult = await executor.handleOfferTimeout(
+        expireOffer(offerRound1),
+      );
       expect(timeoutResult.outcome).toBe("superseded_or_no_op");
+      expect(timeoutResult.reason).toBe("superseded_by_newer_assignment");
 
       // Verify Round 2 reservation is still held and unaffected
       const reservations = executor.getInMemReservations();
@@ -608,18 +620,7 @@ describe("UV-EXEC-016: Autonomous Dispatch Executor & Voice Projection Integrati
       expect(offer.status).toBe("offered");
 
       // Timeout fires for currently active and pending offer
-      const expiredTimeoutCommand: AutonomousDispatchTimeoutCommand = {
-        targetJobId: offer.dispatchJobId,
-        round: 1,
-        targetAssignmentId: offer.assignmentId!,
-        assignmentVersion: 1,
-        acceptanceDeadline: new Date(Date.now() - 1000).toISOString(),
-        orderId: order.orderId,
-      };
-
-      const timeoutResult = await executor.handleOfferTimeout(
-        expiredTimeoutCommand,
-      );
+      const timeoutResult = await executor.handleOfferTimeout(expireOffer(offer));
       expect(timeoutResult.outcome).toBe("timed_out_and_retried");
       expect(timeoutResult.nextRound).toBe(2);
 

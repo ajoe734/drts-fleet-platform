@@ -24,6 +24,7 @@ export default async function ProviderPage() {
         subtitle={t("provider.subtitle", locale)}
       />
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}

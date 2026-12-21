@@ -285,7 +285,7 @@ jobs:
           secret_mounts=""
           if [[ -x candidate/operations/deployment/resolve-voice-media-worker-secret-mounts.sh ]]; then
             mount_out="$(candidate/operations/deployment/resolve-voice-media-worker-secret-mounts.sh "${{ steps.target.outputs.secret_prefix }}" "$project_id" || true)"
-            secret_mounts="$(printf '%s\n' "$mount_out" | awk -F= '/^secret_mounts=/{print $2}')"
+            secret_mounts="$(printf '%s\n' "$mount_out" | sed -n 's/^secret_mounts=//p')"
           fi
 
           missing_csv="$(IFS=,; echo "${missing[*]:-}")"

@@ -63,12 +63,28 @@ function successful(row) {
   );
 }
 
+export function authorizedToolEvent(plan, event) {
+  return (
+    sameAuthority(plan, event) &&
+    isToolEvent(event.type) &&
+    authorizedToolTrace(plan, event)
+  );
+}
+
+// A replay may differ only in its outer generation. Validate that generation
+// with the rest of the envelope, then bind every trace row to the original plan.
+function consistentToolReplay(plan, event) {
+  return (
+    validAuthority(event) &&
+    fields.every((key) => key === "generation" || event[key] === plan[key]) &&
+    authorizedToolTrace(plan, event)
+  );
+}
+
 // Per-call trace in observation order. Do not search for a good subsequence:
 // a second dispatch, even under another generation or name, is a conflict.
-export function authorizedToolEvent(plan, event) {
+function authorizedToolTrace(plan, event) {
   if (
-    !sameAuthority(plan, event) ||
-    !isToolEvent(event.type) ||
     (event.replyPending !== undefined &&
       typeof event.replyPending !== "boolean") ||
     !Array.isArray(event.toolEvents)
@@ -132,8 +148,7 @@ export function toolHistory(plan, events, nowMs) {
     } else if (isToolEvent(event.type)) {
       if (
         event.callIdHash !== plan.callIdHash ||
-        event.sessionIdHash !== plan.sessionIdHash ||
-        event.generation !== plan.generation
+        event.sessionIdHash !== plan.sessionIdHash
       )
         continue;
       if (
@@ -141,10 +156,12 @@ export function toolHistory(plan, events, nowMs) {
         event.toolCallIdHash !== plan.toolCallIdHash
       )
         continue;
-      if (!authorizedToolEvent(plan, event)) return null;
-      // Acceptance and commit can name the same call, never two different
-      // versions of its observed dispatch.
-      if (trace && !isDeepStrictEqual(trace, event.toolEvents)) return null;
+      const consistent =
+        event.generation === plan.generation
+          ? authorizedToolEvent(plan, event)
+          : consistentToolReplay(plan, event);
+      if (!consistent || (trace && !isDeepStrictEqual(trace, event.toolEvents)))
+        return null;
       trace = event.toolEvents;
     } else if (
       [

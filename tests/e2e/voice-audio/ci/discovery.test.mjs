@@ -158,6 +158,20 @@ test("rejects empty, incomplete, duplicate, unqualified or result-derived expect
   }
 });
 
+test("matching collection rows cannot admit a noncanonical path into the plan", () => {
+  for (const file of [
+    root + "/ci.v2/../語音.test.mjs",
+    root + "/ci.v2//語音.test.mjs",
+    root + "/ci.v2/語音.hosted.test.mjs",
+    root + "-other/ci.v2/語音.test.mjs",
+  ]) {
+    const input = selection();
+    input.files.push(file);
+    input.tests.push({ file, namePath: ["check"] });
+    assert.throws(() => buildOfflinePlan(input), /non_offline_file/);
+  }
+});
+
 test("a complete reordered report passes offline with outstanding modules intact", () => {
   const actual = report();
   const before = structuredClone(actual);
@@ -168,6 +182,7 @@ test("a complete reordered report passes offline with outstanding modules intact
     passed: 3,
     failed: 0,
     skipped: 0,
+    todo: 0,
     cancelled: 0,
     missing: { modules: ["RTP", "SCENARIO"], files: [], tests: [] },
     issues: [],
@@ -251,6 +266,7 @@ for (const status of [
     assert.equal(result.executed, status === "failed" ? 3 : 2);
     assert.equal(result.passed, 2);
     assert.equal(result.skipped, Number(status === "skipped"));
+    assert.equal(result.todo, Number(status === "todo"));
     assert.equal(result.cancelled, Number(status === "cancelled"));
     assert.equal(result.failed, Number(status === "failed"));
   });

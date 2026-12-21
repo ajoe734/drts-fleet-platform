@@ -3,7 +3,9 @@
  * D1 API/PG coverage for VOICE-R03-NATURAL-RECORDING-CONSENT-20261210.
  * The exported W7 harness runs the dbqa-v0147 migrations (including V0125)
  * in a disposable database. Only the PBX/media provider and HTTP transport
- * are simulated. The parent task owns live bridge wiring and speech grants.
+ * are simulated. C03 exercises the formal speech grant and finalize queue;
+ * live PBX PCM/media ACK and sealed manifest verification belong to C05
+ * (VOICE-E2E-ASTERISK-001), not this database journey.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
@@ -41,7 +43,10 @@ import {
   createNaturalRecordingConsentRecorder,
   type NaturalRecordingConsentInput,
 } from "../../../apps/voice-media-worker/src/server/pbx-recording-consent";
-import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { attachAuthorizedPbxRecording } from "../../../apps/voice-media-worker/src/server/pbx-recording-attachment";
+import { PbxCallAuthorityVerifier } from "../../../apps/voice-media-worker/src/pbx/pbx-call-authority-verifier";
+import { RecordingContinuation } from "../../../apps/voice-media-worker/src/recording/recording-continuation";
 import {
   createW7PgHarness,
   WORKLOAD_IDENTITY,
@@ -739,6 +744,190 @@ describe.skipIf(!connectionString)(
           command.mediaEpoch + 1,
           command.sourceEventId,
         ),
+      ).toBeUndefined();
+    });
+
+    it("keeps a silent notice and subsequent hangup unrecorded in formal session state", async () => {
+      const call = await admit();
+      const { notice, answer } = await playNotice(call);
+      expect(answer).toBeUndefined();
+      expect(await call.events()).toMatchObject([expectApplied(call, notice)]);
+      const unsent = buildSpeechConsentCommand(call, notice);
+      expect(await issue(call, unsent)).toBeUndefined();
+      expect(
+        await pg.bookingRepo.readRecordingContinuation(call.sessionId),
+      ).toEqual([]);
+      const before = await pg.sessionService.getSession(call.sessionId);
+      const closed = await pg.sessionService.closeSessionWithFinalizeRecording({
+        voiceSessionId: call.sessionId,
+        expectedSessionVersion: before.sessionVersion,
+        expectedLeaseEpoch: before.leaseEpoch,
+        pbxCarrierLegId: call.carrierLegId,
+        closeEvent: {
+          eventType: "call.ended",
+          source: "media_worker",
+          occurredAt: call.at(2000),
+          payload: { reason: "caller_sip_bye" },
+        },
+      });
+      expect(closed.session).toMatchObject({
+        dialogState: "closed",
+        mediaState: "ended",
+      });
+      expect(closed.workItemEnqueued).toBe(true);
+      const unrecorded = await pg.pool.query<{ payload_ref: string }>(
+        "SELECT payload_ref FROM voice.work_item WHERE dedupe_key = $1",
+        [`finalize_recording:ai:${call.sessionId}`],
+      );
+      expect(unrecorded.rows).toHaveLength(1);
+      expect(JSON.parse(unrecorded.rows[0]!.payload_ref)).toMatchObject({
+        voiceSessionId: call.sessionId,
+        callId: call.callId,
+        brandId,
+        recordingId: null,
+      });
+      await expect(
+        admission.issueFinalizeAuthority(call.sessionId, {
+          brandId,
+          callId: call.callId,
+          legId: call.carrierLegId,
+          recordingId: "unissued-recording",
+        }),
+      ).rejects.toMatchObject({
+        code: "VOICE_PBX_RECORDING_ADMISSION_UNAVAILABLE",
+      });
+      expect(await issue(call, unsent)).toBeUndefined();
+      expect(
+        await pg.bookingRepo.readRecordingContinuation(call.sessionId),
+      ).toEqual([]);
+      expect(await call.events()).toMatchObject([
+        expectApplied(call, notice),
+        { eventType: "call.ended", payload: { reason: "caller_sip_bye" } },
+      ]);
+    });
+
+    it("carries the same formal speech grant through API callback, scoped attachment and call close", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const verified = new PbxCallAuthorityVerifier(
+        async (token, operation) => {
+          const claims = admission.verifyCallAuthorityToken(token, operation);
+          return { ...claims, scope: claims.scope };
+        },
+      );
+      // The transport and PBX recorder are external; admission, grant, journal,
+      // and close/finalize queue all use the production API and repository.
+      const continuation = new RecordingContinuation(
+        {} as never,
+        {
+          append: (id, event) =>
+            pg.bookingRepo.appendRecordingContinuation(id, event),
+          read: (id, scope) =>
+            pg.bookingRepo.readRecordingContinuation(id, scope),
+        },
+        { subscribe: () => ({ close() {} }) } as never,
+      );
+      const attached: string[] = [];
+      const client = new VoiceApiClient(
+        {
+          baseUrl: "https://fixture-api.invalid",
+          fetchImpl: async (_url, init) => {
+            const command = JSON.parse(String(init?.body)) as Command;
+            const response = await controller.recordPbxRecordingEvidence(
+              call.sessionId,
+              WORKLOAD_IDENTITY,
+              `Bearer ${call.lineCapability.token}`,
+              command,
+            );
+            return Response.json(response);
+          },
+          onPbxRecordingAuthority: async (id, token) => {
+            const attachment = await attachAuthorizedPbxRecording(
+              verified,
+              continuation,
+              id,
+              call.carrierLegId,
+              token,
+              () => true,
+            );
+            expect(attachment).toBeDefined();
+            attached.push(attachment!.scope!.recordingId);
+            attachment!.close();
+          },
+        },
+        { getToken: async () => "fixture-workload" },
+      );
+      const record = createNaturalRecordingConsentRecorder(client);
+      const sequence = notice.receipt.appliedThroughSequence + 1;
+      const evidenceRef = randomUUID();
+      const receipt = await record({
+        voiceSessionId: call.sessionId,
+        capabilityToken: call.lineCapability.token,
+        purpose: "recording_disclosure",
+        noticeSourceEventId: notice.command.sourceEventId,
+        granted: true,
+        sequence,
+        mediaEpoch: 0,
+        utterance: {
+          voiceSessionId: call.sessionId,
+          callerLegId: call.carrierLegId,
+          evidenceRef,
+          inputItemId: randomUUID(),
+          inputSequence: sequence,
+          startedAfterPlaybackSeq: notice.receipt.appliedThroughSequence,
+          echoFiltered: true,
+          capturedAt: call.at(1500),
+        },
+      });
+      const token = receipt.recordingAuthorityToken;
+      verify(call, token);
+      const scope = admission.verifyCallAuthorityToken(token!, "admit").scope!;
+      expect(attached).toEqual([scope.recordingId]);
+      expect(
+        await pg.bookingRepo.readRecordingContinuation(call.sessionId),
+      ).toMatchObject([
+        { kind: "admission", scope },
+        { kind: "attachment", scope },
+      ]);
+      const before = await pg.sessionService.getSession(call.sessionId);
+      const closed = await pg.sessionService.closeSessionWithFinalizeRecording({
+        voiceSessionId: call.sessionId,
+        expectedSessionVersion: before.sessionVersion,
+        expectedLeaseEpoch: before.leaseEpoch,
+        recordingId: scope.recordingId,
+        pbxCarrierLegId: call.carrierLegId,
+        closeEvent: {
+          eventType: "call.ended",
+          source: "media_worker",
+          occurredAt: call.at(2000),
+          payload: { reason: "caller_sip_bye" },
+        },
+      });
+      expect(closed).toMatchObject({
+        workItemEnqueued: true,
+        session: {
+          dialogState: "closed",
+          mediaState: "ended",
+          recordingState: "finalizing",
+        },
+      });
+      const work = await pg.pool.query<{ payload_ref: string }>(
+        "SELECT payload_ref FROM voice.work_item WHERE dedupe_key = $1",
+        [`finalize_recording:ai:${call.sessionId}`],
+      );
+      expect(work.rows).toHaveLength(1);
+      expect(JSON.parse(work.rows[0]!.payload_ref)).toMatchObject({
+        voiceSessionId: call.sessionId,
+        brandId: scope.brandId,
+        callId: scope.callId,
+        recordingId: scope.recordingId,
+      });
+      expect(
+        await issue(call, {
+          eventType: PBX_RECORDING_CONSENT,
+          sourceEventId: `speech-consent:${evidenceRef}`,
+          mediaEpoch: 0,
+        } as Command),
       ).toBeUndefined();
     });
 

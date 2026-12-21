@@ -29,6 +29,8 @@ const result = await executeCase({
 5. `send(command)` 是同步接收端，負責接收一次 `play`，失敗時拋錯。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
 6. `AbortSignal`、同通話掛斷、撤回、來源 `end()` 或 `error()` 都會停止後續指令。停止後的舊回呼無效。執行器只撤銷自己的等待和訂閱。COMPOSE 處理整體資源清理，FAULT 負責故障執行。
 
+`send` 內同步呼叫 `playback()` 時，執行器仍立即讀取當下快照，沿用同通話、時間、播放識別及世代檢查。有效的 `cancelled` 使該識別永久失效，較新世代會阻擋其他識別的舊世代快照。這些通知不會改寫已結束的 `mediaWait`、重入發送或排入下一輪。若 `send` 內同步觸發終止條件（`AbortSignal`、`end()`、`error()`、掛斷、撤回或逾時等），執行器立即將狀態標記停止以攔截後續發送，但會暫存終止結果；待 `send` 正常返回後才結算該結果，若 `send` 拋錯則以原接收端例外拒絕 Promise（`executeAndVerifyCase` 亦直接傳遞該拒絕）。`send` 正常返回且執行器仍在運作時才推進步驟。下一輪須在等待開始後再收到可用的播放通知，仍受原提案期限限制。
+
 | 案例步驟               | 必要觀測與停止條件                                                                                                                                                                                                                    |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 完整回讀、更正、追問   | `proposal_presented` 必須有世代。直接回覆的快照要符合 `proposalIdHash`、`proposalVersion`、`playbackIdHash` 和世代。追問後的新播音仍受原提案、世代與期限約束。已決定或被取代的提案不可繼續。一般澄清用快照的 `eventRef` 對齊問題。    |
@@ -36,7 +38,129 @@ const result = await executeCase({
 | H08 交接               | `handoff_requested` 綁定 attempt 和租約期限。`handoff_connected` 僅表示接聽。由正式 reducer 核對同 attempt 的 `handoff_media_ack`、席位通道、lease、owner、順序與時限。無人接聽到期為 `no_answer`。有效 ACK 後仍缺雙向互聽證據。      |
 | 未有正式觀測對應的步驟 | `unsupported_event_ref` 列出步號與參照，例如 H08 的 `evt_h08_two_way`。不推測探測、故障、人工或稽核結果。                                                                                                                             |
 
-回傳的 `reason` 說明停止位置。`steps_complete` 只表示步驟走完。`commands` 是發出的指令，`state.waits` 與 `mediaWaits` 保留起迄、到期與最後觀測。來源先結束時，尚未完成的正式等待維持 reducer 原值，`runTimeline([], state).gaps` 列出缺事件。`rejections` 保留同通話被拒的觀測。資料僅供行程內診斷，勿將原始觀測公開。介面違約或接收端例外會使 Promise 拒絕，呼叫端應保留失敗。
+回傳的 `reason` 說明停止位置。`steps_complete` 只表示步驟走完。`commands` 是發出的指令，`state.waits` 與 `mediaWaits` 保留起迄、到期與最後觀測。來源先結束時，尚未完成的正式等待維持 reducer 原值，`runTimeline([], state).gaps` 列出缺事件。`rejections` 保留同通話被拒的觀測。資料僅供行程內診斷，勿將原始觀測公開。介面違約或接收端例外（含 `send` 內先同步觸發終止回呼再拋錯）會使 Promise 拒絕，並照常清理訂閱、鬧鐘與中止監聽，呼叫端應保留失敗。
+
+## 停止後的清理與錯誤傳遞
+
+`executeCase` 在停止後依序移除 `abort` 監聽、取消目前的鬧鐘、解除來源訂閱。每個已取得的清理函式各嘗試一次，即使其中一項同步拋錯，後面的操作仍會執行。步驟推進時也會先取走鬧鐘的取消函式再呼叫，失敗時不重試同一個鬧鐘。清理函式拋錯時無法保證外部資源已釋放，保留下來的回呼仍受 `stopped` 阻擋。
+
+- 訂閱、等待或接收指令等執行過程已拋錯時，Promise 以原例外拒絕。清理錯誤不取代原例外，也不附加到原物件。
+- `source.subscribe` 期間觸發的同步回呼會在建立等待用 `Promise` 前先將結果或錯誤記錄於 `settled`。若 `source.subscribe` 隨後拋錯，直接傳遞原訂閱例外而不遺留未觀察的 Promise 拒絕，已取得的清理函式（`abort` 監聽、鬧鐘取消）各執行一次，晚到回呼仍受 `stopped` 阻擋；不使用全域拒絕攔截，也不吞掉有效執行錯誤。
+- 若同步回呼在 `source.subscribe` 期間失敗但 `source.subscribe` 正常返回，直接拋出原回呼例外（不被清理錯誤取代），已取得的清理函式（`abort` 監聽、鬧鐘取消、`unsubscribe`）各執行一次。
+- 執行原可回傳結果時（含 `steps_complete`、`missing_event` 與 `cancelled`），若只有一項清理失敗，Promise 改以該例外拒絕。多項失敗時，以 `AggregateError` 拒絕，`errors` 按清理順序保留各原始例外。
+- [`executeAndVerifyCase`](./verification.mjs) 直接等待 `executeCase`。上述拒絕都傳給呼叫端，無驗證結果。
+
+### VOICE-E2E-SCENARIO-001-DEV-7 離線回歸
+
+基準 `origin/dev` 為 `f9595c652b596f07038f9b508ab29362677fe6e9`，已用 `git merge-base --is-ancestor` 確認包含 [#4218](https://github.com/ajoe734/drts-fleet-platform/pull/4218)（`e2f6756b9855e9c8d8cf812bf9fb5186e1fb338d`，exit 0）。紅測錨點為 `d983954708c8a6e198eb1dcfa0218d5d86771e75`，修正錨點為 `ceff0a60f1463a4673e3a5b1b35c3bd7c98d94b1`。原卡 `VOICE-E2E-SCENARIO-001` 保留正式 UA 接線、COMPOSE 整合與全部外部驗收；本卡僅修正行程內 `executeCase` 訂閱建立與等待 `done.promise` 的順序及錯誤收斂，不動 `verification.mjs`。[專項測試](./execution-subscription-failure.test.mjs) 沿用 `execution-cleanup-failure.test.mjs` 的 `VA-C10` 離線素材識別，其中 `{ type: "tick", atMs, callIdHash }` 為刻意無效的離線輸入，禁止計入真實事件或 hosted 證據。
+
+| Finding／驗收項                                        | 原始碼依據與修改位置                                                           | 舊版重現 → 修正版結果                                                                                                      | 命令、退出碼、執行版本與證據位置                                                                                                                            | 未驗項與具體限制                                       |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| 同步回呼先失敗且 `subscribe` 隨後拋錯（兩正式入口）    | `execution.mjs` `executeCase`（`settled`、`settleOutcome`、`settleError`）     | 基準 `f9595c652` 子測試斷言雖過，但產生 12 筆 `unhandledRejection`（6 種組合 × 2 入口）並 exit 1 → 修正版 0 筆未處理拒絕   | Node v22.23.2；`VERSION=f9595c652` hook 跑新測試 42/43 過、1 檔級失敗（exit 1）；修正版 42/42（exit 0，fail/cancelled/skipped/todo 均 0）                   | 僅 D1 離線元件；無真實服務、UA、PBX 或 hosted 通話     |
+| 訂閱建立失敗保留原例外身分且無晚到指令                 | `execution.mjs` `subscribe` 呼叫包覆 `if (!settled)` 與延遲建立 `done`         | 無清理錯誤、鬧鐘失敗、監聽與鬧鐘雙失敗、後續 `playback` 阻擋、雙鬧鐘清理、`currentPlayback` 失敗後拋訂閱錯均保留原訂閱例外 | 同上；`assertDetachedAndLateNoop` 核對 `removes: 1`、`disarms` 各 1 次、`unsubscribes: 0`、晚到 `event`/`tick`/`playback`/`end`/`error`/`abort`/`wake` 無效 | 僅涵蓋同步訂閱介面                                     |
+| 單獨訂閱錯誤與單獨同步回呼錯誤（含凍結錯誤與清理失敗） | `execution.mjs` `guard` 呼叫 `settleError`；`if (settled) throw settled.error` | 單獨訂閱錯保留原例外；單獨 `tick` 錯傳遞 `TypeError`；單獨 `currentPlayback` 錯保留凍結原例外，清理皆各一次且不覆蓋原錯誤  | 同上；涵蓋無清理錯、單項失敗與全部清理失敗三組對照，並於 `executeCase` 與 `executeAndVerifyCase` 雙入口驗證                                                 | 未接真實來源與外部設備；資源釋放責任仍歸原卡 COMPOSE   |
+| 正常同步事件、終止回呼與清理失敗組合                   | `execution.mjs` `settleOutcome`、`if (settled) outcome = settled.value`        | 同步 setup 續跑 `steps_complete`（3 指令、5 鬧鐘）；同步 `sip_bye`/`end` 正常結算、單一失敗與 `AggregateError` 順序正確    | 同上；另驗同步 `end()` 後 `subscribe` 拋錯保留訂閱例外，`executeAndVerifyCase` 亦核對 `recordedEvents.length >= 6`                                          | 獨立審查、同 SHA CI 及合併 dev 由後續 handoff 流程追蹤 |
+| 原清理、重入與完整情境離線單元測試回歸                 | `execution-cleanup-failure`、`execution-reentrant-*`、`execution`、`scenario*` | 原 230 項全過；加入本卡 42 項後完整情境 272/272 全過                                                                       | 下方限時指令；`execution*.test.mjs` 108/108、完整 `scenario/*.test.mjs` 272/272（exit 0，無漏跑）；靜態與範圍檢查見下方                                     | 未啟動產品服務、瀏覽器 E2E 或 Docker                   |
+
+```sh
+dir=tests/e2e/voice-audio/scenario
+VERSION=f9595c652b596f07038f9b508ab29362677fe6e9 timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$dir/execution-subscription-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$dir/execution-subscription-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$dir/execution-cleanup-failure.test.mjs" "$dir/execution-reentrant-failure.test.mjs" "$dir/execution-reentrant-cancellation.test.mjs" "$dir/execution.test.mjs"
+timeout 105s node --test "$dir"/*.test.mjs
+timeout 15s node --check "$dir/execution.mjs"
+timeout 15s node --check "$dir/execution-subscription-failure.test.mjs"
+timeout 60s node_modules/.bin/eslint "$dir" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$dir"
+git diff --check f9595c652b596f07038f9b508ab29362677fe6e9...HEAD
+timeout 15s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
+timeout 15s python3 tools/ci/classify_change_scope.py --event-name pull_request --base-ref dev --base-sha f9595c652b596f07038f9b508ab29362677fe6e9 --head-sha "$(git rev-parse HEAD)" --github-output /dev/stdout
+```
+
+### VOICE-E2E-SCENARIO-001-DEV-6 離線回歸
+
+基準 `origin/dev` 為 `8151f1458bcdc807bb4962a07c4446d71f14bfea`，已用 `git merge-base --is-ancestor` 確認包含 `04d1d7c8ff934e67d5582ea17d69eb7e8bdb8860`（exit 0）。[C10 專項測試](./execution-cleanup-failure.test.mjs) 沿用前輪 driver 的事件順序，模擬外部來源、時鐘、素材識別與接收端，使用真正的編譯器、reducer、執行器與驗證入口。初版紅測 `6997c4e8bc4bcadcca5931a1604739453cf24cd9` 為 7 過、13 敗。修正錨點 `3516b707fd790d55857b26bebd69cf82c4d0adc4` 補入訂閱建立失敗及更細的計數斷言，以下用同一套 21 案核對兩版。
+
+| 觸發情境                                   | 正式路徑                                               | 基準 → 修正版                                                                                                          | 證據與限制                                                                                                                |
+| ------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 首次 `send` 拋錯，已有指令才讓取消鬧鐘拋錯 | `playback → guard → executeCase`，含驗證入口           | 兩入口均收到鬧鐘錯誤、解除訂閱 0 次 → 均收到同一個接收端例外、解除訂閱 1 次                                            | 專項 `preserves receiver failure`，另驗同步取消加三項清理失敗與凍結的原例外                                               |
+| 清理逐一、兩兩或全部失敗                   | `executeCase.finally` 逐項捕捉，移除遇錯即中斷的呼叫鏈 | `end()` 的 7 種組合原僅 1 過 → 7 過，核對例外身分與順序                                                                | `assertStopped` 核對每個鬧鐘、監聽及訂閱的清理次數，晚到播放、事件、終止、取消及鬧鐘回呼不再讀取播放或發送指令            |
+| 推進中取消失敗或訂閱建立失敗               | `advance → cancelAlarm`、`source.subscribe`            | 鬧鐘取消次數 `[1,1,2]`、解除訂閱 0 次 → `[1,1,1]`、1 次。訂閱未取得時原錯遭覆蓋 → 保留訂閱錯誤，已取得的鬧鐘只取消一次 | 專項 `advance`、`subscribe failure`，只涵蓋同步介面                                                                       |
+| 三輪正常結束及同步取消                     | `executeCase` 與 `executeAndVerifyCase`                | 清理成功維持原結果，解除訂閱失敗仍拒絕，取消時鬧鐘失敗原漏解除訂閱 → 兩入口均拒絕且清理各一次                          | 專項 `steps_complete`、`cancellation`，原卡 `VOICE-E2E-SCENARIO-001` 仍從上方介面接回 COMPOSE，保留 hosted 通話及外部驗收 |
+
+Node.js v22.23.2。第一行測試只從 Git 載入基準的 `execution.mjs`，7 過、14 敗（exit 1）。修正版專項 21/21、完整情境 230/230（exit 0，失敗、取消、略過及 todo 均為 0）。語法、ESLint、Prettier 與差異檢查見下方。最終候選 SHA 由 handoff 記錄，獨立審查、同 SHA CI 及合併 dev 由既有流程追蹤。
+
+```sh
+dir=tests/e2e/voice-audio/scenario
+VERSION=8151f1458bcdc807bb4962a07c4446d71f14bfea timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$dir/execution-cleanup-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$dir/execution-cleanup-failure.test.mjs"
+timeout 105s node --test tests/e2e/voice-audio/scenario/*.test.mjs
+timeout 15s node --check "$dir/execution.mjs"
+timeout 15s node --check "$dir/execution-cleanup-failure.test.mjs"
+timeout 60s node_modules/.bin/eslint "$dir" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$dir"
+git diff --check 8151f1458bcdc807bb4962a07c4446d71f14bfea
+```
+
+## VA-C10 同步終止回呼與接收端例外回歸
+
+`VOICE-E2E-SCENARIO-001-DEV-5` 以最新 `origin/dev` 的 `53ca3e65e750f692fc242bda6f3d39be7058a30c` 為基準，已確認包含 `70d9d0ef2019c08dd31622cfb515890e578d1049`（`VOICE-E2E-SCENARIO-001-DEV-4`）。原卡 `VOICE-E2E-SCENARIO-001` 保留原交付、COMPOSE 接線與外部 hosted 驗收，本卡只處理行程內 `executeCase` 的同步終止結算順序，不動 COMPOSE 共用入口或 `verification.mjs`。
+
+舊版 `finish()` 在 `sending === true` 時直接呼叫 `done.resolve(...)`，導致 `send` 內若先同步觸發 `controller.abort()`、`observer.end()`、`observer.error()`（或 `expired_proposal`、`sip_bye`）後再拋出例外，Promise 會先以終止結果解決而遮蔽原接收端例外。修正版在 `finish()` 內仍立即設 `stopped = true` 以阻擋後續發送與重入，但於 `sending` 期間將終止結果暫存至 `deferredResult`，並在 `playback()` 以 `try { send(...); } finally { sending = false; }` 包裝呼叫，僅於 `send` 正常返回後才執行 `done.resolve(deferredResult)`，拋錯時則讓 `guard()` 以原例外拒絕 Promise。
+
+紅測錨點為 `1f5660763b3be98ee131faa50e0a2a209d65bcac`，修正與測試微調錨點為 `6dc409dda3012ab9aa115f99488517d5a65d5c37`。以下均使用 Node.js 22.23.2，從儲存庫根目錄以限時離線指令執行，[新測試](./execution-reentrant-failure.test.mjs) 沿用 `execution-reentrant-cancellation.test.mjs` 的 C10 時鐘、來源與測試素材識別替代外部設備。
+
+| Finding／驗收項                                                         | 原始碼依據與修改位置                                                          | 舊版重現 → 修正版結果                                                                                                                                                        | 命令、退出碼、執行版本與證據位置                                                                                                       | 未驗項與具體限制                                 |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `executeCase` 在 `send` 同步觸發 `abort`/`end`/`error` 後拋錯保留原例外 | `execution.mjs` `executeCase` / `finish` / `playback`（`deferredResult`）     | 基準 `53ca3e65e` probe 分別錯誤解決為 `cancelled`、`missing_event`、`source_error`（各 `commands=1`），測試 3/3 失敗 → 修正版 3/3 以同一 `Error` 實例拒絕                    | 基準 `VERSION=53ca3e65e` 跑 `execution-reentrant-failure.test.mjs`：5/13 通過、8/13 失敗、exit 1；修正版 13/13 通過、0 略過、exit 0    | 僅 D1 離線元件；未啟動服務、UA、PBX 或 hosted    |
+| 額外終止觸發（`expired_proposal`、`sip_bye`）後拋錯及單獨拋錯／終止     | `execution.mjs` `finish` 保留 `stopped = true`；`playback` 正常返回才結算     | 基準 `expired_proposal`/`sip_bye` + throw 0/2（錯誤解決）→ 修正版 2/2 拒絕原例外；單獨拋錯 1/1 拒絕；單獨 `abort`/`end`/`error` 3/3 維持原 `reason`/`gaps`、只留首段且不推進 | 同上；`execution-reentrant-failure.test.mjs` 全數 13/13（exit 0，cancelled/skipped/todo 皆 0）                                         | 未涵蓋非同步接收端（介面契約明訂 `send` 為同步） |
+| `executeAndVerifyCase` 錯誤傳遞與零修改核對                             | `verification.mjs` `executeAndVerifyCase` 直接 `await executeCase(...)`       | 基準 `abort`/`end`/`error` + throw 0/3、單獨拋錯 1/1 → 修正版 4/4 以同一 `Error` 實例拒絕且不產生驗證結果                                                                    | `execution-reentrant-failure.test.mjs` 內 4 項 `executeAndVerifyCase` 案例；`verification.mjs` 未修改                                  | 未接真實 provider 事件來源或 hosted COMPOSE      |
+| 解除訂閱、鬧鐘、中止監聽與晚到回呼無效                                  | `execution.mjs` `finally` 區塊清理 `abort`、`disarm`、`unsubscribe` 與重入    | 每組均驗證 `unsubscribed === 1`、`alarm === undefined`、`abort` listeners 為空，且晚到 `audio`/`playback`/`sip_bye`/`end`/`error`/`abort`/`savedWake` 皆無效且不增命令       | `execution-reentrant-failure.test.mjs` 內 `assertDetachedAndLateNoop()` 覆蓋全部 13 組（單調推進時鐘至 `Math.max(9, time.now() + 1)`） | 僅行程內替身；真實資源釋放由原卡 COMPOSE 負責    |
+| 既有同步取消／世代、C04 插話與事後檢核回歸                              | `execution-reentrant-cancellation.test.mjs`、`execution.test.mjs`、scenario\* | `execution-reentrant-cancellation` + `execution` 32/32；完整 `scenario/*.test.mjs` 209/209（原 196 + 新增 13），0 失敗、0 取消、0 略過、0 todo                               | 下方限時指令列；另跑 `node --check`、`eslint --max-warnings=0`、`prettier --check`、`git diff --check`、`check_commit_trailers.py`     | 獨立審查、同 SHA CI 與 dev 合併待交接後完成      |
+
+```sh
+S=tests/e2e/voice-audio/scenario
+VERSION=53ca3e65e750f692fc242bda6f3d39be7058a30c timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$S/execution-reentrant-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$S/execution-reentrant-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$S/execution-reentrant-cancellation.test.mjs" "$S/execution.test.mjs"
+timeout 105s node --test --test-reporter=spec "$S"/*.test.mjs
+timeout 15s node --check "$S/execution.mjs"
+timeout 15s node --check "$S/execution-reentrant-failure.test.mjs"
+timeout 60s node_modules/.bin/eslint "$S" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$S"
+```
+
+## VA-C10 同步取消與世代回歸
+
+`VOICE-E2E-SCENARIO-001-DEV-4` 以 `origin/dev` 的 `44b8658d0e20488ae534fe1949aab732c11dd68a` 為基準，包含 [#4030](https://github.com/ajoe734/drts-fleet-platform/pull/4030) 的執行器及 [#4124](https://github.com/ajoe734/drts-fleet-platform/pull/4124) 的事後檢核。[新測試](./execution-reentrant-cancellation.test.mjs) 呼叫正式 `executeCase`、編譯器和 reducer，僅用可推進的時鐘、觀測來源、指令接收端和測試素材識別替代外部設備與缺件。原卡 `VOICE-E2E-SCENARIO-001` 從上方 `executeCase` 介面接回，[事後檢核](./verification.mjs) 的 `executeAndVerifyCase` 沿用此入口。COMPOSE 接線與原卡交付不變。
+
+6 ms 呈現提案，7 ms 送出 `utt_c10_01`。兩組取消都在 8 ms 通知 `clarification` 已取消，三組都於 9 ms 通知同識別 `completed` 並結束來源。基準的 `playback()` 一見 `sending` 就返回，漏讀同步通知。修正後先更新 `latestGeneration` 和 `retired`，再擋下重入。三組皆為 `missing_event`、零筆 reducer 拒絕，須看命令和停在哪一輪才能區分結果。
+
+| 通知時機               | 舊版 → 修正版命令數 | 修正版第二輪等待（開始、結束、最後觀測，ms） | 來源結束時尚缺 |
+| ---------------------- | ------------------- | -------------------------------------------- | -------------- |
+| 無取消                 | 2 → 2               | 7、9、9，同識別完成並送出第二段              | `utt_c10_03`   |
+| 在 `send` 返回後取消   | 1 → 1               | 7、9、8，最後觀測為取消                      | `utt_c10_02`   |
+| 在第一段 `send` 內取消 | 2 → 1               | 8、9、無，取消發生於下一輪等待前             | `utt_c10_02`   |
+
+最小重現錨點 `90861ec98638c245b88fa601a18acd18a3ed6e41` 在舊版通過 2/4，退出 1。程式與完整測試錨點為 `4ef648b690ca64dd3652037ef79dfe07e653ccb3`。以下使用 Node.js 22.23.2，從儲存庫根目錄執行。第一項僅在測試行程以 `git show` 載入基準執行器。新舊測試皆無取消、略過或待辦。
+
+| 驗收與依據                            | 結果與限制                                                                                                                                                                                           |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `playback` 的同步取消、世代和重複通知 | 同一組 10 項在基準通過 7 項，失敗 3 項，退出 1。除表中誤播，舊版收到第 2 代仍送第 1 代，重複取消後還選到舊識別。修正版 10/10，收到第 2 代後第 1 代無法再觸發播放。重複取消的案例只接受有效的新識別。 |
+| 已送出的命令與等待、`guard` 和清理    | 同步完成不能重送或預送。跨通話、過舊與未來快照不影響有效播放。到期、abort、來源錯誤各只留 7 ms 首段，解除訂閱一次，移除鬧鐘及 abort 監聽。                                                           |
+| 既有取消、逾時、C04 插話及事後檢核    | scenario 含新增測試 196/196，退出 0。另以 [既有 driver](./execution.test.mjs) 核對 C04 等待 5–1160 ms，在 1150 ms 偏移送一次，若先取消則零次。C03 自 6 ms 等待，16 ms 到期或 12 ms 中止均零次。      |
+| 交接與範圍                            | 下列修正版測試與靜態檢查均退出 0。最終候選 SHA、Codex 獨審、同 SHA CI 及合併由本卡交接流程記錄。僅驗 D1，未啟動產品、UA、PBX、容器或 hosted 通話，外部驗收留給原卡。                                 |
+
+```sh
+S=tests/e2e/voice-audio/scenario
+VERSION=44b8658d0e20488ae534fe1949aab732c11dd68a timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$S/execution-reentrant-cancellation.test.mjs"
+timeout 30s node --test --test-reporter=spec "$S/execution-reentrant-cancellation.test.mjs"
+timeout 105s node --test --test-reporter=spec "$S"/*.test.mjs
+timeout 15s node --check "$S/execution.mjs"
+timeout 15s node --check "$S/execution-reentrant-cancellation.test.mjs"
+timeout 60s node_modules/.bin/eslint "$S" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$S"
+```
 
 ## 接線前的三個反例
 

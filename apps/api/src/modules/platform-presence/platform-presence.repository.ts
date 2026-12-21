@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Injectable, Optional } from "@nestjs/common";
+import { driverAcceptanceLockKey } from "../driver-settings/driver-acceptance-lock";
 import { DatabaseService } from "../../common/db";
 import {
   parsePersistedSuppressionRow,
@@ -98,6 +99,9 @@ export class PlatformPresenceRepository {
     // A write failure must surface as an error, not as a quietly-accepted
     // success: a caller that swallowed this would report bind/unbind as
     // having worked when the transition never reached the database.
+    // FOR SHARE cannot protect a missing row. Serialize the first busy
+    // report in the INSERT itself, even when this is an autocommit write.
+    const busy = record.status === "busy";
     const jsonRecord = {
       ...record,
     };
@@ -106,9 +110,9 @@ export class PlatformPresenceRepository {
          driver_id, platform_code, account_id, online_status, eligibility,
          token_expires_at, reauth_required, last_online_at, last_offline_at,
          last_heartbeat_at, updated_at, record
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11
        )
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11::jsonb
+       ${busy ? "FROM pg_advisory_xact_lock(hashtextextended($12, 0))" : ""}
        ON CONFLICT (driver_id, platform_code)
        DO UPDATE SET
          account_id = EXCLUDED.account_id,
@@ -136,6 +140,7 @@ export class PlatformPresenceRepository {
         record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
         record.lastHeartbeatAt ? new Date(record.lastHeartbeatAt) : null,
         jsonRecord,
+        ...(busy ? [driverAcceptanceLockKey(record.driverId)] : []),
       ],
     );
 

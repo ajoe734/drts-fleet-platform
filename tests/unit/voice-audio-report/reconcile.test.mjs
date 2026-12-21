@@ -529,6 +529,17 @@ function livePassRecord({ runKey, caseId, candidateSha, profile }) {
   };
 }
 
+const FAULT_TASK = "VOICE-E2E-FAULT-001";
+
+function faultClaim(...retestScope) {
+  return {
+    layer: "harness",
+    owner: FAULT_TASK,
+    fixTaskId: FAULT_TASK,
+    retestScope,
+  };
+}
+
 function attempt({
   candidateSha,
   profile,
@@ -537,7 +548,7 @@ function attempt({
   runKey,
   attemptedAt,
   record,
-  remediation,
+  claim,
   retestOf,
   scopeSeed,
 }) {
@@ -549,7 +560,9 @@ function attempt({
     attemptedAt,
     bundle,
     pins,
-    remediation,
+    remediation: claim
+      ? { [caseId]: { caseSha256: bundle.run.cases[0].caseSha256, ...claim } }
+      : undefined,
     retestOf,
   };
 }
@@ -1821,6 +1834,304 @@ test("preserves the full denominator for cases that have never been attempted", 
   assert.equal(result.scopeReports[0].counts.failed, 1);
 });
 
+test("formal report distinguishes four repair owners for the same case and first failure", () => {
+  const cases = loadCaseMap();
+  const caseId = "VA-B01";
+  const runKey = "same-booking-failure";
+  const input = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId,
+    runKey,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey,
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+  });
+  // Keep even the run and trace identical. Only the explicit diagnosis varies.
+  const claims = [
+    ["product", "VCS-BOOK-001"],
+    ["harness", "VOICE-E2E-SCENARIO-001"],
+    ["corpus", "VOICE-E2E-CORPUS-001"],
+    ["environment", "VOICE-E2E-CI-001"],
+  ].map(([layer, owner]) => ({
+    layer,
+    owner,
+    fixTaskId: owner,
+    caseSha256: input.bundle.run.cases[0].caseSha256,
+    retestScope: [caseId],
+  }));
+  const observed = claims.map((claim) => {
+    const report = reconcileMilestoneEvidence(cases, [
+      { ...input, remediation: { [caseId]: claim } },
+    ]);
+    assert.deepEqual(report.rejected, []);
+    assert.equal(report.denominator, 86);
+    const booking = report.cases.find((item) => item.caseId === caseId);
+    assert.equal(booking.owner, "VCS-JOURNEYQA-001");
+    const [entry] = booking.attempts;
+    assert.equal(entry.firstFailedStage, "TOOL_EXECUTION");
+    assert.deepEqual(booking.byScope[0].attempts[0], entry);
+    assert.deepEqual(entry.retestEvidence, []);
+    assert.ok(entry.gaps.includes("pending_remediation_verification"));
+    return entry.remediation;
+  });
+  assert.deepEqual(observed, claims);
+});
+
+async function faultRetestPair() {
+  const caseId = "VA-L03";
+  const runKey = "fault-original";
+  const failure = attempt({
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    caseId,
+    runKey,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    record: failRecord({
+      runKey,
+      stage: "TOOL_EXECUTION",
+      withCorrelation: true,
+    }),
+    claim: faultClaim(caseId),
+  });
+  const run = {
+    candidateSha: CANDIDATE_B,
+    profile: PROFILE_LIVE,
+    caseId,
+    runKey: "fault-retest",
+  };
+  const record = livePassRecord(run);
+  record.execution.observed.usage.billedUsdMicros = 37;
+  const pass = attempt({
+    ...run,
+    evidenceClass: LIVE,
+    attemptedAt: "2026-12-14T01:00:00.000Z",
+    record,
+    retestOf: { fixTaskId: FAULT_TASK },
+  });
+  pass.artifactVerification = await genuineArtifactVerificationFor(pass);
+  return { caseId, failure, pass };
+}
+
+for (const [index, field] of ["remediation", "retestOf"].entries()) {
+  test(`formal report treats inherited ${field} as absent`, async () => {
+    const { caseId, failure, pass } = await faultRetestPair();
+    const inputs = [failure, pass];
+    const cases = loadCaseMap();
+    const attempts = (report) =>
+      report.cases.find((item) => item.caseId === caseId).attempts;
+    const explicit = reconcileMilestoneEvidence(cases, inputs);
+    assert.deepEqual(explicit.rejected, []);
+    assert.equal(attempts(explicit)[0].retestEvidence.length, 1);
+    assert.deepEqual(attempts(explicit)[0].gaps, []);
+
+    const { [field]: value, ...omitted } = inputs[index];
+    const inherited = Object.assign(Object.create({ [field]: value }), omitted);
+    assert.equal(Object.hasOwn(inherited, field), false);
+    const report = reconcileMilestoneEvidence(
+      cases,
+      inputs.with(index, inherited),
+    );
+    assert.deepEqual(report.rejected, []);
+    const [original, later] = attempts(report);
+    assert.deepEqual(original.retestEvidence, []);
+    assert.ok(original.gaps.includes("pending_remediation_verification"));
+    if (field === "remediation") {
+      assert.equal(original.hasValidRemediation, false);
+      assert.equal(original.remediation, null);
+      assert.ok(original.gaps.includes("unverified_remediation_routing"));
+      assert.equal(later.retestOfFixTaskId, FAULT_TASK);
+    } else {
+      assert.equal(original.hasValidRemediation, true);
+      assert.equal(later.retestOfFixTaskId, null);
+    }
+    assert.equal(original.formalStatus, "failed");
+    assert.equal(later.formalStatus, "passed");
+    assert.equal(later.artifactsVerified, true);
+    assert.deepEqual(
+      [original.correlation, later.correlation],
+      inputs.map((input) => input.bundle.cases[0].execution.correlation),
+    );
+    assert.deepEqual(
+      report.scopeReports.flatMap((scope) => scope.runCosts),
+      explicit.scopeReports.flatMap((scope) => scope.runCosts),
+    );
+    assert.deepEqual(
+      report,
+      reconcileMilestoneEvidence(cases, inputs.with(index, omitted)),
+    );
+  });
+}
+
+function originalFailureForScope({ caseId, failure, pass }, retestScope) {
+  failure.remediation[caseId].retestScope = retestScope;
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [failure, pass]);
+  assert.deepEqual(report.rejected, []);
+  const [original, later] = report.cases.find(
+    (item) => item.caseId === caseId,
+  ).attempts;
+  assert.equal(original.formalStatus, "failed");
+  assert.equal(later.formalStatus, "passed");
+  assert.equal(later.artifactsVerified, true);
+  assert.deepEqual(
+    [original.correlation, later.correlation],
+    [failure, pass].map((input) => input.bundle.cases[0].execution.correlation),
+  );
+  assert.deepEqual(
+    report.scopeReports.flatMap((scope) =>
+      scope.runCosts.map((cost) => cost.billedUsdMicros),
+    ),
+    [0, 37],
+  );
+  return original;
+}
+
+test("formal report treats inherited retestScope indices as missing", async () => {
+  const pair = await faultRetestPair();
+  const single = originalFailureForScope(pair, [pair.caseId]);
+  assert.equal(single.retestEvidence.length, 1);
+  assert.deepEqual(single.gaps, []);
+
+  const hole = originalFailureForScope(pair, new Array(1));
+  const inherited = Object.setPrototypeOf(new Array(1), [pair.caseId]);
+  const original = originalFailureForScope(pair, inherited);
+  assert.deepEqual(original.retestEvidence, []);
+  assert.equal(original.hasValidRemediation, false);
+  assert.equal(original.remediation, null);
+  assert.ok(original.gaps.includes("missing_retest_scope"));
+  assert.ok(original.gaps.includes("unverified_remediation_routing"));
+  assert.ok(original.gaps.includes("pending_remediation_verification"));
+  assert.deepEqual(original, hole);
+});
+
+test("formal report keeps every retestScope case even when the iterator omits one", async () => {
+  const pair = await faultRetestPair();
+  const required = [pair.caseId, "VA-B01"];
+  const partial = originalFailureForScope(pair, required);
+  const scope = [...required];
+  scope[Symbol.iterator] = function* () {
+    yield this[0];
+  };
+  const original = originalFailureForScope(pair, scope);
+  assert.deepEqual(original.retestEvidence, []);
+  assert.equal(original.hasValidRemediation, true);
+  assert.deepEqual(original.remediation.retestScope, required);
+  assert.deepEqual(original.gaps, ["pending_remediation_verification"]);
+  assert.deepEqual(original, partial);
+});
+
+test("formal report never clears a misrouted fix even when its tagged live retest passes", async () => {
+  const { caseId, failure, pass } = await faultRetestPair();
+  const cases = loadCaseMap();
+  const caseSha256 = failure.bundle.run.cases[0].caseSha256;
+  const legacy = {
+    owner: "VCS-JOURNEYQA-001",
+    fixTaskId: FAULT_TASK,
+    retestScope: [caseId],
+  };
+  for (const claim of [
+    legacy,
+    { ...legacy, layer: "corpus", caseSha256 },
+    { ...legacy, layer: "harness", owner: "VOICE-E2E-RTP-001", caseSha256 },
+    { ...legacy, layer: "private", owner: "private", caseSha256 },
+    faultClaim(caseId), // No case digest.
+  ]) {
+    const report = reconcileMilestoneEvidence(cases, [
+      { ...failure, remediation: { [caseId]: claim } },
+      pass,
+    ]);
+    assert.deepEqual(report.rejected, []);
+    assert.doesNotMatch(JSON.stringify(report), /private/);
+    const [original, later] = report.cases.find(
+      (item) => item.caseId === caseId,
+    ).attempts;
+    assert.equal(later.artifactsVerified, true);
+    assert.equal(later.formalStatus, "passed");
+    assert.deepEqual(original.retestEvidence, []);
+    assert.equal(original.hasValidRemediation, false);
+    assert.equal(original.remediation, null);
+    assert.ok(original.gaps.includes("unverified_remediation_routing"));
+    assert.ok(original.gaps.includes("pending_remediation_verification"));
+  }
+});
+
+test("a same-version pass cannot hide an earlier unresolved repair in either scope summary", async () => {
+  const caseId = "VA-L03";
+  const profile = PROFILE_LIVE;
+  const product = "VCS-CHANGE-001";
+  const corpus = "VOICE-E2E-CORPUS-001";
+  function fail(hour, layer, owner) {
+    const runKey = `fail-${hour}`;
+    return attempt({
+      caseId,
+      profile,
+      candidateSha: CANDIDATE_A,
+      runKey,
+      evidenceClass: LIVE,
+      attemptedAt: `2026-12-14T0${hour}:00:00.000Z`,
+      record: failRecord({
+        runKey,
+        stage: "TOOL_EXECUTION",
+        withCorrelation: true,
+      }),
+      claim: { layer, owner, fixTaskId: owner, retestScope: [caseId] },
+    });
+  }
+  async function pass(hour, candidateSha, fixTaskId) {
+    const run = { caseId, profile, candidateSha, runKey: `pass-${hour}` };
+    const input = attempt({
+      ...run,
+      evidenceClass: LIVE,
+      attemptedAt: `2026-12-14T0${hour}:00:00.000Z`,
+      record: livePassRecord(run),
+      retestOf: { fixTaskId },
+    });
+    input.artifactVerification = await genuineArtifactVerificationFor(input);
+    return input;
+  }
+  const booking = fail(1, "product", product);
+  const audio = fail(2, "corpus", corpus);
+  const history = [
+    booking,
+    audio,
+    await pass(3, CANDIDATE_A, product),
+    await pass(4, CANDIDATE_B, corpus),
+  ];
+  const cases = loadCaseMap();
+  function originalScope() {
+    const report = reconcileMilestoneEvidence(cases, history);
+    assert.deepEqual(report.rejected, []);
+    const [scope] = report.cases.find((c) => c.caseId === caseId).byScope;
+    const summary = report.scopeReports
+      .find((s) => s.candidateSha === CANDIDATE_A)
+      .cases.find((c) => c.caseId === caseId);
+    assert.deepEqual(summary.gaps, scope.gaps);
+    assert.equal(summary.needsRetest, scope.needsRetest);
+    return scope;
+  }
+  const pending = originalScope();
+  assert.equal(pending.latestFormalStatus, "passed");
+  assert.deepEqual(pending.attempts[0].retestEvidence, []);
+  assert.equal(pending.attempts[1].retestEvidence[0].fixTaskId, corpus);
+  assert.ok(pending.gaps.includes("pending_remediation_verification"));
+  assert.equal(pending.needsRetest, true);
+  history.push(await pass(5, CANDIDATE_B, product));
+  assert.equal(originalScope().needsRetest, false);
+
+  // Reusing another run's case digest invalidates only that diagnosis.
+  booking.remediation[caseId].caseSha256 = audio.bundle.run.cases[0].caseSha256;
+  const borrowed = originalScope();
+  assert.equal(borrowed.needsRetest, true);
+  assert.ok(borrowed.gaps.includes("unverified_remediation_routing"));
+  assert.deepEqual(borrowed.attempts[0].retestEvidence, []);
+  assert.deepEqual(borrowed.attempts[1].gaps, []);
+});
+
 test("flags missing owner, fix task, retest scope, correlation and pending remediation verification for an unremediated failure", () => {
   const first = attempt({
     candidateSha: CANDIDATE_A,
@@ -1841,6 +2152,7 @@ test("flags missing owner, fix task, retest scope, correlation and pending remed
       "missing_fix_task",
       "missing_owner",
       "missing_retest_scope",
+      "unverified_remediation_routing",
       "pending_remediation_verification",
     ].sort(),
   );
@@ -1919,13 +2231,7 @@ test("a remediation claim alone never clears a failure's gaps, and neither does 
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-001",
-        retestScope: ["VA-L03"],
-      },
-    },
+    claim: faultClaim("VA-L03"),
   });
 
   // The claim is complete-shaped (real owner identity, a real task id, a
@@ -1996,13 +2302,7 @@ test("a remediation claim is cleared once a later attempt for a case outside the
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-001",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   const retestedAndPassed = attempt({
     candidateSha: CANDIDATE_B,
@@ -2012,7 +2312,7 @@ test("a remediation claim is cleared once a later attempt for a case outside the
     runKey: "va-a03-remediated-retest",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-remediated-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-001" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
     failing,
@@ -2031,7 +2331,7 @@ test("a remediation claim is cleared once a later attempt for a case outside the
   assert.equal(resolved.formalStatus, "not_applicable");
 });
 
-test("rejects a remediation claim that names an owner outside the canonical VCS-<TEAM>-001 identity or a retest scope that omits the failing case", () => {
+test("rejects malformed product owners and retest scopes that omit the failing case", () => {
   const wrongOwner = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
@@ -2042,13 +2342,13 @@ test("rejects a remediation claim that names an owner outside the canonical VCS-
     record: failRecord({
       runKey: "va-l03-wrong-owner",
       stage: "TOOL_EXECUTION",
+      withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        owner: "not-a-vcs-owner",
-        fixTaskId: "VOICE-E2E-FAULT-001",
-        retestScope: ["VA-L03"],
-      },
+    claim: {
+      layer: "product",
+      owner: "not-a-vcs-owner",
+      fixTaskId: "VCS-CHANGE-001",
+      retestScope: ["VA-L03"],
     },
   });
   const wrongScope = attempt({
@@ -2061,15 +2361,10 @@ test("rejects a remediation claim that names an owner outside the canonical VCS-
     record: failRecord({
       runKey: "va-b04-wrong-scope",
       stage: "TOOL_EXECUTION",
+      withCorrelation: true,
     }),
-    remediation: {
-      "VA-B04": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-002",
-        // Retest scope names a different case than the one that failed.
-        retestScope: ["VA-L03"],
-      },
-    },
+    // Retest scope names a different case than the one that failed.
+    claim: faultClaim("VA-L03"),
   });
   const result = reconcileMilestoneEvidenceForTesting(CASE_MAP, [
     wrongOwner,
@@ -2434,6 +2729,13 @@ test("reconciles against the real 86-case milestone denominator from loadCaseMap
   // could silently narrow this without any test here catching it.
   assert.equal(result.denominator, 86);
   assert.equal(caseMapReal.cases.length, 86);
+  assert.deepEqual(
+    result.cases.map(({ caseId, owner }) => [caseId, owner]),
+    caseMapReal.cases.map(({ case_id, full_acceptance_owner }) => [
+      case_id,
+      full_acceptance_owner,
+    ]),
+  );
   assert.deepEqual(result.scopeReports, []);
 
   const d2Required = result.cases.filter((entry) => entry.requiresD2Report);
@@ -2728,7 +3030,7 @@ test("a live pass accepted using the real verifyAttemptArtifacts() result, resol
   assert.equal(result.counts.passed, 1);
 });
 
-test("rejects a remediation claim whose owner is a syntactically valid VCS-<TEAM>-001 identity but not this case's own accountable owner", () => {
+test("rejects a real VCS component that does not own this case's product repair", () => {
   const wrongTeam = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
@@ -2739,16 +3041,13 @@ test("rejects a remediation claim whose owner is a syntactically valid VCS-<TEAM
     record: failRecord({
       runKey: "va-l03-wrong-team-owner",
       stage: "TOOL_EXECUTION",
+      withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        // Same canonical shape as the case's real owner
-        // (`VCS-JOURNEYQA-001`), but a different team -- a believable but
-        // false accountability claim, not a malformed one.
-        owner: "VCS-OTHERTEAM-001",
-        fixTaskId: "VOICE-E2E-FAULT-001",
-        retestScope: ["VA-L03"],
-      },
+    claim: {
+      layer: "product",
+      owner: "VCS-BOOK-001",
+      fixTaskId: "VCS-BOOK-001",
+      retestScope: ["VA-L03"],
     },
   });
   const result = reconcileMilestoneEvidenceForTesting(CASE_MAP, [wrongTeam]);
@@ -2769,13 +3068,7 @@ test("a later formal pass under a different profile never clears a prior failure
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-001",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   // Outside the D2 obligation (so a `pass` genuinely reaches `passed`), and
   // explicitly tagged as a retest of this exact fix task, but under a
@@ -2790,7 +3083,7 @@ test("a later formal pass under a different profile never clears a prior failure
     runKey: "va-a03-profile-swap-retest",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-profile-swap-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-001" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const d1OnlyCaseMap = caseMap([
     {
@@ -2838,13 +3131,7 @@ test("a later live pass without its own verified artifacts never clears a prior 
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-001",
-        retestScope: ["VA-L03"],
-      },
-    },
+    claim: faultClaim("VA-L03"),
   });
   // A genuine, same-profile, fix-task-tagged, formally-passed LIVE retest
   // under a new candidate SHA -- but its caller never attached the
@@ -2864,7 +3151,7 @@ test("a later live pass without its own verified artifacts never clears a prior 
       candidateSha: CANDIDATE_B,
       profile: PROFILE_LIVE,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-001" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const result = reconcileMilestoneEvidenceForTesting(d2CaseMap, [
     failing,
@@ -2904,13 +3191,7 @@ test("a later live pass with its own verified artifacts, under the same profile,
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-001",
-        retestScope: ["VA-L03"],
-      },
-    },
+    claim: faultClaim("VA-L03"),
   });
   const verifiedLiveRetest = attempt({
     candidateSha: CANDIDATE_B,
@@ -2925,7 +3206,7 @@ test("a later live pass with its own verified artifacts, under the same profile,
       candidateSha: CANDIDATE_B,
       profile: PROFILE_LIVE,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-001" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   verifiedLiveRetest.artifactVerification =
     await genuineArtifactVerificationFor(verifiedLiveRetest);
@@ -2989,13 +3270,7 @@ test("a verified tagged retest pass is never enough on its own once a later, unt
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-016",
-        retestScope: ["VA-L03"],
-      },
-    },
+    claim: faultClaim("VA-L03"),
   });
   // The explicitly tagged retest genuinely passes with real verified
   // artifact bytes -- this is the strongest evidence the fix was retested at
@@ -3013,15 +3288,14 @@ test("a verified tagged retest pass is never enough on its own once a later, unt
       candidateSha: CANDIDATE_B,
       profile: PROFILE_LIVE,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-016" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   taggedVerifiedRetest.artifactVerification =
     await genuineArtifactVerificationFor(taggedVerifiedRetest);
   // But a *later* attempt, same candidate SHA/profile/case, never tagged as
   // a retest of anything, is what is actually governing right now -- and it
   // never submitted its own `artifactVerification`. Checking only the
-  // tagged retest's verified bytes (as an earlier version of
-  // `remediationFulfilled` did) would let this later, unverified-bytes pass
+  // tagged retest's verified bytes would let this later, unverified pass
   // stand in as "the" current, accepted result on the strength of an
   // artifact verification that was never run against it.
   const laterUnverifiedUntaggedPass = attempt({
@@ -3082,13 +3356,7 @@ test("a verified tagged retest pass followed by a later, untagged live pass that
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-017",
-        retestScope: ["VA-L03"],
-      },
-    },
+    claim: faultClaim("VA-L03"),
   });
   const taggedVerifiedRetest = attempt({
     candidateSha: CANDIDATE_B,
@@ -3103,7 +3371,7 @@ test("a verified tagged retest pass followed by a later, untagged live pass that
       candidateSha: CANDIDATE_B,
       profile: PROFILE_LIVE,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-017" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   taggedVerifiedRetest.artifactVerification =
     await genuineArtifactVerificationFor(taggedVerifiedRetest);
@@ -3160,13 +3428,7 @@ test("rejects a same-candidate-SHA rerun, even under the correct profile and fix
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-004",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   // Reruns the exact same (never-fixed) candidate SHA and happens to pass
   // this time, correctly tagged as a retest of the right fix task under the
@@ -3180,7 +3442,7 @@ test("rejects a same-candidate-SHA rerun, even under the correct profile and fix
     runKey: "va-a03-same-candidate-retest",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-same-candidate-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-004" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
     failing,
@@ -3216,13 +3478,7 @@ test("rejects a retest tagged with an unrelated fix task as evidence a different
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-005",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   // A genuinely new candidate SHA, same case/profile, formally passed -- but
   // tagged as a retest of a *different* fix task than the one this failure
@@ -3236,7 +3492,7 @@ test("rejects a retest tagged with an unrelated fix task as evidence a different
     runKey: "va-a03-unrelated-fix-retest",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-unrelated-fix-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-UNRELATED-009" },
+    retestOf: { fixTaskId: "VOICE-E2E-SCENARIO-001" },
   });
   const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
     failing,
@@ -3267,13 +3523,6 @@ test("a multi-case retestScope is not cleared when one named case's only same-SH
       unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
     },
   ]);
-  const remediation = {
-    "VA-A03": {
-      owner: "VCS-JOURNEYQA-001",
-      fixTaskId: "VOICE-E2E-FAULT-009",
-      retestScope: ["VA-A03", "VA-A04"],
-    },
-  };
   const failingA03 = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
@@ -3286,10 +3535,10 @@ test("a multi-case retestScope is not cleared when one named case's only same-SH
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation,
+    claim: faultClaim("VA-A03", "VA-A04"),
   });
   // VA-A03 itself retests correctly, tagged with the claim's own fix task,
-  // which is what establishes the FAULT-009 retest group at all.
+  // which is what establishes the FAULT-001 retest group at all.
   const a03Retest = attempt({
     candidateSha: CANDIDATE_B,
     profile: PROFILE_MEDIA,
@@ -3298,13 +3547,13 @@ test("a multi-case retestScope is not cleared when one named case's only same-SH
     runKey: "va-a03-crosstag-retest",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-crosstag-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-009" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   // VA-A04 -- the other case the claim's own `retestScope` names -- also
   // passes under the exact same candidate SHA and profile, but its own
   // attempt is explicitly tagged as a retest of a *different*, unrelated fix
-  // task. Sharing the SHA/profile with a genuine FAULT-009 retest is not
-  // evidence that this particular attempt retested FAULT-009's remediation.
+  // task. Sharing the SHA/profile with a genuine FAULT-001 retest is not
+  // evidence that this particular attempt retested FAULT-001's remediation.
   const a04UnrelatedRetest = attempt({
     candidateSha: CANDIDATE_B,
     profile: PROFILE_MEDIA,
@@ -3313,7 +3562,7 @@ test("a multi-case retestScope is not cleared when one named case's only same-SH
     runKey: "va-a04-crosstag-retest",
     attemptedAt: "2026-12-14T02:05:00.000Z",
     record: passRecord({ runKey: "va-a04-crosstag-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-UNRELATED-010" },
+    retestOf: { fixTaskId: "VOICE-E2E-SCENARIO-001" },
   });
   const result = reconcileMilestoneEvidenceForTesting(twoCaseMap, [
     failingA03,
@@ -3323,7 +3572,7 @@ test("a multi-case retestScope is not cleared when one named case's only same-SH
   const reconciledA03 = result.cases.find((entry) => entry.caseId === "VA-A03");
   assert.ok(
     reconciledA03.attempts[0].gaps.includes("pending_remediation_verification"),
-    "VA-A04's pass under an unrelated fix-task tag must never stand in for its own named retest of FAULT-009",
+    "VA-A04's pass under an unrelated fix-task tag must never stand in for its own named retest of FAULT-001",
   );
 });
 
@@ -3349,13 +3598,7 @@ test("a later pass under the same candidate SHA/profile but a different fix-task
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-010",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   const retestPass = attempt({
     candidateSha: CANDIDATE_B,
@@ -3365,9 +3608,9 @@ test("a later pass under the same candidate SHA/profile but a different fix-task
     runKey: "va-a03-shadow-retest-pass",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-shadow-retest-pass" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-010" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
-  // Same SHA/profile/fix-task tag, later, regresses to a fail: FAULT-010's
+  // Same SHA/profile/fix-task tag, later, regresses to a fail: FAULT-001's
   // own governing retest result for this case is now "failed".
   const retestRegression = attempt({
     candidateSha: CANDIDATE_B,
@@ -3381,11 +3624,11 @@ test("a later pass under the same candidate SHA/profile but a different fix-task
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-010" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   // Chronologically the latest attempt overall for this exact candidate
   // SHA/profile/case -- but tagged as a retest of a wholly different,
-  // unrelated fix task. It must never be picked as FAULT-010's own "latest"
+  // unrelated fix task. It must never be picked as FAULT-001's own "latest"
   // retest entry just because it is the newest attempt under that SHA and
   // profile: a case is only ever that attempt's own named retest.
   const unrelatedLaterPass = attempt({
@@ -3396,7 +3639,7 @@ test("a later pass under the same candidate SHA/profile but a different fix-task
     runKey: "va-a03-shadow-unrelated-pass",
     attemptedAt: "2026-12-14T04:00:00.000Z",
     record: passRecord({ runKey: "va-a03-shadow-unrelated-pass" }),
-    retestOf: { fixTaskId: "VOICE-E2E-UNRELATED-011" },
+    retestOf: { fixTaskId: "VOICE-E2E-SCENARIO-001" },
   });
   const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
     failing,
@@ -3407,7 +3650,7 @@ test("a later pass under the same candidate SHA/profile but a different fix-task
   const reconciled = result.cases.find((entry) => entry.caseId === "VA-A03");
   assert.ok(
     reconciled.attempts[0].gaps.includes("pending_remediation_verification"),
-    "an unrelated fix task's later pass under the same SHA/profile must never clear FAULT-010's own regressed gap",
+    "an unrelated fix task's later pass under the same SHA/profile must never clear FAULT-001's own regressed gap",
   );
 });
 
@@ -3428,13 +3671,6 @@ test("a multi-case retestScope's gap is not cleared until every case the claim n
       unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
     },
   ]);
-  const remediation = {
-    "VA-A03": {
-      owner: "VCS-JOURNEYQA-001",
-      fixTaskId: "VOICE-E2E-FAULT-006",
-      retestScope: ["VA-A03", "VA-A04"],
-    },
-  };
   const failingA03 = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
@@ -3447,7 +3683,7 @@ test("a multi-case retestScope's gap is not cleared until every case the claim n
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation,
+    claim: faultClaim("VA-A03", "VA-A04"),
   });
   // Only VA-A03 -- one of the two cases the claim's own `retestScope` names
   // -- has actually retested and passed under the new candidate/fix task;
@@ -3461,7 +3697,7 @@ test("a multi-case retestScope's gap is not cleared until every case the claim n
     runKey: "va-a03-multiscope-retest",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-multiscope-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-006" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const partial = reconcileMilestoneEvidenceForTesting(twoCaseMap, [
     failingA03,
@@ -3484,7 +3720,7 @@ test("a multi-case retestScope's gap is not cleared until every case the claim n
     runKey: "va-a04-multiscope-retest",
     attemptedAt: "2026-12-14T02:05:00.000Z",
     record: passRecord({ runKey: "va-a04-multiscope-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-006" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const resolved = reconcileMilestoneEvidenceForTesting(twoCaseMap, [
     failingA03,
@@ -3596,13 +3832,7 @@ test("a new candidate SHA's own later failure for the same case/profile/fix-task
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-007",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   // Under the new candidate SHA, the retest first passes, then -- on a
   // later attempt, same SHA/profile/fix task -- actually regresses to a
@@ -3617,7 +3847,7 @@ test("a new candidate SHA's own later failure for the same case/profile/fix-task
     runKey: "va-a03-regressed-retest-pass",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-regressed-retest-pass" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-007" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const retestRegression = attempt({
     candidateSha: CANDIDATE_B,
@@ -3631,7 +3861,7 @@ test("a new candidate SHA's own later failure for the same case/profile/fix-task
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-007" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const result = reconcileMilestoneEvidenceForTesting(d1OnlyCaseMap, [
     originalFailure,
@@ -3668,13 +3898,6 @@ test("a multi-case retestScope with every named case initially retested and pass
       unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
     },
   ]);
-  const remediation = {
-    "VA-A03": {
-      owner: "VCS-JOURNEYQA-001",
-      fixTaskId: "VOICE-E2E-FAULT-008",
-      retestScope: ["VA-A03", "VA-A04"],
-    },
-  };
   const failingA03 = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
@@ -3687,7 +3910,7 @@ test("a multi-case retestScope with every named case initially retested and pass
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation,
+    claim: faultClaim("VA-A03", "VA-A04"),
   });
   const a03Retest = attempt({
     candidateSha: CANDIDATE_B,
@@ -3697,7 +3920,7 @@ test("a multi-case retestScope with every named case initially retested and pass
     runKey: "va-a03-regress-multiscope-retest",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-regress-multiscope-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-008" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const a04Retest = attempt({
     candidateSha: CANDIDATE_B,
@@ -3707,7 +3930,7 @@ test("a multi-case retestScope with every named case initially retested and pass
     runKey: "va-a04-regress-multiscope-retest",
     attemptedAt: "2026-12-14T02:05:00.000Z",
     record: passRecord({ runKey: "va-a04-regress-multiscope-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-008" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   // VA-A04 then regresses, under the exact same retest SHA/profile/fix
   // task, to a fail -- after both cases the claim named had already passed
@@ -3724,7 +3947,7 @@ test("a multi-case retestScope with every named case initially retested and pass
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-008" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const result = reconcileMilestoneEvidenceForTesting(twoCaseMap, [
     failingA03,
@@ -3752,13 +3975,7 @@ test("a multi-case retestScope is not cleared when each named case only passed u
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-018",
-        retestScope: ["VA-L03", "VA-B04"],
-      },
-    },
+    claim: faultClaim("VA-L03", "VA-B04"),
   });
   // VA-L03 is retested, passes, and is genuinely verified -- but under its
   // own pinned data/config scope ("scope-x").
@@ -3775,7 +3992,7 @@ test("a multi-case retestScope is not cleared when each named case only passed u
       candidateSha: CANDIDATE_B,
       profile: PROFILE_LIVE,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-018" },
+    retestOf: { fixTaskId: FAULT_TASK },
     scopeSeed: "-scope-x",
   });
   l03RetestScopeX.artifactVerification =
@@ -3800,7 +4017,7 @@ test("a multi-case retestScope is not cleared when each named case only passed u
       candidateSha: CANDIDATE_B,
       profile: PROFILE_LIVE,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-018" },
+    retestOf: { fixTaskId: FAULT_TASK },
     scopeSeed: "-scope-y",
   });
   b04RetestScopeY.artifactVerification =
@@ -3844,13 +4061,7 @@ test("a multi-case retestScope is cleared once every named case passes, genuinel
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-L03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-019",
-        retestScope: ["VA-L03", "VA-B04"],
-      },
-    },
+    claim: faultClaim("VA-L03", "VA-B04"),
   });
   // Both named cases are retested, genuinely verified, and pass under the
   // exact same pinned scope ("scope-shared") -- this is the one-scope,
@@ -3868,7 +4079,7 @@ test("a multi-case retestScope is cleared once every named case passes, genuinel
       candidateSha: CANDIDATE_B,
       profile: PROFILE_LIVE,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-019" },
+    retestOf: { fixTaskId: FAULT_TASK },
     scopeSeed: "-scope-shared",
   });
   l03RetestShared.artifactVerification =
@@ -3886,7 +4097,7 @@ test("a multi-case retestScope is cleared once every named case passes, genuinel
       candidateSha: CANDIDATE_B,
       profile: PROFILE_LIVE,
     }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-019" },
+    retestOf: { fixTaskId: FAULT_TASK },
     scopeSeed: "-scope-shared",
   });
   b04RetestShared.artifactVerification =
@@ -3896,13 +4107,18 @@ test("a multi-case retestScope is cleared once every named case passes, genuinel
     b04RetestShared.pins.scopeSha256,
     "both retests must genuinely share the same pinned scope for this to be the positive case",
   );
-  const result = reconcileMilestoneEvidenceForTesting(CASE_MAP, [
+  const result = reconcileMilestoneEvidence(loadCaseMap(), [
     originalFailure,
     l03RetestShared,
     b04RetestShared,
   ]);
+  assert.deepEqual(result.rejected, []);
   const reconciledL03 = result.cases.find((entry) => entry.caseId === "VA-L03");
   assert.deepEqual(reconciledL03.attempts[0].gaps, []);
+  assert.deepEqual(
+    reconciledL03.attempts[0].retestEvidence[0].cases.map((c) => c.caseId),
+    ["VA-L03", "VA-B04"],
+  );
 });
 
 test("a tagged retest pass is never read as still fulfilling a remediation once a later, untagged attempt under the exact same candidate SHA/profile/case regresses to a fail", () => {
@@ -3927,13 +4143,7 @@ test("a tagged retest pass is never read as still fulfilling a remediation once 
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-012",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   const retestPass = attempt({
     candidateSha: CANDIDATE_B,
@@ -3943,14 +4153,14 @@ test("a tagged retest pass is never read as still fulfilling a remediation once 
     runKey: "va-a03-untagged-regress-retest-pass",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-untagged-regress-retest-pass" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-012" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   // Same candidate SHA/profile/case, later than the tagged pass, but this
   // attempt carries no `retestOf` tag at all -- e.g. a routine subsequent
   // run rather than a submission explicitly claimed as a retest. The
   // retest-group view alone would never see this attempt (it is not tagged
-  // with FAULT-012, or anything), so it would keep reporting the earlier
-  // tagged pass as FAULT-012's "latest" result for this case. The case's
+  // with FAULT-001, or anything), so it would keep reporting the earlier
+  // tagged pass as FAULT-001's "latest" result for this case. The case's
   // real current state under CANDIDATE_B is nonetheless a failure.
   const laterUntaggedFail = attempt({
     candidateSha: CANDIDATE_B,
@@ -4009,13 +4219,7 @@ test("a tagged retest pass is never read as still fulfilling a remediation once 
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-013",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   const retestPass = attempt({
     candidateSha: CANDIDATE_B,
@@ -4025,7 +4229,7 @@ test("a tagged retest pass is never read as still fulfilling a remediation once 
     runKey: "va-a03-untagged-blocked-retest-pass",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-untagged-blocked-retest-pass" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-013" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const laterUntaggedBlocked = attempt({
     candidateSha: CANDIDATE_B,
@@ -4067,13 +4271,6 @@ test("a multi-case retestScope naming a case that was never attempted at all und
       unverified_approvals: { d1: [], d2: [], d3: [], d4: [] },
     },
   ]);
-  const remediation = {
-    "VA-A03": {
-      owner: "VCS-JOURNEYQA-001",
-      fixTaskId: "VOICE-E2E-FAULT-014",
-      retestScope: ["VA-A03", "VA-A04"],
-    },
-  };
   const failingA03 = attempt({
     candidateSha: CANDIDATE_A,
     profile: PROFILE_MEDIA,
@@ -4086,7 +4283,7 @@ test("a multi-case retestScope naming a case that was never attempted at all und
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation,
+    claim: faultClaim("VA-A03", "VA-A04"),
   });
   // VA-A03 itself retests and passes under the new candidate SHA; VA-A04 --
   // the other case the claim's own `retestScope` names -- is never attempted
@@ -4100,7 +4297,7 @@ test("a multi-case retestScope naming a case that was never attempted at all und
     runKey: "va-a03-notrun-scope-retest",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-notrun-scope-retest" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-014" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   const result = reconcileMilestoneEvidenceForTesting(twoCaseMap, [
     failingA03,
@@ -4137,13 +4334,7 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
       stage: "TOOL_EXECUTION",
       withCorrelation: true,
     }),
-    remediation: {
-      "VA-A03": {
-        owner: "VCS-JOURNEYQA-001",
-        fixTaskId: "VOICE-E2E-FAULT-015",
-        retestScope: ["VA-A03"],
-      },
-    },
+    claim: faultClaim("VA-A03"),
   });
   const retestPass = attempt({
     candidateSha: CANDIDATE_B,
@@ -4153,7 +4344,7 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
     runKey: "va-a03-untagged-copass-retest-pass",
     attemptedAt: "2026-12-14T02:00:00.000Z",
     record: passRecord({ runKey: "va-a03-untagged-copass-retest-pass" }),
-    retestOf: { fixTaskId: "VOICE-E2E-FAULT-015" },
+    retestOf: { fixTaskId: FAULT_TASK },
   });
   // Later than the tagged retest, same candidate SHA/profile/case, but
   // itself an untagged *pass* -- the case has not regressed, it is simply
@@ -4181,10 +4372,114 @@ test("a tagged retest pass still fulfils a remediation when a later, untagged at
   );
 });
 
+test("formal report binds each complete retest to its own scope and case runs", async () => {
+  const cases = loadCaseMap();
+  const fixTaskId = "VOICE-E2E-CI-001";
+  const retestScope = ["VA-A03", "VA-A04"];
+  const original = attempt({
+    caseId: "VA-A03",
+    candidateSha: CANDIDATE_A,
+    profile: PROFILE_LIVE,
+    evidenceClass: LIVE,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    runKey: "blocked-original",
+    record: blockedRecord({}),
+    claim: { layer: "environment", owner: fixTaskId, fixTaskId, retestScope },
+  });
+  async function pass(caseId, scopeSeed, hour, candidateSha = CANDIDATE_B) {
+    const run = {
+      caseId,
+      candidateSha,
+      profile: PROFILE_LIVE,
+      runKey: `retest-${scopeSeed}-${caseId}-${hour}`,
+    };
+    const input = attempt({
+      ...run,
+      scopeSeed,
+      evidenceClass: LIVE,
+      attemptedAt: `2026-12-14T0${hour}:00:00.000Z`,
+      record: livePassRecord(run),
+      retestOf: { fixTaskId },
+    });
+    input.artifactVerification = await genuineArtifactVerificationFor(input);
+    return input;
+  }
+  const first = [await pass("VA-A03", "x", 1), await pass("VA-A04", "x", 4)];
+  const second = [await pass("VA-A03", "y", 3), await pass("VA-A04", "y", 2)];
+  assert.notEqual(first[0].pins.scopeSha256, second[0].pins.scopeSha256);
+  function expectedGroup(runs) {
+    return {
+      fixTaskId,
+      candidateSha: CANDIDATE_B,
+      profile: PROFILE_LIVE,
+      scopeSha256: runs[0].pins.scopeSha256,
+      cases: runs.map(({ bundle, attemptedAt }) => ({
+        caseId: bundle.cases[0].caseId,
+        runIdHash: bundle.run.runIdHash,
+        attemptedAt,
+      })),
+    };
+  }
+  const expected = [first, second]
+    .map(expectedGroup)
+    .sort((a, b) => a.scopeSha256.localeCompare(b.scopeSha256));
+
+  function checkReport(inputs, evidence) {
+    const report = reconcileMilestoneEvidence(cases, inputs);
+    assert.deepEqual(report.rejected, []);
+    assert.equal(report.denominator, 86);
+    const a03 = report.cases.find((item) => item.caseId === "VA-A03");
+    const blocked = a03.attempts[0];
+    assert.equal(blocked.formalStatus, "blocked");
+    assert.equal(a03.owner, "VCS-CLEANUP-001");
+    assert.equal(blocked.remediation.layer, "environment");
+    assert.equal(blocked.remediation.owner, "VOICE-E2E-CI-001");
+    assert.deepEqual(
+      blocked.gaps,
+      evidence.length ? [] : ["pending_remediation_verification"],
+    );
+    assert.deepEqual(blocked.retestEvidence, evidence);
+    assert.deepEqual(a03.byScope[0].attempts[0].retestEvidence, evidence);
+    assert.deepEqual(a03.byScope[0].gaps, blocked.gaps);
+    return report;
+  }
+  const inputs = [original, ...first, ...second];
+  const report = checkReport(inputs, expected);
+  assert.deepEqual(checkReport(inputs.toReversed(), expected), report);
+  checkReport([original, ...first, second[1]], [expectedGroup(first)]);
+  checkReport([original, first[0]], []);
+  checkReport([original, first[0], second[1]], []);
+  const otherVersion = await pass("VA-A04", "x", 7, "c".repeat(40));
+  checkReport([original, first[0], otherVersion], []);
+  checkReport(
+    [original, first[0], { ...first[1], artifactVerification: undefined }],
+    [],
+  );
+  checkReport(
+    [
+      original,
+      first[0],
+      { ...first[1], retestOf: { fixTaskId: "VOICE-E2E-SCENARIO-001" } },
+    ],
+    [],
+  );
+
+  // Unverified D2 evidence breaks both older groups on this candidate.
+  // Only the scope with a fresh tagged verification can recover.
+  const unverified = await pass("VA-A04", "z", 5);
+  delete unverified.artifactVerification;
+  checkReport([...inputs, unverified], []);
+  const recovered = await pass("VA-A04", "x", 6);
+  checkReport(
+    [...inputs, unverified, recovered],
+    [expectedGroup([first[0], recovered])],
+  );
+});
+
 for (const status of ["fail", "blocked", "not_run"]) {
   test(`untagged ${status} invalidates a scoped pass until the same fix is retested`, async () => {
     const cases = loadCaseMap();
-    const fixTaskId = "VOICE-E2E-FAULT-008";
+    const fixTaskId = "VCS-CLEANUP-001";
     const original = attempt({
       caseId: "VA-A03",
       candidateSha: CANDIDATE_A,
@@ -4197,12 +4492,11 @@ for (const status of ["fail", "blocked", "not_run"]) {
         stage: "TOOL_EXECUTION",
         withCorrelation: true,
       }),
-      remediation: {
-        "VA-A03": {
-          owner: "VCS-CLEANUP-001",
-          fixTaskId,
-          retestScope: ["VA-A03", "VA-A04"],
-        },
+      claim: {
+        layer: "product",
+        owner: fixTaskId,
+        fixTaskId,
+        retestScope: ["VA-A03", "VA-A04"],
       },
     });
     const history = [original];
@@ -4257,11 +4551,15 @@ for (const status of ["fail", "blocked", "not_run"]) {
         (scope) => scope.candidateSha === CANDIDATE_A,
       );
       const pendingOnAttempt = a03.attempts[0].gaps.includes(gap);
+      assert.equal(
+        a03.attempts[0].retestEvidence.length,
+        pendingOnAttempt ? 0 : 1,
+      );
       assert.equal(originalScope.gaps.includes(gap), pendingOnAttempt);
       return pendingOnAttempt;
     }
 
-    const otherFix = "VOICE-E2E-UNRELATED-011";
+    const otherFix = "VOICE-E2E-SCENARIO-001";
     await addPass("VA-A03", fixTaskId);
     await addPass("VA-A04", fixTaskId);
     assert.equal(pending(), false);
