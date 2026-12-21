@@ -1033,6 +1033,15 @@ export async function runAsteriskLifecycle(request) {
       code: "runtime_stop_failed",
       detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
     });
+    // Counts probed before a confirmed exit cannot attest the runtime
+    // process itself left no orphaned resources; mirror finishCancellation's
+    // runtimeError handling so completed/interrupted calls cannot report
+    // zero orphans off an unconfirmed stop.
+    if (evidence.orphanCheck.status === "pass") {
+      evidence.orphanCheck.status = "fail";
+      evidence.orphanCheck.zeroOrphans = false;
+      evidence.orphanCheck.reasons.push("runtime_stop_failed");
+    }
   }
 
   let status;
