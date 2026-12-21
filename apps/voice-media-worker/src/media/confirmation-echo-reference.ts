@@ -1091,6 +1091,8 @@ export class ConfirmationEchoReference {
   #audible = false;
   #disposed = false;
   #lastResponseId: string | symbol | undefined;
+  #queuedSamples = 0;
+  readonly #queuedByResponse = new Map<string, number>();
   #responseStart = 0;
   #clippedHead = 0;
   readonly #historyLength: number;
@@ -1177,6 +1179,52 @@ export class ConfirmationEchoReference {
     for (let i = FRAME; i < end; i++) {
       if (this.#sentAt[i]! >= baseline) this.#sentAt[i]! += delta;
     }
+  }
+
+  /** Reserve space before PBX admission, without indexing unsent audio.
+   * The carrier drains in FIFO order and each response is contiguous.
+   * Charge one padded boundary per queued response unless its first
+   * samples have already crossed the wire. A discarded first delta must
+   * leave the boundary reserved for any remaining deltas of that turn. */
+  reserveFollowUp(
+    responseId: string,
+    samples: number,
+  ): "invalid" | "full" | (() => void) {
+    if (
+      this.#disposed ||
+      !this.#audible ||
+      !Number.isSafeInteger(samples) ||
+      samples <= 0
+    )
+      return "invalid";
+    const pending = this.#queuedByResponse;
+    const count = pending.get(responseId) ?? 0;
+    let boundaries = pending.size + (count ? 0 : 1);
+    if (
+      typeof this.#lastResponseId === "string" &&
+      (this.#lastResponseId === responseId || pending.has(this.#lastResponseId))
+    )
+      boundaries--;
+    if (
+      this.#length +
+        this.#queuedSamples +
+        samples +
+        boundaries * RESPONSE_BOUNDARY >
+      MAX_SAMPLES
+    )
+      return "full";
+
+    pending.set(responseId, count + 1);
+    this.#queuedSamples += samples;
+    let released = false;
+    return () => {
+      if (released || this.#disposed) return;
+      released = true;
+      this.#queuedSamples -= samples;
+      const remaining = pending.get(responseId)! - 1;
+      if (remaining) pending.set(responseId, remaining);
+      else pending.delete(responseId);
+    };
   }
 
   /** Provider deltas can have arbitrary packet boundaries. Keep contiguous
@@ -1705,6 +1753,8 @@ export class ConfirmationEchoReference {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#queuedByResponse.clear();
+    this.#queuedSamples = 0;
     this.#answer?.reset();
     this.#answer = undefined;
     this.#sentAt?.fill(0);
