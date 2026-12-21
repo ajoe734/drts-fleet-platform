@@ -66,3 +66,52 @@ timeout 75s pnpm exec vitest run "$T/roc-readback.test.tsx" -t "renders both loc
 | P2，接管、車輛、警示依序為 `live/live/sandbox` 或 `cache/sandbox/cache` | `roc-readback.test.tsx` 五組中兩組失敗（退出 1）。前者兩頁、後者僅證據頁在中英文都錯標未核實，`supportsRocEvidenceClaim` 拒絕模擬主張。 | `rocPageReadback` 合併各頁輸入，所有橫幅接收該頁範圍。五組全過（退出 0，另 11 例未選）。報表未讀車輛，後者維持未核實。成功時原刷新資訊不變，無範例警告。   |
 | 全沙盒、全未核實、警示讀取失敗、空清單與其他入口                        | 前三組對照在舊版均通過。補驗總覽、車輛清單與詳情、接管、事件、交班的次要警示來源，以及車輛有無內建檔案。                                | `c6b468bf5` 執行上方完整離線命令，邊界兩檔 21/21、API 六檔 20/20、ROC 型別與兩項 lint 均退出 0。保留正常凍結請求、收據、拒絕與範例禁寫。所有讀回拒認實車。 |
 | `same_sha_independent_review_ci_dev_merge`                              | 新候選完整 SHA 見本次任務 handoff 與 [PR #4232](https://github.com/ajoe734/drts-fleet-platform/pull/4232)。                             | 待 Codex2 同版獨審、完整 CI 與 dev 合併，依候選流程記錄。未執行瀏覽器、PG、部署、外部供應商或實車驗收。                                                    |
+
+### PR #4232 第二輪退修，根目錄型別檢查
+
+Codex2 在候選 `db8ff79a6829936b015aec2e31b258979cb4c2b3` 確認混合來源 P2 已排除，另發現以下 P1。依 [CI 的 typecheck job](../../.github/workflows/ci-integ.yml#L1163-L1180)，`pnpm run typecheck` 先跑 `typecheck:root`。根目錄 `tsconfig.json` 納入 `tests/**/*.ts`，ROC 的型別檢查未涵蓋此測試。修正版 `b338abf9767e8f01fa39a67d218c7de8a041e85c` 只改 [av-recorder.test.ts](../../tests/unit/av-roc-recorder-boundary-20261220/av-recorder.test.ts)，保留 `noUncheckedIndexedAccess` 與正式服務。
+
+| 觸發條件                                   | 舊候選重現                                                              | 修正與重驗                                                                                                                                                                 |
+| ------------------------------------------ | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1，建立車籍服務                           | 第 25 行空參數呼叫 `RegulatoryRegistryService`，TS2554                  | 使用 API 套件的 `EventEmitter2` 建立 `OpsDispatchEventsService`，傳入稽核與司機資料服務。兩種模式均走 `bindVehicle → requireKnownVehicle → listVehicles` 核對車籍。        |
+| P1，取用探索結果                           | 第 32 行直接讀取首筆 VIN，TS2532。`discoverVehicles` 會依啟用帳戶過濾。 | 綁定前檢查首筆車輛。正常測試 3/3（退出 0）。另以 Vitest 在記憶體只把 OAuth 帳戶改為無車的 `biz-no-vehicle`，兩個遙測案例都在取 VIN 前明確報錯，另 1 例通過（預期退出 1）。 |
+| 根設定單檔診斷                             | TypeScript 5.9.3 只回報上述兩項（退出 1）                               | 相同命令零診斷（退出 0）。                                                                                                                                                 |
+| 完整根型別                                 | 原工作樹共 90 項（退出 2）                                              | 原環境剩 88 項（退出 2）。從舊輸出移除本測試兩條診斷後與新版逐行比較，完全相同（`diff` 退出 0）。                                                                          |
+| 前輪 P2 與實車拒收                         | Codex2 的邊界、API、整合及渲染檢查均退出 0                              | 修正後邊界 21/21、API 六檔 20/20、記憶體整合 2/2，均退出 0。保留兩種遙測、範例禁寫、凍結請求、收據與實車拒收。                                                             |
+| `same_sha_independent_review_ci_dev_merge` | 此輪退回的 SHA 未獲核准                                                 | 新候選完整 SHA 以 handoff 與 PR head 為準。待 Codex2 同版獨審、完整 CI 與 dev 合併。未執行瀏覽器、PG、部署、供應商或實車驗收。                                             |
+
+沿用上方版本和 `T`，以下從 repo 根目錄執行。完整根型別在舊版限時 180 秒，修正版限時 300 秒。
+
+```bash
+timeout 65s node -e '
+  const t = require("typescript")
+  const file = "tests/unit/av-roc-recorder-boundary-20261220/av-recorder.test.ts"
+  const config = t.readConfigFile("tsconfig.json", t.sys.readFile).config
+  const { options } = t.parseJsonConfigFileContent(config, t.sys, process.cwd())
+  const program = t.createProgram([file], options)
+  const errors = program.getSemanticDiagnostics(program.getSourceFile(file))
+  console.log(errors.map(e => [e.code, e.messageText]))
+  process.exitCode = errors.length ? 1 : 0
+'
+timeout 300s env NODE_OPTIONS=--max-old-space-size=8192 pnpm exec tsc -p tsconfig.json --noEmit --incremental false --pretty false
+timeout 75s pnpm exec vitest run "$T/av-recorder.test.ts"
+timeout 90s pnpm --filter @drts/api exec vitest run --maxWorkers=2 tests/integration/{int-evd-001-vehicle-evidence-gate,e2e-p2-004-takeover-correlation}.test.ts
+timeout 120s pnpm --filter @drts/roc-console-web exec tsc --noEmit --incremental false
+timeout 90s node tools/ci/check-cross-app-imports.mjs
+```
+
+原工作樹缺少部分應用已宣告的 workspace 依賴連結。只在此工作樹的 `apps/node_modules/@drts/` 暫時將 `tenant-auth`、`passenger-client`、`ui-web` 連到 `packages/` 下的同名目錄，重跑 `timeout 300s env NODE_OPTIONS=--max-old-space-size=8192 pnpm run typecheck:root`，零診斷（退出 0）。檢查後已移除暫時連結。未改套件、鎖檔或型別設定，未跑全工作區 Turbo 型別檢查。
+
+本機診斷與命令結果位於此工作樹的 `.local/av-roc-20261221-types/`，含 `exits`、`root-*.log`、`no-vehicle.mjs` 與 `ssr.cjs`。新舊版均用 tsx 4.21.0 和 React DOM 19.3.0 的 `renderToStaticMarkup`，只替換 API 讀取與伺服器語系。接管、車輛、警示各取 `live`、`cache`、`static`、`sandbox` 或失敗，兩頁中英文 500/500，另 12 頁全沙盒與全失敗中英文 48/48（各退出 0）。核對主刷新資訊、範例提示、頁面與列的來源，以及拒絕實車主張。
+
+```bash
+E=.local/av-roc-20261221-types
+timeout 75s node "$E/no-vehicle.mjs"
+timeout 45s env TSX_TSCONFIG_PATH=apps/roc-console-web/tsconfig.json TSX_DISABLE_CACHE=1 node -r tsx/cjs "$E/ssr.cjs"
+timeout 90s pnpm exec prettier --check $(git diff --name-only origin/dev...HEAD)
+timeout 60s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
+timeout 60s python3 tools/ci/git/check_staged_generated_files.py --range origin/dev HEAD
+timeout 60s git diff --check origin/dev...HEAD
+```
+
+ROC tsc、ROC 與測試 ESLint、跨 app 匯入、Prettier、canonical consistency（零 finding）、commit trailers、generated files 與 diff 檢查均退出 0。
