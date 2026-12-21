@@ -220,6 +220,16 @@ function newTimingCore() {
   });
 }
 
+function newExternalPacingTimingCore() {
+  return new AriLoopbackProtocolCore({
+    ariUsername: "d2user",
+    ariPassword: "d2secretpassword",
+    stasisAppName: "drts-voice-d2",
+    carrierEndpointName: "drts-d2-trunk",
+    externalPlaybackPacing: true,
+  });
+}
+
 // Synthetic ulaw payload sized to exactly `seconds` of simulated playback
 // under this core's advertised 160-byte/20ms (8 bytes/ms @ 8kHz 8-bit)
 // optimal_frame_size/ptime contract (see buildMediaStartGreeting()).
@@ -377,6 +387,163 @@ test("closing the media connection stops any pending marker and leaves no drain 
   // advances, and no late reply may ever arrive after close.
   t.mock.timers.tick(60_000);
   assert.equal(completed.length, 0, "no reply after the connection closed");
+});
+
+/**
+ * VOICE-LOOPBACK-PLAYBACK-MARKER-20261221 R1 retest: with
+ * `externalPlaybackPacing: true`, `#advanceQueueOnce()` used to return
+ * early the instant it shifted the one audio entry off the head, leaving
+ * any ack that became the new head completely stranded -- it would only
+ * ever fire on some *later* call that happened to find an ack at the head
+ * BEFORE touching any audio, which a pacing harness that calls
+ * `drainExternalPlaybackFrame()` once per finished media message has no
+ * reason to ever make. These tests drive the queue purely through
+ * `drainExternalPlaybackFrame()` (never the internal ptime timer, which is
+ * disarmed under this mode) and assert on the real `sendText()` calls
+ * reaching `core.mediaSockets`, not just the synchronous return value.
+ */
+function openExternalPacingLegForTiming(core, sessionId) {
+  const connId = openSyntheticLegForTiming(core, sessionId);
+  const sent = [];
+  core.mediaSockets.set(connId, {
+    closed: false,
+    sendText: (text) => sent.push(text),
+  });
+  return { connId, sent };
+}
+
+test("externalPlaybackPacing: a marker queued directly behind one drained audio message fires on that same drain call, not a later one", () => {
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(core, "sess-ext-25s");
+  const marker = "11111111-2222-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(25));
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  assert.equal(completed.length, 0, "must not fire before its audio drains");
+
+  assert.equal(core.drainExternalPlaybackFrame(connId), true);
+  assert.deepEqual(completed, [marker]);
+  assert.deepEqual(sent, [`MEDIA_BUFFERING_COMPLETED ${marker}`]);
+
+  // A second, unrelated drain call (e.g. the harness confirming nothing
+  // else outstanding) must not re-deliver or duplicate the marker.
+  assert.equal(core.drainExternalPlaybackFrame(connId), true);
+  assert.deepEqual(completed, [marker]);
+  assert.deepEqual(sent, [`MEDIA_BUFFERING_COMPLETED ${marker}`]);
+});
+
+test("externalPlaybackPacing: two consecutive segments each notify once, in order, right after their own drain call", () => {
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(
+    core,
+    "sess-ext-two-segments",
+  );
+  const markerA = "22222222-2222-4333-8444-555555555555";
+  const markerB = "33333333-2222-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(2));
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${markerA}`);
+  core.drainExternalPlaybackFrame(connId);
+  assert.deepEqual(
+    completed,
+    [markerA],
+    "segment A's marker must fire on segment A's own drain call",
+  );
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(3));
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${markerB}`);
+  core.drainExternalPlaybackFrame(connId);
+  assert.deepEqual(completed, [markerA, markerB]);
+  assert.deepEqual(sent, [
+    `MEDIA_BUFFERING_COMPLETED ${markerA}`,
+    `MEDIA_BUFFERING_COMPLETED ${markerB}`,
+  ]);
+});
+
+test("externalPlaybackPacing: a drain call with nothing queued yet is a harmless no-op; the marker still fires once STOP actually arrives", () => {
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(
+    core,
+    "sess-ext-drain-before-stop",
+  );
+  const marker = "44444444-2222-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(1));
+  assert.equal(core.drainExternalPlaybackFrame(connId), true);
+  assert.equal(completed.length, 0);
+
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  assert.deepEqual(
+    completed,
+    [marker],
+    "nothing is queued ahead of the marker, so it must not wait for another drain call",
+  );
+  assert.deepEqual(sent, [`MEDIA_BUFFERING_COMPLETED ${marker}`]);
+});
+
+test("externalPlaybackPacing: STOP_MEDIA_BUFFERING with zero audio ever sent still fires, without any drain call", () => {
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(
+    core,
+    "sess-ext-zero-audio",
+  );
+  const marker = "55555555-2222-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  assert.deepEqual(completed, [marker]);
+  assert.deepEqual(sent, [`MEDIA_BUFFERING_COMPLETED ${marker}`]);
+});
+
+test("externalPlaybackPacing: FLUSH_MEDIA discards unplayed audio and its pending marker; a later drain call never resurrects it", () => {
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(
+    core,
+    "sess-ext-mid-flush",
+  );
+  const marker = "66666666-2222-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(10));
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
+
+  assert.equal(core.drainExternalPlaybackFrame(connId), true);
+  assert.equal(completed.length, 0, "a flushed marker must never be delivered");
+  assert.deepEqual(sent, []);
+  assert.equal(core.getMediaAudioSummary(connId).buffering_markers_count, 0);
+  assert.equal(core.getMediaAudioSummary(connId).flush_count, 1);
+});
+
+test("externalPlaybackPacing: closing the connection stops any pending marker; neither a later STOP nor a later drain call delivers it", () => {
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(
+    core,
+    "sess-ext-disconnect",
+  );
+  const marker = "77777777-2222-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(5));
+  core.closeMediaConnection(connId);
+
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  assert.equal(
+    core.drainExternalPlaybackFrame(connId),
+    false,
+    "a closed connection's drain hook must report it did nothing",
+  );
+  assert.equal(completed.length, 0, "no reply after the connection closed");
+  assert.deepEqual(sent, []);
 });
 
 test("API observer proxy classifies endpoints, hashes IDs, enforces SHA match, and computes VA-R03/R05 boundary delays", () => {

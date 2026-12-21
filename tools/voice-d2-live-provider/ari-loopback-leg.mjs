@@ -433,7 +433,17 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         this.#record("external_media_buffering_requested", {
           connection_id: connectionId,
         });
-        this.#maybeStartDrain(rec, connectionId);
+        if (this.externalPlaybackPacing) {
+          // Control frames are drained "for free" (no timeslot) per the
+          // pinned semantics above; an external-pacing harness only
+          // supplies real timing for AUDIO hand-off
+          // (`drainExternalPlaybackFrame()`), so a marker that already has
+          // nothing queued ahead of it must fire now instead of waiting
+          // for a future drain call the harness has no reason to make.
+          if (!rec.closed) this.#drainLeadingAcks(rec, connectionId);
+        } else {
+          this.#maybeStartDrain(rec, connectionId);
+        }
         return null;
       }
       if (trimmed === "HANGUP") {
@@ -482,12 +492,23 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * or `null` if the queue is now empty.
    */
   #advanceQueueOnce(rec, connectionId) {
+    this.#drainLeadingAcks(rec, connectionId);
+    if (rec.playbackQueue.length === 0) return null;
+    return rec.playbackQueue.shift();
+  }
+
+  /**
+   * Shifts off every contiguous `"ack"` entry currently at the HEAD of the
+   * queue, delivering each one. Control frames never consume a timeslot
+   * (see the pinned-semantics doc comment on `handleWorkerMediaFrame()`),
+   * so this is safe to call eagerly from multiple call sites -- it is a
+   * no-op whenever the head is an `"audio"` entry or the queue is empty.
+   */
+  #drainLeadingAcks(rec, connectionId) {
     while (rec.playbackQueue.length > 0 && rec.playbackQueue[0].kind === "ack") {
       const entry = rec.playbackQueue.shift();
       this.#deliverBufferingCompleted(connectionId, rec, entry);
     }
-    if (rec.playbackQueue.length === 0) return null;
-    return rec.playbackQueue.shift();
   }
 
   #deliverBufferingCompleted(connectionId, rec, entry) {
@@ -557,11 +578,17 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    *
    * `tests/e2e/voice-audio/provider/full-booking` -- named by this task's
    * acceptance criteria as the harness that might hold its own playback
-   * queue -- does not exist in this worktree/dev; per
-   * docs/03-runbooks/project-supervisor-continuation-20261216.md it lives
-   * in a separate, not-yet-merged DEV-4 candidate (PRs #4054/#4070/#4080),
-   * so its actual queue-ownership shape could not be inspected from here
-   * (not confirmed; out of this task's write_scopes to fetch or modify).
+   * queue -- does not exist in this worktree/dev (`git ls-tree -r
+   * origin/dev` has no such path). Per
+   * docs/03-runbooks/project-supervisor-continuation-20261220.md's C04
+   * entry, that harness is introduced by PR #4054, which is still only on
+   * the separate `codex/voice-e2e-live-provider-001-dev-4` branch awaiting
+   * absorption into dev; PR #4070 and PR #4080 are two already-merged-to-
+   * dev follow-up fixes for that same not-yet-absorbed branch (confirmed
+   * via `git merge-base --is-ancestor <sha> origin/dev`), neither of which
+   * adds the full-booking harness itself. Its actual queue-ownership shape
+   * could therefore not be inspected from here (not confirmed; out of this
+   * task's write_scopes to fetch or modify).
    * DEV-4 touch point, if/when that harness (or pbx-sip-ari-bridge.mjs)
    * adds real inter-packet RTP pacing: construct this core via
    * `startAriLoopbackServer({ externalPlaybackPacing: true, ... })` and
@@ -574,6 +601,12 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     const rec = this.externalMediaByConnId.get(connectionId);
     if (!rec || rec.closed) return false;
     this.#advanceQueueOnce(rec, connectionId);
+    // The audio frame this call confirms as played is now gone from the
+    // head; any marker that was queued directly behind it (nothing left
+    // ahead of it) is free and must fire now, not on some later call this
+    // harness has no reason to make (it only calls back in per real
+    // audio-message hand-off, never once per queued marker).
+    this.#drainLeadingAcks(rec, connectionId);
     return true;
   }
 
