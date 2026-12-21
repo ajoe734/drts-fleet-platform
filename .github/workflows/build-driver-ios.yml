@@ -209,16 +209,18 @@ jobs:
         run: node operations/verification/native-existing-builds/lookup.cjs guard
 
       - name: Read back existing Driver EAS builds and inspect signed artifacts
+        id: existing_build_lookup
         if: ${{ inputs.mode == 'lookup-existing' }}
         working-directory: .
         run: node operations/verification/native-existing-builds/lookup.cjs lookup
 
       - name: Upload redacted existing Driver build receipt
-        if: ${{ always() && inputs.mode == 'lookup-existing' }}
+        if: ${{ always() && inputs.mode == 'lookup-existing' && steps.existing_build_lookup.outputs.receipt_written == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: driver-eas-existing-builds-receipt-${{ github.run_id }}-${{ github.run_attempt }}
           path: .artifacts/native-existing-builds/driver-existing-builds-receipt.json
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
 

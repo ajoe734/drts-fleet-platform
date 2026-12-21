@@ -35,23 +35,38 @@ function testRow(fields) {
         ? vitest
         : named;
     validate(row, path);
+    // A Python TestCase.id() is opaque. Accepting dotted segments as a
+    // second spelling would give the same case two distinct test keys.
+    if (row.file.endsWith(".py")) {
+      check(row.namePath.length === 1, `${path}.namePath`, "invalid_list_size");
+    }
   };
 }
 const testKey = ({ file, namePath, testId }) =>
   JSON.stringify([file, namePath, testId ?? null]);
+const vitestKey = ({ file, testId }) => JSON.stringify([file, testId]);
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const unique = (values, path) =>
   check(new Set(values).size === values.length, path, "duplicate_identity");
+
+const roots = ["tests/e2e/voice-audio/", "tests/fixtures/voice-audio-e2e/"];
+
+function isSuitePath(file) {
+  const root = roots.find((prefix) => file.startsWith(prefix));
+  if (!root || /[\\\p{Cc}]/u.test(file)) return false;
+
+  // Keep Git's spelling for identity. Normalizing would alias distinct inputs.
+  const parts = file.slice(root.length).split("/");
+  if (parts.some((part) => !part || part === "." || part === ".."))
+    return false;
+  return /^(?:.+\.test\.(?:mjs|ts)|test_.+\.py)$/su.test(parts.at(-1));
+}
 
 // COMPOSE supplies repository-relative paths from the pinned tree, independent
 // of collection. Only the source suites count, never their Vitest wrappers.
 export function discoverOfflineFiles(trackedFiles) {
   list(text, 1, Number.MAX_SAFE_INTEGER)(trackedFiles, "trackedFiles");
-  const files = trackedFiles.filter((file) =>
-    /^tests\/(?:e2e\/voice-audio|fixtures\/voice-audio-e2e)\/(?:[\w-]+\/)*(?:[\w.-]+\.test\.(?:mjs|ts)|test_[\w-]+\.py)$/u.test(
-      file,
-    ),
-  );
+  const files = trackedFiles.filter(isSuitePath);
   unique(files, "files");
   const offline = files.filter((file) => {
     if (/\.hosted\.test\.(?:ts|mjs)$/u.test(file)) return false;
@@ -76,15 +91,15 @@ const selectionShape = shape({
 export function buildOfflinePlan(selection) {
   selectionShape(selection, "selection");
   const { candidateSha, files, tests, missingModules } = selection;
+  check(
+    candidateSha !== "0".repeat(40),
+    "selection.candidateSha",
+    "zero_candidate_sha",
+  );
   const sortedFiles = discoverOfflineFiles(files);
   check(sortedFiles.length === files.length, "files", "non_offline_file");
   unique(tests.map(testKey), "tests");
-  unique(
-    tests
-      .filter((row) => row.testId)
-      .map(({ file, testId }) => JSON.stringify([file, testId])),
-    "tests.testId",
-  );
+  unique(tests.filter((row) => row.testId).map(vitestKey), "tests.testId");
   unique(missingModules, "missingModules");
   const covered = new Set(tests.map(({ file }) => file));
   check(
@@ -113,20 +128,24 @@ const reportShape = shape({
 });
 
 function reconcile(expected, actual, key, kind, issues) {
-  const remaining = new Map(expected.map((item) => [key(item), item]));
+  const planned = new Map(expected.map((item) => [key(item), item]));
+  const remaining = new Map(planned);
   const seen = new Set();
   const statuses = new Map();
   for (const row of actual) {
     const id = key(row);
-    if (seen.has(id)) {
+    // Only an exact title match satisfies the plan. Every occurrence of a
+    // native task ID in its file competes for the same credit, even a rename.
+    if (!planned.has(id)) issues.add(`unexpected_${kind}`);
+    const matched = remaining.delete(id);
+    const identity = row.testId ? vitestKey(row) : id;
+    if (seen.has(identity)) {
       issues.add(`duplicate_${kind}`);
-      statuses.delete(id);
-    } else if (!remaining.delete(id)) {
-      issues.add(`unexpected_${kind}`);
-    } else {
-      statuses.set(id, row.status);
+      statuses.delete(identity);
+    } else if (matched) {
+      statuses.set(identity, row.status);
     }
-    seen.add(id);
+    seen.add(identity);
     if (row.status !== "passed") issues.add(`${kind}_not_passed`);
   }
   if (remaining.size) issues.add(`missing_${kind}`);
@@ -174,6 +193,7 @@ export function verifyOfflineReport({ plan, planSha256 }, report) {
     passed: 0,
     failed: 0,
     skipped: 0,
+    todo: 0,
     cancelled: 0,
   };
   for (const status of cases.statuses.values()) {
@@ -181,6 +201,7 @@ export function verifyOfflineReport({ plan, planSha256 }, report) {
     if (status === "passed") totals.passed++;
     if (status === "failed") totals.failed++;
     if (status === "skipped") totals.skipped++;
+    if (status === "todo") totals.todo++;
     if (status === "cancelled") totals.cancelled++;
   }
   return {

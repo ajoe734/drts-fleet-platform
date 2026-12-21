@@ -24,7 +24,18 @@ import {
   type QualifyVoiceBookingCommand,
 } from "./voice-booking-draft.service";
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
+import {
+  canConfirmRebookStep,
+  unsubmittedReplacement,
+  abandonReplacement,
+  abandonedRebookMessage,
+  hasRebookAccess,
+} from "./voice-rebook-confirmation";
+import { isRebook, type RebookBinding } from "./voice-rebook-preflight";
 import { VoiceEvidenceService } from "./voice-evidence.service";
+
+const expiredRebookMessage =
+  "原單已取消。重訂方案已過期，新單未提交也未建立。請查詢兩筆操作，並轉人工協助另訂，須重新確認。";
 
 export const VOICE_CONFIRMATION_ACCESS = Symbol("VOICE_CONFIRMATION_ACCESS");
 /** Authenticated coordinator capability, not model arguments. Implementations
@@ -801,6 +812,7 @@ export class VoiceConfirmationService {
     voiceSessionId: string;
     proposalRef: string;
     trustedContext: TrustedExecutionContext;
+    authorizedOrderIds?: string[];
   }): Promise<
     | {
         ok: true;
@@ -808,7 +820,12 @@ export class VoiceConfirmationService {
         readbackPlaybackId: string;
         proposal: VoiceProposalRecord;
       }
-    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        expiry?: Record<string, unknown>;
+      }
   > {
     return this.repository.withTransaction(async (tx) => {
       await tx.query(
@@ -859,11 +876,39 @@ export class VoiceConfirmationService {
         proposal.status === "consumed" ||
         Date.parse(proposal.expiresAt) <= Date.now()
       ) {
+        const expiry = await unsubmittedReplacement(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          "retire",
+        );
         return {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
-          message:
-            "Proposal expired or was superseded; re-prepare before confirming.",
+          message: expiry
+            ? proposal.status === "invalidated"
+              ? abandonedRebookMessage
+              : expiredRebookMessage
+            : "Proposal expired or was superseded; re-prepare before confirming.",
+          ...(expiry ? { expiry } : {}),
+        };
+      }
+
+      if (
+        !(await canConfirmRebookStep(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+        ))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "無法核對換車方案、授權或原單取消結果，請先查詢訂單狀態。",
         };
       }
 
@@ -930,6 +975,9 @@ export class VoiceConfirmationService {
             proposalVersion: proposal.proposalVersion,
             effect: proposal.effect,
             readbackVersion: proposal.readbackVersion,
+            ...(isRebook(proposal)
+              ? { priorUtteranceRefs: input.trustedContext.sourceUtteranceRefs }
+              : {}),
             authoritativeReadback: proposal.authoritativeReadback,
           }),
           proposal.expiresAt,
@@ -1017,6 +1065,7 @@ export class VoiceConfirmationService {
     proposalRef: string;
     decision: VoiceConfirmationDecision;
     trustedContext: TrustedExecutionContext;
+    authorizedOrderIds?: string[];
     signal?: AbortSignal;
     onConfirmed?: (
       tx: VoiceQueryExecutor,
@@ -1029,11 +1078,18 @@ export class VoiceConfirmationService {
         status: "accepted" | "rejected" | "corrected" | "unclear";
         confirmationId: string;
         proposal: VoiceProposalRecord;
+        unsubmitted?: Record<string, unknown>;
         executionResult?: T;
         idempotentReplay?: boolean;
         recoveredReceipt?: VoiceOperationReceiptView;
       }
-    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        failedReplacement?: VoiceProposalRecord;
+        expiry?: Record<string, unknown>;
+      }
   > {
     return this.repository.withTransaction(async (tx) => {
       await tx.query(
@@ -1079,6 +1135,16 @@ export class VoiceConfirmationService {
         };
       }
       if (
+        isRebook(proposal) &&
+        session.sessionVersion !== input.trustedContext.sessionVersion
+      ) {
+        return {
+          ok: false,
+          errorCode: "OWNER_CHANGED",
+          message: "通話版本已變更，請先查詢換車操作結果。",
+        };
+      }
+      if (
         input.decision === "confirm" &&
         (proposal.status === "consumed" || proposal.status === "executed")
       ) {
@@ -1089,6 +1155,58 @@ export class VoiceConfirmationService {
             tx,
           );
         if (recoveredReceipt && input.onConfirmed) {
+          if (isRebook(proposal)) {
+            const binding = proposal.payload?.rebook as
+              | RebookBinding
+              | undefined;
+            if (
+              !binding ||
+              binding.callId !== session.callId ||
+              binding.lease !== session.leaseEpoch ||
+              binding.identityGrantRef !== proposal.identityGrantRef ||
+              !input.authorizedOrderIds?.includes(binding.bookingRef) ||
+              !(await hasRebookAccess(
+                this.repository,
+                tx,
+                session,
+                binding,
+                input.trustedContext,
+              )) ||
+              recoveredReceipt.operationRef !== proposal.operationRef ||
+              recoveredReceipt.taskRef !== proposal.taskRef ||
+              recoveredReceipt.effect !== proposal.effect
+            ) {
+              return {
+                ok: false,
+                errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                message: "無法核對本次換車操作收據。",
+              };
+            }
+            if (
+              proposal.effect === "create_booking" &&
+              recoveredReceipt.state === "failed" &&
+              recoveredReceipt.resourceRef === null
+            ) {
+              return {
+                ok: false,
+                errorCode: "CAPABILITY_UNAVAILABLE",
+                message: "重訂失敗，請查詢兩筆操作結果。",
+                failedReplacement: proposal,
+              };
+            }
+            if (
+              recoveredReceipt.state !== "succeeded" ||
+              !recoveredReceipt.resourceRef ||
+              (proposal.effect === "cancel_booking") !==
+                (recoveredReceipt.resourceRef === binding.bookingRef)
+            ) {
+              return {
+                ok: false,
+                errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                message: "無法核對本次換車操作收據。",
+              };
+            }
+          }
           const priorConfirmation = await tx.query<{
             confirmation_id: string;
           }>(
@@ -1137,16 +1255,33 @@ export class VoiceConfirmationService {
         );
         if (input.signal?.aborted) return revoked;
       }
-      if (Date.parse(proposal.expiresAt) <= Date.now()) {
-        await this.repository.updateProposalStatus(
-          proposal.proposalId,
-          "expired",
+      if (
+        Date.parse(proposal.expiresAt) <= Date.now() ||
+        (isRebook(proposal) && proposal.status === "invalidated")
+      ) {
+        const expiry = await unsubmittedReplacement(
+          this.repository,
           tx,
+          session,
+          proposal,
+          input,
+          "retire",
         );
+        if (!isRebook(proposal))
+          await this.repository.updateProposalStatus(
+            proposal.proposalId,
+            "expired",
+            tx,
+          );
         return {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
-          message: "Proposal expired before confirmation.",
+          message: expiry
+            ? proposal.status === "invalidated"
+              ? abandonedRebookMessage
+              : expiredRebookMessage
+            : "Proposal expired before confirmation.",
+          ...(expiry ? { expiry } : {}),
         };
       }
 
@@ -1176,6 +1311,29 @@ export class VoiceConfirmationService {
       }
 
       if (input.decision === "reject" || input.decision === "correct") {
+        const endingReplacement =
+          proposal.effect === "create_booking" && isRebook(proposal);
+        if (endingReplacement) {
+          if (input.signal?.aborted || session.pendingInput) return revoked;
+          if (
+            active.state !== "awaiting_answer" ||
+            !(await canConfirmRebookStep(
+              this.repository,
+              tx,
+              session,
+              proposal,
+              input,
+              active,
+            ))
+          ) {
+            return {
+              ok: false,
+              errorCode: "CONFIRMATION_NOT_ARMED",
+              message: "無法核對換車授權、取消收據或本次更正回答。",
+            };
+          }
+          if (input.signal?.aborted) return revoked;
+        }
         await tx.query(
           `UPDATE voice.confirmation
            SET state = 'invalidated', decision = $2,
@@ -1189,7 +1347,9 @@ export class VoiceConfirmationService {
         );
         await this.repository.updateProposalStatus(
           proposal.proposalId,
-          input.decision === "correct" ? "invalidated" : "prepared",
+          endingReplacement || input.decision === "correct"
+            ? "invalidated"
+            : "prepared",
           tx,
         );
         await tx.query(
@@ -1203,6 +1363,17 @@ export class VoiceConfirmationService {
         return {
           ok: true,
           status: input.decision === "correct" ? "corrected" : "rejected",
+          ...(endingReplacement
+            ? {
+                unsubmitted: await abandonReplacement(
+                  this.repository,
+                  tx,
+                  proposal,
+                  input.trustedContext.executionRef,
+                  input.decision,
+                ),
+              }
+            : {}),
           confirmationId: active.confirmationId,
           proposal,
         };
@@ -1232,6 +1403,23 @@ export class VoiceConfirmationService {
             "Caller speech source reference is missing for confirmation.",
         };
       }
+      if (
+        !(await canConfirmRebookStep(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          active,
+        ))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "缺少有效換車方案、授權或本次覆誦後的獨立確認。",
+        };
+      }
+
       if (
         session.pendingInput ||
         input.trustedContext.inputEpoch !== session.inputEpoch
@@ -1289,12 +1477,21 @@ export class VoiceConfirmationService {
          SET state = 'consumed',
              decision = 'confirm',
              source_utterance_refs = $2::jsonb,
+             evidence = evidence || $4::jsonb,
              confirmed_at = $3
          WHERE confirmation_id = $1`,
         [
           active.confirmationId,
           JSON.stringify(input.trustedContext.sourceUtteranceRefs),
           confirmedAt,
+          JSON.stringify(
+            isRebook(proposal)
+              ? {
+                  confirmationUtterance:
+                    input.trustedContext.confirmationUtterance,
+                }
+              : {},
+          ),
         ],
       );
       await this.repository.updateProposalStatus(

@@ -560,11 +560,13 @@ export function executeFault(
   return record;
 }
 
-// Use the official recovery assessment, but never credit an observation that
-// predates this occurrence's first *actual* boundary call. Scheduling and
-// settling (or replaying) are not evidence that a fault was injected then.
-// A failed execution is returned as-is; only a succeeded execution is eligible
-// for assessment, and the official evaluator still checks all other proofs.
+// Use the official recovery assessment, forwarding record.dispatchedAtMs as
+// the lower bound for measured RTP media verification, and never credit an
+// observation that predates this occurrence's first *actual* boundary call.
+// Scheduling and settling (or replaying) are not evidence that a fault was
+// injected then. A failed execution is returned as-is; only a succeeded
+// execution is eligible for assessment, and the official evaluator still
+// checks all other proofs.
 export function assessExecutedRecovery(
   record,
   trigger,
@@ -588,7 +590,15 @@ export function assessExecutedRecovery(
     !isDeepStrictEqual(authorityFields(record), authorityFields(snapshot))
   )
     throw new TypeError("invalid_record");
-  const assessment = assessRecovery(snapshot, observed, nowMs, readback);
+  const assessment = assessRecovery(
+    snapshot,
+    observed,
+    nowMs,
+    readback,
+    nat(record.dispatchedAtMs)
+      ? { dispatchedAtMs: record.dispatchedAtMs }
+      : undefined,
+  );
   if (!isDeepStrictEqual(trigger, snapshot)) {
     // A different scheduling context must not claim this occurrence's result,
     // even when its dedupe key happens to match. Never widen the original

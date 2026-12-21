@@ -142,18 +142,33 @@ export async function executeCase({
   const cursor = instructions(plan.steps);
   const retired = new Set();
   let latestGeneration = 1;
-  const done = Promise.withResolvers();
+  let settled;
+  let done;
   let stopped = false;
   let pending;
   let disarm;
   let unsubscribe;
   let sending = false;
+  let deferred;
+
+  function settle(completion) {
+    if (settled) return;
+    stopped = true;
+    // Block callbacks immediately. Only a normal return from send commits
+    // the nested outcome. A throw reaches the outer guard after sending ends.
+    if (sending) {
+      deferred ??= completion;
+      return;
+    }
+    settled = completion;
+    if (completion.ok) done?.resolve(completion.value);
+    else done?.reject(completion.error);
+  }
 
   function finish(reason, gaps = []) {
     if (stopped) return;
-    stopped = true;
     if (pending?.mediaWait) pending.mediaWait.endedAtMs ??= state.atMs;
-    done.resolve(result(reason, gaps));
+    settle({ ok: true, value: result(reason, gaps) });
   }
   function stopWaiting(reason) {
     const { step, mediaWait } = pending;
@@ -163,9 +178,15 @@ export async function executeCase({
     finish(reason, gaps);
   }
 
-  function advance(event) {
-    disarm?.();
+  function cancelAlarm() {
+    // Consume the handle before invoking the clock, even if it throws.
+    const cancelCurrent = disarm;
     disarm = undefined;
+    cancelCurrent?.();
+  }
+
+  function advance(event) {
+    cancelAlarm();
     const { value, done: complete } = cursor.next(event);
     if (complete) {
       if (value)
@@ -258,7 +279,6 @@ export async function executeCase({
   }
 
   function playback() {
-    if (sending) return;
     // Read the live binding, not a playback snapshot retained by a callback.
     const audio = source.currentPlayback(callIdHash);
     if (stopped || !audio || audio.callIdHash !== callIdHash) return;
@@ -279,7 +299,9 @@ export async function executeCase({
       return;
     latestGeneration = playbackGeneration;
     if (audio.phase === "cancelled") retired.add(playbackIdHash);
-    if (!mediaWait) return;
+    // A synchronous send can invalidate later playback. The current wait
+    // already ended, so keep its observation intact and never dispatch twice.
+    if (sending || !mediaWait) return;
     mediaWait.lastObserved = {
       atMs,
       playbackGeneration,
@@ -317,9 +339,13 @@ export async function executeCase({
     mediaWait.endedAtMs = state.atMs;
     commands.push(command);
     sending = true;
-    send(structuredClone(command));
-    sending = false;
-    if (!stopped) advance();
+    try {
+      send(structuredClone(command));
+    } finally {
+      sending = false;
+    }
+    if (deferred) settle(deferred);
+    else if (!stopped) advance();
   }
 
   function guard(action) {
@@ -332,8 +358,7 @@ export async function executeCase({
         if (now >= pending.deadlineMs) return tick(now);
         action(input, now);
       } catch (error) {
-        stopped = true;
-        done.reject(error);
+        settle({ ok: false, error });
       }
     };
   }
@@ -345,21 +370,45 @@ export async function executeCase({
   }
   const wake = onClock();
   const cancel = onClock(() => finish("cancelled"));
+  let removeAbortListener;
+  let outcome;
+  const cleanupErrors = [];
   try {
-    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal) {
+      signal.addEventListener("abort", cancel, { once: true });
+      removeAbortListener = () => signal.removeEventListener("abort", cancel);
+    }
     state = applyEvent(state, { type: "tick", atMs: clock.now() }).state;
     advance();
-    unsubscribe = source.subscribe({
-      event: guard(observe),
-      playback: onClock(playback),
-      end: onClock(() => stopWaiting("missing_event")),
-      error: onClock(() => finish("source_error")),
-    });
-    return await done.promise;
+    if (!settled) {
+      unsubscribe = source.subscribe({
+        event: guard(observe),
+        playback: onClock(playback),
+        end: onClock(() => stopWaiting("missing_event")),
+        error: onClock(() => finish("source_error")),
+      });
+    }
+    if (settled) {
+      if (!settled.ok) throw settled.error;
+      outcome = settled.value;
+    } else {
+      done = Promise.withResolvers();
+      outcome = await done.promise;
+    }
   } finally {
     stopped = true;
-    signal?.removeEventListener("abort", cancel);
-    disarm?.();
-    unsubscribe?.();
+    for (const cleanup of [removeAbortListener, cancelAlarm, unsubscribe]) {
+      try {
+        cleanup?.();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
   }
+  // An execution failure propagates unchanged through finally. Only replace
+  // a resolved outcome when cleanup itself failed.
+  if (cleanupErrors.length === 1) throw cleanupErrors[0];
+  if (cleanupErrors.length > 1)
+    throw new AggregateError(cleanupErrors, "Scenario cleanup failed");
+  return outcome;
 }

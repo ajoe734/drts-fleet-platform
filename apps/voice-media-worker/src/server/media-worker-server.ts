@@ -85,10 +85,8 @@ export interface MediaWorkerServerConfig {
   internalKeyPrevious?: string | undefined;
   maxHttpBodyBytes?: number | undefined;
   maxWsFrameBytes?: number | undefined;
-  /** Whether this worker's composed CTI/ASR/TTS/recording providers are
-   * actually production-capable (see each provider's `isProductionCapable`).
-   * Defaults to `false`: today no provider in this worker is wired to a real
-   * vendor, so `/ready` must not claim otherwise in a strict environment. */
+  /** main supplies the native call and confirmation capability in every
+   * environment. Standalone media controls can omit it outside strict mode. */
   voiceRuntimeProductionCapable?: boolean | undefined;
   voiceRuntimeNotCapableReason?: string | undefined;
   /** How long a `POST /sessions` grant remains attachable before it must be
@@ -108,10 +106,8 @@ export interface MediaWorkerServerConfig {
    * admits sessions and negotiates the WebSocket, but nothing ever
    * transcribes or synthesizes anything for them. */
   sessionComposer?: VoiceSessionComposer | undefined;
-  /** Resolves this admitted session's trusted `VoiceSessionBinding`
-   * (AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-entry) -- without one,
-   * `POST /sessions` admission behaves exactly as before: every attached
-   * session stays on the fixture-only persistence path. */
+  /** When configured, admission requires the canonical API session and
+   * recording context before the caller receives a WebSocket grant. */
   sessionBindingResolver?: VoiceSessionBindingResolver | undefined;
 }
 
@@ -120,11 +116,7 @@ export interface MediaSessionRecord {
   connectedAt: string;
   channel?: WebSocketServerChannel | undefined;
   metadata?: Record<string, unknown> | undefined;
-  /** Resolved during `POST /sessions` admission, before the WebSocket
-   * upgrade ever reaches `sessionComposer.attach` -- `undefined` whenever
-   * no `sessionBindingResolver` is configured, or it rejected for this
-   * session id (see that resolver's own doc for why that must never fail
-   * admission itself). */
+  /** Set during admission when a trusted session resolver is configured. */
   binding?: VoiceSessionBinding | undefined;
   /** R12 (Codex reopen, canonical 2026-10-03T17:41:28Z): the
    * call-authority epoch THIS record was admitted under, set as soon as
@@ -150,7 +142,7 @@ export class MediaWorkerServer extends EventEmitter {
     internalKeyPrevious: string | undefined;
     maxHttpBodyBytes: number;
     maxWsFrameBytes: number;
-    voiceRuntimeProductionCapable: boolean;
+    voiceRuntimeProductionCapable: boolean | undefined;
     voiceRuntimeNotCapableReason: string;
   };
   private readonly server: Server;
@@ -266,11 +258,10 @@ export class MediaWorkerServer extends EventEmitter {
           process.env.VOICE_MEDIA_WS_MAX_FRAME_BYTES ??
             DEFAULT_WS_MAX_PAYLOAD_BYTES,
         ),
-      voiceRuntimeProductionCapable:
-        config?.voiceRuntimeProductionCapable ?? false,
+      voiceRuntimeProductionCapable: config?.voiceRuntimeProductionCapable,
       voiceRuntimeNotCapableReason:
         config?.voiceRuntimeNotCapableReason ??
-        "No production-capable CTI/ASR/TTS/recording provider is wired into this worker (see docs/04-uat/audit-voice-runtime-20261002.md).",
+        "Native voice runtime capability is unavailable.",
     };
 
     this.server = createServer((req, res) => this.handleHttpRequest(req, res));
@@ -493,23 +484,8 @@ export class MediaWorkerServer extends EventEmitter {
     return session;
   }
 
-  /**
-   * AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-entry: the real production
-   * attempt to resolve this admitted session's `VoiceSessionBinding` --
-   * `sessionComposer.attach()`'s `binding` parameter previously had no
-   * caller at all outside tests.
-   *
-   * No `sessionBindingResolver` configured at all is the explicit,
-   * separate fixture-only isolation decision (see `./dialogue/
-   * voice-session-binding.ts`'s own doc) and returns `undefined` without
-   * ever calling a resolver. Once one IS configured, a rejection is a real
-   * trusted-admission failure and is now propagated to the caller (Codex
-   * reopen round 18: previously this swallowed every rejection and
-   * returned `undefined`, which let `POST /sessions` fall back to
-   * unbound fixture persistence behind a successful `201` -- exactly the
-   * "configured trusted admission failure must block, not no-op" defect
-   * this task's acceptance forbids).
-   */
+  /** An absent resolver allows standalone media. A configured resolver's
+   * failure must propagate so admission revokes the pending grant. */
   private async resolveSessionBinding(
     voiceSessionId: string,
   ): Promise<VoiceSessionBinding | undefined> {
@@ -690,15 +666,10 @@ export class MediaWorkerServer extends EventEmitter {
       req.method === "GET" &&
       (pathname === "/ready" || pathname === "/readyz")
     ) {
-      if (
-        isStrictVoiceMediaEnvironment() &&
-        !this.config.voiceRuntimeProductionCapable
-      ) {
-        // A strict (staging/production) deployment must never report ready
-        // while every CTI/ASR/TTS/recording provider composed into this
-        // worker is a non-production-capable fixture -- that is exactly the
-        // "looks deployed and healthy but cannot serve a real call" gap the
-        // 2026-10-02 audit (F06) flagged.
+      const runtimeReady =
+        this.config.voiceRuntimeProductionCapable ??
+        !isStrictVoiceMediaEnvironment();
+      if (!runtimeReady) {
         res.statusCode = 503;
         res.end(
           JSON.stringify({
@@ -770,11 +741,16 @@ export class MediaWorkerServer extends EventEmitter {
       };
       res.statusCode = 200;
       res.setHeader("content-type", "text/plain; version=0.0.4; charset=utf-8");
-      res.end(Object.entries(gauges).map(([name, value]) =>
-        `# TYPE ${name} gauge
+      res.end(
+        Object.entries(gauges)
+          .map(
+            ([name, value]) =>
+              `# TYPE ${name} gauge
 ${name} ${value}
-`
-      ).join(""));
+`,
+          )
+          .join(""),
+      );
       return;
     }
 
@@ -913,28 +889,12 @@ ${name} ${value}
                 expiresAt: grant.expiresAt,
               },
             });
-            // Awaited here, before responding, so the WebSocket upgrade
-            // this response's caller sends next (which reads
-            // `session.binding` synchronously, see `handleUpgrade`) never
-            // races an admission that is still resolving it (AUDIT-VOICE-
-            // APPLICATION-WIRING-20261003 R4-entry). A resolver configured
-            // but rejecting is now a fail-closed admission failure --
-            // never a silent fixture-only downgrade behind a `201` -- and
-            // cleans up the grant/session this attempt already reserved,
-            // same as the `issueGrant` failure above.
+            // Resolve before returning the grant. A rejection or mismatch
+            // must release the reservation before an upgrade can attach.
             let binding: VoiceSessionBinding | undefined;
             try {
               binding = await this.resolveSessionBinding(claims.sessionId);
-              // R4-entry (Codex reopen, canonical 2026-10-03T17:41:28Z): a
-              // resolver can return successfully while still handing back
-              // a binding for a DIFFERENT session/scope than the one the
-              // verified `claims` just admitted -- nothing upstream of
-              // this point checks that, and `VoiceCallTurnCoordinator`'s
-              // own restoration later trusts whatever binding it was
-              // attached with, not the authority-admitted session. Treat
-              // a mismatch exactly like a resolver rejection: fail the
-              // admission closed rather than silently attach a foreign
-              // binding behind a successful `201`.
+              // Never attach another session's recording context.
               if (binding && binding.voiceSessionId !== claims.sessionId) {
                 throw new Error(
                   `resolved VoiceSessionBinding.voiceSessionId '${binding.voiceSessionId}' does not match the authority-admitted session '${claims.sessionId}'`,
@@ -1637,14 +1597,8 @@ ${name} ${value}
       this.emit("session.error", { sessionId, error: err });
     });
 
-    // The actual ASR/TTS/dialogue-event composition entry: without this,
-    // every inbound audio/control frame only ever reached the generic
-    // `session.message` event above, with no composed ASR/TTS session ever
-    // consuming it (see docs/04-uat/audit-voice-runtime-20261002.md). The
-    // provider factory can still fail closed here (e.g. a strict
-    // environment reaching this handshake despite `/ready` already
-    // reporting not-ready) -- that must close the channel, never crash the
-    // worker or leave the socket silently unattended.
+    // The WebSocket owns media and recording only. An unavailable media
+    // provider must close this channel even after a successful handshake.
     try {
       this.sessionComposer?.attach(
         sessionId,

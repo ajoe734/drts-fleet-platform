@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -100,6 +100,17 @@ describe("offline PD-01 receipt CLI", () => {
   });
   afterEach(() => fs.rmSync(cwd, { recursive: true, force: true }));
 
+  // Each variant gets its own input. Only raw or malformed bytes bypass the writer.
+  function variant(value: unknown) {
+    const file = path.join(cwd, randomUUID());
+    if (typeof value === "string" || Buffer.isBuffer(value)) {
+      fs.writeFileSync(file, value, { flag: "wx", mode: 0o600 });
+    } else {
+      writeReceipt(value, file);
+    }
+    return file;
+  }
+
   function run(args: string[], overrides: NodeJS.ProcessEnv = {}) {
     const result = spawnSync(process.execPath, [cli, ...args], {
       cwd,
@@ -144,7 +155,7 @@ describe("offline PD-01 receipt CLI", () => {
     const receipt = JSON.parse(fs.readFileSync(original, "utf8"));
     receipt.privateUrl = "https://example.invalid/controlled?secret=fixture";
     const bytes = Buffer.from(JSON.stringify(receipt) + "\r\n");
-    fs.writeFileSync(original, bytes);
+    original = variant(bytes);
     expect(run(["export"])).toEqual(success);
     const retained = fs.readFileSync(index, "utf8");
     expect(JSON.parse(retained)).toStrictEqual(createPublicReceiptIndex(bytes));
@@ -171,7 +182,7 @@ describe("offline PD-01 receipt CLI", () => {
     fs.unlinkSync(index);
     expect(run(["export"])).toEqual(success);
     const retained = fs.readFileSync(index);
-    fs.appendFileSync(original, "\n");
+    original = variant(bytes.toString() + "\n");
     expect(run(["export"])).toEqual(failure);
     expect(fs.readFileSync(index)).toEqual(retained);
   });
@@ -181,16 +192,16 @@ describe("offline PD-01 receipt CLI", () => {
     const row = receipt.builds[0];
     row.metadataComparison.sourceRevision.gitCommitHash =
       expected.reviewedHeadSha;
-    writeReceipt(receipt, original);
+    original = variant(receipt);
     expect(run(["export"])).toEqual(failure);
     expect(fs.existsSync(index)).toBe(false);
     row.metadataComparison.sourceRevision.gitCommitHash = source;
     delete row.artifactReadback;
-    writeReceipt(receipt, original);
+    original = variant(receipt);
     expect(run(["export"])).toEqual(failure);
     expect(fs.existsSync(index)).toBe(false);
     receipt.builds.shift();
-    writeReceipt(receipt, original);
+    original = variant(receipt);
     expect(run(["export"])).toEqual(failure);
     expect(fs.existsSync(index)).toBe(false);
   });
@@ -198,7 +209,7 @@ describe("offline PD-01 receipt CLI", () => {
   it("rejects an already retained blocked index without rewriting it", () => {
     const receipt = JSON.parse(fs.readFileSync(original, "utf8"));
     receipt.builds.pop();
-    writeReceipt(receipt, original);
+    original = variant(receipt);
     const blocked = createPublicReceiptIndex(fs.readFileSync(original));
     expect(blocked.status).toBe("blocked");
     const retained = JSON.stringify(blocked);
@@ -208,13 +219,12 @@ describe("offline PD-01 receipt CLI", () => {
   });
 
   it("rejects a coordinated platform ID swap even with a matching retained index", async () => {
-    writeReceipt(
+    original = variant(
       await fixture({
         ...expected,
         androidBuildId: expected.iosBuildId,
         iosBuildId: expected.androidBuildId,
       }),
-      original,
     );
     expect(run(["export"])).toEqual(success);
     expect(run(["verify"])).toEqual(failure);
@@ -222,7 +232,7 @@ describe("offline PD-01 receipt CLI", () => {
 
   it("requires an independent, complete mapping and reviewed execution SHA", () => {
     const receipt = JSON.parse(fs.readFileSync(original, "utf8"));
-    writeReceipt({ ...receipt, ...expected }, original);
+    original = variant({ ...receipt, ...expected });
     expect(run(["export"])).toEqual(success);
     expect(run(["verify"], { PD01_EXPECTATIONS_FILE: original })).toEqual(
       failure,
@@ -246,11 +256,12 @@ describe("offline PD-01 receipt CLI", () => {
       bytes.slice(0, -1),
       bytes.replace(diagnostic, "changed"),
     ]) {
-      fs.writeFileSync(original, changed);
-      expect(run(["verify"])).toEqual(failure);
+      expect(run(["verify"], { PD01_RECEIPT_FILE: variant(changed) })).toEqual(
+        failure,
+      );
       expect(fs.readFileSync(index, "utf8")).toBe(retained);
     }
-    fs.writeFileSync(original, bytes);
+    expect(fs.readFileSync(original, "utf8")).toBe(bytes);
     const altered = JSON.stringify({ ...JSON.parse(retained), builds: [] });
     fs.writeFileSync(index, altered);
     expect(run(["verify"])).toEqual(failure);
@@ -277,16 +288,17 @@ describe("offline PD-01 receipt CLI", () => {
 
   it("withholds malformed bytes, JSON fragments and filesystem diagnostics", () => {
     expect(run(["export"])).toEqual(success);
-    for (const file of [original, index, mapping]) {
-      const bytes = fs.readFileSync(file);
+    for (const input of [
+      "PD01_RECEIPT_FILE",
+      "PD01_INDEX_FILE",
+      "PD01_EXPECTATIONS_FILE",
+    ]) {
       for (const invalid of [Buffer.from([0xff]), diagnostic, ""]) {
-        fs.writeFileSync(file, invalid);
-        expect(run(["verify"])).toEqual(failure);
+        expect(run(["verify"], { [input]: variant(invalid) })).toEqual(failure);
       }
-      fs.writeFileSync(file, bytes);
     }
     fs.unlinkSync(index);
-    fs.writeFileSync(original, diagnostic);
+    original = variant(diagnostic);
     expect(run(["export"])).toEqual(failure);
     expect(fs.existsSync(index)).toBe(false);
   });

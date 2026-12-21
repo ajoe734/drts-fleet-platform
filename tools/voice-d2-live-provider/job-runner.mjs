@@ -171,13 +171,33 @@ async function runNegativeConfigSubprocessCheck(workerEntrypointPath) {
 }
 
 /**
+ * Resolves the reported model_version for the selected live voice provider
+ * without letting the workflow's default Gemini model ID leak onto OpenAI runs.
+ */
+export function resolveProfileModelVersion(provider, env = process.env) {
+  if (provider === "openai_realtime") {
+    return env.VOICE_NATIVE_OPENAI_MODEL_ID?.trim() || "gpt-realtime";
+  }
+  return (
+    env.VOICE_NATIVE_GEMINI_MODEL_ID?.trim() ||
+    "gemini-live-2.5-flash-native-audio"
+  );
+}
+
+/**
  * Probes upstream API /health read-only and inspects x-drts-candidate-sha
  * without mutating any DB or passenger state.
+ *
+ * Probes unauthenticated first because apps/api's @OpenRoute() /health rejects
+ * arbitrary Google OIDC Bearer tokens with HTTP 401 (JWT_INVALID). Falls back
+ * to a metadata OIDC Bearer token only when an IAM frontend rejects the
+ * unauthenticated request (401/403 without x-drts-candidate-sha).
  */
-async function probeUpstreamApiHealth({
+export async function probeUpstreamApiHealth({
   apiBaseUrl,
   expectedCandidateSha,
   requireExactMatch,
+  fetchImpl = fetch,
 }) {
   if (!apiBaseUrl) {
     return {
@@ -192,27 +212,36 @@ async function probeUpstreamApiHealth({
     };
   }
   try {
-    const headers = {};
-    // Try fetching an OIDC identity token from GCP metadata for private Cloud Run API.
-    try {
-      const idRes = await fetch(
-        `${METADATA_ROOT}/instance/service-accounts/default/identity?audience=${encodeURIComponent(apiBaseUrl)}`,
-        {
-          headers: { "Metadata-Flavor": "Google" },
-          signal: AbortSignal.timeout(3000),
-        },
-      );
-      if (idRes.ok) {
-        const token = (await idRes.text()).trim();
-        if (token) headers.Authorization = `Bearer ${token}`;
-      }
-    } catch {
-      // Unauthenticated /health fallback if metadata unavailable.
-    }
-    const res = await fetch(new URL("/health", apiBaseUrl), {
-      headers,
+    const healthUrl = new URL("/health", apiBaseUrl);
+    let res = await fetchImpl(healthUrl, {
       signal: AbortSignal.timeout(5000),
     });
+    if (
+      (res.status === 401 || res.status === 403) &&
+      !res.headers.get("x-drts-candidate-sha")
+    ) {
+      // Cloud Run IAM frontend rejected unauthenticated access before reaching apps/api.
+      try {
+        const idRes = await fetchImpl(
+          `${METADATA_ROOT}/instance/service-accounts/default/identity?audience=${encodeURIComponent(apiBaseUrl)}`,
+          {
+            headers: { "Metadata-Flavor": "Google" },
+            signal: AbortSignal.timeout(3000),
+          },
+        );
+        if (idRes.ok) {
+          const token = (await idRes.text()).trim();
+          if (token) {
+            res = await fetchImpl(healthUrl, {
+              headers: { Authorization: `Bearer ${token}` },
+              signal: AbortSignal.timeout(5000),
+            });
+          }
+        }
+      } catch {
+        // Keep the original IAM rejection response if metadata is unavailable.
+      }
+    }
     const shaMatch = evaluateUpstreamShaMatch({
       expectedCandidateSha,
       observedHeaderSha: res.headers.get("x-drts-candidate-sha"),
@@ -324,6 +353,13 @@ async function runJob() {
   const fixtureStatus = {};
   const preparedAudio = {};
   let executedSyntheticCalls = 0;
+  const workerBoot = {
+    spawned: false,
+    worker_ready: false,
+    ari_ws_connected: false,
+    exit_code: null,
+    executed_synthetic_calls: 0,
+  };
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
 
   if (!budgetReservation.ok) {
@@ -445,6 +481,7 @@ async function runJob() {
         },
       );
       // Never leak raw child stdout/stderr to Cloud Logging.
+      workerBoot.spawned = true;
       workerChild.stdout.on("data", () => {});
       workerChild.stderr.on("data", () => {});
       if (c07Selected || providerWireSelected) {
@@ -486,6 +523,8 @@ async function runJob() {
             await new Promise((r) => setTimeout(r, 100));
           }
         }
+        workerBoot.worker_ready = workerReady;
+        workerBoot.ari_ws_connected = ariWsConnected;
 
         if (workerReady) {
           bridge.onWorkerStarted({
@@ -748,6 +787,8 @@ async function runJob() {
           bridge.finalizeVaA01SharedBoot({ selectedCases: inputs.cases });
         }
       } finally {
+        workerBoot.exit_code = workerChild.exitCode;
+        workerBoot.executed_synthetic_calls = executedSyntheticCalls;
         workerChild.kill("SIGTERM");
         await apiProxy.close();
         await ariServer.close();
@@ -792,9 +833,7 @@ async function runJob() {
   const profileIdentity = {
     provider:
       provider === "gemini_live" ? "vertex_gemini_live" : "openai_realtime",
-    model_version:
-      process.env.VOICE_NATIVE_GEMINI_MODEL_ID?.trim() ||
-      "gemini-live-2.5-flash-native-audio",
+    model_version: resolveProfileModelVersion(provider, process.env),
     audio_config_version: `${SYNTHETIC_AUDIO_CATALOG_VERSION}:ulaw-8khz-20ms`,
     prompt_version: SYNTHETIC_AUDIO_CATALOG_VERSION,
     tool_contract_version:
@@ -821,8 +860,11 @@ async function runJob() {
       metadata_server_reachable: metadataCheck.reachable,
       metadata_token_obtained: metadataCheck.token_obtained,
       api_health_reachable: apiProbe.reachable,
+      api_health_http_status: apiProbe.http_status ?? null,
+      api_probe_ok: apiProbe.ok,
       api_sha_match: apiProbe.sha_match,
       negative_config_subprocess_check: negativeConfigCheck,
+      worker_boot: workerBoot,
     },
     schema_check: staticInspection.migrations,
     executed_at: executedAt,
