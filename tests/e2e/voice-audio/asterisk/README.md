@@ -254,6 +254,18 @@ timeout 60s node --test "$v/compose/lifecycle.test.mjs" "$v/evidence/evidence.te
 
 At `5e8fa843d`, the two full suites ran 551 tests with 551 passes, 0 failures, 0 skips and 0 cancellations.
 
+#### Revalidation after PR #3887
+
+Gemini approved `5fb310dc5`, but [unit shard 2/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629971306/job/156229941376) failed in historical order case 10. With only the `makeOrder` clock controlled, equal timestamps passed (exit 0). Creating the proxy order 1 ms later put it first in the service's newest-first sort and reproduced the failure (exit 1). PR #3887 (`30bef26e3`) fixed the relative timestamps in the fixture. Both offsets passed after merging `dev` at `149d6d74e` into this branch (`a99936266`). Each clock probe selected case 10 and skipped 12 others.
+
+At `a99936266`, the five commands above passed again on Node 22.23.2. Asterisk passed 362/362 and the adjacent suites passed 193/193, including four new RTP track cases. The following checks added 75 ARI and interruption tests and all 13 historical order tests with the unmodified Vitest 4.1.4 configuration. The combined suites passed 643/643 with no failures, skips or cancellations (exit 0).
+
+```sh
+v=tests/e2e/voice-audio
+timeout 60s node --test "$v/rtp/ari-lifecycle-validation.test.mjs" "$v/rtp/interrupt-evidence-binding.test.mjs"
+timeout 90s node_modules/.bin/vitest run tests/unit/voice-r03-history-order-auth-20261210/history-order-auth.test.ts --maxWorkers=1 --reporter=verbose
+```
+
 Gemini review and full CI must cover the same candidate before merge to `dev`. After merge, `VOICE-E2E-ASTERISK-001` supplies the real UA and probes to `runAsteriskLifecycle` in its hosted Asterisk stage. That card retains its candidate and real SIP/PBX, bidirectional RTP/WAV and cleanup verification for both outcomes.
 
 ### DEV-9 UA session correlation
