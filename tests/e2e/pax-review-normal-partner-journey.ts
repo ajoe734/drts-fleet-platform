@@ -2192,6 +2192,13 @@ export async function runNormalPartnerJourney(
         exact: true,
       });
       await expect(complete).toBeEnabled();
+      await complete.click();
+      const confirmComplete = driver.getByRole("button", {
+        name: "確認完成",
+        exact: true,
+      });
+      await expect(confirmComplete).toBeVisible();
+      await expect(confirmComplete).toBeEnabled();
       const [response] = await Promise.all([
         driver.waitForResponse(
           (item) =>
@@ -2199,7 +2206,7 @@ export async function runNormalPartnerJourney(
               `/driver/tasks/${assigned.taskId}/complete`,
             ) && item.request().method() === "POST",
         ),
-        complete.click(),
+        confirmComplete.click(),
       ]);
       expect(response.status()).toBe(201);
     });

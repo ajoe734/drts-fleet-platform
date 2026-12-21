@@ -41,12 +41,13 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 | 換用未登錄的輪次、修改生成命令或版本，或改動 WAV 後重算雜湊但 PCMU 相同   | 拒絕                                              |
 | 模擬登記誤收 TTS 或程序噪音為真人，單列、正反順序或補第 130 筆            | 原檔及僅改 WAV 封裝的版本共 24 種情境皆拒絕       |
 | 同份 manifest 混合合成素材與雜湊無重疊的受控測試訊號                      | 通過，僅受控測試訊號計入模擬樣本數                |
-| 模組單元測試，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊         | 28 項測試通過                                     |
+| 模組單元測試，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊         | 31 項測試通過                                     |
 | 對正式 manifest 啟用 `--require-human-holdout`                            | 退出 1，`human_holdout_minima_unmet`，真人 0／130 |
 
 ## 給 COMPOSE、SCENARIO 與 RTP 的介面
 
-- `await validateCorpus(manifest, { assetRoot, controlledStore, requireHumanHoldout })` 在所有項目驗證後回傳 `{ playbackAssets, humanHoldout }`。以 `case_id`／`turn_id` 找候選片段，依指定 partition、`source_type` 或 `utterance_id` 選取。同一 turn 可有多段素材，由 scenario 決定主語音、插話或疊加噪音及其時間。
+- `await validateCorpus(manifest, { assetRoot, controlledStore, requireHumanHoldout })` 在所有項目驗證後回傳 `{ playbackAssets, sourceCounts, humanHoldout }`。以 `case_id`／`turn_id` 找候選片段，依指定 partition、`source_type` 或 `utterance_id` 選取。同一 turn 可有多段素材，由 scenario 決定主語音、插話或疊加噪音及其時間。
+- `sourceCounts` 在音訊、分區隔離與同意驗證後統計語音筆數，CLI 輸出為 `source_counts`。經核對的 `synthetic_tts` 一律計為 `synthetic`，程序噪音不計為語音。兩段既有 eSpeak 國語錄音不可改標混語、地方口音或其他語速與噪音。受控的 `human_consented` 依分區計為 `human_tuning` 或 `human_holdout`，只有後者列入五層真人樣本下限。實際語意及台語輸出須另由獨立評審分開盲評。
 - `playbackAssets` 只含 utterance／案例／輪次、來源類型、分區及兩種音訊格式的描述和 hash。評分器可用 `utterance_id` 從 manifest 取得 `scoring_only.semantic_tags`。排程、RTP 和 provider 路徑使用播放描述，沒有評分標籤、原腳本或同意內容。
 - `transcodeWavToPcmu(wavBuffer)` 回傳 `{ bytes, originalFormat, transcodedFormat }`。離線檔案操作可執行 `node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>`，輸出位置須是新檔。
 - COMPOSE 接共用入口及授權 hosted adapter。此模組的 CLI 只讀離線素材，遇到真人條目會因缺少受控 store 和同意檢查而拒絕。

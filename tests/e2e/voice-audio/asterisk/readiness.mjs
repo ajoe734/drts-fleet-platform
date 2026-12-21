@@ -283,6 +283,9 @@ export function checkPreStart(preStart, path, runNamespaceHash) {
       "loaded module set does not match the pinned required module set",
     );
   }
+  if (preStart.timingTest.module !== PINS.requiredTimingModule) {
+    reasons.push("timing test did not use the pinned timing module");
+  }
   if (preStart.timingTest.timedOut) {
     reasons.push("timing test did not complete within the bounded wait");
   }
@@ -319,6 +322,10 @@ export function checkInCall(inCall, path, runNamespaceHash) {
     );
   }
   const { ari } = inCall;
+  const { channelIdHash, bridgeIdHash, externalMediaIdHash } = ari;
+  if (channelIdHash === externalMediaIdHash) {
+    reasons.push("caller and ExternalMedia must have distinct channel IDs");
+  }
   if (
     !(
       ari.channelStartedMs <= ari.bridgeJoinedMs &&
@@ -334,11 +341,7 @@ export function checkInCall(inCall, path, runNamespaceHash) {
   return {
     status: "pass",
     reasons: [],
-    resourceIds: {
-      channelIdHash: ari.channelIdHash,
-      bridgeIdHash: ari.bridgeIdHash,
-      externalMediaIdHash: ari.externalMediaIdHash,
-    },
+    resourceIds: { channelIdHash, bridgeIdHash, externalMediaIdHash },
   };
 }
 

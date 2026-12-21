@@ -1,13 +1,18 @@
 import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
 
 import type {
-  DriverMatchingSuppression,
   IncidentRecord,
   IncidentTimelineEntry,
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
 import { ApiRequestError } from "../../common/api-envelope";
+import {
+  parsePersistedSuppressionRow,
+  toPersistedSuppressionJsonb,
+  type PersistedDriverMatchingSuppression,
+  type PersistedSuppressionRowInput,
+} from "./driver-ops-instruction";
 
 export interface FleetIncidentReplyData {
   fleetPartnerId: string;
@@ -99,14 +104,14 @@ type JsonRecordRow = {
 type IncidentState = {
   incidents: IncidentRecord[];
   timelines: IncidentTimelineEntry[];
-  suppressions: DriverMatchingSuppression[];
+  suppressions: PersistedDriverMatchingSuppression[];
 };
 
 type PersistIncidentSuppressionRecord = {
   incidentId: string;
   driverId: string;
   updatedAt: string;
-  suppression: DriverMatchingSuppression;
+  suppression: PersistedDriverMatchingSuppression;
 };
 
 export type PersistIncidentChanges = {
@@ -166,9 +171,9 @@ export class IncidentRepository {
           ORDER BY created_at ASC
         `,
         ),
-        this.databaseService!.query<JsonRecordRow>(
+        this.databaseService!.query<PersistedSuppressionRowInput>(
           `
-          SELECT record
+          SELECT source_incident_id, driver_id, active, reason_code, expires_at, lifted_at, updated_at, record
           FROM ops.phase1_driver_matching_suppressions
           ORDER BY updated_at DESC
         `,
@@ -185,12 +190,11 @@ export class IncidentRepository {
           "ops.phase1_incident_timelines",
         ),
       ),
-      suppressions: suppressionsResult.rows.map((row) =>
-        this.parseRecord<DriverMatchingSuppression>(
-          row.record,
-          "ops.phase1_driver_matching_suppressions",
+      suppressions: suppressionsResult.rows
+        .map((row) => parsePersistedSuppressionRow(row))
+        .filter(
+          (item): item is PersistedDriverMatchingSuppression => item !== null,
         ),
-      ),
     };
   }
 
@@ -448,7 +452,7 @@ export class IncidentRepository {
             entry.suppression.expiresAt,
             entry.suppression.liftedAt,
             entry.updatedAt,
-            JSON.stringify(entry.suppression),
+            JSON.stringify(toPersistedSuppressionJsonb(entry.suppression)),
           ],
         ),
       );
