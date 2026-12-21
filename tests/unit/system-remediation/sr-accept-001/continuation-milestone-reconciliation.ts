@@ -118,6 +118,7 @@ export function reconcileRetirementMilestones(
   // of display order. An extra, duplicate or conflicting entry is evidence drift.
   const { sources, milestones } = row;
   if (
+    new Set(snapshot.map((item) => item.id)).size !== snapshot.length ||
     sources.length !== snapshot.length ||
     milestones.length !== snapshot.length
   )
@@ -138,6 +139,7 @@ export function reconcileRetirementMilestones(
       `${item.reviewer} 同版獨審通過，同版 CI ${item.ci}、` +
       `ci-integ ${item.integration}（job ${item.job}）均成功，dev 已合併 ${item.merge_sha}`;
     if (
+      !item.owner ||
       !item.reviewer ||
       item.owner === item.reviewer ||
       !/^[0-9a-f]{40}$/.test(item.candidate_sha) ||

@@ -73,6 +73,26 @@ describe("SR-ACCEPT-001-DEV-8 P04 milestone coverage", () => {
     );
   });
 
+  it("rejects a duplicated receipt replacing another task without changing the count", () => {
+    const first = deliveries[0]!;
+    const second = deliveries[1]!;
+    const snapshot = retirementMilestones.map((entry) =>
+      entry === second ? first : entry,
+    );
+    expect(reconcileRetirementMilestones(row, snapshot)).toContain(
+      "P04:coverage",
+    );
+    const replacement = row.milestones.find((entry) =>
+      entry.startsWith(first.label + " "),
+    )!;
+    const milestones = row.milestones.map((entry) =>
+      entry.startsWith(second.label + " ") ? replacement : entry,
+    );
+    expect(reconcileRetirementMilestones({ ...row, milestones })).toContain(
+      `PR #${second.pr}`,
+    );
+  });
+
   it("rejects a swap of complete PR receipts even with every SHA and PR present", () => {
     const milestones = row.milestones.map((entry) =>
       entry.replace(/^(啟動項與翻譯|冪等性測試) /, (label) =>

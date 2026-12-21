@@ -102,13 +102,13 @@ function reconcile(markdown: string): string[] {
         errors.push("P04:history");
       }
       errors.push(...reconcileRetirementMilestones(row));
+      // §3.1 carries the narrative. Keep the overall disposition separate
+      // from the per-task claims, including any appended claim of completion.
       if (
         !runbook.includes(`| P04 | ${row.summary} | [C13](#c13) |`) ||
-        !conclusion.includes("完整退役未驗收") ||
-        !conclusion.includes("退休 host 404 尚未線上實測") ||
-        /已合併|已驗收|已完成|即完整退役|線上實測通過/.test(
-          history + conclusion,
-        )
+        /已合併|已驗收|已完成/.test(history) ||
+        conclusion !==
+          "未解。完整退役未驗收。退休 host 404 尚未線上實測。禁止臆造工作 ID。"
       )
         errors.push("P04:retirement");
     } else {
@@ -189,6 +189,13 @@ describe("SR-ACCEPT-001 continuation sources", () => {
     ["P04", "#4246", "#4233", "PR #4246"],
     ["P04", "#4259", "#4239", "PR #4259"],
     ["P04", "Gemini 同版獨審通過", "未審", "PR #4239"],
+    ["P04", "均成功", "未通過", "PR #4246"],
+    [
+      "P04",
+      "done",
+      "integrating",
+      "RETIRED-WEB-SHELLS-TEST-MIGRATION-20261220",
+    ],
     ["P04", "blocked", "done", retirement],
     ["P04", "尚無正式候選", "以子卡候選交審", "P04:candidate"],
     ["P04", "未合併", "已合併", "P04:candidate"],
