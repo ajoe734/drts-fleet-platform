@@ -39,7 +39,9 @@ import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/s
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import {
   trustedExecutionContextSchema,
+  voiceAgentToolArgsSchemas,
   VoiceCapabilityTokenClaimsSchema,
+  type OwnedOrderRecord,
   type VoiceAgentToolCall,
 } from "@drts/contracts";
 
@@ -496,14 +498,15 @@ describe.skipIf(!connectionString)(
       expect(persisted.complianceFlags).not.toContain("recording_bound");
       return orderId;
     }
-    async function change(
+    const changesSchema =
+      voiceAgentToolArgsSchemas.prepare_booking_change.shape.changes;
+    type Changes = ReturnType<typeof changesSchema.parse>;
+
+    async function prepareChange(
       ports: VoiceDomainToolPorts,
       session: Session,
       orderId: string,
-      changes: Extract<
-        VoiceAgentToolCall,
-        { name: "prepare_booking_change" }
-      >["args"]["changes"],
+      changes: Changes,
     ) {
       const prepared = await ports.executeToolCall(
         {
@@ -514,7 +517,16 @@ describe.skipIf(!connectionString)(
       );
       expect(prepared.outcome).toBe("ok");
       expect(prepared.data.effect).toBe("change_booking");
-      return confirm(ports, session, requiredRef(prepared.data.proposal_ref));
+      return requiredRef(prepared.data.proposal_ref);
+    }
+    async function change(
+      ports: VoiceDomainToolPorts,
+      session: Session,
+      orderId: string,
+      changes: Changes,
+    ) {
+      const ref = await prepareChange(ports, session, orderId, changes);
+      return confirm(ports, session, ref);
     }
     it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
       const session = await normalSession();
@@ -680,6 +692,245 @@ describe.skipIf(!connectionString)(
       expect(immediate.bookingQualification?.timingMode).toBe("on_demand");
       expect(immediate.reservationWindowStart).toBeNull();
     });
+
+    // Compare the entire stored row, including the generated version. The
+    // service also projects dispatch state, so check its snapshot inputs directly.
+    async function readChangeOrder(session: Session, orderId: string) {
+      const { rows } = await pool.query<{
+        record: OwnedOrderRecord;
+        aggregate_version: number;
+      }>(
+        "SELECT * FROM ops.phase1_owned_orders WHERE order_id=$1 AND call_id=$2",
+        [orderId, session.callId],
+      );
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      expect(row.record.orderId).toBe(orderId);
+      expect(row.record.aggregateVersion).toBe(row.aggregate_version);
+      const current = await owned.getOrderForRead(orderId);
+      expect(current.orderId).toBe(orderId);
+      expect(current.aggregateVersion).toBe(row.aggregate_version);
+      expect(current.bookingQualification).toStrictEqual(
+        row.record.bookingQualification,
+      );
+      expect(current.bookingRequirements).toStrictEqual(
+        row.record.bookingRequirements,
+      );
+      return row;
+    }
+
+    async function prepareQualifiedChange(field: keyof Changes) {
+      const session = await normalSession();
+      const { ports } = makePorts();
+      const id = await create(ports, session);
+      const original = await readChangeOrder(session, id);
+      expect(original.record.bookingQualification?.resourceScopeId).toBe(
+        session.scopeId,
+      );
+      expect(
+        original.record.bookingRequirements?.validationReference,
+      ).toBeTruthy();
+
+      // Mark the server-resolved stop before preview so a stale address fails
+      // the positive control even though the fixture reuses its location ref.
+      const point = "point_north";
+      const stop = "updated-stop";
+      if (field === "pickup_point_ref") {
+        await pool.query(
+          `UPDATE voice.location_task SET pickup_plan=$3::jsonb
+           WHERE voice_session_id=$1 AND location_ref=$2`,
+          [
+            session.voiceSessionId,
+            session.pickupRef,
+            JSON.stringify({ pickupPointRef: point }),
+          ],
+        );
+      } else if (
+        field === "pickup_location_ref" ||
+        field === "dropoff_location_ref"
+      ) {
+        await pool.query(
+          `UPDATE voice.location_task SET resolved_location=jsonb_set(
+             resolved_location, '{address,addressId}', to_jsonb($3::text))
+           WHERE voice_session_id=$1 AND location_ref=$2`,
+          [
+            session.voiceSessionId,
+            field === "pickup_location_ref"
+              ? session.pickupRef
+              : session.dropoffRef,
+            stop,
+          ],
+        );
+      }
+      const pickupAt = new Date(Date.now() + 3_600_000).toISOString();
+      // Pair each legal input from #4244 with its persisted order projection.
+      const examples = {
+        pickup_location_ref: [
+          session.pickupRef,
+          { pickup: { addressId: stop } },
+        ],
+        pickup_point_ref: [point, { pickup: { addressId: point } }],
+        dropoff_location_ref: [
+          session.dropoffRef,
+          { dropoff: { addressId: stop } },
+        ],
+        timing: [
+          { mode: "scheduled", pickup_at: pickupAt, time_zone: "Asia/Taipei" },
+          { reservationWindowStart: pickupAt },
+        ],
+        passenger_count: [3, { bookingRequirements: { passengerCount: 3 } }],
+        luggage_count: [2, { bookingRequirements: { luggageCount: 2 } }],
+        luggage_size: [
+          "standard",
+          { bookingRequirements: { luggageSize: "standard" } },
+        ],
+        required_capabilities: [
+          [],
+          { bookingRequirements: { requiredCapabilities: [] } },
+        ],
+        passenger_instructions: ["請在北門等候", { notes: "請在北門等候" }],
+      } satisfies { [K in keyof Changes]-?: [Changes[K], object] };
+      const [value, expectedOrder] = examples[field];
+      const changes = changesSchema.parse({ [field]: value });
+      const ref = await prepareChange(ports, session, id, changes);
+      const proposal = await repository.findProposalByRef(ref);
+      expect(proposal).toMatchObject({
+        voiceSessionId: session.voiceSessionId,
+        status: "prepared",
+        effect: "change_booking",
+        payload: {
+          bookingRef: id,
+          expectedAggregateVersion: original.aggregate_version,
+        },
+      });
+      expect(proposal?.payload.changes).toStrictEqual(changes);
+      expect(await readChangeOrder(session, id)).toStrictEqual(original);
+
+      // Creation writes a command receipt. An ordinary change instead exposes
+      // its operation receipt through the intent and publishes a result event.
+      const baseline = await counts(session);
+      expect(baseline).toEqual({ orders: 1, proposals: 2, receipts: 1 });
+      const successfulCommands = async () => {
+        const { rows } = await pool.query(
+          `SELECT command_id, intent_id, order_id FROM voice.command_receipt
+           WHERE call_id=$1 AND status='succeeded'`,
+          [session.callId],
+        );
+        return rows;
+      };
+      const created = await successfulCommands();
+      expect(created).toMatchObject([
+        { intent_id: original.record.voiceIntentId, order_id: id },
+      ]);
+      const operationRef = proposal!.operationRef;
+      const receipt = () =>
+        repository.findOperationReceiptByExecutionRef(
+          session.voiceSessionId,
+          operationRef,
+        );
+      expect(await receipt()).toBeNull();
+      return {
+        id,
+        session,
+        original,
+        expectedOrder,
+        async confirmChange() {
+          const result = await confirm(ports, session, ref);
+          expect(await counts(session)).toEqual(baseline);
+          expect(await successfulCommands()).toStrictEqual(created);
+          const events = (
+            await repository.listApplicationEvents(session.voiceSessionId)
+          ).filter((event) => event.operationRef === operationRef);
+          return {
+            result,
+            order: await readChangeOrder(session, id),
+            receipt: await receipt(),
+            events,
+          };
+        },
+      };
+    }
+
+    describe.each(changesSchema.keyof().options)(
+      "V17 change_booking / %s",
+      (field) => {
+        it("requalifies and commits once with both snapshots", async () => {
+          const { id, original, expectedOrder, confirmChange } =
+            await prepareQualifiedChange(field);
+          const { result, order, receipt, events } = await confirmChange();
+          expect(result).toMatchObject({
+            outcome: "ok",
+            data: {
+              effect: "change_booking",
+              booking_ref: id,
+              receipt_status: "succeeded",
+            },
+          });
+          expect(receipt).toMatchObject({
+            effect: "change_booking",
+            state: "succeeded",
+            resourceRef: id,
+          });
+          expect(events).toMatchObject([
+            {
+              eventType: "change_booking_completed",
+              publicProjection: { receipt_status: "succeeded" },
+            },
+          ]);
+          expect(order.aggregate_version).toBe(original.aggregate_version + 1);
+          expect(order.record.bookingQualification?.scopeVersion).toBe(7);
+          const validation =
+            order.record.bookingRequirements?.validationReference;
+          expect(validation).toBeTruthy();
+          expect(validation).not.toBe(
+            original.record.bookingRequirements!.validationReference,
+          );
+          expect(order.record).toMatchObject(expectedOrder);
+        });
+
+        it.each(["bookingQualification", "bookingRequirements"] as const)(
+          "rejects a missing %s at confirmation without changing the order",
+          async (missing) => {
+            const { id, session, original, confirmChange } =
+              await prepareQualifiedChange(field);
+            const removed = await pool.query(
+              `UPDATE ops.phase1_owned_orders SET record = record - $3::text
+               WHERE order_id=$1 AND call_id=$2 AND aggregate_version=$4
+                 AND record ? 'bookingQualification' AND record ? 'bookingRequirements'`,
+              [id, session.callId, missing, original.aggregate_version],
+            );
+            expect(removed.rowCount).toBe(1);
+            const expected = structuredClone(original);
+            delete expected.record[missing];
+            const before = await readChangeOrder(session, id);
+            expect(before).toStrictEqual(expected);
+
+            const { result, order, receipt, events } = await confirmChange();
+            expect(result).toMatchObject({
+              tool: "respond_to_confirmation",
+              outcome: "rejected",
+              error_code: "CAPABILITY_UNAVAILABLE",
+              error_message: expect.stringContaining(
+                "missing a qualification snapshot",
+              ),
+            });
+            expect(result.data.receipt_status).not.toBe("succeeded");
+            expect(order).toStrictEqual(before);
+            expect(receipt).toMatchObject({
+              effect: "change_booking",
+              state: "failed",
+            });
+            expect(events).toMatchObject([
+              {
+                eventType: "change_booking_failed",
+                publicProjection: { receipt_status: "failed" },
+              },
+            ]);
+          },
+        );
+      },
+    );
+
     it("rechecks a stale replacement under the session lock and appends no event", async () => {
       const session = await normalSession();
       const { ports } = makePorts();
