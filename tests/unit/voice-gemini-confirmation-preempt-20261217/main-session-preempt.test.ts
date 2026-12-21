@@ -515,6 +515,50 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     },
   );
 
+  it.each([
+    "direct",
+    "inverted",
+    "pair",
+    "triple",
+    "mix",
+    "ambiguous",
+  ] as const)(
+    "rejects a near %s return inside a longer independent turn",
+    async (kind) => {
+      let seed = 42;
+      const playback = Buffer.from(
+        pcm16ToMuLaw(
+          Int16Array.from({ length: 4800 }, () => {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            return (seed >>> 18) - 8192;
+          }),
+        ),
+      );
+      const x = muLawToPcm16(playback);
+      const replay = pcm16ToMuLaw(
+        Int16Array.from({ length: 480 }, (_, i) => {
+          const j = 1601 + i;
+          const first = x[j]!;
+          if (kind === "direct") return first;
+          if (kind === "inverted") return -first;
+          const pair = first - x[j + 33]!;
+          if (kind === "pair") return Math.round(0.4 * pair);
+          const noise = kind === "mix" ? 350 : kind === "ambiguous" ? 3000 : 0;
+          return Math.round(
+            0.4 * (pair + x[j + 66]!) + noise * Math.sin(i * 0.73),
+          );
+        }),
+      );
+      const answer = Buffer.concat([
+        ...Array.from({ length: 5 }, () => makeSpeechMuLawFrame(1501)),
+        replay,
+        ...Array.from({ length: 5 }, () => makeSpeechMuLawFrame(1661)),
+      ]);
+      for (const delay of [0, 500, 1500])
+        await replayAnswer(playback, answer, undefined, delay);
+    },
+  );
+
   const corpus = process.env.DRTS_CONFIRMATION_PCMU;
   if (corpus) {
     // The original Wire reflection and mixed replay controls have exactly

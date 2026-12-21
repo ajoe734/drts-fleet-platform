@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   followUpAudio,
   makeSpeechMuLawFrame,
@@ -712,5 +712,127 @@ describe("per-playback G.711 confirmation echo reference", () => {
     for (let i = 0; i < 6 * 8_000; i += frame) ref.recordSent(mixedPacket);
     expect(ref.isLikelyEcho(caller)).toBeUndefined();
     ref.dispose();
+  });
+});
+
+describe("business confirmation packet windows", () => {
+  function broadband(length: number) {
+    let seed = 13;
+    return pcm16ToMuLaw(
+      Int16Array.from({ length }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 18) - 8192;
+      }),
+    );
+  }
+
+  it("keeps all single-path offsets across blocks, history, both edges and opposite polarity", () => {
+    const playback = broadband(8000);
+    const history = new RecentCarrierAudio();
+    history.recordSent("prior", prompt);
+    const ref = history.beginReadback();
+    try {
+      for (let i = 0; i < playback.length; i += frame)
+        ref.recordSent(playback.subarray(i, i + frame));
+      const x = muLawToPcm16(playback);
+      const now = performance.now() + 30000;
+      expect(
+        ref.checkAnswerPacket(sent.subarray(0, frame), true, now),
+      ).not.toBe(false);
+      for (const start of [
+        -90, 0, 63, 64, 65, 927, 928, 929, 1791, 4881, 7937,
+      ]) {
+        ref.resetAnswer();
+        const packet = Int16Array.from({ length: frame }, (_, i) =>
+          Math.round(-0.6 * (x[start + i] ?? 0)),
+        );
+        expect(
+          ref.checkAnswerPacket(muLawToPcm16(pcm16ToMuLaw(packet)), true, now),
+          String(start),
+        ).toBe(true);
+      }
+      ref.resetAnswer();
+      expect(ref.checkAnswerPacket(caller, true, now)).toBe(false);
+      expect(
+        ref.checkAnswerPacket(new Int16Array(80), true, now),
+      ).toBeUndefined();
+      ref.resetAnswer();
+      expect(ref.checkAnswerPacket(caller, true, now)).toBe(false);
+      expect(ref.recordFollowUp("changed", prompt)).toBe(true);
+      expect(ref.checkAnswerPacket(caller, true, now)).toBeUndefined();
+    } finally {
+      ref.dispose();
+      history.clear();
+    }
+  });
+
+  it.each([2, 3])(
+    "requires fixed gains and delays across three near or eight distant packets (%i paths)",
+    (paths) => {
+      const playback = broadband(8000);
+      // A gap inside the echo has no energy. It still occupies its time slot.
+      const start = 1600;
+      playback.fill(255, start + frame, start + frame * 2 + 70);
+      const x = muLawToPcm16(playback);
+      const packets = Array.from({ length: 8 }, (_, j) =>
+        muLawToPcm16(
+          pcm16ToMuLaw(
+            Int16Array.from({ length: frame }, (_, i) => {
+              const k = start + j * frame + i;
+              return Math.round(
+                0.4 * (x[k]! - x[k + 33]! + (paths === 3 ? x[k + 66]! : 0)) +
+                  350 * Math.sin(i * 0.71),
+              );
+            }),
+          ),
+        ),
+      );
+      const ref = new RecentCarrierAudio().beginReadback();
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        for (let i = 0; i < playback.length; i += frame) {
+          ref.recordSent(playback.subarray(i, i + frame));
+          vi.advanceTimersByTime(20);
+        }
+        for (const delay of [800, 2000, 3000]) {
+          ref.resetAnswer();
+          const n = delay <= 2000 ? 3 : 8;
+          for (let i = 0; i < n; i++) {
+            const decision = ref.checkAnswerPacket(
+              packets[i]!,
+              i !== 1,
+              start / 8 + delay + 20 * i,
+            );
+            expect(decision, "delay " + delay + " packet " + i).toBe(
+              i === n - 1,
+            );
+          }
+        }
+      } finally {
+        vi.useRealTimers();
+        ref.dispose();
+      }
+    },
+  );
+
+  it("refuses dense periodic candidates on exhaustion even after a valid onset", () => {
+    const ref = new RecentCarrierAudio().beginReadback();
+    try {
+      const noise = broadband(frame);
+      const x = muLawToPcm16(noise);
+      for (let i = 0; i < 1500; i++) ref.recordSent(noise);
+      const packet = x.map((v, i) =>
+        Math.round(
+          (v + x[(i + 33) % frame]! + x[(i + 66) % frame]!) / 3 +
+            4500 * Math.sin(i * 1.3),
+        ),
+      );
+      const now = performance.now();
+      expect(ref.checkAnswerPacket(packet, true, now)).toBe(false);
+      expect(ref.checkAnswerPacket(packet, true, now + 20)).toBe(false);
+      expect(ref.checkAnswerPacket(packet, true, now + 40)).toBeUndefined();
+    } finally {
+      ref.dispose();
+    }
   });
 });
