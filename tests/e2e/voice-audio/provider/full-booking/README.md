@@ -369,3 +369,25 @@ Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`
 主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/7b7d9adfc/20261221T1834Z/`。原件 `17467447129.zip` SHA-256 為 `f66d5f969235d152e8afb2ec31fb7c31092b2d2edd7b194c47fb5064cfcd4495`，`receipt.json` 為 `5871d75519942b88a1e0396be0cdd8d8e3d7fd85723c20632e485c5abe31ee5d`。從工作樹執行 `timeout 55s bash "$e/verify.cmd"`（`e` 為該目錄絕對路徑）退出 0，核對兩個失敗結果、分支對照與歷史原件，詳見 `verify.log`。依 `callCost` 重算 27、25 筆用量樣本，分別 US$0.321045、US$0.380304，Geo 均為零。本次 US$0.701349，累計 US$2.510598，上限 US$5。
 
 `jobs.json` 記錄執行與收集步驟失敗。`collect.py` 在檢查通過條件前已寫出收據，上傳及 `Remove this job` 成功。`withVoiceAudioDatabase` 及 `entry.sh` 有清理流程，沒有逐庫 DROP 或 PostgreSQL 停止成功的獨立回執。一般 CI 50866879113 成功，整合 CI 50866879242 查詢時仍在執行。
+
+### C04 第 18 次逾時後的離線診斷
+
+依 Supervisor 2026-12-21 19:06 UTC 指示，沿 #4054 的 `601fd472fa74ac903e1164136bf2a1aa2a59a10a` 修改 harness。實作至 `ffa4b5ddc5eb2cafd8c7ebee103a709a5c4a1da9`。以下只驗證觀測方式，無法補回第 18 次已遺失的事件。
+
+**如何讀收據**
+
+- `diagnostics.readback_final=1` 代表父行程收到了通話結束後請求的有效回覆。值為 0 時，`diagnostics.readback` 是中斷前最後一份通過固定欄位檢查的快照，尚無有效快照才為 null。`snapshot_ms` 表示取樣時間。強制中止前尚未送達的變化無法保證留存。
+- 以父行程啟動媒體子行程前的 Linux 單調時鐘為零點，跨行程只報相對毫秒。`readback.playback_ms` 取首次播放邊界及 API 確認後的完成事件，`diagnostics.answer_start_ms` 取綁定回答音檔首包呼叫 RTP send 返回的時刻，`readback.respond_ms` 取覆誦完成後任一 Vertex 連線首次收到 `respond_to_confirmation` 的時刻，包括後來被拒絕的要求。缺值為 null。收聽端排空與決策來源仍依既有判準。舊欄位 `disposal_ms` 保留從首次覆誦完成起算的語意。
+- `created`、`cleared` 只計實際的 `completedReadback` 建立與清除。`capacity_stops` 計主線因保留空間不足而取消回應的次數。`changes` 留最近 20 筆，每筆只含 `ms`、`code`、`frames`、`provider_frames`。前者幀數為 PBX 已確認傳送且進入 `recordFollowUp` 的累積樣本數除以 160 取整，後者為持有覆誦期間主線送到路由的音訊區塊數，包含未送到 PBX 的區塊。分段不足一幀的樣本會跨區塊累計。
+- 代碼 0 為建立，6 為超量停送。清除代碼 1 至 5 依序為後續語音超量、輸出世代變更、擁有者或連線變更、傳輸結果未知、其他。`clear_reasons` 按此順序累計。舊版只在同一參考曾接受後續語音，接著拒絕有效區塊時判定超量。首塊即拒絕無法排除參考不可聽，歸其他。#4294 直接觀察 `reserveFollowUp` 回報的 full，並以 `stoppedForCapacity` 及實際取消區別停送和清除。
+
+**修復與比對**
+
+| 觸發情境           | 實作與離線證據                                                                                                                                                                                                                                                                                |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 計時器先終止子行程 | `runtime.mjs` 啟動時即用 `watchReadback` 保留快照。`loss.mjs` 以真子行程送達統計再中止。原版三例皆 null，退出 1。修後逾時、SIGTERM、SIGKILL 都保留完成次數 1，終場旗標 0，退出 0。                                                                                                            |
+| IPC 背壓或壞資料   | `readback-ipc.mjs` 在完成、狀態改變及每秒取樣。用 setImmediate 延後序列化，同時最多一筆寫入，合併待送更新。`offline.mjs` 用真子行程驗證週期更新、中止及正常終場，另以受控通道驗證背壓、例外與畸形資料不覆寫快照。                                                                             |
+| 兩版路由判因與時序 | `readback-observation.mjs` 觀察正式路由、Gemini 及回音參考。記憶體 socket、播放、工具回覆及 PBX 替身下，七組開關診斷前後同步順序與回傳一致。舊版超量記 0、1，#4294 記 0、6、1，保留原釋放函式。另驗證 `media.mjs` 的首包回呼及 `provider-trace.mjs` 在非同步解析前取樣。                      |
+| 長覆誦及舊失敗     | `compare.cmd` 在本版及記憶體載入 #4294 的 `f6b516fef09535f69574e14436321b3a64fc41af` 兩個變更模組，各比對 15 組輸出與六種正式方法的回傳。開關診斷前後一致，兩版原始探針仍各退出 1。同聲線 prior、pickup 接 reject 均未開隔離線，不同聲線正反各一次，重播五組皆零。比對退出 0 僅表示行為一致。 |
+
+主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/601fd472f/20261221T1906Z/`。見 `before.log`、`compare.log`、`overlay.mjs`、`checks.cmd`、`final-checks.txt`、`final-*.log`、`result.txt` 與 `SHA256SUMS`。限時離線檢查不啟動服務。產品碼、提示詞、工具目錄、分支與每通上限、驗收條件及 workflow 維持原版。未推送，未執行新 hosted 通話，費用不變。待 Supervisor 指示同步已合併的 #4294 後，重驗再決定是否推送。B01 建單與派單、B01-reject 有效拒絕、同候選 CI 及獨立審查仍待驗，原卡、COMPOSE 與 86-RUN smoke 第 2、3 項保持未過。
