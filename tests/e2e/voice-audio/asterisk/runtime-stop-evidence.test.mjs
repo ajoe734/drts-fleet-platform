@@ -85,3 +85,64 @@ for (const outcome of ["completed", "interrupted"]) {
     });
   }
 }
+
+test("stop timeout retains the measured residuals and their reasons", async () => {
+  const { request } = callHarness("completed", []);
+  const { probePostHangup } = request.probes;
+  request.probes.probePostHangup = async (ctx) => {
+    const record = await probePostHangup(ctx);
+    record.cleanup.openProviderSessions = 1;
+    record.cleanup.orphanedOffers = 2;
+    return record;
+  };
+
+  const result = await runAsteriskLifecycle(request);
+  assert.equal(result.reason, "runtime_stop_failed");
+  assert.equal(result.zeroOrphans, false);
+  assert.deepEqual(result.orphanCheck, {
+    status: "fail",
+    zeroOrphans: false,
+    reasons: ["open_provider_sessions_remaining", "orphaned_offers_remaining"],
+    counts: { ...zeroCounts, openProviderSessions: 1, orphanedOffers: 2 },
+  });
+});
+
+test("stop timeout keeps an unverified UA session blocked despite measured zeroes", async () => {
+  const { request } = callHarness("completed", []);
+  request.ua.hangupCall = async () => ({});
+
+  const result = await runAsteriskLifecycle(request);
+  assert.equal(result.reason, "runtime_stop_failed");
+  assert.equal(result.correlation.sip.status, "missing_evidence");
+  assert.equal(result.zeroOrphans, false);
+  assert.deepEqual(result.orphanCheck, {
+    status: "blocked",
+    zeroOrphans: false,
+    reasons: ["ua_session_unverified"],
+    counts: zeroCounts,
+  });
+});
+
+test("stop timeout precedes the post-hangup probe error and preserves missing evidence", async () => {
+  const { request } = callHarness("interrupted", []);
+  request.probes.probePostHangup = async () => {
+    throw new Error("probe offline");
+  };
+
+  const result = await runAsteriskLifecycle(request);
+  assert.equal(result.status, "fail");
+  assert.equal(result.reason, "runtime_stop_failed");
+  assert.deepEqual(result.errors, [
+    { code: "runtime_stop_failed", detail: "stop_timeout" },
+    { code: "probe_post_hangup_failed", detail: "probe offline" },
+  ]);
+  assert.equal(result.zeroOrphans, false);
+  assert.deepEqual(result.orphanCheck, {
+    status: "missing_evidence",
+    zeroOrphans: false,
+    reasons: [
+      "post-hangup cleanup evidence was not recorded for this execution",
+    ],
+    counts: null,
+  });
+});

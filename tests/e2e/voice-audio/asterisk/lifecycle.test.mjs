@@ -801,6 +801,7 @@ for (const [label, cleanupOverride, expectedOutcome] of [
     assert.equal(result.reason, "orphan_resources_remaining");
     assert.equal(result.zeroOrphans, false);
     assert.equal(result.orphanCheck.status, "fail");
+    assert.equal(result.orphanCheck.zeroOrphans, false);
     assert.equal(result.runtime.finalStatus, "stopped");
     assert.deepEqual(harness.proc.calls, ["SIGTERM"]);
   });
@@ -826,6 +827,22 @@ test("runAsteriskLifecycle fails on cross-run releasedResourceIds mismatch", asy
   assert.equal(result.status, "fail");
   assert.equal(result.zeroOrphans, false);
   assert.equal(result.readiness.phases.postHangup.status, "fail");
+  assert.equal(result.orphanCheck.zeroOrphans, false);
+  assert.equal(result.orphanCheck.status, "fail");
+  assert.equal(result.runtime.finalStatus, "stopped");
+});
+
+test("runAsteriskLifecycle cannot confirm cleanup after a successful stop without post-hangup evidence", async () => {
+  const harness = createHarness(freshNamespace(), {
+    probes: { probePostHangup: async () => undefined },
+  });
+  const result = await runAsteriskLifecycle(harness.request);
+  assert.equal(result.reason, "missing_evidence");
+  assert.equal(result.runtime.finalStatus, "stopped");
+  assert.equal(result.zeroOrphans, false);
+  assert.equal(result.orphanCheck.zeroOrphans, false);
+  assert.equal(result.orphanCheck.status, "missing_evidence");
+  assert.equal(result.orphanCheck.counts, null);
 });
 
 test("runAsteriskLifecycle fails when postHangup wait times out before cleanup settles", async () => {
@@ -1093,6 +1110,10 @@ test("runAsteriskLifecycle fails with runtime_stop_failed when stopRuntime times
   assert.equal(result.reason, "runtime_stop_failed");
   assert.equal(result.runtime.stop.reason, "stop_timeout");
   assert.equal(result.runtime.finalStatus, "failed");
+  assert.equal(result.zeroOrphans, false);
+  assert.equal(result.orphanCheck.zeroOrphans, false);
+  assert.equal(result.orphanCheck.status, "fail");
+  assert.deepEqual(result.orphanCheck.reasons, ["runtime_stop_failed"]);
   assert.deepEqual(harness.proc.calls, ["SIGTERM", "SIGKILL"]);
 });
 
