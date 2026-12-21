@@ -80,7 +80,10 @@ const digest = (id) =>
 
 // One observation queue per socket. Stamp arrival before decoding. Only
 // the observer waits for a Blob, never a transport listener or send().
-export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
+export function observeVertex(
+  Socket,
+  { endpoint, contracts, publish, stop, readback },
+) {
   let connections = 0;
   let spend = 0;
   return class extends Socket {
@@ -92,6 +95,10 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
       super(url, options);
       if (!vertex) return;
       const socket = connections;
+      // Only the first Vertex socket carries the continuing conversation.
+      // Capture the boundary before Blob decoding can yield to later events.
+      const dialogue = () =>
+        socket === 1 && readback?.active() ? readback.stats.dialogue : null;
       publish({ socket });
       let sequence = 0;
       let queue = Promise.resolve();
@@ -110,6 +117,7 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
         publish({ socket, trace: { seq, ...event } });
       this.addEventListener("message", ({ data }) => {
         const seq = ++sequence;
+        const counts = dialogue();
         enqueue(async () => {
           let frame;
           try {
@@ -130,6 +138,21 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
           } catch {
             // As before, unreadable inbound usage must stop billing.
             return stop();
+          }
+          if (counts) {
+            const content = frame.serverContent;
+            if (content?.interrupted === true) counts.interrupted++;
+            if (content?.turnComplete === true) counts.turn_complete++;
+            if (frame.toolCall) counts.tool_call++;
+            if (frame.goAway) counts.go_away++;
+            const parts = content?.modelTurn?.parts;
+            if (
+              Array.isArray(parts) &&
+              parts.some((part) =>
+                part?.inlineData?.mimeType?.startsWith?.("audio/"),
+              )
+            )
+              counts.audio++;
           }
           if (frame.serverContent?.turnComplete)
             publish({ socket, complete: true });
@@ -163,6 +186,20 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
         });
       });
       this.#sent = (data) => {
+        const counts = dialogue();
+        if (
+          counts &&
+          typeof data === "string" &&
+          data.includes('"realtimeInput"')
+        ) {
+          // Called after the real send returned. Ignore malformed observations.
+          try {
+            if (JSON.parse(data).realtimeInput?.audio?.data)
+              counts.sent_audio++;
+          } catch {
+            /* No raw data or exceptions leave this observer. */
+          }
+        }
         if (
           typeof data !== "string" ||
           (!data.includes('"toolResponse"') && !data.includes('"setup"'))
@@ -202,7 +239,10 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
           }
         });
       };
-      this.addEventListener("close", () => {
+      this.addEventListener("close", ({ code }) => {
+        const counts = dialogue();
+        if (counts && Number.isInteger(code) && code >= 1000 && code <= 4999)
+          counts.close_code = code;
         const seq = sequence;
         enqueue(() => {
           if (!incomplete) trace(seq, { closed: true });

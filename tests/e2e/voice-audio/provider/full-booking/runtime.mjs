@@ -148,6 +148,36 @@ function launch(main, preload, env, abort, report) {
   return proc;
 }
 
+// A crashed worker or a missing IPC reply must not look like zero activity.
+// This runs after dial() exits, never as a conversation timing condition.
+export async function collectReadback(proc, diagnostics) {
+  diagnostics.readback = null;
+  if (!proc?.connected) return;
+  await new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      proc.off("message", receive);
+      proc.off("disconnect", finish);
+      resolve();
+    };
+    const receive = (message) => {
+      if (!message?.readback_stats) return;
+      diagnostics.readback = message.readback_stats;
+      finish();
+    };
+    const timer = setTimeout(finish, 1000);
+    proc.on("message", receive);
+    proc.once("disconnect", finish);
+    try {
+      proc.send("readback_stats", (error) => {
+        if (error) finish();
+      });
+    } catch {
+      finish();
+    }
+  });
+}
+
 async function closeChild(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   const exited = once(proc, "exit");
@@ -545,6 +575,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     }
   } finally {
     try {
+      await collectReadback(media, report.diagnostics);
       await closeChild(media);
       if (media?.exitCode === 78) report.budget_stop = true;
     } finally {
