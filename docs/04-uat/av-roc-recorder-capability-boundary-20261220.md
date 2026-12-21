@@ -6,13 +6,13 @@
 
 ## 如何判讀讀回
 
-| 來源與條件     | ROC 能證明的內容                                                                | 驗收處置                                                                       |
-| -------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `simulation`   | API 回傳 `refresh.source = sandbox`、讀取失敗使用範例，或讀到車輛詳情內建的檔案 | 僅驗證介面、流程、狀態與拒絕行為。任一輸入為模擬，衍生證據及報表整列限於模擬。 |
-| `unverified`   | 僅有 `live`、`cache` 或 `static` 傳送資訊，沒有可核實的裝置證據                 | 來源待查，不能認列實車，也不逕稱已知模擬。                                     |
-| `real_vehicle` | 需要下列同車、同裝置、同事件及同版的外部證據                                    | 現有 ROC 讀回一律拒絕此主張。不得手改標籤、拼接其他版本紀錄或以通過 CI 抵用。  |
+| 來源與條件     | ROC 能證明的內容                                                                | 驗收處置                                                                             |
+| -------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `simulation`   | API 回傳 `refresh.source = sandbox`、讀取失敗使用範例，或讀到車輛詳情內建的檔案 | 僅驗證介面、流程、狀態與拒絕行為。任一輸入為模擬，頁面與衍生證據、報表列均限於模擬。 |
+| `unverified`   | 僅有 `live`、`cache` 或 `static` 傳送資訊，沒有可核實的裝置證據                 | 來源待查，不能認列實車，也不逕稱已知模擬。                                           |
+| `real_vehicle` | 需要下列同車、同裝置、同事件及同版的外部證據                                    | 現有 ROC 讀回一律拒絕此主張。不得手改標籤、拼接其他版本紀錄或以通過 CI 抵用。        |
 
-`apps/roc-console-web/lib/roc-evidence-boundary.ts` 的 `supportsRocEvidenceClaim` 只接受符合條件的模擬主張。`rocEvidenceScope` 合併來源，`lib/roc-page-data.ts` 在證據與報表輸出 `evidenceScope`，車輛範例檔案固定標記為模擬。`components/roc-screen-primitives.tsx` 的 `RocRefreshBanner` 在新鮮讀回時也顯示中英文限制，另保留過期及範例提示。
+`apps/roc-console-web/lib/roc-evidence-boundary.ts` 的 `supportsRocEvidenceClaim` 只接受符合條件的模擬主張。`lib/roc-page-data.ts` 透過 `rocPageReadback` 保留主請求的 `refresh`，只在至少一次讀取失敗時設 `usingFallback`。每頁由 `rocEvidenceScope` 合併該頁實際讀取的來源。證據與報表各列沿用該頁的 `evidenceScope`，即使清單為空仍能判讀頁面。車輛詳情含內建範例檔案時，該頁與檔案均限模擬。`components/roc-screen-primitives.tsx` 的 `RocRefreshBanner` 在新鮮讀回時也顯示中英文限制，另保留過期及範例提示。
 
 `RocEvidenceSource` 描述資訊角色。Tesla 事件、安全員報告、ROC 處置分別保留，缺少原廠事件時顯示 `not_exposed_by_provider`。缺少 ROC 回應時不推定錄影機有拍攝。`device_recorded`、`sealed`、`ready`、`healthy` 及 `ActionReceipt.auditId` 均無法單獨證明實車來源。
 
@@ -49,4 +49,20 @@ timeout 60s python3 tools/ci/git/check_canonical_consistency.py --ci --base orig
 | 新鮮沙盒、封存範例、缺 ROC 回應、報表 ready | `roc-readback.test.tsx` 呼叫頁面載入與伺服器渲染。舊版四例失敗（退出 1），`b40e73d88` 四例通過（退出 0）     | 保留來源及狀態，正確標示範圍。未執行瀏覽器測試。                                                         |
 | 部分或全部讀取失敗、範例與 API 同車號       | `b40e73d88` 加入範例寫入回歸後，兩例失敗（退出 1），仍提供凍結等操作。`afb19e9e4` 修正後 13 例通過（退出 0） | `bc6f7d096` 增驗 `submitRocWriteAction` 與收據，兩檔共 14 例通過（退出 0）。只替換網路讀寫，無外部操作。 |
 | AV、ROC、Recorder 契約與實車拒收            | `av-recorder.test.ts` 直接執行服務、模擬 adapter 和六個控制器讀取，涵蓋兩種遙測模式、健康轉故障與缺 adapter  | 已含於上述 14 例。另跑 API 六檔 20 例、ROC 型別與兩項 lint 均退出 0。未驗 PG、供應商、硬體或部署。       |
-| `same_sha_independent_review_ci_dev_merge`  | 首輪交審，無前輪退修。文件一致性檢查及完整候選 SHA 見本任務 handoff                                          | Gemini 獨審、同 SHA 完整 CI 與 dev 合併由候選流程記錄。草稿檢查、離線結果及合併均不抵實車驗收。          |
+| `same_sha_independent_review_ci_dev_merge`  | 首輪候選 `585cc1ec3f6629636a58de22a585213268d5f673` 由 Codex2 獨審，因下列 P2 退回                           | 首輪文件誤列 Gemini，實際審查者為 Codex2。草稿檢查、離線結果及合併均不抵實車驗收。                       |
+
+### PR #4232 退修與重驗
+
+Codex2 在首輪候選以正式頁面渲染檢查八組來源、兩頁、兩種語系，32 次中有 10 次漏標模擬。當時證據與報表列已合併來源，頁面判定和橫幅只看主請求，仍拒絕實車主張。現行六個 GET 均回傳 `sandbox`。下述混合情境使用 [UiRefreshMetadata](../../packages/contracts/src/ui-runtime.ts) 允許的來源，模擬 API 讀取和伺服器語系，執行正式載入函式、`EvidencePage`、`ReportsPage` 及 `RocRefreshBanner`。
+
+沿用上述工具版本與 `T`。在首輪程式上加入測試並改用 ROC 相對匯入，避開根目錄 Vitest 的 tenant 別名，得到 `25fb57a47`。以同一命令比對該版與 `2d574c31b`。
+
+```bash
+timeout 75s pnpm exec vitest run "$T/roc-readback.test.tsx" -t "renders both locales"
+```
+
+| 觸發情境或驗收項                                                        | 修改位置及舊版結果                                                                                                                      | 修正後結果與限制                                                                                                                                           |
+| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P2，接管、車輛、警示依序為 `live/live/sandbox` 或 `cache/sandbox/cache` | `roc-readback.test.tsx` 五組中兩組失敗（退出 1）。前者兩頁、後者僅證據頁在中英文都錯標未核實，`supportsRocEvidenceClaim` 拒絕模擬主張。 | `rocPageReadback` 合併各頁輸入，所有橫幅接收該頁範圍。五組全過（退出 0，另 11 例未選）。報表未讀車輛，後者維持未核實。成功時原刷新資訊不變，無範例警告。   |
+| 全沙盒、全未核實、警示讀取失敗、空清單與其他入口                        | 前三組對照在舊版均通過。補驗總覽、車輛清單與詳情、接管、事件、交班的次要警示來源，以及車輛有無內建檔案。                                | `c6b468bf5` 執行上方完整離線命令，邊界兩檔 21/21、API 六檔 20/20、ROC 型別與兩項 lint 均退出 0。保留正常凍結請求、收據、拒絕與範例禁寫。所有讀回拒認實車。 |
+| `same_sha_independent_review_ci_dev_merge`                              | 新候選完整 SHA 見本次任務 handoff 與 [PR #4232](https://github.com/ajoe734/drts-fleet-platform/pull/4232)。                             | 待 Codex2 同版獨審、完整 CI 與 dev 合併，依候選流程記錄。未執行瀏覽器、PG、部署、外部供應商或實車驗收。                                                    |
