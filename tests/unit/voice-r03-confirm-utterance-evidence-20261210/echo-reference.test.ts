@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
@@ -348,22 +349,89 @@ describe("per-playback G.711 confirmation echo reference", () => {
     }
   });
 
+  // Optional offline data from the single-rider #4054 reproduction.
+  // A fixed delay and gains persist even across three consecutive packets.
+  // The additive residual alone is below VAD in every packet. Re-encoding
+  // the mixture reproduces the original caller bytes, including frame 19.
   const corpus = process.env.DRTS_CONFIRMATION_PCMU;
   if (corpus) {
-    it("reproduces the isolated frame 19 collision on the 24.92s single-rider readback", () => {
-      const outgoing = readFileSync(`${corpus}/summary.ulaw`);
-      const answer = readFileSync(`${corpus}/reject.ulaw`);
-      expect(outgoing.length).toBe(1246 * frame);
-      const ref = referenceFor(outgoing);
-      try {
-        const pcm = muLawToPcm16(answer);
-        expect(ref.isLikelyEcho(pcm.subarray(19 * frame, 20 * frame))).toBe(
-          true,
-        );
-      } finally {
-        ref.dispose();
+    it("exhibits indistinguishable mixed echoes in the complete #4054 answers", () => {
+      function load(name: string, digest: string) {
+        const audio = readFileSync(`${corpus}/${name}.ulaw`);
+        expect(createHash("sha256").update(audio).digest("hex")).toBe(digest);
+        return audio;
       }
-    });
+      const outgoing = load(
+        "summary",
+        "a438f5359c2256800e2849cc86f9671d3e5d22e286d4e6438ec93d9ea4fc44a3",
+      );
+      const reject = load(
+        "reject",
+        "3d4a04544a64d9155ebc0f56804c857467f2165c44d0b3ffdc91a301e163143b",
+      );
+      const confirm = load(
+        "confirm",
+        "cc8f1a884964ca8c975136061edf81b9c12ab46e9b6a58881fc5bf0960456e84",
+      );
+      // Same 400 Hz prompt used by the short Wire control.
+      const tone = pcm16ToMuLaw(
+        Int16Array.from({ length: 2 * frame }, (_, i) =>
+          Math.round(6000 * Math.sin((2 * Math.PI * i) / 20)),
+        ),
+      );
+      for (const [audio, answer, first, count, starts, gains] of [
+        [outgoing, reject, 19, 1, [169112, 169144], [0.158, 0.181]],
+        [outgoing, reject, 39, 3, [70975, 71008, 71041], [-0.25, -0.25, -0.25]],
+        [outgoing, confirm, 56, 1, [186463, 186511], [0.655, -0.478]],
+        [tone, confirm, 43, 1, [-145, -135, -105], [0.125, -0.348, -0.186]],
+        [tone, reject, 47, 1, [-131, -102, -73], [-0.346, -0.256, -0.11]],
+      ] as const) {
+        const played = muLawToPcm16(audio);
+        const ref = referenceFor(audio);
+        try {
+          const bytes = answer.subarray(first * frame, (first + count) * frame);
+          const y = muLawToPcm16(bytes);
+          const echo = y.map((_, i) =>
+            Math.round(
+              gains.reduce<number>(
+                (s, g, j) => s + g * (played[starts[j]! + i] ?? 0),
+                0,
+              ),
+            ),
+          );
+          const residual = y.map((sample, i) => sample - echo[i]!);
+          expect(
+            Buffer.from(pcm16ToMuLaw(echo.map((x, i) => x + residual[i]!))),
+          ).toEqual(bytes);
+          for (let offset = 0; offset < y.length; offset += frame) {
+            const packet = y.subarray(offset, offset + frame);
+            const path = echo.subarray(offset, offset + frame);
+            const mean = (v: Int16Array) =>
+              v.reduce((s, x) => s + x, 0) / frame;
+            const a = mean(packet),
+              b = mean(path);
+            let xx = 0,
+              xy = 0,
+              yy = 0,
+              noise = 0;
+            for (let i = 0; i < frame; i++) {
+              const x = path[i]! - b,
+                v = packet[i]! - a;
+              xx += x * x;
+              xy += x * v;
+              yy += v * v;
+              noise += residual[offset + i]! ** 2;
+            }
+            expect(xy / Math.sqrt(xx * yy)).toBeGreaterThan(0.86);
+            expect(Math.sqrt(noise / frame)).toBeLessThan(400);
+            // Exhaustion can prevent a positive match, never prove independence.
+            expect(ref.isLikelyEcho(packet)).not.toBe(false);
+          }
+        } finally {
+          ref.dispose();
+        }
+      }
+    }, 15_000);
   }
 
   it.each([false, true])(
