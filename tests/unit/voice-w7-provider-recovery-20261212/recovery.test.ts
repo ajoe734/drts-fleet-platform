@@ -7337,6 +7337,106 @@ it.each(["pickup", "dropoff"] as const)(
   },
 );
 
+async function completedSelectedTrip() {
+  const trip = await selectedTrip();
+  const { first, args, f, d } = trip;
+  first.propose("initial", "prior", "prepare_booking", args);
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["prior", "ok"]);
+  const prior = [...d.proposals.values()][0]!;
+  await confirmProposal(f, d, prior.proposalRef);
+  const wire = await trip.reconnect();
+  return { ...trip, prior, wire };
+}
+
+async function borrowAfterRejectedEdit(
+  rejected: GeoResult["field"] | "both" | "neither",
+  newPickup = false,
+) {
+  const trip = await completedSelectedTrip();
+  const { f, d, wire, pickup, dropoff, args, prior } = trip;
+  const writes = f.store.writes.length;
+  for (const stop of [pickup, dropoff]) {
+    if (rejected !== "both" && rejected !== stop.field) continue;
+    const ref = stop.location_task_ref;
+    const row = d.locations.get(ref)!;
+    const id = "bad-" + stop.field;
+    wire.propose("resumed", id, "resolve_location", {
+      mode: "select",
+      field: stop.field,
+      location_task_ref: ref,
+      expected_resolution_version: stop.resolution_version,
+      candidate_ref: "unknown-candidate",
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual([id, "rejected"]);
+    expect(d.locations.get(ref)).toBe(row);
+    expect(row).toMatchObject({
+      resolutionVersion: stop.resolution_version,
+      locationRef: stop.location_ref,
+    });
+    expect(f.store.writes).toHaveLength(writes);
+  }
+  const start = newPickup
+    ? await trip.select(await trip.search("pickup", "Elsewhere"))
+    : pickup;
+  const next = {
+    ...args,
+    task_ref: undefined,
+    pickup_location_ref: start.location_ref,
+    timing: {
+      mode: "scheduled",
+      pickup_at: new Date(Date.now() + 86_400_000).toISOString(),
+      time_zone: "Asia/Taipei",
+    },
+  };
+  wire.propose("resumed", "later", "prepare_booking", next);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
+  const later = [...d.proposals.values()].at(-1)!;
+  expect(later.taskRef).not.toBe(prior.taskRef);
+  expect(later.locationEvidenceRefs).toEqual([
+    start.location_ref,
+    dropoff.location_ref,
+  ]);
+  return { ...trip, later, next };
+}
+
+it.each([
+  { rejected: "neither", newPickup: false },
+  { rejected: "dropoff", newPickup: false },
+  { rejected: "dropoff", newPickup: true },
+  { rejected: "both", newPickup: false },
+] as const)(
+  "C02 omitted task_ref rejected edit before borrowing blocks stale readback ($rejected, new pickup=$newPickup)",
+  async ({ rejected, newPickup }) => {
+    const { f, d, wire, later, prior, select, choice, dropoff } =
+      await borrowAfterRejectedEdit(rejected, newPickup);
+    const replacement = await select(choice, dropoff.resolution_version);
+    expect(replacement.location_ref).not.toBe(dropoff.location_ref);
+    const calls = f.calls.length;
+    const confirmations = d.confirmations.size;
+    wire.propose("resumed", "read", "present_confirmation", {
+      proposal_ref: later.proposalRef,
+    });
+    await tick();
+    expect({
+      output: wire.outputs().at(-1),
+      calls: f.calls.length - calls,
+      playbacks: f.playReadback.mock.calls.length,
+      confirmations: d.confirmations.size - confirmations,
+      status: later.status,
+    }).toEqual({
+      output: ["read", "rejected"],
+      calls: 0,
+      playbacks: 0,
+      confirmations: 0,
+      status: "prepared",
+    });
+    expect(prior.status).toBe("consumed");
+  },
+);
+
 it.each([
   ...["unchanged", "expired", "reselected", "removed"].map((mode) => ({
     source: "original",
@@ -7352,14 +7452,8 @@ it.each([
 ])(
   "C02 omitted task_ref borrowed stop from a completed trip ($source, $mode)",
   async ({ source, mode }) => {
-    const { f, d, first, args, choice, dropoff, select, search, reconnect } =
-      await selectedTrip();
-    first.propose("initial", "prior", "prepare_booking", args);
-    await tick();
-    expect(first.outputs().at(-1)).toEqual(["prior", "ok"]);
-    const prior = [...d.proposals.values()][0]!;
-    await confirmProposal(f, d, prior.proposalRef);
-    const wire = await reconnect();
+    const { f, d, wire, args, choice, dropoff, select, search, prior } =
+      await completedSelectedTrip();
     const beforeEdits = f.store.writes.length;
     const end =
       source === "original"
