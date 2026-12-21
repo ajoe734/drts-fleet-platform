@@ -7755,25 +7755,51 @@ async function prepareLaterDeparture(
   return { ...trip, later, next, pickup, end };
 }
 
-async function editWithoutWrite(trip: CompletedTrip, stop: GeoResult) {
+async function editWithoutWrite(
+  trip: CompletedTrip,
+  stop: GeoResult,
+  edit: "select" | "refine" | "clarification" = "select",
+) {
   const { f, d, wire } = trip;
   const ref = stop.location_task_ref;
   const row = d.locations.get(ref)!;
   const writes = f.store.writes.length;
-  const id = "bad-" + stop.field;
+  const id = edit + "-" + stop.field;
+  const clarify = edit === "clarification";
+  if (clarify)
+    row.candidates.push({
+      ...row.candidates[0],
+      candidate_ref: "ambiguous",
+      pickup_point_options: [
+        { pickup_point_ref: "a" },
+        { pickup_point_ref: "b" },
+      ],
+    });
   wire.propose("resumed", id, "resolve_location", {
-    mode: "select",
     field: stop.field,
     location_task_ref: ref,
     expected_resolution_version: stop.resolution_version,
-    candidate_ref: "unknown-candidate",
+    ...(edit === "refine"
+      ? {
+          mode: "refine",
+          description: "Clinic",
+          clue_updates: [{ op: "remove", clue_ref: "unknown-clue" }],
+        }
+      : {
+          mode: "select",
+          candidate_ref: clarify ? "ambiguous" : "unknown-candidate",
+        }),
   });
   await tick();
-  expect(wire.outputs().at(-1)).toEqual([id, "rejected"]);
+  const outcome = clarify ? "needs_input" : "rejected";
+  expect(wire.outputs().at(-1)).toEqual([id, outcome]);
   expect(trip.lastResult()).toMatchObject({
-    outcome: "rejected",
-    error_code: "RESOURCE_NOT_ACCESSIBLE",
-    data: { location_task_ref: ref },
+    outcome,
+    error_code: clarify ? "LOCATION_AMBIGUOUS" : "RESOURCE_NOT_ACCESSIBLE",
+    data: {
+      location_task_ref: ref,
+      ...(clarify && { resolution_version: stop.resolution_version }),
+    },
   });
   expect(d.locations.get(ref)).toBe(row);
   expect(row).toMatchObject({
@@ -7783,14 +7809,34 @@ async function editWithoutWrite(trip: CompletedTrip, stop: GeoResult) {
   expect(f.store.writes).toHaveLength(writes);
 }
 
-it.each(["pickup", "dropoff"] as const)(
-  "C02 omitted task_ref edit after borrowing keeps readback on rejected %s select",
-  async (field) => {
+it.each(
+  [true, false].flatMap((both) =>
+    (
+      [
+        { field: "pickup", edit: "select" },
+        { field: "dropoff", edit: "select" },
+        { field: "pickup", edit: "refine" },
+        { field: "dropoff", edit: "refine" },
+        { field: "pickup", edit: "clarification" },
+      ] as const
+    ).map((test) => ({ ...test, both })),
+  ),
+)(
+  "C02 omitted task_ref edit after borrowing keeps readback for $field $edit (both=$both)",
+  async ({ field, edit, both }) => {
     const trip = await completedSelectedTrip();
-    const { pickup, dropoff, prior } = trip;
+    const { select, search, prior } = trip;
+    const pickup =
+      both || field === "pickup"
+        ? trip.pickup
+        : await select(await search("pickup", "Elsewhere"));
+    const dropoff =
+      both || field === "dropoff"
+        ? trip.dropoff
+        : await select(await search("dropoff", "Station"));
     const { later } = await prepareLaterDeparture(trip, pickup, dropoff, true);
     expect(prior.status).toBe("consumed");
-    await editWithoutWrite(trip, trip[field]);
+    await editWithoutWrite(trip, trip[field], edit);
     await expectReadback(trip, later, "read", "ok");
     expect(prior.status).toBe("consumed");
   },
@@ -7801,28 +7847,10 @@ async function borrowAfterRejectedEdit(
   rejected: GeoResult["field"] | "both" | "neither",
   newPickup = false,
 ) {
-  const { f, d, wire, pickup, dropoff } = trip;
-  const writes = f.store.writes.length;
+  const { pickup, dropoff } = trip;
   for (const stop of [pickup, dropoff]) {
     if (rejected !== "both" && rejected !== stop.field) continue;
-    const ref = stop.location_task_ref;
-    const row = d.locations.get(ref)!;
-    const id = "bad-" + stop.field;
-    wire.propose("resumed", id, "resolve_location", {
-      mode: "select",
-      field: stop.field,
-      location_task_ref: ref,
-      expected_resolution_version: stop.resolution_version,
-      candidate_ref: "unknown-candidate",
-    });
-    await tick();
-    expect(wire.outputs().at(-1)).toEqual([id, "rejected"]);
-    expect(d.locations.get(ref)).toBe(row);
-    expect(row).toMatchObject({
-      resolutionVersion: stop.resolution_version,
-      locationRef: stop.location_ref,
-    });
-    expect(f.store.writes).toHaveLength(writes);
+    await editWithoutWrite(trip, stop);
   }
   const start = newPickup
     ? await trip.select(await trip.search("pickup", "Elsewhere"))
@@ -7838,33 +7866,15 @@ it.each([
 ] as const)(
   "C02 omitted task_ref rejected edit before borrowing blocks stale readback ($rejected, new pickup=$newPickup)",
   async ({ rejected, newPickup }) => {
-    const { f, d, wire, later, prior, select, choice, dropoff } =
-      await borrowAfterRejectedEdit(
-        await completedSelectedTrip(),
-        rejected,
-        newPickup,
-      );
+    const trip = await borrowAfterRejectedEdit(
+      await completedSelectedTrip(),
+      rejected,
+      newPickup,
+    );
+    const { later, prior, select, choice, dropoff } = trip;
     const replacement = await select(choice, dropoff.resolution_version);
     expect(replacement.location_ref).not.toBe(dropoff.location_ref);
-    const calls = f.calls.length;
-    const confirmations = d.confirmations.size;
-    wire.propose("resumed", "read", "present_confirmation", {
-      proposal_ref: later.proposalRef,
-    });
-    await tick();
-    expect({
-      output: wire.outputs().at(-1),
-      calls: f.calls.length - calls,
-      playbacks: f.playReadback.mock.calls.length,
-      confirmations: d.confirmations.size - confirmations,
-      status: later.status,
-    }).toEqual({
-      output: ["read", "rejected"],
-      calls: 0,
-      playbacks: 0,
-      confirmations: 0,
-      status: "prepared",
-    });
+    await expectReadback(trip, later, "read", "rejected");
     expect(prior.status).toBe("consumed");
   },
 );
@@ -7877,7 +7887,7 @@ it.each(["correlation", "row", "tool", "version", "conflict"])(
     const execute = f.store.execute!;
     const denials: VoiceToolExecutionResult[] = [];
     f.store.execute = async (req) => {
-      const result = await execute(req);
+      const result = structuredClone(await execute(req));
       if (req.toolCall.name !== "resolve_location") return result;
       denials.push(structuredClone(result));
       if (fault === "correlation") result.correlation_ref = "another";
@@ -7961,29 +7971,8 @@ async function borrowFromCompletedTrip(source: string) {
   const { f, d, wire, choice, dropoff, select, search, prior } = trip;
   const beforeEdits = f.store.writes.length;
   if (source === "pickup needs clarification") {
-    const stop = trip.pickup;
-    const ref = stop.location_task_ref;
-    const row = d.locations.get(ref)!;
-    row.candidates.push({
-      ...row.candidates[0],
-      candidate_ref: "ambiguous",
-      pickup_point_options: [
-        { pickup_point_ref: "a" },
-        { pickup_point_ref: "b" },
-      ],
-    });
-    wire.propose("resumed", "ambiguous", "resolve_location", {
-      mode: "select",
-      field: "pickup",
-      location_task_ref: ref,
-      expected_resolution_version: stop.resolution_version,
-      candidate_ref: "ambiguous",
-    });
-    await tick();
-    expect(wire.outputs().at(-1)).toEqual(["ambiguous", "needs_input"]);
-    expect(d.locations.get(ref)).toBe(row);
-    expect(f.store.writes).toHaveLength(beforeEdits);
-    return prepareLaterDeparture(trip, stop, dropoff, true);
+    await editWithoutWrite(trip, trip.pickup, "clarification");
+    return prepareLaterDeparture(trip, trip.pickup, dropoff, true);
   }
   const version =
     source === "corrected after prohibition"
