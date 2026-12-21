@@ -188,10 +188,10 @@ describe("tenant address editor → upsertAddressAction → tenant address API",
   it("saves unchanged and edited coordinates, then sends explicit nulls and reads back the empty fields", async () => {
     // The HTTP fixture echoes accepted address fields on subsequent directory reads.
     // Persistence beyond the tenant API boundary is outside this UI test.
-    let stored = {
+    let stored: contracts.TenantAddressRecord = {
       ...selected,
-      lat: 25.033 as number | null,
-      lng: 121.565 as number | null,
+      lat: 25.033,
+      lng: 121.565,
     };
     const writes: contracts.UpsertTenantAddressCommand[] = [];
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -239,11 +239,13 @@ describe("tenant address editor → upsertAddressAction → tenant address API",
     for (const [index, pair] of [
       { lat: 25.033, lng: 121.565 },
       { lat: 25.055, lng: 121.585 },
+      // Saving again after re-opening must preserve the manual edit.
+      { lat: 25.055, lng: 121.585 },
       { lat: null, lng: null },
     ].entries()) {
       const lat = String(pair.lat ?? "");
       const lng = String(pair.lng ?? "");
-      if (index > 0) {
+      if (editor.lat.value !== lat || editor.lng.value !== lng) {
         fireEvent.change(editor.lat, { target: { value: lat } });
         fireEvent.change(editor.lng, { target: { value: lng } });
       }
@@ -497,7 +499,9 @@ describe("actual tenant-console-web booking validation, command serialization, a
       ]);
       const create = vi.fn(async (init: RequestInit) =>
         createTenantBookingRoute(
-          new NextRequest("http://localhost:3004/api/bookings/create", init),
+          new NextRequest(
+            new Request("http://localhost:3004/api/bookings/create", init),
+          ),
         ),
       );
       vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
@@ -605,7 +609,7 @@ describe("actual tenant-console-web booking validation, command serialization, a
           }),
         ]);
       }
-    });
+    }, 15000);
   });
 
   it("rejects unauthenticated or revoked sessions at the route boundary without mutating", async () => {

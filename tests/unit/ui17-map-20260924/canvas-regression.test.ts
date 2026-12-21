@@ -17,7 +17,11 @@ import * as uiClient from "../../../packages/ui-web/src/client";
 import * as tokens from "../../../packages/ui-tokens/src/index";
 import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 import { afterEach, describe, test, expect, vi } from "vitest";
-import { evaluateAddressSubmitGate } from "../../../packages/ui-web/src/address-map-app-support";
+import {
+  evaluateAddressSubmitGate,
+  evaluateManualApply,
+  evaluateTenantSubmitGate,
+} from "../../../packages/ui-web/src/address-map-app-support";
 import {
   buildCallcenterMapOrderCommand,
   getCallcenterMapBookingGate,
@@ -155,11 +159,6 @@ describe("UI17-MAP-20260924 gate behavior regressions", () => {
     expect(gate.code).toBe("ready");
   });
 });
-
-import {
-  evaluateTenantSubmitGate,
-  evaluateManualApply,
-} from "../../../packages/ui-web/src/address-map-app-support";
 
 describe("R7b/R7c real component/handler regressions", () => {
   const validAddress = {
@@ -658,6 +657,7 @@ describe("mounted Ops callcenter booking", () => {
       resolve(appRoot, "app/callcenter/page.tsx"),
     );
     const { container } = render(React.createElement(CallcenterPage));
+    await screen.findByText(callId + " · Booking");
     const submit = await screen.findByRole("button", {
       name: /Create phone booking/,
     });
