@@ -3350,6 +3350,486 @@ describe("driver urgent FCM push delivery", () => {
     });
   });
 
+  describe("R5 multi-target pre-credential and instruction-wide invalidation guards", () => {
+    function makeTwoTargetList(): DriverPushDeviceTarget[] {
+      return [
+        makeActiveTarget(),
+        makeActiveTarget({
+          bindingId: SECOND_BINDING_ID,
+          deviceId: SECOND_DEVICE_ID,
+          token: SECOND_DEVICE_TOKEN,
+          platform: "android",
+        }),
+      ];
+    }
+
+    function makeTracedHoldResolver(
+      hold: DriverMatchingSuppression,
+      trace: string[],
+    ): DriverPushInstructionStateResolver {
+      return {
+        async resolveCurrentInstructionState(query) {
+          trace.push(`read:${hold.status}`);
+          const derived = deriveDriverOpsInstructions({
+            driverId: query.driverId,
+            suppressions: [hold],
+            nowIso: new Date().toISOString(),
+          });
+          const found = derived.find(
+            (candidate) =>
+              candidate.driverId === query.driverId &&
+              candidate.instructionId === query.instructionId &&
+              candidate.kind === query.kind,
+          );
+          return { instruction: found ?? null };
+        },
+      };
+    }
+
+    function makeMetadataResponse() {
+      return Response.json(
+        {
+          token_type: "Bearer",
+          access_token: ACCESS_TOKEN,
+          expires_in: 3600,
+        },
+        { headers: { "Metadata-Flavor": "Google" } },
+      );
+    }
+
+    it("R5-1a: stops after device 1 with 1 metadata fetch and 0 POST when incident_hold is released during metadata 1", async () => {
+      const hold = makeIncidentHoldSuppression();
+      const [instruction] = deriveDriverOpsInstructions({
+        driverId: hold.driverId,
+        suppressions: [hold],
+        nowIso: new Date().toISOString(),
+      });
+      const trace: string[] = [];
+      let metadataCalls = 0;
+
+      const {
+        service,
+        metadataFetchStub,
+        fcmFetchStub,
+        auditNotificationService,
+      } = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        instructionResolver: makeTracedHoldResolver(hold, trace),
+        metadataFetch: async () => {
+          metadataCalls += 1;
+          trace.push(`metadata:${metadataCalls}`);
+          if (metadataCalls === 1) {
+            hold.status = "released";
+            hold.releasedAt = new Date().toISOString();
+          }
+          return makeMetadataResponse();
+        },
+      });
+
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: instruction!,
+      });
+
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+        acceptedMessageIds: [],
+      });
+      expect(metadataFetchStub).toHaveBeenCalledTimes(1);
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+      expect(
+        result.outcomes.map((outcome) => ({
+          deviceId: outcome.deviceId,
+          kind: outcome.kind,
+        })),
+      ).toEqual([{ deviceId: DEVICE_ID, kind: "ineligible" }]);
+      expect(trace).toEqual(["read:active", "metadata:1", "read:released"]);
+      assertNoSensitiveLeaks(result);
+      assertNoSensitiveLeaks(auditNotificationService.listAuditLogs());
+    });
+
+    it("R5-1b: keeps rejected/ineligible_before_send without calling throwing metadata 2 after hold release", async () => {
+      const hold = makeIncidentHoldSuppression();
+      const [instruction] = deriveDriverOpsInstructions({
+        driverId: hold.driverId,
+        suppressions: [hold],
+        nowIso: new Date().toISOString(),
+      });
+      const trace: string[] = [];
+      let metadataCalls = 0;
+
+      const {
+        service,
+        metadataFetchStub,
+        fcmFetchStub,
+        auditNotificationService,
+      } = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        instructionResolver: makeTracedHoldResolver(hold, trace),
+        metadataFetch: async () => {
+          metadataCalls += 1;
+          trace.push(`metadata:${metadataCalls}`);
+          if (metadataCalls === 1) {
+            hold.status = "released";
+            hold.releasedAt = new Date().toISOString();
+            return makeMetadataResponse();
+          }
+          throw new Error("metadata-unavailable");
+        },
+      });
+
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: instruction!,
+      });
+
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+        acceptedMessageIds: [],
+      });
+      expect(metadataFetchStub).toHaveBeenCalledTimes(1);
+      expect(fcmFetchStub).not.toHaveBeenCalled();
+      expect(
+        result.outcomes.map((outcome) => ({
+          deviceId: outcome.deviceId,
+          kind: outcome.kind,
+        })),
+      ).toEqual([{ deviceId: DEVICE_ID, kind: "ineligible" }]);
+      expect(trace).toEqual(["read:active", "metadata:1", "read:released"]);
+      assertNoSensitiveLeaks(result);
+      assertNoSensitiveLeaks(auditNotificationService.listAuditLogs());
+    });
+
+    it("R5-1c: does not let device 1 transient error overwrite instruction release detected before device 2 metadata", async () => {
+      const hold = makeIncidentHoldSuppression();
+      const [instruction] = deriveDriverOpsInstructions({
+        driverId: hold.driverId,
+        suppressions: [hold],
+        nowIso: new Date().toISOString(),
+      });
+      const trace: string[] = [];
+      let metadataCalls = 0;
+
+      const { service, metadataFetchStub, fcmFetchStub } = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        instructionResolver: makeTracedHoldResolver(hold, trace),
+        metadataFetch: async () => {
+          metadataCalls += 1;
+          trace.push(`metadata:${metadataCalls}`);
+          return makeMetadataResponse();
+        },
+        fcmFetch: async () => {
+          hold.status = "released";
+          hold.releasedAt = new Date().toISOString();
+          return Response.json(
+            { error: { status: "UNAVAILABLE" } },
+            { status: 503 },
+          );
+        },
+      });
+
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: instruction!,
+      });
+
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+        acceptedMessageIds: [],
+      });
+      expect(metadataFetchStub).toHaveBeenCalledTimes(1);
+      expect(fcmFetchStub).toHaveBeenCalledTimes(1);
+      expect(
+        result.outcomes.map((outcome) => ({
+          deviceId: outcome.deviceId,
+          kind: outcome.kind,
+        })),
+      ).toEqual([
+        { deviceId: DEVICE_ID, kind: "transient" },
+        { deviceId: SECOND_DEVICE_ID, kind: "ineligible" },
+      ]);
+      expect(trace).toEqual([
+        "read:active",
+        "metadata:1",
+        "read:active",
+        "read:released",
+      ]);
+    });
+
+    it("R5-2a: skips metadata 2 when device 2 binding is revoked during device 1 FCM POST while control sends both", async () => {
+      const control = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        fcmFetch: async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body));
+          return Response.json({
+            name:
+              parsed.message.token === DEVICE_TOKEN
+                ? FCM_MESSAGE_NAME
+                : SECOND_FCM_MESSAGE_NAME,
+          });
+        },
+      });
+      const controlResult = await control.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: control.defaultInstruction,
+      });
+      expect(controlResult).toMatchObject({
+        status: "accepted",
+        reason: null,
+        acceptedMessageIds: [FCM_MESSAGE_NAME, SECOND_FCM_MESSAGE_NAME],
+      });
+      expect(control.metadataFetchStub).toHaveBeenCalledTimes(2);
+      expect(control.fcmFetchStub).toHaveBeenCalledTimes(2);
+
+      const {
+        service,
+        defaultInstruction,
+        driverProfileService,
+        metadataFetchStub,
+        fcmFetchStub,
+      } = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        fcmFetch: async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body));
+          if (parsed.message.token === DEVICE_TOKEN) {
+            driverProfileService!.recordDeviceBindingRevocation(
+              DRIVER_ID,
+              SECOND_BINDING_ID,
+              new Date().toISOString(),
+            );
+            return Response.json({ name: FCM_MESSAGE_NAME });
+          }
+          return Response.json({ name: SECOND_FCM_MESSAGE_NAME });
+        },
+      });
+
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: defaultInstruction,
+      });
+
+      expect(result).toMatchObject({
+        status: "accepted",
+        reason: null,
+        acceptedMessageIds: [FCM_MESSAGE_NAME],
+      });
+      expect(metadataFetchStub).toHaveBeenCalledTimes(1);
+      expect(fcmFetchStub).toHaveBeenCalledTimes(1);
+      expect(
+        result.outcomes.map((outcome) => ({
+          deviceId: outcome.deviceId,
+          kind: outcome.kind,
+        })),
+      ).toEqual([
+        { deviceId: DEVICE_ID, kind: "accepted" },
+        { deviceId: SECOND_DEVICE_ID, kind: "ineligible" },
+      ]);
+    });
+
+    it.each(["revoked", "rotated"] as const)(
+      "R5-2b: skips metadata 2 when device 2 target is %s in resolver during device 1 FCM POST",
+      async (mutation) => {
+        const initialTargets = makeTwoTargetList();
+        const harness = createHarness({
+          bindPrimary: true,
+          bindSecondary: true,
+          targets: initialTargets,
+          fcmFetch: async (_url, init) => {
+            const parsed = JSON.parse(String(init?.body));
+            if (parsed.message.token === DEVICE_TOKEN) {
+              harness.setTargets([
+                initialTargets[0]!,
+                makeActiveTarget({
+                  bindingId: SECOND_BINDING_ID,
+                  deviceId: SECOND_DEVICE_ID,
+                  platform: "android",
+                  status: mutation === "revoked" ? "revoked" : "active",
+                  token:
+                    mutation === "rotated"
+                      ? ROTATED_DEVICE_TOKEN
+                      : SECOND_DEVICE_TOKEN,
+                }),
+              ]);
+              return Response.json({ name: FCM_MESSAGE_NAME });
+            }
+            return Response.json({ name: SECOND_FCM_MESSAGE_NAME });
+          },
+        });
+
+        const result = await harness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: harness.defaultInstruction,
+        });
+
+        expect(result).toMatchObject({
+          status: "accepted",
+          reason: null,
+          acceptedMessageIds: [FCM_MESSAGE_NAME],
+        });
+        expect(harness.metadataFetchStub).toHaveBeenCalledTimes(1);
+        expect(harness.fcmFetchStub).toHaveBeenCalledTimes(1);
+        expect(
+          result.outcomes.map((outcome) => ({
+            deviceId: outcome.deviceId,
+            kind: outcome.kind,
+          })),
+        ).toEqual([
+          { deviceId: DEVICE_ID, kind: "accepted" },
+          { deviceId: SECOND_DEVICE_ID, kind: "ineligible" },
+        ]);
+      },
+    );
+
+    it("R5-3: still delivers to device 2 when only device 1 is revoked, and preserves late check before POST 2", async () => {
+      let metadataCallsA = 0;
+      const singleInvalid = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        metadataFetch: async () => {
+          metadataCallsA += 1;
+          if (metadataCallsA === 1) {
+            singleInvalid.driverProfileService!.recordDeviceBindingRevocation(
+              DRIVER_ID,
+              BINDING_ID,
+              new Date().toISOString(),
+            );
+          }
+          return makeMetadataResponse();
+        },
+        fcmFetch: async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body));
+          expect(parsed.message.token).toBe(SECOND_DEVICE_TOKEN);
+          return Response.json({ name: SECOND_FCM_MESSAGE_NAME });
+        },
+      });
+      const resultA = await singleInvalid.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: singleInvalid.defaultInstruction,
+      });
+      expect(resultA).toMatchObject({
+        status: "accepted",
+        reason: null,
+        acceptedMessageIds: [SECOND_FCM_MESSAGE_NAME],
+      });
+      expect(singleInvalid.metadataFetchStub).toHaveBeenCalledTimes(2);
+      expect(singleInvalid.fcmFetchStub).toHaveBeenCalledTimes(1);
+      expect(
+        resultA.outcomes.map((outcome) => ({
+          deviceId: outcome.deviceId,
+          kind: outcome.kind,
+        })),
+      ).toEqual([
+        { deviceId: DEVICE_ID, kind: "ineligible" },
+        { deviceId: SECOND_DEVICE_ID, kind: "accepted" },
+      ]);
+
+      let metadataCallsB = 0;
+      const bothLateInvalid = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        metadataFetch: async () => {
+          metadataCallsB += 1;
+          if (metadataCallsB === 1) {
+            bothLateInvalid.driverProfileService!.recordDeviceBindingRevocation(
+              DRIVER_ID,
+              BINDING_ID,
+              new Date().toISOString(),
+            );
+          } else if (metadataCallsB === 2) {
+            bothLateInvalid.driverProfileService!.recordDeviceBindingRevocation(
+              DRIVER_ID,
+              SECOND_BINDING_ID,
+              new Date().toISOString(),
+            );
+          }
+          return makeMetadataResponse();
+        },
+      });
+      const resultB = await bothLateInvalid.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: bothLateInvalid.defaultInstruction,
+      });
+      expect(resultB).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+        acceptedMessageIds: [],
+      });
+      expect(bothLateInvalid.metadataFetchStub).toHaveBeenCalledTimes(2);
+      expect(bothLateInvalid.fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("R5-4: preserves device 1 accepted receipt without fetching metadata 2 when hold is released during device 1 FCM POST", async () => {
+      const hold = makeIncidentHoldSuppression();
+      const [instruction] = deriveDriverOpsInstructions({
+        driverId: hold.driverId,
+        suppressions: [hold],
+        nowIso: new Date().toISOString(),
+      });
+      const trace: string[] = [];
+      let metadataCalls = 0;
+
+      const { service, metadataFetchStub, fcmFetchStub } = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        instructionResolver: makeTracedHoldResolver(hold, trace),
+        metadataFetch: async () => {
+          metadataCalls += 1;
+          trace.push(`metadata:${metadataCalls}`);
+          return makeMetadataResponse();
+        },
+        fcmFetch: async () => {
+          hold.status = "released";
+          hold.releasedAt = new Date().toISOString();
+          return Response.json({ name: FCM_MESSAGE_NAME });
+        },
+      });
+
+      const result = await service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: instruction!,
+      });
+
+      expect(result).toMatchObject({
+        status: "accepted",
+        reason: null,
+        acceptedMessageIds: [FCM_MESSAGE_NAME],
+      });
+      expect(metadataFetchStub).toHaveBeenCalledTimes(1);
+      expect(fcmFetchStub).toHaveBeenCalledTimes(1);
+      expect(
+        result.outcomes.map((outcome) => ({
+          deviceId: outcome.deviceId,
+          kind: outcome.kind,
+        })),
+      ).toEqual([
+        { deviceId: DEVICE_ID, kind: "accepted" },
+        { deviceId: SECOND_DEVICE_ID, kind: "ineligible" },
+      ]);
+      expect(trace).toEqual([
+        "read:active",
+        "metadata:1",
+        "read:active",
+        "read:released",
+      ]);
+    });
+  });
+
   describe("DriverProfileModule NestJS composition", () => {
     it.each([undefined, "false", "true"])(
       "resolves DriverPushService and DRIVER_PUSH_PROVIDER with flag %s and fails closed with zero HTTP",
