@@ -11,6 +11,14 @@ import {
 } from "../evidence/format.mjs";
 import { verifyBundleArtifacts } from "../evidence/store.mjs";
 
+const ZERO_SHA = "0".repeat(40);
+const revisionKeys = Object.freeze([
+  "candidateSha",
+  "checkoutSha",
+  "workerSha",
+  "apiSha",
+  "schemaSha",
+]);
 const identifier = (value, path) =>
   check(
     typeof value === "string" && /^[1-9][0-9]*$/u.test(value),
@@ -20,6 +28,9 @@ const identifier = (value, path) =>
 const identity = {
   candidateSha: commitSha,
   checkoutSha: commitSha,
+  workerSha: commitSha,
+  apiSha: commitSha,
+  schemaSha: commitSha,
   workflowRunId: identifier,
   workflowRunAttempt: identifier,
 };
@@ -58,6 +69,9 @@ async function prepare(control, source, artifacts, compare, proposed) {
     const {
       candidateSha,
       checkoutSha,
+      workerSha,
+      apiSha,
+      schemaSha,
       workflowRunId,
       workflowRunAttempt,
       retentionDays,
@@ -70,8 +84,8 @@ async function prepare(control, source, artifacts, compare, proposed) {
     sourceShape(observed, "source");
     const { bundle } = observed;
     check(
-      candidateSha !== "0".repeat(40) &&
-        candidateSha === checkoutSha &&
+      candidateSha !== ZERO_SHA &&
+        revisionKeys.every((key) => locked[key] === candidateSha) &&
         Object.keys(identity).every((key) => observed[key] === locked[key]) &&
         bundle.run.scope.candidateSha === candidateSha,
       "source",
@@ -104,6 +118,9 @@ async function prepare(control, source, artifacts, compare, proposed) {
       evidenceVersion: VERSION,
       candidateSha,
       checkoutSha,
+      workerSha,
+      apiSha,
+      schemaSha,
       workflowRunId,
       workflowRunAttempt,
       retentionDays,

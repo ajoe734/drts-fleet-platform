@@ -131,6 +131,9 @@ function fixture() {
   const identity = {
     candidateSha,
     checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
     workflowRunId: "42",
     workflowRunAttempt: "1",
   };
@@ -173,6 +176,9 @@ test("a verified failure summary keeps the full denominator and only public fiel
       evidenceVersion: VERSION,
       candidateSha,
       checkoutSha: candidateSha,
+      workerSha: candidateSha,
+      apiSha: candidateSha,
+      schemaSha: candidateSha,
       workflowRunId: "42",
       workflowRunAttempt: "1",
       retentionDays: 7,
@@ -206,6 +212,9 @@ test("recheck rejects replay, extended fields, changed counts, duplicate keys an
     { workflowRunId: "43" },
     { candidateSha: "a".repeat(40) },
     { checkoutSha: "a".repeat(40) },
+    { workerSha: "a".repeat(40) },
+    { apiSha: "a".repeat(40) },
+    { schemaSha: "a".repeat(40) },
     { retentionDays: 8 },
     { extra: "unapproved" },
     { transcript: "private" },
@@ -283,6 +292,9 @@ test("both identities, actual checkout and bundle scope must match independent p
   for (const patch of [
     { candidateSha: other },
     { checkoutSha: other },
+    { workerSha: other },
+    { apiSha: other },
+    { schemaSha: other },
     { workflowRunId: "43" },
     { workflowRunAttempt: "2" },
     { workflowRunId: "042" },
@@ -305,7 +317,13 @@ test("both identities, actual checkout and bundle scope must match independent p
     assert.ok(!Object.hasOwn(result, "upload"));
   }
   for (const sha of [other, "0".repeat(40)]) {
-    const patch = { candidateSha: sha, checkoutSha: sha };
+    const patch = {
+      candidateSha: sha,
+      checkoutSha: sha,
+      workerSha: sha,
+      apiSha: sha,
+      schemaSha: sha,
+    };
     denied(
       await buildUploadSummary(
         { ...control, ...patch },
@@ -501,6 +519,7 @@ test("source and controller changes while resolving objects cannot rewrite the v
   const expected = await buildUploadSummary(control, source, artifacts);
   const pending = buildUploadSummary(control, source, artifacts);
   source.bundle.run.scope.candidateSha = "c".repeat(40);
+  control.workerSha = source.apiSha = "c".repeat(40);
   control.workflowRunAttempt = source.workflowRunAttempt = "2";
   control.retentionDays = 8;
   control.conclusion = "success";
