@@ -532,17 +532,30 @@ class NativeTasks {
   private rememberMergedStops(taskRef: string, call: VoiceAgentToolCall) {
     if (call.name !== "prepare_booking") return;
     this.mergedStops.delete(taskRef);
-    const source = (field: LocationBinding["field"]) => {
+    const selected = (field: LocationBinding["field"]) => {
       const matches = [...this.locations].filter(
         ([, location]) =>
           location.field === field &&
-          location.locationRef === call.args[`${field}_location_ref`] &&
-          location.taskRef !== taskRef,
+          location.locationRef === call.args[`${field}_location_ref`],
       );
       return matches.length === 1 ? matches[0] : undefined;
     };
-    const pickup = source("pickup");
-    const dropoff = source("dropoff");
+    const start = selected("pickup");
+    const end = selected("dropoff");
+    if (start?.[1].taskRef === taskRef && end?.[1].taskRef === taskRef) {
+      // A placeholder now owns a separate booking. Earlier drafts using
+      // its row can renew only their original pair, even if the other row
+      // is still collecting. Never restore a previously transferred stop.
+      for (const earlier of this.mergedStops.values()) {
+        if (earlier.pickup?.ref !== start[0] && earlier.dropoff?.ref !== end[0])
+          continue;
+        for (const stop of Object.values(earlier))
+          if (stop.use === "followCorrections") stop.use = "originalOnly";
+      }
+      return;
+    }
+    const pickup = start?.[1].taskRef !== taskRef ? start : undefined;
+    const dropoff = end?.[1].taskRef !== taskRef ? end : undefined;
     // Only the proposal's own evidence can rule out a draft with no Geo
     // bindings. Unrelated searches on this call must not change it.
     if (
