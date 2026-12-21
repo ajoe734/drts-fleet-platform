@@ -221,6 +221,18 @@ function snapshotD2Profile({ rtp, transcoding_evidence, ...fields }) {
   });
 }
 
+function snapshotD2Prerequisites(d2) {
+  if (d2 === null) return null;
+  return Object.freeze({
+    profile: d2.profile,
+    audioInput: Object.freeze({
+      utteranceRefs: Object.freeze([...d2.audio_input.utterance_refs]),
+      needsScenarioAudioTrigger: d2.audio_input.needs_scenario_audio_trigger,
+    }),
+    providerProtocolFeatures: Object.freeze([...d2.provider_protocol_features]),
+  });
+}
+
 // Keep the formal requirements independent of the caller's mutable case map.
 // Steps own checks and selections. Cases own levels, prerequisites and approvals.
 const {
@@ -236,12 +248,12 @@ const REQUIRED_STEPS = orderedSteps(formalSmoke).map((step) => ({
 const REQUIRED_CASES = new Map(
   formalCases.map((row) => [
     row.case_id,
-    {
-      evidenceLevels: Object.freeze(row.required_evidence_levels),
+    Object.freeze({
+      evidenceLevels: Object.freeze([...row.required_evidence_levels]),
       d1Outbox: snapshotD1Outbox(row.prerequisites.d1_dispatch_outbox),
-      d2Profile: row.prerequisites.d2?.profile,
-      d2Approvals: Object.freeze(approvalsFor(row, "d2")),
-    },
+      d2: snapshotD2Prerequisites(row.prerequisites.d2),
+      d2Approvals: Object.freeze([...approvalsFor(row, "d2")]),
+    }),
   ]),
 );
 
@@ -349,10 +361,10 @@ function reverseCaseIdsForOrder(byId, order) {
   return { d2, support };
 }
 
-function sameNonEmptySet(actual, expected) {
+function sameSet(actual, expected) {
   if (
     !Array.isArray(actual) ||
-    !expected?.length ||
+    !Array.isArray(expected) ||
     actual.length !== expected.length
   ) {
     return false;
@@ -362,6 +374,26 @@ function sameNonEmptySet(actual, expected) {
   for (let index = 0; index < actual.length; index += 1) {
     // Each expected value can satisfy only one slot, even at equal lengths.
     if (!Object.hasOwn(actual, index) || !remaining.delete(actual[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameNonEmptySet(actual, expected) {
+  return Boolean(expected?.length) && sameSet(actual, expected);
+}
+
+function sameOrderedList(actual, expected) {
+  if (
+    !Array.isArray(actual) ||
+    !Array.isArray(expected) ||
+    actual.length !== expected.length
+  ) {
+    return false;
+  }
+  for (let index = 0; index < expected.length; index += 1) {
+    if (!Object.hasOwn(actual, index) || actual[index] !== expected[index]) {
       return false;
     }
   }
@@ -417,18 +449,39 @@ function matchesRequiredD2Environment(caseMap) {
   );
 }
 
-function requireD2Profile(row, message = `invalid_d2_profile:${row.case_id}`) {
-  const expected = REQUIRED_CASES.get(row.case_id)?.d2Profile;
+function matchesRequiredD2AudioInput(audioInput, expected) {
+  return (
+    isPlainObject(audioInput) &&
+    Object.hasOwn(audioInput, "utterance_refs") &&
+    sameOrderedList(audioInput.utterance_refs, expected.utteranceRefs) &&
+    Object.hasOwn(audioInput, "needs_scenario_audio_trigger") &&
+    typeof audioInput.needs_scenario_audio_trigger === "boolean" &&
+    audioInput.needs_scenario_audio_trigger ===
+      expected.needsScenarioAudioTrigger &&
+    audioInput.needs_scenario_audio_trigger ===
+      (expected.utteranceRefs.length === 0)
+  );
+}
+
+function requireD2Prerequisites(
+  row,
+  message = `invalid_d2_profile:${row.case_id}`,
+) {
+  const expected = REQUIRED_CASES.get(row.case_id)?.d2;
   const { prerequisites } = row;
   const d2 = prerequisites?.d2;
   if (
-    expected !== D2_PROFILE_EVIDENCE_CLASS ||
+    expected?.profile !== D2_PROFILE_EVIDENCE_CLASS ||
     !Object.hasOwn(row, "prerequisites") ||
     !isPlainObject(prerequisites) ||
     !Object.hasOwn(prerequisites, "d2") ||
     !isPlainObject(d2) ||
     !Object.hasOwn(d2, "profile") ||
-    d2.profile !== expected
+    d2.profile !== expected.profile ||
+    !Object.hasOwn(d2, "audio_input") ||
+    !matchesRequiredD2AudioInput(d2.audio_input, expected.audioInput) ||
+    !Object.hasOwn(d2, "provider_protocol_features") ||
+    !sameSet(d2.provider_protocol_features, expected.providerProtocolFeatures)
   ) {
     // Step 9 keeps its existing diagnostic while still identifying VA-R06.
     throw Object.assign(new Error(message), { case_id: row.case_id });
@@ -626,7 +679,7 @@ function requireProviderFaultScopePreserved(plan, byId, caseMap) {
       matchesRequiredD2Cases(fault.order, [requiredCase.case_id], reverse.d2),
     faultCaseError,
   );
-  requireD2Profile(requiredRow, faultCaseError);
+  requireD2Prerequisites(requiredRow, faultCaseError);
   requireValue(
     sameNonEmptySet([support.case_id], reverse.support),
     `invalid_d1_support:${PROVIDER_API_FAULT_STEP}:${support.case_id}`,
@@ -762,7 +815,7 @@ export function buildSmokePlan(caseMap) {
   }
 
   // Check all D2 selections, including VA-R06, after the specific diagnostics.
-  // Step 9 already checked its D2 profile and D1 support with its own errors.
+  // Step 9 already checked its D2 prerequisites and D1 support with its own errors.
   for (const step of plan) {
     for (const entry of step.cases) {
       requireValue(
@@ -770,7 +823,7 @@ export function buildSmokePlan(caseMap) {
         `invalid_evidence_levels:${entry.case_id}`,
       );
       if (step.id !== PROVIDER_API_FAULT_STEP) {
-        requireD2Profile(byId.get(entry.case_id));
+        requireD2Prerequisites(byId.get(entry.case_id));
       }
     }
   }
