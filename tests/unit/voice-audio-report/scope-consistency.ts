@@ -6,6 +6,7 @@ import { compareBoundAcceptance } from "./acceptance-consistency";
 import { compareBoundExecutions } from "./correlation-consistency";
 import { compareBoundOutcomes } from "./outcome-consistency";
 import { compareBoundRemediation } from "./remediation-consistency";
+import { compareBoundSemantics } from "./semantic-consistency";
 import { compareBoundStages, type StageFields } from "./stage-consistency";
 
 type History = {
@@ -20,6 +21,7 @@ type History = {
     formalStatus: string;
     harnessOutcome?: unknown;
     correlation?: unknown;
+    semanticReview?: unknown;
     remediation?: unknown;
     gaps: string[];
   })[];
@@ -99,6 +101,7 @@ function compareGroup(group: Group, incomplete: boolean, caseId: string) {
   }
   const bound =
     runBinding === "matched" && a && r ? { audio: a, release: r } : null;
+  const execution = compareBoundExecutions(bound);
   return {
     ...identity,
     status,
@@ -106,7 +109,10 @@ function compareGroup(group: Group, incomplete: boolean, caseId: string) {
     acceptance: compareBoundAcceptance(bound),
     outcome: compareBoundOutcomes(bound),
     stage: compareBoundStages(bound),
-    execution: compareBoundExecutions(bound),
+    execution,
+    semantic: compareBoundSemantics(
+      status === "matched" && execution.status === "matched" ? bound : null,
+    ),
     remediation: compareBoundRemediation(bound, caseId),
     gaps,
     audio: a ? summarize(a) : null,
@@ -216,6 +222,10 @@ export function compareD2Scopes(
       executionStatus: caseStatus(
         row.requiresD2Report,
         groups.map((g) => g.execution.status),
+      ),
+      semanticStatus: caseStatus(
+        row.requiresD2Report,
+        groups.map((g) => g.semantic.status),
       ),
       remediationStatus: caseStatus(
         row.requiresD2Report,
