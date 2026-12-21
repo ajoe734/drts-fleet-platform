@@ -17,6 +17,7 @@ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import {
   voiceToolExecutionRequestSchema,
   voiceDialogueSnapshotContentSchema,
+  type GeocodeCandidate,
   type VoiceAgentToolCall,
   type VoiceToolExecutionResult,
   type VoiceToolExecutionRequest,
@@ -1461,6 +1462,7 @@ function domain(
     eligibility: "eligible_auto",
     authorizedOrders: ["order", "other"],
     refundAccess: ["order", "other"],
+    extraGeoCandidates: [] as GeocodeCandidate[],
   };
   // Feed the repository its database rows, including the result reference
   // written by bindIntentResource. No precomputed refund receipt.
@@ -1679,6 +1681,7 @@ function domain(
           address: q,
           confidence: "exact",
         },
+        ...state.extraGeoCandidates,
       ],
     }),
     resolve: async ({ placeId }: { placeId: string }) => ({
@@ -6685,21 +6688,30 @@ async function locationCall() {
   return { f, d, first: wire, search, select, reconnect, locate };
 }
 
-async function omittedTrip() {
+async function omittedTrip(alternative?: GeocodeCandidate) {
   const call = await locationCall();
-  const pickup = await call.select(await call.search("pickup", "Start"));
-  const dropoff = await call.select(await call.search("dropoff", "End"));
+  if (alternative) call.d.state.extraGeoCandidates.push(alternative);
+  const start = await call.search("pickup", "Start");
+  const pickup = await call.select(start);
+  const end = await call.search("dropoff", "End");
+  const dropoff = await call.select(end);
   const args = {
     pickup_location_ref: pickup.location_ref,
     dropoff_location_ref: dropoff.location_ref,
     timing: { mode: "on_demand" },
     passenger_count: 1,
   };
-  return { ...call, pickup, dropoff, args };
+  return {
+    ...call,
+    pickup,
+    dropoff,
+    args,
+    choices: { pickup: start, dropoff: end },
+  };
 }
 
-async function preparedOmittedTrip() {
-  const trip = await omittedTrip();
+async function preparedOmittedTrip(alternative?: GeocodeCandidate) {
+  const trip = await omittedTrip(alternative);
   trip.first.propose("initial", "book", "prepare_booking", trip.args);
   await tick();
   expect(trip.first.outputs().at(-1)).toEqual(["book", "ok"]);
@@ -6846,6 +6858,112 @@ it.each(["pickup", "dropoff"] as const)(
     expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
     expect(d.rows.size).toBe(1);
     expect(original.status).toBe("invalidated");
+    expect([...d.proposals.values()].at(-1)).toMatchObject({
+      operationRef: original.operationRef,
+      locationEvidenceRefs: [
+        updated.pickup_location_ref,
+        updated.dropoff_location_ref,
+      ],
+    });
+  },
+);
+
+async function prohibitedEdit(field: GeoResult["field"]) {
+  const trip = await preparedOmittedTrip({
+    candidateId: "Closed",
+    placeId: "Closed",
+    provider: "google",
+    displayName: "Closed",
+    address: "Closed",
+    confidence: "exact",
+    metadata: { curbsideStopAllowed: false },
+  });
+  const { first, d, f } = trip;
+  const stop = trip[field];
+  const choice = trip.choices[field];
+  const writes = f.store.writes.length;
+  first.propose("initial", "prohibited", "resolve_location", {
+    mode: "select",
+    field,
+    location_task_ref: stop.location_task_ref,
+    expected_resolution_version: stop.resolution_version,
+    candidate_ref: choice.candidates[1]!.candidate_ref,
+  });
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["prohibited", "rejected"]);
+  const saved = d.locations.get(stop.location_task_ref)!;
+  expect(saved).toMatchObject({
+    taskRef: stop.task_ref,
+    field,
+    resolutionVersion: stop.resolution_version + 1,
+    operationalStatus: "ineligible",
+    locationRef: expect.any(String),
+  });
+  expect(saved.locationRef).not.toBe(stop.location_ref);
+  expect(f.store.writes).toHaveLength(writes);
+  return { ...trip, saved, choice };
+}
+
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    [false, true].map((correct) => ({ field, correct })),
+  ),
+)(
+  "C02 omitted task_ref prohibited $field blocks stale readback (correct=$correct)",
+  async ({ field, correct }) => {
+    const { f, d, first, original, select, choice, saved } =
+      await prohibitedEdit(field);
+    if (correct) await select(choice, saved.resolutionVersion);
+    const calls = f.calls.length;
+    first.propose("initial", "read", "present_confirmation", {
+      proposal_ref: original.proposalRef,
+    });
+    await tick();
+    expect({
+      output: first.outputs().at(-1),
+      calls: f.calls.length - calls,
+      playbacks: f.playReadback.mock.calls.length,
+      confirmations: d.confirmations.size,
+      status: original.status,
+    }).toEqual({
+      output: ["read", "rejected"],
+      calls: 0,
+      playbacks: 0,
+      confirmations: 0,
+      status: "prepared",
+    });
+  },
+);
+
+it.each(["pickup", "dropoff"] as const)(
+  "C02 omitted task_ref prohibited %s permits a corrected selection on the original operation",
+  async (field) => {
+    const trip = await prohibitedEdit(field);
+    const { d, original, select, choice, saved, reconnect, args } = trip;
+    const next = await select(choice, saved.resolutionVersion);
+    expect(next.resolution_version).toBe(saved.resolutionVersion + 1);
+    const wire = await reconnect();
+    const projection = restoredProjection(wire);
+    expect(JSON.stringify(projection)).not.toContain(saved.locationRef);
+    expect(JSON.stringify(projection)).not.toContain(trip[field].location_ref);
+    const draft = projection.tasks.find(
+      (t) => t.task_ref === original.taskRef,
+    )!;
+    const updated = {
+      ...args,
+      task_ref: original.taskRef,
+      [`${field}_location_ref`]: next.location_ref,
+    };
+    expect(draft).toMatchObject({
+      revalidation: { name: "prepare_booking", args: updated },
+    });
+    const call = voiceToolExecutionRequestSchema.shape.toolCall.parse(
+      draft.revalidation,
+    );
+    wire.propose("resumed", "renew", call.name, call.args);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
+    expect(d.rows.size).toBe(1);
     expect([...d.proposals.values()].at(-1)).toMatchObject({
       operationRef: original.operationRef,
       locationEvidenceRefs: [
