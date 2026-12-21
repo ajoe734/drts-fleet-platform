@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type {
   BookingQualification,
   BookingRequirements,
+  NativeConfirmationUtterance,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { Pool } from "pg";
@@ -335,7 +336,10 @@ function operations(created = false): RebookRows {
 function fixture() {
   const before = operations();
   const after = operations();
-  const query = vi.fn(async (sql: string) => ({ rows: [], command: sql }));
+  const query = vi.fn(async (sql: string, _params?: unknown[]) => ({
+    rows: [],
+    command: sql,
+  }));
   const release = vi.fn();
   const pool = {
     connect: vi.fn(async () => ({ query, release })),
@@ -568,6 +572,15 @@ async function sequence(inject: boolean) {
   return { ...f, rollback, retry, replay, steps, check };
 }
 
+function secondAnswer(answer: NativeConfirmationUtterance) {
+  return {
+    ...answer,
+    requestId: randomUUID(),
+    providerItemId: "second-item",
+    sourceUtteranceRef: `utt_${session.sid}_3`,
+  };
+}
+
 describe("VA-B11 replacement receipt fault", () => {
   it("cannot infer receipt write rejection from null", async () => {
     const f = await sequence(false);
@@ -581,9 +594,61 @@ describe("VA-B11 replacement receipt fault", () => {
   it("accepts the observed fault followed by independent retry and replay evidence", async () => {
     const f = await sequence(true);
     f.check();
+    expect(new Set(f.steps.map((step) => step.executionRef)).size).toBe(3);
+    assertReplacementFaultSequence(
+      f.plan,
+      structuredClone(f.pair),
+      f.armed,
+      f.steps,
+    );
     f.rollback.executionRef = f.retry.executionRef;
     expect(f.check).toThrow("wrong fault execution");
   });
+
+  it("dispatches the captured answer when the caller replaces it during the initial reads", async () => {
+    const f = fixture();
+    const { answer } = f.pair.replacement;
+    const pending = f.run();
+    const other = secondAnswer(answer);
+    Object.assign(f.context.trustedContext, {
+      confirmationUtterance: other,
+      sourceUtteranceRefs: [other.sourceUtteranceRef],
+    });
+    await pending;
+
+    const writes = f.query.mock.calls.filter(([sql]) =>
+      sql.includes("UPDATE voice.confirmation"),
+    );
+    expect(writes.map(([, params]) => params?.[1])).toEqual([
+      JSON.stringify([answer.sourceUtteranceRef]),
+    ]);
+    const sent = f.execute.mock.calls[0]![1];
+    expect(sent.trustedContext.confirmationUtterance).toEqual(answer);
+    expect(sent.signal).toBe(f.context.signal);
+  });
+
+  it.each(["another source", "same source"])(
+    "rejects a substituted answer on both retry and replay with %s",
+    async (source) => {
+      const f = await sequence(true);
+      f.check();
+      const { replacement } = f.pair;
+      const answer = secondAnswer(replacement.answer);
+      if (source === "same source")
+        answer.sourceUtteranceRef = replacement.answer.sourceUtteranceRef;
+      const pair = { ...f.pair, replacement: { ...replacement, answer } };
+      for (const step of [f.retry, f.replay]) {
+        Object.assign(step.confirmationRows.confirmations[1]!, {
+          answer,
+          source_utterance_refs: [answer.sourceUtteranceRef],
+        });
+      }
+      assertRebookEvidenceSequence(f.plan, pair, f.armed, f.steps);
+      expect(() =>
+        assertReplacementFaultSequence(f.plan, pair, f.armed, f.steps),
+      ).toThrow("changed fault answer");
+    },
+  );
 
   it("rejects a returned refusal and never arms twice on one plan", async () => {
     const f = fixture();
