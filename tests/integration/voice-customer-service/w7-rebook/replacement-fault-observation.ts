@@ -141,6 +141,8 @@ type Fault = Awaited<ReturnType<typeof observeReplacementFault>>;
 const attempts = new WeakMap<
   Plan,
   {
+    // Rollback leaves no answer in SQL. Keep the dispatched answer off the trace.
+    answer: Pair["replacement"]["answer"];
     before: Fault["rows"];
     rows: Fault["rows"];
     armed: Fault["armed"];
@@ -296,6 +298,7 @@ export async function observeReplacementFault(
     failure: Object.freeze({ ...failure, executionRef }),
   };
   attempts.set(plan, {
+    answer,
     before,
     rows,
     armed,
@@ -309,9 +312,13 @@ export async function observeReplacementFault(
  * readRebookFollowupSnapshot after tracking. Keep the pre-sync rows separate.
  * #4208 checks the entire command history, including extra reconnect reads. */
 export function assertReplacementFaultSequence(...args: Sequence) {
-  const [plan, , armed, steps] = args;
+  const [plan, pair, armed, steps] = args;
   const observed = attempts.get(plan);
   ok(observed, "missing injected replacement fault");
+  ok(
+    isDeepStrictEqual(pair.replacement.answer, observed.answer),
+    "changed fault answer",
+  );
   const first = steps.find((step) => step.entry !== "read");
   ok(first, "missing rollback command");
   const { atRead } = observed;
