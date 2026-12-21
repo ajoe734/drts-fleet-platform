@@ -282,6 +282,7 @@ interface CompletedReadback {
   generation: number;
   currentGeneration: number;
   stoppedForCapacity: boolean;
+  discardNotice?: { expiresAt: number; pending: boolean; sent: number };
 }
 
 interface ConfirmationDecision {
@@ -640,6 +641,16 @@ export class NativeVoiceCallRoute {
         assessment.likelyEcho ||
         !assessment.echoChecked)
     ) {
+      // A failed first packet never creates a segment. Only an onset after
+      // this readback or a still-collecting answer can arm a notice. In
+      // particular, a suffix after interruption cannot re-arm one.
+      const notice = this.completedReadback?.discardNotice;
+      if (
+        notice &&
+        (startsUtterance || this.callerSegment) &&
+        (assessment.likelyEcho || !assessment.echoChecked)
+      )
+        notice.pending = true;
       // Cancel a dispatched decision before any new input callbacks. Never
       // trim an uncertain or reflected syllable out of a collecting segment.
       this.retireConfirmationInput();
@@ -652,6 +663,12 @@ export class NativeVoiceCallRoute {
         // A genuine onset itself clears the output fence. Validate ownership
         // before that clear, retaining the original generation for the API.
         const readback = this.completedReadback;
+        if (
+          !startsUtterance &&
+          readback?.discardNotice &&
+          (this.activeItemId || this.pendingNativeOutput?.outboundStarted)
+        )
+          readback.discardNotice.pending = false;
         this.handleBargeIn();
         if (readback && readback === this.completedReadback) {
           readback.currentGeneration = this.fence.getGeneration();
@@ -701,7 +718,11 @@ export class NativeVoiceCallRoute {
       }
     }
     const segment = this.callerSegment;
-    if (!segment) return;
+    const endOfAnswer = this.confirmationSilenceMs >= turnGapMs;
+    if (!segment) {
+      if (endOfAnswer) this.notifyDiscardedAnswer();
+      return;
+    }
     if (
       segment.signal.aborted ||
       !this.duplexSession.isConnected() ||
@@ -722,18 +743,19 @@ export class NativeVoiceCallRoute {
           Math.ceil((turnGapMs - this.confirmationSilenceMs) / frameDurationMs),
         ) !== false
       ) {
-        this.retireConfirmationInput();
+        this.discardConfirmationAnswer(endOfAnswer);
         return;
       }
       // Preserve the length of brief pauses without admitting unchecked audio.
       segment.audio.fill(0xff, segment.length, segment.length + chunk.length);
     }
     segment.length += chunk.length;
-    if (this.confirmationSilenceMs >= turnGapMs) {
+    if (endOfAnswer) {
       // This packet had the final budget. Retire any unfinished checks
       // with the segment, even if more quiet packets follow.
-      if (!this.echoReference?.canIsolateAnswer() || segment.signal.aborted)
-        this.retireConfirmationInput();
+      if (segment.signal.aborted) this.retireConfirmationInput();
+      else if (!this.echoReference?.canIsolateAnswer())
+        this.discardConfirmationAnswer(true);
       else this.requestConfirmationDecision();
     }
   }
@@ -1360,6 +1382,47 @@ export class NativeVoiceCallRoute {
     previous?.cancel.abort();
   }
 
+  private discardConfirmationAnswer(endOfAnswer: boolean): void {
+    const notice = this.completedReadback?.discardNotice;
+    if (notice) notice.pending = true;
+    this.retireConfirmationInput();
+    if (endOfAnswer) this.notifyDiscardedAnswer();
+  }
+
+  // Silence is measured by the same carrier packets as a successful turn.
+  // No timer or audio survives an invalidated readback. Consume before send
+  // because a transport failure can synchronously retire the connection.
+  private notifyDiscardedAnswer(): void {
+    const readback = this.completedReadback;
+    const notice = readback?.discardNotice;
+    if (!readback || !notice?.pending) return;
+    notice.pending = false;
+    this.expireStaleReadback();
+    if (
+      readback !== this.completedReadback ||
+      !this.isConnected() ||
+      this.confirmationDecision ||
+      !(Date.now() < notice.expiresAt)
+    )
+      return;
+    const limitReached = ++notice.sent === 3;
+    if (limitReached) delete readback.discardNotice;
+    try {
+      this.duplexSession.appendApplicationEvent?.({
+        event_ref: `evt_retry_${randomUUID().slice(0, 10)}`,
+        session_ref: this.options.sessionId,
+        event_sequence: 0,
+        event_type: limitReached
+          ? "confirmation_answer_retry_limit"
+          : "confirmation_answer_discarded",
+        public_projection: {},
+        occurred_at: new Date().toISOString(),
+      });
+    } catch {
+      // Never replay a prompt on a replacement connection.
+    }
+  }
+
   private requestConfirmationDecision(): void {
     const readback = this.completedReadback;
     const segment = this.callerSegment;
@@ -1415,6 +1478,12 @@ export class NativeVoiceCallRoute {
       this.clearConfirmationReadback();
     }
     if (event.proposal.name !== "respond_to_confirmation") return;
+    // A real decision now owns the next response, including a main-session
+    // rejection/correction. The preemptive wait reply bypasses this method.
+    if (
+      this.completedReadback?.proposalRef === event.proposal.args.proposal_ref
+    )
+      delete this.completedReadback.discardNotice;
     const decision = this.confirmationDecision;
     if (
       !decision ||
@@ -1696,6 +1765,13 @@ export class NativeVoiceCallRoute {
         result.outcome !== "pending"
       )
         return;
+      if (
+        this.completedReadback?.discardNotice &&
+        result.outcome === "ok" &&
+        event.proposal.name.startsWith("prepare_") &&
+        result.data.proposal_ref !== this.completedReadback.proposalRef
+      )
+        delete this.completedReadback.discardNotice;
       if (this.recovery) {
         try {
           const changed = this.recovery.recordToolResult(
@@ -1871,6 +1947,17 @@ export class NativeVoiceCallRoute {
               currentGeneration: readbackGeneration,
               stoppedForCapacity: false,
             };
+            if (
+              this.duplexSession.candidateId === "gemini_live" &&
+              typeof result.data.expires_at === "string" &&
+              result.data.proposal_ref === event.proposal.args.proposal_ref
+            ) {
+              this.completedReadback.discardNotice = {
+                expiresAt: Date.parse(result.data.expires_at),
+                pending: false,
+                sent: 0,
+              };
+            }
           }
         }
         if (!this.completedReadback && this.echoReference === reference) {
