@@ -1,19 +1,19 @@
-import { getServerLocale } from "@/lib/server-locale";
-import { t, type Locale } from "@/lib/translations";
-import { rocTheme } from "@/lib/roc-theme";
+import { getServerLocale } from "../../lib/server-locale";
+import { t, type Locale } from "../../lib/translations";
+import { rocTheme } from "../../lib/roc-theme";
 import {
   getRocEvidencePageData,
   type RocPageActionItem,
-} from "@/lib/roc-page-data";
-import { RocActionRail } from "@/components/roc-action-rail";
-import { RocInvestigationLink } from "@/components/roc-investigation-link";
-import { RocRefreshBanner } from "@/components/roc-screen-primitives";
+} from "../../lib/roc-page-data";
+import { RocActionRail } from "../../components/roc-action-rail";
+import { RocInvestigationLink } from "../../components/roc-investigation-link";
+import { RocRefreshBanner } from "../../components/roc-screen-primitives";
 import {
   RocGuardrail,
   RocResponseEmptyState,
   RocStatusPill,
   rocFreezeStatusTone,
-} from "@/components/roc-response-surfaces";
+} from "../../components/roc-response-surfaces";
 import {
   CanvasCard as Card,
   CanvasPageHeader as PageHeader,

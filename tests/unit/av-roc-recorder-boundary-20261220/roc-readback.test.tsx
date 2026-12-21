@@ -1,3 +1,6 @@
+import EvidencePage from "../../../apps/roc-console-web/app/evidence/page";
+import ReportsPage from "../../../apps/roc-console-web/app/reports/page";
+import { getServerLocale } from "../../../apps/roc-console-web/lib/server-locale";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
 import {
@@ -32,6 +35,10 @@ vi.mock("../../../apps/roc-console-web/lib/api-client.server", () => ({
   getServerRocClient: async () => ({ get }),
 }));
 
+vi.mock("../../../apps/roc-console-web/lib/server-locale", () => ({
+  getServerLocale: vi.fn(),
+}));
+
 const options = { source: "sandbox", staleAfterMs: 5000 } as const;
 const responses = {
   "/api/roc/takeovers": buildUiReadModelList(FALLBACK_TAKEOVERS, options),
@@ -49,6 +56,72 @@ beforeEach(() => {
       async (path: keyof typeof responses) => responses[path],
     );
 });
+
+it.each([
+  // takeovers, vehicles, alerts, evidence scope, report scope (no vehicles)
+  ["live", "live", "sandbox", "simulation", "simulation"],
+  ["cache", "sandbox", "cache", "simulation", "unverified"],
+  ["sandbox", "sandbox", "sandbox", "simulation", "simulation"],
+  ["live", "cache", "static", "unverified", "unverified"],
+  ["live", "live", "offline", "simulation", "simulation"],
+] as const)(
+  "renders both locales for takeovers=%s vehicles=%s alerts=%s",
+  async (takeovers, vehicles, alerts, evidenceScope, reportScope) => {
+    const sources = {
+      "/api/roc/takeovers": takeovers,
+      "/api/roc/vehicles": vehicles,
+      "/api/roc/alerts": alerts,
+    };
+    get.mockImplementation(async (path: keyof typeof sources) => {
+      const source = sources[path];
+      if (source === "offline") throw new Error("offline");
+      const response = responses[path];
+      return { ...response, refresh: { ...response.refresh, source } };
+    });
+
+    const evidence = await getRocEvidencePageData();
+    const reports = await getRocReportsPageData();
+    for (const [data, rows, scope, Page] of [
+      [evidence, evidence.evidence, evidenceScope, EvidencePage],
+      [reports, reports.reports, reportScope, ReportsPage],
+    ] as const) {
+      expect(data.refresh).toEqual({
+        ...responses["/api/roc/takeovers"].refresh,
+        source: takeovers,
+      });
+      expect(data.usingFallback).toBe(alerts === "offline");
+      expect(rows.length).toBeGreaterThan(0);
+      for (const row of rows) expect(row.evidenceScope).toBe(scope);
+      expect(supportsRocEvidenceClaim(data, "real_vehicle")).toBe(false);
+      const simulated = scope === "simulation";
+      expect.soft(supportsRocEvidenceClaim(data, "simulation")).toBe(simulated);
+      for (const locale of ["zh", "en"] as const) {
+        vi.mocked(getServerLocale).mockResolvedValue(locale);
+        const html = renderToStaticMarkup(await Page());
+        const zh = locale === "zh";
+        expect
+          .soft(html.includes(zh ? "模擬資料" : "Simulation only"))
+          .toBe(simulated);
+        expect
+          .soft(html.includes(zh ? "資料來源尚未核實" : "Source unverified"))
+          .toBe(!simulated);
+        expect(html.includes(zh ? "畫面含範例資料" : "sample records")).toBe(
+          alerts === "offline",
+        );
+        expect(html).toContain(
+          zh
+            ? "不可用於實車驗收"
+            : "cannot be used for real vehicle acceptance",
+        );
+      }
+    }
+    if (alerts !== "offline") {
+      expect(evidence.evidence[0].availableActions[0].descriptor.action).toBe(
+        "start-evidence-freeze",
+      );
+    }
+  },
+);
 
 it("labels even a fresh, successful sandbox read as simulation", async () => {
   const data = await getRocEvidencePageData();
