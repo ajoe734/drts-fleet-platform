@@ -13,6 +13,7 @@ This directory implements the offline-verifiable Asterisk control and verificati
 - **`VOICE-E2E-ASTERISK-001-DEV-8`** isolates the [active call observer](#active-call-observer) from the ARI record used for correlation. See the [observer tests](#dev-8-observer-isolation).
 - **`VOICE-E2E-ASTERISK-001-DEV-9`** binds the [UA session](#ua-session-identity) to the evidence for both hangup and interruption. See the [session tests](#dev-9-ua-session-correlation).
 - **`VOICE-E2E-ASTERISK-001-DEV-10`** checks the [hangup event time](#call-timeline) against the ARI channel lifetime. See the [boundary tests](#dev-10-hangup-timeline).
+- **`VOICE-E2E-ASTERISK-001-DEV-11`** stops `runAsteriskLifecycle`'s `completed`/`interrupted` return path from reporting zero orphans off an unconfirmed `stopRuntime`. See the [stop-timeout tests](#dev-11-runtime-stop-evidence).
 
 > **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
 > Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. All `*.test.mjs` files in this directory run offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
@@ -199,6 +200,7 @@ Once the UA has started, normal and interrupted calls use `probePostHangup` and 
 | RTP PCMU payload, distinct SSRC & `lostPackets` matrix (`DEV-4`) | `19199`/`19201`/`19360` & `18879`/`18881`/`19040` bytes, identical `ssrcHash`, `lostPackets` substitution/folding, zero `payloadBytes`, safe-int `BigInt` boundary, normal & interrupted RTP regressions | Distinct `pass` / `blocked` (`missing_evidence`) / `fail` (`rtp_correlation_failed`), preserved orphan & SIP precedence, ID correlation, teardown, `zeroOrphans: true`, `SIGTERM` stop    | `rtp-correlation.test.mjs` |
 | Hangup cause & SIP correlation anomalies                         | Missing `hangup` or `sip`, SIP/ARI `hangupCause` mismatch, abnormal cause (`41`) or `initiatedBy: "abort"` on `completed` call, `callIdHash` / `channelIdHash` mismatch, non-monotonic SIP timestamps    | `status: "fail"` (`hangup_correlation_failed` / `sip_correlation_failed` / `missing_evidence`)                                                                                            | `lifecycle.test.mjs` §7    |
 | Stop failure & exception safety                                  | `stop_timeout` (`exitOn: []`), `ua.startCall` throws, `ua.hangupCall` throws, `probeInCall` throws                                                                                                       | `runtime_stop_failed` (`fail`) or error code with `teardownCall` + `stopRuntime` still executed                                                                                           | `lifecycle.test.mjs` §8    |
+| Stop timeout cannot report zero orphans (`completed`/`interrupted`, `DEV-11`) | `exitOn: []`, `stopTimeoutMs: 20`, `stopGraceMs: 5`, all seven measured counters zero | `status: "fail"`, `reason: "runtime_stop_failed"` ahead of any earlier probe error, `zeroOrphans: false` and `orphanCheck.zeroOrphans: false` (never `pass`), counts preserved, `teardownCall`/`stopRuntime` each run once; confirmed stops and genuine residual orphans unaffected | `runtime-stop-evidence.test.mjs` |
 | Security & concurrent namespace isolation                        | `environment: "production"` (even pre-aborted), malformed `ua`, concurrent `nsA` pass + `nsB` fail                                                                                                       | `EvidenceError` thrown without spawn; concurrent runs isolated with independent `stopRuntime`                                                                                             | `lifecycle.test.mjs` §9    |
 | Pure `verifyLifecycleEvidence` aggregation                       | Full `completed` & `interrupted`, missing `rtp` (`blocked`), missing `build` + residual bridge (`fail` beats `blocked`), malformed envelope                                                              | Exact `pass` / `blocked` / `fail` verdicts and `EvidenceError` throws                                                                                                                     | `lifecycle.test.mjs` §10   |
 
@@ -216,6 +218,79 @@ Once the UA has started, normal and interrupted calls use `probePostHangup` and 
 ---
 
 ## Offline Verification & Results
+
+### DEV-11 runtime stop evidence
+
+`runAsteriskLifecycle`'s completed/interrupted return path (not the separate
+cancellation path in `finishCancellation`, which already handled this)
+derived `zeroOrphans` from the measured `postHangup` counters alone. When
+`stopRuntime` could not confirm a stopped process (`status: "fail"`,
+`reason: "runtime_stop_failed"`, `runtime.finalStatus: "failed"`), the
+return value still reported `zeroOrphans: true` and `orphanCheck.status:
+"pass"` whenever the seven counters happened to be zero at probe time.
+Counts taken before a confirmed exit cannot attest that the runtime process
+itself left no orphaned resources.
+
+At base `0f6f4a40db48ead20630303c8cc8452e3c63a0df`, running a synthetic
+`completed` call through `runAsteriskLifecycle` with `exitOn: []`,
+`stopTimeoutMs: 20`, `stopGraceMs: 5` and all-zero cleanup counters
+reproduced the misreport directly:
+
+```json
+{ "status": "fail", "reason": "runtime_stop_failed", "zeroOrphans": true, "orphanCheckStatus": "pass" }
+```
+
+`lifecycle.test.mjs`'s own pre-existing "fails with runtime_stop_failed when
+stopRuntime times out" case (§8) ran the same `completed` scenario but never
+asserted `zeroOrphans` or `orphanCheck`, so it passed without catching the
+defect. The `abortAfterReady`-signal variant a few lines above it only
+covers the separate `cancelled_after_ready` path, which already had correct
+`runtimeError` handling in `finishCancellation`.
+
+At fix `d903cf9ceaefcf74a747a7c917eeac16aec7ac89`, `runAsteriskLifecycle`
+forces `orphanCheck.status`/`zeroOrphans` to `fail`/`false` when `stopOk` is
+false and the check would otherwise have reported `pass`, leaving an
+already-failing `orphanCheck` (a genuine residual orphan, missing evidence,
+etc.) and its measured counts untouched. `errors[0]` and `result.reason`
+keep `runtime_stop_failed` as the reported cause ahead of any earlier probe
+error, matching the existing priority order.
+
+| Scenario                                                        | Base `0f6f4a40d` | Fixed `d903cf9ce` |
+| ---------------------------------------------------------------- | ---------------- | ------------------ |
+| `completed`, stop timeout, 7 counters zero                       | `zeroOrphans: true` / `orphanCheck.status: "pass"` (misreported) | `zeroOrphans: false` / `orphanCheck.status: "fail"` |
+| `interrupted` (abort in `onCallActive`), stop timeout, 7 counters zero | `zeroOrphans: true` / `orphanCheck.status: "pass"` (misreported) | `zeroOrphans: false` / `orphanCheck.status: "fail"` |
+| Stop timeout + an earlier `probeRtpCounters` throw                | `reason` still `"runtime_stop_failed"`, but `zeroOrphans: true` (misreported) | `reason: "runtime_stop_failed"` (unchanged priority), `zeroOrphans: false` |
+| `completed`/`interrupted`, confirmed `SIGTERM` stop, 7 counters zero | `zeroOrphans: true` / `orphanCheck.status: "pass"` (correct, unaffected) | unchanged |
+| Confirmed stop with a genuine residual orphan (`openChannels: 1`) | `zeroOrphans: false`, reason is the orphan check, not `runtime_stop_failed` (correct, unaffected) | unchanged |
+
+[`runtime-stop-evidence.test.mjs`](./runtime-stop-evidence.test.mjs) adds the
+six cases in the table above as a dedicated suite, reusing the same
+`FakeProcess`/`createHarness` shape as `lifecycle.test.mjs` (that file's
+own fixtures are not exported: importing a `*.test.mjs` file would
+re-register its whole `test()` suite a second time). The existing
+`lifecycle.test.mjs` §8 stop-timeout case gained the same `zeroOrphans`/
+`orphanCheck` assertions.
+
+```sh
+v=tests/e2e/voice-audio
+d="$v/asterisk"
+timeout 60s node --test "$d/runtime-stop-evidence.test.mjs"
+timeout 60s node --expose-gc --test "$d"/*.test.mjs
+timeout 60s node --test "$v/compose/lifecycle.test.mjs" "$v/evidence/evidence.test.mjs" "$v/rtp/track-evidence.test.mjs"
+npx eslint "$d/lifecycle.mjs" "$d/lifecycle.test.mjs" "$d/runtime-stop-evidence.test.mjs" --max-warnings=0
+```
+
+| Finding or check                                   | Source and coverage                                                                                                      | Node 22.23.2 offline evidence                                                                         |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Stop-timeout zero-orphan misreport                   | `runAsteriskLifecycle`'s completed/interrupted path in [`lifecycle.mjs`](./lifecycle.mjs) ignored `stopOk` when deriving `orphanCheck` | New suite went from 3 passed / 3 failed (exit 1) at `0f6f4a40d` to 6 passed (exit 0) at `d903cf9ce`.       |
+| Full Asterisk suite, including garbage-collection cases | UA identity, SIP, ARI, RTP, hangup, teardown, runtime stop and cleanup for both outcomes, `--expose-gc`                   | 368/368 passed, 0 skipped, 0 failed (exit 0) at `d903cf9ce`.                                               |
+| Adjacent contracts                                    | COMPOSE lifecycle, evidence and RTP track tests, unaffected by this change                                                | 193/193 passed (exit 0) at `d903cf9ce`.                                                                     |
+| Lint                                                  | `lifecycle.mjs`, `lifecycle.test.mjs`, `runtime-stop-evidence.test.mjs`                                                   | `eslint --max-warnings=0` exit 0, no findings.                                                              |
+
+Gemini review and full CI must cover the same candidate before merge to
+`dev`. This dev card stays scoped to the files under `write_scopes`; the
+original `VOICE-E2E-ASTERISK-001` card retains its candidate and hosted
+real-PBX acceptance unchanged.
 
 ### DEV-10 hangup timeline
 
