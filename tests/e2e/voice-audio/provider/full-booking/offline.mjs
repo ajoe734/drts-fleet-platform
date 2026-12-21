@@ -1099,6 +1099,32 @@ test("RTP identity covers headers, WAV identity covers decoded audio and detects
   assert.equal(a.summary().audible, 2);
 });
 
+test("a burst of 1246 readback packets still takes 24.92 seconds to play before either answer", (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const rx = capture();
+  for (let i = 0; i < 1246; i++)
+    rx.append(
+      encodeRtpPacket({
+        sequenceNumber: i,
+        timestamp: i * 160,
+        ssrc: 4,
+        payload: Buffer.alloc(160, 55),
+      }),
+    );
+  for (const [scenario, answer] of [
+    ["B01", "confirm"],
+    ["B01-reject", "reject"],
+  ]) {
+    const choose = () =>
+      nextTurn({ ...pending, scenario, drained: rx.drained });
+    now = 24919;
+    assert.equal(choose(), null);
+    now = 24920;
+    assert.equal(choose(), answer);
+  }
+});
+
 test("offline Maps boundary feeds the real Google adapter and rejects unrelated queries", async () => {
   const fixture = {
     pickup: { lat: 24.92, lng: 121.23 },
@@ -1240,7 +1266,17 @@ test("only a successful decision arriving after caller speech can bind to this p
         // By response time the caller may have spoken even for an early request.
         spoken = true;
         return Response.json(
-          { data: { outcome } },
+          {
+            data: {
+              outcome,
+              ...(outcome === "rejected"
+                ? {
+                    error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+                    error_message: "private-details",
+                  }
+                : {}),
+            },
+          },
           {
             status: 201,
             headers: { "x-drts-candidate-sha": report.candidate_sha },
@@ -1271,6 +1307,12 @@ test("only a successful decision arriving after caller speech can bind to this p
       }),
     });
     assert.equal(report.api.length, 1);
+    assert.equal(report.api[0].tool_name, "respond_to_confirmation");
+    assert.equal(report.api[0].status_code, 201);
+    assert.equal(
+      report.api[0].error_code,
+      outcome === "rejected" ? "CONFIRMATION_SOURCE_AMBIGUOUS" : undefined,
+    );
     assert.equal(report.api[0].outcome, outcome);
     assert.doesNotMatch(
       formatSafeStructuredLog(report),
@@ -1283,6 +1325,11 @@ test("only a successful decision arriving after caller speech can bind to this p
   const bound = await observe();
   assert.equal(bound.role, "confirmation");
   assert.deepEqual(bound.sourceUtteranceRefs, ["private-utterance"]);
+  const isolatedRejection = await observe({
+    branch: "reject",
+    context: { confirmationUtterance: undefined, sourceUtteranceRefs: [] },
+  });
+  assert.equal(isolatedRejection.role, "confirmation");
   const main = {
     providerCallId: "1:main",
     confirmationUtterance: undefined,

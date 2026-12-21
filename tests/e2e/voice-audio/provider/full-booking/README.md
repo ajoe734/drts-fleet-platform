@@ -310,3 +310,16 @@ Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`
 正向須讀回唯一的訂單、收據、派單工作、派單、指派、司機任務及已消耗確認。
 拒絕須在播放後有實際拒絕決策及失效票據，七項計數全零。
 兩通維持 `media_path=ari_loopback`。只有同 SHA 實測通過者可接回頁首列出的原卡、COMPOSE 及 86-RUN smoke 第 2、3 項。
+
+### C04 接回 #4288 後的離線檢查
+
+[第 16 次執行](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50703447576/job/156457410654) 的候選為 `07228799f`。兩通已選點、準備、播完並收到回答，但各只有主連線。B01 未見最後一次回答到達 API，B01-reject 收到 `CONFIRMATION_SOURCE_AMBIGUOUS`。兩張票據仍待回答，零訂單不構成拒絕通過。
+
+在原 PR 上合併 `326152de3` 得 `119189fa0`。核對 `Containerfile`、`runtime.mjs` 的 `exercise` 及正式 `server.ts`，仍啟動同版 `apps/api/dist/main.js` 與 `apps/voice-media-worker/dist/server.js` 的 native 路由。#4235 移除的 fixture 對話入口未被引用。地圖隔離維持在 Geocoding HTTP 邊界。
+
+- 舊探針擷取測試函式的 import 已改成多行。調整擷取後，沿用原 1,246 幀覆誦及 82、85 幀回答，三份 PCMU 雜湊和 #4288 相同。瞬送覆誦後立即回答時，confirm 第 56 幀、reject 第 19 幀未定，兩者皆未開隔離連線。此情境跳過 `capture().drained`，仍保留失敗結果。
+- #4288 以實際送達時間區分 2 秒近距窗及全歷史窗。使用與該回歸相同的 20 ms 虛擬時鐘，或瞬送後依 `media.mjs` 的 `capture().drained` 播完 24,920 ms 再回答，confirm、reject 分別在索引 72、76 各開一次隔離連線。重播均未開線。僅用記憶體 Wire 與模擬的播放、API 邊界，未驗證真模型語意。
+- `52825737b` 的 `observeVertex` 從 setup 計算 `diagnostics.connections_by_role`，未送工具亦可判別。收據的 `diagnostics.tool_calls[].decision` 僅取契約列舉或 `invalid`。工具呼叫、API 的 `status_code`、`outcome`、`error_code` 和資料庫的 `counts` 分別取證。沒有隔離工具結果時不得推定已作判斷。
+- 原 `verdict` 允許主連線拒絕。本輪兩案都須一條對話及一條隔離連線、隔離判斷與來電者分支一致，並由成功的 `prepare_booking` 使用同通兩次正式 `select` 所得的正確欄位。負例涵蓋角色錯誤、相反決策、選點失敗、欄位互換與提前作答。原有 `createdBooking`、拒絕票據失效及七項計數檢查保留。
+
+機器證據位於主工作區 `.local/voice-e2e-live-provider-001-dev-4/326152de3/20261221T1621Z/`。見 `inputs.txt`、`probe.patch`、`probe-burst.log`、`probe-final.log`、`drained.log`、`baseline.log`、`checks.txt` 及 `reprice.log`。核對舊 artifact 17077595268 和 17398266006 內的收據原件。第 1–16 次按實際用量及 Geo 重算累計 US$1.491102。新候選仍待同 SHA hosted 兩通、清理證據、CI 及 Gemini2 獨審。未取得結果前不計原卡、COMPOSE 或 86-RUN smoke 第 2、3 項通過。
