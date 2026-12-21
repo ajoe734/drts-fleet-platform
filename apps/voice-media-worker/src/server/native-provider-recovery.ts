@@ -211,6 +211,7 @@ type LocationBinding = {
   taskRef: string;
   field: "pickup" | "dropoff";
   version: number;
+  expiresAt: number;
   locationRef?: string;
 };
 
@@ -230,14 +231,15 @@ function locationBinding(
 ): LocationBinding | undefined {
   const { task_ref, field, resolution_version, location_ref, expires_at } =
     data;
+  const expiresAt =
+    typeof expires_at === "string" ? Date.parse(expires_at) : NaN;
   if (
     !validRef(task_ref) ||
     (field !== "pickup" && field !== "dropoff") ||
     typeof resolution_version !== "number" ||
     !Number.isSafeInteger(resolution_version) ||
     resolution_version < 1 ||
-    typeof expires_at !== "string" ||
-    !(Date.parse(expires_at) > Date.now()) ||
+    !(expiresAt > Date.now()) ||
     (location_ref != null && !validRef(location_ref))
   )
     return;
@@ -245,6 +247,7 @@ function locationBinding(
     taskRef: task_ref,
     field,
     version: resolution_version,
+    expiresAt,
     ...(location_ref ? { locationRef: location_ref } : {}),
   };
 }
@@ -524,6 +527,17 @@ class NativeTasks {
       if (stops[binding.field] === ref) invalidate(taskRef);
   }
 
+  private beginLocationEdit(ref: string, prior: LocationBinding) {
+    const task = this.known.get(prior.taskRef);
+    if (!task) return this.collectingBookings.has(prior.taskRef);
+    if (canLocate(task)) return true;
+    // A terminal row cannot be read back. Once an edit is dispatched, even
+    // a lost reply rules out using its last selection for a later departure.
+    this.invalidateLocation(ref, prior);
+    delete prior.locationRef;
+    return false;
+  }
+
   // Only search without a task can mint a collecting booking. A supplied
   // string must never turn into a second server-issued task via a geo edit.
   private recordLocation(
@@ -589,9 +603,7 @@ class NativeTasks {
         prior.version !== call.args.expected_resolution_version
       )
         return;
-      const known = this.known.get(prior.taskRef);
-      const issued = !!known || this.collectingBookings.has(prior.taskRef);
-      if (!issued || (known && !canLocate(known))) return;
+      if (!this.beginLocationEdit(ref, prior)) return;
       return {
         callId,
         voiceSessionId,
@@ -611,9 +623,7 @@ class NativeTasks {
     );
     if (matches.length !== 1) return;
     const [ref, prior] = matches[0]!;
-    const known = this.known.get(prior.taskRef);
-    const issued = !!known || this.collectingBookings.has(prior.taskRef);
-    if (!issued || (known && !canLocate(known))) return;
+    if (!this.beginLocationEdit(ref, prior)) return;
     return {
       callId,
       voiceSessionId,
@@ -706,12 +716,35 @@ class NativeTasks {
     };
   }
 
+  // readCollectingLocation omits rows of already completed bookings. Keep
+  // only their snapshot-listed bindings for checking an independently
+  // authorized departure. Never expose them as locations on the receipt.
+  completedStops(tasks: Task[], refs: string[]) {
+    const completed = new Map<string, LocationBinding>();
+    for (const ref of refs) {
+      const binding = this.locations.get(ref);
+      if (
+        binding?.locationRef &&
+        tasks.some(
+          (t) =>
+            t.taskRef === binding.taskRef &&
+            t.kind === "booking" &&
+            t.status === "succeeded" &&
+            t.resourceRefs?.some(validRef),
+        )
+      )
+        completed.set(ref, binding);
+    }
+    return completed;
+  }
+
   // Keep the authorized draft's non-location terms. Only a verified
   // current field may supply a stop. A partial draft is not a tool call.
   projectPreparation(
     task: Task,
     call: VoiceAgentToolCall,
     verified: NonNullable<ReturnType<NativeTasks["restoreLocation"]>>[],
+    completed: ReadonlyMap<string, LocationBinding>,
   ) {
     const taskRef = task.taskRef;
     if (
@@ -736,6 +769,18 @@ class NativeTasks {
       const key = field + "_location_ref";
       // Resolving another stop does not authorize adding it to a change.
       if (call.name === "prepare_booking_change" && !stops[key]) continue;
+      // The receipt and this later draft have both reconciled. Only keep
+      // the exact public ref returned for the draft, within its original TTL.
+      const ref = !ownFields.size ? merged?.[field] : undefined;
+      const saved = ref && completed.get(ref);
+      if (
+        saved &&
+        !merged?.followCorrections &&
+        saved.expiresAt > Date.now() &&
+        saved.field === field &&
+        saved.locationRef === stops[key]
+      )
+        continue;
       // Once a booking has its own location row, the API requires both
       // stops on that task, even if the new selection is still incomplete.
       const matches =
@@ -743,7 +788,7 @@ class NativeTasks {
           ? verified.filter(
               (l) =>
                 l.field === field &&
-                l.location_task_ref === merged[field] &&
+                l.location_task_ref === ref &&
                 (merged.followCorrections
                   ? this.collectingBookings.has(l.task_ref)
                   : "location_ref" in l && l.location_ref === stops[key]),
@@ -1652,6 +1697,7 @@ export class NativeProviderRecovery {
     const locationRefs = tasks.some(canLocate)
       ? [...new Set(content.locationTaskRefs)]
       : [];
+    const completed = this.tasks.completedStops(tasks, locationRefs);
     let readToken: string | undefined;
     const readStatus = async (
       operationRef: string,
@@ -1782,7 +1828,12 @@ export class NativeProviderRecovery {
       return {
         ...details,
         ...(revalidation
-          ? this.tasks.projectPreparation(task, revalidation, current)
+          ? this.tasks.projectPreparation(
+              task,
+              revalidation,
+              current,
+              completed,
+            )
           : {}),
         operation_ref: task.operationRef,
         status,
