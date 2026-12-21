@@ -266,6 +266,34 @@ function locationBinding(
   };
 }
 
+// The caller has matched the execution, row, field and expected version.
+// Geo echoes the row on a candidate/clue denial only after its ownership
+// and version checks. A pickup clarification returns the unchanged version.
+function locationEditDidNotWrite(
+  mode: "refine" | "select",
+  prior: LocationBinding,
+  { outcome, error_code, data }: VoiceToolExecutionResult,
+) {
+  if (outcome === "rejected")
+    return (
+      (error_code === "RESOURCE_NOT_ACCESSIBLE" ||
+        (mode === "select" && error_code === "LOCATION_AMBIGUOUS")) &&
+      Object.keys(data).every(
+        (key) => key === "location_task_ref" || key === "reason",
+      )
+    );
+  return (
+    mode === "select" &&
+    outcome === "needs_input" &&
+    error_code === "LOCATION_AMBIGUOUS" &&
+    data.task_ref === prior.taskRef &&
+    data.field === prior.field &&
+    data.resolution_version === prior.version &&
+    data.operational_status === "needs_input" &&
+    !("location_ref" in data)
+  );
+}
+
 /** Receipt protection lasts for the call. Only confirmation eligibility
  * is discarded when replacing a provider connection. */
 class NativeTasks {
@@ -582,39 +610,36 @@ class NativeTasks {
     )
       return;
     const prior = this.locations.get(ref);
-    if (result.outcome === "rejected") {
+    if (args.mode !== "search") {
       if (
-        !prior?.unverified ||
-        args.mode === "search" ||
         ref !== args.location_task_ref ||
-        prior.field !== args.field ||
-        prior.version !== args.expected_resolution_version
+        (prior &&
+          (prior.field !== args.field ||
+            prior.version !== args.expected_resolution_version))
       )
         return;
-      // Geo echoes the row on a candidate/clue denial only after checking
-      // session, field and expected version, before any write.
       if (
-        (result.error_code === "RESOURCE_NOT_ACCESSIBLE" ||
-          (args.mode === "select" &&
-            result.error_code === "LOCATION_AMBIGUOUS")) &&
-        Object.keys(result.data).every(
-          (key) => key === "location_task_ref" || key === "reason",
-        )
+        prior?.unverified &&
+        locationEditDidNotWrite(args.mode, prior, result)
       ) {
         delete prior.unverified;
         return;
       }
-      // A prohibited stop is rejected *after* the CAS. Check its new
-      // version below so a later valid selection can follow it. Never
-      // authorize the prohibited selection or revive the previous one.
-      if (
-        args.mode !== "select" ||
-        result.error_code !== "PICKUP_NOT_SERVICEABLE" ||
-        result.data.operational_status !== "ineligible" ||
-        !validRef(result.data.location_ref)
-      )
-        return;
-    } else if (result.outcome !== "needs_input" && result.outcome !== "ok")
+    }
+    // Geo rejects a prohibited stop after the CAS. Track only its checked
+    // version so the next successful selection can follow it.
+    const prohibited =
+      prior?.unverified &&
+      args.mode === "select" &&
+      result.outcome === "rejected" &&
+      result.error_code === "PICKUP_NOT_SERVICEABLE" &&
+      result.data.operational_status === "ineligible" &&
+      validRef(result.data.location_ref);
+    if (
+      !prohibited &&
+      result.outcome !== "needs_input" &&
+      result.outcome !== "ok"
+    )
       return;
     const binding = locationBinding(result.data);
     if (!binding) return;
@@ -634,12 +659,7 @@ class NativeTasks {
         args.task_ref ? args.task_ref !== taskRef || !issued : prior || issued
       )
         return;
-    } else if (
-      !issued ||
-      ref !== args.location_task_ref ||
-      version !== args.expected_resolution_version + 1 ||
-      (prior && prior.version !== args.expected_resolution_version)
-    )
+    } else if (!issued || version !== args.expected_resolution_version + 1)
       return;
     if (known && !canLocate(known)) {
       // A completed booking stays a receipt. Track edits of its existing
