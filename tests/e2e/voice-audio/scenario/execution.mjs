@@ -142,7 +142,8 @@ export async function executeCase({
   const cursor = instructions(plan.steps);
   const retired = new Set();
   let latestGeneration = 1;
-  const done = Promise.withResolvers();
+  let settled;
+  let done;
   let stopped = false;
   let pending;
   let disarm;
@@ -150,13 +151,24 @@ export async function executeCase({
   let sending = false;
   let deferredResult;
 
+  function settleOutcome(value) {
+    if (settled) return;
+    settled = { ok: true, value };
+    done?.resolve(value);
+  }
+  function settleError(error) {
+    if (settled) return;
+    settled = { ok: false, error };
+    done?.reject(error);
+  }
+
   function finish(reason, gaps = []) {
     if (stopped) return;
     stopped = true;
     if (pending?.mediaWait) pending.mediaWait.endedAtMs ??= state.atMs;
     const outcome = result(reason, gaps);
     if (sending) deferredResult = outcome;
-    else done.resolve(outcome);
+    else settleOutcome(outcome);
   }
   function stopWaiting(reason) {
     const { step, mediaWait } = pending;
@@ -332,7 +344,7 @@ export async function executeCase({
     } finally {
       sending = false;
     }
-    if (deferredResult) done.resolve(deferredResult);
+    if (deferredResult) settleOutcome(deferredResult);
     else if (!stopped) advance();
   }
 
@@ -347,7 +359,7 @@ export async function executeCase({
         action(input, now);
       } catch (error) {
         stopped = true;
-        done.reject(error);
+        settleError(error);
       }
     };
   }
@@ -369,13 +381,21 @@ export async function executeCase({
     }
     state = applyEvent(state, { type: "tick", atMs: clock.now() }).state;
     advance();
-    unsubscribe = source.subscribe({
-      event: guard(observe),
-      playback: onClock(playback),
-      end: onClock(() => stopWaiting("missing_event")),
-      error: onClock(() => finish("source_error")),
-    });
-    outcome = await done.promise;
+    if (!settled) {
+      unsubscribe = source.subscribe({
+        event: guard(observe),
+        playback: onClock(playback),
+        end: onClock(() => stopWaiting("missing_event")),
+        error: onClock(() => finish("source_error")),
+      });
+    }
+    if (settled) {
+      if (!settled.ok) throw settled.error;
+      outcome = settled.value;
+    } else {
+      done = Promise.withResolvers();
+      outcome = await done.promise;
+    }
   } finally {
     stopped = true;
     for (const cleanup of [removeAbortListener, cancelAlarm, unsubscribe]) {
