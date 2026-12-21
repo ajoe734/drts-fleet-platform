@@ -350,11 +350,6 @@ function playPackets(
   };
 }
 
-function sendAnswerFrames(route: NativeVoiceCallRoute, count = 10) {
-  for (let i = 0; i < count; i++)
-    route.handleInboundAudio(makeSpeechMuLawFrame());
-}
-
 function sendSilenceFrames(route: NativeVoiceCallRoute, count: number) {
   for (let frame = 0; frame < count; frame++) {
     route.handleInboundAudio(new Uint8Array(160).fill(0xff));
@@ -558,6 +553,21 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       }
     },
   );
+
+  it("keeps pending short-answer checks across a 280 ms pause", async () => {
+    const playback = Buffer.concat([
+      readbackToneFrame(0),
+      readbackToneFrame(160),
+    ]);
+    const prefix = Array.from({ length: 8 }, () => makeSpeechMuLawFrame());
+    const pause = Buffer.alloc(14 * 160, 255);
+    const answer = (last: Uint8Array) =>
+      Buffer.concat([...prefix, pause, last]);
+    await replayAnswer(playback, answer(makeSpeechMuLawFrame()), "confirm");
+    await replayAnswer(playback, answer(readbackToneFrame(0)), undefined);
+    prefix[0] = readbackToneFrame(0);
+    await replayAnswer(playback, answer(makeSpeechMuLawFrame()), undefined);
+  });
 
   it.each([
     "direct",
@@ -773,7 +783,8 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         expect(sockets).toHaveLength(1);
         expect(confirmCalls).toHaveLength(0);
         // The release margin is bounded even under sustained low noise.
-        sendAnswerFrames(route);
+        for (let i = 0; i < 10; i++)
+          route.handleInboundAudio(makeSpeechMuLawFrame());
         for (let i = 0; i < 15; i++) route.handleInboundAudio(fadingPacket());
         expect(sockets).toHaveLength(1);
         route.handleInboundAudio(fadingPacket());

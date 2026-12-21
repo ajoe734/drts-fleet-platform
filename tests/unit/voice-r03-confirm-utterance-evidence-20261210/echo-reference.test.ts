@@ -462,9 +462,9 @@ describe("per-playback G.711 confirmation echo reference", () => {
           }
         }
         const played = muLawToPcm16(audio);
-        expect(ref.isLikelyEcho(played.subarray(2945, 2945 + frame))).not.toBe(
-          false,
-        );
+        expect(
+          ref.isLikelyEcho(played.subarray(2945, 2945 + frame)),
+        ).toBeUndefined();
         ref.resetAnswer();
         for (let j = 0; j < 8; j++) {
           const start = 2945 + j * frame;
@@ -876,6 +876,7 @@ describe("business confirmation packet windows", () => {
       expect(ref.checkAnswerPacket(packet, true, now)).toBe(false);
       expect(ref.checkAnswerPacket(packet, true, now + 20)).toBe(false);
       expect(ref.checkAnswerPacket(packet, true, now + 40)).toBeUndefined();
+      expect(ref.canIsolateAnswer()).toBe(false);
     } finally {
       ref.dispose();
     }
