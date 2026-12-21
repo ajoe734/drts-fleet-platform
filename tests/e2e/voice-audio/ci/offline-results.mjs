@@ -253,23 +253,142 @@ function completeMatches(item, start, terminal, terminalType, nesting) {
   );
 }
 
+function maxFlow(nodeCount, edges, source, sink) {
+  const adj = Array.from({ length: nodeCount }, () => []);
+  for (const [from, to, cap] of edges) {
+    if (cap <= 0) continue;
+    const fwd = { to, rev: adj[to].length, cap };
+    const bwd = { to: from, rev: adj[from].length, cap: 0 };
+    adj[from].push(fwd);
+    adj[to].push(bwd);
+  }
+  let flow = 0;
+  const parentNode = new Int32Array(nodeCount);
+  const parentEdge = new Int32Array(nodeCount);
+  const queue = new Int32Array(nodeCount);
+  while (true) {
+    parentNode.fill(-1);
+    parentNode[source] = source;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = source;
+    while (head < tail && parentNode[sink] === -1) {
+      const u = queue[head++];
+      const list = adj[u];
+      for (let i = 0; i < list.length; i += 1) {
+        const edge = list[i];
+        if (edge.cap > 0 && parentNode[edge.to] === -1) {
+          parentNode[edge.to] = u;
+          parentEdge[edge.to] = i;
+          queue[tail++] = edge.to;
+        }
+      }
+    }
+    if (parentNode[sink] === -1) break;
+    let push = Infinity;
+    for (let v = sink; v !== source; v = parentNode[v]) {
+      const edge = adj[parentNode[v]][parentEdge[v]];
+      if (edge.cap < push) push = edge.cap;
+    }
+    for (let v = sink; v !== source; v = parentNode[v]) {
+      const u = parentNode[v];
+      const edge = adj[u][parentEdge[v]];
+      edge.cap -= push;
+      adj[v][edge.rev].cap += push;
+    }
+    flow += push;
+  }
+  return flow;
+}
+
 // Node's FileTest enqueues first at 1:1. Its children report before the
 // file summary. The wrapper can then report a start and terminal of its
-// own (e.g. a module throw, non-zero exitCode, post-summary process timeout or
-// abort, or an empty hook-only file — even if `test:complete` is absent
-// alongside a zero-test per-file summary). Remove just those wrapper
-// occurrences from all three streams together: even a real test at 1:1 can
-// have the identical title. `wrapper.openStarts` is cleared at each per-file
-// summary and process-exit `test:complete` boundary so a post-summary wrapper
-// can never steal an earlier real 1:1 test's `test:start`. Wrapper
-// process-exit and post-summary timeout/abort failures are also returned so
-// `nodeFileOutcomes` still enforces file-level failure/contradiction checks
-// without counting the wrapper as a leaf case.
+// own (e.g. a module throw, non-zero exitCode, post-summary or pre-summary
+// process timeout or abort, or an empty hook-only file — even if
+// `test:complete` is absent alongside a zero-test per-file summary). Remove
+// just those wrapper occurrences from all streams together: even a real test
+// or suite at 1:1 can have the identical title. A read-only pre-scan locates
+// any unambiguous pre-summary wrapper timeout/abort `test:complete` (no
+// per-file summary and no subsequent child activity), keeping the wrapper's
+// `emptyStart`, `failureCompleteSeen`/`failureStart`, and `postSummaryStart`
+// completely separate from real 1:1 child lifecycles without counting origin
+// child enqueues or sharing an `openStarts` stack. Wrapper process-exit and
+// timeout/abort failures are also returned so `nodeFileOutcomes` still
+// enforces file-level failure/contradiction checks without counting the
+// wrapper as a leaf case.
 function nodeCaseEvents(events, files, cwd, isolation) {
+  const scanByFile = new Map();
+  for (let i = 0; i < events.length; i += 1) {
+    const { type, data } = events[i];
+    const file = data?.file;
+    if (typeof file !== "string") continue;
+    const atOrigin = data.nesting === 0 && data.line === 1 && data.column === 1;
+    let scan = scanByFile.get(file);
+    if (!scan) {
+      if (type !== "test:enqueue") continue;
+      const candidate =
+        atOrigin &&
+        data.type === "test" &&
+        typeof data.name === "string" &&
+        resolve(cwd, data.name) === file;
+      scanByFile.set(
+        file,
+        candidate
+          ? {
+              wrapperName: data.name,
+              hasSummary: false,
+              lastOriginFailureCompleteIndex: -1,
+              hasChildActivityAfterLastFailureComplete: false,
+            }
+          : null,
+      );
+      continue;
+    }
+    if (type === "test:summary") {
+      scan.hasSummary = true;
+      continue;
+    }
+    if (
+      type === "test:complete" &&
+      atOrigin &&
+      data.name === scan.wrapperName &&
+      isNodePostSummaryWrapperFailure(data.details?.error)
+    ) {
+      scan.lastOriginFailureCompleteIndex = i;
+      scan.hasChildActivityAfterLastFailureComplete = false;
+      continue;
+    }
+    if (
+      scan.lastOriginFailureCompleteIndex !== -1 &&
+      (type === "test:enqueue" ||
+        type === "test:dequeue" ||
+        type === "test:plan" ||
+        type === "test:pass" ||
+        type === "test:complete" ||
+        ((type === "test:start" || type === "test:fail") &&
+          !(atOrigin && data.name === scan.wrapperName)))
+    ) {
+      scan.hasChildActivityAfterLastFailureComplete = true;
+    }
+  }
+  const preSummaryWrapperFailureCompleteIndex = new Map();
+  for (const [file, scan] of scanByFile) {
+    preSummaryWrapperFailureCompleteIndex.set(
+      file,
+      scan &&
+        !scan.hasSummary &&
+        scan.lastOriginFailureCompleteIndex !== -1 &&
+        !scan.hasChildActivityAfterLastFailureComplete
+        ? scan.lastOriginFailureCompleteIndex
+        : -1,
+    );
+  }
+
   const wrappers = new Map();
   const synthetic = new Set();
   const wrapperFailedFiles = new Set();
-  for (const event of events) {
+  for (let eventIndex = 0; eventIndex < events.length; eventIndex += 1) {
+    const event = events[eventIndex];
     const { type, data } = event;
     const file = data?.file;
     if (typeof file !== "string") continue;
@@ -292,80 +411,127 @@ function nodeCaseEvents(events, files, cwd, isolation) {
           candidate
             ? {
                 enqueue: event,
+                dequeue: undefined,
                 file: resolvedFile,
-                openStarts: [],
-                originChildEnqueues: 0,
-                originChildTerminals: 0,
-                wrapperFailureComplete: false,
+                hasChildren: false,
+                summarized: false,
+                summaryTests: undefined,
+                completed: false,
+                emptyStart: undefined,
+                failureCompleteSeen: false,
+                failureStart: undefined,
+                postSummaryStart: undefined,
+                terminalHandled: false,
               }
             : null,
         );
       } else if (wrapper) {
         wrapper.hasChildren = true;
-        if (atOrigin && data.name === wrapper.enqueue.data.name) {
-          wrapper.originChildEnqueues += 1;
-        }
       }
       continue;
     }
     if (!wrapper) continue;
+    if (type === "test:dequeue") {
+      if (
+        !wrapper.hasChildren &&
+        !wrapper.dequeue &&
+        !wrapper.summarized &&
+        !wrapper.terminalHandled &&
+        atOrigin &&
+        data.name === wrapper.enqueue.data.name
+      ) {
+        wrapper.dequeue = event;
+      }
+      continue;
+    }
     if (type === "test:summary") {
       synthetic.add(wrapper.enqueue);
+      if (wrapper.dequeue) synthetic.add(wrapper.dequeue);
       wrapper.summarized = true;
-      wrapper.openStarts.length = 0;
+      wrapper.emptyStart = undefined;
+      wrapper.postSummaryStart = undefined;
+      wrapper.failureCompleteSeen = false;
+      wrapper.failureStart = undefined;
       if (typeof data.counts?.tests === "number")
         wrapper.summaryTests = data.counts.tests;
       continue;
     }
-    if (type === "test:start" && wrapper.terminalHandled) {
-      check(false, "events", "post_summary_test_event");
+    if (wrapper.terminalHandled) {
+      if (type === "test:start") {
+        check(false, "events", "post_summary_test_event");
+      }
+      if (type === "test:pass" || type === "test:fail") {
+        check(false, "events", "unpaired_terminal_event");
+      }
     }
     if (!atOrigin || data.name !== wrapper.enqueue.data.name) continue;
-    // Both pre-summary crashes and post-summary exits/empty wrappers emit
-    // their own complete -> start -> terminal sequence at 1:1. Track open
-    // starts within each phase so popping on a wrapper terminal never steals
-    // an earlier real 1:1 test's paired `test:start`.
     if (type === "test:complete") {
       const isWrapperFailureComplete =
-        isNodeProcessExitError(data.details?.error) ||
-        (isolation !== "none" &&
-          isNodePostSummaryWrapperFailure(data.details?.error) &&
-          (wrapper.summarized === true ||
-            wrapper.originChildTerminals >= wrapper.originChildEnqueues));
+        !wrapper.terminalHandled &&
+        (isNodeProcessExitError(data.details?.error) ||
+          (isolation !== "none" &&
+            isNodePostSummaryWrapperFailure(data.details?.error) &&
+            (wrapper.summarized === true ||
+              eventIndex === preSummaryWrapperFailureCompleteIndex.get(file))));
       if (isWrapperFailureComplete) {
-        wrapper.openStarts.length = 0;
-        wrapper.wrapperFailureComplete = true;
-      }
-      if (
-        !wrapper.hasChildren ||
-        wrapper.summarized ||
-        isWrapperFailureComplete
-      ) {
+        wrapper.failureCompleteSeen = true;
+        wrapper.failureStart = undefined;
+        synthetic.add(event);
+      } else if (!wrapper.hasChildren || wrapper.summarized) {
         if (!data.details?.error) wrapper.completed = true;
         synthetic.add(event);
       }
       continue;
     }
     if (type === "test:start") {
-      wrapper.openStarts.push(event);
+      if (wrapper.failureCompleteSeen && wrapper.failureStart === undefined) {
+        wrapper.failureStart = event;
+      } else if (
+        !wrapper.hasChildren &&
+        !wrapper.terminalHandled &&
+        wrapper.emptyStart === undefined &&
+        (wrapper.summarized || wrapper.completed)
+      ) {
+        wrapper.emptyStart = event;
+      } else if (
+        wrapper.summarized &&
+        !wrapper.terminalHandled &&
+        !wrapper.failureCompleteSeen &&
+        wrapper.postSummaryStart === undefined
+      ) {
+        wrapper.postSummaryStart = event;
+      }
       continue;
     }
     if (type !== "test:pass" && type !== "test:fail") continue;
-    const exited =
-      !wrapper.terminalHandled &&
-      wrapper.openStarts.length > 0 &&
+    const isWrapperFailureTerminal =
       type === "test:fail" &&
       nodeCaseStatus(type, data) === "failed" &&
       (isNodeProcessExitError(data.details?.error) ||
         (isolation !== "none" &&
           isNodePostSummaryWrapperFailure(data.details?.error) &&
           (wrapper.summarized === true ||
-            (wrapper.wrapperFailureComplete === true &&
-              wrapper.originChildTerminals >= wrapper.originChildEnqueues))));
+            wrapper.failureCompleteSeen === true)));
+    if (
+      !wrapper.terminalHandled &&
+      wrapper.failureCompleteSeen &&
+      isWrapperFailureTerminal &&
+      wrapper.failureStart === undefined
+    ) {
+      check(false, "events", "unpaired_terminal_event");
+    }
+    const failureStart = wrapper.failureStart ?? wrapper.postSummaryStart;
+    const exited =
+      !wrapper.terminalHandled &&
+      failureStart !== undefined &&
+      isWrapperFailureTerminal &&
+      (wrapper.failureCompleteSeen ||
+        isNodeProcessExitError(data.details?.error) ||
+        wrapper.summarized === true);
     const empty =
       !wrapper.terminalHandled &&
       isolation !== "none" &&
-      wrapper.openStarts.length > 0 &&
+      wrapper.emptyStart !== undefined &&
       !wrapper.hasChildren &&
       (wrapper.summarized
         ? wrapper.summaryTests === undefined || wrapper.summaryTests === 0
@@ -374,16 +540,10 @@ function nodeCaseEvents(events, files, cwd, isolation) {
     if (exited || empty) {
       wrapper.terminalHandled = true;
       synthetic.add(wrapper.enqueue);
-      synthetic.add(wrapper.openStarts.pop());
+      if (wrapper.dequeue) synthetic.add(wrapper.dequeue);
+      synthetic.add(exited ? failureStart : wrapper.emptyStart);
       synthetic.add(event);
       if (exited) wrapperFailedFiles.add(wrapper.file);
-      continue;
-    }
-    if (!isNodeTopLevelHookFail(event, cwd) && wrapper.openStarts.length > 0) {
-      wrapper.openStarts.shift();
-      if (nodeCaseStatus(type, data) !== "cancelled") {
-        wrapper.originChildTerminals += 1;
-      }
     }
   }
   return {
@@ -409,41 +569,40 @@ function isNodeTopLevelHookFail(event, cwd) {
   );
 }
 
-// Walk `events` once in chronological order, recording `test:enqueue` and
-// `test:complete` entries (with event sequence index) as they arrive and
-// tracking each file's active frames in a per-file stack indexed by `nesting`
-// depth. Every nested `test:start` must have a live open parent at
-// `nesting - 1` (no lingering closed-parent ancestry), so an orphan child can
-// never inherit a closed sibling suite's name. Pairing a `test:pass` or
-// `test:fail` requires an open frame at the exact same `(file, nesting, name)`
-// with no conflicting source location (`line`/`column`), valid per-parent
-// `testNumber` (unique per parent scope, and matching the parent's child index
-// for `nesting > 0`; `nesting === 0` only enforces per-file-root uniqueness
-// because multi-file `isolation: "none"` continues top-level numbering across
-// files), consistent `test:plan` child counts (`plannedParent.startedChildren
-// === data.count` when `test:plan` arrives and `parentScope.startedChildren <=
-// parentScope.plannedChildren` on subsequent starts), and consistency against
-// any observed `test:complete` entries for that key (matching source location,
-// type, `skip`/`todo`/`error` flags, `duration_ms` when present on both sides,
-// single-use consumption, and `test:complete` `testNumber` vs `childIndex` for
-// `nesting > 0` even when the terminal omits `testNumber`; `nesting === 0`
-// skips `testNumber` equality because in multi-file isolated runs Node's
-// parent runner renumbers `nesting === 0` terminal events globally while child
-// `test:complete` keeps file-local numbering). Duplicate `test:complete` events
-// emitted by Node's parent-runner bubble-up (identical signature once kept
-// completions reach total `test:enqueue` count for that key and type) are
-// deduplicated; if a distinct new completion arrives after a tentative
-// duplicate filled the budget, the later duplicate copy is retroactively
-// evicted (or rejected with `unpaired_terminal_event` if that duplicate was
-// already consumed twice by forged terminals), so one child's completion can
-// never be reused for a second occurrence without treating `duration_ms` as a
-// global unique ID.
+// Walk `events` once in chronological order, recording `test:enqueue`,
+// `test:dequeue`, and `test:complete` entries (with event sequence index) as
+// they arrive and tracking each file's active frames in a per-file stack
+// indexed by `nesting` depth. Every nested `test:start` must have a live open
+// parent at `nesting - 1` (no lingering closed-parent ancestry), so an orphan
+// child can never inherit a closed sibling suite's name. Pairing a `test:pass`
+// or `test:fail` requires an open frame at the exact same `(file, nesting,
+// name)` with no conflicting source location (`line`/`column`), valid
+// per-parent `testNumber` (unique per parent scope, and matching the parent's
+// child index for `nesting > 0`; `nesting === 0` only enforces per-file-root
+// uniqueness because multi-file `isolation: "none"` continues top-level
+// numbering across files), consistent `test:plan` child counts
+// (`plannedParent.startedChildren === data.count` when `test:plan` arrives and
+// `parentScope.startedChildren <= parentScope.plannedChildren` on subsequent
+// starts), and exact 1:1 matching in Phase B against `test:complete` entries
+// for that key (source location, type, `skip`/`todo`/`error` flags,
+// `duration_ms` when present on both sides, and `test:complete` `testNumber`
+// vs `childIndex` for `nesting > 0` even when the terminal omits `testNumber`;
+// `nesting === 0` skips `testNumber` equality because in multi-file isolated
+// runs Node's parent runner renumbers `nesting === 0` terminal events globally
+// while child `test:complete` keeps file-local numbering). Duplicate
+// `test:complete` events emitted by Node's parent-runner bubble-up are
+// constrained via a slack-aware pigeonhole flow network over the full
+// candidate set at each `(depth, key)`: when `slack === 0`, only each
+// signature's first completion is eligible, and each child's completion must
+// lie strictly inside every identifiable ancestor's `(dequeueSeq, completedSeq)`
+// execution interval (with `test:dequeue` also matched 1:1 ignoring `data.type`
+// because Node emits `"suite"` when dequeuing skipped/todo leaf tests) as well
+// as before its own terminal or event-driven close boundary.
 //
 // Enqueue entries are consumed at terminal time (or when an in-stream parent
-// closes an unfinished frame whose prior matching enqueue or prior matching
-// `test:complete` entries identify a single unambiguous type prior to
-// `closeSeq`, retiring a prior matching `test:complete` entry only when that
-// retirement candidate is unique; or post-loop bounded by `entry.closedSeq`) so
+// closes an unfinished frame whose prior matching enqueue identifies a single
+// unambiguous type prior to `closeSeq`, or in Pass 0.5 using Phase B's
+// unambiguous `completedType`, or post-loop bounded by `entry.closedSeq`) so
 // concurrent cross-parent suites that enqueue in reverse order of `test:start`
 // match their own typed entry while closed parents never donate or leak
 // evidence to later siblings.
@@ -481,6 +640,7 @@ function nodeTestRows(events, files, cwd) {
   const enqueued = new Map();
   const enqueuedFiles = new Set();
   const enqueuedTotal = new Map();
+  const rawDequeued = new Map();
   const rawCompleted = new Map();
   const openFrames = new Map();
   const rootScopes = new Map();
@@ -565,6 +725,27 @@ function nodeTestRows(events, files, cwd) {
             (enqueuedTotal.get(enqTypeKey) ?? 0) + 1,
           );
         }
+      }
+      continue;
+    }
+    if (event.type === "test:dequeue") {
+      if (
+        typeof data?.file === "string" &&
+        Number.isInteger(data?.nesting) &&
+        data.nesting >= 0 &&
+        typeof data?.name === "string"
+      ) {
+        const file = resolveKnownFile(files, cwd, data.file);
+        check(file !== undefined, "events", "unknown_file");
+        const key = nodeEventKey(file, data.nesting, data.name);
+        const list = rawDequeued.get(key) ?? [];
+        list.push({
+          file,
+          line: data.line,
+          column: data.column,
+          seq: eventIndex,
+        });
+        rawDequeued.set(key, list);
       }
       continue;
     }
@@ -673,6 +854,7 @@ function nodeTestRows(events, files, cwd) {
         startSeq: eventIndex,
         closedSeq: undefined,
         closedByEvent: false,
+        dequeueSeq: undefined,
         completedSeq: undefined,
         completedType: undefined,
         hadMatchingEnqueueAtTerminal: false,
@@ -764,10 +946,14 @@ function nodeTestRows(events, files, cwd) {
   for (const frames of openFrames.values()) {
     closeUnfinishedFrames(frames, 0, events.length, false);
   }
-  // Phase B: enqueue-independent pigeonhole dedup and top-down tree-causal
-  // `test:complete` matching. Each child's completion must occur strictly
-  // before every already-completed ancestor's first `test:complete` sequence
-  // number, as well as before its own terminal or event-driven close boundary.
+  // Phase B: enqueue-independent pigeonhole dedup and top-down parent
+  // execution-interval 1:1 matching over the full candidate set. Each child's
+  // `test:complete` must lie strictly inside every identifiable ancestor's
+  // `(dequeueSeq, completedSeq)` interval as well as before its own terminal
+  // or event-driven close boundary. Both `test:complete` (terminated priority,
+  // then unfinished) and `test:dequeue` (ignoring `data.type` because Node
+  // emits `"suite"` for queued skipped/todo leaf tests) are assigned via exact
+  // flow matching rather than greedy first-fit selection.
   const typedStartedCounts = new Map();
   const unknownStartedCounts = new Map();
   for (const entry of started) {
@@ -791,7 +977,7 @@ function nodeTestRows(events, files, cwd) {
     const byType = new Map();
     for (const item of rawItems) {
       if (item.type === undefined) {
-        untypedItems.push({ item, used: false });
+        untypedItems.push(item);
         continue;
       }
       const bucket = byType.get(item.type) ?? [];
@@ -804,7 +990,7 @@ function nodeTestRows(events, files, cwd) {
       for (const item of items) {
         let group = sigGroups.get(item.sig);
         if (!group) {
-          group = { items: [], nextIndex: 0 };
+          group = { items: [], pool: undefined };
           sigGroups.set(item.sig, group);
         }
         group.items.push(item);
@@ -820,40 +1006,22 @@ function nodeTestRows(events, files, cwd) {
         : (unknownStartedCounts.get(key) ?? 0);
       const budget = Math.max(enqTotal, startedForType + unknownForKey);
       const slack = Math.max(0, budget - sigGroups.size);
-      typedPools.set(type, { type, sigGroups, slack });
+      const pool = { type, sigGroups, slack };
+      for (const group of sigGroups.values()) group.pool = pool;
+      typedPools.set(type, pool);
     }
     completedPools.set(key, { typedPools, untypedItems });
   }
-  const findPoolCandidates = (keyPool, upperBound, matcher) => {
-    const candidates = [];
-    for (const pool of keyPool.typedPools.values()) {
-      for (const group of pool.sigGroups.values()) {
-        if (group.nextIndex >= group.items.length) continue;
-        if (group.nextIndex >= 1 && pool.slack <= 0) continue;
-        const item = group.items[group.nextIndex];
-        if (item.seq < upperBound && matcher(item)) {
-          candidates.push({
-            item,
-            consume() {
-              if (group.nextIndex >= 1) pool.slack -= 1;
-              group.nextIndex += 1;
-            },
-          });
-        }
+  const ancestorDequeueSeq = (entry) => {
+    let maxSeq = -1;
+    let current = entry.parentScope;
+    while (current && current.nesting !== undefined) {
+      if (current.dequeueSeq !== undefined && current.dequeueSeq > maxSeq) {
+        maxSeq = current.dequeueSeq;
       }
+      current = current.parentScope;
     }
-    for (const slot of keyPool.untypedItems) {
-      if (!slot.used && slot.item.seq < upperBound && matcher(slot.item)) {
-        candidates.push({
-          item: slot.item,
-          consume() {
-            slot.used = true;
-          },
-        });
-      }
-    }
-    candidates.sort((a, b) => a.item.seq - b.item.seq);
-    return candidates;
+    return maxSeq;
   };
   const ancestorCompletedSeq = (entry) => {
     let minSeq = Infinity;
@@ -894,86 +1062,252 @@ function nodeTestRows(events, files, cwd) {
   for (let depth = 0; depth <= maxNesting; depth += 1) {
     const depthEntries = entriesByDepth.get(depth);
     if (!depthEntries) continue;
-    depthEntries.sort((a, b) => {
-      const boundDiff = frameUpperBound(a) - frameUpperBound(b);
-      if (boundDiff !== 0) return boundDiff;
-      const termDiff =
-        (a.terminal !== undefined ? 0 : 1) - (b.terminal !== undefined ? 0 : 1);
-      if (termDiff !== 0) return termDiff;
-      return a.startSeq - b.startSeq;
-    });
-    const deferredUnfinished = [];
+    const byKey = new Map();
     for (const entry of depthEntries) {
-      const keyPool = completedPools.get(entry.key);
-      if (!keyPool) continue;
-      const upperBound = frameUpperBound(entry);
-      if (entry.terminal !== undefined) {
-        const candidates = findPoolCandidates(keyPool, upperBound, (item) =>
-          completeMatches(
-            item,
+      const list = byKey.get(entry.key) ?? [];
+      list.push(entry);
+      byKey.set(entry.key, list);
+    }
+    for (const [key, groupEntries] of byKey) {
+      const lowerBounds = new Map();
+      const upperBounds = new Map();
+      for (const entry of groupEntries) {
+        lowerBounds.set(entry, ancestorDequeueSeq(entry));
+        upperBounds.set(entry, frameUpperBound(entry));
+      }
+
+      // Part B1: exact 1:1 `test:complete` matching with slack-aware dedup.
+      const keyPool = completedPools.get(key);
+      if (keyPool) {
+        const eligibleItems = [];
+        const itemGroup = new Map();
+        for (const pool of keyPool.typedPools.values()) {
+          for (const group of pool.sigGroups.values()) {
+            const limit = pool.slack > 0 ? group.items.length : 1;
+            for (let i = 0; i < limit; i += 1) {
+              const item = group.items[i];
+              eligibleItems.push(item);
+              itemGroup.set(item, group);
+            }
+          }
+        }
+        for (const item of keyPool.untypedItems) {
+          eligibleItems.push(item);
+        }
+        const candidatesByEntry = new Map();
+        for (const entry of groupEntries) {
+          const lowerBound = lowerBounds.get(entry);
+          const upperBound = upperBounds.get(entry);
+          const matcher =
+            entry.terminal !== undefined
+              ? (item) =>
+                  completeMatches(
+                    item,
+                    entry,
+                    entry.terminal,
+                    entry.terminal.type,
+                    entry.nesting,
+                  )
+              : unfinishedMatcherFor(entry);
+          const candidates = eligibleItems.filter(
+            (item) =>
+              item.seq > lowerBound && item.seq < upperBound && matcher(item),
+          );
+          candidatesByEntry.set(entry, candidates);
+        }
+        const solveCompleteFlow = (activeEntries, forcedItem) => {
+          if (activeEntries.length === 0) return 0;
+          const forcedGroup = forcedItem
+            ? itemGroup.get(forcedItem)
+            : undefined;
+          const source = 0;
+          const sink = 1;
+          let nextNode = 2;
+          const edges = [];
+          const itemNodes = new Map();
+          const groupNodes = new Map();
+          const slackNodes = new Map();
+          const getGroupNode = (group) => {
+            let node = groupNodes.get(group);
+            if (node === undefined) {
+              node = nextNode++;
+              groupNodes.set(group, node);
+              const primaryCap = group === forcedGroup ? 0 : 1;
+              if (primaryCap > 0) edges.push([node, sink, primaryCap]);
+              if (group.pool.slack > 0 && group.items.length > 1) {
+                let sNode = slackNodes.get(group.pool);
+                if (sNode === undefined) {
+                  sNode = nextNode++;
+                  slackNodes.set(group.pool, sNode);
+                  edges.push([sNode, sink, group.pool.slack]);
+                }
+                edges.push([node, sNode, group.items.length - 1]);
+              }
+            }
+            return node;
+          };
+          const getItemNode = (item) => {
+            let node = itemNodes.get(item);
+            if (node === undefined) {
+              node = nextNode++;
+              itemNodes.set(item, node);
+              const group = itemGroup.get(item);
+              if (group) {
+                edges.push([node, getGroupNode(group), 1]);
+              } else {
+                edges.push([node, sink, 1]);
+              }
+            }
+            return node;
+          };
+          for (const entry of activeEntries) {
+            const entryNode = nextNode++;
+            edges.push([source, entryNode, 1]);
+            for (const item of candidatesByEntry.get(entry)) {
+              if (item === forcedItem) continue;
+              edges.push([entryNode, getItemNode(item), 1]);
+            }
+          }
+          return maxFlow(nextNode, edges, source, sink);
+        };
+        const terminated = groupEntries.filter(
+          (entry) => entry.terminal !== undefined,
+        );
+        const unfinished = groupEntries.filter(
+          (entry) => entry.terminal === undefined,
+        );
+        if (terminated.length > 0) {
+          check(
+            solveCompleteFlow(terminated) === terminated.length,
+            "events",
+            "unpaired_terminal_event",
+          );
+        }
+        const totalMax =
+          unfinished.length === 0
+            ? terminated.length
+            : solveCompleteFlow(groupEntries);
+        const canForce = (entry, item) => {
+          if (entry.terminal !== undefined) {
+            const remTerm = terminated.filter((other) => other !== entry);
+            if (solveCompleteFlow(remTerm, item) !== remTerm.length) {
+              return false;
+            }
+            if (unfinished.length === 0) return true;
+            const remAll = groupEntries.filter((other) => other !== entry);
+            return solveCompleteFlow(remAll, item) === totalMax - 1;
+          }
+          if (
+            terminated.length > 0 &&
+            solveCompleteFlow(terminated, item) !== terminated.length
+          ) {
+            return false;
+          }
+          const remAll = groupEntries.filter((other) => other !== entry);
+          return solveCompleteFlow(remAll, item) === totalMax - 1;
+        };
+        for (const entry of terminated) {
+          const candidates = candidatesByEntry.get(entry);
+          const matchable =
+            candidates.length === 1
+              ? candidates
+              : candidates.filter((item) => canForce(entry, item));
+          entry.completedSeq = Math.max(...matchable.map((item) => item.seq));
+        }
+        for (const entry of unfinished) {
+          const candidates = candidatesByEntry.get(entry);
+          if (candidates.length === 0) continue;
+          const remAll = groupEntries.filter((other) => other !== entry);
+          const compulsory = solveCompleteFlow(remAll) < totalMax;
+          const matchable = candidates.filter((item) => canForce(entry, item));
+          if (matchable.length === 0) continue;
+          if (compulsory) {
+            entry.completedSeq = Math.max(...matchable.map((item) => item.seq));
+          }
+          const candidateTypes = new Set();
+          for (const item of matchable) {
+            if (item.type !== undefined) candidateTypes.add(item.type);
+          }
+          if (candidateTypes.size === 1) {
+            [entry.completedType] = candidateTypes;
+          }
+        }
+      }
+
+      // Part B2: exact 1:1 `test:dequeue` matching (ignore `data.type`, since
+      // Node v22.23.2 emits `"suite"` when dequeuing skipped/todo leaf tests).
+      const deqList = rawDequeued.get(key);
+      if (deqList && deqList.length > 0) {
+        const deqEntries = groupEntries.filter(
+          (entry) =>
+            !(
+              entry.nesting > 0 &&
+              entry.terminal?.status === "cancelled" &&
+              !entry.hadMatchingEnqueueAtTerminal
+            ),
+        );
+        const deqCandidates = new Map();
+        for (const entry of deqEntries) {
+          const lowerBound = lowerBounds.get(entry);
+          const upperBound = Math.min(
+            entry.completedSeq ?? Infinity,
+            upperBounds.get(entry),
+          );
+          deqCandidates.set(
             entry,
-            entry.terminal,
-            entry.terminal.type,
-            entry.nesting,
-          ),
-        );
-        check(candidates.length > 0, "events", "unpaired_terminal_event");
-        candidates[0].consume();
-        entry.completedSeq = candidates[0].item.seq;
-      } else {
-        const candidates = findPoolCandidates(
-          keyPool,
-          upperBound,
-          unfinishedMatcherFor(entry),
-        );
-        if (candidates.length === 1) {
-          candidates[0].consume();
-          entry.completedSeq = candidates[0].item.seq;
-          if (candidates[0].item.type !== undefined) {
-            entry.completedType = candidates[0].item.type;
+            deqList.filter(
+              (deq) =>
+                !nodeLocationConflicts(deq, entry) &&
+                deq.seq > lowerBound &&
+                deq.seq < upperBound,
+            ),
+          );
+        }
+        const solveDequeueFlow = (activeEntries, forcedDeq) => {
+          if (activeEntries.length === 0) return 0;
+          const source = 0;
+          const sink = 1;
+          let nextNode = 2;
+          const edges = [];
+          const deqNodes = new Map();
+          for (const entry of activeEntries) {
+            const entryNode = nextNode++;
+            edges.push([source, entryNode, 1]);
+            for (const deq of deqCandidates.get(entry)) {
+              if (deq === forcedDeq) continue;
+              let dNode = deqNodes.get(deq);
+              if (dNode === undefined) {
+                dNode = nextNode++;
+                deqNodes.set(deq, dNode);
+                edges.push([dNode, sink, 1]);
+              }
+              edges.push([entryNode, dNode, 1]);
+            }
           }
-        } else if (candidates.length > 1) {
-          deferredUnfinished.push(entry);
-        }
-      }
-    }
-    let madeProgress = true;
-    while (madeProgress && deferredUnfinished.length > 0) {
-      madeProgress = false;
-      for (let i = deferredUnfinished.length - 1; i >= 0; i -= 1) {
-        const entry = deferredUnfinished[i];
-        const keyPool = completedPools.get(entry.key);
-        const candidates = findPoolCandidates(
-          keyPool,
-          frameUpperBound(entry),
-          unfinishedMatcherFor(entry),
-        );
-        if (candidates.length === 1) {
-          candidates[0].consume();
-          entry.completedSeq = candidates[0].item.seq;
-          if (candidates[0].item.type !== undefined) {
-            entry.completedType = candidates[0].item.type;
+          return maxFlow(nextNode, edges, source, sink);
+        };
+        const totalDeqMax = solveDequeueFlow(deqEntries);
+        if (totalDeqMax > 0) {
+          for (const entry of deqEntries) {
+            const eligible = deqCandidates.get(entry);
+            if (eligible.length === 0) continue;
+            if (deqEntries.length === 1 && eligible.length === 1) {
+              entry.dequeueSeq = eligible[0].seq;
+              continue;
+            }
+            const remEntries = deqEntries.filter((other) => other !== entry);
+            if (solveDequeueFlow(remEntries) < totalDeqMax) {
+              const matchableDeqs = eligible.filter(
+                (deq) => solveDequeueFlow(remEntries, deq) === totalDeqMax - 1,
+              );
+              if (matchableDeqs.length > 0) {
+                entry.dequeueSeq = Math.min(
+                  ...matchableDeqs.map((deq) => deq.seq),
+                );
+              }
+            }
           }
-          deferredUnfinished.splice(i, 1);
-          madeProgress = true;
         }
-      }
-    }
-    for (const entry of deferredUnfinished) {
-      const keyPool = completedPools.get(entry.key);
-      const candidates = findPoolCandidates(
-        keyPool,
-        frameUpperBound(entry),
-        unfinishedMatcherFor(entry),
-      );
-      const candidateTypes = new Set();
-      for (const candidate of candidates) {
-        if (candidate.item.type !== undefined) {
-          candidateTypes.add(candidate.item.type);
-        }
-      }
-      if (candidateTypes.size === 1) {
-        [entry.completedType] = candidateTypes;
       }
     }
   }
