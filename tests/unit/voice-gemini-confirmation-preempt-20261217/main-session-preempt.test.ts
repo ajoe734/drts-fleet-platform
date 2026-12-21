@@ -402,10 +402,114 @@ function assertNonPiiShortCircuitReply(
 }
 
 describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
-  // Replay the optional, hash-checked #4054 clips intact. The isolated
-  // packet collisions and the three-frame mixed echo are demonstrated
-  // separately in echo-reference.test.ts. Neither a prefix nor a suffix
-  // of the ambiguous answer may be dispatched.
+  // Use a carrier clock independent of CPU time. Only the external
+  // transport and the provider's semantic answer are simulated.
+  async function replayAnswer(
+    playback: Buffer,
+    answer: Buffer,
+    expectDecision: "confirm" | "reject" | undefined,
+    delay = 0,
+  ) {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      playConfirmationReadback: async (_result, _signal, meta) => {
+        vi.useFakeTimers({
+          toFake: ["Date", "performance"],
+          now: Date.now() - playback.length / 8,
+        });
+        for (let i = 0; i < playback.length; i += 160) {
+          meta?.onReadbackFrameTransmitted?.(playback.subarray(i, i + 160));
+          vi.advanceTimersByTime(20);
+        }
+        meta?.onArmed?.(1);
+        return true;
+      },
+    });
+    try {
+      await armConfirmation(sockets[0]!);
+      vi.advanceTimersByTime(delay);
+      const expected: Uint8Array[] = [];
+      let end = 0;
+      for (let i = 0; i < answer.length; i += 160) {
+        const packet = answer.subarray(i, i + 160);
+        const voiced =
+          muLawToPcm16(packet).reduce((sum, x) => sum + x * x, 0) >=
+          160 * 400 ** 2;
+        if (voiced) end = expected.push(packet);
+        else if (end) expected.push(Buffer.alloc(160, 255));
+        route.handleInboundAudio(packet);
+        vi.advanceTimersByTime(20);
+      }
+      sendSilenceFrames(route, 16);
+      await tick();
+      expect(confirmCalls).toHaveLength(0);
+      if (!expectDecision) {
+        expect(sockets).toHaveLength(1);
+        return;
+      }
+      expect(sockets).toHaveLength(2);
+      const child = sockets[1]!;
+      child.open();
+      child.message({ setupComplete: { sessionId: "isolated" } });
+      await tick();
+      const audio = child.sent.filter(
+        (msg) => (msg.realtimeInput as { audio?: unknown })?.audio,
+      );
+      expect(audio).toHaveLength(1);
+      const data = (audio[0]!.realtimeInput as { audio: { data: string } })
+        .audio.data;
+      const bytes = Buffer.from(data, "base64");
+      const pcm = muLawToPcm16(Buffer.concat(expected.slice(0, end)));
+      expect(bytes.length).toBe(4 * pcm.length);
+      expect(
+        pcm.every((sample, i) => bytes.readInt16LE(4 * i + 2) === sample),
+      ).toBe(true);
+      child.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "iso",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: expectDecision },
+            },
+          ],
+        },
+      });
+      await tick();
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]).toMatchObject({
+        decision: expectDecision,
+        proposalRef: PROPOSAL_REF,
+        callId: expect.stringMatching(/^confirmation_/),
+      });
+      const meta = confirmCalls[0]!.meta;
+      if (expectDecision === "confirm") {
+        expect(meta?.sourceUtteranceRefs).toHaveLength(1);
+        expect(meta?.confirmationUtterance).toMatchObject({
+          sourceUtteranceRef: meta!.sourceUtteranceRefs[0],
+          echoFiltered: true,
+          startedAfterPlaybackSeq: 1,
+        });
+      } else expect(meta?.confirmationUtterance).toBeUndefined();
+      expect(child.closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      route.close();
+    }
+  }
+
+  it.each([1, 5, 9, 10])(
+    "requires ten voiced packets before isolation (received %i)",
+    async (count) => {
+      await replayAnswer(
+        Buffer.concat([readbackToneFrame(0), readbackToneFrame(160)]),
+        Buffer.concat(
+          Array.from({ length: count }, () => makeSpeechMuLawFrame()),
+        ),
+        count < 10 ? undefined : "confirm",
+      );
+    },
+  );
+
   const corpus = process.env.DRTS_CONFIRMATION_PCMU;
   if (corpus) {
     // The original Wire reflection and mixed replay controls have exactly
@@ -472,32 +576,46 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     );
 
     it.each(["confirm", "reject"] as const)(
-      "preserves rejection of the ambiguous #4054 %s on both playbacks",
+      "isolates the complete #4054 %s after short and long playback",
       async (name) => {
         const answer = readFileSync(`${corpus}/${name}.ulaw`);
-        for (const playback of [
+        await replayAnswer(
           Buffer.concat([readbackToneFrame(0), readbackToneFrame(160)]),
+          answer,
+          name,
+        );
+        await replayAnswer(
           readFileSync(`${corpus}/summary.ulaw`),
-        ]) {
-          const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute(
-            {
-              playConfirmationReadback: playPackets(playback),
-            },
+          answer,
+          name,
+        );
+      },
+      20000,
+    );
+
+    it.each([8, 9, 10, 25])(
+      "rejects %i packets of distant three-path replay surrounded by speech",
+      async (count) => {
+        const playback = readFileSync(`${corpus}/summary.ulaw`);
+        const x = muLawToPcm16(playback);
+        const replay = pcm16ToMuLaw(
+          Int16Array.from({ length: count * 160 }, (_, i) =>
+            Math.round(-(x[70975 + i]! + x[71008 + i]! + x[71041 + i]!) / 4),
+          ),
+        );
+        for (const side of [1, 5]) {
+          await replayAnswer(
+            playback,
+            Buffer.concat([
+              ...Array.from({ length: side }, () => makeSpeechMuLawFrame(1501)),
+              replay,
+              ...Array.from({ length: side }, () => makeSpeechMuLawFrame(1661)),
+            ]),
+            undefined,
           );
-          try {
-            await armConfirmation(sockets[0]!);
-            for (let i = 0; i < answer.length; i += 160)
-              route.handleInboundAudio(answer.subarray(i, i + 160));
-            sendSilenceFrames(route, 16);
-            await tick();
-            expect(sockets).toHaveLength(1);
-            expect(confirmCalls).toHaveLength(0);
-          } finally {
-            route.close();
-          }
         }
       },
-      20_000,
+      20000,
     );
   }
 
