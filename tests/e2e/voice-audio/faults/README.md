@@ -204,6 +204,7 @@ const results = await Promise.all(
 - [語音設計 §7.2](../../../../docs/02-architecture/phase1-unattended-voice-booking-sd-20260906.md#72-action-key-與查重) 與 [V0086](../../../../infra/migrations/V0086__voice_persistence_domain_schema.sql) 以 `(brand_id, call_id, intent_id, action)` 去重。`command_id` 是收據主鍵，`order_id` 在收據表是外鍵。[V0011](../../../../infra/migrations/V0011__phase1_runtime_snapshots.sql) 以 `order_id` 為訂單主鍵，[V0088](../../../../infra/migrations/V0088__voice_runtime_identity_linkage.sql) 讓非空的 `voice_intent_id` 唯一。[V0147](../../../../infra/migrations/V0147__voice_continuous_llm_multi_task.sql) 解除一通一單限制，保留意圖去重，並限定同一 session 的非空 `operation_ref` 唯一。
 - [executeConfirmedProposalEffect](../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts) 將 `create_booking` 寫成 `create_owned_order` 收據。重送已消耗的確認時，[respondToProposalConfirmation](../../../../apps/api/src/modules/voice-booking/voice-confirmation.service.ts) 依原 session 與 operation 查回結果。[VoiceBookingCommandService.replay](../../../../apps/api/src/modules/voice-booking/voice-booking-command.service.ts) 也只在 payload hash 相符時回傳原收據。[booking-probe](../api-db/booking-probe.ts) 要求冪等重送前後的完整讀回相同。
 - [handleGetOperationStatus](../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts) 回傳的操作投影沒有命令 ID。觀測端須依 [createdBooking](../api-db/readback.ts) 核對 action key、操作、唯一命令、確認與訂單的 `voiceIntentId`，用持久 `commandId` 填 `receiptId`，用回覆的 `resource_ref` 填 `resourceRef`。不同查詢可讀回同一命令。契約沒有讓兩個不同的 `commandId` 代表同一次成功建單的別名規則。
+- 改訂的 [followup_ref](../../../../apps/api/src/modules/voice-booking/voice-rebook-followup.ts) 指向持久追蹤事件。用此參照查詢時，`handleGetOperationStatus` 回傳追蹤狀態及 `resource_ref: null`。即使回覆同時顯示 `replacement_status: "succeeded"`，也須查新單的建單操作並核對命令，不能用追蹤參照代替 `receiptId`。
 
 [reconciledDispatches](./fault-authority.mjs) 在每次判定中先用 `before.booking.orderId` 與 `before.booking.receiptId` 記下原單歸屬。交易分流前，只有 2xx、無錯、`outcome: "ok"`、`effect: "create_booking"`、`status: "succeeded"` 且有非空 `resourceRef` 的 `get_operation_status` 會登記建單收據。同一訂單出現不同收據就拒絕，包含交錯的其他任務。識別值逐字比對，不從工具名稱、ID 前綴或時間推定別名。`get_booking`、`list_bookings`、變更、取消與未成功的查詢均不登記建單歸屬。原交易仍須通過全部交易識別及 [sameReceipt](./fault-policy.mjs) 檢查。
 
@@ -886,5 +887,11 @@ timeout -k 5s 15s node --check "$suite"
 timeout -k 5s 90s pnpm exec eslint --max-warnings=0 "$faults/fault-authority.mjs" "$suite"
 timeout -k 5s 60s pnpm exec prettier --check "$faults/fault-authority.mjs" "$suite" "$faults/README.md"
 ```
+
+#### 合併改訂修復後重驗
+
+Gemini 已審的 `d84fbcd3a7b8052f2fd26f36c9574fb1354b3b6e` 在 [#4267 的 CI 分片 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50742370592/job/156599823096) 失敗。[W7 故障測試](../../../unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts) 的測試資料缺少改訂請求，確認在寫入收據前就遭拒。離線重現 14 過、25 敗，退出 1，失敗案名與 CI 一致。[#4268](https://github.com/ajoe734/drts-fleet-platform/pull/4268) 已補齊預查、授權與成對確認。
+
+`8c22c0eaf3a645b06a8523d3637b80109d6fd9da` 合併 `dev` 的 `bdc5955a34c36902631ab49f0a3843e17495b085`，保留原故障判定與測例。W7 故障測試 45/45、[改訂追蹤](../../../unit/voice-w7-rebook-followup-20261212/workflow.test.ts) 18/18、故障模組 346/346（含歸屬 12 項及重播關聯 16 項）、API-DB 332/332、建單與確認 17/17 均為限時離線測試，退出 0。主工作區同一證據目錄的 `ci-50742370592.md` 和 `post4268-8c22c0eaf3a6-*.log` 記錄前後版本、命令與結果。
 
 最終候選 SHA 以交接紀錄為準，待 Gemini 同版獨審與完整 CI 通過後合併 dev。母卡 `VOICE-E2E-FAULT-001` 於 `VOICE-E2E-COMPOSE-001` 的 `scheduleFaults → executeFault → assessExecutedRecovery` 及重啟後的 `reconcileFault` 接回，仍須提供獨立 API 觀測與持久命令關聯。未改母卡或其候選。真實通話、故障注入、重連、持久交易與清理留待母卡外部驗收。
