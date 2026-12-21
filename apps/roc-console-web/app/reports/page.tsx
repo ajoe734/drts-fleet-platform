@@ -98,6 +98,7 @@ export default async function ReportsPage() {
         }
       />
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}

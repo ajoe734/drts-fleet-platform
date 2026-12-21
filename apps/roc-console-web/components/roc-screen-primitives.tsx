@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { RocDataFreshness, UiRefreshMetadata } from "@drts/contracts";
+import type { RocDataFreshness } from "@drts/contracts";
 import { CanvasBanner, CanvasPill, type CanvasPillTone } from "@drts/ui-web";
 import type { Locale } from "../lib/translations";
 import { t } from "../lib/translations";
@@ -9,7 +9,7 @@ import {
   type RocAlertViewModel,
   type RocVehicleViewModel,
 } from "../lib/roc-page-data";
-import { supportsRocEvidenceClaim } from "../lib/roc-evidence-boundary";
+import type { RocPageReadback } from "../lib/roc-evidence-boundary";
 import type { RocEvidenceSource } from "../lib/roc-fixtures";
 
 const EVIDENCE_TONE: Record<RocEvidenceSource, CanvasPillTone> = {
@@ -159,18 +159,11 @@ export function RocStatePill({
 export function RocRefreshBanner({
   refresh,
   usingFallback,
+  evidenceScope,
   locale,
-}: {
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
-  locale: Locale;
-}) {
-  const simulation = supportsRocEvidenceClaim(
-    { refresh, usingFallback },
-    "simulation",
-  );
+}: RocPageReadback & { locale: Locale }) {
   const messages = [
-    t(simulation ? "runtime.simulation" : "runtime.unverified", locale),
+    t(`runtime.${evidenceScope}`, locale),
     usingFallback && t("runtime.fallback", locale),
     refresh.dataFreshness !== "fresh" && t("runtime.refreshHint", locale),
   ];

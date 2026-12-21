@@ -15,7 +15,8 @@ import type {
 } from "@drts/contracts";
 import { t, type Locale } from "./translations";
 import {
-  rocEvidenceScope,
+  rocPageReadback,
+  type RocPageReadback,
   type RocEvidenceScope,
 } from "./roc-evidence-boundary";
 import { getServerRocClient } from "./api-client.server";
@@ -70,60 +71,44 @@ export interface RocAlertViewModel extends RocAlertReadModel {
   source: RocEvidenceSource;
 }
 
-export interface RocOverviewPageData {
+export interface RocOverviewPageData extends RocPageReadback {
   overview: RocOverviewReadModel;
   vehicles: RocVehicleViewModel[];
   alerts: RocAlertViewModel[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
-export interface RocLiveBoardPageData {
+export interface RocLiveBoardPageData extends RocPageReadback {
   vehicles: RocVehicleViewModel[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
-export interface RocTripsPageData {
+export interface RocTripsPageData extends RocPageReadback {
   trips: RocTripViewModel[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
-export interface RocVehiclesPageData {
+export interface RocVehiclesPageData extends RocPageReadback {
   vehicles: RocVehicleViewModel[];
   alerts: RocAlertViewModel[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
-export interface RocVehicleDetailPageData {
+export interface RocVehicleDetailPageData extends RocPageReadback {
   vehicle: RocVehicleViewModel | null;
   alerts: RocAlertViewModel[];
   providerHealth: RocProviderHealthSnapshot;
   evidenceFiles: (RocEvidenceFile & { evidenceScope: "simulation" })[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
-export interface RocProviderPageData {
+export interface RocProviderPageData extends RocPageReadback {
   snapshot: RocProviderHealthSnapshot;
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
-export interface RocAlertsPageData {
+export interface RocAlertsPageData extends RocPageReadback {
   alerts: RocAlertViewModel[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
-export interface RocTakeoverPageData {
+export interface RocTakeoverPageData extends RocPageReadback {
   takeovers: CorrelatedTakeoverCase[];
   vehicles: RocVehicleViewModel[];
   alerts: RocAlertViewModel[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
 export interface RocIncidentsPageItem {
@@ -138,10 +123,8 @@ export interface RocIncidentsPageItem {
   investigationLink: CrossAppResourceLink | null;
 }
 
-export interface RocIncidentsPageData {
+export interface RocIncidentsPageData extends RocPageReadback {
   incidents: RocIncidentsPageItem[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
 export interface RocPageActionItem {
@@ -164,10 +147,8 @@ export interface RocEvidencePageItem {
   availableActions: RocPageActionItem[];
 }
 
-export interface RocEvidencePageData {
+export interface RocEvidencePageData extends RocPageReadback {
   evidence: RocEvidencePageItem[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
 export interface RocReportPageItem {
@@ -181,10 +162,8 @@ export interface RocReportPageItem {
   investigationLink: CrossAppResourceLink | null;
 }
 
-export interface RocReportsPageData {
+export interface RocReportsPageData extends RocPageReadback {
   reports: RocReportPageItem[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
 }
 
 export interface RocHandoverOpenItem {
@@ -194,11 +173,9 @@ export interface RocHandoverOpenItem {
   tone: "warn" | "danger" | "info" | "success" | "neutral";
 }
 
-export interface RocHandoverPageData {
+export interface RocHandoverPageData extends RocPageReadback {
   overview: RocOverviewReadModel;
   openItems: RocHandoverOpenItem[];
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
   nextOperatorLabel: string;
   currentOperatorLabel: string;
   note: string;
@@ -299,11 +276,7 @@ export async function getRocOverviewPageData(): Promise<RocOverviewPageData> {
     overview: overviewResult.payload.item,
     vehicles: vehiclesResult.payload.items.map(resolveVehicleViewModel),
     alerts: resolveAlerts(alertsResult, vehiclesResult.usingFallback),
-    refresh: overviewResult.payload.refresh,
-    usingFallback:
-      overviewResult.usingFallback ||
-      vehiclesResult.usingFallback ||
-      alertsResult.usingFallback,
+    ...rocPageReadback(overviewResult, vehiclesResult, alertsResult),
   };
 }
 
@@ -315,8 +288,7 @@ export async function getRocLiveBoardPageData(): Promise<RocLiveBoardPageData> {
 
   return {
     vehicles: vehiclesResult.payload.items.map(resolveVehicleViewModel),
-    refresh: vehiclesResult.payload.refresh,
-    usingFallback: vehiclesResult.usingFallback,
+    ...rocPageReadback(vehiclesResult),
   };
 }
 
@@ -328,8 +300,7 @@ export async function getRocTripsPageData(): Promise<RocTripsPageData> {
 
   return {
     trips: tripsResult.payload.items.map(resolveTripViewModel),
-    refresh: tripsResult.payload.refresh,
-    usingFallback: tripsResult.usingFallback,
+    ...rocPageReadback(tripsResult),
   };
 }
 
@@ -342,8 +313,7 @@ export async function getRocVehiclesPageData(): Promise<RocVehiclesPageData> {
   return {
     vehicles: vehiclesResult.payload.items.map(resolveVehicleViewModel),
     alerts: resolveAlerts(alertsResult, vehiclesResult.usingFallback),
-    refresh: vehiclesResult.payload.refresh,
-    usingFallback: vehiclesResult.usingFallback || alertsResult.usingFallback,
+    ...rocPageReadback(vehiclesResult, alertsResult),
   };
 }
 
@@ -368,18 +338,22 @@ export async function getRocVehicleDetailPageData(
     vehiclesResult.usingFallback,
   ).filter((alert) => alert.vehicleId === vehicleId);
 
+  const readback = rocPageReadback(
+    vehiclesResult,
+    alertsResult,
+    providerResult,
+  );
+  const evidenceFiles = FALLBACK_EVIDENCE_FILES.filter(
+    (file) => file.vehicleId === vehicleId,
+  ).map((file) => ({ ...file, evidenceScope: "simulation" as const }));
+
   return {
+    ...readback,
+    evidenceScope: evidenceFiles.length ? "simulation" : readback.evidenceScope,
     vehicle: vehicles.find((item) => item.vehicleId === vehicleId) ?? null,
     alerts,
     providerHealth: providerResult.payload.item,
-    evidenceFiles: FALLBACK_EVIDENCE_FILES.filter(
-      (file) => file.vehicleId === vehicleId,
-    ).map((file) => ({ ...file, evidenceScope: "simulation" as const })),
-    refresh: vehiclesResult.payload.refresh,
-    usingFallback:
-      vehiclesResult.usingFallback ||
-      alertsResult.usingFallback ||
-      providerResult.usingFallback,
+    evidenceFiles,
   };
 }
 
@@ -394,8 +368,7 @@ export async function getRocProviderPageData(): Promise<RocProviderPageData> {
 
   return {
     snapshot: providerResult.payload.item,
-    refresh: providerResult.payload.refresh,
-    usingFallback: providerResult.usingFallback,
+    ...rocPageReadback(providerResult),
   };
 }
 
@@ -407,8 +380,7 @@ export async function getRocAlertsPageData(): Promise<RocAlertsPageData> {
 
   return {
     alerts: resolveAlerts(alertsResult),
-    refresh: alertsResult.payload.refresh,
-    usingFallback: alertsResult.usingFallback,
+    ...rocPageReadback(alertsResult),
   };
 }
 
@@ -426,11 +398,7 @@ export async function getRocTakeoverPageData(): Promise<RocTakeoverPageData> {
       alertsResult,
       takeoversResult.usingFallback || vehiclesResult.usingFallback,
     ),
-    refresh: takeoversResult.payload.refresh,
-    usingFallback:
-      takeoversResult.usingFallback ||
-      alertsResult.usingFallback ||
-      vehiclesResult.usingFallback,
+    ...rocPageReadback(takeoversResult, alertsResult, vehiclesResult),
   };
 }
 
@@ -521,8 +489,7 @@ export async function getRocIncidentsPageData(): Promise<RocIncidentsPageData> {
       discrepancies,
       alerts,
     ),
-    refresh: takeoversResult.payload.refresh,
-    usingFallback: takeoversResult.usingFallback || alertsResult.usingFallback,
+    ...rocPageReadback(takeoversResult, alertsResult),
   };
 }
 
@@ -587,20 +554,21 @@ export async function getRocEvidencePageData(
     ? FALLBACK_EVIDENCE_DISCREPANCIES
     : [];
 
+  const readback = rocPageReadback(
+    takeoversResult,
+    vehiclesResult,
+    alertsResult,
+  );
   return {
+    ...readback,
     evidence: buildEvidenceItems(
       takeoversResult.payload.items,
       vehicles,
       discrepancies,
       alerts,
       locale,
-      rocEvidenceScope(takeoversResult, vehiclesResult, alertsResult),
+      readback.evidenceScope,
     ),
-    refresh: takeoversResult.payload.refresh,
-    usingFallback:
-      takeoversResult.usingFallback ||
-      vehiclesResult.usingFallback ||
-      alertsResult.usingFallback,
   };
 }
 
@@ -612,9 +580,9 @@ export async function getRocReportsPageData(
     loadList("/api/roc/alerts", buildFallbackList(FALLBACK_ALERTS)),
   ]);
 
-  const evidenceScope = rocEvidenceScope(takeoversResult, alertsResult);
+  const readback = rocPageReadback(takeoversResult, alertsResult);
   const reports = takeoversResult.payload.items.map((item, index) => ({
-    evidenceScope,
+    evidenceScope: readback.evidenceScope,
     reportId: `roc-report-${String(index + 1).padStart(3, "0")}`,
     reportKind:
       item.discrepancyCaseIds.length > 0
@@ -634,9 +602,8 @@ export async function getRocReportsPageData(
   }));
 
   return {
+    ...readback,
     reports,
-    refresh: takeoversResult.payload.refresh,
-    usingFallback: takeoversResult.usingFallback || alertsResult.usingFallback,
   };
 }
 
@@ -704,11 +671,7 @@ export async function getRocHandoverPageData(): Promise<RocHandoverPageData> {
       alerts,
       providerResult.payload.item.items,
     ),
-    refresh: overviewResult.payload.refresh,
-    usingFallback:
-      overviewResult.usingFallback ||
-      alertsResult.usingFallback ||
-      providerResult.usingFallback,
+    ...rocPageReadback(overviewResult, alertsResult, providerResult),
     currentOperatorLabel: "徐文凱 · roc_operator",
     nextOperatorLabel: "葉俊賢 · roc_operator",
     note: FALLBACK_HANDOVER_NOTE,

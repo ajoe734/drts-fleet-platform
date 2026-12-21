@@ -133,6 +133,7 @@ export default async function TakeoverPage() {
         </Pill>
       </div>
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}

@@ -53,6 +53,7 @@ export default async function EvidencePage() {
         subtitle={t("evidence.subtitle", locale)}
       />
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}
