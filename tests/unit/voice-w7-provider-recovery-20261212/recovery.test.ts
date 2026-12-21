@@ -7337,9 +7337,19 @@ it.each(["pickup", "dropoff"] as const)(
   },
 );
 
-it.each(["unchanged", "expired", "reselected", "removed"])(
-  "C02 omitted task_ref borrowed stop from a completed trip stays on the later departure only while valid (%s)",
-  async (mode) => {
+it.each([
+  ...["unchanged", "expired", "reselected", "removed"].map((mode) => ({
+    source: "original",
+    mode,
+  })),
+  { source: "one reselected", mode: "unchanged" },
+  ...["unchanged", "expired", "reselected"].map((mode) => ({
+    source: "both reselected",
+    mode,
+  })),
+])(
+  "C02 omitted task_ref borrowed stop from a completed trip ($source, $mode)",
+  async ({ source, mode }) => {
     const { f, d, first, args, choice, dropoff, select, search, reconnect } =
       await selectedTrip();
     first.propose("initial", "prior", "prepare_booking", args);
@@ -7348,15 +7358,35 @@ it.each(["unchanged", "expired", "reselected", "removed"])(
     const prior = [...d.proposals.values()][0]!;
     await confirmProposal(f, d, prior.proposalRef);
     const wire = await reconnect();
-    const pickup = await select(await search("pickup", "Elsewhere"));
-    wire.propose("resumed", "later", "prepare_booking", {
+    const end =
+      source === "original"
+        ? dropoff
+        : await select(choice, dropoff.resolution_version);
+    const pickup = await select(
+      await search(
+        "pickup",
+        "Elsewhere",
+        source === "both reselected" ? prior.taskRef : undefined,
+      ),
+    );
+    const next = {
       ...args,
       task_ref: undefined,
       pickup_location_ref: pickup.location_ref,
-    });
+      dropoff_location_ref: end.location_ref,
+    };
+    wire.propose("resumed", "later", "prepare_booking", next);
     await tick();
     expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
     const later = [...d.proposals.values()].at(-1)!;
+    expect(later.taskRef).not.toBe(prior.taskRef);
+    expect(later.locationEvidenceRefs).toEqual([
+      pickup.location_ref,
+      end.location_ref,
+    ]);
+    expect(f.store.writes.at(-1)!.content.locationTaskRefs).toEqual(
+      expect.arrayContaining([pickup.location_task_ref, end.location_task_ref]),
+    );
     if (mode === "expired") {
       const now = Date.now() + 121_000;
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
@@ -7375,9 +7405,10 @@ it.each(["unchanged", "expired", "reselected", "removed"])(
         },
       };
     if (mode === "reselected") {
-      const latest = await select(choice, dropoff.resolution_version);
-      expect(latest.location_ref).not.toBe(dropoff.location_ref);
+      const latest = await select(choice, end.resolution_version);
+      expect(latest.location_ref).not.toBe(end.location_ref);
     }
+    const writes = f.store.writes.length;
     wire.close();
     await tick(500);
     const final = f.wires[2]!;
@@ -7388,31 +7419,100 @@ it.each(["unchanged", "expired", "reselected", "removed"])(
     expect(receipt).toMatchObject({ status: "succeeded" });
     expect(receipt.revalidation).toBeUndefined();
     expect(receipt.locations).toBeUndefined();
+    expect(receipt.partial_preparation).toBeUndefined();
+    expect(f.store.writes).toHaveLength(writes);
     const index = tasks.findIndex((t) => t.task_ref === later.taskRef);
+    const original = { ...next, task_ref: later.taskRef };
+    final.start("last");
     if (mode === "unchanged") {
       const retry = restoredPreparation(final, index);
-      expect(retry.args).toMatchObject({
-        task_ref: later.taskRef,
-        pickup_location_ref: pickup.location_ref,
-        dropoff_location_ref: dropoff.location_ref,
-      });
-      final.start("last");
+      expect(retry.args).toMatchObject(original);
       final.propose("last", "valid", retry.name, retry.args);
       await tick();
       expect(final.outputs().at(-1)).toEqual(["valid", "ok"]);
-      expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
-        later.operationRef,
-      );
+      expect([...d.proposals.values()].at(-1)).toMatchObject({
+        operationRef: later.operationRef,
+        locationEvidenceRefs: later.locationEvidenceRefs,
+      });
     } else {
       const draft = tasks[index]!;
       expect(draft.revalidation).toBeUndefined();
-      expect(draft.partial_preparation!.args).not.toHaveProperty(
-        "dropoff_location_ref",
-      );
+      const partial = draft.partial_preparation!.args;
+      expect(partial).not.toHaveProperty("dropoff_location_ref");
+      if (mode === "expired")
+        expect(partial).not.toHaveProperty("pickup_location_ref");
+      else expect(partial.pickup_location_ref).toBe(pickup.location_ref);
+      if (mode !== "removed") {
+        final.propose("last", "stale", "prepare_booking", original);
+        await tick();
+        expect(final.outputs().at(-1)).toEqual(["stale", "rejected"]);
+      }
       expect(d.proposals.size).toBe(2);
+      expect(f.store.writes).toHaveLength(writes);
     }
     expect(prior.status).toBe("consumed");
     expect(d.rows.size).toBe(2);
+  },
+);
+
+it.each(["pickup", "dropoff"] as const)(
+  "C02 omitted task_ref interrupted first own %s search leaves only the terms of the merged draft",
+  async (field) => {
+    const { f, d, first, args, original, reconnect } =
+      await preparedOmittedTrip();
+    const gate = holdToolReply(f, "own");
+    const writes = f.store.writes.length;
+    first.propose("initial", "own", "resolve_location", {
+      mode: "search",
+      field,
+      description: "Elsewhere",
+      task_ref: original.taskRef,
+    });
+    await tick();
+    const row = [...d.locations.values()].find(
+      (l) => l.taskRef === original.taskRef && l.field === field,
+    )!;
+    expect(row).toBeDefined();
+    expect(first.outputs().at(-1)).toEqual(["book", "ok"]);
+    const count = f.calls.length;
+    const wire = await reconnect();
+    gate.release();
+    await tick();
+    const draft = restoredProjection(wire).tasks.find(
+      (t) => t.task_ref === original.taskRef,
+    )!;
+    expect(draft.revalidation).toBeUndefined();
+    expect(draft.locations).toBeUndefined();
+    expect(draft.partial_preparation).toMatchObject({
+      name: "prepare_booking",
+      args: {
+        task_ref: original.taskRef,
+        timing: args.timing,
+        passenger_count: 1,
+      },
+    });
+    expect(draft.partial_preparation!.args).not.toHaveProperty(
+      "pickup_location_ref",
+    );
+    expect(draft.partial_preparation!.args).not.toHaveProperty(
+      "dropoff_location_ref",
+    );
+    expect(JSON.stringify(restoredProjection(wire))).not.toContain(
+      row.locationTaskRef,
+    );
+    expect(
+      f.calls
+        .slice(count)
+        .every((c) => c.toolCall.name === "get_operation_status"),
+    ).toBe(true);
+    wire.propose("resumed", "renew", "prepare_booking", {
+      ...args,
+      task_ref: original.taskRef,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["renew", "rejected"]);
+    expect(f.store.writes).toHaveLength(writes);
+    expect(d.proposals.size).toBe(1);
   },
 );
 
