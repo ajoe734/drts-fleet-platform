@@ -2494,6 +2494,8 @@ test("readback measures the actual route and main socket only after completion",
   });
   t.after(readback.restore);
   const { stats } = readback;
+  let changes = 0;
+  readback.onChange = () => changes++;
   const { normal, route, session, confirmation } = localVertex(t, (Socket) =>
     observeVertex(Socket, {
       endpoint,
@@ -2524,6 +2526,7 @@ test("readback measures the actual route and main socket only after completion",
     event_type: "confirmation_readback_interrupted",
   });
   assert.equal(readback.active(), false);
+  assert.equal(changes, 0);
   session.appendApplicationEvent({
     event_type: "confirmation_readback_completed",
     public_projection: { privateMarker },
@@ -2552,6 +2555,8 @@ test("readback measures the actual route and main socket only after completion",
   assert.equal(stats.inbound, 1);
   assert.equal(stats.request_calls, 1);
   assert.equal(stats.request_errors, 0);
+  // Completion, first send, request, first output, interrupt, tool, goAway, close.
+  assert(changes >= 8);
   assert.deepEqual(stats.dialogue, {
     sent_audio: 1,
     interrupted: 1,

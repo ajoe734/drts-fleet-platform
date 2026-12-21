@@ -147,13 +147,22 @@ export function observeVertex(
             if (frame.toolCall) counts.tool_call++;
             if (frame.goAway) counts.go_away++;
             const parts = content?.modelTurn?.parts;
-            if (
+            const audio =
               Array.isArray(parts) &&
               parts.some((part) =>
                 part?.inlineData?.mimeType?.startsWith?.("audio/"),
-              )
+              );
+            if (audio) counts.audio++;
+            // Snapshot transitions promptly. The periodic publisher samples
+            // sustained audio without adding an IPC write per frame.
+            if (
+              (audio && counts.audio === 1) ||
+              content?.interrupted === true ||
+              content?.turnComplete === true ||
+              frame.toolCall ||
+              frame.goAway
             )
-              counts.audio++;
+              readback.onChange?.();
           }
           if (frame.serverContent?.turnComplete)
             publish({ socket, complete: true });
@@ -201,8 +210,10 @@ export function observeVertex(
         ) {
           // Called after the real send returned. Ignore malformed observations.
           try {
-            if (JSON.parse(data).realtimeInput?.audio?.data)
+            if (JSON.parse(data).realtimeInput?.audio?.data) {
               counts.sent_audio++;
+              if (counts.sent_audio === 1) readback.onChange?.();
+            }
           } catch {
             /* No raw data or exceptions leave this observer. */
           }
@@ -249,8 +260,10 @@ export function observeVertex(
       this.addEventListener("close", (event) => {
         const code = event?.code;
         const counts = dialogue();
-        if (counts && Number.isInteger(code) && code >= 1000 && code <= 4999)
+        if (counts && Number.isInteger(code) && code >= 1000 && code <= 4999) {
           counts.close_code = code;
+          readback.onChange?.();
+        }
         const seq = sequence;
         enqueue(() => {
           if (!incomplete) trace(seq, { closed: true });
