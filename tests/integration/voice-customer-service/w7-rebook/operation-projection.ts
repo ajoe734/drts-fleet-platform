@@ -136,6 +136,21 @@ export function assertRebookOperationProjections(
   // The sequence assertion classifies every snapshot, checks its expected
   // outcome and verifies retention before we compare the two public views.
   assertRebookAttemptSequence(keys, input);
-  for (const [index, attempt] of input.entries())
-    assertPair(keys, attempt, attempt.expected, `Rebook attempt ${index + 1}`);
+  for (const [index, attempt] of input.entries()) {
+    const label = `Rebook attempt ${index + 1}`;
+    assertPair(keys, attempt, attempt.expected, label);
+    // mapOperationReceiptRow takes updatedAt from the committed intent
+    // or command. Reconnect and replay must leave both receipts intact.
+    // A rolled-back draft has no replacement receipt until the retry.
+    const previous = input[index - 1];
+    if (!previous) continue;
+    for (const role of ["cancellation", "replacement"] as const) {
+      if (previous[role])
+        deepStrictEqual(
+          attempt[role],
+          previous[role],
+          `${label}: ${role} receipt changed`,
+        );
+    }
+  }
 }
