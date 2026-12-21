@@ -222,6 +222,36 @@ timeout 30s python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py /tmp
 git diff --check origin/dev...HEAD
 ```
 
+### DEV-8 原始 JSON 證據與離線驗收
+
+`VOICE-E2E-SIP-UA-SPIKE-001-DEV-8` 從 `733c82b3b9b827ad02c648c2206febab1b295d1a` 接續
+DEV-7 的 `65c7f71423349c0529b14c843e54ba6ed1b90e9c`。請直接把原始檔交給 CLI。
+先轉成字典再序列化會丟失重複鍵，後續比對無法還原。
+`evidence_json.py` 的 `load_evidence` 和 `parse_evidence` 對每個物件分別檢查解碼後的鍵名，
+包括陣列中的物件。同一物件即使兩值相同也拒絕，不同物件可使用相同鍵名。
+
+證據目錄 `E` 在主工作樹的 `.local/voice-e2e-sip-ua-spike-001-dev-8/733c82b3b9b8/`。
+下列命令從儲存庫根目錄執行，使用 Python 3.12.3。基準對照只取舊版的五個 Python 模組配合本版測試。
+CLI 以合成封包列替代 tshark，套件案例以合成封存檔及對應 pin 取代外部套件。
+
+```bash
+spike=tests/e2e/voice-audio/sip-ua-spike
+PYTHONPATH="$spike" timeout 30s python3 -B "$E/repro.py"
+timeout 60s python3 -B "$E/baseline.py"
+PYTHONPATH="$spike" timeout 45s python3 -B -m unittest -v test_spike -k duplicate -k test_cli_
+timeout 120s python3 -m unittest discover -s tests/e2e/voice-audio/sip-ua-spike -p 'test_spike.py' -v
+```
+
+| 驗收項 | 讀取入口 | 基準與修正結果 | 命令結果與證據 | 未驗項 |
+| --- | --- | --- | --- | --- |
+| 原始 run report | `comparison_results._load_run_report`、`main` | 上述兩個完整 SHA 互換，外部指定末值時舊版兩次都產生收據。修正後兩次均為 `ComparisonResultError`。固定外部 SHA 測兩個 UA，正反序及同值均退出 1，無成功輸出、收據或重建 WAV | 探針兩版均退出 0，見 `E/repro-{before,after}.log`。CLI 正負例見下列窄測 | 未讀真實 PCAP |
+| 比較 manifest、UA、peer、套件 | `validate_comparison_bundle`、`_load_manifest`、`summarize_run`、`_verify_package` | 舊版放行重複欄位。新版拒絕頂層、巢狀及轉義同名鍵，保留各入口錯誤類型。封存檔內 `drts-build.json` 先核對原始長度和 SHA-256，合法 CRLF 樣本仍通過 | 含上列案例，窄測 8 項，舊版 17 個子案例失敗（退出 1），新版全過（退出 0），見 `E/targeted-{before,after}.log` | 未執行 PBX |
+| 對帳與合法控制 | `reconcile_ua_evidence.main` 讀取 `summary.json` 和 `comparison-results.json` | 保留 DEV-7 頂層與巢狀拒絕行為、同版成功輸出及錯版、缺欄、擷取識別不符或重用的拒絕行為 | 上述窄測及完整 discovery。入口清單見 `E/readers.log`，目錄內其餘 `pbx_peer.py` 的 JSON 解碼只讀即時 ARI 和媒體訊息 | `hosted=not_run`、`no_return=not_checked`、`live_d2_passes=0` |
+| 同版交審 | `test_spike.py`、CI 的 `Verify SIP audio spike offline` | 實作 `85ea45838de21c4c860366f1977fea522c8e6c8f`，回歸版 `d955a5024f411ead8f0a23b4d06dd6f44844aee0` 通過原 81 項及新增 6 項。交審版另隔離每個 manifest 案例的輸出目錄 | discovery 退出 0，見 `E/unit-d955a5024.log`。最終 SHA 與複驗見本卡 handoff 和 `E/unit-candidate.log` | 待 Gemini 同版獨審、完整 CI 及合併 dev |
+
+合併後將合併 SHA 與讀取規則接回母卡 `VOICE-E2E-SIP-UA-SPIKE-001` 的受控重跑步驟 6，
+在 DEV-7 對帳前保留各份原始輸入。母卡候選不變，hosted 正負控制、三種 UA 實測、選型及契約凍結仍由母卡負責。
+
 ### DEV-7 離線驗收紀錄
 
 `VOICE-E2E-SIP-UA-SPIKE-001-DEV-7` 的基準為 `39f53f0db3378717d999779f1ff15c1378b03be9`，
