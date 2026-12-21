@@ -9,6 +9,11 @@ import {
   rocPageReadback,
   supportsRocEvidenceClaim,
 } from "../../../../apps/roc-console-web/lib/roc-evidence-boundary";
+import {
+  readContinuationRow,
+  reconcileRetirementMilestones,
+  retirement,
+} from "./continuation-milestone-reconciliation";
 
 const uat = resolve(__dirname, "../../../../docs/04-uat");
 const read = (file: string) => readFileSync(resolve(uat, file), "utf8");
@@ -19,14 +24,8 @@ const runbook = read(
   "../03-runbooks/project-supervisor-continuation-20261220.md",
 );
 
-// Board and GitHub snapshot at dev e80b7f808. CI must not need the live
-// supervisor, network access or Git history to verify this dated report.
-const migration = "RETIRED-WEB-SHELLS-TEST-MIGRATION-20261220";
-const retirement = "RETIRED-WEB-SHELLS-DECOMMISSION-20261220";
-const child = retirement + "-DEV";
+// P10 remains on the DEV-7 snapshot at e80b7f808.
 const av = "AV-ROC-RECORDER-SIM-REAL-BOUNDARY-20261220";
-const migrationHead = "20dbc294c70db23a2158774b124f9b9740026630";
-const childHead = "a6d51a509f4d066a76c1e77bda0287b0096ad26a";
 const avHead = "89d2eff991558952591989b0f84d0fd4f6a9c7e3";
 const avMerge = "3de02deb020e09e843c546ebc57238ec7eca821d";
 
@@ -70,28 +69,15 @@ function matchesRocBoundary(conclusion: string): boolean {
 
 function reconcile(markdown: string): string[] {
   const errors: string[] = [];
-  const section = markdown.match(/^## 3\.[\s\S]*?(?=^## 4\.)/m)?.[0] ?? "";
-  for (const [id, instruction] of [
-    ["P04", "C13"],
-    ["P10", "C15"],
-  ] as const) {
-    const rows = section
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith(`| ${id} |`));
-    const line = (rows[0] ?? "").replaceAll("`", "");
-    const cells = line
-      .split("|")
-      .slice(1, -1)
-      .map((cell) => cell.trim());
-    if (rows.length !== 1 || cells.length !== 6 || cells[1] !== instruction) {
+  for (const id of ["P04", "P10"] as const) {
+    const row = readContinuationRow(markdown, id);
+    if (!row) {
       errors.push(`${id}:row`);
       continue;
     }
-    const [history = "", ...sources] = cells[3]!.split("<br>");
+    const { line, history, sources, conclusion } = row;
     const historicalIds =
       history.match(/\b[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+\b/g) ?? [];
-    const milestones = cells[4]!.split("<br>");
-    const conclusion = cells[5]!;
     if (
       !history.startsWith("歷史映射未核實、待補") ||
       !conclusion.startsWith("未解") ||
@@ -100,7 +86,7 @@ function reconcile(markdown: string): string[] {
       errors.push(`${id}:history`);
     }
     if (
-      /驗收通過|驗收完成|已通過驗收|\bpass\b|均無現行|無可掛接之現行任務/i.test(
+      /歷史映射已核實|驗收通過|驗收完成|已通過驗收|\bpass\b|均無現行|無可掛接之現行任務/i.test(
         line,
       )
     ) {
@@ -115,33 +101,14 @@ function reconcile(markdown: string): string[] {
       ) {
         errors.push("P04:history");
       }
+      errors.push(...reconcileRetirementMilestones(row));
       if (
-        sources.length !== 3 ||
-        milestones.length !== 3 ||
-        !conclusion.includes("完整退役未驗收") ||
-        /已合併|已驗收/.test(line)
-      ) {
+        row.summary !==
+          "完整退役 passenger-web / concierge / tenant-portal executable shells" ||
+        conclusion !==
+          "未解。完整退役未驗收。退休 host 404 尚未線上實測。禁止臆造工作 ID。"
+      )
         errors.push("P04:retirement");
-      }
-      for (const [label, task, pr, head, reviewer] of [
-        ["測試遷移", migration, 4246, migrationHead, "Codex"],
-        ["退役子卡", child, 4239, childHead, "Gemini"],
-      ] as const) {
-        if (!sources.includes(`${label} ${task}（integrating）`))
-          errors.push(task);
-        const milestone = milestones.find((entry) =>
-          entry.startsWith(`${label} PR #${pr} `),
-        );
-        if (
-          !milestone?.includes(`候選 ${head}，${reviewer} 獨審通過`) ||
-          !milestone.endsWith("CI 未完成，OPEN 未合併")
-        )
-          errors.push(`PR #${pr}`);
-      }
-      if (!sources.includes(`完整退役 ${retirement}（backlog）`))
-        errors.push(retirement);
-      if (!milestones.includes("完整退役 尚無候選，未合併"))
-        errors.push("P04:backlog");
     } else {
       if (
         !history.includes("舊規格未列原卡 ID") ||
@@ -156,7 +123,7 @@ function reconcile(markdown: string): string[] {
       ) {
         errors.push("P10:boundary");
       }
-      const evidence = cells[4]!;
+      const evidence = row.milestones.join("<br>");
       if (
         !evidence.startsWith(
           `能力邊界 PR #4232 候選 ${avHead}，Pi 同版獨審通過`,
@@ -184,7 +151,7 @@ function reconcile(markdown: string): string[] {
   return errors;
 }
 
-describe("SR-ACCEPT-001-DEV-7 continuation sources", () => {
+describe("SR-ACCEPT-001 continuation sources", () => {
   it("matches the two runbook mappings, #4232 boundary and verified PR milestones", () => {
     expect(runbook).toMatch(/^\| P04 \|.*\[C13\]\(#c13\)/m);
     expect(runbook).toMatch(/^\| P10 \|.*\[C15\]\(#c15\)/m);
@@ -204,13 +171,11 @@ describe("SR-ACCEPT-001-DEV-7 continuation sources", () => {
   });
 
   it.each([
-    ["P04", migration, "", migration],
-    ["P04", retirement, "", retirement],
-    ["P04", child, "", child],
+    ["P04", retirement + "-DEV-2", "", retirement + "-DEV-2"],
     ["P10", av, "", av],
     ["P10", boundaryFile, "other.md", "P10:boundary"],
-    ["P04", "SYS-UI-005", child, "P04:history"],
-    ["P04", "REFERRAL-EMBED-MIGRATE-20260616", migration, "P04:history"],
+    ["P04", "SYS-UI-005", retirement + "-DEV", "P04:history"],
+    ["P04", "REFERRAL-EMBED-MIGRATE-20260616", retirement, "P04:history"],
     ["P10", "舊規格未列原卡 ID", "原卡 " + av, "P10:history"],
     [
       "P10",
@@ -219,12 +184,18 @@ describe("SR-ACCEPT-001-DEV-7 continuation sources", () => {
       "P10:contradiction",
     ],
     ["P04", "#4246", "#4233", "PR #4246"],
-    ["P04", migrationHead, childHead, "PR #4246"],
-    ["P04", childHead, migrationHead, "PR #4239"],
-    ["P04", "OPEN 未合併", "已合併", "PR #4246"],
-    ["P04", "CI 未完成", "CI 已通過", "PR #4246"],
-    ["P04", "backlog", "done", retirement],
-    ["P04", "尚無候選", "候選 " + childHead, "P04:backlog"],
+    ["P04", "#4259", "#4239", "PR #4259"],
+    ["P04", "Gemini 同版獨審通過", "未審", "PR #4239"],
+    ["P04", "blocked", "done", retirement],
+    ["P04", "尚無正式候選", "以子卡候選交審", "P04:candidate"],
+    ["P04", "未合併", "已合併", "P04:candidate"],
+    [
+      "P04",
+      "完整退役未驗收",
+      "完整退役未驗收。子卡合併即完整退役",
+      "P04:retirement",
+    ],
+    ["P04", "尚未線上實測", "線上實測通過", "P04:retirement"],
     ["P04", "完整退役未驗收", "完整退役驗收通過", "P04:retirement"],
     ["P10", avHead, avMerge, "PR #4232"],
     ["P10", "Pi 同版獨審通過", "Codex2 同版獨審通過", "PR #4232"],
