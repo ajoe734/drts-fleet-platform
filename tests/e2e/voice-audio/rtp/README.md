@@ -19,6 +19,7 @@ import {
   PCMU_TRACK_PROFILE,
   validateTrackProfile,
   unwrapSequenceNumbers,
+  firstArrivalIndices,
   analyzeTrackPackets,
   reconstructTrackPcm,
   buildTrackWav,
@@ -38,6 +39,7 @@ const result = analyzeBidirectionalCall(packets, {
 - 固定 PCMU 分軌只接受數值 PT 0、8 kHz、單聲道、20 ms 與 160 samples。可省略 `options.profile` 或明示 `{ profile: { payloadType: 0, packetizationMs: 20, samplesPerPacket: 160 } }`。共用內部驗證 `validateProfileContract` 統一執行所有檢查，不放行任何轉型或非有限值：PT 非 0 或型別錯誤（含字串 `"0"` 及明示 `undefined`）拋出 `unsupported_profile_override`；僅數值 `20` 與 `160` 可通過。拒絕其他分幀設定時，僅由 `matchesPacketizationRatioForErrorClassification` 依基準公式 `(packetizationMs * sampleRateHz) / 1000 === samplesPerPacket` 分類錯誤碼：不符合該公式者（如 `20/"160"`、`"20"/"160"`、`10/160`、`20/0`、`NaN/NaN`、BigInt、`undefined`、`null/160`、`true/160`、`{}/160`、`Object.create(null)/160`）拋出 `inconsistent_packetization_profile`；符合該公式但非契約 `20/160` 者（如 `10/80`、`40/320`、`0/0`、`-0/-0`、`-20/-160`、`5/40`、`0.125/1`、`"20"/160`、`"10"/80`、`null/0`、`false/0`、`""/0`、`true/8`、`Infinity/Infinity`、`-Infinity/-Infinity`）在直接呼叫 `validateTrackProfile`（含 [playback-cutoff.mjs](./playback-cutoff.mjs) 與經其轉交的 [interrupt-cutoff.mjs](./interrupt-cutoff.mjs)）時拋出 `unsupported_profile_override`，在 `track-analysis.mjs` 的 `mergeProfile`（供 `buildTrackWav`、`describeTrackWav`、`analyzeTrackPackets`、`reconstructTrackPcm` 與 `analyzeBidirectionalCall`）則維持拋出 `invalid_payload_sample_count`。上述入口均在計算幀數前拒絕無效設定。每包仍須明示 `payloadType: 0`，不符時拋出 `unexpected_payload_type`。
 - 每包 `payload` 必須是恰好 160 bytes 的 `Uint8Array` 或 Node.js `Buffer`，可用較大緩衝區中的 160-byte 視圖。`prepareTrack` 不再重複檢查 `profile.samplesPerPacket`，改由 `validateProfileContract`（經 `validateTrackProfile` 或 `mergeProfile`）統一拒絕，但保留去重前的逐包驗證：型別不符拋出 `invalid_payload_bytes`，原生視圖大小非 160 bytes 拋出 `invalid_payload_sample_count`。任一方向驗證失敗，整次呼叫拋錯，不回傳分軌 WAV。
 - 序號（16 位）與 timestamp（32 位）皆以回繞感知（wrap-aware）展開；展開後以「序號差 × 160 樣本」反推期望 timestamp 並逐包核對，任何不一致（外來或毀損封包）直接拒絕（`timestamp_inconsistent_with_sequence_at_arrival_index_*`）。
+- `firstArrivalIndices(unwrapSequenceNumbers(track))` 接收單一方向按到達順序展開的序號，回傳 `Map<展開序號, 首次到達的陣列索引>`。鍵依首次到達順序排列。重建、擷取時窗及實收振幅共用這項選樣規則。
 - 統計以展開後序號去重計數：`receivedPacketCount` 僅計相異序號、`duplicatePacketCount` 計同序號重複到達、`reorderedPacketCount` 計到達時小於當時已知最大序號的「新」序號、`lostPacketCount = expectedPacketCount - receivedPacketCount`。三者互不誤記（見下方對照）。
 - `analyzeTrackPackets(packets).packetLossRate` 與 `analyzeBidirectionalCall(packets).tracks[role].analysis.packetLossRate` 回傳各方向的遺失比例 `lostPacketCount / expectedPacketCount`，保留原始數值，不乘 100 或四捨五入。分母為展開後的 `maxSequence - minSequence + 1`，含首尾，不推估擷取範圍外的遺失。空軌會被拒絕，單包或無遺失時比例為 0。例如收到 `65534, 65535, 1` 時缺少 `0`，比例為 `1 / 4`。補靜音或重複收包不改變比例，若擷取內稍後收到 `0`，比例回到 0。
 - `jitterMs` 採 RFC 3550 §6.4.1 平滑估計，僅在相異序號的到達序列上累加，重複到達略過不參與估計。
@@ -159,7 +161,9 @@ const interruptSelector = {
 
 `analyzeBidirectionalCall` 依封包重新分析。每方向的 `packets` 是實收相異序號數，`payloadBytes` 每包計 160，重複包與遺失補幀均不計入。另核對 `lostPackets`、四捨五入至微秒的 `jitterUs` 和 `createCorrelationHasher(runKey)("ssrc", String(ssrc))` 算出的 `ssrcHash`。首尾序號取展開後的兩端，依首個到達包的時間戳回推或順推，每包 160 ticks，再分別折回 16 與 32 位。固定 `payloadType` 為 0。時長含補幀，`silencePpm` 按零值 PCM 樣本比例四捨五入，`clippedSamples` 計 μ-law 飽和樣本。
 
-[buildTrackEvidence](./track-evidence.mjs) 在 `projectTrack` 核對 WAV、計數與 trace 後，逐軌掃描重建的 PCM16LE 樣本（含缺包補零）。全軌最大值減最小值須至少為 8，與 [evidence store](../evidence/store.mjs) 的 `pcmStats` 一致。固定非零訊號即使每幀都有能量，也會在 `media.caller.wav` 或 `media.assistant.wav` 拋出 `silent_caller_wav` 或 `silent_assistant_wav`。個別幀可為固定振幅。逐幀 RMS、首音與插話判定沿用原規則，兩種 μ-law 零碼組成的全靜音軌仍由分析器先報 `empty_echo`。
+[buildTrackEvidence](./track-evidence.mjs) 在 `projectTrack` 核對 WAV、計數與 trace 後，要求每軌**實收 PCM16LE 樣本**的最大值減最小值至少為 8。每個首次實收序號對應 WAV 中從 `(展開序號 - minSequence) × 160` 開始的 160 個樣本。重排包仍參與計算，重送與缺包補零均無法增加振幅差。實收的 `0xff` 與 `0x7f` 都解碼為零，仍可成為極值。
+
+固定非零訊號在 `media.caller.wav` 或 `media.assistant.wav` 拋出 `silent_caller_wav` 或 `silent_assistant_wav`。個別幀可為固定振幅。全靜音軌仍由分析器先報 `empty_echo`。完整 WAV、逐幀 RMS、首音及插話判定沿用原規則。`silencePpm` 的分子包含實收零樣本及每缺一包的 160 個補零樣本，分母為完整 WAV 樣本數。[儲存端](../evidence/store.mjs) 的 `pcmStats` 只取得完整 PCM，無法單靠 WAV 區分補零與實收零值。
 
 `wav.sha256` 涵蓋完整 RIFF WAV，分析器的 `description.sha256` 僅涵蓋 PCM。為防止不同擷取的受控參照互換，本入口約定每軌 `trace` 指向以下 `manifestBytes` 產物。這份索引綁定生命週期原始 trace 與分軌 WAV，沒有變更共用 manifest。請保留原始受控 trace 供獨立核閱。
 
@@ -764,3 +768,47 @@ timeout 60s node --test --test-reporter=spec "$d"/../faults/{fault-media-evidenc
 ```
 
 驗收 4 的最終候選 SHA 與 PR 見本卡 handoff，待 Codex2 同版獨審、完整 CI 與 dev 合併。合併後將結果交回 `VOICE-E2E-RTP-001`，由原卡以實收雙向封包在產生 `execution.observed.media` 前接回 `buildTrackEvidence`。本輪僅使用離線合成資料，原卡保留 hosted 與外部驗收。
+
+## VOICE-E2E-RTP-001-DEV-20 缺包時的實收振幅
+
+起始工作樹 `17f421cb1d96b44bfbdc2f8b8b4a3a331e507bc5` 快轉至 `origin/dev` 的 `f4da54d68bc03f6c40bdb304e40630bab3b3796e`。該基準的 `tests/e2e/voice-audio` 與 #4257 的 `b26fa726ad0300725f56c6adad696adb193e18c3` 相同。先在 [track-evidence.test.mjs](./track-evidence.test.mjs) 的 `fixture` 取得 `capture()` 後執行下列變更，再讓原函式重建 WAV 和 trace，呼叫 `buildTrackEvidence(fixture().input)`。
+
+```js
+for (const p of packets) if (p.direction === "caller") p.payload.fill(0x30);
+```
+
+[回歸測試](./loss-flatline-evidence.test.mjs) 沿用 [七包 fixture](./capture-window-validation.test.mjs)，以正式重建函式更新變動方向的 WAV、trace 及受影響的 assistant 首 20 ms 摘要。測試提交 `de66cd7ae39ce8fbf0178f0a68cd367e1f8f65ad`，實作提交 `bb9576702225f4c110108216b2206014dfe5e8d6`。
+
+| 驗收與觸發情境                                                   | #4257 與基準                                                         | 修正結果                                                                                                                                               |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1、2 固定 caller，序號 0、65535、0、2 於 40、44、46、100 ms 到達 | 誤收，實收 3 包，重排、重送、遺失各 1 包。80 ms，`silencePpm=250000` | 同一 WAV 與 trace 由 `projectTrack` 拒絕，錯誤碼 `silent_caller_wav`。測試鎖定兩個完整摘要。                                                           |
+| 2 assistant 缺序號 1 且固定，或任一方向只有重送從 PCM 8 變成 16  | 三例都誤收                                                           | 依 `firstArrivalIndices` 選樣，各報對應方向的 `silent_*_wav`。                                                                                         |
+| 3 兩方向實收 PCM 8、8、16，第三幀缺包                            | 振幅差 8，通過                                                       | 仍通過。完整 WAV 摘要 `3fb630c60691b102504d74b1e3f1e7e225709877506bbb8b2b5d99085c0f0b7e`，3 包、480 bytes、遺失 1 包、80 ms、靜音 250000 ppm、削波 0。 |
+| 3 首次收到整幀零而重送有聲，或回繞前最後一個樣本為零             | 兩向均通過                                                           | 實收零仍提供振幅差 8，含補零分別為 500000 與 251563 ppm。原七包媒體摘要及插話判定回歸通過。                                                            |
+
+在儲存庫根目錄以 Node.js v22.23.2、Vitest 4.1.4 執行。工作樹證據目錄為 `.local/VOICE-E2E-RTP-001-DEV-20/`。初始重現見 `baseline.log`，另用 `node --import` 載入 #4257 的兩個實作檔重驗，見 `load-old.mjs`、`old-probe.log`（退出 0）。下列首條測試在基準及 #4257 都是 6 通過、4 失敗、0 略過，四例均為 `Missing expected exception`，退出 1，見 `red.log`、`old-tests.log`。
+
+```bash
+d=tests/e2e/voice-audio/rtp
+timeout 30s node --test --test-reporter=spec "$d"/loss-flatline-evidence.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/interrupt-evidence-binding.test.mjs
+timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
+timeout 60s node --test --test-reporter=spec "$d"/../faults/{fault-media-evidence,fault-conversation-media}.test.mjs
+timeout 30s node --test --test-reporter=spec "$d"/../ci/media-receipt.test.mjs
+```
+
+驗收 4 的修正版依序通過 10、62、388（既有 378 加新增 10，含前兩組）、6、60、14 項，各組失敗、取消與略過均為 0，退出 0。見 `focused.log`、`interrupt.log`、`rtp.log`、`vitest.log`、`faults.log`、`receipt.log` 與 `results.log`。
+
+### PR #4274 同步上游修正後的複驗
+
+Gemini 已獨審通過 `4836be7ea7f24e922cf7bdb1b51daa922e7048a0`。[CI 單元分片 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50751597818/job/156623642874) 使用基準 `f4da54d68bc03f6c40bdb304e40630bab3b3796e`，6649 通過、25 失敗、61 略過，退出 1。25 項失敗都在 `tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts`。舊 fixture 缺少 `verifyStep` 用 `latestRequest` 核對的重訂事件，命令在收據故障注入前返回，`rejectReceiptWrite` 報錯。
+
+| 驗收 4 複驗項目                                                                                                                      | 同步前重現                                                                           | 合併 dev 的 #4268（`bdc5955a34c36902631ab49f0a3843e17495b085`）後                                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| W7 重訂單檔，`timeout 60s node_modules/.bin/vitest run tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts` | 14 通過、25 失敗、0 略過，退出 1。失敗名稱逐項符合 CI                                | 45 通過、0 失敗、0 略過，退出 0，含原 25 項。沿用 #4268 的事件和確認配對，未另改 W7                                                       |
+| 上列六組離線命令                                                                                                                     | #4257 反例複驗仍誤收，`silencePpm=250000`，新增案例在舊版仍為 6 通過、4 失敗、0 略過 | 同步提交 `6baad8cf91e940b5a3162025805a0c9f814f648b` 保留 RTP 實作與測試。依序通過 10、62、388、6、60、14 項，各組失敗及略過均為 0，退出 0 |
+
+本輪證據在 `.local/VOICE-E2E-RTP-001-DEV-20/resync-4268/` 的 `ci-50751597818-job-156623642874.log`、`w7-before.json`、`w7-after.json`、`old-probe.log`、`old-tests.log`、`checks.sh`、各組日誌與 `results.log`。W7 單元測試使用模擬連線池，未驗實際 PostgreSQL。
+
+最終候選 SHA 見本卡 handoff，待 Gemini 重新獨審、同版完整 CI 與 dev 合併。合併後由 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前接回 `buildTrackEvidence`。本卡只驗離線合成資料，真實同連線收發、回程音訊及外部驗收由原卡核對。
