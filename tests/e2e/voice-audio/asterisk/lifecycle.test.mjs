@@ -26,17 +26,18 @@ export function freshNamespace() {
 
 let nextPid = 1000;
 class FakeProcess extends EventEmitter {
-  constructor({ exitOn = ["SIGTERM"], pid } = {}) {
+  constructor({ exitOn = ["SIGTERM"], pid, scheduleExit = setImmediate } = {}) {
     super();
     this.calls = [];
     this.exitOn = exitOn;
+    this.scheduleExit = scheduleExit;
     this.pid = pid ?? nextPid++;
   }
 
   kill(signal) {
     this.calls.push(signal);
     if (this.exitOn.includes(signal)) {
-      setImmediate(() => this.emit("exit", null, signal));
+      this.scheduleExit(() => this.emit("exit", null, signal));
     }
   }
 }

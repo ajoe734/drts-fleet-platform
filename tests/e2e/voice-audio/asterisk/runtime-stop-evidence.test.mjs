@@ -17,7 +17,9 @@ const zeroCounts = {
 function callHarness(outcome, exitOn) {
   const controller = new AbortController();
   return createHarness(freshNamespace(), {
-    processOptions: { exitOn },
+    // Deliver a requested exit before the 5 ms grace timer can race the
+    // next event loop turn. Ignored signals still use the real stop deadline.
+    processOptions: { exitOn, scheduleExit: queueMicrotask },
     stopTimeoutMs: 20,
     driver: { stopGraceMs: 5 },
     signal: controller.signal,
