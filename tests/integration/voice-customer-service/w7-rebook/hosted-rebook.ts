@@ -63,7 +63,22 @@ async function exercise(h: Journey, taxi: OriginalTaxi, scenario: Scenario) {
   const receipt = (op: string) =>
     h.repository.findOperationReceiptByExecutionRef(keys.session.sid, op);
   async function snapshot(expected: Expected) {
+    const { rows: cancellations } = await h.read().query(
+      `SELECT event_ref, operation_ref, event_type, public_projection
+         FROM voice.application_event
+        WHERE voice_session_id=$1 AND event_type IN ('cancel_booking_completed','cancel_booking_failed')`,
+      [keys.session.sid],
+    );
+    expect(cancellations).toEqual([
+      {
+        event_ref: expect.any(String),
+        operation_ref: cancel,
+        event_type: "cancel_booking_completed",
+        public_projection: trace.cancelled.data,
+      },
+    ]);
     const state = {
+      cancellations,
       expected,
       ...(await readRebookFollowupSnapshot(h.read(), keys)),
       cancellation: await receipt(cancel),
@@ -77,7 +92,8 @@ async function exercise(h: Journey, taxi: OriginalTaxi, scenario: Scenario) {
   }
   const afterCancel = await snapshot({ state: "drafting" });
   expect(afterCancel.followups).toEqual([]);
-  const steps: RebookEvidenceObservation[] = [];
+  const steps: (RebookEvidenceObservation &
+    Pick<typeof afterCancel, "cancellations">)[] = [];
   const queries: VoiceToolExecutionResult[] = [];
   const tracking = observeTracking();
   const command = {
@@ -254,6 +270,8 @@ async function exercise(h: Journey, taxi: OriginalTaxi, scenario: Scenario) {
         scenario === "immediate-success" ? scenario : undefined,
       );
     assertRebookOperationProjections(keys, [afterCancel, ...steps]);
+    for (const step of steps)
+      expect(step.cancellations).toEqual(afterCancel.cancellations);
     // Retain public responses and independent evidence. The full replacement
     // detail includes caller contacts and addresses and stays in memory.
     return {

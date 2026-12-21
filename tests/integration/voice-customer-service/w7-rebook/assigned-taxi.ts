@@ -326,6 +326,19 @@ export async function prepareAssignedRebook(h: Journey, taxi: OriginalTaxi) {
     });
     const released = await dispatchSnapshot(h, assignmentId, true);
     const second = await present("replacement", preview, first.proof);
+    // Even on the correct session and current lease, the first answer must
+    // not consume the armed replacement or initiate follow-up.
+    const reusedAnswer = await h.ports.executeToolCall(
+      {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: create.proposalRef, decision: "confirm" },
+      },
+      await context(first.proof),
+    );
+    expect(reusedAnswer).toMatchObject({
+      outcome: "rejected",
+      error_code: "CAPABILITY_UNAVAILABLE",
+    });
     return {
       keys,
       plan,
@@ -333,7 +346,16 @@ export async function prepareAssignedRebook(h: Journey, taxi: OriginalTaxi) {
       context,
       answer: () => context(second.proof),
       pair: { cancellation: first.capture, replacement: second.capture },
-      trace: { change, preview, removal, before, held, cancelled, released },
+      trace: {
+        change,
+        preview,
+        removal,
+        before,
+        held,
+        cancelled,
+        released,
+        reusedAnswer,
+      },
     };
   } finally {
     leg.close();
