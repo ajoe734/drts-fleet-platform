@@ -250,7 +250,8 @@ function fitNeighbourhood(
   cached?: {
     sum: Float64Array;
     power: Float64Array;
-    dot: (start: number) => number;
+    dots: Float64Array;
+    cross: Float64Array;
   },
 ): boolean | undefined {
   const n = input.length;
@@ -281,8 +282,8 @@ function fitNeighbourhood(
       const k = first + j;
       sz = cached.sum[k + n]! - cached.sum[k]!;
       zz = cached.power[k + n]! - cached.power[k]!;
-      zy = cached.dot(k);
-      for (let i = 0; i < n; i++) xz += pcm[k + i]! * pcm[anchor + i]!;
+      zy = cached.dots[j]!;
+      xz = cached.cross[j]!;
     } else {
       for (let i = 0; i < n; i++) {
         const z = pcm[first + j + i]!;
@@ -488,9 +489,11 @@ const MAX_NEAR_MS = 2000;
 const MIN_WINDOWED_SPEECH = 10; // 200 ms of voiced packets, excluding pauses
 const TURN_SAMPLES = FRAME * FAR_FRAMES;
 
-// At most 128 neighbourhoods, each with <= 481 raw correlations and
+// At most 192 neighbourhoods, each with <= 481 raw correlations and
 // sharing a snapshot of at most eight packets with its sibling fits.
-const MAX_PENDING_FITS = 128;
+const MAX_PENDING_FITS = 192;
+// Reusing cross products must not allow unbounded triple enumeration.
+const MAX_FITS_PER_PACKET = 12;
 interface PendingFit {
   input: Int16Array;
   sum: number;
@@ -498,7 +501,7 @@ interface PendingFit {
   anchor: number;
   left: number;
   dots: Float64Array;
-  cost: number;
+  lagCost: number;
 }
 
 class AnswerEchoScan {
@@ -743,10 +746,44 @@ class AnswerEchoScan {
   }
 
   #drainFits(): boolean | undefined {
-    while (this.#fits.length) {
-      const { cost, input, sum, variance, anchor, left, dots } = this.#fits[0]!;
+    // Consecutive peaks often differ by just one sample. Slide each
+    // raw reference/reference dot by the same offset as the anchor. G.711
+    // products and their sums are exact integers in Float64. Never carry
+    // this scratch vector or a reference to the rolling FFT into a new call.
+    let previous: PendingFit | undefined;
+    let cross: Float64Array | undefined;
+    for (let i = 0; i < MAX_FITS_PER_PACKET && this.#fits.length; i++) {
+      const fit = this.#fits[0]!;
+      const { lagCost, input, sum, variance, anchor, left, dots } = fit;
+      const n = input.length;
+      const step =
+        previous &&
+        previous.input === input &&
+        previous.dots.length === dots.length &&
+        anchor - previous.anchor === left - previous.left
+          ? anchor - previous.anchor
+          : n;
+      const slide = 2 * step < n;
+      const cost = lagCost + 2 * n + dots.length * (slide ? 2 * step : n);
       if (cost > this.#remaining) break;
       this.#remaining -= cost;
+      cross ??= new Float64Array(2 * MAX_EXTENDED_REFLECTION_DELAY + 1);
+      const pcm = this.pcm;
+      for (let j = 0; j < dots.length; j++) {
+        let raw = 0;
+        const k = left + j;
+        if (slide) {
+          raw = cross[j]!;
+          for (let t = -step; t < 0; t++)
+            raw +=
+              pcm[anchor + n + t]! * pcm[k + n + t]! -
+              pcm[anchor + t]! * pcm[k + t]!;
+        } else {
+          for (let t = 0; t < n; t++) raw += pcm[anchor + t]! * pcm[k + t]!;
+        }
+        cross[j] = raw;
+      }
+      previous = fit;
       const result = fitNeighbourhood(
         this.pcm,
         input,
@@ -755,7 +792,7 @@ class AnswerEchoScan {
         anchor,
         left,
         left + dots.length - 1,
-        { sum: this.#sum, power: this.#power, dot: (i) => dots[i - left]! },
+        { sum: this.#sum, power: this.#power, dots, cross },
       );
       if (result !== false) return result;
       this.#fits.shift();
@@ -864,7 +901,8 @@ class AnswerEchoScan {
         right = Math.min(last - 1, a + delay);
       const width = right - left + 1;
       const lags = Math.min(delay, width - 1);
-      const cost = n * (2 + width) + lags * (n + 2 * (width - 1) - (lags + 1));
+      // Each lag needs one full dot and width - lag - 1 sliding updates.
+      const lagCost = lags * (n + 2 * (width - 1) - (lags + 1));
       const local = new Float64Array(width);
       for (let j = 0; j < width; j++) local[j] = total(left + j);
       this.#fits.push({
@@ -874,7 +912,7 @@ class AnswerEchoScan {
         anchor: a,
         left,
         dots: local,
-        cost,
+        lagCost,
       });
     }
     return overflow ? undefined : false;
