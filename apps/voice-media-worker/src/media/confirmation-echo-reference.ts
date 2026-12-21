@@ -438,13 +438,10 @@ class ReflectionBounds {
     return (index + 1) * BLOCK <= this.#end ? this.#blocks[index] : undefined;
   }
 
-  extend(pcm: Int16Array, length: number) {
+  extend(pcm: Int16Array, length: number, budget = MAX_SAMPLE_PRODUCTS) {
     const size = this.#sums.length;
     // Limit work even if a provider supplies an entire response at once.
-    const stop = Math.min(
-      length,
-      this.#end + Math.floor(MAX_SAMPLE_PRODUCTS / (LAGS + 2)),
-    );
+    const stop = Math.min(length, this.#end + Math.floor(budget / (LAGS + 2)));
     for (; this.#end < stop; ++this.#end) {
       const end = this.#end;
       // Advancing two samples slides the projected window by one pair.
@@ -495,7 +492,8 @@ class ReflectionBounds {
 // forward transform and one inverse per pair of blocks.
 const FFT_SIZE = 1024;
 const STRIDE = FFT_SIZE - FRAME;
-const FFT_PRODUCTS = 2 * FFT_SIZE * Math.log2(FFT_SIZE);
+// The two shortest stages use only additions and sign changes.
+const FFT_PRODUCTS = 2 * FFT_SIZE * (Math.log2(FFT_SIZE) - 2);
 const cos = Float64Array.from({ length: FFT_SIZE / 2 }, (_, i) =>
   Math.cos((2 * Math.PI * i) / FFT_SIZE),
 );
@@ -503,13 +501,48 @@ const sin = Float64Array.from({ length: FFT_SIZE / 2 }, (_, i) =>
   Math.sin((2 * Math.PI * i) / FFT_SIZE),
 );
 
+// Combine the length-two and length-four butterflies. The only
+// nontrivial twiddle is +/- i (exchange the two components and negate one).
+function butterflies4(block: Float64Array, inverse: boolean) {
+  const N = FFT_SIZE;
+  for (let a = 0; a < N; a += 4) {
+    const b = a + N;
+    const r0 = block[a]!,
+      r1 = block[a + 1]!,
+      r2 = block[a + 2]!,
+      r3 = block[a + 3]!;
+    const i0 = block[b]!,
+      i1 = block[b + 1]!,
+      i2 = block[b + 2]!,
+      i3 = block[b + 3]!;
+    block[a] = r0 + r1 + r2 + r3;
+    block[b] = i0 + i1 + i2 + i3;
+    if (inverse) {
+      block[a + 1] = r0 - r1 - i2 + i3;
+      block[b + 1] = i0 - i1 + r2 - r3;
+      block[a + 2] = r0 + r1 - r2 - r3;
+      block[b + 2] = i0 + i1 - i2 - i3;
+      block[a + 3] = r0 - r1 + i2 - i3;
+      block[b + 3] = i0 - i1 - r2 + r3;
+    } else {
+      block[a + 1] = r0 + r2 - r1 - r3;
+      block[b + 1] = i0 + i2 - i1 - i3;
+      block[a + 2] = r0 - r2 + i1 - i3;
+      block[b + 2] = i0 - i2 - r1 + r3;
+      block[a + 3] = r0 - r2 - i1 + i3;
+      block[b + 3] = i0 - i2 + r1 - r3;
+    }
+  }
+}
+
 // Forward decimation in frequency and inverse decimation in time use the
 // same bit-reversed frequency order. Normalisation is done on extraction.
 function transform(block: Float64Array, inverse: boolean) {
   const N = FFT_SIZE;
+  if (inverse) butterflies4(block, true);
   for (
-    let half = inverse ? 1 : N / 2;
-    half >= 1 && half < N;
+    let half = inverse ? 4 : N / 2;
+    half >= 4 && half < N;
     half = inverse ? half * 2 : half / 2
   ) {
     const step = N / (2 * half);
@@ -538,6 +571,7 @@ function transform(block: Float64Array, inverse: boolean) {
       }
     }
   }
+  if (!inverse) butterflies4(block, false);
 }
 
 const NEAR_FRAMES = 3;
@@ -582,12 +616,15 @@ class AnswerEchoScan {
     // the accumulated correlations, never just the prefix of the turn.
     if (this.#count) this.#count = -1;
     const size = FRAME + stable;
+    const before = this.#spectra.length;
+    const samples = size - this.#indexed;
     let start = this.#spectra.length * 2 * STRIDE;
     while (start + STRIDE + FFT_SIZE <= size) {
       this.#block(start);
       start += 2 * STRIDE;
     }
     this.#prefix(size);
+    return 2 * samples + (this.#spectra.length - before) * FFT_PRODUCTS;
   }
 
   #prefix(stop: number) {
@@ -781,7 +818,9 @@ class AnswerEchoScan {
       const left = Math.max(first, a - delay),
         right = Math.min(last - 1, a + delay);
       const width = right - left + 1;
-      this.#remaining -= n * (2 + width) + delay * (n + 2 * width);
+      const lags = Math.min(delay, width - 1);
+      this.#remaining -=
+        n * (2 + width) + lags * (n + 2 * (width - 1) - (lags + 1));
       if (this.#remaining < 0) return undefined;
       const result = fitNeighbourhood(
         pcm,
@@ -986,8 +1025,12 @@ export class ConfirmationEchoReference {
     // the next delta. Only index samples that can no longer change.
     const stable =
       headRemaining > chunk.length ? this.#length - 3 * FRAME : this.#length;
-    this.#answer?.extend(stable);
-    (this.#bounds ??= new ReflectionBounds()).extend(this.#samples, stable);
+    const spent = this.#answer?.extend(stable) ?? 0;
+    (this.#bounds ??= new ReflectionBounds()).extend(
+      this.#samples,
+      stable,
+      MAX_SAMPLE_PRODUCTS - spent - FRAME,
+    );
     return true;
   }
 
