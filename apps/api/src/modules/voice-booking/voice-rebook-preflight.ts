@@ -883,7 +883,7 @@ export async function verifiedBinding(
   p: VoiceProposalRecord,
   request: RebookRequest,
   tx?: VoiceQueryExecutor,
-  check: "current" | "expired" | "abandoned" = "current",
+  check: "current" | "expired" | "abandoned" | "history" = "current",
 ): Promise<RebookBinding | null> {
   const b = p.payload?.rebook as RebookBinding | undefined;
   const isCreate = p.effect === "create_booking";
@@ -949,9 +949,13 @@ export async function verifiedBinding(
     (!isCreate &&
       (intent.targetResourceType !== "order" ||
         intent.targetResourceRef !== b.bookingRef)) ||
-    (p.status === "consumed"
-      ? intent.status !== "committed" || intent.boundOrderId !== b.bookingRef
-      : intent.boundOrderId != null || intent.status !== unboundStatus)
+    // Historical creation may have committed a different order, failed, or
+    // rolled back to drafting. Follow-up checks its binding and both receipts
+    // together. Never allow these states to qualify another confirmation.
+    (!(check === "history" && isCreate) &&
+      (p.status === "consumed"
+        ? intent.status !== "committed" || intent.boundOrderId !== b.bookingRef
+        : intent.boundOrderId != null || intent.status !== unboundStatus))
   )
     return null;
   return b;

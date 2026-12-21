@@ -115,7 +115,7 @@ function playbackAnswer(
 // permanent permission for a second action via its new call_resource_link.
 export async function hasRebookAccess(
   repo: VoiceBookingRepository,
-  tx: VoiceQueryExecutor,
+  tx: VoiceQueryExecutor | undefined,
   session: VoiceSessionRecord,
   binding: RebookBinding,
   context: TrustedExecutionContext,
@@ -147,7 +147,7 @@ export async function hasRebookAccess(
   const intents = await repo.listSessionIntents(sid, tx);
   const cancelOp = rebookRefs(binding.attemptRef).cancelOp;
   const cancellation = intents.find((i) => i.operationRef === cancelOp);
-  const links = await repo.listCallResourceLinks(sid, "order", tx, true);
+  const links = await repo.listCallResourceLinks(sid, "order", tx, !!tx);
   if (
     links.some(
       (l) =>
