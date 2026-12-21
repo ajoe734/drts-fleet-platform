@@ -153,6 +153,7 @@ function snapshot({
   failedVerdict = "fail",
   reviewOrder = "single",
   secondCaseCharge = 0,
+  ceiling = 200,
   failureCharge = null as number | null,
   sharedRun = false,
 } = {}) {
@@ -466,7 +467,7 @@ function snapshot({
         channels: 1,
         packetizationMs: 20,
       },
-      costCeilingUsdMicros: 200,
+      costCeilingUsdMicros: ceiling,
       executionAuthorization: trace(`${candidateSha}-${profile}-authorization`),
       budgetReservation: trace(`${candidateSha}-${profile}-reservation`),
       pricingSha256: hash(`${candidateSha}-${profile}-pricing`),
@@ -829,6 +830,43 @@ it.each([
     ]);
   },
 );
+
+it.each([{ candidate: previous }, { ceiling: 201 }])(
+  "never joins the same run hashes across a repinned scope %j",
+  async (options) => {
+    const audio = snapshot();
+    const alternate = snapshot(options);
+    const freeze = release(current, current, attemptsFrom(alternate));
+    const { review } = await check(audio, freeze, 0);
+    expect(review.scopeConsistency.releaseRejected).toEqual([]);
+    expect(review.costConsistency.status).toBe("unknown");
+    const missing = review.costConsistency.groups.flatMap(
+      (group: { runs: { gap?: string }[] }) =>
+        group.runs.map((run) => run.gap).filter(Boolean),
+    );
+    const count = "ceiling" in options ? 3 : 2;
+    expect(missing.sort()).toEqual([
+      ...Array(count).fill("missing_audio_run"),
+      ...Array(count).fill("missing_release_run"),
+    ]);
+  },
+);
+
+it("rejects a surviving cost prefix after the audio reader discards a duplicate", async () => {
+  const audio = snapshot();
+  const freeze = release(current, current, attemptsFrom(audio));
+  const path = join(audio, "index.json");
+  const index = JSON.parse(readFileSync(path, "utf8"));
+  index.audioAttempts.push(index.audioAttempts[0]);
+  writeFileSync(path, JSON.stringify(index));
+  const { report, review } = await check(audio, freeze, 2);
+  expect(report.rejected).toEqual([{ index: 3, code: "duplicate_run" }]);
+  expect(review.costConsistency).toEqual({
+    status: "unknown",
+    groups: [],
+    gaps: ["audio_input_error"],
+  });
+});
 
 it("detects a verdict-only change on the same failed execution", async () => {
   const failures = ["DIALOGUE_SEMANTICS"];
