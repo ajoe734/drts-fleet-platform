@@ -471,8 +471,11 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
       // A headerless POST has no durable request identity: after DELETE, an
       // identical delayed POST is indistinguishable from a new registration.
       // Require an explicit fresh idempotency key to re-enable the same token
-      // on this binding. Check history before revoking any active target (even
-      // if another driver currently owns the token).
+      // on this binding. A rotated token remains stale across V0078 binding
+      // replacement. A rebound token can transfer again only while currently
+      // active on this very driver/device; otherwise an old owner must not
+      // reclaim it. Check before any active mutation (including another
+      // driver's active ownership of the token).
       const staleResult = await client.query<StaleTokenHistoryRow>(
         `
           SELECT status, status_reason
@@ -482,12 +485,29 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
             AND (
               status = 'invalidated'
               OR (
-                binding_id = $3
+                driver_id = $5
+                AND device_id = $6
                 AND status = 'revoked'
                 AND (
-                  status_reason IN ('token_rotated', 'token_rebound')
-                  OR (status_reason = 'driver_unregistered' AND $4 = false)
+                  status_reason = 'token_rotated'
+                  OR (
+                    status_reason = 'token_rebound'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM iam.driver_push_device_targets current_target
+                      WHERE current_target.provider = $1
+                        AND current_target.token_sha256 = $2
+                        AND current_target.driver_id = $5
+                        AND current_target.device_id = $6
+                        AND current_target.status = 'active'
+                    )
+                  )
                 )
+              )
+              OR (
+                binding_id = $3
+                AND status = 'revoked'
+                AND status_reason = 'driver_unregistered'
+                AND $4 = false
               )
             )
           ORDER BY CASE WHEN status = 'invalidated' THEN 0 ELSE 1 END
@@ -498,6 +518,8 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
           tokenSha256,
           binding.binding_id,
           Boolean(idempotencyKey),
+          binding.driver_id,
+          binding.device_id,
         ],
       );
       const staleRow = staleResult.rows[0];
