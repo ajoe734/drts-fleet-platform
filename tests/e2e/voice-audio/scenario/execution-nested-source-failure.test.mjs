@@ -36,7 +36,11 @@ const playbackIndex = indexPlaybackAssets(
     })),
 );
 
-function driver(t, run, { nested, receiverFailure, failCleanup }) {
+function driver(
+  t,
+  run,
+  { nested, receiverFailure, failCleanup, subscribeFailure },
+) {
   const time = createMonotonicClock();
   const controller = new AbortController();
   const { signal } = controller;
@@ -66,6 +70,10 @@ function driver(t, run, { nested, receiverFailure, failCleanup }) {
     source: {
       subscribe(callbacks) {
         observer = callbacks;
+        if (subscribeFailure) {
+          first();
+          throw subscribeFailure;
+        }
         return () => {
           unsubscribes++;
           if (failCleanup) throw new Error("unsubscribe failed");
@@ -86,16 +94,7 @@ function driver(t, run, { nested, receiverFailure, failCleanup }) {
     },
     send(command) {
       sent.push(command);
-      if (nested === "playback") observer.playback();
-      if (nested === "invalid event") {
-        // Only the executor may supply a tick.
-        observer.event({ type: "tick", atMs: time.now(), callIdHash });
-      }
-      if (nested) {
-        // The failed callback must stop further work even before send exits.
-        observer.playback();
-        observer.end();
-      }
+      nested?.(observer, time.now());
       resumed = true;
       if (receiverFailure) throw receiverFailure;
     },
@@ -104,43 +103,62 @@ function driver(t, run, { nested, receiverFailure, failCleanup }) {
   function event(type, fields) {
     observer.event({ type, callIdHash, atMs: time.advance(1), ...fields });
   }
-  event("sip_invite");
-  event("sip_answer", { status: 200 });
-  event("bridge_join", { bridgeIdHash: "bridge" });
-  event("rtp_first_frame", { direction: "in" });
-  event("session_ready", { sessionIdHash: "session" });
-  event("proposal_presented", readback);
-  time.advance(1);
-  observer.playback();
+  function first() {
+    event("sip_invite");
+    event("sip_answer", { status: 200 });
+    event("bridge_join", { bridgeIdHash: "bridge" });
+    event("rtp_first_frame", { direction: "in" });
+    event("session_ready", { sessionIdHash: "session" });
+    event("proposal_presented", readback);
+    time.advance(1);
+    observer.playback();
+  }
+  if (!subscribeFailure) first();
 
-  function assertStopped() {
+  function assertStopped(expectedReads) {
     assert.equal(resumed, true);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].media.turn_id, "utt_c10_01");
     assert.equal(sent[0].playbackIdHash, "readback");
-    assert.equal(reads, nested === "playback" ? 2 : 1);
+    assert.equal(reads, expectedReads);
     assert.equal(remove.mock.callCount(), 1);
     assert.deepEqual(getEventListeners(signal, "abort"), []);
     assert.deepEqual(
       alarms.map((alarm) => alarm.disarms),
       [1, 1, 1],
     );
-    assert.equal(unsubscribes, 1);
+    assert.equal(unsubscribes, subscribeFailure ? 0 : 1);
   }
   return {
     done,
     sourceFailure,
-    assertDetachedAndLateNoop() {
-      assertStopped();
+    assertDetachedAndLateNoop(expectedReads) {
+      assertStopped(expectedReads);
       observer.playback();
       event("sip_bye");
       observer.end();
       observer.error();
       controller.abort();
       for (const alarm of alarms) alarm.wake();
-      assertStopped();
+      assertStopped(expectedReads);
     },
   };
+}
+
+function playback(observer) {
+  observer.playback();
+}
+
+function repeatedPlayback(observer) {
+  observer.playback();
+  // The failed callback must stop further work even before send exits.
+  observer.playback();
+  observer.end();
+}
+
+function invalidEvent(observer, atMs) {
+  // Only the executor may supply a tick.
+  observer.event({ type: "tick", atMs, callIdHash });
 }
 
 for (const run of [executeCase, executeAndVerifyCase]) {
@@ -148,37 +166,48 @@ for (const run of [executeCase, executeAndVerifyCase]) {
     const receiverFailure = new Error("receiver failed");
     const d = driver(t, run, { receiverFailure });
     await assert.rejects(d.done, (error) => error === receiverFailure);
-    d.assertDetachedAndLateNoop();
+    d.assertDetachedAndLateNoop(1);
   });
 
-  for (const [nested, failCleanup] of [
-    ["playback", false],
-    ["playback", true],
-    ["invalid event", false],
+  test(`C10 ${run.name} subscribe throws after nested source and receiver failures`, async (t) => {
+    const subscribeFailure = new Error("subscribe failed");
+    const d = driver(t, run, {
+      nested: playback,
+      receiverFailure: new Error("receiver failed"),
+      subscribeFailure,
+    });
+    await assert.rejects(d.done, (error) => error === subscribeFailure);
+    d.assertDetachedAndLateNoop(2);
+  });
+
+  for (const [nested, reads, failCleanup] of [
+    [playback, 2, false],
+    [repeatedPlayback, 2, true],
+    [invalidEvent, 1, false],
   ]) {
-    const label = failCleanup ? `${nested} and unsubscribe` : nested;
-    test(`C10 ${run.name} receiver throws after nested ${label} failure`, async (t) => {
+    const label = `${nested.name} failure${failCleanup ? " with failing cleanup" : ""}`;
+    test(`C10 ${run.name} receiver throws after nested ${label}`, async (t) => {
       const receiverFailure = Object.freeze(new Error("receiver failed"));
       const d = driver(t, run, { nested, receiverFailure, failCleanup });
       await assert.rejects(d.done, (error) => {
         assert.equal(error, receiverFailure);
         return true;
       });
-      d.assertDetachedAndLateNoop();
+      d.assertDetachedAndLateNoop(reads);
     });
 
-    test(`C10 ${run.name} receiver returns after nested ${label} failure`, async (t) => {
+    test(`C10 ${run.name} receiver returns after nested ${label}`, async (t) => {
       const d = driver(t, run, { nested, failCleanup });
       await assert.rejects(
         d.done,
-        nested === "playback"
+        nested !== invalidEvent
           ? (error) => error === d.sourceFailure
           : {
               name: "TypeError",
               message: "Expected an observed timeline event",
             },
       );
-      d.assertDetachedAndLateNoop();
+      d.assertDetachedAndLateNoop(reads);
     });
   }
 }
