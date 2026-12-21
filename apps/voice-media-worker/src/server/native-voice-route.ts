@@ -287,6 +287,7 @@ export class NativeVoiceCallRoute {
   // needs a whole utterance. Only consecutive quiet frames reopen this gate,
   // even across playback, cancellation or loss of the captured segment.
   private confirmationSilenceMs = Infinity;
+  private previousSpeechCandidate = false;
   private inboundFrameSeq = 0;
   private evictedBeforeConnectSeq = 0;
   private nativeInput: NativeInputTurn | undefined;
@@ -309,6 +310,7 @@ export class NativeVoiceCallRoute {
   private readbackPlaybackSeq = 0;
   private recentOutput: RecentCarrierAudio | undefined;
   private outputEpoch: number;
+  private arrivedAt = 0;
   private echoReference: ConfirmationEchoReference | undefined;
   private completedReadback: CompletedReadback | undefined;
   private callerSegment:
@@ -441,7 +443,10 @@ export class NativeVoiceCallRoute {
     this.duplexSession = options.createDuplexSession(this.fence);
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
-      isLikelyEcho: (samples) => this.echoReference?.isLikelyEcho(samples),
+      isLikelyEcho: (samples) =>
+        this.completedReadback
+          ? this.echoReference?.checkAnswerPacket(samples, true, this.arrivedAt)
+          : this.echoReference?.isLikelyEcho(samples),
     });
     this.unsubscribe = this.duplexSession.onEvent((event) =>
       this.handleDuplexEvent(event),
@@ -524,6 +529,7 @@ export class NativeVoiceCallRoute {
    */
   handleInboundAudio(chunk: Uint8Array): void {
     if (this.closed || this.recovery?.pending) return;
+    const arrivedAt = performance.now();
     const frameSeq = ++this.inboundFrameSeq;
     const frameDurationMs =
       (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
@@ -560,17 +566,35 @@ export class NativeVoiceCallRoute {
     // route's own turn-taking signal, independent of the provider's
     // connection state.
     this.expireStaleReadback();
-    const assessment = this.vad.assessPcm16(muLawToPcm16(chunk));
+    const pcm = muLawToPcm16(chunk);
+    this.arrivedAt = arrivedAt;
+    if (this.completedReadback && !this.callerSegment)
+      this.echoReference?.resetAnswer();
+    const assessment = this.vad.assessPcm16(pcm);
     const turnGapMs = this.inputSilenceDurationMs();
     const startsUtterance = this.confirmationSilenceMs >= turnGapMs;
-    this.confirmationSilenceMs = assessment.speechCandidate
-      ? 0
-      : this.confirmationSilenceMs + frameDurationMs;
+    // A decaying syllable can fall just below VAD one packet before the
+    // actual pause. Give only that first packet a release margin (6 dB).
+    // It still contributes silence to the recording, never caller evidence.
+    // Keep the same boundary after a rejected frame so the suffix cannot
+    // start a new confirmation just because the prefix was retired.
+    const trailingPacket =
+      this.previousSpeechCandidate &&
+      assessment.rms >=
+        (this.options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD) / 2;
+    this.previousSpeechCandidate = assessment.speechCandidate;
+    this.confirmationSilenceMs =
+      assessment.speechCandidate || trailingPacket
+        ? 0
+        : this.confirmationSilenceMs + frameDurationMs;
     if (
       assessment.speechCandidate &&
-      (assessment.likelyEcho || !assessment.echoChecked)
+      (this.confirmationDecision ||
+        assessment.likelyEcho ||
+        !assessment.echoChecked)
     ) {
-      // Never trim an uncertain or reflected syllable out of a decision.
+      // Cancel a dispatched decision before any new input callbacks. Never
+      // trim an uncertain or reflected syllable out of a collecting segment.
       this.retireConfirmationInput();
     }
     if (assessment.speechCandidate && !assessment.likelyEcho) {
@@ -588,9 +612,6 @@ export class NativeVoiceCallRoute {
         this.startNativeInput(silenceGapMs, frameSeq);
         const ref = `utt_${this.options.sessionId}_${++this.callerUtteranceSeq}`;
         this.recordCallerUtteranceRef(ref);
-        // A short gap inside a segment has not dispatched a decision yet.
-        // Once dispatched, every new onset retires it before any queued tool.
-        if (this.confirmationDecision) this.retireConfirmationInput();
         if (
           startsUtterance &&
           assessment.echoChecked &&
@@ -646,12 +667,25 @@ export class NativeVoiceCallRoute {
       segment.audio.set(chunk, segment.length);
       segment.speechEnd = segment.length + chunk.length;
     } else {
+      if (
+        this.echoReference?.checkAnswerPacket(
+          pcm,
+          false,
+          arrivedAt,
+          Math.ceil((turnGapMs - this.confirmationSilenceMs) / frameDurationMs),
+        ) !== false
+      ) {
+        this.retireConfirmationInput();
+        return;
+      }
       // Preserve the length of brief pauses without admitting unchecked audio.
       segment.audio.fill(0xff, segment.length, segment.length + chunk.length);
     }
     segment.length += chunk.length;
     if (this.confirmationSilenceMs >= turnGapMs) {
-      this.requestConfirmationDecision();
+      if (!this.echoReference?.canIsolateAnswer() || segment.signal.aborted)
+        this.retireConfirmationInput();
+      else this.requestConfirmationDecision();
     }
   }
 
@@ -1191,6 +1225,7 @@ export class NativeVoiceCallRoute {
     this.clearConfirmationReadback();
     this.suppressProviderAudioForReadback = false;
     this.confirmationSilenceMs = Infinity;
+    this.previousSpeechCandidate = false;
     this.recentCallerUtteranceRefs.length = 0;
     this.retireNativeInput();
     this.supersededUnboundEndSeqs.length = 0;
@@ -1229,6 +1264,7 @@ export class NativeVoiceCallRoute {
   }
 
   private retireConfirmationInput(): void {
+    if (this.callerSegment) this.echoReference?.resetAnswer();
     this.callerSegment?.cancel.abort();
     this.callerSegment?.audio.fill(0);
     this.callerSegment = undefined;
@@ -1247,6 +1283,7 @@ export class NativeVoiceCallRoute {
     )
       return;
     this.callerSegment = undefined;
+    this.echoReference?.resetAnswer();
     const { cancel, signal } = segment;
     const requestId = randomUUID();
     this.confirmationDecision = {
