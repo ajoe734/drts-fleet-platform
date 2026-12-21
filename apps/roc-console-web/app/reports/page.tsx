@@ -1,15 +1,15 @@
-import { getServerLocale } from "@/lib/server-locale";
-import { t, type Locale } from "@/lib/translations";
-import { rocTheme } from "@/lib/roc-theme";
-import { getRocReportsPageData } from "@/lib/roc-page-data";
-import { RocInvestigationLink } from "@/components/roc-investigation-link";
-import { RocRefreshBanner } from "@/components/roc-screen-primitives";
+import { getServerLocale } from "../../lib/server-locale";
+import { t, type Locale } from "../../lib/translations";
+import { rocTheme } from "../../lib/roc-theme";
+import { getRocReportsPageData } from "../../lib/roc-page-data";
+import { RocInvestigationLink } from "../../components/roc-investigation-link";
+import { RocRefreshBanner } from "../../components/roc-screen-primitives";
 import {
   RocGuardrail,
   RocResponseEmptyState,
   RocStatusPill,
   rocReportStatusTone,
-} from "@/components/roc-response-surfaces";
+} from "../../components/roc-response-surfaces";
 import {
   CanvasBtn as Btn,
   CanvasCard as Card,
@@ -78,10 +78,7 @@ export default async function ReportsPage() {
       h: "",
       w: 120,
       r: (row) => (
-        <RocInvestigationLink
-          link={row.investigationLink}
-          locale={locale}
-        />
+        <RocInvestigationLink link={row.investigationLink} locale={locale} />
       ),
     },
   ];
@@ -101,6 +98,7 @@ export default async function ReportsPage() {
         }
       />
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}
