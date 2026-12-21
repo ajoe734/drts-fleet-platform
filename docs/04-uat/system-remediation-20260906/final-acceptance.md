@@ -311,3 +311,31 @@ timeout 35s pnpm exec prettier --check "$old" "$new"
 ```
 
 合併後由 `SR-ACCEPT-001` 從本表 §3 P04／P10 接回來源與缺件，依 §5 另核同版全系統候選及跨角色旅程。母卡、原候選與 20 項相依均保留。
+
+## 8. SR-ACCEPT-001-DEV-8 逐項核對 P04 交付
+
+前次 [#4255](https://github.com/ajoe734/drts-fleet-platform/pull/4255) 候選 `4281129268ff2149cc2c82023795223a73ba81d5` 經 Pi 同版獨審及 CI `50728470298` 成功，合併為 `297e3b30555345de79d824e832fdd294164feb77`。該版總表及接續來源測試與本次基準 `f4da54d68` 相同。§7 保留當時的判斷。
+
+§3 每筆「同版」均已核對 PR head、`candidate_sha`、相同交接批次的獨審核准、`reviewed_sha`、`ci_sha` 及兩個成功 run 的 `headSha`。合併欄另列 GitHub 合入 dev 的提交。#4246 採 Codex 01:49:15 UTC 的核准，排除舊 #4233。#4239 與 #4259 分別採 Gemini 00:51:44 UTC、Pi 05:08:45 UTC 的核准，日期均為 2026-12-21。
+
+| 觸發情境／驗收項 | 依據與修改位置 | 重現與修正結果 | 版本、命令及證據 | 保留限制 |
+| --- | --- | --- | --- | --- |
+| 真實合併收據遭錯拒 | §3 P04、§3.1 及 `continuation-source-reconciliation.test.ts` 的 `reconcile(report)` | 基準舊表與舊測試 37/37 通過。只更新文件後，原入口回報 `P04:retirement`、`P04:backlog` 等七項錯誤，且未查 #4259。改用逐項驗證後相同輸入通過 | 下方第一條 Vitest 命令在 `6414fcb9b` 退出 1（1 失敗、28 未選），在 `24d223d7a` 退出 0（1 通過、27 未選）。見 `baseline.log`、`red.log`、`green.log` | 只讀取 §3 表列，歷史段落不能補件 |
+| 收據錯配、漏列或重複 | `continuation-milestone-reconciliation.ts` 的 `readContinuationRow`、`reconcileRetirementMilestones` 與同名測試 | 任務依標籤對應各自的 PR、獨審、兩個 CI run、job 與合併版。交換整筆、混用 SHA、缺審、CI 未過均拒絕。用重複收據替換另一項時，原先只比數量會漏判，已加驗任務 ID 唯一性 | `ai-status.sh show`、`gh pr view`、`gh run view`、`git merge-base --is-ancestor` 與檔案比對退出 0。見 `board.jsonl`、`reviews.jsonl`、`pr-*.json`、`runs.jsonl`、`git.log`。重複案例以 `d0906913c` 加該測試退出 1，`74a90def2` 退出 0，見 `red-duplicate.log`、`green-duplicate.log` | 測試使用日期固定的離線收據，未查詢執行中的服務 |
+| 子項冒充完整退役或外部驗收 | §3 P04／P10、C13 步驟 4、C15 及 `matchesRocBoundary` | 拒絕挪用子卡候選、主卡誤標合併或已驗收、回填歷史映射及把模擬認作實車。§0–2、其餘九個 P 列與 §4–6 和基準相同 | `74a90def2` 兩個接續測試檔 95/95，與基準及原生收據比對退出 0。見 `continuation-final.log`、`verified-74a90def2.log` | 主卡仍受阻，歷史映射、線上 404 與實車實測均未核實 |
+| 完整離線回歸與交審 | `tests/unit/system-remediation/sr-accept-001/`、AV／ROC 邊界及本次三個 TypeScript 檔 | `74a90def2` 對帳 7 檔 189/189，能力邊界 2 檔 21/21，均無跳過。ESLint、Prettier、根設定限定型別檢查、跨 app 匯入、檔案分類、文件一致性、提交標記與差異檢查均退出 0 | 下方命令與 `checks-74a90def2.log`。最終版依 handoff、遠端分支與 PR head 的共同 SHA 核對 `checks-<短 SHA>.log` | 本卡 Gemini 獨審、同版完整 hosted CI 及 dev 合併待候選流程記錄。未部署或執行瀏覽器、PG、正式環境驗收 |
+
+本次工作樹的核對紀錄在 `.local/sr-accept-001-dev-8/`。Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4，限定型別檢查沿用 §7 方法。可在對應版本離線重跑。
+
+```bash
+export npm_config_offline=true
+T=tests/unit/system-remediation/sr-accept-001
+timeout 75s pnpm exec vitest run "$T/continuation-source-reconciliation.test.ts" -t 'matches the two runbook mappings'
+timeout 75s pnpm exec vitest run "$T/continuation-milestone-reconciliation.test.ts" -t 'duplicated receipt'
+timeout 125s pnpm exec vitest run --maxWorkers=2 --reporter=default --no-cache "$T/"
+timeout 75s pnpm exec vitest run --maxWorkers=2 tests/unit/av-roc-recorder-boundary-20261220/
+timeout 75s pnpm exec eslint "$T"/continuation-*.ts --max-warnings=0
+timeout 35s pnpm exec prettier --check "$T"/continuation-*.ts
+```
+
+本卡合入 dev 後，`SR-ACCEPT-001` 由 §3 P04 與 §3.1 接回三筆交付和完整退役缺件。母卡原候選、20 項相依與 §5 的 `full_system_candidate_sha`、`full_system_role_journey_evidence` 均維持原狀。
