@@ -182,6 +182,16 @@ jq '.refreezeReview.costConsistency | {status, gaps, groups: [.groups[] | .runs 
 | 共用、重試、預算與缺件     | [雙入口](./refreeze-review.test.ts) 兩案共用一次 73 微美元、缺用量與已報零、200 → 201 超支後重試、換序、改版、改上限、兩側各自拒收。[逐欄測試](./cost-consistency.test.ts) 固定識別改五欄，核對等時、缺件、重複及跨組。    | `candidate/focused.log`。只改固定 scope 內的上限屬投影層測試。                                                                                                                                                                                                                                   |
 | 發布隱私及回歸             | [發布入口](../voice-release-evidence/run-coverage.test.ts) 拒絕自填摘要，雙入口測試確認跨讀取隔離、公開 JSON 無法還原私有資料。兩目錄 Vitest、Node 音訊、工作流守門、嚴格型別、lint、格式、trailers 與差異檢查依候選重跑。 | `12c81c22ea3551b235220949ef4a8f98b5bdd923` 的 `initial/results.log` 記錄 Vitest 613、Node 246、工作流 4 項通過。新增跨版與拒收案例後見 `candidate/results.log`。Gemini 同版獨審、完整 CI 與 dev 合併由候選流程接續。未啟動服務、通話、部署或原卡外部驗收。                                       |
 
+#### DEV-18 首輪 CI 失敗與重驗
+
+[PR #4275](https://github.com/ajoe734/drts-fleet-platform/pull/4275) 首輪候選 `956c3066c82d0579573f44d7fd9bc512ad648d37` 已由 Gemini 獨審。[單元分片 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50752929359/job/156622674303) 在 #4258 基準上有 25 項失敗，全部來自重訂收據故障測試。其餘分片查詢時仍在執行。
+
+| 觸發情境                             | 定位與修正                                                                                                                                                                                                                           | 同一命令的重驗結果                                                                                                                        |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 重訂流程提前返回，未觸發收據寫入故障 | [#4268 的定位紀錄](../voice-w7-rebook-followup-20261212/README.md) 說明 `verifyStep` 缺少 `latestRequest`。合入 dev `bdc5955a34c36902631ab49f0a3843e17495b085`，沿用上游補齊請求與成對確認的測試資料。兩個報告目錄的程式及測試未變。 | 首輪本機 14 過、25 敗，退出 1，失敗名稱與 CI 完全相同。合入後 `2db9ab6a349a76630f9c893f16197c0551c10142` 共 45 過、0 敗、0 略過，退出 0。 |
+
+`timeout 90 node_modules/.bin/vitest run tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts --maxWorkers=1` 使用離線模擬連線。增量證據見 `.local/VOICE-E2E-REPORT-001-DEV-18/ci-50752929359/` 的 `shard1.txt`、`baseline.log`、`names.diff`、`merged.log` 與 `results.log`。新候選須重新獨審、跑完整 CI 並合併 dev。原卡的外部驗收仍待授權。
+
 ### DEV-17 逐次語意評審與助理音訊
 
 `VOICE-E2E-REPORT-001-DEV-17` 合併後，原卡 `VOICE-E2E-REPORT-001` 在 `triage_retest_and_signoff` 沿用上方兩份快照與 [重新凍結覆核入口](./refreeze-review.ts)。覆核人可用下列指令找出待查的組別。組與執行位置均從 0 起算。完整音訊報告原有的評審與錄音雜湊仍須留在受控環境。
