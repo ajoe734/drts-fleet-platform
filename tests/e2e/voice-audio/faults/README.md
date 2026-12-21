@@ -24,7 +24,9 @@
 
 同一前綴須保留 [C07](../../../../tools/voice-d2-live-provider/prepared-case-caller.mjs) 的 `provider_schema_rejected` 事件與 `toolCallIdHash`。同一 session 被拒的 ID 不可重用，新 ID 可獨立通過。相同 call 的矛盾 API 觀測、另一次派送或舊代輸出不得靠過濾或只取第一筆隱藏。每個目標事件附上同一工具的完整紀錄，額外的派送或結果以獨立事件保留，不可把原紀錄再複製一遍。計畫缺證會拋 `invalid_fault_plan`，事件缺證或衝突無法觸發工具故障。
 
-呼叫 `scheduleFaults(plan, events, nowMs)` 時須傳入完整觀測序列，保留其他代次與同時刻的事件。`toolHistory` 檢查所有 `atMs <= nowMs` 的紀錄。同一通話、同一 session 中，完整事件只要 `operationRef` 或 `toolCallIdHash` 任一相同，就須逐列符合計畫且整條 `toolEvents` 一致。只有外層代次不同、內嵌紀錄完全相同的重播不會增加派送，也不能自行觸發。兩個識別都不同的操作獨立排程。
+呼叫 `scheduleFaults(plan, events, nowMs)` 時須傳入完整觀測序列，保留其他代次與同時刻的事件。`toolHistory` 檢查所有 `atMs <= nowMs` 的紀錄。同一通話、同一 session 中，完整事件只要 `operationRef` 或 `toolCallIdHash` 任一相同，就須逐列符合計畫且整條 `toolEvents` 一致。兩個識別都不同的操作獨立排程。
+
+跨代重播只允許外層 `generation` 不同。該值須為正安全整數，其餘 15 個來源欄位須由事件本身提供並逐一等於計畫。內嵌各列仍須符合計畫的代次。符合條件的重播不能自行觸發，也不增加派送。若外層代次無效或其他來源欄位衝突，即使沿用完全相同的 `toolEvents`，`toolHistory` 仍回傳 `null`。
 
 若內嵌紀錄有舊代派送或輸出，或同一工具 ID 另見獨立的 `tool_dispatched`、`tool_execution`、`api_response_received`、`tool_result_sent`，`toolHistory` 就回傳 `null`。受理與提交的四種故障一併維持 `waiting`，到期轉為 `timeout`。`executeFault` 回傳 `ineligible`，不登記也不呼叫邊界。媒體故障仍依各自的觀測排程。
 
@@ -775,15 +777,31 @@ timeout -k 5s 90s node --test --test-reporter=spec tests/e2e/voice-audio/evidenc
 
 實作與測試版本 `be510efae91107aa1af87327dfb4d07a4810302c`，最終候選 SHA 見交接紀錄。Node.js v22.23.2、ESLint 9.39.4、Prettier 3.8.2。語法、lint、格式及 `git diff --check` 均退出 0。主工作區 `.local/voice-e2e-fault-001-dev-8/` 留存日誌與 `load-base.mjs`。基準比較以 `git show` 載入 `80f3b0794` 的 `fault-authority.mjs` 和 `fault-policy.mjs`，保留新版測例與相同帳本。
 
-從工作樹根目錄執行。首個測試命令使用主工作區的載入鉤子重現缺陷，預期退出 1。其餘命令驗證修正版。
+#### DEV-8 跨代重播的外層來源
+
+Gemini 在 [PR #4222](https://github.com/ajoe734/drts-fleet-platform/pull/4222) 退回 `2b3cbbe27794e04352585ac26060e6793d2ceb05`。本輪取得的 `origin/dev` 為 `5113ad7b788edf06993780ac0f2ffc68cc379acb`，包含上述 `8151f1458`，與分支共同基準仍為 `80f3b0794`。修正與測試提交為 `bf0db39339d2c9d6b0e73aae75392124396bda26`。以下日誌位於主工作區 `.local/voice-e2e-fault-001-dev-8/reopen-2b3cbbe27/`。
+
+| 20 ms 觸發情境                                                           | 正式路徑與前後結果                                                                                                                                                               | 離線證據                                                                                  |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 沿用第 3 代內嵌列，外層改為第 2 代，再換操作、工具 ID 或同時換收據與連線 | 舊版只查內嵌列，受理事件兩種順序都誤派送 `hangup`、`worker_restart`。修後 `toolHistory → consistentToolReplay` 比對其餘 15 欄，受理與提交均回傳 `null`，零觸發、零登記、零派送。 | `probe-before.log`、`probe-after.log`、`fix-scoped.log`                                   |
+| 外層 `generation` 為 0 或 undefined                                      | 舊版同樣誤派送。修後 `validAuthority` 透過 `positive` 拒絕無效代次。只換合法代次仍可和當代事件共存，其他通話、session 與無關操作仍隔離。                                         | `fields.log` 逐欄核對，`fix-scoped.log` 含兩種順序、舊代完整紀錄、獨立輸出及 21 ms 前綴   |
+| 同組 25 項跨代測試                                                       | 起步基準 5 過 20 敗，退修候選 15 過 10 敗，均退出 1。修後 25 過，包含於 faults 318 過。RTP 排程及 evidence 126 過。另跑 RTP 全套 Node 356 過（含排程）及 Vitest 6 過。           | `original.log`、`previous.log`、`fix-*.log`。修後各套均退出 0，零失敗、取消、略過或待辦。 |
+
+工具版本同上，另用 Vitest 4.1.4。語法、ESLint、Prettier 和差異檢查均退出 0。最終候選 SHA 與 `candidate-*.log` 見交接紀錄。Gemini 同 SHA 獨審、完整 CI 及 dev 合併待候選流程確認。原卡的外部驗收仍待執行。
+
+從工作樹根目錄執行。前兩個測試命令用主工作區的載入鉤子重現起步基準與退修候選的缺陷，預期退出 1。其餘命令驗證修正版。
 
 ```sh
 faults=tests/e2e/voice-audio/faults
 evidence=/home/lupin/workspace/drts-fleet-platform/.local/voice-e2e-fault-001-dev-8
 VERSION=80f3b0794c3f794e2dee5c0f1650676cb9d50629 timeout -k 5s 60s node --import "$evidence/load-base.mjs" --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
+VERSION=2b3cbbe27794e04352585ac26060e6793d2ceb05 timeout -k 5s 60s node --import "$evidence/load-base.mjs" --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
 timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
 timeout -k 5s 240s node --test --test-reporter=spec "$faults"/*.test.mjs
 timeout -k 5s 90s node --test --test-reporter=spec tests/e2e/voice-audio/{rtp/scheduled-impairments,evidence/evidence}.test.mjs
+timeout -k 5s 120s node --test --test-concurrency=2 --test-reporter=spec tests/e2e/voice-audio/rtp/*.test.mjs
+timeout -k 5s 90s pnpm exec vitest run tests/e2e/voice-audio/rtp/interrupt-cutoff-measurement.test.ts --maxWorkers=1 --no-cache
 timeout -k 5s 60s pnpm exec eslint --max-warnings=0 "$faults"/fault-{authority,policy,authority-generation.test}.mjs
 timeout -k 5s 60s pnpm exec prettier --check "$faults"/fault-{authority,policy,authority-generation.test}.mjs "$faults/README.md"
+git diff --check origin/dev...HEAD
 ```
