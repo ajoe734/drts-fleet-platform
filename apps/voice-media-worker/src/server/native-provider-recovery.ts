@@ -222,7 +222,7 @@ type LocationBinding = {
   version: number;
   expiresAt: number;
   locationRef?: string;
-  unverified?: boolean;
+  unverified?: true;
 };
 
 type PendingLocationUpdate = {
@@ -583,26 +583,39 @@ class NativeTasks {
       return;
     const prior = this.locations.get(ref);
     if (result.outcome === "rejected") {
-      // Geo echoes the row on a candidate/clue denial only after checking
-      // session, field and expected version. A CAS conflict or a rejection
-      // carrying a write (e.g. PICKUP_NOT_SERVICEABLE) proves no such thing.
       if (
-        prior?.unverified &&
-        args.mode !== "search" &&
-        ref === args.location_task_ref &&
-        prior.field === args.field &&
-        prior.version === args.expected_resolution_version &&
+        !prior?.unverified ||
+        args.mode === "search" ||
+        ref !== args.location_task_ref ||
+        prior.field !== args.field ||
+        prior.version !== args.expected_resolution_version
+      )
+        return;
+      // Geo echoes the row on a candidate/clue denial only after checking
+      // session, field and expected version, before any write.
+      if (
         (result.error_code === "RESOURCE_NOT_ACCESSIBLE" ||
           (args.mode === "select" &&
             result.error_code === "LOCATION_AMBIGUOUS")) &&
         Object.keys(result.data).every(
           (key) => key === "location_task_ref" || key === "reason",
         )
-      )
+      ) {
         delete prior.unverified;
+        return;
+      }
+      // A prohibited stop is rejected *after* the CAS. Check its new
+      // version below so a later valid selection can follow it. Never
+      // authorize the prohibited selection or revive the previous one.
+      if (
+        args.mode !== "select" ||
+        result.error_code !== "PICKUP_NOT_SERVICEABLE" ||
+        result.data.operational_status !== "ineligible" ||
+        !validRef(result.data.location_ref)
+      )
+        return;
+    } else if (result.outcome !== "needs_input" && result.outcome !== "ok")
       return;
-    }
-    if (result.outcome !== "needs_input" && result.outcome !== "ok") return;
     const binding = locationBinding(result.data);
     if (!binding) return;
     const { taskRef, version, field } = binding;
@@ -641,6 +654,7 @@ class NativeTasks {
       this.locations.set(ref, binding);
       return;
     }
+    if (result.outcome === "rejected") return;
     this.locations.set(ref, binding);
     if (!known) this.collectingBookings.add(taskRef);
     this.invalidateLocation(ref, binding);
