@@ -683,6 +683,8 @@ export class NativeVoiceCallRoute {
     }
     segment.length += chunk.length;
     if (this.confirmationSilenceMs >= turnGapMs) {
+      // This packet had the final budget. Retire any unfinished checks
+      // with the segment, even if more quiet packets follow.
       if (!this.echoReference?.canIsolateAnswer() || segment.signal.aborted)
         this.retireConfirmationInput();
       else this.requestConfirmationDecision();
@@ -753,6 +755,13 @@ export class NativeVoiceCallRoute {
    * safe with nothing active (both steps become no-ops).
    */
   private handleBargeIn(): void {
+    // VAD also calls this on resumption after a brief pause. Only an
+    // interruption of actual output invalidates a collecting answer.
+    if (
+      this.callerSegment &&
+      (this.activeItemId || this.pendingNativeOutput?.outboundStarted)
+    )
+      this.retireConfirmationInput();
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
     const alreadyCleared = this.abortPendingNativeOutput();
