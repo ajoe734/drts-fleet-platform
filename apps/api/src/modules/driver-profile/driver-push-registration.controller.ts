@@ -31,12 +31,18 @@ export class DriverPushRegistrationController {
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Body() body: unknown,
     @Headers("x-request-id") requestId?: string,
+    @Headers("idempotency-key") idempotencyKey?: string,
   ) {
-    const resolvedRequestId = requestId?.trim() || randomUUID();
+    const trimmedRequestId = requestId?.trim() || undefined;
+    const trimmedIdempotencyKey = idempotencyKey?.trim() || undefined;
+    const resolvedRequestId = trimmedRequestId ?? randomUUID();
+    const effectiveIdempotencyKey =
+      trimmedIdempotencyKey ?? trimmedRequestId ?? null;
     const registered = await this.registrationService.registerDevice(
       identity,
       body,
       resolvedRequestId,
+      effectiveIdempotencyKey,
     );
     return toApiSuccessEnvelope(registered, resolvedRequestId);
   }

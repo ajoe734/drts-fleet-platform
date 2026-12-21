@@ -14,6 +14,10 @@
 --    invalidated rows for audit and late-invalidation safety.
 -- 3. No raw token value is ever returned by registration/list queries, audit
 --    logs, or error objects; token_sha256 guards conditional invalidation.
+-- 4. iam.driver_push_registration_requests records processed registration
+--    idempotency keys keyed by (driver_id, request_id) with SHA-256 request
+--    fingerprints (never raw tokens) so delayed replays cannot resurrect
+--    rotated, invalidated, or rebound push tokens.
 
 CREATE TABLE IF NOT EXISTS iam.driver_push_device_targets (
   target_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -66,3 +70,29 @@ CREATE INDEX IF NOT EXISTS idx_driver_push_device_targets_driver_status
 
 CREATE INDEX IF NOT EXISTS idx_driver_push_device_targets_validation
   ON iam.driver_push_device_targets (driver_id, binding_id, device_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_driver_push_device_targets_token_history
+  ON iam.driver_push_device_targets (provider, token_sha256, status);
+
+CREATE TABLE IF NOT EXISTS iam.driver_push_registration_requests (
+  driver_id varchar(100) NOT NULL,
+  binding_id varchar(100) NOT NULL REFERENCES iam.driver_device_bindings(binding_id) ON DELETE CASCADE,
+  request_id varchar(255) NOT NULL,
+  request_fingerprint varchar(64) NOT NULL
+    CHECK (request_fingerprint ~ '^[0-9a-f]{64}$'),
+  target_id uuid NOT NULL REFERENCES iam.driver_push_device_targets(target_id) ON DELETE CASCADE,
+  provider varchar(20) NOT NULL DEFAULT 'fcm_v1'
+    CHECK (provider = 'fcm_v1'),
+  token_sha256 varchar(64) NOT NULL
+    CHECK (token_sha256 ~ '^[0-9a-f]{64}$'),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (driver_id, request_id),
+  CONSTRAINT chk_driver_push_reg_req_nonblank CHECK (
+    btrim(driver_id) <> ''
+    AND btrim(binding_id) <> ''
+    AND btrim(request_id) <> ''
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_driver_push_registration_requests_target
+  ON iam.driver_push_registration_requests (target_id);

@@ -9,6 +9,7 @@ import { AuditNotificationService } from "../audit-notification/audit-notificati
 import { resolveAuditLogActorType } from "../incident/driver-ops-instruction";
 import {
   DriverPushBindingRejectionError,
+  DriverPushRegistrationConflictError,
   DriverPushTargetOperationError,
   DriverPushTargetRepository,
   DriverPushTargetStorageUnavailableError,
@@ -28,6 +29,7 @@ const MAX_APP_ID_LENGTH = 150;
 const MAX_APP_VERSION_LENGTH = 50;
 const MAX_BINDING_ID_LENGTH = 100;
 const MAX_DEVICE_ID_LENGTH = 255;
+const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 const DEVICE_TOKEN_PATTERN = /^[\x21-\x7e]+$/;
 
 interface ParsedRegisterCommand {
@@ -185,6 +187,28 @@ function mapRepositoryError(error: unknown): never {
         );
     }
   }
+  if (error instanceof DriverPushRegistrationConflictError) {
+    switch (error.reason) {
+      case "idempotency_key_conflict":
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "DRIVER_PUSH_REQUEST_CONFLICT",
+          "Request idempotency key was already used for a different push registration payload.",
+        );
+      case "token_invalidated":
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "DRIVER_PUSH_TOKEN_STALE",
+          "Push device token was already invalidated by the push provider.",
+        );
+      case "token_stale_for_binding":
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "DRIVER_PUSH_TOKEN_STALE",
+          "Push device token was already superseded for this device binding.",
+        );
+    }
+  }
   if (error instanceof DriverPushTargetOperationError) {
     throw new ApiRequestError(
       HttpStatus.INTERNAL_SERVER_ERROR,
@@ -250,10 +274,28 @@ export class DriverPushRegistrationService {
     identity: BootstrapRequestIdentity | null,
     body: unknown,
     requestId?: string,
+    idempotencyKey?: string | null,
   ): Promise<DriverPushTargetRegistrationRecord> {
     const { driverId, sessionBindingId, tenantId } =
       this.requireDriverContext(identity);
     const parsed = parseRegisterCommand(body);
+
+    let effectiveIdempotencyKey: string | undefined;
+    if (idempotencyKey === null) {
+      effectiveIdempotencyKey = undefined;
+    } else if (typeof idempotencyKey === "string") {
+      const trimmed = idempotencyKey.trim();
+      if (trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+        invalidCommand("Invalid idempotencyKey header.");
+      }
+      effectiveIdempotencyKey = trimmed || undefined;
+    } else {
+      const trimmed = requestId?.trim() ?? "";
+      if (trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+        invalidCommand("Invalid requestId header.");
+      }
+      effectiveIdempotencyKey = trimmed || undefined;
+    }
 
     let effectiveBindingId: string | undefined;
     if (sessionBindingId) {
@@ -278,6 +320,9 @@ export class DriverPushRegistrationService {
         driverId,
         ...(effectiveBindingId ? { bindingId: effectiveBindingId } : {}),
         ...(parsed.deviceId ? { deviceId: parsed.deviceId } : {}),
+        ...(effectiveIdempotencyKey
+          ? { idempotencyKey: effectiveIdempotencyKey }
+          : {}),
         platform: parsed.platform,
         provider: parsed.provider,
         appId: parsed.appId,

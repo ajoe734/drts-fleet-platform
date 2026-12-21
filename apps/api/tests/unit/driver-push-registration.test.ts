@@ -97,9 +97,21 @@ interface FakeTargetRow {
   updated_at: string;
 }
 
+interface FakeRegistrationRequestRow {
+  driver_id: string;
+  binding_id: string;
+  request_id: string;
+  request_fingerprint: string;
+  target_id: string;
+  provider: "fcm_v1";
+  token_sha256: string;
+  created_at: string;
+}
+
 function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
   const bindings = initialBindings.map((row) => ({ ...row }));
   let targets: FakeTargetRow[] = [];
+  let registrationRequests: FakeRegistrationRequestRow[] = [];
   let lockChain: Promise<void> = Promise.resolve();
   let seq = 0;
 
@@ -169,6 +181,106 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
         rowCount: matches.length,
         rows: matches,
       };
+    }
+
+    if (
+      sql.includes(
+        "FROM iam.driver_push_registration_requests r JOIN iam.driver_push_device_targets t",
+      )
+    ) {
+      const [driverId, requestId] = values as [string, string];
+      const req = registrationRequests.find(
+        (r) => r.driver_id === driverId && r.request_id === requestId,
+      );
+      if (!req) {
+        return { command: "SELECT", oid: 0, fields: [], rowCount: 0, rows: [] };
+      }
+      const target = targets.find((t) => t.target_id === req.target_id);
+      if (!target) {
+        return { command: "SELECT", oid: 0, fields: [], rowCount: 0, rows: [] };
+      }
+      return {
+        command: "SELECT",
+        oid: 0,
+        fields: [],
+        rowCount: 1,
+        rows: [
+          {
+            ...projectSafe(target),
+            request_fingerprint: req.request_fingerprint,
+          },
+        ],
+      };
+    }
+
+    if (
+      sql.includes(
+        "SELECT status, status_reason FROM iam.driver_push_device_targets",
+      )
+    ) {
+      const [provider, tokenSha, bindingId] = values as [
+        string,
+        string,
+        string,
+      ];
+      const matches = targets
+        .filter(
+          (t) =>
+            t.provider === provider &&
+            t.token_sha256 === tokenSha &&
+            (t.status === "invalidated" ||
+              (t.binding_id === bindingId &&
+                t.status === "revoked" &&
+                (t.status_reason === "token_rotated" ||
+                  t.status_reason === "token_rebound"))),
+        )
+        .sort(
+          (a, b) =>
+            (a.status === "invalidated" ? 0 : 1) -
+            (b.status === "invalidated" ? 0 : 1),
+        );
+      const match = matches[0];
+      return {
+        command: "SELECT",
+        oid: 0,
+        fields: [],
+        rowCount: match ? 1 : 0,
+        rows: match
+          ? [{ status: match.status, status_reason: match.status_reason }]
+          : [],
+      };
+    }
+
+    if (sql.startsWith("INSERT INTO iam.driver_push_registration_requests")) {
+      const [
+        driverId,
+        bindingId,
+        requestId,
+        requestFingerprint,
+        targetId,
+        provider,
+        tokenSha,
+      ] = values as [string, string, string, string, string, "fcm_v1", string];
+      if (
+        registrationRequests.some(
+          (r) => r.driver_id === driverId && r.request_id === requestId,
+        )
+      ) {
+        throw Object.assign(new Error("duplicate registration request"), {
+          code: "23505",
+        });
+      }
+      registrationRequests.push({
+        driver_id: driverId,
+        binding_id: bindingId,
+        request_id: requestId,
+        request_fingerprint: requestFingerprint,
+        target_id: targetId,
+        provider,
+        token_sha256: tokenSha,
+        created_at: nextNow(),
+      });
+      return { command: "INSERT", oid: 0, fields: [], rowCount: 1, rows: [] };
     }
 
     if (
@@ -423,6 +535,7 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
     connect: vi.fn(async () => {
       let releaseLock: (() => void) | null = null;
       let snapshot: FakeTargetRow[] | null = null;
+      let requestSnapshot: FakeRegistrationRequestRow[] | null = null;
       const client = {
         query: vi.fn(async (rawSql: string, values?: readonly unknown[]) => {
           const sql = rawSql.replace(/\s+/g, " ").trim();
@@ -444,6 +557,7 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
             await prev;
             releaseLock = done;
             snapshot = targets.map(cloneTarget);
+            requestSnapshot = registrationRequests.map((r) => ({ ...r }));
             return {
               command: "SELECT",
               oid: 0,
@@ -454,6 +568,7 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
           }
           if (sql === "COMMIT") {
             snapshot = null;
+            requestSnapshot = null;
             releaseLock?.();
             releaseLock = null;
             return {
@@ -468,6 +583,10 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
             if (snapshot) {
               targets = snapshot;
               snapshot = null;
+            }
+            if (requestSnapshot) {
+              registrationRequests = requestSnapshot;
+              requestSnapshot = null;
             }
             releaseLock?.();
             releaseLock = null;
@@ -868,6 +987,132 @@ describe("Driver push registration controller/service/repository (offline)", () 
     expect(serializedAudit).not.toContain(TOKEN_2);
   });
 
+  it("deduplicates request replays, blocks metadata downgrades, rejects payload conflicts, and supports Idempotency-Key header", async () => {
+    const { controller, mockDb } = createHarness();
+    const identity = makeIdentity({ actorId: DRIVER_A, sessionId: BINDING_A1 });
+
+    // Immediate retry with same x-request-id returns the exact same active target without duplicating rows.
+    const first = await controller.registerPushDevice(
+      identity,
+      makeRegisterBody({ appVersion: "1.0.0", token: TOKEN_1 }),
+      "req-idem-1",
+    );
+    const immediateRetry = await controller.registerPushDevice(
+      identity,
+      makeRegisterBody({ appVersion: "1.0.0", token: TOKEN_1 }),
+      "req-idem-1",
+    );
+    expect(immediateRetry.data.targetId).toBe(first.data.targetId);
+    expect(immediateRetry.data.status).toBe("active");
+    expect(mockDb.getTargets()).toHaveLength(1);
+
+    // Update metadata via a new requestId, then replay req-idem-1 -> must NOT downgrade appVersion.
+    const upgraded = await controller.registerPushDevice(
+      identity,
+      makeRegisterBody({ appVersion: "1.1.0", token: TOKEN_1 }),
+      "req-idem-2",
+    );
+    expect(upgraded.data.targetId).toBe(first.data.targetId);
+    expect(upgraded.data.appVersion).toBe("1.1.0");
+
+    const delayedReplay = await controller.registerPushDevice(
+      identity,
+      makeRegisterBody({ appVersion: "1.0.0", token: TOKEN_1 }),
+      "req-idem-1",
+    );
+    expect(delayedReplay.data.targetId).toBe(first.data.targetId);
+    expect(delayedReplay.data.appVersion).toBe("1.1.0");
+    expect(mockDb.getTargets()[0]?.app_version).toBe("1.1.0");
+
+    // Reusing req-idem-1 with different payload fails with 409 DRIVER_PUSH_REQUEST_CONFLICT.
+    await expectApiError(
+      controller.registerPushDevice(
+        identity,
+        makeRegisterBody({ appVersion: "2.0.0", token: TOKEN_1 }),
+        "req-idem-1",
+      ),
+      409,
+      "DRIVER_PUSH_REQUEST_CONFLICT",
+    );
+    await expectApiError(
+      controller.registerPushDevice(
+        identity,
+        makeRegisterBody({ appVersion: "1.0.0", token: TOKEN_2 }),
+        "req-idem-1",
+      ),
+      409,
+      "DRIVER_PUSH_REQUEST_CONFLICT",
+    );
+    await expectApiError(
+      controller.registerPushDevice(
+        identity,
+        makeRegisterBody({
+          platform: "android",
+          appVersion: "1.0.0",
+          token: TOKEN_1,
+        }),
+        "req-idem-1",
+      ),
+      409,
+      "DRIVER_PUSH_REQUEST_CONFLICT",
+    );
+    expect(mockDb.getTargets()[0]?.app_version).toBe("1.1.0");
+
+    // Explicit Idempotency-Key deduplicates & conflicts independently of x-request-id.
+    const keyed1 = await controller.registerPushDevice(
+      identity,
+      makeRegisterBody({ appVersion: "1.2.0", token: TOKEN_2 }),
+      "req-trace-a",
+      "idem-header-1",
+    );
+    const keyed2 = await controller.registerPushDevice(
+      identity,
+      makeRegisterBody({ appVersion: "1.2.0", token: TOKEN_2 }),
+      "req-trace-b",
+      "idem-header-1",
+    );
+    expect(keyed2.data.targetId).toBe(keyed1.data.targetId);
+    await expectApiError(
+      controller.registerPushDevice(
+        identity,
+        makeRegisterBody({ appVersion: "1.3.0", token: TOKEN_2 }),
+        "req-trace-c",
+        "idem-header-1",
+      ),
+      409,
+      "DRIVER_PUSH_REQUEST_CONFLICT",
+    );
+
+    // Oversized Idempotency-Key / x-request-id rejected with 400 VALIDATION_ERROR.
+    await expectApiError(
+      controller.registerPushDevice(
+        identity,
+        makeRegisterBody({ appVersion: "1.2.0", token: TOKEN_2 }),
+        "req-too-long",
+        "k".repeat(256),
+      ),
+      400,
+      "VALIDATION_ERROR",
+    );
+
+    // Concurrent identical requests with same requestId serialize cleanly to one active row.
+    const { controller: concController, mockDb: concDb } = createHarness();
+    const [c1, c2] = await Promise.all([
+      concController.registerPushDevice(
+        identity,
+        makeRegisterBody({ appVersion: "1.0.0", token: TOKEN_1 }),
+        "req-conc-1",
+      ),
+      concController.registerPushDevice(
+        identity,
+        makeRegisterBody({ appVersion: "1.0.0", token: TOKEN_1 }),
+        "req-conc-1",
+      ),
+    ]);
+    expect(c1.data.targetId).toBe(c2.data.targetId);
+    expect(concDb.getTargets()).toHaveLength(1);
+  });
+
   it("sanitizes PostgreSQL errors and keeps repository/service/controller free of logger/console calls", async () => {
     const failingDb = {
       isEnabled: () => true,
@@ -949,6 +1194,11 @@ describe("Driver push registration controller/service/repository (offline)", () 
     expect(v0152).not.toMatch(/ALTER\s+TABLE\s+iam\.driver_refresh_families/i);
     expect(v0152).toContain("uq_driver_push_device_targets_active_binding");
     expect(v0152).toContain("uq_driver_push_device_targets_active_token");
+    expect(v0152).toContain("idx_driver_push_device_targets_token_history");
+    expect(v0152).toContain(
+      "CREATE TABLE IF NOT EXISTS iam.driver_push_registration_requests",
+    );
+    expect(v0152).toContain("idx_driver_push_registration_requests_target");
   });
 });
 
@@ -1014,6 +1264,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
       try {
         if (db) {
           if (trackedDriverIds.length > 0) {
+            await db.query(
+              "DELETE FROM iam.driver_push_registration_requests WHERE driver_id = ANY($1::text[])",
+              [trackedDriverIds],
+            );
             await db.query(
               "DELETE FROM iam.driver_push_device_targets WHERE driver_id = ANY($1::text[])",
               [trackedDriverIds],
@@ -1153,6 +1407,66 @@ describe.skipIf(!process.env.DATABASE_URL)(
           makeIdentity({ actorId: drvB, sessionId: bindB }),
         );
       expect(listB.data.items).toHaveLength(0);
+
+      // Idempotent request replay & conflict checks against real PG ledger.
+      const tokIdem = `ci-synthetic-tok-idem-${randomUUID()}`;
+      const idem1 = await controller.registerPushDevice(
+        makeIdentity({ actorId: drvA, sessionId: bindA }),
+        makeRegisterBody({ appVersion: "1.0.0", token: tokIdem }),
+        "pg-req-idem-1",
+      );
+      const idem1Retry = await controller.registerPushDevice(
+        makeIdentity({ actorId: drvA, sessionId: bindA }),
+        makeRegisterBody({ appVersion: "1.0.0", token: tokIdem }),
+        "pg-req-idem-1",
+      );
+      expect(idem1Retry.data.targetId).toBe(idem1.data.targetId);
+      await expectApiError(
+        controller.registerPushDevice(
+          makeIdentity({ actorId: drvA, sessionId: bindA }),
+          makeRegisterBody({ appVersion: "1.1.0", token: tokIdem }),
+          "pg-req-idem-1",
+        ),
+        409,
+        "DRIVER_PUSH_REQUEST_CONFLICT",
+      );
+
+      // Rotate tokIdem -> tok3, then replay pg-req-idem-1 and retry tokIdem with new requestId.
+      const tok3 = `ci-synthetic-tok-3-${randomUUID()}`;
+      await controller.registerPushDevice(
+        makeIdentity({ actorId: drvA, sessionId: bindA }),
+        makeRegisterBody({ appVersion: "2.0.0", token: tok3 }),
+        "pg-req-idem-2",
+      );
+      const staleReplay = await controller.registerPushDevice(
+        makeIdentity({ actorId: drvA, sessionId: bindA }),
+        makeRegisterBody({ appVersion: "1.0.0", token: tokIdem }),
+        "pg-req-idem-1",
+      );
+      expect(staleReplay.data.targetId).toBe(idem1.data.targetId);
+      expect(staleReplay.data.status).toBe("revoked");
+      expect(staleReplay.data.statusReason).toBe("token_rotated");
+      await expectApiError(
+        controller.registerPushDevice(
+          makeIdentity({ actorId: drvA, sessionId: bindA }),
+          makeRegisterBody({ appVersion: "1.0.0", token: tokIdem }),
+          "pg-req-stale-new",
+        ),
+        409,
+        "DRIVER_PUSH_TOKEN_STALE",
+      );
+      // Delayed replay of pg-req-idem-2 after DELETE must not reactivate tok3.
+      await controller.unregisterPushDevice(
+        makeIdentity({ actorId: drvA, sessionId: bindA }),
+        bindA,
+      );
+      const delReplay = await controller.registerPushDevice(
+        makeIdentity({ actorId: drvA, sessionId: bindA }),
+        makeRegisterBody({ appVersion: "2.0.0", token: tok3 }),
+        "pg-req-idem-2",
+      );
+      expect(delReplay.data.status).toBe("revoked");
+      expect(delReplay.data.statusReason).toBe("driver_unregistered");
     });
   },
 );

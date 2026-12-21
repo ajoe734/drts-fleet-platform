@@ -43,6 +43,22 @@ export interface RegisterDriverPushTargetPersistenceCommand {
   appId: string;
   appVersion: string;
   token: string;
+  idempotencyKey?: string;
+}
+
+export type DriverPushRegistrationConflictReason =
+  | "idempotency_key_conflict"
+  | "token_invalidated"
+  | "token_stale_for_binding";
+
+export class DriverPushRegistrationConflictError extends Error {
+  readonly reason: DriverPushRegistrationConflictReason;
+
+  constructor(reason: DriverPushRegistrationConflictReason) {
+    super(`driver_push_registration_conflict:${reason}`);
+    this.name = "DriverPushRegistrationConflictError";
+    this.reason = reason;
+  }
 }
 
 export interface RevokeDriverPushTargetPersistenceCommand {
@@ -125,6 +141,15 @@ type SafeTargetRow = QueryResultRow & {
   updated_at: Date | string;
 };
 
+type RegistrationReplayRow = SafeTargetRow & {
+  request_fingerprint: string;
+};
+
+type StaleTokenHistoryRow = QueryResultRow & {
+  status: DriverPushTargetStatus;
+  status_reason: string | null;
+};
+
 type DeliveryTargetRow = QueryResultRow & {
   driver_id: string;
   binding_id: string;
@@ -170,6 +195,30 @@ function readNonBlankString(value: unknown): string | null {
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function computeRegistrationFingerprint(input: {
+  driverId: string;
+  bindingId: string;
+  deviceId: string;
+  platform: DriverPushTargetPlatform;
+  provider: DriverPushTargetProvider;
+  appId: string;
+  appVersion: string;
+  tokenSha256: string;
+}): string {
+  return sha256Hex(
+    JSON.stringify([
+      input.driverId,
+      input.bindingId,
+      input.deviceId,
+      input.platform,
+      input.provider,
+      input.appId,
+      input.appVersion,
+      input.tokenSha256,
+    ]),
+  );
 }
 
 function sanitizeErrorCode(value: unknown): string {
@@ -379,6 +428,74 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
         throw new DriverPushBindingRejectionError("binding_not_found");
       }
 
+      const idempotencyKey = readNonBlankString(command.idempotencyKey);
+      const requestFingerprint = computeRegistrationFingerprint({
+        driverId: binding.driver_id,
+        bindingId: binding.binding_id,
+        deviceId: binding.device_id,
+        platform: command.platform,
+        provider: command.provider,
+        appId: command.appId,
+        appVersion: command.appVersion,
+        tokenSha256,
+      });
+
+      if (idempotencyKey) {
+        const replayResult = await client.query<RegistrationReplayRow>(
+          `
+            SELECT
+              t.target_id, t.driver_id, t.binding_id, t.device_id, t.platform,
+              t.provider, t.app_id, t.app_version, t.token_sha256, t.status,
+              t.status_reason, t.registered_at, t.last_seen_at, t.revoked_at,
+              t.invalidated_at, t.updated_at, r.request_fingerprint
+            FROM iam.driver_push_registration_requests r
+            JOIN iam.driver_push_device_targets t
+              ON t.target_id = r.target_id
+            WHERE r.driver_id = $1 AND r.request_id = $2
+            LIMIT 1
+          `,
+          [binding.driver_id, idempotencyKey],
+        );
+        const replayRow = replayResult.rows[0];
+        if (replayRow) {
+          if (replayRow.request_fingerprint !== requestFingerprint) {
+            throw new DriverPushRegistrationConflictError(
+              "idempotency_key_conflict",
+            );
+          }
+          await client.query("COMMIT");
+          return mapSafeTargetRow(replayRow);
+        }
+      }
+
+      const staleResult = await client.query<StaleTokenHistoryRow>(
+        `
+          SELECT status, status_reason
+          FROM iam.driver_push_device_targets
+          WHERE provider = $1
+            AND token_sha256 = $2
+            AND (
+              status = 'invalidated'
+              OR (
+                binding_id = $3
+                AND status = 'revoked'
+                AND status_reason IN ('token_rotated', 'token_rebound')
+              )
+            )
+          ORDER BY CASE WHEN status = 'invalidated' THEN 0 ELSE 1 END
+          LIMIT 1
+        `,
+        [command.provider, tokenSha256, binding.binding_id],
+      );
+      const staleRow = staleResult.rows[0];
+      if (staleRow) {
+        throw new DriverPushRegistrationConflictError(
+          staleRow.status === "invalidated"
+            ? "token_invalidated"
+            : "token_stale_for_binding",
+        );
+      }
+
       const existingResult = await client.query<SafeTargetRow>(
         `
           SELECT ${SAFE_TARGET_COLUMNS}
@@ -470,11 +587,34 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
         resultRow = insertedResult.rows[0]!;
       }
 
+      if (idempotencyKey) {
+        await client.query(
+          `
+            INSERT INTO iam.driver_push_registration_requests (
+              driver_id, binding_id, request_id, request_fingerprint,
+              target_id, provider, token_sha256
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+          `,
+          [
+            binding.driver_id,
+            binding.binding_id,
+            idempotencyKey,
+            requestFingerprint,
+            resultRow.target_id,
+            command.provider,
+            tokenSha256,
+          ],
+        );
+      }
+
       await client.query("COMMIT");
       return mapSafeTargetRow(resultRow);
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
-      if (error instanceof DriverPushBindingRejectionError) {
+      if (
+        error instanceof DriverPushBindingRejectionError ||
+        error instanceof DriverPushRegistrationConflictError
+      ) {
         throw error;
       }
       throw toSafeOperationError(error);
@@ -706,11 +846,17 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
     this.assertEnabled();
 
     const statusReason = `provider_invalid:${sanitizeErrorCode(event.errorCode)}`;
+    const client = await this.databaseService!.connect();
     try {
+      await client.query("BEGIN");
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [WRITE_ADVISORY_LOCK_KEY],
+      );
       // Conditional on both token_sha256 and status='active' so delayed
       // invalidation receipts for rotated/revoked tokens cannot affect a newer
       // active token registered on the same binding.
-      await this.databaseService!.query(
+      await client.query(
         `
           UPDATE iam.driver_push_device_targets
           SET status = 'invalidated',
@@ -727,8 +873,12 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
         `,
         [driverId, bindingId, deviceId, tokenSha256, statusReason],
       );
+      await client.query("COMMIT");
     } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
       throw toSafeOperationError(error);
+    } finally {
+      client.release();
     }
   }
 }
