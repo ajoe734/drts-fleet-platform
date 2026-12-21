@@ -803,6 +803,16 @@ describe.skipIf(!connectionString)(
         { booking_ref: second.orderId, status: "cancelled" },
       ];
       expect((await list(range)).data.bookings).toMatchObject(expected);
+      const halfMs = `${tomorrow}T00:00:00.0005+08:00`;
+      expect(
+        (await list({ from: midnight, to: halfMs })).data.bookings,
+      ).toMatchObject([
+        { booking_ref: first.orderId },
+        { booking_ref: second.orderId },
+      ]);
+      expect(
+        (await list({ from: halfMs, to: tomorrow })).data.bookings,
+      ).toMatchObject([{ booking_ref: late.orderId }]);
       expect(
         (
           await list({

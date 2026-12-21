@@ -444,16 +444,39 @@ class ConfirmedEffectRejectedError extends Error {
   }
 }
 
-function bookingQueryBoundary(value: string, side: "from" | "to"): number {
+interface BookingInstant {
+  secondStartMs: number;
+  fraction: string;
+}
+
+function bookingInstant(value: string): BookingInstant | null {
+  // Date.parse handles the offset but loses precision beyond milliseconds.
+  // Keep the decimal digits separate, including for stored requested_at values.
+  const fraction = value.match(/\.(\d+)/)?.[1] ?? "";
+  const secondStartMs = Date.parse(value.replace(/\.\d+/, ""));
+  return Number.isFinite(secondStartMs) ? { secondStartMs, fraction } : null;
+}
+
+function compareBookingInstants(a: BookingInstant, b: BookingInstant): number {
+  if (a.secondStartMs !== b.secondStartMs)
+    return a.secondStartMs - b.secondStartMs;
+  const precision = Math.max(a.fraction.length, b.fraction.length);
+  const left = a.fraction.padEnd(precision, "0");
+  const right = b.fraction.padEnd(precision, "0");
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function bookingQueryBoundary(value: string, side: "from" | "to") {
   if (value.length !== 10) {
     return voiceAbsoluteTimeSchema.safeParse(value).success
-      ? Date.parse(value)
-      : NaN;
+      ? bookingInstant(value)
+      : null;
   }
   // Date.parse alone silently rolls impossible dates into the next month.
-  if (!voiceAbsoluteTimeSchema.safeParse(`${value}T00:00Z`).success) return NaN;
+  if (!voiceAbsoluteTimeSchema.safeParse(`${value}T00:00Z`).success)
+    return null;
   const range = convertCalendarRangeToInstantRange(value, value);
-  return Date.parse(side === "from" ? range.dateFrom : range.dateTo);
+  return bookingInstant(side === "from" ? range.dateFrom : range.dateTo);
 }
 
 const taipeiDay = new Intl.DateTimeFormat("sv-SE", {
@@ -1714,11 +1737,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     });
     const from =
       args.from === undefined
-        ? -Infinity
+        ? undefined
         : bookingQueryBoundary(args.from, "from");
     const to =
-      args.to === undefined ? Infinity : bookingQueryBoundary(args.to, "to");
-    if (!(from < to))
+      args.to === undefined ? undefined : bookingQueryBoundary(args.to, "to");
+    if (
+      from === null ||
+      to === null ||
+      (from && to && compareBookingInstants(from, to) >= 0)
+    )
       return clarify("Please clarify the booking date or time range.");
 
     const status =
@@ -1759,11 +1786,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (hint && !order) continue;
       const requestedAt =
         order?.bookingQualification?.requestedAt ?? order?.createdAt ?? null;
-      const time = requestedAt ? Date.parse(requestedAt) : NaN;
-      if ((args.from || args.to) && !(time >= from && time < to)) continue;
+      const time = requestedAt ? bookingInstant(requestedAt) : null;
+      if (from && (!time || compareBookingInstants(time, from) < 0)) continue;
+      if (to && (!time || compareBookingInstants(time, to) >= 0)) continue;
       if (hint) {
         const matches = day
-          ? Number.isFinite(time) && taipeiDay.format(time) === day
+          ? time && taipeiDay.format(time.secondStartMs) === day
           : orderId === hint ||
             order?.pickup?.address?.includes(hint) ||
             order?.dropoff?.address?.includes(hint);
@@ -1779,7 +1807,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const projectedStatus = order?.status ?? (proj ? "active" : "unknown");
       if (!order && status && projectedStatus !== status) continue;
       items.push({
-        time: Number.isFinite(time) ? time : -Infinity,
+        time,
         booking: {
           booking_ref: orderId,
           status: projectedStatus,
@@ -1794,7 +1822,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       return clarify("Please clarify which trip by pickup time or location.");
     }
     items.sort((a, b) => {
-      if (a.time !== b.time) return b.time - a.time;
+      if (a.time && b.time) {
+        const byTime = compareBookingInstants(b.time, a.time);
+        if (byTime) return byTime;
+      } else if (a.time || b.time) {
+        return a.time ? -1 : 1;
+      }
       const left = a.booking.booking_ref;
       const right = b.booking.booking_ref;
       return left < right ? -1 : left > right ? 1 : 0;
