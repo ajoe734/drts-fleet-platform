@@ -295,6 +295,45 @@ describe("per-playback G.711 confirmation echo reference", () => {
     repeated.dispose();
   });
 
+  it("reserves the exact remaining samples across history, discarded heads and response boundaries", () => {
+    const history = new RecentCarrierAudio();
+    history.recordSent("prior", prompt);
+    const ref = history.beginReadback();
+    expect(ref.reserveFollowUp("a", 1)).toBe("invalid");
+    ref.recordSent(prompt.subarray(0, frame));
+    const reserve = (response: string, samples: number) => {
+      const release = ref.reserveFollowUp(response, samples);
+      if (typeof release !== "function") throw new Error(release);
+      return release;
+    };
+    // One boundary from history to prompt, two more for a and b.
+    const available = 30 * 8000 - prompt.length - frame - 3 * 4 * frame;
+    const discard = reserve("a", 117);
+    const first = reserve("a", 83);
+    const second = reserve("b", available - 200);
+    expect(ref.reserveFollowUp("b", 1)).toBe("full");
+    discard();
+    discard();
+    expect(ref.reserveFollowUp("b", 118)).toBe("full");
+    const last = reserve("b", 117);
+    expect(ref.recordFollowUp("a", prompt.subarray(0, 83))).toBe(true);
+    first();
+    expect(ref.reserveFollowUp("b", 1)).toBe("full");
+    expect(
+      ref.recordFollowUp("b", new Uint8Array(available - 200).fill(255)),
+    ).toBe(true);
+    second();
+    expect(ref.recordFollowUp("b", prompt.subarray(0, 117))).toBe(true);
+    last();
+    expect(ref.reserveFollowUp("b", 1)).toBe("full");
+    expect(ref.isLikelyEcho(replay(277, -0.45))).toBe(true);
+    // If an actual transmission bypasses admission it still invalidates
+    // the entire reference, just like overflow of the prompt itself.
+    expect(ref.recordFollowUp("b", prompt.subarray(0, 1))).toBe(false);
+    expect(ref.isLikelyEcho(caller)).toBeUndefined();
+    expect(ref.reserveFollowUp("b", 1)).toBe("invalid");
+  });
+
   it("retains early speech for a full 30s playback and retires the entire reference on overflow", () => {
     const ref = referenceFor(prompt);
     const silence = new Uint8Array(frame).fill(0xff);
