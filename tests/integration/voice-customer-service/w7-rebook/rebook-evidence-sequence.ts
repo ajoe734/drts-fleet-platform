@@ -281,17 +281,26 @@ export function assertRebookEvidenceSequence(
   pair: Parameters<typeof assertRebookConfirmationSequence>[1],
   armed: RebookConfirmationRows,
   observations: readonly RebookEvidenceObservation[],
+  scenario?: "immediate-success",
 ) {
   const { keys } = plan;
   const { proposal } = pair.replacement;
   strictEqual(proposal.proposal_id, plan.proposalId, "prepared proposal");
   strictEqual(proposal.payload_hash, plan.payloadHash, "prepared payload");
-  assertRebookFollowupSequence(keys, observations);
+  if (scenario === "immediate-success") {
+    for (const step of observations) {
+      deepStrictEqual(step.followups, [], "unexpected follow-up");
+      strictEqual(step.result.progress.kind, "not_needed");
+      strictEqual(step.result.progress.eventAction, "none");
+      deepStrictEqual(step.result.progress.cancellation, step.cancellation);
+      deepStrictEqual(step.result.progress.creation, step.replacement);
+    }
+  } else assertRebookFollowupSequence(keys, observations);
 
   const commands = observations.filter(
     (step): step is Command => step.entry !== "read",
   );
-  assertRebookConfirmationSequence(keys, pair, armed, commands);
+  assertRebookConfirmationSequence(keys, pair, armed, commands, scenario);
 
   const { commands: captured } = idleHistory(plan);
   let nextCommand = 0;

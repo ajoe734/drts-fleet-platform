@@ -439,6 +439,7 @@ export function assertRebookConfirmationSequence(
   pair: Pair,
   armed: RebookConfirmationRows,
   attempts: readonly RebookConfirmationObservation[],
+  scenario?: "immediate-success",
 ) {
   const first = attempts[0];
   ok(first, "missing confirmation outcome");
@@ -448,7 +449,13 @@ export function assertRebookConfirmationSequence(
     attempts.length === 1 ? first : attempts,
   );
 
-  if (first.expected.state === "failed") {
+  if (scenario === "immediate-success") {
+    deepStrictEqual(
+      attempts.map(({ expected }) => expected.state),
+      ["succeeded", "succeeded"],
+      "expected immediate success and replay",
+    );
+  } else if (first.expected.state === "failed") {
     strictEqual(
       first.expected.source,
       "application_event",
