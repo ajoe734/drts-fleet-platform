@@ -1,0 +1,37 @@
+# VOICE-W7-REBOOK-PG-20261212
+
+## C07 與 VA-B11
+
+本卡依 ffbef550、ba38f088 的 C07、VCS-CHANGE-001 及 cases-86.json 驗證 D1 的業務與持久化部分。#3817 的同產品案例和不合法改單負例保留。六人輪椅 accessible_van 走 #4270 的拒絕案。VoiceBookingDraftService.qualifyResolved 不提供該產品，validateBookingRequirements 也會將超過四人或特殊設備需求轉人工。不能用一般預約車的成功紀錄證明無障礙服務可售。
+
+可售對照沿用 #3887 的已派車情境。原單為一人即時車，已派車輛可載兩件行李。乘客現在需要三件行李及預約時間。測試使用合成的來電、地點、音訊、車籍及派車輸入。assigned-taxi.ts 以 V0012 補車籍，透過正式派車組合、工作流程與資源保留寫入。原旅程測試的連線池每次獨立借用連線，沒有外層交易。車籍快取以該筆合成車籍回應，預查和提交仍須讀取正式矩陣、鎖定車籍、驗證資格、所有權、版本與兩個答案。
+
+| 觸發情境             | 程式及證據                                                    | 預期                                                                                                                                       |
+| -------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| 取消後重用第一個回答 | caller-leg.ts、prepareAssignedRebook、readRebookConfirmations | 正式覆誦各自完成，第一次的回答不能消耗第二張票。原單取消及派車釋放各一次                                                                   |
+| immediate-success    | registerAssignedRebookTests、assertRebookEvidenceSequence     | 新單為 taxi_reservation，獨立讀回三件行李。重播同一訂單，兩筆操作各自可查，無追蹤事件                                                      |
+| receipt-rollback     | observeReplacementFault、assertReplacementFaultSequence       | 新單收據寫入拋出同一例外並回滾。原取消和 pending 追蹤持久存在。查詢據實回覆結果待確認。相同提案與回答重試後只結案一次                      |
+| capacity-lost        | VehicleEligibilityRepository.amendMatrix、recordRebookFailure | 取消後降低可用容量。拒絕新建，確認被消耗，失敗事件與另筆追蹤同時可查。回覆明示新單失敗，未承諾客服立案                                     |
+| 重新連線             | get_operation_status、readRebookFollowupSnapshot              | 重建工具埠與 repository。逐一查詢取消、新建及存在的追蹤參照。每次用獨立唯讀 SQL 和兩筆正式收據比對，保留同一取消事件與原有訂單、稽核和關聯 |
+
+## 2026-12-21 原卡進度
+
+- #4044 審查與 CI 候選為 6ce585fe8c4571a02f8337a52f9e5c77c6f90543。 [PG 產物 16918246696](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49566165183/artifacts/16918246696) 實際 checkout 6ce6523e7c2a7889c9157d8dc4f0cdc60cc71730，13 檔 231 過。取消由已提交的 intent 投影，兩張實體建單收據分屬原單與新單。回滾後新單收據零張，重試及重播後一張。
+- #3887 候選為 6d72437618b72717a2bd90410f3ea91d4ceff532。 [PG 產物 17407232268](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50716047879/artifacts/17407232268) 實際 checkout dbb8eeb1999c6398b9a37bb17615d54b415592db，17 檔 293 過。兩份產物均已核對 SHA-256，零失敗、零待驗，均無本次跨產品成功及追蹤案例。
+- #4268 候選 155fb884f6734808899c4cd8c8069bde3bd57622 合併至 bdc5955a34c36902631ab49f0a3843e17495b085。該基線加本卡最小回歸，兩案失敗。舊 captureReplacementPlan 不區分預約對照，assertResponse 將交易後新增的追蹤欄位當成原失敗事件。a134e9096 修正後兩檔 121 過。命令與增量證據在本工樹 .local/VOICE-W7-REBOOK-PG-20261212/，見 before.log、after.log、history.log、checks.sh 及 results.txt。
+- 預演使用 #4270 的 745dc7a53f140af87b4e604a6b17b6a8c98077e9 加上 registerAssignedRebookTests(createOriginalTaxi)。本機停用資料庫，預演只確認四案可發現，均略過。等 #4270 合併後接入正式頂層檔案，再以同候選的 GitHub 隔離 PostGIS 驗證。
+
+程式版 `8b12088813e506b101defca6e858869f6ca802a0` 的限時離線結果如下。下列單測範圍有重疊。
+
+| 命令或核對項                                                                                                                                                                            | 結果與證據                                                                                        |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `timeout 90s pnpm exec vitest run tests/unit/voice-w7-rebook-pg-20261212/{replacement-requirements,rebook-evidence-sequence}.test.ts -t 'distinct load\|tracking added' --maxWorkers=1` | 基線加回歸退出 1，兩案失敗，119 未選。修正後移除名稱篩選，退出 0                                  |
+| `timeout 120s pnpm exec vitest run --maxWorkers=2 tests/unit/voice-w7-rebook-pg-20261212`                                                                                               | 11 檔 680 過，退出 0，unit-final.log                                                              |
+| `timeout 170 pnpm exec vitest run --maxWorkers=2 tests/unit/voice-w7-rebook-* tests/unit/voice-customer-service/change.test.ts`                                                         | 24 檔 1,151 過，0 敗、0 略過，退出 0，regress-final.json                                          |
+| 限時 tsc、ESLint、Prettier、git diff --check                                                                                                                                            | 皆退出 0。tsc 以根設定縮至本卡測試與 #4270 接線預演，詳見 preview.json、results.txt               |
+| 預演選案                                                                                                                                                                                | vitest list 隱藏略過案，初次計數退出 1。probe.sh 改讀 collection.json，四案皆略過，選案檢查退出 0 |
+
+## 待驗收
+
+- voice_w7_rebook_pg_20261212_evidence 需核對 ci-integ 的 VOICE-R03 no-skip gate、expected-files.txt、postgres-results.json、w7-rebook-readbacks.json 及三個 w7-rebook-情境名.json。逐項讀取 candidate_version、domain_workflow_trace、per_action_receipts 和部分成功場次的 partial_success_compensation_reply。PR head、實際 checkout 與 dev 合併 SHA 分開記錄。
+- same_sha_independent_review_ci_dev_merge 需 Codex2 核對本卡新增差異的獨審資格、同版獨審、完整 CI 和 dev 合併。離線單測、合成媒體及單項 PG 都不能取代真實音訊、電信與 VA-B11 全案驗收。
