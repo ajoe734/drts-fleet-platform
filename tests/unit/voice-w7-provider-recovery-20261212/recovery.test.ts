@@ -7327,11 +7327,14 @@ async function directlyBoundTrip(
     ...args,
     task_ref: stop.task_ref,
     [`${other}_location_ref`]: added.location_ref,
-    timing: mode === "on_demand" ? args.timing : {
-      mode: "scheduled",
-      pickup_at: new Date(Date.now() + 86400000).toISOString(),
-      time_zone: "Asia/Taipei",
-    },
+    timing:
+      mode === "on_demand"
+        ? args.timing
+        : {
+            mode: "scheduled",
+            pickup_at: new Date(Date.now() + 86400000).toISOString(),
+            time_zone: "Asia/Taipei",
+          },
   };
   const gate = mode === "lost reply" ? holdToolReply(f, "other") : undefined;
   first.propose("initial", "other", "prepare_booking", next);
@@ -7349,11 +7352,14 @@ async function directlyBoundTrip(
 
 it.each(
   (["pickup", "dropoff"] as const).flatMap((field) =>
-    (["scheduled", "lost reply", "on_demand"] as const).map((mode) => ({field, mode})),
+    (["scheduled", "lost reply", "on_demand"] as const).map((mode) => ({
+      field,
+      mode,
+    })),
   ),
 )(
   "C02 omitted task_ref direct binding of $field restores both original routes ($mode)",
-  async ({field, mode}) => {
+  async ({ field, mode }) => {
     const trip = await directlyBoundTrip(field, mode);
     const { f, d, original, second, args, added, next, gate } = trip;
     const writes = f.store.writes.length;
@@ -7362,15 +7368,20 @@ it.each(
     await tick();
     expect(f.store.writes).toHaveLength(writes + Number(!!gate));
     expect(f.store.writes.at(-1)!.content).toMatchObject({
-      locationTaskRefs: [trip.pickup, trip.dropoff, added].map(s => s.location_task_ref),
-      tasks: expect.arrayContaining([expect.objectContaining({
-        taskRef: original.taskRef, activeProposalRef: original.proposalRef,
-      })]),
+      locationTaskRefs: [trip.pickup, trip.dropoff, added].map(
+        (s) => s.location_task_ref,
+      ),
+      tasks: expect.arrayContaining([
+        expect.objectContaining({
+          taskRef: original.taskRef,
+          activeProposalRef: original.proposalRef,
+        }),
+      ]),
     });
     const renew = { ...args, task_ref: original.taskRef };
     const checkRoutes = (connection: Wire) => {
-      const {tasks} = restoredProjection(connection);
-      const draft = (ref: string) => tasks.find(t => t.task_ref === ref);
+      const { tasks } = restoredProjection(connection);
+      const draft = (ref: string) => tasks.find((t) => t.task_ref === ref);
       expect(draft(second.taskRef)).toMatchObject({
         operation_ref: second.operationRef,
         revalidation: { name: "prepare_booking", args: next },
@@ -7397,6 +7408,57 @@ it.each(
     third.ready();
     await tick();
     checkRoutes(third);
+  },
+);
+
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    (["pickup", "dropoff"] as const).map((edit) => ({ field, edit })),
+  ),
+)(
+  "C02 omitted task_ref direct binding of $field never replaces A's $edit",
+  async ({ field, edit }) => {
+    const trip = await directlyBoundTrip(field, "scheduled");
+    const { f, d, original, second, args, next, search, select } = trip;
+    const changed = await select(
+      await search(edit, "Station", trip[edit].task_ref),
+    );
+    expect(changed.location_task_ref).toBe(trip[edit].location_task_ref);
+    expect(changed.location_ref).not.toBe(trip[edit].location_ref);
+    await expectReadback(trip, original, "read-a", "rejected");
+    const writes = f.store.writes.length;
+    const wire = await trip.reconnect();
+    const { tasks } = restoredProjection(wire);
+    const earlier = tasks.find((t) => t.task_ref === original.taskRef)!;
+    const key = `${edit}_location_ref`;
+    const other = edit === "pickup" ? "dropoff" : "pickup";
+    expect(earlier.revalidation).toBeUndefined();
+    expect.soft(earlier.partial_preparation?.args).not.toHaveProperty(key);
+    expect.soft(earlier.partial_preparation?.args).toMatchObject({
+      task_ref: original.taskRef,
+      [`${other}_location_ref`]: trip[other].location_ref,
+    });
+    expect(
+      tasks.find((t) => t.task_ref === second.taskRef)?.revalidation,
+    ).toMatchObject({
+      name: "prepare_booking",
+      args: edit === field ? { ...next, [key]: changed.location_ref } : next,
+    });
+    for (const [id, location] of [
+      ["old", trip[edit]],
+      ["replacement", changed],
+    ] as const) {
+      wire.propose("resumed", id, "prepare_booking", {
+        ...args,
+        task_ref: original.taskRef,
+        [key]: location.location_ref,
+      });
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual([id, "rejected"]);
+    }
+    expect(f.store.writes).toHaveLength(writes);
+    expect(d.proposals.size).toBe(2);
+    expect(d.rows.size).toBe(2);
   },
 );
 
