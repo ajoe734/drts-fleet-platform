@@ -329,3 +329,190 @@ describe("UV-EXEC-028-DEV-3 hosted evidence boundary", () => {
     });
   });
 });
+
+const cli = join(
+  root,
+  "operations/verification/unattended-voice-language-reconciliation.mjs",
+);
+function savedRun(options: Options = {}) {
+  const run = fixture(options);
+  const result = evaluate(run);
+  expect(result.status, result.stderr).toBe(0);
+  return run;
+}
+
+function check(
+  run: Run,
+  complete = false,
+  args = ["--input", run.output, ...run.args],
+) {
+  const result = spawnSync(process.execPath, [cli, ...args], {
+    env: run.env,
+    encoding: "utf8",
+    timeout: 12000,
+  });
+  expect(result.stderr).toBe("");
+  expect(result.status, result.stdout.slice(0, 400)).toBe(complete ? 0 : 1);
+  const output = JSON.parse(result.stdout);
+  expect(output).toMatchObject({
+    mode: "offline_language_reconciliation",
+    synthetic_or_offline: true,
+    scoring_status: "pending_source_verification",
+    sample_coverage_complete: complete,
+    holdout_sha256: sha(holdout),
+    annotations: {
+      accent: "unknown",
+      pure_hakka_entry: "unknown",
+      background_speech: "unknown",
+    },
+  });
+  expect(result.stdout).not.toMatch(
+    /AUTH-UV|call-|batch-|source-|PUBLIC KEY|uv-language-|secret|UV-HOLD-|caller|phone|dialogue|booked|live_pstn|amount_micros|latency|actual_cost|outcome|acceptance|passed/,
+  );
+  return output;
+}
+
+const full = (expected: number) => ({
+  expected,
+  actual: expected,
+  missing: 0,
+  unknown: 0,
+});
+const completeLanguages = {
+  "en-mixed": full(7),
+  "hak-TW": full(8),
+  "nan-TW": full(8),
+  "zh-TW": full(7),
+};
+
+describe("UV-EXEC-028-DEV-3 language coverage", () => {
+  it("counts every original language for each approved profile and pairs both native profiles independently", () => {
+    const profiles = [twm, native, "gemini_live", direct];
+    const run = savedRun({ profiles });
+    const before = readFileSync(run.output);
+    const output = check(run, true);
+    expect(readFileSync(run.output)).toEqual(before);
+    expect(output).toEqual({
+      mode: "offline_language_reconciliation",
+      synthetic_or_offline: true,
+      scoring_status: "pending_source_verification",
+      status: "offline_sources_reconciled",
+      holdout_sha256: sha(holdout),
+      candidate_sha: run.report.candidate_sha,
+      input_manifest_sha256: digest(
+        Object.fromEntries(scenarios.map(({ id }) => [id, sha(id)])),
+      ),
+      load_multiplier: 1,
+      annotations: {
+        accent: "unknown",
+        pure_hakka_entry: "unknown",
+        background_speech: "unknown",
+      },
+      sample_coverage_complete: true,
+      missing_roles: [],
+      missing_sources: ["gcp", "human"],
+      profiles: [
+        {
+          candidate_id: "gemini_live",
+          role: "native",
+          languages: completeLanguages,
+        },
+        {
+          candidate_id: direct,
+          role: "direct_sip",
+          languages: completeLanguages,
+        },
+        { candidate_id: native, role: "native", languages: completeLanguages },
+        { candidate_id: twm, role: "twm", languages: completeLanguages },
+      ],
+      pairs: ["gemini_live", native].map((native_id) => ({
+        twm_id: twm,
+        native_id,
+        languages: completeLanguages,
+      })),
+    });
+    // Re-sign different orderings. Case order is independently bound by each
+    // ledger. No profile can borrow a call from another profile by position.
+    expect(
+      check(
+        savedRun({ profiles: [...profiles].reverse(), reverse: true }),
+        true,
+      ),
+    ).toEqual(output);
+    expect(check(savedRun({ profiles, reverse: true }), true)).toEqual(output);
+  });
+
+  it.each([
+    { profiles: [twm], absent: "native" },
+    { profiles: [twm, direct], absent: "native" },
+    { profiles: [native], absent: "twm" },
+  ])(
+    "reports the missing $absent role for $profiles",
+    ({ profiles, absent }) => {
+      const output = check(savedRun({ profiles }));
+      expect(output.missing_roles).toEqual([absent]);
+      expect(output.profiles).toHaveLength(profiles.length);
+      for (const profile of output.profiles)
+        expect(profile.languages).toEqual(completeLanguages);
+      expect(output.pairs).toHaveLength(1);
+      expect(output.pairs[0][absent + "_id"]).toBeNull();
+      expect(output.pairs[0].languages["hak-TW"]).toEqual({
+        expected: 8,
+        actual: 0,
+        missing: 8,
+        unknown: 0,
+      });
+    },
+  );
+
+  it("keeps the signed profiles but reports unknown counts in the absence of independent receipts", () => {
+    const run = savedRun({ noSources: true });
+    const output = check(run);
+    expect(output.status).toBe("pending_source_verification");
+    expect(output.missing_sources).toEqual([
+      "carrier",
+      "provider",
+      "gcp",
+      "human",
+    ]);
+    expect(output.profiles).toMatchObject([
+      { candidate_id: native },
+      { candidate_id: twm },
+    ]);
+    for (const row of [...output.profiles, ...output.pairs]) {
+      for (const [language, { expected }] of Object.entries(
+        completeLanguages,
+      )) {
+        expect(row.languages[language]).toEqual({
+          expected,
+          actual: 0,
+          missing: 0,
+          unknown: expected,
+        });
+      }
+    }
+    expect(check(savedRun({ noSources: true, reverse: true }))).toEqual(output);
+  });
+
+  it.each([
+    "duplicate",
+    "omission",
+    "audio",
+    "holdout",
+    "batch",
+    "profile",
+  ] as const)(
+    "rejects a signed %s defect even with a previous complete saved output in either order",
+    (defect) => {
+      const { output } = savedRun();
+      const forward = check({ ...fixture({ defect }), output });
+      expect(forward).toMatchObject({
+        status: "unverified",
+        reason: "verification_failed",
+      });
+      expect(check({ ...fixture({ defect, reverse: true }), output })).toEqual(
+        forward,
+      );
+    },
+  );
+});
