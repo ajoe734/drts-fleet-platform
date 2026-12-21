@@ -714,18 +714,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         expect(primary.sent.at(-1)).toMatchObject({
           clientContent: { turnComplete: false },
         });
-        primary.message({
-          toolCall: {
-            functionCalls: [
-              {
-                id: "early",
-                name: "respond_to_confirmation",
-                args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
-              },
-            ],
-          },
-        });
-        await tick();
+        await preempt(primary, "early");
         assertNonPiiShortCircuitReply(primary, "early", [
           "wait",
           "delivered automatically",
@@ -776,6 +765,24 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     });
     await tick();
   }
+
+  it("defers a reask when a late confirm arrives just before the gap", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      sendEcho(route, 14);
+      await preempt(primary, "during_gap");
+      assertNonPiiShortCircuitReply(primary, "during_gap", ["end of"]);
+      expect(prompts(primary)).toEqual([]);
+      sendSilenceFrames(route, 1);
+      expect(prompts(primary)).toEqual([prompt(reask)]);
+      expect(confirmCalls).toHaveLength(0);
+      expect(sockets).toHaveLength(1);
+    } finally {
+      route.close();
+    }
+  });
 
   it.each([1, 3])(
     "does not promise a result to a late confirm after discard %i",
@@ -1165,7 +1172,14 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     15000,
   );
 
-  it.each(["unanswered", "question", "collecting", "judging"] as const)(
+  it.each([
+    "unanswered",
+    "question",
+    "collecting",
+    "judging",
+    "reask",
+    "limit",
+  ] as const)(
     "plays complete replies after overflow protection ends (%s)",
     async (phase) => {
       const sent: Uint8Array[] = [];
@@ -1195,7 +1209,15 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           for (let i = 0; i < 10; i++)
             route.handleInboundAudio(makeSpeechMuLawFrame(1501));
         }
-        if (phase !== "unanswered") {
+        if (phase === "reask" || phase === "limit") {
+          for (let i = 0; i < (phase === "limit" ? 3 : 1); i++) {
+            for (let j = 0; j < 9; j++)
+              route.handleInboundAudio(makeSpeechMuLawFrame(1501));
+            sendSilenceFrames(route, 15);
+          }
+          expect(prompts(primary)).toHaveLength(phase === "limit" ? 3 : 1);
+          if (phase === "reask") expect(reply()).toHaveLength(40000);
+        } else if (phase !== "unanswered") {
           // Fill before onset. Changing the echo reference mid-scan would
           // independently invalidate that segment's accumulated correlations.
           if (phase === "collecting") expect(reply(5)).toHaveLength(40000);
