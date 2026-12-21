@@ -87,6 +87,39 @@ it("does not infer ownership from missing, misbound or wrong-case evidence", () 
   expect(compareBoundRemediation(null, caseId)).toEqual({ status: "unknown" });
 });
 
+it("requires a valid identical verified case digest at each attempt, not just a matching run or routing", () => {
+  const different = { ...base, caseSha256: "b".repeat(64) };
+  for (const invalid of [
+    different,
+    { ...base, caseSha256: undefined },
+    { ...base, caseSha256: "invalid" },
+  ]) {
+    expect(compareBoundRemediation(pair(base, invalid), caseId)).toEqual({
+      status: "unknown",
+    });
+    expect(compareBoundRemediation(pair(invalid, base), caseId)).toEqual({
+      status: "unknown",
+    });
+  }
+  const both = pair(base, base, ["failed", "blocked"]);
+  bindReleaseRemediation(both.release.attempts[0]!, different, caseId);
+  bindReleaseRemediation(both.release.attempts[1]!, base, caseId);
+  expect(compareBoundRemediation(both, caseId)).toEqual({ status: "unknown" });
+  const swapped = pair(base, base, ["failed", "blocked"]);
+  swapped.audio.attempts[1]!.remediation = different;
+  bindReleaseRemediation(swapped.release.attempts[0]!, different, caseId);
+  bindReleaseRemediation(swapped.release.attempts[1]!, base, caseId);
+  expect(compareBoundRemediation(swapped, caseId)).toEqual({
+    status: "unknown",
+  });
+  bindReleaseRemediation(swapped.release.attempts[0]!, base, caseId);
+  bindReleaseRemediation(swapped.release.attempts[1]!, different, caseId);
+  expect(compareBoundRemediation(swapped, caseId)).toEqual({
+    status: "matched",
+    differences: [],
+  });
+});
+
 it("keeps ordered attempts separate; withholds partial matches and non-applicable runs", () => {
   const bound = pair(base, base, ["failed", "blocked"]);
   const otherScope = { ...base, retestScope: [caseId] };

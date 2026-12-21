@@ -11,6 +11,7 @@ type Routing = {
   layer: string;
   owner: string;
   fixTaskId: string;
+  caseSha256: string;
   retestScope: string[];
 };
 const releaseRouting = new WeakMap<Attempt, Routing | null | undefined>();
@@ -24,6 +25,8 @@ function routing(value: unknown, caseId: string): Routing | null | undefined {
       (field) => typeof field === "string" && field.length > 0,
     ) ||
     row.owner !== row.fixTaskId ||
+    typeof row.caseSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(row.caseSha256) ||
     !Array.isArray(row.retestScope) ||
     !row.retestScope.length ||
     !row.retestScope.every(
@@ -37,6 +40,7 @@ function routing(value: unknown, caseId: string): Routing | null | undefined {
     layer: row.layer as string,
     owner: row.owner as string,
     fixTaskId: row.fixTaskId as string,
+    caseSha256: row.caseSha256,
     retestScope: [...row.retestScope],
   };
 }
@@ -84,7 +88,10 @@ export function compareBoundRemediation(
     applicable++;
     const a = routing(audio.remediation, caseId);
     const b = releaseRouting.get(release);
-    if (!a || !b) return unknown;
+    // A bound run alone cannot establish that both readers diagnosed the
+    // same failure record. Never publish case digests or call a mismatch in
+    // routing when the verified case identity differs or is unavailable.
+    if (!a || !b || a.caseSha256 !== b.caseSha256) return unknown;
     const fields = [
       ...(a.layer === b.layer ? [] : ["layer"]),
       ...(a.owner === b.owner ? [] : ["owner"]),

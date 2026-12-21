@@ -798,6 +798,38 @@ it("binds swapped executions to their original positions before a successful ret
   const compare = (release: typeof read.release) =>
     compareD2Scopes(cases, release ?? null, false, false).cases.find(select)!;
   const row = compare(read.release);
+  // Both formal readers accept the exchanged failures, but their verified
+  // case digests now describe different failure records at each bound run.
+  const audioFailures = cases.find(select).attempts.slice(0, 2);
+  const alternateResult = await runRefreezeReview([swapped, after]);
+  expect(alternateResult.status).toBe(1);
+  const alternate = JSON.parse(alternateResult.stdout);
+  expect(alternate.rejected).toEqual([]);
+  const digests = (attempts: typeof audioFailures) =>
+    attempts.map((entry) => entry.remediation.caseSha256);
+  expect(digests(audioFailures)).not.toEqual(
+    digests(alternate.cases.find(select).attempts.slice(0, 2)),
+  );
+  expect(
+    compareD2Scopes(alternate.cases, read.release!, false, false).cases.find(
+      select,
+    )!.groups[0]!.remediation.status,
+  ).toBe("matched");
+  expect(row.remediationStatus).toBe("unknown");
+  expect(row.groups[0].remediation).toEqual({ status: "unknown" });
+  // Simulate a corrupt audio private projection after the formal read: no
+  // partial agreement is allowed even if all other routing fields match.
+  const missingDigest = structuredClone(alternate.cases);
+  delete missingDigest.find(select).byScope[0].attempts[0].remediation
+    .caseSha256;
+  const missingRow = compareD2Scopes(
+    missingDigest,
+    read.release!,
+    false,
+    false,
+  ).cases.find(select)!;
+  expect(missingRow.groups[0]!.remediation).toEqual({ status: "unknown" });
+  expect(JSON.stringify(row)).not.toContain(digests(audioFailures)[0]);
   const fields = ["attempt", "call", "channel", "worker_session"];
   expect(row).toMatchObject({
     status: "matched",
