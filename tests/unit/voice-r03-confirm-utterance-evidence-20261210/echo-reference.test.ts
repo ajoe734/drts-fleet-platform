@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   followUpAudio,
   makeSpeechMuLawFrame,
@@ -306,6 +307,190 @@ describe("per-playback G.711 confirmation echo reference", () => {
     expect(ref.isLikelyEcho(replay(277, -0.45))).toBeUndefined();
   });
 
+  it("finds isolated two-path echoes across projection blocks at both parities", () => {
+    let seed = 31;
+    let previous = 0;
+    const audio = pcm16ToMuLaw(
+      Int16Array.from({ length: 24000 }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        // Keep energy in the adjacent-pair projection for this positive
+        // match test. A degenerate projection must remain indeterminate.
+        const sample = (seed >>> 16) - 32768;
+        const filtered = (previous + sample) / 2;
+        previous = sample;
+        return filtered;
+      }),
+    );
+    const played = muLawToPcm16(audio);
+    const ref = referenceFor(audio);
+    try {
+      for (const [start, delay] of [
+        [255, 1],
+        [256, 31],
+        [511, 32],
+        [512, 33],
+        [1025, 239],
+        [audio.length - frame, 240],
+      ] as const) {
+        const mixed = played
+          .slice(start, start + frame)
+          .map((x, i) =>
+            Math.round(
+              0.5 * (x + (delay === 1 ? 1 : -1) * played[start + i - delay]!),
+            ),
+          );
+        expect(
+          ref.isLikelyEcho(muLawToPcm16(pcm16ToMuLaw(mixed))),
+          `offset ${start} delay ${delay}`,
+        ).toBe(true);
+      }
+    } finally {
+      ref.dispose();
+    }
+  });
+
+  // Optional offline data from the single-rider #4054 reproduction.
+  // A fixed delay and gains persist even across three consecutive packets.
+  // The additive residual alone is below VAD in every packet. Re-encoding
+  // the mixture reproduces the original caller bytes, including frame 19.
+  const corpus = process.env.DRTS_CONFIRMATION_PCMU;
+  if (corpus) {
+    it("exhibits indistinguishable mixed echoes in the complete #4054 answers", () => {
+      function load(name: string, digest: string) {
+        const audio = readFileSync(`${corpus}/${name}.ulaw`);
+        expect(createHash("sha256").update(audio).digest("hex")).toBe(digest);
+        return audio;
+      }
+      const outgoing = load(
+        "summary",
+        "a438f5359c2256800e2849cc86f9671d3e5d22e286d4e6438ec93d9ea4fc44a3",
+      );
+      const reject = load(
+        "reject",
+        "3d4a04544a64d9155ebc0f56804c857467f2165c44d0b3ffdc91a301e163143b",
+      );
+      const confirm = load(
+        "confirm",
+        "cc8f1a884964ca8c975136061edf81b9c12ab46e9b6a58881fc5bf0960456e84",
+      );
+      // Same 400 Hz prompt used by the short Wire control.
+      const tone = pcm16ToMuLaw(
+        Int16Array.from({ length: 2 * frame }, (_, i) =>
+          Math.round(6000 * Math.sin((2 * Math.PI * i) / 20)),
+        ),
+      );
+      for (const [audio, answer, first, count, starts, gains] of [
+        [outgoing, reject, 19, 1, [169112, 169144], [0.158, 0.181]],
+        [outgoing, reject, 39, 3, [70975, 71008, 71041], [-0.25, -0.25, -0.25]],
+        [outgoing, confirm, 56, 1, [186463, 186511], [0.655, -0.478]],
+        [tone, confirm, 43, 1, [-145, -135, -105], [0.125, -0.348, -0.186]],
+        [tone, reject, 47, 1, [-131, -102, -73], [-0.346, -0.256, -0.11]],
+      ] as const) {
+        const played = muLawToPcm16(audio);
+        const ref = referenceFor(audio);
+        try {
+          const bytes = answer.subarray(first * frame, (first + count) * frame);
+          const y = muLawToPcm16(bytes);
+          const echo = y.map((_, i) =>
+            Math.round(
+              gains.reduce<number>(
+                (s, g, j) => s + g * (played[starts[j]! + i] ?? 0),
+                0,
+              ),
+            ),
+          );
+          const residual = y.map((sample, i) => sample - echo[i]!);
+          expect(
+            Buffer.from(pcm16ToMuLaw(echo.map((x, i) => x + residual[i]!))),
+          ).toEqual(bytes);
+          for (let offset = 0; offset < y.length; offset += frame) {
+            const packet = y.subarray(offset, offset + frame);
+            const path = echo.subarray(offset, offset + frame);
+            const mean = (v: Int16Array) =>
+              v.reduce((s, x) => s + x, 0) / frame;
+            const a = mean(packet),
+              b = mean(path);
+            let xx = 0,
+              xy = 0,
+              yy = 0,
+              noise = 0;
+            for (let i = 0; i < frame; i++) {
+              const x = path[i]! - b,
+                v = packet[i]! - a;
+              xx += x * x;
+              xy += x * v;
+              yy += v * v;
+              noise += residual[offset + i]! ** 2;
+            }
+            expect(xy / Math.sqrt(xx * yy)).toBeGreaterThan(0.86);
+            expect(Math.sqrt(noise / frame)).toBeLessThan(400);
+            // Exhaustion can prevent a positive match, never prove independence.
+            expect(ref.isLikelyEcho(packet)).not.toBe(false);
+          }
+        } finally {
+          ref.dispose();
+        }
+      }
+    }, 15_000);
+  }
+
+  it.each([false, true])(
+    "screens a 24.92s Mandarin readback with repeated history=%s",
+    (repeat) => {
+      const seed = readFileSync(
+        "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+      );
+      const audio = Buffer.concat([seed, seed, seed, seed], 1246 * frame);
+      const history = new RecentCarrierAudio();
+      if (repeat) history.recordSent("prior", audio.subarray(-24000));
+      const ref = history.beginReadback();
+      try {
+        for (let i = 0; i < audio.length; i += frame)
+          ref.recordSent(audio.subarray(i, i + frame));
+        const now = performance.now() + 30000;
+        for (const frequency of [1501, 1661]) {
+          const input = muLawToPcm16(makeSpeechMuLawFrame(frequency));
+          // The strict dev scan cannot clear even one packet here. Only
+          // the complete windowed turn can establish independence.
+          expect(ref.isLikelyEcho(input)).toBeUndefined();
+          ref.resetAnswer();
+          for (let j = 0; j < 10; j++) {
+            expect(ref.checkAnswerPacket(input, true, now + 20 * j)).toBe(
+              false,
+            );
+            expect(ref.canIsolateAnswer()).toBe(j === 9);
+          }
+        }
+        const played = muLawToPcm16(audio);
+        expect(
+          ref.isLikelyEcho(played.subarray(2945, 2945 + frame)),
+        ).toBeUndefined();
+        ref.resetAnswer();
+        for (let j = 0; j < 8; j++) {
+          const start = 2945 + j * frame;
+          expect(
+            ref.checkAnswerPacket(
+              played.subarray(start, start + frame),
+              true,
+              now + 20 * j,
+            ),
+          ).toBe(j === 7);
+        }
+        for (const delay of [1, 31, 32, 33, 239, 240]) {
+          const mixed = played
+            .slice(2945, 2945 + frame)
+            .map((x, i) => Math.round(0.5 * (x - played[2945 + i - delay]!)));
+          expect(
+            ref.isLikelyEcho(muLawToPcm16(pcm16ToMuLaw(mixed))),
+            `lag ${delay}`,
+          ).not.toBe(false);
+        }
+      } finally {
+        ref.dispose();
+      }
+    },
+  );
+
   it("fails closed if the bounded scan cannot exclude echo across a dense readback", () => {
     const ref = new ConfirmationEchoReference();
     const packet = prompt.subarray(0, frame);
@@ -548,5 +733,152 @@ describe("per-playback G.711 confirmation echo reference", () => {
     for (let i = 0; i < 6 * 8_000; i += frame) ref.recordSent(mixedPacket);
     expect(ref.isLikelyEcho(caller)).toBeUndefined();
     ref.dispose();
+  });
+});
+
+describe("business confirmation packet windows", () => {
+  function broadband(length: number) {
+    let seed = 13;
+    return pcm16ToMuLaw(
+      Int16Array.from({ length }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 18) - 8192;
+      }),
+    );
+  }
+
+  it("keeps all single-path offsets across blocks, history, both edges and opposite polarity", () => {
+    const playback = broadband(8000);
+    const history = new RecentCarrierAudio();
+    history.recordSent("prior", prompt);
+    const ref = history.beginReadback();
+    try {
+      for (let i = 0; i < playback.length; i += frame)
+        ref.recordSent(playback.subarray(i, i + frame));
+      const x = muLawToPcm16(playback);
+      const now = performance.now() + 30000;
+      // A single hit is pending until the short-answer check. It must
+      // still reject the entire turn, including an echo from history.
+      function rejectShort(packet: Int16Array) {
+        ref.resetAnswer();
+        expect(ref.checkAnswerPacket(packet, true, now)).toBe(false);
+        for (let i = 1; i <= 15; i++)
+          expect(
+            ref.checkAnswerPacket(new Int16Array(frame), false, now + 20 * i),
+          ).toBe(false);
+        expect(ref.canIsolateAnswer()).toBe(false);
+      }
+      rejectShort(sent.subarray(0, frame));
+      for (const start of [
+        -90, 0, 63, 64, 65, 927, 928, 929, 1791, 4881, 7937,
+      ]) {
+        const packet = (offset: number) =>
+          muLawToPcm16(
+            pcm16ToMuLaw(
+              Int16Array.from({ length: frame }, (_, i) =>
+                Math.round(-0.6 * (x[offset + i] ?? 0)),
+              ),
+            ),
+          );
+        rejectShort(packet(start));
+        ref.resetAnswer();
+        const first = start === 7937 ? start - 7 * frame : start;
+        for (let j = 0; j < 8; j++)
+          expect(
+            ref.checkAnswerPacket(
+              packet(first + j * frame),
+              true,
+              now + 20 * j,
+            ),
+            String(start),
+          ).toBe(j === 7);
+      }
+      ref.resetAnswer();
+      expect(ref.checkAnswerPacket(caller, true, now)).toBe(false);
+      expect(
+        ref.checkAnswerPacket(new Int16Array(80), true, now),
+      ).toBeUndefined();
+      ref.resetAnswer();
+      expect(ref.checkAnswerPacket(caller, true, now)).toBe(false);
+      expect(ref.recordFollowUp("changed", prompt)).toBe(true);
+      expect(ref.checkAnswerPacket(caller, true, now)).toBeUndefined();
+    } finally {
+      ref.dispose();
+      history.clear();
+    }
+  });
+
+  it.each([1, 2, 3])(
+    "requires fixed gains and delays across three near or eight distant packets (%i paths)",
+    (paths) => {
+      const playback = broadband(8000);
+      // A gap inside the echo has no energy. It still occupies its time slot.
+      const start = 1600;
+      playback.fill(255, start + frame, start + frame * 2 + 70);
+      const x = muLawToPcm16(playback);
+      const packets = Array.from({ length: 8 }, (_, j) =>
+        muLawToPcm16(
+          pcm16ToMuLaw(
+            Int16Array.from({ length: frame }, (_, i) => {
+              const k = start + j * frame + i;
+              return Math.round(
+                0.4 *
+                  (x[k]! -
+                    (paths >= 2 ? x[k + 33]! : 0) +
+                    (paths === 3 ? x[k + 66]! : 0)) +
+                  350 * Math.sin(i * 0.71),
+              );
+            }),
+          ),
+        ),
+      );
+      const ref = new RecentCarrierAudio().beginReadback();
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        for (let i = 0; i < playback.length; i += frame) {
+          ref.recordSent(playback.subarray(i, i + frame));
+          vi.advanceTimersByTime(20);
+        }
+        for (const delay of [800, 2000, 2001, 3000]) {
+          ref.resetAnswer();
+          const n = delay <= 2000 ? 3 : 8;
+          for (let i = 0; i < n; i++) {
+            const decision = ref.checkAnswerPacket(
+              packets[i]!,
+              i !== 1,
+              start / 8 + delay + 20 * i,
+            );
+            expect(decision, "delay " + delay + " packet " + i).toBe(
+              i === n - 1,
+            );
+          }
+        }
+      } finally {
+        vi.useRealTimers();
+        ref.dispose();
+      }
+    },
+  );
+
+  it("refuses dense periodic candidates on exhaustion even after a valid onset", () => {
+    const ref = new RecentCarrierAudio().beginReadback();
+    try {
+      const noise = broadband(frame);
+      const x = muLawToPcm16(noise);
+      for (let i = 0; i < 1500; i++) ref.recordSent(noise);
+      const packet = x.map((v, i) =>
+        Math.round(
+          (v + x[(i + 33) % frame]! + x[(i + 66) % frame]!) / 3 +
+            4500 * Math.sin(i * 1.3),
+        ),
+      );
+      const now = performance.now();
+      expect(ref.checkAnswerPacket(packet, true, now)).toBe(false);
+      expect(ref.checkAnswerPacket(packet, true, now + 20)).toBe(false);
+      expect(ref.checkAnswerPacket(packet, true, now + 40)).toBeUndefined();
+      expect(ref.canIsolateAnswer()).toBe(false);
+    } finally {
+      ref.dispose();
+    }
   });
 });
