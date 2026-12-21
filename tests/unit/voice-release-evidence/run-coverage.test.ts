@@ -163,6 +163,45 @@ it("reports every canonical obligation from the untouched initial ledger", () =>
   expect(result.verified).toBe(0);
 });
 
+it("never hydrates submitted semantic projections as formal audio evidence", () => {
+  const source = snapshot({
+    version: 1,
+    ledger: initial,
+    frozen: null,
+    receipts: [],
+    artifacts: [],
+    audioAttempts: [
+      {
+        caseId: "VA-L03",
+        semanticReview: {
+          minIndependentRaters: 1,
+          raterCount: 1,
+          observedAssistantWavSha256: sha256,
+          reviews: [
+            {
+              raterIdHash: sha256,
+              method: "independent_human",
+              verdict: "pass",
+              assistantWavSha256: sha256,
+              matchesObservedAudio: true,
+              assessment: marker,
+            },
+          ],
+        },
+      },
+    ],
+  });
+  const plain = invoke(source, 1);
+  expect(plain).not.toHaveProperty("release");
+  const read = runCoverage([source], { forReview: true });
+  expect(read.stdout).toBe(plain.stdout);
+  expect(read.release?.audioRejected).toHaveLength(1);
+  expect(read.release?.verified).toBe(0);
+  expect(read.release?.full_acceptance_pass_credit).toBe(false);
+  for (const value of [marker, sha256, "semanticReview", "independent_human"])
+    expect(JSON.stringify(read.release)).not.toContain(value);
+});
+
 it("loads an explicit unfrozen ledger with no receipts", () => {
   check(
     snapshot({

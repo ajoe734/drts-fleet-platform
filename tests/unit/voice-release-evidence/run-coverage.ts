@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import { bindReleaseExecution } from "../voice-audio-report/correlation-consistency";
 import { bindReleaseRemediation } from "../voice-audio-report/remediation-consistency";
 import { projectHarnessOutcome } from "../voice-audio-report/outcome-consistency";
+import { bindReleaseSemanticReview } from "../voice-audio-report/semantic-consistency";
 import { projectStages } from "../voice-audio-report/stage-consistency";
 import { reconcileReleaseCoverage, type CoverageInput } from "./coverage";
 
@@ -258,23 +259,20 @@ function report(input?: CoverageInput) {
           latestFormalStatus: scope.latestFormalStatus,
           fullyAccepted: scope.fullyAccepted,
           gaps: scope.gaps,
-          attempts: scope.attempts.map((attempt) =>
-            bindReleaseRemediation(
-              bindReleaseExecution(
-                {
-                  runIdHash: identifier(attempt.runIdHash, digest),
-                  ...projectHarnessOutcome(attempt.harnessOutcome),
-                  ...projectStages(attempt),
-                  attemptedAt: attempt.attemptedAt,
-                  formalStatus: attempt.formalStatus,
-                  gaps: attempt.gaps,
-                },
-                attempt.correlation,
-              ),
-              attempt.remediation,
-              row.case_id,
-            ),
-          ),
+          attempts: scope.attempts.map((attempt) => {
+            const projected = {
+              runIdHash: identifier(attempt.runIdHash, digest),
+              ...projectHarnessOutcome(attempt.harnessOutcome),
+              ...projectStages(attempt),
+              attemptedAt: attempt.attemptedAt,
+              formalStatus: attempt.formalStatus,
+              gaps: attempt.gaps,
+            };
+            bindReleaseExecution(projected, attempt.correlation);
+            bindReleaseRemediation(projected, attempt.remediation, row.case_id);
+            bindReleaseSemanticReview(projected, attempt.semanticReview);
+            return projected;
+          }),
         })),
       })),
     })),

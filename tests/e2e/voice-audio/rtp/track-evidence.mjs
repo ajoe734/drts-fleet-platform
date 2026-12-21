@@ -215,7 +215,7 @@ function checkCaptureWindow(packets, sip, ari, media, withInterrupt) {
     "ari",
     "invalid_ari_lifecycle",
   );
-  // The analyzer guarantees both tracks contain real, audible frames.
+  // The analyzer guarantees a non-silent frame by RMS on each track.
   // Sample zero bounds the first receipt even when the earliest sequence
   // arrives later. Loss fills the WAV only and adds no arrival constraint.
   const caller = firstArrivals(packets, "caller");
@@ -402,9 +402,16 @@ function projectTrack(context, role, direction, counters) {
     pcm16Bytes.byteLength,
   );
   let zeros = 0;
+  let minimum = Infinity;
+  let maximum = -Infinity;
   for (let offset = 0; offset < samples.byteLength; offset += 2) {
-    if (samples.getInt16(offset, true) === 0) zeros++;
+    const sample = samples.getInt16(offset, true);
+    if (sample === 0) zeros++;
+    minimum = Math.min(minimum, sample);
+    maximum = Math.max(maximum, sample);
   }
+  // Match evidence/store.mjs pcmStats: DC has energy but no amplitude range.
+  check(maximum - minimum >= 8, `${path}.wav`, `silent_${role}_wav`);
   return {
     ...measured,
     channelIdHash,
