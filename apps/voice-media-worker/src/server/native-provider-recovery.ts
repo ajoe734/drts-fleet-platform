@@ -626,15 +626,16 @@ class NativeTasks {
         return;
       }
     }
-    // Geo rejects a prohibited stop after the CAS. Track only its checked
-    // version so the next successful selection can follow it.
+    // Geo rejects a prohibited stop after replacing the selection. This
+    // write advances an existing row even on an unfinished trip.
     const prohibited =
-      prior?.unverified &&
+      !!prior &&
       args.mode === "select" &&
       result.outcome === "rejected" &&
       result.error_code === "PICKUP_NOT_SERVICEABLE" &&
       result.data.operational_status === "ineligible" &&
-      validRef(result.data.location_ref);
+      validRef(result.data.location_ref) &&
+      result.data.location_ref !== prior.locationRef;
     if (
       !prohibited &&
       result.outcome !== "needs_input" &&
@@ -674,10 +675,13 @@ class NativeTasks {
       this.locations.set(ref, binding);
       return;
     }
-    if (result.outcome === "rejected") return;
+    // Keep the checked version and retire proposals using the old stop.
+    // The row is already in the snapshot. A denial grants no selection.
+    if (prohibited) delete binding.locationRef;
     this.locations.set(ref, binding);
-    if (!known) this.collectingBookings.add(taskRef);
     this.invalidateLocation(ref, binding);
+    if (prohibited) return;
+    if (!known) this.collectingBookings.add(taskRef);
     const task: Task = known ?? {
       taskRef,
       kind: "booking",
