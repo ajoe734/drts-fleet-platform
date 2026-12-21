@@ -608,8 +608,11 @@ class AnswerEchoScan {
     return (this.#voiced & ((1 << (FAR_FRAMES - 1)) - 1)) === 0;
   }
 
-  checkPending(reference: ConfirmationEchoReference) {
-    const packet = this.#pending.shift();
+  checkPending(reference: ConfirmationEchoReference, quietPacketsLeft: number) {
+    // Start as late as possible in the turn gap, one check per packet.
+    // A caller resuming mid-pause may yet reach the full windowed path.
+    if (this.#pending.length <= quietPacketsLeft) return;
+    const packet = this.#pending.pop();
     if (!packet) return;
     if (
       this.#requiredProjections * HALF <= MAX_SAMPLE_PRODUCTS &&
@@ -1039,13 +1042,15 @@ export class ConfirmationEchoReference {
     input: Int16Array,
     voiced: boolean,
     arrivedAt: number,
+    quietPacketsLeft = 0,
   ): boolean | undefined {
     if (this.#disposed || !this.#audible) return undefined;
     const scan = this.#answer;
     if (!scan) return undefined;
     const result = scan.check(input, voiced, this.#length, arrivedAt);
     if (result !== false) scan.reset();
-    else if (scan.quietForStrictCheck) scan.checkPending(this);
+    else if (scan.quietForStrictCheck)
+      scan.checkPending(this, quietPacketsLeft);
     return result;
   }
 

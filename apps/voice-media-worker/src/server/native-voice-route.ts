@@ -668,7 +668,12 @@ export class NativeVoiceCallRoute {
       segment.speechEnd = segment.length + chunk.length;
     } else {
       if (
-        this.echoReference?.checkAnswerPacket(pcm, false, arrivedAt) !== false
+        this.echoReference?.checkAnswerPacket(
+          pcm,
+          false,
+          arrivedAt,
+          Math.ceil((turnGapMs - this.confirmationSilenceMs) / frameDurationMs),
+        ) !== false
       ) {
         this.retireConfirmationInput();
         return;
