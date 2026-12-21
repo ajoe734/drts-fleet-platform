@@ -350,6 +350,11 @@ function playPackets(
   };
 }
 
+function sendAnswerFrames(route: NativeVoiceCallRoute, count = 10) {
+  for (let i = 0; i < count; i++)
+    route.handleInboundAudio(makeSpeechMuLawFrame());
+}
+
 function sendSilenceFrames(route: NativeVoiceCallRoute, count: number) {
   for (let frame = 0; frame < count; frame++) {
     route.handleInboundAudio(new Uint8Array(160).fill(0xff));
@@ -639,7 +644,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         expect(sockets).toHaveLength(1);
         expect(confirmCalls).toHaveLength(0);
         // The release margin is bounded even under sustained low noise.
-        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendAnswerFrames(route);
         for (let i = 0; i < 15; i++) route.handleInboundAudio(fadingPacket());
         expect(sockets).toHaveLength(1);
         route.handleInboundAudio(fadingPacket());
@@ -685,7 +690,8 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       const expected: Uint8Array[] = [];
       const frames: Uint8Array[] = [];
       if (twoTones) {
-        frames.push(makeSpeechMuLawFrame(1501), makeSpeechMuLawFrame(1661));
+        for (let pair = 0; pair < 5; pair++)
+          frames.push(makeSpeechMuLawFrame(1501), makeSpeechMuLawFrame(1661));
         if (decision === "reject") frames.reverse();
         expected.push(...frames);
       } else {
@@ -802,7 +808,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       await armConfirmation(primary);
 
       // Caller speaks after the readback finished playing.
-      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendAnswerFrames(route);
       sendSilenceFrames(route, 15);
       await tick();
 
@@ -889,7 +895,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       // Caller starts speaking, but less than 300ms of silence has elapsed
       // (5 silent frames = 100ms): callerSegment is still collecting and no
       // isolated connection has opened yet (connections=1).
-      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendAnswerFrames(route);
       sendSilenceFrames(route, 5);
       await tick();
       expect(sockets).toHaveLength(1);
@@ -971,7 +977,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       const primary = sockets[0]!;
       await armConfirmation(primary);
 
-      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendAnswerFrames(route);
       sendSilenceFrames(route, 15);
       await tick();
 
@@ -1086,7 +1092,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       ]);
 
       // Armed readback survived: caller subsequently speaks and confirms via isolated child.
-      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendAnswerFrames(route);
       sendSilenceFrames(route, 15);
       await tick();
       expect(sockets).toHaveLength(2);
@@ -1125,7 +1131,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         const primary = sockets[0]!;
         await armConfirmation(primary);
 
-        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendAnswerFrames(route);
         sendSilenceFrames(route, 15);
         await tick();
         const isolated = sockets[1]!;
@@ -1174,7 +1180,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       const primary = sockets[0]!;
       await armConfirmation(primary);
 
-      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendAnswerFrames(route);
       sendSilenceFrames(route, 15);
       await tick();
       const isolated = sockets[1]!;
@@ -1310,7 +1316,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       try {
         const primary = sockets[0]!;
         await armConfirmation(primary);
-        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendAnswerFrames(route);
         sendSilenceFrames(route, 15);
         await tick();
 
@@ -1548,7 +1554,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         await armConfirmation(primary);
 
         // First caller utterance opens isolated child #1.
-        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendAnswerFrames(route);
         sendSilenceFrames(route, 15);
         await tick();
         const isolated1 = sockets[1]!;
@@ -1578,6 +1584,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         expect(confirmCalls).toHaveLength(0);
 
         // Second utterance completes and opens isolated #2, which succeeds.
+        sendAnswerFrames(route, 9);
         sendSilenceFrames(route, 15);
         await tick();
         expect(sockets).toHaveLength(3);
@@ -1613,7 +1620,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       try {
         const primary = sockets[0]!;
         await armConfirmation(primary);
-        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendAnswerFrames(route);
         sendSilenceFrames(route, 15);
         await tick();
 
@@ -1685,6 +1692,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           },
         });
 
+        sendAnswerFrames(route, 9);
         sendSilenceFrames(route, 15);
         await tick();
         expect(socket.sent.at(-1)).toMatchObject({
@@ -1752,7 +1760,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         const socket = sockets[0]!;
         await armOpenAiConfirmation(socket);
 
-        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendAnswerFrames(route);
         sendSilenceFrames(route, 15);
         await tick();
 

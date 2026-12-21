@@ -247,6 +247,11 @@ function fitNeighbourhood(
   anchor: number,
   first: number,
   last: number,
+  cached?: {
+    sum: Float64Array;
+    power: Float64Array;
+    dot: (start: number) => number;
+  },
 ): boolean | undefined {
   const n = input.length;
   let sx = 0,
@@ -272,12 +277,20 @@ function fitNeighbourhood(
       zz = 0,
       zy = 0,
       xz = 0;
-    for (let i = 0; i < n; i++) {
-      const z = pcm[first + j + i]!;
-      sz += z;
-      zz += z * z;
-      zy += z * input[i]!;
-      xz += z * pcm[anchor + i]!;
+    if (cached) {
+      const k = first + j;
+      sz = cached.sum[k + n]! - cached.sum[k]!;
+      zz = cached.power[k + n]! - cached.power[k]!;
+      zy = cached.dot(k);
+      for (let i = 0; i < n; i++) xz += pcm[k + i]! * pcm[anchor + i]!;
+    } else {
+      for (let i = 0; i < n; i++) {
+        const z = pcm[first + j + i]!;
+        sz += z;
+        zz += z * z;
+        zy += z * input[i]!;
+        xz += z * pcm[anchor + i]!;
+      }
     }
     xz -= (sx * sz) / n;
     sums[j] = sz;
@@ -543,6 +556,7 @@ class AnswerEchoScan {
   readonly #arrivals = new Float64Array(FAR_FRAMES);
   readonly #dots: Float64Array[] = [];
   #count = 0;
+  #voiced = 0;
   #indexed = 0;
   #remaining = 0;
 
@@ -621,6 +635,7 @@ class AnswerEchoScan {
 
   reset() {
     this.#count = 0;
+    this.#voiced = 0;
     this.#input.fill(0);
     this.#dots.length = 0;
   }
@@ -653,6 +668,7 @@ class AnswerEchoScan {
     if (dots.length !== size) return undefined;
     this.#dots.unshift(dots);
     this.#count++;
+    this.#voiced = (this.#voiced << 1) | Number(voiced);
     let sum = 0,
       power = 0;
     for (const x of input) {
@@ -685,7 +701,9 @@ class AnswerEchoScan {
       }
     }
     for (const frames of [NEAR_FRAMES, FAR_FRAMES]) {
-      if (this.#count < frames) continue;
+      // The elapsed speech span includes internal sub-VAD packets. Do
+      // not extend a short coincidence with leading or trailing silence.
+      if (!voiced || !(this.#voiced & (1 << (frames - 1)))) continue;
       const result = this.#reflections(frames, end);
       if (result !== false) return result;
     }
@@ -723,12 +741,18 @@ class AnswerEchoScan {
     const dots = this.#dots;
     const pcm = this.pcm;
     const mean = sum / n;
-    const total = (i: number) => {
-      let value = 0;
-      for (let j = 0; j < frames; j++)
-        value += dots[frames - 1 - j]![i + j * FRAME]!;
-      return value;
-    };
+    const [d0, d1, d2, d3, d4, d5, d6, d7] = dots;
+    const total = (i: number) =>
+      frames === NEAR_FRAMES
+        ? d2![i]! + d1![i + FRAME]! + d0![i + 2 * FRAME]!
+        : d7![i]! +
+          d6![i + FRAME]! +
+          d5![i + 2 * FRAME]! +
+          d4![i + 3 * FRAME]! +
+          d3![i + 4 * FRAME]! +
+          d2![i + 5 * FRAME]! +
+          d1![i + 6 * FRAME]! +
+          d0![i + 7 * FRAME]!;
     let prev = total(first - 1),
       current = total(first);
     for (let a = first; a < last; a++) {
@@ -757,7 +781,7 @@ class AnswerEchoScan {
       const left = Math.max(first, a - delay),
         right = Math.min(last - 1, a + delay);
       const width = right - left + 1;
-      this.#remaining -= n * (2 + 3 * width) + delay * (n + 2 * width);
+      this.#remaining -= n * (2 + width) + delay * (n + 2 * width);
       if (this.#remaining < 0) return undefined;
       const result = fitNeighbourhood(
         pcm,
@@ -767,6 +791,7 @@ class AnswerEchoScan {
         a,
         left,
         right,
+        { sum: this.#sum, power: this.#power, dot: total },
       );
       if (result !== false) return result;
     }
