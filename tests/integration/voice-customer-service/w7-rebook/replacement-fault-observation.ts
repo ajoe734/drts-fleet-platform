@@ -4,7 +4,10 @@ import type { createJourneyHarness } from "../w7-journey-geo/postgres-harness";
 import { assertRebookAttemptSequence } from "./attempt-sequence";
 import { readRebookConfirmations } from "./confirmation-readback";
 import { assertRebookOperationProjections } from "./operation-projection";
-import { readRebookOperations } from "./operation-readback";
+import {
+  assertRebookOperations,
+  readRebookOperations,
+} from "./operation-readback";
 import {
   assertRebookEvidenceSequence,
   captureRebookCommand,
@@ -99,7 +102,9 @@ async function rejectReceiptWrite(
 }
 
 type Fault = Awaited<ReturnType<typeof observeReplacementFault>>;
-const attempts = new WeakMap<Plan, Fault | null>();
+// Reserve before the first await. Failed and concurrent invocations cannot
+// supply evidence or rerun the confirmation under a different executionRef.
+const attempts = new WeakMap<Plan, { source: Fault; atRead: Fault } | null>();
 
 /**
  * VOICE-W7-REBOOK-PG-20261212, w7-r03-rebook.integration.test.ts.
@@ -146,6 +151,9 @@ export async function observeReplacementFault(
 
   ok(!attempts.has(plan), "repeated replacement fault");
   attempts.set(plan, null);
+  const expected = { state: "drafting" } as const;
+  const before = await readRebookOperations(h.read(), keys);
+  assertRebookOperations(keys, before, expected);
   const armed = await readRebookConfirmations(h.read(), pair);
   strictEqual(
     context.trustedContext.executionRef,
@@ -164,13 +172,17 @@ export async function observeReplacementFault(
     h.repository.findOperationReceiptByExecutionRef(keys.session.sid, ref);
   const rollback = {
     executionRef,
-    expected: { state: "drafting" } as const,
+    expected,
     response: null,
     readback: null,
     cancellation: await receipt(keys.cancellation.operationRef),
     replacement: await receipt(keys.replacement.operationRef),
     confirmationRows: await readRebookConfirmations(h.read(), pair),
   };
+  assertRebookAttemptSequence(keys, [
+    { rows: before, expected },
+    { rows, expected },
+  ]);
   assertRebookOperationProjections(keys, { ...rollback, rows });
   strictEqual(
     rollback.cancellation?.taskRef,
@@ -182,7 +194,7 @@ export async function observeReplacementFault(
     "reused armed confirmation",
   );
   const observed = { armed, rows, rollback };
-  attempts.set(plan, structuredClone(observed));
+  attempts.set(plan, { source: observed, atRead: structuredClone(observed) });
   return observed;
 }
 
@@ -195,12 +207,32 @@ export function assertReplacementFaultSequence(...args: Sequence) {
   ok(observed, "missing injected replacement fault");
   const first = steps.find((step) => step.entry !== "read");
   ok(first, "missing rollback command");
-  const { rows, entry, result, followups, ...rollback } = first;
-  deepStrictEqual(rollback, observed.rollback, "wrong rollback command");
-  deepStrictEqual(armed, observed.armed, "wrong armed confirmation");
+  const { source, atRead } = observed;
+  strictEqual(
+    first.executionRef,
+    atRead.rollback.executionRef,
+    "wrong fault execution",
+  );
+  ok(
+    armed === source.armed &&
+      first.confirmationRows === source.rollback.confirmationRows,
+    "wrong fault confirmation source",
+  );
+  deepStrictEqual(armed, atRead.armed, "changed armed confirmation");
+  deepStrictEqual(
+    first.confirmationRows,
+    atRead.rollback.confirmationRows,
+    "changed rollback confirmation",
+  );
+  deepStrictEqual(
+    first.cancellation,
+    atRead.rollback.cancellation,
+    "changed cancellation receipt",
+  );
+  ok(!steps.some((step) => step.rows === source.rows), "reused fault snapshot");
   assertRebookAttemptSequence(plan.keys, [
-    { rows: observed.rows, expected: observed.rollback.expected },
-    { rows, expected: first.expected },
+    { rows: atRead.rows, expected: atRead.rollback.expected },
+    { rows: first.rows, expected: first.expected },
   ]);
   assertRebookEvidenceSequence(...args);
 }
