@@ -948,15 +948,33 @@ export async function verifiedBinding(
     intent.action !== (isCreate ? "create_owned_order" : "cancel_booking") ||
     (!isCreate &&
       (intent.targetResourceType !== "order" ||
-        intent.targetResourceRef !== b.bookingRef)) ||
-    // Historical creation may have committed a different order, failed, or
-    // rolled back to drafting. Follow-up checks its binding and both receipts
-    // together. Never allow these states to qualify another confirmation.
-    (!(check === "history" && isCreate) &&
-      (p.status === "consumed"
-        ? intent.status !== "committed" || intent.boundOrderId !== b.bookingRef
-        : intent.boundOrderId != null || intent.status !== unboundStatus))
+        intent.targetResourceRef !== b.bookingRef))
   )
     return null;
-  return b;
+  // Historical creation may have bound a different order or rolled back
+  // to drafting. These states must never qualify a new confirmation.
+  if (check === "history" && isCreate) {
+    if (p.status === "consumed") {
+      if (intent.status === "committed")
+        return intent.boundOrderId && intent.boundOrderId !== b.bookingRef
+          ? b
+          : null;
+      return intent.boundOrderId === null &&
+        ["failed", "pending", "rejected"].includes(intent.status)
+        ? b
+        : null;
+    }
+    const retired = p.status === "expired" || p.status === "invalidated";
+    return intent.boundOrderId === null &&
+      intent.status === (retired ? "abandoned" : "drafting")
+      ? b
+      : null;
+  }
+  if (p.status === "consumed")
+    return intent.status === "committed" && intent.boundOrderId === b.bookingRef
+      ? b
+      : null;
+  return intent.boundOrderId == null && intent.status === unboundStatus
+    ? b
+    : null;
 }

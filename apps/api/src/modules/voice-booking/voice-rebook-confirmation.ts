@@ -333,14 +333,55 @@ async function verifyStep(
     matchesPlayback(previous, other, b.lease) &&
     previous.decision === "confirm" &&
     !!first &&
-    (!answer ||
-      (onset(answer.sourceUtteranceRef, sid) >
-        onset(first.sourceUtteranceRef, sid) &&
-        answer.requestId !== first.requestId &&
-        answer.providerItemId !== first.providerItemId &&
-        answer.providerResponseId !== first.providerResponseId &&
-        answer.providerCallId !== first.providerCallId))
+    (!answer || independentAnswer(sid, first, answer))
   );
+}
+
+type Answer = NonNullable<ReturnType<typeof playbackAnswer>>;
+function independentAnswer(sid: string, first: Answer, answer: Answer) {
+  return (
+    onset(answer.sourceUtteranceRef, sid) >
+      onset(first.sourceUtteranceRef, sid) &&
+    answer.requestId !== first.requestId &&
+    answer.providerItemId !== first.providerItemId &&
+    answer.providerResponseId !== first.providerResponseId &&
+    answer.providerCallId !== first.providerCallId
+  );
+}
+
+// The lease on a historical playback belongs to the original proposals.
+// Only a consumed creation has a second durable answer. A rollback restores
+// the awaiting slot, so requiring two consumed answers would lose tracking.
+export async function verifiedRebookAnswers(
+  repo: VoiceBookingRepository,
+  session: VoiceSessionRecord,
+  lease: number,
+  cancellation: VoiceProposalRecord,
+  creation: VoiceProposalRecord,
+) {
+  const sid = session.voiceSessionId;
+  async function consumed(proposal: VoiceProposalRecord) {
+    const slot = await repo.findConsumedProposalConfirmation(
+      sid,
+      proposal.proposalId,
+    );
+    return slot?.state === "consumed" &&
+      slot.decision === "confirm" &&
+      matchesPlayback(slot, proposal, lease)
+      ? playbackAnswer(slot, session)
+      : null;
+  }
+  const first = await consumed(cancellation);
+  if (!first) return false;
+  if (creation.status !== "consumed")
+    return [
+      "prepared",
+      "awaiting_confirmation",
+      "expired",
+      "invalidated",
+    ].includes(creation.status);
+  const second = await consumed(creation);
+  return !!second && independentAnswer(sid, first, second);
 }
 
 function unsubmittedDetails(proposal: VoiceProposalRecord) {

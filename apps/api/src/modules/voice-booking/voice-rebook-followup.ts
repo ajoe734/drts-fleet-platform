@@ -1,7 +1,10 @@
 import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import type { VoiceBookingRepository } from "./voice-booking.repository";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
-import { hasRebookAccess } from "./voice-rebook-confirmation";
+import {
+  hasRebookAccess,
+  verifiedRebookAnswers,
+} from "./voice-rebook-confirmation";
 import {
   latestRequest,
   rebookRefs,
@@ -85,6 +88,13 @@ export async function rebookFollowup(
     computePayloadHash(
       await verifiedBinding(repo, creation, request, undefined, "history"),
     ) !== computePayloadHash(binding) ||
+    !(await verifiedRebookAnswers(
+      repo,
+      session,
+      binding.lease,
+      cancellation,
+      creation,
+    )) ||
     !(await hasRebookAccess(repo, undefined, session, binding, trusted))
   )
     return null;

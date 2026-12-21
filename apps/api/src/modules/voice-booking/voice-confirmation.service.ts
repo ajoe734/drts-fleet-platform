@@ -1135,6 +1135,16 @@ export class VoiceConfirmationService {
         };
       }
       if (
+        isRebook(proposal) &&
+        session.sessionVersion !== input.trustedContext.sessionVersion
+      ) {
+        return {
+          ok: false,
+          errorCode: "OWNER_CHANGED",
+          message: "通話版本已變更，請先查詢換車操作結果。",
+        };
+      }
+      if (
         input.decision === "confirm" &&
         (proposal.status === "consumed" || proposal.status === "executed")
       ) {
