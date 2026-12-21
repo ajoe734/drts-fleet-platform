@@ -1,4 +1,5 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { trustedExecutionContextSchema } from "@drts/contracts";
 import type { createJourneyHarness } from "../w7-journey-geo/postgres-harness";
 import { assertRebookAttemptSequence } from "./attempt-sequence";
@@ -163,8 +164,12 @@ export async function observeReplacementFault(
   context: Context,
 ) {
   const { keys } = plan;
-  const { proposal, answer } = pair.replacement;
-  const { claims, trustedContext: trusted } = context;
+  const { proposal } = pair.replacement;
+  // The caller may prepare another turn while the initial reads are pending.
+  // Validate and dispatch the same snapshot, keeping cancellation live.
+  const { signal, ...input } = context;
+  const dispatch = Object.freeze({ ...structuredClone(input), signal });
+  const { claims, trustedContext: trusted, verifiedCallScope } = dispatch;
   const executionRef = trustedExecutionContextSchema.shape.executionRef.parse(
     trusted.executionRef,
   );
@@ -174,9 +179,9 @@ export async function observeReplacementFault(
   strictEqual(claims.resourceScopeId, plan.scopeId, "claim scope");
   if (trusted.resourceScopeId !== undefined)
     strictEqual(trusted.resourceScopeId, plan.scopeId, "trusted scope");
-  if (context.verifiedCallScope)
+  if (verifiedCallScope)
     strictEqual(
-      context.verifiedCallScope.resourceScope.brandId,
+      verifiedCallScope.resourceScope.brandId,
       keys.session.brandId,
       "verified brand",
     );
@@ -187,7 +192,11 @@ export async function observeReplacementFault(
     `prop_new_${keys.attemptRef}`,
     "replacement proposal",
   );
-  deepStrictEqual(trusted.confirmationUtterance, answer, "replacement answer");
+  const answer = trusted.confirmationUtterance;
+  ok(
+    answer && isDeepStrictEqual(answer, pair.replacement.answer),
+    "replacement answer",
+  );
   strictEqual(trusted.providerCallId, answer.providerCallId, "answer call");
   strictEqual(
     trusted.providerResponseId,
@@ -199,6 +208,9 @@ export async function observeReplacementFault(
     [answer.sourceUtteranceRef],
     "answer source",
   );
+  Object.freeze(answer);
+  Object.freeze(trusted.sourceUtteranceRefs);
+  Object.freeze(trusted);
 
   ok(!attempts.has(plan), "repeated replacement fault");
   attempts.set(plan, null);
@@ -211,7 +223,10 @@ export async function observeReplacementFault(
     "expected cross-product rebook",
   );
   const armed = await readRebookConfirmations(h.read(), pair);
-  ok(context.trustedContext === trusted, "changed trusted context");
+  ok(
+    context.trustedContext === input.trustedContext,
+    "changed trusted context",
+  );
   strictEqual(
     context.trustedContext.executionRef,
     executionRef,
@@ -221,7 +236,7 @@ export async function observeReplacementFault(
     h,
     plan,
     proposal.proposal_ref,
-    context,
+    dispatch,
   );
   strictEqual(
     context.trustedContext.executionRef,

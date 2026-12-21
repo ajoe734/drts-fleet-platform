@@ -791,15 +791,33 @@ describe("VA-B11 replacement receipt fault", () => {
     expect(f.views).not.toHaveBeenCalled();
   });
 
-  it("rejects a different executionRef on the actual port call", async () => {
+  it("rejects a changed executionRef during the initial reads before arming", async () => {
     const f = fixture();
-    f.execute.mockImplementation(async (tool, ctx) => {
-      ctx.trustedContext.executionRef = randomUUID();
-      return f.dispatch(tool, ctx);
-    });
-    await expect(f.run()).rejects.toThrow("command execution");
-    expect(f.views).not.toHaveBeenCalled();
+    const pending = f.run();
+    f.context.trustedContext.executionRef = randomUUID();
+    await expect(pending).rejects.toThrow("command execution");
+    expect(f.arm).not.toHaveBeenCalled();
+    expect(f.execute).not.toHaveBeenCalled();
   });
+
+  it.each(["executionRef", "answer", "source"])(
+    "prevents changing the %s on the actual port call",
+    async (field) => {
+      const f = fixture();
+      f.execute.mockImplementation(async (tool, ctx) => {
+        const sent = ctx.trustedContext;
+        if (field === "executionRef") sent.executionRef = randomUUID();
+        if (field === "answer")
+          sent.confirmationUtterance!.requestId = randomUUID();
+        if (field === "source") sent.sourceUtteranceRefs[0] = "other";
+        return f.dispatch(tool, ctx);
+      });
+      await expect(f.run()).rejects.toThrow(TypeError);
+      expect(f.execute).toHaveBeenCalledOnce();
+      expect(f.pool.connect).not.toHaveBeenCalled();
+      expect(f.views).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["lease", "scope", "session", "execution", "brand"])(
     "rejects a mismatched %s before arming",
