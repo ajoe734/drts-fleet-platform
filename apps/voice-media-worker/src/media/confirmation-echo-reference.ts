@@ -320,13 +320,23 @@ const LAGS = MAX_EXTENDED_REFLECTION_DELAY;
 // and consecutive half-blocks U,V,W of the reference (at each alignment):
 //   U.A + V.B = V.(A+B) + (U-V).A
 //   V.A + W.B = V.(A+B) + (W-V).B
-// Five splits leave 3^5 direct 4-by-4 correlations. Stop there to
+// At most five splits lead to direct 4-by-4 correlations. Stop there to
 // avoid recursive overhead for tiny windows. Pair sums are at most 2^16
 // in magnitude. Each split can double each operand, and at most 2^5
 // leaves contribute to an output: 2^5 * 4 * (2^21)^2 < 2^53.
 const PROJECTION_SPLITS = 5;
 const PROJECTION_SIZE = 4 * 2 ** PROJECTION_SPLITS;
-const PROJECTION_PRODUCTS = 4 * 4 * 3 ** PROJECTION_SPLITS;
+// The padded 80-tap filter has a full 64-tap first half and only 16
+// taps in its second half. Where B is padding, only U.A and V.A remain.
+function projectionProducts(n: number, taps: number): number {
+  if (n === 4) return 4 * 4;
+  const half = n / 2;
+  if (taps <= half) return 2 * projectionProducts(half, taps);
+  return (
+    2 * projectionProducts(half, half) + projectionProducts(half, taps - half)
+  );
+}
+const PROJECTION_PRODUCTS = projectionProducts(PROJECTION_SIZE, HALF);
 
 class ProjectedDots {
   // Reuse a geometric series of scratch spaces down one recursion path.
@@ -344,14 +354,20 @@ class ProjectedDots {
       const j = start + 1 + 2 * i;
       this.#x[i] = (pcm[j] ?? 0) + (pcm[j + 1] ?? 0);
     }
-    this.#correlate(PROJECTION_SIZE, 0, 0, 0);
+    this.#correlate(PROJECTION_SIZE, HALF, 0, 0, 0);
     for (let i = 0; i < PROJECTION_SIZE; i++) {
       const j = start + 2 * i;
       if (j >= 0) dots[j] = this.#out[i]!;
     }
   }
 
-  #correlate(n: number, a: number, b: number, dest: number): void {
+  #correlate(
+    n: number,
+    taps: number,
+    a: number,
+    b: number,
+    dest: number,
+  ): void {
     const x = this.#x,
       y = this.#y,
       out = this.#out;
@@ -367,18 +383,23 @@ class ProjectedDots {
       return;
     }
     const half = n / 2;
+    if (taps <= half) {
+      this.#correlate(half, taps, a, b, dest);
+      this.#correlate(half, taps, a + half, b, dest + half);
+      return;
+    }
     // Child scratch starts after the current level. The two differences
     // reuse it sequentially, writing to disjoint halves of the output.
     const next = 2 * PROJECTION_SIZE - n;
     const scratch = 2 * next;
     for (let i = 0; i < n - 1; i++)
       x[scratch + i] = x[a + i]! - x[a + half + i]!;
-    this.#correlate(half, scratch, b, dest);
+    this.#correlate(half, half, scratch, b, dest);
     for (let i = 0; i < n - 1; i++)
       x[scratch + i] = x[a + n + i]! - x[a + half + i]!;
-    this.#correlate(half, scratch, b + half, dest + half);
+    this.#correlate(half, taps - half, scratch, b + half, dest + half);
     for (let i = 0; i < half; i++) y[next + i] = y[b + i]! + y[b + half + i]!;
-    this.#correlate(half, a + half, next, next);
+    this.#correlate(half, half, a + half, next, next);
     for (let i = 0; i < half; i++) {
       out[dest + i] = out[dest + i]! + out[next + i]!;
       out[dest + half + i] = out[dest + half + i]! + out[next + i]!;
@@ -958,7 +979,12 @@ export class ConfirmationEchoReference {
           if (end - prev >= FRAME) {
             mixes[k] = mixes[k + LAGS] = 0;
           }
-          remaining -= Math.min(FRAME, end - prev);
+          // Dense periodic signals can leave nearly every offset for a
+          // lag. Charge the projected fit even when sliding reuses all
+          // but one sample product: centred cross term (1), peak test
+          // (3), explainedEnergy (4), and extended collinearity (3).
+          const fitProducts = d > MAX_REFLECTION_DELAY ? 11 : 8;
+          remaining -= Math.min(FRAME, end - prev) + fitProducts;
           if (remaining < 0) return undefined;
           for (let t = Math.max(prev + 1, end - FRAME + 1); t <= end; t++) {
             const pos = FRAME + t;
