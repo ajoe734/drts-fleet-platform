@@ -4,13 +4,11 @@ import {
   TwmAsrFixtureAdapter,
   TwmTtsFixtureAdapter,
   VoiceMediaProviderRegistry,
+  replyLanguagesFromEnv,
+  resolveReplyLanguage,
   type TwmAsrRouteProfile,
 } from "../../apps/voice-media-worker/src";
-import {
-  createDefaultVoiceLanguageProfile,
-  replyLanguagesFromEnv,
-  updateVoiceLanguageProfileFromUtterance,
-} from "../../apps/voice-media-worker/src/language/language-router";
+import { TwmTtsNetworkAdapter } from "../../apps/voice-media-worker/src/providers/twm/twm-network-client";
 
 const profile: TwmAsrRouteProfile = {
   modelName: "myVoca",
@@ -127,25 +125,23 @@ describe("UV-EXEC-011 TWM fixture adapters and language routing", () => {
     expect(tts.localStop(playback.playbackId)).toBeNull();
   });
 
-  it("tracks mixed Mandarin/Taiwanese continuous session without DTMF menu or session reset", () => {
-    const initial = createDefaultVoiceLanguageProfile("cmn-TW");
-    expect(initial.replyLanguage).toBe("cmn-TW");
-    const updatedUnverified = updateVoiceLanguageProfileFromUtterance(
-      initial,
-      "我欲坐車去高鐵站",
-      replyLanguagesFromEnv({}),
-    );
-    expect(updatedUnverified.mixedSpeechDetected).toBe(true);
-    expect(updatedUnverified.replyLanguage).toBe("cmn-TW");
-    const updatedVerified = updateVoiceLanguageProfileFromUtterance(
-      initial,
-      "我欲坐車去高鐵站",
-      replyLanguagesFromEnv({ VOICE_REPLY_VERIFIED_LANGUAGES: "nan-TW" }),
-    );
-    expect(updatedVerified.replyLanguage).toBe("nan-TW");
-    expect(updatedVerified.detectedStyles).toContain(
-      "mixed_mandarin_taiwanese",
-    );
+  it("routes the ASR language only when verified and follows the next segment in the same session", async () => {
+    const asr = new TwmAsrFixtureAdapter(profile, [
+      { ...segment(1, true), text: "我欲坐車去高鐵站", language: "nan-TW" },
+      { ...segment(1, true), segmentId: "s2", text: "改講國語好了" },
+    ]);
+    connect(asr);
+    const audio = { sessionId: "s", audioChunk: new Uint8Array() };
+    const first = await asr.transcribe({ ...audio, sequence: 1 });
+    const verified = replyLanguagesFromEnv({
+      VOICE_REPLY_VERIFIED_LANGUAGES: "nan-TW",
+    });
+    expect(
+      resolveReplyLanguage(first.language, replyLanguagesFromEnv({})),
+    ).toBe("cmn-TW");
+    expect(resolveReplyLanguage(first.language, verified)).toBe("nan-TW");
+    const second = await asr.transcribe({ ...audio, sequence: 2 });
+    expect(resolveReplyLanguage(second.language, verified)).toBe("cmn-TW");
   });
 });
 
@@ -331,16 +327,47 @@ describe("UV-EXEC-011 protocol regression evidence", () => {
     expect(tts.localStop(handle.playbackId)).toBeNull();
   });
 
-  it("keeps default cmn-TW reply profile across unverified utterances", () => {
-    const profileState = createDefaultVoiceLanguageProfile("cmn-TW");
-    const next = updateVoiceLanguageProfileFromUtterance(
-      profileState,
-      "請幫我從台北車站叫車",
-      replyLanguagesFromEnv({}),
+  it("maps the Mandarin fallback to a verified TTS voice and rejects an unverified Taiwanese voice before transport", async () => {
+    const transport = vi.fn();
+    const tts = new TwmTtsNetworkAdapter(
+      transport,
+      { accountId: "fixture", accountSecret: "fixture" },
+      [
+        {
+          model: "tts-cmn",
+          languageCode: "cmn-TW",
+          name: "mandarin",
+          textType: "common",
+          capabilityVerified: true,
+        },
+        {
+          model: "tts-nan",
+          languageCode: "nan-TW",
+          name: "taiwanese",
+          textType: "common",
+          capabilityVerified: false,
+        },
+      ],
     );
-    expect(next.replyLanguage).toBe("cmn-TW");
-    expect(next.mixedSpeechDetected).toBe(false);
-    expect(next.detectedStyles).toEqual(["mandarin"]);
+    const request = { sessionId: "s", text: "請問您想去哪裡？", generation: 1 };
+    const fallback = resolveReplyLanguage("nan-TW", replyLanguagesFromEnv({}));
+    expect(
+      tts.buildSynthesisRequest({ ...request, languageCode: fallback }).voice,
+    ).toEqual({
+      model: "tts-cmn",
+      languageCode: "cmn-TW",
+      name: "mandarin",
+    });
+    const enabled = replyLanguagesFromEnv({
+      VOICE_REPLY_VERIFIED_LANGUAGES: "nan-TW",
+    });
+    await expect(
+      tts.synthesize({
+        ...request,
+        languageCode: resolveReplyLanguage("nan-TW", enabled),
+      }),
+    ).rejects.toMatchObject({ code: "TWM_TTS_VOICE_NOT_VERIFIED" });
+    expect(transport).not.toHaveBeenCalled();
   });
 });
 
