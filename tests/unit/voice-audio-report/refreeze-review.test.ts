@@ -697,6 +697,96 @@ it("detects a verdict-only change on the same failed execution", async () => {
   }
 });
 
+it.each([
+  ["other audio", "mismatch", ["audio_binding", "review_audio"]],
+  ["more raters", "mismatch", ["rater_count", "rater_set"]],
+  ["minimum", "mismatch", ["minimum_raters"]],
+  ["duplicate rater", "unknown", []],
+  ["no reviews", "unknown", []],
+  ["no media", "unknown", []],
+  ["invalid method", "unknown", []],
+] as const)(
+  "reads a resealed failed case with %s through both readers",
+  async (change, status, fields) => {
+    const audio = snapshot({ failures: ["DIALOGUE_SEMANTICS"] });
+    const attempts = attemptsFrom(audio);
+    const first = attempts[0] as {
+      bundle: {
+        cases: [
+          {
+            semanticReviews?: {
+              assistantWavSha256: string;
+              raterIdHash: string;
+              method: string;
+            }[];
+            execution: {
+              observed: { media?: { caller: { wav: { sha256: string } } } };
+            };
+          },
+        ];
+        plan: { cases: [{ minIndependentRaters: number }] };
+        run: { cases: [{ caseSha256: string }]; planSha256: string };
+      };
+      pins: { planSha256: string };
+      runSha256: string;
+    };
+    const {
+      cases: [record],
+      plan,
+      run,
+    } = first.bundle;
+    const review = record.semanticReviews![0]!;
+    if (change === "other audio")
+      review.assistantWavSha256 =
+        record.execution.observed.media!.caller.wav.sha256;
+    if (change === "more raters")
+      record.semanticReviews!.push({ ...review, raterIdHash: "c".repeat(64) });
+    if (change === "minimum") plan.cases[0].minIndependentRaters = 2;
+    if (change === "duplicate rater")
+      record.semanticReviews!.push({ ...review });
+    if (change === "no reviews") delete record.semanticReviews;
+    if (change === "no media") delete record.execution.observed.media;
+    if (change === "invalid method") review.method = "private-method";
+    first.pins.planSha256 = run.planSha256 = manifestSha256(plan);
+    run.cases[0].caseSha256 = manifestSha256(record);
+    first.runSha256 = manifestSha256(run);
+    const freeze = release(current, current, attempts);
+    const result = await check(audio, freeze);
+    const comparison = result.review.scopeConsistency;
+    expect(comparison.releaseRejected).toHaveLength(
+      change === "invalid method" ? 1 : 0,
+    );
+    const row = comparison.cases.find(
+      (c: { caseId: string }) => c.caseId === "VA-L03",
+    );
+    expect(row.semanticStatus).toBe(status);
+    expect(row.groups[0].semantic).toEqual(
+      fields.length
+        ? { status, differences: [{ index: 0, fields }] }
+        : { status },
+    );
+    const read = runCoverage([freeze], { forReview: true });
+    expect(read.status).toBe(1);
+    for (const value of [
+      review.assistantWavSha256,
+      review.raterIdHash,
+      review.method,
+      "c".repeat(64),
+      "voice-evidence://",
+    ]) {
+      expect(read.stdout).not.toContain(value);
+      expect(JSON.stringify(result.review)).not.toContain(value);
+    }
+    const publicRow = compareD2Scopes(
+      result.report.cases,
+      JSON.parse(read.stdout),
+      false,
+      false,
+    ).cases.find((c) => c.caseId === "VA-L03");
+    expect(publicRow!.semanticStatus).toBe("unknown");
+  },
+);
+
 it("detects a different valid retest scope on the same bound run without publishing routing", async () => {
   const audio = snapshot({ task: "VOICE-E2E-RTP-001" });
   const alternate = snapshot({
@@ -844,6 +934,7 @@ it.each([
     expect(control.executionStatus).toBe("matched");
     expect(row.groups[0].acceptance).toEqual(control.groups[0].acceptance);
     expect(row.executionStatus).toBe("mismatch");
+    expect(row.semanticStatus).toBe("unknown");
     expect(row.groups[0].execution).toEqual({
       status: "mismatch",
       differences: [{ index: 0, fields: [category] }],
@@ -1441,6 +1532,7 @@ it("separates run hashes from equal times and formal statuses", async () => {
       outcome: { status: "unknown" },
       stage: { status: "unknown" },
       execution: { status: "unknown" },
+      semantic: { status: "unknown" },
       gaps: ["run_id_mismatch"],
     });
   }
@@ -1470,6 +1562,7 @@ it("does not trust the surviving history after a duplicate run rejection", async
     outcomeStatus: "unknown",
     stageStatus: "unknown",
     executionStatus: "unknown",
+    semanticStatus: "unknown",
     audioStatus: "passed",
     releaseD2: { verified: false, unexecuted: true, status: "not_run" },
     groups: [
@@ -1711,6 +1804,7 @@ it("preserves the original report's input issues and never credits an incomplete
     outcomeStatus: "unknown",
     stageStatus: "unknown",
     executionStatus: "unknown",
+    semanticStatus: "unknown",
     groups: [{ acceptance: { status: "unknown" } }],
   });
   expect(
@@ -1744,6 +1838,7 @@ it("retains the full denominator without attempts and propagates fatal reader er
     expect(row.outcomeStatus).toBe(row.status);
     expect(row.stageStatus).toBe(row.status);
     expect(row.executionStatus).toBe(row.status);
+    expect(row.semanticStatus).toBe(row.status);
   }
   expect(
     rows.filter((row: { status: string }) => row.status === "unknown"),
