@@ -4,6 +4,10 @@ import {
   buildUiReadModelList,
   buildUiReadModelResource,
 } from "../../../apps/api/src/common/ui-read-model";
+import {
+  submitRocWriteAction,
+  receiptTrackingNumber,
+} from "../../../apps/roc-console-web/lib/action-runtime";
 import { RocRefreshBanner } from "../../../apps/roc-console-web/components/roc-screen-primitives";
 import { supportsRocEvidenceClaim } from "../../../apps/roc-console-web/lib/roc-evidence-boundary";
 import {
@@ -20,7 +24,10 @@ import {
   getRocVehicleDetailPageData,
 } from "../../../apps/roc-console-web/lib/roc-page-data";
 
-const get = vi.hoisted(() => vi.fn());
+const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+vi.mock("../../../apps/roc-console-web/lib/api-client", () => ({
+  getRocClient: () => ({ post }),
+}));
 vi.mock("../../../apps/roc-console-web/lib/api-client.server", () => ({
   getServerRocClient: async () => ({ get }),
 }));
@@ -116,6 +123,30 @@ it("preserves backend freeze descriptors, three sources and investigation links"
     },
   ]);
   expect(supportsRocEvidenceClaim(data, "real_vehicle")).toBe(false);
+});
+
+it("forwards the freeze request and preserves the server receipt or rejection", async () => {
+  const data = await getRocEvidencePageData();
+  const item = data.evidence[0].availableActions[0];
+  const request = { ...item, action: item.descriptor };
+  const receipt = {
+    actionId: "freeze-001",
+    auditId: "audit-freeze-001",
+    resourceType: item.resourceType,
+    resourceId: item.resourceId,
+    status: "completed",
+    message: "Evidence freeze started",
+  };
+  post
+    .mockResolvedValueOnce(receipt)
+    .mockRejectedValueOnce(new Error("denied"));
+  const result = await submitRocWriteAction(request);
+  expect(post).toHaveBeenCalledWith(item.path, {
+    body: { reason: item.reason },
+  });
+  expect(result).toEqual(receipt);
+  expect(receiptTrackingNumber(result)).toBe(receipt.auditId);
+  await expect(submitRocWriteAction(request)).rejects.toThrow("denied");
 });
 
 it.each(["live", "cache", "static"] as const)(
