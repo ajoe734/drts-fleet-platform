@@ -243,6 +243,30 @@ export type RebookConfirmationObservation = RebookProjectionObservation & {
   confirmationRows: RebookConfirmationRows;
 };
 
+// Each jsonb_agg can return a different order. The command assertions
+// independently check exact ticket identities and cardinalities.
+export function assertUnchangedConfirmations(
+  before: RebookConfirmationRows,
+  after: RebookConfirmationRows,
+) {
+  for (const table of [
+    "sessions",
+    "proposals",
+    "confirmations",
+    "orders",
+    "audits",
+  ] as const) {
+    const previous: unknown[] = before[table];
+    const current: unknown[] = after[table];
+    strictEqual(current.length, previous.length, "confirmation count changed");
+    deepStrictEqual(
+      new Set(current),
+      new Set(previous),
+      "confirmation changed",
+    );
+  }
+}
+
 function assertPair(
   keys: RebookConfirmationKeys,
   { cancellation, replacement }: Pair,
@@ -439,6 +463,7 @@ export function assertRebookConfirmationSequence(
   pair: Pair,
   armed: RebookConfirmationRows,
   attempts: readonly RebookConfirmationObservation[],
+  scenario?: "immediate-success",
 ) {
   const first = attempts[0];
   ok(first, "missing confirmation outcome");
@@ -448,7 +473,13 @@ export function assertRebookConfirmationSequence(
     attempts.length === 1 ? first : attempts,
   );
 
-  if (first.expected.state === "failed") {
+  if (scenario === "immediate-success") {
+    deepStrictEqual(
+      attempts.map(({ expected }) => expected.state),
+      ["succeeded", "succeeded"],
+      "expected immediate success and replay",
+    );
+  } else if (first.expected.state === "failed") {
     strictEqual(
       first.expected.source,
       "application_event",

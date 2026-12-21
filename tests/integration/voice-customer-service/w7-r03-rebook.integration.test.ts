@@ -8,6 +8,7 @@ import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { createJourneyHarness } from "./w7-journey-geo/postgres-harness";
+import { registerAssignedRebookTests } from "./w7-rebook/hosted-rebook";
 import { observePreflightRejection } from "./w7-rebook/preflight-rejection";
 
 type Journey = ReturnType<typeof createJourneyHarness>;
@@ -18,7 +19,6 @@ function requiredRef(value: unknown) {
   return value;
 }
 
-// VOICE-W7-REBOOK-PG-20261212 can reuse this setup for the other VA-B11 paths.
 // Use synthetic admission, selected stops and caller audio. The domain creates
 // the receipt and the authorized lookup supplies the replacement task.
 async function createOriginalTaxi(h: Journey) {
@@ -271,3 +271,5 @@ it.skipIf(
   },
   60_000,
 );
+
+registerAssignedRebookTests(createOriginalTaxi);

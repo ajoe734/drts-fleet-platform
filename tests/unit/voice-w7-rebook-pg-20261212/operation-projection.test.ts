@@ -80,7 +80,10 @@ function addBooking(rows: RebookRows, role: "original" | "replacement") {
 
 // Only the query boundary is synthetic. Use both production repository reads
 // so the public projections exercise mapOperationReceiptRow.
-async function readPair(rows: RebookRows) {
+async function readPair(
+  rows: RebookRows,
+  touched?: "cancellation" | "replacement",
+) {
   async function query(
     _sql: string,
     [sid, ref]: readonly unknown[] = [],
@@ -100,7 +103,15 @@ async function readPair(rows: RebookRows) {
           ...command,
           intent_status: intent.status,
           receipt_status: command?.status ?? null,
-          intent_updated_at: "2026-12-12T01:00:00Z",
+          intent_updated_at:
+            touched === "cancellation" && ref === keys.cancellation.operationRef
+              ? "2026-12-12T01:01:00Z"
+              : "2026-12-12T01:00:00Z",
+          receipt_updated_at: command
+            ? touched === "replacement"
+              ? "2026-12-12T01:01:00Z"
+              : "2026-12-12T01:00:00Z"
+            : null,
         },
       ],
     };
@@ -374,6 +385,24 @@ describe("VA-B11 replacement without an order", () => {
 });
 
 describe("VA-B11 same-proposal retry and replay", () => {
+  it.each(["cancellation", "replacement"] as const)(
+    "rejects a replay that touched only the %s receipt timestamp",
+    async (role) => {
+      const draft = await withoutOrder("drafting");
+      const retry = await success();
+      const replay = await success();
+      Object.assign(replay, await readPair(replay.rows, role));
+      expect(replay[role]).toEqual({
+        ...retry[role],
+        updatedAt: "2026-12-12T01:01:00.000Z",
+      });
+      assertRebookOperationProjections(keys, replay);
+      expect(() =>
+        assertRebookOperationProjections(keys, [draft, retry, replay]),
+      ).toThrow(`${role} receipt changed`);
+    },
+  );
+
   it("keeps cancellation through a receipt-write rollback, successful retry and reordered replay", async () => {
     const replay = await success();
     for (const table of Object.values(replay.rows)) table.reverse();
