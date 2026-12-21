@@ -853,3 +853,28 @@ dir=tests/unit/voice-w7-provider-recovery-20261212
 timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref shared'
 timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref|VA-R06 AD a verified second departure'
 ```
+
+### PR #4227 借用完成訂單的站點後，編輯明確未寫入
+
+Codex 獨審退回 `23e68c031c567c0bf90369737f5ebd62d7fb92b1`（generation `ef1d2213d2d24fbc85e0702f47b5a6da`）。前輪 `7aab398b` 先拒絕編輯，再借站。本輪 `completedSelectedTrip` 先查回已完成訂單，`prepareLaterDeparture` 省略 task，借一站或兩站成功準備明天的行程 B，才對借用站執行 `select` 或 `refine`。
+
+`native-voice-route.ts` 經 `native-confirmation-wiring.ts` 的 `onDispatch` 先呼叫 `trackPreparation`。退修版 `beginLocationEdit` 當場把 B 送入 `retired`。`VoiceLocationService.executeConversationalResolve` 核對通話、欄位及版本後，找不到候選或線索，或需乘客補選入口，均在寫入前返回。`recordToolResult` 收到這些結果仍無法讓 B 回讀。上下車各在 Worker 拒絕後以同一提案直呼 domain，`handlePresentConfirmation` 和 `presentProposalConfirmation` 都接受。未編輯的對照也可正常回讀。
+
+修正限 `native-provider-recovery.ts`。已完成訂單的帶版本編輯先標記未核實，`recordLocation` 按請求的定位列處理。只有工具、執行關聯、列、欄位、版本均相符且 `locationEditDidNotWrite` 成立才解除標記。其餘結果停用依賴原列的提案。終態搜尋仍在派送時停用。`rejection` 對回讀和回答確認都檢查合併站點的效期與核實狀態。全程不把已退役的提案加回 `fresh`，不更動收據、API、重連核實或 `prior || issued`。
+
+最小重現 `4929f329ccadb818982b29aea40288ebb102eae9`，初修 `f070af535a35edfcf036b5fbee48a07ab2eca0b2`，最終 Worker 和測試 `08a8aa41f3e70fb3aa8d9e5dc719409f344e7dc2`。主工作區增量證據在 `.local/voice-recovery-omitted-taskref-20261220/rework-23e68c03/`。最終候選、遠端及 PR head 見 `identity.log` 與任務 handoff。
+
+| 情境／驗收項                                         | 原始碼依據與修改位置                                                                                                    | 退修版 → 修正版                                                                                                                     | 命令、結果與證據                                                                                              | 未驗項與範圍                                                                        |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| 借用後選錯候選或刪除未知線索，或上車點需補選入口     | `editWithoutWrite` 驗 gateway 的錯誤碼及定位列，同列物件、版本、選點和快照寫入數皆未變。`expectReadback` 核對實際增量。 | 最小 2 敗 → 2 過。擴充 10 例均由 rejected 變 ok，API、播放、確認各增一，B 從 prepared 進入 awaiting_confirmation，原單仍 consumed。 | 第一條命令，`baseline.log` 退出 1 → `corrected.log` 退出 0。`domain-old.log` 3 個對照通過，退出 0。           | 沿用 C02 的儲存、傳輸與 Geo 供應商替身。未回答 B 或建單。                           |
+| 回覆不符、另一站改選／禁停／重搜、編輯前後過期及重連 | `invalidateLocation`、`hasUnavailableStop`、`beginRecovery`。即使後續再有確定未寫入的回覆，也不能移除先前的退役紀錄。   | 12 例新舊都過。舊提案在 Worker 遭拒，三項增量為零。未寫入時重連可沿原 operation 與兩站證據續提，只接受新提案。                      | 同一測試載入退修版 `old-final.log` 10 敗 12 過，退出 1 → `new-final.log` 22 過，退出 0。各篩除 1,012 例。     | `edge.log` 補驗回覆遺失、異常補選、兩位借用者等 17 過，退出 0。補測未計入整體回歸。 |
+| C02 原驗收、前輪退修                                 | 保留跨通話、跨旅程、過期、舊版本與綁單限制                                                                              | C02 和 VA-R06 AD 共 126 過，另 908 例依名稱篩除。10 檔共 1,114 過，零跳過。                                                         | 第二條命令及 C02 整體回歸，`focused-final.log`、`final-regression.log` 退出 0。                               | 本機未啟動產品、PG、瀏覽器或付費 provider，未部署。                                 |
+| `same_sha_independent_review_ci_dev_merge`           | PR #4227 目標 `dev`                                                                                                     | contracts 建置、Worker 和測試型別、ESLint、Prettier 通過                                                                            | `contracts-build.log`、`final-{worker,test,lint,format}.log` 退出 0。候選重跑與差異核對見 `candidate-*.log`。 | 待 Codex 同 SHA 獨審、完整 hosted CI、PG 及合併。真實通話留 C04。                   |
+
+工具版本同上節，見 `versions.log`。擴充重連測試初跑誤用上一條連線的 response ID，傳輸層依 `knownResponseIds` 忽略重播。`boundary.log` 2 敗 29 過，退出 1。第三條連線換新 ID 後 `boundary-corrected.log` 31 過，退出 0。舊版對照和補測以 `timeout 120s node --input-type=module` 和 Vitest `startVitest` 僅在記憶體替換 Worker 或追加案例，完整命令和 blob 見各 log。10 檔與靜態檢查沿用 C02 開頭命令，Vitest 加 `--no-cache`。
+
+```bash
+dir=tests/unit/voice-w7-provider-recovery-20261212
+timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref edit after borrowing'
+timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref|VA-R06 AD a verified second departure'
+```
