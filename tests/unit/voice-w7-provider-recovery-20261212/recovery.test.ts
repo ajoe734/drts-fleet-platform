@@ -7879,35 +7879,43 @@ it.each([
   },
 );
 
-it.each(["correlation", "row", "tool", "version", "conflict"])(
+const editReplyFaults = [
+  "correlation",
+  "row",
+  "tool",
+  "version",
+  "conflict",
+] as const;
+
+// Change only the transport reply. lastResult still holds Geo's real decision.
+function distortEditReplies(
+  f: Fixture,
+  fault: (typeof editReplyFaults)[number],
+) {
+  const execute = f.store.execute!;
+  f.store.execute = async (req) => {
+    const actual = await execute(req);
+    if (req.toolCall.name !== "resolve_location") return actual;
+    const result = structuredClone(actual);
+    if (fault === "correlation") result.correlation_ref = "another";
+    if (fault === "row") result.data.location_task_ref = "another";
+    if (fault === "tool") result.tool = "get_operation_status";
+    if (fault === "version") result.data.resolution_version = 99;
+    if (fault === "conflict") result.error_code = "ORDER_VERSION_CHANGED";
+    return result;
+  };
+  return () => {
+    f.store.execute = execute;
+  };
+}
+
+it.each(editReplyFaults)(
   "C02 omitted task_ref rejected edit cannot restore either unverified selection (%s)",
   async (fault) => {
     const trip = await completedSelectedTrip();
     const { f, d, wire } = trip;
-    const execute = f.store.execute!;
-    const denials: VoiceToolExecutionResult[] = [];
-    f.store.execute = async (req) => {
-      const result = structuredClone(await execute(req));
-      if (req.toolCall.name !== "resolve_location") return result;
-      denials.push(structuredClone(result));
-      if (fault === "correlation") result.correlation_ref = "another";
-      if (fault === "row") result.data.location_task_ref = "another";
-      if (fault === "tool") result.tool = "get_operation_status";
-      if (fault === "version") result.data.resolution_version = 99;
-      if (fault === "conflict") result.error_code = "ORDER_VERSION_CHANGED";
-      return result;
-    };
-    const { later, pickup, dropoff } = await borrowAfterRejectedEdit(
-      trip,
-      "both",
-    );
-    expect(denials).toMatchObject(
-      [pickup, dropoff].map((stop) => ({
-        outcome: "rejected",
-        error_code: "RESOURCE_NOT_ACCESSIBLE",
-        data: { location_task_ref: stop.location_task_ref },
-      })),
-    );
+    distortEditReplies(f, fault);
+    const { later } = await borrowAfterRejectedEdit(trip, "both");
     const writes = f.store.writes.length;
     wire.close();
     await tick(500);
@@ -7926,6 +7934,97 @@ it.each(["correlation", "row", "tool", "version", "conflict"])(
     );
     expect(f.store.writes).toHaveLength(writes);
     expect(d.proposals.size).toBe(2);
+  },
+);
+
+it.each(editReplyFaults)(
+  "C02 omitted task_ref edit after borrowing retires the proposal on a mismatched %s reply",
+  async (fault) => {
+    const trip = await completedSelectedTrip();
+    const { f, pickup, dropoff } = trip;
+    const { later } = await prepareLaterDeparture(trip, pickup, dropoff, true);
+    const restore = distortEditReplies(f, fault);
+    await editWithoutWrite(trip, pickup);
+    restore();
+    await expectReadback(trip, later, "unknown", "rejected");
+    // A subsequent verified refusal must not undo the previous retirement.
+    await editWithoutWrite(trip, pickup, "refine");
+    await expectReadback(trip, later, "retired", "rejected");
+  },
+);
+
+it.each([
+  "reselected",
+  "prohibited",
+  "searched",
+  "expired before",
+  "expired after",
+])(
+  "C02 omitted task_ref edit after borrowing cannot revive a stale departure (%s)",
+  async (mode) => {
+    const trip = await completedSelectedTrip();
+    const { d, wire, pickup, dropoff, prior, choice, select, search } = trip;
+    const { later } = await prepareLaterDeparture(trip, pickup, dropoff, true);
+    const expireStops = () => {
+      const now = Date.now() + 121_000;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      onTestFinished(() => clock.mockRestore());
+      expect(Date.parse(later.expiresAt)).toBeGreaterThan(now);
+    };
+    if (mode === "expired before") expireStops();
+    if (mode === "reselected") {
+      const replacement = await select(choice, dropoff.resolution_version);
+      expect(replacement.location_ref).not.toBe(dropoff.location_ref);
+    }
+    if (mode === "prohibited") await selectProhibitedStop(d, wire, dropoff);
+    if (mode === "searched") await search("dropoff", "Station", prior.taskRef);
+    await editWithoutWrite(trip, pickup);
+    if (mode === "expired after") expireStops();
+    await expectReadback(trip, later, "stale", "rejected");
+    expect(prior.status).toBe("consumed");
+  },
+);
+
+it.each(["before", "after"])(
+  "C02 omitted task_ref edit after borrowing denied %s reconnect requires a renewed proposal",
+  async (when) => {
+    const trip = await completedSelectedTrip();
+    const { f, d, wire, pickup, dropoff, prior } = trip;
+    const { later, next } = await prepareLaterDeparture(
+      trip,
+      pickup,
+      dropoff,
+      true,
+    );
+    const writes = f.store.writes.length;
+    if (when === "before") await editWithoutWrite(trip, pickup);
+    wire.close();
+    await tick(500);
+    const final = f.wires[2]!;
+    final.ready();
+    await tick();
+    const { tasks } = restoredProjection(final);
+    const retry = restoredPreparation(
+      final,
+      tasks.findIndex((t) => t.task_ref === later.taskRef),
+    );
+    expect(retry.args).toMatchObject({ ...next, task_ref: later.taskRef });
+    final.start("resumed");
+    const reconnected = { ...trip, wire: final };
+    if (when === "after") await editWithoutWrite(reconnected, pickup);
+    await expectReadback(reconnected, later, "old", "rejected");
+    expect(f.store.writes).toHaveLength(writes);
+    final.propose("resumed", "renew", retry.name, retry.args);
+    await tick();
+    expect(final.outputs().at(-1)).toEqual(["renew", "ok"]);
+    const renewed = [...d.proposals.values()].at(-1)!;
+    expect(renewed).toMatchObject({
+      operationRef: later.operationRef,
+      locationEvidenceRefs: later.locationEvidenceRefs,
+    });
+    expect(renewed.proposalRef).not.toBe(later.proposalRef);
+    await expectReadback(reconnected, renewed, "new", "ok");
+    expect(prior.status).toBe("consumed");
   },
 );
 
