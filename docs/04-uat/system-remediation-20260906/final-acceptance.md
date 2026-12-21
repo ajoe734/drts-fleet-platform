@@ -2,7 +2,8 @@
 
 - **產生任務**：`SR-ACCEPT-001-DEV-6`（Owner：`Gemini2`、Reviewer：`Claude2`）
 - **DEV-6 對帳基準 SHA（`origin/dev`）**：`eb22694eab4892f529301f83df3aca917da50f55`
-- **§3 P04／P10 增量**由 `SR-ACCEPT-001-DEV-7`（Codex2，指定 Pi 獨審）依 `origin/dev` `e80b7f808a43f3f6cf74bb0ff207b1159718556b` 與 2026-12-21 04:16 UTC 看板及 PR 快照更新。其餘列保留 DEV-6 基準，接回位置見 §7。
+- **§3 P04 現況**由 `SR-ACCEPT-001-DEV-8`（Codex2，指定 Gemini 獨審）依 `origin/dev` `f4da54d68bc03f6c40bdb304e40630bab3b3796e` 與 2026-12-21 08:02 UTC 看板及 PR 收據更新，接回位置見 §8。
+- **§3 P10 與 P04 前次快照**由 `SR-ACCEPT-001-DEV-7`（Codex2，Pi 獨審）依 `origin/dev` `e80b7f808a43f3f6cf74bb0ff207b1159718556b` 與 2026-12-21 04:16 UTC 看板及 PR 快照核對，見 §7。其餘列保留 DEV-6 基準。
 - **歷史盤點 SHA（僅供來源對照，非現行真值）**：`08b7a32f6fdaa00d8d1894f91569a7d72860cec2`
 - **對讀規範**：`git show ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md`（C01 / C15 / C16）與 `git show afd2d1879fbc5d1f44a6ff419ca62d198026dab6:docs/03-runbooks/project-remediation-work-items-20261215.md`（P01–P10）
 - **母卡 `SR-ACCEPT-001` 外部驗收狀態**：**尚未完成（保留 `todo`，Owner `Claude2`、Reviewer `Gemini2`）**。本交付僅完成離線彙整、草稿保留與對帳單元測試，**不得宣稱母卡外部 live 驗收完成**。
@@ -233,7 +234,7 @@
 | P01 | C15 | 把已合併的企業與 Partner 修復納入同版真實流程驗收 | `ENTERPRISE-EMBED-S2-FLOW-20261209` (`done`, 1/1)、`PARTNER-BOOKING-PUBLIC-AND-PROGRAM-REAL-FLOWS-20261209` (`done`, 1/1)、`PARTNER-BOOKING-CANCEL-20261209` (`done`, 1/1) | PR #3881 (`95b72dddee31ecb059f344f0065a39f8cdb323f3`)、PR #3873 (`666478307e404104f1e4951e532f6a22a9acead2`)、PR #3784 (`d4548d1991f341ac516d3f28eef6c23a616d583b`) 均已合併 `origin/dev` | 待驗（C15）：三項前置開發卡已歸檔 `done`，尚待凍結統一候選完成同一訂單 UI→API→PG 全流程實測與讀回 |
 | P02 | C15 | 司機偏好實際參與派單與 auto-accept | `DRIVER-PLATFORM-BINDING-STATES-20261209` (`done`, 1/1)；`DRIVER-AUTO-ACCEPT-RADIUS-IN-DISPATCH-20261209` (`blocked`, Owner `Codex`／Reviewer `Codex2`, 0/1) | PR #3875 (`cc7c78f7e2a5e9d8c77ced07827ccf42cc483640`) 已合併；PR #3882（head `d6cace7d683f...`）仍為 `OPEN`、尚未合併 | 待驗（C15）：`DRIVER-AUTO-ACCEPT-RADIUS-IN-DISPATCH-20261209` 仍處 `blocked`（等待 `Codex2` 審查 #3882），半徑與 auto-accept 派單尚未合入基準 |
 | P03 | C13 | Fleet 舊訓練空殼已移除；後續收斂訓練指標讀模 | `SR-FLEET-DATA-001` (`done`)、`FLEET-TRAINING-AUTHORIZED-CALLER-20261015` (`done`, 4/4)、`SR-ACADEMY-FE-001` (`done`) | PR #1637 (`ea459919798953604f8e9fedebeaf4692f10e388`)、PR #2654 (`afbcbba5de66f7ce0099ae9e3d92790d45f69028`)、PR #1905 (`f17f2a3081679c7330032272560bf484bdef90fb`) 均已合併 | 已收斂舊空殼／保留追蹤（C13）：舊訓練空殼已於前期移除，後續僅在 C13 收斂 Fleet dashboard/drivers 訓練指標讀模，不重報為未開發 |
-| P04 | C13 | 完整退役 passenger-web / concierge / tenant-portal executable shells | 歷史映射未核實、待補。原規格引用 `REFERRAL-EMBED-MIGRATE-20260616`、`SYS-UI-005`。<br>測試遷移 `RETIRED-WEB-SHELLS-TEST-MIGRATION-20261220`（`integrating`）<br>完整退役 `RETIRED-WEB-SHELLS-DECOMMISSION-20261220`（`backlog`）<br>退役子卡 `RETIRED-WEB-SHELLS-DECOMMISSION-20261220-DEV`（`integrating`） | 測試遷移 PR #4246 候選 `20dbc294c70db23a2158774b124f9b9740026630`，Codex 獨審通過，CI 未完成，OPEN 未合併<br>完整退役 尚無候選，未合併<br>退役子卡 PR #4239 候選 `a6d51a509f4d066a76c1e77bda0287b0096ad26a`，Gemini 獨審通過，CI 未完成，OPEN 未合併 | 未解。完整退役未驗收。測試遷移合併後才清理三個可執行殼與 workspace、lockfile、Playwright、CI 引用，保留現役乘客端與退休 host 404。子卡僅清理編輯器啟動項與翻譯。禁止臆造工作 ID。 |
+| P04 | C13 | 完整退役 passenger-web / concierge / tenant-portal executable shells | 歷史映射未核實、待補。原規格引用 `REFERRAL-EMBED-MIGRATE-20260616`、`SYS-UI-005`。<br>測試遷移 `RETIRED-WEB-SHELLS-TEST-MIGRATION-20261220`（`done`）<br>完整退役 `RETIRED-WEB-SHELLS-DECOMMISSION-20261220`（`blocked`）<br>啟動項與翻譯 `RETIRED-WEB-SHELLS-DECOMMISSION-20261220-DEV`（`done`）<br>冪等性測試 `RETIRED-WEB-SHELLS-DECOMMISSION-20261220-DEV-2`（`done`） | 測試遷移 PR #4246 候選 `20dbc294c70db23a2158774b124f9b9740026630`，Codex 同版獨審通過，同版 CI `50709909506`、ci-integ `50709909492`（job `156557210968`）均成功，dev 已合併 `149d6d74e78fff795588f6decae65692855053f2`<br>完整退役 尚無正式候選，未合併<br>啟動項與翻譯 PR #4239 候選 `a6d51a509f4d066a76c1e77bda0287b0096ad26a`，Gemini 同版獨審通過，同版 CI `50703563214`、ci-integ `50703563330`（job `156524813985`）均成功，dev 已合併 `1057366f3faa280cf7c67522ae32a72aa7f96716`<br>冪等性測試 PR #4259 候選 `cca23b73a646b004945948b436661dd919a8f365`，Pi 同版獨審通過，同版 CI `50732851989`、ci-integ `50732851990`（job `156600660707`）均成功，dev 已合併 `17f421cb1d96b44bfbdc2f8b8b4a3a331e507bc5` | 未解。完整退役未驗收。退休 host 404 尚未線上實測。禁止臆造工作 ID。 |
 | P05 | C15 | Native/Driver 裝置驗收，不重建 web/native 業務 engine | `SR-LIVE-DRIVER-001` (`blocked`, 0/4)、`SR-LIVE-DRIVER-001-DEV` (`integrating`)、`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV` (`done`)、`NATIVE-SIGNED-BUILD-READBACK-20261123` (`blocked`, 0/1)、`PAX-NATIVE-STORE-20261009` (`blocked`, 0/1)、`PAX-NATIVE-PRODUCTION-CONNECTION-READBACK-20261123` (`blocked`, 0/1)、`DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209` (`review`, 0/1) | PR #3895 (`334b8d092192181ccd4b14b1a474e5d47a8f8e21`) 已合併；PR #3894 (`aa12030d1082...`) `integrating`；PR #4047 (`a353bb0b9e6f5433ade17acc6d86b46b1070e3be`) 仍 `OPEN`（`review` 中）；其餘 4 張原卡 `blocked` | 待驗（C15）：#4047 綠 CI 不等於真機完整驗收；Android/iOS 簽章 build、背景定位、離線補送、SOS、3DS 返回與營運指示動作實測仍待驗 |
 | P06 | C15 | PSP 回執與 retry_capture 的真實 provider 閉環 | `SR-LIVE-FINANCE-001` (`blocked`, 0/4)、`INVOICE-MAIL-LIVE-WIRE-CONTRACT-20261123` (`blocked`, 0/1)、`SR-LIVE-MAIL-001` (`acceptance`, 1/4) | PR #3421 (`1b428b10a1f9df9ce9e247d8df16ba0e77fbac3a`) 與 PR #2394 (`d579f74831c16b24edde920083fa8e3360f454fc`) 已合併，惟對應 `required_acceptance` 尚未滿足；`SR-LIVE-FINANCE-001` 尚無候選 | 待驗（C15）：缺真實授權金融沙盒／PSP 成功失敗／webhook／對帳與 `retry_capture` 閉環回執，不得以 adapter stub 充當成功 |
 | P07 | C15 | Forwarder 真平台 adapter 與權威回執 | `SR-LIVE-FORWARD-001` (`blocked`, 0/4)、`SR-LIVE-FORWARD-001-DEV` (`done`)、`DRIVER-PLATFORM-BINDING-STATES-20261209` (`done`, 1/1) | PR #3888 (`6424595b52c7c66dfa6526784cc4c0c7ce2baaff`) 與 PR #3875 (`cc7c78f7e2a5e9d8c77ced07827ccf42cc483640`) 已合併；`SR-LIVE-FORWARD-001` 尚無候選 | 待驗（C15）：離線對帳已由 `-DEV` 合併，但缺外部真實轉單平台契約、簽章送達與取消／搶單失敗權威回執 |
@@ -244,7 +245,8 @@
 ### 3.1 接續來源與尚缺的證據
 
 - **歷史識別**經 `ai-status.sh list --id` 及 `ai-task-archive.jsonl` 查核。P04 的 #767（`14b361c3a`）及 #58（`f4f714350`）可追到上述兩個名稱。P10 的 `P2-DP-C4-001`、`P2-V9-UI-ROC-001`、`P2-V9-UI-ROC-002` 也有 Git 紀錄。這些提交均不足以核實原卡歸檔映射。
-- **P04** 以 `ai-status.sh show`、PR head 及 `git diff --name-status` 交叉核對。測試遷移舊 PR #4233（`c224d5daafddff2205fa80ede7676b6c4e0c77b6`）CI `50704856907` 失敗，未合併。替代 PR #4246 只動六個測試，查核時 `50709909492`、`50709909506` 仍有工作未結束。#4239 只動 `.vscode/launch.json` 與 `apps/referral-embed-web/lib/translations.ts`，`50703563330` 尚有工作排隊。基準仍保留三個舊殼的 `package.json` 與 build/dev/start。遷移與完整退役兩卡的 `same_sha_independent_review_ci_dev_merge` 均待補。
+- **P04 已合併範圍**依 C13 步驟 4 分列。[#4246](https://github.com/ajoe734/drts-fleet-platform/pull/4246) 遷移六個測試檔並保留退休 host 404 檢查，遷移卡已取得 `same_sha_independent_review_ci_dev_merge`。[#4239](https://github.com/ajoe734/drts-fleet-platform/pull/4239) 只清理編輯器啟動項與翻譯。[#4259](https://github.com/ajoe734/drts-fleet-platform/pull/4259) 把租戶預訂與報表冪等性測試移至現役呼叫端。兩張子卡各自結案。
+- **P04 完整退役**仍為 `blocked`，等待 Codex 協調四個檔案的寫入範圍。分支暫存提交 `d32029bf108ddc0ed9daf433e51f08694f7c1948` 未交審，主卡無正式候選、PR 或合併收據，仍缺 `same_sha_independent_review_ci_dev_merge`。本次 dev 基準仍有三個舊殼的 `package.json` 與 build/dev/start。待核對刪殼及 workspace、lockfile、Playwright、CI 引用清理，保留現役 `passenger-app-web` 並另驗退休 host 線上 404。
 - **P10** 依看板 `same_sha_independent_review_ci_dev_merge` 回執，Pi 核准的 SHA 與 #4232 head、CI SHA 一致。邊界文件中的 Codex2 退修紀錄屬先前候選。實車仍缺同版、同車、同裝置、同事件的供應商回執、硬體與 adapter 版本、原件校驗、清單及重啟後持久化讀回。不得以模擬、CI 或合併代替。
 
 ## 4. 指定已合併任務與前置之問題／能力命中核對
@@ -280,6 +282,10 @@
 
 ## 7. SR-ACCEPT-001-DEV-7 對帳增量與接回紀錄
 
+以下保留 2026-12-21 04:16 UTC 快照。當時測試遷移與退役子卡為 `integrating`，完整退役為 `backlog`。現況見 §3 P04。
+
+- **P04** 以 `ai-status.sh show`、PR head 及 `git diff --name-status` 交叉核對。測試遷移舊 PR #4233（`c224d5daafddff2205fa80ede7676b6c4e0c77b6`）CI `50704856907` 失敗，未合併。替代 PR #4246 只動六個測試，查核時 `50709909492`、`50709909506` 仍有工作未結束。#4239 只動 `.vscode/launch.json` 與 `apps/referral-embed-web/lib/translations.ts`，`50703563330` 尚有工作排隊。基準仍保留三個舊殼的 `package.json` 與 build/dev/start。遷移與完整退役兩卡的 `same_sha_independent_review_ci_dev_merge` 均待補。
+
 [PR #4083](https://github.com/ajoe734/drts-fleet-platform/pull/4083) 的候選 `813cfbd89a53724a1f890dfad03d939692857508` 經 Claude2 獨審、CI `49983042747` 成功，合併為 `238e7b8f350cc16fe79353779bd4ca20fcfbc377`。§6 保留當時的驗證與退修過程。該合併版的總表和舊測試與本次基準 `e80b7f808` 相同。[PR #4232](https://github.com/ajoe734/drts-fleet-platform/pull/4232) 合併的 `docs/04-uat/av-roc-recorder-capability-boundary-20261220.md` 也與基準相同。
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
@@ -305,3 +311,31 @@ timeout 35s pnpm exec prettier --check "$old" "$new"
 ```
 
 合併後由 `SR-ACCEPT-001` 從本表 §3 P04／P10 接回來源與缺件，依 §5 另核同版全系統候選及跨角色旅程。母卡、原候選與 20 項相依均保留。
+
+## 8. SR-ACCEPT-001-DEV-8 逐項核對 P04 交付
+
+前次 [#4255](https://github.com/ajoe734/drts-fleet-platform/pull/4255) 候選 `4281129268ff2149cc2c82023795223a73ba81d5` 經 Pi 同版獨審及 CI `50728470298` 成功，合併為 `297e3b30555345de79d824e832fdd294164feb77`。該版總表及接續來源測試與本次基準 `f4da54d68` 相同。§7 保留當時的判斷。
+
+§3 每筆「同版」均已核對 PR head、`candidate_sha`、相同交接批次的獨審核准、`reviewed_sha`、`ci_sha` 及兩個成功 run 的 `headSha`。合併欄另列 GitHub 合入 dev 的提交。#4246 採 Codex 01:49:15 UTC 的核准，排除舊 #4233。#4239 與 #4259 分別採 Gemini 00:51:44 UTC、Pi 05:08:45 UTC 的核准，日期均為 2026-12-21。
+
+| 觸發情境／驗收項 | 依據與修改位置 | 重現與修正結果 | 版本、命令及證據 | 保留限制 |
+| --- | --- | --- | --- | --- |
+| 真實合併收據遭錯拒 | §3 P04、§3.1 及 `continuation-source-reconciliation.test.ts` 的 `reconcile(report)` | 基準舊表與舊測試 37/37 通過。只更新文件後，原入口回報 `P04:retirement`、`P04:backlog` 等七項錯誤，且未查 #4259。改用逐項驗證後相同輸入通過 | 下方第一條 Vitest 命令在 `6414fcb9b` 退出 1（1 失敗、28 未選），在 `24d223d7a` 退出 0（1 通過、27 未選）。見 `baseline.log`、`red.log`、`green.log` | 只讀取 §3 表列，歷史段落不能補件 |
+| 收據錯配、漏列或重複 | `continuation-milestone-reconciliation.ts` 的 `readContinuationRow`、`reconcileRetirementMilestones` 與同名測試 | 任務依標籤對應各自的 PR、獨審、兩個 CI run、job 與合併版。交換整筆、混用 SHA、缺審、CI 未過均拒絕。用重複收據替換另一項時，原先只比數量會漏判，已加驗任務 ID 唯一性 | `ai-status.sh show`、`gh pr view`、`gh run view`、`git merge-base --is-ancestor` 與檔案比對退出 0。見 `board.jsonl`、`reviews.jsonl`、`pr-*.json`、`runs.jsonl`、`git.log`。重複案例以 `d0906913c` 加該測試退出 1，`74a90def2` 退出 0，見 `red-duplicate.log`、`green-duplicate.log` | 測試使用日期固定的離線收據，未查詢執行中的服務 |
+| 子項冒充完整退役或外部驗收 | §3 P04／P10、C13 步驟 4、C15 及 `matchesRocBoundary` | 拒絕挪用子卡候選、主卡誤標合併或已驗收、回填歷史映射及把模擬認作實車。§0–2、其餘九個 P 列與 §4–6 和基準相同 | `74a90def2` 兩個接續測試檔 95/95，與基準及原生收據比對退出 0。見 `continuation-final.log`、`verified-74a90def2.log` | 主卡仍受阻，歷史映射、線上 404 與實車實測均未核實 |
+| 完整離線回歸與交審 | `tests/unit/system-remediation/sr-accept-001/`、AV／ROC 邊界及本次三個 TypeScript 檔 | `74a90def2` 對帳 7 檔 189/189，能力邊界 2 檔 21/21，均無跳過。ESLint、Prettier、根設定限定型別檢查、跨 app 匯入、檔案分類、文件一致性、提交標記與差異檢查均退出 0 | 下方命令與 `checks-74a90def2.log`。最終版依 handoff、遠端分支與 PR head 的共同 SHA 核對 `checks-<短 SHA>.log` | 本卡 Gemini 獨審、同版完整 hosted CI 及 dev 合併待候選流程記錄。未部署或執行瀏覽器、PG、正式環境驗收 |
+
+本次工作樹的核對紀錄在 `.local/sr-accept-001-dev-8/`。Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4，限定型別檢查沿用 §7 方法。可在對應版本離線重跑。
+
+```bash
+export npm_config_offline=true
+T=tests/unit/system-remediation/sr-accept-001
+timeout 75s pnpm exec vitest run "$T/continuation-source-reconciliation.test.ts" -t 'matches the two runbook mappings'
+timeout 75s pnpm exec vitest run "$T/continuation-milestone-reconciliation.test.ts" -t 'duplicated receipt'
+timeout 125s pnpm exec vitest run --maxWorkers=2 --reporter=default --no-cache "$T/"
+timeout 75s pnpm exec vitest run --maxWorkers=2 tests/unit/av-roc-recorder-boundary-20261220/
+timeout 75s pnpm exec eslint "$T"/continuation-*.ts --max-warnings=0
+timeout 35s pnpm exec prettier --check "$T"/continuation-*.ts
+```
+
+本卡合入 dev 後，`SR-ACCEPT-001` 由 §3 P04 與 §3.1 接回三筆交付和完整退役缺件。母卡原候選、20 項相依與 §5 的 `full_system_candidate_sha`、`full_system_role_journey_evidence` 均維持原狀。

@@ -367,6 +367,7 @@ function makeChangeHarness(options: {
     ),
   };
 
+  const confirmationTx = makeTx();
   const confirmation = {
     respondToProposalConfirmation: vi.fn(
       async (input: {
@@ -378,19 +379,7 @@ function makeChangeHarness(options: {
         ) => Promise<void>;
       }) => {
         const stored = proposals.get(input.proposalRef)!;
-        await input.onConfirmed(
-          {
-            query: vi.fn(async () => ({
-              command: "SELECT",
-              oid: 0,
-              fields: [],
-              rows: [],
-              rowCount: 0,
-            })),
-          } as unknown as VoiceQueryExecutor,
-          stored,
-          "conf-1",
-        );
+        await input.onConfirmed(confirmationTx, stored, "conf-1");
         return {
           ok: true as const,
           status: "accepted" as const,
@@ -448,6 +437,7 @@ function makeChangeHarness(options: {
   return {
     ports,
     repository,
+    confirmationTx,
     proposals,
     getOrderForRead,
     cancelOwnedOrder,
@@ -589,6 +579,185 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_cancellation", () 
     expect(result.outcome).toBe("rejected");
     expect(result.error_code).toBe("ORDER_VERSION_CHANGED");
   });
+});
+
+describe("V18 respond_to_confirmation after a valid order pre-read", () => {
+  async function confirmWithLockedOrder(
+    effect: "change_booking" | "cancel_booking",
+    status: OwnedOrderRecord["status"],
+    aggregateVersion: number,
+  ) {
+    const preview = makeOrder({ status: "created", aggregateVersion: 3 });
+    const lockedOrder = {
+      ...structuredClone(preview),
+      status,
+      aggregateVersion,
+    };
+    const finalize = vi.fn(async () => undefined);
+    const persist = vi.fn((order: OwnedOrderRecord) => ({
+      order: { ...order, aggregateVersion: aggregateVersion + 1 },
+      finalize,
+    }));
+
+    // Only the domain callbacks see the locked row. Record their synchronous
+    // result before the tool maps service errors to public rejection codes.
+    type Mutation = Parameters<
+      OwnedMobilityService["commitVoiceOrderMutation"]
+    >;
+    type Cancellation = Parameters<OwnedMobilityService["cancelOwnedOrder"]>;
+    const mutateLocked = vi.fn((mutator: Mutation[2]) =>
+      mutator(lockedOrder, lockedOrder.aggregateVersion),
+    );
+    const verifyLocked = vi.fn(
+      ({ verifyAggregatePrecondition }: Cancellation[3]) =>
+        verifyAggregatePrecondition!(lockedOrder),
+    );
+    const h = makeChangeHarness({
+      initialOrder: structuredClone(preview),
+      commitVoiceOrderMutation: vi.fn(async (...args: Mutation) => {
+        const { order, result } = mutateLocked(args[2]);
+        return { ...persist(order), result };
+      }),
+      cancelOwnedOrder: vi.fn(async (...args: Cancellation) => {
+        verifyLocked(args[3]);
+        return persist({ ...lockedOrder, status: "cancelled" });
+      }),
+    });
+
+    const prep =
+      effect === "change_booking"
+        ? await h.run("prepare_booking_change", {
+            booking_ref: ORDER_ID,
+            changes: { luggage_count: 2 },
+          })
+        : await h.run("prepare_booking_cancellation", {
+            booking_ref: ORDER_ID,
+            reason: "行程取消",
+          });
+    expect(prep.outcome).toBe("ok");
+    const proposalRef = String(prep.data.proposal_ref);
+    expect(h.proposals.get(proposalRef)).toMatchObject({
+      effect,
+      payload: { expectedAggregateVersion: 3 },
+    });
+    h.getOrderForRead.mockClear();
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: proposalRef,
+      decision: "confirm",
+    });
+
+    if (effect === "change_booking") {
+      expect(h.commitVoiceOrderMutation).toHaveBeenCalledExactlyOnceWith(
+        ORDER_ID,
+        expect.any(String),
+        expect.any(Function),
+        h.confirmationTx,
+      );
+      expect(h.cancelOwnedOrder).not.toHaveBeenCalled();
+    } else {
+      expect(h.cancelOwnedOrder).toHaveBeenCalledExactlyOnceWith(
+        ORDER_ID,
+        { reason: "行程取消" },
+        undefined,
+        expect.objectContaining({
+          executor: h.confirmationTx,
+          verifyAggregatePrecondition: expect.any(Function),
+        }),
+      );
+      expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+    }
+    const callback = effect === "change_booking" ? mutateLocked : verifyLocked;
+    expect(h.getOrderForRead).toHaveBeenCalledExactlyOnceWith(ORDER_ID);
+    expect(h.getOrderForRead).toHaveResolvedWith(preview);
+    expect(h.getOrderForRead).toHaveBeenCalledBefore(callback);
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(lockedOrder).toEqual({ ...preview, status, aggregateVersion });
+    return { confirm, callback, persist, finalize, h };
+  }
+
+  it.each([
+    ["change_booking", "completed", 3],
+    ["change_booking", "cancelled", 3],
+    ["change_booking", "enroute_pickup", 3],
+    ["change_booking", "created", 4],
+    ["cancel_booking", "completed", 3],
+    ["cancel_booking", "cancelled", 3],
+    ["cancel_booking", "created", 4],
+  ] as const)(
+    "%s rejects locked %s v%i without order or resource writes",
+    async (effect, status, version) => {
+      const { confirm, callback, persist, finalize, h } =
+        await confirmWithLockedOrder(effect, status, version);
+      expect(callback.mock.results).toMatchObject([
+        {
+          type: "throw",
+          value: { status: 409, code: "ORDER_VERSION_CHANGED" },
+        },
+      ]);
+      expect(confirm).toMatchObject({
+        outcome: "rejected",
+        error_code: "ORDER_VERSION_CHANGED",
+      });
+      expect(persist).not.toHaveBeenCalled();
+      expect(finalize).not.toHaveBeenCalled();
+      expect(h.repository.bindIntentResource).not.toHaveBeenCalled();
+      expect(h.repository.upsertCallResourceLink).not.toHaveBeenCalled();
+      expect(h.repository.appendApplicationEvent).not.toHaveBeenCalledWith(
+        expect.objectContaining({ eventType: `${effect}_completed` }),
+      );
+    },
+  );
+
+  it.each([
+    ["change_booking", "created", 2],
+    ["cancel_booking", "cancelled", 0],
+  ] as const)(
+    "%s commits once when the locked order still matches the preview",
+    async (effect, status, luggageCount) => {
+      const { confirm, callback, persist, finalize, h } =
+        await confirmWithLockedOrder(effect, "created", 3);
+      expect(callback).toHaveReturnedTimes(1);
+      expect(confirm).toMatchObject({
+        outcome: "ok",
+        data: {
+          effect,
+          booking_ref: ORDER_ID,
+          status,
+          receipt_status: "succeeded",
+        },
+      });
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect(persist).toHaveReturnedWith({
+        order: expect.objectContaining({
+          orderId: ORDER_ID,
+          status,
+          luggageCount,
+          aggregateVersion: 4,
+        }),
+        finalize,
+      });
+      expect(finalize).toHaveBeenCalledTimes(1);
+      expect(h.repository.bindIntentResource).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          boundOrderId: ORDER_ID,
+          status: "committed",
+        }),
+        h.confirmationTx,
+      );
+      expect(
+        h.repository.upsertCallResourceLink,
+      ).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          resourceType: "order",
+          resourceRef: ORDER_ID,
+        }),
+        h.confirmationTx,
+      );
+      expect(h.repository.appendApplicationEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ eventType: `${effect}_completed` }),
+      );
+    },
+  );
 });
 
 describe("VCS-CHANGE-001 VoiceDomainToolPorts change_booking confirm: requalified diff reaches the order", () => {

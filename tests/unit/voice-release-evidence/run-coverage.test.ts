@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
-import { runCoverage } from "./run-coverage";
+import { runCoverage, releaseCostsForReview } from "./run-coverage";
 import type { EvidenceRecord } from "../voice-telephony-evidence/reconcile";
 import {
   reconcileReleaseCoverage,
@@ -52,7 +52,10 @@ function check(source: string, input?: CoverageInput, issues: string[] = []) {
   const { stdout, stderr } = invoke(source, issues.length ? 2 : 1);
   expect(stderr).toBe("");
   const result = JSON.parse(stdout);
-  expect(result).toMatchObject(reconcileReleaseCoverage(input));
+  const { audioCostScopes, ...coverage } = reconcileReleaseCoverage(input);
+  expect(audioCostScopes).toEqual([]);
+  expect(result).not.toHaveProperty("audioCostScopes");
+  expect(result).toMatchObject(coverage);
   expect(result.inputIssues).toEqual(issues);
   expect(result.full_acceptance_pass_credit).toBe(false);
   expect(result.full_service_still_unverified).toBe(true);
@@ -161,6 +164,48 @@ it("reports every canonical obligation from the untouched initial ledger", () =>
   expect(result.unexecuted).toEqual(ids);
   expect(result.unresolved).toEqual(ids);
   expect(result.verified).toBe(0);
+});
+
+it("keeps submitted costs out of the private projection and public release JSON", () => {
+  const index = {
+    version: 1,
+    ledger: initial,
+    frozen: null,
+    receipts: [],
+    artifacts: [],
+  };
+  const runCosts = [
+    {
+      runIdHash: sha256,
+      billedUsdMicros: 4321,
+      budgetVerified: true,
+      trace: marker,
+    },
+  ];
+  const root = snapshot({
+    ...index,
+    audioAttempts: [{ profile: marker, runCosts }],
+  });
+  const read = runCoverage([root], { forReview: true });
+  expect(read.release?.audioRejected).toHaveLength(1);
+  expect(releaseCostsForReview(read.release!)).toEqual([]);
+  expect(read.stdout).toEqual(invoke(root, 1).stdout);
+  for (const key of [
+    marker,
+    sha256,
+    "runCosts",
+    "billedUsdMicros",
+    "budgetVerified",
+  ])
+    expect(JSON.stringify(read)).not.toContain(key);
+  writeFileSync(
+    join(root, "index.json"),
+    JSON.stringify({ ...index, audioCostScopes: [{ runCosts }] }),
+  );
+  expect(invoke(root, 2)).toMatchObject({
+    stdout: "",
+    stderr: '{"error":"invalid_index"}\n',
+  });
 });
 
 it("never hydrates submitted semantic projections as formal audio evidence", () => {

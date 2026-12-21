@@ -159,6 +159,39 @@ jq '.refreezeReview.scopeConsistency.cases[] | select(.executionStatus == "misma
 - [readFreeze](./refreeze-review.ts) 用 [runCoverage](../voice-release-evidence/run-coverage.ts) 的 `forReview` 取得同次讀取的發布投影。WeakMap 只以該次投影的 attempt 物件為鍵。公開發布 JSON 不含這些身分值，重新解析也無法還原關聯。若發布輸入錯誤或缺投影，審查捨棄發布側資料，保留獨立音訊報告與 `release_input_error`。
 - 逐組 `execution.status` 只在完整相符時給 `matched`。可比的身分有差異為 `mismatch`，兩側全程明確沒有執行為 `not_applicable`。缺欄、拒收、歷史未綁定或只剩公開 JSON 為 `unknown`。混有未執行者不給整組相符。逐案 `executionStatus` 優先列確定差異，所有組相符才給相符。無 D2 義務或所有組皆未執行為 `not_applicable`，其餘含無歷史的 D2 案為 `unknown`。診斷不改變歷史、階段、歸因、重測或驗收信用。
 
+### DEV-18 逐次費用、未驗用量與預算判決
+
+`VOICE-E2E-REPORT-001-DEV-18` 合併後，原卡 `VOICE-E2E-REPORT-001` 在 `triage_retest_and_signoff` 沿用同一份 [重新凍結覆核結果](./refreeze-review.ts)。先看 `refreezeReview.costConsistency.gaps`，再查有差異、缺件或尚未驗證預算的執行。退出碼仍只反映原本的版本與輸入檢查。
+
+```sh
+jq '.refreezeReview.costConsistency | {status, gaps, groups: [.groups[] | .runs |= map(select(.status != "matched" or .budgetVerified == false)) | select(.runs | length > 0)]}' "$REVIEW_JSON"
+```
+
+- [runReport](./run-report.mjs) 與 [reconcileReleaseCoverage](../voice-release-evidence/coverage.ts) 都使用 [reconcileMilestoneEvidence](./reconcile.mjs) 的 `scopeReports[].runCosts`。每筆來自 [projectRunCost](./cost-review.mjs)，多案共用一次執行仍只列一筆。發布端保留獨立的 `audioCostScopes`，不從逐案 `audioScopes` 推算費用。[runCoverage](../voice-release-evidence/run-coverage.ts) 在序列化前分離這些資料，僅將無輸入錯誤的 `forReview` 讀取綁定到當次發布物件。公開 JSON 或索引自填的用量摘要無法還原這份資料。
+- [compareRunCosts](./cost-consistency.ts) 依候選 SHA、profile 的 SHA-256、scope SHA-256 分組，以唯一 `runIdHash` 配對並核對時間。組內 `index` 從 0 起算，按兩側執行聯集的時間排序，同時以 run 雜湊定序。單側缺件看 `missing_audio_run` 或 `missing_release_run`，時間不同看 `attempt_time_mismatch`。比對結果不列原始 profile、執行雜湊、時間、金額、定價或收據。完整音訊報告仍須受控保管。
+- `fields` 列出不同的已報費用 `billedUsdMicros`、上限 `costCeilingUsdMicros`、未驗用量案數 `casesWithUnverifiedUsage`、超支 `budgetExceeded`、預算核實 `budgetVerified`。同一個 scope 投影漏傳或誤傳欄位須查核。若原始上限變動，正式驗證器要求重新固定 scope，兩端會分組列出缺件。
+- 有明確欄位差異為 `mismatch`，完整對應且五欄相同為 `matched`，其餘為 `unknown`。拒收、輸入錯誤、重複或無效投影會暫停整批核對。即使相符，兩側可能同時缺用量或超支。只有相符且原判決已核實才列 `budgetVerified=true`。零費用不能補足缺少的用量。保留 86 案、原始失敗、重測、人評與外部授權，核對不授予實測或驗收信用。
+
+#### DEV-18 驗證紀錄
+
+基準 `origin/dev` 為 #4258 的 `f4da54d68bc03f6c40bdb304e40630bab3b3796e`。使用合成控制端目錄、觀測、WAV 與收據，未替換正式讀取器或驗證器。機器證據在本工作樹 `.local/VOICE-E2E-REPORT-001-DEV-18/`。候選完整 SHA、限時命令、退出碼及計數見 `candidate/results.log`。
+
+| 觸發條件與驗收             | 核對依據與結果                                                                                                                                                                                                             | 證據與未驗項                                                                                                                                                                                                                                                                                     |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 固定同次執行只變更發布用量 | [usage-only](./refreeze-review.test.ts) 重新綁定案例、評審及 run 摘要，兩個入口均接受。第二次執行從 0 變為上限 200 微美元，原覆核逐字相同。修正後只列位置 1 的 `billedUsdMicros`，公開發布 JSON 與原失敗判讀維持相同。     | `timeout 60 node_modules/.bin/vitest run tests/unit/voice-audio-report/refreeze-review.test.ts -t usage-only --maxWorkers=1`。測試版 `03d6d4497701e561a8cb057fbfa6c20a1e64a89e` 的 `repro.log` 退出 1，修正版 `debf499cf7e1ce712331264b2bff04036363dea8` 的 `fixed.log` 退出 0，各有 46 項未選。 |
+| 共用、重試、預算與缺件     | [雙入口](./refreeze-review.test.ts) 兩案共用一次 73 微美元、缺用量與已報零、200 → 201 超支後重試、換序、改版、改上限、兩側各自拒收。[逐欄測試](./cost-consistency.test.ts) 固定識別改五欄，核對等時、缺件、重複及跨組。    | `candidate/focused.log`。只改固定 scope 內的上限屬投影層測試。                                                                                                                                                                                                                                   |
+| 發布隱私及回歸             | [發布入口](../voice-release-evidence/run-coverage.test.ts) 拒絕自填摘要，雙入口測試確認跨讀取隔離、公開 JSON 無法還原私有資料。兩目錄 Vitest、Node 音訊、工作流守門、嚴格型別、lint、格式、trailers 與差異檢查依候選重跑。 | `12c81c22ea3551b235220949ef4a8f98b5bdd923` 的 `initial/results.log` 記錄 Vitest 613、Node 246、工作流 4 項通過。新增跨版與拒收案例後見 `candidate/results.log`。Gemini 同版獨審、完整 CI 與 dev 合併由候選流程接續。未啟動服務、通話、部署或原卡外部驗收。                                       |
+
+#### DEV-18 首輪 CI 失敗與重驗
+
+[PR #4275](https://github.com/ajoe734/drts-fleet-platform/pull/4275) 首輪候選 `956c3066c82d0579573f44d7fd9bc512ad648d37` 已由 Gemini 獨審。[單元分片 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50752929359/job/156622674303) 在 #4258 基準上有 25 項失敗，全部來自重訂收據故障測試。其餘分片查詢時仍在執行。
+
+| 觸發情境                             | 定位與修正                                                                                                                                                                                                                           | 同一命令的重驗結果                                                                                                                        |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 重訂流程提前返回，未觸發收據寫入故障 | [#4268 的定位紀錄](../voice-w7-rebook-followup-20261212/README.md) 說明 `verifyStep` 缺少 `latestRequest`。合入 dev `bdc5955a34c36902631ab49f0a3843e17495b085`，沿用上游補齊請求與成對確認的測試資料。兩個報告目錄的程式及測試未變。 | 首輪本機 14 過、25 敗，退出 1，失敗名稱與 CI 完全相同。合入後 `2db9ab6a349a76630f9c893f16197c0551c10142` 共 45 過、0 敗、0 略過，退出 0。 |
+
+`timeout 90 node_modules/.bin/vitest run tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts --maxWorkers=1` 使用離線模擬連線。增量證據見 `.local/VOICE-E2E-REPORT-001-DEV-18/ci-50752929359/` 的 `shard1.txt`、`baseline.log`、`names.diff`、`merged.log` 與 `results.log`。新候選須重新獨審、跑完整 CI 並合併 dev。原卡的外部驗收仍待授權。
+
 ### DEV-17 逐次語意評審與助理音訊
 
 `VOICE-E2E-REPORT-001-DEV-17` 合併後，原卡 `VOICE-E2E-REPORT-001` 在 `triage_retest_and_signoff` 沿用上方兩份快照與 [重新凍結覆核入口](./refreeze-review.ts)。覆核人可用下列指令找出待查的組別。組與執行位置均從 0 起算。完整音訊報告原有的評審與錄音雜湊仍須留在受控環境。

@@ -252,7 +252,11 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
       }),
     )
     .then(
-      (resource) => ({ via: "acquired", resource }),
+      (resource) => ({
+        via: "acquired",
+        resource,
+        settledAtMs: scheduler.now(),
+      }),
       (error) => ({ via: "failed", error }),
     );
 
@@ -279,6 +283,11 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
   ]).then((winner) => {
     scheduler.clearTimer(timerToken);
     unsubscribeCancel();
+    // A due timer can still be queued when acquire fulfills. Classify once
+    // for both consumers so only lateHandled owns an expired resource.
+    if (winner.via === "acquired" && winner.settledAtMs >= deadlineMs) {
+      return { via: "timeout" };
+    }
     return winner;
   });
 

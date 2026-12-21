@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
+import type { CostScope } from "../voice-audio-report/cost-consistency";
 import type { StageFields } from "../voice-audio-report/stage-consistency";
 import { reconcileJourneyEvidence } from "../voice-journeyqa-evidence/reconcile";
 import {
@@ -366,6 +367,7 @@ const { reconcileMilestoneEvidence } = load(
   ): {
     rejected: { index: number; path: string; code: string }[];
     cases: { caseId: string; byScope: AudioScope[] }[];
+    scopeReports: CostScope[];
   };
 };
 
@@ -1595,6 +1597,15 @@ export function reconcileReleaseCoverage(
     cases,
     issues,
     audioRejected,
+    // Preserve the run-level projection separately from the D2 case fan-out.
+    audioCostScopes: audio.scopeReports.map(
+      ({ candidateSha, profile, scopeSha256, runCosts }) => ({
+        candidateSha,
+        profile,
+        scopeSha256,
+        runCosts,
+      }),
+    ),
     unresolved,
     verified: items.length - unresolved.length,
     unexecuted: items.filter((i) => i.unexecuted).map((i) => i.id),
