@@ -326,99 +326,7 @@ function fitNeighbourhood(
 // with phase cancellation. Each possible alignment has its own projection.
 const HALF = FRAME / 2;
 const BLOCK = 16;
-const LAGS = MAX_EXTENDED_REFLECTION_DELAY;
-
-// Correlate 128 consecutive windows of one parity at once. Pad the 80
-// caller pair sums with zeroes. For two half-windows A,B of the caller
-// and consecutive half-blocks U,V,W of the reference (at each alignment):
-//   U.A + V.B = V.(A+B) + (U-V).A
-//   V.A + W.B = V.(A+B) + (W-V).B
-// At most five splits lead to direct 4-by-4 correlations. Stop there to
-// avoid recursive overhead for tiny windows. Pair sums are at most 2^16
-// in magnitude. Each split can double each operand, and at most 2^5
-// leaves contribute to an output: 2^5 * 4 * (2^21)^2 < 2^53.
-const PROJECTION_SPLITS = 5;
-const PROJECTION_SIZE = 4 * 2 ** PROJECTION_SPLITS;
-// The padded 80-tap filter has a full 64-tap first half and only 16
-// taps in its second half. Where B is padding, only U.A and V.A remain.
-function projectionProducts(n: number, taps: number): number {
-  if (n === 4) return 4 * 4;
-  const half = n / 2;
-  if (taps <= half) return 2 * projectionProducts(half, taps);
-  return (
-    2 * projectionProducts(half, half) + projectionProducts(half, taps - half)
-  );
-}
-const PROJECTION_PRODUCTS = projectionProducts(PROJECTION_SIZE, HALF);
-
-class ProjectedDots {
-  // Reuse a geometric series of scratch spaces down one recursion path.
-  readonly #x = new Int32Array(4 * PROJECTION_SIZE);
-  readonly #y = new Int32Array(2 * PROJECTION_SIZE);
-  readonly #out = new Float64Array(2 * PROJECTION_SIZE);
-
-  constructor(input: Int32Array) {
-    this.#y.set(input);
-  }
-
-  fill(pcm: Int16Array, end: number, dots: Float64Array) {
-    const start = end - 2 * (PROJECTION_SIZE - 1);
-    for (let i = 0; i < 2 * PROJECTION_SIZE - 1; i++) {
-      const j = start + 1 + 2 * i;
-      this.#x[i] = (pcm[j] ?? 0) + (pcm[j + 1] ?? 0);
-    }
-    this.#correlate(PROJECTION_SIZE, HALF, 0, 0, 0);
-    for (let i = 0; i < PROJECTION_SIZE; i++) {
-      const j = start + 2 * i;
-      if (j >= 0) dots[j] = this.#out[i]!;
-    }
-  }
-
-  #correlate(
-    n: number,
-    taps: number,
-    a: number,
-    b: number,
-    dest: number,
-  ): void {
-    const x = this.#x,
-      y = this.#y,
-      out = this.#out;
-    if (n === 4) {
-      for (let i = 0; i < n; i++) {
-        const j = a + i;
-        out[dest + i] =
-          x[j]! * y[b]! +
-          x[j + 1]! * y[b + 1]! +
-          x[j + 2]! * y[b + 2]! +
-          x[j + 3]! * y[b + 3]!;
-      }
-      return;
-    }
-    const half = n / 2;
-    if (taps <= half) {
-      this.#correlate(half, taps, a, b, dest);
-      this.#correlate(half, taps, a + half, b, dest + half);
-      return;
-    }
-    // Child scratch starts after the current level. The two differences
-    // reuse it sequentially, writing to disjoint halves of the output.
-    const next = 2 * PROJECTION_SIZE - n;
-    const scratch = 2 * next;
-    for (let i = 0; i < n - 1; i++)
-      x[scratch + i] = x[a + i]! - x[a + half + i]!;
-    this.#correlate(half, half, scratch, b, dest);
-    for (let i = 0; i < n - 1; i++)
-      x[scratch + i] = x[a + n + i]! - x[a + half + i]!;
-    this.#correlate(half, taps - half, scratch, b + half, dest + half);
-    for (let i = 0; i < half; i++) y[next + i] = y[b + i]! + y[b + half + i]!;
-    this.#correlate(half, half, a + half, next, next);
-    for (let i = 0; i < half; i++) {
-      out[dest + i] = out[dest + i]! + out[next + i]!;
-      out[dest + half + i] = out[dest + half + i]! + out[next + i]!;
-    }
-  }
-}
+const LAGS = MAX_EXTENDED_REFLECTION_DELAY - MAX_REFLECTION_DELAY;
 
 // Upper bounds on |corr(x,z)| for pairs of transmitted windows. These do
 // not depend on the caller. Maintain them once, as carrier samples arrive.
@@ -441,7 +349,10 @@ class ReflectionBounds {
   extend(pcm: Int16Array, length: number, budget = MAX_SAMPLE_PRODUCTS) {
     const size = this.#sums.length;
     // Limit work even if a provider supplies an entire response at once.
-    const stop = Math.min(length, this.#end + Math.floor(budget / (LAGS + 2)));
+    const stop = Math.min(
+      length,
+      this.#end + Math.floor(budget / (LAGS + 2)),
+    );
     for (; this.#end < stop; ++this.#end) {
       const end = this.#end;
       // Advancing two samples slides the projected window by one pair.
@@ -465,8 +376,8 @@ class ReflectionBounds {
       const edge = (end % FRAME) * LAGS;
       const parity = (end % 2) * LAGS;
       const limit = Math.min(end, MAX_EXTENDED_REFLECTION_DELAY);
-      for (let d = 1; d <= limit; d++) {
-        const k = d - 1;
+      for (let d = MAX_REFLECTION_DELAY + 1; d <= limit; d++) {
+        const k = d - MAX_REFLECTION_DELAY - 1;
         const term = enter * (pcm[i - d]! + pcm[i - d - 1]!);
         const mix =
           this.#cross[parity + k]! +
@@ -577,6 +488,7 @@ function transform(block: Float64Array, inverse: boolean) {
 const NEAR_FRAMES = 3;
 const FAR_FRAMES = 8;
 const MAX_NEAR_MS = 2000;
+const MIN_WINDOWED_SPEECH = 10; // 200 ms of voiced packets, excluding pauses
 const TURN_SAMPLES = FRAME * FAR_FRAMES;
 
 class AnswerEchoScan {
@@ -590,6 +502,9 @@ class AnswerEchoScan {
   readonly #arrivals = new Float64Array(FAR_FRAMES);
   readonly #dots: Float64Array[] = [];
   #count = 0;
+  #speech = 0;
+  #strictChecks = 0;
+  readonly #pending: Int16Array[] = [];
   #voiced = 0;
   #indexed = 0;
   #remaining = 0;
@@ -670,7 +585,38 @@ class AnswerEchoScan {
     return true;
   }
 
+  #clearPending() {
+    for (const packet of this.#pending) packet.fill(0);
+    this.#pending.length = 0;
+  }
+
+  // After seven quiet packets even the longest future window starts
+  // after the last voiced packet. Spend this packet's budget on at most
+  // one strict check. A mid-answer pause cannot retire a future long turn.
+  get quietForStrictCheck() {
+    return (this.#voiced & ((1 << (FAR_FRAMES - 1)) - 1)) === 0;
+  }
+
+  checkPending(reference: ConfirmationEchoReference) {
+    const packet = this.#pending.shift();
+    if (!packet) return;
+    if (reference.isLikelyEcho(packet) === false) this.#strictChecks++;
+    else {
+      this.#strictChecks = -1;
+      this.#clearPending();
+    }
+    packet.fill(0);
+  }
+
+  canIsolate() {
+    return this.#count > 0 && this.#speech > 0 &&
+      (this.#speech >= MIN_WINDOWED_SPEECH || this.#strictChecks === this.#speech);
+  }
+
   reset() {
+    this.#clearPending();
+    this.#speech = 0;
+    this.#strictChecks = 0;
     this.#count = 0;
     this.#voiced = 0;
     this.#input.fill(0);
@@ -694,25 +640,32 @@ class AnswerEchoScan {
       (this.#count > 0 && now < this.#arrivals[FAR_FRAMES - 1]!)
     )
       return undefined;
+    this.#remaining = MAX_SAMPLE_PRODUCTS;
+    this.#count++;
+    this.#voiced = (this.#voiced << 1) | Number(voiced);
+    this.#arrivals.copyWithin(0, 1);
+    this.#arrivals[FAR_FRAMES - 1] = now;
+    if (this.quietForStrictCheck) return false;
+    if (voiced) {
+      this.#speech++;
+      if (this.#speech === MIN_WINDOWED_SPEECH) this.#clearPending();
+      else if (this.#speech < MIN_WINDOWED_SPEECH && this.#strictChecks >= 0)
+        this.#pending.push(input.slice());
+    }
     const end = FRAME + length;
     const size = end + FRAME;
-    this.#remaining = MAX_SAMPLE_PRODUCTS;
     const indexed = this.#indexed;
     this.#remaining -= 2 * (size - indexed);
     this.#prefix(size);
     this.#indexed = indexed;
     this.#input.copyWithin(0, FRAME);
     this.#input.set(input, TURN_SAMPLES - FRAME);
-    this.#arrivals.copyWithin(0, 1);
-    this.#arrivals[FAR_FRAMES - 1] = now;
     const dots =
       this.#dots.length === FAR_FRAMES
         ? this.#dots.pop()!
         : new Float64Array(size);
     if (dots.length !== size) return undefined;
     this.#dots.unshift(dots);
-    this.#count++;
-    this.#voiced = (this.#voiced << 1) | Number(voiced);
     let sum = 0,
       power = 0;
     for (const x of input) {
@@ -726,23 +679,6 @@ class AnswerEchoScan {
     if (voiced) {
       const variance = power - (sum * sum) / FRAME;
       if (variance < FRAME * MIN_VARIANCE) return undefined;
-      this.#remaining -= 4 * end;
-      if (this.#remaining < 0) return undefined;
-      const mean = sum / FRAME;
-      for (let i = 1; i < end; i++) {
-        const sx = this.#sum[i + FRAME]! - this.#sum[i]!;
-        const xx =
-          this.#power[i + FRAME]! - this.#power[i]! - (sx * sx) / FRAME;
-        const xy = dots[i]! - sx * mean;
-        if (xx <= 0 || xy * xy < AMBIGUOUS_SQUARED * variance * xx) continue;
-        this.#remaining -= FRAME;
-        if (this.#remaining < 0) return undefined;
-        let raw = 0;
-        for (let k = 0; k < FRAME; k++) raw += this.pcm[i + k]! * input[k]!;
-        const fit = (raw - sx * mean) ** 2 / xx;
-        if (fit >= MATCH_SQUARED * variance) return true;
-        if (fit >= AMBIGUOUS_SQUARED * variance) return undefined;
-      }
     }
     for (const frames of [NEAR_FRAMES, FAR_FRAMES]) {
       // The elapsed speech span includes internal sub-VAD packets. Do
@@ -816,6 +752,18 @@ class AnswerEchoScan {
       const xy = current - sx * mean;
       prev = current;
       current = next;
+      // A single path has the same duration and timing constraints as
+      // reflections. Recheck the combined dot on the original PCM, even
+      // when the search interval is too narrow for two other paths.
+      if (xx > 0 && xy * xy >= xx * (variance * AMBIGUOUS_SQUARED)) {
+        this.#remaining -= n;
+        if (this.#remaining < 0) return undefined;
+        let raw = 0;
+        for (let i = 0; i < n; i++) raw += pcm[a + i]! * input[i]!;
+        const fit = (raw - sx * mean) ** 2 / xx;
+        if (fit >= MATCH_SQUARED * variance) return true;
+        if (fit >= AMBIGUOUS_SQUARED * variance) return undefined;
+      }
       // Screen only. The difference threshold is the single-frame
       // detector's 1/3. Also seed strong raw peaks just below the equal
       // power, uncorrelated three-path value 1/sqrt(3). Cancellation or
@@ -1061,7 +1009,15 @@ export class ConfirmationEchoReference {
     arrivedAt: number,
   ): boolean | undefined {
     if (this.#disposed || !this.#audible) return undefined;
-    return this.#answer?.check(input, voiced, this.#length, arrivedAt);
+    const scan = this.#answer;
+    if (!scan) return undefined;
+    const result = scan.check(input, voiced, this.#length, arrivedAt);
+    if (result === false && scan.quietForStrictCheck) scan.checkPending(this);
+    return result;
+  }
+
+  canIsolateAnswer(): boolean {
+    return !this.#disposed && this.#answer?.canIsolate() === true;
   }
 
   resetAnswer() {
@@ -1285,8 +1241,8 @@ export class ConfirmationEchoReference {
     const sums = new Float64Array(count);
     const energies = new Float64Array(count);
     const dots = new Float64Array(count);
-    const projection = new ProjectedDots(y);
-    const firstProjected = [count, count];
+    const edges = new Float64Array(FRAME * MAX_REFLECTION_DELAY);
+    const cross = new Float64Array(2 * MAX_REFLECTION_DELAY);
     let remaining = MAX_SAMPLE_PRODUCTS;
     const candidates = new ReflectionCandidates(this.#clippedHead);
     const repeat = this.#repeatedHistoryOffset();
@@ -1331,8 +1287,6 @@ export class ConfirmationEchoReference {
     };
     // Scan from the end. A short replay at the trailing edge can still be
     // identified on an otherwise over-budget prompt.
-    // Charge both sliding pair-sum squares per offset as well.
-    remaining -= 2 * count;
     const parityPower = [0, 0];
     for (let end = count - 1; end >= 0; end--) {
       const parity = end % 2;
@@ -1352,15 +1306,11 @@ export class ConfirmationEchoReference {
           // Descending order guarantees the matching window is complete.
           xy = dots[end + repeat]!;
         } else {
-          // Only fill offsets still ahead in the descending scan. Replace
-          // each raw dot with its centred value before any reuse by history.
-          if (end < firstProjected[parity]!) {
-            remaining -= PROJECTION_PRODUCTS;
-            if (remaining < 0) return undefined;
-            projection.fill(pcm, end, dots);
-            firstProjected[parity] = end - 2 * (PROJECTION_SIZE - 1);
-          }
-          xy = dots[end]! - (sx * sum) / HALF;
+          remaining -= HALF;
+          if (remaining < 0) return undefined;
+          for (let i = 0; i < HALF; i++)
+            xy += (pcm[first + 2 * i]! + pcm[first + 2 * i + 1]!) * y[i]!;
+          xy -= (sx * sum) / HALF;
         }
         if (end < duplicateStart || end >= duplicateEnd)
           candidates.screenPath(first, xy, projected);
@@ -1374,14 +1324,37 @@ export class ConfirmationEchoReference {
           if (result !== false) return result;
         }
       }
+      // When an all-zero window leaves the ring, its outgoing products
+      // are also zero, even if their slots still hold an older product.
+      if (!px && !leave) continue;
+      const edge = (end % FRAME) * MAX_REFLECTION_DELAY;
+      const base = parity * MAX_REFLECTION_DELAY;
+      const limit = Math.min(MAX_REFLECTION_DELAY, count - 1 - end);
+      if (px) remaining -= limit;
+      if (remaining < 0) return undefined;
+      for (let d = 1; d <= limit; d++) {
+        const j = end + d;
+        const term = enter
+          ? enter * (pcm[first + d]! + pcm[first + d + 1]!)
+          : 0;
+        const mix =
+          cross[base + d - 1]! + term - (leave ? edges[edge + d - 1]! : 0);
+        edges[edge + d - 1] = term;
+        cross[base + d - 1] = mix;
+        if (xx === 0 || energies[j] === 0) continue;
+        const xz = mix - (sx * sums[j]!) / HALF;
+        const fit = explainedEnergy(xx, xy, energies[j]!, dots[j]!, xz);
+        if (fit >= minExplained) {
+          const result = verify(j, d);
+          if (result !== false) return result;
+        }
+      }
     }
 
     // For a pair with absolute projected correlations a,b to the caller
     // (scaled by the required energy), and mutual correlation at most r,
     // its fit is bounded above by (a²+b²+2abr)/(1-r²). Even a pair of weak
     // or inverted paths can matter when r is close to one.
-    // The same bound covers all 1..240 sample delays, including the
-    // short pairs previously evaluated at every sample in the first pass.
     const bounds = this.#bounds;
     const last = new Int32Array(LAGS).fill(-FRAME);
     const mixes = new Float64Array(2 * LAGS);
@@ -1393,7 +1366,7 @@ export class ConfirmationEchoReference {
       if (start >= duplicateStart && limit <= duplicateEnd) continue;
       const block = bounds?.completedBlock(index);
       for (let k = 0; k < LAGS; k++) {
-        const d = k + 1;
+        const d = k + MAX_REFLECTION_DELAY + 1;
         if (limit <= d) break;
         const other = Math.max(0, Math.floor((start - d) / BLOCK));
         const b = Math.max(maxima[other]!, maxima[other + 1]!);
@@ -1409,12 +1382,7 @@ export class ConfirmationEchoReference {
           if (end - prev >= FRAME) {
             mixes[k] = mixes[k + LAGS] = 0;
           }
-          // Dense periodic signals can leave nearly every offset for a
-          // lag. Charge the projected fit even when sliding reuses all
-          // but one sample product: centred cross term (1), peak test
-          // (3), explainedEnergy (4), and extended collinearity (3).
-          const fitProducts = d > MAX_REFLECTION_DELAY ? 11 : 8;
-          remaining -= Math.min(FRAME, end - prev) + fitProducts;
+          remaining -= Math.min(FRAME, end - prev);
           if (remaining < 0) return undefined;
           for (let t = Math.max(prev + 1, end - FRAME + 1); t <= end; t++) {
             const pos = FRAME + t;
@@ -1431,7 +1399,7 @@ export class ConfirmationEchoReference {
           last[k] = end;
           const xz =
             mixes[(end % 2) * LAGS + k]! - (sums[end]! * sums[end - d]!) / HALF;
-          // Extended delays retain their extra near-collinearity check. Keep
+          // A near-collinear pair has an ill-conditioned residual. Keep
           // the single-path evidence threshold for a full PCM check here:
           // projection alone may collapse two distinct reference windows.
           const xx = energies[end]!,
@@ -1441,9 +1409,7 @@ export class ConfirmationEchoReference {
           const significant =
             Math.max((xy * xy) / xx, (zy * zy) / zz) >= PEAK_MIN_R2 * projected;
           if (
-            (d > MAX_REFLECTION_DELAY &&
-              significant &&
-              xz * xz >= (1 - 1e-10) * xx * zz) ||
+            (significant && xz * xz >= (1 - 1e-10) * xx * zz) ||
             explainedEnergy(xx, xy, zz, zy, xz) >= minExplained
           ) {
             const result = verify(end, d);
