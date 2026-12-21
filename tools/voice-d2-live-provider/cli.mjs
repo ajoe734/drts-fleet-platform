@@ -7,12 +7,14 @@ import {
   formatSafeStructuredLog,
   hashOpaqueId,
   reserveRunBudget,
+  scanObjectForDeniedPatterns,
 } from "./budget-and-privacy.mjs";
 import {
   buildCaseResultsReport,
   buildCohortReport,
   buildManifest,
   loadCohortReportSchema,
+  validateAgainstCohortSchema,
   writeVerifiedArtifactBundle,
 } from "./report-builder.mjs";
 import { inspectCandidateSource } from "./static-inspector.mjs";
@@ -93,47 +95,201 @@ export function runPreflight({
   return summary;
 }
 
-// Reject a stale or foreign Job bundle and any attempt to turn a companion
-// row into independent hosted approval. A fallback produces only not_run.
+const FULL_SHA_RE = /^[a-f0-9]{40}$/;
+const IMAGE_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
+const SAFE_CODE_RE = /^[a-z0-9_]+$/;
+const PLACEHOLDER_JOB_EXECUTIONS = new Set(["", "not_executed", "local"]);
+const PLACEHOLDER_JOB_NAMES = new Set(["", "not_deployed", "local"]);
+const PLACEHOLDER_RUN_IDS = new Set(["", "local"]);
+const PLACEHOLDER_RUN_URLS = new Set(["", "not_dispatched"]);
+const ARTIFACT_FILENAMES = Object.freeze([
+  "manifest.json",
+  "case-results.json",
+  "cohort-report.json",
+  "timeline.json",
+  "caller-matrix.json",
+]);
+
+function isNonPlaceholderString(value, placeholders) {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    !placeholders.has(value.trim())
+  );
+}
+
+function validateExpectedRunMetadata(expected) {
+  const errors = [];
+  if (!expected || typeof expected !== "object") {
+    return [
+      "invalid_gcp_target",
+      "invalid_tool_sha",
+      "missing_job_execution",
+      "missing_job_name",
+      "invalid_run_metadata",
+      "invalid_image_digest",
+    ];
+  }
+  const target = validateGcpTarget({
+    project_id: expected.project_id,
+    region: expected.region,
+  });
+  if (!target.ok || target.project_id === "unverified") {
+    errors.push("invalid_gcp_target");
+  }
+  if (
+    typeof expected.tool_sha !== "string" ||
+    !FULL_SHA_RE.test(expected.tool_sha)
+  ) {
+    errors.push("invalid_tool_sha");
+  }
+  if (
+    !isNonPlaceholderString(expected.job_execution, PLACEHOLDER_JOB_EXECUTIONS)
+  ) {
+    errors.push("missing_job_execution");
+  }
+  if (!isNonPlaceholderString(expected.job_name, PLACEHOLDER_JOB_NAMES)) {
+    errors.push("missing_job_name");
+  }
+  const runId = String(expected.run_id ?? "").trim();
+  if (
+    PLACEHOLDER_RUN_IDS.has(runId) ||
+    !isNonPlaceholderString(expected.run_url, PLACEHOLDER_RUN_URLS)
+  ) {
+    errors.push("invalid_run_metadata");
+  }
+  if (
+    typeof expected.image_digest !== "string" ||
+    !IMAGE_DIGEST_RE.test(expected.image_digest)
+  ) {
+    errors.push("invalid_image_digest");
+  }
+  return errors;
+}
+
+function readJsonFileStrict(filePath, missingCode, emptyCode, invalidCode) {
+  if (!filePath || !existsSync(filePath)) {
+    return { ok: false, reason: missingCode, data: null };
+  }
+  let raw;
+  try {
+    raw = readFileSync(filePath, "utf8").trim();
+  } catch {
+    return { ok: false, reason: invalidCode, data: null };
+  }
+  if (!raw) {
+    return { ok: false, reason: emptyCode, data: null };
+  }
+  try {
+    return { ok: true, reason: null, data: JSON.parse(raw) };
+  } catch {
+    return { ok: false, reason: invalidCode, data: null };
+  }
+}
+
+function hasJobRuntimePreflight(iamPreflight) {
+  return (
+    iamPreflight !== null &&
+    typeof iamPreflight === "object" &&
+    !Array.isArray(iamPreflight) &&
+    iamPreflight.blocked !== true &&
+    typeof iamPreflight.metadata_server_reachable === "boolean" &&
+    typeof iamPreflight.metadata_token_obtained === "boolean" &&
+    typeof iamPreflight.api_health_reachable === "boolean" &&
+    iamPreflight.negative_config_subprocess_check !== null &&
+    typeof iamPreflight.negative_config_subprocess_check === "object" &&
+    !Array.isArray(iamPreflight.negative_config_subprocess_check)
+  );
+}
+
+// Reject a stale, foreign, incomplete, or fallback Job bundle for ALL runs
+// (both standard 8-case D2 and prepared companion cases).
 export function matchesPreparedRun(bundle, inputs, expected) {
   const results = bundle?.case_results;
   const manifest = bundle?.manifest;
   const prepared = inputs.cases.filter((id) => PREPARED_CASE_IDS.includes(id));
   const rows = results?.case_results;
   if (!Array.isArray(rows)) return false;
-  if (!prepared.length)
-    return !rows.some((row) => PREPARED_CASE_IDS.includes(row?.case_id));
+  if (validateExpectedRunMetadata(expected).length > 0) return false;
+  if (
+    expected.job_status !== undefined &&
+    expected.job_status !== "succeeded"
+  ) {
+    return false;
+  }
+  const target = validateGcpTarget({
+    project_id: expected.project_id,
+    region: expected.region,
+  });
+  const expectedRunId = String(expected.run_id ?? "").trim();
+  const expectedJobExecution = expected.job_execution.trim();
+  const expectedJobName = expected.job_name.trim();
   if (
     bundle.ok !== true ||
+    bundle.privacy_blocked === true ||
     !manifest ||
     manifest.synthetic !== true ||
     manifest.dry_run !== inputs.dry_run ||
+    results.synthetic !== true ||
     results.dry_run !== inputs.dry_run ||
     results.candidate_sha !== inputs.candidate_sha ||
     manifest.candidate_sha !== inputs.candidate_sha ||
     manifest.tool_sha !== expected.tool_sha ||
-    manifest.run_id !== String(expected.run_id) ||
+    manifest.run_id !== expectedRunId ||
     manifest.run_url !== expected.run_url ||
-    manifest.job_execution !== expected.job_execution ||
-    manifest.job_name !== expected.job_name ||
+    manifest.job_execution !== expectedJobExecution ||
+    manifest.job_name !== expectedJobName ||
     manifest.image_digest !== expected.image_digest ||
-    !/^sha256:[a-f0-9]{64}$/.test(manifest.image_digest) ||
-    manifest.gcp_project_id !== expected.project_id ||
-    manifest.gcp_region !== expected.region ||
-    manifest.approval_sha256 !== inputs.prepared_budget?.approval_sha256 ||
+    !IMAGE_DIGEST_RE.test(manifest.image_digest) ||
+    manifest.gcp_project_id !== target.project_id ||
+    manifest.gcp_region !== target.region ||
+    manifest.iam_preflight?.blocked === true ||
     JSON.stringify(manifest.selected_cases) !== JSON.stringify(inputs.cases) ||
     JSON.stringify(rows.map((row) => row?.case_id)) !==
       JSON.stringify([...D2_CASE_IDS, ...prepared])
-  )
+  ) {
     return false;
+  }
+  if (prepared.length > 0) {
+    if (manifest.approval_sha256 !== inputs.prepared_budget?.approval_sha256) {
+      return false;
+    }
+  } else if (
+    manifest.approval_sha256 !== undefined ||
+    rows.some((row) => PREPARED_CASE_IDS.includes(row?.case_id))
+  ) {
+    return false;
+  }
+  if (
+    bundle.cohort_report !== undefined &&
+    bundle.cohort_report?.candidate_sha !== inputs.candidate_sha
+  ) {
+    return false;
+  }
   return rows.every((row) => {
-    if (inputs.dry_run || !inputs.cases.includes(row.case_id))
+    if (inputs.dry_run || !inputs.cases.includes(row.case_id)) {
       return row.status === "not_run";
+    }
     return (
       !prepared.includes(row.case_id) ||
       ["not_run", "fail"].includes(row.status)
     );
   });
+}
+
+function finalizeCollectResult(writeResult, meta, resultOutFile) {
+  const result = {
+    ...writeResult,
+    ...meta,
+  };
+  if (resultOutFile) {
+    writeFileSync(
+      resultOutFile,
+      `${formatSafeStructuredLog(result)}\n`,
+      "utf8",
+    );
+  }
+  return result;
 }
 
 export function collectAndVerifyArtifacts({
@@ -142,48 +298,80 @@ export function collectAndVerifyArtifacts({
   schemaPath,
   candidateRoot,
   fallbackMeta,
+  resultOutFile = null,
 }) {
   const cohortSchema = loadCohortReportSchema(schemaPath);
-  let parsedBundle = null;
-  if (bundlePath && existsSync(bundlePath)) {
-    const raw = readFileSync(bundlePath, "utf8").trim();
-    if (raw) {
-      try {
-        const candidate = JSON.parse(raw);
-        if (
-          candidate?.d2_harness_channel === "sanitized_bundle" &&
-          candidate.manifest
-        ) {
-          parsedBundle = candidate;
-        }
-      } catch {
-        // Fall through to fail-closed fallback report.
-      }
-    }
-  }
-
   const inputs = parseDispatchInputs({
     candidate_sha: fallbackMeta.candidate_sha,
     cases: fallbackMeta.cases,
     dry_run: fallbackMeta.dry_run,
   });
-  if (
-    parsedBundle &&
-    !parsedBundle.privacy_blocked &&
-    matchesPreparedRun(parsedBundle, inputs, fallbackMeta)
-  ) {
-    return writeVerifiedArtifactBundle({
+
+  let parsedBundle = null;
+  let bundleRejectionReason = null;
+
+  const loaded = readJsonFileStrict(
+    bundlePath,
+    "bundle_file_missing",
+    "bundle_file_empty",
+    "bundle_json_invalid",
+  );
+  if (!loaded.ok) {
+    bundleRejectionReason = loaded.reason;
+  } else {
+    const candidate = loaded.data;
+    if (
+      candidate?.d2_harness_channel !== "sanitized_bundle" ||
+      !candidate.manifest
+    ) {
+      bundleRejectionReason = "bundle_channel_invalid";
+    } else if (candidate.privacy_blocked === true) {
+      bundleRejectionReason = "bundle_privacy_blocked";
+    } else if (
+      !candidate.cohort_report ||
+      typeof candidate.cohort_report !== "object" ||
+      Array.isArray(candidate.cohort_report) ||
+      !Array.isArray(candidate.timeline_events)
+    ) {
+      bundleRejectionReason = "bundle_missing_required_sections";
+    } else if (
+      fallbackMeta.job_status !== undefined &&
+      fallbackMeta.job_status !== "succeeded"
+    ) {
+      bundleRejectionReason = "job_not_succeeded";
+    } else if (!matchesPreparedRun(candidate, inputs, fallbackMeta)) {
+      bundleRejectionReason = "bundle_run_mismatch";
+    } else {
+      parsedBundle = candidate;
+    }
+  }
+
+  if (parsedBundle) {
+    const writeResult = writeVerifiedArtifactBundle({
       outDir,
       manifest: parsedBundle.manifest,
       caseResults: parsedBundle.case_results,
       cohortReport: parsedBundle.cohort_report,
-      timeline: parsedBundle.timeline_events ?? [],
+      timeline: parsedBundle.timeline_events,
       callerMatrix: parsedBundle.caller_matrix ?? {},
       cohortSchema,
     });
+    return finalizeCollectResult(
+      writeResult,
+      {
+        bundle_source: "verified_job_bundle",
+        verified_job_bundle: writeResult.ok,
+        fallback_report: false,
+        bundle_rejection_reason: writeResult.ok
+          ? null
+          : "verified_bundle_write_failed",
+      },
+      resultOutFile,
+    );
   }
 
-  // Fail-closed artifact generation when Cloud Run Job did not run (e.g., IAM/budget blocker).
+  // Fail-closed fallback artifact generation preserves sanitized diagnostic
+  // attachments when Cloud Run Job did not succeed or no matching bundle exists.
   const staticInspection = existsSync(candidateRoot)
     ? inspectCandidateSource(candidateRoot)
     : {};
@@ -252,7 +440,7 @@ export function collectAndVerifyArtifacts({
     executed_at: executedAt,
   });
 
-  return writeVerifiedArtifactBundle({
+  const writeResult = writeVerifiedArtifactBundle({
     outDir,
     manifest,
     caseResults,
@@ -261,6 +449,410 @@ export function collectAndVerifyArtifacts({
     callerMatrix: staticInspection,
     cohortSchema,
   });
+  return finalizeCollectResult(
+    writeResult,
+    {
+      bundle_source: "fallback_missing_evidence",
+      verified_job_bundle: false,
+      fallback_report: true,
+      bundle_rejection_reason: bundleRejectionReason,
+    },
+    resultOutFile,
+  );
+}
+
+function validateDryRunCaseResults(caseResults, inputs, expectedRowsCount) {
+  const rows = caseResults?.case_results;
+  const summary = caseResults?.summary;
+  if (!Array.isArray(rows) || rows.length !== expectedRowsCount) {
+    return false;
+  }
+  if (
+    caseResults?.dry_run !== true ||
+    caseResults?.synthetic !== true ||
+    summary?.total !== expectedRowsCount ||
+    summary?.pass !== 0 ||
+    summary?.fail !== 0 ||
+    summary?.not_run !== expectedRowsCount
+  ) {
+    return false;
+  }
+  return rows.every((row) => {
+    const expectedReason = inputs.cases.includes(row?.case_id)
+      ? "dry_run"
+      : "not_selected";
+    return (
+      row?.status === "not_run" &&
+      row?.reason === expectedReason &&
+      Array.isArray(row?.evidence_refs) &&
+      row.evidence_refs.length === 0 &&
+      (row?.observed_events_count ?? 0) === 0
+    );
+  });
+}
+
+export function evaluateDryRunVerdict({
+  expected,
+  jobStatus,
+  preflightOk = true,
+  iamCheckOk = true,
+  collectOutcome = "success",
+  collectResult = null,
+  collectResultPath = null,
+  bundlePath,
+  artifactDir = null,
+  schemaPath,
+}) {
+  const reasons = [];
+  let inputs;
+  try {
+    inputs = parseDispatchInputs({
+      candidate_sha: expected?.candidate_sha,
+      cases: expected?.cases,
+      dry_run: expected?.dry_run ?? "true",
+    });
+  } catch (err) {
+    const code =
+      err instanceof Error && SAFE_CODE_RE.test(err.message)
+        ? err.message
+        : "invalid_dispatch_inputs";
+    return {
+      ok: false,
+      verdict: "dry_run_failed",
+      reasons: [code],
+      job_status: typeof jobStatus === "string" ? jobStatus : "",
+      verified_job_bundle: false,
+      zero_provider_sessions_verified: false,
+      not_vcs_integration_001_acceptance: false,
+      candidate_sha: null,
+      tool_sha:
+        typeof expected?.tool_sha === "string" &&
+        FULL_SHA_RE.test(expected.tool_sha)
+          ? expected.tool_sha
+          : null,
+      job_execution:
+        typeof expected?.job_execution === "string"
+          ? expected.job_execution
+          : null,
+      selected_cases: [],
+    };
+  }
+
+  if (!inputs.dry_run) {
+    reasons.push("not_dry_run");
+  }
+  if (preflightOk !== true) {
+    reasons.push("preflight_failed");
+  }
+  if (iamCheckOk !== true) {
+    reasons.push("iam_check_failed");
+  }
+  if (collectOutcome !== "success") {
+    reasons.push("collect_step_failed");
+  }
+
+  const normalizedJobStatus =
+    typeof jobStatus === "string" ? jobStatus.trim() : "";
+  if (normalizedJobStatus === "deploy_failed") {
+    reasons.push("job_deploy_failed");
+  } else if (normalizedJobStatus === "execute_failed") {
+    reasons.push("job_execute_failed");
+  } else if (normalizedJobStatus === "failed") {
+    reasons.push("job_execution_failed");
+  } else if (normalizedJobStatus === "timeout") {
+    reasons.push("job_execution_timeout");
+  } else if (normalizedJobStatus !== "succeeded") {
+    reasons.push("job_not_succeeded");
+  }
+
+  for (const err of validateExpectedRunMetadata(expected)) {
+    reasons.push(err);
+  }
+
+  let effectiveCollectResult = collectResult;
+  if (!effectiveCollectResult && collectResultPath) {
+    const loadedCollect = readJsonFileStrict(
+      collectResultPath,
+      "collect_result_missing_or_invalid",
+      "collect_result_missing_or_invalid",
+      "collect_result_missing_or_invalid",
+    );
+    if (!loadedCollect.ok) {
+      reasons.push(loadedCollect.reason);
+    } else {
+      effectiveCollectResult = loadedCollect.data;
+    }
+  }
+
+  let collectVerified = true;
+  if (effectiveCollectResult) {
+    collectVerified =
+      effectiveCollectResult.ok === true &&
+      effectiveCollectResult.verified_job_bundle === true &&
+      effectiveCollectResult.fallback_report === false &&
+      effectiveCollectResult.bundle_source === "verified_job_bundle";
+    if (!collectVerified) {
+      reasons.push("missing_verified_job_bundle");
+      const rejection = effectiveCollectResult.bundle_rejection_reason;
+      if (typeof rejection === "string" && SAFE_CODE_RE.test(rejection)) {
+        reasons.push(rejection);
+      }
+    }
+  } else if (collectResultPath) {
+    collectVerified = false;
+  }
+
+  const cohortSchema = schemaPath ? loadCohortReportSchema(schemaPath) : null;
+  const prepared = inputs.cases.filter((id) => PREPARED_CASE_IDS.includes(id));
+  const expectedRowsCount = D2_CASE_IDS.length + prepared.length;
+
+  let bundleVerified = false;
+  let zeroProviderSessionsVerified = false;
+  let notAcceptanceFlag = false;
+
+  const loadedBundle = readJsonFileStrict(
+    bundlePath,
+    "bundle_file_missing",
+    "bundle_file_empty",
+    "bundle_json_invalid",
+  );
+  if (!loadedBundle.ok) {
+    reasons.push(loadedBundle.reason);
+  } else {
+    const bundle = loadedBundle.data;
+    if (bundle?.d2_harness_channel !== "sanitized_bundle" || !bundle.manifest) {
+      reasons.push("bundle_channel_invalid");
+    }
+    if (bundle?.privacy_blocked === true) {
+      reasons.push("bundle_privacy_blocked");
+    }
+    if (bundle?.ok !== true) {
+      reasons.push("bundle_not_ok");
+    }
+    if (!scanObjectForDeniedPatterns(bundle).ok) {
+      reasons.push("bundle_privacy_violation");
+    }
+    if (
+      !matchesPreparedRun(bundle, inputs, {
+        ...expected,
+        job_status: normalizedJobStatus,
+      })
+    ) {
+      reasons.push("bundle_run_mismatch");
+    }
+
+    const manifest = bundle?.manifest;
+    notAcceptanceFlag = manifest?.not_vcs_integration_001_acceptance === true;
+    if (!notAcceptanceFlag) {
+      reasons.push("missing_non_acceptance_flag");
+    }
+    if (!hasJobRuntimePreflight(manifest?.iam_preflight)) {
+      reasons.push("missing_job_runtime_preflight");
+    }
+
+    const cohort = bundle?.cohort_report;
+    const cohortSchemaOk =
+      cohort !== null &&
+      typeof cohort === "object" &&
+      !Array.isArray(cohort) &&
+      cohort.candidate_sha === inputs.candidate_sha &&
+      (cohortSchema
+        ? validateAgainstCohortSchema(cohort, cohortSchema).ok
+        : true);
+    if (!cohortSchemaOk) {
+      reasons.push("cohort_report_schema_invalid");
+    }
+
+    const budget = manifest?.budget_reservation;
+    const plannedZeroOk =
+      budget?.ok === true &&
+      budget?.dry_run === true &&
+      budget?.planned_provider_sessions === 0;
+    if (!plannedZeroOk) {
+      reasons.push("nonzero_planned_provider_sessions");
+    }
+    const breakdownZeroOk =
+      budget?.breakdown_usd?.provider_sessions_usd === 0 &&
+      budget?.breakdown_usd?.tts_synthesis_usd === 0;
+    if (!breakdownZeroOk) {
+      reasons.push("nonzero_provider_budget_breakdown");
+    }
+
+    const syntheticCountZero =
+      cohort?.denominator_integrity?.synthetic_audio_or_text_count === 0;
+    if (!syntheticCountZero) {
+      reasons.push("nonzero_executed_synthetic_calls");
+    }
+    const realHumanCountZero =
+      cohort?.denominator_integrity?.real_human_audio_count === 0;
+    if (!realHumanCountZero) {
+      reasons.push("nonzero_real_human_audio");
+    }
+    const unexecutedCountOk =
+      cohort?.denominator_integrity?.unexecuted_or_blocked_tasks_count ===
+      expectedRowsCount;
+    if (!unexecutedCountOk) {
+      reasons.push("unexecuted_task_count_mismatch");
+    }
+    const completionMetricOk =
+      cohort?.metrics?.ai_task_completion_rate?.numerator === 0 &&
+      cohort?.metrics?.ai_task_completion_rate?.rate === null;
+    if (!completionMetricOk) {
+      reasons.push("nonzero_dry_run_completion_metric");
+    }
+
+    const timelineEmpty =
+      Array.isArray(bundle?.timeline_events) &&
+      bundle.timeline_events.length === 0;
+    if (!timelineEmpty) {
+      reasons.push("nonzero_timeline_events");
+    }
+
+    const caseResultsOk = validateDryRunCaseResults(
+      bundle?.case_results,
+      inputs,
+      expectedRowsCount,
+    );
+    if (!caseResultsOk) {
+      reasons.push("dry_run_case_results_invalid");
+    }
+
+    zeroProviderSessionsVerified =
+      plannedZeroOk &&
+      breakdownZeroOk &&
+      syntheticCountZero &&
+      realHumanCountZero &&
+      unexecutedCountOk &&
+      completionMetricOk &&
+      timelineEmpty &&
+      caseResultsOk;
+    bundleVerified =
+      bundle?.d2_harness_channel === "sanitized_bundle" &&
+      bundle?.privacy_blocked !== true &&
+      bundle?.ok === true &&
+      scanObjectForDeniedPatterns(bundle).ok &&
+      matchesPreparedRun(bundle, inputs, {
+        ...expected,
+        job_status: normalizedJobStatus,
+      }) &&
+      notAcceptanceFlag &&
+      hasJobRuntimePreflight(manifest?.iam_preflight) &&
+      cohortSchemaOk;
+  }
+
+  let artifactDirOk = true;
+  if (artifactDir) {
+    const loadedArtifacts = {};
+    for (const filename of ARTIFACT_FILENAMES) {
+      const loaded = readJsonFileStrict(
+        join(artifactDir, filename),
+        "artifact_file_missing",
+        "artifact_file_invalid",
+        "artifact_file_invalid",
+      );
+      if (!loaded.ok) {
+        reasons.push(loaded.reason);
+        artifactDirOk = false;
+        continue;
+      }
+      if (!scanObjectForDeniedPatterns(loaded.data).ok) {
+        reasons.push("artifact_privacy_violation");
+        artifactDirOk = false;
+        continue;
+      }
+      loadedArtifacts[filename] = loaded.data;
+    }
+
+    const artManifest = loadedArtifacts["manifest.json"];
+    const artCaseResults = loadedArtifacts["case-results.json"];
+    const artCohort = loadedArtifacts["cohort-report.json"];
+    const artTimeline = loadedArtifacts["timeline.json"];
+
+    const target = validateGcpTarget({
+      project_id: expected?.project_id,
+      region: expected?.region,
+    });
+    const expectedRunId = String(expected?.run_id ?? "").trim();
+    if (
+      artManifest &&
+      (artManifest.synthetic !== true ||
+        artManifest.dry_run !== true ||
+        artManifest.not_vcs_integration_001_acceptance !== true ||
+        artManifest.candidate_sha !== inputs.candidate_sha ||
+        artManifest.tool_sha !== expected?.tool_sha ||
+        artManifest.run_id !== expectedRunId ||
+        artManifest.run_url !== expected?.run_url ||
+        artManifest.job_name !== expected?.job_name?.trim() ||
+        artManifest.job_execution !== expected?.job_execution?.trim() ||
+        artManifest.image_digest !== expected?.image_digest ||
+        artManifest.gcp_project_id !== target.project_id ||
+        artManifest.gcp_region !== target.region ||
+        artManifest.iam_preflight?.blocked === true ||
+        !hasJobRuntimePreflight(artManifest.iam_preflight))
+    ) {
+      reasons.push("artifact_manifest_mismatch");
+      artifactDirOk = false;
+    }
+
+    if (
+      artCaseResults &&
+      !validateDryRunCaseResults(artCaseResults, inputs, expectedRowsCount)
+    ) {
+      reasons.push("artifact_case_results_invalid");
+      artifactDirOk = false;
+    }
+
+    if (
+      artCohort &&
+      (artCohort.candidate_sha !== inputs.candidate_sha ||
+        (cohortSchema &&
+          !validateAgainstCohortSchema(artCohort, cohortSchema).ok) ||
+        artCohort.denominator_integrity?.synthetic_audio_or_text_count !== 0 ||
+        artCohort.denominator_integrity?.real_human_audio_count !== 0 ||
+        artCohort.denominator_integrity?.unexecuted_or_blocked_tasks_count !==
+          expectedRowsCount ||
+        artCohort.metrics?.ai_task_completion_rate?.numerator !== 0 ||
+        artCohort.metrics?.ai_task_completion_rate?.rate !== null)
+    ) {
+      reasons.push("artifact_cohort_invalid");
+      artifactDirOk = false;
+    }
+
+    if (
+      artTimeline &&
+      (artTimeline.synthetic !== true ||
+        artTimeline.event_count !== 0 ||
+        artTimeline.rejected_count !== 0 ||
+        !Array.isArray(artTimeline.events) ||
+        artTimeline.events.length !== 0)
+    ) {
+      reasons.push("artifact_timeline_invalid");
+      artifactDirOk = false;
+    }
+  }
+
+  const uniqueReasons = [...new Set(reasons)];
+  const ok = uniqueReasons.length === 0;
+  return {
+    ok,
+    verdict: ok ? "dry_run_verified" : "dry_run_failed",
+    reasons: uniqueReasons,
+    job_status: normalizedJobStatus,
+    verified_job_bundle: collectVerified && bundleVerified && artifactDirOk,
+    zero_provider_sessions_verified: zeroProviderSessionsVerified,
+    not_vcs_integration_001_acceptance: notAcceptanceFlag,
+    candidate_sha: inputs.candidate_sha,
+    tool_sha:
+      typeof expected?.tool_sha === "string" &&
+      FULL_SHA_RE.test(expected.tool_sha)
+        ? expected.tool_sha
+        : null,
+    job_execution:
+      typeof expected?.job_execution === "string"
+        ? expected.job_execution
+        : null,
+    selected_cases: inputs.cases,
+  };
 }
 
 function main() {
@@ -308,7 +900,36 @@ function main() {
           "tests/fixtures/voice-customer-service/cohort-report.schema.json",
         ),
       candidateRoot: process.env.D2_CANDIDATE_ROOT || "candidate",
+      resultOutFile: process.env.D2_COLLECT_RESULT_OUT || null,
       fallbackMeta: {
+        candidate_sha: process.env.CANDIDATE_SHA,
+        cases: process.env.CASES,
+        dry_run: process.env.DRY_RUN ?? "true",
+        tool_sha: process.env.TOOL_SHA,
+        image_digest: process.env.IMAGE_DIGEST,
+        run_id: process.env.GITHUB_RUN_ID,
+        run_url: process.env.GITHUB_RUN_URL,
+        job_name: process.env.D2_JOB_NAME,
+        job_execution: process.env.D2_JOB_EXECUTION,
+        ...("D2_JOB_STATUS" in process.env
+          ? { job_status: process.env.D2_JOB_STATUS }
+          : {}),
+        project_id: process.env.DEV_GCP_PROJECT_ID,
+        region: process.env.DEV_GCP_REGION,
+        blocker_reason: process.env.D2_BLOCKER_REASON || "no_hosted_evidence",
+        deployer_principal_sha256: process.env.D2_DEPLOYER_PRINCIPAL_SHA256,
+        runtime_principal_sha256: process.env.D2_RUNTIME_PRINCIPAL_SHA256,
+        missing_permissions: missingPermissions,
+      },
+    });
+    process.stdout.write(`${formatSafeStructuredLog(result)}\n`);
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "verify-dry-run") {
+    const verdict = evaluateDryRunVerdict({
+      expected: {
         candidate_sha: process.env.CANDIDATE_SHA,
         cases: process.env.CASES,
         dry_run: process.env.DRY_RUN ?? "true",
@@ -320,14 +941,23 @@ function main() {
         job_execution: process.env.D2_JOB_EXECUTION,
         project_id: process.env.DEV_GCP_PROJECT_ID,
         region: process.env.DEV_GCP_REGION,
-        blocker_reason: process.env.D2_BLOCKER_REASON || "no_hosted_evidence",
-        deployer_principal_sha256: process.env.D2_DEPLOYER_PRINCIPAL_SHA256,
-        runtime_principal_sha256: process.env.D2_RUNTIME_PRINCIPAL_SHA256,
-        missing_permissions: missingPermissions,
       },
+      jobStatus: process.env.D2_JOB_STATUS ?? "",
+      preflightOk: (process.env.D2_PREFLIGHT_OK ?? "true") === "true",
+      iamCheckOk: (process.env.D2_IAM_CHECK_OK ?? "true") === "true",
+      collectOutcome: process.env.D2_COLLECT_OUTCOME ?? "",
+      collectResultPath: process.env.D2_COLLECT_RESULT_PATH || null,
+      bundlePath: process.env.D2_JOB_BUNDLE_PATH || null,
+      artifactDir: process.env.D2_ARTIFACT_DIR || null,
+      schemaPath:
+        process.env.D2_COHORT_SCHEMA_PATH ||
+        join(
+          process.env.D2_CANDIDATE_ROOT || "candidate",
+          "tests/fixtures/voice-customer-service/cohort-report.schema.json",
+        ),
     });
-    process.stdout.write(`${formatSafeStructuredLog(result)}\n`);
-    if (!result.ok) process.exitCode = 1;
+    process.stdout.write(`${formatSafeStructuredLog(verdict)}\n`);
+    if (!verdict.ok) process.exitCode = 1;
     return;
   }
 

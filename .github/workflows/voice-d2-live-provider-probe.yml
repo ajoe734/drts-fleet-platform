@@ -399,24 +399,47 @@ jobs:
           deploy_rc=$?
           set -e
           if [[ $deploy_rc -ne 0 ]]; then
+            echo "execution=" >> "$GITHUB_OUTPUT"
             echo "status=deploy_failed" >> "$GITHUB_OUTPUT"
-            echo "blocker_reason=missing_iam" >> "$GITHUB_OUTPUT"
+            echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
+          set +e
           execution="$(gcloud run jobs execute "$job_name" --project "$project_id" --region "$region" --async --format='value(metadata.name)')"
+          exec_rc=$?
+          set -e
+          execution="$(printf '%s' "$execution" | tr -d '[:space:]')"
+          if [[ $exec_rc -ne 0 || -z "$execution" ]]; then
+            echo "execution=" >> "$GITHUB_OUTPUT"
+            echo "status=execute_failed" >> "$GITHUB_OUTPUT"
+            echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "execution=${execution}" >> "$GITHUB_OUTPUT"
 
           for _ in $(seq 1 90); do
-            state="$(gcloud run jobs executions describe "$execution" --project "$project_id" --region "$region" --format=json \
-              | node -e 'const s=(JSON.parse(require("fs").readFileSync(0,"utf8")).status)||{}; console.log((Number(s.failedCount)||0)>0?"failed":(Number(s.succeededCount)||0)>0?"succeeded":"running");')"
-            if [[ "$state" == "succeeded" || "$state" == "failed" ]]; then
-              echo "status=${state}" >> "$GITHUB_OUTPUT"
-              exit 0
+            set +e
+            describe_json="$(gcloud run jobs executions describe "$execution" --project "$project_id" --region "$region" --format=json)"
+            describe_rc=$?
+            set -e
+            if [[ $describe_rc -eq 0 && -n "$describe_json" ]]; then
+              state="$(printf '%s' "$describe_json" \
+                | node -e 'const s=(JSON.parse(require("fs").readFileSync(0,"utf8")).status)||{}; console.log((Number(s.failedCount)||0)>0||(Number(s.cancelledCount)||0)>0?"failed":(Number(s.succeededCount)||0)>0?"succeeded":"running");')"
+              if [[ "$state" == "succeeded" || "$state" == "failed" ]]; then
+                echo "status=${state}" >> "$GITHUB_OUTPUT"
+                if [[ "$state" == "failed" ]]; then
+                  echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"
+                else
+                  echo "blocker_reason=" >> "$GITHUB_OUTPUT"
+                fi
+                exit 0
+              fi
             fi
             sleep 10
           done
           echo "status=timeout" >> "$GITHUB_OUTPUT"
+          echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"
 
       - name: Collect sanitized Job bundle (strictly allowlisted channel; no raw Cloud Logging download)
         if: always() && steps.inputs.outcome == 'success'
@@ -430,20 +453,23 @@ jobs:
           GITHUB_RUN_URL: ${{ steps.inputs.outputs.run_url }}
           D2_JOB_NAME: ${{ steps.inputs.outputs.job_name }}
           D2_JOB_EXECUTION: ${{ steps.run_job.outputs.execution || 'not_executed' }}
+          D2_JOB_STATUS: ${{ steps.run_job.outputs.status || '' }}
           DEV_GCP_PROJECT_ID: ${{ steps.target.outputs.project_id }}
           DEV_GCP_REGION: ${{ steps.target.outputs.region }}
           D2_CANDIDATE_ROOT: candidate
           D2_ARTIFACT_DIR: .artifacts/voice-d2
           D2_JOB_BUNDLE_PATH: .artifacts/job-sanitized-bundle.json
+          D2_COLLECT_RESULT_OUT: .artifacts/collect-result.json
           D2_DEPLOYER_PRINCIPAL_SHA256: ${{ steps.target.outputs.deployer_principal_sha256 }}
           D2_RUNTIME_PRINCIPAL_SHA256: ${{ steps.target.outputs.runtime_principal_sha256 }}
           D2_PREPARED_GRANT_BASE64: ${{ steps.inputs.outputs.prepared_live == 'true' && secrets.VOICE_D2_PREPARED_GRANT_BASE64 || '' }}
           D2_MISSING_PERMISSIONS: ${{ steps.iam_check.outputs.missing_permissions }}
-          D2_BLOCKER_REASON: ${{ steps.preflight.outputs.blocker_reason || steps.run_job.outputs.blocker_reason || (steps.iam_check.outputs.ok == 'false' && 'missing_iam') || (steps.inputs.outputs.dry_run == 'true' && 'dry_run') || 'no_hosted_evidence' }}
+          D2_BLOCKER_REASON: ${{ steps.preflight.outputs.blocker_reason || steps.run_job.outputs.blocker_reason || (steps.iam_check.outputs.ok == 'false' && 'missing_iam') || 'no_hosted_evidence' }}
         run: |
           set -euo pipefail
           export -n D2_PREPARED_GRANT_BASE64
           mkdir -p .artifacts/voice-d2
+          rm -f "$D2_JOB_BUNDLE_PATH" "$D2_COLLECT_RESULT_OUT"
 
           if [[ -n "${{ steps.run_job.outputs.execution }}" ]]; then
             for _ in $(seq 1 12); do
@@ -474,6 +500,32 @@ jobs:
             .artifacts/voice-d2/caller-matrix.json
           if-no-files-found: error
           retention-days: 7
+
+      - name: Verify dry-run Job execution, read-back bundle, and zero-session evidence
+        if: always() && steps.inputs.outcome == 'success' && steps.inputs.outputs.dry_run == 'true'
+        id: verify_dry_run
+        env:
+          CANDIDATE_SHA: ${{ steps.inputs.outputs.candidate_sha }}
+          CASES: ${{ steps.inputs.outputs.cases }}
+          DRY_RUN: ${{ steps.inputs.outputs.dry_run }}
+          TOOL_SHA: ${{ steps.inputs.outputs.tool_sha }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest || 'not_built' }}
+          GITHUB_RUN_URL: ${{ steps.inputs.outputs.run_url }}
+          D2_JOB_NAME: ${{ steps.inputs.outputs.job_name }}
+          D2_JOB_EXECUTION: ${{ steps.run_job.outputs.execution || '' }}
+          D2_JOB_STATUS: ${{ steps.run_job.outputs.status || '' }}
+          D2_PREFLIGHT_OK: ${{ steps.preflight.outputs.ok || 'false' }}
+          D2_IAM_CHECK_OK: ${{ steps.iam_check.outputs.ok || 'false' }}
+          D2_COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+          DEV_GCP_PROJECT_ID: ${{ steps.target.outputs.project_id }}
+          DEV_GCP_REGION: ${{ steps.target.outputs.region }}
+          D2_CANDIDATE_ROOT: candidate
+          D2_ARTIFACT_DIR: .artifacts/voice-d2
+          D2_JOB_BUNDLE_PATH: .artifacts/job-sanitized-bundle.json
+          D2_COLLECT_RESULT_PATH: .artifacts/collect-result.json
+        run: |
+          set -euo pipefail
+          node _harness/tools/voice-d2-live-provider/cli.mjs verify-dry-run
 
       - name: Cancel active execution and delete ephemeral Cloud Run Job
         if: always() && steps.auth.outcome == 'success' && steps.target.outputs.project_id != ''
