@@ -6868,6 +6868,8 @@ it.each(["pickup", "dropoff"] as const)(
   },
 );
 
+type PreparedTrip = Awaited<ReturnType<typeof preparedOmittedTrip>>;
+
 function tripWithClosedStop() {
   return preparedOmittedTrip({
     candidateId: "Closed",
@@ -6882,7 +6884,7 @@ function tripWithClosedStop() {
 
 async function prohibitedEdit(
   field: GeoResult["field"],
-  prepared?: Awaited<ReturnType<typeof tripWithClosedStop>>,
+  prepared?: PreparedTrip,
 ) {
   const trip = prepared ?? (await tripWithClosedStop());
   const { first, d, f } = trip;
@@ -6911,29 +6913,79 @@ async function prohibitedEdit(
   return { ...trip, saved, choice };
 }
 
+async function rejectUnknownCandidate(
+  trip: PreparedTrip,
+  field: GeoResult["field"],
+) {
+  const { first, f, d } = trip;
+  const stop = trip[field];
+  const row = d.locations.get(stop.location_task_ref)!;
+  const writes = f.store.writes.length;
+  first.propose("initial", "bad", "resolve_location", {
+    mode: "select",
+    field,
+    location_task_ref: stop.location_task_ref,
+    expected_resolution_version: stop.resolution_version,
+    candidate_ref: "unknown-candidate",
+  });
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["bad", "rejected"]);
+  expect(d.locations.get(stop.location_task_ref)).toBe(row);
+  expect(f.store.writes).toHaveLength(writes);
+}
+
+async function expectReadback(
+  { first, f, d }: PreparedTrip,
+  proposal: PreparedTrip["original"],
+  id: string,
+  expected: "ok" | "rejected",
+) {
+  const calls = f.calls.length;
+  const playbacks = f.playReadback.mock.calls.length;
+  const confirmations = d.confirmations.size;
+  first.propose("initial", id, "present_confirmation", {
+    proposal_ref: proposal.proposalRef,
+  });
+  await tick();
+  const count = Number(expected === "ok");
+  expect({
+    output: first.outputs().at(-1),
+    calls: f.calls.length - calls,
+    playbacks: f.playReadback.mock.calls.length - playbacks,
+    confirmations: d.confirmations.size - confirmations,
+    status: proposal.status,
+  }).toEqual({
+    output: [id, expected],
+    calls: count,
+    playbacks: count,
+    confirmations: count,
+    status: count ? "awaiting_confirmation" : "prepared",
+  });
+}
+
 // A has two independent placeholders. B shares one unchanged selection
 // with A and borrows the other from a trip C which owns both of its rows.
 async function sharedStopTrip(field: GeoResult["field"]) {
   const trip = await tripWithClosedStop();
   const { first, d, search, select } = trip;
-  const p = await select(
+  const pickup = await select(
     await search("pickup", field === "pickup" ? "End" : "Elsewhere"),
   );
-  const q = await select(
+  const dropoff = await select(
     await search(
       "dropoff",
       field === "pickup" ? "Station" : "Start",
-      p.task_ref,
+      pickup.task_ref,
     ),
   );
   const route = {
     ...trip.args,
-    pickup_location_ref: p.location_ref,
-    dropoff_location_ref: q.location_ref,
+    pickup_location_ref: pickup.location_ref,
+    dropoff_location_ref: dropoff.location_ref,
   };
   first.propose("initial", "bound", "prepare_booking", {
     ...route,
-    task_ref: p.task_ref,
+    task_ref: pickup.task_ref,
   });
   await tick();
   expect(first.outputs().at(-1)).toEqual(["bound", "ok"]);
@@ -6956,43 +7008,102 @@ async function sharedStopTrip(field: GeoResult["field"]) {
     shared.pickup_location_ref,
     shared.dropoff_location_ref,
   ]);
-  return { ...trip, borrower, shared };
+  return { ...trip, borrower, shared, bound: proposals[1]!, route };
 }
 
 it.each(
   (["pickup", "dropoff"] as const).flatMap((field) =>
-    ["correction", "prohibition"].map((edit) => ({ field, edit })),
+    ["correction", "prohibition", "reselection"].map((edit) => ({
+      field,
+      edit,
+    })),
   ),
 )(
-  "C02 omitted task_ref shared $field blocks original readback after $edit",
+  "C02 omitted task_ref shared $field blocks both stale readbacks after $edit",
   async ({ field, edit }) => {
     const trip = await sharedStopTrip(field);
-    const { first, f, d, original, search, select } = trip;
+    const { original, borrower, bound, search, select } = trip;
     const stop = trip[field];
     if (edit === "prohibition") await prohibitedEdit(field, trip);
     else {
-      const next = await select(await search(field, "Clinic", stop.task_ref));
+      const same = edit === "reselection";
+      const next = same
+        ? await select(trip.choices[field], stop.resolution_version)
+        : await select(await search(field, "Clinic", stop.task_ref));
       expect(next.location_task_ref).toBe(stop.location_task_ref);
-      expect(next.resolution_version).toBe(stop.resolution_version + 2);
+      expect(next.resolution_version).toBe(
+        stop.resolution_version + (same ? 1 : 2),
+      );
       expect(next.location_ref).not.toBe(stop.location_ref);
     }
-    const calls = f.calls.length;
-    first.propose("initial", "read", "present_confirmation", {
-      proposal_ref: original.proposalRef,
-    });
+    await expectReadback(trip, borrower, "read-b", "rejected");
+    await expectReadback(trip, original, "read-a", "rejected");
+    await expectReadback(trip, bound, "read-c", "ok");
+  },
+);
+
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    (["original", "borrower"] as const).flatMap((role) =>
+      [false, true].map((denied) => ({ field, role, denied })),
+    ),
+  ),
+)(
+  "C02 omitted task_ref shared $field keeps $role readable without a write (denied=$denied)",
+  async ({ field, role, denied }) => {
+    const trip = await sharedStopTrip(field);
+    if (denied) await rejectUnknownCandidate(trip, field);
+    await expectReadback(trip, trip[role], "read", "ok");
+  },
+);
+
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    ["correction", "prohibition", "unchanged"].map((edit) => ({ field, edit })),
+  ),
+)(
+  "C02 omitted task_ref shared $field restores only verified stops after $edit",
+  async ({ field, edit }) => {
+    const trip = await sharedStopTrip(field);
+    const { original, borrower, bound, search, select, f, d } = trip;
+    if (edit === "prohibition") await prohibitedEdit(field, trip);
+    if (edit === "correction")
+      await select(await search(field, "Clinic", trip[field].task_ref));
+    const writes = f.store.writes.length;
+    const wire = await trip.reconnect();
+    const { tasks } = restoredProjection(wire);
+    const index = (ref: string) => tasks.findIndex((t) => t.task_ref === ref);
+    expect(f.store.writes).toHaveLength(writes);
+    expect(restoredPreparation(wire, index(bound.taskRef)).args).toMatchObject(
+      trip.route,
+    );
+    const otherKey =
+      field === "pickup" ? "dropoff_location_ref" : "pickup_location_ref";
+    const expectPartial = (taskRef: string, otherRef: string) => {
+      const draft = tasks[index(taskRef)]!;
+      expect(draft.revalidation).toBeUndefined();
+      expect(draft.partial_preparation?.args).toMatchObject({
+        task_ref: taskRef,
+        [otherKey]: otherRef,
+      });
+      expect(draft.partial_preparation?.args).not.toHaveProperty(
+        `${field}_location_ref`,
+      );
+    };
+    // A cannot claim a placeholder shared with another live proposal.
+    expectPartial(original.taskRef, trip.args[otherKey]);
+    if (edit !== "unchanged") {
+      expectPartial(borrower.taskRef, trip.shared[otherKey]);
+      return;
+    }
+    const call = restoredPreparation(wire, index(borrower.taskRef));
+    expect(call.args).toMatchObject(trip.shared);
+    wire.propose("resumed", "renew", call.name, call.args);
     await tick();
-    expect({
-      output: first.outputs().at(-1),
-      calls: f.calls.length - calls,
-      playbacks: f.playReadback.mock.calls.length,
-      confirmations: d.confirmations.size,
-      status: original.status,
-    }).toEqual({
-      output: ["read", "rejected"],
-      calls: 0,
-      playbacks: 0,
-      confirmations: 0,
-      status: "prepared",
+    expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
+    expect([...d.proposals.values()].at(-1)).toMatchObject({
+      operationRef: borrower.operationRef,
+      locationEvidenceRefs: borrower.locationEvidenceRefs,
     });
   },
 );
@@ -7004,27 +7115,9 @@ it.each(
 )(
   "C02 omitted task_ref prohibited $field blocks stale readback (correct=$correct)",
   async ({ field, correct }) => {
-    const { f, d, first, original, select, choice, saved } =
-      await prohibitedEdit(field);
-    if (correct) await select(choice, saved.resolutionVersion);
-    const calls = f.calls.length;
-    first.propose("initial", "read", "present_confirmation", {
-      proposal_ref: original.proposalRef,
-    });
-    await tick();
-    expect({
-      output: first.outputs().at(-1),
-      calls: f.calls.length - calls,
-      playbacks: f.playReadback.mock.calls.length,
-      confirmations: d.confirmations.size,
-      status: original.status,
-    }).toEqual({
-      output: ["read", "rejected"],
-      calls: 0,
-      playbacks: 0,
-      confirmations: 0,
-      status: "prepared",
-    });
+    const trip = await prohibitedEdit(field);
+    if (correct) await trip.select(trip.choice, trip.saved.resolutionVersion);
+    await expectReadback(trip, trip.original, "read", "rejected");
   },
 );
 
@@ -7065,28 +7158,8 @@ it.each(["pickup", "dropoff"] as const)(
   "C02 omitted task_ref prohibited stop control keeps the draft when %s is rejected before writing",
   async (field) => {
     const trip = await preparedOmittedTrip();
-    const { first, f, d, original } = trip;
-    const stop = trip[field];
-    const row = d.locations.get(stop.location_task_ref)!;
-    const writes = f.store.writes.length;
-    first.propose("initial", "bad", "resolve_location", {
-      mode: "select",
-      field,
-      location_task_ref: stop.location_task_ref,
-      expected_resolution_version: stop.resolution_version,
-      candidate_ref: "unknown-candidate",
-    });
-    await tick();
-    expect(first.outputs().at(-1)).toEqual(["bad", "rejected"]);
-    expect(d.locations.get(stop.location_task_ref)).toBe(row);
-    expect(f.store.writes).toHaveLength(writes);
-    first.propose("initial", "read", "present_confirmation", {
-      proposal_ref: original.proposalRef,
-    });
-    await tick();
-    expect(first.outputs().at(-1)).toEqual(["read", "ok"]);
-    expect(f.playReadback).toHaveBeenCalledOnce();
-    expect(d.confirmations.size).toBe(1);
+    await rejectUnknownCandidate(trip, field);
+    await expectReadback(trip, trip.original, "read", "ok");
   },
 );
 
