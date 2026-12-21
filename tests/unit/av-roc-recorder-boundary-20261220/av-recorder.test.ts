@@ -1,5 +1,8 @@
+import { createRequire } from "node:module";
 import { expect, it } from "vitest";
+import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { DriverProfileService } from "../../../apps/api/src/modules/driver-profile/driver-profile.service";
 import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import { RocOperationsController } from "../../../apps/api/src/modules/roc-operations/roc-operations.controller";
 import { RocOperationsService } from "../../../apps/api/src/modules/roc-operations/roc-operations.service";
@@ -8,6 +11,10 @@ import { TeslaIntegrationService } from "../../../apps/api/src/modules/tesla-int
 import { VehicleEvidenceService } from "../../../apps/api/src/modules/vehicle-evidence/vehicle-evidence.service";
 import { supportsRocEvidenceClaim } from "../../../apps/roc-console-web/lib/roc-evidence-boundary";
 
+const apiRequire = createRequire(
+  new URL("../../../apps/api/package.json", import.meta.url),
+);
+const { EventEmitter2 } = apiRequire("@nestjs/event-emitter");
 const vehicleId = "veh-demo-001";
 const recorder = {
   recorderId: "recorder-sim",
@@ -20,16 +27,23 @@ const recorder = {
 it.each(["public_mock", "fleet_api"] as const)(
   "keeps %s telemetry and healthy mock recorder reads in the ROC sandbox",
   async (mode) => {
-    const tesla = new TeslaIntegrationService(
-      undefined,
-      new RegulatoryRegistryService(),
+    const audit = new AuditNotificationService();
+    const registry = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter2()),
+      audit,
+      new DriverProfileService(audit),
     );
+    const tesla = new TeslaIntegrationService(undefined, registry);
     tesla.beginOAuth({
       businessAccountId: "biz-seed-001",
       region: "north_america",
       authorizationCode: "offline-test",
     });
-    tesla.bindVehicle({ vehicleId, vin: tesla.discoverVehicles()[0].vin });
+    const [vehicle] = tesla.discoverVehicles();
+    if (!vehicle) {
+      throw new Error("No Tesla vehicle discovered for biz-seed-001");
+    }
+    tesla.bindVehicle({ vehicleId, vin: vehicle.vin });
     const location = { lat: 25.04, lng: 121.53 };
     const telemetry = tesla.configureTelemetry({
       vehicleId,
@@ -68,7 +82,7 @@ it.each(["public_mock", "fleet_api"] as const)(
 
     const roc = new RocOperationsController(
       new RocOperationsService(
-        new SafetyOperatorService(new AuditNotificationService()),
+        new SafetyOperatorService(audit),
         undefined,
         evidence,
         tesla,
