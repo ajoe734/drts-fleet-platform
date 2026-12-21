@@ -277,3 +277,31 @@
 | A3. P01–P10、指定 7 項任務及未核實項目對帳 | `docs/04-uat/system-remediation-20260906/final-acceptance.md`（§3、§4、§5） | 依 `ffbef550…` 與 `afd2d187…` 逐項對帳 P01–P10 與 7 任務；`P04`/`P10` 與 `full_system_*` 明標「未核實、待補」並註明已查來源 | `pnpm exec vitest run tests/unit/system-remediation/sr-accept-001/`（5 files, 91/91 passed, exit 0）；`git rev-list eb22694e…` 祖先校驗（非祖先 0 筆, exit 0） | 不臆造 canonical ID、不以 mock 充當實車 |
 | A4. 離線對帳單元測試與提交流程 | `tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts` | 驗證 44 列無空值、134 加總等於 134、P01–P10、7 任務、未核實鍵與負向失敗案例 | `pnpm exec vitest run tests/unit/system-remediation/sr-accept-001/`（5 files, 91/91 passed, exit 0）；`pnpm exec eslint tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts`（exit 0）；`pnpm exec prettier --check tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts`（exit 0）；`git diff --check`（exit 0） | 本輪僅離線單元測試與靜態核對；hosted CI 與 `Claude2` 獨立審查於 push/handoff 後執行；不宣稱母卡外部驗收完成 |
 | CI typecheck 失敗（舊候選 `473da146234d`，run `49981080687` / job `154063013034`）：`TS2532` | `tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts`（`extractSection` 第 122 行） | 舊候選 `473da146234d` 執行嚴格型別檢查（`tsc --noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes ...` 與 CI `typecheck:root`）失敗（exit 2，`TS2532: Object is possibly 'undefined'`）→ 改以 `m?.[1]` 型別收斂後於單檔嚴格 `tsc` 通過（exit 0） | `pnpm exec tsc --noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --isolatedModules --forceConsistentCasingInFileNames --target ES2022 --module ESNext --moduleResolution Bundler --resolveJsonModule --esModuleInterop --skipLibCheck --types node tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts`（exit 0）；`pnpm exec vitest run tests/unit/system-remediation/sr-accept-001/`（5 files, 91/91 passed, exit 0）；`pnpm exec eslint tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts`（exit 0）；`pnpm exec prettier --check tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts`（exit 0）；`git diff --check` 與 `git diff --check origin/dev...HEAD`（exit 0） | 獨立工作樹（worktree）執行全庫 `pnpm typecheck:root` 因預設 2GB heap 會 OOM（exit 134），且於 `NODE_OPTIONS="--max-old-space-size=4096"` 下因 worktree `apps/*/node_modules` 符號連結至 canonical root 尚有 88 項與本任務無關之跨區 `@drts/*` 模組解析錯誤（超出 `write_scopes`）；完整 `pnpm run typecheck`、其餘 hosted CI jobs 及 `Claude2` 獨立審查將於 push／handoff 後由 hosted CI 執行驗證；母卡 `SR-ACCEPT-001` 外部 live 驗收仍尚未完成 |
+
+## 7. SR-ACCEPT-001-DEV-7 對帳增量與接回紀錄
+
+[PR #4083](https://github.com/ajoe734/drts-fleet-platform/pull/4083) 的候選 `813cfbd89a53724a1f890dfad03d939692857508` 經 Claude2 獨審、CI `49983042747` 成功，合併為 `238e7b8f350cc16fe79353779bd4ca20fcfbc377`。§6 保留當時的驗證與退修過程。該合併版的總表和舊測試與本次基準 `e80b7f808` 相同。[PR #4232](https://github.com/ajoe734/drts-fleet-platform/pull/4232) 合併的 `docs/04-uat/av-roc-recorder-capability-boundary-20261220.md` 也與基準相同。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| P10 漏列已合併的能力邊界 | §3 P10、§3.1、`final-acceptance-reconciliation.test.ts` 的 `validateFinalAcceptanceDocument` | 基準已有 #4232，舊表仍否認現行任務。舊測試 5/5 通過。僅換成 `a60dbdcea` 的測試後，舊表觸發兩列 `p_continuation_missing`。同版修表後 8/8 通過 | 下方舊測試命令於基準退出 0。限選 `-t 'validates final-acceptance.md'` 重現退出 1（1 失敗、7 未選），修正版全檔退出 0。見 `baseline.log`、`red.log`、`green.log` | #4232 只驗收能力邊界，歷史識別未核實，實車未驗 |
+| P04 缺少遷移、退役主卡與子卡 | §3 P04、§3.1，核對 C13 步驟 4、三張卡與 #4233、#4246、#4239 | 舊表只有歷史線索。已區分替代候選、尚無候選的主卡及僅改兩檔的子卡 | `ai-status.sh show`、`gh pr view`、`git diff --name-status` 退出 0，見 `board.jsonl`、`reviews.jsonl`、`pr-*.json`、`git.log` | 快照中三卡均未合併。未驗線上 404 或完整退役 |
+| 來源錯置及越界認列 | `continuation-source-reconciliation.test.ts` 的 `reconcile` 和 `matchesRocBoundary` 對讀 C13、C15、能力邊界文件及正式 `rocPageReadback`、`supportsRocEvidenceClaim` | 在真實表列的記憶體副本刪來源、混用原卡與接續卡、互換 SHA、錯報 CI／合併／驗收、交換模擬與實車標籤均被拒絕 | `ccd70e955` 新檔 29/29、兩檔合計 37/37，退出 0。見 `continuation-final.log`、`checks-ccd70e955-direct.log` | 僅以合成刷新資訊驗混合來源與 fallback，未取真實資料 |
+| 44 問題、134 能力與母卡缺件 | §1、§2、§4、§5 與其餘八個 P 列 | 對基準逐段 `diff` 無差異。能力 0 通過、7 範圍排除、127 待驗。兩個全系統鍵各驗缺來源與誤標通過 | `diff` 退出 0，見 `unchanged.log`。`ccd70e955` 下方兩個目錄共 8 檔 144/144，退出 0，見 `checks-ccd70e955.log` | `full_system_candidate_sha`、`full_system_role_journey_evidence` 仍未核實、待補 |
+| 同版交接 | 本卡分支 `codex2/sr-accept-001-dev-7`，候選 SHA 以 handoff 與 PR head 為準 | 本機核對後普通推送，由 Pi 獨審本次增量 | `ccd70e955` 兩個測試檔的 ESLint、Prettier、根設定限定型別檢查、跨 app 匯入、canonical consistency 與 `git diff --check` 均退出 0 | 本卡獨審、完整 hosted CI 與 dev 合併待候選流程記錄。未執行部署、瀏覽器、PG 或外部驗收 |
+
+在 repo 根目錄使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。上述紀錄位於工作樹 `.local/sr-accept-001-dev-7/`。限定型別檢查使用 TypeScript 5.9.3 載入根 `tsconfig.json`，關閉增量編譯，對兩個測試入口執行 `getPreEmitDiagnostics`。離線重跑命令如下。
+
+```bash
+export npm_config_offline=true
+T=tests/unit/system-remediation/sr-accept-001
+old="$T/final-acceptance-reconciliation.test.ts"
+new="$T/continuation-source-reconciliation.test.ts"
+timeout 75s pnpm exec vitest run "$old"
+timeout 85s pnpm exec vitest run --maxWorkers=2 "$new" "$old"
+timeout 125s pnpm exec vitest run --maxWorkers=2 "$T/" tests/unit/av-roc-recorder-boundary-20261220/
+timeout 75s pnpm exec eslint "$old" "$new" --max-warnings=0
+timeout 35s pnpm exec prettier --check "$old" "$new"
+```
+
+合併後由 `SR-ACCEPT-001` 從本表 §3 P04／P10 接回來源與缺件，依 §5 另核同版全系統候選及跨角色旅程。母卡、原候選與 20 項相依均保留。
