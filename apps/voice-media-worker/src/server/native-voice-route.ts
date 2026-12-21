@@ -273,6 +273,16 @@ function mainDialogueResult(
   return { ...result, data };
 }
 
+const PREEMPTED_CONFIRMATION_MESSAGES = {
+  idle: "Wait for the caller's spoken response; the confirmation result will be delivered automatically on an isolated channel. Do not call respond_to_confirmation again and do not replay the confirmation summary.",
+  pending:
+    "Wait for the end of the caller's speech and the next instruction. Do not call respond_to_confirmation.",
+  reask:
+    "No usable answer. Follow the previous instruction to ask again once. Do not call respond_to_confirmation.",
+  limit:
+    "No usable answer. Follow the previous instruction to use present_confirmation or offer a human agent. Do not call respond_to_confirmation.",
+};
+
 interface CompletedReadback {
   confirmationId: string;
   proposalRef: string;
@@ -282,7 +292,11 @@ interface CompletedReadback {
   generation: number;
   currentGeneration: number;
   stoppedForCapacity: boolean;
-  discardNotice?: { expiresAt: number; pending: boolean; sent: number };
+  discardNotice?: {
+    expiresAt: number;
+    phase: keyof typeof PREEMPTED_CONFIRMATION_MESSAGES;
+    sent: number;
+  };
 }
 
 interface ConfirmationDecision {
@@ -682,6 +696,7 @@ export class NativeVoiceCallRoute {
           ]);
           try {
             this.duplexSession.beginConfirmationInput?.(signal);
+            if (readback.discardNotice) readback.discardNotice.phase = "idle";
             this.callerSegment = {
               ref,
               cancel,
@@ -818,8 +833,9 @@ export class NativeVoiceCallRoute {
     // interruption of actual output invalidates a collecting answer.
     if (this.activeItemId || this.pendingNativeOutput?.outboundStarted) {
       if (this.callerSegment) this.retireConfirmationInput();
-      if (!startsUtterance && this.completedReadback?.discardNotice)
-        this.completedReadback.discardNotice.pending = false;
+      const notice = this.completedReadback?.discardNotice;
+      if (!startsUtterance && notice?.phase === "pending")
+        notice.phase = "idle";
     }
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
@@ -1156,10 +1172,20 @@ export class NativeVoiceCallRoute {
           const answer = this.callerSegment ?? this.confirmationDecision;
           // Caller refs are reset on successful playback and populated only
           // at local non-echo onset. An expired answer cannot mute new turns.
-          const firstBeforeSpeech =
-            !readback.stoppedForCapacity &&
-            !this.recentCallerUtteranceRefs.length;
-          if ((answer && !answer.signal.aborted) || firstBeforeSpeech) {
+          const firstBeforeSpeech = !this.recentCallerUtteranceRefs.length;
+          // B01-reject: a discarded answer has caller refs but no segment
+          // left to protect. Keep the indexed prefix of the reask available
+          // for the next answer. The final alternative must remain audible.
+          const notice = readback.discardNotice;
+          const recovering =
+            notice &&
+            (notice.phase === "pending" || notice.phase === "reask") &&
+            Date.now() < notice.expiresAt;
+          if (
+            (answer && !answer.signal.aborted) ||
+            (!readback.stoppedForCapacity &&
+              ((firstBeforeSpeech && notice?.phase !== "limit") || recovering))
+          ) {
             // Queued deltas already have space. Preserve the generation and
             // cancel only this response before its overflowing delta is sent.
             readback.stoppedForCapacity = true;
@@ -1374,7 +1400,7 @@ export class NativeVoiceCallRoute {
 
   private discardConfirmationAnswer(endOfAnswer: boolean): void {
     const notice = this.completedReadback?.discardNotice;
-    if (notice) notice.pending = true;
+    if (notice) notice.phase = notice.sent < 3 ? "pending" : "limit";
     this.retireConfirmationInput();
     if (endOfAnswer) this.notifyDiscardedAnswer();
   }
@@ -1385,8 +1411,8 @@ export class NativeVoiceCallRoute {
   private notifyDiscardedAnswer(): void {
     const readback = this.completedReadback;
     const notice = readback?.discardNotice;
-    if (!readback || !notice?.pending) return;
-    notice.pending = false;
+    if (!readback || notice?.phase !== "pending") return;
+    notice.phase = "idle";
     this.expireStaleReadback();
     if (
       readback !== this.completedReadback ||
@@ -1409,7 +1435,10 @@ export class NativeVoiceCallRoute {
     )
       return;
     const limitReached = ++notice.sent === 3;
-    if (limitReached) delete readback.discardNotice;
+    notice.phase = limitReached ? "limit" : "reask";
+    // Protect one oversized response per reask. Subsequent dialogue must
+    // not stay muted if the caller never answers.
+    if (!limitReached) readback.stoppedForCapacity = false;
     try {
       this.duplexSession.appendApplicationEvent?.({
         event_ref: eventRef,
@@ -1608,6 +1637,7 @@ export class NativeVoiceCallRoute {
         hasActiveReadback || hasActiveCallerSegment || hasActiveDecision;
     }
 
+    const preemptedReadback = this.completedReadback;
     const decision = preemptsIsolatedConfirmation
       ? undefined
       : this.claimConfirmation(event);
@@ -1649,12 +1679,20 @@ export class NativeVoiceCallRoute {
         // worker-verified isolated confirmation judgment; never retire the
         // armed readback, collecting callerSegment, or in-flight isolated
         // decision, and never call executeToolCall.
+        // Read at delivery time: the 300 ms boundary may have passed
+        // while this tool call was queued. Never promise an isolated
+        // result for a discarded answer or issue a second application event.
+        const notice =
+          preemptedReadback === this.completedReadback
+            ? preemptedReadback?.discardNotice
+            : undefined;
+        const phase =
+          notice && Date.now() < notice.expiresAt ? notice.phase : "idle";
         const result: VoiceToolExecutionResult = {
           tool: "respond_to_confirmation",
           outcome: "rejected",
           error_code: "CONFIRMATION_NOT_ARMED",
-          error_message:
-            "Wait for the caller's spoken response; the confirmation result will be delivered automatically on an isolated channel. Do not call respond_to_confirmation again and do not replay the confirmation summary.",
+          error_message: PREEMPTED_CONFIRMATION_MESSAGES[phase],
           retryable: false,
           data: {},
           correlation_ref: callId,
@@ -1966,7 +2004,7 @@ export class NativeVoiceCallRoute {
             ) {
               this.completedReadback.discardNotice = {
                 expiresAt: Date.parse(result.data.expires_at),
-                pending: false,
+                phase: "idle",
                 sent: 0,
               };
             }
