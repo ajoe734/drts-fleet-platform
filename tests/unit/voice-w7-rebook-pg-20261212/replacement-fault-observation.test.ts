@@ -336,10 +336,7 @@ function operations(created = false): RebookRows {
 function fixture() {
   const before = operations();
   const after = operations();
-  const query = vi.fn(async (sql: string, _params?: unknown[]) => ({
-    rows: [],
-    command: sql,
-  }));
+  const query = vi.fn(async (sql: string) => ({ rows: [], command: sql }));
   const release = vi.fn();
   const pool = {
     connect: vi.fn(async () => ({ query, release })),
@@ -619,8 +616,15 @@ describe("VA-B11 replacement receipt fault", () => {
     const writes = f.query.mock.calls.filter(([sql]) =>
       sql.includes("UPDATE voice.confirmation"),
     );
-    expect(writes.map(([, params]) => params?.[1])).toEqual([
-      JSON.stringify([answer.sourceUtteranceRef]),
+    expect(writes).toEqual([
+      [
+        expect.any(String),
+        [
+          answer.confirmationId,
+          JSON.stringify([answer.sourceUtteranceRef]),
+          expect.any(String),
+        ],
+      ],
     ]);
     const sent = f.execute.mock.calls[0]![1];
     expect(sent.trustedContext.confirmationUtterance).toEqual(answer);
