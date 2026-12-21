@@ -20,7 +20,16 @@ type Plan = Sequence[0];
 type Pair = Sequence[1];
 
 const receiptWrite = "INSERT INTO voice.command_receipt";
-const active = new WeakSet<Harness["database"]>();
+// A second plan can capture the same prepared proposal. Keep dispatch
+// identities on the isolated harness too, without sharing them across tests.
+const histories = new WeakMap<
+  Harness["database"],
+  {
+    active: boolean;
+    proposals: Set<string>;
+    executions: Set<string>;
+  }
+>();
 
 // #3817 exposes no hit flag. Observe the rejected query on its own checkout
 // and require the very same error at the domain boundary. Never inject here.
@@ -39,16 +48,32 @@ async function rejectReceiptWrite(
   let fault: Error | undefined;
   let rolledBack = false;
 
-  ok(!active.has(database), "concurrent confirmation fault");
-  active.add(database);
+  const history = histories.get(database) ?? {
+    active: false,
+    proposals: new Set<string>(),
+    executions: new Set<string>(),
+  };
+  const execution = JSON.stringify([
+    keys.session.sid,
+    context.trustedContext.executionRef,
+  ]);
+  ok(!history.active, "concurrent confirmation fault");
+  ok(
+    !history.proposals.has(plan.proposalId) &&
+      !history.executions.has(execution),
+    "repeated replacement fault",
+  );
+  captureRebookCommand(plan, context.trustedContext);
+  history.proposals.add(plan.proposalId);
+  history.executions.add(execution);
+  history.active = true;
+  histories.set(database, history);
   try {
     database.connect = async () => {
       const client = await connect.call(database);
       let failedHere = false;
       async function query(sql: string, params?: unknown[]) {
-        const receipt = /^INSERT INTO voice\.command_receipt[\s(]/.test(
-          sql.trimStart(),
-        );
+        const receipt = sql.split("(", 1)[0]?.trim() === receiptWrite;
         if (receipt) writes++;
         try {
           const result = await client.query(sql, params);
@@ -78,7 +103,6 @@ async function rejectReceiptWrite(
         },
       });
     };
-    captureRebookCommand(plan, context.trustedContext);
     h.failNextConfirmationWrite(receiptWrite);
     try {
       await h.ports.executeToolCall(
@@ -97,14 +121,23 @@ async function rejectReceiptWrite(
     throw new Error("replacement returned without the injected rejection");
   } finally {
     database.connect = connect;
-    active.delete(database);
+    history.active = false;
   }
 }
 
 type Fault = Awaited<ReturnType<typeof observeReplacementFault>>;
 // Reserve before the first await. Failed and concurrent invocations cannot
 // supply evidence or rerun the confirmation under a different executionRef.
-const attempts = new WeakMap<Plan, { source: Fault; atRead: Fault } | null>();
+const attempts = new WeakMap<
+  Plan,
+  {
+    before: Fault["rows"];
+    rows: Fault["rows"];
+    armed: Fault["armed"];
+    confirmationRows: Fault["rollback"]["confirmationRows"];
+    atRead: Fault;
+  } | null
+>();
 
 /**
  * VOICE-W7-REBOOK-PG-20261212, w7-r03-rebook.integration.test.ts.
@@ -154,6 +187,11 @@ export async function observeReplacementFault(
   const expected = { state: "drafting" } as const;
   const before = await readRebookOperations(h.read(), keys);
   assertRebookOperations(keys, before, expected);
+  const originalProduct = before.orders[0]?.service_product_code;
+  ok(
+    originalProduct?.trim() && originalProduct !== plan.product,
+    "expected cross-product rebook",
+  );
   const armed = await readRebookConfirmations(h.read(), pair);
   strictEqual(
     context.trustedContext.executionRef,
@@ -193,8 +231,33 @@ export async function observeReplacementFault(
     rollback.confirmationRows.confirmations !== armed.confirmations,
     "reused armed confirmation",
   );
+  // The two jsonb_agg results need not use the same order. #4208 checks
+  // exact cardinality, ticket/answer binding and consumption on the full trip.
+  const { confirmationRows } = rollback;
+  for (const table of [
+    "sessions",
+    "proposals",
+    "confirmations",
+    "orders",
+    "audits",
+  ] as const) {
+    const previous: unknown[] = armed[table];
+    const current: unknown[] = confirmationRows[table];
+    strictEqual(current.length, previous.length, "confirmation count changed");
+    deepStrictEqual(
+      new Set(current),
+      new Set(previous),
+      "confirmation changed",
+    );
+  }
   const observed = { armed, rows, rollback };
-  attempts.set(plan, { source: observed, atRead: structuredClone(observed) });
+  attempts.set(plan, {
+    before,
+    rows,
+    armed,
+    confirmationRows,
+    atRead: structuredClone(observed),
+  });
   return observed;
 }
 
@@ -207,15 +270,15 @@ export function assertReplacementFaultSequence(...args: Sequence) {
   ok(observed, "missing injected replacement fault");
   const first = steps.find((step) => step.entry !== "read");
   ok(first, "missing rollback command");
-  const { source, atRead } = observed;
+  const { atRead } = observed;
   strictEqual(
     first.executionRef,
     atRead.rollback.executionRef,
     "wrong fault execution",
   );
   ok(
-    armed === source.armed &&
-      first.confirmationRows === source.rollback.confirmationRows,
+    armed === observed.armed &&
+      first.confirmationRows === observed.confirmationRows,
     "wrong fault confirmation source",
   );
   deepStrictEqual(armed, atRead.armed, "changed armed confirmation");
@@ -229,7 +292,12 @@ export function assertReplacementFaultSequence(...args: Sequence) {
     atRead.rollback.cancellation,
     "changed cancellation receipt",
   );
-  ok(!steps.some((step) => step.rows === source.rows), "reused fault snapshot");
+  ok(
+    !steps.some(
+      (step) => step.rows === observed.rows || step.rows === observed.before,
+    ),
+    "reused fault snapshot",
+  );
   assertRebookAttemptSequence(plan.keys, [
     { rows: atRead.rows, expected: atRead.rollback.expected },
     { rows: first.rows, expected: first.expected },
