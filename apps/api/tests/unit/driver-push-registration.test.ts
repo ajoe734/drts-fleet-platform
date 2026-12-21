@@ -275,8 +275,14 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
         "SELECT status, status_reason FROM iam.driver_push_device_targets",
       )
     ) {
-      const [provider, tokenSha, hasExplicitKey, driverId, deviceId] =
-        values as [string, string, boolean, string, string];
+      const [
+        provider,
+        tokenSha,
+        hasExplicitKey,
+        driverId,
+        deviceId,
+        bindingId,
+      ] = values as [string, string, boolean, string, string, string];
       const hasCurrentCustody = targets.some(
         (current) =>
           current.provider === provider &&
@@ -302,12 +308,16 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
           established.driver_id === driverId &&
           established.device_id === deviceId &&
           established.token_sha256 !== tokenSha &&
-          (established.status === "active" ||
-            established.status === "invalidated" ||
+          ((established.binding_id === bindingId &&
+            (established.status === "active" ||
+              established.status === "invalidated" ||
+              (established.status === "revoked" &&
+                (established.status_reason === "driver_unregistered" ||
+                  established.status_reason === "token_rebound" ||
+                  established.status_reason === "token_rotated")))) ||
+            established.status === "active" ||
             (established.status === "revoked" &&
-              (established.status_reason === "driver_unregistered" ||
-                established.status_reason === "token_rebound" ||
-                established.status_reason === "token_rotated"))),
+              established.status_reason === "driver_unregistered")),
       );
       const hasOtherActiveBindingHolder = targets.some(
         (other) =>
@@ -325,14 +335,16 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
               b.revoked_at === null,
           ),
       );
-      const isPriorRevokedBinding = (bindingId: string) =>
+      const isPriorRevokedBinding = (priorBindingId: string) =>
         bindings.some(
           (b) =>
-            b.binding_id === bindingId &&
+            b.binding_id === priorBindingId &&
             (b.status !== "active" || b.revoked_at !== null),
         );
       const isSplitSlotHistoryCandidate = (t: (typeof targets)[number]) =>
-        (t.status === "revoked" && t.status_reason === "token_rebound") ||
+        (t.status === "revoked" &&
+          (t.status_reason === "token_rebound" ||
+            t.status_reason === "binding_superseded")) ||
         ((t.status === "active" ||
           (t.status === "revoked" &&
             t.status_reason === "driver_unregistered")) &&
@@ -478,6 +490,47 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
         }
       }
       return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
+    }
+
+    if (sql.includes("status_reason = 'binding_superseded'")) {
+      const [provider, tokenSha, driverId, deviceId] = values as [
+        string,
+        string,
+        string,
+        string,
+      ];
+      const now = nextNow();
+      let count = 0;
+      for (const t of targets) {
+        const isPriorRevoked = bindings.some(
+          (b) =>
+            b.binding_id === t.binding_id &&
+            (b.status !== "active" || b.revoked_at !== null),
+        );
+        if (
+          isPriorRevoked &&
+          t.provider === provider &&
+          t.token_sha256 !== tokenSha &&
+          (t.driver_id === driverId || t.device_id === deviceId) &&
+          !(t.driver_id === driverId && t.device_id === deviceId) &&
+          (t.status === "active" ||
+            (t.status === "revoked" &&
+              t.status_reason === "driver_unregistered"))
+        ) {
+          t.status = "revoked";
+          t.status_reason = "binding_superseded";
+          t.revoked_at ??= now;
+          t.updated_at = now;
+          count += 1;
+        }
+      }
+      return {
+        command: "UPDATE",
+        oid: 0,
+        fields: [],
+        rowCount: count,
+        rows: [],
+      };
     }
 
     if (sql.includes("AND (driver_id <> $3 OR device_id <> $4)")) {
@@ -656,6 +709,49 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
         fields: [],
         rowCount: updated.length,
         rows: updated,
+      };
+    }
+
+    if (sql.includes("SET status = 'invalidated'")) {
+      const [driverId, bindingId, deviceId, tokenSha, statusReason] =
+        values as [string, string, string, string, string];
+      const originProviders = new Set(
+        targets
+          .filter(
+            (o) =>
+              o.driver_id === driverId &&
+              o.binding_id === bindingId &&
+              o.device_id === deviceId &&
+              o.token_sha256 === tokenSha,
+          )
+          .map((o) => o.provider),
+      );
+      const now = nextNow();
+      let count = 0;
+      for (const t of targets) {
+        if (
+          originProviders.has(t.provider) &&
+          t.token_sha256 === tokenSha &&
+          t.status !== "invalidated" &&
+          t.invalidated_at === null &&
+          ((t.driver_id === driverId &&
+            t.binding_id === bindingId &&
+            t.device_id === deviceId) ||
+            t.status === "active")
+        ) {
+          t.status = "invalidated";
+          t.status_reason = statusReason;
+          t.invalidated_at = now;
+          t.updated_at = now;
+          count += 1;
+        }
+      }
+      return {
+        command: "UPDATE",
+        oid: 0,
+        fields: [],
+        rowCount: count,
+        rows: [],
       };
     }
 

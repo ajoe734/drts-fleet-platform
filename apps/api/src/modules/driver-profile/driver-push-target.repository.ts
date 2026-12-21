@@ -500,7 +500,7 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
               OR (
                 (history.driver_id = $4 OR history.device_id = $5)
                 AND (
-                  (history.status = 'revoked' AND history.status_reason = 'token_rebound')
+                  (history.status = 'revoked' AND history.status_reason IN ('token_rebound', 'binding_superseded'))
                   OR (
                     (
                       history.status = 'active'
@@ -551,10 +551,20 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
                       AND established_target.device_id = $5
                       AND established_target.token_sha256 <> $2
                       AND (
-                        established_target.status IN ('active', 'invalidated')
+                        (
+                          established_target.binding_id = $6
+                          AND (
+                            established_target.status IN ('active', 'invalidated')
+                            OR (
+                              established_target.status = 'revoked'
+                              AND established_target.status_reason IN ('driver_unregistered', 'token_rebound', 'token_rotated')
+                            )
+                          )
+                        )
+                        OR established_target.status = 'active'
                         OR (
                           established_target.status = 'revoked'
-                          AND established_target.status_reason IN ('driver_unregistered', 'token_rebound', 'token_rotated')
+                          AND established_target.status_reason = 'driver_unregistered'
                         )
                       )
                   )
@@ -596,6 +606,7 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
           Boolean(idempotencyKey),
           binding.driver_id,
           binding.device_id,
+          binding.binding_id,
         ],
       );
       const staleRow = staleResult.rows[0];
@@ -661,6 +672,36 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
               AND (status = 'active' OR (status = 'revoked' AND status_reason = 'driver_unregistered'))
           `,
           [binding.driver_id, binding.device_id, command.provider, tokenSha256],
+        );
+        // Mark stale rows on revoked prior bindings that share only one slot
+        // (driver_id or device_id) with this binding as `binding_superseded`
+        // rather than globally `token_rotated`. This prevents an old round's
+        // untouched or deleted row from acting as `current_target` or
+        // `established_target` on a future roundtrip (e.g. A -> B -> A) while
+        // still allowing a reversed-order first handoff on the other active slot.
+        await client.query(
+          `
+            UPDATE iam.driver_push_device_targets AS t
+            SET status = 'revoked',
+                status_reason = 'binding_superseded',
+                revoked_at = COALESCE(t.revoked_at, now()),
+                updated_at = now()
+            FROM iam.driver_device_bindings AS prior
+            WHERE prior.binding_id = t.binding_id
+              AND (prior.status <> 'active' OR prior.revoked_at IS NOT NULL)
+              AND t.provider = $1
+              AND t.token_sha256 <> $2
+              AND (t.driver_id = $3 OR t.device_id = $4)
+              AND NOT (t.driver_id = $3 AND t.device_id = $4)
+              AND (
+                t.status = 'active'
+                OR (
+                  t.status = 'revoked'
+                  AND t.status_reason = 'driver_unregistered'
+                )
+              )
+          `,
+          [command.provider, tokenSha256, binding.driver_id, binding.device_id],
         );
         // A deleted target cannot regain its token after another driver/device
         // takes ownership, even if that later holder has also deleted it.
@@ -992,23 +1033,40 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         [WRITE_ADVISORY_LOCK_KEY],
       );
-      // Conditional on both token_sha256 and status='active' so delayed
-      // invalidation receipts for rotated/revoked tokens cannot affect a newer
-      // active token registered on the same binding.
+      // Verify the invalidation event matches an existing target row for the
+      // same (driver_id, binding_id, device_id, provider, token_sha256) before
+      // persisting. If the origin row was interleaved with DELETE or a
+      // same-token rebind, mark both the origin row and any currently active
+      // row holding that exact token as invalidated so it cannot be re-enabled
+      // or delivered again, without touching distinct tokens or letting an
+      // unmatched event invalidate another binding.
       await client.query(
         `
-          UPDATE iam.driver_push_device_targets
+          UPDATE iam.driver_push_device_targets AS target
           SET status = 'invalidated',
               status_reason = $5,
               invalidated_at = now(),
               updated_at = now()
-          WHERE driver_id = $1
-            AND binding_id = $2
-            AND device_id = $3
-            AND token_sha256 = $4
-            AND status = 'active'
-            AND revoked_at IS NULL
-            AND invalidated_at IS NULL
+          WHERE target.token_sha256 = $4
+            AND target.status <> 'invalidated'
+            AND target.invalidated_at IS NULL
+            AND (
+              (
+                target.driver_id = $1
+                AND target.binding_id = $2
+                AND target.device_id = $3
+              )
+              OR target.status = 'active'
+            )
+            AND EXISTS (
+              SELECT 1
+              FROM iam.driver_push_device_targets AS origin
+              WHERE origin.driver_id = $1
+                AND origin.binding_id = $2
+                AND origin.device_id = $3
+                AND origin.provider = target.provider
+                AND origin.token_sha256 = $4
+            )
         `,
         [driverId, bindingId, deviceId, tokenSha256, statusReason],
       );
