@@ -1,0 +1,2025 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { PassThrough } from "node:stream";
+import { readFileSync } from "node:fs";
+import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
+import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
+import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
+import wiring from "../../../../../apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
+import apiClient from "../../../../../apps/voice-media-worker/src/server/voice-api-client.ts";
+import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
+import { setImmediate as drain } from "node:timers/promises";
+
+import { observeVertex, providerDiagnostics } from "./provider-trace.mjs";
+import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import {
+  profile,
+  phrases,
+  authorizeBudget,
+  callCost,
+  cases,
+  nextTurn,
+  answerQuestion,
+  usageSample,
+  maxTurns,
+  pardonLimit,
+} from "./policy.mjs";
+import { priorSpend } from "./prior-spend.mjs";
+import {
+  README_PATH,
+  needsIsolatedCall,
+  checkChangeScope,
+} from "./change-scope.mjs";
+import { geocode } from "./maps.mjs";
+import { capture, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
+import { checkClips, intelligible } from "./caller.mjs";
+import { verdict, until, stallCode } from "./conversation.mjs";
+import db from "./database.ts";
+import { encodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
+import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import geo from "../../../../../apps/api/src/modules/geo/google-geo.provider.ts";
+import locations from "../../../../../apps/api/src/modules/geo/voice-location.service.ts";
+import services from "../../../../../apps/api/src/modules/geo/geo.service.ts";
+import configs from "../../../../../apps/api/src/modules/geo/geo-provider-config.service.ts";
+import profiles from "../worker-profile.ts";
+import clients from "../../../../../apps/voice-media-worker/src/server/workload-identity-token-source.ts";
+import sessions from "../../../../../apps/api/src/modules/voice-booking/voice-session.repository.ts";
+import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
+import maps from "../../../../../apps/api/src/common/map-provider/map-provider-config.ts";
+import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts";
+import {
+  apiEnvironment,
+  checkApiAuth,
+  ingressOptions,
+  observeChild,
+  projectLocationDiagnostics,
+} from "./runtime.mjs";
+
+const apiArgs = {
+  run: { runId: "unit", connectionString: "isolated" },
+  fixture: { routeProfileVersion: 1 },
+  report: { candidate_sha: "a".repeat(40) },
+  principal: "unit-principal",
+  audience: "https://voice-api.invalid/unit",
+};
+
+test("isolated API passes both production startup validators with fresh keys", () => {
+  const env = apiEnvironment(apiArgs);
+  const diagnostics = { codes: [], issues: [] };
+  checkApiAuth(env, diagnostics);
+  assert.deepEqual(diagnostics, { codes: [], issues: [] });
+  const { environment, config } = auth.validateAuthStartupConfig(env);
+  assert.equal(environment, "local");
+  assert.equal(env.AUTH_MODE, "explicit");
+  assert.equal(config.oidc.mockModeEnabled, false);
+  assert.equal(config.internalKey.enforced, true);
+  assert.equal(env.ALLOW_INSECURE_DEV_AUTH, undefined);
+  assert.equal(env.DRTS_DEV_MFA_WAIVED, undefined);
+  const [principal] = JSON.parse(
+    env.WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS,
+  );
+  assert.deepEqual(principal.allowedTokenAudiences, [apiArgs.audience]);
+  assert.equal(principal.serviceAccountEmail, apiArgs.principal);
+  assert.equal(
+    maps.resolveMapProviderRuntimeConfig(env).effectiveBackend,
+    "google",
+  );
+  assert.equal(
+    new configs.GeoProviderConfigService(env).getHealth().provider,
+    "google",
+  );
+  assert.ok(snapshots.resolveDialogueSnapshotEncryptionKey(env));
+  const other = apiEnvironment(apiArgs);
+  const keys = new Set();
+  for (const name of [
+    "JWT_SECRET",
+    "COOKIE_SECRET",
+    "CSRF_SECRET",
+    "SESSION_SECRET",
+    "DRTS_INTERNAL_KEY",
+    "PASSENGER_SUBJECT_PEPPER",
+    "PASSENGER_RIDE_TOKEN_PEPPER",
+    "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+  ]) {
+    for (const value of [env[name], other[name]]) {
+      assert.ok(value?.length >= 32 && !auth.isWeakSecret(value));
+      assert.ok(!keys.has(value));
+      keys.add(value);
+    }
+  }
+});
+
+test("API boot errors expose only issue codes and controls, even when messages contain values", () => {
+  for (const [mode, code] of [
+    [undefined, "MISSING_CONTROL"],
+    ["private-input", "INVALID_FORMAT"],
+  ]) {
+    const env = { ...apiEnvironment(apiArgs), AUTH_MODE: mode };
+    const diagnostics = { codes: [], issues: [] };
+    assert.throws(
+      () => auth.validateAuthStartupConfig(env),
+      auth.AuthConfigurationError,
+    );
+    assert.throws(
+      () => checkApiAuth(env, diagnostics),
+      /^Error: AuthConfigurationError$/,
+    );
+    assert.deepEqual(JSON.parse(formatSafeStructuredLog({ diagnostics })), {
+      diagnostics: {
+        codes: ["AUTH_CONFIGURATION_ERROR"],
+        issues: [{ code, control: "AUTH_MODE" }],
+      },
+    });
+  }
+});
+
+test("child diagnostics keep complete reason codes without log context", async () => {
+  const diagnostics = { codes: [] };
+  const stream = new PassThrough();
+  const done = once(observeChild(stream, diagnostics), "close");
+  stream.write("[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED] rea");
+  stream.write("son=UNKNOWN_ERR");
+  stream.write("OR route=POST /private/unit?reason=PATH_VALUE\r\n");
+  stream.write("reason=UNKNOWN_ERROR email=private@example.invalid\n");
+  stream.write("message=private reason=PRIVATE_MESSAGE\n");
+  stream.write("reason=WORKLOAD_ISSUER_MISMATCH\u001b[0m\n");
+  stream.write("reason=WORKLOAD_ISSUER_MISMATCH route=GET /private\n");
+  stream.write("reason=PRIVATE");
+  stream.write(
+    "@example.invalid\nreason=PRIVATE/path\nreason=PRIVATE.data.signature\n",
+  );
+  stream.write(
+    "reason=Mixed_Case\nreason=OTP123456\nreason=" + "X".repeat(65) + "\n",
+  );
+  stream.end("reason=WORKLOAD_ASSERTION_MISSING");
+  await done;
+  assert.deepEqual(JSON.parse(formatSafeStructuredLog(diagnostics)), {
+    codes: [
+      "UNKNOWN_ERROR",
+      "WORKLOAD_ISSUER_MISMATCH",
+      "WORKLOAD_ASSERTION_MISSING",
+    ],
+  });
+});
+
+test("D2 keeps API error codes on their own failures without changing response bytes", async () => {
+  const report = {
+    ...apiArgs.report,
+    failures: [],
+    api: [],
+    diagnostics: { codes: [] },
+  };
+  const responses = new Map();
+  const core = createApiObserverCore(
+    ingressOptions({}, report, async (url) => {
+      return new Response(responses.get(new URL(url).pathname), {
+        status: 401,
+        headers: { "x-drts-candidate-sha": report.candidate_sha },
+      });
+    }),
+  );
+  const routes = [
+    ["pbx/admissions", "pbx_admission", "JWT_INVALID"],
+    ["pbx-carrier-recovery", "recovery", "INTERNAL_KEY_REQUIRED"],
+    ["capabilities", "capability", "AUTH_REQUIRED"],
+    ["sessions/private/tool-executions", "tool_execution", "JWT_INVALID"],
+  ];
+  const submit = async (path, body) => {
+    const url = "/callcenter/voice/" + path;
+    responses.set("/api" + url, body);
+    const result = await core.handleRequest({
+      url,
+      method: "POST",
+      body: "{}",
+    });
+    assert.equal(result.statusCode, 401);
+    assert.ok(result.body.toString() === body);
+  };
+  const envelope = (code) =>
+    JSON.stringify({
+      error: {
+        code,
+        message: "PRIVATE_MESSAGE",
+        details: { route: "/private", reason: "PRIVATE_DETAIL" },
+      },
+    });
+  for (const [path, , code] of routes) await submit(path, envelope(code));
+  const safe = JSON.parse(formatSafeStructuredLog(report));
+  assert.deepEqual(
+    safe.failures,
+    routes.map(([, route, error_code]) => ({ route, status: 401, error_code })),
+  );
+  assert.deepEqual(safe.diagnostics.codes, [
+    "JWT_INVALID",
+    "INTERNAL_KEY_REQUIRED",
+    "AUTH_REQUIRED",
+  ]);
+  assert.equal(safe.api.at(-1).error_code, "JWT_INVALID");
+  for (const value of [
+    "PRIVATE/path",
+    "PRIVATE@unit.invalid",
+    "PRIVATE.data.signature",
+    "PRIVATE message",
+    "PRIVATE1234",
+    "Private",
+    ["PRIVATE"],
+    null,
+  ])
+    await submit("sessions/private/tool-executions", envelope(value));
+  await submit("pbx/admissions", "PRIVATE non-JSON response");
+  const log = formatSafeStructuredLog(report);
+  assert.doesNotMatch(log, /private/i);
+  assert.deepEqual(JSON.parse(log).diagnostics, safe.diagnostics);
+  assert.ok(report.failures.slice(routes.length).every((f) => !f.error_code));
+});
+
+test("location diagnostics project only integers, booleans and fixed enums, never raw refs or addresses", () => {
+  const refs = new Set();
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "resolve_location",
+      { mode: "search", field: "pickup" },
+      {
+        candidates: [
+          { label: "私密地址一" },
+          { label: "私密地址二" },
+          { label: "私密地址三" },
+        ],
+        resolution_state: "selection_required",
+      },
+      refs,
+    ),
+    {
+      tool: "resolve_location",
+      mode: "search",
+      field: "pickup",
+      candidates: 3,
+      resolution_state: "selection_required",
+      has_location_ref: false,
+    },
+  );
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "resolve_location",
+      { mode: "select", field: "dropoff", candidate_ref: "cand_1" },
+      {
+        candidates: [],
+        resolution_state: "resolved",
+        location_ref: "loc_private_ref",
+      },
+      refs,
+    ),
+    {
+      tool: "resolve_location",
+      mode: "select",
+      field: "dropoff",
+      candidates: 0,
+      resolution_state: "resolved",
+      has_location_ref: true,
+    },
+  );
+  assert.ok(refs.has("loc_private_ref"));
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "prepare_booking",
+      {
+        pickup_location_ref: "loc_never_selected",
+        dropoff_location_ref: "loc_private_ref",
+      },
+      undefined,
+      refs,
+    ),
+    {
+      tool: "prepare_booking",
+      pickup_ref_selected: false,
+      dropoff_ref_selected: true,
+    },
+  );
+  // Unmapped or injected values can never leave this function as free text.
+  const sanitized = projectLocationDiagnostics(
+    "resolve_location",
+    { mode: "'; DROP TABLE", field: "桃園市中壢區" },
+    { candidates: "not-an-array", resolution_state: "made_up_state" },
+    new Set(),
+  );
+  assert.deepEqual(sanitized, {
+    tool: "resolve_location",
+    mode: "unknown",
+    field: "unknown",
+    candidates: 0,
+    resolution_state: "unknown",
+    has_location_ref: false,
+  });
+  assert.ok(!JSON.stringify(sanitized).includes("桃園"));
+});
+
+test("location diagnostics reach the receipt through the real ingress without leaking the response body", async () => {
+  const report = {
+    ...apiArgs.report,
+    failures: [],
+    api: [],
+    diagnostics: { codes: [] },
+  };
+  const privateLabel = "桃園市中壢區機密地標九十九號";
+  const responses = new Map();
+  const core = createApiObserverCore(
+    ingressOptions({}, report, async (url) => {
+      return new Response(responses.get(new URL(url).pathname), {
+        status: 200,
+        headers: { "x-drts-candidate-sha": report.candidate_sha },
+      });
+    }),
+  );
+  const submit = async (toolCall, resBody) => {
+    responses.set(
+      "/api/callcenter/voice/sessions/s/tool-executions",
+      JSON.stringify(resBody),
+    );
+    const result = await core.handleRequest({
+      url: "/callcenter/voice/sessions/s/tool-executions",
+      method: "POST",
+      body: JSON.stringify({ toolCall }),
+    });
+    assert.equal(result.statusCode, 200);
+  };
+  await submit(
+    {
+      id: "c1",
+      name: "resolve_location",
+      args: { mode: "search", field: "pickup" },
+    },
+    {
+      data: {
+        outcome: "needs_input",
+        data: {
+          candidates: [{ label: privateLabel }, {}],
+          resolution_state: "selection_required",
+        },
+      },
+    },
+  );
+  await submit(
+    {
+      id: "c2",
+      name: "resolve_location",
+      args: { mode: "select", field: "pickup" },
+    },
+    {
+      data: {
+        outcome: "ok",
+        data: {
+          candidates: [],
+          resolution_state: "resolved",
+          location_ref: "loc_secret",
+        },
+      },
+    },
+  );
+  await submit(
+    {
+      id: "c3",
+      name: "prepare_booking",
+      args: {
+        pickup_location_ref: "loc_secret",
+        dropoff_location_ref: "loc_other",
+      },
+    },
+    { data: { outcome: "ok", data: {} } },
+  );
+  assert.deepEqual(report.diagnostics.location_calls, [
+    {
+      tool: "resolve_location",
+      mode: "search",
+      field: "pickup",
+      candidates: 2,
+      resolution_state: "selection_required",
+      has_location_ref: false,
+    },
+    {
+      tool: "resolve_location",
+      mode: "select",
+      field: "pickup",
+      candidates: 0,
+      resolution_state: "resolved",
+      has_location_ref: true,
+    },
+    {
+      tool: "prepare_booking",
+      pickup_ref_selected: true,
+      dropoff_ref_selected: false,
+    },
+  ]);
+  const log = formatSafeStructuredLog(report);
+  assert.doesNotMatch(log, /桃園|loc_secret|loc_other/);
+});
+
+const pending = {
+  history: ["request", "route"],
+  scenario: "B01",
+  drained: true,
+  ready: true,
+  session: {
+    voice_session_id: "session",
+    control_owner: "ai",
+    confirmation_state: "awaiting_answer",
+    active_confirmation_id: "ticket",
+    state: "awaiting_answer",
+    effect: "create_booking",
+    timing: "on_demand",
+    route_matches: true,
+    playback_generation: 1,
+    armed_after_playback_seq: "42",
+  },
+  armed: {
+    session: "session",
+    confirmation: "ticket",
+    sequence: 42,
+    generation: 1,
+  },
+};
+
+test("branch on actual question, never on a verbal request to confirm alone", () => {
+  assert.equal(answerQuestion("请 问 您 在 哪 上 车", []), "pickup");
+  assert.equal(answerQuestion("您的目的地是哪裡", []), "dropoff");
+  assert.equal(answerQuestion("乘客有幾位", []), "party");
+  assert.equal(answerQuestion("要預約嗎", []), "timing");
+  assert.equal(answerQuestion("請確認", []), "repeat");
+  const session = { ...pending.session, confirmation_state: "absent" };
+  const args = { ...pending, session, question: "上車在哪裡" };
+  assert.equal(nextTurn(args), "pickup");
+  assert.throws(
+    () => nextTurn({ ...args, history: ["pickup", "pickup", "pickup"] }),
+    /loop/,
+  );
+  assert.throws(
+    () => nextTurn({ ...args, history: Array(maxTurns).fill("request") }),
+    /turn_limit/,
+  );
+});
+
+test("an unmapped question earns at most pardonLimit retries, never on silence", () => {
+  assert.equal(answerQuestion(" ", []), null);
+  assert.equal(answerQuestion("", []), null);
+  for (let used = 0; used < pardonLimit; used++)
+    assert.equal(
+      answerQuestion("今天天氣真好", Array(used).fill("pardon")),
+      "pardon",
+    );
+  assert.equal(
+    answerQuestion("今天天氣真好", Array(pardonLimit).fill("pardon")),
+    null,
+  );
+  // A pardon never leaks into the final decision or masks a real field.
+  assert.equal(answerQuestion("上車在哪裡", ["pardon", "pardon"]), "pickup");
+});
+
+test("affirm only follows an already-given answer that names no contradicting street", () => {
+  // Already gave this field, and the readback names only the fixed street.
+  assert.equal(
+    answerQuestion("上車地中山路一百號對嗎", ["request", "pickup"]),
+    "affirm",
+  );
+  assert.equal(
+    answerQuestion("從中山路一百號上車到中央路二十號下車對嗎", [
+      "request",
+      "route",
+    ]),
+    "affirm",
+  );
+  // A readback that names a different street must be corrected, not affirmed.
+  assert.equal(
+    answerQuestion("上車地中正路一百號對嗎", ["request", "pickup"]),
+    "pickup",
+  );
+  assert.equal(
+    answerQuestion("到中正路二十號下車對嗎", ["request", "dropoff"]),
+    "dropoff",
+  );
+  // Nothing has been said yet, so a confirm-style question still recites.
+  assert.equal(answerQuestion("上車地中山路一百號對嗎", []), "pickup");
+  // A generic confirm with no identifiable field is still a full repeat.
+  assert.equal(answerQuestion("請確認", ["request", "pickup"]), "repeat");
+  const session = { ...pending.session, confirmation_state: "absent" };
+  assert.equal(
+    nextTurn({
+      ...pending,
+      session,
+      history: ["request", "pickup"],
+      question: "上車地中山路一百號對嗎",
+    }),
+    "affirm",
+  );
+});
+
+test("affirm never leaks into the proposal readback stage", () => {
+  const args = {
+    ...pending,
+    history: ["request", "pickup"],
+    session: { ...pending.session, confirmation_state: "readback_playing" },
+  };
+  assert.equal(nextTurn({ ...args, question: "上車地中山路一百號對嗎" }), null);
+  assert.equal(nextTurn({ ...args, question: "對，沒錯" }), null);
+});
+
+test("same slot, playback watermark and generation gate both decisions", () => {
+  for (const scenario of ["B01", "B01-reject"]) {
+    const args = { ...pending, scenario };
+    assert.equal(nextTurn(args), scenario === "B01" ? "confirm" : "reject");
+    for (const change of [
+      { drained: false },
+      { ready: false },
+      { armed: null },
+      { history: ["request", "reject"] },
+    ]) {
+      assert.equal(nextTurn({ ...args, ...change }), null);
+    }
+    for (const change of [
+      { session: "different" },
+      { sequence: 43 },
+      { generation: 2 },
+      { confirmation: "stale" },
+    ]) {
+      assert.equal(
+        nextTurn({ ...args, armed: { ...pending.armed, ...change } }),
+        null,
+      );
+    }
+    for (const change of [
+      { control_owner: "human" },
+      { state: "readback_playing" },
+      { effect: "cancel_booking" },
+      { timing: "scheduled" },
+      { route_matches: false },
+      { confirmation_state: "readback_playing" },
+    ]) {
+      assert.equal(
+        nextTurn({ ...args, session: { ...pending.session, ...change } }),
+        null,
+      );
+    }
+  }
+});
+
+test("budget covers failures across runs, never retries or unpriced samples", () => {
+  assert.equal(authorizeBudget("4", "1", "0"), 0);
+  assert.equal(authorizeBudget("5", "1", "3000000"), 3000000);
+  for (const n of [0, -1, NaN, undefined, "01"])
+    assert.throws(() => authorizeBudget(n, "1", 0));
+  for (const cost of [3000001, 5000000, -1, "", undefined, "0.1"])
+    assert.throws(() => authorizeBudget(4, 1, cost));
+  assert.throws(() => authorizeBudget(1, 2, 0));
+  assert.equal(
+    usageSample({
+      promptTokenCount: 100,
+      totalTokenCount: 120,
+      responseTokenCount: 15,
+    }).micros,
+    540,
+  );
+  assert.throws(() =>
+    usageSample({
+      promptTokenCount: 100,
+      totalTokenCount: 101,
+      candidatesTokenCount: 5,
+    }),
+  );
+  assert.throws(() => usageSample({ totalTokenCount: 123 }));
+  const env = {
+    VOICE_NATIVE_PROVIDER: profile.provider,
+    VOICE_NATIVE_ROUTE_ENABLED: "true",
+    VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+    VOICE_NATIVE_GEMINI_PROJECT: profile.project,
+    VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
+    VOICE_NATIVE_GEMINI_MODEL_ID: profile.model,
+  };
+  assert.equal(
+    profiles.checkWorkerProfileConsistency(profile, env).reason,
+    "protocol_unconfirmed",
+  );
+  assert.equal(
+    profiles.checkWorkerProfileConsistency(profile, {
+      ...env,
+      VOICE_NATIVE_GEMINI_LOCATION: "elsewhere",
+    }).reason,
+    "region_mismatch",
+  );
+});
+
+test("measured usage covers every socket and Geo, including calls that fail", () => {
+  const empty = { connections: 0, usage: [], geo_micros: 0 };
+  assert.deepEqual(callCost(empty), { usage_upper_micros: 0, cost_micros: 0 });
+  assert.equal(callCost({ ...empty, geo_micros: 125 }).cost_micros, 125);
+  const sample = usageSample({ promptTokenCount: 100, totalTokenCount: 120 });
+  const first = { socket: 1, ...sample };
+  const second = { socket: 2, ...sample };
+  const paid = {
+    connections: 2,
+    usage: [first, first, second],
+    geo_micros: 125,
+  };
+  assert.deepEqual(callCost(paid), {
+    usage_upper_micros: 1620,
+    cost_micros: 1745,
+  });
+  for (const change of [
+    { connections: 0 },
+    { connections: 3 },
+    { usage: [] },
+    { usage: [first] },
+    { usage: [first, { ...second, micros: 0 }] },
+    { geo_micros: -1 },
+    { geo_micros: null },
+  ])
+    assert.throws(() => callCost({ ...paid, ...change }));
+});
+
+test("history charges failed calls by measured usage, accepts any owner prefix for the task branch, and refuses gaps or unverified receipts", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "4",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/task",
+  };
+  const run = {
+    number: 1,
+    databaseId: 49442290474,
+    headSha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "codex/task",
+    conclusion: "failure",
+  };
+  const boot = {
+    ...run,
+    number: 2,
+    databaseId: 2,
+    headSha: "a".repeat(40),
+    headBranch: "gemini/task",
+  };
+  const paid = {
+    ...run,
+    number: 3,
+    databaseId: 3,
+    headSha: "b".repeat(40),
+    headBranch: "claude2/task",
+  };
+  const history = [paid, boot, run];
+  const receipt = (r) => ({
+    sim_channel: "full_booking",
+    run_id: String(r.databaseId),
+    candidate_sha: r.headSha,
+    stage: "finished",
+    passed: false,
+    cumulative_reserved_micros: 4500000,
+    calls: ["B01", "B01-reject"].map((scenario) => ({
+      ...profile,
+      scenario,
+      candidate_sha: r.headSha,
+      geo_micros: 0,
+      connections: 0,
+      usage: [],
+    })),
+  });
+  assert.equal(priorSpend(env, history, receipt), 0);
+  const billed = receipt(paid);
+  Object.assign(billed.calls[0], {
+    connections: 1,
+    usage: [
+      {
+        socket: 1,
+        ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+      },
+    ],
+    geo_micros: 55,
+  });
+  assert.equal(
+    priorSpend(env, history, (r) => (r === paid ? billed : receipt(r))),
+    595,
+  );
+  for (const bad of [
+    { run_id: "wrong" },
+    { candidate_sha: boot.headSha },
+    { stage: "budget_stop" },
+    { calls: [] },
+    { calls: [billed.calls[0], { ...billed.calls[1], connections: 1 }] },
+  ])
+    assert.throws(() =>
+      priorSpend(env, history, (r) =>
+        r === paid ? { ...billed, ...bad } : receipt(r),
+      ),
+    );
+  for (const bad of [
+    [run, paid],
+    [run, boot, boot],
+    [run, boot, { ...paid, attempt: 2 }],
+    [run, boot, { ...paid, status: "queued" }],
+    [run, boot, { ...paid, headBranch: "other" }],
+    [run, boot, { ...paid, headBranch: "claude2/other-task" }],
+  ])
+    assert.throws(() => priorSpend(env, bad, receipt));
+});
+
+test("a run with no receipt counts as zero spend only when GitHub job data proves gcloud never ran, otherwise it fails closed", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "2",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/task",
+  };
+  const run = {
+    number: 1,
+    databaseId: 999,
+    headSha: "c".repeat(40),
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "codex/task",
+    conclusion: "skipped",
+  };
+  const history = [run];
+  const receiptFor = () => null;
+  const jobName = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
+  const createStep = "Create a private one-task job from the image digest";
+  const executeStep = "Run both calls without retry";
+  // Whole job skipped (branch guard or fork PR mismatch) -> zero cost.
+  assert.equal(
+    priorSpend(env, history, receiptFor, () => [
+      { name: jobName, conclusion: "skipped", steps: [] },
+    ]),
+    0,
+  );
+  // An earlier step (the budget gate) failed first, so both the job-create
+  // and job-execute steps were skipped before any gcloud call -> zero cost.
+  assert.equal(
+    priorSpend(env, history, receiptFor, () => [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [
+          { name: createStep, conclusion: "skipped" },
+          { name: executeStep, conclusion: "skipped" },
+        ],
+      },
+    ]),
+    0,
+  );
+  for (const jobs of [
+    null,
+    [],
+    [{ name: "some other job", conclusion: "skipped", steps: [] }],
+    [{ name: jobName, conclusion: "failure", steps: [] }],
+    [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [{ name: createStep, conclusion: "skipped" }],
+      },
+    ],
+    [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [
+          { name: createStep, conclusion: "success" },
+          { name: executeStep, conclusion: "failure" },
+        ],
+      },
+    ],
+  ])
+    assert.throws(() => priorSpend(env, history, receiptFor, () => jobs));
+});
+
+test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-skipped and a step-skipped run) prices only the runs that actually called gcloud", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "9",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
+  };
+  const codexBranch = "codex/voice-e2e-live-provider-001-dev-4";
+  const claude2Branch = "claude2/voice-e2e-live-provider-001-dev-4";
+  const base = { attempt: 1, status: "completed", event: "pull_request" };
+  const history = [
+    {
+      ...base,
+      number: 1,
+      databaseId: 49442290474,
+      headSha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 2,
+      databaseId: 49445262508,
+      headSha: "02efbbe6df537bee06421b4052ecfeb580c511e8",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 3,
+      databaseId: 49450363819,
+      headSha: "b489f69a8e170be4912ff79276d69da479a2fa6a",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 4,
+      databaseId: 49520633316,
+      headSha: "5c47e8f1820e49e7547274d8a216127bde0d5339",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 5,
+      databaseId: 49530499165,
+      headSha: "cd53fc9c2362e7fab07ba340b0c69034ad4d7107",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 6,
+      databaseId: 49551311968,
+      headSha: "67b48b43c60c03f5812c67f03bba98f2d043d86a",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 7,
+      databaseId: 49679720491,
+      headSha: "9c2105d95be7de2b7354b593637523bfb7a5fe31",
+      headBranch: claude2Branch,
+      conclusion: "skipped",
+    },
+    {
+      ...base,
+      number: 8,
+      databaseId: 49689432532,
+      headSha: "7466417ce11ed12e8c9b0367bb2f4a77e3d192ef",
+      headBranch: claude2Branch,
+      conclusion: "failure",
+    },
+  ];
+  const receiptedRuns = new Set([2, 3, 4, 5, 6]);
+  const receiptFor = (run) => {
+    if (!receiptedRuns.has(run.number)) return null;
+    const billed = run.number === 2;
+    return {
+      sim_channel: "full_booking",
+      run_id: String(run.databaseId),
+      candidate_sha: run.headSha,
+      stage: "finished",
+      calls: cases.map((scenario, i) => ({
+        ...profile,
+        scenario,
+        candidate_sha: run.headSha,
+        geo_micros: billed && i === 0 ? 55 : 0,
+        connections: billed && i === 0 ? 1 : 0,
+        usage:
+          billed && i === 0
+            ? [
+                {
+                  socket: 1,
+                  ...usageSample({
+                    promptTokenCount: 100,
+                    totalTokenCount: 120,
+                  }),
+                },
+              ]
+            : [],
+      })),
+    };
+  };
+  const jobName = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
+  const createStep = "Create a private one-task job from the image digest";
+  const executeStep = "Run both calls without retry";
+  const jobsFor = (run) => {
+    if (run.number === 7)
+      return [{ name: jobName, conclusion: "skipped", steps: [] }];
+    if (run.number === 8)
+      return [
+        {
+          name: jobName,
+          conclusion: "failure",
+          steps: [
+            {
+              name: "Check immutable head, approved target and cumulative budget before authentication",
+              conclusion: "failure",
+            },
+            { name: createStep, conclusion: "skipped" },
+            { name: executeStep, conclusion: "skipped" },
+          ],
+        },
+      ];
+    assert.fail("jobsFor should only be consulted for runs without a receipt");
+  };
+  assert.equal(priorSpend(env, history, receiptFor, jobsFor), 595);
+  // Run 7's job data alone no longer shows the whole-job skip.
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 7 ? [] : jobsFor(run),
+    ),
+  );
+  // Run 8's execute step is missing from the job data entirely.
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 8
+        ? [
+            {
+              name: jobName,
+              conclusion: "failure",
+              steps: [{ name: createStep, conclusion: "skipped" }],
+            },
+          ]
+        : jobsFor(run),
+    ),
+  );
+  // The job API call itself failed for run 7 (no data to prove zero cost).
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 7 ? null : jobsFor(run),
+    ),
+  );
+  // Same 8 runs, but the current branch's task suffix no longer matches.
+  assert.throws(() =>
+    priorSpend(
+      { ...env, GITHUB_HEAD_REF: "claude2/other-task" },
+      history,
+      receiptFor,
+      jobsFor,
+    ),
+  );
+});
+
+test("a receipt stuck at synthesis or caller_check before any call counts as zero spend only when calls are empty and the budget gate's own figures match history, otherwise it fails closed", () => {
+  const base = {
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "claude2/task",
+    conclusion: "failure",
+  };
+  const paid = {
+    ...base,
+    number: 1,
+    databaseId: 1,
+    headSha: "a".repeat(40),
+  };
+  const billedCall = {
+    ...profile,
+    scenario: cases[0],
+    candidate_sha: paid.headSha,
+    geo_micros: 55,
+    connections: 1,
+    usage: [
+      {
+        socket: 1,
+        ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+      },
+    ],
+  };
+  const freeCall = {
+    ...profile,
+    scenario: cases[1],
+    candidate_sha: paid.headSha,
+    geo_micros: 0,
+    connections: 0,
+    usage: [],
+  };
+  const paidMicros =
+    callCost(billedCall).cost_micros + callCost(freeCall).cost_micros;
+  const paidReceipt = {
+    sim_channel: "full_booking",
+    run_id: String(paid.databaseId),
+    candidate_sha: paid.headSha,
+    stage: "finished",
+    calls: [billedCall, freeCall],
+  };
+  const stopped = {
+    ...base,
+    number: 2,
+    databaseId: 2,
+    headSha: "b".repeat(40),
+  };
+  const history = [paid, stopped];
+  const env = {
+    GITHUB_RUN_NUMBER: "3",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/task",
+  };
+  const zeroSpend = (stage) => ({
+    sim_channel: "full_booking",
+    run_id: String(stopped.databaseId),
+    candidate_sha: stopped.headSha,
+    stage,
+    calls: [],
+    run_micros: 0,
+    prior_micros: paidMicros,
+    cumulative_micros: paidMicros,
+  });
+  const receiptFor = (stoppedReceipt) => (r) =>
+    r === paid ? paidReceipt : stoppedReceipt;
+  for (const stage of ["synthesis", "caller_check"])
+    assert.equal(
+      priorSpend(env, history, receiptFor(zeroSpend(stage))),
+      paidMicros,
+    );
+  for (const bad of [
+    { calls: [freeCall] },
+    { run_micros: 1 },
+    { run_micros: null },
+    { cumulative_micros: paidMicros + 1 },
+    { prior_micros: paidMicros - 1, cumulative_micros: paidMicros - 1 },
+    { stage: "calls" },
+    { stage: "budget_stop" },
+    { stage: "authorization" },
+  ])
+    assert.throws(() =>
+      priorSpend(
+        env,
+        history,
+        receiptFor({ ...zeroSpend("synthesis"), ...bad }),
+      ),
+    );
+});
+
+test("RTP identity covers headers, WAV identity covers decoded audio and detects packet loss", () => {
+  const a = capture(),
+    b = capture();
+  const pkt = (n) =>
+    encodeRtpPacket({
+      sequenceNumber: n,
+      timestamp: n * 160,
+      ssrc: 4,
+      payload: Buffer.alloc(160, 55),
+    });
+  a.append(pkt(1));
+  b.append(pkt(2));
+  assert.notEqual(a.summary().rtp_sha256, b.summary().rtp_sha256);
+  assert.equal(a.summary().wav_sha256, b.summary().wav_sha256);
+  a.append(pkt(3));
+  assert.equal(a.summary().lost, true);
+  assert.equal(a.summary().audible, 2);
+});
+
+test("offline Maps boundary feeds the real Google adapter and rejects unrelated queries", async () => {
+  const fixture = {
+    pickup: { lat: 24.92, lng: 121.23 },
+    dropoff: { lat: 24.921, lng: 121.231 },
+  };
+  const config = new configs.GeoProviderConfigService({
+    DRTS_ENV: "development",
+    MAP_PROVIDER_MODE: "external",
+    MAP_PROVIDER_NAME: "google",
+    GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
+    GOOGLE_MAPS_ROUTES_API_KEY: "synthetic",
+    GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+  });
+  const adapter = new geo.GoogleGeoProvider(
+    async (url) => Response.json(geocode(new URL(url).searchParams, fixture)),
+    {
+      GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
+      GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+    },
+  );
+  assert.equal((await adapter.search({ q: "別的地方" })).candidates.length, 0);
+  const resolver = new locations.VoiceLocationService(
+    new services.GeoService(adapter, config),
+  );
+  assert.equal(
+    (await adapter.search({ q: "中央路200號" })).candidates.length,
+    0,
+  );
+  for (const [q, role] of [
+    ["中山路一百號", "pickup"],
+    ["中央路20號", "dropoff"],
+  ]) {
+    const [candidate] = (await adapter.search({ q })).candidates;
+    const { address } = await adapter.resolve({
+      placeId: candidate.placeId,
+      addressText: q,
+    });
+    assert.equal(address.placeId, "audio-" + role);
+    assert.equal(address.lat, fixture[role].lat);
+    assert.equal(address.geocodeConfidence, "exact");
+    // Only the store is in-memory in this unit probe. Require an actual
+    // selection and an eligible snapshot from the production resolver.
+    let task;
+    const store = {
+      findLocationTaskByRef: async (ref) =>
+        task?.locationTaskRef === ref ? task : null,
+      upsertLocationTask: async (input) =>
+        (task = {
+          ...input,
+          resolutionVersion: (task?.resolutionVersion ?? 0) + 1,
+        }),
+    };
+    const resolve = (input) =>
+      resolver.executeConversationalResolve({
+        voiceSessionId: "unit",
+        store,
+        input,
+      });
+    const search = await resolve({
+      mode: "search",
+      field: role,
+      description: q,
+    });
+    assert.equal(search.outcome, "needs_input");
+    const select = {
+      mode: "select",
+      field: role,
+      location_task_ref: search.data.location_task_ref,
+      expected_resolution_version: search.data.resolution_version,
+      candidate_ref: search.data.candidates[0].candidate_ref,
+    };
+    assert.equal(
+      (await resolve({ ...select, candidate_ref: "wrong" })).outcome,
+      "rejected",
+    );
+    const chosen = await resolve(select);
+    assert.equal(chosen.outcome, "ok");
+    assert.equal(chosen.data.operational_status, "eligible");
+    assert.equal(task.resolvedLocation.address.placeId, address.placeId);
+  }
+});
+
+test("session projections exclude free text, identifiers and exception content", () => {
+  const secret = "private caller utterance";
+  const summary = db.publicState({
+    ...pending.session,
+    transcript: secret,
+    raw: secret,
+  });
+  assert.ok(!JSON.stringify(summary).includes(secret));
+  assert.equal(summary.session_sha256.length, 64);
+  assert.ok(
+    !formatSafeStructuredLog({ nested: { transcript: secret } }).includes(
+      secret,
+    ),
+  );
+});
+
+test("no booking, unlinked dispatch and silence can never pass", () => {
+  const names = [
+    "resolve_location",
+    "prepare_booking",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ];
+  const counts = {
+    orders: 1,
+    jobs: 1,
+    assignments: 1,
+    tasks: 1,
+    dispatch: 1,
+    receipts: 1,
+    consumed: 1,
+  };
+  const r = {
+    scenario: "B01",
+    turns: [{}, { branch: "confirm" }],
+    tx: { audible: 5 },
+    rx: { audible: 6, packets: 7 },
+    invite: 200,
+    bye: 200,
+    forwarded: 7,
+    booking: {},
+    session: { session_sha256: "s" },
+    protocol_observed: true,
+    playback: {},
+    collector_errors: 0,
+    usage: [{}],
+    tools: names.map((toolName) => ({ kind: "tool_call", toolName })),
+    api: [
+      { kind: "pbx_admission", status_code: 201 },
+      ...names.map((tool_name) => ({
+        tool_name,
+        outcome: "ok",
+        session_sha256: "s",
+      })),
+    ],
+    counts,
+  };
+  assert.equal(verdict(r), true);
+  for (const change of [
+    { booking: null },
+    { counts: { ...counts, orders: 0 } },
+    { tools: [] },
+    { usage: [] },
+    { playback: null },
+    { bye: 0 },
+    { rx: { audible: 0 } },
+    { session: { session_sha256: "other" } },
+  ])
+    assert.equal(verdict({ ...r, ...change }), false);
+  const refusal = {
+    ...r,
+    scenario: "B01-reject",
+    turns: [{}, { branch: "reject" }],
+    rejection: true,
+    booking: null,
+    counts: Object.fromEntries(Object.keys(counts).map((k) => [k, 0])),
+  };
+  assert.equal(verdict(refusal), true);
+  assert.equal(verdict({ ...refusal, rejection: false }), false);
+  for (const key in counts)
+    assert.equal(
+      verdict({ ...refusal, counts: { ...refusal.counts, [key]: 1 } }),
+      false,
+    );
+});
+
+test("bounded condition exits on abort", async () => {
+  await assert.rejects(
+    until(AbortSignal.timeout(15), () => false),
+    { name: "AbortError" },
+  );
+});
+
+test("production worker caches stage-one identity, admission placeholder cannot supply a caller", async () => {
+  let requested = 0;
+  const source = new clients.GoogleMetadataIdentityTokenSource({
+    audience: "https://voice-api.invalid",
+    fetchImpl: async () => {
+      requested++;
+      return new Response("unit-test");
+    },
+  });
+  await source.getToken();
+  await source.getToken();
+  assert.equal(requested, 1);
+  const repo = new sessions.VoiceSessionRepository({
+    isEnabled: () => true,
+    query: async () => ({ rows: [{ record: { callerPhone: "unknown" } }] }),
+  });
+  assert.equal(await repo.findAssertedCallerPhone("test"), null);
+});
+
+test("unrestricted recognition must identify the requested service, both roads and opposite decisions", () => {
+  for (const [key, phrase] of Object.entries(phrases)) {
+    assert.equal(intelligible(key, phrase), true, key);
+    assert.equal(intelligible(key, " "), false, key);
+    assert.equal(intelligible(key, "其他需求"), false, key);
+  }
+  assert.ok(intelligible("request", "我要 叫 一台 计程车"));
+  assert.ok(!intelligible("request", "查 一下 计程车"));
+  assert.ok(!intelligible("route", phrases.pickup));
+  assert.ok(!intelligible("route", phrases.dropoff));
+  assert.ok(!intelligible("confirm", phrases.reject));
+  assert.ok(!intelligible("reject", phrases.confirm));
+  // The pardon retry keyword must never be confused with the decision
+  // keywords it is allowed to precede, in either direction.
+  for (const decisive of ["request", "confirm", "reject", "affirm"]) {
+    assert.ok(!intelligible("pardon", phrases[decisive]));
+    assert.ok(!intelligible(decisive, phrases.pardon));
+  }
+});
+
+test("preflight checks the exact queued frames once, rejects partial recognition, emits no text or bytes", async () => {
+  const summary = {};
+  const names = Object.keys(phrases);
+  const source = names.map((_, i) => Buffer.alloc(321, 10 + i));
+  const render = async () =>
+    Object.fromEntries(
+      names.map((key, i) => [key, source[i].toString("base64")]),
+    );
+  const inputs = [];
+  const clips = await checkClips(summary, render, async (bytes) => {
+    const name = names[inputs.length];
+    inputs.push(bytes);
+    return phrases[name];
+  });
+  assert.equal(clips.size, names.length);
+  for (const [i, name] of names.entries()) {
+    assert.deepEqual(Buffer.concat(clips.get(name)), inputs[i]);
+    assert.deepEqual(
+      inputs[i],
+      Buffer.concat([source[i], Buffer.alloc(159, 255)]),
+    );
+  }
+  const privateText = "private@example.invalid";
+  let index = 0;
+  await assert.rejects(
+    checkClips(summary, render, async () => {
+      const name = names[index++];
+      return name === "reject" ? privateText : phrases[name];
+    }),
+    /caller_check/,
+  );
+  assert.equal(index, names.length);
+  const { caller } = JSON.parse(formatSafeStructuredLog(summary));
+  assert.deepEqual(Object.keys(caller).sort(), [
+    "checks",
+    "model_sha256",
+    "synthesizer",
+  ]);
+  assert.match(caller.model_sha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(
+    caller.checks,
+    Object.fromEntries(names.map((key) => [key, key !== "reject"])),
+  );
+});
+
+test("caller synthesis or recognition errors stop before any corpus is returned", async () => {
+  let attempts = 0;
+  const summary = {};
+  await assert.rejects(
+    checkClips(
+      summary,
+      async () => {
+        attempts++;
+        throw Error("not_available");
+      },
+      assert.fail,
+    ),
+    /not_available/,
+  );
+  assert.equal(attempts, 1);
+  assert.ok(Object.values(summary.caller.checks).every((passed) => !passed));
+  await assert.rejects(
+    checkClips(
+      summary,
+      async () => ({ request: Buffer.alloc(320, 255).toString("base64") }),
+      assert.fail,
+    ),
+    /synthesis/,
+  );
+  await assert.rejects(
+    checkClips(
+      summary,
+      async () => ({ request: Buffer.alloc(320, 11).toString("base64") }),
+      async () => {
+        throw Error("recognition");
+      },
+    ),
+    /recognition/,
+  );
+});
+
+test("stalls distinguish missing responses, ASR, unmapped questions, and handoff", () => {
+  const args = {
+    ...pending,
+    session: { ...pending.session, confirmation_state: "absent" },
+  };
+  // Silence still falls straight to no_branch/asr_empty; it never spends a
+  // pardon retry on a question the caller could not even hear.
+  assert.equal(nextTurn({ ...args, question: " " }), null);
+  // An unmapped but audible question gets up to pardonLimit retries asking
+  // the AI to repeat itself before the call gives up as no_branch.
+  assert.equal(nextTurn({ ...args, question: "天氣如何" }), "pardon");
+  assert.equal(
+    nextTurn({
+      ...args,
+      question: "天氣如何",
+      history: [...args.history, ...Array(pardonLimit - 1).fill("pardon")],
+    }),
+    "pardon",
+  );
+  assert.equal(
+    nextTurn({
+      ...args,
+      question: "天氣如何",
+      history: [...args.history, ...Array(pardonLimit).fill("pardon")],
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({ ...args, question: "從哪出發要去哪裡", history: ["request"] }),
+    "route",
+  );
+  assert.equal(nextTurn({ ...args, question: "请问从哪里出发" }), "pickup");
+  const timeout = {
+    error: new DOMException("", "TimeoutError"),
+    completed: 0,
+    packets: 0,
+  };
+  assert.equal(stallCode(timeout), "model_no_response");
+  assert.equal(stallCode({ ...timeout, completed: 1 }), "model_no_audio");
+  assert.equal(stallCode({ ...timeout, packets: 1 }), "model_incomplete");
+  assert.equal(
+    stallCode({ ...timeout, session: { dialog: "handoff_wait" } }),
+    "handoff_wait",
+  );
+  for (const [reason, code] of [
+    ["recognition", "recognizer_error"],
+    ["asr_empty", "asr_empty"],
+    ["no_branch", "no_branch"],
+    ["needs_input_loop", "branch_limit"],
+    ["private@example.invalid", "turn_error"],
+  ])
+    assert.equal(
+      stallCode({ error: Error(reason), completed: 1, packets: 1 }),
+      code,
+    );
+});
+
+// Real Vertex framing, Gemini session, scheduling, tool executor and HTTP
+// serialization. Only the socket, admission inputs and HTTP peer are local.
+// Stop at the observed request with a transport failure, never resolve Geo.
+const vertex = {
+  provider: "gemini_vertex",
+  project: profile.project,
+  location: profile.region,
+  apiVersion: profile.protocol,
+  modelId: profile.model,
+};
+const endpoint = hosting.hostedNativeVoiceEndpoint(vertex);
+const privateMarker = "PRIVATE_WIRE_MARKER";
+const missing = { mode: "search", field: "pickup" };
+const complete = { ...missing, description: privateMarker };
+const locationCall = (id, args) => ({ id, name: "resolve_location", args });
+
+function localVertex(t, wrap = (Socket) => Socket) {
+  const sockets = [];
+  class MemorySocket extends EventTarget {
+    readyState = 1;
+    bufferedAmount = 0;
+    sent = [];
+    constructor() {
+      super();
+      sockets.push(this);
+    }
+    send(data) {
+      if (this.failSend) throw Error("offline send failure");
+      this.sent.push(data);
+    }
+    frame(value) {
+      const data = JSON.stringify(value);
+      this.dispatchEvent(new MessageEvent("message", { data }));
+    }
+    calls(...functionCalls) {
+      this.frame({ toolCall: { functionCalls } });
+    }
+    open() {
+      this.dispatchEvent(new Event("open"));
+      this.frame({ setupComplete: {} });
+    }
+    close() {
+      this.readyState = 3;
+      this.dispatchEvent(new Event("close"));
+    }
+    replies() {
+      return this.sent.flatMap(
+        (data) => JSON.parse(data).toolResponse?.functionResponses ?? [],
+      );
+    }
+  }
+  const factory = hosting.createHostedNativeVoiceTransportFactory(
+    vertex,
+    {
+      expiresAt: Date.now() + 30000,
+      signal: t.signal,
+      allowsTarget: (target) => target.modelId === profile.model,
+    },
+    wrap(MemorySocket),
+  );
+  const session = new gemini.GeminiLiveDuplexSession(factory, {
+    url: endpoint,
+    model: `projects/${profile.project}/locations/${profile.region}/publishers/google/models/${profile.model}`,
+    headers: { Authorization: "Bearer synthetic" },
+    voice: "Aoede",
+  });
+  const report = {
+    ...apiArgs.report,
+    api: [],
+    failures: [],
+    diagnostics: { codes: [] },
+  };
+  const core = createApiObserverCore(
+    ingressOptions(
+      {},
+      report,
+      async () =>
+        new Response("{}", {
+          status: 503,
+          headers: { "x-drts-candidate-sha": report.candidate_sha },
+        }),
+    ),
+  );
+  const client = new apiClient.VoiceApiClient({
+    baseUrl: "http://127.0.0.1",
+    async fetchImpl(url, { method, body }) {
+      const result = await core.handleRequest({
+        url: url.pathname,
+        method,
+        body,
+      });
+      return new Response(result.body, { status: result.statusCode });
+    },
+  });
+  const execute = wiring.createNativeToolCallExecutor({
+    getSession: async () => ({
+      session: {
+        voiceSessionId: "unit",
+        resourceScopeId: "scope",
+        sessionVersion: 1,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+      },
+    }),
+    issueCapability: async () => ({ token: "unit" }),
+    executeToolCall: client.executeToolCall.bind(client),
+  });
+  const route = new routes.NativeVoiceCallRoute({
+    sessionId: "unit",
+    scopeId: "scope",
+    principalId: "worker",
+    outputSampleRateHz: 8000,
+    pbx: { sendAudio() {}, flush() {} },
+    createDuplexSession: () => session,
+    executeToolCall: (...args) => execute("unit", ...args),
+  });
+  t.after(() => route.close());
+  const normal = sockets[0];
+  normal.open();
+  assert.ok(route.isConnected());
+  return {
+    normal,
+    report,
+    async confirmation() {
+      session.requestConfirmationDecision(
+        {
+          requestId: "unit",
+          instructions: privateMarker,
+          audio: Uint8Array.of(255),
+        },
+        t.signal,
+      );
+      const child = sockets[1];
+      child.open();
+      await drain();
+      return child;
+    },
+  };
+}
+
+const wireCases = [
+  // Incoming call, schema result, sent response class, observed HTTP requests.
+  [
+    "missing description",
+    locationCall("first", missing),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  ["same ID corrected", locationCall("first", complete), true, null, 0],
+  [
+    "new ID corrected",
+    locationCall("f".repeat(153), complete),
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  ["duplicate invalid", locationCall("f".repeat(153), missing), false, null, 0],
+  [
+    "args omitted",
+    { id: "omitted", name: "list_bookings" },
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  [
+    "args null",
+    { id: "explicit", name: "list_bookings", args: null },
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  [
+    "unknown key",
+    locationCall(privateMarker, {
+      ...complete,
+      [privateMarker]: privateMarker,
+    }),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  [
+    "location omitted",
+    locationCall("no-args", undefined),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  [
+    "location null",
+    locationCall("null", null),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  ["blank ID", locationCall(" ", missing), false, null, 0],
+  [
+    // VOICE-TOOL-SCHEMA-PARITY-20261215 (#4039) folded the generation-prefixed
+    // length cap into the same validId check as invalid-argument feedback, so
+    // an oversized id now gets no correction reply at all (like "long valid
+    // args" below), not an INVALID_TOOL_ARGUMENTS reply.
+    "long ID",
+    locationCall("x".repeat(154), missing),
+    false,
+    null,
+    0,
+  ],
+  ["long valid args", locationCall("y".repeat(154), complete), true, null, 0],
+  [
+    "null field",
+    locationCall("null-field", { ...missing, description: null }),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+];
+
+function diagnostics(contract = contracts) {
+  const messages = [];
+  return {
+    messages,
+    wrap: (Socket) =>
+      observeVertex(Socket, {
+        endpoint,
+        contracts: contract,
+        publish: (msg) => messages.push(JSON.parse(JSON.stringify(msg))),
+        stop: () => messages.push({ stop: true }),
+      }),
+    rows(api = []) {
+      assert.ok(!messages.some((msg) => msg.stop || msg.traceError));
+      const rows = providerDiagnostics(
+        messages.filter((msg) => msg.trace),
+        api,
+      );
+      assert.ok(!JSON.stringify(messages).includes(privateMarker));
+      assert.ok(!JSON.stringify(rows).includes(privateMarker));
+      assert.ok(!/[a-f0-9]{64}/.test(JSON.stringify(rows)));
+      assert.ok(formatSafeStructuredLog(rows) === JSON.stringify(rows));
+      return rows;
+    },
+  };
+}
+
+test("Gemini schema, actual sends and API ingress are separate observations", async (t) => {
+  const trace = diagnostics();
+  const plain = localVertex(t);
+  const { normal, report } = localVertex(t, trace.wrap);
+  for (const [label, call, accepted, code, requests] of wireCases) {
+    const before = report.api.length;
+    const sent = normal.replies().length;
+    plain.normal.calls(call);
+    normal.calls(call);
+    await drain();
+    const replies = normal.replies().slice(sent);
+    assert.equal(replies.length, Number(code !== null), label);
+    assert.equal(replies[0]?.response.error_code ?? null, code, label);
+    assert.equal(report.api.length - before, requests, label);
+    const row = trace.rows(report.api).at(-1);
+    assert.equal(row.accepted, accepted, label);
+    assert.equal(
+      row.response,
+      !code
+        ? "none"
+        : code === "INVALID_TOOL_ARGUMENTS"
+          ? "invalid_arguments"
+          : "other",
+      label,
+    );
+    assert.equal(row.api, requests ? "observed" : "not_observed", label);
+  }
+  normal.close();
+  await drain();
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, wireCases.length);
+  assert.ok(JSON.stringify(normal.sent) === JSON.stringify(plain.normal.sent));
+  assert.deepEqual(report.api, plain.report.api);
+  for (const [index, row] of rows.entries()) {
+    assert.equal(row.sequence, index + 2);
+    assert.equal(row.role, "dialogue");
+    assert.equal(row.repeated, [1, 3].includes(index));
+    const next = rows[index + 1];
+    assert.equal(
+      row.next,
+      !next ? "stopped" : row.tool === next.tool ? "retry" : "other_tool",
+    );
+    t.diagnostic(
+      `${wireCases[index][0]} accepted=${row.accepted} reply=${row.response} next=${row.next} api=${row.api}`,
+    );
+  }
+  assert.equal(rows[0].mode, "search");
+  assert.deepEqual(rows[0].issues, [
+    { code: "invalid_type", path: ["args", "description"] },
+  ]);
+  assert.equal(rows[2].id_shape, "valid");
+  assert.equal(rows[4].args_shape, "omitted");
+  assert.equal(rows[5].args_shape, "null");
+  assert.deepEqual(rows[6].issues, [
+    { code: "unrecognized_keys", path: ["unknown_key"] },
+  ]);
+  assert.equal(rows[9].id_shape, "invalid");
+  assert.equal(rows[10].id_shape, "too_long");
+  assert.deepEqual(
+    rows.at(-1).fields.find((f) => f.key === "description"),
+    { key: "description", empty: true },
+  );
+});
+
+test("Gemini confirmation and dialogue never share IDs, responses, or next turns", async (t) => {
+  const trace = diagnostics();
+  const { normal, report, confirmation } = localVertex(t, trace.wrap);
+  const child = await confirmation();
+  normal.calls(locationCall(privateMarker, missing));
+  child.calls({ id: privateMarker, name: "respond_to_confirmation", args: {} });
+  normal.calls(locationCall("corrected", complete));
+  await drain();
+  assert.equal(child.replies().length, 0);
+  assert.equal(normal.replies().length, 2);
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, 3);
+  const [first, last] = rows.filter((r) => r.socket === 1);
+  const isolated = rows.find((r) => r.socket === 2);
+  assert.equal(first.sequence, isolated.sequence);
+  assert.equal(first.response, "invalid_arguments");
+  assert.equal(first.next, "retry");
+  assert.equal(last.api, "observed");
+  assert.equal(isolated.role, "confirmation");
+  assert.equal(isolated.repeated, false);
+  assert.equal(isolated.accepted, false);
+  assert.equal(isolated.response, "none");
+  assert.equal(isolated.next, "stopped");
+  assert.equal(isolated.api, "unknown");
+  assert.equal(report.api.length, 1);
+});
+
+test("Gemini answers an unknown tool call once, and a later send failure never implies further corrective feedback", async (t) => {
+  const trace = diagnostics();
+  const { normal, report } = localVertex(t, trace.wrap);
+  // VOICE-UNKNOWN-TOOL-REPLY-20261216 (#4063) answers every rejected call
+  // (undeclared name or malformed args) instead of staying silent, so this
+  // first, still-sendable call gets its one UNKNOWN_TOOL correction.
+  normal.calls({
+    id: privateMarker,
+    name: privateMarker,
+    args: { mode: privateMarker },
+  });
+  normal.failSend = true;
+  normal.calls(
+    locationCall("bad", { mode: privateMarker, description: privateMarker }),
+  );
+  await drain();
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].tool, "unknown");
+  assert.ok(
+    rows.every(
+      (row) =>
+        row.mode === "unknown" && !row.accepted && row.response === "none",
+    ),
+  );
+  assert.equal(normal.replies().length, 1);
+  assert.equal(report.api.length, 0);
+});
+
+test("Blob decoding orders observation only and never stalls another Vertex socket", async () => {
+  const trace = diagnostics();
+  class Peer extends EventTarget {
+    sent = [];
+    send(data) {
+      this.sent.push(data);
+    }
+  }
+  const Socket = trace.wrap(Peer);
+  const a = new Socket(endpoint),
+    b = new Socket(endpoint);
+  const gate = Promise.withResolvers();
+  class Late extends Blob {
+    async text() {
+      await gate.promise;
+      return super.text();
+    }
+  }
+  const first = new Late([
+    JSON.stringify({
+      setupComplete: {},
+      toolCall: { functionCalls: [locationCall(privateMarker, missing)] },
+    }),
+  ]);
+  const second = JSON.stringify({
+    serverContent: {
+      turnComplete: true,
+      modelTurn: {
+        parts: [
+          { text: privateMarker },
+          { inlineData: { data: privateMarker } },
+        ],
+      },
+    },
+  });
+  const raw = [];
+  a.addEventListener("message", ({ data }) => raw.push(data));
+  const emit = (peer, data) =>
+    peer.dispatchEvent(new MessageEvent("message", { data }));
+  emit(a, first);
+  const reply = JSON.stringify({
+    toolResponse: {
+      functionResponses: [
+        {
+          id: privateMarker,
+          name: "resolve_location",
+          response: {
+            outcome: "invalid_input",
+            error_code: "INVALID_TOOL_ARGUMENTS",
+            retryable: true,
+            error_message: privateMarker,
+          },
+        },
+      ],
+    },
+  });
+  a.send(reply);
+  emit(a, second);
+  emit(
+    b,
+    new TextEncoder().encode(
+      JSON.stringify({
+        setupComplete: {},
+        usageMetadata: { promptTokenCount: 100, totalTokenCount: 120 },
+      }),
+    ).buffer,
+  );
+  assert.ok(raw[0] === first && raw[1] === second && a.sent[0] === reply);
+  await drain();
+  assert.ok(trace.messages.some((m) => m.socket === 2 && m.ready));
+  assert.ok(
+    trace.messages.some((m) => m.socket === 2 && m.usage?.micros === 540),
+  );
+  assert.ok(
+    !trace.messages.some(
+      (m) => m.socket === 1 && (m.ready || m.complete || m.trace),
+    ),
+  );
+  gate.resolve();
+  await drain();
+  assert.deepEqual(
+    trace.messages
+      .filter((m) => m.socket === 1 && (m.ready || m.complete))
+      .map((m) => !!m.ready),
+    [true, false],
+  );
+  const [row] = trace.rows();
+  assert.equal(row.sequence, 1);
+  assert.equal(row.response, "invalid_arguments");
+  assert.equal(row.next, "model_turn");
+});
+
+test("Gemini malformed envelopes answer once per ID, so a reused ID never takes a later reply or API observation", async (t) => {
+  const trace = diagnostics();
+  const { normal, report } = localVertex(t, trace.wrap);
+  // Array args are not a declared tool's object shape, but #4063 still
+  // answers both (INVALID_TOOL_ARGUMENTS) and consumes their IDs immediately.
+  normal.calls(locationCall("reusable", []), locationCall("another", []));
+  assert.equal(normal.replies().length, 2);
+  // Reusing either ID is dropped outright, even with otherwise-valid args,
+  // because the ID was already consumed above.
+  normal.calls(
+    locationCall("reusable", complete),
+    locationCall("another", missing),
+  );
+  assert.equal(normal.replies().length, 2);
+  normal.calls(locationCall("reusable", missing));
+  await drain();
+  assert.equal(report.api.length, 0);
+  assert.equal(normal.replies().length, 2);
+  const rows = trace.rows(report.api);
+  assert.deepEqual(
+    rows.map((r) => [r.sequence, r.response, r.api]),
+    [
+      [2, "invalid_arguments", "not_observed"],
+      [2, "invalid_arguments", "not_observed"],
+      [3, "none", "not_observed"],
+      [3, "none", "not_observed"],
+      [4, "none", "not_observed"],
+    ],
+  );
+});
+
+test("Vertex projection failure preserves delivery and metering, unreadable usage stops", async (t) => {
+  const trace = diagnostics({
+    ...contracts,
+    get voiceAgentToolCallSchema() {
+      throw Error(privateMarker);
+    },
+  });
+  const { normal, report } = localVertex(t, trace.wrap);
+  normal.calls(locationCall(privateMarker, complete));
+  normal.frame({
+    usageMetadata: { promptTokenCount: 100, totalTokenCount: 120 },
+  });
+  await drain();
+  assert.equal(report.api.length, 1);
+  assert.equal(normal.replies().length, 1);
+  assert.equal(trace.messages.filter((msg) => msg.traceError).length, 1);
+  assert.ok(trace.messages.some((msg) => msg.usage?.micros === 540));
+  assert.ok(!trace.messages.some((msg) => msg.stop));
+  assert.ok(!JSON.stringify(trace.messages).includes(privateMarker));
+  normal.frame({ usageMetadata: {} });
+  await drain();
+  assert.equal(trace.messages.at(-1).stop, true);
+});
+
+test("the synthetic SIP From is a dialable, obviously-fake caller, never written to the receipt", () => {
+  // Mirrors VoicePbxAdmissionService#callerPhoneOrUnknown's acceptance shape
+  // (apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts):
+  // only this shape makes it through as assertedCallerPhone instead of
+  // "unknown", which is what this harness needs for a caller_present=true
+  // positive-case receipt (VOICE-CALLER-NUMBER-ADMISSION-20261215).
+  assert.match(SYNTHETIC_CALLER_NUMBER, /^\+?\d{8,15}$/);
+  assert.doesNotMatch(SYNTHETIC_CALLER_NUMBER, /^(?:\+0|0+$)/);
+  // NANP reserves central office code 555, subscriber 0100-0199, for
+  // fiction -- never assigned to any real subscriber.
+  assert.match(SYNTHETIC_CALLER_NUMBER, /^\+155555501\d{2}$/);
+  for (const path of ["./run.mjs", "./database.ts", "./policy.mjs"]) {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8");
+    assert.ok(!source.includes(SYNTHETIC_CALLER_NUMBER), path);
+  }
+});
+
+test("a synchronize push that only touches the README skips the isolated call, anything else still runs it", () => {
+  const before = "a".repeat(40);
+  const synchronize = { action: "synchronize", before };
+  assert.equal(
+    needsIsolatedCall(synchronize, {
+      status: "ahead",
+      files: [README_PATH],
+    }),
+    false,
+  );
+  for (const compare of [
+    { status: "ahead", files: [README_PATH, "other.mjs"] },
+    { status: "ahead", files: ["other.mjs"] },
+    { status: "ahead", files: [] },
+    { status: "ahead", files: null },
+    { status: "behind", files: [README_PATH] },
+    { status: "diverging", files: [README_PATH] },
+    { status: "identical", files: [README_PATH] },
+    null,
+  ])
+    assert.equal(needsIsolatedCall(synchronize, compare), true);
+});
+
+test("the before/after diff only governs a synchronize push; opened, reopened and an unusable before all fail open", () => {
+  const compare = { status: "ahead", files: [README_PATH] };
+  for (const action of ["opened", "reopened", undefined, ""])
+    assert.equal(
+      needsIsolatedCall({ action, before: "a".repeat(40) }, compare),
+      true,
+    );
+  for (const before of [
+    "0".repeat(40),
+    "",
+    undefined,
+    "not-a-sha",
+    "a".repeat(39),
+    "A".repeat(40),
+  ])
+    assert.equal(
+      needsIsolatedCall({ action: "synchronize", before }, compare),
+      true,
+    );
+});
+
+test("checkChangeScope only calls the GitHub comparison for a synchronize push with a usable before, and fails open otherwise", () => {
+  let calls = 0;
+  const compareFn = (repository, before, head) => {
+    calls += 1;
+    assert.equal(repository, "ajoe734/drts-fleet-platform");
+    assert.equal(before, "a".repeat(40));
+    assert.equal(head, "b".repeat(40));
+    return { status: "ahead", files: [README_PATH] };
+  };
+  const env = {
+    GITHUB_REPOSITORY: "ajoe734/drts-fleet-platform",
+    GITHUB_EVENT_ACTION: "synchronize",
+    GITHUB_EVENT_BEFORE: "a".repeat(40),
+    CANDIDATE_SHA: "b".repeat(40),
+  };
+  assert.equal(checkChangeScope(env, compareFn), false);
+  assert.equal(calls, 1);
+  for (const bad of [
+    { ...env, GITHUB_EVENT_ACTION: "opened" },
+    { ...env, GITHUB_EVENT_BEFORE: "0".repeat(40) },
+    { ...env, GITHUB_EVENT_BEFORE: "not-a-sha" },
+  ])
+    assert.equal(
+      checkChangeScope(bad, () => {
+        throw Error("must not compare");
+      }),
+      true,
+    );
+  assert.equal(
+    checkChangeScope({ ...env }, () => null),
+    true,
+  );
+});
