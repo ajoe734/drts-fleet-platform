@@ -228,6 +228,7 @@ for (const kind of ["api_timeout", "provider_disconnect"]) {
     assert.deepEqual(assess([first, replay]), denied);
     assert.deepEqual(assess([replay, first]), denied);
     assert.deepEqual(assess([first, other, replay]), denied);
+    assert.deepEqual(assess([first, { ...replay, atMs: 40 }]), denied);
   });
 
   test(`${kind} accepts two independent reads of the same receipt`, async () => {
@@ -235,6 +236,27 @@ for (const kind of ["api_timeout", "provider_disconnect"]) {
     assert.deepEqual(assess([first, second]), success);
     assert.deepEqual(assess([second, first]), success);
     assert.deepEqual(assess([first, other, second]), success);
+    assert.deepEqual(assess([first, { ...second, atMs: 40 }]), success);
+  });
+
+  test(`${kind} binds each reply to its own normalized execution reference`, async () => {
+    const assess = await probe(kind);
+    for (const row of [
+      { ...second, correlationRef: "exec_A" },
+      { ...second, correlationRef: undefined },
+      { ...second, executionRef: undefined },
+      statusRead("7", undefined),
+      statusRead("7", " "),
+      statusRead("7", "exec_A "),
+      statusRead("7", "x".repeat(161)),
+    ]) {
+      assert.deepEqual(assess([first, row]), denied);
+      assert.deepEqual(assess([row, first]), denied);
+    }
+    assert.deepEqual(
+      assess([first, statusRead("7", "x".repeat(160))]),
+      success,
+    );
   });
 
   for (const otherFirst of [true, false]) {
@@ -248,6 +270,87 @@ for (const kind of ["api_timeout", "provider_disconnect"]) {
         ),
         denied,
       );
+      assert.deepEqual(
+        assess(pair({ ...other, correlationRef: "exec_A" })),
+        denied,
+      );
+      for (const key of Object.keys(transaction)) {
+        assert.deepEqual(
+          assess(pair({ ...other, [key]: transaction[key] })),
+          denied,
+        );
+      }
     });
   }
+
+  test(`${kind} keeps companion reads and other tasks separate from status proof`, async () => {
+    const assess = await probe(kind);
+    const get = {
+      ...first,
+      toolName: "get_booking",
+      toolCallIdHash: "0".repeat(64),
+    };
+    const list = {
+      ...transaction,
+      toolName: "list_bookings",
+      toolCallIdHash: "f".repeat(64),
+    };
+    assert.deepEqual(assess([get, other, list]), denied);
+    assert.deepEqual(assess([get, other, first, list]), success);
+    assert.deepEqual(assess([first, list, other, get, second]), success);
+    assert.deepEqual(assess([first, list, other, get, replay]), denied);
+    const callback = {
+      taskRef: "callback",
+      operationRef: "op-callback",
+      receiptId: "receipt-callback",
+      toolCallIdHash: "8".repeat(64),
+      toolName: "prepare_callback",
+    };
+    assert.deepEqual(assess([first, callback]), success);
+  });
+
+  test(`${kind} a fresh execution cannot bypass tool, connection, time or order checks`, async () => {
+    const assess = await probe(kind);
+    for (const change of [
+      { toolCallIdHash: first.toolCallIdHash },
+      { toolCallIdHash: source.toolCallIdHash },
+      { toolCallIdHash: rejected.toolCallIdHash },
+      { generation: 2 },
+      { connectionIdHash: "4".repeat(64) },
+      { atMs: 39 },
+      { resourceRef: "order-two" },
+      { toolName: "respond_to_confirmation" },
+    ]) {
+      assert.deepEqual(
+        assess([first, { ...second, ...change }]),
+        denied,
+        JSON.stringify(change),
+      );
+    }
+  });
+
+  test(`${kind} still requires the original command and reports cleanup independently`, async () => {
+    const assess = await probe(kind);
+    for (const change of [
+      { commands: [{ ...command, commandId: "receipt-two" }] },
+      { booking: { ...booking, receiptId: "receipt-two" } },
+      { durableCommitCount: 2 },
+    ]) {
+      assert.deepEqual(assess([first, second], change), {
+        ...denied,
+        firstFailedStage: "receipt",
+        reason: "receipt_mismatch",
+      });
+    }
+    assert.deepEqual(assess([first, replay], {}, 1), {
+      ...denied,
+      cleanup: "leaked",
+    });
+    assert.deepEqual(assess([first, second], {}, 1), {
+      ok: false,
+      firstFailedStage: "cleanup",
+      reason: "cleanup_leaked",
+      cleanup: "leaked",
+    });
+  });
 }
