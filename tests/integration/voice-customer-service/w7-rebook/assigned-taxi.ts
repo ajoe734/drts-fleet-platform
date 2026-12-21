@@ -121,7 +121,8 @@ export async function dispatchSnapshot(
 ) {
   const { rows } = await h.read().query(
     `SELECT a.assignment_id, a.status AS assignment, t.status AS task,
-            r.resource_type, r.status AS reservation, r.version
+            r.reservation_id, r.resource_type, r.resource_id,
+            r.status AS reservation, r.version
      FROM ops.phase1_dispatch_assignments a
      JOIN ops.phase1_driver_tasks t USING (assignment_id,task_id,order_id)
      JOIN ops.dispatch_resource_reservations r USING (assignment_id,order_id)
@@ -135,6 +136,8 @@ export async function dispatchSnapshot(
       assignment: cancelled ? "cancelled" : "assigned",
       task: cancelled ? "cancelled" : "pending_acceptance",
       reservation: cancelled ? "released" : "held",
+      // V0087 starts at 1. This pending offer never enters occupied.
+      version: cancelled ? 2 : 1,
     })),
   );
   return rows;
@@ -254,9 +257,33 @@ export async function prepareAssignedRebook(h: Journey, taxi: OriginalTaxi) {
   );
   const before = await readRebookOperations(h.read(), keys);
   expect(before.orders).toMatchObject([
-    { order_id: booking_ref, status: "assigned", aggregate_version: 1 },
+    {
+      order_id: booking_ref,
+      status: "assigned",
+      record_status: "assigned",
+      aggregate_version: 1,
+      service_product_code: "taxi_realtime",
+    },
   ]);
-  expect(before.receipts).toHaveLength(1);
+  expect(before.receipts).toMatchObject([
+    {
+      intent_id: keys.original.intentId,
+      order_id: booking_ref,
+      status: "succeeded",
+    },
+  ]);
+  expect(before.intents).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        operation_ref: cancel.operationRef,
+        status: "collecting",
+      }),
+      expect.objectContaining({
+        operation_ref: create.operationRef,
+        status: "drafting",
+      }),
+    ]),
+  );
   const held = await dispatchSnapshot(h, assignmentId, false);
   const leg = createRebookLeg(
     sid,
@@ -305,6 +332,15 @@ export async function prepareAssignedRebook(h: Journey, taxi: OriginalTaxi) {
   }
   try {
     const first = await present("cancellation", removal);
+    // Playback arms the ticket. No answer has reached the domain yet.
+    const beforeAnswer = await readRebookOperations(h.read(), keys);
+    // Only intents has multiple rows. jsonb_agg does not order them.
+    expect(beforeAnswer.intents).toHaveLength(before.intents.length);
+    expect(beforeAnswer).toEqual({
+      ...before,
+      intents: expect.arrayContaining(before.intents),
+    });
+    expect(await dispatchSnapshot(h, assignmentId, false)).toEqual(held);
     const cancelled = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",
@@ -325,6 +361,12 @@ export async function prepareAssignedRebook(h: Journey, taxi: OriginalTaxi) {
       },
     });
     const released = await dispatchSnapshot(h, assignmentId, true);
+    expect(released).toMatchObject(
+      held.map(({ reservation_id, resource_id }) => ({
+        reservation_id,
+        resource_id,
+      })),
+    );
     const second = await present("replacement", preview, first.proof);
     // Even on the correct session and current lease, the first answer must
     // not consume the armed replacement or initiate follow-up.
@@ -351,6 +393,7 @@ export async function prepareAssignedRebook(h: Journey, taxi: OriginalTaxi) {
         preview,
         removal,
         before,
+        beforeAnswer,
         held,
         cancelled,
         released,
