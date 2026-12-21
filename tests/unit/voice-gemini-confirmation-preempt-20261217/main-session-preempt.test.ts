@@ -768,9 +768,9 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         const second = Buffer.concat(
           Array.from({ length: 50 }, () => readbackToneFrame(0)),
         );
-        function reply() {
+        function reply(seconds = 12) {
           const start = sent.length;
-          for (let i = 0; i < 12; i++) sendGeminiAudio(primary, second);
+          for (let i = 0; i < seconds; i++) sendGeminiAudio(primary, second);
           primary.message({ serverContent: { turnComplete: true } });
           return Buffer.concat(sent.slice(start));
         }
@@ -779,8 +779,11 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
             route.handleInboundAudio(makeSpeechMuLawFrame(1501));
         }
         if (phase !== "unanswered") {
+          // Fill before onset. Changing the echo reference mid-scan would
+          // independently invalidate that segment's accumulated correlations.
+          if (phase === "collecting") expect(reply(5)).toHaveLength(40000);
           speak();
-          if (phase === "collecting") expect(reply()).toHaveLength(40000);
+          if (phase === "collecting") expect(reply()).toHaveLength(0);
           sendSilenceFrames(route, 16);
           await tick();
           expect(sockets).toHaveLength(2);

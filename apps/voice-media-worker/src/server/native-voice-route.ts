@@ -281,6 +281,7 @@ interface CompletedReadback {
   sequence: number;
   generation: number;
   currentGeneration: number;
+  stoppedForCapacity: boolean;
 }
 
 interface ConfirmationDecision {
@@ -1114,21 +1115,32 @@ export class NativeVoiceCallRoute {
         this.expireStaleReadback();
         const access = this.fence.issueAccess(this.options.principalId);
         if (!access) return; // owner changed away from "ai" (e.g. handoff).
-        const reservation = this.completedReadback
+        const readback = this.completedReadback;
+        const reservation = readback
           ? this.echoReference?.reserveFollowUp(
               event.responseId,
               event.audio.length,
             )
           : undefined;
-        if (reservation === "full") {
-          // Stop this response before the overflowing delta reaches the PBX.
-          // Already queued deltas have space and may still drain. A local
-          // clear here would unnecessarily change the readback generation.
-          this.activeItemId = null;
-          this.cancelActiveResponse(event.responseId);
-          return;
-        }
-        if (reservation === "invalid") this.clearConfirmationReadback();
+        if (readback && reservation === "full") {
+          const answer = this.callerSegment ?? this.confirmationDecision;
+          // Caller refs are reset on successful playback and populated only
+          // at local non-echo onset. An expired answer cannot mute new turns.
+          const firstBeforeSpeech =
+            !readback.stoppedForCapacity &&
+            !this.recentCallerUtteranceRefs.length;
+          if ((answer && !answer.signal.aborted) || firstBeforeSpeech) {
+            // Queued deltas already have space. Preserve the generation and
+            // cancel only this response before its overflowing delta is sent.
+            readback.stoppedForCapacity = true;
+            this.activeItemId = null;
+            this.cancelActiveResponse(event.responseId);
+            return;
+          }
+          // A question or a second reply must be audible in full. Retire
+          // confirmation evidence before sending even this first excess byte.
+          this.clearConfirmationReadback();
+        } else if (reservation === "invalid") this.clearConfirmationReadback();
         const release =
           typeof reservation === "function" ? reservation : undefined;
         this.activeItemId = event.itemId;
@@ -1812,6 +1824,7 @@ export class NativeVoiceCallRoute {
               sequence: readbackSequence,
               generation: readbackGeneration,
               currentGeneration: readbackGeneration,
+              stoppedForCapacity: false,
             };
           }
         }
