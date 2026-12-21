@@ -11,7 +11,7 @@
 - `VOICE-E2E-86-RUN-001` smoke 第 2 項接 `calls[0]` 的 B01，第 3 項接 `calls[1]` 的拒絕對照。未通過或缺項不得計分。未執行選配 B02。
 - `VoiceApiClient` 使用根路徑。D2 透明觀察器只補 Nest 的 `/api` 前綴，保留工作負載認證與 capability，逐次比對 SHA。無模擬語音 API、注入工具、改寫身分或補登訂單。
 - W7 將地圖提供者隔離。本測試把合成邊界放在 Geocoding HTTP 回應，地址與 place ID 對應 D1 服務區內的兩個點。外部 Google Maps、Destinations 與真實地理費用均為零。正式 GoogleGeoProvider、VoiceLocationService、VoiceDomainToolPorts、確認交易、背景 runner 和派單不替換。
-- 來電者使用容器內的 MeloTTS。十個分支必須先通過 PCMU 來回辨識，再連線給模型。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
+- 來電者使用容器內的 MeloTTS。十二個分支必須先通過 PCMU 來回辨識，再連線給模型。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
 - Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 210 秒、10 個來電者回合及兩條 Vertex 連線（含獨立確認）。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
 - 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `caller.checks`、`stall_code`、`stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
 
@@ -280,3 +280,33 @@ timeout 120 env -u DATABASE_URL -u VOICE_AUDIO_PG_CONTROL_URL VOICE_AUDIO_HOSTED
 - caller 自檢（含 `pardon` 片語）：`pardon` 分支已在上一節本機 commit 加入（本輪未再修改 `policy.mjs`／`caller.mjs`），這輪改用離線 venv（`/home/lupin/.cache/drts-voice-001/venv/bin/python3`，PATH 另加 venv 自帶的 `venv/bin/ffmpeg`／`imageio_ffmpeg` 供 `caller.py` 的 mulaw 轉碼子行程使用）直接呼叫 `caller.mjs` 的 `corpus()`（與 hosted 容器同一函式，只換 `python` 路徑與補 `ffmpeg` on PATH），12 個分支（含 `pardon`）的 `checks` 全為 `true`。驗證用腳本為本機暫存檔，核對通過後已刪除，未提交、未啟動任何常駐服務。
 - 回歸：`offline.mjs`＋`guard-probe.mjs` 50 過（47 + 本輪新增 3 項）、`handoff-probe.mjs` 2 過、`preflight`／`budget-and-privacy` 19 過、vitest 4 檔 381 過，皆 0 fail、0 skip（含合入 dev 後重跑一次確認無回歸）；`eslint`／`prettier --check`（含 workflow YAML 與本輪新增的 `change-scope.mjs`／`offline.mjs`）／`git diff --check` 均 0 問題；YAML 經 `python3 -c "import yaml; yaml.safe_load(...)"` 解析成功。未在 VM 啟動任何服務、容器或 workflow_dispatch；讀取 run/jobs 歷史與下載收據僅用 `gh run download`／`gh api`（唯讀）。機器證據：`.local/voice-e2e-live-provider-001-dev-4/<CANDIDATE_SHA>/`（本輪新增）。
 - 待驗：新 SHA 推送後由 PR #4054 的 `pull_request`／`synchronize` 事件觸發 `isolated-call`（本次改動本身含程式變更，不屬於 README-only，預期 `needs_run=true` 正常執行，不會被本輪新增的跳過邏輯誤跳）；核對 `budget` 步驟 `prior_micros=809217`（非 `skipped`／`budget_unverified`），以及 B01／B01-reject 兩通在 `#4070` 合入後，`prepare_booking` 是否不再對已正確 `select` 的 `location_ref` 回 `RESOURCE_NOT_ACCESSIBLE`；通過條件依本卡驗收：B01 同通需唯一建單、派單、司機任務與收據可讀回，B01-reject 需先到有效提案與覆誦後才由 caller 拒絕、零訂單。費用上限 US$5 尚餘約 US$4.19，本輪預期僅觸發一次 run（至多 2 通、每通 ≤4 分鐘）。
+
+### C04 於 2026-12-21 接續 #4054 的兩通驗證
+
+沿用 #4054 的 `4fc871a1e3c40bbefd21b188d0788f83d5dda277` 與同一個 PR 工作流程。
+`e98fb4a0b` 合入 `dev` 的 `f9595c652b596f07038f9b508ab29362677fe6e9`，含 #4070（`eb22694ea`）及 #4080（`c8be4bc11`）。
+以下核對對應 [C04 規格](https://github.com/ajoe734/drts-fleet-platform/blob/ba38f088d0754113bc508a45f8beb064e0925537/docs/03-runbooks/project-supervisor-continuation-20261220.md#c04)。
+
+| 觸發情境                                                                                                                                | 原始依據與處理                                                                                                                                                                                                                                                                        | 驗證結果及界線                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [49765085017](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49765085017) 的 B01 提早結束                                  | `39f44bd0d` 的 pickup search 在序號 16 回一個候選，後續為 `model_turn`，來電端已送 request、pickup。依 `converse` 與 `stallCode`，`no_branch` 表示收到有內容但無匹配分支的問句。沒有保留逐字稿，無法斷定未匹配的用詞。拒絕案則有三次 prepare 被拒，均為 `RESOURCE_NOT_ACCESSIBLE`。   | 兩通均未到決策。沿用有限次 pardon 及 #4070，未增加等待時間。與 UI 的 429 分開判讀。                                                                                                                                                                                 |
+| [49964927767 / 154008892142](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49964927767/job/154008892142) 兩通均缺確認來源 | `4fc871a1e` 已含 #4070。兩通都有成功的 prepare、present 及播放標記。B01 在第 3301 個回傳封包後送出 confirm，播放代次 89、序號 1。對照在第 3392 個封包後送出 reject，代次 67、序號 1。                                                                                                 | 各一條連線，最後決策請求皆為 `CONFIRMATION_SOURCE_AMBIGUOUS`，兩通最終 decision 皆為 null，七個副作用計數皆 0。兩案失敗，待 #4080 同版實測。                                                                                                                        |
+| #4086 後舊轉真人探針無法執行                                                                                                            | `e98fb4a0b` 的 `handoff-probe.mjs` 缺 `withTransaction`，退出 1。V0151 已加寬 reason。`287d6756c` 改用正式 `VoiceSessionRepository`、`VoiceHandoffQueueRepository` 及服務，僅替代資料庫驅動與對話快照來源。                                                                           | 在寫入邊界模擬舊欄寬的 22001，核對原始原因、狀態更新、確認失效、同一交易 ROLLBACK 及釋放連線。兩項通過。此處未執行 PG。                                                                                                                                             |
+| 正向建單後的 D1 比對會遺失覆誦證據                                                                                                      | `VoiceConfirmationService.markProposalReadbackCompleted` 寫入 `armedAtInputEpoch`，`readback.ts` 的 `verifyConfirmation` 從 presentation 取得期望值。`287d6756c` 的 `offered` 省略 presentation，帶 epoch 0 的正式讀回重現 `missing matching durable confirmation evidence`，退出 1。 | `ed3c3ddbf` 起，`capturePresentation` 在發話前從同一會話取得 epoch、播放 ID 和正式提案，與 worker 的來源一併傳入 `createdBooking`。離線只替代 PG 回傳列。正確資料通過確認檢查並在刻意缺少所有權時遭拒，錯誤 epoch、代次、序號、播放 ID 和語音來源均在確認檢查被拒。 |
+| 來電者回答和模型決策的先後及歸屬                                                                                                        | `converse` 依收完的覆誦、ARI marker 和正式 armed 回應選擇分支。`ingressOptions` 在請求到達時核對已送出的有聲幀、會話及提案。正向須有 Gemini 隔離請求及單一可信來源。#4080 保留主連線拒絕路徑。                                                                                        | `382c36a4a` 的 `verdict` 核對實際 socket 與工具角色，並比對播放和建單的識別碼雜湊。記憶體 HTTP 邊界測試涵蓋提前到達但延後收到結果、回音、來源錯誤及拒絕。原文、語音來源值及提案內容均不寫入收據。                                                                   |
+
+主工作區增量位於 `.local/voice-e2e-live-provider-001-dev-4/4fc871a1e/20261221T0036Z/`。
+原件 `17077595268.zip` 7,966 bytes 的 SHA-256 為 `8c1ec6c7be75cec3568af7411aad2834688bbb97d884102da47e894ce68eab62`。
+`receipt.json` 84,186 bytes 的 SHA-256 為 `2b3e53468f283c10bda2d7f64560a1b0dd6dd1078a51e29bd1719a2b25ebf538`。
+見 `SHA256SUMS`、`history.json`、`reprice.log`。按原 `priorSpend` 重算第 1–15 次執行，最後一輪 US$0.315609，累計 US$1.124826，含 Geo，距 US$5 上限 US$3.875174。
+
+Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`、`checks.txt`、`*.log`。
+舊版定位見 `baseline-handoff`、`repro-epoch.patch`、`repro-epoch.log`，修正後見 `pinned-epoch` 與 `decision`。
+`382c36a4a` 的 `all-probes` 54 項、`all-preflight` 19 項、`all-regression` 6 檔 401 項皆通過，無略過。
+`all-imports`、`all-type`、`all-lint`、`all-format`、`all-trailers` 均退出 0。
+`corpus.log` 記錄同一版來電端 12 個分支的離線 PCMU 往返辨識。
+
+**待驗項目**為新 PR head 的 hosted 收據、兩通用量、隔離庫清理和 Job 移除紀錄。
+正向須讀回唯一的訂單、收據、派單工作、派單、指派、司機任務及已消耗確認。
+拒絕須在播放後有實際拒絕決策及失效票據，七項計數全零。
+兩通維持 `media_path=ari_loopback`。只有同 SHA 實測通過者可接回頁首列出的原卡、COMPOSE 及 86-RUN smoke 第 2、3 項。
