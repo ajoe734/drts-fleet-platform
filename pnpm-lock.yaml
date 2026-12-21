@@ -361,30 +361,6 @@ importers:
         specifier: ^4.3.3
         version: 4.3.3
 
-  apps/concierge-portal-web:
-    dependencies:
-      "@drts/api-client":
-        specifier: workspace:*
-        version: link:../../packages/api-client
-      "@drts/contracts":
-        specifier: workspace:*
-        version: link:../../packages/contracts
-      "@drts/ui-tokens":
-        specifier: workspace:*
-        version: link:../../packages/ui-tokens
-      "@drts/ui-web":
-        specifier: workspace:*
-        version: link:../../packages/ui-web
-      next:
-        specifier: ^16.4.6
-        version: 16.4.6(@playwright/test@1.59.1)(@types/node@24.12.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      react:
-        specifier: ^19.3.0
-        version: 19.3.0
-      react-dom:
-        specifier: ^19.3.0
-        version: 19.3.0(react@19.3.0)
-
   apps/driver-app:
     dependencies:
       "@drts/api-client":
@@ -792,30 +768,6 @@ importers:
         specifier: 4.1.4
         version: 4.1.4(@types/node@26.6.4)(jsdom@30.1.1(@noble/hashes@2.4.0))(vite@8.0.11(@types/node@26.6.4)(esbuild@0.27.7)(jiti@2.7.0)(terser@5.51.3)(tsx@4.21.0)(yaml@2.9.1))
 
-  apps/passenger-web:
-    dependencies:
-      "@drts/contracts":
-        specifier: workspace:*
-        version: link:../../packages/contracts
-      "@drts/ui-tokens":
-        specifier: workspace:*
-        version: link:../../packages/ui-tokens
-      "@drts/ui-web":
-        specifier: workspace:*
-        version: link:../../packages/ui-web
-      next:
-        specifier: ^16.4.6
-        version: 16.4.6(@playwright/test@1.59.1)(@types/node@24.12.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      react:
-        specifier: ^19.3.0
-        version: 19.3.0
-      react-dom:
-        specifier: ^19.3.0
-        version: 19.3.0(react@19.3.0)
-      tailwindcss:
-        specifier: ^4.3.3
-        version: 4.3.3
-
   apps/platform-admin-web:
     dependencies:
       "@drts/api-client":
@@ -920,30 +872,6 @@ importers:
       "@drts/tenant-auth":
         specifier: workspace:*
         version: link:../../packages/tenant-auth
-      "@drts/ui-web":
-        specifier: workspace:*
-        version: link:../../packages/ui-web
-      next:
-        specifier: ^16.4.6
-        version: 16.4.6(@playwright/test@1.59.1)(@types/node@24.12.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      react:
-        specifier: ^19.3.0
-        version: 19.3.0
-      react-dom:
-        specifier: ^19.3.0
-        version: 19.3.0(react@19.3.0)
-
-  apps/tenant-portal-web:
-    dependencies:
-      "@drts/api-client":
-        specifier: workspace:*
-        version: link:../../packages/api-client
-      "@drts/contracts":
-        specifier: workspace:*
-        version: link:../../packages/contracts
-      "@drts/shared-types":
-        specifier: workspace:*
-        version: link:../../packages/shared-types
       "@drts/ui-web":
         specifier: workspace:*
         version: link:../../packages/ui-web

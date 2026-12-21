@@ -25,16 +25,18 @@
 // Usage:
 //   node support/sidecars/S3-VERIFY-001/scan-forbidden-vocabulary.mjs
 //   node support/sidecars/S3-VERIFY-001/scan-forbidden-vocabulary.mjs --json
+//   node support/sidecars/S3-VERIFY-001/scan-forbidden-vocabulary.mjs --audit-excluded
+//   node support/sidecars/S3-VERIFY-001/scan-forbidden-vocabulary.mjs --root <dir>
 //
-// Exit 0 when there are no BLOCKING findings; exit 1 otherwise.
+// Fail-closed exit semantics: exit 0 only when there are no scope errors
+// (missing/non-matching/empty required surface paths or empty scan) and no
+// BLOCKING findings; exit 1 otherwise.
 
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
-
-const ROOT = process.cwd();
-const JSON_OUT = process.argv.includes("--json");
 
 // ── P-5 / S-3 screen scope ───────────────────────────────────────────────────
 // §1.3 binds "所有 P-5／S-3 相關畫面" — the P-5/S-3 screen catalogue in §2.1-2.4,
@@ -60,7 +62,7 @@ const SURFACES = [
     files: [
       "apps/driver-app/app/sos.tsx", // S3-03..S3-11 SOS home, report, supplement, attachment, false alarm
       "apps/driver-app/app/trip.tsx", // S3-01/S3-02 persistent SOS entry + hold progress
-      "apps/driver-app/app/incident.tsx", // S-3 incident detail / resolved-closed
+      // apps/driver-app/app/incident.tsx was removed in PR #3447 (8d6d09758).
     ],
     dirs: [
       "apps/driver-app/components/ui",
@@ -84,9 +86,9 @@ const SURFACES = [
   {
     label: "P-5 Passenger screens (P5-01..P5-12, P5-A01..A05)",
     dirs: [
-      "apps/passenger-web/app",
-      "apps/passenger-web/components",
-      "apps/passenger-web/lib",
+      "apps/passenger-app-web/app",
+      "apps/passenger-app-web/components",
+      "apps/passenger-app-web/lib",
     ],
   },
 ];
@@ -95,6 +97,8 @@ const SURFACES = [
 const EXCLUDED = [
   {
     label: "driver-app safety-operator realm (Phase-2 FSD sandbox)",
+    // Removed in PR #3447 (8d6d09758); retained as optional so --audit-excluded still audits it automatically if ever reintroduced.
+    optional: true,
     files: ["apps/driver-app/app/safety-operator.tsx"],
   },
   {
@@ -165,9 +169,28 @@ const COPY_ATTRS = new Set([
   "errorText",
 ]);
 
-function collectFiles(dir) {
-  const abs = path.join(ROOT, dir);
-  if (!fs.existsSync(abs)) return [];
+function collectFiles(dir, root = process.cwd()) {
+  const abs = path.join(root, dir);
+  if (!fs.existsSync(abs)) {
+    return {
+      files: [],
+      error: {
+        reason: "missing-dir",
+        path: dir,
+        message: `Configured directory does not exist: ${dir}`,
+      },
+    };
+  }
+  if (!fs.statSync(abs).isDirectory()) {
+    return {
+      files: [],
+      error: {
+        reason: "not-a-dir",
+        path: dir,
+        message: `Configured directory path is not a directory: ${dir}`,
+      },
+    };
+  }
   const out = [];
   const walk = (current) => {
     for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
@@ -190,42 +213,111 @@ function collectFiles(dir) {
     }
   };
   walk(abs);
-  return out;
-}
-
-function surfaceFiles(surface) {
-  const out = [];
-  for (const f of surface.files ?? []) {
-    const abs = path.join(ROOT, f);
-    if (fs.existsSync(abs)) out.push(abs);
+  out.sort();
+  if (out.length === 0) {
+    return {
+      files: [],
+      error: {
+        reason: "empty-dir",
+        path: dir,
+        message: `Configured directory contains no scannable TS/TSX files: ${dir}`,
+      },
+    };
   }
-  for (const d of surface.dirs ?? []) out.push(...collectFiles(d));
-  return out;
+  return { files: out, error: null };
 }
 
-const blocking = [];
-const info = [];
-
-function record(bucket, file, node, source, text, hits, position) {
-  const { line, character } = source.getLineAndCharacterOfPosition(
-    node.getStart(source),
-  );
-  bucket.push({
-    file: path.relative(ROOT, file),
-    line: line + 1,
-    column: character + 1,
-    position,
-    terms: hits,
-    text: text.trim().replace(/\s+/g, " ").slice(0, 160),
-  });
+function resolveSurfaceFiles(surface, root = process.cwd()) {
+  const seen = new Set();
+  const errors = [];
+  for (const f of surface.files ?? []) {
+    const abs = path.join(root, f);
+    if (!fs.existsSync(abs)) {
+      if (!surface.optional) {
+        errors.push({
+          surface: surface.label,
+          path: f,
+          reason: "missing-file",
+          message: `Configured file does not exist: ${f}`,
+        });
+      }
+    } else if (!fs.statSync(abs).isFile()) {
+      errors.push({
+        surface: surface.label,
+        path: f,
+        reason: "not-a-file",
+        message: `Configured file path is not a file: ${f}`,
+      });
+    } else {
+      seen.add(abs);
+    }
+  }
+  for (const d of surface.dirs ?? []) {
+    const { files, error } = collectFiles(d, root);
+    if (error) {
+      if (
+        !(
+          surface.optional &&
+          (error.reason === "missing-dir" || error.reason === "empty-dir")
+        )
+      ) {
+        errors.push({ surface: surface.label, ...error });
+      }
+    }
+    for (const file of files) seen.add(file);
+  }
+  const files = [...seen].sort();
+  if (files.length === 0 && !surface.optional) {
+    errors.push({
+      surface: surface.label,
+      path: null,
+      reason: "empty-surface",
+      message: `Surface resolved to 0 scannable TS/TSX files: ${surface.label}`,
+    });
+  }
+  return { files, errors };
 }
 
-const AUDIT_EXCLUDED = process.argv.includes("--audit-excluded");
-const SCAN_SET = AUDIT_EXCLUDED ? EXCLUDED : SURFACES;
+function runScan({
+  root = process.cwd(),
+  auditExcluded = false,
+  surfaces = undefined,
+} = {}) {
+  const resolvedRoot = path.resolve(root);
+  const scanSet = surfaces ?? (auditExcluded ? EXCLUDED : SURFACES);
+  const blocking = [];
+  const info = [];
+  const errors = [];
+  const surfaceSummaries = [];
+  let filesScanned = 0;
 
-for (const surface of SCAN_SET) {
-  {
-    for (const file of surfaceFiles(surface)) {
+  const record = (bucket, file, node, source, text, hits, position) => {
+    const { line, character } = source.getLineAndCharacterOfPosition(
+      node.getStart(source),
+    );
+    bucket.push({
+      file: path.relative(resolvedRoot, file),
+      line: line + 1,
+      column: character + 1,
+      position,
+      terms: hits,
+      text: text.trim().replace(/\s+/g, " ").slice(0, 160),
+    });
+  };
+
+  for (const surface of scanSet) {
+    const { files, errors: surfaceErrors } = resolveSurfaceFiles(
+      surface,
+      resolvedRoot,
+    );
+    errors.push(...surfaceErrors);
+    surfaceSummaries.push({
+      label: surface.label,
+      filesScanned: files.length,
+    });
+    filesScanned += files.length;
+
+    for (const file of files) {
       const content = fs.readFileSync(file, "utf8");
       const source = ts.createSourceFile(
         file,
@@ -309,6 +401,7 @@ for (const surface of SCAN_SET) {
       visit(source);
 
       // ── Non-renderable occurrences (INFO): identifiers + comments ─────────
+      const relFile = path.relative(resolvedRoot, file);
       for (const { term, kind } of TERMS) {
         const pattern =
           kind === "cjk"
@@ -321,12 +414,12 @@ for (const surface of SCAN_SET) {
         while ((m = pattern.exec(content)) !== null) {
           const line = content.slice(0, m.index).split("\n").length;
           const already = [...blocking, ...info].some(
-            (f) => f.file === path.relative(ROOT, file) && f.line === line,
+            (f) => f.file === relFile && f.line === line,
           );
           if (already) continue;
           const lineText = content.split("\n")[line - 1] ?? "";
           info.push({
-            file: path.relative(ROOT, file),
+            file: relFile,
             line,
             column: 1,
             position: "identifier-or-comment",
@@ -337,50 +430,160 @@ for (const surface of SCAN_SET) {
       }
     }
   }
-}
 
-if (JSON_OUT) {
-  console.log(JSON.stringify({ blocking, info }, null, 2));
-  process.exit(blocking.length ? 1 : 0);
-}
-
-console.log(
-  AUDIT_EXCLUDED
-    ? "S3-VERIFY-001 — forbidden-vocabulary AUDIT of the deliberately EXCLUDED realms"
-    : "S3-VERIFY-001 — forbidden-vocabulary scan (P-5 / S-3 screens)",
-);
-console.log(
-  `Source list: source_specs/02_ui_visual_design_team_brief_20260720.md §1.3 (${TERMS.length} terms)`,
-);
-console.log(`Scope:       ${SCAN_SET.map((s) => s.label).join("; ")}`);
-console.log(
-  `Files:       ${SCAN_SET.reduce((n, s) => n + surfaceFiles(s).length, 0)}`,
-);
-console.log("");
-
-if (blocking.length === 0) {
-  console.log("BLOCKING (forbidden term reaches rendered copy): none");
-} else {
-  console.log(
-    `BLOCKING (forbidden term reaches rendered copy): ${blocking.length}`,
-  );
-  for (const f of blocking) {
-    console.log(
-      `  ${f.file}:${f.line}:${f.column} [${f.position}] {${f.terms.join(", ")}}`,
-    );
-    console.log(`      ${f.text}`);
+  if (filesScanned === 0) {
+    errors.push({
+      surface: null,
+      path: null,
+      reason: "empty-scan",
+      message:
+        "Scan resolved to 0 scannable TS/TSX files across all configured surfaces",
+    });
   }
+
+  const ok = blocking.length === 0 && errors.length === 0;
+  const exitCode = ok ? 0 : 1;
+
+  return {
+    ok,
+    exitCode,
+    mode: auditExcluded ? "audit-excluded" : "surfaces",
+    filesScanned,
+    surfaces: surfaceSummaries,
+    errors,
+    blocking,
+    info,
+  };
 }
 
-console.log("");
-console.log(
-  `INFO (present but not renderable — needs human confirmation): ${info.length}`,
-);
-const byTerm = new Map();
-for (const f of info)
-  for (const t of f.terms) byTerm.set(t, (byTerm.get(t) ?? 0) + 1);
-for (const [term, count] of [...byTerm.entries()].sort((a, b) => b[1] - a[1])) {
-  console.log(`  ${term}: ${count}`);
+function parseArgs(argv) {
+  let jsonOut = false;
+  let auditExcluded = false;
+  let root = process.cwd();
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--json") {
+      jsonOut = true;
+    } else if (arg === "--audit-excluded") {
+      auditExcluded = true;
+    } else if (arg === "--root") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) {
+        return { error: "Missing value for --root" };
+      }
+      root = path.resolve(value);
+      i++;
+    } else if (arg.startsWith("--root=")) {
+      const value = arg.slice("--root=".length);
+      if (!value) {
+        return { error: "Missing value for --root" };
+      }
+      root = path.resolve(value);
+    } else {
+      return { error: `Unknown argument: ${arg}` };
+    }
+  }
+
+  return { jsonOut, auditExcluded, root };
 }
 
-process.exit(blocking.length ? 1 : 0);
+function main() {
+  const parsed = parseArgs(process.argv.slice(2));
+  if (parsed.error) {
+    console.error(`Error: ${parsed.error}`);
+    process.exit(1);
+  }
+
+  const { jsonOut, auditExcluded, root } = parsed;
+  const result = runScan({ root, auditExcluded });
+  const { ok, exitCode, mode, filesScanned, surfaces, errors, blocking, info } =
+    result;
+
+  if (jsonOut) {
+    console.log(
+      JSON.stringify(
+        { ok, mode, filesScanned, surfaces, errors, blocking, info },
+        null,
+        2,
+      ),
+    );
+    process.exit(exitCode);
+  }
+
+  console.log(
+    auditExcluded
+      ? "S3-VERIFY-001 — forbidden-vocabulary AUDIT of the deliberately EXCLUDED realms"
+      : "S3-VERIFY-001 — forbidden-vocabulary scan (P-5 / S-3 screens)",
+  );
+  console.log(
+    `Source list: source_specs/02_ui_visual_design_team_brief_20260720.md §1.3 (${TERMS.length} terms)`,
+  );
+  console.log(
+    `Scope:       ${surfaces.map((s) => `${s.label} (${s.filesScanned} files)`).join("; ")}`,
+  );
+  console.log(`Files:       ${filesScanned}`);
+  console.log("");
+
+  if (errors.length > 0) {
+    console.log(
+      `ERRORS (fail-closed — missing or empty scan scope): ${errors.length}`,
+    );
+    for (const e of errors) {
+      console.log(
+        `  [${e.reason}] ${e.surface ?? "<global>"}${e.path ? ` (${e.path})` : ""}: ${e.message}`,
+      );
+    }
+    console.log("");
+  }
+
+  if (blocking.length === 0) {
+    console.log(
+      errors.length > 0
+        ? "BLOCKING (forbidden term reaches rendered copy): none (scan incomplete due to scope errors)"
+        : "BLOCKING (forbidden term reaches rendered copy): none",
+    );
+  } else {
+    console.log(
+      `BLOCKING (forbidden term reaches rendered copy): ${blocking.length}`,
+    );
+    for (const f of blocking) {
+      console.log(
+        `  ${f.file}:${f.line}:${f.column} [${f.position}] {${f.terms.join(", ")}}`,
+      );
+      console.log(`      ${f.text}`);
+    }
+  }
+
+  console.log("");
+  console.log(
+    `INFO (present but not renderable — needs human confirmation): ${info.length}`,
+  );
+  const byTerm = new Map();
+  for (const f of info)
+    for (const t of f.terms) byTerm.set(t, (byTerm.get(t) ?? 0) + 1);
+  for (const [term, count] of [...byTerm.entries()].sort(
+    (a, b) => b[1] - a[1],
+  )) {
+    console.log(`  ${term}: ${count}`);
+  }
+
+  process.exit(exitCode);
+}
+
+export {
+  SURFACES,
+  EXCLUDED,
+  TERMS,
+  collectFiles,
+  resolveSurfaceFiles,
+  runScan,
+};
+
+if (
+  process.argv[1] &&
+  fs.realpathSync(path.resolve(process.argv[1])) ===
+    fs.realpathSync(fileURLToPath(import.meta.url))
+) {
+  main();
+}
