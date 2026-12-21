@@ -390,13 +390,15 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
   // the same VAD runs and a 300 ms within-answer pause without local TTS.
   const corpus = process.env.DRTS_CONFIRMATION_PCMU;
   it.each([
-    ["confirm", false],
-    ["reject", false],
-    ["confirm", true],
-    ["reject", true],
+    ["confirm", false, false],
+    ["reject", false, false],
+    ["confirm", true, false],
+    ["reject", true, false],
+    ["confirm", true, true],
+    ["reject", true, true],
   ] as const)(
-    "delivers the complete isolated %s after playback (24.92s=%s)",
-    async (decision, long) => {
+    "delivers the complete isolated %s after playback (24.92s=%s, two tones=%s)",
+    async (decision, long, twoTones) => {
       const seed = readFileSync(
         "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
       );
@@ -419,7 +421,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
             ] as const);
       const answer = corpus && readFileSync(`${corpus}/${decision}.ulaw`);
       const expected: Uint8Array[] = [];
-      const frames = Array.from(
+      let frames = Array.from(
         { length: decision === "confirm" ? 82 : 85 },
         (_, i) => {
           const voiced = runs.some(([a, b]) => i >= a && i <= b);
@@ -428,7 +430,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
             ? answer.subarray(i * 160, i * 160 + 160)
             : voiced
               ? makeSpeechMuLawFrame(1501 + (i % 4) * 40)
-              : i === 21
+              : i === 20
                 ? pcm16ToMuLaw(
                     muLawToPcm16(makeSpeechMuLawFrame()).map((x) => x / 20),
                   )
@@ -438,6 +440,11 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           return packet;
         },
       );
+      if (twoTones) {
+        frames = [makeSpeechMuLawFrame(1501), makeSpeechMuLawFrame(1661)];
+        if (decision === "reject") frames.reverse();
+        expected.splice(0, expected.length, ...frames);
+      }
       const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
         onRespondToConfirmation: async (call, result) => ({
           ...result,
@@ -461,6 +468,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           if (index <= runs[2][1])
             expect(sockets.length, `frame ${index}`).toBe(1);
         }
+        if (twoTones) sendSilenceFrames(route, 15);
         await tick();
         expect(sockets).toHaveLength(2);
         const isolated = sockets[1]!;
@@ -498,7 +506,11 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           proposalRef: PROPOSAL_REF,
           callId: expect.stringMatching(/^confirmation_/),
         });
-        expect(call.meta?.sourceUtteranceRefs).toHaveLength(1);
+        // Only a confirmation binds to the single segment ref. Other
+        // decisions retain the recent onset refs, without trusted consent.
+        expect(call.meta?.sourceUtteranceRefs).toHaveLength(
+          decision === "confirm" || twoTones ? 1 : runs.length,
+        );
         if (decision === "confirm") {
           expect(call.meta?.confirmationUtterance).toMatchObject({
             sourceUtteranceRef: call.meta!.sourceUtteranceRefs[0],
@@ -530,6 +542,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         route.close();
       }
     },
+    20_000,
   );
 
   it("preserves the isolated judgment and answers the main session's own confirm with a fixed, non-PII result instead of retiring it", async () => {

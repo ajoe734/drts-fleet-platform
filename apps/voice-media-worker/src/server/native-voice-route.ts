@@ -287,6 +287,7 @@ export class NativeVoiceCallRoute {
   // needs a whole utterance. Only consecutive quiet frames reopen this gate,
   // even across playback, cancellation or loss of the captured segment.
   private confirmationSilenceMs = Infinity;
+  private previousSpeechCandidate = false;
   private inboundFrameSeq = 0;
   private evictedBeforeConnectSeq = 0;
   private nativeInput: NativeInputTurn | undefined;
@@ -563,14 +564,28 @@ export class NativeVoiceCallRoute {
     const assessment = this.vad.assessPcm16(muLawToPcm16(chunk));
     const turnGapMs = this.inputSilenceDurationMs();
     const startsUtterance = this.confirmationSilenceMs >= turnGapMs;
-    this.confirmationSilenceMs = assessment.speechCandidate
-      ? 0
-      : this.confirmationSilenceMs + frameDurationMs;
+    // A decaying syllable can fall just below VAD one packet before the
+    // actual pause. Give only that first packet a release margin (6 dB).
+    // It still contributes silence to the recording, never caller evidence.
+    // Keep the same boundary after a rejected frame so the suffix cannot
+    // start a new confirmation just because the prefix was retired.
+    const trailingPacket =
+      this.previousSpeechCandidate &&
+      assessment.rms >=
+        (this.options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD) / 2;
+    this.previousSpeechCandidate = assessment.speechCandidate;
+    this.confirmationSilenceMs =
+      assessment.speechCandidate || trailingPacket
+        ? 0
+        : this.confirmationSilenceMs + frameDurationMs;
     if (
       assessment.speechCandidate &&
-      (assessment.likelyEcho || !assessment.echoChecked)
+      (this.confirmationDecision ||
+        assessment.likelyEcho ||
+        !assessment.echoChecked)
     ) {
-      // Never trim an uncertain or reflected syllable out of a decision.
+      // Cancel a dispatched decision before any new input callbacks. Never
+      // trim an uncertain or reflected syllable out of a collecting segment.
       this.retireConfirmationInput();
     }
     if (assessment.speechCandidate && !assessment.likelyEcho) {
@@ -588,9 +603,6 @@ export class NativeVoiceCallRoute {
         this.startNativeInput(silenceGapMs, frameSeq);
         const ref = `utt_${this.options.sessionId}_${++this.callerUtteranceSeq}`;
         this.recordCallerUtteranceRef(ref);
-        // A short gap inside a segment has not dispatched a decision yet.
-        // Once dispatched, every new onset retires it before any queued tool.
-        if (this.confirmationDecision) this.retireConfirmationInput();
         if (
           startsUtterance &&
           assessment.echoChecked &&
@@ -1191,6 +1203,7 @@ export class NativeVoiceCallRoute {
     this.clearConfirmationReadback();
     this.suppressProviderAudioForReadback = false;
     this.confirmationSilenceMs = Infinity;
+    this.previousSpeechCandidate = false;
     this.recentCallerUtteranceRefs.length = 0;
     this.retireNativeInput();
     this.supersededUnboundEndSeqs.length = 0;
