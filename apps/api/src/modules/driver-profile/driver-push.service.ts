@@ -5,9 +5,11 @@ import type {
   DriverOpsInstructionKind,
   PlatformPresenceRecord,
 } from "@drts/contracts";
+import { withCloudDeadline } from "../../common/google-cloud/google-cloud-object-client";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import { DriverProfileService } from "./driver-profile.service";
 import {
+  DRIVER_PUSH_CLOUD_DEADLINE_MS,
   DRIVER_PUSH_FCM_ENABLED_ENV,
   DRIVER_PUSH_PROVIDER,
   DRIVER_URGENT_PUSH_EVENT_BY_KIND,
@@ -213,6 +215,14 @@ export type UrgentInstructionEvaluation =
         | "instruction_not_yet_effective"
         | "instruction_expired";
     };
+
+// Only errors from trusted application validators cross the pre-credential
+// deadline boundary unchanged (preserving domain context and fence loss).
+class PreCredentialValidationFailure extends Error {
+  constructor(readonly failure: unknown) {
+    super("Driver push pre-credential validation failed");
+  }
+}
 
 function readNonBlankString(value: unknown): string | null {
   if (typeof value !== "string") {
@@ -1123,7 +1133,8 @@ export class DriverPushService {
         });
         break;
       }
-      if (Date.parse(wireMessage.data.expires_at) <= Date.now()) {
+      const preTargetNowMs = Date.now();
+      if (Date.parse(wireMessage.data.expires_at) <= preTargetNowMs) {
         expired = true;
         outcomes.push({
           deviceId: target.deviceId,
@@ -1134,19 +1145,131 @@ export class DriverPushService {
         });
         break;
       }
+      if (
+        targetIndex === 0 &&
+        wireMessage.data.kind === "reauth_required" &&
+        !hasOnlinePresenceForReauth(
+          driverId,
+          query.platformCode,
+          initialSnapshot.presences,
+          preTargetNowMs,
+        )
+      ) {
+        instructionIneligible = true;
+        ineligibleBeforeSend = true;
+        outcomes.push({
+          deviceId: target.deviceId,
+          bindingId: target.bindingId,
+          kind: "ineligible",
+          messageId: null,
+          errorCode: null,
+        });
+        break;
+      }
 
       // Subsequent targets re-check instruction validity and device authority
       // before credential IO so revoked devices or invalidated instructions
       // do not trigger avoidable metadata requests.
       if (targetIndex > 0) {
-        const preSendInstructionCheck = await this.recheckInstructionBeforeSend(
-          query,
-          expectedIdentity,
-          command,
-          wireMessage,
-          initialEventOccurredAtMs,
-        );
-        if (preSendInstructionCheck.status === "expired") {
+        let preCredentialCheck:
+          | { kind: "proceed" }
+          | { kind: "expired" }
+          | { kind: "instruction_ineligible" }
+          | { kind: "target_ineligible" }
+          | { kind: "transient"; errorCode: string };
+        try {
+          preCredentialCheck = await withCloudDeadline(
+            DRIVER_PUSH_CLOUD_DEADLINE_MS,
+            async (signal) => {
+              try {
+                const preSendInstructionCheck =
+                  await this.recheckInstructionBeforeSend(
+                    query,
+                    expectedIdentity,
+                    command,
+                    wireMessage,
+                    initialEventOccurredAtMs,
+                    signal,
+                  );
+                signal.throwIfAborted();
+                if (preSendInstructionCheck.status === "expired") {
+                  return { kind: "expired" as const };
+                }
+                if (preSendInstructionCheck.status === "ineligible") {
+                  return { kind: "instruction_ineligible" as const };
+                }
+
+                if (
+                  !this.hasActiveProfileBinding(
+                    driverId,
+                    target.bindingId,
+                    target.deviceId,
+                  )
+                ) {
+                  return { kind: "target_ineligible" as const };
+                }
+
+                const preSendTarget =
+                  await targetResolver.findTargetForValidation(
+                    driverId,
+                    target.deviceId,
+                    target.bindingId,
+                    signal,
+                  );
+                signal.throwIfAborted();
+                if (!this.isEnabled()) {
+                  return { kind: "instruction_ineligible" as const };
+                }
+                if (
+                  !this.isValidatedTargetMatch(
+                    preSendTarget,
+                    driverId,
+                    target,
+                  ) ||
+                  !this.hasActiveProfileBinding(
+                    driverId,
+                    target.bindingId,
+                    target.deviceId,
+                  )
+                ) {
+                  return { kind: "target_ineligible" as const };
+                }
+
+                const preSendNowMs = Date.now();
+                if (
+                  wireMessage.data.kind === "reauth_required" &&
+                  !hasOnlinePresenceForReauth(
+                    driverId,
+                    query.platformCode,
+                    preSendInstructionCheck.snapshot.presences,
+                    preSendNowMs,
+                  )
+                ) {
+                  return { kind: "instruction_ineligible" as const };
+                }
+                if (Date.parse(wireMessage.data.expires_at) <= preSendNowMs) {
+                  return { kind: "expired" as const };
+                }
+                return { kind: "proceed" as const };
+              } catch (error) {
+                if (signal.aborted) {
+                  throw error;
+                }
+                throw new PreCredentialValidationFailure(error);
+              }
+            },
+          );
+        } catch (error) {
+          if (error instanceof PreCredentialValidationFailure) {
+            throw error.failure;
+          }
+          preCredentialCheck = {
+            kind: "transient",
+            errorCode: "TRANSPORT_ERROR",
+          };
+        }
+
+        if (preCredentialCheck.kind === "expired") {
           expired = true;
           outcomes.push({
             deviceId: target.deviceId,
@@ -1157,7 +1280,7 @@ export class DriverPushService {
           });
           break;
         }
-        if (preSendInstructionCheck.status === "ineligible") {
+        if (preCredentialCheck.kind === "instruction_ineligible") {
           instructionIneligible = true;
           ineligibleBeforeSend = true;
           outcomes.push({
@@ -1169,14 +1292,7 @@ export class DriverPushService {
           });
           break;
         }
-
-        if (
-          !this.hasActiveProfileBinding(
-            driverId,
-            target.bindingId,
-            target.deviceId,
-          )
-        ) {
+        if (preCredentialCheck.kind === "target_ineligible") {
           ineligibleBeforeSend = true;
           outcomes.push({
             deviceId: target.deviceId,
@@ -1187,74 +1303,16 @@ export class DriverPushService {
           });
           continue;
         }
-
-        const preSendTarget = await targetResolver.findTargetForValidation(
-          driverId,
-          target.deviceId,
-          target.bindingId,
-        );
-        if (!this.isEnabled()) {
-          instructionIneligible = true;
-          ineligibleBeforeSend = true;
+        if (preCredentialCheck.kind === "transient") {
+          transient = true;
           outcomes.push({
             deviceId: target.deviceId,
             bindingId: target.bindingId,
-            kind: "ineligible",
+            kind: "transient",
             messageId: null,
-            errorCode: null,
-          });
-          break;
-        }
-        if (
-          !this.isValidatedTargetMatch(preSendTarget, driverId, target) ||
-          !this.hasActiveProfileBinding(
-            driverId,
-            target.bindingId,
-            target.deviceId,
-          )
-        ) {
-          ineligibleBeforeSend = true;
-          outcomes.push({
-            deviceId: target.deviceId,
-            bindingId: target.bindingId,
-            kind: "ineligible",
-            messageId: null,
-            errorCode: null,
+            errorCode: preCredentialCheck.errorCode,
           });
           continue;
-        }
-
-        const preSendNowMs = Date.now();
-        if (
-          wireMessage.data.kind === "reauth_required" &&
-          !hasOnlinePresenceForReauth(
-            driverId,
-            query.platformCode,
-            preSendInstructionCheck.snapshot.presences,
-            preSendNowMs,
-          )
-        ) {
-          instructionIneligible = true;
-          ineligibleBeforeSend = true;
-          outcomes.push({
-            deviceId: target.deviceId,
-            bindingId: target.bindingId,
-            kind: "ineligible",
-            messageId: null,
-            errorCode: null,
-          });
-          break;
-        }
-        if (Date.parse(wireMessage.data.expires_at) <= preSendNowMs) {
-          expired = true;
-          outcomes.push({
-            deviceId: target.deviceId,
-            bindingId: target.bindingId,
-            kind: "expired",
-            messageId: null,
-            errorCode: null,
-          });
-          break;
         }
       }
 
@@ -1456,13 +1514,13 @@ export class DriverPushService {
     command: SendDriverUrgentInstructionCommand,
     wireMessage: DriverUrgentPushMessage,
     initialEventOccurredAtMs: number | null,
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ): Promise<
     | { status: "eligible"; snapshot: DriverPushInstructionStateSnapshot }
     | { status: "expired" }
     | { status: "ineligible" }
   > {
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     if (!this.isEnabled()) {
       return { status: "ineligible" };
     }
@@ -1476,7 +1534,7 @@ export class DriverPushService {
       command,
       signal,
     );
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     if (!latestSnapshot?.instruction) {
       return { status: "ineligible" };
     }
@@ -1529,9 +1587,9 @@ export class DriverPushService {
     if (command.revalidateInstruction) {
       const instructionValid = await command.revalidateInstruction(
         latestSnapshot.instruction,
-        signal ?? new AbortController().signal,
+        signal,
       );
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       if (!instructionValid) {
         return { status: "ineligible" };
       }

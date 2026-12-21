@@ -3830,6 +3830,1021 @@ describe("driver urgent FCM push delivery", () => {
     });
   });
 
+  describe("R6 bounded deadline and abortable signal for secondary-target pre-credential validation", () => {
+    function makeTwoTargetList(): DriverPushDeviceTarget[] {
+      return [
+        makeActiveTarget(),
+        makeActiveTarget({
+          bindingId: SECOND_BINDING_ID,
+          deviceId: SECOND_DEVICE_ID,
+          token: SECOND_DEVICE_TOKEN,
+          platform: "android",
+        }),
+      ];
+    }
+
+    function makeMetadataResponse() {
+      return Response.json(
+        {
+          token_type: "Bearer",
+          access_token: ACCESS_TOKEN,
+          expires_in: 3600,
+        },
+        { headers: { "Metadata-Flavor": "Google" } },
+      );
+    }
+
+    function makeHoldFixture() {
+      const hold = makeIncidentHoldSuppression({
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      });
+      const [instruction] = deriveDriverOpsInstructions({
+        driverId: hold.driverId,
+        suppressions: [hold],
+        nowIso: new Date().toISOString(),
+      });
+      return { hold, instruction: instruction! };
+    }
+
+    function makeFcmAckFetch() {
+      return async (_url: string | URL | Request, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body));
+        return Response.json({
+          name:
+            parsed.message.token === DEVICE_TOKEN
+              ? FCM_MESSAGE_NAME
+              : SECOND_FCM_MESSAGE_NAME,
+        });
+      };
+    }
+
+    it.each([
+      "revalidateInstruction_2nd",
+      "findTargetForValidation_2nd",
+      "resolveCurrentInstructionState_3rd",
+    ] as const)(
+      "R6-1: times out stalled %s even when ignoring signal, preserves device 1 ACK, and ignores late resolve",
+      async (stallPoint) => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+        const { hold, instruction } = makeHoldFixture();
+
+        let revalidateCalls = 0;
+        let findTargetCalls = 0;
+        let resolveInstructionCalls = 0;
+        let capturedSignal: AbortSignal | undefined;
+
+        const stalledRevalidate = deferred<boolean>();
+        const stalledTarget =
+          deferred<DriverPushValidatedDeviceTarget | null>();
+        const stalledInstruction = deferred<{
+          instruction: DriverOpsInstruction | null;
+        } | null>();
+
+        const targets = makeTwoTargetList();
+        const {
+          service,
+          driverProfileService,
+          metadataFetchStub,
+          fcmFetchStub,
+          auditNotificationService,
+        } = createHarness({
+          bindPrimary: true,
+          bindSecondary: true,
+          targets,
+          metadataFetch: async () => makeMetadataResponse(),
+          fcmFetch: makeFcmAckFetch(),
+          instructionResolver: {
+            async resolveCurrentInstructionState(query, signal) {
+              resolveInstructionCalls += 1;
+              if (
+                stallPoint === "resolveCurrentInstructionState_3rd" &&
+                resolveInstructionCalls === 3
+              ) {
+                capturedSignal = signal;
+                return stalledInstruction.promise;
+              }
+              const derived = deriveDriverOpsInstructions({
+                driverId: query.driverId,
+                suppressions: [hold],
+                nowIso: new Date().toISOString(),
+              });
+              const found = derived.find(
+                (candidate) =>
+                  candidate.driverId === query.driverId &&
+                  candidate.instructionId === query.instructionId &&
+                  candidate.kind === query.kind,
+              );
+              return { instruction: found ?? null };
+            },
+          },
+          targetResolver: {
+            async resolveActiveTargets(driverId) {
+              return targets.filter((t) => t.driverId === driverId);
+            },
+            async findTargetForValidation(
+              driverId,
+              deviceId,
+              bindingId,
+              signal,
+            ) {
+              findTargetCalls += 1;
+              if (
+                stallPoint === "findTargetForValidation_2nd" &&
+                findTargetCalls === 2
+              ) {
+                capturedSignal = signal;
+                return stalledTarget.promise;
+              }
+              const target = targets.find(
+                (t) =>
+                  t.driverId === driverId &&
+                  t.deviceId === deviceId &&
+                  t.bindingId === bindingId,
+              );
+              if (!target) {
+                return null;
+              }
+              const profile =
+                driverProfileService?.findProfileForDriver(driverId);
+              const profileBinding = profile?.deviceBindings.find(
+                (b) => b.bindingId === bindingId && b.deviceId === deviceId,
+              );
+              return {
+                ...target,
+                binding: profileBinding
+                  ? {
+                      bindingId: profileBinding.bindingId,
+                      deviceId: profileBinding.deviceId,
+                      status:
+                        profileBinding.status === "active"
+                          ? "active"
+                          : "revoked",
+                      revokedAt: profileBinding.revokedAt,
+                    }
+                  : {
+                      bindingId,
+                      deviceId,
+                      status: "revoked",
+                      revokedAt: new Date().toISOString(),
+                    },
+              };
+            },
+          },
+        });
+
+        let settled = false;
+        const pending = service
+          .sendUrgentInstruction({
+            driverId: DRIVER_ID,
+            instruction,
+            revalidateInstruction: async (_inst, signal) => {
+              revalidateCalls += 1;
+              if (
+                stallPoint === "revalidateInstruction_2nd" &&
+                revalidateCalls === 2
+              ) {
+                capturedSignal = signal;
+                return stalledRevalidate.promise;
+              }
+              return true;
+            },
+          })
+          .finally(() => {
+            settled = true;
+          });
+
+        const releaseStalled = () => {
+          stalledRevalidate.resolve(true);
+          stalledTarget.resolve(
+            makeValidatedTarget({
+              bindingId: SECOND_BINDING_ID,
+              deviceId: SECOND_DEVICE_ID,
+              token: SECOND_DEVICE_TOKEN,
+              platform: "android",
+            }),
+          );
+          stalledInstruction.resolve({ instruction });
+        };
+
+        try {
+          await vi.advanceTimersByTimeAsync(10_001);
+          expect(settled).toBe(true);
+          expect(capturedSignal).toBeInstanceOf(AbortSignal);
+          expect(capturedSignal?.aborted).toBe(true);
+
+          const result = await pending;
+          expect(result).toMatchObject({
+            status: "accepted",
+            reason: null,
+            acceptedMessageIds: [FCM_MESSAGE_NAME],
+          });
+          expect(
+            result.outcomes.map((outcome) => ({
+              deviceId: outcome.deviceId,
+              kind: outcome.kind,
+              errorCode: outcome.errorCode,
+            })),
+          ).toEqual([
+            { deviceId: DEVICE_ID, kind: "accepted", errorCode: null },
+            {
+              deviceId: SECOND_DEVICE_ID,
+              kind: "transient",
+              errorCode: "TRANSPORT_ERROR",
+            },
+          ]);
+          expect(metadataFetchStub).toHaveBeenCalledTimes(1);
+          expect(fcmFetchStub).toHaveBeenCalledTimes(1);
+
+          releaseStalled();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(metadataFetchStub).toHaveBeenCalledTimes(1);
+          expect(fcmFetchStub).toHaveBeenCalledTimes(1);
+          assertNoSensitiveLeaks(result);
+          assertNoSensitiveLeaks(auditNotificationService.listAuditLogs());
+        } finally {
+          releaseStalled();
+          await vi.advanceTimersByTimeAsync(0);
+          await pending.catch(() => {});
+        }
+      },
+    );
+
+    it("R6-2: classifies timeout as failed/provider_transient_error when no device succeeded and matches single-target timeout", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const { hold, instruction } = makeHoldFixture();
+
+      // Sub-case A: device 1 returns FCM 503 transient, device 2 stalls on revalidateInstruction #2.
+      let revalidateCallsA = 0;
+      let signalA: AbortSignal | undefined;
+      const stalledA = deferred<boolean>();
+      const harnessA = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        instructionSource: { suppressions: [hold] },
+        metadataFetch: async () => makeMetadataResponse(),
+        fcmFetch: async () =>
+          Response.json({ error: { status: "UNAVAILABLE" } }, { status: 503 }),
+      });
+      let settledA = false;
+      const pendingA = harnessA.service
+        .sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction,
+          revalidateInstruction: async (_inst, signal) => {
+            revalidateCallsA += 1;
+            if (revalidateCallsA === 2) {
+              signalA = signal;
+              return stalledA.promise;
+            }
+            return true;
+          },
+        })
+        .finally(() => {
+          settledA = true;
+        });
+
+      try {
+        await vi.advanceTimersByTimeAsync(10_001);
+        expect(settledA).toBe(true);
+        expect(signalA).toBeInstanceOf(AbortSignal);
+        expect(signalA?.aborted).toBe(true);
+        const resultA = await pendingA;
+        expect(resultA).toMatchObject({
+          status: "failed",
+          reason: "provider_transient_error",
+          acceptedMessageIds: [],
+        });
+        expect(
+          resultA.outcomes.map((outcome) => ({
+            deviceId: outcome.deviceId,
+            kind: outcome.kind,
+            errorCode: outcome.errorCode,
+          })),
+        ).toEqual([
+          { deviceId: DEVICE_ID, kind: "transient", errorCode: "UNAVAILABLE" },
+          {
+            deviceId: SECOND_DEVICE_ID,
+            kind: "transient",
+            errorCode: "TRANSPORT_ERROR",
+          },
+        ]);
+        expect(harnessA.metadataFetchStub).toHaveBeenCalledTimes(1);
+        expect(harnessA.fcmFetchStub).toHaveBeenCalledTimes(1);
+
+        stalledA.resolve(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(harnessA.metadataFetchStub).toHaveBeenCalledTimes(1);
+        expect(harnessA.fcmFetchStub).toHaveBeenCalledTimes(1);
+      } finally {
+        stalledA.resolve(true);
+        await vi.advanceTimersByTimeAsync(0);
+        await pendingA.catch(() => {});
+      }
+
+      // Sub-case B: device 1 revoked during metadata 1 (ineligible), device 2 stalls on revalidateInstruction #2.
+      let metadataCallsB = 0;
+      let revalidateCallsB = 0;
+      let signalB: AbortSignal | undefined;
+      const stalledB = deferred<boolean>();
+      const harnessB = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: makeTwoTargetList(),
+        instructionSource: { suppressions: [hold] },
+        metadataFetch: async () => {
+          metadataCallsB += 1;
+          if (metadataCallsB === 1) {
+            harnessB.driverProfileService!.recordDeviceBindingRevocation(
+              DRIVER_ID,
+              BINDING_ID,
+              new Date().toISOString(),
+            );
+          }
+          return makeMetadataResponse();
+        },
+        fcmFetch: makeFcmAckFetch(),
+      });
+      let settledB = false;
+      const pendingB = harnessB.service
+        .sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction,
+          revalidateInstruction: async (_inst, signal) => {
+            revalidateCallsB += 1;
+            if (revalidateCallsB === 2) {
+              signalB = signal;
+              return stalledB.promise;
+            }
+            return true;
+          },
+        })
+        .finally(() => {
+          settledB = true;
+        });
+
+      try {
+        await vi.advanceTimersByTimeAsync(10_001);
+        expect(settledB).toBe(true);
+        expect(signalB).toBeInstanceOf(AbortSignal);
+        expect(signalB?.aborted).toBe(true);
+        const resultB = await pendingB;
+        expect(resultB).toMatchObject({
+          status: "failed",
+          reason: "provider_transient_error",
+          acceptedMessageIds: [],
+        });
+        expect(
+          resultB.outcomes.map((outcome) => ({
+            deviceId: outcome.deviceId,
+            kind: outcome.kind,
+            errorCode: outcome.errorCode,
+          })),
+        ).toEqual([
+          { deviceId: DEVICE_ID, kind: "ineligible", errorCode: null },
+          {
+            deviceId: SECOND_DEVICE_ID,
+            kind: "transient",
+            errorCode: "TRANSPORT_ERROR",
+          },
+        ]);
+        expect(harnessB.metadataFetchStub).toHaveBeenCalledTimes(1);
+        expect(harnessB.fcmFetchStub).not.toHaveBeenCalled();
+
+        stalledB.resolve(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(harnessB.metadataFetchStub).toHaveBeenCalledTimes(1);
+        expect(harnessB.fcmFetchStub).not.toHaveBeenCalled();
+      } finally {
+        stalledB.resolve(true);
+        await vi.advanceTimersByTimeAsync(0);
+        await pendingB.catch(() => {});
+      }
+
+      // Single-target control: revalidateInstruction #1 stalls.
+      let singleSignal: AbortSignal | undefined;
+      const stalledSingle = deferred<boolean>();
+      const singleHarness = createHarness({
+        instructionSource: { suppressions: [hold] },
+        metadataFetch: async () => makeMetadataResponse(),
+        fcmFetch: makeFcmAckFetch(),
+      });
+      let singleSettled = false;
+      const pendingSingle = singleHarness.service
+        .sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction,
+          revalidateInstruction: async (_inst, signal) => {
+            singleSignal = signal;
+            return stalledSingle.promise;
+          },
+        })
+        .finally(() => {
+          singleSettled = true;
+        });
+
+      try {
+        await vi.advanceTimersByTimeAsync(10_001);
+        expect(singleSettled).toBe(true);
+        expect(singleSignal).toBeInstanceOf(AbortSignal);
+        expect(singleSignal?.aborted).toBe(true);
+        expect(await pendingSingle).toMatchObject({
+          status: "failed",
+          reason: "provider_transient_error",
+          acceptedMessageIds: [],
+        });
+        expect(singleHarness.fcmFetchStub).not.toHaveBeenCalled();
+      } finally {
+        stalledSingle.resolve(true);
+        await vi.advanceTimersByTimeAsync(0);
+        await pendingSingle.catch(() => {});
+      }
+    });
+
+    it("R6-3: passes live signals in normal two-target sends, propagates domain errors, and preserves R1b final merged query", async () => {
+      const { hold, instruction } = makeHoldFixture();
+      const targets = makeTwoTargetList();
+      const observedSignals: Record<
+        string,
+        { isSignal: boolean; aborted: boolean }
+      > = {};
+
+      let resolveCalls = 0;
+      let findCalls = 0;
+      let revalidateCalls = 0;
+
+      const normalHarness = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets,
+        metadataFetch: async () => makeMetadataResponse(),
+        fcmFetch: makeFcmAckFetch(),
+        instructionResolver: {
+          async resolveCurrentInstructionState(query, signal) {
+            resolveCalls += 1;
+            if (resolveCalls === 3) {
+              observedSignals.resolve_3 = {
+                isSignal: signal instanceof AbortSignal,
+                aborted: Boolean(signal?.aborted),
+              };
+            }
+            const derived = deriveDriverOpsInstructions({
+              driverId: query.driverId,
+              suppressions: [hold],
+              nowIso: new Date().toISOString(),
+            });
+            return {
+              instruction:
+                derived.find(
+                  (c) =>
+                    c.driverId === query.driverId &&
+                    c.instructionId === query.instructionId &&
+                    c.kind === query.kind,
+                ) ?? null,
+            };
+          },
+        },
+        targetResolver: {
+          async resolveActiveTargets(driverId) {
+            return targets.filter((t) => t.driverId === driverId);
+          },
+          async findTargetForValidation(driverId, deviceId, bindingId, signal) {
+            findCalls += 1;
+            if (findCalls === 2) {
+              observedSignals.find_2 = {
+                isSignal: signal instanceof AbortSignal,
+                aborted: Boolean(signal?.aborted),
+              };
+            }
+            const target = targets.find(
+              (t) =>
+                t.driverId === driverId &&
+                t.deviceId === deviceId &&
+                t.bindingId === bindingId,
+            );
+            return target
+              ? {
+                  ...target,
+                  binding: makeActiveBindingAuthority(bindingId, deviceId),
+                }
+              : null;
+          },
+        },
+      });
+
+      const normalResult = await normalHarness.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction,
+        revalidateInstruction: async (_inst, signal) => {
+          revalidateCalls += 1;
+          if (revalidateCalls === 2) {
+            observedSignals.revalidate_2 = {
+              isSignal: signal instanceof AbortSignal,
+              aborted: signal.aborted,
+            };
+          }
+          return true;
+        },
+      });
+
+      expect(normalResult).toMatchObject({
+        status: "accepted",
+        reason: null,
+        acceptedMessageIds: [FCM_MESSAGE_NAME, SECOND_FCM_MESSAGE_NAME],
+      });
+      expect(normalHarness.metadataFetchStub).toHaveBeenCalledTimes(2);
+      expect(normalHarness.fcmFetchStub).toHaveBeenCalledTimes(2);
+      expect(observedSignals).toEqual({
+        resolve_3: { isSignal: true, aborted: false },
+        revalidate_2: { isSignal: true, aborted: false },
+        find_2: { isSignal: true, aborted: false },
+      });
+
+      // Domain errors propagate unchanged from all three secondary validation steps.
+      for (const failPoint of [
+        "revalidateInstruction_2nd",
+        "findTargetForValidation_2nd",
+        "resolveCurrentInstructionState_3rd",
+      ] as const) {
+        const domainError = new Error("DOMAIN_FENCE_LOST");
+        let rCalls = 0;
+        let fCalls = 0;
+        let iCalls = 0;
+        const errHarness = createHarness({
+          bindPrimary: true,
+          bindSecondary: true,
+          targets,
+          metadataFetch: async () => makeMetadataResponse(),
+          fcmFetch: makeFcmAckFetch(),
+          instructionResolver: {
+            async resolveCurrentInstructionState(query) {
+              iCalls += 1;
+              if (
+                failPoint === "resolveCurrentInstructionState_3rd" &&
+                iCalls === 3
+              ) {
+                throw domainError;
+              }
+              const derived = deriveDriverOpsInstructions({
+                driverId: query.driverId,
+                suppressions: [hold],
+                nowIso: new Date().toISOString(),
+              });
+              return {
+                instruction:
+                  derived.find(
+                    (c) =>
+                      c.driverId === query.driverId &&
+                      c.instructionId === query.instructionId &&
+                      c.kind === query.kind,
+                  ) ?? null,
+              };
+            },
+          },
+          targetResolver: {
+            async resolveActiveTargets(driverId) {
+              return targets.filter((t) => t.driverId === driverId);
+            },
+            async findTargetForValidation(driverId, deviceId, bindingId) {
+              fCalls += 1;
+              if (failPoint === "findTargetForValidation_2nd" && fCalls === 2) {
+                throw domainError;
+              }
+              const target = targets.find(
+                (t) =>
+                  t.driverId === driverId &&
+                  t.deviceId === deviceId &&
+                  t.bindingId === bindingId,
+              );
+              return target
+                ? {
+                    ...target,
+                    binding: makeActiveBindingAuthority(bindingId, deviceId),
+                  }
+                : null;
+            },
+          },
+        });
+
+        await expect(
+          errHarness.service.sendUrgentInstruction({
+            driverId: DRIVER_ID,
+            instruction,
+            revalidateInstruction: async () => {
+              rCalls += 1;
+              if (failPoint === "revalidateInstruction_2nd" && rCalls === 2) {
+                throw domainError;
+              }
+              return true;
+            },
+          }),
+          failPoint,
+        ).rejects.toBe(domainError);
+        expect(errHarness.metadataFetchStub, failPoint).toHaveBeenCalledTimes(
+          1,
+        );
+        expect(errHarness.fcmFetchStub, failPoint).toHaveBeenCalledTimes(1);
+      }
+
+      // R1b preserved: target 2 revoked during metadata 2 is still blocked by final merged findTargetForValidation.
+      let metaLateCalls = 0;
+      const lateRevokeSignals: boolean[] = [];
+      const lateHarness = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets,
+        instructionSource: { suppressions: [hold] },
+        metadataFetch: async () => {
+          metaLateCalls += 1;
+          if (metaLateCalls === 2) {
+            lateHarness.driverProfileService!.recordDeviceBindingRevocation(
+              DRIVER_ID,
+              SECOND_BINDING_ID,
+              new Date().toISOString(),
+            );
+          }
+          return makeMetadataResponse();
+        },
+        fcmFetch: makeFcmAckFetch(),
+        targetResolver: {
+          async resolveActiveTargets(driverId) {
+            return targets.filter((t) => t.driverId === driverId);
+          },
+          async findTargetForValidation(driverId, deviceId, bindingId, signal) {
+            lateRevokeSignals.push(signal instanceof AbortSignal);
+            const target = targets.find(
+              (t) =>
+                t.driverId === driverId &&
+                t.deviceId === deviceId &&
+                t.bindingId === bindingId,
+            );
+            if (!target) {
+              return null;
+            }
+            const profile =
+              lateHarness.driverProfileService?.findProfileForDriver(driverId);
+            const profileBinding = profile?.deviceBindings.find(
+              (b) => b.bindingId === bindingId && b.deviceId === deviceId,
+            );
+            return {
+              ...target,
+              binding: profileBinding
+                ? {
+                    bindingId: profileBinding.bindingId,
+                    deviceId: profileBinding.deviceId,
+                    status:
+                      profileBinding.status === "active" ? "active" : "revoked",
+                    revokedAt: profileBinding.revokedAt,
+                  }
+                : {
+                    bindingId,
+                    deviceId,
+                    status: "revoked",
+                    revokedAt: new Date().toISOString(),
+                  },
+            };
+          },
+        },
+      });
+
+      const lateResult = await lateHarness.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction,
+      });
+      expect(lateResult).toMatchObject({
+        status: "accepted",
+        reason: null,
+        acceptedMessageIds: [FCM_MESSAGE_NAME],
+      });
+      expect(lateHarness.metadataFetchStub).toHaveBeenCalledTimes(2);
+      expect(lateHarness.fcmFetchStub).toHaveBeenCalledTimes(1);
+      expect(
+        lateResult.outcomes.map((o) => ({
+          deviceId: o.deviceId,
+          kind: o.kind,
+        })),
+      ).toEqual([
+        { deviceId: DEVICE_ID, kind: "accepted" },
+        { deviceId: SECOND_DEVICE_ID, kind: "ineligible" },
+      ]);
+      expect(lateRevokeSignals).toEqual([true, true, true]);
+    });
+  });
+
+  describe("R7 first-target reauth_required synchronous heartbeat guard before metadata", () => {
+    function makeReauthPresenceSetup(
+      heartbeatAgeMs: number,
+      nowMs: number,
+      nowIso: string,
+    ) {
+      const lastHeartbeatAt = new Date(nowMs - heartbeatAgeMs).toISOString();
+      const db = {
+        isEnabled: () => true,
+        query: async (sql: string) => {
+          if (sql.includes("phase1_platform_presence")) {
+            return {
+              rows: [
+                {
+                  driver_id: DRIVER_ID,
+                  platform_code: "uber",
+                  account_id: "acc-uber-1",
+                  online_status: "online",
+                  eligibility: "eligible",
+                  token_expires_at: null,
+                  reauth_required: false,
+                  last_online_at: new Date(nowMs - 600_000).toISOString(),
+                  last_offline_at: null,
+                  last_heartbeat_at: lastHeartbeatAt,
+                  updated_at: nowIso,
+                  record: {},
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+      } as unknown as DatabaseService;
+
+      const presenceRepo = new PlatformPresenceRepository(db);
+      const presenceService = new PlatformPresenceService(presenceRepo);
+      const task = {
+        taskId: "task-reauth-r7-1",
+        orderId: "order-reauth-r7-1",
+        orderDomain: "forwarded",
+        sourcePlatform: "uber",
+        requiresReauth: true,
+        allowedActions: [],
+        updatedAt: new Date(nowMs - 5_000).toISOString(),
+      } as unknown as UnifiedDriverTaskView;
+
+      return { presenceService, task };
+    }
+
+    function delayMs(ms: number): Promise<void> {
+      return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+      });
+    }
+
+    it("R7-1: blocks metadata and POST when reauth_required heartbeat naturally expires during resolveActiveTargets without mutating DB", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const { presenceService, task } = makeReauthPresenceSetup(
+        299_000,
+        nowMs,
+        nowIso,
+      );
+
+      const initialSummary = await presenceService.summary(DRIVER_ID);
+      expect(initialSummary.ownedDispatchBlock?.reason ?? null).toBeNull();
+      const [reauthInst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        presences: initialSummary.presences,
+        tasks: [task],
+        nowIso,
+      });
+
+      let summaryBeforeReturnBlock: string | null = null;
+      let instructionResolveCalls = 0;
+      const targets = [makeActiveTarget()];
+
+      const harness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => {
+            instructionResolveCalls += 1;
+            const summary = await presenceService.summary(DRIVER_ID);
+            const [derived] = deriveDriverOpsInstructions({
+              driverId: DRIVER_ID,
+              presences: summary.presences,
+              tasks: [task],
+              nowIso: new Date().toISOString(),
+            });
+            return {
+              instruction: derived ?? null,
+              presences: summary.presences,
+            };
+          },
+        },
+        targetResolver: {
+          async resolveActiveTargets(driverId) {
+            await delayMs(1_200);
+            const summaryAfterDelay = await presenceService.summary(driverId);
+            summaryBeforeReturnBlock =
+              summaryAfterDelay.ownedDispatchBlock?.reason ?? null;
+            return targets.filter((t) => t.driverId === driverId);
+          },
+          async findTargetForValidation(driverId, deviceId, bindingId) {
+            const target = targets.find(
+              (t) =>
+                t.driverId === driverId &&
+                t.deviceId === deviceId &&
+                t.bindingId === bindingId,
+            );
+            return target
+              ? {
+                  ...target,
+                  binding: makeActiveBindingAuthority(bindingId, deviceId),
+                }
+              : null;
+          },
+        },
+      });
+
+      const pending = harness.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: reauthInst!,
+      });
+      await vi.advanceTimersByTimeAsync(1_200);
+      const result = await pending;
+
+      expect(summaryBeforeReturnBlock).toBe("heartbeat_expired");
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+        acceptedMessageIds: [],
+      });
+      expect(result.outcomes).toEqual([
+        {
+          deviceId: DEVICE_ID,
+          bindingId: BINDING_ID,
+          kind: "ineligible",
+          messageId: null,
+          errorCode: null,
+        },
+      ]);
+      expect(harness.metadataFetchStub).not.toHaveBeenCalled();
+      expect(harness.fcmFetchStub).not.toHaveBeenCalled();
+      expect(instructionResolveCalls).toBe(1);
+      assertNoSensitiveLeaks(result);
+      assertNoSensitiveLeaks(harness.auditNotificationService.listAuditLogs());
+    });
+
+    it("R7-2: accepts fresh 30s reauth_required heartbeat after the same 1200ms resolveActiveTargets delay", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const { presenceService, task } = makeReauthPresenceSetup(
+        30_000,
+        nowMs,
+        nowIso,
+      );
+
+      const initialSummary = await presenceService.summary(DRIVER_ID);
+      expect(initialSummary.ownedDispatchBlock?.reason ?? null).toBeNull();
+      const [reauthInst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        presences: initialSummary.presences,
+        tasks: [task],
+        nowIso,
+      });
+
+      const targets = [makeActiveTarget()];
+      const harness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => {
+            const summary = await presenceService.summary(DRIVER_ID);
+            const [derived] = deriveDriverOpsInstructions({
+              driverId: DRIVER_ID,
+              presences: summary.presences,
+              tasks: [task],
+              nowIso: new Date().toISOString(),
+            });
+            return {
+              instruction: derived ?? null,
+              presences: summary.presences,
+            };
+          },
+        },
+        targetResolver: {
+          async resolveActiveTargets(driverId) {
+            await delayMs(1_200);
+            return targets.filter((t) => t.driverId === driverId);
+          },
+          async findTargetForValidation(driverId, deviceId, bindingId) {
+            const target = targets.find(
+              (t) =>
+                t.driverId === driverId &&
+                t.deviceId === deviceId &&
+                t.bindingId === bindingId,
+            );
+            return target
+              ? {
+                  ...target,
+                  binding: makeActiveBindingAuthority(bindingId, deviceId),
+                }
+              : null;
+          },
+        },
+      });
+
+      const pending = harness.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: reauthInst!,
+      });
+      await vi.advanceTimersByTimeAsync(1_200);
+      const result = await pending;
+
+      expect(result).toMatchObject({
+        status: "accepted",
+        reason: null,
+        acceptedMessageIds: [FCM_MESSAGE_NAME],
+      });
+      expect(harness.metadataFetchStub).toHaveBeenCalledTimes(1);
+      expect(harness.fcmFetchStub).toHaveBeenCalledTimes(1);
+    });
+
+    it("R7-3: preserves POST pre-send revalidation when heartbeat naturally expires during metadata fetch", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const { presenceService, task } = makeReauthPresenceSetup(
+        299_000,
+        nowMs,
+        nowIso,
+      );
+
+      const initialSummary = await presenceService.summary(DRIVER_ID);
+      const [reauthInst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        presences: initialSummary.presences,
+        tasks: [task],
+        nowIso,
+      });
+
+      const targets = [makeActiveTarget()];
+      const harness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => {
+            const summary = await presenceService.summary(DRIVER_ID);
+            const [derived] = deriveDriverOpsInstructions({
+              driverId: DRIVER_ID,
+              presences: summary.presences,
+              tasks: [task],
+              nowIso: new Date().toISOString(),
+            });
+            return {
+              instruction: derived ?? null,
+              presences: summary.presences,
+            };
+          },
+        },
+        targetResolver: {
+          async resolveActiveTargets(driverId) {
+            await delayMs(200);
+            return targets.filter((t) => t.driverId === driverId);
+          },
+          async findTargetForValidation(driverId, deviceId, bindingId) {
+            const target = targets.find(
+              (t) =>
+                t.driverId === driverId &&
+                t.deviceId === deviceId &&
+                t.bindingId === bindingId,
+            );
+            return target
+              ? {
+                  ...target,
+                  binding: makeActiveBindingAuthority(bindingId, deviceId),
+                }
+              : null;
+          },
+        },
+        metadataFetch: async () => {
+          await delayMs(1_000);
+          return Response.json(
+            {
+              token_type: "Bearer",
+              access_token: ACCESS_TOKEN,
+              expires_in: 3600,
+            },
+            { headers: { "Metadata-Flavor": "Google" } },
+          );
+        },
+      });
+
+      const pending = harness.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: reauthInst!,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const result = await pending;
+
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+        acceptedMessageIds: [],
+      });
+      expect(harness.metadataFetchStub).toHaveBeenCalledTimes(1);
+      expect(harness.fcmFetchStub).not.toHaveBeenCalled();
+    });
+  });
+
   describe("DriverProfileModule NestJS composition", () => {
     it.each([undefined, "false", "true"])(
       "resolves DriverPushService and DRIVER_PUSH_PROVIDER with flag %s and fails closed with zero HTTP",
