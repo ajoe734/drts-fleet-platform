@@ -386,16 +386,25 @@ function assertNonPiiShortCircuitReply(
 }
 
 describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
+  // Synthetic caller controls isolate the media gate. Only the child Wire
+  // supplies semantics, and the domain API response is a test double.
   it.each([
-    ["confirm", 1501],
-    ["reject", 1661],
+    ["confirm", 1501, 1661],
+    ["reject", 1661, 1501],
   ] as const)(
     "delivers the independent caller audio and isolated %s after 24.92s of playback",
-    async (decision, frequency) => {
+    async (decision, first, second) => {
       const seed = readFileSync(
         "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
       );
       const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+        onRespondToConfirmation: async (call, result) => ({
+          ...result,
+          data:
+            call.decision === "reject"
+              ? { decision_status: "rejected", proposal_ref: call.proposalRef }
+              : { effect: "create_booking", receipt_status: "succeeded" },
+        }),
         playConfirmationReadback: async (_result, _signal, meta) => {
           for (let i = 0; i < 1246; i++) {
             const start = (i * 160) % seed.length;
@@ -411,8 +420,8 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         const primary = sockets[0]!;
         await armConfirmation(primary);
         const frames = [
-          makeSpeechMuLawFrame(frequency),
-          makeSpeechMuLawFrame(3162 - frequency),
+          makeSpeechMuLawFrame(first),
+          makeSpeechMuLawFrame(second),
         ];
         for (const frame of frames) route.handleInboundAudio(frame);
         expect(sockets).toHaveLength(1);
@@ -475,7 +484,10 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           ),
         ).toMatchObject({
           outcome: "ok",
-          data: { status: decision === "confirm" ? "accepted" : "reject" },
+          data:
+            decision === "reject"
+              ? { decision_status: "rejected", proposal_ref: PROPOSAL_REF }
+              : { effect: "create_booking", receipt_status: "succeeded" },
         });
       } finally {
         route.close();

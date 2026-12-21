@@ -306,6 +306,48 @@ describe("per-playback G.711 confirmation echo reference", () => {
     expect(ref.isLikelyEcho(replay(277, -0.45))).toBeUndefined();
   });
 
+  it("finds isolated two-path echoes across projection blocks at both parities", () => {
+    let seed = 31;
+    let previous = 0;
+    const audio = pcm16ToMuLaw(
+      Int16Array.from({ length: 24000 }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        // Keep energy in the adjacent-pair projection for this positive
+        // match test. A degenerate projection must remain indeterminate.
+        const sample = (seed >>> 16) - 32768;
+        const filtered = (previous + sample) / 2;
+        previous = sample;
+        return filtered;
+      }),
+    );
+    const played = muLawToPcm16(audio);
+    const ref = referenceFor(audio);
+    try {
+      for (const [start, delay] of [
+        [255, 1],
+        [256, 31],
+        [511, 32],
+        [512, 33],
+        [1025, 239],
+        [audio.length - frame, 240],
+      ] as const) {
+        const mixed = played
+          .slice(start, start + frame)
+          .map((x, i) =>
+            Math.round(
+              0.5 * (x + (delay === 1 ? 1 : -1) * played[start + i - delay]!),
+            ),
+          );
+        expect(
+          ref.isLikelyEcho(muLawToPcm16(pcm16ToMuLaw(mixed))),
+          `offset ${start} delay ${delay}`,
+        ).toBe(true);
+      }
+    } finally {
+      ref.dispose();
+    }
+  });
+
   it.each([false, true])(
     "screens a 24.92s Mandarin readback with repeated history=%s",
     (repeat) => {
