@@ -191,7 +191,7 @@ function setupGeminiConfirmationRoute(options: SetupRouteOptions = {}) {
   return { route, adapter, sockets, confirmCalls };
 }
 
-function setupOpenAiConfirmationRoute() {
+function setupOpenAiConfirmationRoute(options: SetupRouteOptions = {}) {
   const sockets: Wire[] = [];
   const adapter = new OpenAiRealtimeDuplexSession(
     () => {
@@ -207,7 +207,7 @@ function setupOpenAiConfirmationRoute() {
     sessionId: "openai-preempt-session",
     scopeId: "openai-preempt-scope",
     principalId: "native_voice_provider",
-    pbx: { sendAudio: () => undefined, flush: () => undefined },
+    pbx: options.pbx ?? { sendAudio: () => undefined, flush: () => undefined },
     outputSampleRateHz: 8_000,
     createDuplexSession: () => adapter,
     executeToolCall: async (proposal, callId, _signal, meta) => {
@@ -250,12 +250,14 @@ function setupOpenAiConfirmationRoute() {
             correlation_ref: callId,
           };
     },
-    playConfirmationReadback: async (_result, _signal, meta) => {
-      meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
-      meta?.onReadbackFrameTransmitted?.(readbackToneFrame(160));
-      meta?.onArmed?.(1);
-      return true;
-    },
+    playConfirmationReadback:
+      options.playConfirmationReadback ??
+      (async (_result, _signal, meta) => {
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(160));
+        meta?.onArmed?.(1);
+        return true;
+      }),
   });
   return { route, adapter, sockets, confirmCalls };
 }
@@ -308,18 +310,7 @@ async function armConfirmation(
   }
   if (previous) {
     for (let i = 0; i < previous.length; i += 160) {
-      const pcm = muLawToPcm16(previous.subarray(i, i + 160));
-      const samples = Int16Array.from(
-        Array.from(pcm).flatMap((x) => [x, x, x]),
-      );
-      const data = Buffer.from(samples.buffer).toString("base64");
-      primary.message({
-        serverContent: {
-          modelTurn: {
-            parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }],
-          },
-        },
-      });
+      sendGeminiAudio(primary, previous.subarray(i, i + 160));
       vi.advanceTimersByTime(20);
     }
     primary.message({ serverContent: { turnComplete: true } });
@@ -487,33 +478,31 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     followUpSeconds?: number,
   ) {
     let transmitted = 0;
-    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
-      pbx: {
-        sendAudio: (_id, chunk, sent) => {
-          transmitted += chunk.length;
-          sent?.();
+    const { route, adapter, sockets, confirmCalls } =
+      setupGeminiConfirmationRoute({
+        pbx: {
+          sendAudio: (_id, chunk, sent) => {
+            transmitted += chunk.length;
+            sent?.();
+          },
+          flush: () => undefined,
         },
-        flush: () => undefined,
-      },
-      playConfirmationReadback: async (_result, _signal, meta) => {
-        for (let i = 0; i < playback.length; i += 160) {
-          meta?.onReadbackFrameTransmitted?.(playback.subarray(i, i + 160));
-          vi.advanceTimersByTime(20);
-        }
-        meta?.onArmed?.(1);
-        return true;
-      },
-    });
+        playConfirmationReadback: async (_result, _signal, meta) => {
+          for (let i = 0; i < playback.length; i += 160) {
+            meta?.onReadbackFrameTransmitted?.(playback.subarray(i, i + 160));
+            vi.advanceTimersByTime(20);
+          }
+          meta?.onArmed?.(1);
+          return true;
+        },
+      });
     try {
       vi.useFakeTimers({ toFake: ["performance"] });
       await armConfirmation(sockets[0]!, previous);
       expect(transmitted).toBe(previous?.length ?? 0);
       if (followUpSeconds !== undefined) {
         const primary = sockets[0]!;
-        const recorded = vi.spyOn(
-          ConfirmationEchoReference.prototype,
-          "recordFollowUp",
-        );
+        const cancel = vi.spyOn(adapter, "cancelResponse");
         const speech = Buffer.concat(
           Array.from({ length: 50 }, () => readbackToneFrame(0)),
         );
@@ -522,11 +511,9 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           vi.advanceTimersByTime(1000);
         }
         primary.message({ serverContent: { turnComplete: true } });
-        expect
-          .soft(recorded.mock.results.map((r) => r.value))
-          .toEqual(Array(Math.min(followUpSeconds, 5)).fill(true));
-        recorded.mockRestore();
-        expect.soft(transmitted).toBe(Math.min(followUpSeconds, 5) * 8000);
+        // 24.92 s prompt + 80 ms of boundary padding leaves exactly 5 s.
+        expect(cancel).toHaveBeenCalledTimes(followUpSeconds > 5 ? 1 : 0);
+        expect(transmitted).toBe(Math.min(followUpSeconds, 5) * 8000);
       }
       vi.advanceTimersByTime(delay);
       const expected: Uint8Array[] = [];
@@ -647,27 +634,175 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
-  it.each(["confirm", "reject"] as const)(
-    "isolates %s after 6s of follow-up speech",
-    async (decision) => {
-      const seed = readFileSync(
-        "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+  const corpus = process.env.DRTS_CONFIRMATION_PCMU;
+  function longPrompt() {
+    if (corpus) return readFileSync(`${corpus}/summary.ulaw`);
+    const seed = readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+    );
+    return Buffer.concat([seed, seed, seed, seed], 1246 * 160);
+  }
+
+  for (const decision of ["confirm", "reject"] as const) {
+    it.each([0, 2, 5, 6, 12, 30])(
+      `isolates ${decision} after %is of follow-up speech`,
+      async (seconds) => {
+        const answer = corpus
+          ? readFileSync(`${corpus}/${decision}.ulaw`)
+          : Buffer.concat(
+              Array.from({ length: 10 }, () =>
+                makeSpeechMuLawFrame(decision === "confirm" ? 1501 : 1661),
+              ),
+            );
+        await replayAnswer(
+          longPrompt(),
+          answer,
+          decision,
+          0,
+          undefined,
+          seconds,
+        );
+      },
+      15000,
+    );
+  }
+
+  it.each(["drain", "barge-in", "echo"] as const)(
+    "reserves irregular queued deltas across responses until %s",
+    async (mode) => {
+      const queue: {
+        audio: Uint8Array;
+        transmit: () => void;
+        discard: () => void;
+      }[] = [];
+      const sent: Uint8Array[] = [];
+      const { route, adapter, sockets } = setupGeminiConfirmationRoute({
+        playConfirmationReadback: playPackets(longPrompt()),
+        pbx: {
+          sendAudio: (_id, audio, transmit, discard) => {
+            queue.push({
+              audio,
+              transmit: () => {
+                sent.push(audio);
+                transmit?.();
+              },
+              discard: () => discard?.(),
+            });
+            return "queued";
+          },
+          flush: () => {
+            for (const item of queue.splice(0)) item.discard();
+          },
+        },
+      });
+      const recorded = vi.spyOn(
+        ConfirmationEchoReference.prototype,
+        "recordFollowUp",
       );
-      await replayAnswer(
-        Buffer.concat([seed, seed, seed, seed], 1246 * 160),
-        Buffer.concat(
-          Array.from({ length: 10 }, () =>
-            makeSpeechMuLawFrame(decision === "confirm" ? 1501 : 1661),
-          ),
-        ),
-        decision,
-        0,
-        undefined,
-        6,
-      );
+      const cancel = vi.spyOn(adapter, "cancelResponse");
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        const generation = route.fence.getGeneration();
+        const frame = makeSpeechMuLawFrame(827);
+        const audio = Buffer.concat(Array.from({ length: 246 }, () => frame));
+        // Two padded boundaries leave 39,360 samples. First turn ends
+        // before its final queued delta reaches the carrier.
+        sendGeminiAudio(primary, audio.subarray(0, 117));
+        sendGeminiAudio(primary, audio.subarray(117, 17003));
+        primary.message({ serverContent: { turnComplete: true } });
+        expect(recorded).not.toHaveBeenCalled();
+        queue.shift()!.transmit();
+        sendGeminiAudio(primary, audio.subarray(17003, 20001));
+        sendGeminiAudio(primary, audio.subarray(20001));
+        sendGeminiAudio(primary, frame.subarray(0, 1));
+        sendGeminiAudio(primary, frame);
+        expect(cancel).toHaveBeenCalledTimes(1);
+        expect(route.fence.getGeneration()).toBe(generation);
+        expect(queue.map((item) => item.audio.length)).toEqual([
+          16886, 2998, 19359,
+        ]);
+        expect(recorded).toHaveBeenCalledTimes(1);
+        if (mode !== "barge-in") {
+          primary.message({ serverContent: { turnComplete: true } });
+          for (const item of queue.splice(0)) item.transmit();
+          expect(Buffer.concat(sent).equals(audio)).toBe(true);
+        }
+        for (let i = 0; i < 10; i++)
+          route.handleInboundAudio(
+            mode === "echo" ? frame : makeSpeechMuLawFrame(1501),
+          );
+        sendSilenceFrames(route, 16);
+        await tick();
+        expect(queue).toHaveLength(0);
+        expect(recorded.mock.calls.map(([, chunk]) => chunk)).toEqual(sent);
+        expect(recorded.mock.results.map((r) => r.value)).toEqual(
+          sent.map(() => true),
+        );
+        expect(sockets).toHaveLength(mode === "echo" ? 1 : 2);
+      } finally {
+        recorded.mockRestore();
+        route.close();
+      }
     },
     15000,
   );
+
+  it("keeps OpenAI readback private and cancels an oversized response before PBX admission", async () => {
+    const sent: Uint8Array[] = [];
+    const { route, sockets } = setupOpenAiConfirmationRoute({
+      playConfirmationReadback: playPackets(longPrompt()),
+      pbx: {
+        sendAudio: (_id, chunk, transmit) => {
+          sent.push(chunk);
+          transmit?.();
+        },
+        flush: () => undefined,
+      },
+    });
+    try {
+      const socket = sockets[0]!;
+      await armOpenAiConfirmation(socket);
+      const output = socket.sent
+        .map(
+          (frame) =>
+            frame.item as { call_id?: string; output: string } | undefined,
+        )
+        .find((item) => item?.call_id === "present1")!;
+      expect(output.output).not.toContain(SUMMARY);
+      expect(JSON.parse(output.output).data.readback_instruction).toContain(
+        "靜待",
+      );
+      socket.message({
+        type: "response.created",
+        response: { id: "follow", status: "in_progress" },
+      });
+      for (const size of [117, 39884, 1])
+        socket.message({
+          type: "response.output_audio.delta",
+          response_id: "follow",
+          item_id: "item_follow",
+          content_index: 0,
+          output_index: 0,
+          delta: Buffer.alloc(size, 0xff).toString("base64"),
+        });
+      expect(sent.map((chunk) => chunk.length)).toEqual([117]);
+      expect(
+        socket.sent.filter((frame) => frame.type === "response.cancel"),
+      ).toMatchObject([{ response_id: "follow" }]);
+      for (let i = 0; i < 10; i++)
+        route.handleInboundAudio(makeSpeechMuLawFrame(1501));
+      sendSilenceFrames(route, 16);
+      await tick();
+      const isolated = socket.sent.filter((frame) =>
+        JSON.stringify(frame).includes("confirmation_request_id"),
+      );
+      expect(isolated).toHaveLength(1);
+      expect(JSON.stringify(isolated)).toContain(SUMMARY);
+    } finally {
+      route.close();
+    }
+  }, 15000);
 
   it.each([1, 5, 9, 10])(
     "isolates %i independently cleared packets, including short answers",
@@ -850,7 +985,6 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
-  const corpus = process.env.DRTS_CONFIRMATION_PCMU;
   if (corpus) {
     it("isolates #4054 confirm after dialogue and a 24.92 second readback", async () => {
       await replayAnswer(
