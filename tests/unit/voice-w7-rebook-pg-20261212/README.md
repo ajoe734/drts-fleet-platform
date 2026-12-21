@@ -31,6 +31,14 @@
 | 限時 tsc、ESLint、Prettier、git diff --check                                                                                                                                            | 皆退出 0。tsc 以根設定縮至本卡測試與 #4270 接線預演，詳見 preview.json、results.txt               |
 | 預演選案                                                                                                                                                                                | vitest list 隱藏略過案，初次計數退出 1。probe.sh 改讀 collection.json，四案皆略過，選案檢查退出 0 |
 
+## 取消覆誦與派車保留紀錄
+
+在 `70e417e408f0320de05696d514e3a83c80d04a87` 加入 dispatch-readback.test.ts，執行 `timeout 90s pnpm exec vitest run --maxWorkers=1 tests/unit/voice-w7-rebook-pg-20261212/dispatch-readback.test.ts` 退出 1。模擬 SELECT 回傳司機保留版本 3、車輛版本 2，舊 dispatchSnapshot 仍接受。V0087 以版本 1 保留資源，OwnedMobilityRepository.releaseDispatchResourceReservations 每次釋放增加一版。本案司機尚未接單，取消後兩筆都應為版本 2。
+
+`02599cee671084eeaef358b93e8196f314aa36d2` 的 assigned-taxi.ts 在覆誦後、送出取消回答前獨立讀取 beforeAnswer，比對原單、兩筆尚未提交的操作、原建單收據及派車保留。取消後逐筆比對 reservation_id、resource_id 及版本。單案修正後退出 0。最初 tsc 退出 2，已改為僅對多列的 intents 忽略排列次序。沿用上表限時單測及回歸命令，分別為 12 檔 681 過、25 檔 1,152 過，退出 0。限時 tsc（兩個測試目錄）、ESLint、Prettier、git diff --check 重驗皆退出 0。離線模擬僅驗證讀回判斷，實際 SQL 待驗。
+
+本輪增量在工樹 `.local/VOICE-W7-REBOOK-PG-20261212/dispatch-*`。本輪工樹未保留上一輪的本機日誌，上表為前次提交紀錄。#4270 的 745dc7a5 樹中，ci-integ 的 R03 glob 包含 18 檔，含 w7-r03-rebook.integration.test.ts。此檔待合入 dev 後接線，檔案清單不能證明 hosted 已執行。
+
 ## 待驗收
 
 - voice_w7_rebook_pg_20261212_evidence 需核對 ci-integ 的 VOICE-R03 no-skip gate、expected-files.txt、postgres-results.json、w7-rebook-readbacks.json 及三個 w7-rebook-情境名.json。逐項讀取 candidate_version、domain_workflow_trace、per_action_receipts 和部分成功場次的 partial_success_compensation_reply。PR head、實際 checkout 與 dev 合併 SHA 分開記錄。
