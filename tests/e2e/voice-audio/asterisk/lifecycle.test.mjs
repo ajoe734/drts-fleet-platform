@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { test } from "node:test";
+import { test as registerTest } from "node:test";
 import { artifactRef, digestBytes } from "../evidence/format.mjs";
 import {
   LIFECYCLE_STATUSES,
@@ -19,7 +19,7 @@ const sha = (label) => h(label).slice(0, 40);
 const artifact = (label) => artifactRef(h(label));
 
 let seq = 0;
-function freshNamespace() {
+export function freshNamespace() {
   seq += 1;
   return h(`lifecycle-ns-${seq}-${Math.random()}`);
 }
@@ -249,7 +249,7 @@ function fullEvidenceRecord(ns, overrides = {}) {
   };
 }
 
-function createHarness(ns, overrides = {}) {
+export function createHarness(ns, overrides = {}) {
   const proc = overrides.process ?? new FakeProcess(overrides.processOptions);
   const clock = virtualClock();
   const ids = overrides.ids ?? makeIds(ns);
@@ -331,6 +331,12 @@ function createHarness(ns, overrides = {}) {
         : {}),
     },
   };
+}
+
+// Importing the harness in runtime-stop-evidence.test.mjs should not
+// register this suite a second time.
+function test(...args) {
+  if (import.meta.main !== false) registerTest(...args);
 }
 
 // --- 1. Normal call & hangup happy path -----------------------------------
