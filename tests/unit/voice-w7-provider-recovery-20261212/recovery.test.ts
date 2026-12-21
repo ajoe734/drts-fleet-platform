@@ -7478,6 +7478,25 @@ it.each([
   },
 );
 
+it("C02 omitted task_ref unrelated search preserves a draft prepared without location rows", async () => {
+  const { first, search, reconnect, d } = await locationCall();
+  const args = booking("existing");
+  first.propose("initial", "existing", "prepare_booking", args);
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["existing", "ok"]);
+  const prior = [...d.proposals.values()][0]!;
+  await search("pickup", "Elsewhere");
+  const wire = await reconnect();
+  const call = restoredPreparation(wire);
+  expect(call.args).toMatchObject(args);
+  wire.propose("resumed", "renew", call.name, call.args);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["renew", "ok"]);
+  expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+    prior.operationRef,
+  );
+});
+
 it("C02 omitted task_ref borrowed stop never falls back to two unlisted rows of a completed trip", async () => {
   const { f, d, original, args, reconnect, search, select } =
     await preparedOmittedTrip();
