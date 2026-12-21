@@ -304,7 +304,7 @@ Test-only commit `6391318f1` reproduced both boundary failures on the unchanged
 | Final B reaches its own or the shorter overall deadline   | `runLifecycle` effective deadline         | `ready` or `overall_deadline_elapsed` → B times out in both cases, with no handoff                                | Cases 5–6                         | Hosted resources in parent                            |
 | C arrives late, observer and releases reject              | `lateHandled`, `settle`, `cleanupStack`   | Observer error won → C's timeout wins, C releases once, B then A unwind despite B's failure                       | Case 7                            | Real teardown in parent                               |
 | Timer or cancellation wins first, observer and pin checks | `raceStage`, `createPinnedResourceStage`  | Original cause and one late release preserved                                                                     | Cases 8–9 and lifecycle/pin suite | Hosted readback in parent                             |
-| Independent review and integration                        | Candidate handoff                         | Offline checks only                                                                                               | PR head recorded at handoff       | Gemini review and CI on that SHA, then merge to `dev` |
+| Independent review and integration                        | PR #4263                                  | Codex approved `d24da14ff` before the W7 CI failure.                                                              | W7 recheck below                  | Codex review and CI on new head, then merge to `dev`. |
 
 With Node v22.23.2, the original COMPOSE suite passed 1,085/1,085 (exit 0).
 Running the same nine cases beside `lifecycle.mjs` from
@@ -321,10 +321,29 @@ timeout 30s node --test "$d"/lifecycle*.test.mjs "$d"/resource-pin*.test.mjs
 timeout 30s node --test "$d"/*.test.mjs
 ```
 
-After merge, Codex2 on `VOICE-E2E-COMPOSE-001` picks up this check at the
-planned single `run.mjs` call to `runLifecycle` before the call timeline.
+After PR #4263 merges, Codex2 on `VOICE-E2E-COMPOSE-001` picks up this check
+at the planned single `run.mjs` call to `runLifecycle` before the call timeline.
 The parent retains hosted acceptance and reports `firstFailure`, `cleanup`
 and `lateArrivals` on failure. No service or E2E run was used here.
+
+#### W7 recheck after the first CI run
+
+[Unit shard 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50739568438/job/156590957699)
+failed on `d24da14ff20fbd0fc30c4f2ebd254981f320bfdc`. The W7 fixture lacked
+the preflight and paired confirmation records, so `verifyStep` returned before
+the receipt fault injection. The offline run reproduced all 25 failures
+by name (14 passed, exit 1). [PR #4268](https://github.com/ajoe734/drts-fleet-platform/pull/4268)
+fixed the fixture in `dev` commit `bdc5955a34c36902631ab49f0a3843e17495b085`.
+
+The task branch incorporated `dev` at `fd2bfa0c7645c61114fbcca3b0373a38529f1023`.
+Vitest 4.1.4 passed all 45 cases, including the 25 that failed in CI. The test uses a
+mock pool. The COMPOSE implementation and tests were unchanged and passed
+9/9, 79/79 and 1,094/1,094 again (all exit 0, zero skips or cancellations).
+
+```sh
+fault=tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts
+timeout 90s env -u UV_BOOKING_TEST_DATABASE_URL node_modules/.bin/vitest run --maxWorkers=2 --reporter=verbose "$fault"
+```
 
 ### Per-case D2 audio input and protocol contract (`VOICE-E2E-COMPOSE-001-DEV-20`)
 
