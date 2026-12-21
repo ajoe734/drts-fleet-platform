@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   muLawToPcm16,
@@ -408,6 +408,69 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
   // of the ambiguous answer may be dispatched.
   const corpus = process.env.DRTS_CONFIRMATION_PCMU;
   if (corpus) {
+    // The original Wire reflection and mixed replay controls have exactly
+    // five voiced packets. The three middle packets replay material sent
+    // over 16 s earlier, even when the caller starts immediately.
+    it.each(["reflection", "mix"] as const)(
+      "rejects a five-packet turn containing the delayed #4054 %s",
+      async (kind) => {
+        const playback = readFileSync(`${corpus}/summary.ulaw`);
+        expect(playback.length).toBe(1246 * 160);
+        const x = muLawToPcm16(playback);
+        const replay =
+          kind === "reflection"
+            ? pcm16ToMuLaw(
+                Int16Array.from({ length: 480 }, (_, i) =>
+                  Math.round(
+                    -(x[70975 + i]! + x[71008 + i]! + x[71041 + i]!) / 4,
+                  ),
+                ),
+              )
+            : readFileSync(`${corpus}/reject.ulaw`).subarray(
+                39 * 160,
+                42 * 160,
+              );
+        const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+          playConfirmationReadback: async (_result, _signal, meta) => {
+            // Pace the carrier without waiting 24.92 s or advancing provider timers.
+            vi.useFakeTimers({
+              toFake: ["Date", "performance"],
+              now: Date.now() - 24_920,
+            });
+            for (let i = 0; i < playback.length; i += 160) {
+              meta?.onReadbackFrameTransmitted?.(playback.subarray(i, i + 160));
+              vi.advanceTimersByTime(20);
+            }
+            meta?.onArmed?.(1);
+            return true;
+          },
+        });
+        try {
+          await armConfirmation(sockets[0]!);
+          const answer = Buffer.concat([
+            makeSpeechMuLawFrame(1501),
+            replay,
+            makeSpeechMuLawFrame(1661),
+          ]);
+          expect(answer.length).toBe(5 * 160);
+          for (let i = 0; i < answer.length; i += 160) {
+            route.handleInboundAudio(answer.subarray(i, i + 160));
+            vi.advanceTimersByTime(20);
+          }
+          for (let i = 0; i < 16; i++) {
+            sendSilenceFrames(route, 1);
+            vi.advanceTimersByTime(20);
+          }
+          await tick();
+          expect(sockets).toHaveLength(1);
+          expect(confirmCalls).toHaveLength(0);
+        } finally {
+          vi.useRealTimers();
+          route.close();
+        }
+      },
+    );
+
     it.each(["confirm", "reject"] as const)(
       "preserves rejection of the ambiguous #4054 %s on both playbacks",
       async (name) => {
