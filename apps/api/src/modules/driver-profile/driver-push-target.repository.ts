@@ -493,7 +493,12 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
           ORDER BY CASE WHEN status = 'invalidated' THEN 0 ELSE 1 END
           LIMIT 1
         `,
-        [command.provider, tokenSha256, binding.binding_id, Boolean(idempotencyKey)],
+        [
+          command.provider,
+          tokenSha256,
+          binding.binding_id,
+          Boolean(idempotencyKey),
+        ],
       );
       const staleRow = staleResult.rows[0];
       if (staleRow) {

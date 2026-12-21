@@ -234,7 +234,8 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
                 t.status === "revoked" &&
                 (t.status_reason === "token_rotated" ||
                   t.status_reason === "token_rebound" ||
-                  (t.status_reason === "driver_unregistered" && !hasExplicitKey)))),
+                  (t.status_reason === "driver_unregistered" &&
+                    !hasExplicitKey)))),
         )
         .sort(
           (a, b) =>
