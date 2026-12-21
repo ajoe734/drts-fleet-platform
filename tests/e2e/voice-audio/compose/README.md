@@ -62,10 +62,17 @@ const result = await runLifecycle({
 ```
 
 - **Stages run strictly in order.** Each stage's deadline is
-  `min(now + stage.timeoutMs, overallDeadlineMs)` — a stage can never overrun
-  the run's own overall budget even if its own `timeoutMs` is larger, and a
-  stage reached after the overall deadline has already elapsed is skipped
-  (`overall_deadline_elapsed`) without ever calling `acquire`.
+  `min(stageStartMs + stage.timeoutMs, overallDeadlineMs)`. A stage reached
+  at or after the overall deadline is skipped (`overall_deadline_elapsed`)
+  without calling `acquire`.
+- **Acquisition must finish strictly before that deadline.** `raceStage`
+  reads the clock in the fulfillment handler, before clearing the timer or
+  notifying the observer. If `acquire` wins the race at or after the effective
+  deadline because the timer callback is delayed, the stage still reports
+  `timed_out` with `stage_deadline_elapsed`. This applies to the final stage and to a
+  stage limited by the remaining overall budget. Only the late-arrival path
+  releases that resource, once with `{ lateArrival: true }`. It never joins
+  the acquired stack or reaches the caller.
 - **The budget includes the final observer.** After awaiting the last
   `onStageSettled`, `runLifecycle` can return `ready` only when
   `settledAtMs < startedAtMs + overallTimeoutMs`. The deadline check and
@@ -281,6 +288,43 @@ remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
 composition module and its interface.
 
 ## Offline verification
+
+### Delayed stage timers (`VOICE-E2E-COMPOSE-001-DEV-21`)
+
+The [nine regression cases](./lifecycle-stage-deadline.test.mjs) call
+[`runLifecycle`](./lifecycle.mjs) with synthetic resources. A wrapper around
+`createManualScheduler` queues due callbacks while the clock advances.
+The first three cases allow 5 ms for A and 100 ms for A and B together.
+Test-only commit `6391318f1` reproduced both boundary failures on the unchanged
+`origin/dev` baseline `149d6d74e78fff795588f6decae65692855053f2`.
+
+| Check                                                     | Source                                    | Baseline → fix `8b56304d5`                                                                                        | Evidence                          | Remaining work                                        |
+| --------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------- | ----------------------------------------------------- |
+| A fulfills at 4, 5 or 6 ms                                | `raceStage` fulfillment and shared winner | All three started B and returned `ready` → only 4 ms does. Timer cleanup crossing 5 ms preserves a timely result. | Focused cases 1–4                 | Real scheduler in parent                              |
+| Final B reaches its own or the shorter overall deadline   | `runLifecycle` effective deadline         | `ready` or `overall_deadline_elapsed` → B times out in both cases, with no handoff                                | Cases 5–6                         | Hosted resources in parent                            |
+| C arrives late, observer and releases reject              | `lateHandled`, `settle`, `cleanupStack`   | Observer error won → C's timeout wins, C releases once, B then A unwind despite B's failure                       | Case 7                            | Real teardown in parent                               |
+| Timer or cancellation wins first, observer and pin checks | `raceStage`, `createPinnedResourceStage`  | Original cause and one late release preserved                                                                     | Cases 8–9 and lifecycle/pin suite | Hosted readback in parent                             |
+| Independent review and integration                        | Candidate handoff                         | Offline checks only                                                                                               | PR head recorded at handoff       | Gemini review and CI on that SHA, then merge to `dev` |
+
+With Node v22.23.2, the original COMPOSE suite passed 1,085/1,085 (exit 0).
+Running the same nine cases beside `lifecycle.mjs` from
+`git show 149d6d74e:tests/e2e/voice-audio/compose/lifecycle.mjs` gave
+4 passes and 5 failures (exit 1). At `8b56304d5` the focused tests passed
+9/9, the lifecycle and resource pin tests passed 79/79 and COMPOSE passed
+1,094/1,094 (each exit 0). The suites overlap. All runs had zero skips
+and zero cancellations.
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test "$d/lifecycle-stage-deadline.test.mjs"
+timeout 30s node --test "$d"/lifecycle*.test.mjs "$d"/resource-pin*.test.mjs
+timeout 30s node --test "$d"/*.test.mjs
+```
+
+After merge, Codex2 on `VOICE-E2E-COMPOSE-001` picks up this check at the
+planned single `run.mjs` call to `runLifecycle` before the call timeline.
+The parent retains hosted acceptance and reports `firstFailure`, `cleanup`
+and `lateArrivals` on failure. No service or E2E run was used here.
 
 ### Per-case D2 audio input and protocol contract (`VOICE-E2E-COMPOSE-001-DEV-20`)
 
