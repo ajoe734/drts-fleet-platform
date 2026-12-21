@@ -159,7 +159,6 @@ export function scheduleFaults(plan, events, nowMs) {
     plan.cleanupTimeoutMs,
   );
   const seen = new Map();
-  const candidates = new Map();
   let lastMs = 0;
   for (const event of events) {
     if (!nat(event?.atMs) || !id(event.type) || !id(event.eventId))
@@ -173,8 +172,20 @@ export function scheduleFaults(plan, events, nowMs) {
     if (event.atMs < lastMs) throw new RangeError("clock_regression");
     lastMs = event.atMs;
     seen.set(event.eventId, event);
+  }
+
+  // The generation-scoped, deduplicated events are trigger candidates only.
+  // Check the original prefix for conflicting evidence before selecting any.
+  const rejectedToolCallIds = faults.some(isToolFault)
+    ? toolHistory(plan, events, nowMs)
+    : [];
+  const candidates = new Map();
+  for (const event of seen.values()) {
     if (event.atMs < startedAtMs || event.atMs >= triggerDeadlineMs) continue;
-    if (isToolEvent(event.type) && event.operationRef !== operationRef)
+    if (
+      isToolEvent(event.type) &&
+      (rejectedToolCallIds === null || event.operationRef !== operationRef)
+    )
       continue;
     if (event.type === "rtp_frame") {
       if (!isRtpDirection(event.direction)) continue;
@@ -206,13 +217,6 @@ export function scheduleFaults(plan, events, nowMs) {
     candidates.get(event.type).push(event);
   }
 
-  const rejectedToolCallIds = faults.some(isToolFault)
-    ? toolHistory(plan, events, nowMs)
-    : [];
-  if (rejectedToolCallIds === null) {
-    candidates.delete("operation_accepted");
-    candidates.delete("receipt_committed");
-  }
   return faults
     .map((kind) => {
       const [on] = rules[kind];
