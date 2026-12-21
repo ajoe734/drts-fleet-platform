@@ -213,19 +213,50 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
       };
     }
 
+    if (sql.includes("FROM iam.driver_device_bindings AS prior")) {
+      const [bindingId, deviceId, driverId, tokenSha, provider] = values as [
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+      const now = nextNow();
+      const priorBindingIds = new Set(
+        bindings
+          .filter(
+            (b) =>
+              b.binding_id !== bindingId &&
+              (b.device_id === deviceId || b.driver_id === driverId) &&
+              !(b.status === "active" && b.revoked_at === null),
+          )
+          .map((b) => b.binding_id),
+      );
+      for (const t of targets) {
+        if (
+          priorBindingIds.has(t.binding_id) &&
+          t.provider === provider &&
+          t.token_sha256 !== tokenSha &&
+          (t.status === "active" ||
+            (t.status === "revoked" &&
+              t.status_reason === "driver_unregistered"))
+        ) {
+          t.status = "revoked";
+          t.status_reason = "token_rotated";
+          t.revoked_at ??= now;
+          t.updated_at = now;
+        }
+      }
+      return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
+    }
+
     if (
       sql.includes(
         "SELECT status, status_reason FROM iam.driver_push_device_targets",
       )
     ) {
-      const [
-        provider,
-        tokenSha,
-        bindingId,
-        hasExplicitKey,
-        driverId,
-        deviceId,
-      ] = values as [string, string, string, boolean, string, string];
+      const [provider, tokenSha, , hasExplicitKey, driverId, deviceId] =
+        values as [string, string, string, boolean, string, string];
       const matches = targets
         .filter(
           (t) =>
@@ -256,7 +287,8 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
                               other.device_id !== deviceId),
                         ))),
                 )) ||
-              (t.binding_id === bindingId &&
+              (t.driver_id === driverId &&
+                t.device_id === deviceId &&
                 t.status === "revoked" &&
                 t.status_reason === "driver_unregistered" &&
                 !hasExplicitKey)),

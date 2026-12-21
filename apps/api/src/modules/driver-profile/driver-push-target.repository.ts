@@ -468,11 +468,51 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
         }
       }
 
+      // A device or driver that takes over this binding's slot permanently
+      // retires any other still-pending token left behind on a *different*
+      // binding that is now superseded because it shares this binding's
+      // device (a device reassigned to another driver) or this binding's
+      // driver (a driver's replacement device) and is no longer active.
+      // Same-identity re-registration (`registerTarget` on the *same*
+      // driver/device, a new binding) already converges on this through the
+      // scoped marker below; this covers the first registration under a
+      // genuinely new driver/device combination, before that marker can run.
+      // Excludes the token now being carried forward so a first legitimate
+      // same-token transfer is never marked dead.
+      await client.query(
+        `
+          UPDATE iam.driver_push_device_targets AS t
+          SET status = 'revoked',
+              status_reason = 'token_rotated',
+              revoked_at = COALESCE(t.revoked_at, now()),
+              updated_at = now()
+          FROM iam.driver_device_bindings AS prior
+          WHERE t.binding_id = prior.binding_id
+            AND prior.binding_id <> $1
+            AND (prior.device_id = $2 OR prior.driver_id = $3)
+            AND (prior.status <> 'active' OR prior.revoked_at IS NOT NULL)
+            AND t.provider = $5
+            AND t.token_sha256 <> $4
+            AND (t.status = 'active' OR (t.status = 'revoked' AND t.status_reason = 'driver_unregistered'))
+        `,
+        [
+          binding.binding_id,
+          binding.device_id,
+          binding.driver_id,
+          tokenSha256,
+          command.provider,
+        ],
+      );
+
       // A headerless POST has no durable request identity: after DELETE, an
       // identical delayed POST is indistinguishable from a new registration.
-      // Require an explicit fresh idempotency key to re-enable the same token
-      // on this binding. A token rebound between bindings of the same
-      // driver/device can be explicitly re-enabled after DELETE, even across
+      // Require an explicit fresh idempotency key to re-enable the same
+      // token anywhere in this driver/device's own binding history (not just
+      // the literal current binding_id: a single rebind straight from the
+      // deleted binding to a replacement binding must not bypass this by
+      // virtue of the delete having landed on the *prior* binding_id). A
+      // token rebound between bindings of the same driver/device can be
+      // explicitly re-enabled after DELETE, even across
       // more than one intervening rebind, as long as no *other* driver/device
       // has since held the token. `token_rotated` is a permanent death marker
       // (the driver/device that rotated away from this token replaced it with
@@ -517,7 +557,8 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
                 )
               )
               OR (
-                binding_id = $3
+                driver_id = $5
+                AND device_id = $6
                 AND status = 'revoked'
                 AND status_reason = 'driver_unregistered'
                 AND $4 = false

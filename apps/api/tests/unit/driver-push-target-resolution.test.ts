@@ -221,19 +221,50 @@ function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
       };
     }
 
+    if (sql.includes("FROM iam.driver_device_bindings AS prior")) {
+      const [bindingId, deviceId, driverId, tokenSha, provider] = values as [
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+      const now = nextNow();
+      const priorBindingIds = new Set(
+        bindings
+          .filter(
+            (b) =>
+              b.binding_id !== bindingId &&
+              (b.device_id === deviceId || b.driver_id === driverId) &&
+              !(b.status === "active" && b.revoked_at === null),
+          )
+          .map((b) => b.binding_id),
+      );
+      for (const t of targets) {
+        if (
+          priorBindingIds.has(t.binding_id) &&
+          t.provider === provider &&
+          t.token_sha256 !== tokenSha &&
+          (t.status === "active" ||
+            (t.status === "revoked" &&
+              t.status_reason === "driver_unregistered"))
+        ) {
+          t.status = "revoked";
+          t.status_reason = "token_rotated";
+          t.revoked_at ??= now;
+          t.updated_at = now;
+        }
+      }
+      return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
+    }
+
     if (
       sql.includes(
         "SELECT status, status_reason FROM iam.driver_push_device_targets",
       )
     ) {
-      const [
-        provider,
-        tokenSha,
-        bindingId,
-        hasExplicitKey,
-        driverId,
-        deviceId,
-      ] = values as [string, string, string, boolean, string, string];
+      const [provider, tokenSha, , hasExplicitKey, driverId, deviceId] =
+        values as [string, string, string, boolean, string, string];
       const matches = targets
         .filter(
           (t) =>
@@ -264,7 +295,8 @@ function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
                               other.device_id !== deviceId),
                         ))),
                 )) ||
-              (t.binding_id === bindingId &&
+              (t.driver_id === driverId &&
+                t.device_id === deviceId &&
                 t.status === "revoked" &&
                 t.status_reason === "driver_unregistered" &&
                 !hasExplicitKey)),
@@ -2050,6 +2082,237 @@ describe("DriverPushTargetRepository & DriverProfileModule resolution (offline)"
     ).resolves.toMatchObject({ data: { status: "active" } });
   });
 
+  it.each([
+    ["A's registration left active", false],
+    ["A's registration deleted first", true],
+  ] as const)(
+    "rejects a direct replay of a superseded token when a different driver takes over the device without an intervening rotation (%s)",
+    async (_label, deleteFirst) => {
+      const h = createDeliveryHarness();
+      const idA = makeIdentity();
+      const body = {
+        platform: "ios",
+        appId: "tw.smarttransport.driver",
+        appVersion: "1.0.0",
+        token: TOKEN_1,
+      };
+      await h.controller.registerPushDevice(idA, body);
+      if (deleteFirst) {
+        await h.controller.unregisterPushDevice(idA, BINDING_1);
+      }
+      h.mockDb.revokeBinding(BINDING_1);
+      h.profileService.recordDeviceBindingRevocation(
+        DRIVER_ID,
+        BINDING_1,
+        new Date().toISOString(),
+      );
+      const newBindingId = `drvbind-direct-account-switch-${deleteFirst}`;
+      const now = new Date().toISOString();
+      h.mockDb.addBinding({
+        binding_id: newBindingId,
+        driver_id: OTHER_DRIVER_ID,
+        device_id: DEVICE_1,
+        status: "active",
+        revoked_at: null,
+        created_at: now,
+        updated_at: now,
+      });
+      h.profileService.recordDeviceBinding(OTHER_DRIVER_ID, {
+        bindingId: newBindingId,
+        deviceId: DEVICE_1,
+        deviceLabel: "Reassigned to another driver (direct)",
+        status: "active",
+        issuedAt: now,
+        refreshedAt: now,
+        revokedAt: null,
+      });
+      const idB = makeIdentity(OTHER_DRIVER_ID, newBindingId);
+
+      const registered = await h.controller.registerPushDevice(idB, {
+        ...body,
+        token: TOKEN_2,
+      });
+      expect(registered.data.status).toBe("active");
+      expect(
+        (await h.repository.resolveActiveTargets(OTHER_DRIVER_ID)).map(
+          (t) => t.tokenSha256,
+        ),
+      ).toEqual([sha256(TOKEN_2)]);
+      expect(await h.repository.resolveActiveTargets(DRIVER_ID)).toEqual([]);
+
+      for (const [requestId, key] of [
+        [undefined, undefined],
+        ["fresh-direct-switch-req", "fresh-direct-switch-key"],
+      ] as const) {
+        await expect(
+          h.controller.registerPushDevice(idB, body, requestId, key),
+        ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+        expect(
+          (await h.repository.resolveActiveTargets(OTHER_DRIVER_ID)).map(
+            (t) => t.tokenSha256,
+          ),
+        ).toEqual([sha256(TOKEN_2)]);
+      }
+
+      const retried = await h.controller.registerPushDevice(
+        idB,
+        { ...body, token: TOKEN_2 },
+        "retry-direct-switch-req",
+        "retry-direct-switch-key",
+      );
+      expect(retried.data.status).toBe("active");
+      const instruction = makeIncidentHoldInstruction(OTHER_DRIVER_ID);
+      const delivery = await h.pushService.sendUrgentInstruction({
+        driverId: OTHER_DRIVER_ID,
+        instruction,
+        resolveLatestInstruction: async () => ({ instruction }),
+      });
+      expect(delivery.status).toBe("accepted");
+      expect(h.sentTokens).toEqual([TOKEN_2]);
+      expect(h.sentTokens).not.toContain(TOKEN_1);
+    },
+  );
+
+  it.each([
+    ["A's registration left active", false],
+    ["A's registration deleted first", true],
+  ] as const)(
+    "rejects a direct replay of a superseded token when the same driver takes over on a replacement device without an intervening rotation (%s)",
+    async (_label, deleteFirst) => {
+      const h = createDeliveryHarness();
+      const idA = makeIdentity();
+      const body = {
+        platform: "ios",
+        appId: "tw.smarttransport.driver",
+        appVersion: "1.0.0",
+        token: TOKEN_1,
+      };
+      await h.controller.registerPushDevice(idA, body);
+      if (deleteFirst) {
+        await h.controller.unregisterPushDevice(idA, BINDING_1);
+      }
+      h.mockDb.revokeBinding(BINDING_1);
+      h.profileService.recordDeviceBindingRevocation(
+        DRIVER_ID,
+        BINDING_1,
+        new Date().toISOString(),
+      );
+      const replacementDeviceId = `ios-res-direct-replacement-${deleteFirst}`;
+      const newBindingId = `drvbind-direct-device-switch-${deleteFirst}`;
+      const now = new Date().toISOString();
+      h.mockDb.addBinding({
+        binding_id: newBindingId,
+        driver_id: DRIVER_ID,
+        device_id: replacementDeviceId,
+        status: "active",
+        revoked_at: null,
+        created_at: now,
+        updated_at: now,
+      });
+      h.profileService.recordDeviceBinding(DRIVER_ID, {
+        bindingId: newBindingId,
+        deviceId: replacementDeviceId,
+        deviceLabel: "Driver iOS direct replacement device",
+        status: "active",
+        issuedAt: now,
+        refreshedAt: now,
+        revokedAt: null,
+      });
+      const idAReplacement = makeIdentity(DRIVER_ID, newBindingId);
+
+      const registered = await h.controller.registerPushDevice(idAReplacement, {
+        ...body,
+        token: TOKEN_2,
+      });
+      expect(registered.data.status).toBe("active");
+      expect(
+        (await h.repository.resolveActiveTargets(DRIVER_ID)).map(
+          (t) => t.tokenSha256,
+        ),
+      ).toEqual([sha256(TOKEN_2)]);
+
+      for (const [requestId, key] of [
+        [undefined, undefined],
+        ["fresh-direct-device-switch-req", "fresh-direct-device-switch-key"],
+      ] as const) {
+        await expect(
+          h.controller.registerPushDevice(idAReplacement, body, requestId, key),
+        ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+        expect(
+          (await h.repository.resolveActiveTargets(DRIVER_ID)).map(
+            (t) => t.tokenSha256,
+          ),
+        ).toEqual([sha256(TOKEN_2)]);
+      }
+
+      const retried = await h.controller.registerPushDevice(
+        idAReplacement,
+        { ...body, token: TOKEN_2 },
+        "retry-direct-device-switch-req",
+        "retry-direct-device-switch-key",
+      );
+      expect(retried.data.status).toBe("active");
+      const instruction = makeIncidentHoldInstruction();
+      const delivery = await h.pushService.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction,
+        resolveLatestInstruction: async () => ({ instruction }),
+      });
+      expect(delivery.status).toBe("accepted");
+      expect(h.sentTokens).toEqual([TOKEN_2]);
+      expect(h.sentTokens).not.toContain(TOKEN_1);
+    },
+  );
+
+  it("rejects a headerless resend after a single same-device rebind whose DELETE landed on the superseded binding", async () => {
+    const h = createDeliveryHarness();
+    const body = {
+      platform: "ios",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.0.0",
+      token: TOKEN_1,
+    };
+    const b1Identity = makeIdentity();
+    await h.controller.registerPushDevice(b1Identity, body);
+    expect(
+      (await h.controller.unregisterPushDevice(b1Identity, BINDING_1)).data
+        .revoked,
+    ).toBe(true);
+    expect(await h.repository.resolveActiveTargets(DRIVER_ID)).toEqual([]);
+
+    const b2Identity = await replaceBinding(
+      h,
+      "drvbind-single-rebind-after-delete",
+    );
+
+    await expect(
+      h.controller.registerPushDevice(b2Identity, body),
+    ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+    expect(await h.repository.resolveActiveTargets(DRIVER_ID)).toEqual([]);
+
+    const current = await h.controller.registerPushDevice(
+      b2Identity,
+      body,
+      "single-rebind-fresh-req",
+      "single-rebind-fresh-key",
+    );
+    expect(current.data.status).toBe("active");
+    expect(
+      (await h.repository.resolveActiveTargets(DRIVER_ID)).map(
+        (t) => t.tokenSha256,
+      ),
+    ).toEqual([sha256(TOKEN_1)]);
+
+    const instruction = makeIncidentHoldInstruction();
+    const delivery = await h.pushService.sendUrgentInstruction({
+      driverId: DRIVER_ID,
+      instruction,
+      resolveLatestInstruction: async () => ({ instruction }),
+    });
+    expect(delivery.status).toBe("accepted");
+    expect(h.sentTokens).toEqual([TOKEN_1]);
+  });
+
   it("serializes a headerless POST racing with DELETE without resurrecting its token", async () => {
     const h = createDeliveryHarness();
     const idA = makeIdentity();
@@ -3196,6 +3459,241 @@ describe.skipIf(!process.env.DATABASE_URL)(
               return new Response(
                 JSON.stringify({
                   name: `projects/${FCM_PROJECT_ID}/messages/pg-chain`,
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }) as unknown as typeof fetch,
+          ),
+          profileService,
+          undefined,
+          repo,
+        );
+        const instruction = makeIncidentHoldInstruction(driverId);
+        const delivery = await push.sendUrgentInstruction({
+          driverId,
+          instruction,
+          resolveLatestInstruction: async () => ({ instruction }),
+        });
+        expect(delivery.status).toBe("accepted");
+        expect(sentTokens).toEqual([token]);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it("rejects a direct replay of a superseded token when a new driver or device claims the slot without an intervening rotation on real PostgreSQL", async () => {
+      vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, "true");
+      vi.stubEnv(DRIVER_PUSH_FCM_PROJECT_ID_ENV, FCM_PROJECT_ID);
+      const app = await NestFactory.createApplicationContext(
+        DriverProfileModule,
+        { logger: false, abortOnError: false },
+      );
+      try {
+        const db = app.get(DatabaseService);
+        const repo = app.get(DriverPushTargetRepository);
+        const controller = app.get(DriverPushRegistrationController);
+        const profileService = app.get(DriverProfileService);
+
+        for (const scenario of ["account-switch", "device-switch"] as const) {
+          for (const deleteFirst of [false, true]) {
+            const driverA = freshId("drv_pg_direct_old");
+            const bindingA = freshId("drvbind_pg_direct_old");
+            const deviceA = freshId("dev_pg_direct_old");
+            const tokOld = `ci-pg-direct-old-${randomUUID()}`;
+            const tokCurrent = `ci-pg-direct-current-${randomUUID()}`;
+            await seedBindingAndProfile(db, {
+              driverId: driverA,
+              bindingId: bindingA,
+              deviceId: deviceA,
+            });
+            const identityA = makeIdentity(driverA, bindingA);
+            const body = {
+              platform: "ios",
+              appId: "tw.smarttransport.driver",
+              appVersion: "1.0.0",
+              token: tokOld,
+            };
+            await controller.registerPushDevice(identityA, body);
+            if (deleteFirst) {
+              await controller.unregisterPushDevice(identityA, bindingA);
+            }
+
+            const revokedAt = new Date().toISOString();
+            await db.query(
+              "UPDATE iam.driver_device_bindings SET status = 'revoked', revoked_at = $2 WHERE binding_id = $1",
+              [bindingA, revokedAt],
+            );
+            profileService.recordDeviceBindingRevocation(
+              driverA,
+              bindingA,
+              revokedAt,
+            );
+
+            const newDriverId =
+              scenario === "account-switch"
+                ? freshId("drv_pg_direct_new")
+                : driverA;
+            const newDeviceId =
+              scenario === "device-switch"
+                ? freshId("dev_pg_direct_new")
+                : deviceA;
+            const newBinding = freshId("drvbind_pg_direct_new");
+            await seedBindingAndProfile(db, {
+              driverId: newDriverId,
+              bindingId: newBinding,
+              deviceId: newDeviceId,
+            });
+            const newIdentity = makeIdentity(newDriverId, newBinding);
+
+            const moved = await controller.registerPushDevice(newIdentity, {
+              ...body,
+              token: tokCurrent,
+            });
+            expect(moved.data.status).toBe("active");
+            const before = await repo.resolveActiveTargets(newDriverId);
+            expect(before.map((target) => target.tokenSha256)).toEqual([
+              sha256(tokCurrent),
+            ]);
+            if (scenario === "account-switch") {
+              expect(await repo.resolveActiveTargets(driverA)).toEqual([]);
+            }
+
+            for (const key of [undefined, "pg-direct-replay-key"]) {
+              await expect(
+                controller.registerPushDevice(newIdentity, body, key, key),
+              ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+              expect(await repo.resolveActiveTargets(newDriverId)).toEqual(
+                before,
+              );
+            }
+
+            const current = await controller.registerPushDevice(
+              newIdentity,
+              { ...body, token: tokCurrent },
+              "pg-direct-retry-req",
+              "pg-direct-retry-key",
+            );
+            expect(current.data.status).toBe("active");
+
+            const sentTokens: string[] = [];
+            const push = new DriverPushService(
+              new FcmDriverPushProvider(
+                {
+                  accessToken: vi.fn(async () => ACCESS_TOKEN),
+                  identityToken: vi.fn(),
+                } as unknown as GoogleMetadataTokens,
+                vi.fn(async (_url: string | URL, init?: RequestInit) => {
+                  const payload = JSON.parse(String(init?.body)) as {
+                    message: { token: string };
+                  };
+                  sentTokens.push(payload.message.token);
+                  return new Response(
+                    JSON.stringify({
+                      name: `projects/${FCM_PROJECT_ID}/messages/pg-direct-new-holder`,
+                    }),
+                    {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    },
+                  );
+                }) as unknown as typeof fetch,
+              ),
+              profileService,
+              undefined,
+              repo,
+            );
+            const instruction = makeIncidentHoldInstruction(newDriverId);
+            const delivery = await push.sendUrgentInstruction({
+              driverId: newDriverId,
+              instruction,
+              resolveLatestInstruction: async () => ({ instruction }),
+            });
+            expect(delivery.status).toBe("accepted");
+            expect(sentTokens).toEqual([tokCurrent]);
+            expect(sentTokens).not.toContain(tokOld);
+          }
+        }
+      } finally {
+        await app.close();
+      }
+    });
+
+    it("rejects a headerless resend after a single same-device rebind whose DELETE landed on the superseded binding on real PostgreSQL", async () => {
+      vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, "true");
+      vi.stubEnv(DRIVER_PUSH_FCM_PROJECT_ID_ENV, FCM_PROJECT_ID);
+      const app = await NestFactory.createApplicationContext(
+        DriverProfileModule,
+        { logger: false, abortOnError: false },
+      );
+      try {
+        const db = app.get(DatabaseService);
+        const repo = app.get(DriverPushTargetRepository);
+        const controller = app.get(DriverPushRegistrationController);
+        const profileService = app.get(DriverProfileService);
+
+        const driverId = freshId("drv_pg_single_rebind");
+        const deviceId = freshId("dev_pg_single_rebind");
+        const b1 = freshId("drvbind_pg_single_rebind_b1");
+        const b2 = freshId("drvbind_pg_single_rebind_b2");
+        const token = `ci-pg-single-rebind-${randomUUID()}`;
+        const body = {
+          platform: "ios",
+          appId: "tw.smarttransport.driver",
+          appVersion: "1.0.0",
+          token,
+        };
+
+        await seedBindingAndProfile(db, { driverId, bindingId: b1, deviceId });
+        const identityB1 = makeIdentity(driverId, b1);
+        await controller.registerPushDevice(identityB1, body);
+        expect(
+          (await controller.unregisterPushDevice(identityB1, b1)).data.revoked,
+        ).toBe(true);
+        expect(await repo.resolveActiveTargets(driverId)).toEqual([]);
+
+        const revokedAt = new Date().toISOString();
+        await db.query(
+          "UPDATE iam.driver_device_bindings SET status = 'revoked', revoked_at = $2 WHERE binding_id = $1",
+          [b1, revokedAt],
+        );
+        profileService.recordDeviceBindingRevocation(driverId, b1, revokedAt);
+        await seedBindingAndProfile(db, { driverId, bindingId: b2, deviceId });
+        const identityB2 = makeIdentity(driverId, b2);
+
+        await expect(
+          controller.registerPushDevice(identityB2, body),
+        ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+        expect(await repo.resolveActiveTargets(driverId)).toEqual([]);
+
+        const current = await controller.registerPushDevice(
+          identityB2,
+          body,
+          "pg-single-rebind-fresh-req",
+          "pg-single-rebind-fresh-key",
+        );
+        expect(current.data.status).toBe("active");
+        expect(
+          (await repo.resolveActiveTargets(driverId)).map((t) => t.tokenSha256),
+        ).toEqual([sha256(token)]);
+
+        const sentTokens: string[] = [];
+        const push = new DriverPushService(
+          new FcmDriverPushProvider(
+            {
+              accessToken: vi.fn(async () => ACCESS_TOKEN),
+              identityToken: vi.fn(),
+            } as unknown as GoogleMetadataTokens,
+            vi.fn(async (_url: string | URL, init?: RequestInit) => {
+              const payload = JSON.parse(String(init?.body)) as {
+                message: { token: string };
+              };
+              sentTokens.push(payload.message.token);
+              return new Response(
+                JSON.stringify({
+                  name: `projects/${FCM_PROJECT_ID}/messages/pg-single-rebind`,
                 }),
                 {
                   status: 200,
