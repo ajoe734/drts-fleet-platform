@@ -12,7 +12,10 @@ import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import Link from "next/link";
 import { revalidatePath } from "next/cache";
-import { ApiClient } from "../../../packages/api-client/src/index";
+import {
+  ApiClient,
+  createTenantBearerClient,
+} from "../../../packages/api-client/src/index";
 import { NextRequest } from "next/server";
 import * as jsxRuntime from "react/jsx-runtime";
 import * as contracts from "../../../packages/contracts/src/index";
@@ -39,7 +42,6 @@ vi.mock("@/lib/i18n", () => {
 });
 const client = vi.hoisted(() => ({
   get: vi.fn(),
-  post: vi.fn(),
   listPassengers: vi.fn(),
   listAddresses: vi.fn(),
   upsertAddress: vi.fn(),
@@ -47,7 +49,7 @@ const client = vi.hoisted(() => ({
   listCostCenters: vi.fn(),
 }));
 const getTenantClientForRouteHandler = vi.hoisted(() =>
-  vi.fn(async (): Promise<typeof client | null> => client),
+  vi.fn<() => Promise<ApiClient | null>>(),
 );
 vi.mock("@/lib/api-client", () => ({
   getTenantClient: async () => client,
@@ -299,25 +301,17 @@ describe("actual tenant-console-web booking validation, command serialization, a
     ...overrides,
   });
 
+  const apiOrigin = "https://tenant-api.example";
+  const bookingPath = "/api/tenant/bookings";
   beforeEach(() => {
-    getTenantClientForRouteHandler.mockReset();
-    getTenantClientForRouteHandler.mockResolvedValue(client);
-    client.post.mockReset();
-    client.post.mockResolvedValue({
-      booking_id: "created-booking",
-      order_id: "created-order",
-      status: "accepted",
-      businessDispatchSubtype: "credit_card_airport_transfer",
-      dispatchSemantics: "reservation",
-      serviceBucket: "business_dispatch",
-    });
-    client.get.mockReset();
-    client.get.mockImplementation(async (path: string) => {
-      if (path === "/api/tenant/audit") {
-        return { items: [] };
-      }
-      return { data: { items: addresses } };
-    });
+    getTenantClientForRouteHandler
+      .mockReset()
+      .mockResolvedValue(
+        createTenantBearerClient(apiOrigin, "tenant-session", tenantId),
+      );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it.each<{
@@ -440,37 +434,59 @@ describe("actual tenant-console-web booking validation, command serialization, a
     }
 
     const idempotencyKey = "console-action-causal-key";
-    const makeRequest = () =>
-      new NextRequest("http://localhost:3004/api/bookings/create", {
+    const body = { ...command, idempotencyKey };
+    const upstream = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json(
+        {
+          error: {
+            code: "SERVICE_UNAVAILABLE",
+            message: "Booking API unavailable",
+            retryable: true,
+            trace_id: "booking-outage",
+          },
+        },
+        { status: 503 },
+      ),
+    );
+    vi.stubGlobal("fetch", upstream);
+    const res = await createTenantBookingRoute(
+      new NextRequest("https://tenant.example/api/bookings/create", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "Idempotency-Key": idempotencyKey,
         },
-        body: JSON.stringify({ ...command, idempotencyKey }),
-      });
-
-    const res = await createTenantBookingRoute(makeRequest());
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.booking.bookingId).toBe("created-booking");
-    expect(client.post).toHaveBeenCalledTimes(1);
-    const [path, init] = client.post.mock.calls[0]!;
-    expect(path).toBe("/api/tenant/bookings");
-    expect(init.body).toMatchObject({
+        body: JSON.stringify(body),
+      }),
+    );
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const [url, init] = upstream.mock.calls[0]!;
+    expect(url).toBe(apiOrigin + bookingPath);
+    expect(init?.method).toBe("POST");
+    const headers = new Headers(init?.headers);
+    expect(headers.get("Authorization")).toBe("Bearer tenant-session");
+    expect(headers.get("x-tenant-id")).toBe(tenantId);
+    expect(headers.get("X-Request-Id")).toMatch(/\S/);
+    expect(headers.get("Idempotency-Key")).toBe(idempotencyKey);
+    const sent = JSON.parse(String(init?.body));
+    expect(sent).toEqual(body);
+    expect(sent).toMatchObject({
       businessDispatchSubtype: scenario.subtype,
       pickup: { address: "Manual pickup" },
       dropoff: { address: "Manual destination" },
       passenger: { name: "Manual passenger", phone: "0912000000" },
       idempotencyKey,
     });
-    expect(init.headers).toMatchObject({ "Idempotency-Key": idempotencyKey });
+    expect(res.status).toBe(502);
+    const json = await res.json();
+    expect(json.error).toContain("Booking API unavailable");
+    expect(json).not.toHaveProperty("booking");
+    expect(json).not.toHaveProperty("receipt");
   });
 
   describe("mounted airport booking form → tenant BFF", () => {
     afterEach(() => {
       cleanup();
-      vi.unstubAllGlobals();
     });
 
     async function mountAirportForm() {
@@ -494,13 +510,7 @@ describe("actual tenant-console-web booking validation, command serialization, a
           lng: 121.565,
         },
       ]);
-      const create = vi.fn(async (init: RequestInit) =>
-        createTenantBookingRoute(
-          new NextRequest(
-            new Request("http://localhost:3004/api/bookings/create", init),
-          ),
-        ),
-      );
+      const create = vi.fn<(init: RequestInit) => Promise<Response>>();
       vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
         if (path === "/api/bookings/create") return create(init);
         if (path === "/api/bookings/policy-preview") return Response.json({});
@@ -563,35 +573,55 @@ describe("actual tenant-console-web booking validation, command serialization, a
             : /Flight number is required/;
         expect(screen.getAllByText(message).length).toBeGreaterThan(0);
         expect(create).not.toHaveBeenCalled();
-        expect(client.post).not.toHaveBeenCalled();
         expect(router.push).not.toHaveBeenCalled();
       },
     );
 
     it("reuses the same nonempty key from the first failed create through the unchanged retry and navigation", async () => {
-      client.post.mockRejectedValueOnce(new Error("Booking API unavailable"));
       const { create, submit, direction, flight } = await mountAirportForm();
+      // Exercise the form's HTTP contract independently of ApiClient decoding.
+      const receipt: contracts.ActionReceipt = {
+        actionId: "request-id",
+        auditId: "audit-id",
+        resourceType: "booking",
+        resourceId: "created-booking",
+        status: "accepted",
+        message:
+          "Booking command accepted. External confirmation is still pending.",
+      };
+      create
+        .mockResolvedValueOnce(
+          Response.json({ error: "Booking API unavailable" }, { status: 502 }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            ok: true,
+            booking: { bookingId: receipt.resourceId, status: receipt.status },
+            receipt,
+          }),
+        );
       fireEvent.change(flight, { target: { value: " CI101 " } });
       fireEvent.change(direction, { target: { value: "pickup" } });
       expect(submit).toHaveProperty("disabled", false);
       fireEvent.click(submit);
       await screen.findByText("Booking API unavailable");
       expect(create).toHaveBeenCalledTimes(1);
-      expect((await create.mock.results[0]!.value).status).toBe(502);
+      expect(screen.queryByText(receipt.message)).toBeNull();
       expect(router.push).not.toHaveBeenCalled();
       fireEvent.click(submit);
+      await screen.findByText(receipt.message);
+      expect(screen.queryByText("Booking API unavailable")).toBeNull();
       await waitFor(
         () =>
           expect(router.push).toHaveBeenCalledWith("/bookings/created-booking"),
         { timeout: 3500 },
       );
+      expect(router.push).toHaveBeenCalledTimes(1);
       expect(create).toHaveBeenCalledTimes(2);
-      expect((await create.mock.results[1]!.value).status).toBe(200);
-      expect(client.post).toHaveBeenCalledTimes(2);
       const first = create.mock.calls[0]![0];
       const key = new Headers(first.headers).get("Idempotency-Key");
       expect(key).toMatch(/\S/);
-      for (const [index, [request]] of create.mock.calls.entries()) {
+      for (const [request] of create.mock.calls) {
         expect(request.method).toBe("POST");
         expect(new Headers(request.headers).get("Idempotency-Key")).toBe(key);
         const body = JSON.parse(String(request.body));
@@ -601,19 +631,14 @@ describe("actual tenant-console-web booking validation, command serialization, a
           flightNo: "CI101",
         });
         expect(body).toEqual(JSON.parse(String(first.body)));
-        expect(client.post.mock.calls[index]).toEqual([
-          "/api/tenant/bookings",
-          expect.objectContaining({
-            body,
-            headers: expect.objectContaining({ "Idempotency-Key": key }),
-          }),
-        ]);
       }
     }, 15000);
   });
 
-  it("rejects unauthenticated or revoked sessions at the route boundary without mutating", async () => {
+  it("rejects a missing tenant session at the route boundary before contacting the API", async () => {
     getTenantClientForRouteHandler.mockResolvedValueOnce(null);
+    const upstream = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", upstream);
     const command = buildTenantBookingCreateCommand({
       draft: baseDraft({ direction: "dropoff" }),
       passengers: [],
@@ -632,7 +657,7 @@ describe("actual tenant-console-web booking validation, command serialization, a
     expect(await res.json()).toMatchObject({
       error: "AUTHENTICATION_REQUIRED",
     });
-    expect(client.post).not.toHaveBeenCalled();
+    expect(upstream).not.toHaveBeenCalled();
   });
 });
 
