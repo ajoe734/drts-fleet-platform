@@ -171,6 +171,10 @@ import {
 | 外部通話、拒絕與停止後重送                     | `executorObservations`、`witnessedPrefix`、`executionInjectionEvidence`            | 原始序列完整保留。外部事件推進時間，過早的提案記為 `non_monotonic_clock`，僅採序號 7 的有效回讀。停止後的 `syntheticSuccess` 仍觸發 `forbidden_success_injection`                                      | `clock.log`                                  | 序號從 0 起算                                                         |
 | 離線回歸與交接                                 | 下列限時命令                                                                       | 相同四例載入基準程式有 2 項通過、2 項失敗（exit 1）。修後專項 15/15、情境 303/303（exit 0，失敗、取消、略過、todo 皆 0）                                                                               | `red-final.log`、`clock.log`、`scenario.log` | 同一候選待 Codex 獨審及 CI 後合併 dev。原卡保留 hosted 通話與外部驗收 |
 
+#### 候選重同步：PR #4276 → #4281
+
+候選 `9b00bddb3`（PR #4276，Codex 已同版獨審通過）的 CI `Unit tests (shard 1/4)`（run 50754188632 job 156621928369）失敗 25 例，全屬 `tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts`（不在本卡 `write_scopes`）。核對 `git diff --stat f4da54d68..9b00bddb3` 僅觸及本卡四個核准檔案，未含此檔；而 `origin/dev` 自身對 `bdc5955a34c36902631ab49f0a3843e17495b085` 的 push CI（run 50756568887）所有 unit shard（含 shard 1/4）皆通過，證明此失敗非本候選改動或 dev 當前狀態造成的確定性回歸，較符合該 PG 故障注入測試與並行 CI 執行環境相關的不穩定（flaky）特徵。因 `candidate_review_handoff` 於審查通過後為 `null`，不滿足自動候選 CI 重試政策（`retained_ci_retry`）的綁定前提，故由原 owner 以 `git merge origin/codex2/voice-e2e-scenario-001-dev-9` 將候選無衝突地同步到含 `bdc5955a3` 的 `origin/dev`，產生新候選 `917b3ed710694947d9ec8bf860ac27b236d98a1c`（草稿 PR [#4281](https://github.com/ajoe734/drts-fleet-platform/pull/4281)），交 Codex 重新獨審並查新 SHA 的一般 CI 與整合分片 1/4。`git diff --stat origin/dev..917b3ed71` 仍僅四個核准檔案；本機重跑 `execution-clock-failure.test.mjs` 15/15、情境模組 303/303（均 exit 0），ESLint/Prettier/`git diff --check` 均通過。若新 SHA 仍同一首錯，依既有分工交 `VOICE-W7-REBOOK-PG-20261212` 的現任 owner 對照同基準 hosted 分片與 PG 條件，本卡不改寫該檔、不在 VM 啟動環境。
+
 基準重跑只從 Git 讀取兩個舊模組，測試檔與修正版相同。第一條測試預期失敗。
 
 ```bash
