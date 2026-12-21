@@ -207,6 +207,15 @@ function canLocate(task: Task) {
   );
 }
 
+function completedBooking(task: Task) {
+  return (
+    task.kind === "booking" &&
+    task.status === "succeeded" &&
+    validRef(task.operationRef) &&
+    task.resourceRefs?.some(validRef)
+  );
+}
+
 type LocationBinding = {
   taskRef: string;
   field: "pickup" | "dropoff";
@@ -491,7 +500,9 @@ class NativeTasks {
     };
     const pickup = source("pickup");
     const dropoff = source("dropoff");
-    if (!pickup && !dropoff) return;
+    // A missing match is not permission to replay both stops unchecked.
+    // Keep an empty entry for unverified pairs in a location-based call.
+    if (!this.locations.size) return;
     // Only a pair of independent placeholders allows edits in place.
     // A distinct trip borrowing a stop can renew only the original pair.
     const followCorrections =
@@ -557,7 +568,6 @@ class NativeTasks {
       result.tool !== "resolve_location" ||
       result.correlation_ref !== executionRef ||
       field !== args.field ||
-      (known && !canLocate(known)) ||
       (prior &&
         (taskRef !== prior.taskRef ||
           field !== prior.field ||
@@ -576,6 +586,19 @@ class NativeTasks {
       (prior && prior.version !== args.expected_resolution_version)
     )
       return;
+    if (known && !canLocate(known)) {
+      // A completed booking stays a receipt. Track edits of its existing
+      // rows only as evidence for a later, independently accepted proposal.
+      if (!prior || !completedBooking(known)) return;
+      if (
+        args.mode !== "select" ||
+        result.outcome !== "ok" ||
+        result.data.operational_status !== "eligible"
+      )
+        delete binding.locationRef;
+      this.locations.set(ref, binding);
+      return;
+    }
     this.locations.set(ref, binding);
     if (!known) this.collectingBookings.add(taskRef);
     this.invalidateLocation(ref, binding);
@@ -726,11 +749,7 @@ class NativeTasks {
       if (
         binding?.locationRef &&
         tasks.some(
-          (t) =>
-            t.taskRef === binding.taskRef &&
-            t.kind === "booking" &&
-            t.status === "succeeded" &&
-            t.resourceRefs?.some(validRef),
+          (t) => t.taskRef === binding.taskRef && completedBooking(t),
         )
       )
         completed.set(ref, binding);
