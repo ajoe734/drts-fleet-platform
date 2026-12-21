@@ -107,6 +107,9 @@ function buildReceiptPair({
       {
         candidateSha,
         checkoutSha: candidateSha,
+        workerSha: candidateSha,
+        apiSha: candidateSha,
+        schemaSha: candidateSha,
         planSha256: snapshot.planSha256,
         versions: { ...versions },
         status: "passed",
@@ -133,6 +136,9 @@ function buildReceiptPair({
       {
         candidateSha,
         checkoutSha: candidateSha,
+        workerSha: candidateSha,
+        apiSha: candidateSha,
+        schemaSha: candidateSha,
         trackedFiles,
         collectedTests,
         missingModules: [],

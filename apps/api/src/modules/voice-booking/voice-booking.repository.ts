@@ -2222,9 +2222,11 @@ export class VoiceBookingRepository {
   async findConsumedProposalConfirmation(
     voiceSessionId: string,
     proposalId: string,
-    executor: VoiceQueryExecutor,
+    executor?: VoiceQueryExecutor,
   ): Promise<VoiceConfirmationRecord | null> {
-    const result = await executor.query<VoiceConfirmationRow>(
+    const result = await (
+      executor ?? this.requireDatabase()
+    ).query<VoiceConfirmationRow>(
       `SELECT * FROM voice.confirmation
        WHERE voice_session_id = $1 AND proposal_id = $2 AND state = 'consumed'
        ORDER BY created_at DESC LIMIT 1`,
