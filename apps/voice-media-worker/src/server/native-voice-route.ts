@@ -245,6 +245,34 @@ const DEFAULT_INPUT_SILENCE_DURATION_MS = 300;
 const MAX_PENDING_INBOUND_AUDIO_FRAMES = 200;
 const MAX_CONFIRMATION_INPUT_BYTES = 8 * INBOUND_G711_SAMPLE_RATE_HZ;
 
+// Only the main dialogue receives this projection. Recovery, playback and
+// the isolated decision all need the original result, including the summary.
+function mainDialogueResult(
+  result: VoiceToolExecutionResult,
+): VoiceToolExecutionResult {
+  const presenting = result.tool === "present_confirmation";
+  if (!presenting && !result.tool.startsWith("prepare_")) return result;
+
+  const data = { ...result.data };
+  delete data.authoritative_readback;
+  delete data.readback_summary;
+  if (result.outcome === "ok") {
+    if (presenting) {
+      data.readback_instruction =
+        "確認摘要由系統播放。請靜待來電者回答，不要重述摘要。";
+    } else if (
+      typeof data.proposal_ref === "string" &&
+      (!result.suggested_next_actions?.length ||
+        result.suggested_next_actions.includes("present_confirmation"))
+    ) {
+      // Replacement prechecks may require another prepare step first.
+      data.readback_instruction =
+        "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。";
+    }
+  }
+  return { ...result, data };
+}
+
 interface CompletedReadback {
   confirmationId: string;
   proposalRef: string;
@@ -1083,22 +1111,42 @@ export class NativeVoiceCallRoute {
         // never saw start) must never reach the fence as if it were the
         // current playback.
         if (event.responseId !== this.activeResponseId) return;
-        this.activeItemId = event.itemId;
+        this.expireStaleReadback();
         const access = this.fence.issueAccess(this.options.principalId);
         if (!access) return; // owner changed away from "ai" (e.g. handoff).
+        const reservation = this.completedReadback
+          ? this.echoReference?.reserveFollowUp(
+              event.responseId,
+              event.audio.length,
+            )
+          : undefined;
+        if (reservation === "full") {
+          // Stop this response before the overflowing delta reaches the PBX.
+          // Already queued deltas have space and may still drain. A local
+          // clear here would unnecessarily change the readback generation.
+          this.activeItemId = null;
+          this.cancelActiveResponse(event.responseId);
+          return;
+        }
+        if (reservation === "invalid") this.clearConfirmationReadback();
+        const release =
+          typeof reservation === "function" ? reservation : undefined;
+        this.activeItemId = event.itemId;
         const durationMs =
           (event.audio.length / this.options.outputSampleRateHz) * 1_000;
-        this.fence.writeEncoded(
+        const admitted = this.fence.writeEncoded(
           access,
           event.responseId,
           event.audio,
           durationMs,
           (transmitted) => {
+            release?.();
             if (transmitted && this.activeResponseId === event.responseId) {
               this.confirmedSentAudioMs += durationMs;
             }
           },
         );
+        if (!admitted) release?.();
         return;
       }
       case "tool_proposal": {
@@ -1645,7 +1693,10 @@ export class NativeVoiceCallRoute {
         }
       }
       try {
-        this.duplexSession.submitToolResult?.(callId, result);
+        this.duplexSession.submitToolResult?.(
+          callId,
+          mainDialogueResult(result),
+        );
       } catch {
         // Ignore if session closed while waiting for tool execution.
       }
