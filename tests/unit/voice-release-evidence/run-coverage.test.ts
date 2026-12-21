@@ -52,7 +52,10 @@ function check(source: string, input?: CoverageInput, issues: string[] = []) {
   const { stdout, stderr } = invoke(source, issues.length ? 2 : 1);
   expect(stderr).toBe("");
   const result = JSON.parse(stdout);
-  expect(result).toMatchObject(reconcileReleaseCoverage(input));
+  const { audioCostScopes, ...coverage } = reconcileReleaseCoverage(input);
+  expect(audioCostScopes).toEqual([]);
+  expect(result).not.toHaveProperty("audioCostScopes");
+  expect(result).toMatchObject(coverage);
   expect(result.inputIssues).toEqual(issues);
   expect(result.full_acceptance_pass_credit).toBe(false);
   expect(result.full_service_still_unverified).toBe(true);
