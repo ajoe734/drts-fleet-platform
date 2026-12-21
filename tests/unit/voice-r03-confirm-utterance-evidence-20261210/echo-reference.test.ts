@@ -441,20 +441,41 @@ describe("per-playback G.711 confirmation echo reference", () => {
         "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
       );
       const audio = Buffer.concat([seed, seed, seed, seed], 1246 * frame);
-      const ref = new ConfirmationEchoReference(
-        repeat ? [audio.subarray(-24000)] : [],
-      );
+      const history = new RecentCarrierAudio();
+      if (repeat) history.recordSent("prior", audio.subarray(-24000));
+      const ref = history.beginReadback();
       try {
         for (let i = 0; i < audio.length; i += frame)
           ref.recordSent(audio.subarray(i, i + frame));
-        for (const frequency of [1501, 1661])
-          expect(
-            ref.isLikelyEcho(muLawToPcm16(makeSpeechMuLawFrame(frequency))),
-          ).toBe(false);
+        const now = performance.now() + 30000;
+        for (const frequency of [1501, 1661]) {
+          const input = muLawToPcm16(makeSpeechMuLawFrame(frequency));
+          // The strict dev scan cannot clear even one packet here. Only
+          // the complete windowed turn can establish independence.
+          expect(ref.isLikelyEcho(input)).toBeUndefined();
+          ref.resetAnswer();
+          for (let j = 0; j < 10; j++) {
+            expect(ref.checkAnswerPacket(input, true, now + 20 * j)).toBe(
+              false,
+            );
+            expect(ref.canIsolateAnswer()).toBe(j === 9);
+          }
+        }
         const played = muLawToPcm16(audio);
-        expect(ref.isLikelyEcho(played.subarray(2945, 2945 + frame))).toBe(
-          true,
+        expect(ref.isLikelyEcho(played.subarray(2945, 2945 + frame))).not.toBe(
+          false,
         );
+        ref.resetAnswer();
+        for (let j = 0; j < 8; j++) {
+          const start = 2945 + j * frame;
+          expect(
+            ref.checkAnswerPacket(
+              played.subarray(start, start + frame),
+              true,
+              now + 20 * j,
+            ),
+          ).toBe(j === 7);
+        }
         for (const delay of [1, 31, 32, 33, 239, 240]) {
           const mixed = played
             .slice(2945, 2945 + frame)
@@ -736,20 +757,41 @@ describe("business confirmation packet windows", () => {
         ref.recordSent(playback.subarray(i, i + frame));
       const x = muLawToPcm16(playback);
       const now = performance.now() + 30000;
-      expect(
-        ref.checkAnswerPacket(sent.subarray(0, frame), true, now),
-      ).not.toBe(false);
+      // A single hit is pending until the short-answer check. It must
+      // still reject the entire turn, including an echo from history.
+      function rejectShort(packet: Int16Array) {
+        ref.resetAnswer();
+        expect(ref.checkAnswerPacket(packet, true, now)).toBe(false);
+        for (let i = 1; i <= 15; i++)
+          expect(
+            ref.checkAnswerPacket(new Int16Array(frame), false, now + 20 * i),
+          ).toBe(false);
+        expect(ref.canIsolateAnswer()).toBe(false);
+      }
+      rejectShort(sent.subarray(0, frame));
       for (const start of [
         -90, 0, 63, 64, 65, 927, 928, 929, 1791, 4881, 7937,
       ]) {
+        const packet = (offset: number) =>
+          muLawToPcm16(
+            pcm16ToMuLaw(
+              Int16Array.from({ length: frame }, (_, i) =>
+                Math.round(-0.6 * (x[offset + i] ?? 0)),
+              ),
+            ),
+          );
+        rejectShort(packet(start));
         ref.resetAnswer();
-        const packet = Int16Array.from({ length: frame }, (_, i) =>
-          Math.round(-0.6 * (x[start + i] ?? 0)),
-        );
-        expect(
-          ref.checkAnswerPacket(muLawToPcm16(pcm16ToMuLaw(packet)), true, now),
-          String(start),
-        ).toBe(true);
+        const first = start === 7937 ? start - 7 * frame : start;
+        for (let j = 0; j < 8; j++)
+          expect(
+            ref.checkAnswerPacket(
+              packet(first + j * frame),
+              true,
+              now + 20 * j,
+            ),
+            String(start),
+          ).toBe(j === 7);
       }
       ref.resetAnswer();
       expect(ref.checkAnswerPacket(caller, true, now)).toBe(false);
@@ -780,7 +822,10 @@ describe("business confirmation packet windows", () => {
             Int16Array.from({ length: frame }, (_, i) => {
               const k = start + j * frame + i;
               return Math.round(
-                0.4 * (x[k]! - (paths >= 2 ? x[k + 33]! : 0) + (paths === 3 ? x[k + 66]! : 0)) +
+                0.4 *
+                  (x[k]! -
+                    (paths >= 2 ? x[k + 33]! : 0) +
+                    (paths === 3 ? x[k + 66]! : 0)) +
                   350 * Math.sin(i * 0.71),
               );
             }),

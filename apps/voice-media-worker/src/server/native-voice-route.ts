@@ -678,10 +678,7 @@ export class NativeVoiceCallRoute {
     }
     segment.length += chunk.length;
     if (this.confirmationSilenceMs >= turnGapMs) {
-      if (
-        !this.echoReference?.canIsolateAnswer() ||
-        segment.signal.aborted
-      )
+      if (!this.echoReference?.canIsolateAnswer() || segment.signal.aborted)
         this.retireConfirmationInput();
       else this.requestConfirmationDecision();
     }

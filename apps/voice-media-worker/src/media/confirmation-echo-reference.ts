@@ -349,10 +349,7 @@ class ReflectionBounds {
   extend(pcm: Int16Array, length: number, budget = MAX_SAMPLE_PRODUCTS) {
     const size = this.#sums.length;
     // Limit work even if a provider supplies an entire response at once.
-    const stop = Math.min(
-      length,
-      this.#end + Math.floor(budget / (LAGS + 2)),
-    );
+    const stop = Math.min(length, this.#end + Math.floor(budget / (LAGS + 2)));
     for (; this.#end < stop; ++this.#end) {
       const end = this.#end;
       // Advancing two samples slides the projected window by one pair.
@@ -504,6 +501,7 @@ class AnswerEchoScan {
   #count = 0;
   #speech = 0;
   #strictChecks = 0;
+  #requiredProjections = 0;
   readonly #pending: Int16Array[] = [];
   #voiced = 0;
   #indexed = 0;
@@ -512,6 +510,7 @@ class AnswerEchoScan {
   constructor(
     private readonly pcm: Int16Array,
     private readonly sentAt: Float64Array,
+    private readonly historyLength: number,
   ) {}
 
   #block(start: number) {
@@ -533,6 +532,18 @@ class AnswerEchoScan {
     const size = FRAME + stable;
     const before = this.#spectra.length;
     const samples = size - this.#indexed;
+    // A nonconstant adjacent-pair projection costs HALF products in
+    // #scanLongReadback. Unequal final pairs prove a nonconstant window.
+    // Count only complete, stable windows outside reusable history. Above
+    // budget the strict scan can still find echo, but cannot return false.
+    const first = Math.max(this.#indexed, 2 * FRAME + this.historyLength - 1);
+    for (let i = first; i < size; i++) {
+      if (
+        this.pcm[i]! + this.pcm[i - 1]! !==
+        this.pcm[i - 2]! + this.pcm[i - 3]!
+      )
+        this.#requiredProjections++;
+    }
     let start = this.#spectra.length * 2 * STRIDE;
     while (start + STRIDE + FFT_SIZE <= size) {
       this.#block(start);
@@ -600,7 +611,11 @@ class AnswerEchoScan {
   checkPending(reference: ConfirmationEchoReference) {
     const packet = this.#pending.shift();
     if (!packet) return;
-    if (reference.isLikelyEcho(packet) === false) this.#strictChecks++;
+    if (
+      this.#requiredProjections * HALF <= MAX_SAMPLE_PRODUCTS &&
+      reference.isLikelyEcho(packet) === false
+    )
+      this.#strictChecks++;
     else {
       this.#strictChecks = -1;
       this.#clearPending();
@@ -609,8 +624,12 @@ class AnswerEchoScan {
   }
 
   canIsolate() {
-    return this.#count > 0 && this.#speech > 0 &&
-      (this.#speech >= MIN_WINDOWED_SPEECH || this.#strictChecks === this.#speech);
+    return (
+      this.#count > 0 &&
+      this.#speech > 0 &&
+      (this.#speech >= MIN_WINDOWED_SPEECH ||
+        this.#strictChecks === this.#speech)
+    );
   }
 
   reset() {
@@ -733,6 +752,11 @@ class AnswerEchoScan {
           d2![i + 5 * FRAME]! +
           d1![i + 6 * FRAME]! +
           d0![i + 7 * FRAME]!;
+    // Finish the single-path scan before spending the remaining budget
+    // on neighbourhoods. A dense cluster must not obscure a direct replay
+    // farther along the same window. Reserve only fits we can afford.
+    const anchors: { a: number; left: number; right: number }[] = [];
+    let reserved = 0;
     let prev = total(first - 1),
       current = total(first);
     for (let a = first; a < last; a++) {
@@ -773,14 +797,18 @@ class AnswerEchoScan {
         !(xx > 0 && xy * xy >= xx * (variance * 0.55 ** 2))
       )
         continue;
+      if (reserved > this.#remaining) continue;
       const delay = MAX_EXTENDED_REFLECTION_DELAY;
       const left = Math.max(first, a - delay),
         right = Math.min(last - 1, a + delay);
       const width = right - left + 1;
       const lags = Math.min(delay, width - 1);
-      this.#remaining -=
-        n * (2 + width) + lags * (n + 2 * (width - 1) - (lags + 1));
-      if (this.#remaining < 0) return undefined;
+      reserved += n * (2 + width) + lags * (n + 2 * (width - 1) - (lags + 1));
+      if (reserved <= this.#remaining) anchors.push({ a, left, right });
+    }
+    if (reserved > this.#remaining) return undefined;
+    this.#remaining -= reserved;
+    for (const { a, left, right } of anchors) {
       const result = fitNeighbourhood(
         pcm,
         input,
@@ -904,7 +932,11 @@ export class ConfirmationEchoReference {
     }
     this.#historyLength = this.#length;
     if (this.#sentAt && !this.#disposed) {
-      this.#answer = new AnswerEchoScan(this.#samples, this.#sentAt);
+      this.#answer = new AnswerEchoScan(
+        this.#samples,
+        this.#sentAt,
+        this.#historyLength,
+      );
       this.#answer.extend(this.#length);
     }
     // Only recordSent on this playback can set #audible. The prefix has
@@ -1012,7 +1044,8 @@ export class ConfirmationEchoReference {
     const scan = this.#answer;
     if (!scan) return undefined;
     const result = scan.check(input, voiced, this.#length, arrivedAt);
-    if (result === false && scan.quietForStrictCheck) scan.checkPending(this);
+    if (result !== false) scan.reset();
+    else if (scan.quietForStrictCheck) scan.checkPending(this);
     return result;
   }
 
