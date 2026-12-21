@@ -61,8 +61,12 @@ const en: Dictionary = {
   "rocShell.locale.en": "English",
   "rocShell.locale.ariaZh": "Switch to Chinese",
   "rocShell.locale.ariaEn": "Switch to English",
+  "runtime.simulation":
+    "Simulation only. These records cannot be used for real vehicle acceptance.",
+  "runtime.unverified":
+    "Source unverified. These records cannot be used for real vehicle acceptance.",
   "runtime.fallback":
-    "Control-plane data is unavailable, so the ROC canvas fallback snapshot is rendering.",
+    "Some data is unavailable. The view includes sample records.",
   "runtime.refreshHint":
     "This ROC snapshot is not fully fresh. Verify telemetry and regulatory-event feeds before acting.",
   "screenHold.bannerTitle": "Canonical ROC canvas pending",
@@ -199,7 +203,7 @@ const en: Dictionary = {
     "No supported availableActions are currently exposed for this vehicle context.",
   "vehicleDetail.evidenceTitle": "Evidence Snapshot",
   "vehicleDetail.evidenceSubtitle":
-    "Evidence sources stay explicit even on detail surfaces.",
+    "Simulated files only. Sealed status and checksums are examples.",
   "vehicleDetail.evidence.file": "File",
   "vehicleDetail.evidence.source": "Source",
   "vehicleDetail.evidence.duration": "Duration",
@@ -313,8 +317,7 @@ const en: Dictionary = {
   "reports.columns.status": "Status",
   "reports.columns.evidence": "Evidence",
   "reports.generate": "Generate Report",
-  "reports.kind.takeover_discrepancy_package":
-    "Takeover discrepancy package",
+  "reports.kind.takeover_discrepancy_package": "Takeover discrepancy package",
   "reports.kind.takeover_case_summary": "Takeover case summary",
   "reports.status.ready": "Ready",
   "reports.status.pending_review": "Pending Review",
@@ -390,8 +393,9 @@ const zh: Dictionary = {
   "rocShell.locale.en": "English",
   "rocShell.locale.ariaZh": "切換為中文",
   "rocShell.locale.ariaEn": "切換為英文",
-  "runtime.fallback":
-    "控制平面資料目前不可用，畫面改以 ROC canvas fallback snapshot 呈現。",
+  "runtime.simulation": "模擬資料，僅供演練，不可用於實車驗收。",
+  "runtime.unverified": "資料來源尚未核實，不可用於實車驗收。",
+  "runtime.fallback": "部分資料無法取得，畫面含範例資料。",
   "runtime.refreshHint":
     "目前 ROC snapshot 並非完全 fresh；採取處置前請再核對 telemetry 與監理事件饋送。",
   "screenHold.bannerTitle": "Canonical ROC canvas 尚未落地",
@@ -524,7 +528,8 @@ const zh: Dictionary = {
   "vehicleDetail.noActions":
     "目前這個車輛情境沒有可由前端直接執行的 availableActions。",
   "vehicleDetail.evidenceTitle": "證據快照",
-  "vehicleDetail.evidenceSubtitle": "即使在 detail surface 也保留來源標記。",
+  "vehicleDetail.evidenceSubtitle":
+    "下列檔案為模擬範例，封存狀態與校驗碼僅供示意。",
   "vehicleDetail.evidence.file": "檔案",
   "vehicleDetail.evidence.source": "來源",
   "vehicleDetail.evidence.duration": "時長",

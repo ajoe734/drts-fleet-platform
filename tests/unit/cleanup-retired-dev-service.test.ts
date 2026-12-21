@@ -10,6 +10,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  activeSurfaces,
+  retiredSurfaces,
+} from "../e2e/fixtures/candidate-journey-manifest.json";
 
 const repoRoot = path.resolve(__dirname, "../..");
 const cleanupScript = path.join(
@@ -99,6 +103,25 @@ afterEach(() => {
 });
 
 describe("retired Cloud Run service cleanup", () => {
+  it.each([
+    ["passenger-web", "DRTS_OPERATIONAL_PASSENGER_WEB_URL"],
+    ["concierge-portal-web", "DRTS_OPERATIONAL_CONCIERGE_PORTAL_URL"],
+  ] as const)(
+    "keeps the hosted %s probe on the retired host with HTTP 404",
+    (id, urlEnv) => {
+      expect(
+        retiredSurfaces.filter((surface) => surface.id === id),
+      ).toMatchObject([
+        { urlEnv, path: "/", expectedStatus: 404, state: "retired" },
+      ]);
+      expect(
+        activeSurfaces.some(
+          (surface) => surface.id === id || surface.urlEnv === urlEnv,
+        ),
+      ).toBe(false);
+    },
+  );
+
   it("wires the exact workflow_dispatch choices and calls the guarded helper", () => {
     const source = readFileSync(deployWorkflow, "utf8");
 

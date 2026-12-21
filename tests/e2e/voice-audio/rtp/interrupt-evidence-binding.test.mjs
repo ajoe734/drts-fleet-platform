@@ -715,6 +715,7 @@ for (const [boundary, deadline, cutoff] of [
         silentIndex: 3,
         deadline,
       });
+      input.ari.channelEndedMs = 921;
       checkHangupBoundary(input, cutoff, 921, [900, 901]);
     }
   });

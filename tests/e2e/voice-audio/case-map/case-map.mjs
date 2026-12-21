@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { linkCorpusPlan, readCorpusPlan } from "./corpus-plan.mjs";
 
+const CORPUS_PLAN = readCorpusPlan();
 const FIXTURE_PATH = "tests/fixtures/voice-customer-service/cases-86.json";
 const OWNER_MANIFEST_PATH =
   "docs/03-runbooks/target-voice-customer-service-task-manifest.json";
@@ -493,7 +495,7 @@ function mapCase(row, smoke) {
   };
 }
 
-export function buildCaseMap(fixture, acceptanceOwners) {
+export function buildCaseMap(fixture, acceptanceOwners, plan = CORPUS_PLAN) {
   validateSource(fixture, acceptanceOwners);
   const smoke = SMOKE_PLAN.map((step, index) => ({
     order: index + 1,
@@ -503,6 +505,7 @@ export function buildCaseMap(fixture, acceptanceOwners) {
     d1_support_case_ids: [...(step.d1_support_case_ids ?? [])],
   }));
   const cases = fixture.cases.map((row) => mapCase(row, smoke));
+  linkCorpusPlan(plan, cases, D2_PROFILE);
   const levelCounts = {};
   for (const { required_evidence_levels } of cases) {
     for (const level of required_evidence_levels) {

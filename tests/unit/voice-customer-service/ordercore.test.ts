@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type {
   BookingQualification,
   BookingRequirements,
+  DispatchAssignmentRecord,
+  DriverTaskRecord,
   OwnedOrderRecord,
 } from "@drts/contracts";
 
@@ -179,9 +181,57 @@ function makeOrderForQualification(
   } as OwnedOrderRecord;
 }
 
-/** Minimal Postgres stand-in for ops.phase1_owned_orders, covering exactly
- * the CAS statements and cancellation of an unassigned order. */
-function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
+function createAssignedCancellationFixture() {
+  const seed = makeOrderForQualification({
+    status: "assigned",
+    aggregateVersion: 7,
+  });
+  const links = {
+    orderId: seed.orderId,
+    assignmentId: "assignment-1",
+    dispatchJobId: "job-1",
+    taskId: "task-1",
+    driverId: "driver-1",
+    vehicleId: "vehicle-1",
+  };
+  const assignment: DispatchAssignmentRecord = {
+    ...links,
+    status: "assigned",
+    assignmentType: "metered",
+    acceptedAt: null,
+    rejectedAt: null,
+    rejectReasonCode: null,
+    createdAt: seed.createdAt,
+    updatedAt: seed.updatedAt,
+  };
+  const task: DriverTaskRecord = {
+    ...links,
+    status: "pending_acceptance",
+    sourcePlatform: null,
+    routeProvided: false,
+    waypoints: [],
+    acceptedAt: null,
+    departedAt: null,
+    arrivedPickupAt: null,
+    startedAt: null,
+    completedAt: null,
+    actualDistanceKm: null,
+    actualDurationSec: null,
+    fare: null,
+    proof: null,
+  };
+  const dispatch = { assignment, task };
+  const fakeDb = createFakeOwnedOrdersDb([seed], dispatch);
+  const repository = new OwnedMobilityRepository(fakeDb.db as never);
+  const service = createRealOwnedMobilityService(repository);
+  return { seed, dispatch, fakeDb, repository, service };
+}
+
+/** Minimal Postgres stand-in for order CAS and cancellation reads. */
+function createFakeOwnedOrdersDb(
+  seed: OwnedOrderRecord[] = [],
+  dispatch?: { assignment: DispatchAssignmentRecord; task: DriverTaskRecord },
+) {
   type Row = { aggregateVersion: number; record: OwnedOrderRecord };
   let committed = new Map<string, Row>(
     seed.map((o) => [
@@ -190,6 +240,8 @@ function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
     ]),
   );
   let txState: Map<string, Row> | null = null;
+  // Keep attempted writes observable even if a CAS misses or a transaction rolls back.
+  const statements: string[] = [];
 
   function activeState() {
     return txState ?? committed;
@@ -197,6 +249,7 @@ function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
 
   function execute(sql: string, params: unknown[] = []) {
     const normalized = sql.replace(/\s+/g, " ").trim();
+    statements.push(normalized);
     if (normalized === "BEGIN") {
       txState = new Map(
         [...committed].map(([k, v]) => [
@@ -223,14 +276,32 @@ function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
       )
     )
       return { rows: [] };
+    if (normalized.includes("FROM ops.phase1_dispatch_assignments")) {
+      const assignment =
+        dispatch && dispatch.assignment.orderId === params[0]
+          ? dispatch.assignment
+          : undefined;
+      if (normalized.startsWith("SELECT count(*)"))
+        return { rows: [{ count: assignment ? "1" : "0" }] };
+      if (!assignment) return { rows: [] };
+      return {
+        rows: [
+          normalized.startsWith("SELECT assignment_id")
+            ? { assignment_id: assignment.assignmentId }
+            : { record: structuredClone(assignment) },
+        ],
+      };
+    }
+    if (normalized.includes("FROM ops.phase1_driver_tasks")) {
+      const task = dispatch?.task;
+      return {
+        rows:
+          task && task.assignmentId === params[0]
+            ? [{ record: structuredClone(task) }]
+            : [],
+      };
+    }
     if (
-      normalized.startsWith(
-        "SELECT count(*) FROM ops.phase1_dispatch_assignments",
-      )
-    )
-      return { rows: [{ count: "0" }] };
-    if (
-      normalized.includes("FROM ops.phase1_dispatch_assignments") ||
       normalized.includes("FROM ops.phase1_dispatch_jobs") ||
       normalized.startsWith("INSERT INTO ops.phase1_dispatch_trace_logs")
     )
@@ -248,7 +319,14 @@ function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
       });
       return { rows: [{ aggregate_version: 1 }] };
     }
-    if (normalized.startsWith("SELECT record, aggregate_version")) {
+    if (normalized.startsWith("SELECT record FROM ops.phase1_owned_orders")) {
+      const row = activeState().get(params[0] as string);
+      return { rows: row ? [{ record: structuredClone(row.record) }] : [] };
+    }
+    if (
+      normalized.startsWith("SELECT record, aggregate_version") &&
+      normalized.endsWith("FOR UPDATE")
+    ) {
       const orderId = params[0] as string;
       const row = activeState().get(orderId);
       if (!row) return { rows: [] };
@@ -288,6 +366,17 @@ function createFakeOwnedOrdersDb(seed: OwnedOrderRecord[] = []) {
 
   return {
     db,
+    statements,
+    get writes() {
+      return statements.filter((sql) =>
+        /^(INSERT|UPDATE|DELETE|MERGE)\b/i.test(sql),
+      );
+    },
+    setStatusDirectly(orderId: string, status: OwnedOrderRecord["status"]) {
+      const row = committed.get(orderId);
+      if (!row) throw new Error(`No committed row for ${orderId}`);
+      row.record.status = status;
+    },
     /** Simulates the stored aggregate_version having already moved past
      * what the in-flight transaction's FOR UPDATE read, so its CAS write's
      * WHERE clause no longer matches -- mutates whichever map the
@@ -583,6 +672,67 @@ describe("VCS-ORDERCORE-001: cancelOwnedOrder reuse keeps existing tenant/passen
     },
   );
 
+  it.each(["completed", "cancelled"] as const)(
+    "rejects a same-version %s order locked after a cancelable preview without attempting writes",
+    async (status) => {
+      const { seed, dispatch, fakeDb, repository, service } =
+        createAssignedCancellationFixture();
+      const preview = await service.getOrderForRead(seed.orderId);
+      expect(preview).toMatchObject({
+        status: "assigned",
+        aggregateVersion: 7,
+      });
+
+      // Only the order changed. The pending offer must remain available for reconciliation.
+      fakeDb.setStatusDirectly(preview.orderId, status);
+      const terminal = { ...seed, status };
+      const before = service.getReportingSnapshot();
+      const load = vi.spyOn(repository, "loadOrderCancellationForUpdate");
+      const cas = vi.spyOn(repository, "updateOrderWithCas");
+      const persist = vi.spyOn(repository, "persistOrderWorkflow");
+      const release = vi.spyOn(
+        repository,
+        "releaseDispatchResourceReservations",
+      );
+      const checked: OwnedOrderRecord[] = [];
+
+      await repository.withTransaction(async (executor) => {
+        // Observe the locked row without rejecting it. Let the service guard
+        // reject the cancellation and the outer transaction commit normally.
+        await expect(
+          service.cancelOwnedOrder(preview.orderId, {}, undefined, {
+            executor,
+            verifyAggregatePrecondition: (locked) => {
+              checked.push(structuredClone(locked));
+            },
+          }),
+        ).rejects.toMatchObject({
+          status: 409,
+          code: "ORDER_NOT_CANCELABLE",
+          response: {
+            error: { details: { orderId: preview.orderId, status } },
+          },
+        });
+        expect(load).toHaveBeenCalledExactlyOnceWith(executor, preview.orderId);
+        expect(load).toHaveResolvedWith(
+          expect.objectContaining({ ...dispatch, order: terminal }),
+        );
+      });
+
+      expect(checked).toMatchObject([terminal]);
+      expect(cas).not.toHaveBeenCalled();
+      expect(persist).not.toHaveBeenCalled();
+      expect(release).not.toHaveBeenCalled();
+      expect(fakeDb.writes).toEqual([]);
+      expect(fakeDb.statements.at(-1)).toBe("COMMIT");
+      expect(fakeDb.getCommitted(preview.orderId)).toEqual({
+        aggregateVersion: preview.aggregateVersion,
+        record: terminal,
+      });
+      expect(service.getReportingSnapshot()).toEqual(before);
+    },
+  );
+
   it("rolls cancellation back when confirmation fails after the savepoint", async () => {
     const seed = makeOrderForQualification();
     const fakeDb = createFakeOwnedOrdersDb([seed]);
@@ -607,10 +757,8 @@ describe("VCS-ORDERCORE-001: cancelOwnedOrder reuse keeps existing tenant/passen
   });
 
   it("rejects a stale cancellation write without publishing a projection", async () => {
-    const seed = makeOrderForQualification();
-    const fakeDb = createFakeOwnedOrdersDb([seed]);
-    const repository = new OwnedMobilityRepository(fakeDb.db as never);
-    const service = createRealOwnedMobilityService(repository);
+    const { seed, fakeDb, repository, service } =
+      createAssignedCancellationFixture();
     await expect(
       repository.withTransaction((executor) =>
         service.cancelOwnedOrder(seed.orderId, {}, undefined, {
@@ -620,6 +768,9 @@ describe("VCS-ORDERCORE-001: cancelOwnedOrder reuse keeps existing tenant/passen
         }),
       ),
     ).rejects.toMatchObject({ code: "ORDER_VERSION_CHANGED" });
+    expect(fakeDb.writes).toEqual([
+      expect.stringMatching(/^UPDATE ops\.phase1_owned_orders SET/),
+    ]);
     expect(fakeDb.getCommitted(seed.orderId)?.record).toEqual(seed);
     expect(service.listOrders()).toHaveLength(0);
   });
