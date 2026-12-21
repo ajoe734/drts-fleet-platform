@@ -959,7 +959,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
     name: "get_operation_status",
     argSchema: voiceAgentToolArgsSchemas.get_operation_status,
     description:
-      "Reconcile and retrieve the authoritative receipt and status for an operation_ref after pending execution, timeout, or reconnect. For rebooking, either operation or the returned followup_ref can be queried.",
+      "Reconcile and retrieve the authoritative receipt and status for an operation_ref after pending execution, timeout, or reconnect.",
     executionMode: "read",
     allowedInHandoffWait: true,
     concurrency: "parallel_read",

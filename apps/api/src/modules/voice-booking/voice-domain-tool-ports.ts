@@ -5166,6 +5166,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (typeof executed.finalize === "function") {
       await executed.finalize();
     }
+    const data = { ...executed.data, ...tracking?.data };
     await repo.appendApplicationEvent({
       eventRef: `evt_${randomUUID().slice(0, 12)}`,
       voiceSessionId: context.claims.voiceSessionId,
@@ -5174,14 +5175,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       resourceVersion: executed.resourceVersion ?? "1",
       causationRef: corr,
       eventType: `${p.effect}_completed`,
-      publicProjection: executed.data,
+      publicProjection: data,
       occurredAt: new Date().toISOString(),
     });
-    return this.ok(
-      "respond_to_confirmation",
-      { ...executed.data, ...tracking?.data },
-      corr,
-    );
+    return this.ok("respond_to_confirmation", data, corr);
   }
 
   private async executeConfirmedProposalEffect(
@@ -7223,12 +7220,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         )?.operationRef
       : operationRef;
     const intent = lookup && (await repo.findIntentByOperationRef(sid, lookup));
+    // A preview can already have a create operation before cancellation.
+    // Preserve the single draft read until the original was actually cancelled.
+    const draftAttempt =
+      intent &&
+      intent.status === "drafting" &&
+      isReplacementTask(intent.taskRef ?? undefined) &&
+      /^op_new_(rebook_\S+)$/.exec(lookup)?.[1];
+    const beforeCancellation =
+      draftAttempt &&
+      (
+        await repo.findIntentByOperationRef(
+          sid,
+          rebookRefs(draftAttempt).cancelOp,
+        )
+      )?.status !== "committed";
     if (
       intent &&
       intent.taskRef &&
       isReplacementTask(intent.taskRef) &&
       (byTracking ||
         (context.verifiedCallScope &&
+          !beforeCancellation &&
           intent.status !== "abandoned" &&
           (intent.effect === "create_booking" ||
             intent.status === "committed")))
@@ -7251,7 +7264,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             ...data,
             operation_ref: operationRef,
             task_ref: intent.taskRef,
-            effect: byTracking ? "rebook_followup" : intent.effect,
+            ...(byTracking ? {} : { effect: intent.effect }),
+            ...(intent.effect === "cancel_booking"
+              ? { target_booking_ref: data.original_booking_ref }
+              : {}),
             status: byTracking
               ? data.followup_status
               : (receipt?.state ?? intent.status),

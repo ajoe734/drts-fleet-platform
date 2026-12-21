@@ -167,6 +167,14 @@ describe("VA-B11 cross-product tracking through the gateway", () => {
       message: "原訂單已取消。新訂單已建立。後續追蹤已完成。",
     };
     expect(success.data).toMatchObject(closed);
+    expect(
+      h.events.find((event) => event.eventType === "create_booking_completed")
+        ?.publicProjection,
+    ).toEqual(success.data);
+    expect((await h.call(ref)).data).toMatchObject({
+      ...closed,
+      status: "resolved",
+    });
     expect((await h.call()).data).toMatchObject({
       ...closed,
       idempotent_replay: true,
@@ -272,6 +280,7 @@ describe("VA-B11 cross-product tracking through the gateway", () => {
     "seal",
     "event",
     "confirmation",
+    "second answer",
   ])("denies recovery on %s mismatch", async (mode) => {
     const h = await journey();
     h.caller.phone = "";
@@ -291,6 +300,11 @@ describe("VA-B11 cross-product tracking through the gateway", () => {
     if (mode === "seal") h.proposals.get(h.newRef)!.payloadHash = "other";
     if (mode === "event") h.tracking()[0]!.publicProjection.brandId = "other";
     if (mode === "confirmation") h.slots.clear();
+    if (mode === "second answer") {
+      const proposal = h.proposals.get(h.newRef)!;
+      for (const [key, slot] of h.slots)
+        if (slot.proposal_id === proposal.proposalId) h.slots.delete(key);
+    }
     const snapshot = structuredClone(h.events);
     for (const op of [ref, h.cancelOp, h.createOp]) {
       expect(await h.call(op, overrides)).toMatchObject({
@@ -302,6 +316,20 @@ describe("VA-B11 cross-product tracking through the gateway", () => {
     expect(h.events).toEqual(snapshot);
     expect(h.cancel).toHaveBeenCalledOnce();
     expect(h.create).not.toHaveBeenCalled();
+  });
+
+  it("keeps an older turn from consuming a new answer or writing a tracking event", async () => {
+    const h = await journey();
+    expect(
+      (
+        await h.call(undefined, {
+          sessionVersion: h.session.sessionVersion - 1,
+        })
+      ).error_code,
+    ).toBe("OWNER_CHANGED");
+    expect(h.tracking()).toEqual([]);
+    expect(h.create).not.toHaveBeenCalled();
+    expect((await h.call()).data.receipt_status).toBe("succeeded");
   });
 
   it("reads the same tracking receipt after proposal expiry and rejects an invented ref", async () => {
