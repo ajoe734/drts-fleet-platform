@@ -314,6 +314,52 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
     ) {
       const [provider, tokenSha, hasExplicitKey, driverId, deviceId] =
         values as [string, string, boolean, string, string];
+      const hasCurrentCustody = targets.some(
+        (current) =>
+          current.provider === provider &&
+          current.token_sha256 === tokenSha &&
+          current.driver_id === driverId &&
+          current.device_id === deviceId &&
+          (current.status === "active" ||
+            (hasExplicitKey &&
+              current.status === "revoked" &&
+              current.status_reason === "driver_unregistered" &&
+              !targets.some(
+                (other) =>
+                  other.provider === provider &&
+                  other.token_sha256 === tokenSha &&
+                  other.status === "active" &&
+                  (other.driver_id !== driverId ||
+                    other.device_id !== deviceId),
+              ))),
+      );
+      const hasEstablishedAlternative = targets.some(
+        (established) =>
+          established.provider === provider &&
+          established.driver_id === driverId &&
+          established.device_id === deviceId &&
+          established.token_sha256 !== tokenSha &&
+          (established.status === "active" ||
+            established.status === "invalidated" ||
+            (established.status === "revoked" &&
+              (established.status_reason === "driver_unregistered" ||
+                established.status_reason === "token_rebound"))),
+      );
+      const hasOtherActiveBindingHolder = targets.some(
+        (other) =>
+          other.provider === provider &&
+          other.token_sha256 === tokenSha &&
+          other.status === "active" &&
+          (other.driver_id !== driverId || other.device_id !== deviceId) &&
+          bindings.some(
+            (b) =>
+              b.binding_id === other.binding_id &&
+              b.driver_id === other.driver_id &&
+              b.device_id === other.device_id &&
+              b.status === "active" &&
+              b.revoked_at === null,
+          ),
+      );
       const matches = targets
         .filter(
           (t) =>
@@ -321,29 +367,13 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
             t.token_sha256 === tokenSha &&
             (t.status === "invalidated" ||
               t.status_reason === "token_rotated" ||
-              (t.driver_id === driverId &&
-                t.device_id === deviceId &&
+              ((t.driver_id === driverId || t.device_id === deviceId) &&
                 t.status === "revoked" &&
                 t.status_reason === "token_rebound" &&
-                !targets.some(
-                  (current) =>
-                    current.provider === provider &&
-                    current.token_sha256 === tokenSha &&
-                    current.driver_id === driverId &&
-                    current.device_id === deviceId &&
-                    (current.status === "active" ||
-                      (hasExplicitKey &&
-                        current.status === "revoked" &&
-                        current.status_reason === "driver_unregistered" &&
-                        !targets.some(
-                          (other) =>
-                            other.provider === provider &&
-                            other.token_sha256 === tokenSha &&
-                            other.status === "active" &&
-                            (other.driver_id !== driverId ||
-                              other.device_id !== deviceId),
-                        ))),
-                )) ||
+                !hasCurrentCustody &&
+                ((t.driver_id === driverId && t.device_id === deviceId) ||
+                  hasEstablishedAlternative ||
+                  hasOtherActiveBindingHolder)) ||
               (t.driver_id === driverId &&
                 t.device_id === deviceId &&
                 t.status === "revoked" &&
