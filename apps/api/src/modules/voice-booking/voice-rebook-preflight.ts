@@ -680,7 +680,8 @@ export async function cancellationCommitted(
   );
   // Confirmation consumes the answer before the cancellation savepoint.
   // Only a definitive failure lets us supersede a consumed proposal.
-  if (receipt) return receipt.state !== "failed" && receipt.state !== "rejected";
+  if (receipt)
+    return receipt.state !== "failed" && receipt.state !== "rejected";
   const cancel = await repo.findProposalByRef(refs.cancel, tx);
   return cancel?.status === "consumed";
 }

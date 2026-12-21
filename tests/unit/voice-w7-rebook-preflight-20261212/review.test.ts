@@ -2828,6 +2828,7 @@ describe("Gemini F1 cancellation receipt recovery", () => {
         });
         expect(stale.error_code).toBe("ORDER_VERSION_CHANGED");
       }
+      const lookup = vi.spyOn(h.repo, "findOperationReceiptByExecutionRef");
       if (entry !== "preview") {
         const changed = await h.change({ timing: { mode: "on_demand" } });
         expect(changed).toMatchObject({
@@ -2847,6 +2848,11 @@ describe("Gemini F1 cancellation receipt recovery", () => {
         outcome: "ok",
         data: { effect: "create_booking" },
       });
+      expect(lookup).toHaveBeenCalledWith(
+        h.session.voiceSessionId,
+        cancel.operationRef,
+        h.tx,
+      );
       const retry = await h.cancellation(task);
       expect(retry).toMatchObject({
         outcome: "ok",
@@ -2879,6 +2885,13 @@ describe("Gemini F1 cancellation receipt recovery", () => {
       expect((await h.present(newRef)).outcome).not.toBe("ok");
       expect(h.cancel).toHaveBeenCalledOnce();
       expect(h.create).not.toHaveBeenCalled();
+      const nextCreate = String(preview.data.proposal_ref);
+      await h.arm(nextCreate, ["utt_call-session_3"]);
+      const created = await gatewayConfirm(h, nextCreate, [
+        "utt_call-session_4",
+      ]);
+      expect(created.data.receipt_status).toBe("succeeded");
+      expect(h.create).toHaveBeenCalledOnce();
       expect(await status()).toEqual(original);
     },
   );
@@ -2892,7 +2905,7 @@ describe("Gemini F1 cancellation receipt recovery", () => {
       // Keep the order active so an order-state guard cannot mask a missing receipt check.
       cancel.status = "consumed";
       if (state === "accepted")
-        h.intents.get(cancel.intentId)!.status = "confirming";
+        h.intents.get(cancel.intentId)!.status = "accepted";
       else if (state !== "missing")
         h.access.receipt = { intentId: cancel.intentId, status: state };
       const receipt = await h.repo.findOperationReceiptByExecutionRef(

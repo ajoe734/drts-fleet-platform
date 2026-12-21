@@ -661,6 +661,7 @@ export function fixture({ withMatrix = true } = {}) {
       ],
     );
   return {
+    tx,
     run,
     speech,
     access,
