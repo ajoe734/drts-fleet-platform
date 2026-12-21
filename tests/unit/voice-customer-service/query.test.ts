@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type {
+  BookingQualification,
   OwnedOrderRecord,
   TrustedExecutionContext,
   VoiceCapabilityTokenClaims,
@@ -457,9 +458,7 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
           orderId,
           status: "cancelled",
           pickup: { ...makeOrder({}).pickup, address: "松山機場" },
-          bookingQualification: {
-            requestedAt,
-          } as OwnedOrderRecord["bookingQualification"],
+          bookingQualification: { requestedAt } as BookingQualification,
         });
       const orders = new Map([
         ["A", trip("A", first)],
