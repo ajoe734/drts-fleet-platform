@@ -516,3 +516,119 @@ describe("UV-EXEC-028-DEV-3 language coverage", () => {
     },
   );
 });
+
+// Project the saved v2 hosted shape only. Reconciliation always goes through
+// the actual evaluator and independent receipts, never a live invocation.
+function saveHostedProjection(run: Run) {
+  const saved = JSON.parse(readFileSync(run.output, "utf8"));
+  for (const key of [
+    "profiles",
+    "source_registry_sha256",
+    "cost_status",
+    "missing_sources",
+    "synthetic_or_offline",
+  ])
+    delete saved[key];
+  writeFileSync(
+    run.output,
+    JSON.stringify({
+      ...saved,
+      mode: "evidence_verification",
+      evidence_class: "verified_hosted_envelope",
+      scoring_status: "pending_source_verification",
+    }),
+  );
+}
+
+describe("UV-EXEC-028-DEV-3 saved evidence and source gaps", () => {
+  it("requires fresh receipts even for a saved hosted verification", () => {
+    const run = savedRun();
+    const summary = check(run, true);
+    saveHostedProjection(run);
+    expect(check(run, true)).toEqual(summary);
+    const pending = check({ ...run, args: run.args.slice(0, -4) });
+    expect(pending.status).toBe("pending_source_verification");
+    expect(pending.pairs[0].languages["hak-TW"].unknown).toBe(8);
+  });
+
+  it.each(["carrier", "provider", "source_registry"])(
+    "identifies a missing %s without crediting the saved counts",
+    (missing) => {
+      const run = savedRun();
+      if (missing === "source_registry")
+        delete run.env.UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY;
+      else run.args.splice(run.args.indexOf(`--${missing}-records`), 2);
+      const output = check(run);
+      expect(output.status).toBe("unverified");
+      expect(output.missing_sources).toContain(missing);
+      expect(output.unverified_languages["nan-TW"]).toEqual({
+        expected: 8,
+        actual: 0,
+        missing: 0,
+        unknown: 8,
+      });
+      expect(output).not.toHaveProperty("profiles");
+    },
+  );
+
+  it.each([
+    { holdout_sha256: sha("wrong holdout") },
+    { candidate_sha: "f".repeat(40) },
+    { measurement_sha256: sha("another report") },
+    { input_manifest_sha256: sha("other inputs") },
+    { source_registry_sha256: sha("unrelated batch") },
+    { verified_profile_ids: [native, native] },
+    { mode: "fixture", scoring_status: "secret" },
+  ])(
+    "refuses a saved claim %j that disagrees with the fresh check",
+    (patch) => {
+      const run = savedRun();
+      const saved = JSON.parse(readFileSync(run.output, "utf8"));
+      writeFileSync(run.output, JSON.stringify({ ...saved, ...patch }));
+      expect(check(run)).toMatchObject({
+        status: "unverified",
+        reason: "output_mismatch",
+      });
+    },
+  );
+
+  it("rejects ambiguous saved keys, including escaped spellings", () => {
+    const run = savedRun();
+    writeFileSync(
+      run.output,
+      readFileSync(run.output, "utf8").replace(
+        '"run_id":',
+        '"run_\\u0069d":"secret","run_id":',
+      ),
+    );
+    expect(check(run).reason).toBe("verification_failed");
+  });
+
+  it.each([
+    "--hosted-authorization",
+    "--hosted-evidence",
+    "--carrier-records",
+    "--provider-records",
+  ])("does not accept a substituted %s with a genuine saved result", (flag) => {
+    const run = savedRun();
+    const index = run.args.indexOf(flag) + 1;
+    run.args[index] = fixture().args[index]!;
+    expect(check(run).reason).toBe("verification_failed");
+  });
+
+  it("rejects conflicting inputs, narrowed candidate scope and mode/output overrides", () => {
+    const run = savedRun();
+    for (const extra of [
+      ["--input", run.output],
+      ["--candidate", native],
+      ["--mode", "live"],
+      ["--output", "secret"],
+      ["--dataset", "exploration"],
+      ["--expected-sha", run.report.candidate_sha],
+    ]) {
+      expect(check({ ...run, args: [...run.args, ...extra] }).status).toBe(
+        "unverified",
+      );
+    }
+  });
+});

@@ -9,9 +9,11 @@
  *   --carrier-records FILE --provider-records FILE
  *   [--gcp-records FILE] [--human-records FILE]
  *
- * Check all approved profiles together. Exit 0 means complete offline
- * scenario/audio pairs by language only. Neither independent annotations
- * nor live PSTN results or acceptance can be inferred from these counts.
+ * Check all approved profiles together. The saved v2 verification or
+ * reconciliation must match eval's fresh check. Counts partition each
+ * language into source-backed samples (actual), missing and unknown.
+ * Exit 0 means complete offline scenario/audio pairs by language only.
+ * Independent annotations and live PSTN acceptance remain with UV-EXEC-028.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -193,18 +195,16 @@ function readHoldout() {
     ),
   );
   const { scenarios } = parseJson(bytes.toString("utf8"));
+  const supported = new Set(["zh-TW", "nan-TW", "hak-TW", "en-mixed"]);
   const languages = new Map();
   const seen = new Set();
   for (const { id, language } of scenarios) {
-    requireEvidence(
-      !seen.has(id) &&
-        ["zh-TW", "nan-TW", "hak-TW", "en-mixed"].includes(language),
-    );
+    requireEvidence(!seen.has(id) && supported.has(language));
     seen.add(id);
     if (!languages.has(language)) languages.set(language, []);
     languages.get(language).push(id);
   }
-  requireEvidence(languages.size === 4);
+  requireEvidence(languages.size === supported.size);
   return {
     hash: createHash("sha256").update(bytes).digest("hex"),
     languages: [...languages.entries()].sort(([a], [b]) => a.localeCompare(b)),
@@ -256,30 +256,27 @@ function readProfiles(options, result) {
   });
 }
 
-// A verified absence is missing. Without provenance, keep the entire
-// denominator unknown. Never substitute the reported length for actual.
-function coverage(languages, left, right = left) {
+// One profile counts distinct samples. Two count only matching scenario
+// and audio pairs. With no trusted profiles, only local denominators remain.
+function coverage(languages, ...profiles) {
+  const absent = profiles.some((profile) => !profile);
+  const verified = profiles.length > 0 && profiles.every((p) => p?.samples);
   return Object.fromEntries(
     languages.map(([language, ids]) => {
       const expected = ids.length;
-      if (!left || !right)
-        return [
-          language,
-          { expected, actual: 0, missing: expected, unknown: 0 },
-        ];
-      if (!left.samples || !right.samples)
-        return [
-          language,
-          { expected, actual: 0, missing: 0, unknown: expected },
-        ];
-      const actual = ids.filter(
-        (id) =>
-          left.samples.has(id) &&
-          left.samples.get(id) === right.samples.get(id),
-      ).length;
+      const unknown = absent || verified ? 0 : expected;
+      const actual = verified
+        ? ids.filter((id) => {
+            const audio = profiles[0].samples.get(id);
+            return (
+              audio !== undefined &&
+              profiles.every((p) => p.samples.get(id) === audio)
+            );
+          }).length
+        : 0;
       return [
         language,
-        { expected, actual, missing: expected - actual, unknown: 0 },
+        { expected, actual, missing: expected - actual - unknown, unknown },
       ];
     }),
   );
@@ -324,17 +321,22 @@ const output = {
   sample_coverage_complete: false,
   status: "unverified",
 };
+let holdout;
 try {
-  const { hash, languages } = readHoldout();
-  output.holdout_sha256 = hash;
+  holdout = readHoldout();
+  output.holdout_sha256 = holdout.hash;
   const options = parseArgs(process.argv.slice(2));
   const saved = readJson(options.get("--input"));
   options.delete("--input");
   output.missing_sources = ["carrier", "provider", "gcp", "human"].filter(
     (role) => !options.has(`--${role}-records`),
   );
+  if (!process.env.UNATTENDED_VOICE_SOURCE_TRUST_REGISTRY)
+    output.missing_sources.push("source_registry");
+  if (!process.env.UNATTENDED_VOICE_SOURCE_TRUST_ROOT_PUBLIC_KEY)
+    output.missing_sources.push("source_trust_root");
   const result = recheck(options);
-  requireEvidence(result.holdout_sha256 === hash);
+  requireEvidence(result.holdout_sha256 === holdout.hash);
   if (!matchesSaved(saved, result)) {
     output.reason = "output_mismatch";
   } else {
@@ -344,12 +346,14 @@ try {
       input_manifest_sha256: result.input_manifest_sha256,
       load_multiplier: result.load_multiplier,
       status: result.scoring_status,
-      ...summarize(languages, profiles),
+      ...summarize(holdout.languages, profiles),
     });
   }
 } catch {
   // Never expose verifier diagnostics, paths, received payloads or key material.
   output.reason = "verification_failed";
 }
+if (holdout && output.status === "unverified")
+  output.unverified_languages = coverage(holdout.languages);
 console.log(JSON.stringify(output));
 if (!output.sample_coverage_complete) process.exitCode = 1;
