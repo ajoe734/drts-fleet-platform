@@ -1,6 +1,6 @@
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import type { VoiceToolExecutionResult } from "@drts/contracts";
 import { VehicleEligibilityRepository } from "../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
@@ -34,7 +34,7 @@ type Expected = RebookEvidenceObservation["expected"];
 
 // Observe the actual independent transaction results. Calling sync again
 // here could create the very event whose absence the test must detect.
-function observeTracking() {
+export function observeTracking() {
   const sync = vi.spyOn(transactions, "syncRebookFollowupAfterCreation");
   const read = vi.spyOn(transactions, "readRebookFollowupOnReconnect");
   return {
@@ -260,6 +260,7 @@ async function exercise(h: Journey, taxi: OriginalTaxi, scenario: Scenario) {
       domain_workflow_trace: {
         keys,
         ...trace,
+        afterCancel,
         pair,
         armed,
         failure: fault?.failure,
@@ -324,6 +325,14 @@ export function registerAssignedRebookTests(
             await createOriginalTaxi(h),
             scenario,
           );
+          // Pull requests run on GitHub's merge checkout. Retain the PR
+          // candidate separately from the commit actually tested.
+          const event = JSON.parse(
+            readFileSync(ref(process.env.GITHUB_EVENT_PATH), "utf8"),
+          );
+          const head = event.pull_request?.head?.sha;
+          if (process.env.GITHUB_EVENT_NAME === "pull_request")
+            expect(head).toMatch(/^[a-f0-9]{40}$/);
           const dir = ".artifacts/voice-r03-postgres";
           mkdirSync(dir, { recursive: true });
           writeFileSync(
@@ -334,6 +343,7 @@ export function registerAssignedRebookTests(
                 test: task.name,
                 database,
                 candidate_version: {
+                  pullRequestHead: head ?? null,
                   sourceSha: execFileSync("git", ["rev-parse", "HEAD"], {
                     encoding: "utf8",
                   }).trim(),

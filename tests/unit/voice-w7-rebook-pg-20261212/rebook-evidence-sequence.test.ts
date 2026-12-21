@@ -23,6 +23,7 @@ import {
   assertRebookFollowupSequence,
   type RebookFollowupObservation,
 } from "../../integration/voice-customer-service/w7-rebook/followup-readback";
+import { observeTracking } from "../../integration/voice-customer-service/w7-rebook/hosted-rebook";
 import type { RebookRows } from "../../integration/voice-customer-service/w7-rebook/operation-readback";
 import {
   assertReplacementRequirements,
@@ -685,6 +686,34 @@ describe("VA-B11 chronological rebook evidence", () => {
 });
 
 describe("command boundaries", () => {
+  it("observes the actual immediate commit, reconnect and replay without opening tracking", async () => {
+    const f = journey();
+    const spy = observeTracking();
+    try {
+      const first = await f.command("succeeded");
+      expect(spy.take("sync", first.executionRef)).toEqual(first.result);
+      const read = await f.read("succeeded");
+      expect(() => spy.take("sync", read.executionRef)).toThrow();
+      expect(spy.take("read", read.executionRef)).toEqual(read.result);
+      const replay = await f.command("succeeded", "sync", true);
+      expect(() => spy.take("sync", first.executionRef)).toThrow();
+      expect(spy.take("sync", replay.executionRef)).toEqual(replay.result);
+      const check = () =>
+        assertRebookEvidenceSequence(
+          f.plan,
+          f.pair,
+          f.armed,
+          [first, read, replay],
+          "immediate-success",
+        );
+      check();
+      const other = await journey().command("drafting");
+      read.followups = other.followups;
+      expect(check).toThrow("unexpected follow-up");
+    } finally {
+      spy.restore();
+    }
+  });
   it("keeps lost follow-up acknowledgements and extra reads outside retry/replay counts", async () => {
     const f = journey();
     const rollback = await f.command("drafting", "lost_ack");
