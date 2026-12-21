@@ -32,10 +32,20 @@ function checkResults(collectedTests, tests, { count, issues, missing = [] }) {
     files: files.map((file) => passed({ file })),
     tests,
   };
-  const bytes = manifestBytes({ checkoutSha: candidateSha, versions, report });
+  const bytes = manifestBytes({
+    checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
+    versions,
+    report,
+  });
   const control = {
     candidateSha,
     checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
     trackedFiles: files,
     collectedTests,
     missingModules: [],

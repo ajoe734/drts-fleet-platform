@@ -149,26 +149,26 @@ export async function executeCase({
   let disarm;
   let unsubscribe;
   let sending = false;
-  let deferredResult;
+  let deferred;
 
-  function settleOutcome(value) {
+  function settle(completion) {
     if (settled) return;
-    settled = { ok: true, value };
-    done?.resolve(value);
-  }
-  function settleError(error) {
-    if (settled) return;
-    settled = { ok: false, error };
-    done?.reject(error);
+    stopped = true;
+    // Block callbacks immediately. Only a normal return from send commits
+    // the nested outcome. A throw reaches the outer guard after sending ends.
+    if (sending) {
+      deferred ??= completion;
+      return;
+    }
+    settled = completion;
+    if (completion.ok) done?.resolve(completion.value);
+    else done?.reject(completion.error);
   }
 
   function finish(reason, gaps = []) {
     if (stopped) return;
-    stopped = true;
     if (pending?.mediaWait) pending.mediaWait.endedAtMs ??= state.atMs;
-    const outcome = result(reason, gaps);
-    if (sending) deferredResult = outcome;
-    else settleOutcome(outcome);
+    settle({ ok: true, value: result(reason, gaps) });
   }
   function stopWaiting(reason) {
     const { step, mediaWait } = pending;
@@ -344,7 +344,7 @@ export async function executeCase({
     } finally {
       sending = false;
     }
-    if (deferredResult) settleOutcome(deferredResult);
+    if (deferred) settle(deferred);
     else if (!stopped) advance();
   }
 
@@ -358,8 +358,7 @@ export async function executeCase({
         if (now >= pending.deadlineMs) return tick(now);
         action(input, now);
       } catch (error) {
-        stopped = true;
-        settleError(error);
+        settle({ ok: false, error });
       }
     };
   }

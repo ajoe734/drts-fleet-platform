@@ -34,10 +34,20 @@ function checks({ plan, planSha256 }, tests) {
     files: plan.files.map((file) => ({ file, status: "passed" })),
     tests,
   };
-  const bytes = manifestBytes({ checkoutSha: candidateSha, versions, report });
+  const bytes = manifestBytes({
+    checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
+    versions,
+    report,
+  });
   const control = {
     candidateSha,
     checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
     trackedFiles: plan.files,
     collectedTests: plan.tests,
     missingModules: [],
