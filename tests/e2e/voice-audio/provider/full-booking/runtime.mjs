@@ -196,6 +196,15 @@ export async function collectReadback(proc, diagnostics) {
   });
 }
 
+// dial invokes this only after sending a queued RTP frame. The queue also
+// carries earlier turns. live.answer is set only for the pinned proposal.
+export function answerStartObserver(live, diagnostics, now) {
+  diagnostics.answer_start_ms = null;
+  return () => {
+    if (live.answer) diagnostics.answer_start_ms ??= now();
+  };
+}
+
 export function expireCall(abort, media) {
   abort.abort();
   media.kill("SIGKILL");
@@ -540,7 +549,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     report.stage = "worker_boot";
     env.READBACK_CLOCK_NS = String(process.hrtime.bigint());
     const now = readbackClock(env.READBACK_CLOCK_NS);
-    report.diagnostics.answer_start_ms = null;
+    const onClipSent = answerStartObserver(live, report.diagnostics, now);
     media = launch(
       "apps/voice-media-worker/dist/server.js",
       "provider-observation.mjs",
@@ -580,9 +589,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
         bridge,
         dnis: fixture.dnis,
         report,
-        onClipSent() {
-          if (live.answer) report.diagnostics.answer_start_ms ??= now();
-        },
+        onClipSent,
         dialogue: ({ rx, queue }) =>
           converse({
             run,

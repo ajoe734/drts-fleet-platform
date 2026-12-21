@@ -60,6 +60,7 @@ import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import maps from "../../../../../apps/api/src/common/map-provider/map-provider-config.ts";
 import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts";
 import {
+  answerStartObserver,
   apiEnvironment,
   checkApiAuth,
   collectReadback,
@@ -2906,12 +2907,10 @@ test("readback IPC coalesces writes off the media stack and rejects malformed re
   });
   const stop = publishReadback(channel, observation, 60000);
   t.after(stop);
-  const append =
-    gemini.GeminiLiveDuplexSession.prototype.appendApplicationEvent;
   const event = { event_type: "confirmation_readback_completed" };
   // Use a real Gemini session to drive the completion notification.
   const { session: actual } = localVertex(t);
-  append.call(actual, event);
+  actual.appendApplicationEvent(event);
   assert.equal(sent.length, 0);
   await drain();
   assert.equal(sent.length, 1);
@@ -2947,4 +2946,78 @@ test("readback IPC coalesces writes off the media stack and rejects malformed re
   observation.onChange();
   await drain();
   assert(!JSON.stringify(observation.stats).includes(privateMarker));
+});
+
+test("readback times use first answer send and socket arrival, including rejected responses", async (t) => {
+  let ms = 12;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const live = {},
+    diagnostics = {};
+  const sent = answerStartObserver(live, diagnostics, () => ms);
+  const { session, normal, confirmation } = localVertex(t, (Socket) =>
+    observeVertex(Socket, {
+      endpoint,
+      contracts,
+      readback,
+      publish() {},
+      stop() {
+        assert.fail("unexpected stop");
+      },
+    }),
+  );
+  const response = {
+    name: "respond_to_confirmation",
+    id: "test",
+    args: { decision: privateMarker },
+  };
+  sent();
+  normal.calls(response);
+  session.appendApplicationEvent({
+    event_type: "confirmation_readback_completed",
+  });
+  await drain();
+  assert.equal(diagnostics.answer_start_ms, null);
+  assert.equal(readback.stats.respond_ms, null);
+  assert.equal(readback.stats.playback_ms, 12);
+  ms = 22;
+  live.answer = {};
+  sent();
+  ms = 33;
+  sent();
+  const child = await confirmation();
+  child.calls(response);
+  ms = 44;
+  normal.calls(response);
+  ms = 55;
+  await drain();
+  assert.equal(diagnostics.answer_start_ms, 22);
+  assert.equal(readback.stats.respond_ms, 33);
+  assert(!formatSafeStructuredLog(readback.stats).includes(privateMarker));
+});
+
+test("readback preserves the actual follow-up result and optional reservation release by identity", (t) => {
+  const proto = echo.ConfirmationEchoReference.prototype;
+  const record = t.mock.method(proto, "recordFollowUp");
+  const reserve =
+    proto.reserveFollowUp && t.mock.method(proto, "reserveFollowUp");
+  const observation = observeRoute();
+  t.after(observation.restore);
+  const reference = new echo.ConfirmationEchoReference();
+  const frame = Buffer.from(
+    Array.from({ length: 160 }, (_, i) => (i % 2 ? 12 : 140)),
+  );
+  reference.recordSent(frame);
+  const release = reference.reserveFollowUp?.("one", 160);
+  if (reserve) {
+    assert.equal(reserve.mock.callCount(), 1);
+    assert.equal(typeof release, "function");
+    assert.equal(release, reserve.mock.calls[0].result);
+  } else assert.equal(reference.reserveFollowUp, undefined);
+  const recorded = reference.recordFollowUp("one", frame);
+  assert.equal(record.mock.callCount(), 1);
+  assert.equal(recorded, record.mock.calls[0].result);
+  assert.equal(recorded, true);
+  release?.();
+  reference.dispose();
 });
