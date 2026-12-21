@@ -161,21 +161,6 @@ test.describe("tenant console booking map alignment", () => {
         path: "/",
       },
       {
-        name: "tenant-portal-session",
-        value: Buffer.from(
-          JSON.stringify({
-            accessToken: "mock-session-token",
-            tenantId: "tenant-acme",
-            email: "test@example.com",
-            fullName: "Test User",
-            roleCode: "tenant_admin",
-          }),
-          "utf8",
-        ).toString("base64url"),
-        domain: "127.0.0.1",
-        path: "/",
-      },
-      {
         name: "drts_csrf",
         value: "mock-csrf-token",
         domain: "127.0.0.1",
@@ -398,274 +383,188 @@ test.describe("tenant console booking map alignment", () => {
     expect(postedData.pickup.manualOverrideReason).toBe("Testing manual pin");
   });
 
-  test("address editing in portal preserves coordinates and supports manual reasons", async ({
+  test("saved address selection and pin adjustments in tenant console preserve coordinates and manual reasons", async ({
     page,
   }) => {
+    const postedPayloads: Array<{
+      pickupAddressId?: string;
+      pickup: { lat?: number; lng?: number; manualOverrideReason?: string };
+      dropoff: { lat?: number; lng?: number };
+    }> = [];
+    await page.route("**/api/bookings/create", (route) => {
+      if (route.request().method() === "POST") {
+        postedPayloads.push(route.request().postDataJSON());
+      }
+      return route.fulfill({ status: 201, json: { id: "BK-123" } });
+    });
+
     await stubGeoProvider(page, "serviceable");
-    await page.goto("http://127.0.0.1:3306/addresses");
-    await expect(page.getByText("Taipei 101")).toBeVisible();
+    await page.goto("/bookings/new");
+
+    const getDisplayedCoordinates = async (
+      picker: ReturnType<Page["locator"]>,
+    ) => {
+      const text = await picker
+        .getByText(/(?:Coordinates|座標):\s*-?\d+\.\d+,\s*-?\d+\.\d+/)
+        .textContent();
+      const match = text?.match(
+        /(?:Coordinates|座標):\s*(-?\d+\.\d+),\s*(-?\d+\.\d+)/,
+      );
+      expect(match).toBeTruthy();
+      return {
+        lat: Number.parseFloat(match![1]!),
+        lng: Number.parseFloat(match![2]!),
+      };
+    };
+
+    // 1. Saved address persistence on active tenant console (/bookings/new)
+    await page.getByLabel(/Saved pickup|已存上車點/).selectOption("addr-001");
     await page
-      .getByRole("link", { name: /Edit|編輯/i })
+      .getByLabel(/Search address|搜尋地址/)
+      .last()
+      .fill("Airport");
+    await page.getByRole("button", { name: "Search" }).last().click();
+    await page
+      .getByRole("button", {
+        name: /Taoyuan Airport T1 .*exact|Taoyuan Airport T1 桃園國際機場第一航廈 exact/i,
+      })
       .first()
       .click();
-    await expect(
-      page.getByRole("heading", { name: /Edit Address/i }),
-    ).toBeVisible();
 
-    // 1. Verify unchanged persistence (R7b/R7c: never saves an UNCHANGED saved pin and verifies provenance)
-    // First, just save without modifications.
-    let responsePromise = page.waitForResponse(
-      (response) =>
-        response.url().includes("/addresses") &&
-        response.request().method() === "POST",
-    );
-    await page.getByRole("button", { name: /Save Changes|儲存/i }).click();
-    await responsePromise;
-    await page.reload();
-    await expect(
-      page.getByRole("heading", { name: /Edit Address/i }),
-    ).toBeVisible();
+    await page
+      .getByLabel(/Service subtype|服務子類型/)
+      .selectOption("enterprise_dispatch");
+    await page.getByLabel(/Timing mode|時間模式/).selectOption({ index: 1 });
+    await page
+      .getByLabel(/Reservation start|預約開始/)
+      .fill("2026-10-01T12:00");
+    await page.getByLabel(/Reservation end|預約結束/).fill("2026-10-01T13:00");
+    await page
+      .getByRole("combobox", { name: /Passenger|乘客/ })
+      .selectOption({ index: 1 });
+    await page
+      .getByRole("combobox", { name: /Cost center|成本中心/ })
+      .selectOption({ index: 1 });
 
-    // Check it persisted original coordinates and source
-    await expect(page.locator('input[name="lat"]')).toHaveValue("25.033");
-    await expect(page.locator('input[name="lng"]')).toHaveValue("121.565");
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "saved_address",
-    );
-    await expect(page.locator('input[name="priorGeocodeSource"]')).toHaveValue(
-      "provider",
-    );
+    const submit = page.getByRole("button", {
+      name: /Create booking|For approval|Submitting|建立叫車|送出/,
+    });
+    const pickupPicker = page.locator("[data-address-map-picker]").nth(0);
 
-    const picker = page.locator("[data-address-map-picker]");
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => postedPayloads.length).toBe(1);
+    expect(postedPayloads[0]?.pickupAddressId).toBe("addr-001");
+    expect(postedPayloads[0]?.pickup.lat).toBe(25.033);
+    expect(postedPayloads[0]?.pickup.lng).toBe(121.565);
 
-    // 2. Keyboard nudge persistence
-    const pin = picker.locator("g[role='button']").first();
+    // 2. Keyboard nudge clears stale saved addressId and records manual reason
+    const pin = pickupPicker.locator("g[role='button']").first();
     await pin.focus();
     await page.keyboard.press("ArrowUp");
-    await expect(page.locator('input[name="lat"]')).not.toHaveValue("25.033");
-    const keyboardLat = await page.locator('input[name="lat"]').inputValue();
-    const keyboardLng = await page.locator('input[name="lng"]').inputValue();
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "manual_pin",
-    );
-    await expect(
-      page.locator('input[name="manualOverrideReason"]'),
-    ).toHaveValue(/Pin adjusted manually|已手動調整圖釘位置/);
+    await expect
+      .poll(async () => (await getDisplayedCoordinates(pickupPicker)).lat)
+      .not.toBe(25.033);
+    const keyboardCoords = await getDisplayedCoordinates(pickupPicker);
 
-    responsePromise = page.waitForResponse(
-      (response) =>
-        response.url().includes("/addresses") &&
-        response.request().method() === "POST",
-    );
-    await page.getByRole("button", { name: /Save Changes|儲存/i }).click();
-    await responsePromise;
-    await page.reload();
-    await expect(
-      page.getByRole("heading", { name: /Edit Address/i }),
-    ).toBeVisible();
-    await expect(page.locator('input[name="lat"]')).toHaveValue(keyboardLat);
-    await expect(page.locator('input[name="lng"]')).toHaveValue(keyboardLng);
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "saved_address",
-    );
-    await expect(page.locator('input[name="priorGeocodeSource"]')).toHaveValue(
-      "manual",
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => postedPayloads.length).toBe(2);
+    expect(postedPayloads[1]?.pickupAddressId).toBeUndefined();
+    expect(postedPayloads[1]?.pickup.lat).toBe(keyboardCoords.lat);
+    expect(postedPayloads[1]?.pickup.lng).toBe(keyboardCoords.lng);
+    expect(postedPayloads[1]?.pickup.manualOverrideReason).toMatch(
+      /Pin adjusted manually|已手動調整圖釘位置/,
     );
 
-    // 2b. Verify unchanged persistence of a MANUAL pin
-    const manualUnchangedPromise = page.waitForResponse(
-      (response) =>
-        response.url().includes("/addresses") &&
-        response.request().method() === "POST",
-    );
-    await page.getByRole("button", { name: /Save Changes|儲存/i }).click();
-    await manualUnchangedPromise;
-    await page.reload();
-    await expect(
-      page.getByRole("heading", { name: /Edit Address/i }),
-    ).toBeVisible();
-    await expect(page.locator('input[name="lat"]')).toHaveValue(keyboardLat);
-    await expect(page.locator('input[name="lng"]')).toHaveValue(keyboardLng);
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "saved_address",
-    );
-    await expect(page.locator('input[name="priorGeocodeSource"]')).toHaveValue(
-      "manual",
-    );
-
-    // 3. Pointer drag map click
-    const svgMap = picker.locator("svg[role='img']").first();
+    // 3. Pointer drag persistence
+    const svgMap = pickupPicker.locator("svg[role='img']").first();
     await svgMap.scrollIntoViewIfNeeded();
-    await page.waitForTimeout(100); // Wait for scroll to settle
+    const svgBox = await svgMap.boundingBox();
+    expect(svgBox).not.toBeNull();
+    await pickupPicker
+      .locator("g[role='button']")
+      .first()
+      .dragTo(svgMap, {
+        targetPosition: {
+          x: svgBox!.width * 0.7,
+          y: svgBox!.height * 0.7,
+        },
+      });
+    await expect
+      .poll(async () => (await getDisplayedCoordinates(pickupPicker)).lat)
+      .not.toBe(keyboardCoords.lat);
+    const dragCoords = await getDisplayedCoordinates(pickupPicker);
 
-    const pin2 = picker.locator("g[role='button']").first();
-    const pinBox = await pin2.boundingBox();
-    expect(pinBox).not.toBeNull();
-    if (pinBox) {
-      const svgBox = await svgMap.boundingBox();
-      if (svgBox) {
-        await pin2.dragTo(svgMap, {
-          targetPosition: {
-            x: svgBox.width * 0.7,
-            y: svgBox.height * 0.7,
-          },
-        });
-      }
-    }
-
-    // Polling expect to wait for React to update the hidden field
-    await expect(page.locator('input[name="lat"]')).not.toHaveValue(
-      keyboardLat,
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => postedPayloads.length).toBe(3);
+    expect(postedPayloads[2]?.pickup.lat).toBe(dragCoords.lat);
+    expect(postedPayloads[2]?.pickup.lng).toBe(dragCoords.lng);
+    expect(postedPayloads[2]?.pickup.manualOverrideReason).toMatch(
+      /Pin adjusted manually|已手動調整圖釘位置/,
     );
 
-    const dragLat = await page.locator('input[name="lat"]').inputValue();
-    const dragLng = await page.locator('input[name="lng"]').inputValue();
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "manual_pin",
-    );
-    await expect(
-      page.locator('input[name="manualOverrideReason"]'),
-    ).toHaveValue(/Pin adjusted manually|已手動調整圖釘位置/);
-
-    // Save dragged pin
-    const dragResponsePromise = page.waitForResponse(
-      (response) =>
-        response.url().includes("/addresses") &&
-        response.request().method() === "POST",
-    );
-    await page.getByRole("button", { name: /Save Changes|儲存/i }).click();
-    await dragResponsePromise;
-    await page.reload();
-    await expect(
-      page.getByRole("heading", { name: /Edit Address/i }),
-    ).toBeVisible();
-    await expect(page.locator('input[name="lat"]')).toHaveValue(dragLat);
-    await expect(page.locator('input[name="lng"]')).toHaveValue(dragLng);
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "saved_address",
-    );
-    await expect(page.locator('input[name="priorGeocodeSource"]')).toHaveValue(
-      "manual",
-    );
-
-    // 3b. Manual Coordinate Entry and Apply validation
-    await page.getByText(/Enter coordinates manually|改用手動座標/).click();
-    await page.getByLabel(/Latitude|緯度/).fill("25.055");
-    await page.getByLabel(/Longitude|經度/).fill("121.585");
-    // Blank reason apply rejection
-    await page.getByLabel(/Reason for manual location|手動輸入原因/).fill("");
-    await page
+    // 4. Manual coordinate entry requires a non-blank reason
+    await pickupPicker
+      .getByText(/Enter coordinates manually|改用手動座標|手動輸入座標/)
+      .click();
+    await pickupPicker.getByLabel(/Latitude|緯度/).fill("25.055");
+    await pickupPicker.getByLabel(/Longitude|經度/).fill("121.585");
+    await pickupPicker.getByLabel(/Reason|原因/).fill("");
+    await pickupPicker
       .getByRole("button", {
         name: /Use this location|使用此位置|確認使用此位置/,
       })
       .click();
-    // Validate selection didn't change (still dragLat)
-    await expect(page.locator('input[name="lat"]')).toHaveValue(dragLat);
+    expect((await getDisplayedCoordinates(pickupPicker)).lat).toBe(
+      dragCoords.lat,
+    );
 
-    // Fill valid reason
-    await page
-      .getByLabel(/Reason for manual location|手動輸入原因/)
+    await pickupPicker
+      .getByLabel(/Reason|原因/)
       .fill("Valid manual entry reason");
-    await page
+    await pickupPicker
       .getByRole("button", {
         name: /Use this location|使用此位置|確認使用此位置/,
       })
       .click();
+    await expect
+      .poll(async () => (await getDisplayedCoordinates(pickupPicker)).lat)
+      .toBe(25.055);
 
-    // Check that lat/lng got updated in the selection
-    await expect(page.locator('input[name="lat"]')).toHaveValue("25.055");
-    await expect(page.locator('input[name="lng"]')).toHaveValue("121.585");
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "manual_pin",
-    );
-    await expect(
-      page.locator('input[name="manualOverrideReason"]'),
-    ).toHaveValue("Valid manual entry reason");
-
-    // Save and reload manual pin
-    const manualResponsePromise = page.waitForResponse(
-      (response) =>
-        response.url().includes("/addresses") &&
-        response.request().method() === "POST",
-    );
-    await page.getByRole("button", { name: /Save Changes|儲存/i }).click();
-    await manualResponsePromise;
-    await page.reload();
-    await expect(
-      page.getByRole("heading", { name: /Edit Address/i }),
-    ).toBeVisible();
-    await expect(page.locator('input[name="lat"]')).toHaveValue("25.055");
-    await expect(page.locator('input[name="lng"]')).toHaveValue("121.585");
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "saved_address",
-    );
-    await expect(page.locator('input[name="priorGeocodeSource"]')).toHaveValue(
-      "manual",
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => postedPayloads.length).toBe(4);
+    expect(postedPayloads[3]?.pickup.lat).toBe(25.055);
+    expect(postedPayloads[3]?.pickup.lng).toBe(121.585);
+    expect(postedPayloads[3]?.pickup.manualOverrideReason).toBe(
+      "Valid manual entry reason",
     );
 
-    // 4. Pointer click (Map Background click)
-    const svg = picker.locator("svg[role='img']").first();
-    const svgBox = await svg.boundingBox();
-    if (svgBox) {
-      await page.mouse.click(
-        svgBox.x + svgBox.width * 0.2,
-        svgBox.y + svgBox.height * 0.2,
-      );
-    }
-    await expect(
-      page.locator('input[name="manualOverrideReason"]'),
-    ).toHaveValue("agent_map_click");
-
-    await expect(page.locator('input[name="lat"]')).not.toHaveValue(dragLat);
-
-    const clickLat = await page.locator('input[name="lat"]').inputValue();
-    const clickLng = await page.locator('input[name="lng"]').inputValue();
-
-    responsePromise = page.waitForResponse(
-      (response) =>
-        response.url().includes("/addresses") &&
-        response.request().method() === "POST",
+    // 5. Map background click updates coordinates and records agent_map_click
+    const clickSvgBox = await svgMap.boundingBox();
+    expect(clickSvgBox).not.toBeNull();
+    await page.mouse.click(
+      clickSvgBox!.x + clickSvgBox!.width * 0.2,
+      clickSvgBox!.y + clickSvgBox!.height * 0.2,
     );
-    await page.getByRole("button", { name: /Save Changes|儲存/i }).click();
-    await responsePromise;
-    await page.reload();
-    await expect(
-      page.getByRole("heading", { name: /Edit Address/i }),
-    ).toBeVisible();
-    await expect(page.locator('input[name="lat"]')).toHaveValue(clickLat);
-    await expect(page.locator('input[name="lng"]')).toHaveValue(clickLng);
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "saved_address",
-    );
-    await expect(page.locator('input[name="priorGeocodeSource"]')).toHaveValue(
-      "manual",
+    await expect
+      .poll(async () => (await getDisplayedCoordinates(pickupPicker)).lat)
+      .not.toBe(25.055);
+    const clickCoords = await getDisplayedCoordinates(pickupPicker);
+
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => postedPayloads.length).toBe(5);
+    expect(postedPayloads[4]?.pickup.lat).toBe(clickCoords.lat);
+    expect(postedPayloads[4]?.pickup.lng).toBe(clickCoords.lng);
+    expect(postedPayloads[4]?.pickup.manualOverrideReason).toBe(
+      "agent_map_click",
     );
 
-    // 5. No-coordinate policy / Clear pin
-    await picker.getByRole("button", { name: /Clear|清除/ }).click();
-    await expect(page.locator('input[name="lat"]')).toHaveValue("");
-    await expect(page.locator('input[name="lng"]')).toHaveValue("");
-    // 5b. Check the warning is visible
-    await expect(page.getByText(/No map coordinates yet/i)).toBeVisible();
-
-    responsePromise = page.waitForResponse(
-      (response) =>
-        response.url().includes("/addresses") &&
-        response.request().method() === "POST",
-    );
-    await page.getByRole("button", { name: /Save Changes|儲存/i }).click();
-    await responsePromise;
-    await page.reload();
-    await expect(
-      page.getByRole("heading", { name: /Edit Address/i }),
-    ).toBeVisible();
-    await expect(page.locator('input[name="lat"]')).toHaveValue("");
-    await expect(page.locator('input[name="lng"]')).toHaveValue("");
-    await expect(page.locator('input[name="coordinateSource"]')).toHaveValue(
-      "",
-    );
-    await expect(page.locator('input[name="priorGeocodeSource"]')).toHaveValue(
-      "none",
-    );
+    // 6. Clearing pin enforces no-coordinate submission guard
+    await pickupPicker.getByRole("button", { name: /Clear|清除/ }).click();
+    await expect(submit).toBeDisabled();
   });
 });
