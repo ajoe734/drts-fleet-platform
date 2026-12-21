@@ -7437,6 +7437,38 @@ it.each([
   },
 );
 
+// Supply a prohibited alternative at the Geo storage boundary. Selecting
+// it writes a new version even though the tool response is a rejection.
+async function selectProhibitedStop(
+  d: ReturnType<typeof domain>,
+  wire: Wire,
+  stop: GeoResult,
+) {
+  const ref = stop.location_task_ref;
+  const row = d.locations.get(ref)!;
+  row.candidates.push({
+    ...row.candidates[0],
+    candidate_ref: "prohibited",
+    curbsideStopAllowed: false,
+  });
+  wire.propose("resumed", "prohibited", "resolve_location", {
+    mode: "select",
+    field: stop.field,
+    location_task_ref: ref,
+    expected_resolution_version: stop.resolution_version,
+    candidate_ref: "prohibited",
+  });
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["prohibited", "rejected"]);
+  const saved = d.locations.get(ref)!;
+  expect(saved).toMatchObject({
+    resolutionVersion: stop.resolution_version + 1,
+    operationalStatus: "ineligible",
+  });
+  expect(saved.locationRef).not.toBe(stop.location_ref);
+  return saved.resolutionVersion;
+}
+
 async function borrowFromCompletedTrip(source: string) {
   if (source === "pickup rejected") return borrowAfterRejectedEdit("pickup");
   if (source === "dropoff rejected") return borrowAfterRejectedEdit("dropoff");
@@ -7444,10 +7476,12 @@ async function borrowFromCompletedTrip(source: string) {
   const trip = await completedSelectedTrip();
   const { f, d, wire, args, choice, dropoff, select, search, prior } = trip;
   const beforeEdits = f.store.writes.length;
+  const version =
+    source === "corrected after prohibition"
+      ? await selectProhibitedStop(d, wire, dropoff)
+      : dropoff.resolution_version;
   const end =
-    source === "original"
-      ? dropoff
-      : await select(choice, dropoff.resolution_version);
+    source === "original" ? dropoff : await select(choice, version);
   expect(f.store.writes).toHaveLength(beforeEdits);
   const pickup = await select(
     await search(
@@ -7479,6 +7513,8 @@ async function borrowFromCompletedTrip(source: string) {
 it.each([
   { source: "pickup rejected", mode: "unchanged" },
   { source: "dropoff rejected", mode: "unchanged" },
+  { source: "corrected after prohibition", mode: "unchanged" },
+  { source: "both rejected", mode: "prohibited" },
   ...["unchanged", "reselected", "expired", "removed", "lost edit"].map(
     (mode) => ({ source: "both rejected", mode }),
   ),
@@ -7522,6 +7558,7 @@ it.each([
       const latest = await select(choice, end.resolution_version);
       expect(latest.location_ref).not.toBe(end.location_ref);
     }
+    if (mode === "prohibited") await selectProhibitedStop(d, wire, end);
     const gate = mode === "lost edit" ? holdToolReply(f, "edit") : undefined;
     if (gate) {
       wire.propose("resumed", "edit", "resolve_location", {
