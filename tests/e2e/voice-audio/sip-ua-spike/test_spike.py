@@ -2453,7 +2453,6 @@ class ComparisonResultsTests(ComparisonFixtures, unittest.TestCase):
             out, manifest = self._bundle_and_manifest(directory)
             path = out / "comparison-manifest.json"
             valid = path.read_text()
-            captures = self._captures(directory, manifest)
             for case, raw in (
                 ("top", repeat_field(valid, '"evidence_class": ' + json.dumps(manifest["evidence_class"])).encode()),
                 ("nested", repeat_field(valid, '"caller_rtp_port": 16000').encode()),
@@ -2466,7 +2465,11 @@ class ComparisonResultsTests(ComparisonFixtures, unittest.TestCase):
                         message += ": duplicate JSON field"
                     with self.subTest(stage="pre-run"), self.assertRaisesRegex(ComparisonInputError, message):
                         validate_comparison_bundle(out)
-                    with self.subTest(stage="post-run"), self.assertRaisesRegex(comparison_results.ComparisonResultError, message):
+                    captures = self._captures(directory, manifest)
+                    with (
+                        self.subTest(stage="post-run"),
+                        self.assertRaisesRegex(comparison_results.ComparisonResultError, message),
+                    ):
                         comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
 
     def test_run_report_rejects_nested_duplicates_before_schema_checks(self):
