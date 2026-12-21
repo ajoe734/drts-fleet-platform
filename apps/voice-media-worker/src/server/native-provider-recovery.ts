@@ -222,6 +222,7 @@ type LocationBinding = {
   version: number;
   expiresAt: number;
   locationRef?: string;
+  unverified?: boolean;
 };
 
 type PendingLocationUpdate = {
@@ -559,10 +560,10 @@ class NativeTasks {
     const task = this.known.get(prior.taskRef);
     if (!task) return this.collectingBookings.has(prior.taskRef);
     if (canLocate(task)) return true;
-    // A terminal row cannot be read back. Once an edit is dispatched, even
-    // a lost reply rules out using its last selection for a later departure.
+    // A terminal row cannot be read back. Retain its identity to track
+    // borrowers, but never project its last selection on an unknown outcome.
     this.invalidateLocation(ref, prior);
-    delete prior.locationRef;
+    prior.unverified = true;
     return false;
   }
 
@@ -573,17 +574,41 @@ class NativeTasks {
     result: VoiceToolExecutionResult,
     executionRef: string,
   ): Task | undefined {
-    if (result.outcome !== "needs_input" && result.outcome !== "ok") return;
-    const binding = locationBinding(result.data);
     const ref = result.data.location_task_ref;
-    if (!binding || !validRef(ref)) return;
-    const { taskRef, version, field } = binding;
-    const prior = this.locations.get(ref);
-    const known = this.known.get(taskRef);
-    const issued = !!known || this.collectingBookings.has(taskRef);
     if (
       result.tool !== "resolve_location" ||
       result.correlation_ref !== executionRef ||
+      !validRef(ref)
+    )
+      return;
+    const prior = this.locations.get(ref);
+    if (result.outcome === "rejected") {
+      // Geo echoes the row on a candidate/clue denial only after checking
+      // session, field and expected version. A CAS conflict or a rejection
+      // carrying a write (e.g. PICKUP_NOT_SERVICEABLE) proves no such thing.
+      if (
+        prior?.unverified &&
+        args.mode !== "search" &&
+        ref === args.location_task_ref &&
+        prior.field === args.field &&
+        prior.version === args.expected_resolution_version &&
+        (result.error_code === "RESOURCE_NOT_ACCESSIBLE" ||
+          (args.mode === "select" &&
+            result.error_code === "LOCATION_AMBIGUOUS")) &&
+        Object.keys(result.data).every(
+          (key) => key === "location_task_ref" || key === "reason",
+        )
+      )
+        delete prior.unverified;
+      return;
+    }
+    if (result.outcome !== "needs_input" && result.outcome !== "ok") return;
+    const binding = locationBinding(result.data);
+    if (!binding) return;
+    const { taskRef, version, field } = binding;
+    const known = this.known.get(taskRef);
+    const issued = !!known || this.collectingBookings.has(taskRef);
+    if (
       field !== args.field ||
       (prior &&
         (taskRef !== prior.taskRef ||
@@ -770,6 +795,7 @@ class NativeTasks {
       const binding = this.locations.get(ref);
       if (
         binding?.locationRef &&
+        !binding.unverified &&
         tasks.some((t) => t.taskRef === binding.taskRef && completedBooking(t))
       )
         completed.set(ref, binding);
