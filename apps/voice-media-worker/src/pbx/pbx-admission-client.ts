@@ -35,6 +35,7 @@ export function createPbxAdmissionPortFromEnv(
         lineCapability: result.lineCapability,
         recordingEligible: result.recordingEligible === true,
         ...(result.recordingNotice ? { recordingNotice: result.recordingNotice } : {}),
+        availableVerificationMethods: result.availableVerificationMethods,
       };
     },
   };

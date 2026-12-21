@@ -15,6 +15,27 @@ import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/pr
 import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
 import { MemoryPassengerStore } from "../pax-account-session-20261009/memory-store";
 import { MemoryOtpStore } from "../pax-otp-20261009/memory-store";
+import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+import { attachNativeVoiceCallBridge } from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import type {
+  AriChannel,
+  AriStasisStartEvent,
+} from "../../../apps/voice-media-worker/src/pbx/ari-events";
+import type {
+  AriClient,
+  CreateExternalMediaChannelParams,
+} from "../../../apps/voice-media-worker/src/pbx/ari-client";
+import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
+import type {
+  PbxAdmissionPort,
+  PbxCallAdmission,
+} from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import type {
+  PbxWebSocketEvent,
+  PbxWebSocketFactory,
+  PbxWebSocketLike,
+} from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
 
 // Only the WebSocket boundary is simulated (same minimal double as
 // voice-agent-tool-schema-parity-20261215/providers.test.ts). Real setup,
@@ -340,5 +361,264 @@ describe("the real native-voice composition threads live identity-verification a
       (tool) => tool.name === "begin_identity_verification",
     )!;
     expect(methodEnum(geminiBegin.parametersJsonSchema)).toEqual(["sms_otp"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// VOICE-AUTH-CHANNEL-PARITY-20261220 (F2/C10-1): the real PBX answer path --
+// `VoiceApiClient.admitPbxCall`'s own `availableVerificationMethods`
+// (`pbx-admission-client.ts`'s projection) -> `StasisCallController`'s
+// per-call admission state (`getAvailableVerificationMethods`) ->
+// `native-voice-route.ts`'s `attachNativeVoiceCallBridge` call site -- must
+// actually reach the model's real tool catalog, not just the composition
+// factory in isolation (already covered above). Minimal fixture duplicated
+// locally (not imported) since this task's write scope is this test file
+// alone, the same convention `uv-native-002.test.ts`'s own PBX fixtures use.
+// ---------------------------------------------------------------------------
+
+class FixtureAriClient implements AriClient {
+  private nextExternalMediaChannelId = 1;
+  async answerChannel(): Promise<void> {}
+  async hangupChannel(): Promise<void> {}
+  async createBridge(bridgeId: string): Promise<{ id: string }> {
+    return { id: bridgeId };
+  }
+  async addChannelToBridge(): Promise<void> {}
+  async removeChannelFromBridge(): Promise<void> {}
+  async destroyBridge(): Promise<void> {}
+  async createExternalMediaChannel(
+    params: CreateExternalMediaChannelParams,
+  ): Promise<AriChannel> {
+    void params;
+    const id = `em-${this.nextExternalMediaChannelId++}`;
+    const connectionId = `conn-${id}`;
+    await Promise.resolve();
+    return {
+      id,
+      name: `WebSocket/${connectionId}/1`,
+      channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: connectionId },
+    };
+  }
+}
+
+function fixtureAdmissionPort(
+  impl: (dnis: string) => Promise<PbxCallAdmission> | PbxCallAdmission,
+): PbxAdmissionPort {
+  return {
+    admitCall: async ({ dnis }) => impl(dnis),
+  };
+}
+
+function fixtureInboundStasisStart(
+  channelId: string,
+  dnis: string,
+  ani: string,
+  endpoint = "carrier-trunk",
+): AriStasisStartEvent {
+  return {
+    type: "StasisStart",
+    application: "drts-voice",
+    args: [dnis, ani],
+    channel: { id: channelId, name: `PJSIP/${endpoint}-${channelId}` },
+  };
+}
+
+function fixtureMediaStartText(connectionId: string, channel: string): string {
+  return `MEDIA_START connection_id:${connectionId} channel:${channel} format:ulaw optimal_frame_size:160 ptime:20`;
+}
+
+class FixturePbxWebSocket implements PbxWebSocketLike {
+  readonly sent: (string | Uint8Array)[] = [];
+  closed = false;
+  url = "";
+  private readonly listeners: Record<
+    string,
+    Array<(event: PbxWebSocketEvent) => void>
+  > = {};
+  send(data: string | Uint8Array): void {
+    this.sent.push(data);
+  }
+  close(code?: number, reason?: string): void {
+    this.closed = true;
+    this.fire("close", { code, reason });
+  }
+  addEventListener(
+    type: "open" | "message" | "close" | "error",
+    listener: (event: PbxWebSocketEvent) => void,
+  ): void {
+    (this.listeners[type] ??= []).push(listener);
+  }
+  fire(
+    type: "open" | "message" | "close" | "error",
+    event: PbxWebSocketEvent = {},
+  ): void {
+    for (const listener of this.listeners[type] ?? []) listener(event);
+  }
+}
+
+function fixturePbxWebSocketFactory(
+  created: FixturePbxWebSocket[],
+): PbxWebSocketFactory {
+  return (url: string) => {
+    const socket = new FixturePbxWebSocket();
+    socket.url = url;
+    created.push(socket);
+    return socket;
+  };
+}
+
+const FIXTURE_LINE_CAPABILITY: VoiceCapabilityTokenEnvelope = {
+  token: "fixture-line-capability-token",
+  tokenType: "Bearer" as const,
+  expiresIn: 120,
+  claims: {
+    iss: "fixture-issuer",
+    aud: "voice-tool-gateway" as const,
+    exp: 2100000000,
+    iat: 1700000000,
+    servicePrincipalId: "fixture-admitter",
+    voiceSessionId: "call-sess-1",
+    resourceScopeId: "22222222-2222-4222-8222-222222222222",
+    routeProfileVersion: 1,
+    leaseEpoch: 0,
+    scopes: ["session_execute"],
+  },
+};
+
+const FIXTURE_GATEWAY_CONFIG = {
+  stasisAppName: "drts-voice",
+  carrierEndpointName: "carrier-trunk",
+  negotiatedFormat: "ulaw",
+  ariHttpBaseUrl: "http://pbx.local:8088",
+  ariWsBaseUrl: "ws://pbx.local:8088",
+  ariUsername: "ari-user",
+  ariPassword: "ari-pass",
+};
+
+/** Admits one call through a real `PbxGateway`'s own real ARI/Stasis entry
+ * point, with admission reporting `availableVerificationMethods` exactly as
+ * apps/api's `VoicePbxAdmissionService.admitCall` does. */
+async function buildAdmittedGatewayWithAvailability(
+  availableVerificationMethods: readonly VoiceVerificationMethod[],
+): Promise<{ gateway: PbxGateway; mediaSocket: FixturePbxWebSocket }> {
+  const ari = new FixtureAriClient();
+  const admission = fixtureAdmissionPort(() => ({
+    sessionId: "call-sess-1",
+    callAuthorityToken: "token-1",
+    lineCapability: FIXTURE_LINE_CAPABILITY,
+    availableVerificationMethods,
+  }));
+  const mediaSockets: FixturePbxWebSocket[] = [];
+  const ariSockets: FixturePbxWebSocket[] = [];
+  const gateway = new PbxGateway(
+    FIXTURE_GATEWAY_CONFIG,
+    ari,
+    admission,
+    fixturePbxWebSocketFactory(mediaSockets),
+    fixturePbxWebSocketFactory(ariSockets),
+  );
+  await gateway.controller.handleEvent(
+    fixtureInboundStasisStart("chan-1", "0288001000", "0912345678"),
+  );
+  return { gateway, mediaSocket: mediaSockets[0]! };
+}
+
+function fixtureFireMediaStart(mediaSocket: FixturePbxWebSocket): void {
+  mediaSocket.fire("message", {
+    data: fixtureMediaStartText("conn-em-1", "WebSocket/conn-em-1/1"),
+  });
+}
+
+async function fixtureAttachExternalMediaLeg(gateway: PbxGateway): Promise<void> {
+  await gateway.controller.handleEvent({
+    type: "StasisStart",
+    application: "drts-voice",
+    args: ["call-sess-1"],
+    channel: { id: "em-1", name: "WebSocket/conn-em-1/1" },
+  });
+}
+
+async function awaitFrame(
+  wire: Wire,
+  predicate: (frame: Record<string, unknown>) => boolean,
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const frame = wire.sent.find(predicate);
+    if (frame) return frame;
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for the expected frame");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** Drives one call all the way from PBX admission through
+ * `attachNativeVoiceCallBridge`'s real call site to the model's own
+ * OpenAI Realtime tool catalog, using the real
+ * `composeNativeVoiceDuplexSessionFactoryForProvider` composition (the
+ * exact factory `server.ts` wires into `attachNativeVoiceCallBridge`). */
+async function fullPathOpenAiCatalog(
+  availableVerificationMethods: readonly VoiceVerificationMethod[],
+) {
+  const { gateway, mediaSocket } = await buildAdmittedGatewayWithAvailability(
+    availableVerificationMethods,
+  );
+  const wire = new Wire();
+  const factory = composeNativeVoiceDuplexSessionFactoryForProvider(
+    "openai_realtime",
+    {
+      env: { OPENAI_API_KEY: "sk-fixture" } as NodeJS.ProcessEnv,
+      transportFactory: () => wire,
+    },
+  );
+  if (!factory) throw new Error("Expected an OpenAI Realtime factory");
+  const bridge = attachNativeVoiceCallBridge(gateway, {
+    decision: { enabled: true, reason: "" },
+    createDuplexSession: factory,
+  });
+  try {
+    await fixtureAttachExternalMediaLeg(gateway);
+    fixtureFireMediaStart(mediaSocket);
+    expect(bridge.get("call-sess-1")).toBeDefined();
+    wire.open();
+    wire.message({ type: "session.created", session: { id: "session" } });
+    const update = (await awaitFrame(wire, (frame) => frame.type === "session.update")) as {
+      session: { tools: { name: string; parameters: unknown }[] };
+    };
+    return update.session.tools;
+  } finally {
+    bridge.close();
+  }
+}
+
+describe("the real PBX admission path threads live identity-verification availability into attachNativeVoiceCallBridge's own duplex-session factory call", () => {
+  it.each([
+    ["SMS 未配置：apps/api's admission reports no reachable channel", false],
+    ["市話來電：the same unavailable-channel admission result an SMS-incapable line produces", false],
+  ])(
+    "excludes begin_identity_verification from the model's actual OpenAI tool catalog, via the full PBX admission -> StasisCallController -> native-voice-route path, when %s",
+    async (_label, smsAvailable) => {
+      const otp = otpFixture(smsAvailable as boolean);
+      const methods = availableVoiceIdentityMethods(otp);
+      expect(methods).toEqual([]);
+
+      const tools = await fullPathOpenAiCatalog(methods);
+      expect(tools.map((tool) => tool.name).sort()).toEqual(
+        EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION,
+      );
+    },
+  );
+
+  it("advertises begin_identity_verification with exactly the live sms_otp enum through the full PBX admission path when SMS is available", async () => {
+    const otp = otpFixture(true);
+    const methods = availableVoiceIdentityMethods(otp);
+    expect(methods).toEqual(["sms_otp"]);
+
+    const tools = await fullPathOpenAiCatalog(methods);
+    const begin = tools.find(
+      (tool) => tool.name === "begin_identity_verification",
+    )!;
+    expect(methodEnum(begin.parameters)).toEqual(["sms_otp"]);
   });
 });
