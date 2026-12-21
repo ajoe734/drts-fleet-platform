@@ -24,6 +24,14 @@ const { fixture, d2_profile, coverage, approval_requirements, cases, smoke } =
 - `smoke` 與 `smoke_orders` 供 COMPOSE 按順序選案。這個模組的公開讀取入口為 `loadCaseMap()`，另提供純函式 `buildCaseMap(fixture, acceptanceOwners)` 給離線測試。共同啟動、執行、重試及證據接線由 COMPOSE 負責。
 - 第 9 項的 `smoke[8].d2_variants` 提供獨立的 commit 後 API timeout 變體。以 `reference_case_id` 查閱 R04 的對帳條件，依 `audio_input` 準備有 provenance 的獨立 caller WAV，並核對變體的 D2 profile 與 `unverified_approvals`，包括正式建單的隔離派遣池。變體初始為 `not_run`。R06 為原 D2 provider 斷線案，R04 保持原 D1 義務，從 `d1_support_case_ids` 引用。
 
+## 混語與地點分層
+
+`loadCaseMap()` 依[語料計畫](../../../fixtures/voice-customer-service/stratified-corpus-plan.json)的 `linked_va_cases` 將腳本索引放入既有的 `cases[].corpus_scripts`。每筆只含樣本 ID、分區、來源標籤和語言層。空陣列保留原案和全部層級義務。腳本可以涵蓋多案的部分情境，實際播放仍須依原案、輪次和分區驗證音訊。計畫的 `acoustic_target` 是採集目標，原案的聲學要求保持不變。
+
+- M01、M02 分別核對同句混語與跨輪切換，M05 保留五層 `final_holdout` 模板。所有模板均為 `synthetic`，16 個 D3 人聲案仍須取得受控真人錄音和獨立評分。
+- C04 的插話偏移對回原案的回讀事件。G01–G07 覆蓋路口、便當店旁、同名候選、對面、入口及無法過街。澄清位置後仍須正式 Geo 選取及營運資格驗證，才能取得可用的 `location_ref`。據點中心或查無候選時保留線索，禁止猜測座標或送單。
+- `evidence_policy` 限制 ARI loopback 僅供診斷。D2 SIP 仍須以隔離 SIP UA、真 Asterisk、ARI bridge 和 ExternalMedia 的執行證據驗收。離線核對不給任何實測分數。
+
 ## Smoke 順序
 
 | 次序 | 情境                      | 參考                                                 |
@@ -45,6 +53,6 @@ const { fixture, d2_profile, coverage, approval_requirements, cases, smoke } =
 timeout 30s node --test tests/e2e/voice-audio/case-map/case-map.test.mjs
 ```
 
-本模組 30 項離線測試通過。正例逐列核對 fixture 與原 owner、77 案 D2、交疊義務、D1 建單 outbox 隔離、適用層級的派遣及場景核准、smoke 第 9 項變體、獨立評審及 16 案 D3 人聲的原聲學條件。D3 反例涵蓋 B09 的退款送審、S02 的無 OTP 路徑、H01 的轉接等待、B06 的唯讀查詢，以及 G08 僅在 D2 核對 Geo。其他反例涵蓋唯讀、純預覽、拒絕子案、R08 的延遲讀回、R06 的既有收據恢復，以及漏案、重複／非法 ID、owner 偏移、證據鍵或層級錯置、缺電話 codec、不明 Geo 需求及無效音訊引用。
+正例逐列核對 fixture 與原 owner、77 案 D2、交疊義務、D1 建單 outbox 隔離、適用層級的派遣及場景核准、smoke 第 9 項變體、獨立評審及 16 案 D3 人聲的原聲學條件。D3 反例涵蓋 B09 的退款送審、S02 的無 OTP 路徑、H01 的轉接等待、B06 的唯讀查詢，以及 G08 僅在 D2 核對 Geo。其他反例涵蓋唯讀、純預覽、拒絕子案、R08 的延遲讀回、R06 的既有收據恢復，以及漏案、重複／非法 ID、owner 偏移、證據鍵或層級錯置、缺電話 codec、不明 Geo 需求及無效音訊引用。
 
 首輪 86 案與 smoke 的執行結果皆為 `not_run`。本次離線驗證涵蓋對照模組。SIP/RTP、provider、正式 DB、副作用、真人評測、carrier 與試點仍待適用 hosted 執行及獨立驗收。
