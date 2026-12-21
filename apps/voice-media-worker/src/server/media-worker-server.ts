@@ -741,11 +741,16 @@ export class MediaWorkerServer extends EventEmitter {
       };
       res.statusCode = 200;
       res.setHeader("content-type", "text/plain; version=0.0.4; charset=utf-8");
-      res.end(Object.entries(gauges).map(([name, value]) =>
-        `# TYPE ${name} gauge
+      res.end(
+        Object.entries(gauges)
+          .map(
+            ([name, value]) =>
+              `# TYPE ${name} gauge
 ${name} ${value}
-`
-      ).join(""));
+`,
+          )
+          .join(""),
+      );
       return;
     }
 
