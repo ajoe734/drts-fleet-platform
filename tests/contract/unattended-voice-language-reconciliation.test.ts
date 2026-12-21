@@ -30,13 +30,15 @@ const pem = (key: KeyObject) =>
   key.export({ type: "spki", format: "pem" }).toString();
 const fingerprint = (key: KeyObject) =>
   sha(key.export({ type: "spki", format: "der" }));
-function envelope(value: unknown, key: KeyObject) {
-  const raw = Buffer.from(JSON.stringify(value));
+function signJson(json: string, key: KeyObject) {
+  const raw = Buffer.from(json);
   return {
     payload: raw.toString("base64url"),
     signature: sign(null, raw, key).toString("base64url"),
   };
 }
+const envelope = (value: unknown, key: KeyObject) =>
+  signJson(JSON.stringify(value), key);
 
 const twm = "twm_llm_twm";
 const native = "openai_realtime";
@@ -50,6 +52,7 @@ afterEach(() => rmSync(scratch, { force: true, recursive: true }));
 type Options = {
   profiles?: string[];
   reverse?: boolean;
+  ambiguousCase?: boolean;
   defect?: "duplicate" | "omission" | "audio" | "holdout" | "batch" | "profile";
   noSources?: boolean;
 };
@@ -59,6 +62,7 @@ type Options = {
 function fixture({
   profiles = [twm, native],
   reverse,
+  ambiguousCase,
   defect,
   noSources,
 }: Options = {}) {
@@ -157,7 +161,10 @@ function fixture({
         })),
         drills: { barge_in: drill, reconnect: drill, handoff: drill },
       };
-      if (reverse && id !== twm) measurements.cases.reverse();
+      if (reverse) {
+        if (id === twm) calls.reverse();
+        else measurements.cases.reverse();
+      }
       if (defect === "batch" && id === native)
         calls[0]!.input_audio_sha256 = sha("wrong-batch-audio");
       const binding = {
@@ -252,6 +259,16 @@ function fixture({
   };
   if (reverse) report.profiles.reverse();
   if (defect === "profile") report.profiles.pop();
+  const reportJson = JSON.stringify(report);
+  const signedReport = signJson(
+    ambiguousCase
+      ? reportJson.replace(
+          '"scenario_id":',
+          '"scenario_id":"UV-HOLD-002","scenario_id":',
+        )
+      : reportJson,
+    executor.privateKey,
+  );
   const env: NodeJS.ProcessEnv = {
     UNATTENDED_VOICE_LIVE_AUTHORITY_PUBLIC_KEY: pem(authority.publicKey),
     UNATTENDED_VOICE_HOSTED_EVIDENCE_PUBLIC_KEY: pem(executor.publicKey),
@@ -274,7 +291,7 @@ function fixture({
     "--hosted-authorization",
     write("authority", envelope(approval, authority.privateKey)),
     "--hosted-evidence",
-    write("report", envelope(report, executor.privateKey)),
+    write("report", signedReport),
     ...(noSources ? [] : records),
   ];
   return { env, args, report, output: join(dir, "result") };
@@ -440,6 +457,9 @@ describe("UV-EXEC-028-DEV-3 language coverage", () => {
       ),
     ).toEqual(output);
     expect(check(savedRun({ profiles, reverse: true }), true)).toEqual(output);
+    expect(check(run, true, [...run.args, "--input", run.output])).toEqual(
+      output,
+    );
   });
 
   it.each([
@@ -601,6 +621,11 @@ describe("UV-EXEC-028-DEV-3 saved evidence and source gaps", () => {
         '"run_\\u0069d":"secret","run_id":',
       ),
     );
+    expect(check(run).reason).toBe("verification_failed");
+  });
+
+  it("rejects a signed case with two scenario_id fields even when the last value reconciles", () => {
+    const run = savedRun({ ambiguousCase: true });
     expect(check(run).reason).toBe("verification_failed");
   });
 

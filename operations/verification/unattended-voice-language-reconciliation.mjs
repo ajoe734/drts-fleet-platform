@@ -213,12 +213,17 @@ function readHoldout() {
 
 // Eval v2 requires the catalog pin on exactly the native speech-to-speech
 // profiles. The isolated direct SIP PoC cannot fill the native slot (#4148).
-// Use only the registry's verified one-to-one projection of the hosted cases.
-// Its batch and call identifiers stay private.
+// Re-open all three pinned payloads as in #4207. In particular, a duplicate
+// JSON member must not silently change which scenario a signed case names.
+// Batch and call identifiers stay private.
 function readProfiles(options, result) {
   const approval = pinnedPayload(
     options.get("--hosted-authorization"),
     result.authorization_sha256,
+  );
+  const report = pinnedPayload(
+    options.get("--hosted-evidence"),
+    result.measurement_sha256,
   );
   const sourced = result.scoring_status === "offline_sources_reconciled";
   const registry = sourced
@@ -237,15 +242,20 @@ function readProfiles(options, result) {
           : "direct_sip";
     if (!sourced) return { id, role, samples: null };
 
+    const { cases } = report.profiles.find((p) => p.candidate_id === id);
     const { calls } = registry.batches.find(
       (batch) => batch.candidate_id === id,
     );
     const { sources } = result.profiles.find((p) => p.candidate_id === id);
     const samples = new Map(
-      calls.map((call) => [call.scenario_id, call.input_audio_sha256]),
+      cases.map((entry) => [entry.scenario_id, entry.input_audio_sha256]),
     );
     requireEvidence(
-      samples.size === calls.length &&
+      samples.size === cases.length &&
+        samples.size === calls.length &&
+        calls.every(
+          (call) => samples.get(call.scenario_id) === call.input_audio_sha256,
+        ) &&
         ["carrier", "provider"].every(
           (key) =>
             sources[key].status === "reconciled" &&
