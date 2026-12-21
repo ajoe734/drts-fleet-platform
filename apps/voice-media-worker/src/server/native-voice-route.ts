@@ -310,6 +310,7 @@ export class NativeVoiceCallRoute {
   private readbackPlaybackSeq = 0;
   private recentOutput: RecentCarrierAudio | undefined;
   private outputEpoch: number;
+  private arrivedAt = 0;
   private echoReference: ConfirmationEchoReference | undefined;
   private completedReadback: CompletedReadback | undefined;
   private callerSegment:
@@ -320,6 +321,7 @@ export class NativeVoiceCallRoute {
         audio: Uint8Array;
         length: number;
         speechEnd: number;
+        voicedFrames: number;
       }
     | undefined;
   private confirmationDecision: ConfirmationDecision | undefined;
@@ -442,7 +444,10 @@ export class NativeVoiceCallRoute {
     this.duplexSession = options.createDuplexSession(this.fence);
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
-      isLikelyEcho: (samples) => this.echoReference?.isLikelyEcho(samples),
+      isLikelyEcho: (samples) =>
+        this.completedReadback
+          ? this.echoReference?.checkAnswerPacket(samples, true, this.arrivedAt)
+          : this.echoReference?.isLikelyEcho(samples),
     });
     this.unsubscribe = this.duplexSession.onEvent((event) =>
       this.handleDuplexEvent(event),
@@ -525,6 +530,7 @@ export class NativeVoiceCallRoute {
    */
   handleInboundAudio(chunk: Uint8Array): void {
     if (this.closed || this.recovery?.pending) return;
+    const arrivedAt = performance.now();
     const frameSeq = ++this.inboundFrameSeq;
     const frameDurationMs =
       (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
@@ -561,7 +567,11 @@ export class NativeVoiceCallRoute {
     // route's own turn-taking signal, independent of the provider's
     // connection state.
     this.expireStaleReadback();
-    const assessment = this.vad.assessPcm16(muLawToPcm16(chunk));
+    const pcm = muLawToPcm16(chunk);
+    this.arrivedAt = arrivedAt;
+    if (this.completedReadback && !this.callerSegment)
+      this.echoReference?.resetAnswer();
+    const assessment = this.vad.assessPcm16(pcm);
     const turnGapMs = this.inputSilenceDurationMs();
     const startsUtterance = this.confirmationSilenceMs >= turnGapMs;
     // A decaying syllable can fall just below VAD one packet before the
@@ -626,6 +636,7 @@ export class NativeVoiceCallRoute {
               audio: new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES),
               length: 0,
               speechEnd: 0,
+              voicedFrames: 0,
             };
           } catch {
             cancel.abort();
@@ -655,15 +666,24 @@ export class NativeVoiceCallRoute {
       return;
     }
     if (assessment.speechCandidate) {
+      segment.voicedFrames++;
       segment.audio.set(chunk, segment.length);
       segment.speechEnd = segment.length + chunk.length;
     } else {
+      if (
+        this.echoReference?.checkAnswerPacket(pcm, false, arrivedAt) !== false
+      ) {
+        this.retireConfirmationInput();
+        return;
+      }
       // Preserve the length of brief pauses without admitting unchecked audio.
       segment.audio.fill(0xff, segment.length, segment.length + chunk.length);
     }
     segment.length += chunk.length;
     if (this.confirmationSilenceMs >= turnGapMs) {
-      this.requestConfirmationDecision();
+      if (segment.voicedFrames < 10 || segment.signal.aborted)
+        this.retireConfirmationInput();
+      else this.requestConfirmationDecision();
     }
   }
 
