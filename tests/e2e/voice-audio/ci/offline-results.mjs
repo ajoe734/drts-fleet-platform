@@ -304,22 +304,29 @@ function maxFlow(nodeCount, edges, source, sink) {
 // Node's FileTest enqueues first at 1:1. Its children report before the
 // file summary. The wrapper can then report a start and terminal of its
 // own (e.g. a module throw, non-zero exitCode, post-summary or pre-summary
-// process timeout or abort, or an empty hook-only file — even if
-// `test:complete` is absent alongside a zero-test per-file summary). Remove
-// just those wrapper occurrences from all streams together: even a real test
-// or suite at 1:1 can have the identical title. A read-only pre-scan locates
-// any unambiguous pre-summary wrapper timeout/abort `test:complete` (no
-// per-file summary and no subsequent child activity), keeping the wrapper's
-// `emptyStart`, `failureCompleteSeen`/`failureStart`, and `postSummaryStart`
-// completely separate from real 1:1 child lifecycles without counting origin
-// child enqueues or sharing an `openStarts` stack. Wrapper process-exit and
-// timeout/abort failures are also returned so `nodeFileOutcomes` still
-// enforces file-level failure/contradiction checks without counting the
-// wrapper as a leaf case.
+// process timeout or abort, a pre-summary passing exit(0) without per-file
+// summary, or an empty hook-only file — even if `test:complete` is absent
+// alongside a zero-test per-file summary). Remove just those wrapper
+// occurrences from all streams together: even a real test or suite at 1:1
+// can have the identical title. A read-only pre-scan locates any unambiguous
+// pre-summary wrapper timeout/abort `test:complete`, pre-summary passing
+// wrapper `test:complete` (no per-file summary, no non-origin start, no
+// subsequent child activity, and either no origin child enqueue or a single
+// origin complete paired with an aggregate summary), or trailing wrapper-only
+// `test:complete` (non-origin starts with no origin start/terminal/enqueue),
+// keeping the wrapper's lifecycle slots completely separate from real 1:1
+// child lifecycles. Wrapper process-exit and timeout/abort failures are also
+// returned so `nodeFileOutcomes` still enforces file-level failure and
+// contradiction checks without counting the wrapper as a leaf case.
 function nodeCaseEvents(events, files, cwd, isolation) {
   const scanByFile = new Map();
+  let hasAggregateSummary = false;
   for (let i = 0; i < events.length; i += 1) {
     const { type, data } = events[i];
+    if (type === "test:summary" && typeof data?.file !== "string") {
+      hasAggregateSummary = true;
+      continue;
+    }
     const file = data?.file;
     if (typeof file !== "string") continue;
     const atOrigin = data.nesting === 0 && data.line === 1 && data.column === 1;
@@ -337,8 +344,14 @@ function nodeCaseEvents(events, files, cwd, isolation) {
           ? {
               wrapperName: data.name,
               hasSummary: false,
+              hasOriginChildEnqueue: false,
+              hasNonOriginStart: false,
+              hasOriginStartOrTerminal: false,
+              originTotalCompleteCount: 0,
               lastOriginFailureCompleteIndex: -1,
               hasChildActivityAfterLastFailureComplete: false,
+              lastOriginPassCompleteIndex: -1,
+              hasChildActivityAfterLastPassComplete: false,
             }
           : null,
       );
@@ -348,30 +361,62 @@ function nodeCaseEvents(events, files, cwd, isolation) {
       scan.hasSummary = true;
       continue;
     }
-    if (
+    const isOriginNamed = atOrigin && data.name === scan.wrapperName;
+    if (type === "test:enqueue" && isOriginNamed) {
+      scan.hasOriginChildEnqueue = true;
+    }
+    if (type === "test:start") {
+      if (isOriginNamed) scan.hasOriginStartOrTerminal = true;
+      else scan.hasNonOriginStart = true;
+    }
+    if ((type === "test:pass" || type === "test:fail") && isOriginNamed) {
+      scan.hasOriginStartOrTerminal = true;
+    }
+    if (type === "test:complete" && isOriginNamed) {
+      scan.originTotalCompleteCount += 1;
+    }
+    const isOriginFailureComplete =
       type === "test:complete" &&
-      atOrigin &&
-      data.name === scan.wrapperName &&
-      isNodePostSummaryWrapperFailure(data.details?.error)
-    ) {
+      isOriginNamed &&
+      isNodePostSummaryWrapperFailure(data.details?.error);
+    const isOriginPassComplete =
+      type === "test:complete" &&
+      isOriginNamed &&
+      !data.details?.error &&
+      !Object.hasOwn(data, "skip") &&
+      !Object.hasOwn(data, "todo");
+    if (isOriginFailureComplete) {
       scan.lastOriginFailureCompleteIndex = i;
       scan.hasChildActivityAfterLastFailureComplete = false;
-      continue;
-    }
-    if (
+    } else if (
       scan.lastOriginFailureCompleteIndex !== -1 &&
       (type === "test:enqueue" ||
         type === "test:dequeue" ||
         type === "test:plan" ||
         type === "test:pass" ||
         type === "test:complete" ||
-        ((type === "test:start" || type === "test:fail") &&
-          !(atOrigin && data.name === scan.wrapperName)))
+        ((type === "test:start" || type === "test:fail") && !isOriginNamed))
     ) {
       scan.hasChildActivityAfterLastFailureComplete = true;
     }
+    if (isOriginPassComplete) {
+      scan.lastOriginPassCompleteIndex = i;
+      scan.hasChildActivityAfterLastPassComplete = false;
+    } else if (
+      scan.lastOriginPassCompleteIndex !== -1 &&
+      (type === "test:enqueue" ||
+        type === "test:dequeue" ||
+        type === "test:plan" ||
+        type === "test:fail" ||
+        type === "test:complete" ||
+        ((type === "test:start" || type === "test:pass") && !isOriginNamed))
+    ) {
+      scan.hasChildActivityAfterLastPassComplete = true;
+    }
   }
   const preSummaryWrapperFailureCompleteIndex = new Map();
+  const preSummaryWrapperPassCompleteIndex = new Map();
+  const preSummaryWrapperOnlyCompleteIndex = new Map();
   for (const [file, scan] of scanByFile) {
     preSummaryWrapperFailureCompleteIndex.set(
       file,
@@ -380,6 +425,32 @@ function nodeCaseEvents(events, files, cwd, isolation) {
         scan.lastOriginFailureCompleteIndex !== -1 &&
         !scan.hasChildActivityAfterLastFailureComplete
         ? scan.lastOriginFailureCompleteIndex
+        : -1,
+    );
+    preSummaryWrapperPassCompleteIndex.set(
+      file,
+      isolation !== "none" &&
+        scan &&
+        !scan.hasSummary &&
+        scan.lastOriginPassCompleteIndex !== -1 &&
+        !scan.hasChildActivityAfterLastPassComplete &&
+        !scan.hasNonOriginStart &&
+        (!scan.hasOriginChildEnqueue ||
+          (scan.originTotalCompleteCount === 1 && hasAggregateSummary))
+        ? scan.lastOriginPassCompleteIndex
+        : -1,
+    );
+    preSummaryWrapperOnlyCompleteIndex.set(
+      file,
+      isolation !== "none" &&
+        scan &&
+        !scan.hasSummary &&
+        scan.lastOriginPassCompleteIndex !== -1 &&
+        !scan.hasChildActivityAfterLastPassComplete &&
+        !scan.hasOriginChildEnqueue &&
+        scan.hasNonOriginStart &&
+        !scan.hasOriginStartOrTerminal
+        ? scan.lastOriginPassCompleteIndex
         : -1,
     );
   }
@@ -414,9 +485,11 @@ function nodeCaseEvents(events, files, cwd, isolation) {
                 dequeue: undefined,
                 file: resolvedFile,
                 hasChildren: false,
+                hasOriginChildEnqueue: false,
                 summarized: false,
                 summaryTests: undefined,
                 completed: false,
+                preSummaryPassCompleteSeen: false,
                 emptyStart: undefined,
                 failureCompleteSeen: false,
                 failureStart: undefined,
@@ -427,13 +500,16 @@ function nodeCaseEvents(events, files, cwd, isolation) {
         );
       } else if (wrapper) {
         wrapper.hasChildren = true;
+        if (atOrigin && data.name === wrapper.enqueue.data.name) {
+          wrapper.hasOriginChildEnqueue = true;
+        }
       }
       continue;
     }
     if (!wrapper) continue;
     if (type === "test:dequeue") {
       if (
-        !wrapper.hasChildren &&
+        !wrapper.hasOriginChildEnqueue &&
         !wrapper.dequeue &&
         !wrapper.summarized &&
         !wrapper.terminalHandled &&
@@ -452,6 +528,7 @@ function nodeCaseEvents(events, files, cwd, isolation) {
       wrapper.postSummaryStart = undefined;
       wrapper.failureCompleteSeen = false;
       wrapper.failureStart = undefined;
+      wrapper.preSummaryPassCompleteSeen = false;
       if (typeof data.counts?.tests === "number")
         wrapper.summaryTests = data.counts.tests;
       continue;
@@ -473,9 +550,26 @@ function nodeCaseEvents(events, files, cwd, isolation) {
             isNodePostSummaryWrapperFailure(data.details?.error) &&
             (wrapper.summarized === true ||
               eventIndex === preSummaryWrapperFailureCompleteIndex.get(file))));
+      const isWrapperPassComplete =
+        !wrapper.terminalHandled &&
+        !data.details?.error &&
+        eventIndex === preSummaryWrapperPassCompleteIndex.get(file);
+      const isWrapperOnlyComplete =
+        !wrapper.terminalHandled &&
+        !data.details?.error &&
+        eventIndex === preSummaryWrapperOnlyCompleteIndex.get(file);
       if (isWrapperFailureComplete) {
         wrapper.failureCompleteSeen = true;
         wrapper.failureStart = undefined;
+        synthetic.add(event);
+      } else if (isWrapperPassComplete) {
+        wrapper.completed = true;
+        wrapper.preSummaryPassCompleteSeen = true;
+        wrapper.emptyStart = undefined;
+        synthetic.add(event);
+      } else if (isWrapperOnlyComplete) {
+        synthetic.add(wrapper.enqueue);
+        if (wrapper.dequeue) synthetic.add(wrapper.dequeue);
         synthetic.add(event);
       } else if (!wrapper.hasChildren || wrapper.summarized) {
         if (!data.details?.error) wrapper.completed = true;
@@ -487,10 +581,10 @@ function nodeCaseEvents(events, files, cwd, isolation) {
       if (wrapper.failureCompleteSeen && wrapper.failureStart === undefined) {
         wrapper.failureStart = event;
       } else if (
-        !wrapper.hasChildren &&
         !wrapper.terminalHandled &&
         wrapper.emptyStart === undefined &&
-        (wrapper.summarized || wrapper.completed)
+        (wrapper.preSummaryPassCompleteSeen ||
+          (!wrapper.hasChildren && (wrapper.summarized || wrapper.completed)))
       ) {
         wrapper.emptyStart = event;
       } else if (
@@ -532,10 +626,11 @@ function nodeCaseEvents(events, files, cwd, isolation) {
       !wrapper.terminalHandled &&
       isolation !== "none" &&
       wrapper.emptyStart !== undefined &&
-      !wrapper.hasChildren &&
       (wrapper.summarized
-        ? wrapper.summaryTests === undefined || wrapper.summaryTests === 0
-        : wrapper.completed) &&
+        ? !wrapper.hasChildren &&
+          (wrapper.summaryTests === undefined || wrapper.summaryTests === 0)
+        : wrapper.preSummaryPassCompleteSeen ||
+          (!wrapper.hasChildren && wrapper.completed)) &&
       nodeCaseStatus(type, data) === "passed";
     if (exited || empty) {
       wrapper.terminalHandled = true;
@@ -591,13 +686,14 @@ function isNodeTopLevelHookFail(event, cwd) {
 // runs Node's parent runner renumbers `nesting === 0` terminal events globally
 // while child `test:complete` keeps file-local numbering). Duplicate
 // `test:complete` events emitted by Node's parent-runner bubble-up are
-// constrained via a slack-aware pigeonhole flow network over the full
-// candidate set at each `(depth, key)`: when `slack === 0`, only each
-// signature's first completion is eligible, and each child's completion must
-// lie strictly inside every identifiable ancestor's `(dequeueSeq, completedSeq)`
-// execution interval (with `test:dequeue` also matched 1:1 ignoring `data.type`
-// because Node emits `"suite"` when dequeuing skipped/todo leaf tests) as well
-// as before its own terminal or event-driven close boundary.
+// constrained via a slack-aware pigeonhole flow network inside a joint
+// per-file parent-child 1:1 CSP solver (constraint propagation + exact
+// backtracking): every parent and descendant must simultaneously satisfy a
+// single consistent 1:1 assignment of `test:dequeue` (ignoring `data.type`
+// because Node emits `"suite"` when dequeuing skipped/todo leaf tests) and
+// `test:complete` events where each child's events lie strictly inside every
+// ancestor's `(dequeueSeq, completedSeq)` execution interval and before its
+// own terminal or event-driven close boundary.
 //
 // Enqueue entries are consumed at terminal time (or when an in-stream parent
 // closes an unfinished frame whose prior matching enqueue identifies a single
@@ -946,14 +1042,14 @@ function nodeTestRows(events, files, cwd) {
   for (const frames of openFrames.values()) {
     closeUnfinishedFrames(frames, 0, events.length, false);
   }
-  // Phase B: enqueue-independent pigeonhole dedup and top-down parent
-  // execution-interval 1:1 matching over the full candidate set. Each child's
-  // `test:complete` must lie strictly inside every identifiable ancestor's
-  // `(dequeueSeq, completedSeq)` interval as well as before its own terminal
-  // or event-driven close boundary. Both `test:complete` (terminated priority,
-  // then unfinished) and `test:dequeue` (ignoring `data.type` because Node
-  // emits `"suite"` for queued skipped/todo leaf tests) are assigned via exact
-  // flow matching rather than greedy first-fit selection.
+  // Phase B: enqueue-independent pigeonhole dedup and joint per-file
+  // parent-child 1:1 CSP solver (constraint propagation + exact backtracking).
+  // Every parent and descendant must simultaneously satisfy a single
+  // consistent 1:1 assignment of `test:dequeue` (ignoring `data.type` because
+  // Node emits `"suite"` for queued skipped/todo leaf tests) and
+  // `test:complete` (slack-aware pigeonhole flow) such that each child lies
+  // strictly inside every ancestor's `(dequeueSeq, completedSeq)` interval and
+  // before its own terminal or event-driven close boundary.
   const typedStartedCounts = new Map();
   const unknownStartedCounts = new Map();
   for (const entry of started) {
@@ -1012,45 +1108,6 @@ function nodeTestRows(events, files, cwd) {
     }
     completedPools.set(key, { typedPools, untypedItems });
   }
-  const ancestorDequeueSeq = (entry) => {
-    let maxSeq = -1;
-    let current = entry.parentScope;
-    while (current && current.nesting !== undefined) {
-      if (current.dequeueSeq !== undefined && current.dequeueSeq > maxSeq) {
-        maxSeq = current.dequeueSeq;
-      }
-      current = current.parentScope;
-    }
-    return maxSeq;
-  };
-  const ancestorCompletedSeq = (entry) => {
-    let minSeq = Infinity;
-    let current = entry.parentScope;
-    while (current && current.nesting !== undefined) {
-      if (current.completedSeq !== undefined && current.completedSeq < minSeq) {
-        minSeq = current.completedSeq;
-      }
-      current = current.parentScope;
-    }
-    return minSeq;
-  };
-  const frameUpperBound = (entry) => {
-    const ownBound =
-      entry.terminal !== undefined
-        ? entry.terminal.seq
-        : entry.closedByEvent && entry.closedSeq !== undefined
-          ? entry.closedSeq
-          : Infinity;
-    return Math.min(ancestorCompletedSeq(entry), ownBound);
-  };
-  const entriesByDepth = new Map();
-  let maxNesting = -1;
-  for (const entry of started) {
-    const list = entriesByDepth.get(entry.nesting) ?? [];
-    list.push(entry);
-    entriesByDepth.set(entry.nesting, list);
-    if (entry.nesting > maxNesting) maxNesting = entry.nesting;
-  }
   const unfinishedMatcherFor = (entry) => (item) =>
     !nodeLocationConflicts(item, entry) &&
     (entry.nesting === 0 ||
@@ -1059,257 +1116,554 @@ function nodeTestRows(events, files, cwd) {
     (entry.enqueuedType === undefined ||
       item.type === undefined ||
       item.type === entry.enqueuedType);
-  for (let depth = 0; depth <= maxNesting; depth += 1) {
-    const depthEntries = entriesByDepth.get(depth);
-    if (!depthEntries) continue;
-    const byKey = new Map();
-    for (const entry of depthEntries) {
-      const list = byKey.get(entry.key) ?? [];
-      list.push(entry);
-      byKey.set(entry.key, list);
-    }
-    for (const [key, groupEntries] of byKey) {
-      const lowerBounds = new Map();
-      const upperBounds = new Map();
-      for (const entry of groupEntries) {
-        lowerBounds.set(entry, ancestorDequeueSeq(entry));
-        upperBounds.set(entry, frameUpperBound(entry));
+  const solveDeqFlow = (activeIndices, dList) => {
+    if (activeIndices.length === 0) return 0;
+    const source = 0;
+    const sink = 1;
+    let nextNode = 2;
+    const edges = [];
+    const deqNodes = new Map();
+    for (const u of activeIndices) {
+      const entryNode = nextNode++;
+      edges.push([source, entryNode, 1]);
+      for (const deq of dList[u]) {
+        let dNode = deqNodes.get(deq);
+        if (dNode === undefined) {
+          dNode = nextNode++;
+          deqNodes.set(deq, dNode);
+          edges.push([dNode, sink, 1]);
+        }
+        edges.push([entryNode, dNode, 1]);
       }
-
-      // Part B1: exact 1:1 `test:complete` matching with slack-aware dedup.
+    }
+    return maxFlow(nextNode, edges, source, sink);
+  };
+  const solveCompFlow = (activeIndices, cList, itemGroup, forcedItem) => {
+    if (activeIndices.length === 0) return 0;
+    const forcedGroup = forcedItem ? itemGroup.get(forcedItem) : undefined;
+    const source = 0;
+    const sink = 1;
+    let nextNode = 2;
+    const edges = [];
+    const itemNodes = new Map();
+    const groupNodes = new Map();
+    const slackNodes = new Map();
+    const getGroupNode = (group) => {
+      let node = groupNodes.get(group);
+      if (node === undefined) {
+        node = nextNode++;
+        groupNodes.set(group, node);
+        const primaryCap = group === forcedGroup ? 0 : 1;
+        if (primaryCap > 0) edges.push([node, sink, primaryCap]);
+        if (group.pool.slack > 0 && group.items.length > 1) {
+          let sNode = slackNodes.get(group.pool);
+          if (sNode === undefined) {
+            sNode = nextNode++;
+            slackNodes.set(group.pool, sNode);
+            edges.push([sNode, sink, group.pool.slack]);
+          }
+          edges.push([node, sNode, group.items.length - 1]);
+        }
+      }
+      return node;
+    };
+    const getItemNode = (item) => {
+      let node = itemNodes.get(item);
+      if (node === undefined) {
+        node = nextNode++;
+        itemNodes.set(item, node);
+        const group = itemGroup.get(item);
+        if (group) {
+          edges.push([node, getGroupNode(group), 1]);
+        } else {
+          edges.push([node, sink, 1]);
+        }
+      }
+      return node;
+    };
+    for (const u of activeIndices) {
+      const entryNode = nextNode++;
+      edges.push([source, entryNode, 1]);
+      for (const item of cList[u]) {
+        if (item === forcedItem) continue;
+        edges.push([entryNode, getItemNode(item), 1]);
+      }
+    }
+    return maxFlow(nextNode, edges, source, sink);
+  };
+  const entriesByFile = new Map();
+  for (const entry of started) {
+    const list = entriesByFile.get(entry.file) ?? [];
+    list.push(entry);
+    entriesByFile.set(entry.file, list);
+  }
+  const solveFilePhaseB = (fileEntries) => {
+    const n = fileEntries.length;
+    if (n === 0) return;
+    const indexByEntry = new Map();
+    for (let u = 0; u < n; u += 1) indexByEntry.set(fileEntries[u], u);
+    const children = Array.from({ length: n }, () => []);
+    const ancestors = Array.from({ length: n }, () => []);
+    const ownBound = new Array(n);
+    const keyFrames = new Map();
+    for (let u = 0; u < n; u += 1) {
+      const entry = fileEntries[u];
+      ownBound[u] =
+        entry.terminal !== undefined
+          ? entry.terminal.seq
+          : entry.closedByEvent && entry.closedSeq !== undefined
+            ? entry.closedSeq
+            : Infinity;
+      const frames = keyFrames.get(entry.key) ?? [];
+      frames.push(u);
+      keyFrames.set(entry.key, frames);
+      const parentIndex = indexByEntry.get(entry.parentScope);
+      if (parentIndex !== undefined) children[parentIndex].push(u);
+      let current = entry.parentScope;
+      while (current && current.nesting !== undefined) {
+        const ancIndex = indexByEntry.get(current);
+        if (ancIndex !== undefined) ancestors[u].push(ancIndex);
+        current = current.parentScope;
+      }
+    }
+    const eligibleByKey = new Map();
+    const itemGroupByKey = new Map();
+    for (const key of keyFrames.keys()) {
       const keyPool = completedPools.get(key);
-      if (keyPool) {
-        const eligibleItems = [];
-        const itemGroup = new Map();
-        for (const pool of keyPool.typedPools.values()) {
-          for (const group of pool.sigGroups.values()) {
-            const limit = pool.slack > 0 ? group.items.length : 1;
-            for (let i = 0; i < limit; i += 1) {
-              const item = group.items[i];
-              eligibleItems.push(item);
-              itemGroup.set(item, group);
+      if (!keyPool) continue;
+      const eligibleItems = [];
+      const itemGroup = new Map();
+      for (const pool of keyPool.typedPools.values()) {
+        for (const group of pool.sigGroups.values()) {
+          const limit = pool.slack > 0 ? group.items.length : 1;
+          for (let i = 0; i < limit; i += 1) {
+            const item = group.items[i];
+            eligibleItems.push(item);
+            itemGroup.set(item, group);
+          }
+        }
+      }
+      for (const item of keyPool.untypedItems) eligibleItems.push(item);
+      eligibleItems.sort((a, b) => a.seq - b.seq);
+      eligibleByKey.set(key, eligibleItems);
+      itemGroupByKey.set(key, itemGroup);
+    }
+    const hasCompPool = new Array(n);
+    const reqC = new Array(n);
+    const initC = Array.from({ length: n }, () => []);
+    const hasDeqPool = new Array(n);
+    const reqD = new Array(n);
+    const initD = Array.from({ length: n }, () => []);
+    const unfinishedPoolIndices = [];
+    for (let u = 0; u < n; u += 1) {
+      const entry = fileEntries[u];
+      const eligibleItems = eligibleByKey.get(entry.key);
+      hasCompPool[u] = eligibleItems !== undefined;
+      reqC[u] = hasCompPool[u] && entry.terminal !== undefined;
+      if (hasCompPool[u]) {
+        const matcher =
+          entry.terminal !== undefined
+            ? (item) =>
+                completeMatches(
+                  item,
+                  entry,
+                  entry.terminal,
+                  entry.terminal.type,
+                  entry.nesting,
+                )
+            : unfinishedMatcherFor(entry);
+        initC[u] = eligibleItems.filter(
+          (item) => item.seq < ownBound[u] && matcher(item),
+        );
+        if (reqC[u] && initC[u].length === 0) {
+          check(false, "events", "unpaired_terminal_event");
+        }
+        if (entry.terminal === undefined && initC[u].length > 0) {
+          unfinishedPoolIndices.push(u);
+        }
+      }
+      const deqList = rawDequeued.get(entry.key);
+      hasDeqPool[u] = Boolean(deqList && deqList.length > 0);
+      reqD[u] =
+        hasDeqPool[u] &&
+        ((entry.terminal !== undefined &&
+          entry.terminal.status !== "cancelled") ||
+          entry.startedChildren > 0 ||
+          entry.sawChildPlan);
+      if (hasDeqPool[u]) {
+        initD[u] = deqList.filter(
+          (deq) => !nodeLocationConflicts(deq, entry) && deq.seq < ownBound[u],
+        );
+        if (reqD[u] && initD[u].length === 0) {
+          check(false, "events", "unpaired_terminal_event");
+        }
+      }
+    }
+    const cloneState = (state) => ({
+      dList: state.dList.map((list) => list.slice()),
+      cList: state.cList.map((list) => list.slice()),
+      dNullAllowed: state.dNullAllowed.slice(),
+      cNullAllowed: state.cNullAllowed.slice(),
+    });
+    const propagate = (state) => {
+      const { dList, cList, dNullAllowed, cNullAllowed } = state;
+      let changed = true;
+      const filterField = (arr, u, isDeq, predicate) => {
+        const list = arr[u];
+        if (list.length === 0) return true;
+        const next = list.filter(predicate);
+        if (next.length !== list.length) {
+          arr[u] = next;
+          changed = true;
+          const nullAllowed = isDeq ? dNullAllowed[u] : cNullAllowed[u];
+          if (!nullAllowed && next.length === 0) return false;
+        }
+        return true;
+      };
+      while (changed) {
+        changed = false;
+        // Self bounds: dequeue must strictly precede complete when both are required.
+        for (let u = 0; u < n; u += 1) {
+          if (hasDeqPool[u] && !dNullAllowed[u]) {
+            if (dList[u].length === 0) return false;
+            if (hasCompPool[u]) {
+              const minD = dList[u][0].seq;
+              if (!filterField(cList, u, false, (item) => item.seq > minD)) {
+                return false;
+              }
+            }
+          }
+          if (hasCompPool[u] && !cNullAllowed[u]) {
+            if (cList[u].length === 0) return false;
+            if (hasDeqPool[u]) {
+              const maxC = cList[u][cList[u].length - 1].seq;
+              if (!filterField(dList, u, true, (deq) => deq.seq < maxC)) {
+                return false;
+              }
             }
           }
         }
-        for (const item of keyPool.untypedItems) {
-          eligibleItems.push(item);
+        // Ancestor <-> descendant execution interval bounds (top-down and bottom-up).
+        for (let u = 0; u < n; u += 1) {
+          for (const a of ancestors[u]) {
+            if (hasDeqPool[a] && !dNullAllowed[a]) {
+              if (dList[a].length === 0) return false;
+              const minDa = dList[a][0].seq;
+              if (
+                hasDeqPool[u] &&
+                !filterField(dList, u, true, (deq) => deq.seq > minDa)
+              ) {
+                return false;
+              }
+              if (
+                hasCompPool[u] &&
+                !filterField(cList, u, false, (item) => item.seq > minDa)
+              ) {
+                return false;
+              }
+            }
+            if (hasCompPool[a] && !cNullAllowed[a]) {
+              if (cList[a].length === 0) return false;
+              const maxCa = cList[a][cList[a].length - 1].seq;
+              if (
+                hasDeqPool[u] &&
+                !filterField(dList, u, true, (deq) => deq.seq < maxCa)
+              ) {
+                return false;
+              }
+              if (
+                hasCompPool[u] &&
+                !filterField(cList, u, false, (item) => item.seq < maxCa)
+              ) {
+                return false;
+              }
+            }
+            if (hasDeqPool[u] && !dNullAllowed[u]) {
+              if (dList[u].length === 0) return false;
+              const minDu = dList[u][0].seq;
+              const maxDu = dList[u][dList[u].length - 1].seq;
+              if (
+                hasDeqPool[a] &&
+                !filterField(dList, a, true, (deq) => deq.seq < maxDu)
+              ) {
+                return false;
+              }
+              if (
+                hasCompPool[a] &&
+                !filterField(cList, a, false, (item) => item.seq > minDu)
+              ) {
+                return false;
+              }
+            }
+            if (hasCompPool[u] && !cNullAllowed[u]) {
+              if (cList[u].length === 0) return false;
+              const minCu = cList[u][0].seq;
+              const maxCu = cList[u][cList[u].length - 1].seq;
+              if (
+                hasDeqPool[a] &&
+                !filterField(dList, a, true, (deq) => deq.seq < maxCu)
+              ) {
+                return false;
+              }
+              if (
+                hasCompPool[a] &&
+                !filterField(cList, a, false, (item) => item.seq > minCu)
+              ) {
+                return false;
+              }
+            }
+          }
         }
-        const candidatesByEntry = new Map();
-        for (const entry of groupEntries) {
-          const lowerBound = lowerBounds.get(entry);
-          const upperBound = upperBounds.get(entry);
-          const matcher =
-            entry.terminal !== undefined
-              ? (item) =>
-                  completeMatches(
-                    item,
-                    entry,
-                    entry.terminal,
-                    entry.terminal.type,
-                    entry.nesting,
-                  )
-              : unfinishedMatcherFor(entry);
-          const candidates = eligibleItems.filter(
-            (item) =>
-              item.seq > lowerBound && item.seq < upperBound && matcher(item),
-          );
-          candidatesByEntry.set(entry, candidates);
-        }
-        const solveCompleteFlow = (activeEntries, forcedItem) => {
-          if (activeEntries.length === 0) return 0;
-          const forcedGroup = forcedItem
-            ? itemGroup.get(forcedItem)
-            : undefined;
-          const source = 0;
-          const sink = 1;
-          let nextNode = 2;
-          const edges = [];
-          const itemNodes = new Map();
-          const groupNodes = new Map();
-          const slackNodes = new Map();
-          const getGroupNode = (group) => {
-            let node = groupNodes.get(group);
-            if (node === undefined) {
-              node = nextNode++;
-              groupNodes.set(group, node);
-              const primaryCap = group === forcedGroup ? 0 : 1;
-              if (primaryCap > 0) edges.push([node, sink, primaryCap]);
-              if (group.pool.slack > 0 && group.items.length > 1) {
-                let sNode = slackNodes.get(group.pool);
-                if (sNode === undefined) {
-                  sNode = nextNode++;
-                  slackNodes.set(group.pool, sNode);
-                  edges.push([sNode, sink, group.pool.slack]);
+        // Per-key singleton elimination and exact flow feasibility checks.
+        for (const [key, frames] of keyFrames) {
+          for (const u of frames) {
+            if (hasDeqPool[u] && !dNullAllowed[u] && dList[u].length === 1) {
+              const taken = dList[u][0];
+              for (const v of frames) {
+                if (v === u || !hasDeqPool[v]) continue;
+                if (!filterField(dList, v, true, (deq) => deq !== taken)) {
+                  return false;
                 }
-                edges.push([node, sNode, group.items.length - 1]);
               }
-            }
-            return node;
-          };
-          const getItemNode = (item) => {
-            let node = itemNodes.get(item);
-            if (node === undefined) {
-              node = nextNode++;
-              itemNodes.set(item, node);
-              const group = itemGroup.get(item);
-              if (group) {
-                edges.push([node, getGroupNode(group), 1]);
-              } else {
-                edges.push([node, sink, 1]);
-              }
-            }
-            return node;
-          };
-          for (const entry of activeEntries) {
-            const entryNode = nextNode++;
-            edges.push([source, entryNode, 1]);
-            for (const item of candidatesByEntry.get(entry)) {
-              if (item === forcedItem) continue;
-              edges.push([entryNode, getItemNode(item), 1]);
             }
           }
-          return maxFlow(nextNode, edges, source, sink);
-        };
-        const terminated = groupEntries.filter(
-          (entry) => entry.terminal !== undefined,
-        );
-        const unfinished = groupEntries.filter(
-          (entry) => entry.terminal === undefined,
-        );
-        if (terminated.length > 0) {
-          check(
-            solveCompleteFlow(terminated) === terminated.length,
-            "events",
-            "unpaired_terminal_event",
-          );
-        }
-        const totalMax =
-          unfinished.length === 0
-            ? terminated.length
-            : solveCompleteFlow(groupEntries);
-        const canForce = (entry, item) => {
-          if (entry.terminal !== undefined) {
-            const remTerm = terminated.filter((other) => other !== entry);
-            if (solveCompleteFlow(remTerm, item) !== remTerm.length) {
-              return false;
+          const reqDs = frames.filter((u) => hasDeqPool[u] && !dNullAllowed[u]);
+          for (const u of reqDs) {
+            if (dList[u].length === 0) return false;
+          }
+          if (reqDs.length > 1 && solveDeqFlow(reqDs, dList) !== reqDs.length) {
+            return false;
+          }
+          for (const u of frames) {
+            if (hasCompPool[u] && !cNullAllowed[u] && cList[u].length === 1) {
+              const taken = cList[u][0];
+              for (const v of frames) {
+                if (v === u || !hasCompPool[v]) continue;
+                if (!filterField(cList, v, false, (item) => item !== taken)) {
+                  return false;
+                }
+              }
             }
-            if (unfinished.length === 0) return true;
-            const remAll = groupEntries.filter((other) => other !== entry);
-            return solveCompleteFlow(remAll, item) === totalMax - 1;
+          }
+          const reqCs = frames.filter(
+            (u) => hasCompPool[u] && !cNullAllowed[u],
+          );
+          for (const u of reqCs) {
+            if (cList[u].length === 0) return false;
           }
           if (
-            terminated.length > 0 &&
-            solveCompleteFlow(terminated, item) !== terminated.length
+            reqCs.length > 1 &&
+            solveCompFlow(reqCs, cList, itemGroupByKey.get(key)) !==
+              reqCs.length
           ) {
             return false;
           }
-          const remAll = groupEntries.filter((other) => other !== entry);
-          return solveCompleteFlow(remAll, item) === totalMax - 1;
-        };
-        for (const entry of terminated) {
-          const candidates = candidatesByEntry.get(entry);
-          const matchable =
-            candidates.length === 1
-              ? candidates
-              : candidates.filter((item) => canForce(entry, item));
-          entry.completedSeq = Math.max(...matchable.map((item) => item.seq));
         }
-        for (const entry of unfinished) {
-          const candidates = candidatesByEntry.get(entry);
-          if (candidates.length === 0) continue;
-          const remAll = groupEntries.filter((other) => other !== entry);
-          const compulsory = solveCompleteFlow(remAll) < totalMax;
-          const matchable = candidates.filter((item) => canForce(entry, item));
-          if (matchable.length === 0) continue;
-          if (compulsory) {
-            entry.completedSeq = Math.max(...matchable.map((item) => item.seq));
-          }
-          const candidateTypes = new Set();
-          for (const item of matchable) {
-            if (item.type !== undefined) candidateTypes.add(item.type);
-          }
-          if (candidateTypes.size === 1) {
-            [entry.completedType] = candidateTypes;
+      }
+      return true;
+    };
+    const unfinishedKeyList = [
+      ...new Set(unfinishedPoolIndices.map((u) => fileEntries[u].key)),
+    ];
+    let foundFeasible = false;
+    let bestUnfMatched = -1;
+    let optimalTypes = new Map();
+    const recordUnfinishedType = (target, u, type) => {
+      if (type === undefined) return;
+      let set = target.get(u);
+      if (!set) {
+        set = new Set();
+        target.set(u, set);
+      }
+      set.add(type);
+    };
+    const evaluateLeaf = (state) => {
+      foundFeasible = true;
+      if (unfinishedPoolIndices.length === 0) return;
+      const { cList, cNullAllowed } = state;
+      let totalMatched = 0;
+      const keyEvaluations = [];
+      for (const key of unfinishedKeyList) {
+        const frames = keyFrames.get(key);
+        const itemGroup = itemGroupByKey.get(key);
+        const requiredForKey = frames.filter(
+          (u) => hasCompPool[u] && !cNullAllowed[u],
+        );
+        const optLeavesForKey = frames.filter(
+          (u) =>
+            fileEntries[u].terminal === undefined &&
+            hasCompPool[u] &&
+            cNullAllowed[u] &&
+            cList[u].length > 0,
+        );
+        const matchedUnfParents = requiredForKey.filter(
+          (u) => fileEntries[u].terminal === undefined,
+        );
+        const activeForKey = [...requiredForKey, ...optLeavesForKey];
+        const reqFlow = requiredForKey.length;
+        const totalMax =
+          optLeavesForKey.length === 0
+            ? reqFlow
+            : solveCompFlow(activeForKey, cList, itemGroup);
+        totalMatched += matchedUnfParents.length + (totalMax - reqFlow);
+        keyEvaluations.push({
+          itemGroup,
+          requiredForKey,
+          optLeavesForKey,
+          matchedUnfParents,
+          activeForKey,
+          reqFlow,
+          totalMax,
+        });
+      }
+      if (totalMatched < bestUnfMatched) return;
+      if (totalMatched > bestUnfMatched) {
+        bestUnfMatched = totalMatched;
+        optimalTypes = new Map();
+      }
+      for (const ev of keyEvaluations) {
+        for (const u of ev.matchedUnfParents) {
+          recordUnfinishedType(optimalTypes, u, cList[u][0]?.type);
+        }
+        for (const u of ev.optLeavesForKey) {
+          const remAll = ev.activeForKey.filter((w) => w !== u);
+          for (const item of cList[u]) {
+            const reqOk =
+              ev.reqFlow === 0 ||
+              solveCompFlow(ev.requiredForKey, cList, ev.itemGroup, item) ===
+                ev.reqFlow;
+            if (!reqOk) continue;
+            const allOk =
+              solveCompFlow(remAll, cList, ev.itemGroup, item) ===
+              ev.totalMax - 1;
+            if (allOk) recordUnfinishedType(optimalTypes, u, item.type);
           }
         }
       }
-
-      // Part B2: exact 1:1 `test:dequeue` matching (ignore `data.type`, since
-      // Node v22.23.2 emits `"suite"` when dequeuing skipped/todo leaf tests).
-      const deqList = rawDequeued.get(key);
-      if (deqList && deqList.length > 0) {
-        const deqEntries = groupEntries.filter(
-          (entry) =>
-            !(
-              entry.nesting > 0 &&
-              entry.terminal?.status === "cancelled" &&
-              !entry.hadMatchingEnqueueAtTerminal
-            ),
-        );
-        const deqCandidates = new Map();
-        for (const entry of deqEntries) {
-          const lowerBound = lowerBounds.get(entry);
-          const upperBound = Math.min(
-            entry.completedSeq ?? Infinity,
-            upperBounds.get(entry),
-          );
-          deqCandidates.set(
-            entry,
-            deqList.filter(
-              (deq) =>
-                !nodeLocationConflicts(deq, entry) &&
-                deq.seq > lowerBound &&
-                deq.seq < upperBound,
-            ),
-          );
+    };
+    const search = (state) => {
+      if (foundFeasible && unfinishedPoolIndices.length === 0) return;
+      if (!propagate(state)) return;
+      if (foundFeasible && unfinishedPoolIndices.length > 0) {
+        let maxPossible = 0;
+        for (const u of unfinishedPoolIndices) {
+          if (state.cList[u].length > 0) maxPossible += 1;
         }
-        const solveDequeueFlow = (activeEntries, forcedDeq) => {
-          if (activeEntries.length === 0) return 0;
-          const source = 0;
-          const sink = 1;
-          let nextNode = 2;
-          const edges = [];
-          const deqNodes = new Map();
-          for (const entry of activeEntries) {
-            const entryNode = nextNode++;
-            edges.push([source, entryNode, 1]);
-            for (const deq of deqCandidates.get(entry)) {
-              if (deq === forcedDeq) continue;
-              let dNode = deqNodes.get(deq);
-              if (dNode === undefined) {
-                dNode = nextNode++;
-                deqNodes.set(deq, dNode);
-                edges.push([dNode, sink, 1]);
-              }
-              edges.push([entryNode, dNode, 1]);
+        if (maxPossible < bestUnfMatched) return;
+      }
+      let bestBranch = null;
+      const consider = (u, isDeq, size) => {
+        const nesting = fileEntries[u].nesting;
+        if (
+          !bestBranch ||
+          size < bestBranch.size ||
+          (size === bestBranch.size && nesting < bestBranch.nesting)
+        ) {
+          bestBranch = { u, isDeq, optional: false, size, nesting };
+        }
+      };
+      for (let u = 0; u < n; u += 1) {
+        const hasReqD =
+          hasDeqPool[u] && !state.dNullAllowed[u] && state.dList[u].length > 1;
+        const hasReqC =
+          hasCompPool[u] && !state.cNullAllowed[u] && state.cList[u].length > 1;
+        const overlapsSelf =
+          hasReqD &&
+          hasReqC &&
+          state.dList[u][state.dList[u].length - 1].seq >=
+            state.cList[u][0].seq;
+        if (hasReqD && (children[u].length > 0 || overlapsSelf)) {
+          consider(u, true, state.dList[u].length);
+        }
+        if (hasReqC && (children[u].length > 0 || overlapsSelf)) {
+          consider(u, false, state.cList[u].length);
+        }
+      }
+      if (!bestBranch && unfinishedPoolIndices.length > 0) {
+        for (const u of unfinishedPoolIndices) {
+          if (
+            children[u].length > 0 &&
+            state.cNullAllowed[u] &&
+            state.cList[u].length > 0
+          ) {
+            const size = state.cList[u].length + 1;
+            const nesting = fileEntries[u].nesting;
+            if (
+              !bestBranch ||
+              size < bestBranch.size ||
+              (size === bestBranch.size && nesting < bestBranch.nesting)
+            ) {
+              bestBranch = { u, isDeq: false, optional: true, size, nesting };
             }
           }
-          return maxFlow(nextNode, edges, source, sink);
-        };
-        const totalDeqMax = solveDequeueFlow(deqEntries);
-        if (totalDeqMax > 0) {
-          for (const entry of deqEntries) {
-            const eligible = deqCandidates.get(entry);
-            if (eligible.length === 0) continue;
-            if (deqEntries.length === 1 && eligible.length === 1) {
-              entry.dequeueSeq = eligible[0].seq;
-              continue;
-            }
-            const remEntries = deqEntries.filter((other) => other !== entry);
-            if (solveDequeueFlow(remEntries) < totalDeqMax) {
-              const matchableDeqs = eligible.filter(
-                (deq) => solveDequeueFlow(remEntries, deq) === totalDeqMax - 1,
-              );
-              if (matchableDeqs.length > 0) {
-                entry.dequeueSeq = Math.min(
-                  ...matchableDeqs.map((deq) => deq.seq),
-                );
-              }
-            }
-          }
+        }
+      }
+      if (!bestBranch) {
+        evaluateLeaf(state);
+        return;
+      }
+      const { u, isDeq, optional } = bestBranch;
+      if (optional) {
+        const items = state.cList[u];
+        for (const item of items) {
+          const next = cloneState(state);
+          next.cNullAllowed[u] = false;
+          next.cList[u] = [item];
+          search(next);
+        }
+        const skipNext = cloneState(state);
+        skipNext.cList[u] = [];
+        search(skipNext);
+        return;
+      }
+      const domain = isDeq ? state.dList[u] : state.cList[u];
+      for (const value of domain) {
+        const next = cloneState(state);
+        if (isDeq) next.dList[u] = [value];
+        else next.cList[u] = [value];
+        search(next);
+        if (foundFeasible && unfinishedPoolIndices.length === 0) return;
+      }
+    };
+    // Preserve the top-down compulsory unfinished-parent invariant: if an
+    // unfinished parent frame is strictly compulsory to maximize `test:complete`
+    // matches at its `(depth, key)` (using only ancestor bounds, never forged
+    // descendant completions), it cannot be skipped to drop its interval bound.
+    for (const [key, frames] of keyFrames) {
+      const itemGroup = itemGroupByKey.get(key);
+      if (!itemGroup) continue;
+      const active = frames.filter(
+        (u) => hasCompPool[u] && initC[u].length > 0,
+      );
+      if (active.length === 0) continue;
+      const unfParents = active.filter(
+        (u) => fileEntries[u].terminal === undefined && children[u].length > 0,
+      );
+      if (unfParents.length === 0) continue;
+      const totalMax = solveCompFlow(active, initC, itemGroup);
+      for (const u of unfParents) {
+        const rem = active.filter((w) => w !== u);
+        if (solveCompFlow(rem, initC, itemGroup) < totalMax) {
+          reqC[u] = true;
         }
       }
     }
+    search({
+      dList: initD,
+      cList: initC,
+      dNullAllowed: reqD.map((r) => !r),
+      cNullAllowed: reqC.map((r) => !r),
+    });
+    check(foundFeasible, "events", "unpaired_terminal_event");
+    for (const u of unfinishedPoolIndices) {
+      const types = optimalTypes.get(u);
+      if (types && types.size === 1) {
+        [fileEntries[u].completedType] = types;
+      }
+    }
+  };
+  for (const fileEntries of entriesByFile.values()) {
+    solveFilePhaseB(fileEntries);
   }
   const unresolvedByKey = new Map();
   for (const entry of started) {
