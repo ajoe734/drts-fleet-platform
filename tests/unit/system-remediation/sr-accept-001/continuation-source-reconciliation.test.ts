@@ -103,10 +103,12 @@ function reconcile(markdown: string): string[] {
       }
       errors.push(...reconcileRetirementMilestones(row));
       if (
-        row.summary !==
-          "完整退役 passenger-web / concierge / tenant-portal executable shells" ||
-        conclusion !==
-          "未解。完整退役未驗收。退休 host 404 尚未線上實測。禁止臆造工作 ID。"
+        !runbook.includes(`| P04 | ${row.summary} | [C13](#c13) |`) ||
+        !conclusion.includes("完整退役未驗收") ||
+        !conclusion.includes("退休 host 404 尚未線上實測") ||
+        /已合併|已驗收|已完成|即完整退役|線上實測通過/.test(
+          history + conclusion,
+        )
       )
         errors.push("P04:retirement");
     } else {
@@ -153,7 +155,6 @@ function reconcile(markdown: string): string[] {
 
 describe("SR-ACCEPT-001 continuation sources", () => {
   it("matches the two runbook mappings, #4232 boundary and verified PR milestones", () => {
-    expect(runbook).toMatch(/^\| P04 \|.*\[C13\]\(#c13\)/m);
     expect(runbook).toMatch(/^\| P10 \|.*\[C15\]\(#c15\)/m);
     expect(boundary).toContain(`任務 \`${av}\` 對應 [C15 / P10`);
     expect(boundary).toContain("/pull/4232)");
@@ -176,6 +177,8 @@ describe("SR-ACCEPT-001 continuation sources", () => {
     ["P10", boundaryFile, "other.md", "P10:boundary"],
     ["P04", "SYS-UI-005", retirement + "-DEV", "P04:history"],
     ["P04", "REFERRAL-EMBED-MIGRATE-20260616", retirement, "P04:history"],
+    ["P04", "待補", "待補。歷史映射已核實", "P04:contradiction"],
+    ["P10", "待補", "待補。歷史映射已核實", "P10:contradiction"],
     ["P10", "舊規格未列原卡 ID", "原卡 " + av, "P10:history"],
     [
       "P10",
@@ -189,6 +192,7 @@ describe("SR-ACCEPT-001 continuation sources", () => {
     ["P04", "blocked", "done", retirement],
     ["P04", "尚無正式候選", "以子卡候選交審", "P04:candidate"],
     ["P04", "未合併", "已合併", "P04:candidate"],
+    ["P04", "未解。", "未解。完整退役已合併。", "P04:retirement"],
     [
       "P04",
       "完整退役未驗收",

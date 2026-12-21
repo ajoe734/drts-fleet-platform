@@ -28,11 +28,29 @@ export function readContinuationRow(markdown: string, id: "P04" | "P10") {
   };
 }
 
+type Milestone = { label: string; id: string } & (
+  | { status: "blocked"; candidate_sha: null }
+  | {
+      status: "done";
+      pr: number;
+      owner: string;
+      candidate_sha: string;
+      reviewer: string;
+      reviewed_sha: string;
+      ci_sha: string;
+      ci_status: string;
+      ci: number;
+      integration: number;
+      job: number;
+      merge_sha: string;
+    }
+);
+
 // Offline projection of ai-status show, the matching approval, PR head,
 // successful Actions runs and reachable dev merge at f4da54d68 (see §8).
 // The single SHA printed with 同版 must cover both review and CI.
 export const retirement = "RETIRED-WEB-SHELLS-DECOMMISSION-20261220";
-export const retirementMilestones = [
+export const retirementMilestones: readonly Milestone[] = [
   {
     label: "測試遷移",
     id: "RETIRED-WEB-SHELLS-TEST-MIGRATION-20261220",
@@ -87,21 +105,24 @@ export const retirementMilestones = [
     job: 156600660707,
     merge_sha: "17f421cb1d96b44bfbdc2f8b8b4a3a331e507bc5",
   },
-] as const;
+];
 
 type Row = NonNullable<ReturnType<typeof readContinuationRow>>;
 
-export function reconcileRetirementMilestones(row: Row): string[] {
+export function reconcileRetirementMilestones(
+  row: Row,
+  snapshot: readonly Milestone[] = retirementMilestones,
+): string[] {
   const errors: string[] = [];
   // Match each labelled source and its own receipt exactly once, regardless
   // of display order. An extra, duplicate or conflicting entry is evidence drift.
   const { sources, milestones } = row;
   if (
-    sources.length !== retirementMilestones.length ||
-    milestones.length !== retirementMilestones.length
+    sources.length !== snapshot.length ||
+    milestones.length !== snapshot.length
   )
     errors.push("P04:coverage");
-  for (const item of retirementMilestones) {
+  for (const item of snapshot) {
     if (!sources.includes(`${item.label} ${item.id}（${item.status}）`))
       errors.push(item.id);
     if (item.status === "blocked") {
@@ -117,10 +138,14 @@ export function reconcileRetirementMilestones(row: Row): string[] {
       `${item.reviewer} 同版獨審通過，同版 CI ${item.ci}、` +
       `ci-integ ${item.integration}（job ${item.job}）均成功，dev 已合併 ${item.merge_sha}`;
     if (
+      !item.reviewer ||
       item.owner === item.reviewer ||
+      !/^[0-9a-f]{40}$/.test(item.candidate_sha) ||
       item.reviewed_sha !== item.candidate_sha ||
       item.ci_sha !== item.candidate_sha ||
       item.ci_status !== "success" ||
+      !/^[0-9a-f]{40}$/.test(item.merge_sha) ||
+      item.merge_sha === item.candidate_sha ||
       !milestones.includes(receipt)
     )
       errors.push(`PR #${item.pr}`);
