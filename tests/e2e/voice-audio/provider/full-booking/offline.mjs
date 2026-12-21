@@ -1164,6 +1164,118 @@ test("session projections exclude free text, identifiers and exception content",
   );
 });
 
+test("only a successful decision arriving after caller speech can bind to this playback", async () => {
+  const requestId = "00000000-0000-4000-8000-000000000001";
+  const evidence = {
+    requestId,
+    providerCallId: "confirmation_" + requestId,
+    providerResponseId: "response",
+    providerItemId: "item",
+    sourceUtteranceRef: "private-utterance",
+    callerLegId: "session",
+    confirmationId: "ticket",
+    startedAfterPlaybackSeq: 42,
+    playbackGeneration: 1,
+    echoFiltered: true,
+  };
+  // In-process HTTP boundary only. No network, model, worker or tool execution.
+  async function observe({
+    spoken = true,
+    branch = "confirm",
+    decision = branch,
+    outcome = "ok",
+    proposal = "private-proposal",
+    change = {},
+    context = {},
+  } = {}) {
+    const live = {
+      answer: {
+        armed: pending.armed,
+        branch,
+        proposalRef: "private-proposal",
+        hasSpoken: () => spoken,
+      },
+    };
+    const report = {
+      ...apiArgs.report,
+      api: [],
+      failures: [],
+      diagnostics: { codes: [] },
+    };
+    const core = createApiObserverCore(
+      ingressOptions(live, report, async () => {
+        // By response time the caller may have spoken even for an early request.
+        spoken = true;
+        return Response.json(
+          { data: { outcome } },
+          {
+            status: 201,
+            headers: { "x-drts-candidate-sha": report.candidate_sha },
+          },
+        );
+      }),
+    );
+    await core.handleRequest({
+      url: "/callcenter/voice/sessions/session/tool-executions",
+      method: "POST",
+      body: JSON.stringify({
+        toolCall: {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposal, decision },
+        },
+        trustedContext: apiClient.buildTrustedExecutionContext({
+          voiceSessionId: "session",
+          resourceScopeId: "scope",
+          sessionVersion: 1,
+          routeProfileVersion: 1,
+          leaseEpoch: 1,
+          providerCallId: evidence.providerCallId,
+          providerResponseId: evidence.providerResponseId,
+          sourceUtteranceRefs: [evidence.sourceUtteranceRef],
+          confirmationUtterance: { ...evidence, ...change },
+          ...context,
+        }),
+      }),
+    });
+    assert.equal(report.api.length, 1);
+    assert.equal(report.api[0].outcome, outcome);
+    assert.doesNotMatch(
+      formatSafeStructuredLog(report),
+      /private-|confirmation_0000/,
+    );
+    if (live.decision)
+      assert.equal(live.decision.callHash, report.api[0].call_id_sha256);
+    return live.decision;
+  }
+  const bound = await observe();
+  assert.equal(bound.role, "confirmation");
+  assert.deepEqual(bound.sourceUtteranceRefs, ["private-utterance"]);
+  const main = {
+    providerCallId: "1:main",
+    confirmationUtterance: undefined,
+    sourceUtteranceRefs: [],
+  };
+  assert.equal(
+    (await observe({ branch: "reject", context: main })).role,
+    "dialogue",
+  );
+  for (const bad of [
+    { spoken: false },
+    { spoken: false, branch: "reject", context: main },
+    { outcome: "rejected" },
+    { decision: "reject" },
+    { proposal: "other" },
+    { context: main },
+    { context: { voiceSessionId: "other" } },
+    { context: { sourceUtteranceRefs: ["other"] } },
+    { change: { echoFiltered: false } },
+    { change: { confirmationId: "other" } },
+    { change: { startedAfterPlaybackSeq: 41 } },
+    { change: { playbackGeneration: 2 } },
+  ])
+    assert.equal(await observe(bad), undefined);
+});
+
 test("offered passes the original playback epoch and utterance to the D1 reader before checking order ownership", async () => {
   // Only the PG rows are synthetic. Stop at the real authorization check
   // by deliberately returning no receipt, grant or order link.
@@ -1324,18 +1436,30 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     receipts: 1,
     consumed: 1,
   };
+  const ids = {
+    confirmation_sha256: "ticket-hash",
+    proposal_sha256: "proposal-hash",
+  };
+  const confirmation = {
+    tool: "respond_to_confirmation",
+    role: "confirmation",
+    socket: 2,
+    accepted: true,
+  };
   const r = {
     scenario: "B01",
-    turns: [{}, { branch: "confirm" }],
+    turns: [{}, { branch: "confirm", after_rx_packets: 6 }],
     tx: { audible: 5 },
     rx: { audible: 6, packets: 7 },
     invite: 200,
     bye: 200,
     forwarded: 7,
-    booking: {},
+    booking: ids,
     session: { session_sha256: "s" },
     protocol_observed: true,
-    playback: {},
+    playback: { ...ids, received_frames: 6 },
+    decision: { role: "confirmation", source_count: 1 },
+    diagnostics: { tool_calls: [confirmation] },
     collector_errors: 0,
     usage: [{}],
     tools: names.map((toolName) => ({ kind: "tool_call", toolName })),
@@ -1352,6 +1476,12 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
   assert.equal(verdict(r), true);
   for (const change of [
     { booking: null },
+    { booking: { ...ids, confirmation_sha256: "different" } },
+    { booking: { ...ids, proposal_sha256: "different" } },
+    { playback: { ...ids, received_frames: 7 } },
+    { decision: null },
+    { decision: { role: "confirmation", source_count: 0 } },
+    { diagnostics: { tool_calls: [{ ...confirmation, socket: 1 }] } },
     { counts: { ...counts, orders: 0 } },
     { tools: [] },
     { usage: [] },
@@ -1364,12 +1494,21 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
   const refusal = {
     ...r,
     scenario: "B01-reject",
-    turns: [{}, { branch: "reject" }],
+    turns: [{}, { branch: "reject", after_rx_packets: 6 }],
     rejection: true,
     booking: null,
     counts: Object.fromEntries(Object.keys(counts).map((k) => [k, 0])),
   };
   assert.equal(verdict(refusal), true);
+  const mainRejection = {
+    ...refusal,
+    decision: { role: "dialogue", source_count: 0 },
+    diagnostics: {
+      tool_calls: [{ ...confirmation, role: "dialogue", socket: 1 }],
+    },
+  };
+  assert.equal(verdict(mainRejection), true);
+  assert.equal(verdict({ ...mainRejection, decision: null }), false);
   assert.equal(verdict({ ...refusal, rejection: false }), false);
   for (const key in counts)
     assert.equal(

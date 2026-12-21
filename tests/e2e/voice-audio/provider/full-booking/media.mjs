@@ -29,7 +29,6 @@ const wav = (bytes) => encodeWavPcm16(ulawToPcm16Le(bytes));
 // `/^\+?\d{8,15}$/` caller-phone shape (VOICE-CALLER-NUMBER-ADMISSION-20261215).
 export const SYNTHETIC_CALLER_NUMBER = "+15555550199";
 
-
 // The worker's authoritative readback retains its dedicated local renderer.
 // It has no access to caller clips and is never a caller synthesis fallback.
 function render(program, args, input) {

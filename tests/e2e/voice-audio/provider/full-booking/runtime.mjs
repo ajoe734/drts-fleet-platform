@@ -268,7 +268,7 @@ function observeAnswer(answer, body) {
   return {
     callHash: hashOpaqueId(context.providerCallId),
     role: isolated ? "confirmation" : "dialogue",
-    sourceUtteranceRefs: branch === "confirm" ? refs : [],
+    sourceUtteranceRefs: Array.isArray(refs) ? refs : [],
   };
 }
 

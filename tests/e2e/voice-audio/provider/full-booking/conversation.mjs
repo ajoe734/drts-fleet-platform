@@ -258,7 +258,16 @@ export function verdict(report) {
     !rx.lost &&
     rx.packets === report.forwarded &&
     !!report.playback &&
+    !!report.decision &&
+    report.diagnostics?.tool_calls?.some(
+      (call) =>
+        call.tool === "respond_to_confirmation" &&
+        call.accepted &&
+        call.role === report.decision.role &&
+        call.socket === (call.role === "confirmation" ? 2 : 1),
+    ) &&
     turns.length >= 2 &&
+    turns.at(-1).after_rx_packets === report.playback.received_frames &&
     turns.at(-1).branch === (expected ? "confirm" : "reject") &&
     api.filter(
       (e) =>
@@ -289,6 +298,13 @@ export function verdict(report) {
       "receipts",
       "consumed",
     ].every((k) => counts[k] === expected) &&
-    (expected ? !!report.booking : report.rejection === true)
+    (expected
+      ? !!report.booking &&
+        report.decision.role === "confirmation" &&
+        report.decision.source_count === 1 &&
+        report.booking.confirmation_sha256 ===
+          report.playback.confirmation_sha256 &&
+        report.booking.proposal_sha256 === report.playback.proposal_sha256
+      : report.rejection === true)
   );
 }
