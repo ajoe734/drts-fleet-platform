@@ -118,6 +118,7 @@ export function observeVertex(
       this.addEventListener("message", ({ data }) => {
         const seq = ++sequence;
         const counts = dialogue();
+        const arrival = readback?.active() ? readback.now() : null;
         enqueue(async () => {
           let frame;
           try {
@@ -156,8 +157,14 @@ export function observeVertex(
           }
           if (frame.serverContent?.turnComplete)
             publish({ socket, complete: true });
-          if (incomplete) return;
           const calls = frame.toolCall?.functionCalls;
+          if (
+            arrival !== null &&
+            Array.isArray(calls) &&
+            calls.some((call) => call?.name === "respond_to_confirmation")
+          )
+            readback.respond(arrival);
+          if (incomplete) return;
           if (Array.isArray(calls) && calls.length) {
             watchModel = true;
             trace(seq, {

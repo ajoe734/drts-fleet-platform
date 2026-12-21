@@ -16,6 +16,7 @@ import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
 import { profile, maxCallMs } from "./policy.mjs";
+import { readbackClock } from "./readback-ipc.mjs";
 import { validReadbackStats } from "./readback-observation.mjs";
 import { connectionCounts, providerDiagnostics } from "./provider-trace.mjs";
 import db from "./database.ts";
@@ -149,10 +150,23 @@ function launch(main, preload, env, abort, report) {
   return proc;
 }
 
-// A crashed worker or a missing IPC reply must not look like zero activity.
-// This runs after dial() exits, never as a conversation timing condition.
-export async function collectReadback(proc, diagnostics) {
+// Install before readiness. A disconnect, malformed reply or timeout must
+// never replace the last validated sample with null or an apparent zero.
+export function watchReadback(proc, diagnostics) {
   diagnostics.readback = null;
+  diagnostics.readback_final = 0;
+  const receive = (message) => {
+    const sample = message?.readback_snapshot;
+    if (!diagnostics.readback_final && sample && validReadbackStats(sample))
+      diagnostics.readback = sample;
+  };
+  proc.on("message", receive);
+  proc.once("disconnect", () => proc.off("message", receive));
+}
+
+export async function collectReadback(proc, diagnostics) {
+  diagnostics.readback ??= null;
+  diagnostics.readback_final ??= 0;
   if (!proc?.connected) return;
   await new Promise((resolve) => {
     const finish = () => {
@@ -163,8 +177,10 @@ export async function collectReadback(proc, diagnostics) {
     };
     const receive = (message) => {
       if (!message?.readback_stats) return;
-      if (validReadbackStats(message.readback_stats))
+      if (validReadbackStats(message.readback_stats)) {
         diagnostics.readback = message.readback_stats;
+        diagnostics.readback_final = 1;
+      }
       finish();
     };
     const timer = setTimeout(finish, 1000);
@@ -178,6 +194,11 @@ export async function collectReadback(proc, diagnostics) {
       finish();
     }
   });
+}
+
+export function expireCall(abort, media) {
+  abort.abort();
+  media.kill("SIGKILL");
 }
 
 async function closeChild(proc) {
@@ -517,6 +538,9 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     if (!checked.consistent && checked.reason !== "protocol_unconfirmed")
       throw Error("profile");
     report.stage = "worker_boot";
+    env.READBACK_CLOCK_NS = String(process.hrtime.bigint());
+    const now = readbackClock(env.READBACK_CLOCK_NS);
+    report.diagnostics.answer_start_ms = null;
     media = launch(
       "apps/voice-media-worker/dist/server.js",
       "provider-observation.mjs",
@@ -524,6 +548,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       abort,
       report,
     );
+    watchReadback(media, report.diagnostics);
     const started = Date.now();
     media.on("message", (msg) => {
       if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
@@ -549,15 +574,15 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     );
     report.stage = "invite";
     const callStart = Date.now();
-    clock = setTimeout(() => {
-      abort.abort();
-      media.kill("SIGKILL");
-    }, maxCallMs);
+    clock = setTimeout(expireCall, maxCallMs, abort, media);
     try {
       await dial({
         bridge,
         dnis: fixture.dnis,
         report,
+        onClipSent() {
+          if (live.answer) report.diagnostics.answer_start_ms ??= now();
+        },
         dialogue: ({ rx, queue }) =>
           converse({
             run,

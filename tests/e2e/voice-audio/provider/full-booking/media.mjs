@@ -158,7 +158,7 @@ async function exchange(sip, peer, method, message) {
   }
 }
 
-export async function dial({ bridge, dnis, report, dialogue }) {
+export async function dial({ bridge, dnis, report, dialogue, onClipSent }) {
   const sip = createSocket("udp4"),
     audio = createSocket("udp4");
   const tx = capture(),
@@ -218,6 +218,7 @@ export async function dial({ bridge, dnis, report, dialogue }) {
         });
         ts += payload.length;
         audio.send(packet, target.port, host);
+        if (payload !== silence) onClipSent?.();
         tx.append(packet);
       }, 20);
       await dialogue({ rx, queue });

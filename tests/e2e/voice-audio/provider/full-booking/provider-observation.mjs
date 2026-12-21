@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { publishReadback, readbackClock } from "./readback-ipc.mjs";
 import { observeReadback } from "./readback-observation.mjs";
 import { profile } from "./policy.mjs";
 import { observeVertex } from "./provider-trace.mjs";
@@ -23,6 +24,7 @@ const endpoint = hostedNativeVoiceEndpoint({
 });
 
 const readback = observeReadback({
+  now: readbackClock(process.env.READBACK_CLOCK_NS),
   route: require("./dist/server/native-voice-route.js").NativeVoiceCallRoute
     .prototype,
   echo: require("./dist/media/confirmation-echo-reference.js")
@@ -30,13 +32,7 @@ const readback = observeReadback({
   gemini: require("./dist/providers/native-voice/gemini-live-duplex-session.js")
     .GeminiLiveDuplexSession.prototype,
 });
-// Take one snapshot after the call, including failures. Keep IPC off the
-// synchronous media path. The image's import-only check has no IPC channel.
-if (process.connected)
-  process.on("message", (message) => {
-    if (message === "readback_stats" && process.connected)
-      process.send({ readback_stats: readback.stats }, () => {});
-  });
+if (process.connected) publishReadback(process, readback);
 
 globalThis.WebSocket = observeVertex(WebSocket, {
   readback,

@@ -1,9 +1,14 @@
+import { readbackClock } from "./readback-ipc.mjs";
+
 // Installed only in the single-call worker child. The worker emits this event
 // after the playback boundary and the API acknowledgement. Caller-side drain
 // and RTP evidence remain independent. Keep no arguments, audio or error text.
 function emptyStats() {
   return {
     completed: 0,
+    snapshot_ms: null,
+    playback_ms: null,
+    respond_ms: null,
     inbound: 0,
     inbound_errors: {
       TypeError: 0,
@@ -65,13 +70,30 @@ export function validReadbackStats(stats) {
   return matches(stats, emptyStats());
 }
 
-export function observeReadback({ route, echo, gemini }) {
+export function observeReadback({
+  route,
+  echo,
+  gemini,
+  now = readbackClock(),
+}) {
   let completedAt;
   const stats = emptyStats();
   stats.begin_available = Number(
     typeof gemini.beginConfirmationInput === "function",
   );
   const active = () => completedAt !== undefined;
+  const observation = {
+    active,
+    stats,
+    now,
+    respond(at) {
+      if (stats.respond_ms === null || at < stats.respond_ms) {
+        stats.respond_ms = at;
+        observation.onChange?.();
+      }
+    },
+    restore: () => restore.reverse().forEach((undo) => undo()),
+  };
   const restore = [];
   function wrap(proto, key, observe) {
     const original = proto[key];
@@ -88,6 +110,8 @@ export function observeReadback({ route, echo, gemini }) {
     if (args[0]?.event_type === "confirmation_readback_completed") {
       completedAt ??= performance.now();
       stats.completed++;
+      stats.playback_ms ??= now();
+      observation.onChange?.();
     }
     return original.apply(this, args);
   });
@@ -112,6 +136,7 @@ export function observeReadback({ route, echo, gemini }) {
                   : "other";
       const errors = stats.inbound_errors;
       errors[code]++;
+      observation.onChange?.();
       throw error;
     }
   });
@@ -128,11 +153,13 @@ export function observeReadback({ route, echo, gemini }) {
         if (result !== false && stats.first_non_false_voiced === null) {
           stats.first_non_false_voiced = stats.voiced;
           stats.first_non_false_inbound = stats.inbound;
+          observation.onChange?.();
         }
       }
       return result;
     } catch (error) {
       stats.check_errors++;
+      observation.onChange?.();
       throw error;
     } finally {
       stats.max_check_ms = Math.max(
@@ -143,12 +170,16 @@ export function observeReadback({ route, echo, gemini }) {
   });
   wrap(echo, "canIsolateAnswer", function (original, args) {
     const result = original.apply(this, args);
-    if (active()) stats.isolate[result === true ? "true" : "false"]++;
+    if (active()) {
+      stats.isolate[result === true ? "true" : "false"]++;
+      observation.onChange?.();
+    }
     return result;
   });
   wrap(echo, "dispose", function (original, args) {
     if (active()) {
       stats.disposals++;
+      observation.onChange?.();
       if (stats.disposal_ms.length < 10)
         stats.disposal_ms.push(Math.round(performance.now() - completedAt));
     }
@@ -163,6 +194,7 @@ export function observeReadback({ route, echo, gemini }) {
     wrap(gemini, key, function (original, args) {
       if (!active()) return original.apply(this, args);
       stats[name + "_calls"]++;
+      observation.onChange?.();
       try {
         return original.apply(this, args);
       } catch (error) {
@@ -171,9 +203,5 @@ export function observeReadback({ route, echo, gemini }) {
       }
     });
   }
-  return {
-    active,
-    stats,
-    restore: () => restore.reverse().forEach((undo) => undo()),
-  };
+  return observation;
 }
