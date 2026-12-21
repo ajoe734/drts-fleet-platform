@@ -402,7 +402,7 @@ jobs:
             echo "execution=" >> "$GITHUB_OUTPUT"
             echo "status=deploy_failed" >> "$GITHUB_OUTPUT"
             echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"
-            exit 0
+            exit "$deploy_rc"
           fi
 
           set +e
@@ -414,7 +414,10 @@ jobs:
             echo "execution=" >> "$GITHUB_OUTPUT"
             echo "status=execute_failed" >> "$GITHUB_OUTPUT"
             echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"
-            exit 0
+            if [[ $exec_rc -ne 0 ]]; then
+              exit "$exec_rc"
+            fi
+            exit 1
           fi
           echo "execution=${execution}" >> "$GITHUB_OUTPUT"
 
@@ -430,9 +433,9 @@ jobs:
                 echo "status=${state}" >> "$GITHUB_OUTPUT"
                 if [[ "$state" == "failed" ]]; then
                   echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"
-                else
-                  echo "blocker_reason=" >> "$GITHUB_OUTPUT"
+                  exit 1
                 fi
+                echo "blocker_reason=" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
             fi
@@ -440,6 +443,7 @@ jobs:
           done
           echo "status=timeout" >> "$GITHUB_OUTPUT"
           echo "blocker_reason=no_hosted_evidence" >> "$GITHUB_OUTPUT"
+          exit 1
 
       - name: Collect sanitized Job bundle (strictly allowlisted channel; no raw Cloud Logging download)
         if: always() && steps.inputs.outcome == 'success'
@@ -526,6 +530,16 @@ jobs:
         run: |
           set -euo pipefail
           node _harness/tools/voice-d2-live-provider/cli.mjs verify-dry-run
+
+      - name: Verify live Job bundle collection succeeded
+        if: always() && steps.inputs.outcome == 'success' && steps.inputs.outputs.dry_run == 'false' && steps.run_job.outcome == 'success'
+        id: verify_live_collect
+        env:
+          D2_COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+          D2_COLLECT_RESULT_PATH: .artifacts/collect-result.json
+        run: |
+          set -euo pipefail
+          node _harness/tools/voice-d2-live-provider/cli.mjs verify-live-collect
 
       - name: Cancel active execution and delete ephemeral Cloud Run Job
         if: always() && steps.auth.outcome == 'success' && steps.target.outputs.project_id != ''

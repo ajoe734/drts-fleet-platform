@@ -1,8 +1,19 @@
 import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { D2_CASE_IDS, parseDispatchInputs } from "./offline-contract.mjs";
+import { isDeepStrictEqual } from "node:util";
+import {
+  D2_CASE_IDS,
+  parseDispatchInputs,
+  validateEvidenceEvent,
+} from "./offline-contract.mjs";
 import {
   formatSafeStructuredLog,
   hashOpaqueId,
@@ -109,6 +120,34 @@ const ARTIFACT_FILENAMES = Object.freeze([
   "timeline.json",
   "caller-matrix.json",
 ]);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasValidCallerMatrix(value) {
+  return isPlainObject(value) && Object.keys(value).length > 0;
+}
+
+function validateCollectResultObject(collectResult) {
+  if (!isPlainObject(collectResult)) return false;
+  if (
+    collectResult.ok !== true ||
+    collectResult.verified_job_bundle !== true ||
+    collectResult.fallback_report !== false ||
+    collectResult.bundle_source !== "verified_job_bundle" ||
+    collectResult.bundle_rejection_reason !== null ||
+    collectResult.schema_check?.ok !== true ||
+    !Array.isArray(collectResult.timeline_rejections) ||
+    collectResult.timeline_rejections.length !== 0 ||
+    !isPlainObject(collectResult.files)
+  ) {
+    return false;
+  }
+  return ARTIFACT_FILENAMES.every(
+    (filename) => collectResult.files[filename]?.published === true,
+  );
+}
 
 function isNonPlaceholderString(value, placeholders) {
   return (
@@ -321,17 +360,18 @@ export function collectAndVerifyArtifacts({
   } else {
     const candidate = loaded.data;
     if (
-      candidate?.d2_harness_channel !== "sanitized_bundle" ||
-      !candidate.manifest
+      !isPlainObject(candidate) ||
+      candidate.d2_harness_channel !== "sanitized_bundle" ||
+      !isPlainObject(candidate.manifest)
     ) {
       bundleRejectionReason = "bundle_channel_invalid";
     } else if (candidate.privacy_blocked === true) {
       bundleRejectionReason = "bundle_privacy_blocked";
     } else if (
-      !candidate.cohort_report ||
-      typeof candidate.cohort_report !== "object" ||
-      Array.isArray(candidate.cohort_report) ||
-      !Array.isArray(candidate.timeline_events)
+      !isPlainObject(candidate.case_results) ||
+      !isPlainObject(candidate.cohort_report) ||
+      !Array.isArray(candidate.timeline_events) ||
+      !hasValidCallerMatrix(candidate.caller_matrix)
     ) {
       bundleRejectionReason = "bundle_missing_required_sections";
     } else if (
@@ -341,8 +381,27 @@ export function collectAndVerifyArtifacts({
       bundleRejectionReason = "job_not_succeeded";
     } else if (!matchesPreparedRun(candidate, inputs, fallbackMeta)) {
       bundleRejectionReason = "bundle_run_mismatch";
+    } else if (!scanObjectForDeniedPatterns(candidate).ok) {
+      bundleRejectionReason = "bundle_privacy_violation";
+    } else if (
+      !validateAgainstCohortSchema(candidate.cohort_report, cohortSchema).ok
+    ) {
+      bundleRejectionReason = "bundle_cohort_schema_invalid";
     } else {
-      parsedBundle = candidate;
+      let timelineOk = true;
+      for (const event of candidate.timeline_events) {
+        try {
+          validateEvidenceEvent(event);
+        } catch {
+          timelineOk = false;
+          break;
+        }
+      }
+      if (!timelineOk) {
+        bundleRejectionReason = "bundle_timeline_invalid";
+      } else {
+        parsedBundle = candidate;
+      }
     }
   }
 
@@ -353,21 +412,40 @@ export function collectAndVerifyArtifacts({
       caseResults: parsedBundle.case_results,
       cohortReport: parsedBundle.cohort_report,
       timeline: parsedBundle.timeline_events,
-      callerMatrix: parsedBundle.caller_matrix ?? {},
+      callerMatrix: parsedBundle.caller_matrix,
       cohortSchema,
     });
-    return finalizeCollectResult(
-      writeResult,
-      {
-        bundle_source: "verified_job_bundle",
-        verified_job_bundle: writeResult.ok,
-        fallback_report: false,
-        bundle_rejection_reason: writeResult.ok
-          ? null
-          : "verified_bundle_write_failed",
-      },
-      resultOutFile,
-    );
+    if (writeResult.ok) {
+      return finalizeCollectResult(
+        writeResult,
+        {
+          bundle_source: "verified_job_bundle",
+          verified_job_bundle: true,
+          fallback_report: false,
+          bundle_rejection_reason: null,
+        },
+        resultOutFile,
+      );
+    }
+    for (const filename of ARTIFACT_FILENAMES) {
+      rmSync(join(outDir, filename), { force: true });
+    }
+    if (!writeResult.schema_check?.ok) {
+      bundleRejectionReason = "bundle_cohort_schema_invalid";
+    } else if (
+      Array.isArray(writeResult.timeline_rejections) &&
+      writeResult.timeline_rejections.length > 0
+    ) {
+      bundleRejectionReason = "bundle_timeline_invalid";
+    } else if (
+      Object.values(writeResult.files ?? {}).some(
+        (f) => f?.reason === "privacy_deny_pattern_blocked",
+      )
+    ) {
+      bundleRejectionReason = "bundle_privacy_violation";
+    } else {
+      bundleRejectionReason = "verified_bundle_write_failed";
+    }
   }
 
   // Fail-closed fallback artifact generation preserves sanitized diagnostic
@@ -418,6 +496,9 @@ export function collectAndVerifyArtifacts({
     iam_preflight: {
       blocked: true,
       blocker_reason: reason,
+      ...(bundleRejectionReason
+        ? { bundle_rejection_reason: bundleRejectionReason }
+        : {}),
       ...(fallbackMeta.deployer_principal_sha256
         ? { deployer_principal_sha256: fallbackMeta.deployer_principal_sha256 }
         : {}),
@@ -462,31 +543,44 @@ export function collectAndVerifyArtifacts({
 }
 
 function validateDryRunCaseResults(caseResults, inputs, expectedRowsCount) {
-  const rows = caseResults?.case_results;
-  const summary = caseResults?.summary;
-  if (!Array.isArray(rows) || rows.length !== expectedRowsCount) {
+  if (!isPlainObject(caseResults) || !isPlainObject(caseResults.summary)) {
+    return false;
+  }
+  const rows = caseResults.case_results;
+  const summary = caseResults.summary;
+  const prepared = inputs.cases.filter((id) => PREPARED_CASE_IDS.includes(id));
+  const expectedCaseIds = [...D2_CASE_IDS, ...prepared];
+  if (
+    caseResults.candidate_sha !== inputs.candidate_sha ||
+    !Array.isArray(rows) ||
+    rows.length !== expectedRowsCount ||
+    rows.length !== expectedCaseIds.length ||
+    JSON.stringify(rows.map((row) => row?.case_id)) !==
+      JSON.stringify(expectedCaseIds)
+  ) {
     return false;
   }
   if (
-    caseResults?.dry_run !== true ||
-    caseResults?.synthetic !== true ||
-    summary?.total !== expectedRowsCount ||
-    summary?.pass !== 0 ||
-    summary?.fail !== 0 ||
-    summary?.not_run !== expectedRowsCount
+    caseResults.dry_run !== true ||
+    caseResults.synthetic !== true ||
+    summary.total !== expectedRowsCount ||
+    summary.pass !== 0 ||
+    summary.fail !== 0 ||
+    summary.not_run !== expectedRowsCount
   ) {
     return false;
   }
   return rows.every((row) => {
-    const expectedReason = inputs.cases.includes(row?.case_id)
+    if (!isPlainObject(row)) return false;
+    const expectedReason = inputs.cases.includes(row.case_id)
       ? "dry_run"
       : "not_selected";
     return (
-      row?.status === "not_run" &&
-      row?.reason === expectedReason &&
-      Array.isArray(row?.evidence_refs) &&
+      row.status === "not_run" &&
+      row.reason === expectedReason &&
+      Array.isArray(row.evidence_refs) &&
       row.evidence_refs.length === 0 &&
-      (row?.observed_events_count ?? 0) === 0
+      (row.observed_events_count ?? 0) === 0
     );
   });
 }
@@ -569,28 +663,32 @@ export function evaluateDryRunVerdict({
     reasons.push(err);
   }
 
-  let effectiveCollectResult = collectResult;
-  if (!effectiveCollectResult && collectResultPath) {
+  let effectiveCollectResult = null;
+  let collectVerified = false;
+  if (collectResult !== null && collectResult !== undefined) {
+    if (!isPlainObject(collectResult)) {
+      reasons.push("collect_result_missing_or_invalid");
+    } else {
+      effectiveCollectResult = collectResult;
+    }
+  } else if (collectResultPath) {
     const loadedCollect = readJsonFileStrict(
       collectResultPath,
       "collect_result_missing_or_invalid",
       "collect_result_missing_or_invalid",
       "collect_result_missing_or_invalid",
     );
-    if (!loadedCollect.ok) {
-      reasons.push(loadedCollect.reason);
+    if (!loadedCollect.ok || !isPlainObject(loadedCollect.data)) {
+      reasons.push("collect_result_missing_or_invalid");
     } else {
       effectiveCollectResult = loadedCollect.data;
     }
+  } else {
+    reasons.push("collect_result_missing_or_invalid");
   }
 
-  let collectVerified = true;
   if (effectiveCollectResult) {
-    collectVerified =
-      effectiveCollectResult.ok === true &&
-      effectiveCollectResult.verified_job_bundle === true &&
-      effectiveCollectResult.fallback_report === false &&
-      effectiveCollectResult.bundle_source === "verified_job_bundle";
+    collectVerified = validateCollectResultObject(effectiveCollectResult);
     if (!collectVerified) {
       reasons.push("missing_verified_job_bundle");
       const rejection = effectiveCollectResult.bundle_rejection_reason;
@@ -598,8 +696,6 @@ export function evaluateDryRunVerdict({
         reasons.push(rejection);
       }
     }
-  } else if (collectResultPath) {
-    collectVerified = false;
   }
 
   const cohortSchema = schemaPath ? loadCohortReportSchema(schemaPath) : null;
@@ -609,6 +705,7 @@ export function evaluateDryRunVerdict({
   let bundleVerified = false;
   let zeroProviderSessionsVerified = false;
   let notAcceptanceFlag = false;
+  let loadedBundleObj = null;
 
   const loadedBundle = readJsonFileStrict(
     bundlePath,
@@ -618,15 +715,30 @@ export function evaluateDryRunVerdict({
   );
   if (!loadedBundle.ok) {
     reasons.push(loadedBundle.reason);
+  } else if (!isPlainObject(loadedBundle.data)) {
+    reasons.push("bundle_channel_invalid");
   } else {
     const bundle = loadedBundle.data;
-    if (bundle?.d2_harness_channel !== "sanitized_bundle" || !bundle.manifest) {
+    loadedBundleObj = bundle;
+    if (
+      bundle.d2_harness_channel !== "sanitized_bundle" ||
+      !isPlainObject(bundle.manifest)
+    ) {
       reasons.push("bundle_channel_invalid");
     }
-    if (bundle?.privacy_blocked === true) {
+    const bundleSectionsOk =
+      isPlainObject(bundle.manifest) &&
+      isPlainObject(bundle.case_results) &&
+      isPlainObject(bundle.cohort_report) &&
+      Array.isArray(bundle.timeline_events) &&
+      hasValidCallerMatrix(bundle.caller_matrix);
+    if (!bundleSectionsOk) {
+      reasons.push("bundle_missing_required_sections");
+    }
+    if (bundle.privacy_blocked === true) {
       reasons.push("bundle_privacy_blocked");
     }
-    if (bundle?.ok !== true) {
+    if (bundle.ok !== true) {
       reasons.push("bundle_not_ok");
     }
     if (!scanObjectForDeniedPatterns(bundle).ok) {
@@ -641,7 +753,7 @@ export function evaluateDryRunVerdict({
       reasons.push("bundle_run_mismatch");
     }
 
-    const manifest = bundle?.manifest;
+    const manifest = bundle.manifest;
     notAcceptanceFlag = manifest?.not_vcs_integration_001_acceptance === true;
     if (!notAcceptanceFlag) {
       reasons.push("missing_non_acceptance_flag");
@@ -650,11 +762,9 @@ export function evaluateDryRunVerdict({
       reasons.push("missing_job_runtime_preflight");
     }
 
-    const cohort = bundle?.cohort_report;
+    const cohort = bundle.cohort_report;
     const cohortSchemaOk =
-      cohort !== null &&
-      typeof cohort === "object" &&
-      !Array.isArray(cohort) &&
+      isPlainObject(cohort) &&
       cohort.candidate_sha === inputs.candidate_sha &&
       (cohortSchema
         ? validateAgainstCohortSchema(cohort, cohortSchema).ok
@@ -702,14 +812,14 @@ export function evaluateDryRunVerdict({
     }
 
     const timelineEmpty =
-      Array.isArray(bundle?.timeline_events) &&
+      Array.isArray(bundle.timeline_events) &&
       bundle.timeline_events.length === 0;
     if (!timelineEmpty) {
       reasons.push("nonzero_timeline_events");
     }
 
     const caseResultsOk = validateDryRunCaseResults(
-      bundle?.case_results,
+      bundle.case_results,
       inputs,
       expectedRowsCount,
     );
@@ -727,9 +837,10 @@ export function evaluateDryRunVerdict({
       timelineEmpty &&
       caseResultsOk;
     bundleVerified =
-      bundle?.d2_harness_channel === "sanitized_bundle" &&
-      bundle?.privacy_blocked !== true &&
-      bundle?.ok === true &&
+      bundle.d2_harness_channel === "sanitized_bundle" &&
+      bundleSectionsOk &&
+      bundle.privacy_blocked !== true &&
+      bundle.ok === true &&
       scanObjectForDeniedPatterns(bundle).ok &&
       matchesPreparedRun(bundle, inputs, {
         ...expected,
@@ -741,7 +852,10 @@ export function evaluateDryRunVerdict({
   }
 
   let artifactDirOk = true;
-  if (artifactDir) {
+  if (!artifactDir) {
+    reasons.push("artifact_dir_missing");
+    artifactDirOk = false;
+  } else {
     const loadedArtifacts = {};
     for (const filename of ARTIFACT_FILENAMES) {
       const loaded = readJsonFileStrict(
@@ -752,6 +866,11 @@ export function evaluateDryRunVerdict({
       );
       if (!loaded.ok) {
         reasons.push(loaded.reason);
+        artifactDirOk = false;
+        continue;
+      }
+      if (!isPlainObject(loaded.data)) {
+        reasons.push("artifact_file_invalid");
         artifactDirOk = false;
         continue;
       }
@@ -767,12 +886,14 @@ export function evaluateDryRunVerdict({
     const artCaseResults = loadedArtifacts["case-results.json"];
     const artCohort = loadedArtifacts["cohort-report.json"];
     const artTimeline = loadedArtifacts["timeline.json"];
+    const artCallerMatrix = loadedArtifacts["caller-matrix.json"];
 
     const target = validateGcpTarget({
       project_id: expected?.project_id,
       region: expected?.region,
     });
     const expectedRunId = String(expected?.run_id ?? "").trim();
+    const artBudget = artManifest?.budget_reservation;
     if (
       artManifest &&
       (artManifest.synthetic !== true ||
@@ -785,8 +906,20 @@ export function evaluateDryRunVerdict({
         artManifest.job_name !== expected?.job_name?.trim() ||
         artManifest.job_execution !== expected?.job_execution?.trim() ||
         artManifest.image_digest !== expected?.image_digest ||
+        !IMAGE_DIGEST_RE.test(artManifest.image_digest) ||
         artManifest.gcp_project_id !== target.project_id ||
         artManifest.gcp_region !== target.region ||
+        JSON.stringify(artManifest.selected_cases) !==
+          JSON.stringify(inputs.cases) ||
+        (prepared.length > 0
+          ? artManifest.approval_sha256 !==
+            inputs.prepared_budget?.approval_sha256
+          : artManifest.approval_sha256 !== undefined) ||
+        artBudget?.ok !== true ||
+        artBudget?.dry_run !== true ||
+        artBudget?.planned_provider_sessions !== 0 ||
+        artBudget?.breakdown_usd?.provider_sessions_usd !== 0 ||
+        artBudget?.breakdown_usd?.tts_synthesis_usd !== 0 ||
         artManifest.iam_preflight?.blocked === true ||
         !hasJobRuntimePreflight(artManifest.iam_preflight))
     ) {
@@ -829,17 +962,60 @@ export function evaluateDryRunVerdict({
       reasons.push("artifact_timeline_invalid");
       artifactDirOk = false;
     }
+
+    if (artCallerMatrix && !hasValidCallerMatrix(artCallerMatrix)) {
+      reasons.push("artifact_caller_matrix_invalid");
+      artifactDirOk = false;
+    }
+
+    if (loadedBundleObj) {
+      const sameRunMismatch =
+        (artManifest &&
+          isPlainObject(loadedBundleObj.manifest) &&
+          !isDeepStrictEqual(artManifest, loadedBundleObj.manifest)) ||
+        (artCaseResults &&
+          isPlainObject(loadedBundleObj.case_results) &&
+          !isDeepStrictEqual(artCaseResults, loadedBundleObj.case_results)) ||
+        (artCohort &&
+          isPlainObject(loadedBundleObj.cohort_report) &&
+          !isDeepStrictEqual(artCohort, loadedBundleObj.cohort_report)) ||
+        (artCallerMatrix &&
+          isPlainObject(loadedBundleObj.caller_matrix) &&
+          !isDeepStrictEqual(artCallerMatrix, loadedBundleObj.caller_matrix)) ||
+        (artTimeline &&
+          Array.isArray(loadedBundleObj.timeline_events) &&
+          !isDeepStrictEqual(
+            artTimeline.events,
+            loadedBundleObj.timeline_events,
+          ));
+      if (sameRunMismatch) {
+        reasons.push("artifact_bundle_mismatch");
+        artifactDirOk = false;
+      }
+    }
   }
 
+  const verifiedJobBundle = collectVerified && bundleVerified && artifactDirOk;
+  const effectiveZeroSessions = zeroProviderSessionsVerified && artifactDirOk;
+  if (
+    reasons.length === 0 &&
+    (!verifiedJobBundle || !effectiveZeroSessions || !notAcceptanceFlag)
+  ) {
+    reasons.push("dry_run_verification_incomplete");
+  }
   const uniqueReasons = [...new Set(reasons)];
-  const ok = uniqueReasons.length === 0;
+  const ok =
+    uniqueReasons.length === 0 &&
+    verifiedJobBundle &&
+    effectiveZeroSessions &&
+    notAcceptanceFlag;
   return {
     ok,
     verdict: ok ? "dry_run_verified" : "dry_run_failed",
     reasons: uniqueReasons,
     job_status: normalizedJobStatus,
-    verified_job_bundle: collectVerified && bundleVerified && artifactDirOk,
-    zero_provider_sessions_verified: zeroProviderSessionsVerified,
+    verified_job_bundle: verifiedJobBundle,
+    zero_provider_sessions_verified: effectiveZeroSessions,
     not_vcs_integration_001_acceptance: notAcceptanceFlag,
     candidate_sha: inputs.candidate_sha,
     tool_sha:
@@ -852,6 +1028,61 @@ export function evaluateDryRunVerdict({
         ? expected.job_execution
         : null,
     selected_cases: inputs.cases,
+  };
+}
+
+export function evaluateLiveCollectVerdict({
+  collectOutcome = "success",
+  collectResult = null,
+  collectResultPath = null,
+}) {
+  const reasons = [];
+  if (collectOutcome !== "success") {
+    reasons.push("collect_step_failed");
+  }
+
+  let effectiveCollectResult = null;
+  let collectVerified = false;
+  if (collectResult !== null && collectResult !== undefined) {
+    if (!isPlainObject(collectResult)) {
+      reasons.push("collect_result_missing_or_invalid");
+    } else {
+      effectiveCollectResult = collectResult;
+    }
+  } else if (collectResultPath) {
+    const loadedCollect = readJsonFileStrict(
+      collectResultPath,
+      "collect_result_missing_or_invalid",
+      "collect_result_missing_or_invalid",
+      "collect_result_missing_or_invalid",
+    );
+    if (!loadedCollect.ok || !isPlainObject(loadedCollect.data)) {
+      reasons.push("collect_result_missing_or_invalid");
+    } else {
+      effectiveCollectResult = loadedCollect.data;
+    }
+  } else {
+    reasons.push("collect_result_missing_or_invalid");
+  }
+
+  if (effectiveCollectResult) {
+    collectVerified = validateCollectResultObject(effectiveCollectResult);
+    if (!collectVerified) {
+      reasons.push("missing_verified_job_bundle");
+      const rejection = effectiveCollectResult.bundle_rejection_reason;
+      if (typeof rejection === "string" && SAFE_CODE_RE.test(rejection)) {
+        reasons.push(rejection);
+      }
+    }
+  }
+
+  const uniqueReasons = [...new Set(reasons)];
+  const ok = uniqueReasons.length === 0 && collectVerified;
+  return {
+    ok,
+    verdict: ok ? "live_collect_verified" : "live_collect_failed",
+    reasons: uniqueReasons,
+    verified_job_bundle: collectVerified,
   };
 }
 
@@ -955,6 +1186,16 @@ function main() {
           process.env.D2_CANDIDATE_ROOT || "candidate",
           "tests/fixtures/voice-customer-service/cohort-report.schema.json",
         ),
+    });
+    process.stdout.write(`${formatSafeStructuredLog(verdict)}\n`);
+    if (!verdict.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "verify-live-collect") {
+    const verdict = evaluateLiveCollectVerdict({
+      collectOutcome: process.env.D2_COLLECT_OUTCOME ?? "",
+      collectResultPath: process.env.D2_COLLECT_RESULT_PATH || null,
     });
     process.stdout.write(`${formatSafeStructuredLog(verdict)}\n`);
     if (!verdict.ok) process.exitCode = 1;

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -15,9 +17,13 @@ import { fileURLToPath } from "node:url";
 import {
   collectAndVerifyArtifacts,
   evaluateDryRunVerdict,
+  evaluateLiveCollectVerdict,
   matchesPreparedRun,
 } from "../../../tools/voice-d2-live-provider/cli.mjs";
-import { reserveRunBudget } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import {
+  reserveRunBudget,
+  scanObjectForDeniedPatterns,
+} from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   D2_CASE_IDS,
   parseDispatchInputs,
@@ -27,6 +33,8 @@ import {
   buildCaseResultsReport,
   buildCohortReport,
   buildManifest,
+  loadCohortReportSchema,
+  validateAgainstCohortSchema,
 } from "../../../tools/voice-d2-live-provider/report-builder.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
@@ -202,6 +210,146 @@ function assertFiveArtifactFiles(artifactDir) {
     "manifest.json",
     "timeline.json",
   ]);
+}
+
+function assertSafeArtifacts(artifactDir, forbiddenSubstrings = []) {
+  assertFiveArtifactFiles(artifactDir);
+  for (const filename of [
+    "caller-matrix.json",
+    "case-results.json",
+    "cohort-report.json",
+    "manifest.json",
+    "timeline.json",
+  ]) {
+    const raw = readFileSync(join(artifactDir, filename), "utf8");
+    const parsed = JSON.parse(raw);
+    assert.equal(
+      scanObjectForDeniedPatterns(parsed).ok,
+      true,
+      `${filename} failed privacy scan`,
+    );
+    for (const forbidden of forbiddenSubstrings) {
+      assert.equal(
+        raw.includes(forbidden),
+        false,
+        `${filename} leaked forbidden text`,
+      );
+    }
+  }
+}
+
+function extractRunJobScript(workflowText, templateValues) {
+  const lines = workflowText.split(/\r?\n/);
+  const idIdx = lines.findIndex((line) => /^\s+id:\s*run_job\s*$/.test(line));
+  assert.ok(idIdx > 0, "id: run_job step not found");
+  const runIdx = lines.findIndex(
+    (line, idx) => idx > idIdx && /^\s+run:\s*\|\s*$/.test(line),
+  );
+  assert.ok(runIdx > idIdx, "run: | block for run_job not found");
+  const stepIndent = lines[idIdx].match(/^(\s*)/)[1].length;
+  const bodyLines = [];
+  for (let i = runIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() === "") {
+      bodyLines.push("");
+      continue;
+    }
+    const indent = line.match(/^(\s*)/)[1].length;
+    if (indent <= stepIndent && /^\s*-\s+name:/.test(line)) {
+      break;
+    }
+    bodyLines.push(line);
+  }
+  const nonEmptyIndents = bodyLines
+    .filter((line) => line.trim() !== "")
+    .map((line) => line.match(/^(\s*)/)[1].length);
+  const baseIndent = Math.min(...nonEmptyIndents);
+  let script = bodyLines
+    .map((line) => (line.trim() === "" ? "" : line.slice(baseIndent)))
+    .join("\n");
+  script = script.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_, expr) => {
+    const key = expr.trim();
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(templateValues, key),
+      `missing template value for \${{ ${key} }}`,
+    );
+    return templateValues[key];
+  });
+  assert.doesNotMatch(script, /\$\{\{/, "unexpanded workflow expression");
+  return script;
+}
+
+function runJobStepWithStubs({
+  workDir,
+  dryRun,
+  cases = D2_CASE_IDS,
+  gcloudScript,
+  stubSleep = false,
+}) {
+  const workflow = readFileSync(WORKFLOW_PATH, "utf8");
+  const templateValues = {
+    "steps.target.outputs.project_id": RUN_50642240561.project_id,
+    "steps.target.outputs.region": RUN_50642240561.region,
+    "steps.inputs.outputs.job_name": RUN_50642240561.job_name,
+    "steps.target.outputs.registry": `us-central1-docker.pkg.dev/${RUN_50642240561.project_id}/drts`,
+    "steps.build.outputs.digest": RUN_50642240561.image_digest,
+    "steps.iam_check.outputs.secret_mounts": "",
+    "steps.iam_check.outputs.api_url": "https://api.example.invalid",
+    "steps.target.outputs.cloudsql": "",
+    "steps.inputs.outputs.candidate_sha": RUN_50642240561.candidate_sha,
+    "steps.inputs.outputs.tool_sha": RUN_50642240561.tool_sha,
+    "steps.inputs.outputs.cases": cases.join(","),
+    "steps.inputs.outputs.dry_run": String(dryRun),
+    "github.run_id": RUN_50642240561.run_id,
+    "steps.inputs.outputs.run_url": RUN_50642240561.run_url,
+    "steps.target.outputs.runtime_principal_sha256": "2".repeat(64),
+  };
+  const script = extractRunJobScript(workflow, templateValues);
+  const binDir = join(workDir, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const gcloudPath = join(binDir, "gcloud");
+  writeFileSync(gcloudPath, gcloudScript, "utf8");
+  chmodSync(gcloudPath, 0o755);
+  if (stubSleep) {
+    const sleepPath = join(binDir, "sleep");
+    writeFileSync(sleepPath, "#!/usr/bin/env bash\nexit 0\n", "utf8");
+    chmodSync(sleepPath, 0o755);
+  }
+  const outputPath = join(workDir, "github-output.txt");
+  writeFileSync(outputPath, "", "utf8");
+  const res = spawnSync("bash", ["-c", script], {
+    env: {
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      GITHUB_OUTPUT: outputPath,
+      RUNTIME_SA: "runtime-sa@example.invalid",
+      VOICE_D2_SYNTHETIC_DNIS_VAL: "",
+      PREPARED_LIVE: "false",
+      D2_PREPARED_GRANT_SHA256: "",
+      VOICE_D2_PREPARED_GRANT_SECRET_VERSION: "",
+      DEV_VOICE_NATIVE_PROVIDER: "gemini_live",
+      VOICE_D2_G08_PGSERVICE_SECRET_VERSION: "",
+      VOICE_D2_C07_PGSERVICE_SECRET_VERSION: "",
+      VOICE_PBX_CARRIER_ENDPOINT_NAME: "",
+      VOICE_PBX_STASIS_APP_NAME: "",
+    },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.ifError(res.error);
+  const outputs = {};
+  for (const line of readFileSync(outputPath, "utf8").split(/\r?\n/)) {
+    if (!line) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx > 0) {
+      outputs[line.slice(0, eqIdx)] = line.slice(eqIdx + 1);
+    }
+  }
+  return {
+    status: res.status,
+    stdout: res.stdout,
+    stderr: res.stderr,
+    outputs,
+  };
 }
 
 test("reproduces run 50642240561: deploy_failed with empty execution preserves sanitized fallback artifacts and fails verdict", () => {
@@ -601,7 +749,14 @@ test("zero provider sessions, non-acceptance flag, case verdicts, runtime prefli
       mutate(bundle);
       writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
       const collect = runCli(["collect"], env);
-      const verdict = runCli(["verify-dry-run"], env);
+      assert.equal(collect.status, 0, `${label}: ${collect.stderr}`);
+      assertSafeArtifacts(env.D2_ARTIFACT_DIR, [secretToken]);
+      const verdict = runCli(
+        ["verify-dry-run"],
+        makeCliEnv(workDir, {
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
       assert.equal(verdict.status, 1, label);
       assert.ok(!verdict.stdout.includes(secretToken), label);
       assert.ok(!collect.stdout.includes(secretToken), label);
@@ -716,6 +871,568 @@ test("valid same-version succeeded dry-run bundles (8-case, subset, and prepared
   }
 });
 
+test("F1: missing or invalid caller_matrix, null collect-result/artifacts, and tampered on-disk artifacts fail dry-run verdict", () => {
+  // Missing / invalid caller_matrix in bundle must not be silently replaced with {}.
+  for (const [label, mutate] of [
+    ["missing_caller_matrix", (b) => delete b.caller_matrix],
+    ["null_caller_matrix", (b) => (b.caller_matrix = null)],
+    ["array_caller_matrix", (b) => (b.caller_matrix = [])],
+    ["empty_caller_matrix", (b) => (b.caller_matrix = {})],
+  ]) {
+    withTempDir((workDir) => {
+      const env = makeCliEnv(workDir);
+      const bundle = makeValidDryRunBundle();
+      mutate(bundle);
+      writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${label}: ${collect.stderr}`);
+      const collectJson = JSON.parse(collect.stdout);
+      assert.equal(collectJson.ok, true, label);
+      assert.equal(collectJson.verified_job_bundle, false, label);
+      assert.equal(collectJson.fallback_report, true, label);
+      assert.equal(
+        collectJson.bundle_rejection_reason,
+        "bundle_missing_required_sections",
+        label,
+      );
+      assertSafeArtifacts(env.D2_ARTIFACT_DIR);
+
+      const verdict = runCli(
+        ["verify-dry-run"],
+        makeCliEnv(workDir, {
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(verdict.status, 1, label);
+      const verdictJson = JSON.parse(verdict.stdout);
+      assert.equal(verdictJson.ok, false, label);
+      assert.equal(verdictJson.verified_job_bundle, false, label);
+      assert.ok(
+        verdictJson.reasons.includes("missing_verified_job_bundle"),
+        `${label}: ${JSON.stringify(verdictJson.reasons)}`,
+      );
+      assert.ok(
+        verdictJson.reasons.includes("bundle_missing_required_sections"),
+        `${label}: ${JSON.stringify(verdictJson.reasons)}`,
+      );
+    });
+  }
+
+  // Invalid collect-result.json values (including JSON null) must fail closed without ok=true contradiction.
+  for (const [label, content, expectedCode] of [
+    ["collect_result_null", "null", "collect_result_missing_or_invalid"],
+    ["collect_result_array", "[]", "collect_result_missing_or_invalid"],
+    ["collect_result_bool", "true", "collect_result_missing_or_invalid"],
+    ["collect_result_empty_obj", "{}", "missing_verified_job_bundle"],
+  ]) {
+    withTempDir((workDir) => {
+      const env = makeCliEnv(workDir);
+      writeFileSync(
+        env.D2_JOB_BUNDLE_PATH,
+        JSON.stringify(makeValidDryRunBundle()),
+        "utf8",
+      );
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${label}: ${collect.stderr}`);
+      writeFileSync(env.D2_COLLECT_RESULT_PATH, content, "utf8");
+
+      const verdict = runCli(
+        ["verify-dry-run"],
+        makeCliEnv(workDir, {
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(verdict.status, 1, label);
+      const verdictJson = JSON.parse(verdict.stdout);
+      assert.equal(verdictJson.ok, false, label);
+      assert.equal(verdictJson.verified_job_bundle, false, label);
+      assert.ok(
+        verdictJson.reasons.includes(expectedCode),
+        `${label}: expected ${expectedCode} in ${JSON.stringify(verdictJson.reasons)}`,
+      );
+    });
+  }
+
+  // Any on-disk artifact overwritten with JSON null must fail closed.
+  for (const filename of [
+    "manifest.json",
+    "case-results.json",
+    "cohort-report.json",
+    "timeline.json",
+    "caller-matrix.json",
+  ]) {
+    withTempDir((workDir) => {
+      const env = makeCliEnv(workDir);
+      writeFileSync(
+        env.D2_JOB_BUNDLE_PATH,
+        JSON.stringify(makeValidDryRunBundle()),
+        "utf8",
+      );
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${filename}: ${collect.stderr}`);
+      writeFileSync(join(env.D2_ARTIFACT_DIR, filename), "null", "utf8");
+
+      const verdict = runCli(
+        ["verify-dry-run"],
+        makeCliEnv(workDir, {
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(verdict.status, 1, filename);
+      const verdictJson = JSON.parse(verdict.stdout);
+      assert.equal(verdictJson.ok, false, filename);
+      assert.equal(verdictJson.verified_job_bundle, false, filename);
+      assert.ok(
+        verdictJson.reasons.includes("artifact_file_invalid"),
+        `${filename}: ${JSON.stringify(verdictJson.reasons)}`,
+      );
+    });
+  }
+
+  // On-disk artifact tampering relative to the read-back bundle must fail closed.
+  const artifactMutations = [
+    {
+      label: "case_results_candidate_sha_mismatch",
+      filename: "case-results.json",
+      mutate: (d) => {
+        d.candidate_sha = "f".repeat(40);
+      },
+      expectedCodes: [
+        "artifact_case_results_invalid",
+        "artifact_bundle_mismatch",
+      ],
+    },
+    {
+      label: "case_results_swapped_case_ids",
+      filename: "case-results.json",
+      mutate: (d) => {
+        const first = d.case_results[0];
+        d.case_results[0] = d.case_results[1];
+        d.case_results[1] = first;
+      },
+      expectedCodes: [
+        "artifact_case_results_invalid",
+        "artifact_bundle_mismatch",
+      ],
+    },
+    {
+      label: "manifest_selected_cases_mismatch",
+      filename: "manifest.json",
+      mutate: (d) => {
+        d.selected_cases = ["VA-A01"];
+      },
+      expectedCodes: ["artifact_manifest_mismatch", "artifact_bundle_mismatch"],
+    },
+    {
+      label: "manifest_nonzero_planned_sessions",
+      filename: "manifest.json",
+      mutate: (d) => {
+        d.budget_reservation.planned_provider_sessions = 1;
+      },
+      expectedCodes: ["artifact_manifest_mismatch", "artifact_bundle_mismatch"],
+    },
+    {
+      label: "caller_matrix_emptied",
+      filename: "caller-matrix.json",
+      mutate: () => ({}),
+      expectedCodes: [
+        "artifact_caller_matrix_invalid",
+        "artifact_bundle_mismatch",
+      ],
+    },
+  ];
+  for (const tc of artifactMutations) {
+    withTempDir((workDir) => {
+      const env = makeCliEnv(workDir);
+      writeFileSync(
+        env.D2_JOB_BUNDLE_PATH,
+        JSON.stringify(makeValidDryRunBundle()),
+        "utf8",
+      );
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${tc.label}: ${collect.stderr}`);
+      const targetPath = join(env.D2_ARTIFACT_DIR, tc.filename);
+      const data = JSON.parse(readFileSync(targetPath, "utf8"));
+      const mutated = tc.mutate(data);
+      writeFileSync(
+        targetPath,
+        JSON.stringify(mutated === undefined ? data : mutated, null, 2),
+        "utf8",
+      );
+
+      const verdict = runCli(
+        ["verify-dry-run"],
+        makeCliEnv(workDir, {
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(verdict.status, 1, tc.label);
+      const verdictJson = JSON.parse(verdict.stdout);
+      assert.equal(verdictJson.ok, false, tc.label);
+      assert.equal(verdictJson.verified_job_bundle, false, tc.label);
+      for (const code of tc.expectedCodes) {
+        assert.ok(
+          verdictJson.reasons.includes(code),
+          `${tc.label}: expected ${code} in ${JSON.stringify(verdictJson.reasons)}`,
+        );
+      }
+    });
+  }
+});
+
+test("F2: schema, privacy, and timeline failures preserve 5 sanitized fallback attachments without publishing rejected content and fail final verdict", () => {
+  const cohortSchema = loadCohortReportSchema(SCHEMA_PATH);
+  const cases = [
+    {
+      label: "missing_cohort_metrics",
+      mutate: (b) => delete b.cohort_report.metrics,
+      expectedReason: "bundle_cohort_schema_invalid",
+      forbidden: [],
+    },
+    {
+      label: "raw_audio_privacy_violation",
+      mutate: (b) => (b.caller_matrix = { raw_audio: "synthetic-test" }),
+      expectedReason: "bundle_privacy_violation",
+      forbidden: ["raw_audio", "synthetic-test"],
+    },
+    {
+      label: "invalid_timeline_event",
+      mutate: (b) => (b.timeline_events = [{ bad: "event" }]),
+      expectedReason: "bundle_timeline_invalid",
+      forbidden: ["bad"],
+    },
+  ];
+  for (const tc of cases) {
+    withTempDir((workDir) => {
+      const env = makeCliEnv(workDir);
+      const bundle = makeValidDryRunBundle();
+      tc.mutate(bundle);
+      writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${tc.label}: ${collect.stderr}`);
+      const collectJson = JSON.parse(collect.stdout);
+      assert.equal(collectJson.ok, true, tc.label);
+      assert.equal(collectJson.bundle_source, "fallback_missing_evidence");
+      assert.equal(collectJson.verified_job_bundle, false, tc.label);
+      assert.equal(collectJson.fallback_report, true, tc.label);
+      assert.equal(
+        collectJson.bundle_rejection_reason,
+        tc.expectedReason,
+        tc.label,
+      );
+      for (const f of tc.forbidden) {
+        assert.equal(collect.stdout.includes(f), false, tc.label);
+        assert.equal(
+          readFileSync(env.D2_COLLECT_RESULT_OUT, "utf8").includes(f),
+          false,
+          tc.label,
+        );
+      }
+
+      assertSafeArtifacts(env.D2_ARTIFACT_DIR, tc.forbidden);
+      const cohort = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "cohort-report.json"), "utf8"),
+      );
+      assert.equal(
+        validateAgainstCohortSchema(cohort, cohortSchema).ok,
+        true,
+        tc.label,
+      );
+      const caseResults = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "case-results.json"), "utf8"),
+      );
+      assert.equal(caseResults.summary.pass, 0, tc.label);
+      const timeline = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "timeline.json"), "utf8"),
+      );
+      assert.equal(timeline.event_count, 0, tc.label);
+      assert.equal(timeline.rejected_count, 0, tc.label);
+      assert.deepEqual(timeline.events, [], tc.label);
+      const manifest = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "manifest.json"), "utf8"),
+      );
+      assert.equal(manifest.iam_preflight.blocked, true, tc.label);
+      assert.equal(
+        manifest.iam_preflight.bundle_rejection_reason,
+        tc.expectedReason,
+        tc.label,
+      );
+
+      const verdict = runCli(
+        ["verify-dry-run"],
+        makeCliEnv(workDir, {
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(verdict.status, 1, tc.label);
+      const verdictJson = JSON.parse(verdict.stdout);
+      assert.equal(verdictJson.ok, false, tc.label);
+      assert.equal(verdictJson.verified_job_bundle, false, tc.label);
+      assert.ok(
+        verdictJson.reasons.includes("missing_verified_job_bundle"),
+        `${tc.label}: ${JSON.stringify(verdictJson.reasons)}`,
+      );
+      assert.ok(
+        verdictJson.reasons.includes(tc.expectedReason),
+        `${tc.label}: ${JSON.stringify(verdictJson.reasons)}`,
+      );
+      for (const f of tc.forbidden) {
+        assert.equal(verdict.stdout.includes(f), false, tc.label);
+      }
+    });
+  }
+
+  // Live bundle rejection preserves 5 safe fallback files and fails verify-live-collect; valid live bundle passes.
+  for (const [label, mutate, expectedOk, expectedReason] of [
+    [
+      "live_missing_cohort_metrics",
+      (b) => delete b.cohort_report.metrics,
+      false,
+      "bundle_cohort_schema_invalid",
+    ],
+    [
+      "live_raw_audio_violation",
+      (b) => (b.caller_matrix = { raw_audio: "synthetic-test" }),
+      false,
+      "bundle_privacy_violation",
+    ],
+    ["live_valid_bundle", () => {}, true, null],
+  ]) {
+    withTempDir((workDir) => {
+      const inputs = parseDispatchInputs({
+        candidate_sha: RUN_50642240561.candidate_sha,
+        cases: RUN_50642240561.cases,
+        dry_run: false,
+      });
+      const executedAt = "2026-12-20T15:14:00.000Z";
+      const caseResults = buildCaseResultsReport({
+        inputs,
+        evaluatedCases: null,
+        defaultNotRunReason: "no_hosted_evidence",
+        executed_at: executedAt,
+      });
+      const manifest = buildManifest({
+        candidate_sha: inputs.candidate_sha,
+        tool_sha: RUN_50642240561.tool_sha,
+        image_digest: RUN_50642240561.image_digest,
+        run_id: RUN_50642240561.run_id,
+        run_url: RUN_50642240561.run_url,
+        job_name: RUN_50642240561.job_name,
+        job_execution: RUN_50642240561.job_execution,
+        project_id: RUN_50642240561.project_id,
+        region: RUN_50642240561.region,
+        dry_run: false,
+        selected_cases: inputs.cases,
+        profile_identity: SAMPLE_PROFILE,
+        budget_reservation: reserveRunBudget({
+          cases: inputs.cases,
+          dry_run: false,
+          includes_tts: true,
+        }),
+        iam_preflight: {
+          metadata_server_reachable: true,
+          metadata_token_obtained: true,
+          api_health_reachable: true,
+          negative_config_subprocess_check: { ok: true },
+        },
+        schema_check: { ok: true, candidate_migration_count: 1 },
+        executed_at: executedAt,
+      });
+      const cohortReport = buildCohortReport({
+        report_id: `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${RUN_50642240561.run_id}`,
+        candidate_sha: inputs.candidate_sha,
+        profile_identity: SAMPLE_PROFILE,
+        case_results_report: caseResults,
+        executed_synthetic_calls_count: 0,
+        executed_at: executedAt,
+      });
+      const bundle = {
+        d2_harness_channel: "sanitized_bundle",
+        ok: true,
+        manifest,
+        case_results: caseResults,
+        cohort_report: cohortReport,
+        timeline_events: [],
+        caller_matrix: { va_a01: { ok: true } },
+      };
+      mutate(bundle);
+
+      const env = makeCliEnv(workDir, { DRY_RUN: "false" });
+      writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${label}: ${collect.stderr}`);
+      assertSafeArtifacts(env.D2_ARTIFACT_DIR, ["raw_audio", "synthetic-test"]);
+
+      const liveCheck = runCli(
+        ["verify-live-collect"],
+        makeCliEnv(workDir, {
+          DRY_RUN: "false",
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(liveCheck.status, expectedOk ? 0 : 1, label);
+      const liveJson = JSON.parse(liveCheck.stdout);
+      assert.equal(liveJson.ok, expectedOk, label);
+      if (expectedReason) {
+        assert.ok(liveJson.reasons.includes(expectedReason), label);
+      }
+      assert.equal(
+        evaluateLiveCollectVerdict({
+          collectOutcome: "success",
+          collectResultPath: env.D2_COLLECT_RESULT_PATH,
+        }).ok,
+        expectedOk,
+        label,
+      );
+    });
+  }
+});
+
+test("F3: extracted run_job bash preserves non-zero failure exits for live and dry-run errors while keeping outputs for always collect", () => {
+  const cases = [
+    {
+      label: "live_execute_exit_17",
+      dryRun: false,
+      expectedExit: 17,
+      expectedStatus: "execute_failed",
+      expectedExec: "",
+      stubSleep: false,
+      gcloudScript: `#!/usr/bin/env bash
+if [[ "$1 $2 $3" == "run jobs deploy" ]]; then exit 0; fi
+if [[ "$1 $2 $3" == "run jobs execute" ]]; then exit 17; fi
+exit 99
+`,
+    },
+    {
+      label: "live_execute_empty_stdout",
+      dryRun: false,
+      expectedExit: 1,
+      expectedStatus: "execute_failed",
+      expectedExec: "",
+      stubSleep: false,
+      gcloudScript: `#!/usr/bin/env bash
+if [[ "$1 $2 $3" == "run jobs deploy" ]]; then exit 0; fi
+if [[ "$1 $2 $3" == "run jobs execute" ]]; then printf "   \\n"; exit 0; fi
+exit 99
+`,
+    },
+    {
+      label: "live_deploy_failed",
+      dryRun: false,
+      expectedExit: 1,
+      expectedStatus: "deploy_failed",
+      expectedExec: "",
+      stubSleep: false,
+      gcloudScript: `#!/usr/bin/env bash
+if [[ "$1 $2 $3" == "run jobs deploy" ]]; then exit 1; fi
+exit 99
+`,
+    },
+    {
+      label: "live_execution_failed_count",
+      dryRun: false,
+      expectedExit: 1,
+      expectedStatus: "failed",
+      expectedExec: RUN_50642240561.job_execution,
+      stubSleep: false,
+      gcloudScript: `#!/usr/bin/env bash
+if [[ "$1 $2 $3" == "run jobs deploy" ]]; then exit 0; fi
+if [[ "$1 $2 $3" == "run jobs execute" ]]; then echo "${RUN_50642240561.job_execution}"; exit 0; fi
+if [[ "$1 $2 $3 $4" == "run jobs executions describe" ]]; then echo '{"status":{"failedCount":1}}'; exit 0; fi
+exit 99
+`,
+    },
+    {
+      label: "live_execution_cancelled_count",
+      dryRun: false,
+      expectedExit: 1,
+      expectedStatus: "failed",
+      expectedExec: RUN_50642240561.job_execution,
+      stubSleep: false,
+      gcloudScript: `#!/usr/bin/env bash
+if [[ "$1 $2 $3" == "run jobs deploy" ]]; then exit 0; fi
+if [[ "$1 $2 $3" == "run jobs execute" ]]; then echo "${RUN_50642240561.job_execution}"; exit 0; fi
+if [[ "$1 $2 $3 $4" == "run jobs executions describe" ]]; then echo '{"status":{"cancelledCount":1}}'; exit 0; fi
+exit 99
+`,
+    },
+    {
+      label: "live_execution_timeout",
+      dryRun: false,
+      expectedExit: 1,
+      expectedStatus: "timeout",
+      expectedExec: RUN_50642240561.job_execution,
+      stubSleep: true,
+      gcloudScript: `#!/usr/bin/env bash
+if [[ "$1 $2 $3" == "run jobs deploy" ]]; then exit 0; fi
+if [[ "$1 $2 $3" == "run jobs execute" ]]; then echo "${RUN_50642240561.job_execution}"; exit 0; fi
+if [[ "$1 $2 $3 $4" == "run jobs executions describe" ]]; then echo '{"status":{"runningCount":1}}'; exit 0; fi
+exit 99
+`,
+    },
+    {
+      label: "live_execution_succeeded",
+      dryRun: false,
+      expectedExit: 0,
+      expectedStatus: "succeeded",
+      expectedExec: RUN_50642240561.job_execution,
+      stubSleep: false,
+      gcloudScript: `#!/usr/bin/env bash
+if [[ "$1 $2 $3" == "run jobs deploy" ]]; then exit 0; fi
+if [[ "$1 $2 $3" == "run jobs execute" ]]; then echo "${RUN_50642240561.job_execution}"; exit 0; fi
+if [[ "$1 $2 $3 $4" == "run jobs executions describe" ]]; then echo '{"status":{"succeededCount":1}}'; exit 0; fi
+exit 99
+`,
+    },
+    {
+      label: "dry_run_deploy_failed",
+      dryRun: true,
+      expectedExit: 1,
+      expectedStatus: "deploy_failed",
+      expectedExec: "",
+      stubSleep: false,
+      gcloudScript: `#!/usr/bin/env bash
+if [[ "$1 $2 $3" == "run jobs deploy" ]]; then exit 1; fi
+exit 99
+`,
+    },
+  ];
+
+  for (const tc of cases) {
+    withTempDir((workDir) => {
+      const run = runJobStepWithStubs({
+        workDir,
+        dryRun: tc.dryRun,
+        gcloudScript: tc.gcloudScript,
+        stubSleep: tc.stubSleep,
+      });
+      assert.equal(run.status, tc.expectedExit, `${tc.label}: ${run.stderr}`);
+      assert.equal(run.outputs.status, tc.expectedStatus, tc.label);
+      assert.equal(run.outputs.execution, tc.expectedExec, tc.label);
+      if (tc.expectedExit !== 0) {
+        assert.equal(
+          run.outputs.blocker_reason,
+          "no_hosted_evidence",
+          tc.label,
+        );
+        const env = makeCliEnv(workDir, {
+          DRY_RUN: String(tc.dryRun),
+          D2_JOB_STATUS: run.outputs.status,
+          D2_JOB_EXECUTION: run.outputs.execution || "not_executed",
+          D2_BLOCKER_REASON: run.outputs.blocker_reason,
+        });
+        const collect = runCli(["collect"], env);
+        assert.equal(collect.status, 0, `${tc.label}: ${collect.stderr}`);
+        assertSafeArtifacts(env.D2_ARTIFACT_DIR);
+      } else {
+        assert.equal(run.outputs.blocker_reason, "", tc.label);
+      }
+    });
+  }
+});
+
 test("workflow preserves PR #4166 fix, manual trigger, masking, live guards, failure upload, dry-run verdict gate, and cleanup order", () => {
   const workflow = readFileSync(WORKFLOW_PATH, "utf8");
   assert.match(workflow, /^on:\n\s+workflow_dispatch:/m);
@@ -747,6 +1464,9 @@ test("workflow preserves PR #4166 fix, manual trigger, masking, live guards, fai
   const verifyIdx = workflow.indexOf(
     "Verify dry-run Job execution, read-back bundle, and zero-session evidence",
   );
+  const verifyLiveIdx = workflow.indexOf(
+    "Verify live Job bundle collection succeeded",
+  );
   const cleanupIdx = workflow.indexOf(
     "Cancel active execution and delete ephemeral Cloud Run Job",
   );
@@ -754,14 +1474,31 @@ test("workflow preserves PR #4166 fix, manual trigger, masking, live guards, fai
   assert.ok(deployIdx < collectIdx);
   assert.ok(collectIdx < uploadIdx);
   assert.ok(uploadIdx < verifyIdx);
-  assert.ok(verifyIdx < cleanupIdx);
+  assert.ok(verifyIdx < verifyLiveIdx);
+  assert.ok(verifyLiveIdx < cleanupIdx);
   assert.match(
-    workflow.slice(verifyIdx, cleanupIdx),
+    workflow.slice(collectIdx, uploadIdx),
+    /if:\s*always\(\) && steps\.inputs\.outcome == 'success'/,
+  );
+  assert.match(
+    workflow.slice(uploadIdx, verifyIdx),
+    /if:\s*always\(\) && steps\.inputs\.outcome == 'success' && steps\.collect\.outcome == 'success'/,
+  );
+  assert.match(
+    workflow.slice(verifyIdx, verifyLiveIdx),
     /if:\s*always\(\) && steps\.inputs\.outcome == 'success' && steps\.inputs\.outputs\.dry_run == 'true'/,
   );
   assert.match(
-    workflow.slice(verifyIdx, cleanupIdx),
+    workflow.slice(verifyIdx, verifyLiveIdx),
     /cli\.mjs verify-dry-run/,
+  );
+  assert.match(
+    workflow.slice(verifyLiveIdx, cleanupIdx),
+    /if:\s*always\(\) && steps\.inputs\.outcome == 'success' && steps\.inputs\.outputs\.dry_run == 'false' && steps\.run_job\.outcome == 'success'/,
+  );
+  assert.match(
+    workflow.slice(verifyLiveIdx, cleanupIdx),
+    /cli\.mjs verify-live-collect/,
   );
   assert.match(
     workflow.slice(cleanupIdx),
