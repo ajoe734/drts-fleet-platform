@@ -36,6 +36,7 @@ import {
   loadCohortReportSchema,
   validateAgainstCohortSchema,
 } from "../../../tools/voice-d2-live-provider/report-builder.mjs";
+import { inspectCandidateSource } from "../../../tools/voice-d2-live-provider/static-inspector.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const CLI_PATH = join(REPO_ROOT, "tools/voice-d2-live-provider/cli.mjs");
@@ -68,14 +69,20 @@ const RUN_50642240561 = Object.freeze({
   dry_run: true,
 });
 
-const SAMPLE_PROFILE = Object.freeze({
-  provider: "vertex_gemini_live",
-  model_version: "gemini-live-2.5-flash-native-audio",
-  audio_config_version: "2026-12-12.synthetic.v1:ulaw-8khz-20ms",
-  prompt_version: "2026-12-12.synthetic.v1",
-  tool_contract_version: "2026-12-07.v1",
-  tool_registry_sha256: "a".repeat(64),
-});
+const REPO_STATIC_INSPECTION = inspectCandidateSource(REPO_ROOT);
+
+function makeCandidateProfileIdentity(
+  staticInspection = REPO_STATIC_INSPECTION,
+) {
+  return {
+    provider: "vertex_gemini_live",
+    model_version: "gemini-live-2.5-flash-native-audio",
+    audio_config_version: "2026-12-12.synthetic.v1:ulaw-8khz-20ms",
+    prompt_version: "2026-12-12.synthetic.v1",
+    tool_contract_version: staticInspection.va_a02.tool_contract_version,
+    tool_registry_sha256: staticInspection.va_a02.tool_registry_sha256,
+  };
+}
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "voice-d2-dry-run-"));
@@ -140,6 +147,7 @@ function makeValidDryRunBundle(meta = RUN_50642240561) {
     dry_run: true,
   });
   const executedAt = "2026-12-20T15:14:00.000Z";
+  const callerMatrix = structuredClone(REPO_STATIC_INSPECTION);
   const caseResults = buildCaseResultsReport({
     inputs,
     evaluatedCases: null,
@@ -158,7 +166,7 @@ function makeValidDryRunBundle(meta = RUN_50642240561) {
     region: meta.region,
     dry_run: true,
     selected_cases: inputs.cases,
-    profile_identity: SAMPLE_PROFILE,
+    profile_identity: makeCandidateProfileIdentity(callerMatrix),
     budget_reservation: reserveRunBudget({
       cases: inputs.cases,
       dry_run: true,
@@ -179,13 +187,13 @@ function makeValidDryRunBundle(meta = RUN_50642240561) {
         ready_reason: "voice_runtime_not_production_capable",
       },
     },
-    schema_check: { ok: true, candidate_migration_count: 1 },
+    schema_check: structuredClone(callerMatrix.migrations),
     executed_at: executedAt,
   });
   const cohortReport = buildCohortReport({
     report_id: `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${meta.run_id}`,
     candidate_sha: inputs.candidate_sha,
-    profile_identity: SAMPLE_PROFILE,
+    profile_identity: makeCandidateProfileIdentity(callerMatrix),
     case_results_report: caseResults,
     executed_synthetic_calls_count: 0,
     executed_at: executedAt,
@@ -197,7 +205,7 @@ function makeValidDryRunBundle(meta = RUN_50642240561) {
     case_results: caseResults,
     cohort_report: cohortReport,
     timeline_events: [],
-    caller_matrix: { va_a01: { ok: true } },
+    caller_matrix: callerMatrix,
   };
 }
 
@@ -865,6 +873,7 @@ test("valid same-version succeeded dry-run bundles (8-case, subset, and prepared
         bundlePath: env.D2_JOB_BUNDLE_PATH,
         artifactDir: env.D2_ARTIFACT_DIR,
         schemaPath: SCHEMA_PATH,
+        candidateRoot: REPO_ROOT,
       });
       assert.equal(direct.ok, true, sc.name);
     });
@@ -1207,6 +1216,7 @@ test("F2: schema, privacy, and timeline failures preserve 5 sanitized fallback a
         dry_run: false,
       });
       const executedAt = "2026-12-20T15:14:00.000Z";
+      const callerMatrix = structuredClone(REPO_STATIC_INSPECTION);
       const caseResults = buildCaseResultsReport({
         inputs,
         evaluatedCases: null,
@@ -1225,7 +1235,7 @@ test("F2: schema, privacy, and timeline failures preserve 5 sanitized fallback a
         region: RUN_50642240561.region,
         dry_run: false,
         selected_cases: inputs.cases,
-        profile_identity: SAMPLE_PROFILE,
+        profile_identity: makeCandidateProfileIdentity(callerMatrix),
         budget_reservation: reserveRunBudget({
           cases: inputs.cases,
           dry_run: false,
@@ -1237,13 +1247,13 @@ test("F2: schema, privacy, and timeline failures preserve 5 sanitized fallback a
           api_health_reachable: true,
           negative_config_subprocess_check: { ok: true },
         },
-        schema_check: { ok: true, candidate_migration_count: 1 },
+        schema_check: structuredClone(callerMatrix.migrations),
         executed_at: executedAt,
       });
       const cohortReport = buildCohortReport({
         report_id: `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${RUN_50642240561.run_id}`,
         candidate_sha: inputs.candidate_sha,
-        profile_identity: SAMPLE_PROFILE,
+        profile_identity: makeCandidateProfileIdentity(callerMatrix),
         case_results_report: caseResults,
         executed_synthetic_calls_count: 0,
         executed_at: executedAt,
@@ -1255,7 +1265,7 @@ test("F2: schema, privacy, and timeline failures preserve 5 sanitized fallback a
         case_results: caseResults,
         cohort_report: cohortReport,
         timeline_events: [],
-        caller_matrix: { va_a01: { ok: true } },
+        caller_matrix: callerMatrix,
       };
       mutate(bundle);
 
@@ -1772,6 +1782,7 @@ test("F4 defense-in-depth: evaluateDryRunVerdict rejects inconsistent reports ev
       bundlePath,
       artifactDir,
       schemaPath: SCHEMA_PATH,
+      candidateRoot: REPO_ROOT,
     });
     assert.equal(verdict.ok, false);
     assert.equal(verdict.verdict, "dry_run_failed");
@@ -1808,6 +1819,7 @@ test("F4 live runs: mismatched cohort_report is rejected while consistent live b
       dry_run: false,
     });
     const executedAt = "2026-12-20T15:14:00.000Z";
+    const callerMatrix = structuredClone(REPO_STATIC_INSPECTION);
     const caseResults = buildCaseResultsReport({
       inputs,
       evaluatedCases,
@@ -1826,7 +1838,7 @@ test("F4 live runs: mismatched cohort_report is rejected while consistent live b
       region: RUN_50642240561.region,
       dry_run: false,
       selected_cases: inputs.cases,
-      profile_identity: SAMPLE_PROFILE,
+      profile_identity: makeCandidateProfileIdentity(callerMatrix),
       budget_reservation: reserveRunBudget({
         cases: inputs.cases,
         dry_run: false,
@@ -1838,13 +1850,13 @@ test("F4 live runs: mismatched cohort_report is rejected while consistent live b
         api_health_reachable: true,
         negative_config_subprocess_check: { ok: true },
       },
-      schema_check: { ok: true, candidate_migration_count: 1 },
+      schema_check: structuredClone(callerMatrix.migrations),
       executed_at: executedAt,
     });
     const cohortReport = buildCohortReport({
       report_id: `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${runId}`,
       candidate_sha: inputs.candidate_sha,
-      profile_identity: SAMPLE_PROFILE,
+      profile_identity: makeCandidateProfileIdentity(callerMatrix),
       case_results_report: caseResults,
       executed_synthetic_calls_count: executedSyntheticCallsCount,
       executed_at: executedAt,
@@ -1856,7 +1868,7 @@ test("F4 live runs: mismatched cohort_report is rejected while consistent live b
       case_results: caseResults,
       cohort_report: cohortReport,
       timeline_events: [],
-      caller_matrix: { va_a01: { ok: true } },
+      caller_matrix: callerMatrix,
     };
   }
 
@@ -1934,6 +1946,497 @@ test("F4 live runs: mismatched cohort_report is rejected while consistent live b
           `${tc.label}: ${JSON.stringify(liveJson.reasons)}`,
         );
       }
+    });
+  }
+});
+
+test("F5: caller_matrix.va_a02 and candidate checkout tool identity mismatches are rejected in collect and verify-dry-run while preserving safe fallback", () => {
+  const cohortSchema = loadCohortReportSchema(SCHEMA_PATH);
+  const realHash = REPO_STATIC_INSPECTION.va_a02.tool_registry_sha256;
+  const realVersion = REPO_STATIC_INSPECTION.va_a02.tool_contract_version;
+  const fakeHash = "b".repeat(64);
+  const fakeVersion = "2025-01-01.v1";
+
+  // Control: preflight -> collect -> verify-dry-run succeeds with real candidate tool identity.
+  withTempDir((workDir) => {
+    const env = makeCliEnv(workDir);
+    const preflight = runCli(["preflight"], env);
+    assert.equal(preflight.status, 0, preflight.stderr);
+    const preflightJson = JSON.parse(preflight.stdout);
+    assert.equal(
+      preflightJson.static_inspection_summary.tool_contract_version,
+      realVersion,
+    );
+    assert.equal(
+      preflightJson.static_inspection_summary.tool_registry_sha256,
+      realHash,
+    );
+
+    const bundle = makeValidDryRunBundle();
+    writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+
+    const collect = runCli(["collect"], env);
+    assert.equal(collect.status, 0, collect.stderr);
+    const collectJson = JSON.parse(collect.stdout);
+    assert.equal(collectJson.ok, true);
+    assert.equal(collectJson.verified_job_bundle, true);
+    assert.equal(collectJson.fallback_report, false);
+    assert.equal(collectJson.bundle_source, "verified_job_bundle");
+    assertSafeArtifacts(env.D2_ARTIFACT_DIR);
+
+    const verdict = runCli(
+      ["verify-dry-run"],
+      makeCliEnv(workDir, {
+        D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+      }),
+    );
+    assert.equal(verdict.status, 0, verdict.stdout);
+    const verdictJson = JSON.parse(verdict.stdout);
+    assert.equal(verdictJson.ok, true);
+    assert.equal(verdictJson.verdict, "dry_run_verified");
+    assert.equal(verdictJson.verified_job_bundle, true);
+    assert.equal(verdictJson.zero_provider_sessions_verified, true);
+    assert.deepEqual(verdictJson.reasons, []);
+  });
+
+  const negativeCases = [
+    {
+      label: "a_caller_matrix_hash_mismatch",
+      mutate: (b) => {
+        b.caller_matrix.va_a02.tool_registry_sha256 = fakeHash;
+      },
+      forbiddenArtifacts: [fakeHash],
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_report_consistency_mismatch",
+        "caller_matrix_profile_identity_mismatch",
+        "candidate_tool_identity_mismatch",
+      ],
+    },
+    {
+      label: "b_caller_matrix_version_mismatch",
+      mutate: (b) => {
+        b.caller_matrix.va_a02.tool_contract_version = fakeVersion;
+      },
+      forbiddenArtifacts: [fakeVersion],
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_report_consistency_mismatch",
+        "caller_matrix_profile_identity_mismatch",
+        "candidate_tool_identity_mismatch",
+      ],
+    },
+    {
+      label: "c_caller_matrix_missing_va_a02",
+      mutate: (b) => {
+        delete b.caller_matrix.va_a02;
+      },
+      forbiddenArtifacts: [],
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_report_consistency_mismatch",
+        "caller_matrix_va_a02_invalid",
+        "candidate_tool_identity_mismatch",
+      ],
+    },
+    {
+      label: "d_all_three_hash_mismatch_checkout",
+      mutate: (b) => {
+        b.caller_matrix.va_a02.tool_registry_sha256 = fakeHash;
+        b.manifest.profile_identity.tool_registry_sha256 = fakeHash;
+        b.cohort_report.profile_identity.tool_registry_sha256 = fakeHash;
+      },
+      forbiddenArtifacts: [fakeHash],
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_report_consistency_mismatch",
+        "candidate_tool_identity_mismatch",
+      ],
+    },
+    {
+      label: "e_all_three_version_mismatch_checkout",
+      mutate: (b) => {
+        b.caller_matrix.va_a02.tool_contract_version = fakeVersion;
+        b.manifest.profile_identity.tool_contract_version = fakeVersion;
+        b.cohort_report.profile_identity.tool_contract_version = fakeVersion;
+      },
+      forbiddenArtifacts: [fakeVersion],
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_report_consistency_mismatch",
+        "candidate_tool_identity_mismatch",
+      ],
+    },
+  ];
+
+  for (const tc of negativeCases) {
+    withTempDir((workDir) => {
+      const env = makeCliEnv(workDir);
+      const bundle = makeValidDryRunBundle();
+      tc.mutate(bundle);
+      writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${tc.label}: ${collect.stderr}`);
+      const collectJson = JSON.parse(collect.stdout);
+      assert.equal(collectJson.ok, true, tc.label);
+      assert.equal(collectJson.verified_job_bundle, false, tc.label);
+      assert.equal(collectJson.fallback_report, true, tc.label);
+      assert.equal(
+        collectJson.bundle_source,
+        "fallback_missing_evidence",
+        tc.label,
+      );
+      assert.equal(
+        collectJson.bundle_rejection_reason,
+        "bundle_report_consistency_mismatch",
+        tc.label,
+      );
+
+      assertSafeArtifacts(env.D2_ARTIFACT_DIR, tc.forbiddenArtifacts);
+      const publishedMatrix = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "caller-matrix.json"), "utf8"),
+      );
+      assert.equal(
+        publishedMatrix.va_a02?.tool_registry_sha256,
+        realHash,
+        tc.label,
+      );
+      assert.equal(
+        publishedMatrix.va_a02?.tool_contract_version,
+        realVersion,
+        tc.label,
+      );
+      const publishedManifest = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "manifest.json"), "utf8"),
+      );
+      assert.equal(publishedManifest.iam_preflight.blocked, true, tc.label);
+      assert.equal(
+        publishedManifest.iam_preflight.bundle_rejection_reason,
+        "bundle_report_consistency_mismatch",
+        tc.label,
+      );
+      const caseResults = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "case-results.json"), "utf8"),
+      );
+      assert.equal(caseResults.summary.pass, 0, tc.label);
+      const cohort = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "cohort-report.json"), "utf8"),
+      );
+      assert.equal(
+        validateAgainstCohortSchema(cohort, cohortSchema).ok,
+        true,
+        tc.label,
+      );
+
+      const verdict = runCli(
+        ["verify-dry-run"],
+        makeCliEnv(workDir, {
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(verdict.status, 1, tc.label);
+      const verdictJson = JSON.parse(verdict.stdout);
+      assert.equal(verdictJson.ok, false, tc.label);
+      assert.equal(verdictJson.verdict, "dry_run_failed", tc.label);
+      assert.equal(verdictJson.verified_job_bundle, false, tc.label);
+      assert.equal(
+        verdictJson.zero_provider_sessions_verified,
+        false,
+        tc.label,
+      );
+      for (const code of tc.expectedVerdictCodes) {
+        assert.ok(
+          verdictJson.reasons.includes(code),
+          `${tc.label}: expected ${code} in ${JSON.stringify(verdictJson.reasons)}`,
+        );
+      }
+    });
+  }
+});
+
+test("F5 defense-in-depth, missing candidateRoot, non-gating static ok, and live run caller_matrix rejection", () => {
+  const fakeHash = "b".repeat(64);
+  const syntheticCollectResult = {
+    ok: true,
+    verified_job_bundle: true,
+    fallback_report: false,
+    bundle_source: "verified_job_bundle",
+    bundle_rejection_reason: null,
+    schema_check: { ok: true, errors: [] },
+    timeline_rejections: [],
+    files: {
+      "manifest.json": { published: true },
+      "case-results.json": { published: true },
+      "cohort-report.json": { published: true },
+      "timeline.json": { published: true },
+      "caller-matrix.json": { published: true },
+    },
+  };
+
+  function writeBundleAndArtifacts(workDir, bundle) {
+    const bundlePath = join(workDir, "job-sanitized-bundle.json");
+    const artifactDir = join(workDir, "artifacts");
+    mkdirSync(artifactDir, { recursive: true });
+    writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+    writeFileSync(
+      join(artifactDir, "manifest.json"),
+      JSON.stringify(bundle.manifest, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(artifactDir, "case-results.json"),
+      JSON.stringify(bundle.case_results, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(artifactDir, "cohort-report.json"),
+      JSON.stringify(bundle.cohort_report, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(artifactDir, "timeline.json"),
+      JSON.stringify({
+        synthetic: true,
+        event_count: 0,
+        rejected_count: 0,
+        events: [],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(artifactDir, "caller-matrix.json"),
+      JSON.stringify(bundle.caller_matrix, null, 2),
+      "utf8",
+    );
+    return { bundlePath, artifactDir };
+  }
+
+  // Defense-in-depth: forged collectResult and matching on-disk files still fail.
+  for (const [label, mutate] of [
+    [
+      "a_hash_mismatch",
+      (b) => {
+        b.caller_matrix.va_a02.tool_registry_sha256 = fakeHash;
+      },
+    ],
+    [
+      "c_missing_va_a02",
+      (b) => {
+        delete b.caller_matrix.va_a02;
+      },
+    ],
+    [
+      "d_all_three_mismatch",
+      (b) => {
+        b.caller_matrix.va_a02.tool_registry_sha256 = fakeHash;
+        b.manifest.profile_identity.tool_registry_sha256 = fakeHash;
+        b.cohort_report.profile_identity.tool_registry_sha256 = fakeHash;
+      },
+    ],
+  ]) {
+    withTempDir((workDir) => {
+      const bundle = makeValidDryRunBundle();
+      mutate(bundle);
+      const { bundlePath, artifactDir } = writeBundleAndArtifacts(
+        workDir,
+        bundle,
+      );
+      const verdict = evaluateDryRunVerdict({
+        expected: RUN_50642240561,
+        jobStatus: "succeeded",
+        preflightOk: true,
+        iamCheckOk: true,
+        collectOutcome: "success",
+        collectResult: syntheticCollectResult,
+        bundlePath,
+        artifactDir,
+        schemaPath: SCHEMA_PATH,
+        candidateRoot: REPO_ROOT,
+      });
+      assert.equal(verdict.ok, false, label);
+      assert.equal(verdict.verified_job_bundle, false, label);
+      assert.equal(verdict.zero_provider_sessions_verified, false, label);
+      assert.ok(
+        verdict.reasons.includes("bundle_report_consistency_mismatch"),
+        `${label}: ${JSON.stringify(verdict.reasons)}`,
+      );
+      assert.ok(
+        verdict.reasons.includes("artifact_report_consistency_mismatch"),
+        `${label}: ${JSON.stringify(verdict.reasons)}`,
+      );
+    });
+  }
+
+  // Missing candidateRoot fails closed without granting verified/zero-session status.
+  withTempDir((workDir) => {
+    const bundle = makeValidDryRunBundle();
+    const { bundlePath, artifactDir } = writeBundleAndArtifacts(
+      workDir,
+      bundle,
+    );
+    const verdict = evaluateDryRunVerdict({
+      expected: RUN_50642240561,
+      jobStatus: "succeeded",
+      preflightOk: true,
+      iamCheckOk: true,
+      collectOutcome: "success",
+      collectResult: syntheticCollectResult,
+      bundlePath,
+      artifactDir,
+      schemaPath: SCHEMA_PATH,
+      candidateRoot: join(workDir, "does-not-exist"),
+    });
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.verified_job_bundle, false);
+    assert.equal(verdict.zero_provider_sessions_verified, false);
+    assert.ok(
+      verdict.reasons.includes("candidate_source_inspection_unavailable"),
+      JSON.stringify(verdict.reasons),
+    );
+  });
+
+  // Static audit ok=false must not fail dry-run when version/hash match candidateRoot and both profiles.
+  withTempDir((workDir) => {
+    const env = makeCliEnv(workDir);
+    const bundle = makeValidDryRunBundle();
+    bundle.caller_matrix.va_a02.ok = false;
+    writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+    const collect = runCli(["collect"], env);
+    assert.equal(collect.status, 0, collect.stderr);
+    const collectJson = JSON.parse(collect.stdout);
+    assert.equal(collectJson.verified_job_bundle, true);
+    assert.equal(collectJson.fallback_report, false);
+    const verdict = runCli(
+      ["verify-dry-run"],
+      makeCliEnv(workDir, {
+        D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+      }),
+    );
+    assert.equal(verdict.status, 0, verdict.stdout);
+    const verdictJson = JSON.parse(verdict.stdout);
+    assert.equal(verdictJson.ok, true);
+    assert.equal(verdictJson.verdict, "dry_run_verified");
+    assert.equal(verdictJson.zero_provider_sessions_verified, true);
+  });
+
+  // Live run (DRY_RUN=false) rejects caller_matrix mismatch with safe fallback and fails verify-live-collect.
+  for (const [label, mutate] of [
+    [
+      "live_a_matrix_hash_mismatch",
+      (b) => {
+        b.caller_matrix.va_a02.tool_registry_sha256 = fakeHash;
+      },
+    ],
+    [
+      "live_d_all_three_hash_mismatch",
+      (b) => {
+        b.caller_matrix.va_a02.tool_registry_sha256 = fakeHash;
+        b.manifest.profile_identity.tool_registry_sha256 = fakeHash;
+        b.cohort_report.profile_identity.tool_registry_sha256 = fakeHash;
+      },
+    ],
+  ]) {
+    withTempDir((workDir) => {
+      const inputs = parseDispatchInputs({
+        candidate_sha: RUN_50642240561.candidate_sha,
+        cases: ["VA-A01", "VA-A02"],
+        dry_run: false,
+      });
+      const executedAt = "2026-12-20T15:14:00.000Z";
+      const callerMatrix = structuredClone(REPO_STATIC_INSPECTION);
+      const caseResults = buildCaseResultsReport({
+        inputs,
+        evaluatedCases: {
+          "VA-A01": { status: "pass", reason: "ok", observed_events_count: 1 },
+          "VA-A02": {
+            status: "fail",
+            reason: "tool_mismatch",
+            observed_events_count: 1,
+          },
+        },
+        defaultNotRunReason: "no_hosted_evidence",
+        executed_at: executedAt,
+      });
+      const manifest = buildManifest({
+        candidate_sha: inputs.candidate_sha,
+        tool_sha: RUN_50642240561.tool_sha,
+        image_digest: RUN_50642240561.image_digest,
+        run_id: RUN_50642240561.run_id,
+        run_url: RUN_50642240561.run_url,
+        job_name: RUN_50642240561.job_name,
+        job_execution: RUN_50642240561.job_execution,
+        project_id: RUN_50642240561.project_id,
+        region: RUN_50642240561.region,
+        dry_run: false,
+        selected_cases: inputs.cases,
+        profile_identity: makeCandidateProfileIdentity(callerMatrix),
+        budget_reservation: reserveRunBudget({
+          cases: inputs.cases,
+          dry_run: false,
+          includes_tts: true,
+        }),
+        iam_preflight: {
+          metadata_server_reachable: true,
+          metadata_token_obtained: true,
+          api_health_reachable: true,
+          negative_config_subprocess_check: { ok: true },
+        },
+        schema_check: structuredClone(callerMatrix.migrations),
+        executed_at: executedAt,
+      });
+      const cohortReport = buildCohortReport({
+        report_id: `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${RUN_50642240561.run_id}`,
+        candidate_sha: inputs.candidate_sha,
+        profile_identity: makeCandidateProfileIdentity(callerMatrix),
+        case_results_report: caseResults,
+        executed_synthetic_calls_count: 2,
+        executed_at: executedAt,
+      });
+      const bundle = {
+        d2_harness_channel: "sanitized_bundle",
+        ok: true,
+        manifest,
+        case_results: caseResults,
+        cohort_report: cohortReport,
+        timeline_events: [],
+        caller_matrix: callerMatrix,
+      };
+      mutate(bundle);
+
+      const env = makeCliEnv(workDir, {
+        DRY_RUN: "false",
+        CASES: "VA-A01,VA-A02",
+      });
+      writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${label}: ${collect.stderr}`);
+      const collectJson = JSON.parse(collect.stdout);
+      assert.equal(collectJson.verified_job_bundle, false, label);
+      assert.equal(collectJson.fallback_report, true, label);
+      assert.equal(
+        collectJson.bundle_rejection_reason,
+        "bundle_report_consistency_mismatch",
+        label,
+      );
+      assertSafeArtifacts(env.D2_ARTIFACT_DIR, [fakeHash]);
+
+      const liveCheck = runCli(
+        ["verify-live-collect"],
+        makeCliEnv(workDir, {
+          DRY_RUN: "false",
+          CASES: "VA-A01,VA-A02",
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(liveCheck.status, 1, label);
+      const liveJson = JSON.parse(liveCheck.stdout);
+      assert.equal(liveJson.ok, false, label);
+      assert.ok(
+        liveJson.reasons.includes("bundle_report_consistency_mismatch"),
+        `${label}: ${JSON.stringify(liveJson.reasons)}`,
+      );
     });
   }
 });
