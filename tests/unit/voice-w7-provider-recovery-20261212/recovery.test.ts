@@ -12,6 +12,7 @@ import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booki
 import { VoiceHandoffService } from "../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -1851,6 +1852,7 @@ function domain(
     amountMinor: 100,
   }));
   const submitReview = vi.fn(() => ({ caseNo: "review-result" }));
+  const vehicleEligibility = new VehicleEligibilityService({} as never);
   const ports = new VoiceDomainToolPorts(
     {} as never,
     geo as never,
@@ -1898,8 +1900,25 @@ function domain(
           orderId,
           status: "pending",
           aggregateVersion: 1,
+          serviceBucket: "standard_taxi",
+          serviceProductCode: "taxi_realtime",
+          runtimeProfileCode: "ordinary_taxi",
+          luggageCount: 0,
+          bookingRequirements: {
+            passengerCount: 1,
+            luggageCount: 0,
+            luggageSize: "standard",
+            requiredCapabilities: [],
+            bookerContact: { name: "Fixture", phone: "0900000000" },
+            passengerContact: { name: "Fixture", phone: "0900000000" },
+            driverContactRole: "passenger",
+            policyVersion: "fixture-v1",
+            validationReference: "fixture-ref",
+          },
         }),
       },
+      vehicleEligibility,
+      vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
       paymentRefund: {
         executeVoicePolicyRefund: executeRefund,
         evaluateVoiceRefundEligibility: async () => ({
