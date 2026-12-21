@@ -283,6 +283,29 @@ for (const kind of ["api_timeout", "provider_disconnect"]) {
     );
   });
 
+  test(`${kind} checks creation receipts even between two interleaved tasks`, async () => {
+    const assess = await probe(kind);
+    const reread = {
+      ...other,
+      toolCallIdHash: "4".repeat(64),
+      executionRef: "exec_D",
+      correlationRef: "exec_D",
+    };
+    const third = {
+      ...reread,
+      taskRef: "three",
+      operationRef: "op-three",
+      receiptId: "receipt-three",
+    };
+    assert.deepEqual(assess([other, first, reread]), success);
+    assert.deepEqual(
+      assess([other, first, { ...third, resourceRef: "order-three" }]),
+      success,
+    );
+    assert.deepEqual(assess([other, first, third]), denied);
+    assert.deepEqual(assess([third, first, other]), denied);
+  });
+
   test(`${kind} only successful creation status can claim order ownership`, async () => {
     const assess = await probe(kind);
     for (const change of [
