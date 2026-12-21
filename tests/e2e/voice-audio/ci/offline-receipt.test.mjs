@@ -85,6 +85,9 @@ function collect() {
   const control = {
     candidateSha,
     checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
     trackedFiles,
     collectedTests,
     missingModules,
@@ -131,6 +134,9 @@ function capture(change = () => {}) {
   const metadata = {
     candidateSha,
     checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
     planSha256: snapshot.planSha256,
     versions: { ...versions },
     status: "passed",
