@@ -6950,12 +6950,12 @@ async function expectReadback(
   expected: "ok" | "rejected",
 ) {
   const { f, d } = trip;
-  const resumed = "wire" in trip;
-  const wire = resumed ? trip.wire : trip.first;
+  const { wire, responseId } =
+    "wire" in trip ? trip : { wire: trip.first, responseId: "initial" };
   const calls = f.calls.length;
   const playbacks = f.playReadback.mock.calls.length;
   const confirmations = d.confirmations.size;
-  wire.propose(resumed ? "resumed" : "initial", id, "present_confirmation", {
+  wire.propose(responseId, id, "present_confirmation", {
     proposal_ref: proposal.proposalRef,
   });
   await tick();
@@ -7718,7 +7718,7 @@ async function completedSelectedTrip() {
   const prior = [...d.proposals.values()][0]!;
   await confirmProposal(f, d, prior.proposalRef);
   const wire = await trip.reconnect();
-  return { ...trip, prior, wire };
+  return { ...trip, prior, wire, responseId: "resumed" };
 }
 
 type CompletedTrip = Awaited<ReturnType<typeof completedSelectedTrip>>;
@@ -7775,7 +7775,7 @@ async function editWithoutWrite(
         { pickup_point_ref: "b" },
       ],
     });
-  wire.propose("resumed", id, "resolve_location", {
+  wire.propose(trip.responseId, id, "resolve_location", {
     field: stop.field,
     location_task_ref: ref,
     expected_resolution_version: stop.resolution_version,
@@ -8009,12 +8009,12 @@ it.each(["before", "after"])(
       tasks.findIndex((t) => t.task_ref === later.taskRef),
     );
     expect(retry.args).toMatchObject({ ...next, task_ref: later.taskRef });
-    final.start("resumed");
-    const reconnected = { ...trip, wire: final };
+    const reconnected = { ...trip, wire: final, responseId: "last" };
+    final.start(reconnected.responseId);
     if (when === "after") await editWithoutWrite(reconnected, pickup);
     await expectReadback(reconnected, later, "old", "rejected");
     expect(f.store.writes).toHaveLength(writes);
-    final.propose("resumed", "renew", retry.name, retry.args);
+    final.propose(reconnected.responseId, "renew", retry.name, retry.args);
     await tick();
     expect(final.outputs().at(-1)).toEqual(["renew", "ok"]);
     const renewed = [...d.proposals.values()].at(-1)!;

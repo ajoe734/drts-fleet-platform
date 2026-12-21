@@ -601,8 +601,10 @@ class NativeTasks {
     if (!task) return this.collectingBookings.has(prior.taskRef);
     if (canLocate(task)) return true;
     // A terminal row cannot be queried on reconnect. Block its borrowers
-    // while the edit is in flight. Only versioned edits can prove no write.
-    if (mode === "search") this.invalidateLocation(ref, prior);
+    // while the edit is in flight. Defer retirement only for a versioned
+    // edit of a completed booking, which can prove the selection unchanged.
+    if (mode === "search" || !completedBooking(task))
+      this.invalidateLocation(ref, prior);
     prior.unverified = true;
     return false;
   }
