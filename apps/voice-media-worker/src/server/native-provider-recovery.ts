@@ -227,13 +227,17 @@ type LocationBinding = {
 type PendingLocationUpdate = {
   callId: string;
   voiceSessionId: string;
-  locationTaskRef: string;
   taskRef: string;
   field: "pickup" | "dropoff";
-  mode: "search" | "refine" | "select";
-  priorVersion: number;
-  expectedVersion: number;
-};
+} & (
+  | { mode: "search"; locationTaskRef?: never }
+  | {
+      mode: "search" | "refine" | "select";
+      locationTaskRef: string;
+      priorVersion: number;
+      expectedVersion: number;
+    }
+);
 
 function locationBinding(
   data: Record<string, unknown>,
@@ -289,7 +293,13 @@ class NativeTasks {
   >();
   private requireFreshConfirmation = false;
 
-  beginRecovery(stored: Task[]) {
+  beginRecovery(stored: Task[], interrupted?: PendingLocationUpdate) {
+    if (interrupted && !interrupted.locationTaskRef) {
+      // The first search may already own a row, which rules out merging
+      // placeholders. Without its reply there is no row to query. Keep
+      // the draft partial across reconnects until both own stops verify.
+      this.mergedStops.set(interrupted.taskRef, { followCorrections: false });
+    }
     const tasks = [...stored];
     this.collectingBookings.clear();
     for (const task of stored) {
@@ -644,6 +654,11 @@ class NativeTasks {
     const matches = [...this.locations.entries()].filter(
       ([, l]) => l.taskRef === taskRef && l.field === field,
     );
+    if (!matches.length && this.mergedStops.has(taskRef)) {
+      const task = this.known.get(taskRef);
+      if (task && canLocate(task))
+        return { callId, voiceSessionId, taskRef, field, mode: "search" };
+    }
     if (matches.length !== 1) return;
     const [ref, prior] = matches[0]!;
     if (!this.beginLocationEdit(ref, prior)) return;
@@ -1688,7 +1703,11 @@ export class NativeProviderRecovery {
     check();
     const { voiceSessionId } = binding;
     requireValid(snapshot && content?.tasks?.length);
-    const tasks = this.tasks.beginRecovery(content.tasks);
+    const pendingLocation =
+      this.dispatchedLocation?.voiceSessionId === voiceSessionId
+        ? this.dispatchedLocation
+        : undefined;
+    const tasks = this.tasks.beginRecovery(content.tasks, pendingLocation);
     const pending = this.dispatched;
     let repair: Task | undefined;
     if (pending) {
@@ -1779,7 +1798,6 @@ export class NativeProviderRecovery {
       );
       return { trustedContext, result };
     };
-    const pendingLocation = this.dispatchedLocation;
     const verified = [];
     for (const ref of locationRefs) {
       if (!validRef(ref)) continue;
@@ -1794,10 +1812,7 @@ export class NativeProviderRecovery {
         ref,
         result.data,
         tasks,
-        pendingLocation?.locationTaskRef === ref &&
-          pendingLocation.voiceSessionId === voiceSessionId
-          ? pendingLocation
-          : undefined,
+        pendingLocation?.locationTaskRef === ref ? pendingLocation : undefined,
       );
       if (location) verified.push(location);
     }
