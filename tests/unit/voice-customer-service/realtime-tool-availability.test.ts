@@ -8,6 +8,8 @@ import {
   buildProviderToolCatalog,
   type VoiceVerificationMethod,
 } from "../../../packages/contracts/src/voice-agent-tools";
+import { composeNativeVoiceDuplexSessionFactoryForProvider } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
+import { VoiceMediaOutputFence } from "../../../apps/voice-media-worker/src/media/output-fence";
 import type { NativeVoiceTransportLike } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
@@ -200,6 +202,141 @@ describe("realtime tool catalog follows live identity-verification availability"
     expect(methodEnum(openAiBegin.parameters)).toEqual(["sms_otp"]);
 
     const geminiBegin = (await geminiCatalog(undefined)).find(
+      (tool) => tool.name === "begin_identity_verification",
+    )!;
+    expect(methodEnum(geminiBegin.parametersJsonSchema)).toEqual(["sms_otp"]);
+  });
+});
+
+/** Builds each provider's duplex-session factory through the real
+ * composition entry point (`dialogue-provider-composition.ts`) instead of
+ * constructing `OpenAiRealtimeDuplexSession`/`GeminiLiveDuplexSession`
+ * directly -- proves the official assembly itself (not just the two
+ * provider constructors in isolation) threads a per-call
+ * `availableVerificationMethods` value into the tool catalog it builds. */
+function buildFence() {
+  return new VoiceMediaOutputFence({
+    sessionId: "fixture-session",
+    scopeId: "fixture-scope",
+    maxBufferedAudioMs: 2000,
+    sink: {
+      clear: () => undefined,
+      write: () => undefined,
+    },
+  });
+}
+
+async function composedOpenAiCatalog(
+  availableVerificationMethods: readonly VoiceVerificationMethod[],
+) {
+  const wire = new Wire();
+  const factory = composeNativeVoiceDuplexSessionFactoryForProvider(
+    "openai_realtime",
+    {
+      env: { OPENAI_API_KEY: "sk-fixture" } as NodeJS.ProcessEnv,
+      transportFactory: () => wire,
+    },
+  );
+  if (!factory) throw new Error("Expected an OpenAI Realtime factory");
+  const session = factory(
+    "fixture-session",
+    buildFence(),
+    availableVerificationMethods,
+  );
+  const ready = session.connect();
+  wire.open();
+  wire.message({ type: "session.created", session: { id: "session" } });
+  await ready;
+  try {
+    const update = wire.sent.find(
+      (frame) => frame.type === "session.update",
+    ) as { session: { tools: { name: string; parameters: unknown }[] } };
+    return update.session.tools;
+  } finally {
+    session.terminate();
+  }
+}
+
+async function composedGeminiCatalog(
+  availableVerificationMethods: readonly VoiceVerificationMethod[],
+) {
+  const wire = new Wire();
+  const factory = composeNativeVoiceDuplexSessionFactoryForProvider(
+    "gemini_live",
+    {
+      env: {
+        VOICE_NATIVE_GEMINI_PROJECT: "fixture-project",
+        VOICE_NATIVE_GEMINI_ACCESS_TOKEN: "fixture-tok",
+      } as NodeJS.ProcessEnv,
+      transportFactory: () => wire,
+    },
+  );
+  if (!factory) throw new Error("Expected a Gemini Live factory");
+  const session = factory(
+    "fixture-session",
+    buildFence(),
+    availableVerificationMethods,
+  );
+  const ready = session.connect();
+  wire.open();
+  wire.message({ setupComplete: {} });
+  await ready;
+  try {
+    const setup = wire.sent.find((frame) => "setup" in frame) as {
+      setup: {
+        tools: [
+          {
+            functionDeclarations: {
+              name: string;
+              parametersJsonSchema: unknown;
+            }[];
+          },
+        ];
+      };
+    };
+    return setup.setup.tools[0].functionDeclarations;
+  } finally {
+    session.terminate();
+  }
+}
+
+describe("the real native-voice composition threads live identity-verification availability", () => {
+  it.each([
+    ["SMS 未配置：this deployment's SMS adapter reports not_configured", false],
+    [
+      "市話來電：this call has no currently reachable identity-verification channel (the same unavailable-channel signal an SMS-incapable line produces at this layer)",
+      false,
+    ],
+  ])(
+    "excludes begin_identity_verification from both providers' assembled catalogs when %s",
+    async (_label, smsAvailable) => {
+      const otp = otpFixture(smsAvailable as boolean);
+      const methods = availableVoiceIdentityMethods(otp);
+      expect(methods).toEqual([]);
+
+      const openAiTools = await composedOpenAiCatalog(methods);
+      expect(openAiTools.map((tool) => tool.name).sort()).toEqual(
+        EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION,
+      );
+
+      const geminiTools = await composedGeminiCatalog(methods);
+      expect(geminiTools.map((tool) => tool.name).sort()).toEqual(
+        EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION,
+      );
+    },
+  );
+
+  it("advertises begin_identity_verification with exactly the live sms_otp enum through both assembled providers when SMS is available", async () => {
+    const otp = otpFixture(true);
+    const methods = availableVoiceIdentityMethods(otp);
+    expect(methods).toEqual(["sms_otp"]);
+
+    const openAiBegin = (await composedOpenAiCatalog(methods)).find(
+      (tool) => tool.name === "begin_identity_verification",
+    )!;
+    expect(methodEnum(openAiBegin.parameters)).toEqual(["sms_otp"]);
+
+    const geminiBegin = (await composedGeminiCatalog(methods)).find(
       (tool) => tool.name === "begin_identity_verification",
     )!;
     expect(methodEnum(geminiBegin.parametersJsonSchema)).toEqual(["sms_otp"]);
