@@ -123,6 +123,37 @@ function proposal() {
 const plan = captureReplacementPlan(keys, proposal(), callerPhone);
 
 describe("pre-confirmation replacement plan", () => {
+  it("requires a distinct load for the assigned taxi reservation control", () => {
+    const p = proposal();
+    const capture = () =>
+      captureReplacementPlan(keys, p, callerPhone, "assigned-reservation");
+    expect(capture).toThrow();
+    Object.assign(p.payload, {
+      passengerCount: 1,
+      requiredCapabilities: [],
+      luggageCount: 3,
+    });
+    p.payloadHash = computePayloadHash(p.payload);
+    expect(capture().product).toBe("taxi_reservation");
+    expect(() => captureReplacementPlan(keys, p, callerPhone)).toThrow();
+    for (const change of [
+      { luggageCount: 2 },
+      { passengerCount: 2 },
+      { requiredCapabilities: ["wheelchair"] },
+      { rebook: { ...p.payload.rebook, product: "taxi_realtime" } },
+    ]) {
+      const payload = { ...p.payload, ...change };
+      expect(() =>
+        captureReplacementPlan(
+          keys,
+          { ...p, payload, payloadHash: computePayloadHash(payload) },
+          callerPhone,
+          "assigned-reservation",
+        ),
+      ).toThrow();
+    }
+  });
+
   it("retains the selected product and requirements after the proposal changes", () => {
     const p = proposal();
     const captured = captureReplacementPlan(keys, p, callerPhone);

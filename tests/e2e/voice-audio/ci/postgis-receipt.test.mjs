@@ -30,6 +30,10 @@ const receiptSha256 =
 function fixture() {
   const control = {
     candidateSha: sha,
+    checkoutSha: sha,
+    workerSha: sha,
+    apiSha: sha,
+    schemaSha: sha,
     workflowRunId: "123",
     workflowRunAttempt: "1",
     artifactId: "456",
@@ -62,6 +66,9 @@ function fixture() {
     workflow: ".github/workflows/ci.yml",
     prHeadSha: sha,
     checkoutSha: sha,
+    workerSha: sha,
+    apiSha: sha,
+    schemaSha: sha,
     conclusion: "success",
     jobs: [job],
     artifacts: [upload],
@@ -96,6 +103,10 @@ test("the CI producer's single sanitized assertion matches both independent dige
       realDbPassed: true,
       passed: 1,
       candidateSha: sha,
+      checkoutSha: sha,
+      workerSha: sha,
+      apiSha: sha,
+      schemaSha: sha,
       workflowRunId: "123",
       workflowRunAttempt: "1",
       artifactId: "456",
@@ -140,6 +151,10 @@ test("independent PR, checkout, workflow, job, run and artifact identities must 
   for (const [target, changes] of Object.entries({
     control: {
       candidateSha: otherSha,
+      checkoutSha: otherSha,
+      workerSha: otherSha,
+      apiSha: otherSha,
+      schemaSha: otherSha,
       workflowRunId: "124",
       artifactId: "457",
     },
@@ -148,6 +163,9 @@ test("independent PR, checkout, workflow, job, run and artifact identities must 
       workflow: ".github/workflows/other.yml",
       prHeadSha: otherSha,
       checkoutSha: otherSha,
+      workerSha: otherSha,
+      apiSha: otherSha,
+      schemaSha: otherSha,
       workflowRunId: "124",
       workflowRunAttempt: "2",
     },
@@ -167,8 +185,15 @@ test("independent PR, checkout, workflow, job, run and artifact identities must 
   }
   const input = fixture();
   input.control.candidateSha =
+    input.control.checkoutSha =
+    input.control.workerSha =
+    input.control.apiSha =
+    input.control.schemaSha =
     input.source.prHeadSha =
     input.source.checkoutSha =
+    input.source.workerSha =
+    input.source.apiSha =
+    input.source.schemaSha =
       "0".repeat(40);
   denied(input, "candidate_mismatch");
 });
