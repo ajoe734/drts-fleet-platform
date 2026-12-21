@@ -107,10 +107,11 @@ async function readPair(
             touched === "cancellation" && ref === keys.cancellation.operationRef
               ? "2026-12-12T01:01:00Z"
               : "2026-12-12T01:00:00Z",
-          receipt_updated_at:
-            touched === "replacement" && ref === keys.replacement.operationRef
+          receipt_updated_at: command
+            ? touched === "replacement"
               ? "2026-12-12T01:01:00Z"
-              : undefined,
+              : "2026-12-12T01:00:00Z"
+            : null,
         },
       ],
     };
@@ -391,6 +392,10 @@ describe("VA-B11 same-proposal retry and replay", () => {
       const retry = await success();
       const replay = await success();
       Object.assign(replay, await readPair(replay.rows, role));
+      expect(replay[role]).toEqual({
+        ...retry[role],
+        updatedAt: "2026-12-12T01:01:00.000Z",
+      });
       assertRebookOperationProjections(keys, replay);
       expect(() =>
         assertRebookOperationProjections(keys, [draft, retry, replay]),

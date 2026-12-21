@@ -142,7 +142,7 @@ export function assertRebookOperationProjections(
     // mapOperationReceiptRow takes updatedAt from the committed intent
     // or command. Reconnect and replay must leave both receipts intact.
     // A rolled-back draft has no replacement receipt until the retry.
-    const previous = input[index - 1];
+    const previous: Snapshot | undefined = input[index - 1];
     if (!previous) continue;
     for (const role of ["cancellation", "replacement"] as const) {
       if (previous[role])
