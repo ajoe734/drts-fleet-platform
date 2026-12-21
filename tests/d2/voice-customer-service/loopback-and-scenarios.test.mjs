@@ -62,7 +62,7 @@ test("RFC 6455 loopback WebSocket accept key and frame codec handle masked and b
   assert.equal(decodedMasked.frames[0].payload.toString("utf8"), "FLUSH_MEDIA");
 });
 
-test("AriLoopbackProtocolCore implements Asterisk 22.6.0 ARI + chan_websocket protocol purely in memory", async () => {
+test("AriLoopbackProtocolCore implements Asterisk 22.6.0 ARI + chan_websocket protocol purely in memory", async (t) => {
   const core = new AriLoopbackProtocolCore({
     ariUsername: "d2user",
     ariPassword: "d2secretpassword",
@@ -150,21 +150,233 @@ test("AriLoopbackProtocolCore implements Asterisk 22.6.0 ARI + chan_websocket pr
     /^MEDIA_START connection_id:\S+ channel:WebSocket\/\S+ format:ulaw optimal_frame_size:160 ptime:20$/,
   );
 
-  // Echo STOP_MEDIA_BUFFERING UUID marker and record FLUSH_MEDIA + audible output.
+  // STOP_MEDIA_BUFFERING must NOT echo MEDIA_BUFFERING_COMPLETED synchronously:
+  // the ack is only delivered once any audio queued ahead of it has actually
+  // drained (see handleWorkerMediaFrame()'s doc comment / VOICE-LOOPBACK-
+  // PLAYBACK-MARKER-20261221). A dedicated test below exercises the full
+  // timing matrix with a controllable clock; this test only checks the
+  // immediately-adjacent audible-output and flush bookkeeping.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const marker = "11111111-2222-4333-8444-555555555555";
+  const toneUlaw = new Uint8Array(160).fill(linear16SampleToUlaw(8000));
+  const completedMarkers = [];
+  core.on("media_buffering_completed", (e) => completedMarkers.push(e.markerId));
+
+  assert.equal(core.handleWorkerMediaFrame(connId, toneUlaw), null);
   assert.equal(
     core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
-    `MEDIA_BUFFERING_COMPLETED ${marker}`,
+    null,
   );
-  core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
-  const toneUlaw = new Uint8Array(160).fill(linear16SampleToUlaw(8000));
-  core.handleWorkerMediaFrame(connId, toneUlaw);
+  assert.equal(completedMarkers.length, 0, "must not complete before draining");
+
+  // One 160-byte/20ms ulaw frame is already queued ahead of the marker: one
+  // tick to arm the drain, one more to drain that frame, before the ack.
+  t.mock.timers.tick(20);
+  assert.equal(completedMarkers.length, 0);
+  t.mock.timers.tick(20);
+  assert.equal(completedMarkers.length, 1);
+  assert.equal(completedMarkers[0], marker);
 
   const summary = core.getMediaAudioSummary(connId);
   assert.equal(summary.outbound_bytes, 160);
   assert.equal(summary.outbound_audible, true);
-  assert.equal(summary.flush_count, 1);
   assert.equal(summary.buffering_markers_count, 1);
+
+  // A flush AFTER the ack already delivered must not retroactively erase it.
+  core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
+  assert.equal(core.getMediaAudioSummary(connId).flush_count, 1);
+  assert.equal(core.getMediaAudioSummary(connId).buffering_markers_count, 1);
+});
+
+/**
+ * VOICE-LOOPBACK-PLAYBACK-MARKER-20261221: MEDIA_BUFFERING_COMPLETED must
+ * gate on actual simulated playback progress, never on receipt of
+ * STOP_MEDIA_BUFFERING alone. Reproduces the reported paid-simulation
+ * discrepancy (worker-recorded completion at 43.8s vs. caller-observed
+ * completion at 69.0s, a ~25s gap) directly against handleWorkerMediaFrame(),
+ * and exercises the full acceptance matrix (0/2/25s audio, two consecutive
+ * segments, mid-drain FLUSH_MEDIA, and connection close) using node:test's
+ * built-in controllable clock (`t.mock.timers`) -- no fixed `setTimeout`
+ * sleep anywhere in this file.
+ */
+function openSyntheticLegForTiming(core, sessionId) {
+  const authHeader = `Basic ${Buffer.from("d2user:d2secretpassword").toString("base64")}`;
+  const emRes = core.handleAriHttpRequest({
+    method: "POST",
+    path: "/ari/channels/externalMedia",
+    query: { app: "drts-voice-d2", format: "ulaw", data: sessionId },
+    authHeader,
+  });
+  assert.equal(emRes.status, 200);
+  return emRes.body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
+}
+
+function newTimingCore() {
+  return new AriLoopbackProtocolCore({
+    ariUsername: "d2user",
+    ariPassword: "d2secretpassword",
+    stasisAppName: "drts-voice-d2",
+    carrierEndpointName: "drts-d2-trunk",
+  });
+}
+
+// Synthetic ulaw payload sized to exactly `seconds` of simulated playback
+// under this core's advertised 160-byte/20ms (8 bytes/ms @ 8kHz 8-bit)
+// optimal_frame_size/ptime contract (see buildMediaStartGreeting()).
+function ulawFrameForSeconds(seconds) {
+  return new Uint8Array(Math.round(seconds * 1000 * 8)).fill(0xff);
+}
+
+// Repeatedly advances node:test's mocked clock in small fixed steps until
+// `predicate()` is true (or `maxMs` is exhausted), returning elapsed ms.
+// Small, uniform steps avoid a documented experimental-MockTimers quirk
+// where a single large `tick()` call that both fires a timer AND triggers a
+// newly chained `setTimeout()` anchors that new timer's deadline to the
+// tick's requested end time rather than the moment it logically fired,
+// which can misreport a chained multi-hop wait (verified against Node
+// v22.23.2 while building this fix); a small step keeps that anchoring
+// error bounded to one step per hop instead of compounding it.
+async function tickUntil(t, predicate, { stepMs = 20, maxMs = 30_000 } = {}) {
+  let elapsed = 0;
+  while (!predicate() && elapsed < maxMs) {
+    t.mock.timers.tick(stepMs);
+    elapsed += stepMs;
+  }
+  return elapsed;
+}
+
+test("STOP_MEDIA_BUFFERING with zero preceding audio still waits at least one tick, never a synchronous reply", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newTimingCore();
+  const connId = openSyntheticLegForTiming(core, "sess-0s");
+  const marker = "aaaaaaaa-1111-4111-8111-111111111111";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  assert.equal(
+    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
+    null,
+  );
+  assert.equal(completed.length, 0, "must never reply synchronously");
+
+  const elapsed = await tickUntil(t, () => completed.length > 0);
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0], marker);
+  assert.ok(elapsed <= 40, `expected a single ~20ms tick, got ${elapsed}ms`);
+});
+
+test("STOP_MEDIA_BUFFERING waits for ~2s of preceding queued audio to drain before replying", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newTimingCore();
+  const connId = openSyntheticLegForTiming(core, "sess-2s");
+  const marker = "bbbbbbbb-2222-4222-8222-222222222222";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(2));
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+
+  const elapsed = await tickUntil(t, () => completed.length > 0);
+  assert.equal(completed.length, 1);
+  assert.ok(
+    elapsed >= 1_980 && elapsed <= 2_100,
+    `expected ~2020ms (20ms arm + 2000ms drain), got ${elapsed}ms`,
+  );
+});
+
+test("STOP_MEDIA_BUFFERING waits for ~25s of preceding queued audio to drain before replying (reproduces the 43.8s vs 69.0s gap)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newTimingCore();
+  const connId = openSyntheticLegForTiming(core, "sess-25s");
+  const marker = "cccccccc-3333-4333-8333-333333333333";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  // Single 25s worker message + immediate STOP_MEDIA_BUFFERING, exactly the
+  // sequence the paid B01-reject simulation exhibited: the old (buggy)
+  // handleWorkerMediaFrame() echoed MEDIA_BUFFERING_COMPLETED synchronously
+  // here, before any of the 25s had "played".
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(25));
+  assert.equal(
+    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
+    null,
+    "must never be the synchronous return value",
+  );
+  assert.equal(completed.length, 0);
+
+  const elapsed = await tickUntil(t, () => completed.length > 0, {
+    stepMs: 20,
+    maxMs: 30_000,
+  });
+  assert.equal(completed.length, 1);
+  assert.ok(
+    elapsed >= 24_900 && elapsed <= 25_200,
+    `expected ~25020ms (20ms arm + 25000ms drain), got ${elapsed}ms`,
+  );
+});
+
+test("two consecutive queued audio segments (2s + 3s) add up across messages before the marker drains", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newTimingCore();
+  const connId = openSyntheticLegForTiming(core, "sess-two-segments");
+  const marker = "dddddddd-4444-4444-8444-444444444444";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(2));
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(3));
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+
+  const elapsed = await tickUntil(t, () => completed.length > 0, {
+    stepMs: 20,
+    maxMs: 10_000,
+  });
+  assert.equal(completed.length, 1);
+  assert.ok(
+    elapsed >= 4_980 && elapsed <= 5_100,
+    `expected ~5020ms (20ms arm + 2000ms + 3000ms drain), got ${elapsed}ms`,
+  );
+});
+
+test("FLUSH_MEDIA mid-drain discards unplayed audio and any not-yet-delivered marker; it is never delivered later", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newTimingCore();
+  const connId = openSyntheticLegForTiming(core, "sess-mid-flush");
+  const marker = "eeeeeeee-5555-4555-8555-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(10));
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  // Let the drain arm and take one step into the still-unplayed 10s frame.
+  t.mock.timers.tick(20);
+  core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
+
+  // Advance far past where the marker would otherwise have fired.
+  t.mock.timers.tick(60_000);
+  assert.equal(completed.length, 0, "a flushed marker must never be delivered");
+  assert.equal(core.getMediaAudioSummary(connId).buffering_markers_count, 0);
+  assert.equal(core.getMediaAudioSummary(connId).flush_count, 1);
+});
+
+test("closing the media connection stops any pending marker and leaves no drain timer running", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newTimingCore();
+  const connId = openSyntheticLegForTiming(core, "sess-disconnect");
+  const marker = "ffffffff-6666-4666-8666-666666666666";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(5));
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  t.mock.timers.tick(20);
+
+  core.closeMediaConnection(connId);
+
+  // No pending timer should remain to fire, no matter how far the clock
+  // advances, and no late reply may ever arrive after close.
+  t.mock.timers.tick(60_000);
+  assert.equal(completed.length, 0, "no reply after the connection closed");
 });
 
 test("API observer proxy classifies endpoints, hashes IDs, enforces SHA match, and computes VA-R03/R05 boundary delays", () => {
