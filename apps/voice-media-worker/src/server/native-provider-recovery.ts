@@ -275,6 +275,7 @@ class NativeTasks {
   private readonly targets = new Map<string, string>();
   private readonly restoredDrafts = new Map<Task, string>();
   private readonly locations = new Map<string, LocationBinding>();
+  private readonly unverifiedSelections = new Set<string>();
   private readonly mergedStops = new Map<
     string,
     { pickup?: string; dropoff?: string; followCorrections: boolean }
@@ -510,9 +511,15 @@ class NativeTasks {
     };
     const pickup = source("pickup");
     const dropoff = source("dropoff");
-    // A missing match is not permission to replay both stops unchecked.
-    // Keep an empty entry for unverified pairs in a location-based call.
-    if (!this.locations.size) return;
+    // Only the proposal's own evidence can rule out a draft with no Geo
+    // bindings. Unrelated searches on this call must not change it.
+    if (
+      !pickup &&
+      !dropoff &&
+      !this.unverifiedSelections.has(call.args.pickup_location_ref) &&
+      !this.unverifiedSelections.has(call.args.dropoff_location_ref)
+    )
+      return;
     // Only a pair of independent placeholders allows edits in place.
     // A distinct trip borrowing a stop can renew only the original pair.
     const followCorrections =
@@ -870,8 +877,21 @@ class NativeTasks {
     waiting: boolean,
   ): Task | undefined {
     const executionRef = `exec_${callId}`;
-    if (call.name === "resolve_location")
-      return this.recordLocation(call.args, result, executionRef);
+    if (call.name === "resolve_location") {
+      const changed = this.recordLocation(call.args, result, executionRef);
+      const { location_ref, location_task_ref } = result.data;
+      // A returned selection without a verified row can only suppress
+      // fallback, never supply a stop or authorize a task.
+      if (
+        !changed &&
+        result.outcome === "ok" &&
+        validRef(location_ref) &&
+        (!validRef(location_task_ref) ||
+          this.locations.get(location_task_ref)?.locationRef !== location_ref)
+      )
+        this.unverifiedSelections.add(location_ref);
+      return changed;
+    }
     const { operation_ref, task_ref, proposal_ref, effect } = result.data;
     if (
       call.name === "respond_to_confirmation" &&
