@@ -67,7 +67,7 @@ function readbackToneFrame(sampleOffset: number): Uint8Array {
 
 const SUMMARY = "確認明天早上九點從甲地到乙地嗎？";
 const SUMMARY_FALLBACK = "明早九點從甲地到乙地，請確認。";
-const EXPIRES_AT = "2026-12-21T19:00:00Z";
+const EXPIRES_AT = new Date(Date.now() + 180_000).toISOString();
 const PROPOSAL_REF = "prop_gemini_preempt_1";
 
 interface ConfirmCallRecord {
@@ -665,6 +665,77 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     );
     return Buffer.concat([seed, seed, seed, seed], 1246 * 160);
   }
+
+  const reask =
+    "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請現在開口請來電者再明確回答一次，不要呼叫確認工具。";
+
+  function prompts(primary: Wire) {
+    return primary.sent.flatMap(({ clientContent }) => {
+      const content = clientContent as { turnComplete?: boolean } | undefined;
+      return content?.turnComplete ? [content] : [];
+    });
+  }
+
+  function prompt(text: string) {
+    return { turns: [{ role: "user", parts: [{ text }] }], turnComplete: true };
+  }
+
+  it.each(["echo", "uncertain", "short"] as const)(
+    "reasks once after 300 ms for a discarded %s answer, even after a preemptive confirm",
+    async (source) => {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+        ...(source === "short"
+          ? { playConfirmationReadback: playPackets(longPrompt()) }
+          : {}),
+      });
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        expect(primary.sent.at(-1)).toMatchObject({
+          clientContent: { turnComplete: false },
+        });
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "early",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+              },
+            ],
+          },
+        });
+        await tick();
+        assertNonPiiShortCircuitReply(primary, "early", [
+          "wait",
+          "delivered automatically",
+        ]);
+        primary.message({ serverContent: { turnComplete: true } });
+        const before = primary.sent.length;
+        for (let i = 0; i < (source === "short" ? 9 : 12); i++)
+          route.handleInboundAudio(
+            source === "short"
+              ? makeSpeechMuLawFrame(1501)
+              : source === "echo"
+                ? readbackToneFrame(0)
+                : new Uint8Array(160).fill(0x1e),
+          );
+        sendSilenceFrames(route, 14);
+        expect(prompts(primary)).toEqual([]);
+        sendSilenceFrames(route, 1);
+        await tick();
+        expect(sockets).toHaveLength(1);
+        expect(confirmCalls).toHaveLength(0);
+        expect(
+          primary.sent.slice(before).filter((frame) => !frame.realtimeInput),
+        ).toEqual([{ clientContent: prompt(reask) }]);
+        sendSilenceFrames(route, 30);
+        expect(prompts(primary)).toEqual([prompt(reask)]);
+      } finally {
+        route.close();
+      }
+    },
+  );
 
   for (const decision of ["confirm", "reject"] as const) {
     it.each([0, 2, 5, 6, 12, 30])(
