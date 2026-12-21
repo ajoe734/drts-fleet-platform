@@ -179,4 +179,150 @@ describe("VA-B11 cross-product tracking through the gateway", () => {
     expect(h.cancel).toHaveBeenCalledOnce();
     expect(h.enqueue).toHaveBeenCalledTimes(3);
   });
+
+  it("does not open a follow-up before the second answer or on immediate success", async () => {
+    const h = await journey();
+    const invalid = await h.call(undefined, { sourceUtteranceRefs: [] });
+    expect(invalid.outcome).toBe("rejected");
+    expect(h.tracking()).toEqual([]);
+    expect((await h.call()).data).toMatchObject({
+      original_status: "cancelled",
+      replacement_status: "succeeded",
+      followup_status: "not_needed",
+    });
+    expect((await h.call(h.createOp)).data.followup_ref).toBeUndefined();
+    expect(h.tracking()).toEqual([]);
+    expect(h.commands).toHaveLength(1);
+  });
+
+  it("reconciles a failed confirmation transaction with no fabricated creation receipt", async () => {
+    const h = await journey();
+    h.caller.phone = "";
+    vi.spyOn(h.repo, "bindIntentResource").mockRejectedValueOnce(
+      new Error("intent unavailable"),
+    );
+    const result = await h.call();
+    expect(result).toMatchObject({
+      outcome: "pending",
+      error_code: "OPERATION_PENDING",
+      data: {
+        original_status: "cancelled",
+        receipt_status: "unknown",
+        replacement_status: "unknown",
+        followup_status: "pending",
+      },
+    });
+    expect(h.tracking()).toHaveLength(1);
+    expect(h.tracking()[0]!.publicProjection).toMatchObject({
+      creation: null,
+      formalCaseAccepted: false,
+      caseIntakeStatus: "not_created",
+    });
+    expect(result.error_message).toBe(
+      "原訂單已取消。新訂單的建立結果待確認。已登記後續追蹤。",
+    );
+    const read = await h.call(String(result.data.followup_ref));
+    expect(read.data).toMatchObject({
+      status: "pending",
+      followup_ref: result.data.followup_ref,
+      message: result.data.message,
+    });
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.cancel).toHaveBeenCalledOnce();
+  });
+
+  it("never announces a rolled-back opening and lets a callback repair it without another order", async () => {
+    const h = await journey();
+    h.caller.phone = "";
+    const append = h.repo.appendApplicationEvent.bind(h.repo);
+    const failed = vi
+      .spyOn(h.repo, "appendApplicationEvent")
+      .mockImplementation(async (event, tx) => {
+        const saved = await append(event, tx);
+        if (event.eventType === "rebook_followup_pending")
+          throw new Error("follow-up rollback");
+        return saved;
+      });
+    const result = await h.call();
+    expect(result.data).toMatchObject({
+      receipt_status: "failed",
+      followup_status: "unknown",
+    });
+    expect(result.data.followup_ref).toBeUndefined();
+    expect(result.error_message).toContain("是否已登記後續追蹤仍待確認");
+    expect(h.tracking()).toEqual([]);
+    failed.mockRestore();
+    expect((await h.call(h.cancelOp)).data.followup_status).toBe("unknown");
+    expect(h.tracking()).toEqual([]);
+    const fixed = await h.call();
+    expect(fixed.data.followup_status).toBe("pending");
+    expect(h.tracking()).toHaveLength(1);
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.cancel).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    "grant",
+    "revoked",
+    "lease",
+    "version",
+    "route",
+    "owner",
+    "scope",
+    "seal",
+    "event",
+    "confirmation",
+  ])("denies recovery on %s mismatch", async (mode) => {
+    const h = await journey();
+    h.caller.phone = "";
+    const result = await h.call();
+    const ref = String(result.data.followup_ref);
+    expect(ref).toMatch(/^rebook_followup_.+_opened$/);
+    const overrides: Record<string, unknown> = {};
+    if (mode === "grant") h.access.grantRef = "other-grant";
+    if (mode === "revoked") h.access.active = false;
+    if (mode === "lease") overrides.leaseEpoch = h.session.leaseEpoch - 1;
+    if (mode === "version")
+      overrides.sessionVersion = h.session.sessionVersion - 1;
+    if (mode === "route")
+      overrides.routeProfileVersion = h.session.routeProfileVersion + 1;
+    if (mode === "owner") overrides.controlOwner = "human";
+    if (mode === "scope") h.scope.version++;
+    if (mode === "seal") h.proposals.get(h.newRef)!.payloadHash = "other";
+    if (mode === "event") h.tracking()[0]!.publicProjection.brandId = "other";
+    if (mode === "confirmation") h.slots.clear();
+    const snapshot = structuredClone(h.events);
+    for (const op of [ref, h.cancelOp, h.createOp]) {
+      expect(await h.call(op, overrides)).toMatchObject({
+        outcome: "rejected",
+        error_code: "RESOURCE_NOT_ACCESSIBLE",
+        data: {},
+      });
+    }
+    expect(h.events).toEqual(snapshot);
+    expect(h.cancel).toHaveBeenCalledOnce();
+    expect(h.create).not.toHaveBeenCalled();
+  });
+
+  it("reads the same tracking receipt after proposal expiry and rejects an invented ref", async () => {
+    const h = await journey();
+    h.caller.phone = "";
+    const result = await h.call();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.advanceTimersByTime(190000);
+      const ref = String(result.data.followup_ref);
+      expect((await h.call(ref)).data).toMatchObject({
+        followup_ref: ref,
+        status: "pending",
+        replacement_status: "failed",
+      });
+      expect((await h.call(ref + "x")).error_code).toBe(
+        "RESOURCE_NOT_ACCESSIBLE",
+      );
+      expect(h.tracking()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
