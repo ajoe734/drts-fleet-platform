@@ -1149,6 +1149,72 @@ describe("estimated playout clock (VOICE-ECHO-PLAYOUT-CLOCK-20261221)", () => {
     expect(decisionsFor(false, 800)).toEqual([false, false, true]);
   });
 
+  // F2 (2026-12-21 second retire): the fix above still reset its own
+  // per-sample frame floor to 0 at the START of every `recordFollowUp`
+  // chunk, so a provider delta whose boundary falls MID-frame (not a
+  // multiple of FRAME, as real deltas do -- e.g. a 2000-sample delta
+  // followed by a 2800-sample one) silently dropped the 140-sample
+  // residual the first chunk left behind instead of continuing to count
+  // it, understating every later sample's playout time by up to one
+  // frame. Split the same ordinary response at a non-frame-aligned offset
+  // and require the exact same decisions as the frame-by-frame baseline.
+  it("matches the paced per-frame decision when a multi-frame ordinary response is split at a non-frame-aligned offset", () => {
+    const x = muLawToPcm16(playbackTone);
+    const start = 1_600;
+    const packets = Array.from({ length: 3 }, (_, j) =>
+      muLawToPcm16(
+        pcm16ToMuLaw(
+          Int16Array.from({ length: frame }, (_, i) => {
+            const k = start + j * frame + i;
+            return Math.round(0.4 * x[k]! + 350 * Math.sin(i * 0.71));
+          }),
+        ),
+      ),
+    );
+    function decisionsFor(splits: number[], delayMs: number) {
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        const history = new RecentCarrierAudio();
+        const ref = history.beginReadback();
+        ref.recordSent(
+          prompt.subarray(0, frame),
+          history.estimatePlayoutStart(frame),
+        );
+        let offset = 0;
+        for (const splitLength of splits) {
+          const chunk = playbackTone.subarray(offset, offset + splitLength);
+          const sentAt = history.estimatePlayoutStart(chunk.length);
+          expect(ref.recordFollowUp("ordinary", chunk, sentAt)).toBe(true);
+          offset += splitLength;
+        }
+        expect(offset).toBe(playbackTone.length);
+        const results: (boolean | undefined)[] = [];
+        for (let i = 0; i < 3; i++)
+          results.push(
+            ref.checkAnswerPacket(
+              packets[i]!,
+              true,
+              start / 8 + delayMs + 20 * i,
+            ),
+          );
+        ref.dispose();
+        return results;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    const frameByFrame = Array.from(
+      { length: playbackTone.length / frame },
+      () => frame,
+    );
+    for (const delayMs of [800, 1_900, 2_010]) {
+      expect(
+        decisionsFor([500, playbackTone.length - 500], delayMs),
+        `delay ${delayMs}`,
+      ).toEqual(decisionsFor(frameByFrame, delayMs));
+    }
+  });
+
   // F1 (2026-12-21 retire): `awaitPlaybackBoundary` is the one
   // authoritative signal that a readback genuinely finished playing. If
   // the real completion lands later than every `estimatePlayoutStart`

@@ -847,6 +847,15 @@ export class RecentCarrierAudio {
   // chunk starts no earlier than "now" and no earlier than the previous
   // chunk's own estimated completion.
   #playoutClockEnd = 0;
+  // How many samples into an unfinished 20 ms frame `#playoutClockEnd`
+  // already is, i.e. (total samples ever recorded) mod FRAME. Carried
+  // across `recordSent` calls -- never reset by a mere gap in sending,
+  // only by a genuine discontinuity (`resetPlayoutClock`/`clear`) -- so a
+  // provider delta whose length isn't a multiple of FRAME still lines up
+  // with the single continuous frame grid instead of restarting its own
+  // frame numbering at 0 on every call (VOICE-ECHO-PLAYOUT-CLOCK-20261221
+  // F2).
+  #frameResidual = 0;
 
   /** Estimated `performance.now()`-scale start of this chunk's actual
    * playout to the caller. Shared by every `recordSent` call on this
@@ -865,6 +874,7 @@ export class RecentCarrierAudio {
    * stale estimate of a turn that no longer exists. */
   resetPlayoutClock(): void {
     this.#playoutClockEnd = 0;
+    this.#frameResidual = 0;
   }
 
   /** Called once a genuine playback boundary confirms this readback's audio
@@ -897,19 +907,28 @@ export class RecentCarrierAudio {
   ): void {
     // Numbers identify local prompt sequences, strings provider responses.
     const start = Math.max(0, chunk.length - HISTORY_SAMPLES);
+    // A single provider delta can carry far more than one 20 ms frame
+    // (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2). `sentAt` is this whole
+    // chunk's own estimated playout start, and every sample plays out at a
+    // fixed 8 kHz; the 20 ms frame grid itself is a single continuous
+    // timeline shared across every call, so sample `i`'s own frame-floored
+    // instant depends on `#frameResidual` -- how far into an unfinished
+    // frame the PRIOR call already left off -- not merely on `i` within
+    // this one chunk. Resetting that to 0 on every call (as a bare
+    // `Math.floor(i / FRAME)` does) silently drops a residual left by a
+    // chunk boundary that fell mid-frame (as real provider deltas do),
+    // understating later samples' playout time -- shrinking, never just
+    // widening, the near-field window around them.
+    const residual = this.#frameResidual;
+    const base = sentAt - residual / 8;
     for (let i = start; i < chunk.length; i++) {
       this.#starts[this.#next] = i === 0 && source !== this.#source ? 1 : 0;
-      // A single provider delta can carry far more than one 20 ms frame
-      // (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2). Advance each 20 ms frame's
-      // worth of this chunk by its own offset -- the same per-frame
-      // granularity every other call site (the readback player, the PBX
-      // wire itself) already stamps at -- instead of stamping the whole
-      // block with its single start time. A chunk no longer than one
-      // frame is unaffected: `Math.floor(i / FRAME)` is 0 throughout.
-      this.#times[this.#next] = sentAt + Math.floor(i / FRAME) * (FRAME / 8);
+      this.#times[this.#next] =
+        base + Math.floor((residual + i) / FRAME) * (FRAME / 8);
       this.#audio[this.#next] = chunk[i]!;
       this.#next = (this.#next + 1) % HISTORY_SAMPLES;
     }
+    this.#frameResidual = (residual + chunk.length) % FRAME;
     this.#length = Math.min(HISTORY_SAMPLES, this.#length + chunk.length);
     this.#source = source;
   }
@@ -922,7 +941,18 @@ export class RecentCarrierAudio {
       (this.#next + HISTORY_SAMPLES - this.#length) % HISTORY_SAMPLES;
     for (let i = 0; i < times.length; i++)
       times[i] = this.#times[(first + i) % HISTORY_SAMPLES]!;
-    return new ConfirmationEchoReference(this.#responses(), clipped, times);
+    // The snapshot handed to the new reference only covers the visible
+    // window; carry forward the frame phase at ITS start, not at 0, so the
+    // reference's own later appends land on the exact same frame grid this
+    // history keeps tracking (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2).
+    const residualAtStart =
+      (((this.#frameResidual - this.#length) % FRAME) + FRAME) % FRAME;
+    return new ConfirmationEchoReference(
+      this.#responses(),
+      clipped,
+      times,
+      residualAtStart,
+    );
   }
 
   *#responses(): Generator<Uint8Array> {
@@ -976,13 +1006,22 @@ export class ConfirmationEchoReference {
 
   readonly #sentAt: Float64Array | undefined;
   #answer: AnswerEchoScan | undefined;
+  // Mirrors `RecentCarrierAudio.#frameResidual` for this reference's own
+  // timeline (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2): how far into an
+  // unfinished 20 ms frame the LAST sample already seeded/appended left
+  // off, so a later `recordSent`/`recordFollowUp` call lines its own
+  // samples up on the exact same continuous frame grid `RecentCarrierAudio`
+  // tracks, rather than restarting frame numbering at 0.
+  #frameResidual: number;
 
   constructor(
     previousResponses: Iterable<Uint8Array> = [],
     clipped = false,
     historyTimes?: Float64Array,
+    initialFrameResidual = 0,
   ) {
     if (historyTimes) this.#sentAt = new Float64Array(this.#samples.length);
+    this.#frameResidual = initialFrameResidual;
     let position = 0;
     for (const response of previousResponses) {
       if (!this.#length && clipped && response.length < MIN_INPUT)
@@ -1094,17 +1133,26 @@ export class ConfirmationEchoReference {
     const offset = FRAME + this.#length;
     this.#samples.set(pcm, offset);
     if (this.#sentAt) {
-      // The zero-padded response-boundary gap (if any) is not real audio;
-      // a single flat stamp for it is enough. The chunk itself can carry
-      // far more than one 20 ms frame (VOICE-ECHO-PLAYOUT-CLOCK-20261221
-      // F2), so advance each 20 ms frame's worth of it by its own offset
-      // -- the same per-frame granularity every other call site already
-      // stamps at -- instead of stamping the entire block with one flat
-      // time. A chunk no longer than one frame is unaffected:
-      // `Math.floor(i / FRAME)` is 0 throughout.
+      // The zero-padded response-boundary gap (if any) is not real audio
+      // and never advances the frame grid; a single flat stamp for it is
+      // enough. The chunk itself can carry far more than one 20 ms frame
+      // (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2); `sentAt` is this chunk's
+      // own estimated playout start, and the 20 ms frame grid is one
+      // continuous timeline shared with `RecentCarrierAudio`, so sample
+      // `i`'s own frame-floored instant depends on `#frameResidual` --
+      // how far into an unfinished frame the PRIOR call already left off
+      // -- not merely on `i` within this one chunk. Resetting that to 0 on
+      // every call (as a bare `Math.floor(i / FRAME)` does) silently drops
+      // a residual left by a chunk boundary that fell mid-frame (as real
+      // provider deltas do), understating later samples' playout time --
+      // shrinking, never just widening, the near-field window around them.
       this.#sentAt.fill(sentAt, this.#length + FRAME - extra, offset);
+      const residual = this.#frameResidual;
+      const base = sentAt - residual / 8;
       for (let i = 0; i < chunk.length; i++)
-        this.#sentAt[offset + i] = sentAt + Math.floor(i / FRAME) * (FRAME / 8);
+        this.#sentAt[offset + i] =
+          base + Math.floor((residual + i) / FRAME) * (FRAME / 8);
+      this.#frameResidual = (residual + chunk.length) % FRAME;
     }
     const headRemaining = this.#responseStart + FRAME - offset;
     if (headRemaining > 0)
