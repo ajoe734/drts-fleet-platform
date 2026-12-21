@@ -762,6 +762,94 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     sendSilenceFrames(route, quiet);
   }
 
+  async function preempt(primary: Wire, id: string) {
+    primary.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id,
+            name: "respond_to_confirmation",
+            args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+          },
+        ],
+      },
+    });
+    await tick();
+  }
+
+  it.each([1, 3])(
+    "does not promise a result to a late confirm after discard %i",
+    async (count) => {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        // B01-reject ordering: an uncertain 16th voiced packet retires the
+        // answer, then the main socket tries to confirm after the gap.
+        for (let i = 0; i < 15; i++)
+          route.handleInboundAudio(makeSpeechMuLawFrame());
+        route.handleInboundAudio(new Uint8Array(160).fill(0x1e));
+        sendSilenceFrames(route, 15);
+        for (let i = 1; i < count; i++) sendEcho(route);
+        expect(prompts(primary)).toHaveLength(count);
+        await preempt(primary, "late");
+        assertNonPiiShortCircuitReply(primary, "late", [
+          "no usable answer",
+          count === 1 ? "ask again" : "present_confirmation",
+        ]);
+        expect(JSON.stringify(primary.sent.at(-1))).not.toContain(
+          "delivered automatically",
+        );
+        expect(prompts(primary)).toHaveLength(count);
+        expect(sockets).toHaveLength(1);
+        expect(confirmCalls).toHaveLength(0);
+      } finally {
+        route.close();
+      }
+    },
+  );
+
+  it("preserves isolated judgment when reask audio overflows after a late confirm", async () => {
+    const sent: Uint8Array[] = [];
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      playConfirmationReadback: playPackets(longPrompt()),
+      pbx: {
+        sendAudio: (_id, chunk, transmit) => {
+          sent.push(chunk);
+          transmit?.();
+        },
+        flush: () => undefined,
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      for (let i = 0; i < 9; i++)
+        route.handleInboundAudio(makeSpeechMuLawFrame(1501));
+      sendSilenceFrames(route, 15);
+      expect(prompts(primary)).toEqual([prompt(reask)]);
+      await preempt(primary, "late");
+      const audio = Buffer.concat(Array(100).fill(makeSpeechMuLawFrame(827)));
+      sendGeminiAudio(primary, audio);
+      sendGeminiAudio(primary, Buffer.concat([audio, audio]));
+      primary.message({ serverContent: { turnComplete: true } });
+      expect(sent.map((chunk) => chunk.length)).toEqual([audio.length]);
+      for (let i = 0; i < 12; i++)
+        route.handleInboundAudio(makeSpeechMuLawFrame(1661));
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      expect(confirmCalls).toHaveLength(0);
+      await preempt(primary, "judging");
+      assertNonPiiShortCircuitReply(primary, "judging", [
+        "delivered automatically",
+      ]);
+      expect(sockets[1]!.closed).toBe(false);
+    } finally {
+      route.close();
+    }
+  });
+
   it("limits discarded answers to two reasks and one alternative per readback", async () => {
     const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
     try {
