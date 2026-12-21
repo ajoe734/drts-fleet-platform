@@ -592,13 +592,17 @@ class NativeTasks {
       if (stops[binding.field]?.ref === ref) invalidate(taskRef);
   }
 
-  private beginLocationEdit(ref: string, prior: LocationBinding) {
+  private beginLocationEdit(
+    ref: string,
+    prior: LocationBinding,
+    mode: PendingLocationUpdate["mode"],
+  ) {
     const task = this.known.get(prior.taskRef);
     if (!task) return this.collectingBookings.has(prior.taskRef);
     if (canLocate(task)) return true;
-    // A terminal row cannot be read back. Retain its identity to track
-    // borrowers, but never project its last selection on an unknown outcome.
-    this.invalidateLocation(ref, prior);
+    // A terminal row cannot be queried on reconnect. Block its borrowers
+    // while the edit is in flight. Only versioned edits can prove no write.
+    if (mode === "search") this.invalidateLocation(ref, prior);
     prior.unverified = true;
     return false;
   }
@@ -610,30 +614,33 @@ class NativeTasks {
     result: VoiceToolExecutionResult,
     executionRef: string,
   ): Task | undefined {
-    const ref = result.data.location_task_ref;
-    if (
-      result.tool !== "resolve_location" ||
-      result.correlation_ref !== executionRef ||
-      !validRef(ref)
-    )
-      return;
+    // A mismatched reply must invalidate the requested row's borrowers.
+    const ref =
+      args.mode === "search"
+        ? result.data.location_task_ref
+        : args.location_task_ref;
+    if (!validRef(ref)) return;
     const prior = this.locations.get(ref);
-    if (args.mode !== "search") {
+    const matched =
+      result.tool === "resolve_location" &&
+      result.correlation_ref === executionRef &&
+      result.data.location_task_ref === ref;
+    if (args.mode !== "search" && prior) {
       if (
-        ref !== args.location_task_ref ||
-        (prior &&
-          (prior.field !== args.field ||
-            prior.version !== args.expected_resolution_version))
+        prior.field !== args.field ||
+        prior.version !== args.expected_resolution_version
       )
         return;
-      if (
-        prior?.unverified &&
-        locationEditDidNotWrite(args.mode, prior, result)
-      ) {
-        delete prior.unverified;
-        return;
+      if (prior.unverified) {
+        if (matched && locationEditDidNotWrite(args.mode, prior, result)) {
+          // Never recreate freshness lost to another edit or a reconnect.
+          delete prior.unverified;
+          return;
+        }
+        this.invalidateLocation(ref, prior);
       }
     }
+    if (!matched) return;
     // Geo rejects a prohibited stop after replacing the selection. This
     // write advances an existing row even on an unfinished trip.
     const prohibited =
@@ -714,7 +721,7 @@ class NativeTasks {
         prior.version !== call.args.expected_resolution_version
       )
         return;
-      if (!this.beginLocationEdit(ref, prior)) return;
+      if (!this.beginLocationEdit(ref, prior, call.args.mode)) return;
       return {
         callId,
         voiceSessionId,
@@ -739,7 +746,7 @@ class NativeTasks {
     }
     if (matches.length !== 1) return;
     const [ref, prior] = matches[0]!;
-    if (!this.beginLocationEdit(ref, prior)) return;
+    if (!this.beginLocationEdit(ref, prior, call.args.mode)) return;
     return {
       callId,
       voiceSessionId,
@@ -1138,6 +1145,20 @@ class NativeTasks {
     return target !== previousTarget && revalidationTarget(call) !== restored;
   }
 
+  private hasUnavailableStop(proposalRef: string) {
+    const task = this.fresh.get(proposalRef);
+    const stops = task && this.mergedStops.get(task.taskRef);
+    return (
+      stops &&
+      Object.values(stops).some(({ ref }) => {
+        const row = this.locations.get(ref);
+        return (
+          !row?.locationRef || row.unverified || row.expiresAt <= Date.now()
+        );
+      })
+    );
+  }
+
   rejection(
     call: VoiceAgentToolCall,
     callId: string,
@@ -1146,6 +1167,7 @@ class NativeTasks {
       (call.name === "present_confirmation" ||
         call.name === "respond_to_confirmation") &&
       (this.retired.has(call.args.proposal_ref) ||
+        this.hasUnavailableStop(call.args.proposal_ref) ||
         (this.requireFreshConfirmation &&
           !this.fresh.has(call.args.proposal_ref)))
     ) {
