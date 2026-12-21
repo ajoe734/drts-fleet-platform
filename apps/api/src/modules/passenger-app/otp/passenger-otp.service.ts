@@ -19,7 +19,7 @@ import { PassengerAccountService } from "../account/passenger-account.service";
 import { NotificationDeliveryService } from "../../notification-delivery/notification-delivery.service";
 import { PassengerOtpRepository } from "./passenger-otp.repository";
 import type { OtpRecord, OtpStore } from "./passenger-otp.port";
-import { SMS_PORT, type SmsPort } from "./sms.port";
+import { createSmsPortFromEnv, SMS_PORT, type SmsPort } from "./sms.port";
 
 export const OTP_OPTIONS = Symbol("PASSENGER_OTP_OPTIONS");
 export const OTP_MAIL_DELIVERY = Symbol("PASSENGER_OTP_MAIL_DELIVERY");
@@ -108,6 +108,26 @@ function fields(
     Object.keys(command).some((key) => !allowed.includes(key))
   )
     validation();
+}
+
+/**
+ * Mirrors `PassengerOtpService.providers()`'s SMS gate (same
+ * `OTP_OPTIONS.pepper` threshold, same `createSmsPortFromEnv` adapter
+ * selection) from raw env, for callers that cannot hold a DI'd
+ * `PassengerOtpService` instance because they live outside this service's
+ * own module graph -- e.g. `VoicePbxAdmissionService`
+ * (`voice-pbx-admission.service.ts`), registered in `voice-booking.module`,
+ * not `passenger-app.module`. Re-derives the real adapter from env on every
+ * call (cheap: `SmsPort.availability()` only checks config presence, never
+ * network) rather than caching a snapshot, so a runtime config change is
+ * reflected immediately -- never a second, independently-drifting identity
+ * engine.
+ */
+export function smsOtpAvailableFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if ((env.PASSENGER_OTP_PEPPER ?? "").length < 32) return false;
+  return createSmsPortFromEnv(env).availability() === "available";
 }
 
 @Injectable()

@@ -264,6 +264,7 @@ export const verificationMethodSchema = z.enum([
   "callback_otp",
   "agent_assisted",
 ]);
+export type VoiceVerificationMethod = z.infer<typeof verificationMethodSchema>;
 
 // Only sms_otp has a delivery adapter; the other methods are never connected,
 // so the LLM-facing schema advertises only this list. verificationMethodSchema
@@ -1152,6 +1153,26 @@ export interface ProviderToolDefinition {
   readonly parameters: Readonly<Record<string, unknown>>;
 }
 
+/** Rewrites `begin_identity_verification`'s `method` parameter to the
+ * caller-supplied live enum, leaving every other field of the registry's
+ * schema untouched. Reads `properties`/`method` defensively (the registry
+ * field is only `Readonly<Record<string, unknown>>`) rather than assuming
+ * today's exact shape. */
+function withVerificationMethodEnum(
+  schema: Readonly<Record<string, unknown>>,
+  methodEnum: readonly VoiceVerificationMethod[],
+): Readonly<Record<string, unknown>> {
+  const properties = schema.properties as
+    | Record<string, unknown>
+    | undefined;
+  const method = properties?.method as Record<string, unknown> | undefined;
+  if (!properties || !method) return schema;
+  return {
+    ...schema,
+    properties: { ...properties, method: { ...method, enum: methodEnum } },
+  };
+}
+
 /**
  * Generates the single authoritative provider tool catalog from
  * `VOICE_AGENT_TOOL_REGISTRY`. OpenAI Realtime, Gemini Live, comparison
@@ -1160,19 +1181,52 @@ export interface ProviderToolDefinition {
  */
 export function buildProviderToolCatalog(options?: {
   readonly enabledTools?: ReadonlySet<VoiceAgentToolName>;
+  /** Projects `begin_identity_verification.method`'s advertised enum down
+   * to only the methods a live apps/api capability check (the caller's
+   * own `availableVoiceIdentityMethods`) currently reports deliverable --
+   * still intersected with `IMPLEMENTED_VERIFICATION_METHODS` so a caller
+   * can never advertise a method with no delivery adapter. Omitted (every
+   * pre-existing caller: the comparison collector, tests, every realtime
+   * session that does not pass this) keeps today's static
+   * `IMPLEMENTED_VERIFICATION_METHODS` enum, unchanged. An empty array
+   * removes `begin_identity_verification` from the catalog entirely --
+   * with zero deliverable methods the tool cannot succeed for any
+   * purpose, matching the already-capability-following
+   * `suggested_next_actions` projection ([request_handoff] only) instead
+   * of silently offering a tool call that can only ever fail. */
+  readonly availableVerificationMethods?: readonly VoiceVerificationMethod[];
 }): ProviderToolDefinition[] {
   const names = options?.enabledTools
     ? VOICE_AGENT_TOOL_NAMES.filter((name) => options.enabledTools!.has(name))
     : VOICE_AGENT_TOOL_NAMES;
-  return names.map((name) => {
-    const spec = VOICE_AGENT_TOOL_REGISTRY[name];
-    return {
-      type: "function" as const,
-      name: spec.name,
-      description: spec.description,
-      parameters: spec.parametersJsonSchema,
-    };
-  });
+  const liveMethods = options?.availableVerificationMethods;
+  const narrowedMethodEnum = liveMethods
+    ? IMPLEMENTED_VERIFICATION_METHODS.filter((method) =>
+        liveMethods.includes(method),
+      )
+    : undefined;
+  return names
+    .filter(
+      (name) =>
+        name !== "begin_identity_verification" ||
+        !narrowedMethodEnum ||
+        narrowedMethodEnum.length > 0,
+    )
+    .map((name) => {
+      const spec = VOICE_AGENT_TOOL_REGISTRY[name];
+      return {
+        type: "function" as const,
+        name: spec.name,
+        description: spec.description,
+        parameters:
+          name === "begin_identity_verification" && narrowedMethodEnum
+            ? withVerificationMethodEnum(
+                spec.parametersJsonSchema,
+                narrowedMethodEnum,
+              )
+            : spec.parametersJsonSchema,
+      };
+    });
 }
 
 // Guidance uses only registry text and allowlisted discriminators. A Zod issue

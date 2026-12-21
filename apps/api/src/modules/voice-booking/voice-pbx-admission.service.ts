@@ -6,9 +6,11 @@ import * as jwt from "jsonwebtoken";
 import type {
   VoiceCapabilityTokenClaims,
   VoiceCapabilityTokenEnvelope,
+  VoiceVerificationMethod,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import { smsOtpAvailableFromEnv } from "../passenger-app/otp/passenger-otp.service";
 import type { BootstrapRequestIdentity } from "../../common/auth";
 import {
   VOICE_CAPABILITY_ISSUE_SCOPE,
@@ -218,6 +220,16 @@ export interface VoicePbxCallAdmissionResult {
    * worker's default-deny recording posture. */
   recordingEligible: boolean;
   recordingNotice?: VoicePbxRecordingNoticeAsset;
+  /** `availableVoiceIdentityMethods`-equivalent check (currently: whether
+   * the passenger-app SMS adapter is configured, via `smsOtpAvailableFromEnv`
+   * -- same pepper/adapter gate `PassengerOtpService.providers()` uses),
+   * re-derived fresh on every `admitCall`, never cached or persisted. The
+   * media worker's realtime duplex session threads this into
+   * `getRealtimeVoiceTools`/`buildProviderToolCatalog`'s own
+   * `availableVerificationMethods` option so `begin_identity_verification`
+   * never advertises a method with no currently-reachable delivery
+   * channel. */
+  availableVerificationMethods: readonly VoiceVerificationMethod[];
 }
 
 /** UV-REC-002: the `voice.route_profile.recording_policy` shape a
@@ -739,6 +751,9 @@ export class VoicePbxAdmissionService {
       lineCapability,
       recordingEligible: recordingEligibility.eligible,
       ...(recordingNotice ? { recordingNotice } : {}),
+      availableVerificationMethods: smsOtpAvailableFromEnv()
+        ? (["sms_otp"] as const)
+        : [],
     };
   }
 
