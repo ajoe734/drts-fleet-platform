@@ -1,7 +1,8 @@
 // UA-agnostic offline lifecycle coordinator and cross-artifact evidence
 // correlation verifier for VOICE-E2E-ASTERISK-001-DEV-3 and
 // VOICE-E2E-ASTERISK-001-DEV-4 (bidirectional distinct SSRC and fixed PCMU
-// 160 bytes/packet RTP correlation) and DEV-5 (cancellation evidence).
+// 160 bytes/packet RTP correlation), DEV-5 (cancellation evidence) and
+// DEV-11 (runtime exit confirmation).
 //
 // Reuses runtime.mjs (startRuntime/cancelRuntime/stopRuntime/inspectRuntime)
 // and readiness.mjs (checkPreStart/checkInCall/checkPostHangup/judgeReadiness)
@@ -425,6 +426,18 @@ function checkZeroOrphans(postHangup, postHangupCheck) {
   };
 }
 
+// A clean snapshot cannot attest final cleanup while exit is unconfirmed.
+// Keep measured counts and any independent cleanup failure or missing evidence.
+function requireRuntimeExit(orphanCheck, runtimeError) {
+  if (!runtimeError || orphanCheck.status !== "pass") return orphanCheck;
+  return {
+    ...orphanCheck,
+    status: "fail",
+    zeroOrphans: false,
+    reasons: [...orphanCheck.reasons, runtimeError.code],
+  };
+}
+
 function aggregateStatuses(statuses) {
   if (statuses.includes("fail")) return "fail";
   if (
@@ -706,20 +719,13 @@ export async function runAsteriskLifecycle(request) {
     runtime,
     runtimeError,
   ) {
-    const { reason: probeError, ...orphanCheck } = await runPostCancelCheck(
+    const { reason: probeError, ...cleanup } = await runPostCancelCheck(
       probes.probePostCancel,
       { runNamespaceHash, candidateSha, phase },
     );
+    const orphanCheck = requireRuntimeExit(cleanup, runtimeError);
     const errors = [];
-    if (runtimeError) {
-      errors.push(runtimeError);
-      if (orphanCheck.status === "pass") {
-        // Counts taken before confirmed exit cannot attest final cleanup.
-        orphanCheck.status = "fail";
-        orphanCheck.zeroOrphans = false;
-        orphanCheck.reasons.push(runtimeError.code);
-      }
-    }
+    if (runtimeError) errors.push(runtimeError);
     if (probeError) {
       errors.push({ code: probeError, detail: orphanCheck.reasons.join("; ") });
     }
@@ -987,28 +993,29 @@ export async function runAsteriskLifecycle(request) {
     finalStatus = inspectRuntime(runNamespaceHash)?.status ?? null;
   }
 
-  const stopOk = Boolean(
+  const runtime = {
+    start: startResult,
+    cancel: cancelResult,
+    stop: stopResult,
+    finalStatus,
+  };
+  const stopConfirmed =
     stopResult?.ok &&
     stopResult.status === "stopped" &&
-    finalStatus === "stopped",
-  );
+    finalStatus === "stopped";
+  const stopError = stopConfirmed
+    ? null
+    : {
+        code: "runtime_stop_failed",
+        detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
+      };
 
   if (abortedAfterReady) {
     return finishCancellation(
       "after_ready",
       "cancelled_after_ready",
-      {
-        start: startResult,
-        cancel: cancelResult,
-        stop: stopResult,
-        finalStatus,
-      },
-      stopOk
-        ? null
-        : {
-            code: "runtime_stop_failed",
-            detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
-          },
+      runtime,
+      stopError,
     );
   }
 
@@ -1028,19 +1035,12 @@ export async function runAsteriskLifecycle(request) {
     uaIdentity,
   );
 
-  if (!stopOk) {
-    errors.unshift({
-      code: "runtime_stop_failed",
-      detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
-    });
-  }
+  const orphanCheck = requireRuntimeExit(evidence.orphanCheck, stopError);
+  if (stopError) errors.unshift(stopError);
 
   let status;
   let reason = null;
-  if (!stopOk) {
-    status = "fail";
-    reason = "runtime_stop_failed";
-  } else if (errors.length > 0) {
+  if (errors.length > 0) {
     status = "fail";
     reason = errors[0].code;
   } else if (evidence.status !== "pass") {
@@ -1059,16 +1059,11 @@ export async function runAsteriskLifecycle(request) {
     runNamespaceHash,
     callOutcome,
     uaCalled,
-    zeroOrphans: evidence.orphanCheck.zeroOrphans,
-    runtime: {
-      start: startResult,
-      cancel: cancelResult,
-      stop: stopResult,
-      finalStatus,
-    },
+    zeroOrphans: orphanCheck.zeroOrphans,
+    runtime,
     readiness: evidence.readiness,
     phases: evidence.phases,
     correlation: evidence.correlation,
-    orphanCheck: evidence.orphanCheck,
+    orphanCheck,
   };
 }
