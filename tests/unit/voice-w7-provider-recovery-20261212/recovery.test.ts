@@ -7386,13 +7386,17 @@ it.each(
         operation_ref: second.operationRef,
         revalidation: { name: "prepare_booking", args: next },
       });
-      expect.soft(draft(original.taskRef)).toMatchObject({
+      expect(draft(original.taskRef)).toMatchObject({
         operation_ref: original.operationRef,
         revalidation: { name: "prepare_booking", args: renew },
       });
+      return restoredPreparation(
+        connection,
+        tasks.findIndex((t) => t.task_ref === original.taskRef),
+      );
     };
-    checkRoutes(wire);
-    wire.propose("resumed", "renewA", "prepare_booking", renew);
+    const call = checkRoutes(wire);
+    wire.propose("resumed", "renewA", call.name, call.args);
     await tick();
     expect(wire.outputs().at(-1)).toEqual(["renewA", "ok"]);
     expect([...d.proposals.values()].at(-1)).toMatchObject({
@@ -7433,8 +7437,8 @@ it.each(
     const key = `${edit}_location_ref`;
     const other = edit === "pickup" ? "dropoff" : "pickup";
     expect(earlier.revalidation).toBeUndefined();
-    expect.soft(earlier.partial_preparation?.args).not.toHaveProperty(key);
-    expect.soft(earlier.partial_preparation?.args).toMatchObject({
+    expect(earlier.partial_preparation?.args).not.toHaveProperty(key);
+    expect(earlier.partial_preparation?.args).toMatchObject({
       task_ref: original.taskRef,
       [`${other}_location_ref`]: trip[other].location_ref,
     });
@@ -7459,6 +7463,63 @@ it.each(
     expect(f.store.writes).toHaveLength(writes);
     expect(d.proposals.size).toBe(2);
     expect(d.rows.size).toBe(2);
+  },
+);
+
+it.each(["independent", "rejected"])(
+  "C02 omitted task_ref direct binding leaves A editable when B is %s",
+  async (mode) => {
+    const trip = await preparedOmittedTrip();
+    const { first, d, args, original, search, select, reconnect } = trip;
+    const independent = mode === "independent";
+    // A second search for the same destination does not prove a new trip.
+    const start = independent
+      ? await select(await search("pickup", "Station"))
+      : trip.pickup;
+    const end = await select(
+      await search(
+        "dropoff",
+        independent ? "Elsewhere" : "End",
+        start.task_ref,
+      ),
+    );
+    const next = {
+      ...args,
+      task_ref: start.task_ref,
+      pickup_location_ref: start.location_ref,
+      dropoff_location_ref: end.location_ref,
+    };
+    first.propose("initial", "other", "prepare_booking", next);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual([
+      "other",
+      independent ? "ok" : "rejected",
+    ]);
+    expect(d.proposals.size).toBe(independent ? 2 : 1);
+    const corrected = await select(
+      await search("pickup", "Clinic", trip.pickup.task_ref),
+    );
+    const wire = await reconnect();
+    const { tasks } = restoredProjection(wire);
+    const restored = (ref: string) =>
+      restoredPreparation(
+        wire,
+        tasks.findIndex((t) => t.task_ref === ref),
+      );
+    if (independent) expect(restored(start.task_ref).args).toMatchObject(next);
+    const call = restored(original.taskRef);
+    expect(call.args).toMatchObject({
+      ...args,
+      task_ref: original.taskRef,
+      pickup_location_ref: corrected.location_ref,
+    });
+    wire.propose("resumed", "renewA", call.name, call.args);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["renewA", "ok"]);
+    expect([...d.proposals.values()].at(-1)).toMatchObject({
+      operationRef: original.operationRef,
+      locationEvidenceRefs: [corrected.location_ref, trip.dropoff.location_ref],
+    });
   },
 );
 
