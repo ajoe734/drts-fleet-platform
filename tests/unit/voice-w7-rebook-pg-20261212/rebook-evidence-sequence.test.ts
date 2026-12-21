@@ -607,6 +607,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
     return {
       ...(await observe(state, "read", trusted)),
       entry: "read" as const,
+      reconnectRows: snapshot(state),
     };
   }
   function check(steps: readonly RebookEvidenceObservation[]) {
@@ -686,6 +687,22 @@ describe("VA-B11 chronological rebook evidence", () => {
 });
 
 describe("command boundaries", () => {
+  it("requires a fresh unchanged confirmation snapshot on each reconnect", async () => {
+    const f = journey();
+    const refused = await f.command("failed");
+    const first = await f.read("failed");
+    const last = await f.read("failed");
+    const check = () => f.check([refused, first, last]);
+    last.reconnectRows.confirmations.reverse();
+    check();
+    last.reconnectRows.confirmations[0]!.confirmed_at = null;
+    expect(check).toThrow("confirmation changed");
+    last.reconnectRows = first.reconnectRows;
+    expect(check).toThrow("reused confirmation snapshot");
+    last.reconnectRows = refused.confirmationRows;
+    expect(check).toThrow("reused confirmation snapshot");
+  });
+
   it("observes the actual immediate commit, reconnect and replay without opening tracking", async () => {
     const f = journey();
     const spy = observeTracking();
