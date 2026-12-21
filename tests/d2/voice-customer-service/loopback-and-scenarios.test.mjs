@@ -464,7 +464,21 @@ test("externalPlaybackPacing: two consecutive segments each notify once, in orde
   ]);
 });
 
-test("externalPlaybackPacing: a drain call with nothing queued yet is a harmless no-op; the marker still fires once STOP actually arrives", () => {
+/*
+ * VOICE-LOOPBACK-PLAYBACK-MARKER-20261221 R3 retest: when STOP_MEDIA_BUFFERING
+ * arrives under externalPlaybackPacing with nothing already queued ahead of
+ * it, the ack must still wait for a future tick (mirroring dequeue_frame()
+ * being driven off the channel's periodic timer, never a synchronous reply
+ * within the same WS-message turn -- see handleWorkerMediaFrame()'s doc
+ * comment, lines 373-378) rather than firing inline via #drainLeadingAcks().
+ * Firing inline made it impossible for a FLUSH_MEDIA or close arriving in
+ * that same turn (clock not yet advanced) to ever cancel it. These tests
+ * drive the mocked clock explicitly and assert both sides: no cancellation
+ * -> eventual delivery on the next tick, and FLUSH_MEDIA/close delivered
+ * before that tick -> no delivery ever, even after ticking far past it.
+ */
+test("externalPlaybackPacing: a marker with nothing queued ahead waits for a future tick, never a synchronous reply, and needs no further drain call", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const core = newExternalPacingTimingCore();
   const { connId, sent } = openExternalPacingLegForTiming(
     core,
@@ -478,16 +492,29 @@ test("externalPlaybackPacing: a drain call with nothing queued yet is a harmless
   assert.equal(core.drainExternalPlaybackFrame(connId), true);
   assert.equal(completed.length, 0);
 
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  assert.equal(
+    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
+    null,
+    "must never be the synchronous return value",
+  );
+  assert.equal(
+    completed.length,
+    0,
+    "must not fire inline within the same WS-message turn",
+  );
+  assert.deepEqual(sent, []);
+
+  t.mock.timers.tick(20);
   assert.deepEqual(
     completed,
     [marker],
-    "nothing is queued ahead of the marker, so it must not wait for another drain call",
+    "nothing is queued ahead of the marker, so it fires on the next tick without another drain call",
   );
   assert.deepEqual(sent, [`MEDIA_BUFFERING_COMPLETED ${marker}`]);
 });
 
-test("externalPlaybackPacing: STOP_MEDIA_BUFFERING with zero audio ever sent still fires, without any drain call", () => {
+test("externalPlaybackPacing: STOP_MEDIA_BUFFERING with zero audio ever sent still fires on the next tick, without any drain call", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const core = newExternalPacingTimingCore();
   const { connId, sent } = openExternalPacingLegForTiming(
     core,
@@ -497,9 +524,104 @@ test("externalPlaybackPacing: STOP_MEDIA_BUFFERING with zero audio ever sent sti
   const completed = [];
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  assert.equal(
+    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
+    null,
+  );
+  assert.equal(
+    completed.length,
+    0,
+    "must not fire inline within the same WS-message turn",
+  );
+  assert.deepEqual(sent, []);
+
+  t.mock.timers.tick(20);
   assert.deepEqual(completed, [marker]);
   assert.deepEqual(sent, [`MEDIA_BUFFERING_COMPLETED ${marker}`]);
+});
+
+test("externalPlaybackPacing: FLUSH_MEDIA sent in the same turn as a no-audio-ahead STOP cancels the pending marker before its tick ever fires", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(
+    core,
+    "sess-ext-immediate-flush-after-drain",
+  );
+  const marker = "88888888-2222-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(1));
+  assert.equal(core.drainExternalPlaybackFrame(connId), true);
+  assert.equal(completed.length, 0);
+
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
+  assert.deepEqual(
+    sent,
+    [],
+    "FLUSH_MEDIA in the same turn, clock not yet advanced, must cancel before any tick",
+  );
+
+  t.mock.timers.tick(20);
+  assert.deepEqual(
+    completed,
+    [],
+    "a flushed marker must never be delivered, even once its tick has passed",
+  );
+  assert.deepEqual(sent, []);
+  assert.equal(core.getMediaAudioSummary(connId).buffering_markers_count, 0);
+  assert.equal(core.getMediaAudioSummary(connId).flush_count, 1);
+});
+
+test("externalPlaybackPacing: FLUSH_MEDIA sent in the same turn as a zero-audio STOP cancels the pending marker before its tick ever fires", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(
+    core,
+    "sess-ext-immediate-flush-zero-audio",
+  );
+  const marker = "99999999-aaaa-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
+  assert.deepEqual(sent, []);
+
+  t.mock.timers.tick(20);
+  assert.deepEqual(completed, []);
+  assert.deepEqual(sent, []);
+  assert.equal(core.getMediaAudioSummary(connId).buffering_markers_count, 0);
+});
+
+test("externalPlaybackPacing: closing the connection in the same turn as a no-audio-ahead STOP cancels the pending marker before its tick ever fires", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newExternalPacingTimingCore();
+  const { connId, sent } = openExternalPacingLegForTiming(
+    core,
+    "sess-ext-immediate-close",
+  );
+  const marker = "bbbbbbbb-aaaa-4333-8444-555555555555";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  assert.equal(
+    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
+    null,
+  );
+  core.closeMediaConnection(connId);
+  assert.deepEqual(
+    sent,
+    [],
+    "close() in the same turn, clock not yet advanced, must cancel before any tick",
+  );
+
+  // No pending timer should remain to fire, no matter how far the clock
+  // advances, and no late reply may ever arrive after close.
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(completed, [], "no reply may ever arrive after close");
+  assert.deepEqual(sent, []);
 });
 
 test("externalPlaybackPacing: FLUSH_MEDIA discards unplayed audio and its pending marker; a later drain call never resurrects it", () => {

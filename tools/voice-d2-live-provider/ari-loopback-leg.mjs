@@ -434,13 +434,32 @@ export class AriLoopbackProtocolCore extends EventEmitter {
           connection_id: connectionId,
         });
         if (this.externalPlaybackPacing) {
-          // Control frames are drained "for free" (no timeslot) per the
-          // pinned semantics above; an external-pacing harness only
-          // supplies real timing for AUDIO hand-off
-          // (`drainExternalPlaybackFrame()`), so a marker that already has
-          // nothing queued ahead of it must fire now instead of waiting
-          // for a future drain call the harness has no reason to make.
-          if (!rec.closed) this.#drainLeadingAcks(rec, connectionId);
+          // Control frames are drained "for free" (no timeslot), but
+          // delivery is still gated on a FUTURE call reaching the queue
+          // head (`dequeue_frame()` is only ever invoked off the
+          // channel's periodic timer -- see the pinned-semantics doc
+          // comment above, lines 373-378). Firing inline here, within the
+          // very same WS-message turn that queued the ack, would make it
+          // impossible for a FLUSH_MEDIA or close arriving immediately
+          // after (still inside that turn, before any tick) to ever
+          // cancel it -- exactly the gap this guards against. An
+          // external-pacing harness supplies real timing only for AUDIO
+          // hand-off (`drainExternalPlaybackFrame()`), never for a
+          // control-only tick, so when nothing is queued ahead of this
+          // ack arm a minimal one-shot timer in its place; FLUSH_MEDIA
+          // and closeMediaConnection() already clear `rec.drainTimer` and
+          // wipe the queue (see those branches), which cancels this the
+          // same way they cancel the built-in ptime timer below.
+          if (
+            !rec.closed &&
+            !rec.drainTimer &&
+            rec.playbackQueue[0]?.kind === "ack"
+          ) {
+            rec.drainTimer = setTimeout(() => {
+              rec.drainTimer = null;
+              if (!rec.closed) this.#drainLeadingAcks(rec, connectionId);
+            }, 0);
+          }
         } else {
           this.#maybeStartDrain(rec, connectionId);
         }
@@ -503,9 +522,20 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * (see the pinned-semantics doc comment on `handleWorkerMediaFrame()`),
    * so this is safe to call eagerly from multiple call sites -- it is a
    * no-op whenever the head is an `"audio"` entry or the queue is empty.
+   *
+   * Also clears `rec.drainTimer` whenever it actually drains something:
+   * under external pacing, `handleWorkerMediaFrame()`'s STOP branch may
+   * have armed that timer to deliver this exact ack asynchronously, but
+   * `drainExternalPlaybackFrame()` can reach the same ack first (its own
+   * real audio hand-off already exposed it). Clearing here prevents that
+   * now-redundant timer from firing later on an already-drained queue.
    */
   #drainLeadingAcks(rec, connectionId) {
     while (rec.playbackQueue.length > 0 && rec.playbackQueue[0].kind === "ack") {
+      if (rec.drainTimer) {
+        clearTimeout(rec.drainTimer);
+        rec.drainTimer = null;
+      }
       const entry = rec.playbackQueue.shift();
       this.#deliverBufferingCompleted(connectionId, rec, entry);
     }
@@ -579,22 +609,66 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * `tests/e2e/voice-audio/provider/full-booking` -- named by this task's
    * acceptance criteria as the harness that might hold its own playback
    * queue -- does not exist in this worktree/dev (`git ls-tree -r
-   * origin/dev` has no such path). Per
+   * origin/dev` confirms no such path). Per
    * docs/03-runbooks/project-supervisor-continuation-20261220.md's C04
-   * entry, that harness is introduced by PR #4054, which is still only on
-   * the separate `codex/voice-e2e-live-provider-001-dev-4` branch awaiting
+   * entry it is introduced by PR #4054, pinned at commit
+   * `4fc871a1e3c40bbefd21b188d0788f83d5dda277` on the separate
+   * `codex/voice-e2e-live-provider-001-dev-4` branch, still awaiting
    * absorption into dev; PR #4070 and PR #4080 are two already-merged-to-
    * dev follow-up fixes for that same not-yet-absorbed branch (confirmed
    * via `git merge-base --is-ancestor <sha> origin/dev`), neither of which
-   * adds the full-booking harness itself. Its actual queue-ownership shape
-   * could therefore not be inspected from here (not confirmed; out of this
-   * task's write_scopes to fetch or modify).
-   * DEV-4 touch point, if/when that harness (or pbx-sip-ari-bridge.mjs)
-   * adds real inter-packet RTP pacing: construct this core via
-   * `startAriLoopbackServer({ externalPlaybackPacing: true, ... })` and
-   * call `ariServer.core.drainExternalPlaybackFrame(connectionId)` once it
-   * has finished pacing each worker media message's RTP packets, instead
-   * of relying on this file's internal ptimeMs/optimalFrameSize estimate.
+   * adds the full-booking harness itself.
+   *
+   * That pinned commit WAS read directly (`git show
+   * 4fc871a1e3c40bbefd21b188d0788f83d5dda277:<path>`, read-only, no
+   * checkout/fetch into this worktree and no write outside this task's
+   * `write_scopes`): `git grep -n "pbx-sip-ari-bridge|ariLoopback" <sha> --
+   * tests/e2e/voice-audio/provider/full-booking/*` only matches
+   * `full-booking/README.md`'s prose and `full-booking/runtime.mjs:8`'s
+   * `import { startSipAriBridge } from
+   * "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs"`; `full-booking/media.mjs`,
+   * `caller.mjs`, `conversation.mjs`, `provider-observation.mjs` and
+   * `provider-trace.mjs` have zero references to `ari-loopback`,
+   * `playbackQueue`, `drainExternalPlaybackFrame`, `externalPlaybackPacing`
+   * or `handleWorkerMediaFrame`. `full-booking/runtime.mjs` calls
+   * `startSipAriBridge(config)` with no pacing option and does no RTP work
+   * itself (confirmed by grepping that whole file for
+   * `sendBinary|pacing|setInterval|setTimeout`, which only turns up two
+   * unrelated test/process-timeout `setTimeout` calls). `pbx-sip-ari-
+   * bridge.mjs` at that SAME pinned commit is byte-identical
+   * (`diff -u <(git show <sha>:tests/e2e/voice-audio/sip-to-llm-sim/pbx-sip-ari-bridge.mjs) <(git show origin/dev:same-path)`
+   * produced no output) to the copy already inventoried two paragraphs
+   * above, and its `startSipAriBridge()` constructs this core via
+   * `startAriLoopbackServer({ ariUsername, ariPassword, stasisAppName,
+   * carrierEndpointName, dnis })` -- no `externalPlaybackPacing` key.
+   *
+   * Conclusion (confirmed by the reads above, not inferred): full-booking
+   * holds NO playback queue of its own at PR #4054's pinned commit; it
+   * delegates its entire ExternalMedia/RTP path to pbx-sip-ari-bridge.mjs
+   * unchanged, which already fans out each worker message's RTP
+   * sub-packets synchronously in one tight loop with no inter-packet delay
+   * (see the paragraph above). There is therefore no "last packet release
+   * point", FLUSH-cancellation hookup or disconnect hookup to list for
+   * full-booking specifically -- any future self-paced RTP hand-off would
+   * have to be added to pbx-sip-ari-bridge.mjs's `handleWorkerMediaFrame`
+   * override (its `encodeRtpPacket`/`rtpSock.send` loop) or to
+   * full-booking's `runtime.mjs` call site, neither of which this task may
+   * touch (outside `write_scopes`).
+   *
+   * DEV-4 touch point, if/when pbx-sip-ari-bridge.mjs (or a future
+   * full-booking-owned replacement) adds real inter-packet RTP pacing:
+   * construct this core via `startAriLoopbackServer({
+   * externalPlaybackPacing: true, ... })` and call
+   * `ariServer.core.drainExternalPlaybackFrame(connectionId)` once per
+   * worker media message, right after that message's own RTP sub-packets
+   * have all actually been paced out -- never once per RTP sub-packet,
+   * and never synchronously inside the same call that still owns
+   * un-paced audio -- instead of relying on this file's internal
+   * ptimeMs/optimalFrameSize estimate; that call's granularity already
+   * matches this core's `playbackQueue` entries (one per worker WS
+   * message, see the pinned-semantics doc comment on
+   * `handleWorkerMediaFrame()`), so no further adapter is needed on this
+   * side.
    */
   drainExternalPlaybackFrame(connectionId) {
     if (!this.externalPlaybackPacing) return false;
