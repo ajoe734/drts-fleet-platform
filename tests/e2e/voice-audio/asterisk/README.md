@@ -266,6 +266,16 @@ timeout 60s node --test "$v/rtp/ari-lifecycle-validation.test.mjs" "$v/rtp/inter
 timeout 90s node_modules/.bin/vitest run tests/unit/voice-r03-history-order-auth-20261210/history-order-auth.test.ts --maxWorkers=1 --reporter=verbose
 ```
 
+#### Revalidation after PR #4268
+
+On Gemini's approved `c245a385e`, [unit shard 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50738795761/job/156587803067) failed in the replacement receipt fault test. Shards 2–4 passed. The offline command below reproduced all 25 failures by name (14 passed, exit 1). The fixture lacked the replacement request and preflight evidence required by `verifyStep`, so confirmation returned before `rejectReceiptWrite` could observe the injected fault.
+
+```sh
+timeout 90s node_modules/.bin/vitest run tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts --maxWorkers=1 --reporter=verbose
+```
+
+Merging [PR #4268](https://github.com/ajoe734/drts-fleet-platform/pull/4268) from `dev` at `bdc5955a3` into this branch (`0e3893df9`) restored the [fixture's preflight, paired confirmations and separate transactions](../../../unit/voice-w7-rebook-followup-20261212/README.md). The fault observer and Asterisk code stayed unchanged. All 39 original cases and six new controls passed with a simulated database. The seven commands above this section also passed again (362 Asterisk, 193 adjacent, 75 ARI and interruption, 13 historical order). Node 22.23.2 and Vitest 4.1.4 recorded 688 passes overall, zero failures, skips or cancellations (exit 0).
+
 Gemini review and full CI must cover the same candidate before merge to `dev`. After merge, `VOICE-E2E-ASTERISK-001` supplies the real UA and probes to `runAsteriskLifecycle` in its hosted Asterisk stage. That card retains its candidate and real SIP/PBX, bidirectional RTP/WAV and cleanup verification for both outcomes.
 
 ### DEV-9 UA session correlation
