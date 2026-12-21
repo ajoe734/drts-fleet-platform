@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as React from "react";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -28,6 +29,11 @@ import {
 } from "../../../apps/tenant-console-web/app/bookings/new/tenant-booking-create-form-utils";
 import type { TenantBookingCreatePageModel } from "../../../apps/tenant-console-web/app/bookings/new/tenant-booking-create-form";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { getTenantRoleScopes } from "../../../apps/api/src/common/auth/auth.constants";
+import { BootstrapAuthGuard } from "../../../apps/api/src/common/auth/bootstrap-auth.guard";
+import { JwtAuthService } from "../../../apps/api/src/common/auth/jwt-auth.service";
+import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
 import { TenantPartnerService } from "../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import AddressesPage from "../../../apps/tenant-console-web/app/addresses/page";
 import NewBookingPage from "../../../apps/tenant-console-web/app/bookings/new/page";
@@ -487,10 +493,13 @@ describe("actual tenant-console-web booking validation, command serialization, a
   describe("mounted airport booking form → tenant BFF", () => {
     afterEach(() => {
       cleanup();
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
     });
 
     async function mountAirportForm() {
       router.push.mockClear();
+      router.refresh.mockClear();
       client.listCostCenters.mockResolvedValue([
         { code: "OPS", name: "Operations", activeFlag: true },
       ]);
@@ -511,8 +520,13 @@ describe("actual tenant-console-web booking validation, command serialization, a
         },
       ]);
       const create = vi.fn<(init: RequestInit) => Promise<Response>>();
+      const upstream = vi.fn<(init: RequestInit) => Promise<Response>>();
       vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
-        if (path === "/api/bookings/create") return create(init);
+        // Keep the original responses readable for separate API and BFF assertions.
+        if (path === "/api/bookings/create")
+          return (await create(init)).clone();
+        if (path === apiOrigin + bookingPath)
+          return (await upstream(init)).clone();
         if (path === "/api/bookings/policy-preview") return Response.json({});
         if (path === "/api/geo/health")
           return Response.json({
@@ -553,7 +567,7 @@ describe("actual tenant-console-web booking validation, command serialization, a
       const submit = screen.getByRole("button", { name: "Create booking" });
       const direction = screen.getByLabelText(/Airport direction/);
       const flight = screen.getByLabelText(/Flight number/);
-      return { create, submit, direction, flight };
+      return { create, upstream, submit, direction, flight };
     }
 
     it.each(["direction", "flight"] as const)(
@@ -633,6 +647,114 @@ describe("actual tenant-console-web booking validation, command serialization, a
         expect(body).toEqual(JSON.parse(String(first.body)));
       }
     }, 15000);
+
+    it("rejects a signed-in writer downgraded to viewer after the form opened", async () => {
+      vi.stubEnv("JWT_SECRET", crypto.randomUUID());
+      const requireApi = createRequire(resolve("apps/api/package.json"));
+      const { Reflector } = requireApi("@nestjs/core");
+      const { ExecutionContextHost } = requireApi(
+        "@nestjs/core/helpers/execution-context-host",
+      );
+      const jwt = new JwtAuthService();
+      const guard = new BootstrapAuthGuard(new Reflector(), jwt);
+      async function sessionClient(role: "tenant_admin" | "tenant_viewer") {
+        const { token } = await jwt.issueSessionToken({
+          authMode: "jwt_bearer",
+          actorType: "tenant_admin",
+          actorId: "booking-operator",
+          realm: "tenant",
+          tenantId,
+          sessionId: "booking-session",
+          roleFamilies: ["tenant"],
+          roles: [role],
+          scopes: [...getTenantRoleScopes(role)!],
+        });
+        return createTenantBearerClient(apiOrigin, token, tenantId);
+      }
+      function authorize(method: string, headers: HeadersInit) {
+        const request = {
+          method,
+          url: bookingPath,
+          headers: Object.fromEntries(new Headers(headers)),
+        };
+        const handler =
+          method === "GET"
+            ? OwnedMobilityController.prototype.listTenantBookings
+            : OwnedMobilityController.prototype.createTenantBooking;
+        return guard.canActivate(
+          new ExecutionContextHost([request], OwnedMobilityController, handler),
+        );
+      }
+
+      const writer = await sessionClient("tenant_admin");
+      getTenantClientForRouteHandler.mockResolvedValue(writer);
+      expect(await authorize("POST", writer.defaultHeaders)).toBe(true);
+      const { create, upstream, submit, direction } = await mountAirportForm();
+      fireEvent.change(direction, { target: { value: "dropoff" } });
+      expect(submit).toHaveProperty("disabled", false);
+
+      // Reissue the same actor's session with the catalog's read-only grants.
+      const viewer = await sessionClient("tenant_viewer");
+      getTenantClientForRouteHandler.mockResolvedValue(viewer);
+      expect(await authorize("GET", viewer.defaultHeaders)).toBe(true);
+      create.mockImplementation((init) =>
+        createTenantBookingRoute(
+          new NextRequest(
+            new Request("https://tenant.example/api/bookings/create", init),
+          ),
+        ),
+      );
+      upstream.mockImplementation(async (init) => {
+        try {
+          await authorize(init.method!, init.headers!);
+        } catch (error) {
+          if (!(error instanceof ApiRequestError)) throw error;
+          return Response.json(error.getResponse(), {
+            status: error.getStatus(),
+          });
+        }
+        throw new Error("Viewer reached the booking write handler");
+      });
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await act(async () => {
+        fireEvent.click(submit);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(getTenantClientForRouteHandler).toHaveBeenCalledTimes(1);
+      expect(upstream).toHaveBeenCalledTimes(1);
+      const [posted] = upstream.mock.calls[0]!;
+      expect(posted.method).toBe("POST");
+      expect(new Headers(posted.headers).get("Authorization")).toBe(
+        viewer.defaultHeaders.Authorization,
+      );
+      const denied = await upstream.mock.results[0]!.value;
+      expect(denied.status).toBe(403);
+      const denial = await denied.json();
+      expect(denial).toMatchObject({
+        error: {
+          code: "AUTH_SCOPE_DENIED",
+          details: {
+            requiredScopes: ["tenant:write"],
+            grantedScopes: expect.arrayContaining(["tenant:read"]),
+          },
+        },
+      });
+      expect(denial.error.details.grantedScopes).not.toContain("tenant:write");
+      const response = await create.mock.results[0]!.value;
+      expect(response.ok).toBe(false);
+      const result = await response.json();
+      expect(result.error).toBeTruthy();
+      expect(result).not.toHaveProperty("booking");
+      expect(result).not.toHaveProperty("receipt");
+      expect(screen.getByText("Booking creation failed")).toBeTruthy();
+      expect(screen.queryByText(/Resource: booking/)).toBeNull();
+      // Cover both the 500 ms completed and 1200 ms accepted redirects.
+      await act(() => vi.advanceTimersByTimeAsync(1500));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(router.refresh).not.toHaveBeenCalled();
+    }, 15000);
   });
 
   it("rejects a missing tenant session at the route boundary before contacting the API", async () => {
@@ -644,11 +766,11 @@ describe("actual tenant-console-web booking validation, command serialization, a
       passengers: [],
     });
     const res = await createTenantBookingRoute(
-      new NextRequest("http://localhost:3004/api/bookings/create", {
+      new NextRequest("https://tenant.example/api/bookings/create", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Idempotency-Key": "console-revoked-key",
+          "Idempotency-Key": "console-unauthenticated-key",
         },
         body: JSON.stringify(command),
       }),
