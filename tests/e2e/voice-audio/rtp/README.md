@@ -666,7 +666,7 @@ timeout 60s python3 -B tools/ci/check_test_coverage.py
 
 ## VOICE-E2E-RTP-001-DEV-18 分軌與 bundle 的生命週期對照
 
-基準 `origin/dev` 為 `80f3b0794c3f794e2dee5c0f1650676cb9d50629`，含 #4212。新增[邊界測試](./ari-lifecycle-validation.test.mjs) 版本 `f4301f3bbd25e68a488137c17b47878682a72e42`，實作版本 `8d80a602a21fff4215071efc699e13b10ac1513c`。固定 SIP 掛斷 900 ms，channel 開始 5 ms、入橋 12 ms、ExternalMedia 啟動 11 ms、channel 結束 910 ms，每次只改表中欄位。
+初始基準 `80f3b0794c3f794e2dee5c0f1650676cb9d50629` 已含 DEV-17（#4212）。新增[邊界測試](./ari-lifecycle-validation.test.mjs) 版本 `f4301f3bbd25e68a488137c17b47878682a72e42`，實作版本 `8d80a602a21fff4215071efc699e13b10ac1513c`。從 `5fa78584a7d66faaa856aa5c86fb90ef47d116b3` 合併 `origin/dev` 的 `f9595c652b596f07038f9b508ab29362677fe6e9` 後重驗。固定 SIP 掛斷 900 ms，channel 開始 5 ms、入橋 12 ms、ExternalMedia 啟動 11 ms、channel 結束 910 ms，每次只改表中欄位。
 
 | 驗收與觸發情境                                                                     | 基準投影       | 修正後與正式 bundle 對照                                                                                                                                                               |
 | ---------------------------------------------------------------------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -709,14 +709,27 @@ for (const [ari, inviteMs = 0, valid = false] of [
 }
 JS
 )
+timeout 30s node --test --test-reporter=spec --test-name-pattern='requires invite <= answer|a passing (playout|deadline) must fit' "$d"/{capture-window-validation,interrupt-evidence-binding}.test.mjs
 timeout 30s node --test --test-reporter=spec "$d"/ari-lifecycle-validation.test.mjs
 timeout 90s node --test --test-reporter=spec "$d"/*.test.mjs
 timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.ts
 timeout 60s node --test --test-reporter=spec "$d"/../faults/{fault-media-evidence,fault-conversation-media}.test.mjs
+files=("$d"/{track-evidence,ari-lifecycle-validation.test,capture-window-validation.test,interrupt-evidence-binding.test}.mjs)
+timeout 30s node_modules/.bin/eslint "${files[@]}" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "${files[@]}" "$d"/README.md
+timeout 60s python3 -B tools/ci/check_test_coverage.py
+git diff --check origin/dev
 ```
 
-新增測試從 5 通過、8 失敗（退出 1）到 13 通過（退出 0）。RTP 全套含新增案例，366 通過、3 失敗（退出 1）。Vitest 6/6、FAULT 呼叫端 60/60 均退出 0。各次略過及取消皆為 0。工作樹 `.local/VOICE-E2E-RTP-001-DEV-18/` 保留 `baseline.log`、`fixed.log`、`bundle-check.log`、`interrupt-probe.log`、`red.log`、`focused.log`、`rtp.log`、`vitest.log` 與 `faults.log`。
+沿用 DEV-17 的載入方式，將 `git show` 版本換成 `f9595c652b596f07038f9b508ab29362677fe6e9`，以基準 `track-evidence.mjs` 跑新增測試，5 通過、8 失敗（退出 1）。[checkCaptureWindow](./track-evidence.mjs) 改為一次檢查 SIP 與 ARI 快照後，新增測試 13/13。首次 RTP 全套 366 通過、3 失敗（退出 1）。合併後的 `e5f24624c07d8d88149713ce0759439d18089406` 以第二條命令重現同三例 `invalid_ari_lifecycle`（0 通過、3 失敗，退出 1）。
 
-驗收 3 尚有三個既有正例的 ARI 時間矛盾。[SIP 相等案例](./capture-window-validation.test.mjs) 將 INVITE 移至 10 ms，channel 仍在 5 ms 開始。[插話 playout 與 deadline 案例](./interrupt-evidence-binding.test.mjs) 將掛斷延至 921 ms，channel 仍在 910 ms 結束。兩檔需補寫入範圍，分別將正例的 channel 起點及終點對齊 10 和 921 ms，保留原先的邊界斷言再重跑。
+| 驗收 3 既有正例                                              | 原因與修正位置                                                                  | 修正後的邊界斷言                                                                                            |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [INVITE 與接聽相等](./capture-window-validation.test.mjs)    | INVITE 移至 10 ms，channel 仍在 5 ms 開始。只將該例的 channel 起點對齊 INVITE。 | `unchanged` 確認媒體雜湊相同。INVITE 晚於接聽或接聽等於掛斷仍報 `invalid_sip_lifecycle`。                   |
+| [playout 與 deadline](./interrupt-evidence-binding.test.mjs) | 掛斷延至 921 ms，channel 仍在 910 ms 結束。只將這組的 channel 終點設為 921 ms。 | `checkHangupBoundary` 在 921 ms 保留原截止值，920、901、900 ms 均報 `interrupt_window_exceeds_sip_window`。 |
 
-驗收 5 待回歸通過後交 Codex2 同 SHA 獨審、完整 CI 與 dev 合併。原卡 `VOICE-E2E-RTP-001` 於產生 `execution.observed.media` 前以同通雙向實收封包、SIP／ARI 觀測及計數接回 `buildTrackEvidence`。以上皆為離線合成測試，實際 UA、PBX、hosted 與外部驗收由原卡處理。
+測資修正版 `a0910fe1f493e5061dfa1e2131b7a7a843c0b42b` 重跑三例 3/3，RTP Node 全套 369/369（含三例及新增 13 項），Vitest 4.1.4 共 6/6，FAULT 60/60。11 組 bundle 及 10 組插話對照各自通過，隨附原檔測試分別為 55/55、62/62，已計入 RTP 全套。修正版各命令均退出 0，失敗、略過及取消均為 0。測試收集檢查涵蓋 129 檔。
+
+本輪工作樹 `.local/VOICE-E2E-RTP-001-DEV-18/fixture-sync/` 內的 `old-replay.log`、`old-bundle.log` 記錄基準，`before.log`、`after.log` 記錄三例，`bundle-check.log`、`interrupt-probe.log` 記錄兩組對照，`focused.log`、`rtp.log`、`vitest.log`、`faults.log` 和 `results.log` 記錄離線回歸與檢查。
+
+驗收 5 的候選 SHA 與 PR 見本卡 handoff，待 Codex2 同 SHA 獨審、完整 CI 與 dev 合併。原卡 `VOICE-E2E-RTP-001` 於產生 `execution.observed.media` 前以同通雙向實收封包、SIP／ARI 觀測及計數接回 `buildTrackEvidence`。以上皆為離線合成測試，實際 UA、PBX、hosted 與外部驗收由原卡處理。
