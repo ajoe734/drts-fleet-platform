@@ -1,4 +1,6 @@
 import test from "node:test";
+import { spawn } from "node:child_process";
+import { publishReadback } from "./readback-ipc.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
@@ -61,6 +63,8 @@ import {
   apiEnvironment,
   checkApiAuth,
   collectReadback,
+  expireCall,
+  watchReadback,
   ingressOptions,
   observeChild,
   projectLocationDiagnostics,
@@ -1848,7 +1852,7 @@ const missing = { mode: "search", field: "pickup" };
 const complete = { ...missing, description: privateMarker };
 const locationCall = (id, args) => ({ id, name: "resolve_location", args });
 
-function localVertex(t, wrap = (Socket) => Socket) {
+function localVertex(t, wrap = (Socket) => Socket, overrides = {}) {
   const sockets = [];
   class MemorySocket extends EventTarget {
     readyState = 1;
@@ -1947,6 +1951,7 @@ function localVertex(t, wrap = (Socket) => Socket) {
     pbx: { sendAudio() {}, flush() {} },
     createDuplexSession: () => session,
     executeToolCall: (...args) => execute("unit", ...args),
+    ...overrides,
   });
   t.after(() => route.close());
   const normal = sockets[0];
@@ -2653,4 +2658,293 @@ test("readback preserves results, receiver and thrown objects, including optiona
     assert.equal(proc.listenerCount("message"), 0);
     assert.equal(proc.listenerCount("disconnect"), 0);
   }
+});
+
+function observeRoute(now) {
+  return observeReadback({
+    route: routes.NativeVoiceCallRoute.prototype,
+    gemini: gemini.GeminiLiveDuplexSession.prototype,
+    echo: echo.ConfirmationEchoReference.prototype,
+    now,
+  });
+}
+
+// Same production scheduler, echo reference, output fence and session with
+// and without observation. Stub only presentation, playback and transport.
+async function exerciseOwnership(t, mode, observed) {
+  let ms = 41;
+  const observation = observed ? observeRoute(() => ms) : null;
+  const calls = [];
+  const { normal, route } = localVertex(t, undefined, {
+    async executeToolCall(proposal, id) {
+      return {
+        tool: proposal.name,
+        outcome: "ok",
+        data: {
+          proposal_ref: proposal.args.proposal_ref,
+          confirmation_id: "conf_unit",
+          authoritative_readback: privateMarker,
+        },
+        correlation_ref: id,
+      };
+    },
+    async playConfirmationReadback(_result, _signal, meta) {
+      const frame = Buffer.from(
+        Array.from({ length: 160 }, (_, i) => (i % 2 ? 12 : 140)),
+      );
+      meta.onReadbackFrameTransmitted(frame);
+      meta.onArmed(1);
+      return true;
+    },
+    pbx: {
+      sendAudio(_id, data, sent) {
+        calls.push(data.length);
+        if (mode === "throw") throw Error(privateMarker);
+        if (mode !== "unknown") sent();
+      },
+      flush() {
+        calls.push("flush");
+      },
+    },
+  });
+  const event = (kind, responseId, length) => {
+    calls.push(kind);
+    const result = route.handleDuplexEvent({
+      kind,
+      responseId,
+      itemId: "unit",
+      audio: Buffer.alloc(length, 255),
+    });
+    calls.push([result, !!route.completedReadback, route.activeResponseId]);
+  };
+  try {
+    normal.calls({
+      id: "present",
+      name: "present_confirmation",
+      args: { proposal_ref: "prop_unit" },
+    });
+    await drain();
+    assert.ok(route.completedReadback);
+    ms = 53;
+    event("response_started", "one", 0);
+    event("audio_output", "one", 117);
+    if (route.completedReadback) {
+      event("audio_output", "one", 203);
+      ms = 62;
+      if (mode === "overflow") {
+        for (let i = 0; i < 3; i++) event("audio_output", "one", 80000);
+        if (route.completedReadback) {
+          event("response_started", "two", 0);
+          event("audio_output", "two", 80000);
+        }
+      } else if (mode === "disconnect") normal.close();
+      else if (mode === "other") route.clearConfirmationReadback();
+      else {
+        if (mode === "transfer") {
+          const access = route.fence.issueAccess("worker");
+          route.fence.transfer(access, "human", "agent");
+        } else route.fence.localClear();
+        route.handleInboundAudio(Buffer.alloc(160, 255));
+      }
+    }
+    assert.equal(route.completedReadback, undefined);
+    route.clearConfirmationReadback();
+    await drain();
+    return { calls, stats: observation?.stats };
+  } finally {
+    route.close();
+    observation?.restore();
+  }
+}
+
+test("readback creation, clear and capacity diagnostics preserve synchronous route ordering", async (t) => {
+  const reserves =
+    typeof echo.ConfirmationEchoReference.prototype.reserveFollowUp ===
+    "function";
+  for (const [mode, code] of Object.entries({
+    overflow: 1,
+    generation: 2,
+    transfer: 3,
+    disconnect: 3,
+    unknown: 4,
+    throw: 4,
+    other: 5,
+  })) {
+    const plain = await exerciseOwnership(t, mode, false);
+    const { calls, stats } = await exerciseOwnership(t, mode, true);
+    assert.deepEqual(calls, plain.calls, mode);
+    assert.equal(stats.created, 1, mode);
+    assert.equal(stats.cleared, 1, mode);
+    assert.equal(stats.playback_ms, 41);
+    assert.equal(stats.clear_reasons[code - 1], 1, mode);
+    const stopped = reserves && mode === "overflow";
+    assert.equal(stats.capacity_stops, Number(stopped), mode);
+    assert.deepEqual(
+      stats.changes.map((c) => c.code),
+      stopped ? [0, 6, 1] : [0, code],
+      mode,
+    );
+    assert.deepEqual(stats.changes[0], {
+      ms: 41,
+      code: 0,
+      frames: 0,
+      provider_frames: 0,
+    });
+    assert.deepEqual(
+      stats.changes.at(-1),
+      {
+        ms: code === 4 ? 53 : 62,
+        code,
+        frames: code === 4 ? 0 : code === 1 ? (stopped ? 1002 : 1502) : 2,
+        provider_frames: code === 4 ? 1 : code === 1 ? (stopped ? 6 : 5) : 2,
+      },
+      mode,
+    );
+    assert(validReadbackStats(stats));
+    assert(!formatSafeStructuredLog(stats).includes(privateMarker));
+    for (const bad of [
+      { code: 7 },
+      { ms: -1 },
+      { frames: 0.5 },
+      { secret: privateMarker },
+    ])
+      assert(
+        !validReadbackStats({
+          ...stats,
+          changes: [{ ...stats.changes[0], ...bad }],
+        }),
+      );
+  }
+});
+
+// A real fork/IPC channel and the same publisher as the preload. No server,
+// socket, worker entry point, signal handler or exit-time flush in this child.
+for (const mode of ["timeout", "SIGTERM", "SIGKILL", "final"]) {
+  test("readback IPC survives " + mode, { timeout: 10000 }, async (t) => {
+    const proc = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import { publishReadback } from "./readback-ipc.mjs";
+      import { observeReadback } from "./readback-observation.mjs";
+      const noop = () => {};
+      const gemini = {appendApplicationEvent:noop, requestConfirmationDecision:noop};
+      const route = {handleInboundAudio:noop};
+      const echo = {checkAnswerPacket:noop,canIsolateAnswer:noop,dispose:noop};
+      const observation = observeReadback({route,echo,gemini});
+      publishReadback(process, observation, 50);
+      process.on("message", m => {
+        if (m === "advance") route.handleInboundAudio();
+      });
+      gemini.appendApplicationEvent({event_type:"confirmation_readback_completed"});
+    `,
+      ],
+      {
+        cwd: new URL(".", import.meta.url),
+        stdio: ["ignore", "ignore", "inherit", "ipc"],
+      },
+    );
+    const diagnostics = {};
+    watchReadback(proc, diagnostics);
+    const exited = once(proc, "exit");
+    t.after(async () => {
+      if (proc.exitCode === null && proc.signalCode === null)
+        proc.kill("SIGKILL");
+      await exited;
+    });
+    const next = async () => {
+      const [msg] = await once(proc, "message", { signal: t.signal });
+      assert(validReadbackStats(msg.readback_snapshot));
+      assert.equal(diagnostics.readback, msg.readback_snapshot);
+    };
+    await next();
+    assert.equal(diagnostics.readback.completed, 1);
+    assert.equal(diagnostics.readback.inbound, 0);
+    proc.send("advance");
+    // No change notification for a plain inbound packet. This update
+    // must arrive via the periodic timer.
+    do {
+      await next();
+    } while (diagnostics.readback.inbound === 0);
+    const last = diagnostics.readback;
+    assert.equal(last.inbound, 1);
+    assert(last.snapshot_ms >= last.playback_ms);
+    if (mode === "final") {
+      await collectReadback(proc, diagnostics);
+      assert.equal(diagnostics.readback_final, 1);
+      assert.equal(diagnostics.readback.inbound, 1);
+      assert(diagnostics.readback.snapshot_ms >= last.snapshot_ms);
+      proc.disconnect();
+      return;
+    }
+    if (mode === "timeout") {
+      const abort = new AbortController();
+      setTimeout(expireCall, 1, abort, proc);
+      await once(abort.signal, "abort", { signal: t.signal });
+    } else proc.kill(mode);
+    const [, signal] = await exited;
+    assert.equal(signal, mode === "timeout" ? "SIGKILL" : mode);
+    await collectReadback(proc, diagnostics);
+    assert.equal(diagnostics.readback_final, 0);
+    assert.equal(diagnostics.readback.inbound, 1);
+    assert(diagnostics.readback.snapshot_ms >= last.snapshot_ms);
+  });
+}
+
+test("readback IPC coalesces writes off the media stack and rejects malformed replacements", async (t) => {
+  const observation = observeRoute();
+  t.after(observation.restore);
+  const sent = [];
+  const channel = Object.assign(new EventEmitter(), {
+    connected: true,
+    send(message, cb) {
+      sent.push({ message: structuredClone(message), cb });
+      return false;
+    },
+  });
+  const stop = publishReadback(channel, observation, 60000);
+  t.after(stop);
+  const append =
+    gemini.GeminiLiveDuplexSession.prototype.appendApplicationEvent;
+  const event = { event_type: "confirmation_readback_completed" };
+  // Use a real Gemini session to drive the completion notification.
+  const { session: actual } = localVertex(t);
+  append.call(actual, event);
+  assert.equal(sent.length, 0);
+  await drain();
+  assert.equal(sent.length, 1);
+  for (let i = 0; i < 100; i++) observation.onChange();
+  await drain();
+  assert.equal(sent.length, 1);
+  sent[0].cb();
+  await drain();
+  assert.equal(sent.length, 2);
+  const diagnostics = {};
+  const parent = Object.assign(new EventEmitter(), {
+    connected: true,
+    send() {
+      this.emit("message", {
+        readback_stats: { ...observation.stats, extra: privateMarker },
+      });
+    },
+  });
+  watchReadback(parent, diagnostics);
+  parent.emit("message", sent[0].message);
+  parent.emit("message", {
+    readback_snapshot: { ...observation.stats, changes: [privateMarker] },
+  });
+  await collectReadback(parent, diagnostics);
+  assert.equal(diagnostics.readback_final, 0);
+  assert.equal(diagnostics.readback, sent[0].message.readback_snapshot);
+  parent.emit("disconnect");
+  assert.equal(parent.listenerCount("message"), 0);
+  channel.send = () => {
+    throw Error(privateMarker);
+  };
+  sent[1].cb(Error(privateMarker));
+  observation.onChange();
+  await drain();
+  assert(!JSON.stringify(observation.stats).includes(privateMarker));
 });
