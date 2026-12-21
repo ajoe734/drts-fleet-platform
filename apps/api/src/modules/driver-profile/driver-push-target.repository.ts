@@ -479,10 +479,13 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
       // explicitly re-enabled after DELETE, even across
       // more than one intervening rebind, as long as no *other* driver/device
       // has since held the token. For split-slot rebinds where a prior
-      // `token_rebound` row shares either driver_id or device_id (but not
-      // both), reject replays when this driver/device already established a
-      // different target or while another active binding currently holds the
-      // token, without globally killing a still-valid transferred token.
+      // `token_rebound` row (or an untouched row on a revoked prior binding)
+      // shares either driver_id or device_id (but not both), reject replays
+      // when this driver/device already established a different target or
+      // while another active binding holds (or explicitly unregistered) the
+      // token, without globally killing a still-valid transferred token so
+      // the other active binding can perform its first legitimate handoff
+      // regardless of POST arrival order.
       // `token_rotated` is a permanent death marker and is checked globally.
       // Validate history before mutating any row in the transaction.
       const staleResult = await client.query<StaleTokenHistoryRow>(
@@ -496,8 +499,27 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
               OR status_reason = 'token_rotated'
               OR (
                 (history.driver_id = $4 OR history.device_id = $5)
-                AND history.status = 'revoked'
-                AND history.status_reason = 'token_rebound'
+                AND (
+                  (history.status = 'revoked' AND history.status_reason = 'token_rebound')
+                  OR (
+                    (
+                      history.status = 'active'
+                      OR (
+                        history.status = 'revoked'
+                        AND history.status_reason = 'driver_unregistered'
+                      )
+                    )
+                    AND EXISTS (
+                      SELECT 1
+                      FROM iam.driver_device_bindings prior_binding
+                      WHERE prior_binding.binding_id = history.binding_id
+                        AND (
+                          prior_binding.status <> 'active'
+                          OR prior_binding.revoked_at IS NOT NULL
+                        )
+                    )
+                  )
+                )
                 AND NOT EXISTS (
                   SELECT 1 FROM iam.driver_push_device_targets current_target
                   WHERE current_target.provider = $1
@@ -532,7 +554,7 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
                         established_target.status IN ('active', 'invalidated')
                         OR (
                           established_target.status = 'revoked'
-                          AND established_target.status_reason IN ('driver_unregistered', 'token_rebound')
+                          AND established_target.status_reason IN ('driver_unregistered', 'token_rebound', 'token_rotated')
                         )
                       )
                   )
@@ -540,12 +562,17 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
                     SELECT 1
                     FROM iam.driver_push_device_targets other_holder
                     JOIN iam.driver_device_bindings other_binding
-                      ON other_binding.binding_id = other_holder.binding_id
-                     AND other_binding.driver_id = other_holder.driver_id
+                      ON other_binding.driver_id = other_holder.driver_id
                      AND other_binding.device_id = other_holder.device_id
                     WHERE other_holder.provider = $1
                       AND other_holder.token_sha256 = $2
-                      AND other_holder.status = 'active'
+                      AND (
+                        other_holder.status = 'active'
+                        OR (
+                          other_holder.status = 'revoked'
+                          AND other_holder.status_reason = 'driver_unregistered'
+                        )
+                      )
                       AND (other_holder.driver_id <> $4 OR other_holder.device_id <> $5)
                       AND other_binding.status = 'active'
                       AND other_binding.revoked_at IS NULL
@@ -579,43 +606,6 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
             : "token_stale_for_binding",
         );
       }
-
-      // A device or driver that takes over this binding's slot permanently
-      // retires any other still-pending token left behind on a *different*
-      // binding that is now superseded because it shares this binding's
-      // device (a device reassigned to another driver) or this binding's
-      // driver (a driver's replacement device) and is no longer active.
-      // Same-identity re-registration (`registerTarget` on the *same*
-      // driver/device, a new binding) already converges on this through the
-      // scoped marker below; this covers the first registration under a
-      // genuinely new driver/device combination, before that marker can run.
-      // Excludes the token now being carried forward so a first legitimate
-      // same-token transfer is never marked dead. Runs after stale validation
-      // so rejected requests never mutate rows.
-      await client.query(
-        `
-          UPDATE iam.driver_push_device_targets AS t
-          SET status = 'revoked',
-              status_reason = 'token_rotated',
-              revoked_at = COALESCE(t.revoked_at, now()),
-              updated_at = now()
-          FROM iam.driver_device_bindings AS prior
-          WHERE t.binding_id = prior.binding_id
-            AND prior.binding_id <> $1
-            AND (prior.device_id = $2 OR prior.driver_id = $3)
-            AND (prior.status <> 'active' OR prior.revoked_at IS NOT NULL)
-            AND t.provider = $5
-            AND t.token_sha256 <> $4
-            AND (t.status = 'active' OR (t.status = 'revoked' AND t.status_reason = 'driver_unregistered'))
-        `,
-        [
-          binding.binding_id,
-          binding.device_id,
-          binding.driver_id,
-          tokenSha256,
-          command.provider,
-        ],
-      );
 
       const existingResult = await client.query<SafeTargetRow>(
         `

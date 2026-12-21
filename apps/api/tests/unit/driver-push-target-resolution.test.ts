@@ -278,43 +278,6 @@ function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
       };
     }
 
-    if (sql.includes("FROM iam.driver_device_bindings AS prior")) {
-      const [bindingId, deviceId, driverId, tokenSha, provider] = values as [
-        string,
-        string,
-        string,
-        string,
-        string,
-      ];
-      const now = nextNow();
-      const priorBindingIds = new Set(
-        bindings
-          .filter(
-            (b) =>
-              b.binding_id !== bindingId &&
-              (b.device_id === deviceId || b.driver_id === driverId) &&
-              !(b.status === "active" && b.revoked_at === null),
-          )
-          .map((b) => b.binding_id),
-      );
-      for (const t of targets) {
-        if (
-          priorBindingIds.has(t.binding_id) &&
-          t.provider === provider &&
-          t.token_sha256 !== tokenSha &&
-          (t.status === "active" ||
-            (t.status === "revoked" &&
-              t.status_reason === "driver_unregistered"))
-        ) {
-          t.status = "revoked";
-          t.status_reason = "token_rotated";
-          t.revoked_at ??= now;
-          t.updated_at = now;
-        }
-      }
-      return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
-    }
-
     if (
       sql.includes(
         "SELECT status, status_reason FROM iam.driver_push_device_targets",
@@ -351,23 +314,37 @@ function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
             established.status === "invalidated" ||
             (established.status === "revoked" &&
               (established.status_reason === "driver_unregistered" ||
-                established.status_reason === "token_rebound"))),
+                established.status_reason === "token_rebound" ||
+                established.status_reason === "token_rotated"))),
       );
       const hasOtherActiveBindingHolder = targets.some(
         (other) =>
           other.provider === provider &&
           other.token_sha256 === tokenSha &&
-          other.status === "active" &&
+          (other.status === "active" ||
+            (other.status === "revoked" &&
+              other.status_reason === "driver_unregistered")) &&
           (other.driver_id !== driverId || other.device_id !== deviceId) &&
           bindings.some(
             (b) =>
-              b.binding_id === other.binding_id &&
               b.driver_id === other.driver_id &&
               b.device_id === other.device_id &&
               b.status === "active" &&
               b.revoked_at === null,
           ),
       );
+      const isPriorRevokedBinding = (bindingId: string) =>
+        bindings.some(
+          (b) =>
+            b.binding_id === bindingId &&
+            (b.status !== "active" || b.revoked_at !== null),
+        );
+      const isSplitSlotHistoryCandidate = (t: (typeof targets)[number]) =>
+        (t.status === "revoked" && t.status_reason === "token_rebound") ||
+        ((t.status === "active" ||
+          (t.status === "revoked" &&
+            t.status_reason === "driver_unregistered")) &&
+          isPriorRevokedBinding(t.binding_id));
       const matches = targets
         .filter(
           (t) =>
@@ -376,8 +353,7 @@ function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
             (t.status === "invalidated" ||
               t.status_reason === "token_rotated" ||
               ((t.driver_id === driverId || t.device_id === deviceId) &&
-                t.status === "revoked" &&
-                t.status_reason === "token_rebound" &&
+                isSplitSlotHistoryCandidate(t) &&
                 !hasCurrentCustody &&
                 ((t.driver_id === driverId && t.device_id === deviceId) ||
                   hasEstablishedAlternative ||
@@ -2892,6 +2868,300 @@ describe("DriverPushTargetRepository & DriverProfileModule resolution (offline)"
     ).toEqual([sha256(TOKEN_2)]);
   });
 
+  const setupSplitSlotTwoDevices = async () => {
+    const h = createDeliveryHarness();
+    const d3 = "ios-res-replacement-999";
+    const body1 = {
+      platform: "ios",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.0.0",
+      token: TOKEN_1,
+    };
+    const body2 = {
+      ...body1,
+      token: TOKEN_2,
+    };
+    await h.controller.registerPushDevice(
+      makeIdentity(DRIVER_ID, BINDING_1),
+      body1,
+    );
+    const now = new Date().toISOString();
+    h.mockDb.revokeBinding(BINDING_1);
+    h.profileService.recordDeviceBindingRevocation(DRIVER_ID, BINDING_1, now);
+    h.mockDb.revokeBinding(BINDING_2);
+    h.profileService.recordDeviceBindingRevocation(
+      OTHER_DRIVER_ID,
+      BINDING_2,
+      now,
+    );
+    const bindingBOnD1 = "drvbind-b-on-d1";
+    const bindingAOnD3 = "drvbind-a-on-d3";
+    h.mockDb.addBinding({
+      binding_id: bindingBOnD1,
+      driver_id: OTHER_DRIVER_ID,
+      device_id: DEVICE_1,
+      status: "active",
+      revoked_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+    h.profileService.recordDeviceBinding(OTHER_DRIVER_ID, {
+      bindingId: bindingBOnD1,
+      deviceId: DEVICE_1,
+      deviceLabel: "Driver B on D1",
+      status: "active",
+      issuedAt: now,
+      refreshedAt: now,
+      revokedAt: null,
+    });
+    h.mockDb.addBinding({
+      binding_id: bindingAOnD3,
+      driver_id: DRIVER_ID,
+      device_id: d3,
+      status: "active",
+      revoked_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+    h.profileService.recordDeviceBinding(DRIVER_ID, {
+      bindingId: bindingAOnD3,
+      deviceId: d3,
+      deviceLabel: "Driver A on D3",
+      status: "active",
+      issuedAt: now,
+      refreshedAt: now,
+      revokedAt: null,
+    });
+    return {
+      h,
+      now,
+      d3,
+      body1,
+      body2,
+      bindingBOnD1,
+      bindingAOnD3,
+      identityA: makeIdentity(DRIVER_ID, bindingAOnD3),
+      identityB: makeIdentity(OTHER_DRIVER_ID, bindingBOnD1),
+    };
+  };
+
+  it.each([
+    ["two-devices", "headerless"],
+    ["two-devices", "fresh-key"],
+    ["inverse", "headerless"],
+    ["inverse", "fresh-key"],
+  ] as const)(
+    "rejects a deleted transferred token replayed on the other split slot before T2 (%s, %s) while allowing holder resume and subsequent handoff",
+    async (direction, mode) => {
+      const s = await setupSplitSlotTwoDevices();
+      const holder = direction === "two-devices" ? s.identityB : s.identityA;
+      const rival = direction === "two-devices" ? s.identityA : s.identityB;
+      const holderBindingId =
+        direction === "two-devices" ? s.bindingBOnD1 : s.bindingAOnD3;
+      const holderDriverId =
+        direction === "two-devices" ? OTHER_DRIVER_ID : DRIVER_ID;
+      const rivalDriverId =
+        direction === "two-devices" ? DRIVER_ID : OTHER_DRIVER_ID;
+      const holderDeviceId = direction === "two-devices" ? DEVICE_1 : s.d3;
+
+      await s.h.controller.registerPushDevice(holder, s.body1);
+      expect(
+        (await s.h.controller.unregisterPushDevice(holder, holderBindingId))
+          .data.revoked,
+      ).toBe(true);
+
+      const staleKey = mode === "fresh-key" ? "stale-key" : undefined;
+      await expect(
+        s.h.controller.registerPushDevice(rival, s.body1, staleKey, staleKey),
+      ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+
+      expect(await s.h.repository.resolveActiveTargets(rivalDriverId)).toEqual(
+        [],
+      );
+      expect(await s.h.repository.resolveActiveTargets(holderDriverId)).toEqual(
+        [],
+      );
+
+      const rivalInstruction = makeIncidentHoldInstruction(rivalDriverId);
+      const rivalDelivery = await s.h.pushService.sendUrgentInstruction({
+        driverId: rivalDriverId,
+        instruction: rivalInstruction,
+        resolveLatestInstruction: async () => ({
+          instruction: rivalInstruction,
+        }),
+      });
+      expect(rivalDelivery).toMatchObject({
+        status: "rejected",
+        reason: "no_active_device",
+      });
+      expect(s.h.sentTokens).toEqual([]);
+
+      await expect(
+        s.h.controller.registerPushDevice(holder, s.body1),
+      ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+
+      const resumed = await s.h.controller.registerPushDevice(
+        holder,
+        s.body1,
+        "holder-resume",
+        "holder-resume",
+      );
+      expect(resumed.data.status).toBe("active");
+
+      const holderInstruction = makeIncidentHoldInstruction(holderDriverId);
+      const holderDelivery = await s.h.pushService.sendUrgentInstruction({
+        driverId: holderDriverId,
+        instruction: holderInstruction,
+        resolveLatestInstruction: async () => ({
+          instruction: holderInstruction,
+        }),
+      });
+      expect(holderDelivery.status).toBe("accepted");
+      expect(s.h.sentTokens).toEqual([TOKEN_1]);
+
+      // Legitimate subsequent handoff after holder DELETE and V0078 revocation.
+      expect(
+        (await s.h.controller.unregisterPushDevice(holder, holderBindingId))
+          .data.revoked,
+      ).toBe(true);
+      s.h.mockDb.revokeBinding(holderBindingId);
+      s.h.profileService.recordDeviceBindingRevocation(
+        holderDriverId,
+        holderBindingId,
+        s.now,
+      );
+      const driverC = "drv-push-subsequent";
+      const bindingC = `drvbind-c-subsequent-${direction}-${mode}`;
+      s.h.mockDb.addBinding({
+        binding_id: bindingC,
+        driver_id: driverC,
+        device_id: holderDeviceId,
+        status: "active",
+        revoked_at: null,
+        created_at: s.now,
+        updated_at: s.now,
+      });
+      s.h.profileService.recordDeviceBinding(driverC, {
+        bindingId: bindingC,
+        deviceId: holderDeviceId,
+        deviceLabel: "Driver C subsequent handoff",
+        status: "active",
+        issuedAt: s.now,
+        refreshedAt: s.now,
+        revokedAt: null,
+      });
+      const subsequent = await s.h.controller.registerPushDevice(
+        makeIdentity(driverC, bindingC),
+        s.body1,
+      );
+      expect(subsequent.data.status).toBe("active");
+      await expect(
+        s.h.controller.registerPushDevice(
+          rival,
+          s.body1,
+          "rival-after-subsequent",
+          "rival-after-subsequent",
+        ),
+      ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+    },
+  );
+
+  it.each([
+    ["two-devices", "headerless"],
+    ["two-devices", "new-intent"],
+    ["inverse", "headerless"],
+    ["inverse", "new-intent"],
+  ] as const)(
+    "permits first legitimate split-slot handoff of T1 after the other split slot registers T2 first (%s, %s)",
+    async (direction, mode) => {
+      const s = await setupSplitSlotTwoDevices();
+      const holder = direction === "two-devices" ? s.identityB : s.identityA;
+      const rival = direction === "two-devices" ? s.identityA : s.identityB;
+      const holderDriverId =
+        direction === "two-devices" ? OTHER_DRIVER_ID : DRIVER_ID;
+      const rivalDriverId =
+        direction === "two-devices" ? DRIVER_ID : OTHER_DRIVER_ID;
+
+      await s.h.controller.registerPushDevice(rival, s.body2);
+
+      // Rival already established T2, so rival replaying T1 must still be rejected.
+      await expect(
+        s.h.controller.registerPushDevice(rival, s.body1),
+      ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+      await expect(
+        s.h.controller.registerPushDevice(
+          rival,
+          s.body1,
+          "pre-holder-stale",
+          "pre-holder-stale",
+        ),
+      ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+      expect(
+        (await s.h.repository.resolveActiveTargets(rivalDriverId)).map(
+          (t) => t.tokenSha256,
+        ),
+      ).toEqual([sha256(TOKEN_2)]);
+
+      const holderKey = mode === "new-intent" ? "new-intent" : undefined;
+      const registered = await s.h.controller.registerPushDevice(
+        holder,
+        s.body1,
+        holderKey,
+        holderKey,
+      );
+      expect(registered.data.status).toBe("active");
+
+      expect(
+        (await s.h.repository.resolveActiveTargets(holderDriverId)).map(
+          (t) => t.tokenSha256,
+        ),
+      ).toEqual([sha256(TOKEN_1)]);
+      expect(
+        (await s.h.repository.resolveActiveTargets(rivalDriverId)).map(
+          (t) => t.tokenSha256,
+        ),
+      ).toEqual([sha256(TOKEN_2)]);
+
+      const holderInstruction = makeIncidentHoldInstruction(holderDriverId);
+      const delivery = await s.h.pushService.sendUrgentInstruction({
+        driverId: holderDriverId,
+        instruction: holderInstruction,
+        resolveLatestInstruction: async () => ({
+          instruction: holderInstruction,
+        }),
+      });
+      expect(delivery.status).toBe("accepted");
+      expect(s.h.sentTokens).toEqual([TOKEN_1]);
+
+      const retried = await s.h.controller.registerPushDevice(
+        holder,
+        s.body1,
+        "retry-holder",
+        "retry-holder",
+      );
+      expect(retried.data.status).toBe("active");
+
+      await expect(
+        s.h.controller.registerPushDevice(
+          rival,
+          s.body1,
+          "post-holder-stale",
+          "post-holder-stale",
+        ),
+      ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+      expect(
+        (await s.h.repository.resolveActiveTargets(holderDriverId)).map(
+          (t) => t.tokenSha256,
+        ),
+      ).toEqual([sha256(TOKEN_1)]);
+      expect(
+        (await s.h.repository.resolveActiveTargets(rivalDriverId)).map(
+          (t) => t.tokenSha256,
+        ),
+      ).toEqual([sha256(TOKEN_2)]);
+    },
+  );
+
   it("serializes a headerless POST racing with DELETE without resurrecting its token", async () => {
     const h = createDeliveryHarness();
     const idA = makeIdentity();
@@ -4770,6 +5040,373 @@ describe.skipIf(!process.env.DATABASE_URL)(
             (t) => t.tokenSha256,
           ),
         ).toEqual([sha256(pos3.tok2)]);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it("blocks pre-T2 replay after holder DELETE and allows reversed-order split-slot handoff in both directions on real PostgreSQL", async () => {
+      vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, "true");
+      vi.stubEnv(DRIVER_PUSH_FCM_PROJECT_ID_ENV, FCM_PROJECT_ID);
+      const app = await NestFactory.createApplicationContext(
+        DriverProfileModule,
+        { logger: false, abortOnError: false },
+      );
+      try {
+        const db = app.get(DatabaseService);
+        const repo = app.get(DriverPushTargetRepository);
+        const controller = app.get(DriverPushRegistrationController);
+        const profileService = app.get(DriverProfileService);
+
+        const makeStubPush = (sentTokens: string[]) =>
+          new DriverPushService(
+            new FcmDriverPushProvider(
+              {
+                accessToken: vi.fn(async () => ACCESS_TOKEN),
+                identityToken: vi.fn(),
+              } as unknown as GoogleMetadataTokens,
+              vi.fn(async (_url: string | URL, init?: RequestInit) => {
+                const payload = JSON.parse(String(init?.body)) as {
+                  message: { token: string };
+                };
+                sentTokens.push(payload.message.token);
+                return new Response(
+                  JSON.stringify({
+                    name: `projects/${FCM_PROJECT_ID}/messages/pg-split-timing`,
+                  }),
+                  {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  },
+                );
+              }) as unknown as typeof fetch,
+            ),
+            profileService,
+            undefined,
+            repo,
+          );
+
+        const setupSplit = async () => {
+          const driverA = freshId("drv_pg_split_t_a");
+          const driverB = freshId("drv_pg_split_t_b");
+          const bindingA1 = freshId("drvbind_pg_split_t_a1");
+          const bindingB2 = freshId("drvbind_pg_split_t_b2");
+          const bindingBOnD1 = freshId("drvbind_pg_split_t_bd1");
+          const bindingAOnD3 = freshId("drvbind_pg_split_t_ad3");
+          const deviceD1 = freshId("dev_pg_split_t_d1");
+          const deviceD2 = freshId("dev_pg_split_t_d2");
+          const deviceD3 = freshId("dev_pg_split_t_d3");
+          const tok1 = `ci-pg-split-t1-${randomUUID()}`;
+          const tok2 = `ci-pg-split-t2-${randomUUID()}`;
+          const body1 = {
+            platform: "ios",
+            appId: "tw.smarttransport.driver",
+            appVersion: "1.0.0",
+            token: tok1,
+          };
+          const body2 = { ...body1, token: tok2 };
+
+          await seedBindingAndProfile(db, {
+            driverId: driverA,
+            bindingId: bindingA1,
+            deviceId: deviceD1,
+          });
+          await profileService.prepareProfileAuthority(driverA);
+          await seedBindingAndProfile(db, {
+            driverId: driverB,
+            bindingId: bindingB2,
+            deviceId: deviceD2,
+          });
+          await profileService.prepareProfileAuthority(driverB);
+
+          await controller.registerPushDevice(
+            makeIdentity(driverA, bindingA1),
+            body1,
+          );
+
+          const revokedAt = new Date().toISOString();
+          await db.query(
+            "UPDATE iam.driver_device_bindings SET status = 'revoked', revoked_at = $2 WHERE binding_id = ANY($1::text[])",
+            [[bindingA1, bindingB2], revokedAt],
+          );
+          profileService.recordDeviceBindingRevocation(
+            driverA,
+            bindingA1,
+            revokedAt,
+          );
+          await profileService.prepareProfileAuthority(driverA);
+          profileService.recordDeviceBindingRevocation(
+            driverB,
+            bindingB2,
+            revokedAt,
+          );
+          await profileService.prepareProfileAuthority(driverB);
+
+          await seedBindingAndProfile(db, {
+            driverId: driverB,
+            bindingId: bindingBOnD1,
+            deviceId: deviceD1,
+          });
+          await profileService.prepareProfileAuthority(driverB);
+          await seedBindingAndProfile(db, {
+            driverId: driverA,
+            bindingId: bindingAOnD3,
+            deviceId: deviceD3,
+          });
+          await profileService.prepareProfileAuthority(driverA);
+
+          return {
+            driverA,
+            driverB,
+            bindingBOnD1,
+            bindingAOnD3,
+            deviceD1,
+            deviceD3,
+            tok1,
+            tok2,
+            body1,
+            body2,
+            identityA: makeIdentity(driverA, bindingAOnD3),
+            identityB: makeIdentity(driverB, bindingBOnD1),
+          };
+        };
+
+        for (const direction of ["two-devices", "inverse"] as const) {
+          // P1 #1: H cancels push before R registers T2.
+          for (const mode of ["headerless", "fresh-key"] as const) {
+            const ctx = await setupSplit();
+            const holder =
+              direction === "two-devices" ? ctx.identityB : ctx.identityA;
+            const rival =
+              direction === "two-devices" ? ctx.identityA : ctx.identityB;
+            const holderBindingId =
+              direction === "two-devices" ? ctx.bindingBOnD1 : ctx.bindingAOnD3;
+            const holderDriverId =
+              direction === "two-devices" ? ctx.driverB : ctx.driverA;
+            const rivalDriverId =
+              direction === "two-devices" ? ctx.driverA : ctx.driverB;
+            const holderDeviceId =
+              direction === "two-devices" ? ctx.deviceD1 : ctx.deviceD3;
+
+            await controller.registerPushDevice(holder, ctx.body1);
+            expect(
+              (await controller.unregisterPushDevice(holder, holderBindingId))
+                .data.revoked,
+            ).toBe(true);
+
+            const staleKey =
+              mode === "fresh-key"
+                ? `pg-split-pre-t2-stale-${randomUUID()}`
+                : undefined;
+            await expect(
+              controller.registerPushDevice(
+                rival,
+                ctx.body1,
+                staleKey,
+                staleKey,
+              ),
+            ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+
+            expect(await repo.resolveActiveTargets(rivalDriverId)).toEqual([]);
+            expect(await repo.resolveActiveTargets(holderDriverId)).toEqual([]);
+
+            const rivalSent: string[] = [];
+            const rivalInstruction = makeIncidentHoldInstruction(rivalDriverId);
+            const rivalDelivery = await makeStubPush(
+              rivalSent,
+            ).sendUrgentInstruction({
+              driverId: rivalDriverId,
+              instruction: rivalInstruction,
+              resolveLatestInstruction: async () => ({
+                instruction: rivalInstruction,
+              }),
+            });
+            expect(rivalDelivery).toMatchObject({
+              status: "rejected",
+              reason: "no_active_device",
+            });
+            expect(rivalSent).toEqual([]);
+
+            await expect(
+              controller.registerPushDevice(holder, ctx.body1),
+            ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+
+            const resumeKey = `pg-split-holder-resume-${randomUUID()}`;
+            expect(
+              (
+                await controller.registerPushDevice(
+                  holder,
+                  ctx.body1,
+                  resumeKey,
+                  resumeKey,
+                )
+              ).data.status,
+            ).toBe("active");
+
+            const holderSent: string[] = [];
+            const holderInstruction =
+              makeIncidentHoldInstruction(holderDriverId);
+            const holderDelivery = await makeStubPush(
+              holderSent,
+            ).sendUrgentInstruction({
+              driverId: holderDriverId,
+              instruction: holderInstruction,
+              resolveLatestInstruction: async () => ({
+                instruction: holderInstruction,
+              }),
+            });
+            expect(holderDelivery.status).toBe("accepted");
+            expect(holderSent).toEqual([ctx.tok1]);
+
+            // Legitimate subsequent handoff after holder DELETE and V0078 revocation.
+            expect(
+              (await controller.unregisterPushDevice(holder, holderBindingId))
+                .data.revoked,
+            ).toBe(true);
+            const revokeHolderAt = new Date().toISOString();
+            await db.query(
+              "UPDATE iam.driver_device_bindings SET status = 'revoked', revoked_at = $2 WHERE binding_id = $1",
+              [holderBindingId, revokeHolderAt],
+            );
+            profileService.recordDeviceBindingRevocation(
+              holderDriverId,
+              holderBindingId,
+              revokeHolderAt,
+            );
+            await profileService.prepareProfileAuthority(holderDriverId);
+            const driverC = freshId("drv_pg_split_t_c");
+            const bindingC = freshId("drvbind_pg_split_t_c");
+            await seedBindingAndProfile(db, {
+              driverId: driverC,
+              bindingId: bindingC,
+              deviceId: holderDeviceId,
+            });
+            await profileService.prepareProfileAuthority(driverC);
+            expect(
+              (
+                await controller.registerPushDevice(
+                  makeIdentity(driverC, bindingC),
+                  ctx.body1,
+                )
+              ).data.status,
+            ).toBe("active");
+            const rivalAfterKey = `pg-split-rival-after-c-${randomUUID()}`;
+            await expect(
+              controller.registerPushDevice(
+                rival,
+                ctx.body1,
+                rivalAfterKey,
+                rivalAfterKey,
+              ),
+            ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+          }
+
+          // P1 #2: R registers T2 before H performs its first legitimate handoff of T1.
+          for (const mode of ["headerless", "new-intent"] as const) {
+            const ctx = await setupSplit();
+            const holder =
+              direction === "two-devices" ? ctx.identityB : ctx.identityA;
+            const rival =
+              direction === "two-devices" ? ctx.identityA : ctx.identityB;
+            const holderDriverId =
+              direction === "two-devices" ? ctx.driverB : ctx.driverA;
+            const rivalDriverId =
+              direction === "two-devices" ? ctx.driverA : ctx.driverB;
+
+            await controller.registerPushDevice(rival, ctx.body2);
+
+            await expect(
+              controller.registerPushDevice(rival, ctx.body1),
+            ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+            const preHolderStaleKey = `pg-split-pre-holder-stale-${randomUUID()}`;
+            await expect(
+              controller.registerPushDevice(
+                rival,
+                ctx.body1,
+                preHolderStaleKey,
+                preHolderStaleKey,
+              ),
+            ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+            expect(
+              (await repo.resolveActiveTargets(rivalDriverId)).map(
+                (t) => t.tokenSha256,
+              ),
+            ).toEqual([sha256(ctx.tok2)]);
+
+            const holderKey =
+              mode === "new-intent"
+                ? `pg-split-new-intent-${randomUUID()}`
+                : undefined;
+            expect(
+              (
+                await controller.registerPushDevice(
+                  holder,
+                  ctx.body1,
+                  holderKey,
+                  holderKey,
+                )
+              ).data.status,
+            ).toBe("active");
+
+            expect(
+              (await repo.resolveActiveTargets(holderDriverId)).map(
+                (t) => t.tokenSha256,
+              ),
+            ).toEqual([sha256(ctx.tok1)]);
+            expect(
+              (await repo.resolveActiveTargets(rivalDriverId)).map(
+                (t) => t.tokenSha256,
+              ),
+            ).toEqual([sha256(ctx.tok2)]);
+
+            const holderSent: string[] = [];
+            const holderInstruction =
+              makeIncidentHoldInstruction(holderDriverId);
+            const delivery = await makeStubPush(
+              holderSent,
+            ).sendUrgentInstruction({
+              driverId: holderDriverId,
+              instruction: holderInstruction,
+              resolveLatestInstruction: async () => ({
+                instruction: holderInstruction,
+              }),
+            });
+            expect(delivery.status).toBe("accepted");
+            expect(holderSent).toEqual([ctx.tok1]);
+
+            const retryKey = `pg-split-retry-holder-${randomUUID()}`;
+            expect(
+              (
+                await controller.registerPushDevice(
+                  holder,
+                  ctx.body1,
+                  retryKey,
+                  retryKey,
+                )
+              ).data.status,
+            ).toBe("active");
+
+            const postHolderStaleKey = `pg-split-post-holder-stale-${randomUUID()}`;
+            await expect(
+              controller.registerPushDevice(
+                rival,
+                ctx.body1,
+                postHolderStaleKey,
+                postHolderStaleKey,
+              ),
+            ).rejects.toMatchObject({ code: "DRIVER_PUSH_TOKEN_STALE" });
+            expect(
+              (await repo.resolveActiveTargets(holderDriverId)).map(
+                (t) => t.tokenSha256,
+              ),
+            ).toEqual([sha256(ctx.tok1)]);
+            expect(
+              (await repo.resolveActiveTargets(rivalDriverId)).map(
+                (t) => t.tokenSha256,
+              ),
+            ).toEqual([sha256(ctx.tok2)]);
+          }
+        }
       } finally {
         await app.close();
       }

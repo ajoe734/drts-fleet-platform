@@ -270,43 +270,6 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
       };
     }
 
-    if (sql.includes("FROM iam.driver_device_bindings AS prior")) {
-      const [bindingId, deviceId, driverId, tokenSha, provider] = values as [
-        string,
-        string,
-        string,
-        string,
-        string,
-      ];
-      const now = nextNow();
-      const priorBindingIds = new Set(
-        bindings
-          .filter(
-            (b) =>
-              b.binding_id !== bindingId &&
-              (b.device_id === deviceId || b.driver_id === driverId) &&
-              !(b.status === "active" && b.revoked_at === null),
-          )
-          .map((b) => b.binding_id),
-      );
-      for (const t of targets) {
-        if (
-          priorBindingIds.has(t.binding_id) &&
-          t.provider === provider &&
-          t.token_sha256 !== tokenSha &&
-          (t.status === "active" ||
-            (t.status === "revoked" &&
-              t.status_reason === "driver_unregistered"))
-        ) {
-          t.status = "revoked";
-          t.status_reason = "token_rotated";
-          t.revoked_at ??= now;
-          t.updated_at = now;
-        }
-      }
-      return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
-    }
-
     if (
       sql.includes(
         "SELECT status, status_reason FROM iam.driver_push_device_targets",
@@ -343,23 +306,37 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
             established.status === "invalidated" ||
             (established.status === "revoked" &&
               (established.status_reason === "driver_unregistered" ||
-                established.status_reason === "token_rebound"))),
+                established.status_reason === "token_rebound" ||
+                established.status_reason === "token_rotated"))),
       );
       const hasOtherActiveBindingHolder = targets.some(
         (other) =>
           other.provider === provider &&
           other.token_sha256 === tokenSha &&
-          other.status === "active" &&
+          (other.status === "active" ||
+            (other.status === "revoked" &&
+              other.status_reason === "driver_unregistered")) &&
           (other.driver_id !== driverId || other.device_id !== deviceId) &&
           bindings.some(
             (b) =>
-              b.binding_id === other.binding_id &&
               b.driver_id === other.driver_id &&
               b.device_id === other.device_id &&
               b.status === "active" &&
               b.revoked_at === null,
           ),
       );
+      const isPriorRevokedBinding = (bindingId: string) =>
+        bindings.some(
+          (b) =>
+            b.binding_id === bindingId &&
+            (b.status !== "active" || b.revoked_at !== null),
+        );
+      const isSplitSlotHistoryCandidate = (t: (typeof targets)[number]) =>
+        (t.status === "revoked" && t.status_reason === "token_rebound") ||
+        ((t.status === "active" ||
+          (t.status === "revoked" &&
+            t.status_reason === "driver_unregistered")) &&
+          isPriorRevokedBinding(t.binding_id));
       const matches = targets
         .filter(
           (t) =>
@@ -368,8 +345,7 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
             (t.status === "invalidated" ||
               t.status_reason === "token_rotated" ||
               ((t.driver_id === driverId || t.device_id === deviceId) &&
-                t.status === "revoked" &&
-                t.status_reason === "token_rebound" &&
+                isSplitSlotHistoryCandidate(t) &&
                 !hasCurrentCustody &&
                 ((t.driver_id === driverId && t.device_id === deviceId) ||
                   hasEstablishedAlternative ||
@@ -1313,7 +1289,11 @@ describe("Driver push registration controller/service/repository (offline)", () 
       isEnabled: () => true,
       connect: vi.fn().mockResolvedValue({
         query: vi.fn(async (sql: string) => {
-          if (sql.includes("FROM iam.driver_device_bindings")) {
+          if (
+            sql.includes(
+              "SELECT binding_id, driver_id, device_id, status, revoked_at",
+            )
+          ) {
             return { rows: [makeBindingRow()] };
           }
           if (sql.includes("INSERT INTO iam.driver_push_device_targets")) {
