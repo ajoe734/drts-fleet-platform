@@ -232,8 +232,8 @@ export function detectForbiddenInjections({
   };
 }
 
-// Keep the executor's per-delivery verdicts private. Raw tap events remain
-// separate for injection diagnostics; never treat them as accepted.
+// Only a live execution carries the per-delivery verdicts. Raw tap events
+// remain separate for injection diagnostics; never treat them as accepted.
 const executorObservations = new WeakMap();
 
 function outcomeEvents(executionResult) {
@@ -4055,6 +4055,7 @@ export async function executeAndVerifyCase(
               const accepted = callbacks.event(structuredClone(copy));
               if (accepted !== undefined)
                 deliveredEvents[rawIndex] = { copy, rawIndex, accepted };
+              return accepted;
             },
           });
         },

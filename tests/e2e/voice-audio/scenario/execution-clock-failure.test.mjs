@@ -2,12 +2,30 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import { executeCase } from "./execution.mjs";
-import { compileCase, indexPlaybackAssets } from "./timeline.mjs";
-import { executeAndVerifyCase } from "./verification.mjs";
+import { REJECTIONS, compileCase, indexPlaybackAssets } from "./timeline.mjs";
+import { VERIFICATION_REASONS, executeAndVerifyCase } from "./verification.mjs";
 
 const caseId = "VA-C10";
 const callIdHash = "call-a";
 const invite = { type: "sip_invite", callIdHash, atMs: 1 };
+const ready = [
+  invite,
+  { type: "sip_answer", callIdHash, atMs: 2, status: 200 },
+  { type: "bridge_join", callIdHash, atMs: 3, bridgeIdHash: "bridge" },
+  { type: "rtp_first_frame", callIdHash, atMs: 4, direction: "in" },
+  { type: "session_ready", callIdHash, atMs: 5, sessionIdHash: "session" },
+];
+const readback = {
+  type: "proposal_presented",
+  callIdHash,
+  atMs: 14,
+  eventRef: "evt_c10_rb",
+  proposalIdHash: "p",
+  proposalVersion: 1,
+  playbackGeneration: 1,
+  playbackIdHash: "readback",
+  expiresMs: 100,
+};
 
 // Same offline clip identifiers as execution-nested-source-failure.test.mjs.
 const playbackIndex = indexPlaybackAssets(
@@ -45,7 +63,7 @@ function driver(run, failures = {}) {
     remove(...args);
     clean("remove");
   };
-  const done = run({
+  const options = {
     caseId,
     callIdHash,
     playbackIndex,
@@ -62,8 +80,12 @@ function driver(run, failures = {}) {
         return now;
       },
       at(deadline, wake) {
-        alarms.push({ deadline, wake });
-        return () => clean("disarm");
+        const alarm = { deadline, wake, disarms: 0 };
+        alarms.push(alarm);
+        return () => {
+          alarm.disarms++;
+          clean("disarm");
+        };
       },
     },
     source: {
@@ -73,13 +95,22 @@ function driver(run, failures = {}) {
       },
       currentPlayback() {
         playbackReads++;
-        return null;
+        return {
+          ...readback,
+          atMs: now,
+          phase: "completed",
+          turnId: "utt_c10_01",
+        };
       },
     },
     send(command) {
       sent.push(command);
     },
-  });
+  };
+  const done =
+    run === executeCase
+      ? run(options)
+      : run(options, { tools: false, proposal: { proposalIdHash: "p" } });
   assert.equal(reads, 1);
   assert.equal(alarms[0].deadline, 10);
   assert.equal(getEventListeners(signal, "abort").length, 1);
@@ -87,18 +118,37 @@ function driver(run, failures = {}) {
   return {
     done,
     observer,
+    get reads() {
+      return reads;
+    },
     event(input, deliveryMs = input.atMs, failure) {
       now = deliveryMs;
       nextFailure = failure;
-      assert.doesNotThrow(() => observer.event(input));
+      const before = reads;
+      const accepted = observer.event(input);
+      assert.equal(reads, before + 1);
+      return accepted;
     },
-    assertStopped(expectedReads) {
+    assertStopped(deadlines = [10], turns = []) {
+      const stoppedReads = reads;
       function check() {
-        assert.equal(reads, expectedReads);
-        assert.equal(playbackReads, 0);
-        assert.deepEqual(sent, []);
+        assert.equal(reads, stoppedReads);
+        assert.equal(playbackReads, turns.length);
+        assert.deepEqual(
+          sent.map(({ media }) => media.turn_id),
+          turns,
+        );
         assert.deepEqual(getEventListeners(signal, "abort"), []);
-        assert.deepEqual(cleanup, ["remove", "disarm", "unsubscribe"]);
+        assert.deepEqual(
+          alarms.map(({ deadline, disarms }) => [deadline, disarms]),
+          deadlines.map((deadline) => [deadline, 1]),
+        );
+        assert.deepEqual(cleanup, [
+          ...deadlines.slice(1).map(() => "disarm"),
+          "remove",
+          "disarm",
+          "unsubscribe",
+        ]);
       }
       check();
       observer.event(invite);
@@ -131,10 +181,114 @@ for (const run of [executeCase, executeAndVerifyCase]) {
         );
         // Arm only after subscribe returns. No end, abort or alarm can rescue
         // a pending promise before we check the exact rejection and cleanup.
-        d.event(invite, 1, failure);
+        assert.doesNotThrow(() => d.event(invite, 1, failure));
         await assert.rejects(d.done, (error) => error === failure);
-        d.assertStopped(2);
+        assert.equal(d.reads, 2);
+        d.assertStopped();
       },
     );
   }
+
+  for (const failCleanup of [false, true]) {
+    test(`C10 ${run.name} ordinary invite, unsubscribe throws=${failCleanup}`, async () => {
+      const unsubscribe = new Error("unsubscribe");
+      const d = driver(run, failCleanup ? { unsubscribe } : {});
+      assert.equal(d.event(invite), true);
+      d.observer.end();
+      if (failCleanup)
+        await assert.rejects(d.done, (error) => error === unsubscribe);
+      else {
+        const result = await d.done;
+        const execution = result.execution ?? result;
+        assert.equal(execution.reason, "missing_event");
+        assert.equal(execution.state.calls[callIdHash].stage, "invited");
+        if (run === executeAndVerifyCase)
+          assert.deepEqual(result.recordedEvents, [invite]);
+      }
+      d.assertStopped();
+    });
+  }
+
+  // Session ready at 5 ms starts a second wait with deadline 15 ms. The
+  // source timestamp alone cannot distinguish these three deliveries.
+  for (const deliveryMs of [14, 15, 16]) {
+    test(`C10 ${run.name} readback at 14 delivered at ${deliveryMs} ms`, async () => {
+      const d = driver(run);
+      for (const event of ready) d.event(event);
+      const timely = deliveryMs === 14;
+      assert.equal(d.event(readback, deliveryMs), timely ? true : undefined);
+      d.observer.playback();
+      if (timely) d.observer.end();
+      const result = await d.done;
+      const execution = result.execution ?? result;
+      assert.equal(
+        execution.reason,
+        timely ? "missing_event" : "event_timeout",
+      );
+      assert.equal(
+        execution.state.waits[1].status,
+        timely ? "observed" : "timeout",
+      );
+      assert.deepEqual(execution.rejections, []);
+      if (run === executeAndVerifyCase) {
+        assert.deepEqual(result.recordedEvents, [...ready, readback]);
+        assert.deepEqual(execution.recordedEvidence, result.recordedEvents);
+        assert.equal(result.verification.passed, timely);
+        assert.equal(
+          result.verification.proposal.presentedVersions.length,
+          timely ? 1 : 0,
+        );
+        if (!timely)
+          assert.ok(
+            result.verification.reasons.includes(
+              VERIFICATION_REASONS.MISSING_PROPOSAL_READBACK,
+            ),
+          );
+      }
+      if (timely) d.assertStopped([10, 15, 24, 24], ["utt_c10_01"]);
+      else d.assertStopped([10, 15]);
+    });
+  }
 }
+
+test("C10 raw diagnostics retain foreign, rejected and stopped events without scoring them", async () => {
+  const d = driver(executeAndVerifyCase);
+  for (const event of ready) d.event(event);
+  const foreign = { ...readback, callIdHash: "other", atMs: 7 };
+  const stale = { ...readback, atMs: 6 };
+  assert.equal(d.event(foreign), undefined);
+  assert.equal(d.event(stale, 7), false);
+  assert.equal(d.event(readback), true);
+  d.observer.end();
+  // Same turn, before finally disarms the alarm. The tap must still detect
+  // injection, but neither callback can reopen the wait or read the clock.
+  const injected = { ...readback, syntheticSuccess: true };
+  const stoppedReads = d.reads;
+  assert.equal(d.observer.event(readback), undefined);
+  assert.equal(d.observer.event(injected), undefined);
+  assert.equal(d.reads, stoppedReads);
+  const { execution, recordedEvents, verification } = await d.done;
+  assert.deepEqual(recordedEvents, [
+    ...ready,
+    foreign,
+    stale,
+    readback,
+    readback,
+    injected,
+  ]);
+  assert.deepEqual(execution.recordedEvidence, recordedEvents);
+  assert.deepEqual(execution.rejections, [
+    { accepted: false, code: REJECTIONS.NON_MONOTONIC_CLOCK, event: stale },
+  ]);
+  assert.deepEqual(
+    verification.proposal.presentedVersions.map((v) => v.sourceIndex),
+    [7],
+  );
+  assert.equal(verification.passed, false);
+  assert.ok(
+    verification.reasons.includes(
+      VERIFICATION_REASONS.FORBIDDEN_SUCCESS_INJECTION,
+    ),
+  );
+  d.assertStopped([10, 15, 24]);
+});
