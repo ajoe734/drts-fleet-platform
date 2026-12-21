@@ -1,0 +1,1122 @@
+import "reflect-metadata";
+import { createHash, randomUUID } from "node:crypto";
+import { MODULE_METADATA } from "@nestjs/common/constants";
+import { NestFactory } from "@nestjs/core";
+import type {
+  DriverOpsInstruction,
+  DriverProfileRecord,
+} from "@drts/contracts";
+import type { PoolClient, QueryResult, QueryResultRow } from "pg";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { BootstrapRequestIdentity } from "../../src/common/auth";
+import { DatabaseService } from "../../src/common/db";
+import { GoogleMetadataTokens } from "../../src/common/google-cloud/google-cloud-object-client";
+import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import { DriverProfileModule } from "../../src/modules/driver-profile/driver-profile.module";
+import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
+import {
+  DRIVER_PUSH_FCM_ENABLED_DEFAULT,
+  DRIVER_PUSH_FCM_ENABLED_ENV,
+  DRIVER_PUSH_FCM_PROJECT_ID_ENV,
+  FcmDriverPushProvider,
+} from "../../src/modules/driver-profile/driver-push.provider";
+import { DriverPushRegistrationController } from "../../src/modules/driver-profile/driver-push-registration.controller";
+import { DriverPushRegistrationService } from "../../src/modules/driver-profile/driver-push-registration.service";
+import {
+  DriverPushTargetOperationError,
+  DriverPushTargetRepository,
+} from "../../src/modules/driver-profile/driver-push-target.repository";
+import {
+  DRIVER_PUSH_TARGET_RESOLVER,
+  DriverPushService,
+} from "../../src/modules/driver-profile/driver-push.service";
+
+const DRIVER_ID = "drv-demo-001";
+const OTHER_DRIVER_ID = "drv-demo-002";
+const BINDING_1 = "drvbind-res-001";
+const BINDING_2 = "drvbind-res-002";
+const DEVICE_1 = "ios-res-001";
+const DEVICE_2 = "android-res-002";
+const TOKEN_1 = "synthetic-res-fcm-token-001";
+const TOKEN_2 = "synthetic-res-fcm-token-002";
+const ACCESS_TOKEN = "synthetic-gcp-metadata-token";
+const FCM_PROJECT_ID = "drts-driver-test";
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function makeIdentity(
+  driverId = DRIVER_ID,
+  sessionId = BINDING_1,
+): BootstrapRequestIdentity {
+  return {
+    authMode: "jwt_bearer",
+    actorType: "driver_user",
+    actorId: driverId,
+    realm: "driver",
+    tenantId: null,
+    roleFamilies: ["driver"],
+    roles: ["driver_user"],
+    scopes: ["driver:read", "driver:write", "dispatch:read"],
+    sessionId,
+    requestId: "req-res-001",
+  };
+}
+
+function makeIncidentHoldInstruction(
+  driverId = DRIVER_ID,
+): DriverOpsInstruction {
+  const nowMs = Date.now();
+  return {
+    instructionId: `inst-hold-${driverId}`,
+    driverId,
+    kind: "incident_hold",
+    severity: "critical",
+    message: "do-not-leak-message",
+    effectiveAt: new Date(nowMs - 10_000).toISOString(),
+    expiresAt: new Date(nowMs + 120_000).toISOString(),
+    platformCode: null,
+    taskId: null,
+    orderId: null,
+    link: null,
+  };
+}
+
+interface FakeBindingRow {
+  binding_id: string;
+  driver_id: string;
+  device_id: string;
+  status: "active" | "revoked";
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface FakeTargetRow {
+  target_id: string;
+  driver_id: string;
+  binding_id: string;
+  device_id: string;
+  platform: "ios" | "android";
+  provider: "fcm_v1";
+  app_id: string;
+  app_version: string;
+  token: string;
+  token_sha256: string;
+  status: "active" | "revoked" | "invalidated";
+  status_reason: string | null;
+  registered_at: string;
+  last_seen_at: string;
+  revoked_at: string | null;
+  invalidated_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
+  const bindings = initialBindings.map((b) => ({ ...b }));
+  let targets: FakeTargetRow[] = [];
+  let seq = 0;
+
+  function nextNow(): string {
+    seq += 1;
+    return new Date(Date.parse("2026-12-21T06:10:00.000Z") + seq).toISOString();
+  }
+
+  function projectSafe(row: FakeTargetRow) {
+    return {
+      target_id: row.target_id,
+      driver_id: row.driver_id,
+      binding_id: row.binding_id,
+      device_id: row.device_id,
+      platform: row.platform,
+      provider: row.provider,
+      app_id: row.app_id,
+      app_version: row.app_version,
+      token_sha256: row.token_sha256,
+      status: row.status,
+      status_reason: row.status_reason,
+      registered_at: row.registered_at,
+      last_seen_at: row.last_seen_at,
+      revoked_at: row.revoked_at,
+      invalidated_at: row.invalidated_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  function projectDelivery(row: FakeTargetRow, binding: FakeBindingRow) {
+    return {
+      driver_id: row.driver_id,
+      binding_id: row.binding_id,
+      device_id: row.device_id,
+      token: row.token,
+      token_sha256: row.token_sha256,
+      status: row.status,
+      platform: row.platform,
+      binding_status: binding.status,
+      binding_revoked_at: binding.revoked_at,
+    };
+  }
+
+  function execSql(
+    rawSql: string,
+    values: readonly unknown[] = [],
+  ): QueryResult<QueryResultRow> {
+    const sql = rawSql.replace(/\s+/g, " ").trim();
+
+    if (sql.includes("FROM iam.driver_device_bindings WHERE binding_id = $1")) {
+      const bindingId = values[0] as string;
+      const match = bindings.find((b) => b.binding_id === bindingId);
+      return {
+        command: "SELECT",
+        oid: 0,
+        fields: [],
+        rowCount: match ? 1 : 0,
+        rows: match ? [{ ...match }] : [],
+      };
+    }
+
+    if (
+      sql.includes(
+        "FROM iam.driver_push_device_targets WHERE binding_id = $1 AND status = 'active'",
+      )
+    ) {
+      const bindingId = values[0] as string;
+      const matches = targets
+        .filter((t) => t.binding_id === bindingId && t.status === "active")
+        .map(projectSafe);
+      return {
+        command: "SELECT",
+        oid: 0,
+        fields: [],
+        rowCount: matches.length,
+        rows: matches,
+      };
+    }
+
+    if (sql.includes("status_reason = 'token_rotated'")) {
+      const bindingId = values[0] as string;
+      const now = nextNow();
+      for (const t of targets) {
+        if (t.binding_id === bindingId && t.status === "active") {
+          t.status = "revoked";
+          t.status_reason = "token_rotated";
+          t.revoked_at = now;
+          t.updated_at = now;
+        }
+      }
+      return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
+    }
+
+    if (sql.includes("status_reason = 'token_rebound'")) {
+      const [provider, tokenSha] = values as [string, string];
+      const now = nextNow();
+      for (const t of targets) {
+        if (
+          t.provider === provider &&
+          t.token_sha256 === tokenSha &&
+          t.status === "active"
+        ) {
+          t.status = "revoked";
+          t.status_reason = "token_rebound";
+          t.revoked_at = now;
+          t.updated_at = now;
+        }
+      }
+      return { command: "UPDATE", oid: 0, fields: [], rowCount: 0, rows: [] };
+    }
+
+    if (sql.startsWith("INSERT INTO iam.driver_push_device_targets")) {
+      const [
+        driverId,
+        bindingId,
+        deviceId,
+        platform,
+        provider,
+        appId,
+        appVersion,
+        token,
+        tokenSha,
+      ] = values as [
+        string,
+        string,
+        string,
+        "ios" | "android",
+        "fcm_v1",
+        string,
+        string,
+        string,
+        string,
+      ];
+      const now = nextNow();
+      const row: FakeTargetRow = {
+        target_id: randomUUID(),
+        driver_id: driverId,
+        binding_id: bindingId,
+        device_id: deviceId,
+        platform,
+        provider,
+        app_id: appId,
+        app_version: appVersion,
+        token,
+        token_sha256: tokenSha,
+        status: "active",
+        status_reason: null,
+        registered_at: now,
+        last_seen_at: now,
+        revoked_at: null,
+        invalidated_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+      targets.push(row);
+      return {
+        command: "INSERT",
+        oid: 0,
+        fields: [],
+        rowCount: 1,
+        rows: [projectSafe(row)],
+      };
+    }
+
+    if (
+      sql.startsWith(
+        "UPDATE iam.driver_push_device_targets SET status = 'revoked', status_reason = $3",
+      )
+    ) {
+      const [driverId, bindingId, reason] = values as [string, string, string];
+      const now = nextNow();
+      const updated: QueryResultRow[] = [];
+      for (const t of targets) {
+        if (
+          t.driver_id === driverId &&
+          t.binding_id === bindingId &&
+          t.status === "active"
+        ) {
+          t.status = "revoked";
+          t.status_reason = reason;
+          t.revoked_at = now;
+          t.updated_at = now;
+          updated.push({
+            target_id: t.target_id,
+            binding_id: t.binding_id,
+            device_id: t.device_id,
+            revoked_at: now,
+          });
+        }
+      }
+      return {
+        command: "UPDATE",
+        oid: 0,
+        fields: [],
+        rowCount: updated.length,
+        rows: updated,
+      };
+    }
+
+    if (
+      sql.startsWith(
+        "UPDATE iam.driver_push_device_targets SET status = 'invalidated'",
+      )
+    ) {
+      const [driverId, bindingId, deviceId, tokenSha, statusReason] =
+        values as [string, string, string, string, string];
+      const now = nextNow();
+      let count = 0;
+      for (const t of targets) {
+        if (
+          t.driver_id === driverId &&
+          t.binding_id === bindingId &&
+          t.device_id === deviceId &&
+          t.token_sha256 === tokenSha &&
+          t.status === "active" &&
+          t.revoked_at === null &&
+          t.invalidated_at === null
+        ) {
+          t.status = "invalidated";
+          t.status_reason = statusReason;
+          t.invalidated_at = now;
+          t.updated_at = now;
+          count += 1;
+        }
+      }
+      return {
+        command: "UPDATE",
+        oid: 0,
+        fields: [],
+        rowCount: count,
+        rows: [],
+      };
+    }
+
+    if (sql.includes("AND t.device_id = $2 AND t.binding_id = $3")) {
+      const [driverId, deviceId, bindingId] = values as [
+        string,
+        string,
+        string,
+      ];
+      for (const t of targets) {
+        if (
+          t.driver_id === driverId &&
+          t.device_id === deviceId &&
+          t.binding_id === bindingId &&
+          t.status === "active" &&
+          t.revoked_at === null &&
+          t.invalidated_at === null
+        ) {
+          const b = bindings.find(
+            (row) =>
+              row.binding_id === t.binding_id &&
+              row.driver_id === t.driver_id &&
+              row.device_id === t.device_id &&
+              row.status === "active" &&
+              row.revoked_at === null,
+          );
+          if (b) {
+            return {
+              command: "SELECT",
+              oid: 0,
+              fields: [],
+              rowCount: 1,
+              rows: [projectDelivery(t, b)],
+            };
+          }
+        }
+      }
+      return { command: "SELECT", oid: 0, fields: [], rowCount: 0, rows: [] };
+    }
+
+    if (sql.includes("FROM iam.driver_push_device_targets t JOIN")) {
+      const driverId = values[0] as string;
+      const rows = targets.flatMap((t) => {
+        const b = bindings.find(
+          (row) =>
+            row.binding_id === t.binding_id &&
+            row.driver_id === t.driver_id &&
+            row.device_id === t.device_id &&
+            row.status === "active" &&
+            row.revoked_at === null,
+        );
+        if (
+          !b ||
+          t.driver_id !== driverId ||
+          t.status !== "active" ||
+          t.revoked_at !== null ||
+          t.invalidated_at !== null
+        ) {
+          return [];
+        }
+        return [projectDelivery(t, b)];
+      });
+      return {
+        command: "SELECT",
+        oid: 0,
+        fields: [],
+        rowCount: rows.length,
+        rows,
+      };
+    }
+
+    throw new Error(`Unhandled resolution mock SQL: ${sql}`);
+  }
+
+  const database = {
+    isEnabled: () => true,
+    query: vi.fn(async (sql: string, values?: readonly unknown[]) =>
+      execSql(sql, values),
+    ),
+    connect: vi.fn(async () => {
+      let snapshot: FakeTargetRow[] | null = null;
+      const client = {
+        query: vi.fn(async (rawSql: string, values?: readonly unknown[]) => {
+          const sql = rawSql.replace(/\s+/g, " ").trim();
+          if (sql === "BEGIN") {
+            snapshot = targets.map((t) => ({ ...t }));
+            return {
+              command: "BEGIN",
+              oid: 0,
+              fields: [],
+              rowCount: 0,
+              rows: [],
+            };
+          }
+          if (sql.startsWith("SELECT pg_advisory_xact_lock")) {
+            return {
+              command: "SELECT",
+              oid: 0,
+              fields: [],
+              rowCount: 1,
+              rows: [],
+            };
+          }
+          if (sql === "COMMIT") {
+            snapshot = null;
+            return {
+              command: "COMMIT",
+              oid: 0,
+              fields: [],
+              rowCount: 0,
+              rows: [],
+            };
+          }
+          if (sql === "ROLLBACK") {
+            if (snapshot) {
+              targets = snapshot;
+              snapshot = null;
+            }
+            return {
+              command: "ROLLBACK",
+              oid: 0,
+              fields: [],
+              rowCount: 0,
+              rows: [],
+            };
+          }
+          return execSql(rawSql, values);
+        }),
+        release: vi.fn(),
+      };
+      return client as unknown as PoolClient;
+    }),
+  } as unknown as DatabaseService;
+
+  return {
+    database,
+    getTargets: () => targets.map((t) => ({ ...t })),
+    revokeBinding: (bindingId: string) => {
+      const b = bindings.find((row) => row.binding_id === bindingId);
+      if (b) {
+        b.status = "revoked";
+        b.revoked_at = nextNow();
+        b.updated_at = b.revoked_at;
+      }
+    },
+  };
+}
+
+function createDeliveryHarness(
+  options: {
+    onBeforeTokenFetch?: () => Promise<void> | void;
+    fcmStatus?: number;
+    fcmBody?: Record<string, unknown>;
+  } = {},
+) {
+  const mockDb = createResolutionMockDb([
+    {
+      binding_id: BINDING_1,
+      driver_id: DRIVER_ID,
+      device_id: DEVICE_1,
+      status: "active",
+      revoked_at: null,
+      created_at: "2026-12-20T00:00:00.000Z",
+      updated_at: "2026-12-20T00:00:00.000Z",
+    },
+    {
+      binding_id: BINDING_2,
+      driver_id: OTHER_DRIVER_ID,
+      device_id: DEVICE_2,
+      status: "active",
+      revoked_at: null,
+      created_at: "2026-12-20T00:00:00.000Z",
+      updated_at: "2026-12-20T00:00:00.000Z",
+    },
+  ]);
+
+  const auditService = new AuditNotificationService();
+  const profileService = new DriverProfileService(auditService);
+  profileService.recordDeviceBinding(DRIVER_ID, {
+    bindingId: BINDING_1,
+    deviceId: DEVICE_1,
+    deviceLabel: "Driver iOS",
+    status: "active",
+    issuedAt: "2026-12-20T00:00:00.000Z",
+    refreshedAt: "2026-12-20T00:00:00.000Z",
+    revokedAt: null,
+  });
+  profileService.recordDeviceBinding(OTHER_DRIVER_ID, {
+    bindingId: BINDING_2,
+    deviceId: DEVICE_2,
+    deviceLabel: "Driver Android",
+    status: "active",
+    issuedAt: "2026-12-20T00:00:00.000Z",
+    refreshedAt: "2026-12-20T00:00:00.000Z",
+    revokedAt: null,
+  });
+
+  const repository = new DriverPushTargetRepository(mockDb.database);
+  const regService = new DriverPushRegistrationService(
+    repository,
+    auditService,
+  );
+  const controller = new DriverPushRegistrationController(regService);
+
+  const sentTokens: string[] = [];
+  let nextFcmResponse: { status: number; body: Record<string, unknown> } = {
+    status: options.fcmStatus ?? 200,
+    body: options.fcmBody ?? {
+      name: `projects/${FCM_PROJECT_ID}/messages/msg-1`,
+    },
+  };
+
+  const fcmFetch = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body)) as {
+      message: { token: string };
+    };
+    sentTokens.push(parsed.message.token);
+    return new Response(JSON.stringify(nextFcmResponse.body), {
+      status: nextFcmResponse.status,
+      headers: { "content-type": "application/json" },
+    });
+  });
+
+  const tokenProvider = {
+    accessToken: vi.fn(async () => {
+      await options.onBeforeTokenFetch?.();
+      return ACCESS_TOKEN;
+    }),
+    identityToken: vi.fn(),
+  };
+
+  const provider = new FcmDriverPushProvider(
+    tokenProvider as unknown as GoogleMetadataTokens,
+    fcmFetch as unknown as typeof fetch,
+  );
+  const pushService = new DriverPushService(
+    provider,
+    profileService,
+    auditService,
+    repository,
+  );
+
+  return {
+    mockDb,
+    repository,
+    profileService,
+    controller,
+    pushService,
+    fcmFetch,
+    tokenProvider,
+    sentTokens,
+    setNextFcmResponse: (status: number, body: Record<string, unknown>) => {
+      nextFcmResponse = { status, body };
+    },
+  };
+}
+
+describe("DriverPushTargetRepository & DriverProfileModule resolution (offline)", () => {
+  beforeEach(() => {
+    vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, "true");
+    vi.stubEnv(DRIVER_PUSH_FCM_PROJECT_ID_ENV, FCM_PROJECT_ID);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("wires DriverPushRegistrationController and DRIVER_PUSH_TARGET_RESOLVER inside DriverProfileModule", async () => {
+    expect(DRIVER_PUSH_FCM_ENABLED_DEFAULT).toBe(false);
+    vi.stubEnv("DATABASE_URL", "postgresql://stub:stub@127.0.0.1:1/stub");
+
+    const app = await NestFactory.createApplicationContext(
+      DriverProfileModule,
+      { logger: false, abortOnError: false },
+    );
+    try {
+      const resolver = app.get(DRIVER_PUSH_TARGET_RESOLVER);
+      expect(resolver).toBeInstanceOf(DriverPushTargetRepository);
+
+      const controllers =
+        (Reflect.getMetadata(
+          MODULE_METADATA.CONTROLLERS,
+          DriverProfileModule,
+        ) as Array<new (...args: unknown[]) => unknown>) ?? [];
+      const paths = controllers.map(
+        (ctrl) => Reflect.getMetadata("path", ctrl) as string,
+      );
+      expect(paths).toContain("driver/profile/push-devices");
+    } finally {
+      await app.close();
+    }
+
+    // Without DATABASE_URL, resolver stays undefined (no in-memory fallback).
+    vi.stubEnv("DATABASE_URL", undefined);
+    const appNoDb = await NestFactory.createApplicationContext(
+      DriverProfileModule,
+      { logger: false, abortOnError: false },
+    );
+    try {
+      expect(appNoDb.get(DRIVER_PUSH_TARGET_RESOLVER)).toBeUndefined();
+    } finally {
+      await appNoDb.close();
+    }
+  });
+
+  it("keeps default-off flag closed with zero fetch calls even when targets exist", async () => {
+    vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, undefined);
+    const harness = createDeliveryHarness();
+
+    await harness.controller.registerPushDevice(makeIdentity(), {
+      platform: "ios",
+      provider: "fcm_v1",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.0.0",
+      token: TOKEN_1,
+    });
+
+    const instruction = makeIncidentHoldInstruction();
+    const result = await harness.pushService.sendUrgentInstruction({
+      driverId: DRIVER_ID,
+      instruction,
+      resolveLatestInstruction: async () => ({ instruction }),
+    });
+
+    expect(result).toMatchObject({
+      status: "blocked",
+      reason: "configuration_blocked",
+    });
+    expect(harness.fcmFetch).not.toHaveBeenCalled();
+    expect(harness.tokenProvider.accessToken).not.toHaveBeenCalled();
+  });
+
+  it("delivers only to current active token after rotation and blocks after DELETE or binding revocation", async () => {
+    const harness = createDeliveryHarness();
+    const identity = makeIdentity();
+
+    await harness.controller.registerPushDevice(identity, {
+      platform: "ios",
+      provider: "fcm_v1",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.0.0",
+      token: TOKEN_1,
+    });
+    await harness.controller.registerPushDevice(identity, {
+      platform: "ios",
+      provider: "fcm_v1",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.1.0",
+      token: TOKEN_2,
+    });
+
+    const instruction = makeIncidentHoldInstruction();
+    const send1 = await harness.pushService.sendUrgentInstruction({
+      driverId: DRIVER_ID,
+      instruction,
+      resolveLatestInstruction: async () => ({ instruction }),
+    });
+    expect(send1.status).toBe("accepted");
+    expect(harness.sentTokens).toEqual([TOKEN_2]);
+
+    // Unregistering via DELETE prevents subsequent resolution and delivery.
+    await harness.controller.unregisterPushDevice(identity, BINDING_1);
+    const send2 = await harness.pushService.sendUrgentInstruction({
+      driverId: DRIVER_ID,
+      instruction,
+      resolveLatestInstruction: async () => ({ instruction }),
+    });
+    expect(send2).toMatchObject({
+      status: "rejected",
+      reason: "no_active_device",
+    });
+    expect(harness.sentTokens).toEqual([TOKEN_2]);
+
+    // Re-register and then revoke binding directly in iam.driver_device_bindings.
+    await harness.controller.registerPushDevice(identity, {
+      platform: "ios",
+      provider: "fcm_v1",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.2.0",
+      token: TOKEN_2,
+    });
+    harness.mockDb.revokeBinding(BINDING_1);
+    expect(await harness.repository.resolveActiveTargets(DRIVER_ID)).toEqual(
+      [],
+    );
+    expect(
+      await harness.repository.findTargetForValidation(
+        DRIVER_ID,
+        DEVICE_1,
+        BINDING_1,
+      ),
+    ).toBeNull();
+
+    const send3 = await harness.pushService.sendUrgentInstruction({
+      driverId: DRIVER_ID,
+      instruction,
+      resolveLatestInstruction: async () => ({ instruction }),
+    });
+    expect(send3).toMatchObject({
+      status: "rejected",
+      reason: "no_active_device",
+    });
+    expect(harness.sentTokens).toEqual([TOKEN_2]);
+  });
+
+  it("aborts delivery with zero FCM POST when token rotates or binding revokes during metadata fetch", async () => {
+    let rotateDuringFetch = true;
+    const harness = createDeliveryHarness({
+      onBeforeTokenFetch: async () => {
+        if (rotateDuringFetch) {
+          rotateDuringFetch = false;
+          await harness.controller.registerPushDevice(makeIdentity(), {
+            platform: "ios",
+            provider: "fcm_v1",
+            appId: "tw.smarttransport.driver",
+            appVersion: "2.0.0",
+            token: TOKEN_2,
+          });
+        }
+      },
+    });
+
+    await harness.controller.registerPushDevice(makeIdentity(), {
+      platform: "ios",
+      provider: "fcm_v1",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.0.0",
+      token: TOKEN_1,
+    });
+
+    const instruction = makeIncidentHoldInstruction();
+    const result = await harness.pushService.sendUrgentInstruction({
+      driverId: DRIVER_ID,
+      instruction,
+      resolveLatestInstruction: async () => ({ instruction }),
+    });
+
+    expect(result).toMatchObject({
+      status: "rejected",
+      reason: "ineligible_before_send",
+      acceptedMessageIds: [],
+    });
+    expect(harness.fcmFetch).not.toHaveBeenCalled();
+
+    // Binding revoked during metadata fetch also aborts with zero FCM POST.
+    let revokeDuringFetch = true;
+    const harness2 = createDeliveryHarness({
+      onBeforeTokenFetch: () => {
+        if (revokeDuringFetch) {
+          revokeDuringFetch = false;
+          harness2.mockDb.revokeBinding(BINDING_1);
+        }
+      },
+    });
+    await harness2.controller.registerPushDevice(makeIdentity(), {
+      platform: "ios",
+      provider: "fcm_v1",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.0.0",
+      token: TOKEN_1,
+    });
+    const res2 = await harness2.pushService.sendUrgentInstruction({
+      driverId: DRIVER_ID,
+      instruction,
+      resolveLatestInstruction: async () => ({ instruction }),
+    });
+    expect(res2).toMatchObject({
+      status: "rejected",
+      reason: "ineligible_before_send",
+    });
+    expect(harness2.fcmFetch).not.toHaveBeenCalled();
+  });
+
+  it("preserves newer active token when a delayed provider_invalid receipt arrives for an old token", async () => {
+    const harness = createDeliveryHarness();
+    const identity = makeIdentity();
+
+    await harness.controller.registerPushDevice(identity, {
+      platform: "ios",
+      provider: "fcm_v1",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.0.0",
+      token: TOKEN_1,
+    });
+    await harness.controller.registerPushDevice(identity, {
+      platform: "ios",
+      provider: "fcm_v1",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.1.0",
+      token: TOKEN_2,
+    });
+
+    // Delayed invalidation for TOKEN_1 must not affect active TOKEN_2.
+    await harness.repository.invalidateTarget({
+      driverId: DRIVER_ID,
+      bindingId: BINDING_1,
+      deviceId: DEVICE_1,
+      tokenSha256: sha256(TOKEN_1),
+      reason: "provider_invalid",
+      errorCode: "UNREGISTERED",
+    });
+
+    const active = await harness.repository.resolveActiveTargets(DRIVER_ID);
+    expect(active).toHaveLength(1);
+    expect(active[0]!.tokenSha256).toBe(sha256(TOKEN_2));
+
+    // Active UNREGISTERED response invalidates TOKEN_2 and blocks subsequent send.
+    harness.setNextFcmResponse(404, {
+      error: {
+        status: "NOT_FOUND",
+        details: [
+          {
+            "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+            errorCode: "UNREGISTERED",
+          },
+        ],
+      },
+    });
+    const instruction = makeIncidentHoldInstruction();
+    const invalidatedSend = await harness.pushService.sendUrgentInstruction({
+      driverId: DRIVER_ID,
+      instruction,
+      resolveLatestInstruction: async () => ({ instruction }),
+    });
+    expect(invalidatedSend.invalidatedDevices).toHaveLength(1);
+    expect(invalidatedSend.invalidatedDevices[0]!.tokenSha256).toBe(
+      sha256(TOKEN_2),
+    );
+    expect(await harness.repository.resolveActiveTargets(DRIVER_ID)).toEqual(
+      [],
+    );
+  });
+
+  it("handles AbortSignal cancellation and sanitizes resolver query errors", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("cancelled"));
+    const harness = createDeliveryHarness();
+
+    await expect(
+      harness.repository.resolveActiveTargets(DRIVER_ID, preAborted.signal),
+    ).rejects.toThrow("cancelled");
+    await expect(
+      harness.repository.findTargetForValidation(
+        DRIVER_ID,
+        DEVICE_1,
+        BINDING_1,
+        preAborted.signal,
+      ),
+    ).rejects.toThrow("cancelled");
+
+    const failingDb = {
+      isEnabled: () => true,
+      query: vi.fn(async () => {
+        throw Object.assign(new Error(`db leak ${TOKEN_1}`), {
+          code: "57014",
+          detail: TOKEN_1,
+        });
+      }),
+    } as unknown as DatabaseService;
+    const repo = new DriverPushTargetRepository(failingDb);
+    await expect(repo.resolveActiveTargets(DRIVER_ID)).rejects.toBeInstanceOf(
+      DriverPushTargetOperationError,
+    );
+  });
+});
+
+// Real PostgreSQL verification against migrated V0078 + V0152 + ops.phase1_driver_profiles.
+// Executed in hosted CI `product_api_unit`; skipped locally per AGENTS.md VM restriction.
+describe.skipIf(!process.env.DATABASE_URL)(
+  "DriverProfileModule end-to-end target resolution against real PostgreSQL",
+  () => {
+    const trackedDriverIds: string[] = [];
+    const trackedBindingIds: string[] = [];
+
+    function freshId(prefix: string) {
+      return `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    }
+
+    async function seedBindingAndProfile(
+      db: DatabaseService,
+      params: { driverId: string; bindingId: string; deviceId: string },
+    ) {
+      trackedDriverIds.push(params.driverId);
+      trackedBindingIds.push(params.bindingId);
+      const now = new Date().toISOString();
+      await db.query(
+        `
+          INSERT INTO iam.driver_device_bindings (
+            binding_id, driver_id, device_id, device_label, status,
+            issued_at, refreshed_at, revoked_at, rebound_from_binding_id,
+            created_at, updated_at, record
+          ) VALUES (
+            $1, $2, $3, 'CI Push Device', 'active',
+            $4::timestamptz, $4::timestamptz, NULL, NULL,
+            $4::timestamptz, $4::timestamptz, $5::jsonb
+          )
+        `,
+        [
+          params.bindingId,
+          params.driverId,
+          params.deviceId,
+          now,
+          JSON.stringify({
+            bindingId: params.bindingId,
+            driverId: params.driverId,
+            deviceId: params.deviceId,
+            status: "active",
+            revokedAt: null,
+          }),
+        ],
+      );
+      const profile: DriverProfileRecord = {
+        driverId: params.driverId,
+        name: "CI Push Driver",
+        phone: null,
+        email: null,
+        photoUrl: null,
+        emergencyContact: null,
+        bankAccount: null,
+        deviceBindings: [
+          {
+            bindingId: params.bindingId,
+            deviceId: params.deviceId,
+            deviceLabel: "CI Push Device",
+            status: "active",
+            issuedAt: now,
+            refreshedAt: now,
+            revokedAt: null,
+          },
+        ],
+        updatedAt: now,
+      };
+      await db.query(
+        `
+          INSERT INTO ops.phase1_driver_profiles (driver_id, updated_at, record)
+          VALUES ($1, $2::timestamptz, $3::jsonb)
+          ON CONFLICT (driver_id) DO UPDATE SET
+            updated_at = EXCLUDED.updated_at,
+            record = EXCLUDED.record
+        `,
+        [params.driverId, now, JSON.stringify(profile)],
+      );
+    }
+
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      const db = new DatabaseService();
+      try {
+        if (trackedDriverIds.length > 0) {
+          await db.query(
+            "DELETE FROM iam.driver_push_device_targets WHERE driver_id = ANY($1::text[])",
+            [trackedDriverIds],
+          );
+          await db.query(
+            "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+            [trackedDriverIds],
+          );
+        }
+        if (trackedBindingIds.length > 0) {
+          await db.query(
+            "DELETE FROM iam.driver_device_bindings WHERE binding_id = ANY($1::text[])",
+            [trackedBindingIds],
+          );
+        }
+      } finally {
+        trackedDriverIds.length = 0;
+        trackedBindingIds.length = 0;
+        await db.onModuleDestroy();
+      }
+    });
+
+    it("boots DriverProfileModule with real PG resolver, blocks delayed invalidation, and honors binding revocation", async () => {
+      vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, "true");
+      vi.stubEnv(DRIVER_PUSH_FCM_PROJECT_ID_ENV, FCM_PROJECT_ID);
+
+      const app = await NestFactory.createApplicationContext(
+        DriverProfileModule,
+        { logger: false, abortOnError: false },
+      );
+      try {
+        const db = app.get(DatabaseService);
+        const resolver = app.get(DRIVER_PUSH_TARGET_RESOLVER);
+        expect(resolver).toBeInstanceOf(DriverPushTargetRepository);
+        const repo = app.get(DriverPushTargetRepository);
+        const controller = app.get(DriverPushRegistrationController);
+        const profileService = app.get(DriverProfileService);
+
+        const driverId = freshId("drv_pg");
+        const bindingId = freshId("drvbind_pg");
+        const deviceId = freshId("dev_pg");
+        const tokOld = `ci-pg-old-${randomUUID()}`;
+        const tokNew = `ci-pg-new-${randomUUID()}`;
+
+        await seedBindingAndProfile(db, { driverId, bindingId, deviceId });
+        const identity = makeIdentity(driverId, bindingId);
+
+        await controller.registerPushDevice(identity, {
+          platform: "android",
+          provider: "fcm_v1",
+          appId: "tw.smarttransport.driver",
+          appVersion: "1.0.0",
+          token: tokOld,
+        });
+        await controller.registerPushDevice(identity, {
+          platform: "android",
+          provider: "fcm_v1",
+          appId: "tw.smarttransport.driver",
+          appVersion: "1.1.0",
+          token: tokNew,
+        });
+
+        // Delayed invalidation for old token must leave new token active.
+        await repo.invalidateTarget({
+          driverId,
+          bindingId,
+          deviceId,
+          tokenSha256: sha256(tokOld),
+          reason: "provider_invalid",
+          errorCode: "UNREGISTERED",
+        });
+
+        const sentTokens: string[] = [];
+        const stubProvider = new FcmDriverPushProvider(
+          {
+            accessToken: vi.fn(async () => ACCESS_TOKEN),
+            identityToken: vi.fn(),
+          } as unknown as GoogleMetadataTokens,
+          vi.fn(async (_url: string | URL, init?: RequestInit) => {
+            const payload = JSON.parse(String(init?.body)) as {
+              message: { token: string };
+            };
+            sentTokens.push(payload.message.token);
+            return new Response(
+              JSON.stringify({
+                name: `projects/${FCM_PROJECT_ID}/messages/pg-1`,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }) as unknown as typeof fetch,
+        );
+
+        const pushService = new DriverPushService(
+          stubProvider,
+          profileService,
+          undefined,
+          resolver,
+        );
+        const instruction = makeIncidentHoldInstruction(driverId);
+        const result = await pushService.sendUrgentInstruction({
+          driverId,
+          instruction,
+          resolveLatestInstruction: async () => ({ instruction }),
+        });
+        expect(result.status).toBe("accepted");
+        expect(sentTokens).toEqual([tokNew]);
+
+        // Revoking the binding in V0078 immediately removes the target from resolution.
+        await db.query(
+          "UPDATE iam.driver_device_bindings SET status = 'revoked', revoked_at = now() WHERE binding_id = $1",
+          [bindingId],
+        );
+        expect(await repo.resolveActiveTargets(driverId)).toEqual([]);
+        expect(
+          await repo.findTargetForValidation(driverId, deviceId, bindingId),
+        ).toBeNull();
+      } finally {
+        await app.close();
+      }
+    });
+  },
+);
