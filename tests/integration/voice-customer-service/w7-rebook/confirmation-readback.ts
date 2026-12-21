@@ -243,6 +243,30 @@ export type RebookConfirmationObservation = RebookProjectionObservation & {
   confirmationRows: RebookConfirmationRows;
 };
 
+// Each jsonb_agg can return a different order. The command assertions
+// independently check exact ticket identities and cardinalities.
+export function assertUnchangedConfirmations(
+  before: RebookConfirmationRows,
+  after: RebookConfirmationRows,
+) {
+  for (const table of [
+    "sessions",
+    "proposals",
+    "confirmations",
+    "orders",
+    "audits",
+  ] as const) {
+    const previous: unknown[] = before[table];
+    const current: unknown[] = after[table];
+    strictEqual(current.length, previous.length, "confirmation count changed");
+    deepStrictEqual(
+      new Set(current),
+      new Set(previous),
+      "confirmation changed",
+    );
+  }
+}
+
 function assertPair(
   keys: RebookConfirmationKeys,
   { cancellation, replacement }: Pair,

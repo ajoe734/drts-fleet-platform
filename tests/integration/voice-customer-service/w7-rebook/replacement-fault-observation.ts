@@ -3,7 +3,10 @@ import { isDeepStrictEqual } from "node:util";
 import { trustedExecutionContextSchema } from "@drts/contracts";
 import type { createJourneyHarness } from "../w7-journey-geo/postgres-harness";
 import { assertRebookAttemptSequence } from "./attempt-sequence";
-import { readRebookConfirmations } from "./confirmation-readback";
+import {
+  assertUnchangedConfirmations,
+  readRebookConfirmations,
+} from "./confirmation-readback";
 import { assertRebookOperationProjections } from "./operation-projection";
 import {
   assertRebookOperations,
@@ -272,25 +275,8 @@ export async function observeReplacementFault(
     rollback.confirmationRows.confirmations !== armed.confirmations,
     "reused armed confirmation",
   );
-  // The two jsonb_agg results need not use the same order. #4208 checks
-  // exact cardinality, ticket/answer binding and consumption on the full trip.
   const { confirmationRows } = rollback;
-  for (const table of [
-    "sessions",
-    "proposals",
-    "confirmations",
-    "orders",
-    "audits",
-  ] as const) {
-    const previous: unknown[] = armed[table];
-    const current: unknown[] = confirmationRows[table];
-    strictEqual(current.length, previous.length, "confirmation count changed");
-    deepStrictEqual(
-      new Set(current),
-      new Set(previous),
-      "confirmation changed",
-    );
-  }
+  assertUnchangedConfirmations(armed, confirmationRows);
   const observed = {
     armed,
     rows,

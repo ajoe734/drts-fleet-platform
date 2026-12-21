@@ -8,6 +8,7 @@ import {
 import { assertRebookAttemptSequence } from "./attempt-sequence";
 import {
   assertRebookConfirmationSequence,
+  assertUnchangedConfirmations,
   type RebookConfirmationKeys,
   type RebookConfirmationObservation,
   type RebookConfirmationRows,
@@ -175,6 +176,7 @@ export type RebookEvidenceObservation =
       // If the command settled but tracking has not yet been synced, name
       // that command's trusted executionRef. Otherwise read the last result.
       beforeSyncOf?: string;
+      reconnectRows: RebookConfirmationRows;
       confirmationRows?: never;
       response?: never;
       readback?: never;
@@ -301,6 +303,10 @@ export function assertRebookEvidenceSequence(
     (step): step is Command => step.entry !== "read",
   );
   assertRebookConfirmationSequence(keys, pair, armed, commands, scenario);
+  const tickets = new Set([
+    armed.confirmations,
+    ...commands.map((step) => step.confirmationRows.confirmations),
+  ]);
 
   const { commands: captured } = idleHistory(plan);
   let nextCommand = 0;
@@ -332,6 +338,13 @@ export function assertRebookEvidenceSequence(
         command.expected,
         "read without matching command",
       );
+      const { reconnectRows } = observation;
+      ok(
+        !tickets.has(reconnectRows.confirmations),
+        "reused confirmation snapshot",
+      );
+      tickets.add(reconnectRows.confirmations);
+      assertUnchangedConfirmations(command.confirmationRows, reconnectRows);
       continue;
     }
 

@@ -184,7 +184,13 @@ async function exercise(h: Journey, taxi: OriginalTaxi, scenario: Scenario) {
       });
       verifyReply(reply, expected);
       queries.push(reply);
-      steps.push({ entry: "read", executionRef, result, ...state });
+      steps.push({
+        entry: "read",
+        executionRef,
+        result,
+        ...state,
+        reconnectRows: await readRebookConfirmations(h.read(), pair),
+      });
     }
   }
 
