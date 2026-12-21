@@ -225,6 +225,12 @@ type LocationBinding = {
   unverified?: true;
 };
 
+type MergedStop = {
+  ref: string;
+  use: "followCorrections" | "originalOnly" | "invalidateOnly";
+};
+type MergedStops = Partial<Record<LocationBinding["field"], MergedStop>>;
+
 type PendingLocationUpdate = {
   callId: string;
   voiceSessionId: string;
@@ -305,10 +311,7 @@ class NativeTasks {
   private readonly restoredDrafts = new Map<Task, string>();
   private readonly locations = new Map<string, LocationBinding>();
   private readonly unverifiedSelections = new Set<string>();
-  private readonly mergedStops = new Map<
-    string,
-    { pickup?: string; dropoff?: string; followCorrections: boolean }
-  >();
+  private readonly mergedStops = new Map<string, MergedStops>();
   private readonly pendingLocations = new Map<string, Task>();
   private readonly collectingBookings = new Set<string>();
   private readonly deferredReceipts = new Set<Task>();
@@ -328,7 +331,7 @@ class NativeTasks {
       // The first search may already own a row, which rules out merging
       // placeholders. Without its reply there is no row to query. Keep
       // the draft partial across reconnects until both own stops verify.
-      this.mergedStops.set(interrupted.taskRef, { followCorrections: false });
+      this.mergedStops.set(interrupted.taskRef, {});
     }
     const tasks = [...stored];
     this.collectingBookings.clear();
@@ -557,19 +560,24 @@ class NativeTasks {
       pickup[1].taskRef !== dropoff[1].taskRef &&
       this.collectingBookings.has(pickup[1].taskRef) &&
       this.collectingBookings.has(dropoff[1].taskRef);
-    // Retire each transferred row from the trip that followed it. Keep even
-    // an empty entry to prevent fallback to the old proposal. Other borrowers
-    // can still use an unchanged selection, never a replacement on that row.
-    for (const stops of this.mergedStops.values()) {
-      if (!stops.followCorrections) continue;
-      if (pickup && stops.pickup === pickup[0]) delete stops.pickup;
-      if (dropoff && stops.dropoff === dropoff[0]) delete stops.dropoff;
+    const stops: MergedStops = {};
+    for (const match of [pickup, dropoff]) {
+      if (!match) continue;
+      const [ref, { field }] = match;
+      // Another trip can share the current selection before the row changes.
+      // Stop projecting it on the earlier draft, but keep the dependency so
+      // a later write retires every proposal that still uses the old value.
+      for (const earlier of this.mergedStops.values()) {
+        const stop = earlier[field];
+        if (stop?.ref === ref && stop.use === "followCorrections")
+          stop.use = "invalidateOnly";
+      }
+      stops[field] = {
+        ref,
+        use: followCorrections ? "followCorrections" : "originalOnly",
+      };
     }
-    this.mergedStops.set(taskRef, {
-      ...(pickup && { pickup: pickup[0] }),
-      ...(dropoff && { dropoff: dropoff[0] }),
-      followCorrections,
-    });
+    this.mergedStops.set(taskRef, stops);
   }
 
   private invalidateLocation(ref: string, binding: LocationBinding) {
@@ -581,7 +589,7 @@ class NativeTasks {
     };
     invalidate(binding.taskRef);
     for (const [taskRef, stops] of this.mergedStops)
-      if (stops[binding.field] === ref) invalidate(taskRef);
+      if (stops[binding.field]?.ref === ref) invalidate(taskRef);
   }
 
   private beginLocationEdit(ref: string, prior: LocationBinding) {
@@ -874,11 +882,10 @@ class NativeTasks {
       if (call.name === "prepare_booking_change" && !stops[key]) continue;
       // The receipt and this later draft have both reconciled. Only keep
       // the exact public ref returned for the draft, within its original TTL.
-      const ref = !ownFields.size ? merged?.[field] : undefined;
-      const saved = ref && completed.get(ref);
+      const stop = !ownFields.size ? merged?.[field] : undefined;
+      const saved = stop?.use === "originalOnly" && completed.get(stop.ref);
       if (
         saved &&
-        !merged?.followCorrections &&
         saved.expiresAt > Date.now() &&
         saved.field === field &&
         saved.locationRef === stops[key]
@@ -890,9 +897,11 @@ class NativeTasks {
         merged && !ownFields.size
           ? verified.filter(
               (l) =>
+                stop &&
+                stop.use !== "invalidateOnly" &&
                 l.field === field &&
-                l.location_task_ref === ref &&
-                (merged.followCorrections
+                l.location_task_ref === stop.ref &&
+                (stop.use === "followCorrections"
                   ? this.collectingBookings.has(l.task_ref)
                   : "location_ref" in l && l.location_ref === stops[key]),
             )
