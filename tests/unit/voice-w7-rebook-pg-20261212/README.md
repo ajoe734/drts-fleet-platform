@@ -39,6 +39,14 @@
 
 本輪增量在工樹 `.local/VOICE-W7-REBOOK-PG-20261212/dispatch-*`。本輪工樹未保留上一輪的本機日誌，上表為前次提交紀錄。#4270 的 745dc7a5 樹中，ci-integ 的 R03 glob 包含 18 檔，含 w7-r03-rebook.integration.test.ts。此檔待合入 dev 後接線，檔案清單不能證明 hosted 已執行。
 
+## 重連查詢不能改寫確認紀錄
+
+`72e73101e3003b3bf526a89d69512f3750bcbf21` 在原版 `43230cb5aacde8187ff94d3ea31182410fd5c0cc` 加上回歸。新建遭拒後重連兩次，模擬最後一次查詢讀到新單確認的 confirmed_at 被清空。舊 assertRebookEvidenceSequence 只檢查命令後的確認，仍接受這組證據。執行 `timeout 90s pnpm exec vitest run --maxWorkers=1 tests/unit/voice-w7-rebook-pg-20261212/rebook-evidence-sequence.test.ts -t 'fresh unchanged confirmation'` 退出 1，1 敗、55 未選。
+
+`15b10917aca05b8d52b6a6a66e5a08df7276aa11` 在 hosted-rebook.ts 的 reconnect 每次呼叫 get_operation_status 後以 readRebookConfirmations 獨立讀回。驗證器比對同次命令與查詢後的通話、提案、確認、訂單與稽核，允許 SQL 列順序改變，拒絕借用命令或前次查詢的快照。故障回滾也沿用 assertUnchangedConfirmations。單案重驗退出 0，1 過、55 未選。沿用上表限時單測及回歸命令，12 檔 682 過、25 檔 1,153 過，皆零失敗與略過。兩個測試目錄的 tsc、相對 origin/dev 變更的 TypeScript 檔案 ESLint 與 Prettier、git diff --check 皆退出 0。
+
+本輪工樹增量在 `.local/VOICE-W7-REBOOK-PG-20261212/reconnect-*`。離線回歸使用記憶體儲存與模擬 SQL 回傳值，實際重連的 reconnectRows 需從同候選的 domain_workflow_trace.steps 核對。#4270 仍待原 run 50762316326 的 integration job 156651054780，本卡尚未接入該頂層檔。
+
 ## 待驗收
 
 - voice_w7_rebook_pg_20261212_evidence 需核對 ci-integ 的 VOICE-R03 no-skip gate、expected-files.txt、postgres-results.json、w7-rebook-readbacks.json 及三個 w7-rebook-情境名.json。逐項讀取 candidate_version、domain_workflow_trace、per_action_receipts 和部分成功場次的 partial_success_compensation_reply。PR head、實際 checkout 與 dev 合併 SHA 分開記錄。
