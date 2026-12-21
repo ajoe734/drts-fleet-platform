@@ -1505,3 +1505,435 @@ test("workflow preserves PR #4166 fix, manual trigger, masking, live guards, fai
     /if:\s*always\(\) && steps\.auth\.outcome == 'success'/,
   );
 });
+
+test("F4: cross-report mismatches across cohort_report, case_results, and manifest are rejected in collect and verify-dry-run while preserving safe fallback", () => {
+  const cohortSchema = loadCohortReportSchema(SCHEMA_PATH);
+  const cases = [
+    {
+      label: "foreign_run_and_cases_cohort",
+      mutate: (b) => {
+        b.cohort_report = makeValidDryRunBundle({
+          ...RUN_50642240561,
+          run_id: "50642240562",
+          cases: ["VA-A01"],
+        }).cohort_report;
+      },
+      expectedCollectRejection: "bundle_run_mismatch",
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_run_mismatch",
+        "bundle_report_consistency_mismatch",
+        "cohort_report_id_mismatch",
+        "cohort_report_inconsistent_with_run",
+      ],
+    },
+    {
+      label: "foreign_run_only_cohort",
+      mutate: (b) => {
+        b.cohort_report = makeValidDryRunBundle({
+          ...RUN_50642240561,
+          run_id: "50642240562",
+        }).cohort_report;
+      },
+      expectedCollectRejection: "bundle_run_mismatch",
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_run_mismatch",
+        "bundle_report_consistency_mismatch",
+        "cohort_report_id_mismatch",
+      ],
+    },
+    {
+      label: "foreign_cases_only_cohort",
+      mutate: (b) => {
+        b.cohort_report = makeValidDryRunBundle({
+          ...RUN_50642240561,
+          cases: ["VA-A01"],
+        }).cohort_report;
+      },
+      expectedCollectRejection: "bundle_report_consistency_mismatch",
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_report_consistency_mismatch",
+        "cohort_report_inconsistent_with_run",
+      ],
+    },
+    {
+      label: "cohort_tool_registry_sha_mismatch",
+      mutate: (b) => {
+        b.cohort_report.profile_identity.tool_registry_sha256 = "b".repeat(64);
+      },
+      expectedCollectRejection: "bundle_run_mismatch",
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_run_mismatch",
+        "bundle_report_consistency_mismatch",
+        "report_profile_identity_mismatch",
+      ],
+    },
+    {
+      label: "cohort_total_tasks_tampered_to_1",
+      mutate: (b) => {
+        b.cohort_report.denominator_integrity.total_cohort_tasks = 1;
+      },
+      expectedCollectRejection: "bundle_report_consistency_mismatch",
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_report_consistency_mismatch",
+        "cohort_report_inconsistent_with_run",
+      ],
+    },
+    {
+      label: "case_results_executed_at_mismatch",
+      mutate: (b) => {
+        b.case_results.executed_at = "2026-12-19T00:00:00.000Z";
+      },
+      expectedCollectRejection: "bundle_run_mismatch",
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_run_mismatch",
+        "bundle_report_consistency_mismatch",
+        "report_executed_at_mismatch",
+      ],
+    },
+    {
+      label: "cohort_executed_at_mismatch",
+      mutate: (b) => {
+        b.cohort_report.executed_at = "2026-12-19T00:00:00.000Z";
+      },
+      expectedCollectRejection: "bundle_run_mismatch",
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_run_mismatch",
+        "bundle_report_consistency_mismatch",
+        "report_executed_at_mismatch",
+      ],
+    },
+    {
+      label: "cohort_total_calls_tampered_to_2",
+      mutate: (b) => {
+        b.cohort_report.denominator_integrity.total_cohort_calls = 2;
+      },
+      expectedCollectRejection: "bundle_report_consistency_mismatch",
+      expectedVerdictCodes: [
+        "missing_verified_job_bundle",
+        "bundle_report_consistency_mismatch",
+        "cohort_report_inconsistent_with_run",
+      ],
+    },
+  ];
+
+  for (const tc of cases) {
+    withTempDir((workDir) => {
+      const env = makeCliEnv(workDir);
+      const bundle = makeValidDryRunBundle();
+      tc.mutate(bundle);
+      writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${tc.label}: ${collect.stderr}`);
+      const collectJson = JSON.parse(collect.stdout);
+      assert.equal(collectJson.ok, true, tc.label);
+      assert.equal(collectJson.verified_job_bundle, false, tc.label);
+      assert.equal(collectJson.fallback_report, true, tc.label);
+      assert.equal(
+        collectJson.bundle_source,
+        "fallback_missing_evidence",
+        tc.label,
+      );
+      assert.equal(
+        collectJson.bundle_rejection_reason,
+        tc.expectedCollectRejection,
+        tc.label,
+      );
+
+      assertSafeArtifacts(env.D2_ARTIFACT_DIR);
+      const manifest = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "manifest.json"), "utf8"),
+      );
+      assert.equal(manifest.iam_preflight.blocked, true, tc.label);
+      assert.equal(
+        manifest.iam_preflight.bundle_rejection_reason,
+        tc.expectedCollectRejection,
+        tc.label,
+      );
+      const caseResults = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "case-results.json"), "utf8"),
+      );
+      assert.equal(caseResults.summary.pass, 0, tc.label);
+      const cohort = JSON.parse(
+        readFileSync(join(env.D2_ARTIFACT_DIR, "cohort-report.json"), "utf8"),
+      );
+      assert.equal(
+        validateAgainstCohortSchema(cohort, cohortSchema).ok,
+        true,
+        tc.label,
+      );
+      assert.equal(
+        cohort.report_id,
+        `voice-d2-${RUN_50642240561.candidate_sha.slice(0, 12)}-${RUN_50642240561.run_id}`,
+        tc.label,
+      );
+
+      const verdict = runCli(
+        ["verify-dry-run"],
+        makeCliEnv(workDir, {
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(verdict.status, 1, tc.label);
+      const verdictJson = JSON.parse(verdict.stdout);
+      assert.equal(verdictJson.ok, false, tc.label);
+      assert.equal(verdictJson.verdict, "dry_run_failed", tc.label);
+      assert.equal(verdictJson.verified_job_bundle, false, tc.label);
+      assert.equal(
+        verdictJson.zero_provider_sessions_verified,
+        false,
+        tc.label,
+      );
+      for (const code of tc.expectedVerdictCodes) {
+        assert.ok(
+          verdictJson.reasons.includes(code),
+          `${tc.label}: expected ${code} in ${JSON.stringify(verdictJson.reasons)}`,
+        );
+      }
+    });
+  }
+});
+
+test("F4 defense-in-depth: evaluateDryRunVerdict rejects inconsistent reports even when collectResult claims verified and on-disk artifacts match the mismatched bundle verbatim", () => {
+  withTempDir((workDir) => {
+    const bundlePath = join(workDir, "job-sanitized-bundle.json");
+    const artifactDir = join(workDir, "artifacts");
+    mkdirSync(artifactDir, { recursive: true });
+
+    const bundle = makeValidDryRunBundle();
+    bundle.cohort_report = makeValidDryRunBundle({
+      ...RUN_50642240561,
+      cases: ["VA-A01"],
+    }).cohort_report;
+
+    writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+    writeFileSync(
+      join(artifactDir, "manifest.json"),
+      JSON.stringify(bundle.manifest, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(artifactDir, "case-results.json"),
+      JSON.stringify(bundle.case_results, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(artifactDir, "cohort-report.json"),
+      JSON.stringify(bundle.cohort_report, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(artifactDir, "timeline.json"),
+      JSON.stringify({
+        synthetic: true,
+        event_count: 0,
+        rejected_count: 0,
+        events: [],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(artifactDir, "caller-matrix.json"),
+      JSON.stringify(bundle.caller_matrix, null, 2),
+      "utf8",
+    );
+
+    const syntheticCollectResult = {
+      ok: true,
+      verified_job_bundle: true,
+      fallback_report: false,
+      bundle_source: "verified_job_bundle",
+      bundle_rejection_reason: null,
+      schema_check: { ok: true, errors: [] },
+      timeline_rejections: [],
+      files: {
+        "manifest.json": { published: true },
+        "case-results.json": { published: true },
+        "cohort-report.json": { published: true },
+        "timeline.json": { published: true },
+        "caller-matrix.json": { published: true },
+      },
+    };
+
+    const verdict = evaluateDryRunVerdict({
+      expected: RUN_50642240561,
+      jobStatus: "succeeded",
+      preflightOk: true,
+      iamCheckOk: true,
+      collectOutcome: "success",
+      collectResult: syntheticCollectResult,
+      bundlePath,
+      artifactDir,
+      schemaPath: SCHEMA_PATH,
+    });
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.verdict, "dry_run_failed");
+    assert.equal(verdict.verified_job_bundle, false);
+    assert.equal(verdict.zero_provider_sessions_verified, false);
+    assert.ok(
+      verdict.reasons.includes("bundle_report_consistency_mismatch"),
+      JSON.stringify(verdict.reasons),
+    );
+    assert.ok(
+      verdict.reasons.includes("artifact_report_consistency_mismatch"),
+      JSON.stringify(verdict.reasons),
+    );
+  });
+});
+
+test("F4 live runs: mismatched cohort_report is rejected while consistent live bundle passes verify-live-collect", () => {
+  function makeLiveBundle({
+    runId = RUN_50642240561.run_id,
+    cases = ["VA-A01", "VA-A02"],
+    evaluatedCases = {
+      "VA-A01": { status: "pass", reason: "ok", observed_events_count: 1 },
+      "VA-A02": {
+        status: "fail",
+        reason: "tool_mismatch",
+        observed_events_count: 1,
+      },
+    },
+    executedSyntheticCallsCount = 2,
+  } = {}) {
+    const inputs = parseDispatchInputs({
+      candidate_sha: RUN_50642240561.candidate_sha,
+      cases,
+      dry_run: false,
+    });
+    const executedAt = "2026-12-20T15:14:00.000Z";
+    const caseResults = buildCaseResultsReport({
+      inputs,
+      evaluatedCases,
+      defaultNotRunReason: "no_hosted_evidence",
+      executed_at: executedAt,
+    });
+    const manifest = buildManifest({
+      candidate_sha: inputs.candidate_sha,
+      tool_sha: RUN_50642240561.tool_sha,
+      image_digest: RUN_50642240561.image_digest,
+      run_id: runId,
+      run_url: RUN_50642240561.run_url,
+      job_name: RUN_50642240561.job_name,
+      job_execution: RUN_50642240561.job_execution,
+      project_id: RUN_50642240561.project_id,
+      region: RUN_50642240561.region,
+      dry_run: false,
+      selected_cases: inputs.cases,
+      profile_identity: SAMPLE_PROFILE,
+      budget_reservation: reserveRunBudget({
+        cases: inputs.cases,
+        dry_run: false,
+        includes_tts: true,
+      }),
+      iam_preflight: {
+        metadata_server_reachable: true,
+        metadata_token_obtained: true,
+        api_health_reachable: true,
+        negative_config_subprocess_check: { ok: true },
+      },
+      schema_check: { ok: true, candidate_migration_count: 1 },
+      executed_at: executedAt,
+    });
+    const cohortReport = buildCohortReport({
+      report_id: `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${runId}`,
+      candidate_sha: inputs.candidate_sha,
+      profile_identity: SAMPLE_PROFILE,
+      case_results_report: caseResults,
+      executed_synthetic_calls_count: executedSyntheticCallsCount,
+      executed_at: executedAt,
+    });
+    return {
+      d2_harness_channel: "sanitized_bundle",
+      ok: true,
+      manifest,
+      case_results: caseResults,
+      cohort_report: cohortReport,
+      timeline_events: [],
+      caller_matrix: { va_a01: { ok: true } },
+    };
+  }
+
+  for (const tc of [
+    {
+      label: "live_foreign_run_cohort",
+      mutate: (b) => {
+        b.cohort_report = makeLiveBundle({
+          runId: "50642240562",
+        }).cohort_report;
+      },
+      expectedOk: false,
+      expectedRejection: "bundle_run_mismatch",
+    },
+    {
+      label: "live_foreign_cases_cohort",
+      mutate: (b) => {
+        b.cohort_report = makeLiveBundle({
+          cases: ["VA-A01"],
+          evaluatedCases: {
+            "VA-A01": {
+              status: "pass",
+              reason: "ok",
+              observed_events_count: 1,
+            },
+          },
+          executedSyntheticCallsCount: 1,
+        }).cohort_report;
+      },
+      expectedOk: false,
+      expectedRejection: "bundle_report_consistency_mismatch",
+    },
+    {
+      label: "live_valid_consistent_bundle",
+      mutate: () => {},
+      expectedOk: true,
+      expectedRejection: null,
+    },
+  ]) {
+    withTempDir((workDir) => {
+      const env = makeCliEnv(workDir, {
+        DRY_RUN: "false",
+        CASES: "VA-A01,VA-A02",
+      });
+      const bundle = makeLiveBundle();
+      tc.mutate(bundle);
+      writeFileSync(env.D2_JOB_BUNDLE_PATH, JSON.stringify(bundle), "utf8");
+
+      const collect = runCli(["collect"], env);
+      assert.equal(collect.status, 0, `${tc.label}: ${collect.stderr}`);
+      const collectJson = JSON.parse(collect.stdout);
+      assert.equal(collectJson.verified_job_bundle, tc.expectedOk, tc.label);
+      assert.equal(collectJson.fallback_report, !tc.expectedOk, tc.label);
+      assert.equal(
+        collectJson.bundle_rejection_reason,
+        tc.expectedRejection,
+        tc.label,
+      );
+      assertSafeArtifacts(env.D2_ARTIFACT_DIR);
+
+      const liveCheck = runCli(
+        ["verify-live-collect"],
+        makeCliEnv(workDir, {
+          DRY_RUN: "false",
+          CASES: "VA-A01,VA-A02",
+          D2_COLLECT_OUTCOME: collect.status === 0 ? "success" : "failure",
+        }),
+      );
+      assert.equal(liveCheck.status, tc.expectedOk ? 0 : 1, tc.label);
+      const liveJson = JSON.parse(liveCheck.stdout);
+      assert.equal(liveJson.ok, tc.expectedOk, tc.label);
+      if (tc.expectedRejection) {
+        assert.ok(
+          liveJson.reasons.includes(tc.expectedRejection),
+          `${tc.label}: ${JSON.stringify(liveJson.reasons)}`,
+        );
+      }
+    });
+  }
+});

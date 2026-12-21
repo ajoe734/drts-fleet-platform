@@ -107,8 +107,19 @@ export function runPreflight({
 }
 
 const FULL_SHA_RE = /^[a-f0-9]{40}$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const IMAGE_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
+const ISO_DATE_TIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const SAFE_CODE_RE = /^[a-z0-9_]+$/;
+const PROFILE_IDENTITY_KEYS = Object.freeze([
+  "provider",
+  "model_version",
+  "audio_config_version",
+  "prompt_version",
+  "tool_contract_version",
+  "tool_registry_sha256",
+]);
 const PLACEHOLDER_JOB_EXECUTIONS = new Set(["", "not_executed", "local"]);
 const PLACEHOLDER_JOB_NAMES = new Set(["", "not_deployed", "local"]);
 const PLACEHOLDER_RUN_IDS = new Set(["", "local"]);
@@ -123,6 +134,27 @@ const ARTIFACT_FILENAMES = Object.freeze([
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidIsoDateTime(value) {
+  return (
+    typeof value === "string" &&
+    ISO_DATE_TIME_RE.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+function isValidProfileIdentity(value) {
+  if (!isPlainObject(value)) return false;
+  if (Object.keys(value).length !== PROFILE_IDENTITY_KEYS.length) {
+    return false;
+  }
+  for (const key of PROFILE_IDENTITY_KEYS) {
+    if (typeof value[key] !== "string" || value[key].trim().length === 0) {
+      return false;
+    }
+  }
+  return SHA256_HEX_RE.test(value.tool_registry_sha256);
 }
 
 function hasValidCallerMatrix(value) {
@@ -241,6 +273,166 @@ function hasJobRuntimePreflight(iamPreflight) {
   );
 }
 
+export function validateSameRunReportConsistency({
+  manifest,
+  caseResults,
+  cohortReport,
+  inputs,
+  expectedRunId,
+}) {
+  const reasons = [];
+  if (
+    !isPlainObject(manifest) ||
+    !isPlainObject(caseResults) ||
+    !isPlainObject(cohortReport) ||
+    !Array.isArray(caseResults.case_results) ||
+    !isPlainObject(caseResults.summary) ||
+    !isPlainObject(cohortReport.denominator_integrity)
+  ) {
+    return { ok: false, reasons: ["report_structure_invalid"] };
+  }
+
+  const normalizedRunId = String(expectedRunId ?? "").trim();
+  const expectedReportId = `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${normalizedRunId}`;
+  if (
+    !normalizedRunId ||
+    manifest.run_id !== normalizedRunId ||
+    cohortReport.report_id !== expectedReportId
+  ) {
+    reasons.push("cohort_report_id_mismatch");
+  }
+
+  if (
+    manifest.candidate_sha !== inputs.candidate_sha ||
+    caseResults.candidate_sha !== inputs.candidate_sha ||
+    cohortReport.candidate_sha !== inputs.candidate_sha
+  ) {
+    reasons.push("report_candidate_sha_mismatch");
+  }
+
+  if (
+    manifest.synthetic !== true ||
+    caseResults.synthetic !== true ||
+    manifest.dry_run !== inputs.dry_run ||
+    caseResults.dry_run !== inputs.dry_run
+  ) {
+    reasons.push("report_mode_mismatch");
+  }
+
+  if (
+    JSON.stringify(manifest.selected_cases) !== JSON.stringify(inputs.cases)
+  ) {
+    reasons.push("report_selected_cases_mismatch");
+  }
+
+  const executedAtValid =
+    isValidIsoDateTime(manifest.executed_at) &&
+    caseResults.executed_at === manifest.executed_at &&
+    cohortReport.executed_at === manifest.executed_at;
+  if (!executedAtValid) {
+    reasons.push("report_executed_at_mismatch");
+  }
+
+  const profileValid =
+    isValidProfileIdentity(manifest.profile_identity) &&
+    isValidProfileIdentity(cohortReport.profile_identity) &&
+    isDeepStrictEqual(cohortReport.profile_identity, manifest.profile_identity);
+  if (!profileValid) {
+    reasons.push("report_profile_identity_mismatch");
+  }
+
+  const prepared = inputs.cases.filter((id) => PREPARED_CASE_IDS.includes(id));
+  const expectedCaseIds = [...D2_CASE_IDS, ...prepared];
+  const rows = caseResults.case_results;
+  let passCount = 0;
+  let failCount = 0;
+  let notRunCount = 0;
+  let rowsValid =
+    rows.length === expectedCaseIds.length &&
+    JSON.stringify(rows.map((row) => row?.case_id)) ===
+      JSON.stringify(expectedCaseIds);
+  if (rowsValid) {
+    for (const row of rows) {
+      if (
+        !isPlainObject(row) ||
+        typeof row.reason !== "string" ||
+        row.reason.trim().length === 0
+      ) {
+        rowsValid = false;
+        break;
+      }
+      const isSelected = inputs.cases.includes(row.case_id);
+      if (!isSelected) {
+        if (row.status !== "not_run" || row.reason !== "not_selected") {
+          rowsValid = false;
+          break;
+        }
+      } else if (inputs.dry_run) {
+        if (row.status !== "not_run" || row.reason !== "dry_run") {
+          rowsValid = false;
+          break;
+        }
+      } else if (
+        PREPARED_CASE_IDS.includes(row.case_id) &&
+        row.status === "pass"
+      ) {
+        rowsValid = false;
+        break;
+      }
+      if (row.status === "pass") passCount += 1;
+      else if (row.status === "fail") failCount += 1;
+      else if (row.status === "not_run") notRunCount += 1;
+      else {
+        rowsValid = false;
+        break;
+      }
+    }
+  }
+  const summaryValid =
+    rowsValid &&
+    caseResults.summary.total === rows.length &&
+    caseResults.summary.pass === passCount &&
+    caseResults.summary.fail === failCount &&
+    caseResults.summary.not_run === notRunCount;
+  if (!summaryValid) {
+    reasons.push("case_results_consistency_invalid");
+  }
+
+  const rawSyntheticCalls =
+    cohortReport.denominator_integrity.synthetic_audio_or_text_count;
+  const syntheticCallsValid = inputs.dry_run
+    ? rawSyntheticCalls === 0
+    : Number.isInteger(rawSyntheticCalls) &&
+      rawSyntheticCalls >= 0 &&
+      rawSyntheticCalls <= inputs.cases.length;
+  if (!syntheticCallsValid) {
+    reasons.push("cohort_synthetic_calls_invalid");
+  }
+
+  if (
+    summaryValid &&
+    syntheticCallsValid &&
+    isValidProfileIdentity(manifest.profile_identity) &&
+    isValidIsoDateTime(manifest.executed_at) &&
+    normalizedRunId
+  ) {
+    const expectedCohort = buildCohortReport({
+      report_id: expectedReportId,
+      candidate_sha: inputs.candidate_sha,
+      profile_identity: manifest.profile_identity,
+      case_results_report: caseResults,
+      executed_synthetic_calls_count: inputs.dry_run ? 0 : rawSyntheticCalls,
+      executed_at: manifest.executed_at,
+    });
+    if (!isDeepStrictEqual(cohortReport, expectedCohort)) {
+      reasons.push("cohort_report_inconsistent_with_run");
+    }
+  }
+
+  const uniqueReasons = [...new Set(reasons)];
+  return { ok: uniqueReasons.length === 0, reasons: uniqueReasons };
+}
+
 // Reject a stale, foreign, incomplete, or fallback Job bundle for ALL runs
 // (both standard 8-case D2 and prepared companion cases).
 export function matchesPreparedRun(bundle, inputs, expected) {
@@ -299,11 +491,39 @@ export function matchesPreparedRun(bundle, inputs, expected) {
   ) {
     return false;
   }
-  if (
-    bundle.cohort_report !== undefined &&
-    bundle.cohort_report?.candidate_sha !== inputs.candidate_sha
-  ) {
-    return false;
+  if (manifest.executed_at !== undefined) {
+    if (
+      !isValidIsoDateTime(manifest.executed_at) ||
+      results.executed_at !== manifest.executed_at
+    ) {
+      return false;
+    }
+  }
+  if (bundle.cohort_report !== undefined) {
+    const expectedReportId = `voice-d2-${inputs.candidate_sha.slice(0, 12)}-${expectedRunId}`;
+    if (
+      !isPlainObject(bundle.cohort_report) ||
+      bundle.cohort_report.candidate_sha !== inputs.candidate_sha ||
+      bundle.cohort_report.report_id !== expectedReportId
+    ) {
+      return false;
+    }
+    if (
+      manifest.executed_at !== undefined &&
+      bundle.cohort_report.executed_at !== manifest.executed_at
+    ) {
+      return false;
+    }
+    if (
+      manifest.profile_identity !== undefined &&
+      (!isValidProfileIdentity(manifest.profile_identity) ||
+        !isDeepStrictEqual(
+          bundle.cohort_report.profile_identity,
+          manifest.profile_identity,
+        ))
+    ) {
+      return false;
+    }
   }
   return rows.every((row) => {
     if (inputs.dry_run || !inputs.cases.includes(row.case_id)) {
@@ -399,6 +619,16 @@ export function collectAndVerifyArtifacts({
       }
       if (!timelineOk) {
         bundleRejectionReason = "bundle_timeline_invalid";
+      } else if (
+        !validateSameRunReportConsistency({
+          manifest: candidate.manifest,
+          caseResults: candidate.case_results,
+          cohortReport: candidate.cohort_report,
+          inputs,
+          expectedRunId: fallbackMeta.run_id,
+        }).ok
+      ) {
+        bundleRejectionReason = "bundle_report_consistency_mismatch";
       } else {
         parsedBundle = candidate;
       }
@@ -827,7 +1057,22 @@ export function evaluateDryRunVerdict({
       reasons.push("dry_run_case_results_invalid");
     }
 
+    const bundleConsistency = validateSameRunReportConsistency({
+      manifest: bundle.manifest,
+      caseResults: bundle.case_results,
+      cohortReport: bundle.cohort_report,
+      inputs,
+      expectedRunId: expected?.run_id,
+    });
+    if (!bundleConsistency.ok) {
+      reasons.push("bundle_report_consistency_mismatch");
+      for (const code of bundleConsistency.reasons) {
+        reasons.push(code);
+      }
+    }
+
     zeroProviderSessionsVerified =
+      bundleConsistency.ok &&
       plannedZeroOk &&
       breakdownZeroOk &&
       syntheticCountZero &&
@@ -848,7 +1093,8 @@ export function evaluateDryRunVerdict({
       }) &&
       notAcceptanceFlag &&
       hasJobRuntimePreflight(manifest?.iam_preflight) &&
-      cohortSchemaOk;
+      cohortSchemaOk &&
+      bundleConsistency.ok;
   }
 
   let artifactDirOk = true;
@@ -968,6 +1214,20 @@ export function evaluateDryRunVerdict({
       artifactDirOk = false;
     }
 
+    if (artManifest && artCaseResults && artCohort) {
+      const artifactConsistency = validateSameRunReportConsistency({
+        manifest: artManifest,
+        caseResults: artCaseResults,
+        cohortReport: artCohort,
+        inputs,
+        expectedRunId: expected?.run_id,
+      });
+      if (!artifactConsistency.ok) {
+        reasons.push("artifact_report_consistency_mismatch");
+        artifactDirOk = false;
+      }
+    }
+
     if (loadedBundleObj) {
       const sameRunMismatch =
         (artManifest &&
@@ -996,7 +1256,8 @@ export function evaluateDryRunVerdict({
   }
 
   const verifiedJobBundle = collectVerified && bundleVerified && artifactDirOk;
-  const effectiveZeroSessions = zeroProviderSessionsVerified && artifactDirOk;
+  const effectiveZeroSessions =
+    verifiedJobBundle && zeroProviderSessionsVerified && artifactDirOk;
   if (
     reasons.length === 0 &&
     (!verifiedJobBundle || !effectiveZeroSessions || !notAcceptanceFlag)
