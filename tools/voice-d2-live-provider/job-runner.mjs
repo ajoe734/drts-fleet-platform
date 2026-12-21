@@ -465,7 +465,7 @@ async function runJob() {
             NODE_ENV: "production",
             DRTS_ENV: "development",
             VOICE_MEDIA_PORT: String(workerPort),
-            VOICE_API_BASE_URL: apiProxy.baseUrl,
+            VOICE_API_BASE_URL: `${apiProxy.baseUrl}/api`,
             VOICE_API_WORKLOAD_AUDIENCE: process.env.VOICE_API_BASE_URL.trim(),
             VOICE_PBX_ARI_HTTP_BASE_URL: ariServer.httpBaseUrl,
             VOICE_PBX_ARI_WS_BASE_URL: ariServer.wsBaseUrl,

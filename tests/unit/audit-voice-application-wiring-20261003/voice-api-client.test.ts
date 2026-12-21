@@ -5,6 +5,7 @@ import {
   type WorkloadIdentityTokenSource,
 } from "../../../apps/voice-media-worker/src/server/workload-identity-token-source";
 import {
+  resolveVoiceApiUrl,
   VoiceApiClient,
   VoiceApiError,
 } from "../../../apps/voice-media-worker/src/server/voice-api-client";
@@ -184,6 +185,56 @@ describe("VoiceApiClient", () => {
     });
     const client = new VoiceApiClient(
       { baseUrl: "https://api.example.test", fetchImpl },
+      fakeTokenSource(),
+    );
+
+    const envelope = await client.issueCapability({
+      voiceSessionId: binding.voiceSessionId,
+      resourceScopeId: binding.resourceScopeId,
+      routeProfileVersion: binding.routeProfileVersion,
+      leaseEpoch: binding.leaseEpoch,
+      scopes: ["session_execute"],
+    });
+
+    expect(envelope.token).toBe("capability-token");
+  });
+
+  it("preserves base path prefix (such as /api) without double-prefixing", async () => {
+    expect(
+      resolveVoiceApiUrl(
+        "https://api.example.test",
+        "/callcenter/voice/capabilities",
+      ).toString(),
+    ).toBe("https://api.example.test/callcenter/voice/capabilities");
+    expect(
+      resolveVoiceApiUrl(
+        "https://api.example.test/api",
+        "/callcenter/voice/capabilities?x=1",
+      ).toString(),
+    ).toBe("https://api.example.test/api/callcenter/voice/capabilities?x=1");
+    expect(
+      resolveVoiceApiUrl(
+        "https://api.example.test/api/",
+        "/callcenter/voice/pbx/admissions",
+      ).toString(),
+    ).toBe("https://api.example.test/api/callcenter/voice/pbx/admissions");
+    expect(
+      resolveVoiceApiUrl(
+        "https://api.example.test/api",
+        "/api/callcenter/voice/capabilities",
+      ).toString(),
+    ).toBe("https://api.example.test/api/callcenter/voice/capabilities");
+
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
+      expect(String(url)).toBe(
+        "https://api.example.test/api/callcenter/voice/capabilities",
+      );
+      return jsonResponse(200, {
+        data: { token: "capability-token", tokenType: "Bearer", expiresIn: 120 },
+      });
+    });
+    const client = new VoiceApiClient(
+      { baseUrl: "https://api.example.test/api", fetchImpl },
       fakeTokenSource(),
     );
 

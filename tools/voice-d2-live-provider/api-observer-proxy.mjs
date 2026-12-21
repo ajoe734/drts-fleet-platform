@@ -45,14 +45,18 @@ const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{2,64}$/;
  */
 export function classifyVoiceApiEndpoint(method, pathname) {
   const normalizedMethod = String(method || "GET").toUpperCase();
+  const normalizedPath =
+    String(pathname || "").replace(/^\/api(?=\/|$)/, "") || "/";
   if (
     normalizedMethod === "POST" &&
-    pathname === "/callcenter/voice/pbx/admissions"
+    normalizedPath === "/callcenter/voice/pbx/admissions"
   ) {
     return { kind: "pbx_admission", session_id: null };
   }
   const toolMatch =
-    /^\/callcenter\/voice\/sessions\/([^/]+)\/tool-executions$/.exec(pathname);
+    /^\/callcenter\/voice\/sessions\/([^/]+)\/tool-executions$/.exec(
+      normalizedPath,
+    );
   if (normalizedMethod === "POST" && toolMatch) {
     return {
       kind: "tool_execution",
@@ -60,7 +64,9 @@ export function classifyVoiceApiEndpoint(method, pathname) {
     };
   }
   const capMatch =
-    /^\/callcenter\/voice\/sessions\/([^/]+)\/capabilities$/.exec(pathname);
+    /^\/callcenter\/voice\/sessions\/([^/]+)\/capabilities$/.exec(
+      normalizedPath,
+    );
   if (normalizedMethod === "POST" && capMatch) {
     return {
       kind: "capability_issue",
@@ -68,7 +74,7 @@ export function classifyVoiceApiEndpoint(method, pathname) {
     };
   }
   const sessionReadMatch = /^\/callcenter\/voice\/sessions\/([^/]+)$/.exec(
-    pathname,
+    normalizedPath,
   );
   if (normalizedMethod === "GET" && sessionReadMatch) {
     return {
@@ -78,7 +84,7 @@ export function classifyVoiceApiEndpoint(method, pathname) {
   }
   const readbackMatch =
     /^\/callcenter\/voice\/sessions\/([^/]+)\/confirmations\/[^/]+\/readback-completed$/.exec(
-      pathname,
+      normalizedPath,
     );
   if (normalizedMethod === "POST" && readbackMatch) {
     return {
@@ -88,7 +94,7 @@ export function classifyVoiceApiEndpoint(method, pathname) {
   }
   const snapMatch =
     /^\/callcenter\/voice\/sessions\/([^/]+)\/dialogue-snapshot(?:\/resolve)?$/.exec(
-      pathname,
+      normalizedPath,
     );
   if (snapMatch) {
     // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](c):
@@ -104,7 +110,7 @@ export function classifyVoiceApiEndpoint(method, pathname) {
   }
   const handoffMatch =
     /^\/callcenter\/voice\/sessions\/([^/]+)\/(?:handoffs|pbx-handoff)/.exec(
-      pathname,
+      normalizedPath,
     );
   if (handoffMatch) {
     return {
@@ -112,7 +118,7 @@ export function classifyVoiceApiEndpoint(method, pathname) {
       session_id: decodeURIComponent(handoffMatch[1]),
     };
   }
-  if (pathname === "/health" || pathname === "/healthz") {
+  if (normalizedPath === "/health" || normalizedPath === "/healthz") {
     return { kind: "health", session_id: null };
   }
   return { kind: "other", session_id: null };

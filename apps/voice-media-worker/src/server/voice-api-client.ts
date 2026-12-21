@@ -499,6 +499,26 @@ export interface AssistTranscriptSegmentInput {
   startedAt?: string | null;
 }
 
+/**
+ * Joins a VoiceApiClient base URL with an endpoint path while preserving any
+ * base path prefix (such as apps/api's global `/api` prefix). Leading slashes
+ * on `path` would otherwise reset `baseUrl`'s pathname under `new URL(path, base)`.
+ */
+export function resolveVoiceApiUrl(baseUrl: string, path: string): URL {
+  const base = new URL(baseUrl);
+  const rel = new URL(path, "http://voice-api.invalid");
+  const basePath = base.pathname.replace(/\/+$/, "");
+  const relPath =
+    basePath &&
+    (rel.pathname === basePath || rel.pathname.startsWith(`${basePath}/`))
+      ? rel.pathname
+      : `${basePath}${rel.pathname.startsWith("/") ? rel.pathname : `/${rel.pathname}`}`;
+  base.pathname = relPath || "/";
+  base.search = rel.search;
+  base.hash = rel.hash;
+  return base;
+}
+
 export class VoiceApiClient {
   constructor(
     private readonly config: VoiceApiClientConfig,
@@ -1497,7 +1517,7 @@ export class VoiceApiClient {
       signal?.throwIfAborted();
       response = await this.raceAgainstAbort(
         signal,
-        fetchImpl(new URL(path, this.config.baseUrl), {
+        fetchImpl(resolveVoiceApiUrl(this.config.baseUrl, path), {
           method,
           headers: {
             "content-type": "application/json",

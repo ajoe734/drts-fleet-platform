@@ -4,6 +4,7 @@ import {
   probeUpstreamApiHealth,
   resolveProfileModelVersion,
 } from "../../../tools/voice-d2-live-provider/job-runner.mjs";
+import { classifyVoiceApiEndpoint } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 
 const CANDIDATE_SHA = "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d";
 const API_BASE_URL = "https://drts-dev-api.example.invalid";
@@ -121,5 +122,50 @@ test("resolveProfileModelVersion reports provider-specific model IDs", () => {
       VOICE_NATIVE_GEMINI_MODEL_ID: "gemini-live-custom",
     }),
     "gemini-live-custom",
+  );
+});
+
+test("classifyVoiceApiEndpoint classifies /api-prefixed paths identically to unprefixed paths", () => {
+  assert.deepEqual(
+    classifyVoiceApiEndpoint("POST", "/api/callcenter/voice/pbx/admissions"),
+    classifyVoiceApiEndpoint("POST", "/callcenter/voice/pbx/admissions"),
+  );
+  assert.deepEqual(
+    classifyVoiceApiEndpoint(
+      "POST",
+      "/api/callcenter/voice/sessions/s1/tool-executions",
+    ),
+    classifyVoiceApiEndpoint(
+      "POST",
+      "/callcenter/voice/sessions/s1/tool-executions",
+    ),
+  );
+  assert.deepEqual(
+    classifyVoiceApiEndpoint("GET", "/api/callcenter/voice/sessions/s1"),
+    classifyVoiceApiEndpoint("GET", "/callcenter/voice/sessions/s1"),
+  );
+  assert.deepEqual(
+    classifyVoiceApiEndpoint(
+      "POST",
+      "/api/callcenter/voice/sessions/s1/capabilities",
+    ),
+    classifyVoiceApiEndpoint(
+      "POST",
+      "/callcenter/voice/sessions/s1/capabilities",
+    ),
+  );
+  assert.deepEqual(
+    classifyVoiceApiEndpoint(
+      "GET",
+      "/api/callcenter/voice/sessions/s1/dialogue-snapshot",
+    ),
+    classifyVoiceApiEndpoint(
+      "GET",
+      "/callcenter/voice/sessions/s1/dialogue-snapshot",
+    ),
+  );
+  assert.deepEqual(
+    classifyVoiceApiEndpoint("GET", "/api/health"),
+    classifyVoiceApiEndpoint("GET", "/health"),
   );
 });
