@@ -261,7 +261,7 @@ class NativeTasks {
   private readonly locations = new Map<string, LocationBinding>();
   private readonly mergedStops = new Map<
     string,
-    Record<LocationBinding["field"], string>
+    Partial<Record<LocationBinding["field"], string>>
   >();
   private readonly pendingLocations = new Map<string, Task>();
   private readonly collectingBookings = new Set<string>();
@@ -487,8 +487,15 @@ class NativeTasks {
     };
     const pickup = source("pickup");
     const dropoff = source("dropoff");
-    if (pickup && dropoff && pickup[1].taskRef !== dropoff[1].taskRef)
-      this.mergedStops.set(taskRef, { pickup: pickup[0], dropoff: dropoff[0] });
+    if (!pickup || !dropoff || pickup[1].taskRef === dropoff[1].taskRef) return;
+    // A new selection on the same row may have been accepted for another
+    // trip. Keep even an empty entry so an older draft cannot fall back to
+    // its original location refs or follow subsequent edits of that row.
+    for (const stops of this.mergedStops.values()) {
+      if (stops.pickup === pickup[0]) delete stops.pickup;
+      if (stops.dropoff === dropoff[0]) delete stops.dropoff;
+    }
+    this.mergedStops.set(taskRef, { pickup: pickup[0], dropoff: dropoff[0] });
   }
 
   private invalidateLocation(ref: string, binding: LocationBinding) {
@@ -1712,57 +1719,60 @@ export class NativeProviderRecovery {
       );
       if (location) verified.push(location);
     }
-    const projection = [];
-
+    // An interrupted prepare can claim rows from a task earlier in the
+    // snapshot. Reconcile all operations before projecting any draft.
+    const reconciled = [];
     for (const task of tasks) {
-      const { taskRef, kind, operationRef } = task;
       if (task.activeProposalRef) this.tasks.retire(task.activeProposalRef);
-      const details = {
-        task_ref: taskRef,
-        kind,
-        missing_fields: task.missingFields,
-      };
-      if (operationRef == null) {
-        const locations = verified.filter(
-          (l) =>
-            l.task_ref === taskRef && Date.parse(l.expires_at) > Date.now(),
-        );
+      if (task.operationRef == null) {
         requireValid(
           task.status === "collecting" || task.status === "abandoned",
         );
-        projection.push({
-          ...details,
-          status: task.status,
-          ...(locations.length ? { locations } : {}),
-        });
+        reconciled.push({ task });
         continue;
       }
       const { trustedContext, result } = await readStatus(
-        operationRef,
+        task.operationRef,
         task === repair ? "interrupted" : "operation",
       );
-      const { status, resource_ref, draft, revalidation } =
-        this.tasks.reconcile(
-          task,
-          trustedContext.executionRef,
-          result,
-          task === repair ? pending : undefined,
-        );
-      projection.push({
+      const receipt = this.tasks.reconcile(
+        task,
+        trustedContext.executionRef,
+        result,
+        task === repair ? pending : undefined,
+      );
+      reconciled.push({ task, receipt });
+    }
+
+    const current = verified.filter(
+      (l) => Date.parse(l.expires_at) > Date.now(),
+    );
+    const projection = reconciled.map(({ task, receipt }) => {
+      const details = {
+        task_ref: task.taskRef,
+        kind: task.kind,
+        missing_fields: task.missingFields,
+      };
+      if (!receipt) {
+        const locations = current.filter((l) => l.task_ref === task.taskRef);
+        return {
+          ...details,
+          status: task.status,
+          ...(locations.length ? { locations } : {}),
+        };
+      }
+      const { status, resource_ref, draft, revalidation } = receipt;
+      return {
         ...details,
         ...(revalidation
-          ? this.tasks.projectPreparation(
-              task,
-              revalidation,
-              verified.filter((l) => Date.parse(l.expires_at) > Date.now()),
-            )
+          ? this.tasks.projectPreparation(task, revalidation, current)
           : {}),
-        operation_ref: operationRef,
+        operation_ref: task.operationRef,
         status,
         resource_ref,
         revalidation_required: draft,
-      });
-    }
+      };
+    });
 
     // Finish only the interrupted mutation's snapshot write. Read-only
     // recovery still cannot advance input. Keep both media and tools paused
