@@ -744,9 +744,15 @@ git diff --check origin/dev
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1、2 單向全填 `0x30`          | `buildTrackEvidence` 兩向均輸出媒體，兩例均為 `Missing expected exception`。以 [deterministicBundle](./track-evidence.test.mjs) 保存相同 WAV 和 trace，`validateBundle` 通過，`verifyBundleArtifacts` 分別拒絕 caller 和 assistant。 | `projectTrack` 在原有零樣本掃描中計算極值，拒絕碼與儲存端相同。                                                                                                         |
 | 2、3 靜音、跨幀邊界與交替波形 | 交替 `0xff/0x7f` 先報 `empty_echo`。末幀由 PCM 8 升至 16 時通過。`0x30/0xb0` 交替波形在投影與儲存端都通過。                                                                                                                          | 兩向結果及交替波形的媒體摘要不變。原七包每向各實收三包、480 bytes，caller 缺一包，完整媒體摘要維持 `6088e27c89a0303acd602fed49db6ea8b37fc5775cc066cc3d4f57f3b7771bf2`。 |
-| 3 插話回歸                    | [插話測資](./interrupt-evidence-binding.test.mjs) 原有 62/62 通過。                                                                                                                                                                  | 預設 caller 全填 `0x20`，callee 有聲幀全填 `0x3c`，55 例在量測前被拒。僅將兩處有聲波形換成正負交替的記憶體對照為 62/62。                                                |
+| 3 插話回歸                    | [插話測資](./interrupt-evidence-binding.test.mjs) 原有 62/62 通過。                                                                                                                                                                  | caller 全填 `0x20`，callee 有聲幀全填 `0x3c`，55 例在量測前被拒。                                                                                                       |
 
-在儲存庫根目錄以 Node.js v22.23.2 執行。工作樹 `.local/VOICE-E2E-RTP-001-DEV-19/` 的 `before-final.log` 和 `after.log` 記錄新回歸從 7 通過、2 失敗（退出 1）到 9/9（退出 0）。基準的 `store-probe.sh` 和 `store-final.log` 記錄四組正式儲存對照與各摘要（退出 0）。`interrupt-before.log`、`interrupt.log` 與 `interrupt-probe.log` 分別記錄原版、修正後和記憶體對照（退出 0、1、0）。修正後首次 RTP 全套 323 通過、55 失敗（退出 1），全在插話測資。Vitest 6/6、FAULT 60/60（各退出 0），詳見 `rtp.log`、`vitest.log`、`faults.log`。以上執行均無略過。
+`d1d42e2267d4050395252c09ccca04dece08af1a` 的插話測試僅 7/62 通過，完整 RTP 為 323/378，兩者均退出 1。55 例失敗全在同一插話測資。`bc5eb460a582d0cb0071527bef174b4d42b26507` 將 caller 有聲幀改為 `0x20/0xa0` 交替，callee 有聲幀改為 `0x3c/0xbc` 交替。兩者都只翻轉符號，保留原本的 RMS、`silentIndex`、前導靜音、摘要計算、量測與斷言。
+
+在儲存庫根目錄以 Node.js v22.23.2 執行，記錄位於工作樹 `.local/VOICE-E2E-RTP-001-DEV-19/`。舊版對照以 `node --import` 載入指定提交的單一檔案，未改動工作樹內的實作。
+
+- `baseline.mjs` 載入 `c3e862acd` 的 `track-evidence.mjs`。直流回歸 7/9（退出 1），原插話測資 62/62（退出 0），見 `flatline-evidence-validation-base.log` 和 `interrupt-evidence-binding-base.log`。以 `timeout 30s node --import "$ev/baseline.mjs" "$ev/store-probe.mjs"` 驗證四組儲存對照（退出 0，`ev=.local/VOICE-E2E-RTP-001-DEV-19`），各摘要與拒絕碼見 `store.log`。
+- 插話失敗見 `interrupt-d1d42e226.log`。以 `old-interrupt.mjs` 載入 `d1d42e226` 的插話測資重現完整回歸，見 `rtp-d1d42e226.log`。
+- 驗收 3、4 在 `bc5eb460a` 重跑直流回歸 9/9、插話 62/62、完整 RTP 378/378（含前兩組）、Vitest 6/6、FAULT 60/60，均退出 0。結果依序見 `flatline.log`、`interrupt.log`、`rtp.log`、`vitest.log`、`faults.log`。以上新舊測試均無略過，退出碼見 `results.log`。
 
 ```bash
 d=tests/e2e/voice-audio/rtp
@@ -757,4 +763,4 @@ timeout 60s node_modules/.bin/vitest run "$d"/interrupt-cutoff-measurement.test.
 timeout 60s node --test --test-reporter=spec "$d"/../faults/{fault-media-evidence,fault-conversation-media}.test.mjs
 ```
 
-驗收 4 仍需正式插話回歸通過、Codex2 同版獨審、完整 CI 與 dev 合併。合併後將結果交回 `VOICE-E2E-RTP-001`，由原卡以實收雙向封包在產生 `execution.observed.media` 前接回 `buildTrackEvidence`。本輪僅使用離線合成資料，原卡保留 hosted 與外部驗收。
+驗收 4 的最終候選 SHA 與 PR 見本卡 handoff，待 Codex2 同版獨審、完整 CI 與 dev 合併。合併後將結果交回 `VOICE-E2E-RTP-001`，由原卡以實收雙向封包在產生 `execution.observed.media` 前接回 `buildTrackEvidence`。本輪僅使用離線合成資料，原卡保留 hosted 與外部驗收。
