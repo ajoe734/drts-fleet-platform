@@ -11,6 +11,8 @@ import {
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import Link from "next/link";
+import { revalidatePath } from "next/cache";
+import { ApiClient } from "../../../packages/api-client/src/index";
 import { NextRequest } from "next/server";
 import * as jsxRuntime from "react/jsx-runtime";
 import * as contracts from "../../../packages/contracts/src/index";
@@ -28,18 +30,19 @@ import AddressesPage from "../../../apps/tenant-console-web/app/addresses/page";
 import NewBookingPage from "../../../apps/tenant-console-web/app/bookings/new/page";
 import { POST as createTenantBookingRoute } from "../../../apps/tenant-console-web/app/api/bookings/create/route";
 import { t as translate } from "../../../apps/tenant-console-web/lib/translations";
-// The real server page is the query consumer under test; the client form is
-// not mounted in this socket-free server-element test. Its actual typed builder
-// runs below; browser interaction is separately unclaimed.
-vi.mock(
-  "../../../apps/tenant-console-web/app/bookings/new/tenant-booking-create-form",
-  () => ({ TenantBookingCreateForm: () => null }),
-);
+const router = vi.hoisted(() => ({ push: vi.fn(), refresh: vi.fn() }));
+vi.mock("next/navigation", () => ({ useRouter: () => router }));
+vi.mock("@/lib/i18n", () => {
+  const t = (key: string, params?: Record<string, string | number>) =>
+    translate(key, "en", params);
+  return { useTranslation: () => ({ locale: "en", t }) };
+});
 const client = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
   listPassengers: vi.fn(),
   listAddresses: vi.fn(),
+  upsertAddress: vi.fn(),
   listAddressExportView: vi.fn(),
   listCostCenters: vi.fn(),
   getIdentityContext: vi.fn(),
@@ -176,6 +179,91 @@ describe("actual saved-address page producer → existing booking query consumer
   });
 });
 
+describe("tenant address editor → upsertAddressAction → tenant address API", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("saves unchanged and edited coordinates, then sends explicit nulls and reads back the empty fields", async () => {
+    // The HTTP fixture echoes accepted address fields on subsequent directory reads.
+    // Persistence beyond the tenant API boundary is outside this UI test.
+    let stored = {
+      ...selected,
+      lat: 25.033 as number | null,
+      lng: 121.565 as number | null,
+    };
+    const writes: contracts.UpsertTenantAddressCommand[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (new URL(url).pathname !== "/api/tenant/addresses")
+        throw new Error("Unexpected address API " + url);
+      if (init.method === "POST") {
+        const command = JSON.parse(String(init.body));
+        writes.push(command);
+        stored = { ...stored, ...command };
+        return Response.json({ data: stored });
+      }
+      return Response.json({ data: { items: [stored] } });
+    });
+    const api = new ApiClient({ baseUrl: "https://tenant.example" });
+    client.get.mockImplementation(api.get.bind(api));
+    client.upsertAddress.mockImplementation(api.upsertAddress.bind(api));
+    vi.mocked(revalidatePath).mockClear();
+
+    async function openEditor() {
+      cleanup();
+      const { container } = render(
+        await AddressesPage({
+          searchParams: Promise.resolve({
+            addressId: selected.addressId,
+            compose: "edit",
+          }),
+        }),
+      );
+      const lat = container.querySelector<HTMLInputElement>(
+        'input:not([type="hidden"])[name="lat"]',
+      )!;
+      const form = lat.form!;
+      expect(
+        form.querySelector<HTMLInputElement>('[name="addressId"]')?.value,
+      ).toBe(selected.addressId);
+      return {
+        form,
+        lat,
+        lng: form.querySelector<HTMLInputElement>('[name="lng"]')!,
+      };
+    }
+    let editor = await openEditor();
+    expect(editor.lat.value).toBe("25.033");
+    expect(editor.lng.value).toBe("121.565");
+    for (const [index, pair] of [
+      { lat: 25.033, lng: 121.565 },
+      { lat: 25.055, lng: 121.585 },
+      { lat: null, lng: null },
+    ].entries()) {
+      const lat = String(pair.lat ?? "");
+      const lng = String(pair.lng ?? "");
+      if (index > 0) {
+        fireEvent.change(editor.lat, { target: { value: lat } });
+        fireEvent.change(editor.lng, { target: { value: lng } });
+      }
+      fireEvent.click(editor.form.querySelector('button[type="submit"]')!);
+      await waitFor(() =>
+        expect(revalidatePath).toHaveBeenNthCalledWith(index + 1, "/addresses"),
+      );
+      expect(writes).toHaveLength(index + 1);
+      expect(writes[index]).toMatchObject({
+        addressId: selected.addressId,
+        addressText: selected.addressText,
+        ...pair,
+      });
+      editor = await openEditor();
+      expect(editor.lat.value).toBe(lat);
+      expect(editor.lng.value).toBe(lng);
+    }
+  });
+});
+
 describe("actual tenant-console-web booking validation, command serialization, and route handler preserve airport intent, idempotency, and authority", () => {
   const baseDraft = (
     overrides: Partial<TenantBookingDraftValues> = {},
@@ -240,7 +328,6 @@ describe("actual tenant-console-web booking validation, command serialization, a
     flightNo?: string;
     error?: string;
     errorField?: "direction" | "flightNo";
-    backendError?: string;
   }>([
     {
       name: "missing airport direction",
@@ -311,12 +398,6 @@ describe("actual tenant-console-web booking validation, command serialization, a
       direction: "dropoff",
       flightNo: " BR18 ",
     },
-    {
-      name: "backend rejection preserves the submitted idempotency key across retry",
-      subtype: "credit_card_airport_transfer",
-      direction: "dropoff",
-      backendError: "Booking API unavailable",
-    },
   ])("$name at the active console boundary", async (scenario) => {
     const draft = baseDraft({
       businessDispatchSubtype: scenario.subtype,
@@ -343,7 +424,6 @@ describe("actual tenant-console-web booking validation, command serialization, a
           buildTenantBookingCreateCommand({ draft, passengers: [] }),
         ).toThrow(scenario.error);
       }
-      expect(client.post).not.toHaveBeenCalled();
       return;
     }
 
@@ -371,28 +451,6 @@ describe("actual tenant-console-web booking validation, command serialization, a
         body: JSON.stringify({ ...command, idempotencyKey }),
       });
 
-    if (scenario.backendError) {
-      client.post.mockRejectedValueOnce(new Error(scenario.backendError));
-      const firstRes = await createTenantBookingRoute(makeRequest());
-      expect(firstRes.status).toBe(502);
-      const firstJson = await firstRes.json();
-      expect(firstJson.error).toContain(scenario.backendError);
-      expect(client.post).toHaveBeenCalledTimes(1);
-      expect(client.post.mock.calls[0]?.[1]?.headers).toMatchObject({
-        "Idempotency-Key": idempotencyKey,
-      });
-
-      const retryRes = await createTenantBookingRoute(makeRequest());
-      expect(retryRes.status).toBe(200);
-      const retryJson = await retryRes.json();
-      expect(retryJson.booking.bookingId).toBe("created-booking");
-      expect(client.post).toHaveBeenCalledTimes(2);
-      expect(client.post.mock.calls[1]?.[1]?.headers).toMatchObject({
-        "Idempotency-Key": idempotencyKey,
-      });
-      return;
-    }
-
     const res = await createTenantBookingRoute(makeRequest());
     expect(res.status).toBe(200);
     const json = await res.json();
@@ -408,6 +466,146 @@ describe("actual tenant-console-web booking validation, command serialization, a
       idempotencyKey,
     });
     expect(init.headers).toMatchObject({ "Idempotency-Key": idempotencyKey });
+  });
+
+  describe("mounted airport booking form → tenant BFF", () => {
+    afterEach(() => {
+      cleanup();
+      vi.unstubAllGlobals();
+    });
+
+    async function mountAirportForm() {
+      router.push.mockClear();
+      client.listCostCenters.mockResolvedValue([
+        { code: "OPS", name: "Operations", activeFlag: true },
+      ]);
+      client.listAddresses.mockResolvedValue([
+        {
+          ...selected,
+          addressId: "airport",
+          addressText: "Terminal 1",
+          lat: 25.0797,
+          lng: 121.2342,
+        },
+        {
+          ...selected,
+          addressId: "office",
+          addressText: "Office",
+          lat: 25.033,
+          lng: 121.565,
+        },
+      ]);
+      const create = vi.fn(async (init: RequestInit) =>
+        createTenantBookingRoute(
+          new NextRequest("http://localhost:3004/api/bookings/create", init),
+        ),
+      );
+      vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+        if (path === "/api/bookings/create") return create(init);
+        if (path === "/api/bookings/policy-preview") return Response.json({});
+        if (path === "/api/geo/health")
+          return Response.json({
+            provider: "mock",
+            mode: "mock",
+            status: "healthy",
+          });
+        if (path === "/api/geo/evaluate-service-area")
+          return Response.json({
+            decision: "serviceable",
+            stops: [],
+            reasonMessages: [],
+            reasonCodes: [],
+          });
+        throw new Error("Unexpected booking fetch " + path);
+      });
+      render(
+        await NewBookingPage({
+          searchParams: Promise.resolve({
+            subtype: "credit_card_airport_transfer",
+            pickupAddressId: "airport",
+            dropoffAddressId: "office",
+          }),
+        }),
+      );
+      fireEvent.change(screen.getByLabelText(/Passenger name/), {
+        target: { value: "Test rider" },
+      });
+      fireEvent.change(screen.getByLabelText(/Passenger phone/), {
+        target: { value: "0912000000" },
+      });
+      fireEvent.change(screen.getByLabelText(/Cost center/), {
+        target: { value: "OPS" },
+      });
+      const submit = screen.getByRole("button", { name: "Create booking" });
+      const direction = screen.getByLabelText(/Airport direction/);
+      const flight = screen.getByLabelText(/Flight number/);
+      return { create, submit, direction, flight };
+    }
+
+    it.each(["direction", "flight"] as const)(
+      "keeps an invalid %s out of the create endpoint",
+      async (field) => {
+        const { create, submit, direction, flight } = await mountAirportForm();
+        if (field === "flight") {
+          fireEvent.change(direction, { target: { value: "pickup" } });
+          fireEvent.change(flight, { target: { value: "   " } });
+        }
+        expect(submit).toHaveProperty("disabled", true);
+        // Exercise handleSubmit's own guard even when the native button blocks clicks.
+        fireEvent.submit(submit.closest("form")!);
+        const message =
+          field === "direction"
+            ? /Choose pickup or dropoff/
+            : /Flight number is required/;
+        expect(screen.getAllByText(message).length).toBeGreaterThan(0);
+        expect(create).not.toHaveBeenCalled();
+        expect(client.post).not.toHaveBeenCalled();
+        expect(router.push).not.toHaveBeenCalled();
+      },
+    );
+
+    it("reuses the same nonempty key from the first failed create through the unchanged retry and navigation", async () => {
+      client.post.mockRejectedValueOnce(new Error("Booking API unavailable"));
+      const { create, submit, direction, flight } = await mountAirportForm();
+      fireEvent.change(direction, { target: { value: "pickup" } });
+      fireEvent.change(flight, { target: { value: " CI101 " } });
+      expect(submit).toHaveProperty("disabled", false);
+      fireEvent.click(submit);
+      await screen.findByText("Booking API unavailable");
+      expect(create).toHaveBeenCalledTimes(1);
+      expect((await create.mock.results[0]!.value).status).toBe(502);
+      expect(router.push).not.toHaveBeenCalled();
+      fireEvent.click(submit);
+      await waitFor(
+        () =>
+          expect(router.push).toHaveBeenCalledWith("/bookings/created-booking"),
+        { timeout: 3500 },
+      );
+      expect(create).toHaveBeenCalledTimes(2);
+      expect((await create.mock.results[1]!.value).status).toBe(200);
+      expect(client.post).toHaveBeenCalledTimes(2);
+      const first = create.mock.calls[0]![0];
+      const key = new Headers(first.headers).get("Idempotency-Key");
+      expect(key).toMatch(/\S/);
+      for (const [index, [request]] of create.mock.calls.entries()) {
+        expect(request.method).toBe("POST");
+        expect(new Headers(request.headers).get("Idempotency-Key")).toBe(key);
+        const body = JSON.parse(String(request.body));
+        expect(body).toMatchObject({
+          idempotencyKey: key,
+          direction: "pickup",
+          flightNo: "CI101",
+        });
+        expect(body).toEqual(JSON.parse(String(first.body)));
+        expect(client.post.mock.calls[index]).toEqual([
+          "/api/tenant/bookings",
+          expect.objectContaining({
+            body,
+            headers: expect.objectContaining({ "Idempotency-Key": key }),
+          }),
+        ]);
+      }
+    });
   });
 
   it("rejects unauthenticated or revoked sessions at the route boundary without mutating", async () => {
