@@ -770,9 +770,7 @@ class NativeTasks {
       const binding = this.locations.get(ref);
       if (
         binding?.locationRef &&
-        tasks.some(
-          (t) => t.taskRef === binding.taskRef && completedBooking(t),
-        )
+        tasks.some((t) => t.taskRef === binding.taskRef && completedBooking(t))
       )
         completed.set(ref, binding);
     }
