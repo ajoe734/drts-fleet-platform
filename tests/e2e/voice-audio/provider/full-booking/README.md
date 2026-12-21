@@ -323,3 +323,24 @@ Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`
 - 原 `verdict` 允許主連線拒絕。本輪兩案都須一條對話及一條隔離連線、隔離判斷與來電者分支一致，並由成功的 `prepare_booking` 使用同通兩次正式 `select` 所得的正確欄位。負例涵蓋角色錯誤、相反決策、選點失敗、欄位互換與提前作答。原有 `createdBooking`、拒絕票據失效及七項計數檢查保留。
 
 機器證據位於主工作區 `.local/voice-e2e-live-provider-001-dev-4/326152de3/20261221T1621Z/`。見 `inputs.txt`、`probe.patch`、`probe-burst.log`、`probe-final.log`、`drained.log`、`baseline.log`、`checks.txt` 及 `reprice.log`。核對舊 artifact 17077595268 和 17398266006 內的收據原件。第 1–16 次按實際用量及 Geo 重算累計 US$1.491102。新候選仍待同 SHA hosted 兩通、清理證據、CI 及 Gemini2 獨審。未取得結果前不計原卡、COMPOSE 或 86-RUN smoke 第 2、3 項通過。
+
+### C04 第 17 次執行與播完後的隔離判斷
+
+[原 run 50847171779，job 156934343658](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50847171779/job/156934343658) 的 PR #4054 版本為 `880757c543003ab2b4d35d6915cb7c5d844bed62`，含 #4070、#4080、#4288。兩通均為 `ari_loopback`。同版 API、雙向 RTP/WAV 摘要、PostgreSQL 16.16、PostGIS 3.7.0 及 149 個遷移已核對。兩通各一條主連線，均未開隔離連線，七個副作用計數均為零。兩案皆失敗，不計入上列整合與 smoke 驗收。
+
+| 案例       | 正式路徑與結果                                                                                                                                              | 後續核對                                                                                                                                          |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| B01        | 兩次 prepare 都使用正確選點，未見 present。主連線序號 119、182 的提前確認都收到 `CONFIRMATION_NOT_ARMED`。第九輪後 `branch_limit`，無建單與派單。           | `nextTurn` 配合同一份歷史可重現第四次 pickup 或 affirm 被擋。未留原問句，無法判斷是哪一個。產品提示另見 `VOICE-NOT-ARMED-PRESENT-HINT-20261221`。 |
+| B01-reject | prepare、present 和可聽覆誦已完成。代次 60、序號 1，第 2536 包後送出 85 幀 reject。沒有 respond，提案仍待確認，票據為 `awaiting_answer`，decision 為 null。 | 零訂單無法證明拒絕成功。缺少當次 worker 逐幀判斷，尚不能將線上結果唯一歸因於回音檢查。                                                            |
+
+主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/880757c54/20261221T1651Z/`。原件 `17459053312.zip` SHA-256 為 `75c0c26c5b7c3eae6119da5c20aea48f186cff6d4b4c893d7c5950270a4bc869`，`receipt.json` 為 `e3a61b0cc8b0f6c50f707e5b0071c2d7fbcc9999ad45122eb8ff77b1f2ee1fd6`。見 `verify.log`、`job.json`、`runs.json`。Job 移除成功，沒有逐庫 DROP 回執。第 17 次用量估算為 US$0.318147，含 Geo 累計 US$1.809249。一般 CI 通過，查詢時 integration 仍在執行。通話沒有 API 429。
+
+**產品重現**。從原 worktree 用 `bash "$e/wire.cmd"` 執行，其中 `e` 為上述增量的絕對路徑。這是記憶體 Wire 單元探針，替代外部模型、PBX 及 present 回覆，使用正式 Gemini Live 音訊解碼、NativeVoiceCallRoute 和 ConfirmationEchoReference。
+
+- `wire.log` 與 `matrix.log` 退出 1。無先前對話時，1246 幀覆誦播完後，confirm、reject 各開一條隔離連線。透過主連線先播放一段 173 幀合成問句，保留末三秒，再播相同覆誦。回答分別在索引 43、42 未定，整段捨棄，兩者都未開線。重播控制均不開線。
+- `matrix.cmd` 以記憶體 repository 配合正式 `VoiceDomainToolPorts.executeToolCall` 產生全文，經 `renderReadback` 得相同音訊。單獨加入播放中或播放後的模型音訊未重現。Gemini 的 `supportsInputTranscript` 為 false，傳入 `beginDialogueInput` 仍未呼叫。加入先前問句後，拒絕在實際時鐘及同程序負載下均於索引 42 捨棄。當次 hosted 覆誦區間最多 1238 包，探針為合成對照，沒有保存或還原當次錄音。
+- `counter.cmd` 退出 0。原函式與加計數的記憶體副本回傳一致。在 `apps/voice-media-worker/src/media/confirmation-echo-reference.ts:803–812`，八幀視窗需預留 4,392,000，正反各僅剩 4,266,536、4,191,336，回傳 undefined。`server/native-voice-route.ts:590–599` 因此退休回答。請由產品 owner 補有對話歷史的正反回歸，保留回音、未定、預算和重播防護。
+
+**本機診斷**。第 17 次執行後在 harness 新增 `diagnostics.readback`，不回填舊收據。以 worker 的 `confirmation_readback_completed` 起算，第一筆非 false 的語音幀及收音序號從 1 起算。記錄檢查結果、最大毫秒、隔離判斷、方法呼叫及例外、釋放次數與前十次相對毫秒，以及主連線的收發計數和關閉碼。Gemini 無選配 begin 方法時記 `begin_available=0`。通話後 IPC 缺失或格式錯誤記 null。原判準不變。
+
+`7d13234bb` 的 `local-checks.txt`、`local-*.log` 記錄限時離線 58、19、469 項通過，型別、lint、格式、語法、匯入及 trailers 均通過。`observed.cmd` 核對 12 組開線、捨棄和語音幀結果與原版相同。`ipc.cmd` 以原始碼對應編譯模組路徑，僅測載入和 IPC。新診斷未在 hosted 執行，仍需 Supervisor 核定後才能推送。
