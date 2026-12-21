@@ -79,7 +79,9 @@ async function openAiCatalog(
     "wss://fixture.invalid",
     "fixture",
     undefined,
-    { availableVerificationMethods },
+    availableVerificationMethods === undefined
+      ? {}
+      : { availableVerificationMethods },
   );
   const ready = session.connect();
   wire.open();
@@ -104,7 +106,9 @@ async function geminiCatalog(
     headers: {},
     model: "models/test",
     voice: "Aoede",
-    availableVerificationMethods,
+    ...(availableVerificationMethods === undefined
+      ? {}
+      : { availableVerificationMethods }),
   });
   const ready = session.connect();
   wire.open();

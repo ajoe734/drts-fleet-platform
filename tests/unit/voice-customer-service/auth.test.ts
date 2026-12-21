@@ -922,9 +922,11 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
       expect(complete.outcome).toBe("ok");
       expect(h.grants[0]?.verifiedMethod).toBe("sms_otp");
 
-      // The already-consumed legacy challenge_ref cannot be replayed either.
+      // The just-completed challenge_ref cannot be replayed (proves this
+      // example completes exactly once, not merely that the already-stale
+      // legacy ref stays rejected).
       const replay = await run("complete_identity_verification", {
-        challenge_ref: legacyChallengeRef,
+        challenge_ref: String(begin.data.challenge_ref),
         code: "997755",
       });
       expect(replay.outcome).toBe("rejected");
