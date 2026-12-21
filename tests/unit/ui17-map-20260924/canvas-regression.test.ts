@@ -1,3 +1,21 @@
+// @vitest-environment jsdom
+import * as React from "react";
+import * as jsxRuntime from "react/jsx-runtime";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { resolve } from "node:path";
+import * as apiClient from "../../../packages/api-client/src/index";
+import * as contracts from "../../../packages/contracts/src/index";
+import * as ui from "../../../packages/ui-web/src/index";
+import * as uiClient from "../../../packages/ui-web/src/client";
+import * as tokens from "../../../packages/ui-tokens/src/index";
+import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 import { afterEach, describe, test, expect, vi } from "vitest";
 import { evaluateAddressSubmitGate } from "../../../packages/ui-web/src/address-map-app-support";
 import {
@@ -8,13 +26,27 @@ import {
   createDefaultPartnerBookingDraft,
   getPartnerMapSubmitGate,
   type PartnerBookingDraftValues,
+  type PartnerBookingSubmission,
+  type PartnerBookingActionResult,
 } from "../../../apps/partner-booking-web/lib/partner-booking-form";
 
 import {
   createPartnerSessionFromAccessToken,
   getPublicPartnerEntry,
 } from "../../../apps/partner-booking-web/lib/api-client";
-import { submitPartnerProgramBooking } from "../../../apps/partner-booking-web/lib/submit-partner-booking";
+// The root TS project has no partner-specific @/ paths. Load the real
+// server action with Vitest and keep the submitted payload contract typed.
+const { submitPartnerProgramBooking } = await vi.importActual<{
+  submitPartnerProgramBooking(input: {
+    siteSession: ReturnType<typeof createPartnerSessionFromAccessToken>;
+    tenantSlug: string;
+    locale: "en";
+    partnerUserRef: null;
+    referenceToken: null;
+    eligibilityVerificationId: null;
+    submission: PartnerBookingSubmission;
+  }): Promise<PartnerBookingActionResult>;
+}>("../../../apps/partner-booking-web/lib/submit-partner-booking");
 
 // Resolve the embedded airport error mapper with its own app aliases.
 vi.mock(
@@ -371,7 +403,9 @@ describe("R7b/R7c real component/handler regressions", () => {
         code: "coordinates_required",
       });
     });
-    afterEach(() => vi.unstubAllGlobals());
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
 
     test.each(["degraded", "healthy", "outside"] as const)(
       "serializes the %s map decision at the partner booking POST",
@@ -403,7 +437,7 @@ describe("R7b/R7c real component/handler regressions", () => {
         const ok = (data: unknown) =>
           Response.json({ data, meta: { requestId: "map-review" } });
         vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-          const path = new URL(url).pathname;
+          const path = new URL(url, "https://partner.example").pathname;
           if (init?.method === "POST") {
             posts.push({ path, body: JSON.parse(String(init.body)) });
             return ok({ booking: record, order: record });
@@ -489,4 +523,213 @@ describe("R7b/R7c real component/handler regressions", () => {
       },
     );
   });
+});
+
+describe("mounted Ops callcenter booking", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  test("recovers from a service-area POST refusal with a reasoned manual pickup and the original dropoff", async () => {
+    const callId = "sim-map-call";
+    const now = new Date().toISOString();
+    const session: contracts.CallSessionRecord = {
+      callId,
+      callType: "booking",
+      callerPhone: "0912000000",
+      agentId: "AGENT-OPS-001",
+      agentIdentityAnnounced: true,
+      agentIdentityAnnouncedAt: now,
+      status: "active",
+      startedAt: now,
+      endedAt: null,
+      recordingId: null,
+      providerRecordingRef: null,
+      recordingUrl: null,
+      linkedOrderId: null,
+      linkedCaseNo: null,
+      lastEtaQuotedMinutes: null,
+      lastEtaQuotedAt: null,
+      callbackTask: null,
+      recordingState: "pending",
+      flags: [],
+    };
+    const pickup = { lat: 25.0478, lng: 121.517 };
+    const dropoff = { lat: 25.011, lng: 121.4636 };
+    const orders: contracts.CreateCallCenterOrderCommand[] = [];
+    const refusal = "Pickup is outside the supported service area.";
+    const ok = (data: unknown) => Response.json({ data });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.stubGlobal("__DRTS_RUNTIME_CONFIG__", {
+      apiBaseUrl: "https://ops.example",
+    });
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      const url = new URL(input, "https://ops.example");
+      switch (url.pathname) {
+        case "/api/callcenter/sessions":
+          return ok({ items: [session] });
+        case "/api/callcenter/callbacks":
+          return ok({ items: [] });
+        case "/api/geo/health":
+          return ok({ provider: "mock", mode: "mock", status: "healthy" });
+        case "/api/geo/search": {
+          const query = url.searchParams.get("q");
+          return ok({
+            candidates: [
+              {
+                displayName: query,
+                address: query,
+                candidateId: query,
+                providerCandidateId: query,
+                provider: "mock",
+                confidence: "exact",
+                location: query === "Station" ? pickup : dropoff,
+              },
+            ],
+          });
+        }
+        case "/api/geo/route":
+          return ok({ durationSeconds: 900 });
+        case "/api/service-area/evaluate":
+          // Both previews allow submission. Only the order authority rejects the first pickup.
+          return ok({
+            decision: "serviceable",
+            serviceProductType: "taxi_realtime",
+            evaluatedAt: now,
+            stops: [],
+            serviceAreaCodes: ["TPE"],
+            geometryVersionRefs: [],
+            reasonCodes: [],
+            reasonMessages: [],
+          });
+        case "/api/call-center/orders":
+          if (init.method !== "POST") throw new Error("Expected an order POST");
+          orders.push(JSON.parse(String(init.body)));
+          if (orders.length === 1) {
+            return Response.json(
+              {
+                error: {
+                  code: "SERVICE_AREA_NOT_SERVICEABLE",
+                  message: refusal,
+                  details: { path: "pickup" },
+                  retryable: false,
+                  traceId: "sim-area",
+                },
+              },
+              { status: 400 },
+            );
+          }
+          return ok({
+            callId,
+            orderId: "order-recovered",
+            recordingId: null,
+            orderSource: "callcenter",
+            status: "pending_dispatch",
+          });
+        default:
+          // Unrelated overlays, voice metrics and AI suggestions are unavailable.
+          return Response.json(
+            {
+              error: {
+                code: "UNAVAILABLE",
+                message: "External read unavailable",
+              },
+            },
+            { status: 503 },
+          );
+      }
+    });
+    const appRoot = resolve("apps/ops-console-web");
+    const load = createUiModuleLoader(appRoot, {
+      react: React,
+      "react/jsx-runtime": jsxRuntime,
+      "@drts/contracts": contracts,
+      "@drts/ui-web": ui,
+      "@drts/ui-web/client": uiClient,
+      "@drts/ui-tokens": tokens,
+      "@drts/api-client": apiClient,
+      "next/navigation": {
+        useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
+      },
+    });
+    const { default: CallcenterPage } = load<{ default: React.ComponentType }>(
+      resolve(appRoot, "app/callcenter/page.tsx"),
+    );
+    const { container } = render(React.createElement(CallcenterPage));
+    const submit = await screen.findByRole("button", {
+      name: /Create phone booking/,
+    });
+    const form = submit.closest("form")!;
+    const picker = (stop: string) =>
+      within(
+        container.querySelector<HTMLElement>(
+          '[data-address-map-picker="callcenter-' + stop + '-map"]',
+        )!,
+      );
+    for (const [stop, query] of [
+      ["pickup", "Station"],
+      ["dropoff", "Office"],
+    ] as const) {
+      const controls = picker(stop);
+      fireEvent.change(controls.getByLabelText("Search address"), {
+        target: { value: query },
+      });
+      fireEvent.click(controls.getByRole("button", { name: "Search" }));
+      fireEvent.click(
+        await controls.findByRole("button", { name: new RegExp(query) }),
+      );
+    }
+    await waitFor(() => expect(submit).toHaveProperty("disabled", false));
+    fireEvent.change(form.querySelector("input[required]")!, {
+      target: { value: "Map rider" },
+    });
+    expect(form.checkValidity()).toBe(true);
+    fireEvent.click(submit);
+    await screen.findByText(refusal, { exact: false });
+    expect(orders).toMatchObject([
+      {
+        callId,
+        pickup: { ...pickup, coordinateSource: "provider_candidate" },
+        dropoff,
+      },
+    ]);
+    expect(
+      container.querySelector('a[href="/dispatch/order-recovered"]'),
+    ).toBeNull();
+    const controls = picker("pickup");
+    fireEvent.click(
+      controls.getByRole("button", { name: "Enter coordinates manually" }),
+    );
+    const reason = "Caller confirmed the entrance across the street";
+    for (const [label, value] of [
+      ["Latitude", "25.033"],
+      ["Longitude", "121.565"],
+      ["Reason for manual location", reason],
+    ] as const) {
+      fireEvent.change(controls.getByLabelText(label), { target: { value } });
+    }
+    fireEvent.click(
+      controls.getByRole("button", { name: "Use this location" }),
+    );
+    await waitFor(() => expect(submit).toHaveProperty("disabled", false));
+    fireEvent.click(submit);
+    await screen.findByText("Phone booking created from " + callId + ".");
+    expect(screen.queryByText(refusal, { exact: false })).toBeNull();
+    expect(
+      container.querySelector('a[href="/dispatch/order-recovered"]'),
+    ).toBeTruthy();
+    expect(orders).toHaveLength(2);
+    expect(orders[1]).toMatchObject({
+      callId,
+      pickup: {
+        lat: 25.033,
+        lng: 121.565,
+        coordinateSource: "manual_pin",
+        manualOverrideReason: reason,
+      },
+      dropoff: orders[0]!.dropoff,
+    });
+  }, 20000);
 });

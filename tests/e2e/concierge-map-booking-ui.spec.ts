@@ -1,7 +1,7 @@
 /**
  * C13 / P04 Stage 1 migration mapping (`RETIRED-WEB-SHELLS-TEST-MIGRATION-20261220`):
  *
- * This spec has zero imports from `apps/concierge-portal-web`. It is retained
+ * This legacy browser spec is retained
  * temporarily because `.github/workflows/ci-integ.yml` (Stage 1) still invokes
  * `playwright.concierge-map-booking.config.ts` until Stage 2
  * (`RETIRED-WEB-SHELLS-DECOMMISSION-20261220`) removes the retired shell and CI
@@ -15,7 +15,8 @@
  *   4. Outside service area blocked -> `tests/unit/ui17-map-20260924/canvas-regression.test.ts`,
  *      `apps/ops-console-web/tests/unit/callcenter-map-booking.test.ts`, and
  *      `tests/e2e/map-fleets-closeout-proof.spec.ts`
- *   5. Backend refusal and manual-pin recovery -> `tests/e2e/map-fleets-closeout-proof.spec.ts`
+ *   5. Backend refusal and manual-pin recovery -> the mounted Ops callcenter in
+ *      `tests/unit/ui17-map-20260924/canvas-regression.test.ts`
  *   6. Pointer/keyboard/drag/map-click persistence -> `tests/e2e/tenant-map-booking-ui.spec.ts`
  */
 import { expect, test, type Page, type Route } from "@playwright/test";
