@@ -739,3 +739,17 @@ dir=tests/unit/voice-w7-provider-recovery-20261212
 timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref borrowed stop'
 timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref|VA-R06 AD a verified second departure'
 ```
+
+### PR #4227 終態旅程先重選與自有搜尋首次中斷
+
+Codex 獨審退回 `d54683f3d3d42399b3c5ba8f40edd7eeda6f06fc`（generation `aa57c58e700548fa93de8c1a30e174c9`）。上輪 `3d325f5b` 的單站轉用和 `b543dc34` 的兩項歸屬回歸保留。測試提交 `abec61965ce3d088f8e15a008b74038102de3e07` 沿用退修版 Worker、正式 native route、gateway、domain、Geo 與前述儲存和傳輸替身。主工作區增量證據位於 `.local/voice-recovery-omitted-taskref-20261220/rework-d54683f3/`。
+
+1. `selectedTrip` 確認原提案後重連，先重選完成旅程的下車點，再改上車點或另搜上車點。另一趟省略 task 以兩個新值成功提案。原 `beginLocationEdit` 清除舊值後 `recordLocation` 丟棄新值，`rememberMergedStops` 只找到一站便漏掉另一站，完全找不到便原樣投影。V0147 同通話、旅程、欄位唯一，`findResolvedLocationByRef` 只認當前有效選點。`readCollectingLocation` 不提供終態列。只應讓獲准的另一趟原樣續提，不重開收據。
+2. `preparedOmittedTrip` 合併分立搜尋的兩站後，首次在訂車 task 搜尋，`holdToolReply` 於寫入後延遲回覆至斷線重連。`native-voice-route.ts` 的 `onDispatch` 先於執行，舊連線不能再記錄結果。`locationUpdateLookup` 尚無舊列便略過，但 `savePreparedProposal` 已按 `ownLocationTaskRows` 排除使用兩個占位的續提。無法核實時只留該趟部分草稿，不虛構定位列或重播搜尋。
+
+`baseline.log` 的下列命令為 5 敗 5 過，退出 1。新增 6 例只有兩站重選後仍有效的對照通過。其餘 945 例依名稱篩除。
+
+```bash
+dir=tests/unit/voice-w7-provider-recovery-20261212
+timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref (borrowed stop from a completed|interrupted first own)'
+```
