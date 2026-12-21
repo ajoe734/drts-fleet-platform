@@ -10,6 +10,10 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import { canonicalOtpTarget } from "../../../apps/api/src/modules/passenger-app/otp/passenger-otp.service";
 import type { PassengerOtpService } from "../../../apps/api/src/modules/passenger-app/otp/passenger-otp.service";
+import {
+  encryptDialogueSnapshotContent,
+  resolveDialogueSnapshotEncryptionKey,
+} from "../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import type {
   VoiceBookingRepository,
@@ -773,6 +777,25 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
     expect(h.createIdentityGrant).not.toHaveBeenCalled();
     expect(otp.verify).not.toHaveBeenCalled();
 
+    // The same landline, submitted in its +886 international format, must be
+    // rejected identically rather than slipping past canonicalOtpTarget's
+    // Taiwan-mobile-shape check only to fail later against the real SMS
+    // adapter with a generic, no-next-step error.
+    const beginIntl = await run("begin_identity_verification", {
+      purpose: "booking_access",
+      method: "sms_otp",
+      target: { kind: "claimed_contact", phone: "+886223456789" },
+    });
+    expect(beginIntl.outcome).toBe("unavailable");
+    expect(beginIntl.error_code).toBe("CAPABILITY_UNAVAILABLE");
+    expect(beginIntl.data.available_methods).toEqual(["sms_otp"]);
+    expect(beginIntl.suggested_next_actions).toEqual([
+      "begin_identity_verification",
+      "request_handoff",
+    ]);
+    expect(h.createIdentityGrant).not.toHaveBeenCalled();
+    expect(otp.verify).not.toHaveBeenCalled();
+
     // A genuinely SMS-capable mobile number on the same session still
     // succeeds immediately afterward.
     const retry = await run("begin_identity_verification", {
@@ -781,5 +804,134 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
       target: { kind: "claimed_contact", phone: "0912000999" },
     });
     expect(retry.outcome).toBe("ok");
+  });
+
+  it("follows current SMS availability for the next-step suggestion on an identity-gated list_bookings call instead of always pointing at a tool that would immediately fail (VOICE-AUTH-CHANNEL-PARITY-20261220 C10-1)", async () => {
+    const h = makeAuthRepositoryStub("vs-list-gating", null, {
+      orders: [makeOrder("ORD-LIST-GATING-1", "0912000333")],
+    });
+
+    // SMS connected: the model may still retry verification itself.
+    const { run: runOnline } = h.makePorts("246810", true);
+    const online = await runOnline("list_bookings", {});
+    expect(online.outcome).toBe("needs_identity");
+    expect(online.data.available_methods).toEqual(["sms_otp"]);
+    expect(online.suggested_next_actions).toEqual([
+      "begin_identity_verification",
+      "request_handoff",
+    ]);
+
+    // SMS disconnected entirely: suggesting begin_identity_verification would
+    // only send the model into a guaranteed CAPABILITY_UNAVAILABLE retry.
+    const { run: runOffline } = h.makePorts("246810", false);
+    const offline = await runOffline("list_bookings", {});
+    expect(offline.outcome).toBe("needs_identity");
+    expect(offline.data.available_methods).toEqual([]);
+    expect(offline.suggested_next_actions).toEqual(["request_handoff"]);
+  });
+
+  it("rejects a complete_identity_verification whose challenge carries a legacy method label with no connected delivery channel, while a legacy-event-shaped sms_otp challenge still completes once (VOICE-AUTH-CHANNEL-PARITY-20261220 C10-2)", async () => {
+    process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "v1";
+    process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY =
+      Buffer.alloc(32, 7).toString("base64");
+    try {
+      const sid = "vs-legacy-method";
+      const h = makeAuthRepositoryStub(sid, null, {
+        orders: [makeOrder("ORD-LEGACY-1", "0912000222")],
+      });
+      const events: Array<{
+        eventType: string;
+        operationRef: string;
+        voiceSessionId: string;
+        publicProjection: Record<string, unknown>;
+      }> = [];
+      Object.assign(h.repository, {
+        appendApplicationEvent: vi.fn(async (input: (typeof events)[number]) => {
+          events.push(input);
+          return input;
+        }),
+        listApplicationEvents: vi.fn(async (requestedSid: string) =>
+          events
+            .filter((ev) => ev.voiceSessionId === requestedSid)
+            .map((ev, index) => ({ ...ev, eventSequence: index + 1 })),
+        ),
+      });
+      const { run, otp } = h.makePorts("997755");
+
+      const encryptionKey = resolveDialogueSnapshotEncryptionKey()!;
+      const legacyChallengeRef = "chal_legacy_voice_otp";
+      const legacyRecord = {
+        challengeRef: legacyChallengeRef,
+        voiceSessionId: sid,
+        purpose: "booking_access" as const,
+        // A pre-upgrade session could still hold an unexpired challenge
+        // labeled with a method that was never actually connected (it was
+        // silently routed through SMS under the hood before this fix).
+        method: "voice_otp" as const,
+        otpChallenge: "legacy-otp-challenge-value".padEnd(43, "0"),
+        destination: "+886912000222",
+        maskedDestination: "0912***222",
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        resourceRefs: [],
+      };
+      const sealed = encryptDialogueSnapshotContent(
+        legacyRecord,
+        encryptionKey,
+        `${sid}:${legacyChallengeRef}`,
+      );
+      events.push({
+        eventType: "identity_verification_challenge_issued",
+        operationRef: legacyChallengeRef,
+        voiceSessionId: sid,
+        publicProjection: {
+          challenge_ref: legacyChallengeRef,
+          purpose: "booking_access",
+          method: "voice_otp",
+          masked_destination: legacyRecord.maskedDestination,
+          expires_at: legacyRecord.expiresAt,
+          sealed_payload: {
+            keyVersion: sealed.keyVersion,
+            nonce: sealed.nonce.toString("base64"),
+            ciphertext: sealed.ciphertext.toString("base64"),
+            authTag: sealed.authTag.toString("base64"),
+          },
+        },
+      });
+
+      const staleAttempt = await run("complete_identity_verification", {
+        challenge_ref: legacyChallengeRef,
+        code: "000000",
+      });
+      expect(staleAttempt.outcome).toBe("rejected");
+      expect(staleAttempt.error_code).toBe("IDENTITY_REQUIRED");
+      expect(h.createIdentityGrant).not.toHaveBeenCalled();
+      expect(otp.verify).not.toHaveBeenCalled();
+
+      // A current, sms_otp-labeled challenge persisted in the same
+      // legacy-event-shaped format still completes exactly once.
+      const begin = await run("begin_identity_verification", {
+        purpose: "booking_access",
+        method: "sms_otp",
+        target: { kind: "claimed_contact", phone: "0912000222" },
+      });
+      expect(begin.outcome).toBe("ok");
+      const complete = await run("complete_identity_verification", {
+        challenge_ref: String(begin.data.challenge_ref),
+        code: "997755",
+      });
+      expect(complete.outcome).toBe("ok");
+      expect(h.grants[0]?.verifiedMethod).toBe("sms_otp");
+
+      // The already-consumed legacy challenge_ref cannot be replayed either.
+      const replay = await run("complete_identity_verification", {
+        challenge_ref: legacyChallengeRef,
+        code: "997755",
+      });
+      expect(replay.outcome).toBe("rejected");
+      expect(h.createIdentityGrant).toHaveBeenCalledTimes(1);
+    } finally {
+      delete process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION;
+      delete process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY;
+    }
   });
 });

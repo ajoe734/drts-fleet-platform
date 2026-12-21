@@ -327,6 +327,57 @@ describe.skipIf(!connectionString)(
       },
     );
 
+    // Same wiring, but against the real PassengerOtpService with no SMS
+    // provider configured at all (VOICE-AUTH-CHANNEL-PARITY-20261220 C10-1):
+    // proves the currently-offline state is honored through the real
+    // gateway, not just a mocked otp service.
+    const otpServiceSmsUnconfigured = new PassengerOtpService(
+      createMemoryOtpStore(),
+      {
+        findOrCreateByIdentity: async (_provider: string, target: string) => ({
+          drtsPassengerId: `pax_${target}`,
+        }),
+        issueSession: async (drtsPassengerId: string) => ({
+          accessToken: `tok_${drtsPassengerId}`,
+          refreshToken: `ref_${drtsPassengerId}`,
+        }),
+      } as never,
+      null,
+      {
+        availability: () => "not_configured",
+        sendOtp: async () => {
+          throw new Error("sendOtp must never be called when not_configured");
+        },
+      } as never,
+      {
+        pepper: "voice-r03-history-order-auth-otp-pepper-32chars",
+        fromEmail: "",
+        ipHourlyLimit: 100,
+        trustedProxyHops: 0,
+      },
+    );
+    const domainPortsSmsUnconfigured = new VoiceDomainToolPorts(
+      new VoiceHandoffToolPorts(repository, handoffService),
+      undefined,
+      undefined,
+      {
+        sessions: {} as never,
+        sessionRepository,
+        contacts: {} as never,
+        repository,
+        drafts,
+        confirmation: confirmationService,
+        credential: "r03-history-order-auth",
+      },
+      undefined,
+      undefined,
+      {
+        ownedMobility: owned,
+        otp: otpServiceSmsUnconfigured,
+        handoffService,
+      },
+    );
+
     beforeAll(async () => {
       process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "v1";
       process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY = randomBytes(
@@ -592,6 +643,7 @@ describe.skipIf(!connectionString)(
       args: Record<string, unknown>,
       execRef: string,
       answer?: Awaited<ReturnType<typeof captureR03CallerEvidence>>,
+      domainPortsOverride: VoiceDomainToolPorts = domainPorts,
     ) {
       const issued = capabilityService.issue(WORKLOAD_IDENTITY, {
         voiceSessionId: session.voiceSessionId,
@@ -605,7 +657,7 @@ describe.skipIf(!connectionString)(
         capabilityGuard,
         repository,
         authorization,
-        domainPorts,
+        domainPortsOverride,
         {
           headers: { authorization: `Bearer ${issued.token}` },
           deadline: Date.now() + 20_000,
@@ -699,6 +751,25 @@ describe.skipIf(!connectionString)(
       return order;
     }
 
+    async function identityChallengeIssuedRows(voiceSessionId: string) {
+      const res = await pool.query<{ method: string | null }>(
+        `SELECT public_projection->>'method' AS method
+         FROM voice.application_event
+         WHERE voice_session_id = $1 AND event_type = 'identity_verification_challenge_issued'
+         ORDER BY event_sequence ASC`,
+        [voiceSessionId],
+      );
+      return res.rows;
+    }
+
+    async function identityGrantCount(voiceSessionId: string) {
+      const res = await pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM voice.identity_grant WHERE voice_session_id = $1",
+        [voiceSessionId],
+      );
+      return Number(res.rows[0]?.count ?? "0");
+    }
+
     async function completeOtpViaGateway(
       session: { voiceSessionId: string; scopeId: string },
       phone: string,
@@ -765,11 +836,29 @@ describe.skipIf(!connectionString)(
           false,
         );
       }
+      // No challenge was ever issued or persisted, and no grant exists, for
+      // any of the three rejected methods above.
+      expect(await identityChallengeIssuedRows(session.voiceSessionId)).toEqual(
+        [],
+      );
+      expect(await identityGrantCount(session.voiceSessionId)).toBe(0);
 
       // sms_otp remains genuinely available and still succeeds via the real
       // PassengerOtpService/SmsPort wiring.
       const complete = await completeOtpViaGateway(session, phone);
       expect(complete.data.purpose).toBe("booking_access");
+
+      // Exactly one challenge was ever issued (for the successful sms_otp
+      // attempt), and its recorded method matches the grant it produced.
+      const issuedRows = await identityChallengeIssuedRows(
+        session.voiceSessionId,
+      );
+      expect(issuedRows).toEqual([{ method: "sms_otp" }]);
+      const grantRow = await pool.query<{ verified_method: string }>(
+        "SELECT verified_method FROM voice.identity_grant WHERE grant_ref = $1",
+        [String(complete.data.grant_ref)],
+      );
+      expect(grantRow.rows[0]?.verified_method).toBe(issuedRows[0]?.method);
     });
 
     it("VOICE-AUTH-CHANNEL-PARITY-20261220 rejects a landline/non-mobile destination for sms_otp honestly against the real PassengerOtpService, with zero persisted writes, and records the actual delivery channel on a subsequent success", async () => {
@@ -802,11 +891,40 @@ describe.skipIf(!connectionString)(
       expect(
         sentOtpByPhone.has(normalizePhoneForOwnershipMatch(landlinePhone)),
       ).toBe(false);
-      const grantCountAfterRejection = await pool.query<{ count: string }>(
-        "SELECT count(*)::text AS count FROM voice.identity_grant WHERE voice_session_id = $1",
-        [session.voiceSessionId],
+      expect(await identityGrantCount(session.voiceSessionId)).toBe(0);
+      expect(await identityChallengeIssuedRows(session.voiceSessionId)).toEqual(
+        [],
       );
-      expect(grantCountAfterRejection.rows[0]?.count).toBe("0");
+
+      // The same landline in its +886 international format must be rejected
+      // identically, against the real PassengerOtpService's canonicalOtpTarget
+      // normalization, instead of being accepted and failing later at the SMS
+      // adapter with no persisted-write guarantee.
+      const landlinePhoneIntl = "+886223456789";
+      const beginIntl = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: landlinePhoneIntl },
+        },
+        "begin_landline_intl",
+      );
+      expect(beginIntl.outcome).toBe("unavailable");
+      expect(beginIntl.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(beginIntl.data.available_methods).toEqual(["sms_otp"]);
+      expect(beginIntl.suggested_next_actions).toEqual([
+        "begin_identity_verification",
+        "request_handoff",
+      ]);
+      expect(
+        sentOtpByPhone.has(normalizePhoneForOwnershipMatch(landlinePhoneIntl)),
+      ).toBe(false);
+      expect(await identityGrantCount(session.voiceSessionId)).toBe(0);
+      expect(await identityChallengeIssuedRows(session.voiceSessionId)).toEqual(
+        [],
+      );
 
       // A genuinely SMS-capable mobile number on the same session still
       // succeeds, and the persisted grant records the actual channel used.
@@ -822,6 +940,56 @@ describe.skipIf(!connectionString)(
         [String(complete.data.grant_ref)],
       );
       expect(grantRow.rows[0]?.verified_method).toBe("sms_otp");
+      const issuedRows = await identityChallengeIssuedRows(
+        session.voiceSessionId,
+      );
+      expect(issuedRows).toEqual([{ method: "sms_otp" }]);
+      expect(grantRow.rows[0]?.verified_method).toBe(issuedRows[0]?.method);
+    });
+
+    it("VOICE-AUTH-CHANNEL-PARITY-20261220 rejects begin_identity_verification through the real gateway when no SMS provider is configured at all, suggesting a handoff instead of a dead-end retry", async () => {
+      const brandId = `chan_offline_${randomUUID().slice(0, 8)}`;
+      const scopeId = await createScope({ brandId });
+      const session = await createVoiceSession({ scopeId, brandId });
+      const phone = "0912000444";
+
+      const begin = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "begin_offline",
+        undefined,
+        domainPortsSmsUnconfigured,
+      );
+      expect(begin.outcome).toBe("unavailable");
+      expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(begin.data.available_methods).toEqual([]);
+      expect(begin.suggested_next_actions).toEqual(["request_handoff"]);
+      expect(sentOtpByPhone.has(normalizePhoneForOwnershipMatch(phone))).toBe(
+        false,
+      );
+      expect(await identityGrantCount(session.voiceSessionId)).toBe(0);
+      expect(await identityChallengeIssuedRows(session.voiceSessionId)).toEqual(
+        [],
+      );
+
+      // The same session's list_bookings also follows the offline state
+      // instead of suggesting a tool call that is guaranteed to fail.
+      const list = await runGatewayTool(
+        session,
+        "list_bookings",
+        {},
+        "list_offline",
+        undefined,
+        domainPortsSmsUnconfigured,
+      );
+      expect(list.outcome).toBe("needs_identity");
+      expect(list.data.available_methods).toEqual([]);
+      expect(list.suggested_next_actions).toEqual(["request_handoff"]);
     });
 
     it("C09 filters OTP-authorized trips by Taipei pickup day, status and hint with stable time ties", async () => {
