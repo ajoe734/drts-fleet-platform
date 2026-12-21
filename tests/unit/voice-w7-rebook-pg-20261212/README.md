@@ -55,6 +55,18 @@
 
 本輪增量見工樹 `.local/VOICE-W7-REBOOK-PG-20261212/receipt-results.txt`、`receipt-*.log`、`dev11-pr.json` 與 `dev11-ci.json`。本輪查詢時 #4270 的 integration job 156651054780 執行中。上述離線測試只證明驗證器能偵測收據改寫。實際重試、重播與重連的持久化結果仍須核對本卡 hosted 證據。
 
+## 接入 R03 隔離測試
+
+#4270 已合入 dev 的 `46feec28824cebae323a78db93ed8ac07428584b`。以 git diff --exit-code 核對該版與其候選 `745dc7a53f140af87b4e604a6b17b6a8c98077e9` 的 w7-r03-rebook.integration.test.ts，退出 0。同步後，`69498d1e848743566b58ffa9fec2b472805de1f1` 在同檔呼叫 registerAssignedRebookTests(createOriginalTaxi)，保留原預檢拒絕案及其讀回檔。#3817 的旅程測試與 ci-integ 均未修改。
+
+本次工樹增量位於 `.local/VOICE-W7-REBOOK-PG-20261212/`。checks.sh 記錄限時命令，對應的 txt 與 log 記錄退出碼及輸出。
+
+| 驗證項目                                       | 接線後結果                                                                                                                 | 證據                                                     |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| R03 檔案規則與案例收集                         | 18 檔涵蓋此入口。停用資料庫及 GitHub Actions 環境後，收集到拒絕、直接成功、回滾與容量不足四案。退出 0，四案皆略過，PG 待驗 | files.txt、collect.json                                  |
+| 沿用上表單測與回歸命令                         | 本卡 12 檔 684 過，含本卡的相關回歸 25 檔 1,164 過。皆退出 0，零失敗、零略過                                               | unit.log、regression.log                                 |
+| 限時 tsc、ESLint、Prettier 及 git diff --check | 皆退出 0。型別檢查涵蓋入口與兩個測試目錄，lint 及格式涵蓋本卡變更，格式另含本文件                                          | tsconfig.json、types.txt、lint.txt、format.txt、diff.txt |
+
 ## 待驗收
 
 - voice_w7_rebook_pg_20261212_evidence 需核對 ci-integ 的 VOICE-R03 no-skip gate、expected-files.txt、postgres-results.json、w7-rebook-readbacks.json 及三個 w7-rebook-情境名.json。逐項讀取 candidate_version、domain_workflow_trace、per_action_receipts 和部分成功場次的 partial_success_compensation_reply。PR head、實際 checkout 與 dev 合併 SHA 分開記錄。
