@@ -6868,8 +6868,8 @@ it.each(["pickup", "dropoff"] as const)(
   },
 );
 
-async function prohibitedEdit(field: GeoResult["field"]) {
-  const trip = await preparedOmittedTrip({
+function tripWithClosedStop() {
+  return preparedOmittedTrip({
     candidateId: "Closed",
     placeId: "Closed",
     provider: "google",
@@ -6878,6 +6878,13 @@ async function prohibitedEdit(field: GeoResult["field"]) {
     confidence: "exact",
     metadata: { curbsideStopAllowed: false },
   });
+}
+
+async function prohibitedEdit(
+  field: GeoResult["field"],
+  prepared?: Awaited<ReturnType<typeof tripWithClosedStop>>,
+) {
+  const trip = prepared ?? (await tripWithClosedStop());
   const { first, d, f } = trip;
   const stop = trip[field];
   const choice = trip.choices[field];
@@ -6903,6 +6910,92 @@ async function prohibitedEdit(field: GeoResult["field"]) {
   expect(f.store.writes).toHaveLength(writes);
   return { ...trip, saved, choice };
 }
+
+// A has two independent placeholders. B shares one unchanged selection
+// with A and borrows the other from a trip C which owns both of its rows.
+async function sharedStopTrip(field: GeoResult["field"]) {
+  const trip = await tripWithClosedStop();
+  const { first, d, search, select } = trip;
+  const p = await select(
+    await search("pickup", field === "pickup" ? "End" : "Elsewhere"),
+  );
+  const q = await select(
+    await search(
+      "dropoff",
+      field === "pickup" ? "Station" : "Start",
+      p.task_ref,
+    ),
+  );
+  const route = {
+    ...trip.args,
+    pickup_location_ref: p.location_ref,
+    dropoff_location_ref: q.location_ref,
+  };
+  first.propose("initial", "bound", "prepare_booking", {
+    ...route,
+    task_ref: p.task_ref,
+  });
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["bound", "ok"]);
+  const shared = {
+    ...route,
+    [`${field}_location_ref`]: trip[field].location_ref,
+    timing: {
+      mode: "scheduled",
+      pickup_at: new Date(Date.now() + 86400000).toISOString(),
+      time_zone: "Asia/Taipei",
+    },
+  };
+  first.propose("initial", "shared", "prepare_booking", shared);
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["shared", "ok"]);
+  const proposals = [...d.proposals.values()];
+  expect(new Set(proposals.map((p) => p.taskRef)).size).toBe(3);
+  const borrower = proposals[2]!;
+  expect(borrower.locationEvidenceRefs).toEqual([
+    shared.pickup_location_ref,
+    shared.dropoff_location_ref,
+  ]);
+  return { ...trip, borrower, shared };
+}
+
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    ["correction", "prohibition"].map((edit) => ({ field, edit })),
+  ),
+)(
+  "C02 omitted task_ref shared $field blocks original readback after $edit",
+  async ({ field, edit }) => {
+    const trip = await sharedStopTrip(field);
+    const { first, f, d, original, search, select } = trip;
+    const stop = trip[field];
+    if (edit === "prohibition") await prohibitedEdit(field, trip);
+    else {
+      const next = await select(await search(field, "Clinic", stop.task_ref));
+      expect(next.location_task_ref).toBe(stop.location_task_ref);
+      expect(next.resolution_version).toBe(stop.resolution_version + 2);
+      expect(next.location_ref).not.toBe(stop.location_ref);
+    }
+    const calls = f.calls.length;
+    first.propose("initial", "read", "present_confirmation", {
+      proposal_ref: original.proposalRef,
+    });
+    await tick();
+    expect({
+      output: first.outputs().at(-1),
+      calls: f.calls.length - calls,
+      playbacks: f.playReadback.mock.calls.length,
+      confirmations: d.confirmations.size,
+      status: original.status,
+    }).toEqual({
+      output: ["read", "rejected"],
+      calls: 0,
+      playbacks: 0,
+      confirmations: 0,
+      status: "prepared",
+    });
+  },
+);
 
 it.each(
   (["pickup", "dropoff"] as const).flatMap((field) =>

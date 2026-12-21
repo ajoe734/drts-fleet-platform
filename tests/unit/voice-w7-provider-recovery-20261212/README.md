@@ -827,3 +827,16 @@ timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitt
 timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref (prohibited|recovers a committed selection .*after prohibition=true)'
 timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref|VA-R06 AD a verified second departure'
 ```
+
+### PR #4227 共用同一版選點後更正或禁停
+
+Codex 獨審退回 `9e79311dfe796275131033747aa1e117fd4d10aa`（generation `df33aba9e6d84940bc19abf9c63f210f`）。`recovery.test.ts` 的 `sharedStopTrip` 先以兩個省略 task 的選點準備 A，再以同一 task 的兩站準備 C。預約另一出發時間的 B 借 C 一站、沿用 A 未改版的另一站。`voice-domain-tool-ports.ts` 的 `distinctTrip` 和 `compared` 允許這個組合，三筆提案 task 不同，B 的兩站證據與呼叫相符。
+
+上下車分測同列重搜改選（版本加二）和 Geo 寫入禁停才拒絕（版本加一）。`native-voice-route.ts` 經 `recordToolResult` 記錄獲准的 B 時，`NativeTasks.rememberMergedStops` 刪去 A 的同列關聯，後來的 `invalidateLocation` 因而漏掉 A。API 只按定位列自身 task 停用提案。退修版四例均讓 A 通過 `present_confirmation`，API 呼叫、播放與確認各多一次，狀態由 `prepared` 變成 `awaiting_confirmation`。未回答確認或建單。修正邊界為保留所有依賴該列的提案，另判斷各站能否跟隨更正。未改版、寫入前拒絕、轉用及斷線投影均須對照。
+
+主工作區增量證據在 `.local/voice-recovery-omitted-taskref-20261220/rework-9e79311d/`。`baseline.log` 記錄退修版 4 敗，另 992 例由名稱篩除，退出 1。
+
+```bash
+dir=tests/unit/voice-w7-provider-recovery-20261212
+timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref shared'
+```
