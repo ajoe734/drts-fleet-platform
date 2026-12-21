@@ -794,7 +794,7 @@ describe("business confirmation packet windows", () => {
           ref.recordSent(playback.subarray(i, i + frame));
           vi.advanceTimersByTime(20);
         }
-        for (const delay of [800, 2000, 3000]) {
+        for (const delay of [800, 2000, 2001, 3000]) {
           ref.resetAnswer();
           const n = delay <= 2000 ? 3 : 8;
           for (let i = 0; i < n; i++) {

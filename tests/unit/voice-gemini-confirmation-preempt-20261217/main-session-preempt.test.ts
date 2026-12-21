@@ -642,6 +642,36 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       20000,
     );
 
+    it.each(["confirm", "reject"] as const)(
+      "preserves the #4054 %s segment at four onset delays",
+      async (decision) => {
+        const playback = readFileSync(`${corpus}/summary.ulaw`);
+        const original = readFileSync(`${corpus}/${decision}.ulaw`);
+        // Only remove the leading quiet before the first VAD onset. The
+        // separate whole-clip control above includes that original silence.
+        const voiced = original.subarray(
+          (decision === "confirm" ? 14 : 13) * 160,
+        );
+        for (const delay of [0, 200, 500, 1000])
+          await replayAnswer(playback, voiced, decision, delay);
+      },
+      30000,
+    );
+
+    it("rejects delayed single-path replay of 25 packets even inside a longer answer", async () => {
+      const playback = readFileSync(`${corpus}/summary.ulaw`);
+      await replayAnswer(
+        playback,
+        Buffer.concat([
+          makeSpeechMuLawFrame(1501),
+          playback.subarray(70975, 70975 + 25 * 160),
+          makeSpeechMuLawFrame(1661),
+        ]),
+        undefined,
+        2500,
+      );
+    });
+
     it.each([8, 9, 10, 25])(
       "rejects %i packets of distant three-path replay surrounded by speech",
       async (count) => {

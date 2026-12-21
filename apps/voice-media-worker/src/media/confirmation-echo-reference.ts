@@ -674,6 +674,8 @@ class AnswerEchoScan {
     this.#count = 0;
     this.#voiced = 0;
     this.#input.fill(0);
+    this.#kernel.fill(0);
+    this.#scratch.fill(0);
     this.#dots.length = 0;
   }
 
@@ -685,7 +687,12 @@ class AnswerEchoScan {
     length: number,
     now: number,
   ): boolean | undefined {
-    if (this.#count < 0 || input.length !== FRAME || !Number.isFinite(now))
+    if (
+      this.#count < 0 ||
+      input.length !== FRAME ||
+      !Number.isFinite(now) ||
+      (this.#count > 0 && now < this.#arrivals[FAR_FRAMES - 1]!)
+    )
       return undefined;
     const end = FRAME + length;
     const size = end + FRAME;
@@ -765,12 +772,12 @@ class AnswerEchoScan {
     let first = 1;
     if (frames === NEAR_FRAMES) {
       const oldest = this.#arrivals[FAR_FRAMES - frames]! - MAX_NEAR_MS;
-      // Locate the first eligible carrier packet using actual send time.
-      // Include earlier paths in a group straddling the two-second edge.
+      // Measure from the first packet in this window, not from the end
+      // of playback. The zero-padded head belongs to the first send.
       let i = end;
       while (i > FRAME && this.sentAt[i - 1]! >= oldest) i--;
       if (i === end) return false;
-      first = Math.max(1, i - MAX_EXTENDED_REFLECTION_DELAY - FRAME + 1);
+      first = i === FRAME ? 1 : i;
     }
     if (last <= first) return false;
     this.#remaining -= 2 * n + 8 * (last - first);
@@ -809,6 +816,10 @@ class AnswerEchoScan {
       const xy = current - sx * mean;
       prev = current;
       current = next;
+      // Screen only. The difference threshold is the single-frame
+      // detector's 1/3. Also seed strong raw peaks just below the equal
+      // power, uncorrelated three-path value 1/sqrt(3). Cancellation or
+      // interference can hide all actual paths in both projections.
       if (
         !(dx > 0 && diff * diff >= dx * (delta / 9)) &&
         !(xx > 0 && xy * xy >= xx * (variance * 0.55 ** 2))
@@ -922,7 +933,7 @@ export class ConfirmationEchoReference {
   #clippedHead = 0;
   readonly #historyLength: number;
 
-  readonly #sentAt = new Float64Array(MAX_SAMPLES + 2 * FRAME);
+  readonly #sentAt: Float64Array | undefined;
   #answer: AnswerEchoScan | undefined;
 
   constructor(
@@ -930,12 +941,13 @@ export class ConfirmationEchoReference {
     clipped = false,
     historyTimes?: Float64Array,
   ) {
+    if (historyTimes) this.#sentAt = new Float64Array(this.#samples.length);
     let position = 0;
     for (const response of previousResponses) {
       if (!this.#length && clipped && response.length < MIN_INPUT)
         this.#clippedHead = response.length;
       if (!this.#append(Symbol(), response)) break;
-      if (historyTimes)
+      if (historyTimes && this.#sentAt)
         this.#sentAt.set(
           historyTimes.subarray(position, position + response.length),
           FRAME + this.#length - response.length,
@@ -943,7 +955,7 @@ export class ConfirmationEchoReference {
       position += response.length;
     }
     this.#historyLength = this.#length;
-    if (historyTimes && !this.#disposed) {
+    if (this.#sentAt && !this.#disposed) {
       this.#answer = new AnswerEchoScan(this.#samples, this.#sentAt);
       this.#answer.extend(this.#length);
     }
@@ -1015,7 +1027,11 @@ export class ConfirmationEchoReference {
     const pcm = muLawToPcm16(chunk);
     const offset = FRAME + this.#length;
     this.#samples.set(pcm, offset);
-    this.#sentAt.fill(now, this.#length + FRAME - extra, offset + chunk.length);
+    this.#sentAt?.fill(
+      now,
+      this.#length + FRAME - extra,
+      offset + chunk.length,
+    );
     const headRemaining = this.#responseStart + FRAME - offset;
     if (headRemaining > 0)
       this.#samples.set(pcm.subarray(0, headRemaining), offset - 3 * FRAME);
@@ -1026,11 +1042,14 @@ export class ConfirmationEchoReference {
     const stable =
       headRemaining > chunk.length ? this.#length - 3 * FRAME : this.#length;
     const spent = this.#answer?.extend(stable) ?? 0;
-    (this.#bounds ??= new ReflectionBounds()).extend(
-      this.#samples,
-      stable,
-      MAX_SAMPLE_PRODUCTS - spent - FRAME,
-    );
+    // Defer history indexing for the legacy in-playback VAD until the
+    // first actual send. Its budget is shared with the streamed index.
+    if (!this.#sentAt || this.#answer)
+      (this.#bounds ??= new ReflectionBounds()).extend(
+        this.#samples,
+        stable,
+        MAX_SAMPLE_PRODUCTS - spent - FRAME,
+      );
     return true;
   }
 
@@ -1447,8 +1466,9 @@ export class ConfirmationEchoReference {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#answer?.reset();
     this.#answer = undefined;
-    this.#sentAt.fill(0);
+    this.#sentAt?.fill(0);
     this.#bounds = undefined;
     this.#samples.fill(0);
     this.#samples = new Int16Array(0);

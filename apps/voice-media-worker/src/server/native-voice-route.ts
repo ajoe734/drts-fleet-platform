@@ -243,6 +243,7 @@ const DEFAULT_INPUT_SILENCE_DURATION_MS = 300;
  * audio arriving before `connect()` resolves is queued (never dropped
  * outright) up to this bound, favoring recent audio over stale once full. */
 const MAX_PENDING_INBOUND_AUDIO_FRAMES = 200;
+const MIN_CONFIRMATION_SPEECH_FRAMES = 10; // 200 ms, excluding pauses
 const MAX_CONFIRMATION_INPUT_BYTES = 8 * INBOUND_G711_SAMPLE_RATE_HZ;
 
 interface CompletedReadback {
@@ -681,7 +682,10 @@ export class NativeVoiceCallRoute {
     }
     segment.length += chunk.length;
     if (this.confirmationSilenceMs >= turnGapMs) {
-      if (segment.voicedFrames < 10 || segment.signal.aborted)
+      if (
+        segment.voicedFrames < MIN_CONFIRMATION_SPEECH_FRAMES ||
+        segment.signal.aborted
+      )
         this.retireConfirmationInput();
       else this.requestConfirmationDecision();
     }
@@ -1262,6 +1266,7 @@ export class NativeVoiceCallRoute {
   }
 
   private retireConfirmationInput(): void {
+    if (this.callerSegment) this.echoReference?.resetAnswer();
     this.callerSegment?.cancel.abort();
     this.callerSegment?.audio.fill(0);
     this.callerSegment = undefined;
@@ -1280,6 +1285,7 @@ export class NativeVoiceCallRoute {
     )
       return;
     this.callerSegment = undefined;
+    this.echoReference?.resetAnswer();
     const { cancel, signal } = segment;
     const requestId = randomUUID();
     this.confirmationDecision = {
