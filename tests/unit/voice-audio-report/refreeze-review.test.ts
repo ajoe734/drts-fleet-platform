@@ -149,6 +149,7 @@ function snapshot({
   skipSecondCase = false,
   failedVerdict = "fail",
   reviewOrder = "single",
+  secondCaseCharge = 0,
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -354,7 +355,7 @@ function snapshot({
         outputAudioMs: 60,
         inputTokens: 10,
         outputTokens: 8,
-        billedUsdMicros: 0,
+        billedUsdMicros: caseId === "VA-B04" ? secondCaseCharge : 0,
         trace: trace(runKey + "-usage"),
       },
     };
@@ -650,6 +651,39 @@ function attemptsFrom(dir: string): unknown[] {
   return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
     .audioAttempts;
 }
+
+it("detects a usage-only change on one release run at the exact ceiling", async () => {
+  const audio = snapshot();
+  const alternate = snapshot({ secondCaseCharge: 200 });
+  const before = release(current, current, attemptsFrom(audio));
+  const after = release(current, current, attemptsFrom(alternate));
+  const same = await check(audio, before, 0);
+  const changed = await check(audio, after, 0);
+  const otherRead = await check(alternate, after, 0);
+  const costs = (report: typeof same.report) =>
+    report.scopeReports.find(
+      (s: { candidateSha: string }) => s.candidateSha === current,
+    ).runCosts;
+  const expected = structuredClone(costs(same.report));
+  expect(expected).toHaveLength(2);
+  expect(expected[1]).toMatchObject({
+    billedUsdMicros: 0,
+    costCeilingUsdMicros: 200,
+    budgetVerified: true,
+  });
+  expected[1].billedUsdMicros = 200;
+  expect(costs(otherRead.report)).toEqual(expected);
+  expect(changed.report).toEqual(same.report);
+  expect(changed.finding).toEqual(same.finding);
+  expect(changed.review.scopeConsistency).toEqual(same.review.scopeConsistency);
+  const published = runCoverage([after]);
+  expect(published.status).toBe(1);
+  expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
+  expect(published.stdout).toEqual(runCoverage([before]).stdout);
+  expect(JSON.stringify(changed.review) === JSON.stringify(same.review)).toBe(
+    false,
+  );
+});
 
 it("detects a verdict-only change on the same failed execution", async () => {
   const failures = ["DIALOGUE_SEMANTICS"];
