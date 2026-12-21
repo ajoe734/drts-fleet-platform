@@ -470,6 +470,8 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
       );
       return {
         orders,
+        get: (booking_ref: string) =>
+          run("get_booking", { booking_ref }, "exec-get-airport"),
         list: (args: Record<string, unknown>) =>
           run("list_bookings", args, "exec-airport"),
       };
@@ -516,6 +518,82 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
 
     const halfMs = "2026-12-31T16:00:00.0005Z";
     const sameHalfMs = "2027-01-01T00:00:00.000500+08:00";
+
+    it("filters and sorts reservations by the pickup shown by get_booking, never by creation time", async () => {
+      const { list, get, orders } = airportTrips();
+      const scheduled = {
+        dispatchSemantics: "reservation",
+        timingMode: "scheduled",
+        serviceProductCode: "taxi_reservation",
+      } as const;
+      // Legacy reservations have a window but no qualification snapshot.
+      orders.set(
+        "A",
+        makeOrder({
+          ...scheduled,
+          orderId: "A",
+          reservationWindowStart: "2027-01-01T00:00+08:00",
+        }),
+      );
+      orders.set(
+        "B",
+        makeOrder({
+          ...scheduled,
+          orderId: "B",
+          bookingQualification: {
+            timingMode: "scheduled",
+            requestedAt: halfMs,
+          } as BookingQualification,
+        }),
+      );
+      const expected = [
+        { booking_ref: "B", timing_mode: "scheduled", requested_at: halfMs },
+        {
+          booking_ref: "A",
+          timing_mode: "scheduled",
+          requested_at: "2026-12-31T16:00:00.000Z",
+        },
+      ];
+      expect((await list({})).data.bookings).toMatchObject(expected);
+      for (const booking of expected) {
+        expect((await get(booking.booking_ref)).data).toMatchObject(booking);
+      }
+      expect((await list({ from: halfMs })).data.bookings).toMatchObject([
+        expected[0],
+      ]);
+      expect(
+        (await list({ from: "2027-01-01", to: halfMs })).data.bookings,
+      ).toMatchObject([expected[1]]);
+    });
+
+    it.each(["2026-12-01T00:00:00.000Z", halfMs])(
+      "keeps a reservation with conflicting requestedAt %s unknown",
+      async (requestedAt) => {
+        const { list, orders } = airportTrips();
+        orders.set(
+          "A",
+          makeOrder({
+            orderId: "A",
+            dispatchSemantics: "reservation",
+            timingMode: "scheduled",
+            serviceProductCode: "taxi_reservation",
+            reservationWindowStart: "2027-01-01T00:00+08:00",
+            bookingQualification: {
+              timingMode: "scheduled",
+              requestedAt,
+            } as BookingQualification,
+          }),
+        );
+        expect((await list({})).data.bookings).toMatchObject([
+          { booking_ref: "B" },
+          { booking_ref: "A", timing_mode: null, requested_at: null },
+        ]);
+        expect(
+          (await list({ to: "2026-12-31T16:00:01Z" })).data.bookings,
+        ).toEqual([]);
+      },
+    );
+
     it.each([
       { args: { to: halfMs }, expected: "A" },
       { args: { from: halfMs }, expected: "B" },

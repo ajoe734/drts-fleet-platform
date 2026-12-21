@@ -194,10 +194,26 @@ function checkInterruptWindow(fits) {
 
 function checkCaptureWindow(packets, sip, ari, media, withInterrupt) {
   const { inviteMs, answeredMs, endedMs } = sip;
+  const {
+    channelStartedMs,
+    bridgeJoinedMs,
+    externalMediaStartedMs,
+    channelEndedMs,
+  } = ari;
+  // Match validateTransport for the snapshotted call events. Only the
+  // complete bundle can bound worker readiness and execution duration.
   check(
     inviteMs <= answeredMs && answeredMs < endedMs,
     "sip",
     "invalid_sip_lifecycle",
+  );
+  check(
+    inviteMs <= channelStartedMs &&
+      channelStartedMs <= Math.min(bridgeJoinedMs, externalMediaStartedMs) &&
+      Math.max(bridgeJoinedMs, externalMediaStartedMs) < endedMs &&
+      endedMs <= channelEndedMs,
+    "ari",
+    "invalid_ari_lifecycle",
   );
   // The analyzer guarantees both tracks contain real, audible frames.
   // Sample zero bounds the first receipt even when the earliest sequence
@@ -206,7 +222,7 @@ function checkCaptureWindow(packets, sip, ari, media, withInterrupt) {
   const assistant = firstArrivals(packets, "callee");
   const firstAudio = firstAudioTime(sip, media);
   const bounds = [
-    [Math.max(inviteMs, answeredMs, ari.bridgeJoinedMs), packets[0]],
+    [Math.max(answeredMs, bridgeJoinedMs), packets[0]],
     [media.callerCaptureStartedMs, caller[0]],
     [media.assistantCaptureStartedMs, assistant[0]],
     [firstAudio, assistant.find(isAudible)],
