@@ -1408,11 +1408,8 @@ describe("DriverPushTargetRepository & DriverProfileModule resolution (offline)"
       await h.controller.registerPushDevice(idA, body);
       await h.controller.unregisterPushDevice(idA, BINDING_1);
       if (scenario === "rotate") {
-        await h.controller.registerPushDevice(
-          idA,
-          { ...body, token: TOKEN_2 },
-          "new-intent-2",
-        );
+        // A distinct token is a fresh registration even without a request key.
+        await h.controller.registerPushDevice(idA, { ...body, token: TOKEN_2 });
       } else if (scenario === "rebind") {
         await h.controller.registerPushDevice(
           makeIdentity(OTHER_DRIVER_ID, BINDING_2),
@@ -1982,11 +1979,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
           await controller.registerPushDevice(identityA, body);
           await controller.unregisterPushDevice(identityA, bindingA);
           if (scenario === "rotate") {
-            await controller.registerPushDevice(
-              identityA,
-              { ...body, token: token2 },
-              "fresh-rotation",
-            );
+            await controller.registerPushDevice(identityA, {
+              ...body,
+              token: token2,
+            });
           } else if (scenario === "rebind") {
             // A genuinely new binding remains eligible even without a header.
             await controller.registerPushDevice(
