@@ -15,7 +15,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GoogleMetadataTokens } from "../../src/common/google-cloud/google-cloud-object-client";
 import { FcmFirstPartyPushProvider } from "../../src/modules/multi-taxi/fcm-push.provider";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import type { DatabaseService } from "../../src/common/db";
 import { DriverProfileModule } from "../../src/modules/driver-profile/driver-profile.module";
+import { DriverProfileRepository } from "../../src/modules/driver-profile/driver-profile.repository";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import {
   DRIVER_PUSH_FCM_ENABLED_DEFAULT,
@@ -29,17 +31,23 @@ import {
 import {
   DriverPushService,
   evaluateUrgentDriverOpsInstruction,
+  type DriverPushDeviceBindingAuthority,
   type DriverPushDeviceInvalidationEvent,
   type DriverPushDeviceTarget,
   type DriverPushDeviceTargetResolver,
   type DriverPushInstructionStateQuery,
   type DriverPushInstructionStateResolver,
+  type DriverPushValidatedDeviceTarget,
   type SendDriverUrgentInstructionCommand,
 } from "../../src/modules/driver-profile/driver-push.service";
 import {
   deriveDriverOpsInstructions,
+  mapPersistedSuppressionToPublic,
   type DeriveDriverOpsInstructionsInput,
+  type PersistedDriverMatchingSuppression,
 } from "../../src/modules/incident/driver-ops-instruction";
+import { PlatformPresenceRepository } from "../../src/modules/platform-presence/platform-presence.repository";
+import { PlatformPresenceService } from "../../src/modules/platform-presence/platform-presence.service";
 
 const DRIVER_ID = "drv-demo-001";
 const OTHER_DRIVER_ID = "drv-demo-002";
@@ -92,6 +100,64 @@ function makeActiveTarget(
     status: "active",
     platform: "ios",
     ...overrides,
+  };
+}
+
+function makeActiveBindingAuthority(
+  bindingId = BINDING_ID,
+  deviceId = DEVICE_ID,
+  overrides: Partial<DriverPushDeviceBindingAuthority> = {},
+): DriverPushDeviceBindingAuthority {
+  return {
+    bindingId,
+    deviceId,
+    status: "active",
+    revokedAt: null,
+    ...overrides,
+  };
+}
+
+function makeValidatedTarget(
+  overrides: Partial<DriverPushDeviceTarget> = {},
+  bindingOverrides: Partial<DriverPushDeviceBindingAuthority> = {},
+): DriverPushValidatedDeviceTarget {
+  const base = makeActiveTarget(overrides);
+  return {
+    ...base,
+    binding:
+      base.binding ??
+      makeActiveBindingAuthority(
+        base.bindingId,
+        base.deviceId,
+        bindingOverrides,
+      ),
+  };
+}
+
+function makeDriverProfileRecord(
+  bindingStatus: "active" | "revoked" = "active",
+  nowIso = new Date().toISOString(),
+) {
+  return {
+    driverId: DRIVER_ID,
+    name: "Driver Demo One",
+    phone: "+886-912-000-001",
+    email: "driver.one@example.com",
+    photoUrl: null,
+    emergencyContact: null,
+    bankAccount: null,
+    deviceBindings: [
+      {
+        bindingId: BINDING_ID,
+        deviceId: DEVICE_ID,
+        deviceLabel: "iPhone Driver Primary",
+        status: bindingStatus,
+        issuedAt: nowIso,
+        refreshedAt: nowIso,
+        revokedAt: bindingStatus === "revoked" ? nowIso : null,
+      },
+    ],
+    updatedAt: nowIso,
   };
 }
 
@@ -236,23 +302,53 @@ function createHarness(options?: {
       return mutableTargets.filter((t) => t.driverId === driverId);
     },
     async findTargetForValidation(driverId, deviceId, bindingId) {
-      return (
-        mutableTargets.find(
-          (t) =>
-            t.driverId === driverId &&
-            t.deviceId === deviceId &&
-            t.bindingId === bindingId,
-        ) ?? null
+      const target = mutableTargets.find(
+        (t) =>
+          t.driverId === driverId &&
+          t.deviceId === deviceId &&
+          t.bindingId === bindingId,
       );
+      if (!target) {
+        return null;
+      }
+      const profile = driverProfileService?.findProfileForDriver(driverId);
+      const profileBinding = profile?.deviceBindings.find(
+        (b) => b.bindingId === bindingId && b.deviceId === deviceId,
+      );
+      return {
+        ...target,
+        binding:
+          target.binding ??
+          (profileBinding
+            ? {
+                bindingId: profileBinding.bindingId,
+                deviceId: profileBinding.deviceId,
+                status:
+                  profileBinding.status === "active" ? "active" : "revoked",
+                revokedAt: profileBinding.revokedAt,
+              }
+            : {
+                bindingId,
+                deviceId,
+                status: "revoked",
+                revokedAt: new Date().toISOString(),
+              }),
+      };
     },
     invalidateTarget,
   };
 
+  const defaultSuppression = makeIncidentHoldSuppression();
+  const [defaultInstruction] = deriveDriverOpsInstructions({
+    driverId: defaultSuppression.driverId,
+    suppressions: [defaultSuppression],
+    nowIso: new Date().toISOString(),
+  });
   let mutableInstructionSource: Omit<
     DeriveDriverOpsInstructionsInput,
     "driverId"
   > = options?.instructionSource ?? {
-    suppressions: [makeIncidentHoldSuppression()],
+    suppressions: [defaultSuppression],
   };
   let mutableDirectInstructions: DriverOpsInstruction[] =
     options?.directInstructions ?? [];
@@ -309,6 +405,7 @@ function createHarness(options?: {
     fcmFetchStub,
     provider,
     service,
+    defaultInstruction: defaultInstruction!,
     invalidateTarget,
     setTargets(next: DriverPushDeviceTarget[]) {
       mutableTargets = next;
@@ -359,7 +456,9 @@ describe("driver urgent FCM push delivery", () => {
       async (flag) => {
         vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, flag);
         const resolveActiveTargets = vi.fn(async () => [makeActiveTarget()]);
-        const findTargetForValidation = vi.fn(async () => makeActiveTarget());
+        const findTargetForValidation = vi.fn(async () =>
+          makeValidatedTarget(),
+        );
         const { service, metadataFetchStub, fcmFetchStub } = createHarness({
           targetResolver: { resolveActiveTargets, findTargetForValidation },
         });
@@ -527,13 +626,14 @@ describe("driver urgent FCM push delivery", () => {
     it("R1-1: ignores caller-supplied targets even when resolver returns empty", async () => {
       const resolveActiveTargets = vi.fn(async () => []);
       const findTargetForValidation = vi.fn(async () => null);
-      const { service, metadataFetchStub, fcmFetchStub } = createHarness({
-        targetResolver: { resolveActiveTargets, findTargetForValidation },
-      });
+      const { service, defaultInstruction, metadataFetchStub, fcmFetchStub } =
+        createHarness({
+          targetResolver: { resolveActiveTargets, findTargetForValidation },
+        });
 
       const commandWithSpoofedTargets = {
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: defaultInstruction,
         targets: [makeActiveTarget()],
       } as unknown as SendDriverUrgentInstructionCommand;
 
@@ -597,7 +697,7 @@ describe("driver urgent FCM push delivery", () => {
 
         const result = await harness.service.sendUrgentInstruction({
           driverId: DRIVER_ID,
-          instruction: deriveIncidentHoldInstruction(),
+          instruction: harness.defaultInstruction,
         });
 
         expect(result).toMatchObject({
@@ -612,21 +712,26 @@ describe("driver urgent FCM push delivery", () => {
     it("R1-3: aborts with zero POST when binding is revoked while findTargetForValidation is awaiting", async () => {
       const enteredValidation = deferred<void>();
       const releaseValidation = deferred<void>();
-      const { service, driverProfileService, fcmFetchStub, metadataFetchStub } =
-        createHarness({
-          targetResolver: {
-            resolveActiveTargets: async () => [makeActiveTarget()],
-            findTargetForValidation: async () => {
-              enteredValidation.resolve();
-              await releaseValidation.promise;
-              return makeActiveTarget();
-            },
+      const {
+        service,
+        defaultInstruction,
+        driverProfileService,
+        fcmFetchStub,
+        metadataFetchStub,
+      } = createHarness({
+        targetResolver: {
+          resolveActiveTargets: async () => [makeActiveTarget()],
+          findTargetForValidation: async () => {
+            enteredValidation.resolve();
+            await releaseValidation.promise;
+            return makeValidatedTarget();
           },
-        });
+        },
+      });
 
       const pending = service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: defaultInstruction,
       });
 
       await enteredValidation.promise;
@@ -704,28 +809,33 @@ describe("driver urgent FCM push delivery", () => {
     });
 
     it("rejects cross-driver, inactive, unbound, revoked, malformed, and hash-mismatched targets with zero IO", async () => {
-      const { service, driverProfileService, metadataFetchStub, fcmFetchStub } =
-        createHarness({
-          bindPrimary: true,
-          bindSecondary: true,
-          targets: [
-            makeActiveTarget({
-              driverId: OTHER_DRIVER_ID,
-              deviceId: "other-dev",
-            }),
-            makeActiveTarget({ status: "revoked", deviceId: "revoked-dev" }),
-            makeActiveTarget({
-              bindingId: "drvbind-unbound",
-              deviceId: "unbound-dev",
-            }),
-            makeActiveTarget({
-              bindingId: SECOND_BINDING_ID,
-              deviceId: SECOND_DEVICE_ID,
-            }),
-            makeActiveTarget({ token: "bad token with spaces" }),
-            makeActiveTarget({ tokenSha256: "0".repeat(64) }),
-          ],
-        });
+      const {
+        service,
+        defaultInstruction,
+        driverProfileService,
+        metadataFetchStub,
+        fcmFetchStub,
+      } = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: [
+          makeActiveTarget({
+            driverId: OTHER_DRIVER_ID,
+            deviceId: "other-dev",
+          }),
+          makeActiveTarget({ status: "revoked", deviceId: "revoked-dev" }),
+          makeActiveTarget({
+            bindingId: "drvbind-unbound",
+            deviceId: "unbound-dev",
+          }),
+          makeActiveTarget({
+            bindingId: SECOND_BINDING_ID,
+            deviceId: SECOND_DEVICE_ID,
+          }),
+          makeActiveTarget({ token: "bad token with spaces" }),
+          makeActiveTarget({ tokenSha256: "0".repeat(64) }),
+        ],
+      });
       driverProfileService!.recordDeviceBindingRevocation(
         DRIVER_ID,
         SECOND_BINDING_ID,
@@ -734,7 +844,7 @@ describe("driver urgent FCM push delivery", () => {
 
       const result = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: defaultInstruction,
       });
 
       expect(result.status).toBe("rejected");
@@ -1553,8 +1663,9 @@ describe("driver urgent FCM push delivery", () => {
     });
 
     it("preserves safe explicit eventId and rejects unsafe eventId with zero IO", async () => {
-      const { service, fcmFetchStub, metadataFetchStub } = createHarness();
-      const instruction = deriveIncidentHoldInstruction();
+      const { service, defaultInstruction, fcmFetchStub, metadataFetchStub } =
+        createHarness();
+      const instruction = defaultInstruction;
 
       const rejected = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
@@ -1616,7 +1727,12 @@ describe("driver urgent FCM push delivery", () => {
     it("aborts send when device binding is revoked while waiting on metadata token", async () => {
       const reachedMetadata = deferred<void>();
       const releaseMetadata = deferred<void>();
-      const { service, driverProfileService, fcmFetchStub } = createHarness({
+      const {
+        service,
+        defaultInstruction,
+        driverProfileService,
+        fcmFetchStub,
+      } = createHarness({
         metadataFetch: async () => {
           reachedMetadata.resolve();
           await releaseMetadata.promise;
@@ -1633,7 +1749,7 @@ describe("driver urgent FCM push delivery", () => {
 
       const pending = service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: defaultInstruction,
       });
 
       await reachedMetadata.promise;
@@ -1655,10 +1771,10 @@ describe("driver urgent FCM push delivery", () => {
     });
 
     it("aborts send when revalidateInstruction returns false", async () => {
-      const { service, fcmFetchStub } = createHarness();
+      const { service, defaultInstruction, fcmFetchStub } = createHarness();
       const revokedInstructionResult = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: defaultInstruction,
         revalidateInstruction: async () => false,
       });
       expect(revokedInstructionResult).toMatchObject({
@@ -1728,7 +1844,7 @@ describe("driver urgent FCM push delivery", () => {
       const validateSpy = vi.fn(async () => true);
       const pendingMetadata = metadataHarness.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: metadataHarness.defaultInstruction,
         revalidateInstruction: validateSpy,
       });
       await vi.advanceTimersByTimeAsync(10_001);
@@ -1756,7 +1872,7 @@ describe("driver urgent FCM push delivery", () => {
       const pendingValidation = validationHarness.service.sendUrgentInstruction(
         {
           driverId: DRIVER_ID,
-          instruction: deriveIncidentHoldInstruction(),
+          instruction: validationHarness.defaultInstruction,
           revalidateInstruction: () => stalledValidation.promise,
         },
       );
@@ -1779,7 +1895,7 @@ describe("driver urgent FCM push delivery", () => {
       });
       const pendingPost = postHarness.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: postHarness.defaultInstruction,
       });
       await vi.advanceTimersByTimeAsync(10_001);
       const postResult = await pendingPost;
@@ -1897,23 +2013,24 @@ describe("driver urgent FCM push delivery", () => {
         expectedReason,
       ) => {
         const invalidated: DriverPushDeviceInvalidationEvent[] = [];
-        const { service, auditNotificationService } = createHarness({
-          fcmFetch: async () =>
-            Response.json(
-              {
-                error: {
-                  status: code,
-                  message: `${DEVICE_TOKEN} ${ACCESS_TOKEN}`,
-                  details,
+        const { service, defaultInstruction, auditNotificationService } =
+          createHarness({
+            fcmFetch: async () =>
+              Response.json(
+                {
+                  error: {
+                    status: code,
+                    message: `${DEVICE_TOKEN} ${ACCESS_TOKEN}`,
+                    details,
+                  },
                 },
-              },
-              { status: status as number },
-            ),
-        });
+                { status: status as number },
+              ),
+          });
 
         const result = await service.sendUrgentInstruction({
           driverId: DRIVER_ID,
-          instruction: deriveIncidentHoldInstruction(),
+          instruction: defaultInstruction,
           onDeviceInvalidated: async (event) => {
             invalidated.push(event);
           },
@@ -1941,39 +2058,43 @@ describe("driver urgent FCM push delivery", () => {
     );
 
     it("delivers to valid second device while invalidating unregistered first device", async () => {
-      const { service, auditNotificationService, invalidateTarget } =
-        createHarness({
-          bindPrimary: true,
-          bindSecondary: true,
-          targets: [
-            makeActiveTarget(),
-            makeActiveTarget({
-              bindingId: SECOND_BINDING_ID,
-              deviceId: SECOND_DEVICE_ID,
-              token: SECOND_DEVICE_TOKEN,
-              platform: "android",
-            }),
-          ],
-          fcmFetch: async (_url, init) => {
-            const parsed = JSON.parse(String(init?.body));
-            if (parsed.message.token === DEVICE_TOKEN) {
-              return Response.json(
-                {
-                  error: {
-                    status: "NOT_FOUND",
-                    details: [fcmError("UNREGISTERED")],
-                  },
+      const {
+        service,
+        defaultInstruction,
+        auditNotificationService,
+        invalidateTarget,
+      } = createHarness({
+        bindPrimary: true,
+        bindSecondary: true,
+        targets: [
+          makeActiveTarget(),
+          makeActiveTarget({
+            bindingId: SECOND_BINDING_ID,
+            deviceId: SECOND_DEVICE_ID,
+            token: SECOND_DEVICE_TOKEN,
+            platform: "android",
+          }),
+        ],
+        fcmFetch: async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body));
+          if (parsed.message.token === DEVICE_TOKEN) {
+            return Response.json(
+              {
+                error: {
+                  status: "NOT_FOUND",
+                  details: [fcmError("UNREGISTERED")],
                 },
-                { status: 404 },
-              );
-            }
-            return Response.json({ name: SECOND_FCM_MESSAGE_NAME });
-          },
-        });
+              },
+              { status: 404 },
+            );
+          }
+          return Response.json({ name: SECOND_FCM_MESSAGE_NAME });
+        },
+      });
 
       const result = await service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: defaultInstruction,
       });
 
       expect(result).toMatchObject({
@@ -2042,7 +2163,7 @@ describe("driver urgent FCM push delivery", () => {
       });
       const malformedResult = await malformed.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: malformed.defaultInstruction,
       });
       expect(malformedResult).toMatchObject({
         status: "failed",
@@ -2064,7 +2185,7 @@ describe("driver urgent FCM push delivery", () => {
       });
       const oversizedResult = await oversized.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: oversized.defaultInstruction,
       });
       expect(oversizedResult).toMatchObject({
         status: "failed",
@@ -2082,7 +2203,7 @@ describe("driver urgent FCM push delivery", () => {
       });
       const result = await echoed.service.sendUrgentInstruction({
         driverId: DRIVER_ID,
-        instruction: deriveIncidentHoldInstruction(),
+        instruction: echoed.defaultInstruction,
       });
       expect(result).toMatchObject({
         status: "failed",
@@ -2400,6 +2521,832 @@ describe("driver urgent FCM push delivery", () => {
       });
       expect(cancel).toHaveBeenCalled();
       assertNoSensitiveLeaks(result);
+    });
+  });
+
+  describe("Round 2 regressions (R1b, R2a, R2b, R3a, R3b)", () => {
+    it("R1b: enforces single final combined binding+token authority check with zero post-await DB queries", async () => {
+      for (const scenario of [
+        "control_unchanged",
+        "rotate_during_final_db_read",
+        "invalidate_during_final_db_read",
+        "final_read_revoked_binding",
+        "omitted_binding_authority",
+      ] as const) {
+        const nowMs = Date.now();
+        const hold = makeIncidentHoldSuppression({
+          createdAt: new Date(nowMs - 5_000).toISOString(),
+          expiresAt: new Date(nowMs + 120_000).toISOString(),
+        });
+        const [instruction] = deriveDriverOpsInstructions({
+          driverId: DRIVER_ID,
+          suppressions: [hold],
+          nowIso: new Date(nowMs).toISOString(),
+        });
+
+        let currentTarget: DriverPushDeviceTarget = makeActiveTarget();
+        let dbReads = 0;
+        let dbReadsAfterFindResolved = 0;
+        let findResolved = false;
+
+        const db = {
+          isEnabled: () => true,
+          query: async () => {
+            dbReads += 1;
+            if (findResolved) {
+              dbReadsAfterFindResolved += 1;
+            }
+            if (scenario === "final_read_revoked_binding" && dbReads >= 2) {
+              return {
+                rows: [
+                  {
+                    record: makeDriverProfileRecord(
+                      "revoked",
+                      new Date(nowMs).toISOString(),
+                    ),
+                  },
+                ],
+              };
+            }
+            if (scenario === "rotate_during_final_db_read" && dbReads === 2) {
+              currentTarget = makeActiveTarget({ token: ROTATED_DEVICE_TOKEN });
+            }
+            if (
+              scenario === "invalidate_during_final_db_read" &&
+              dbReads === 2
+            ) {
+              currentTarget = makeActiveTarget({ status: "invalidated" });
+            }
+            return {
+              rows: [
+                {
+                  record: makeDriverProfileRecord(
+                    "active",
+                    new Date(nowMs).toISOString(),
+                  ),
+                },
+              ],
+            };
+          },
+        } as unknown as DatabaseService;
+
+        const profileRepo = new DriverProfileRepository(db);
+        const auditService = new AuditNotificationService();
+        const profileService = new DriverProfileService(
+          auditService,
+          profileRepo,
+        );
+        const metadataFetchStub = vi.fn<typeof fetch>(async () =>
+          Response.json(
+            {
+              token_type: "Bearer",
+              access_token: ACCESS_TOKEN,
+              expires_in: 3600,
+            },
+            { headers: { "Metadata-Flavor": "Google" } },
+          ),
+        );
+        const fcmFetchStub = vi.fn<typeof fetch>(async () =>
+          Response.json({ name: FCM_MESSAGE_NAME }),
+        );
+        const service = new DriverPushService(
+          new FcmDriverPushProvider(
+            new GoogleMetadataTokens(metadataFetchStub),
+            fcmFetchStub,
+          ),
+          profileService,
+          auditService,
+          {
+            resolveActiveTargets: async () => [currentTarget],
+            findTargetForValidation: async () => {
+              // Single combined DB-backed lookup reading profile binding + device token together.
+              await profileService.prepareProfileAuthority(DRIVER_ID);
+              const profile = profileService.findProfileForDriver(DRIVER_ID);
+              const binding = profile?.deviceBindings.find(
+                (entry) =>
+                  entry.bindingId === BINDING_ID &&
+                  entry.deviceId === DEVICE_ID,
+              );
+              findResolved = true;
+              if (scenario === "omitted_binding_authority") {
+                return {
+                  ...currentTarget,
+                } as unknown as DriverPushValidatedDeviceTarget;
+              }
+              if (!binding) {
+                return null;
+              }
+              return {
+                ...currentTarget,
+                binding: {
+                  bindingId: binding.bindingId,
+                  deviceId: binding.deviceId,
+                  status: binding.status === "active" ? "active" : "revoked",
+                  revokedAt: binding.revokedAt,
+                },
+              };
+            },
+          },
+          {
+            resolveCurrentInstructionState: async () => ({
+              instruction: instruction!,
+            }),
+          },
+        );
+
+        const result = await service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: instruction!,
+        });
+
+        expect(dbReadsAfterFindResolved, scenario).toBe(0);
+        expect(metadataFetchStub, scenario).toHaveBeenCalledTimes(1);
+        if (scenario === "control_unchanged") {
+          expect(result, scenario).toMatchObject({
+            status: "accepted",
+            reason: null,
+          });
+          expect(fcmFetchStub, scenario).toHaveBeenCalledTimes(1);
+        } else {
+          expect(result, scenario).toMatchObject({
+            status: "rejected",
+            reason: "ineligible_before_send",
+            acceptedMessageIds: [],
+          });
+          expect(fcmFetchStub, scenario).not.toHaveBeenCalled();
+        }
+      }
+    });
+
+    it("R2a: delivers owned proof_required regardless of trip age while honoring eventOccurredAt and explicit expiry", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      for (const minutesAgo of [1, 10, 70]) {
+        const ownedTask = {
+          taskId: `task-owned-age-${minutesAgo}m`,
+          orderId: `order-owned-age-${minutesAgo}m`,
+          driverId: DRIVER_ID,
+          sourcePlatform: null,
+          status: "proof_pending",
+          acceptedAt: new Date(nowMs - minutesAgo * 60_000).toISOString(),
+          startedAt: new Date(nowMs - minutesAgo * 60_000).toISOString(),
+        } as DriverTaskRecord;
+        const [instruction] = deriveDriverOpsInstructions({
+          driverId: DRIVER_ID,
+          ownedTasks: [ownedTask],
+          nowIso,
+        });
+        const harness = createHarness({
+          instructionSource: { nowIso, ownedTasks: [ownedTask] },
+        });
+        const result = await harness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: instruction!,
+        });
+        expect(result, `started ${minutesAgo}m ago`).toMatchObject({
+          status: "accepted",
+          reason: null,
+          resourceType: "driver_task",
+          resourceId: ownedTask.taskId,
+        });
+        expect(harness.fcmFetchStub).toHaveBeenCalledTimes(1);
+      }
+
+      const oldTask = {
+        taskId: "task-owned-occ-70m",
+        orderId: "order-owned-occ-70m",
+        driverId: DRIVER_ID,
+        sourcePlatform: null,
+        status: "proof_pending",
+        acceptedAt: new Date(nowMs - 70 * 60_000).toISOString(),
+        startedAt: new Date(nowMs - 70 * 60_000).toISOString(),
+      } as DriverTaskRecord;
+      const [oldProofInst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        ownedTasks: [oldTask],
+        nowIso,
+      });
+
+      const occCases = [
+        {
+          label: "fresh eventOccurredAt 10s ago",
+          eventOccurredAt: new Date(nowMs - 10_000).toISOString(),
+          status: "accepted",
+          reason: null,
+          posts: 1,
+        },
+        {
+          label: "stale eventOccurredAt 10m ago",
+          eventOccurredAt: new Date(nowMs - 600_000).toISOString(),
+          status: "rejected",
+          reason: "instruction_expired",
+          posts: 0,
+        },
+        {
+          label: "future eventOccurredAt 10s ahead",
+          eventOccurredAt: new Date(nowMs + 10_000).toISOString(),
+          status: "rejected",
+          reason: "instruction_not_yet_effective",
+          posts: 0,
+        },
+      ] as const;
+
+      for (const c of occCases) {
+        const harness = createHarness({
+          instructionResolver: {
+            resolveCurrentInstructionState: async () => ({
+              instruction: oldProofInst!,
+              eventOccurredAt: c.eventOccurredAt,
+            }),
+          },
+        });
+        const res = await harness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: oldProofInst!,
+        });
+        expect(res, c.label).toMatchObject({
+          status: c.status,
+          reason: c.reason,
+        });
+        expect(harness.fcmFetchStub, c.label).toHaveBeenCalledTimes(c.posts);
+      }
+
+      // Explicit expired expiresAt on proof_required stays rejected with zero HTTP.
+      const expiredProof: DriverOpsInstruction = {
+        ...oldProofInst!,
+        expiresAt: new Date(nowMs - 1_000).toISOString(),
+      };
+      const expiredHarness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => ({
+            instruction: expiredProof,
+          }),
+        },
+      });
+      expect(
+        await expiredHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: expiredProof,
+        }),
+      ).toMatchObject({ status: "rejected", reason: "instruction_expired" });
+      expect(expiredHarness.metadataFetchStub).not.toHaveBeenCalled();
+      expect(expiredHarness.fcmFetchStub).not.toHaveBeenCalled();
+
+      // Already completed owned task stays rejected with zero HTTP.
+      const completedHarness = createHarness({
+        instructionSource: {
+          nowIso,
+          ownedTasks: [{ ...oldTask, status: "completed" }],
+        },
+      });
+      expect(
+        await completedHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: oldProofInst!,
+        }),
+      ).toMatchObject({
+        status: "rejected",
+        reason: "instruction_not_eligible",
+      });
+      expect(completedHarness.metadataFetchStub).not.toHaveBeenCalled();
+      expect(completedHarness.fcmFetchStub).not.toHaveBeenCalled();
+
+      // Completing during metadata fetch aborts with zero POST.
+      const completingHarness = createHarness({
+        instructionSource: { nowIso, ownedTasks: [oldTask] },
+        metadataFetch: async () => {
+          completingHarness.setInstructionSource({
+            nowIso,
+            ownedTasks: [{ ...oldTask, status: "completed" }],
+          });
+          return Response.json(
+            {
+              token_type: "Bearer",
+              access_token: ACCESS_TOKEN,
+              expires_in: 3600,
+            },
+            { headers: { "Metadata-Flavor": "Google" } },
+          );
+        },
+      });
+      expect(
+        await completingHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: oldProofInst!,
+        }),
+      ).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+      });
+      expect(completingHarness.fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("R2b: enforces live heartbeat liveness via PlatformPresenceRepository + PlatformPresenceService.summary for reauth_required", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      const scenarios = [
+        {
+          label: "online fresh 30s heartbeat",
+          onlineStatus: "online" as const,
+          initialHb: new Date(nowMs - 30_000).toISOString(),
+          mutatedHb: undefined as string | null | undefined,
+          expectedBlock: null,
+          status: "accepted",
+          reason: null,
+          metaCalls: 1,
+          posts: 1,
+        },
+        {
+          label: "busy fresh 30s heartbeat",
+          onlineStatus: "busy" as const,
+          initialHb: new Date(nowMs - 30_000).toISOString(),
+          mutatedHb: undefined as string | null | undefined,
+          expectedBlock: "busy",
+          status: "accepted",
+          reason: null,
+          metaCalls: 1,
+          posts: 1,
+        },
+        {
+          label: "online stale 360s heartbeat",
+          onlineStatus: "online" as const,
+          initialHb: new Date(nowMs - 360_000).toISOString(),
+          mutatedHb: undefined as string | null | undefined,
+          expectedBlock: "heartbeat_expired",
+          status: "rejected",
+          reason: "instruction_not_eligible",
+          metaCalls: 0,
+          posts: 0,
+        },
+        {
+          label: "online null heartbeat",
+          onlineStatus: "online" as const,
+          initialHb: null,
+          mutatedHb: undefined as string | null | undefined,
+          expectedBlock: "heartbeat_expired",
+          status: "rejected",
+          reason: "instruction_not_eligible",
+          metaCalls: 0,
+          posts: 0,
+        },
+        {
+          label: "heartbeat expires 30s -> 360s during metadata fetch",
+          onlineStatus: "online" as const,
+          initialHb: new Date(nowMs - 30_000).toISOString(),
+          mutatedHb: new Date(nowMs - 360_000).toISOString(),
+          expectedBlock: null,
+          status: "rejected",
+          reason: "ineligible_before_send",
+          metaCalls: 1,
+          posts: 0,
+        },
+        {
+          label: "heartbeat clears 30s -> null during metadata fetch",
+          onlineStatus: "online" as const,
+          initialHb: new Date(nowMs - 30_000).toISOString(),
+          mutatedHb: null,
+          expectedBlock: null,
+          status: "rejected",
+          reason: "ineligible_before_send",
+          metaCalls: 1,
+          posts: 0,
+        },
+      ];
+
+      for (const s of scenarios) {
+        let currentHb: string | null = s.initialHb;
+        const db = {
+          isEnabled: () => true,
+          query: async (sql: string) => {
+            if (sql.includes("phase1_platform_presence")) {
+              return {
+                rows: [
+                  {
+                    driver_id: DRIVER_ID,
+                    platform_code: "uber",
+                    account_id: "acc-uber-1",
+                    online_status: s.onlineStatus,
+                    eligibility: "eligible",
+                    token_expires_at: null,
+                    reauth_required: false,
+                    last_online_at: new Date(nowMs - 600_000).toISOString(),
+                    last_offline_at: null,
+                    last_heartbeat_at: currentHb,
+                    updated_at: nowIso,
+                    record: {},
+                  },
+                ],
+              };
+            }
+            return { rows: [] };
+          },
+        } as unknown as DatabaseService;
+
+        const presenceRepo = new PlatformPresenceRepository(db);
+        const presenceService = new PlatformPresenceService(presenceRepo);
+        const initialSummary = await presenceService.summary(DRIVER_ID);
+        expect(initialSummary.ownedDispatchBlock?.reason ?? null, s.label).toBe(
+          s.expectedBlock,
+        );
+
+        const task = {
+          taskId: "task-reauth-live-1",
+          orderId: "order-reauth-live-1",
+          orderDomain: "forwarded",
+          sourcePlatform: "uber",
+          requiresReauth: true,
+          allowedActions: [],
+          updatedAt: nowIso,
+        } as unknown as UnifiedDriverTaskView;
+
+        const [reauthInst] = deriveDriverOpsInstructions({
+          driverId: DRIVER_ID,
+          presences: initialSummary.presences,
+          tasks: [task],
+          nowIso,
+        });
+
+        const harness = createHarness({
+          instructionResolver: {
+            resolveCurrentInstructionState: async () => {
+              const summary = await presenceService.summary(DRIVER_ID);
+              const [derived] = deriveDriverOpsInstructions({
+                driverId: DRIVER_ID,
+                presences: summary.presences,
+                tasks: [task],
+                nowIso,
+              });
+              return {
+                instruction: derived ?? null,
+                presences: summary.presences,
+              };
+            },
+          },
+          metadataFetch: async () => {
+            if (s.mutatedHb !== undefined) {
+              currentHb = s.mutatedHb;
+            }
+            return Response.json(
+              {
+                token_type: "Bearer",
+                access_token: ACCESS_TOKEN,
+                expires_in: 3600,
+              },
+              { headers: { "Metadata-Flavor": "Google" } },
+            );
+          },
+        });
+
+        const res = await harness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: reauthInst!,
+        });
+        expect(res, s.label).toMatchObject({
+          status: s.status,
+          reason: s.reason,
+        });
+        expect(harness.metadataFetchStub, s.label).toHaveBeenCalledTimes(
+          s.metaCalls,
+        );
+        expect(harness.fcmFetchStub, s.label).toHaveBeenCalledTimes(s.posts);
+      }
+    });
+
+    it("R3a: binds both lookups to exact event version, expiry, and resource scope without extending stale events", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+      const nowMs = Date.now();
+      const oldTs = new Date(nowMs - 360_000).toISOString();
+      const freshMidTs = new Date(nowMs - 60_000).toISOString();
+      const newTs = new Date(nowMs - 2_000).toISOString();
+
+      const onlineNow = makeOnlinePresence({
+        updatedAt: newTs,
+        lastOnlineAt: newTs,
+        lastHeartbeatAt: new Date(nowMs - 10_000).toISOString(),
+      });
+      const [oldReauth] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        presences: [
+          makeOnlinePresence({
+            updatedAt: oldTs,
+            lastOnlineAt: oldTs,
+            lastHeartbeatAt: oldTs,
+          }),
+        ],
+        nowIso: oldTs,
+      });
+      const [midReauth] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        presences: [
+          makeOnlinePresence({
+            updatedAt: freshMidTs,
+            lastOnlineAt: freshMidTs,
+            lastHeartbeatAt: new Date(nowMs - 10_000).toISOString(),
+          }),
+        ],
+        nowIso: freshMidTs,
+      });
+      const [newReauth] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        presences: [onlineNow],
+        nowIso: newTs,
+      });
+
+      const reauthHarness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => ({
+            instruction: newReauth!,
+            presences: [onlineNow],
+          }),
+        },
+      });
+      expect(
+        await reauthHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: oldReauth!,
+          eventId: "evt-old",
+        }),
+      ).toMatchObject({ status: "rejected", reason: "instruction_expired" });
+      expect(reauthHarness.metadataFetchStub).not.toHaveBeenCalled();
+      expect(reauthHarness.fcmFetchStub).not.toHaveBeenCalled();
+
+      expect(
+        await reauthHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: midReauth!,
+          eventId: "evt-mid",
+        }),
+      ).toMatchObject({
+        status: "rejected",
+        reason: "instruction_not_eligible",
+      });
+      expect(reauthHarness.metadataFetchStub).not.toHaveBeenCalled();
+      expect(reauthHarness.fcmFetchStub).not.toHaveBeenCalled();
+
+      expect(
+        await reauthHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: newReauth!,
+          eventId: "evt-new",
+        }),
+      ).toMatchObject({ status: "accepted", eventId: "evt-new" });
+      expect(reauthHarness.fcmFetchStub).toHaveBeenCalledTimes(1);
+
+      // Explicitly expired hold cannot borrow a fresh hold with the same instructionId.
+      const [expiredHold] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        suppressions: [
+          makeIncidentHoldSuppression({
+            createdAt: new Date(nowMs - 120_000).toISOString(),
+            expiresAt: new Date(nowMs - 10_000).toISOString(),
+          }),
+        ],
+        nowIso: new Date(nowMs).toISOString(),
+      });
+      const [extendedHold] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        suppressions: [
+          makeIncidentHoldSuppression({
+            createdAt: new Date(nowMs - 5_000).toISOString(),
+            expiresAt: new Date(nowMs + 120_000).toISOString(),
+          }),
+        ],
+        nowIso: new Date(nowMs).toISOString(),
+      });
+      const [freshHold] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        suppressions: [
+          makeIncidentHoldSuppression({
+            createdAt: new Date(nowMs - 5_000).toISOString(),
+            expiresAt: new Date(nowMs + 60_000).toISOString(),
+          }),
+        ],
+        nowIso: new Date(nowMs).toISOString(),
+      });
+      const holdHarness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => ({
+            instruction: extendedHold!,
+          }),
+        },
+      });
+      expect(
+        await holdHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: expiredHold!,
+          eventId: "evt-old-hold",
+        }),
+      ).toMatchObject({ status: "rejected", reason: "instruction_expired" });
+      expect(
+        await holdHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: freshHold!,
+        }),
+      ).toMatchObject({
+        status: "rejected",
+        reason: "instruction_not_eligible",
+      });
+      expect(holdHarness.fcmFetchStub).not.toHaveBeenCalled();
+
+      // Resource scope mismatch rejected with zero HTTP.
+      const scopedHarness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => ({
+            instruction: { ...extendedHold!, taskId: "task-other-scope" },
+          }),
+        },
+      });
+      expect(
+        await scopedHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: extendedHold!,
+        }),
+      ).toMatchObject({
+        status: "rejected",
+        reason: "instruction_not_eligible",
+      });
+      expect(scopedHarness.metadataFetchStub).not.toHaveBeenCalled();
+
+      // Version swap during metadata fetch aborts with zero POST.
+      let activeVersion = extendedHold!;
+      const swapHarness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => ({
+            instruction: activeVersion,
+          }),
+        },
+        metadataFetch: async () => {
+          activeVersion = {
+            ...extendedHold!,
+            effectiveAt: new Date(nowMs - 1_000).toISOString(),
+          };
+          return Response.json(
+            {
+              token_type: "Bearer",
+              access_token: ACCESS_TOKEN,
+              expires_in: 3600,
+            },
+            { headers: { "Metadata-Flavor": "Google" } },
+          );
+        },
+      });
+      expect(
+        await swapHarness.service.sendUrgentInstruction({
+          driverId: DRIVER_ID,
+          instruction: extendedHold!,
+        }),
+      ).toMatchObject({
+        status: "rejected",
+        reason: "ineligible_before_send",
+      });
+      expect(swapHarness.fcmFetchStub).not.toHaveBeenCalled();
+    });
+
+    it("R3b: keeps event_id stable across retries of a 24h incident_hold while changing on genuine reissue", async () => {
+      vi.useFakeTimers();
+      const baseMs = Date.parse("2026-12-20T12:00:00.000Z");
+      vi.setSystemTime(baseMs);
+      const baseIso = new Date(baseMs).toISOString();
+
+      const persisted: PersistedDriverMatchingSuppression = {
+        sourceKey: "inc-24h-retry",
+        driverId: DRIVER_ID,
+        active: true,
+        reasonCode: "incident",
+        expiresAt: new Date(baseMs + 24 * 60 * 60 * 1000).toISOString(),
+        liftedAt: null,
+        updatedAt: baseIso,
+        createdAt: baseIso,
+        createdByActorId: "ops-1",
+        auditId: "audit-24h-retry",
+        reasonMessage: SENSITIVE_INSTRUCTION_NOTE,
+      };
+      const pub = mapPersistedSuppressionToPublic(persisted, {
+        nowMs: baseMs,
+        audience: "driver",
+      });
+      const [inst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        suppressions: [pub],
+        nowIso: baseIso,
+      });
+
+      const eval1 = evaluateUrgentDriverOpsInstruction(inst, { nowMs: baseMs });
+      const eval2 = evaluateUrgentDriverOpsInstruction(inst, {
+        nowMs: baseMs + 1_000,
+      });
+      expect(eval1.eligible).toBe(true);
+      expect(eval2.eligible).toBe(true);
+      if (eval1.eligible && eval2.eligible) {
+        expect(eval1.message.data.event_id).toBe(eval2.message.data.event_id);
+        expect(eval2.message.data.expires_at).not.toBe(
+          eval1.message.data.expires_at,
+        );
+      }
+
+      const harness = createHarness({
+        instructionResolver: {
+          resolveCurrentInstructionState: async () => ({
+            instruction: inst!,
+          }),
+        },
+      });
+      const send1 = await harness.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: inst!,
+      });
+      vi.setSystemTime(baseMs + 1_000);
+      const send2 = await harness.service.sendUrgentInstruction({
+        driverId: DRIVER_ID,
+        instruction: inst!,
+      });
+      expect(send1.status).toBe("accepted");
+      expect(send2.status).toBe("accepted");
+      expect(send1.eventId).toBe(send2.eventId);
+      const payload1 = JSON.parse(
+        String(harness.fcmFetchStub.mock.calls[0]![1]?.body),
+      ).message.data;
+      const payload2 = JSON.parse(
+        String(harness.fcmFetchStub.mock.calls[1]![1]?.body),
+      ).message.data;
+      expect(payload1.event_id).toBe(payload2.event_id);
+
+      // Genuine reissue (new createdAt/expiresAt) produces a distinct event_id.
+      const reissued = mapPersistedSuppressionToPublic(
+        {
+          ...persisted,
+          createdAt: new Date(baseMs + 5_000).toISOString(),
+          updatedAt: new Date(baseMs + 5_000).toISOString(),
+          expiresAt: new Date(
+            baseMs + 5_000 + 24 * 60 * 60 * 1000,
+          ).toISOString(),
+        },
+        { nowMs: baseMs + 5_000, audience: "driver" },
+      );
+      const [reissuedInst] = deriveDriverOpsInstructions({
+        driverId: DRIVER_ID,
+        suppressions: [reissued],
+        nowIso: new Date(baseMs + 5_000).toISOString(),
+      });
+      const evalReissued = evaluateUrgentDriverOpsInstruction(reissuedInst, {
+        nowMs: baseMs + 5_000,
+      });
+      expect(evalReissued.eligible).toBe(true);
+      if (eval1.eligible && evalReissued.eligible) {
+        expect(evalReissued.message.data.event_id).not.toBe(
+          eval1.message.data.event_id,
+        );
+      }
+
+      // Undated proof_required retry stays stable; distinct eventOccurredAt changes event_id.
+      const proofInst: DriverOpsInstruction = {
+        instructionId: "inst:task:task-proof-id:proof_required",
+        kind: "proof_required",
+        severity: "warning",
+        title: "Completion proof required",
+        message: SENSITIVE_INSTRUCTION_NOTE,
+        driverId: DRIVER_ID,
+        taskId: "task-proof-id",
+        orderId: "order-proof-id",
+        effectiveAt: new Date(baseMs - 600_000).toISOString(),
+        availableActions: [],
+      };
+      const proofRetry1 = evaluateUrgentDriverOpsInstruction(proofInst, {
+        nowMs: baseMs,
+      });
+      const proofRetry2 = evaluateUrgentDriverOpsInstruction(proofInst, {
+        nowMs: baseMs + 1_000,
+      });
+      const proofOcc1 = evaluateUrgentDriverOpsInstruction(proofInst, {
+        nowMs: baseMs,
+        eventOccurredAt: new Date(baseMs - 10_000).toISOString(),
+      });
+      const proofOcc2 = evaluateUrgentDriverOpsInstruction(proofInst, {
+        nowMs: baseMs,
+        eventOccurredAt: new Date(baseMs - 5_000).toISOString(),
+      });
+      expect(proofRetry1.eligible && proofRetry2.eligible).toBe(true);
+      expect(proofOcc1.eligible && proofOcc2.eligible).toBe(true);
+      if (
+        proofRetry1.eligible &&
+        proofRetry2.eligible &&
+        proofOcc1.eligible &&
+        proofOcc2.eligible
+      ) {
+        expect(proofRetry1.message.data.event_id).toBe(
+          proofRetry2.message.data.event_id,
+        );
+        expect(proofOcc1.message.data.event_id).not.toBe(
+          proofOcc2.message.data.event_id,
+        );
+      }
     });
   });
 

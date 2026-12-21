@@ -30,6 +30,7 @@ export const DRIVER_PUSH_INSTRUCTION_RESOLVER = Symbol(
 const DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS = 300;
 const MIN_URGENT_INSTRUCTION_TTL_SECONDS = 1;
 const MAX_URGENT_INSTRUCTION_TTL_SECONDS = 3600;
+const PRESENCE_HEARTBEAT_STALE_MS = 5 * 60 * 1000;
 const MAX_DEVICE_TOKEN_LENGTH = 4096;
 const MAX_IDENTIFIER_LENGTH = 128;
 const DEVICE_TOKEN_PATTERN = /^[\x21-\x7e]+$/;
@@ -59,6 +60,13 @@ const TASK_SCOPED_URGENT_KINDS = new Set<DriverUrgentInstructionKind>([
   "cancelled_by_platform",
 ]);
 
+export interface DriverPushDeviceBindingAuthority {
+  bindingId: string;
+  deviceId: string;
+  status: "active" | "revoked";
+  revokedAt: string | null;
+}
+
 export interface DriverPushDeviceTarget {
   driverId: string;
   bindingId: string;
@@ -67,6 +75,11 @@ export interface DriverPushDeviceTarget {
   status: "active" | "revoked" | "invalidated";
   platform?: "ios" | "android";
   tokenSha256?: string;
+  binding?: DriverPushDeviceBindingAuthority;
+}
+
+export interface DriverPushValidatedDeviceTarget extends DriverPushDeviceTarget {
+  binding: DriverPushDeviceBindingAuthority;
 }
 
 export interface DriverPushDeviceInvalidationEvent {
@@ -88,7 +101,7 @@ export interface DriverPushDeviceTargetResolver {
     deviceId: string,
     bindingId: string,
     signal?: AbortSignal,
-  ): Promise<DriverPushDeviceTarget | null>;
+  ): Promise<DriverPushValidatedDeviceTarget | null>;
   invalidateTarget?(event: DriverPushDeviceInvalidationEvent): Promise<void>;
 }
 
@@ -99,11 +112,14 @@ export interface DriverPushInstructionStateQuery {
   platformCode: string | null;
   taskId: string | null;
   orderId: string | null;
+  effectiveAt?: string | undefined;
+  expiresAt?: string | null | undefined;
 }
 
 export interface DriverPushInstructionStateSnapshot {
   instruction: DriverOpsInstruction | null;
   presences?: readonly PlatformPresenceRecord[] | undefined;
+  eventOccurredAt?: string | null | undefined;
 }
 
 export interface DriverPushInstructionStateResolver {
@@ -118,6 +134,7 @@ export interface EvaluateUrgentDriverOpsInstructionOptions {
   defaultTtlSeconds?: number | undefined;
   presences?: readonly PlatformPresenceRecord[] | undefined;
   eventId?: string | undefined;
+  eventOccurredAt?: string | null | undefined;
 }
 
 export interface SendDriverUrgentInstructionCommand {
@@ -248,10 +265,49 @@ function clampDefaultTtlSeconds(value: number | undefined): number {
   );
 }
 
+function parseIsoMs(value: unknown): number | null {
+  const raw = readNonBlankString(value);
+  if (!raw) {
+    return null;
+  }
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function parseOptionalIsoMs(value: unknown): number | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const raw = readNonBlankString(value);
+  if (!raw) {
+    return Number.NaN;
+  }
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : Number.NaN;
+}
+
+function isActiveBindingAuthority(
+  binding: unknown,
+  expectedBindingId: string,
+  expectedDeviceId: string,
+): binding is DriverPushDeviceBindingAuthority {
+  if (!binding || typeof binding !== "object") {
+    return false;
+  }
+  const candidate = binding as Record<string, unknown>;
+  return (
+    readNonBlankString(candidate.bindingId) === expectedBindingId &&
+    readNonBlankString(candidate.deviceId) === expectedDeviceId &&
+    candidate.status === "active" &&
+    candidate.revokedAt === null
+  );
+}
+
 function hasOnlinePresenceForReauth(
   driverId: string,
   platformCode: string | null,
   presences: readonly PlatformPresenceRecord[] | undefined,
+  nowMs: number,
 ): boolean {
   if (!Array.isArray(presences) || presences.length === 0) {
     return false;
@@ -266,12 +322,26 @@ function hasOnlinePresenceForReauth(
     if (platformCode && presence.platformCode !== platformCode) {
       return false;
     }
+    if (!readNonBlankString(presence.accountId)) {
+      return false;
+    }
     if (presence.status !== "online" && presence.status !== "busy") {
       return false;
     }
     if (
       presence.bindingState === "not_bound" ||
       presence.bindingState === "bound_offline"
+    ) {
+      return false;
+    }
+    const lastHeartbeatRaw = readNonBlankString(presence.lastHeartbeatAt);
+    if (!lastHeartbeatRaw) {
+      return false;
+    }
+    const lastHeartbeatMs = Date.parse(lastHeartbeatRaw);
+    if (
+      !Number.isFinite(lastHeartbeatMs) ||
+      nowMs - lastHeartbeatMs > PRESENCE_HEARTBEAT_STALE_MS
     ) {
       return false;
     }
@@ -395,51 +465,81 @@ export function evaluateUrgentDriverOpsInstruction(
   }
   if (
     urgentKind === "reauth_required" &&
-    !hasOnlinePresenceForReauth(driverId, platformCode, options.presences)
+    !hasOnlinePresenceForReauth(
+      driverId,
+      platformCode,
+      options.presences,
+      nowMs,
+    )
   ) {
     return { eligible: false, reason: "instruction_not_eligible" };
   }
 
-  const effectiveAtRaw = readNonBlankString(instruction.effectiveAt);
-  if (!effectiveAtRaw) {
-    return { eligible: false, reason: "instruction_not_eligible" };
-  }
-  const effectiveAtMs = Date.parse(effectiveAtRaw);
-  if (!Number.isFinite(effectiveAtMs)) {
+  const effectiveAtMs = parseIsoMs(instruction.effectiveAt);
+  if (effectiveAtMs === null) {
     return { eligible: false, reason: "instruction_not_eligible" };
   }
   if (effectiveAtMs > nowMs) {
     return { eligible: false, reason: "instruction_not_yet_effective" };
   }
 
+  const eventOccurredAtMs = parseOptionalIsoMs(options.eventOccurredAt);
+  if (eventOccurredAtMs !== null && !Number.isFinite(eventOccurredAtMs)) {
+    return { eligible: false, reason: "instruction_not_eligible" };
+  }
+  if (eventOccurredAtMs !== null && eventOccurredAtMs > nowMs) {
+    return { eligible: false, reason: "instruction_not_yet_effective" };
+  }
+
+  let sourceExpiresAtMs: number | null = null;
   let expiresAtMs: number;
   if (instruction.expiresAt !== undefined && instruction.expiresAt !== null) {
-    const expiresAtRaw = readNonBlankString(instruction.expiresAt);
-    if (!expiresAtRaw) {
-      return { eligible: false, reason: "instruction_expired" };
-    }
-    const parsedExpiresMs = Date.parse(expiresAtRaw);
+    const parsedExpiresMs = parseOptionalIsoMs(instruction.expiresAt);
     if (
+      parsedExpiresMs === null ||
       !Number.isFinite(parsedExpiresMs) ||
       parsedExpiresMs <= effectiveAtMs ||
       parsedExpiresMs <= nowMs
     ) {
       return { eligible: false, reason: "instruction_expired" };
     }
+    sourceExpiresAtMs = parsedExpiresMs;
     expiresAtMs = Math.min(
       parsedExpiresMs,
       nowMs + MAX_URGENT_INSTRUCTION_TTL_SECONDS * 1000,
     );
   } else {
     const ttlMs = clampDefaultTtlSeconds(defaultTtlSeconds) * 1000;
-    expiresAtMs = effectiveAtMs + ttlMs;
-    if (expiresAtMs <= nowMs) {
-      return { eligible: false, reason: "instruction_expired" };
+    if (urgentKind === "proof_required") {
+      if (eventOccurredAtMs !== null) {
+        expiresAtMs = eventOccurredAtMs + ttlMs;
+        if (expiresAtMs <= nowMs) {
+          return { eligible: false, reason: "instruction_expired" };
+        }
+      } else {
+        // Active proof_pending state uses trip startedAt/acceptedAt as
+        // effectiveAt and carries no explicit expiresAt; treat an undated
+        // active proof_pending instruction without eventOccurredAt as live.
+        expiresAtMs = nowMs + ttlMs;
+      }
+    } else {
+      expiresAtMs = effectiveAtMs + ttlMs;
+      if (expiresAtMs <= nowMs) {
+        return { eligible: false, reason: "instruction_expired" };
+      }
     }
   }
 
   const effectiveAtIso = new Date(effectiveAtMs).toISOString();
   const expiresAtIso = new Date(expiresAtMs).toISOString();
+  const sourceExpiresAtIso =
+    sourceExpiresAtMs !== null
+      ? new Date(sourceExpiresAtMs).toISOString()
+      : null;
+  const eventOccurredAtIso =
+    eventOccurredAtMs !== null
+      ? new Date(eventOccurredAtMs).toISOString()
+      : null;
   const { resourceType, resourceId } = resolveUrgentInstructionResource(
     instruction,
     instructionId,
@@ -455,6 +555,8 @@ export function evaluateUrgentDriverOpsInstruction(
     }
     eventId = options.eventId;
   } else {
+    // Derive event_id strictly from stable event-source attributes, never
+    // from nowMs or the per-attempt transport TTL cap.
     eventId = `evt:${sha256Hex(
       JSON.stringify([
         instructionId,
@@ -462,7 +564,8 @@ export function evaluateUrgentDriverOpsInstruction(
         resourceType,
         resourceId,
         effectiveAtIso,
-        expiresAtIso,
+        sourceExpiresAtIso,
+        ...(eventOccurredAtIso ? [eventOccurredAtIso] : []),
       ]),
     ).slice(0, 32)}`;
   }
@@ -499,17 +602,49 @@ export function evaluateUrgentDriverOpsInstruction(
   };
 }
 
-function matchesInstructionQuery(
+interface ExpectedInstructionIdentity {
+  driverId: string;
+  instructionId: string;
+  kind: DriverOpsInstructionKind;
+  severity: DriverOpsInstruction["severity"];
+  platformCode: string | null;
+  taskId: string | null;
+  orderId: string | null;
+  effectiveAtMs: number;
+  expiresAtMs: number | null;
+}
+
+function matchesExpectedInstruction(
   candidate: DriverOpsInstruction | null | undefined,
-  query: DriverPushInstructionStateQuery,
+  expected: ExpectedInstructionIdentity,
 ): candidate is DriverOpsInstruction {
   if (!candidate || typeof candidate !== "object") {
     return false;
   }
+  const candidateEffectiveAtMs = parseIsoMs(candidate.effectiveAt);
+  if (candidateEffectiveAtMs !== expected.effectiveAtMs) {
+    return false;
+  }
+  const candidateExpiresAtMs = parseOptionalIsoMs(candidate.expiresAt);
+  if (expected.expiresAtMs === null) {
+    if (candidateExpiresAtMs !== null) {
+      return false;
+    }
+  } else if (
+    candidateExpiresAtMs === null ||
+    !Number.isFinite(candidateExpiresAtMs) ||
+    candidateExpiresAtMs !== expected.expiresAtMs
+  ) {
+    return false;
+  }
   return (
-    readNonBlankString(candidate.driverId) === query.driverId &&
-    readNonBlankString(candidate.instructionId) === query.instructionId &&
-    candidate.kind === query.kind
+    readNonBlankString(candidate.driverId) === expected.driverId &&
+    readNonBlankString(candidate.instructionId) === expected.instructionId &&
+    candidate.kind === expected.kind &&
+    candidate.severity === expected.severity &&
+    readNonBlankString(candidate.platformCode) === expected.platformCode &&
+    readNonBlankString(candidate.taskId) === expected.taskId &&
+    readNonBlankString(candidate.orderId) === expected.orderId
   );
 }
 
@@ -568,6 +703,7 @@ export class DriverPushService {
 
   private async resolveAuthoritativeInstructionState(
     query: DriverPushInstructionStateQuery,
+    expected: ExpectedInstructionIdentity,
     command: SendDriverUrgentInstructionCommand,
     signal?: AbortSignal,
   ): Promise<DriverPushInstructionStateSnapshot | null> {
@@ -585,7 +721,7 @@ export class DriverPushService {
       signal?.throwIfAborted();
       if (
         !serverSnapshot ||
-        !matchesInstructionQuery(serverSnapshot.instruction, query)
+        !matchesExpectedInstruction(serverSnapshot.instruction, expected)
       ) {
         return null;
       }
@@ -599,7 +735,7 @@ export class DriverPushService {
       signal?.throwIfAborted();
       if (
         !commandSnapshot ||
-        !matchesInstructionQuery(commandSnapshot.instruction, query)
+        !matchesExpectedInstruction(commandSnapshot.instruction, expected)
       ) {
         return null;
       }
@@ -708,20 +844,132 @@ export class DriverPushService {
       return result;
     }
 
+    if (command.eventId !== undefined && !isSafeIdentifier(command.eventId)) {
+      const result = emptyDeliveryResult(
+        "rejected",
+        "instruction_not_eligible",
+        driverId,
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+
+    const preCheckNowMs = Date.now();
+    const commandEffectiveAtMs = parseIsoMs(command.instruction.effectiveAt);
+    if (commandEffectiveAtMs === null) {
+      const result = emptyDeliveryResult(
+        "rejected",
+        "instruction_not_eligible",
+        driverId,
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+    if (commandEffectiveAtMs > preCheckNowMs) {
+      const result = emptyDeliveryResult(
+        "rejected",
+        "instruction_not_yet_effective",
+        driverId,
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+    const commandExpiresAtMs = parseOptionalIsoMs(
+      command.instruction.expiresAt,
+    );
+    if (
+      command.instruction.expiresAt !== undefined &&
+      command.instruction.expiresAt !== null
+    ) {
+      if (
+        commandExpiresAtMs === null ||
+        !Number.isFinite(commandExpiresAtMs) ||
+        commandExpiresAtMs <= commandEffectiveAtMs ||
+        commandExpiresAtMs <= preCheckNowMs
+      ) {
+        const result = emptyDeliveryResult(
+          "rejected",
+          "instruction_expired",
+          driverId,
+          rawInstructionId,
+        );
+        this.recordAudit(result, command?.requestId);
+        return result;
+      }
+    } else if (hintKind !== "proof_required") {
+      const ttlMs = clampDefaultTtlSeconds(command.defaultTtlSeconds) * 1000;
+      if (commandEffectiveAtMs + ttlMs <= preCheckNowMs) {
+        const result = emptyDeliveryResult(
+          "rejected",
+          "instruction_expired",
+          driverId,
+          rawInstructionId,
+        );
+        this.recordAudit(result, command?.requestId);
+        return result;
+      }
+    }
+
+    const expectedPlatformCode = readNonBlankString(
+      command.instruction.platformCode,
+    );
+    const expectedTaskId = readNonBlankString(command.instruction.taskId);
+    const expectedOrderId = readNonBlankString(command.instruction.orderId);
+    const effectiveAtIso = new Date(commandEffectiveAtMs).toISOString();
+    const sourceExpiresAtIso =
+      commandExpiresAtMs !== null
+        ? new Date(commandExpiresAtMs).toISOString()
+        : null;
+
     const query: DriverPushInstructionStateQuery = {
       driverId,
       instructionId: rawInstructionId,
       kind: command.instruction.kind,
-      platformCode: readNonBlankString(command.instruction.platformCode),
-      taskId: readNonBlankString(command.instruction.taskId),
-      orderId: readNonBlankString(command.instruction.orderId),
+      platformCode: expectedPlatformCode,
+      taskId: expectedTaskId,
+      orderId: expectedOrderId,
+      effectiveAt: effectiveAtIso,
+      expiresAt: sourceExpiresAtIso,
+    };
+
+    const expectedIdentity: ExpectedInstructionIdentity = {
+      driverId,
+      instructionId: rawInstructionId,
+      kind: command.instruction.kind,
+      severity: command.instruction.severity,
+      platformCode: expectedPlatformCode,
+      taskId: expectedTaskId,
+      orderId: expectedOrderId,
+      effectiveAtMs: commandEffectiveAtMs,
+      expiresAtMs: commandExpiresAtMs,
     };
 
     const initialSnapshot = await this.resolveAuthoritativeInstructionState(
       query,
+      expectedIdentity,
       command,
     );
     if (!initialSnapshot?.instruction) {
+      const result = emptyDeliveryResult(
+        "rejected",
+        "instruction_not_eligible",
+        driverId,
+        rawInstructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    }
+
+    const initialEventOccurredAtMs = parseOptionalIsoMs(
+      initialSnapshot.eventOccurredAt,
+    );
+    if (
+      initialEventOccurredAtMs !== null &&
+      !Number.isFinite(initialEventOccurredAtMs)
+    ) {
       const result = emptyDeliveryResult(
         "rejected",
         "instruction_not_eligible",
@@ -739,6 +987,7 @@ export class DriverPushService {
         defaultTtlSeconds: command.defaultTtlSeconds,
         presences: initialSnapshot.presences,
         eventId: command.eventId,
+        eventOccurredAt: initialSnapshot.eventOccurredAt,
       },
     );
     if (!evaluation.eligible) {
@@ -820,7 +1069,11 @@ export class DriverPushService {
         });
         continue;
       }
-      if (!this.hasActiveProfileBinding(driverId, bindingId, deviceId)) {
+      if (
+        (target.binding !== undefined &&
+          !isActiveBindingAuthority(target.binding, bindingId, deviceId)) ||
+        !this.hasActiveProfileBinding(driverId, bindingId, deviceId)
+      ) {
         outcomes.push({
           deviceId,
           bindingId,
@@ -876,11 +1129,26 @@ export class DriverPushService {
           const latestSnapshot =
             await this.resolveAuthoritativeInstructionState(
               query,
+              expectedIdentity,
               command,
               signal,
             );
           signal.throwIfAborted();
           if (!latestSnapshot?.instruction) {
+            return false;
+          }
+          const latestEventOccurredAtMs = parseOptionalIsoMs(
+            latestSnapshot.eventOccurredAt,
+          );
+          if (initialEventOccurredAtMs === null) {
+            if (latestEventOccurredAtMs !== null) {
+              return false;
+            }
+          } else if (
+            latestEventOccurredAtMs === null ||
+            !Number.isFinite(latestEventOccurredAtMs) ||
+            latestEventOccurredAtMs !== initialEventOccurredAtMs
+          ) {
             return false;
           }
           const latestEvaluation = evaluateUrgentDriverOpsInstruction(
@@ -889,7 +1157,8 @@ export class DriverPushService {
               nowMs: Date.now(),
               defaultTtlSeconds: command.defaultTtlSeconds,
               presences: latestSnapshot.presences,
-              eventId: wireMessage.data.event_id,
+              eventId: command.eventId,
+              eventOccurredAt: latestSnapshot.eventOccurredAt,
             },
           );
           if (!latestEvaluation.eligible) {
@@ -904,6 +1173,8 @@ export class DriverPushService {
             return false;
           }
           if (
+            latestEvaluation.message.data.event_id !==
+              wireMessage.data.event_id ||
             latestEvaluation.message.data.event !== wireMessage.data.event ||
             latestEvaluation.message.data.severity !==
               wireMessage.data.severity ||
@@ -928,18 +1199,8 @@ export class DriverPushService {
             }
           }
 
-          await profileService.prepareProfileAuthority(driverId);
-          signal.throwIfAborted();
-          if (
-            !this.hasActiveProfileBinding(
-              driverId,
-              target.bindingId,
-              target.deviceId,
-            )
-          ) {
-            return false;
-          }
-
+          // Single final authoritative check combining active binding and
+          // token ownership; only synchronous guards run after this await.
           const currentTarget = await targetResolver.findTargetForValidation(
             driverId,
             target.deviceId,
@@ -947,6 +1208,9 @@ export class DriverPushService {
             signal,
           );
           signal.throwIfAborted();
+          if (!this.isEnabled()) {
+            return false;
+          }
           if (
             !currentTarget ||
             readNonBlankString(currentTarget.driverId) !== driverId ||
@@ -956,15 +1220,13 @@ export class DriverPushService {
             !isValidDeviceToken(currentTarget.token) ||
             currentTarget.token !== target.token ||
             (currentTarget.tokenSha256 !== undefined &&
-              currentTarget.tokenSha256 !== target.tokenSha256)
+              currentTarget.tokenSha256 !== target.tokenSha256) ||
+            !isActiveBindingAuthority(
+              currentTarget.binding,
+              target.bindingId,
+              target.deviceId,
+            )
           ) {
-            return false;
-          }
-
-          // Final post-await authority and deadline guard immediately before POST.
-          await profileService.prepareProfileAuthority(driverId);
-          signal.throwIfAborted();
-          if (!this.isEnabled()) {
             return false;
           }
           if (
@@ -976,7 +1238,19 @@ export class DriverPushService {
           ) {
             return false;
           }
-          if (Date.parse(wireMessage.data.expires_at) <= Date.now()) {
+          const finalGuardNowMs = Date.now();
+          if (
+            wireMessage.data.kind === "reauth_required" &&
+            !hasOnlinePresenceForReauth(
+              driverId,
+              query.platformCode,
+              latestSnapshot.presences,
+              finalGuardNowMs,
+            )
+          ) {
+            return false;
+          }
+          if (Date.parse(wireMessage.data.expires_at) <= finalGuardNowMs) {
             expiredDuringValidation = true;
             return false;
           }
