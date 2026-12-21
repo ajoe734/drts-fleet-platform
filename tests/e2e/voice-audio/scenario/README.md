@@ -116,7 +116,10 @@ timeout 60s node --import 'data:text/javascript,import {registerHooks} from "nod
    - 檢核 `handoff_wait`、隔離 `agentChannelIdHash` 接聽（`handoff_connected`）、同通話/attempt/lease/owner/channel 且 `answeredAtMs < mediaAckAtMs < deadlineMs` 的橋接 `handoff_media_ack`、到期無人接聽 `no_answer`、撤回 `withdrawn` 與 `lease_expired`。
    - 離線或模擬端（`agent_simulator`、`isolated_agent_ua`）永遠輸出 `humanServiceCredit: { countsAsHumanService: false, d3HumanAgentSatisfied: false, evidenceLevel: "D1_offline_contract" }`；若試圖宣告為真人服務（`claimHumanService: true`）則直接失敗。
 7. **`verifyScenarioRun(options)` 與 `executeAndVerifyCase(executionOptions, verificationOptions)`**
-   - `executeAndVerifyCase` 以唯讀 tap 包裝 `executionOptions.source` 側錄原始觀察再轉交 `executeCase`（絕不把 `verificationOptions` 或 `expected_tools` 傳入 `executeCase`），執行完成後才呼叫 `verifyScenarioRun` 輸出 `{ execution, recordedEvents, verification }`。只把當前 wait 截止前、執行器尚未停止時送達的觀察作為評分候選；`recordedEvents` 保留完整原始 tap 供診斷，後續 callback 不能補成功。`caseId`、`callIdHash`、`events`、`executionResult` 只能由執行器與 tap 決定：外層或 `tools`／`confirmation`／`proposal`／`handoff` 選項不可置換這四個證據身分；仍可設定評分選項。獨立離線重播完整已錄事件可直接呼叫 `verifyScenarioRun`。tap 可能收錄 guard 到期或執行器停止後的 callback；包裝入口以 executor 的受理時窗、最終 `execution.state` 與拒絕紀錄判定，不能以 `execution.state.atMs > replayed.atMs` 猜受理。純 `verifyScenarioRun({ events })` 才能獨立驗證**另一份完整錄製**，不得把停止後的 tap 附在原 executor 上補造接通或確認。靜默鬧鐘仍由執行器狀態補足期限，不在 `recordedEvents` 增造任何業務事件。
+   - `executeAndVerifyCase` 用唯讀 tap 側錄來源送達的原始事件，再將獨立副本送進 [`executeCase`](./execution.mjs)。執行器不接收 `verificationOptions` 或 `expected_tools`。執行成功返回後才呼叫 `verifyScenarioRun`，輸出 `{ execution, recordedEvents, verification }`。外層及 `tools`、`confirmation`、`proposal`、`handoff` 選項都不能置換 `caseId`、`callIdHash`、`events` 或 `executionResult`。
+   - 兩入口的 `source.subscribe` 都收到同步回呼 `event(observation)`。停止後的回呼不再讀取時鐘。其餘事件由 `executeCase.guard` 讀取一次 `clock.now()`，以送達時間判斷當次等待。到達或超過截止時間即逾時，即使事件的 `atMs` 較早也一樣。播放指令送出前的時間檢查仍獨立執行。
+   - 同一通話在時窗內交給 reducer 的事件，受理時回傳 `true`，拒絕時回傳 `false` 並保留 `execution.rejections`。外部通話、已逾時或停止後的回呼回傳 `undefined`。若訂閱返回後的事件回呼在讀取時鐘時拋錯，發送者也收到 `undefined`，兩入口的 Promise 會以原例外拒絕，沒有評分結果。執行器依序嘗試移除中止監聽、取消當前鬧鐘及解除訂閱，各一次。清理錯誤的優先順序與同步重入規則見[執行器契約](./execution.md#停止後的清理與錯誤傳遞)。
+   - tap 保留 `recordedEvents` 與結算時的 `execution.recordedEvidence` 供診斷及反注入檢查。只有逐次受理、通過反注入檢查且與執行器終局狀態相符的事件才可採為證據。內部鬧鐘推進時間不新增業務事件。獨立完整錄製可交給 `verifyScenarioRun({ events })`，不得用停止後的 tap 回呼補造接通或確認。
 
 ### 與 COMPOSE 及原卡接線位置
 
@@ -152,6 +155,32 @@ import {
 //    VA-B01 則是 on_demand。
 //    不可用 executeCase 停止後的 tap callback 補造成功。
 // 4. 結束後由 COMPOSE 呼叫 result.dispose() 逆序清理，並由 evidence/validate.mjs 的 validateBundle 驗證真實 hosted artifacts。
+```
+
+### VOICE-E2E-SCENARIO-001-DEV-9 事件時鐘與清理回歸
+
+原卡 `VOICE-E2E-SCENARIO-001` 由 COMPOSE 在[上方接線步驟](#與-compose-及原卡接線位置)第 2 步接回。此處僅驗證 D1 行程內行為。[VA-C10 測試](./execution-clock-failure.test.mjs)沿用 [DEV-8](./execution-nested-source-failure.test.mjs) 的離線素材識別，替代時鐘、來源和指令接收端，實際執行編譯器、執行器、reducer 與驗證入口。
+
+基準 `origin/dev` 為 `f4da54d68bc03f6c40bdb304e40630bab3b3796e`，包含 `ca828a40695aa29aae068900b696f73b2b054721`。Node.js v22.23.2，紅測提交 `b66b2a890`，修正及完整對照提交 `de207ae05279e90b872b19d292420b0ff967f208`。本機增量證據位於主工作區 `.local/voice-e2e-scenario-001-dev-9/`。
+
+| 觸發與驗收                                     | 正式路徑                                                                           | 基準與修正結果                                                                                                                                                                                         | 證據                                         | 範圍與限制                                                            |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- | --------------------------------------------------------------------- |
+| 訂閱返回後，首次 `sip_invite` 觸發時鐘拋錯一次 | `executeAndVerifyCase` 移除額外的時鐘讀取及鬧鐘包裝，交由 `executeCase.guard` 結算 | 舊直接入口以原物件拒絕，取消鬧鐘及解除訂閱各 1 次。舊包裝入口同步拋錯，兩者 0 次且留下 1 個監聽，Promise 等到補送 `end()` 才回 `missing_event`。修後兩入口皆以原例外物件拒絕 Promise，發送者未收到例外 | `baseline.log`、`red-final.log`、`clock.log` | 僅舊版探查補送 `end()`                                                |
+| 清理拋錯與晚到通知                             | `settle`、`finally`、`assertStopped`                                               | 三項清理都拋錯仍各嘗試一次，保留原始時鐘例外。正常邀請後結束為 `missing_event`，僅解除訂閱失敗時則傳遞該例外。晚到事件、播放、鬧鐘及中止不再讀取時鐘或送出指令                                         | `clock.log`                                  | 清理函式拋錯時只保證嘗試                                              |
+| 截止前、等於及晚於截止                         | `guard`、`observe`、`resolveTimeline`                                              | 5 ms 就緒，15 ms 截止。14 ms 的回讀在 14 ms 送達可驗出提案並送一次 `utt_c10_01`。15、16 ms 送達均保留原始回讀，回傳 `event_timeout`，提案缺漏且零指令                                                  | `clock.log`                                  | 只核對提案與播放步驟                                                  |
+| 外部通話、拒絕與停止後重送                     | `executorObservations`、`witnessedPrefix`、`executionInjectionEvidence`            | 原始序列完整保留。外部事件推進時間，過早的提案記為 `non_monotonic_clock`，僅採序號 7 的有效回讀。停止後的 `syntheticSuccess` 仍觸發 `forbidden_success_injection`                                      | `clock.log`                                  | 序號從 0 起算                                                         |
+| 離線回歸與交接                                 | 下列限時命令                                                                       | 相同四例載入基準程式有 2 項通過、2 項失敗（exit 1）。修後專項 15/15、情境 303/303（exit 0，失敗、取消、略過、todo 皆 0）                                                                               | `red-final.log`、`clock.log`、`scenario.log` | 同一候選待 Codex 獨審及 CI 後合併 dev。原卡保留 hosted 通話與外部驗收 |
+
+基準重跑只從 Git 讀取兩個舊模組，測試檔與修正版相同。第一條測試預期失敗。
+
+```bash
+DIR=tests/e2e/voice-audio/scenario
+NEW="$DIR/execution-clock-failure.test.mjs"
+BASE=f4da54d68bc03f6c40bdb304e40630bab3b3796e
+git merge-base --is-ancestor ca828a40695aa29aae068900b696f73b2b054721 "$BASE"
+VERSION="$BASE" timeout 30s node --unhandled-rejections=strict --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";registerHooks({load(u,c,n){const p=["execution","verification"].map(x=>"tests/e2e/voice-audio/scenario/"+x+".mjs").find(x=>u.endsWith("/"+x));return p?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec --test-name-pattern='post-subscribe clock failure' "$NEW"
+timeout 30s node --unhandled-rejections=strict --test --test-reporter=spec "$NEW"
+timeout 120s node --test tests/e2e/voice-audio/scenario/*.test.mjs
 ```
 
 ### DEV-3 正反例覆蓋與離線驗證證據

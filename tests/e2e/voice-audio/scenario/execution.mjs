@@ -245,6 +245,8 @@ export async function executeCase({
     }
   }
 
+  // Only an in-window event for this call reaches the reducer. Return its
+  // boolean verdict to the recording tap, leaving ignored events undefined.
   function observe(event, now) {
     if (event.callIdHash !== callIdHash) return tick(now);
     if (event.atMs > now || event.type === "tick")
@@ -260,10 +262,15 @@ export async function executeCase({
         (event.type === "sip_bye" || event.type === "handoff_withdrawn")
       )
         finish(reduced.outcome.code);
-      return;
+      return false;
     }
     state = reduced.state;
     tick(now);
+    afterAcceptedEvent(event);
+    return true;
+  }
+
+  function afterAcceptedEvent(event) {
     if (event.type === "sip_bye") return finish("call_ended");
     if (event.type === "handoff_withdrawn") return finish("handoff_withdrawn");
     const { readback } = pending;
@@ -356,7 +363,7 @@ export async function executeCase({
         // Allow the reducer to see the source timestamp before clock time
         // unless the absolute deadline has already elapsed.
         if (now >= pending.deadlineMs) return tick(now);
-        action(input, now);
+        return action(input, now);
       } catch (error) {
         settle({ ok: false, error });
       }
