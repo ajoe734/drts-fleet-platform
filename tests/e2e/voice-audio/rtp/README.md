@@ -800,4 +800,15 @@ timeout 30s node --test --test-reporter=spec "$d"/../ci/media-receipt.test.mjs
 
 驗收 4 的修正版依序通過 10、62、388（既有 378 加新增 10，含前兩組）、6、60、14 項，各組失敗、取消與略過均為 0，退出 0。見 `focused.log`、`interrupt.log`、`rtp.log`、`vitest.log`、`faults.log`、`receipt.log` 與 `results.log`。
 
-最終候選 SHA 與 PR 見本卡 handoff，待 Gemini 同版獨審、完整 CI 與 dev 合併。合併後由 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前接回 `buildTrackEvidence`。本卡只驗離線合成資料，真實同連線收發、回程音訊及外部驗收由原卡核對。
+### PR #4274 同步上游修正後的複驗
+
+Gemini 已獨審通過 `4836be7ea7f24e922cf7bdb1b51daa922e7048a0`。[CI 單元分片 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50751597818/job/156623642874) 使用基準 `f4da54d68bc03f6c40bdb304e40630bab3b3796e`，6649 通過、25 失敗、61 略過，退出 1。25 項失敗都在 `tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts`。舊 fixture 缺少 `verifyStep` 用 `latestRequest` 核對的重訂事件，命令在收據故障注入前返回，`rejectReceiptWrite` 報錯。
+
+| 驗收 4 複驗項目                                                                                                                      | 同步前重現                                                                           | 合併 dev 的 #4268（`bdc5955a34c36902631ab49f0a3843e17495b085`）後                                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| W7 重訂單檔，`timeout 60s node_modules/.bin/vitest run tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts` | 14 通過、25 失敗、0 略過，退出 1。失敗名稱逐項符合 CI                                | 45 通過、0 失敗、0 略過，退出 0，含原 25 項。沿用 #4268 的事件和確認配對，未另改 W7                                                       |
+| 上列六組離線命令                                                                                                                     | #4257 反例複驗仍誤收，`silencePpm=250000`，新增案例在舊版仍為 6 通過、4 失敗、0 略過 | 同步提交 `6baad8cf91e940b5a3162025805a0c9f814f648b` 保留 RTP 實作與測試。依序通過 10、62、388、6、60、14 項，各組失敗及略過均為 0，退出 0 |
+
+本輪證據在 `.local/VOICE-E2E-RTP-001-DEV-20/resync-4268/` 的 `ci-50751597818-job-156623642874.log`、`w7-before.json`、`w7-after.json`、`old-probe.log`、`old-tests.log`、`checks.sh`、各組日誌與 `results.log`。W7 單元測試使用模擬連線池，未驗實際 PostgreSQL。
+
+最終候選 SHA 見本卡 handoff，待 Gemini 重新獨審、同版完整 CI 與 dev 合併。合併後由 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前接回 `buildTrackEvidence`。本卡只驗離線合成資料，真實同連線收發、回程音訊及外部驗收由原卡核對。
