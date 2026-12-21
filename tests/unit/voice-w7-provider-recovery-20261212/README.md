@@ -692,3 +692,25 @@ timeout 240s pnpm exec tsc --project "$dir/tsconfig.json" --incremental false --
 timeout 180s pnpm exec eslint --max-warnings=0 "$src" "$dir/recovery.test.ts"
 timeout 90s pnpm exec prettier --check "$src" "$dir/recovery.test.ts" "$dir/README.md"
 ```
+
+### PR #4227 退修後的旅程歸屬驗證
+
+Codex 退回 `b543dc34ec4d47c9b32695dce9456355309ee9c1`（generation `e5504dc4060a410aa967c9646b5ab23e`）。以下沿用 `preparedOmittedTrip()`，讓第一趟 A 先採用兩個分別搜尋的地點。斷線後從 `dialogue_restored` 按 task 核對草稿，再把可用的 `revalidation` 原樣送回正式工具。只有第二趟 B 使用過某列的新選點時，A 才失去該列的追蹤權。單趟更正和來源各自獨立的雙趟仍可恢復。
+
+| 情境／驗收項                               | 依據與修正                                                                                                                                                                   | 舊版重現 → 修正版結果                                                                                                                                   | 命令與證據                                                                 | 限制                                                                                   |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| B 採用 A 某列的新選點                      | `native-provider-recovery.ts` 的 `rememberMergedStops` 從其他草稿移除已轉用的欄位。兩欄都轉移時保留空紀錄，避免回填舊參照。`restore` 先核對所有操作再產生投影。              | 上車、再更正、下車、兩欄、B 回覆遺失共 5 例，原先 A 也收到完整呼叫。修後 A 只剩 `partial_preparation`，B 依新選點續用自己的 operation。再次斷線仍隔離。 | `baseline.log` 退出 1 → `af4905459` 的 `transfers-final.log` 17 過，退出 0 | 只驗提案，未確認或建單                                                                 |
+| B 直接綁定原上車 task 且遺失回覆           | 快照仍標記 collecting。`NativeTasks.bind` 在正常回覆及查回 operation 時一併移除占位資格。                                                                                    | `e5f3a09aa` 重現 A 仍取得 B 上車點。修後只有 B 能用此列，補寫一次中斷的快照。                                                                           | `bound-baseline.log` 1 敗，退出 1 → `d254eb8c7` 的 `focused.log` 通過      | 模擬已落地、尚未回覆時斷線                                                             |
+| 改用 A 訂車 task 搜尋上車或下車            | `voice-domain-tool-ports.ts` 的 `savePreparedProposal` 核對 `sameTask`、`unboundSelectedStops` 和自有定位列。`projectPreparation` 一旦見到自有列，就只從本 task 取兩個地點。 | 原先兩例都混入另一個占位地點。修後只留已選欄位。手動混用仍遭拒且不寫快照。補齊同 task 另一點後再重連，兩例都可沿原 operation 重提。                     | `baseline.log` 退出 1 → `5656aba4e` 的 `corrected.log` 7 過，退出 0        | API、資料表和契約未改                                                                  |
+| C02 原正反例及整體回歸                     | 保留 `recordLocation` 的 `prior \|\| issued`、版本與效期檢查。正式 route、gateway、domain 和 Geo，沿用上節替身範圍。                                                         | 退修版新增 8 例皆敗。修正版 C02 共 20 過（篩除 909 例）。10 檔全部 1,009 過，零跳過，含跨通話、跨旅程、過期、舊版本與已綁單拒絕。                       | `old-all.log` 退出 1 → `focused.log`、`regression.log` 均退出 0            | PG 鎖及其他提案占用選點的 SQL 待 hosted 驗證                                           |
+| `same_sha_independent_review_ci_dev_merge` | PR #4227 → `dev`，最終 SHA、遠端與 PR head 見 `identity.log` 及原任務 handoff                                                                                                | contracts 建置、Worker 和測試型別、ESLint、Prettier 通過                                                                                                | `contracts-build.log`、`checks-{worker,test,lint,format}.log` 均退出 0     | 待 Codex 同 SHA 獨審、完整 CI 及合併。未在 VM 啟服務或瀏覽器，未部署，真實通話留 C04。 |
+
+主工作區增量證據在 `.local/voice-recovery-omitted-taskref-20261220/rework-b543dc34/`。環境為 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4、TypeScript 5.9.3、ESLint 9.39.4、Prettier 3.8.2。實作與測試版本為 `d254eb8c78c3674085f2522f950405b4ef013932`。每份檢查日誌記錄當時的 HEAD、檔案 blob、命令及退出碼。
+
+在測試提交 `6d1839e75` 與修正提交 `5656aba4e` 對照第一條命令，在 `e5f3a09aa` 與修正版對照第二條。另以 `timeout 120s node --input-type=module` 執行 `vitest/node` 的 `startVitest`，只在記憶體載入退修 SHA 的 Worker 原始碼，以最終測試檔重跑八例。完整命令與實際載入的 `REVIEWED_WORKER` 見 `old-all.log`。整體回歸和靜態檢查沿用上節命令，兩組 Vitest 均加 `--no-cache`。
+
+```bash
+dir=tests/unit/voice-w7-provider-recovery-20261212
+timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref (transfers|requires)'
+timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref transfers.*lost reply on pickup task'
+```
