@@ -7337,6 +7337,85 @@ it.each(["pickup", "dropoff"] as const)(
   },
 );
 
+it.each(["unchanged", "expired", "reselected", "removed"])(
+  "C02 omitted task_ref borrowed stop from a completed trip stays on the later departure only while valid (%s)",
+  async (mode) => {
+    const { f, d, first, args, choice, dropoff, select, search, reconnect } =
+      await selectedTrip();
+    first.propose("initial", "prior", "prepare_booking", args);
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["prior", "ok"]);
+    const prior = [...d.proposals.values()][0]!;
+    await confirmProposal(f, d, prior.proposalRef);
+    const wire = await reconnect();
+    const pickup = await select(await search("pickup", "Elsewhere"));
+    wire.propose("resumed", "later", "prepare_booking", {
+      ...args,
+      task_ref: undefined,
+      pickup_location_ref: pickup.location_ref,
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
+    const later = [...d.proposals.values()].at(-1)!;
+    if (mode === "expired") {
+      const now = Date.now() + 121_000;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      onTestFinished(() => clock.mockRestore());
+      f.store.snapshot = {
+        ...f.store.snapshot,
+        retention_expires_at: new Date(now + 60_000).toISOString(),
+      };
+    }
+    if (mode === "removed")
+      f.store.snapshot = {
+        ...f.store.snapshot,
+        content: {
+          ...f.store.writes.at(-1)!.content,
+          locationTaskRefs: [pickup.location_task_ref],
+        },
+      };
+    if (mode === "reselected") {
+      const latest = await select(choice, dropoff.resolution_version);
+      expect(latest.location_ref).not.toBe(dropoff.location_ref);
+    }
+    wire.close();
+    await tick(500);
+    const final = f.wires[2]!;
+    final.ready();
+    await tick();
+    const { tasks } = restoredProjection(final);
+    const receipt = tasks.find((t) => t.task_ref === prior.taskRef)!;
+    expect(receipt).toMatchObject({ status: "succeeded" });
+    expect(receipt.revalidation).toBeUndefined();
+    expect(receipt.locations).toBeUndefined();
+    const index = tasks.findIndex((t) => t.task_ref === later.taskRef);
+    if (mode === "unchanged") {
+      const retry = restoredPreparation(final, index);
+      expect(retry.args).toMatchObject({
+        task_ref: later.taskRef,
+        pickup_location_ref: pickup.location_ref,
+        dropoff_location_ref: dropoff.location_ref,
+      });
+      final.start("last");
+      final.propose("last", "valid", retry.name, retry.args);
+      await tick();
+      expect(final.outputs().at(-1)).toEqual(["valid", "ok"]);
+      expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+        later.operationRef,
+      );
+    } else {
+      const draft = tasks[index]!;
+      expect(draft.revalidation).toBeUndefined();
+      expect(draft.partial_preparation!.args).not.toHaveProperty(
+        "dropoff_location_ref",
+      );
+      expect(d.proposals.size).toBe(2);
+    }
+    expect(prior.status).toBe("consumed");
+    expect(d.rows.size).toBe(2);
+  },
+);
+
 it.each(["pickup", "dropoff"] as const)(
   "C02 omitted task_ref requires both stops on the booking task after its own %s correction",
   async (field) => {
