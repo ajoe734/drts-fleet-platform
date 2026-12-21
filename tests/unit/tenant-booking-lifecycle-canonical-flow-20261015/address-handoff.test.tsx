@@ -45,9 +45,6 @@ const client = vi.hoisted(() => ({
   upsertAddress: vi.fn(),
   listAddressExportView: vi.fn(),
   listCostCenters: vi.fn(),
-  getIdentityContext: vi.fn(),
-  getProductRuleCatalog: vi.fn(),
-  createTenantBooking: vi.fn(),
 }));
 const getTenantClientForRouteHandler = vi.hoisted(() =>
   vi.fn(async (): Promise<typeof client | null> => client),
@@ -531,6 +528,9 @@ describe("actual tenant-console-web booking validation, command serialization, a
           }),
         }),
       );
+      // Wait for the real picker to publish the non-blocking preview before
+      // attributing a disabled submit button to the airport fields.
+      await screen.findByText("Inside the service area");
       fireEvent.change(screen.getByLabelText(/Passenger name/), {
         target: { value: "Test rider" },
       });
@@ -571,8 +571,8 @@ describe("actual tenant-console-web booking validation, command serialization, a
     it("reuses the same nonempty key from the first failed create through the unchanged retry and navigation", async () => {
       client.post.mockRejectedValueOnce(new Error("Booking API unavailable"));
       const { create, submit, direction, flight } = await mountAirportForm();
-      fireEvent.change(direction, { target: { value: "pickup" } });
       fireEvent.change(flight, { target: { value: " CI101 " } });
+      fireEvent.change(direction, { target: { value: "pickup" } });
       expect(submit).toHaveProperty("disabled", false);
       fireEvent.click(submit);
       await screen.findByText("Booking API unavailable");

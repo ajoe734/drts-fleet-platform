@@ -173,6 +173,8 @@ async function openBooking(
     });
   });
   await page.goto("/bookings/new?subtype=enterprise_dispatch&passengerId=p-1");
+  // The passenger shortcut is applied in a client effect after hydration.
+  await expect(page.getByLabel("Passenger name")).toHaveValue("Test Passenger");
   await page.getByLabel("Cost center").selectOption("CC1");
   const submit = page.getByRole("button", {
     name: "Create booking",
