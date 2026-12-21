@@ -468,6 +468,11 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
         }
       }
 
+      // A headerless POST has no durable request identity: after DELETE, an
+      // identical delayed POST is indistinguishable from a new registration.
+      // Require an explicit fresh idempotency key to re-enable the same token
+      // on this binding. Check history before revoking any active target (even
+      // if another driver currently owns the token).
       const staleResult = await client.query<StaleTokenHistoryRow>(
         `
           SELECT status, status_reason
@@ -479,13 +484,16 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
               OR (
                 binding_id = $3
                 AND status = 'revoked'
-                AND status_reason IN ('token_rotated', 'token_rebound')
+                AND (
+                  status_reason IN ('token_rotated', 'token_rebound')
+                  OR (status_reason = 'driver_unregistered' AND $4 = false)
+                )
               )
             )
           ORDER BY CASE WHEN status = 'invalidated' THEN 0 ELSE 1 END
           LIMIT 1
         `,
-        [command.provider, tokenSha256, binding.binding_id],
+        [command.provider, tokenSha256, binding.binding_id, Boolean(idempotencyKey)],
       );
       const staleRow = staleResult.rows[0];
       if (staleRow) {

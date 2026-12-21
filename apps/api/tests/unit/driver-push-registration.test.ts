@@ -218,10 +218,11 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
         "SELECT status, status_reason FROM iam.driver_push_device_targets",
       )
     ) {
-      const [provider, tokenSha, bindingId] = values as [
+      const [provider, tokenSha, bindingId, hasExplicitKey] = values as [
         string,
         string,
         string,
+        boolean,
       ];
       const matches = targets
         .filter(
@@ -232,7 +233,8 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
               (t.binding_id === bindingId &&
                 t.status === "revoked" &&
                 (t.status_reason === "token_rotated" ||
-                  t.status_reason === "token_rebound"))),
+                  t.status_reason === "token_rebound" ||
+                  (t.status_reason === "driver_unregistered" && !hasExplicitKey)))),
         )
         .sort(
           (a, b) =>
