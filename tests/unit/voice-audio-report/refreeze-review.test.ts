@@ -144,6 +144,7 @@ function snapshot({
   failureIdentities = [] as string[],
   omitChannel = false,
   failures = ["SIP_SIGNALING"],
+  remediationScope = retestScope,
   predecessor = null as string | null,
   skipSecondCase = false,
 } = {}) {
@@ -558,7 +559,7 @@ function snapshot({
                 owner: misroute ? "VOICE-E2E-RTP-001" : fixTaskId,
                 fixTaskId,
                 caseSha256,
-                retestScope,
+                retestScope: remediationScope,
               },
             },
           }
@@ -621,6 +622,86 @@ function attemptsFrom(dir: string): unknown[] {
   return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
     .audioAttempts;
 }
+
+it("detects a different valid retest scope on the same bound run without publishing routing", async () => {
+  const audio = snapshot({ task: "VOICE-E2E-RTP-001" });
+  const alternate = snapshot({
+    task: "VOICE-E2E-RTP-001",
+    remediationScope: ["VA-L03"],
+  });
+  const before = release(current, current, attemptsFrom(audio));
+  const after = release(current, current, attemptsFrom(alternate));
+  const same = await check(audio, before, 1);
+  const changed = await check(audio, after, 1);
+  const alternateRead = await check(alternate, after, 1);
+  const select = (row: { caseId: string }) => row.caseId === "VA-L03";
+  const failure = same.report.cases.find(select).attempts[0];
+  const other = alternateRead.report.cases.find(select).attempts[0];
+  expect(failure.remediation.retestScope).toEqual(retestScope);
+  expect(other.remediation.retestScope).toEqual(["VA-L03"]);
+  for (const key of [
+    "candidateSha",
+    "profile",
+    "scopeSha256",
+    "runIdHash",
+    "attemptedAt",
+    "formalStatus",
+    "correlation",
+    "harnessOutcome",
+  ])
+    expect(other[key]).toEqual(failure[key]);
+  expect(other.artifactsVerified).toBe(true);
+  expect(changed.report).toEqual(same.report);
+  expect(changed.finding).toEqual(same.finding);
+  // All pre-existing diagnostics miss this change: only the new private
+  // projection can distinguish two accepted and otherwise equal snapshots.
+  const previousDiagnostics = (
+    value: typeof changed.review.scopeConsistency,
+  ) => {
+    const copy = structuredClone(value);
+    for (const entry of copy.cases) {
+      delete (entry as Partial<typeof entry>).remediationStatus;
+      for (const group of entry.groups)
+        delete (group as Partial<typeof group>).remediation;
+    }
+    return copy;
+  };
+  expect(previousDiagnostics(changed.review.scopeConsistency)).toEqual(
+    previousDiagnostics(same.review.scopeConsistency),
+  );
+  expect(runCoverage([after]).status).toBe(1);
+  expect(JSON.parse(runCoverage([after]).stdout).audioRejected).toEqual([]);
+  expect(runCoverage([before]).stdout).toBe(runCoverage([after]).stdout);
+  const control = same.review.scopeConsistency.cases.find(select);
+  const row = changed.review.scopeConsistency.cases.find(select);
+  expect(row).toMatchObject({
+    status: "matched",
+    executionStatus: "matched",
+    remediationStatus: "mismatch",
+  });
+  expect(row.groups[0]).toMatchObject({
+    runBinding: "matched",
+    remediation: {
+      status: "mismatch",
+      differences: [{ index: 0, fields: ["retest_scope"] }],
+    },
+  });
+  expect(row.acceptanceStatus).toBe(control.acceptanceStatus);
+  expect(control.groups[0].remediation.status).toBe("matched");
+  expect(control.remediationStatus).toBe("unknown");
+  for (const marker of [
+    fixTaskId,
+    "VA-B04",
+    "retestScope",
+    audio,
+    after,
+    failure.runIdHash,
+    failure.correlation.callIdHash,
+  ])
+    expect(
+      JSON.stringify(changed.review.scopeConsistency.cases.find(select)),
+    ).not.toContain(marker);
+});
 
 it.each([
   ["attempt", "attemptIdHash", "attempt"],
@@ -717,6 +798,38 @@ it("binds swapped executions to their original positions before a successful ret
   const compare = (release: typeof read.release) =>
     compareD2Scopes(cases, release ?? null, false, false).cases.find(select)!;
   const row = compare(read.release);
+  // Both formal readers accept the exchanged failures, but their verified
+  // case digests now describe different failure records at each bound run.
+  const audioFailures = cases.find(select).attempts.slice(0, 2);
+  const alternateResult = await runRefreezeReview([swapped, after]);
+  expect(alternateResult.status).toBe(1);
+  const alternate = JSON.parse(alternateResult.stdout);
+  expect(alternate.rejected).toEqual([]);
+  const digests = (attempts: { remediation: { caseSha256: string } }[]) =>
+    attempts.map((entry) => entry.remediation.caseSha256);
+  expect(digests(audioFailures)).not.toEqual(
+    digests(alternate.cases.find(select).attempts.slice(0, 2)),
+  );
+  expect(
+    compareD2Scopes(alternate.cases, read.release!, false, false).cases.find(
+      select,
+    )!.groups[0]!.remediation.status,
+  ).toBe("matched");
+  expect(row.remediationStatus).toBe("unknown");
+  expect(row.groups[0]!.remediation).toEqual({ status: "unknown" });
+  // Simulate a corrupt audio private projection after the formal read: no
+  // partial agreement is allowed even if all other routing fields match.
+  const missingDigest = structuredClone(alternate.cases);
+  delete missingDigest.find(select).byScope[0].attempts[0].remediation
+    .caseSha256;
+  const missingRow = compareD2Scopes(
+    missingDigest,
+    read.release!,
+    false,
+    false,
+  ).cases.find(select)!;
+  expect(missingRow.groups[0]!.remediation).toEqual({ status: "unknown" });
+  expect(JSON.stringify(row)).not.toContain(digests(audioFailures)[0]);
   const fields = ["attempt", "call", "channel", "worker_session"];
   expect(row).toMatchObject({
     status: "matched",
