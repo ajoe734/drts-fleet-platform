@@ -16,6 +16,7 @@ import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
 import { profile, maxCallMs } from "./policy.mjs";
+import { validReadbackStats } from "./readback-observation.mjs";
 import { connectionCounts, providerDiagnostics } from "./provider-trace.mjs";
 import db from "./database.ts";
 import { converse, until, verdict } from "./conversation.mjs";
@@ -162,7 +163,8 @@ export async function collectReadback(proc, diagnostics) {
     };
     const receive = (message) => {
       if (!message?.readback_stats) return;
-      diagnostics.readback = message.readback_stats;
+      if (validReadbackStats(message.readback_stats))
+        diagnostics.readback = message.readback_stats;
       finish();
     };
     const timer = setTimeout(finish, 1000);

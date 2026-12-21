@@ -239,7 +239,8 @@ export function observeVertex(
           }
         });
       };
-      this.addEventListener("close", ({ code }) => {
+      this.addEventListener("close", (event) => {
+        const code = event?.code;
         const counts = dialogue();
         if (counts && Number.isInteger(code) && code >= 1000 && code <= 4999)
           counts.close_code = code;

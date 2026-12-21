@@ -1,9 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { readFileSync } from "node:fs";
 import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
+import echo from "../../../../../apps/voice-media-worker/src/media/confirmation-echo-reference.ts";
+import {
+  observeReadback,
+  validReadbackStats,
+} from "./readback-observation.mjs";
 import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
 import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
 import wiring from "../../../../../apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
@@ -55,6 +60,7 @@ import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-d
 import {
   apiEnvironment,
   checkApiAuth,
+  collectReadback,
   ingressOptions,
   observeChild,
   projectLocationDiagnostics,
@@ -1949,6 +1955,8 @@ function localVertex(t, wrap = (Socket) => Socket) {
   return {
     normal,
     report,
+    route,
+    session,
     async confirmation() {
       session.requestConfirmationDecision(
         {
@@ -2470,4 +2478,179 @@ test("checkChangeScope only calls the GitHub comparison for a synchronize push w
     checkChangeScope({ ...env }, () => null),
     true,
   );
+});
+
+test("readback measures the actual route and main socket only after completion", async (t) => {
+  const readback = observeReadback({
+    route: routes.NativeVoiceCallRoute.prototype,
+    gemini: gemini.GeminiLiveDuplexSession.prototype,
+    echo: echo.ConfirmationEchoReference.prototype,
+  });
+  t.after(readback.restore);
+  const { stats } = readback;
+  const { normal, route, session, confirmation } = localVertex(t, (Socket) =>
+    observeVertex(Socket, {
+      endpoint,
+      contracts,
+      readback,
+      publish() {},
+      stop() {
+        assert.fail("unexpected stop");
+      },
+    }),
+  );
+  const packet = Buffer.alloc(160, 255);
+  const audioEvent = {
+    serverContent: {
+      modelTurn: {
+        parts: [
+          {
+            inlineData: { mimeType: "audio/pcm;rate=24000", data: "AAAAAA==" },
+          },
+        ],
+      },
+      turnComplete: true,
+    },
+  };
+  route.handleInboundAudio(packet);
+  normal.frame(audioEvent);
+  session.appendApplicationEvent({
+    event_type: "confirmation_readback_interrupted",
+  });
+  assert.equal(readback.active(), false);
+  session.appendApplicationEvent({
+    event_type: "confirmation_readback_completed",
+    public_projection: { privateMarker },
+  });
+  assert.equal(stats.begin_available, 0);
+  assert.equal(session.beginConfirmationInput, undefined);
+  route.handleInboundAudio(packet);
+  const child = await confirmation();
+  child.frame(audioEvent);
+  normal.frame(audioEvent);
+  normal.frame({ serverContent: { interrupted: true } });
+  normal.frame({ toolCall: { functionCalls: [] } });
+  normal.failSend = true;
+  assert.throws(() =>
+    normal.send(
+      JSON.stringify({ realtimeInput: { audio: { data: privateMarker } } }),
+    ),
+  );
+  normal.failSend = false;
+  normal.frame({ goAway: {} });
+  normal.dispatchEvent(
+    Object.assign(new Event("close"), { code: 1001, reason: privateMarker }),
+  );
+  await drain();
+  assert.equal(stats.completed, 1);
+  assert.equal(stats.inbound, 1);
+  assert.equal(stats.request_calls, 1);
+  assert.equal(stats.request_errors, 0);
+  assert.deepEqual(stats.dialogue, {
+    sent_audio: 1,
+    interrupted: 1,
+    turn_complete: 1,
+    tool_call: 1,
+    go_away: 1,
+    audio: 1,
+    close_code: 1001,
+  });
+  assert(validReadbackStats(stats));
+  assert(!formatSafeStructuredLog(stats).includes(privateMarker));
+});
+
+test("readback preserves results, receiver and thrown objects, including optional begin", async () => {
+  const failure = Object.assign(new TypeError(privateMarker), {
+    name: privateMarker,
+  });
+  const gemini = {
+    appendApplicationEvent() {
+      return this;
+    },
+    beginConfirmationInput() {
+      throw failure;
+    },
+    requestConfirmationDecision() {
+      throw failure;
+    },
+  };
+  const echo = {
+    checkAnswerPacket(result) {
+      return result;
+    },
+    canIsolateAnswer() {
+      return true;
+    },
+    dispose() {
+      return this;
+    },
+  };
+  const route = {
+    handleInboundAudio(result, voiced) {
+      if (result === failure) throw failure;
+      return echo.checkAnswerPacket(result, voiced);
+    },
+  };
+  const original = route.handleInboundAudio;
+  const { stats, restore } = observeReadback({ route, echo, gemini });
+  assert.equal(route.handleInboundAudio(true, true), true);
+  echo.dispose();
+  assert.equal(
+    gemini.appendApplicationEvent({
+      event_type: "confirmation_readback_completed",
+    }),
+    gemini,
+  );
+  for (const [result, voiced] of [
+    [undefined, false],
+    [false, true],
+    [undefined, true],
+    [true, true],
+  ])
+    assert.equal(route.handleInboundAudio(result, voiced), result);
+  assert.equal(echo.canIsolateAnswer(), true);
+  assert.equal(echo.dispose(), echo);
+  for (const fn of [
+    () => route.handleInboundAudio(failure),
+    () => gemini.beginConfirmationInput(),
+    () => gemini.requestConfirmationDecision(),
+  ])
+    assert.throws(fn, (error) => error === failure);
+  restore();
+  assert.equal(route.handleInboundAudio, original);
+  assert.deepEqual(stats.checks, { true: 1, false: 1, undefined: 2 });
+  assert.equal(stats.first_non_false_voiced, 2);
+  assert.equal(stats.first_non_false_inbound, 3);
+  assert.equal(stats.inbound_errors.TypeError, 1);
+  assert.equal(stats.disposals, 1);
+  assert.equal(stats.disposal_ms.length, 1);
+  assert.equal(stats.isolate.true, 1);
+  assert.equal(stats.begin_calls, 1);
+  assert.equal(stats.begin_errors, 1);
+  assert.equal(stats.request_calls, 1);
+  assert.equal(stats.request_errors, 1);
+  assert.equal(formatSafeStructuredLog(stats), JSON.stringify(stats));
+  assert(!JSON.stringify(stats).includes(privateMarker));
+
+  for (const [value, expected] of [
+    [stats, stats],
+    [{ ...stats, extra: privateMarker }, null],
+    [{ ...stats, disposal_ms: [privateMarker] }, null],
+    [null, null],
+  ]) {
+    const proc = Object.assign(new EventEmitter(), {
+      connected: true,
+      send(request) {
+        assert.equal(request, "readback_stats");
+        this.emit("message", { event: {} });
+        if (value) this.emit("message", { readback_stats: value });
+        else this.emit("disconnect");
+      },
+    });
+    const diagnostics = {};
+    await collectReadback(proc, diagnostics);
+    assert.equal(diagnostics.readback, expected);
+    assert.equal(proc.listenerCount("message"), 0);
+    assert.equal(proc.listenerCount("disconnect"), 0);
+  }
 });

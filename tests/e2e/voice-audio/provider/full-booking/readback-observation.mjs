@@ -1,12 +1,18 @@
 // Installed only in the single-call worker child. The worker emits this event
 // after the playback boundary and the API acknowledgement. Caller-side drain
 // and RTP evidence remain independent. Keep no arguments, audio or error text.
-export function observeReadback({ route, echo, gemini }) {
-  let completedAt;
-  const stats = {
+function emptyStats() {
+  return {
     completed: 0,
     inbound: 0,
-    inbound_errors: {},
+    inbound_errors: {
+      TypeError: 0,
+      RangeError: 0,
+      SyntaxError: 0,
+      ReferenceError: 0,
+      Error: 0,
+      other: 0,
+    },
     checks: { true: 0, false: 0, undefined: 0 },
     check_errors: 0,
     voiced: 0,
@@ -14,9 +20,7 @@ export function observeReadback({ route, echo, gemini }) {
     first_non_false_inbound: null,
     max_check_ms: 0,
     isolate: { true: 0, false: 0 },
-    begin_available: Number(
-      typeof gemini.beginConfirmationInput === "function",
-    ),
+    begin_available: 0,
     begin_calls: 0,
     begin_errors: 0,
     request_calls: 0,
@@ -33,6 +37,40 @@ export function observeReadback({ route, echo, gemini }) {
       close_code: null,
     },
   };
+}
+
+// Only this fixed numeric schema can cross from worker IPC into a receipt.
+export function validReadbackStats(stats) {
+  function matches(value, shape) {
+    if (shape === null && value === null) return true;
+    if (Array.isArray(shape))
+      return (
+        Array.isArray(value) &&
+        value.length <= 10 &&
+        value.every((n) => matches(n, 0))
+      );
+    if (shape && typeof shape === "object") {
+      return (
+        value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        Object.keys(value).length === Object.keys(shape).length &&
+        Object.keys(shape).every(
+          (k) => Object.hasOwn(value, k) && matches(value[k], shape[k]),
+        )
+      );
+    }
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+  return matches(stats, emptyStats());
+}
+
+export function observeReadback({ route, echo, gemini }) {
+  let completedAt;
+  const stats = emptyStats();
+  stats.begin_available = Number(
+    typeof gemini.beginConfirmationInput === "function",
+  );
   const active = () => completedAt !== undefined;
   const restore = [];
   function wrap(proto, key, observe) {
@@ -67,11 +105,13 @@ export function observeReadback({ route, echo, gemini }) {
             ? "RangeError"
             : error instanceof SyntaxError
               ? "SyntaxError"
-              : error instanceof Error
-                ? "Error"
-                : "other";
+              : error instanceof ReferenceError
+                ? "ReferenceError"
+                : error instanceof Error
+                  ? "Error"
+                  : "other";
       const errors = stats.inbound_errors;
-      errors[code] = (errors[code] ?? 0) + 1;
+      errors[code]++;
       throw error;
     }
   });
