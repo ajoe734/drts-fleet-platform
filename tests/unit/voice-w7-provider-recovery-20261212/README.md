@@ -770,3 +770,18 @@ timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitt
 timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref (interrupted first own|requires)|VA-R06 AJ'
 timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref|VA-R06 AD a verified second departure'
 ```
+
+### PR #4227 終態列重選遭拒，另一趟才借用
+
+Codex 獨審退回 `7aab398b7377013c5bec07f24210da123bbaeba5`（generation `f641d992deba475486e307dcda0fb895`）。保留相鄰候選的驗證。上一輪處理成功換站與首次搜尋中斷。這次 `completedSelectedTrip` 先核回第一趟收據，`borrowAfterRejectedEdit` 在原列以正確版本選錯候選，再以明天的時間省略 task 建立第二趟。沿用上節正式呼叫路徑與替身。主工作區增量證據在 `.local/voice-recovery-omitted-taskref-20261220/rework-7aab398b/`。
+
+1. `native-voice-route.ts` 的 `onDispatch` 先於 `recordToolResult`。`NativeTasks.beginLocationEdit` 在回覆前刪了選點。`VoiceLocationService.executeConversationalResolve` 核對通話、欄位及版本後，對不屬於該列的候選回覆 `RESOURCE_NOT_ACCESSIBLE`，沒有寫入。列、版本、選點和快照次數均未變。第二趟成功採用後，`rememberMergedStops` 找不到該站，再更正時 `invalidateLocation` 未停用借用者。API 只按寫入列的 task 停用草稿，`presentProposalConfirmation` 可接受漏擋的提案。測試停在回讀，第二趟未確認或建單。
+2. V0147 的 `uq_voice_location_task_field` 以通話、旅程和欄位區分定位列。`readCollectingLocation` 無法查回終態列。一欄失去來源時重連漏掉合法站點，兩欄都失去來源時 `projectPreparation` 原樣回填已失效的呼叫。修正限於 Worker。保留列的歸屬以便停用借用者，區分寫入前拒絕、已寫入與不確定回覆。只讓另一趟採用已核實、列在快照且未過期的相同參照，不重開終態訂單。
+
+`d5898e51eed4bde080ad1bbcc70b21fcf51be94a` 的 `read-baseline.log` 為 3 敗 1 過。加上斷線分支後，`d0de1ea81c39c6e6f544d8ec53ff6c3aed363918` 的 `baseline.log` 為 9 敗 2 過，兩次均退出 1，原 962 例依名稱篩除。
+
+```bash
+dir=tests/unit/voice-w7-provider-recovery-20261212
+timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref rejected edit'
+timeout 120s pnpm exec vitest run --no-cache --maxWorkers=1 "$dir" -t 'C02 omitted task_ref (rejected edit|borrowed stop from a completed trip .*rejected)'
+```
