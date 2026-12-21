@@ -5,6 +5,7 @@ import {
   buildUiReadModelResource,
 } from "../../../apps/api/src/common/ui-read-model";
 import { RocRefreshBanner } from "../../../apps/roc-console-web/components/roc-screen-primitives";
+import { supportsRocEvidenceClaim } from "../../../apps/roc-console-web/lib/roc-evidence-boundary";
 import {
   FALLBACK_ALERTS,
   FALLBACK_PROVIDER_HEALTH,
@@ -12,6 +13,8 @@ import {
   FALLBACK_VEHICLES,
 } from "../../../apps/roc-console-web/lib/roc-fixtures";
 import {
+  getRocAlertsPageData,
+  getRocTakeoverPageData,
   getRocEvidencePageData,
   getRocReportsPageData,
   getRocVehicleDetailPageData,
@@ -91,5 +94,98 @@ it("keeps ready report packages scoped to simulation", async () => {
       status: "ready",
       evidenceScope: "simulation",
     }),
+  );
+});
+
+it("preserves backend freeze descriptors, three sources and investigation links", async () => {
+  const data = await getRocEvidencePageData();
+  const item = data.evidence[0];
+  expect(item).toMatchObject({
+    evidenceScope: "simulation",
+    investigationLink: FALLBACK_TAKEOVERS[0].investigationLink,
+    sources: ["tesla_provided", "operator_reported", "roc_assessed"],
+  });
+  expect(item.availableActions).toMatchObject([
+    {
+      path: "/api/roc/alerts/roc-alert-discrepancy-tko_0215/start-evidence-freeze",
+      descriptor: {
+        action: "start-evidence-freeze",
+        enabled: true,
+        requiresReason: true,
+      },
+    },
+  ]);
+  expect(supportsRocEvidenceClaim(data, "real_vehicle")).toBe(false);
+});
+
+it.each(["live", "cache", "static"] as const)(
+  "does not trust %s refresh or self-declared real_vehicle labels",
+  async (source) => {
+    get.mockImplementation(async (path: keyof typeof responses) => {
+      const response = responses[path];
+      return {
+        ...response,
+        refresh: { ...response.refresh, source },
+        ...("items" in response && {
+          items: response.items.map((item) => ({
+            ...item,
+            evidenceScope: "real_vehicle",
+          })),
+        }),
+      };
+    });
+    const data = await getRocEvidencePageData();
+    expect(data.usingFallback).toBe(false);
+    expect(data.evidence[0].evidenceScope).toBe("unverified");
+    expect(supportsRocEvidenceClaim(data, "real_vehicle")).toBe(false);
+    expect(supportsRocEvidenceClaim(data, "simulation")).toBe(false);
+    const html = renderToStaticMarkup(
+      <RocRefreshBanner {...data} locale="en" />,
+    );
+    expect(html).toContain("Source unverified");
+    expect(html).toContain("cannot be used for real vehicle acceptance");
+  },
+);
+
+it("retains stale warnings and limits mixed fallback reads to simulation", async () => {
+  get.mockImplementation(async (path: keyof typeof responses) => {
+    if (path === "/api/roc/alerts") throw new Error("offline");
+    const response = responses[path];
+    return {
+      ...response,
+      refresh: { ...response.refresh, source: "live", dataFreshness: "stale" },
+    };
+  });
+  const data = await getRocEvidencePageData();
+  expect(data.usingFallback).toBe(true);
+  expect(data.refresh.source).toBe("live");
+  expect(data.evidence[0].evidenceScope).toBe("simulation");
+  expect(supportsRocEvidenceClaim(data, "real_vehicle")).toBe(false);
+  const html = renderToStaticMarkup(<RocRefreshBanner {...data} locale="en" />);
+  expect(html).toContain("Simulation only");
+  expect(html).toContain("sample records");
+  expect(html).toContain("not fully fresh");
+  expect(data.evidence.flatMap((item) => item.availableActions)).toEqual([]);
+});
+
+it("does not offer writes from fallback alerts or matched fixture subjects", async () => {
+  get.mockRejectedValue(new Error("offline"));
+  const alerts = await getRocAlertsPageData();
+  expect(alerts.alerts.length).toBeGreaterThan(0);
+  expect(alerts.alerts.flatMap((item) => item.availableActions)).toEqual([]);
+
+  get.mockImplementation(async (path: keyof typeof responses) => {
+    if (path === "/api/roc/alerts") return responses[path];
+    throw new Error("offline");
+  });
+  const takeover = await getRocTakeoverPageData();
+  const vehicle = await getRocVehicleDetailPageData("AV-7732");
+  const evidence = await getRocEvidencePageData();
+  for (const page of [takeover, vehicle]) {
+    expect(page.alerts.length).toBeGreaterThan(0);
+    expect(page.alerts.flatMap((item) => item.availableActions)).toEqual([]);
+  }
+  expect(evidence.evidence.flatMap((item) => item.availableActions)).toEqual(
+    [],
   );
 });

@@ -236,11 +236,20 @@ function resolveTripViewModel(trip: RocTripReadModel): RocTripViewModel {
   };
 }
 
-function resolveAlertViewModel(alert: RocAlertReadModel): RocAlertViewModel {
-  return {
+function resolveAlerts(
+  result: {
+    payload: RuntimeListEnvelope<RocAlertReadModel>;
+    usingFallback: boolean;
+  },
+  subjectIsFallback = false,
+): RocAlertViewModel[] {
+  // A sample alert or a matching fixture vehicle ID cannot authorize a write.
+  return result.payload.items.map((alert) => ({
     ...alert,
+    availableActions:
+      result.usingFallback || subjectIsFallback ? [] : alert.availableActions,
     source: ROC_ALERT_CANVAS_META[alert.alertId]?.source ?? "roc_assessed",
-  };
+  }));
 }
 
 function buildFallbackList<T>(items: T[]): RuntimeListEnvelope<T> {
@@ -289,7 +298,7 @@ export async function getRocOverviewPageData(): Promise<RocOverviewPageData> {
   return {
     overview: overviewResult.payload.item,
     vehicles: vehiclesResult.payload.items.map(resolveVehicleViewModel),
-    alerts: alertsResult.payload.items.map(resolveAlertViewModel),
+    alerts: resolveAlerts(alertsResult, vehiclesResult.usingFallback),
     refresh: overviewResult.payload.refresh,
     usingFallback:
       overviewResult.usingFallback ||
@@ -332,7 +341,7 @@ export async function getRocVehiclesPageData(): Promise<RocVehiclesPageData> {
 
   return {
     vehicles: vehiclesResult.payload.items.map(resolveVehicleViewModel),
-    alerts: alertsResult.payload.items.map(resolveAlertViewModel),
+    alerts: resolveAlerts(alertsResult, vehiclesResult.usingFallback),
     refresh: vehiclesResult.payload.refresh,
     usingFallback: vehiclesResult.usingFallback || alertsResult.usingFallback,
   };
@@ -354,9 +363,10 @@ export async function getRocVehicleDetailPageData(
   ]);
 
   const vehicles = vehiclesResult.payload.items.map(resolveVehicleViewModel);
-  const alerts = alertsResult.payload.items
-    .map(resolveAlertViewModel)
-    .filter((alert) => alert.vehicleId === vehicleId);
+  const alerts = resolveAlerts(
+    alertsResult,
+    vehiclesResult.usingFallback,
+  ).filter((alert) => alert.vehicleId === vehicleId);
 
   return {
     vehicle: vehicles.find((item) => item.vehicleId === vehicleId) ?? null,
@@ -396,7 +406,7 @@ export async function getRocAlertsPageData(): Promise<RocAlertsPageData> {
   );
 
   return {
-    alerts: alertsResult.payload.items.map(resolveAlertViewModel),
+    alerts: resolveAlerts(alertsResult),
     refresh: alertsResult.payload.refresh,
     usingFallback: alertsResult.usingFallback,
   };
@@ -412,7 +422,10 @@ export async function getRocTakeoverPageData(): Promise<RocTakeoverPageData> {
   return {
     takeovers: takeoversResult.payload.items,
     vehicles: vehiclesResult.payload.items.map(resolveVehicleViewModel),
-    alerts: alertsResult.payload.items.map(resolveAlertViewModel),
+    alerts: resolveAlerts(
+      alertsResult,
+      takeoversResult.usingFallback || vehiclesResult.usingFallback,
+    ),
     refresh: takeoversResult.payload.refresh,
     usingFallback:
       takeoversResult.usingFallback ||
@@ -472,7 +485,7 @@ export async function getRocIncidentsPageData(): Promise<RocIncidentsPageData> {
     loadList("/api/roc/alerts", buildFallbackList(FALLBACK_ALERTS)),
   ]);
 
-  const alerts = alertsResult.payload.items.map(resolveAlertViewModel);
+  const alerts = resolveAlerts(alertsResult);
   const discrepancies = takeoversResult.usingFallback
     ? FALLBACK_EVIDENCE_DISCREPANCIES
     : takeoversResult.payload.items.flatMap((item) =>
@@ -566,7 +579,10 @@ export async function getRocEvidencePageData(
     loadList("/api/roc/alerts", buildFallbackList(FALLBACK_ALERTS)),
   ]);
   const vehicles = vehiclesResult.payload.items.map(resolveVehicleViewModel);
-  const alerts = alertsResult.payload.items.map(resolveAlertViewModel);
+  const alerts = resolveAlerts(
+    alertsResult,
+    takeoversResult.usingFallback || vehiclesResult.usingFallback,
+  );
   const discrepancies = takeoversResult.usingFallback
     ? FALLBACK_EVIDENCE_DISCREPANCIES
     : [];
@@ -680,7 +696,7 @@ export async function getRocHandoverPageData(): Promise<RocHandoverPageData> {
     }),
   ]);
 
-  const alerts = alertsResult.payload.items.map(resolveAlertViewModel);
+  const alerts = resolveAlerts(alertsResult);
 
   return {
     overview: overviewResult.payload.item,
