@@ -47,6 +47,14 @@
 
 本輪工樹增量在 `.local/VOICE-W7-REBOOK-PG-20261212/reconnect-*`。離線回歸使用記憶體儲存與模擬 SQL 回傳值，實際重連的 reconnectRows 需從同候選的 domain_workflow_trace.steps 核對。#4270 仍待原 run 50762316326 的 integration job 156651054780，本卡尚未接入該頂層檔。
 
+## 重播後保留原收據
+
+在 `c0370f22c2e757a381c45f288f83ad376aa2352b` 加入最小回歸 `f587291d7d2548747edf8186d84808086ec23469`。模擬 SELECT 回傳值，透過 VoiceBookingRepository.findOperationReceiptByExecutionRef 讀取兩次成功結果。重播時只改取消 intent 或新單 command_receipt 的 updated_at。舊版 assertRebookOperationProjections 接受兩種變動。執行 `timeout 90s pnpm exec vitest run --maxWorkers=1 tests/unit/voice-w7-rebook-pg-20261212/operation-projection.test.ts -t 'touched only'` 退出 1，2 敗、36 未選。
+
+`41e4bccdcd3aa6c38a1772c628f61a99875b71c0` 在 operation-projection.ts 逐次比對已出現的完整操作收據。允許回滾後的空值在重試成功時取得第一張新單收據。兩案通過，tsc 因 previous 推斷失敗退出 2。`d3d6d629bd12e3c3f41ba75f2b4cc100c2619599` 補上型別並核對正式投影中的 updatedAt。原命令重驗退出 0，2 過、36 未選。沿用上表單測與相關回歸命令，12 檔 684 過、25 檔 1,155 過，皆零失敗與略過。兩個測試目錄的 tsc 和本卡 TypeScript 變更的 ESLint 皆退出 0。
+
+本輪增量見工樹 `.local/VOICE-W7-REBOOK-PG-20261212/receipt-results.txt`、`receipt-*.log`、`dev11-pr.json` 與 `dev11-ci.json`。本輪查詢時 #4270 的 integration job 156651054780 執行中。上述離線測試只證明驗證器能偵測收據改寫。實際重試、重播與重連的持久化結果仍須核對本卡 hosted 證據。
+
 ## 待驗收
 
 - voice_w7_rebook_pg_20261212_evidence 需核對 ci-integ 的 VOICE-R03 no-skip gate、expected-files.txt、postgres-results.json、w7-rebook-readbacks.json 及三個 w7-rebook-情境名.json。逐項讀取 candidate_version、domain_workflow_trace、per_action_receipts 和部分成功場次的 partial_success_compensation_reply。PR head、實際 checkout 與 dev 合併 SHA 分開記錄。
