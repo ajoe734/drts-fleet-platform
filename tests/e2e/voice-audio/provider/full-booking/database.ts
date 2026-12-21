@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { VoiceBookingRepository } from "../../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { bindVoiceAudioReadback } from "../../api-db/readback";
 import type { VoiceAudioDatabaseRun } from "../../api-db/postgres-run";
 import type { VoiceAudioFixture } from "../../api-db/run-fixture";
@@ -31,6 +32,10 @@ export async function effects({ database }: VoiceAudioDatabaseRun) {
 
 interface Slot {
   voice_session_id: string;
+  call_id: string;
+  input_epoch: number;
+  readback_playback_id: string | null;
+  proposal_id: string | null;
   dialog_state: string;
   media_state: string;
   control_owner: string;
@@ -66,13 +71,14 @@ export async function readSlot(
 ) {
   const { rows } = await run.database.query<Slot>(
     `
-    SELECT s.voice_session_id, s.dialog_state, s.media_state, s.control_owner,
+    SELECT s.voice_session_id, s.call_id, s.input_epoch, s.dialog_state, s.media_state, s.control_owner,
            s.confirmation_state, s.session_version, s.active_confirmation_id,
            coalesce(crm.record->>'callerPhone','') NOT IN ('','unknown') AS caller_present,
            EXISTS (SELECT FROM voice.handoff h WHERE h.voice_session_id=s.voice_session_id
              AND h.call_id=s.call_id AND h.resource_scope_id=s.resource_scope_id
              AND h.state IN ('queued','claimed','active')) AS handoff_queued,
            c.confirmation_id,c.state,c.decision,c.armed_after_playback_seq,c.playback_generation,
+           c.readback_playback_id,c.proposal_id,
            p.effect,p.payload#>>'{timing,mode}' AS timing,
            (p.payload#>>'{pickupLocation,address,placeId}'='audio-pickup' AND
             p.payload#>>'{dropoffLocation,address,placeId}'='audio-dropoff' AND
@@ -124,10 +130,64 @@ export function publicState(s?: Slot) {
   };
 }
 
+// Retain the proposal and the session epoch *before* the caller answers.
+// Do not derive the expected values from the consumed confirmation's JSON.
+export async function capturePresentation(
+  run: VoiceAudioDatabaseRun,
+  slot: Slot,
+  armed: {
+    session: string;
+    confirmation: string;
+    sequence: number;
+    generation: number;
+  },
+) {
+  if (
+    slot.voice_session_id !== armed.session ||
+    slot.confirmation_id !== armed.confirmation ||
+    slot.active_confirmation_id !== armed.confirmation ||
+    slot.state !== "awaiting_answer" ||
+    slot.armed_after_playback_seq == null ||
+    Number(slot.armed_after_playback_seq) !== armed.sequence ||
+    slot.playback_generation !== armed.generation ||
+    !slot.readback_playback_id ||
+    !slot.proposal_ref ||
+    !Number.isSafeInteger(slot.input_epoch) ||
+    slot.input_epoch < 0
+  )
+    throw Error("unbound_readback");
+  const proposal = await new VoiceBookingRepository(
+    run.database,
+  ).findProposalByRef(slot.proposal_ref);
+  if (
+    proposal?.status !== "awaiting_confirmation" ||
+    proposal.voiceSessionId !== slot.voice_session_id ||
+    proposal.proposalId !== slot.proposal_id ||
+    proposal.intentId !== slot.intent_id ||
+    proposal.operationRef !== slot.operation_ref
+  )
+    throw Error("unbound_proposal");
+  return {
+    callId: slot.call_id,
+    playbackId: slot.readback_playback_id,
+    playbackGeneration: armed.generation,
+    playbackSequence: armed.sequence,
+    armedAtInputEpoch: slot.input_epoch,
+    proposal,
+  };
+}
+
+type Presentation = NonNullable<
+  Parameters<
+    ReturnType<typeof bindVoiceAudioReadback>["createdBooking"]
+  >[0]["presentation"]
+>;
+
 export async function offered(
   run: VoiceAudioDatabaseRun,
   fixture: VoiceAudioFixture,
   slot: Slot,
+  presentation: Presentation,
 ) {
   const {
     voice_session_id,
@@ -151,6 +211,7 @@ export async function offered(
     throw Error("missing_booking");
   const snapshot = await bindVoiceAudioReadback(run, fixture).createdBooking({
     sessionId: voice_session_id,
+    presentation,
     confirmationId: confirmation_id,
     intentId: intent_id,
     proposalRef: proposal_ref,

@@ -1,7 +1,8 @@
 import { setTimeout as retry } from "node:timers/promises";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
-const { readSlot, offered, publicState } = db;
+const { readSlot, capturePresentation, offered, publicState } = db;
 import { nextTurn } from "./policy.mjs";
 import { recognize } from "./caller.mjs";
 
@@ -46,7 +47,8 @@ export async function converse({
 }) {
   let baseline = 0,
     completed = 0,
-    presented;
+    presented,
+    presentation;
   const history = [];
   const { core } = bridge.ariServer;
   const read = async () => {
@@ -118,6 +120,21 @@ export async function converse({
       });
       if (question != null && !next)
         throw Error(question.trim() ? "no_branch" : "asr_empty");
+      if (next === "confirm" || next === "reject") {
+        const armed = live.armed;
+        const pinned = await capturePresentation(run, s, armed);
+        if (
+          live.armed !== armed ||
+          rx.count !== report.playback.received_frames
+        )
+          return;
+        presentation = pinned;
+        presented = armed.confirmation;
+        report.playback.proposal_sha256 = hashOpaqueId(
+          pinned.proposal.proposalRef,
+        );
+        report.playback.armed_at_input_epoch = pinned.armedAtInputEpoch;
+      }
       return next;
     }).catch((error) => {
       if (
@@ -133,13 +150,23 @@ export async function converse({
         });
       throw error;
     });
-    if (branch === "confirm" || branch === "reject")
-      presented = live.armed.confirmation;
     const clip = clips.get(branch);
     baseline = rx.count;
     completed = live.completed;
     report.stage = "transmit";
     queue.push(...clip);
+    if (presented) {
+      const firstSpeech = clip.findIndex(
+        (frame) => computeUlawRms(frame) >= 0.01,
+      );
+      live.answer = {
+        branch,
+        armed: live.armed,
+        proposalRef: presentation.proposal.proposalRef,
+        hasSpoken: () =>
+          firstSpeech >= 0 && clip.length - queue.length > firstSpeech,
+      };
+    }
     await until(signal, () => queue.length === 0);
     history.push(branch);
     report.turns.push({
@@ -159,11 +186,32 @@ export async function converse({
         !s ||
         s.confirmation_id !== presented ||
         s.voice_session_id !== live.mediaSession ||
+        s.proposal_ref !== presentation.proposal.proposalRef ||
+        s.readback_playback_id !== presentation.playbackId ||
+        s.playback_generation !== presentation.playbackGeneration ||
+        Number(s.armed_after_playback_seq) !== presentation.playbackSequence ||
         s.effect !== "create_booking" ||
         !s.route_matches ||
         s.timing !== "on_demand"
       )
         return false;
+      const decision = live.decision;
+      if (
+        !decision ||
+        !report.api.some(
+          (event) =>
+            event.tool_name === "respond_to_confirmation" &&
+            event.session_sha256 === report.session.session_sha256 &&
+            event.call_id_sha256 === decision.callHash &&
+            event.outcome === "ok",
+        )
+      )
+        return false;
+      report.decision = {
+        role: decision.role,
+        call_id_sha256: decision.callHash,
+        source_count: decision.sourceUtteranceRefs.length,
+      };
       if (report.scenario === "B01") {
         if (
           s.state !== "consumed" ||
@@ -172,7 +220,11 @@ export async function converse({
         )
           return false;
         report.stage = "createdBooking";
-        report.booking = await offered(run, fixture, s);
+        report.booking = await offered(run, fixture, s, {
+          ...presentation,
+          principalId: live.principalId,
+          sourceUtteranceRefs: decision.sourceUtteranceRefs,
+        });
       } else {
         if (
           s.state !== "invalidated" ||

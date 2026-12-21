@@ -1164,6 +1164,150 @@ test("session projections exclude free text, identifiers and exception content",
   );
 });
 
+test("offered passes the original playback epoch and utterance to the D1 reader before checking order ownership", async () => {
+  // Only the PG rows are synthetic. Stop at the real authorization check
+  // by deliberately returning no receipt, grant or order link.
+  const fixture = {
+    runId: "run",
+    scopeId: "scope",
+    brandId: "brand",
+    providerAccountId: "provider",
+    lineBindingId: "line",
+    routeProfileId: "route",
+    routeProfileVersion: 1,
+  };
+  const now = new Date();
+  const slot = {
+    created_at: now,
+    updated_at: now,
+    expires_at: now,
+    voice_session_id: "session",
+    call_id: "call",
+    resource_scope_id: "scope",
+    scope_id: "scope",
+    brand_id: "brand",
+    provider_account_id: "provider",
+    line_binding_id: "line",
+    route_profile_id: "route",
+    route_profile_version: 1,
+    intent_id: "intent",
+    task_ref: "task",
+    operation_ref: "op",
+    proposal_ref: "ref",
+    confirmation_id: "ticket",
+    proposal_id: "proposal",
+    proposal_version: 1,
+    confirmation_purpose: "create_booking",
+    effect: "create_booking",
+    input_epoch: 0,
+    readback_playback_id: "play",
+    playback_generation: 1,
+    armed_after_playback_seq: "42",
+    timing: "on_demand",
+    route_matches: true,
+  };
+  const proposal = {
+    ...slot,
+    status: "awaiting_confirmation",
+    payload: {},
+    payload_hash: "digest",
+    readback_version: "v1",
+    authoritative_readback: "synthetic",
+    policy_version: "policy",
+  };
+  const confirmation = {
+    ...slot,
+    state: "consumed",
+    decision: "confirm",
+    action: slot.effect,
+    confirmation_method: "speech_llm",
+    confirmed_at: now,
+    snapshot_hash: "digest",
+    draft_version: 1,
+    source_utterance_refs: ["utterance"],
+    evidence: {
+      proposalRef: "ref",
+      proposalVersion: 1,
+      effect: slot.effect,
+      readbackVersion: "v1",
+      authoritativeReadback: "synthetic",
+      armedAtInputEpoch: 0,
+    },
+  };
+  const rows = {
+    session: slot,
+    line_binding: { ...slot, enabled: true },
+    resource_scope: { ...slot, status: "active" },
+    intent: {
+      ...slot,
+      current_draft_version: 1,
+      action: "create_owned_order",
+      status: "committed",
+      bound_order_id: "order",
+      target_resource_ref: "order",
+    },
+    proposal,
+    confirmation,
+  };
+  const database = {
+    isEnabled: () => true,
+    withTransaction: (read) => read(database),
+    async query(sql) {
+      const row = rows[/FROM voice\.(\w+)/.exec(sql)?.[1]];
+      return { rows: row ? [structuredClone(row)] : [] };
+    },
+  };
+  const run = { database, runId: fixture.runId };
+  const waiting = {
+    ...slot,
+    active_confirmation_id: "ticket",
+    state: "awaiting_answer",
+  };
+  const pinned = await db.capturePresentation(run, waiting, pending.armed);
+  assert.equal(pinned.armedAtInputEpoch, 0);
+  await assert.rejects(
+    db.capturePresentation(
+      run,
+      { ...waiting, input_epoch: null },
+      pending.armed,
+    ),
+    /unbound_readback/,
+  );
+  await assert.rejects(
+    db.capturePresentation(
+      run,
+      { ...waiting, proposal_id: "other" },
+      pending.armed,
+    ),
+    /unbound_proposal/,
+  );
+  proposal.status = "consumed";
+  const presentation = {
+    ...pinned,
+    principalId: "voice-media-worker",
+    sourceUtteranceRefs: ["utterance"],
+  };
+  const read = (change) =>
+    db.offered(
+      run,
+      fixture,
+      { ...slot, order_id: "order", job_id: "job" },
+      { ...presentation, ...change },
+    );
+  await assert.rejects(read(), { code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
+  await assert.rejects(
+    read({ armedAtInputEpoch: 1 }),
+    /durable confirmation evidence/,
+  );
+  for (const change of [
+    { playbackGeneration: 2 },
+    { playbackSequence: 43 },
+    { sourceUtteranceRefs: ["other"] },
+    { playbackId: "stale" },
+  ])
+    await assert.rejects(read(change), /differs from the presented proposal/);
+});
+
 test("no booking, unlinked dispatch and silence can never pass", () => {
   const names = [
     "resolve_location",

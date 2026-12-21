@@ -27,6 +27,7 @@ const { effects, publicState, readSlot } = db;
 const require = createRequire(import.meta.url);
 const api = "http://127.0.0.1:13001";
 const worker = "http://127.0.0.1:13002";
+const workerPrincipalId = "voice-media-worker";
 const common = {
   PATH: process.env.PATH,
   NODE_ENV: "production",
@@ -73,7 +74,7 @@ export function apiEnvironment({ run, fixture, report, principal, audience }) {
     }),
     WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS: JSON.stringify([
       {
-        principalId: "voice-media-worker",
+        principalId: workerPrincipalId,
         serviceAccountEmail: principal,
         allowedTokenAudiences: [audience],
         routeScopes: ["GET /callcenter/voice/*", "POST /callcenter/voice/*"],
@@ -226,6 +227,51 @@ export function projectLocationDiagnostics(
   };
 }
 
+// Sample the caller clock at request arrival. A slow API response must not
+// turn an early tool call into a decision made after the caller spoke.
+function observeAnswer(answer, body) {
+  if (!answer?.hasSpoken()) return;
+  const { toolCall, trustedContext: context } = body ?? {};
+  const { branch, armed, proposalRef } = answer;
+  if (
+    toolCall?.name !== "respond_to_confirmation" ||
+    toolCall.args?.decision !== branch ||
+    toolCall.args.proposal_ref !== proposalRef ||
+    context?.voiceSessionId !== armed.session ||
+    typeof context.providerCallId !== "string" ||
+    !context.providerCallId
+  )
+    return;
+  const isolated = context.providerCallId.startsWith("confirmation_");
+  const refs = context.sourceUtteranceRefs;
+  if (branch === "confirm") {
+    const parsed = contracts.nativeConfirmationUtteranceSchema.safeParse(
+      context.confirmationUtterance,
+    );
+    if (!parsed.success) return;
+    const evidence = parsed.data;
+    if (
+      context.providerCallId !== "confirmation_" + evidence.requestId ||
+      evidence.providerCallId !== context.providerCallId ||
+      evidence.providerResponseId !== context.providerResponseId ||
+      !evidence.echoFiltered ||
+      evidence.callerLegId !== armed.session ||
+      evidence.confirmationId !== armed.confirmation ||
+      evidence.startedAfterPlaybackSeq !== armed.sequence ||
+      evidence.playbackGeneration !== armed.generation ||
+      !Array.isArray(refs) ||
+      refs.length !== 1 ||
+      refs[0] !== evidence.sourceUtteranceRef
+    )
+      return;
+  }
+  return {
+    callHash: hashOpaqueId(context.providerCallId),
+    role: isolated ? "confirmation" : "dialogue",
+    sourceUtteranceRefs: branch === "confirm" ? refs : [],
+  };
+}
+
 // VoiceApiClient sends root-absolute paths. Add Nest's global /api prefix
 // at the loopback ingress. Do not change credentials, bodies or outcomes.
 export function ingressOptions(live, report, upstream = fetch) {
@@ -243,6 +289,15 @@ export function ingressOptions(live, report, upstream = fetch) {
       const isToolExecution =
         classifyVoiceApiEndpoint(init.method, url.pathname).kind ===
         "tool_execution";
+      let request;
+      if (isToolExecution) {
+        try {
+          request = JSON.parse(String(init.body ?? ""));
+        } catch {
+          // Forward malformed bodies unchanged, with no evidence credit.
+        }
+      }
+      const answer = request && observeAnswer(live.answer, request);
       const response = await upstream(
         api + "/api" + url.pathname + url.search,
         {
@@ -251,13 +306,14 @@ export function ingressOptions(live, report, upstream = fetch) {
         },
       );
       if (isToolExecution) {
-        const toolCall = (() => {
-          try {
-            return JSON.parse(String(init.body ?? "")).toolCall;
-          } catch {
-            return undefined;
-          }
-        })();
+        const toolCall = request?.toolCall;
+        if (answer && response.ok && !live.decision) {
+          const body = await response
+            .clone()
+            .json()
+            .catch(() => null);
+          if (body?.data?.outcome === "ok") live.decision = answer;
+        }
         if (
           toolCall?.name === "resolve_location" ||
           toolCall?.name === "prepare_booking"
@@ -344,7 +400,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     dnis: fixture.dnis,
   };
   const audience = workloadAudience(run);
-  const live = { completed: 0 };
+  const live = { completed: 0, principalId: workerPrincipalId };
   const collector = createNativeToolEvidenceCollector();
   const trace = [];
   let apiChild, media, bridge, proxy, tts, clock;
