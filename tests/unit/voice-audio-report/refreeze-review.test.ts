@@ -147,6 +147,7 @@ function snapshot({
   remediationScope = retestScope,
   predecessor = null as string | null,
   skipSecondCase = false,
+  failedVerdict = "fail",
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -158,10 +159,11 @@ function snapshot({
   const trace = (key: string) => artifact(Buffer.from(key));
   const hash = (key: string) => digestBytes(Buffer.from(key));
 
-  function livePass(
+  function observedRecord(
     runKey: string,
     caseId: string,
     scope: ReturnType<typeof buildScope>,
+    failureStage?: string,
   ) {
     // Change only B04. Bind observations and delivery proof to the new
     // execution before computing case, review and run manifests.
@@ -369,6 +371,7 @@ function snapshot({
         (_: unknown, i: number) => "negative_" + (i + 1),
       ),
     ];
+    const checkpoint = trace(runKey + "-sip-check");
     return {
       assertions: keys.map((key) => ({
         key,
@@ -379,14 +382,22 @@ function snapshot({
         {
           raterIdHash: hash(runKey + "-rater"),
           method: "independent_human",
-          verdict: "pass",
+          verdict: failureStage ? failedVerdict : "pass",
           assistantWavSha256: assistant.wav.sha256,
           assessment: trace(runKey + "-assessment"),
         },
       ],
       version: VERSION,
-      status: "pass",
-      evidenceLabel: LIVE,
+      ...(failureStage
+        ? {
+            status: "fail",
+            failure: {
+              firstFailedStage: failureStage,
+              lastSuccessfulStage: null,
+              trace: checkpoint,
+            },
+          }
+        : { status: "pass", evidenceLabel: LIVE }),
       execution: {
         startedAt: "2026-12-14T00:10:00.000Z",
         endedAt: "2026-12-14T00:10:01.000Z",
@@ -396,10 +407,10 @@ function snapshot({
         observed,
         checkpoints: [
           {
-            stage: "SIP_SIGNALING",
-            atMs: 10,
-            result: "pass",
-            trace: trace(`${runKey}-sip-check`),
+            stage: failureStage ?? "SIP_SIGNALING",
+            atMs: failureStage ? 950 : 10,
+            result: failureStage ? "fail" : "pass",
+            trace: checkpoint,
           },
         ],
       },
@@ -456,8 +467,10 @@ function snapshot({
       scope.configSha256 = hash("other-config");
     const stage = failures[number - 1];
     const suffix = failureIdentities[number - 1] ?? "";
-    const checkpoint = stage ? trace(runKey + "-checkpoint") : undefined;
-    const record = stage
+    const reviewed = stage === "DIALOGUE_SEMANTICS";
+    const checkpoint =
+      stage && !reviewed ? trace(runKey + "-checkpoint") : undefined;
+    const record = checkpoint
       ? {
           version: VERSION,
           status: "fail",
@@ -469,7 +482,9 @@ function snapshot({
             correlation: {
               attemptIdHash: hash("attempt" + suffix),
               callIdHash: hash("call" + suffix),
-              ...(!omitChannel && { channelIdHash: hash("channel" + suffix) }),
+              ...(!omitChannel && {
+                channelIdHash: hash("channel" + suffix),
+              }),
               workerSessionIdHash: hash("worker" + suffix),
             },
             observed: {},
@@ -495,7 +510,7 @@ function snapshot({
         }
       : skipSecondCase && caseId === "VA-B04"
         ? { version: VERSION, status: "not_run" }
-        : livePass(runKey, caseId, scope);
+        : observedRecord(runKey, caseId, scope, stage);
     const plan = {
       version: VERSION,
       cases: [
@@ -551,19 +566,23 @@ function snapshot({
       bundle: { run, plan, cases: [fullRecord] },
       pins,
       runSha256: manifestSha256(run),
-      ...(stage
-        ? {
-            remediation: {
-              [caseId]: {
-                layer: "harness",
-                owner: misroute ? "VOICE-E2E-RTP-001" : fixTaskId,
-                fixTaskId,
-                caseSha256,
-                retestScope: remediationScope,
+      // Leave diagnosis pending so a changed case digest cannot signal
+      // verdict drift through an unrelated routing comparison.
+      ...(reviewed
+        ? {}
+        : stage
+          ? {
+              remediation: {
+                [caseId]: {
+                  layer: "harness",
+                  owner: misroute ? "VOICE-E2E-RTP-001" : fixTaskId,
+                  fixTaskId,
+                  caseSha256,
+                  retestScope: remediationScope,
+                },
               },
-            },
-          }
-        : { retestOf: { fixTaskId: task } }),
+            }
+          : { retestOf: { fixTaskId: task } }),
     };
   }
   const audioAttempts = [
@@ -622,6 +641,61 @@ function attemptsFrom(dir: string): unknown[] {
   return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
     .audioAttempts;
 }
+
+it("detects a verdict-only change on the same failed execution", async () => {
+  const failures = ["DIALOGUE_SEMANTICS"];
+  const audio = snapshot({ failures });
+  const alternate = snapshot({ failures, failedVerdict: "pass" });
+  const before = release(current, current, attemptsFrom(audio));
+  const after = release(current, current, attemptsFrom(alternate));
+  const same = await check(audio, before);
+  const changed = await check(audio, after);
+  const otherRead = await check(alternate, after);
+  const select = (row: { caseId: string }) => row.caseId === "VA-L03";
+  const source = same.report.cases.find(select).attempts[0];
+  const other = otherRead.report.cases.find(select).attempts[0];
+  expect(source).toMatchObject({
+    formalStatus: "failed",
+    artifactsVerified: true,
+    semanticReview: {
+      reviews: [{ verdict: "fail", matchesObservedAudio: true }],
+    },
+  });
+  const expected = structuredClone(source);
+  expected.semanticReview.reviews[0].verdict = "pass";
+  expect(other).toEqual(expected);
+  expect(changed.report).toEqual(same.report);
+  expect(changed.finding).toEqual(same.finding);
+  const published = runCoverage([after]);
+  expect(published.status).toBe(1);
+  expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
+  expect(published.stdout).toEqual(runCoverage([before]).stdout);
+  const row = changed.review.scopeConsistency.cases.find(select);
+  expect(row).toMatchObject({ status: "matched", executionStatus: "matched" });
+  expect(JSON.stringify(changed.review) === JSON.stringify(same.review)).toBe(
+    false,
+  );
+  expect(same.review.scopeConsistency.cases.find(select).semanticStatus).toBe(
+    "matched",
+  );
+  expect(row.semanticStatus).toBe("mismatch");
+  expect(row.groups[0].semantic).toEqual({
+    status: "mismatch",
+    differences: [{ index: 0, fields: ["verdict"] }],
+  });
+  for (const marker of [
+    source.semanticReview.reviews[0].raterIdHash,
+    source.semanticReview.observedAssistantWavSha256,
+    "independent_human",
+    "semanticReview",
+    audio,
+    after,
+    "voice-evidence://",
+  ]) {
+    expect(published.stdout).not.toContain(marker);
+    expect(JSON.stringify(changed.review)).not.toContain(marker);
+  }
+});
 
 it("detects a different valid retest scope on the same bound run without publishing routing", async () => {
   const audio = snapshot({ task: "VOICE-E2E-RTP-001" });
