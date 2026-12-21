@@ -62,10 +62,17 @@ const result = await runLifecycle({
 ```
 
 - **Stages run strictly in order.** Each stage's deadline is
-  `min(now + stage.timeoutMs, overallDeadlineMs)` — a stage can never overrun
-  the run's own overall budget even if its own `timeoutMs` is larger, and a
-  stage reached after the overall deadline has already elapsed is skipped
-  (`overall_deadline_elapsed`) without ever calling `acquire`.
+  `min(stageStartMs + stage.timeoutMs, overallDeadlineMs)`. A stage reached
+  at or after the overall deadline is skipped (`overall_deadline_elapsed`)
+  without calling `acquire`.
+- **Acquisition must finish strictly before that deadline.** `raceStage`
+  reads the clock in the fulfillment handler, before clearing the timer or
+  notifying the observer. If `acquire` wins the race at or after the effective
+  deadline because the timer callback is delayed, the stage still reports
+  `timed_out` with `stage_deadline_elapsed`. This applies to the final stage and to a
+  stage limited by the remaining overall budget. Only the late-arrival path
+  releases that resource, once with `{ lateArrival: true }`. It never joins
+  the acquired stack or reaches the caller.
 - **The budget includes the final observer.** After awaiting the last
   `onStageSettled`, `runLifecycle` can return `ready` only when
   `settledAtMs < startedAtMs + overallTimeoutMs`. The deadline check and
@@ -205,22 +212,34 @@ error `invalid_provider_fault_scope:provider_api_fault`.
   The source and target formats, command and version, and input and output
   hashes may appear in any order. The planner leaves the input unchanged.
 
-## Live provider profile for selected D2 cases
+## Live provider profile, audio input and protocol features for selected D2 cases
 
 For every required D2 selection, [`buildSmokePlan`](./smoke-plan.mjs) checks
-both the evidence levels and `prerequisites.d2.profile`. The private
-`REQUIRED_CASES` map takes the profile for each case ID from `formalCases`
-at module load. The input row must supply its own D2 prerequisites and the
-exact string `D2_sip_audio_live_provider`. The evidence level
-`D2_formal_composition_live_provider` cannot substitute for this profile.
-The check leaves the returned plan and its digest unchanged.
+the evidence levels plus the full per-case `prerequisites.d2` contract. At
+module load, `snapshotD2Prerequisites` freezes each case's formal `profile`,
+`audio_input` (`utterance_refs` and `needs_scenario_audio_trigger`) and
+`provider_protocol_features` into the private `REQUIRED_CASES` map from the
+same `formalCases` load used for approvals and evidence levels.
 
-`requireD2Profile` reports `invalid_d2_profile:<case-id>` and attaches
-`case_id` to the error. Step 9 calls the same check inside
+- `profile` must be the case's own `D2_sip_audio_live_provider` string; the
+  evidence level `D2_formal_composition_live_provider` cannot substitute.
+- `audio_input` must be a plain own object carrying its own `utterance_refs`
+  (dense array matching the formal ordered list element-for-element, so
+  reordering, duplicates, sparse holes, inherited slots and cross-case swaps
+  are rejected) and its own strict boolean `needs_scenario_audio_trigger`
+  matching both the formal snapshot and `utterance_refs.length === 0`.
+- `provider_protocol_features` must be a dense own array matching the formal
+  set via `sameSet`, which preserves formal empty arrays (`[]`) while
+  rejecting missing, inherited, non-array, sparse, extra, cross-case or
+  unofficial capability entries.
+
+The check leaves the caller's input, the returned plan and its digest
+unchanged. `requireD2Prerequisites` reports `invalid_d2_profile:<case-id>`
+and attaches `case_id` to the error. Step 9 calls the same check inside
 `requireProviderFaultScopePreserved` so VA-R06 keeps
 `invalid_provider_fault_case:provider_api_fault` with `case_id` set to
-`VA-R06`. VA-R04 still requires null D2 prerequisites as D1 support.
-Its separate API-timeout variant keeps its own live profile check.
+`VA-R06`. VA-R04 still requires null D2 prerequisites as D1 support. Its
+separate API-timeout variant keeps its own live profile check.
 
 ## Pending approvals for selected cases
 
@@ -269,6 +288,110 @@ remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
 composition module and its interface.
 
 ## Offline verification
+
+### Delayed stage timers (`VOICE-E2E-COMPOSE-001-DEV-21`)
+
+The [nine regression cases](./lifecycle-stage-deadline.test.mjs) call
+[`runLifecycle`](./lifecycle.mjs) with synthetic resources. A wrapper around
+`createManualScheduler` queues due callbacks while the clock advances.
+The first three cases allow 5 ms for A and 100 ms for A and B together.
+Test-only commit `6391318f1` reproduced both boundary failures on the unchanged
+`origin/dev` baseline `149d6d74e78fff795588f6decae65692855053f2`.
+
+| Check                                                     | Source                                    | Baseline → fix `8b56304d5`                                                                                        | Evidence                          | Remaining work                                        |
+| --------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------- | ----------------------------------------------------- |
+| A fulfills at 4, 5 or 6 ms                                | `raceStage` fulfillment and shared winner | All three started B and returned `ready` → only 4 ms does. Timer cleanup crossing 5 ms preserves a timely result. | Focused cases 1–4                 | Real scheduler in parent                              |
+| Final B reaches its own or the shorter overall deadline   | `runLifecycle` effective deadline         | `ready` or `overall_deadline_elapsed` → B times out in both cases, with no handoff                                | Cases 5–6                         | Hosted resources in parent                            |
+| C arrives late, observer and releases reject              | `lateHandled`, `settle`, `cleanupStack`   | Observer error won → C's timeout wins, C releases once, B then A unwind despite B's failure                       | Case 7                            | Real teardown in parent                               |
+| Timer or cancellation wins first, observer and pin checks | `raceStage`, `createPinnedResourceStage`  | Original cause and one late release preserved                                                                     | Cases 8–9 and lifecycle/pin suite | Hosted readback in parent                             |
+| Independent review and integration                        | PR #4263                                  | Codex approved `d24da14ff` before the W7 CI failure.                                                              | W7 recheck below                  | Codex review and CI on new head, then merge to `dev`. |
+
+With Node v22.23.2, the original COMPOSE suite passed 1,085/1,085 (exit 0).
+Running the same nine cases beside `lifecycle.mjs` from
+`git show 149d6d74e:tests/e2e/voice-audio/compose/lifecycle.mjs` gave
+4 passes and 5 failures (exit 1). At `8b56304d5` the focused tests passed
+9/9, the lifecycle and resource pin tests passed 79/79 and COMPOSE passed
+1,094/1,094 (each exit 0). The suites overlap. All runs had zero skips
+and zero cancellations.
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test "$d/lifecycle-stage-deadline.test.mjs"
+timeout 30s node --test "$d"/lifecycle*.test.mjs "$d"/resource-pin*.test.mjs
+timeout 30s node --test "$d"/*.test.mjs
+```
+
+After PR #4263 merges, Codex2 on `VOICE-E2E-COMPOSE-001` picks up this check
+at the planned single `run.mjs` call to `runLifecycle` before the call timeline.
+The parent retains hosted acceptance and reports `firstFailure`, `cleanup`
+and `lateArrivals` on failure. No service or E2E run was used here.
+
+#### W7 recheck after the first CI run
+
+[Unit shard 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50739568438/job/156590957699)
+failed on `d24da14ff20fbd0fc30c4f2ebd254981f320bfdc`. The W7 fixture lacked
+the preflight and paired confirmation records, so `verifyStep` returned before
+the receipt fault injection. The offline run reproduced all 25 failures
+by name (14 passed, exit 1). [PR #4268](https://github.com/ajoe734/drts-fleet-platform/pull/4268)
+fixed the fixture in `dev` commit `bdc5955a34c36902631ab49f0a3843e17495b085`.
+
+The task branch incorporated `dev` at `fd2bfa0c7645c61114fbcca3b0373a38529f1023`.
+Vitest 4.1.4 passed all 45 cases, including the 25 that failed in CI. The test uses a
+mock pool. The COMPOSE implementation and tests were unchanged and passed
+9/9, 79/79 and 1,094/1,094 again (all exit 0, zero skips or cancellations).
+
+```sh
+fault=tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts
+timeout 90s env -u UV_BOOKING_TEST_DATABASE_URL node_modules/.bin/vitest run --maxWorkers=2 --reporter=verbose "$fault"
+```
+
+### Per-case D2 audio input and protocol contract (`VOICE-E2E-COMPOSE-001-DEV-20`)
+
+The starting `origin/dev` was `f9595c652b596f07038f9b508ab29362677fe6e9`,
+including #4223 (`VOICE-E2E-COMPOSE-001-DEV-19`). The
+[regression tests](./smoke-d2-input-contract.test.mjs) derive all 15 unique
+D2 case IDs directly from `buildSmokePlan(loadCaseMap())` (VA-B01 counted once
+across steps 2 and 3) and derive feature capabilities and audio-ref partitions
+from the formal map without hardcoding case lists or utterance IDs.
+
+A baseline probe against unmodified `smoke-plan.mjs` at `f9595c652` deleted
+`audio_input` or `provider_protocol_features` one case at a time across all
+15 selected D2 cases: all 15 `audio_input` deletions and all 15
+`provider_protocol_features` deletions still returned ten steps. The test-only
+anchor commit `465d4eae6` failed 236 of 247 tests (11 passed, 0 skipped, exit
+1). The fix anchor commit `539f5c169` replaced `requireD2Profile` and both
+existing callers with `requireD2Prerequisites` backed by the frozen
+`REQUIRED_CASES` snapshot and `sameSet` / `sameOrderedList`.
+
+| Finding / Acceptance item                                                                                                     | Source & change                                                                                    | Before (`f9595c652` / `465d4eae6`) → After (`539f5c169`)                                                                                                                            | Command, exit code & evidence                                                                                 | Unverified scope                        |
+| ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| Formal ten-step plan & `not_run` status                                                                                       | [`smoke-plan.mjs`](./smoke-plan.mjs) `buildSmokePlan`, `loadSmokePlan`                             | Ten ordered `not_run` steps, input unmutated → identical plan, VA-R04 stays `d1_support` with `prerequisites.d2 === null`                                                           | `smoke-d2-input-contract.test.mjs` pass (exit 0)                                                              | Hosted `run.mjs` wiring & live calls    |
+| Single-field deletion of `audio_input` or `provider_protocol_features` across 15 D2 cases                                     | `snapshotD2Prerequisites`, `requireD2Prerequisites`                                                | 15/15 `audio_input` + 15/15 `provider_protocol_features` accepted (10 steps) → 30/30 rejected with `case_id`                                                                        | Baseline node probe & `465d4eae6` (11 pass / 236 fail, exit 1) → `539f5c169` (247/247 pass, exit 0)           | Live audio playback/capture             |
+| Ordered `utterance_refs`, strict boolean `needs_scenario_audio_trigger`, duplicates, sparse/inherited slots, cross-case swaps | `matchesRequiredD2AudioInput`, `sameOrderedList`                                                   | Reordering, duplicates, holes, inherited slots, cross-case swaps, flipped or non-boolean triggers accepted → all rejected with `case_id`                                            | Included in 247/247 focused run (exit 0, 0 skipped)                                                           | Real utterance WAV provenance           |
+| Exact `provider_protocol_features` preserving formal `[]`                                                                     | `sameSet` in `requireD2Prerequisites`                                                              | Missing, inherited, mistyped, sparse, cross-case official (`tool_arguments_delta`), and unofficial values accepted → all rejected; formal `[]` preserved                            | Included in 247/247 focused run (exit 0, 0 skipped)                                                           | Live provider protocol telemetry        |
+| Step 9 diagnostics, priority & D1 isolation                                                                                   | `requireProviderFaultScopePreserved` calling `requireD2Prerequisites(requiredRow, faultCaseError)` | VA-R06 missing input fields accepted → rejects with `invalid_provider_fault_case:provider_api_fault` and `case_id: "VA-R06"`; step 4 errors never mask step 9 / D1 / receipt errors | Related 308/308, smoke 1,015/1,015, COMPOSE 1,085/1,085, case-map + hosted-plan 40/40 (all exit 0, 0 skipped) | Hosted acceptance & real DB/PBX run     |
+| Independent review, CI & dev merge back to parent                                                                             | Draft PR targeting `dev`                                                                           | Local anchor commits only → handoff to `Codex` on pushed candidate SHA                                                                                                              | `prettier`, `eslint --max-warnings=0`, `node --check` (exit 0)                                                | Codex review, hosted CI, merge to `dev` |
+
+Run from the repository root in Bash with Node v22.23.2.
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 15s node --check "$d/smoke-plan.mjs" "$d/smoke-d2-input-contract.test.mjs"
+timeout 30s node_modules/.bin/prettier --check "$d/smoke-plan.mjs" "$d/smoke-d2-input-contract.test.mjs" "$d/README.md"
+timeout 60s node_modules/.bin/eslint "$d/smoke-plan.mjs" "$d/smoke-d2-input-contract.test.mjs" --max-warnings=0
+timeout 30s node --test --test-reporter=tap "$d/smoke-d2-input-contract.test.mjs"
+timeout 30s node --test --test-reporter=tap "$d"/smoke-{d1-outbox-isolation,d2-environment-contract,d2-profile-coverage,provider-fault-binding}.test.mjs
+timeout 30s node --test --test-reporter=tap "$d"/smoke*.test.mjs
+timeout 30s node --test --test-reporter=tap "$d"/*.test.mjs
+timeout 30s node --test --test-reporter=tap tests/e2e/voice-audio/case-map/case-map.test.mjs tests/e2e/voice-audio/ci/hosted-plan.test.mjs
+```
+
+After independent Codex review and required CI on the same candidate and merge
+to `dev`, `VOICE-E2E-COMPOSE-001` consumes this check automatically through
+its existing `run.mjs` selection call to `loadSmokePlan()` or
+`buildSmokePlan(caseMap)`. No workflow was changed, no runtime environment was
+started, and these offline tests do not count as live calls or hosted
+acceptance.
 
 ### Shared D2 environment (`VOICE-E2E-COMPOSE-001-DEV-19`)
 

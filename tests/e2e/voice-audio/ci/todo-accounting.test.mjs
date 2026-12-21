@@ -93,10 +93,20 @@ function verifyPair({
     files: reportFiles,
     tests: reportTests,
   };
-  const bytes = manifestBytes({ checkoutSha: candidateSha, versions, report });
+  const bytes = manifestBytes({
+    checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
+    versions,
+    report,
+  });
   const control = {
     candidateSha,
     checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
     trackedFiles,
     collectedTests,
     missingModules,
@@ -301,6 +311,9 @@ test("combined three-runner todo receipt via encodeOfflineReceipt counts todo=3 
     {
       candidateSha,
       checkoutSha: candidateSha,
+      workerSha: candidateSha,
+      apiSha: candidateSha,
+      schemaSha: candidateSha,
       planSha256: snapshot.planSha256,
       versions: { ...versions },
       status: "passed",
@@ -328,6 +341,9 @@ test("combined three-runner todo receipt via encodeOfflineReceipt counts todo=3 
     {
       candidateSha,
       checkoutSha: candidateSha,
+      workerSha: candidateSha,
+      apiSha: candidateSha,
+      schemaSha: candidateSha,
       trackedFiles,
       collectedTests,
       missingModules: [],
@@ -412,6 +428,9 @@ test("mixed results across all three runners reconcile denominators, buckets, ob
     {
       candidateSha,
       checkoutSha: candidateSha,
+      workerSha: candidateSha,
+      apiSha: candidateSha,
+      schemaSha: candidateSha,
       planSha256: snapshot.planSha256,
       versions: { ...versions },
       status: "passed",
@@ -446,6 +465,9 @@ test("mixed results across all three runners reconcile denominators, buckets, ob
     {
       candidateSha,
       checkoutSha: candidateSha,
+      workerSha: candidateSha,
+      apiSha: candidateSha,
+      schemaSha: candidateSha,
       trackedFiles,
       collectedTests,
       missingModules,

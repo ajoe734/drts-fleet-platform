@@ -19,6 +19,15 @@ import {
 } from "../rtp/track-analysis.mjs";
 import { verifyNoReturnEvidence } from "../sip-ua-preflight/no-return-evidence.mjs";
 
+const ZERO_SHA = "0".repeat(40);
+const revisionKeys = Object.freeze([
+  "candidateSha",
+  "checkoutSha",
+  "workerSha",
+  "apiSha",
+  "schemaSha",
+]);
+
 const identifier = (value, path) =>
   check(
     typeof value === "string" && /^[1-9][0-9]*$/u.test(value),
@@ -31,6 +40,9 @@ const pins = shape(
   {
     candidateSha: commitSha,
     checkoutSha: commitSha,
+    workerSha: commitSha,
+    apiSha: commitSha,
+    schemaSha: commitSha,
     workflowRunId: identifier,
     workflowRunAttempt: identifier,
   },
@@ -189,8 +201,8 @@ export function verifyMediaReceipt(control, receipts) {
     pins(control, "control");
     const { returnAudio, noReturn, ...identity } = control;
     check(
-      identity.candidateSha !== "0".repeat(40) &&
-        identity.candidateSha === identity.checkoutSha,
+      identity.candidateSha !== ZERO_SHA &&
+        revisionKeys.every((key) => identity[key] === identity.candidateSha),
       "control",
       "candidate_mismatch",
     );

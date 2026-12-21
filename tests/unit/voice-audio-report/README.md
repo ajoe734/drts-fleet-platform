@@ -159,6 +159,90 @@ jq '.refreezeReview.scopeConsistency.cases[] | select(.executionStatus == "misma
 - [readFreeze](./refreeze-review.ts) 用 [runCoverage](../voice-release-evidence/run-coverage.ts) 的 `forReview` 取得同次讀取的發布投影。WeakMap 只以該次投影的 attempt 物件為鍵。公開發布 JSON 不含這些身分值，重新解析也無法還原關聯。若發布輸入錯誤或缺投影，審查捨棄發布側資料，保留獨立音訊報告與 `release_input_error`。
 - 逐組 `execution.status` 只在完整相符時給 `matched`。可比的身分有差異為 `mismatch`，兩側全程明確沒有執行為 `not_applicable`。缺欄、拒收、歷史未綁定或只剩公開 JSON 為 `unknown`。混有未執行者不給整組相符。逐案 `executionStatus` 優先列確定差異，所有組相符才給相符。無 D2 義務或所有組皆未執行為 `not_applicable`，其餘含無歷史的 D2 案為 `unknown`。診斷不改變歷史、階段、歸因、重測或驗收信用。
 
+### DEV-18 逐次費用、未驗用量與預算判決
+
+`VOICE-E2E-REPORT-001-DEV-18` 合併後，原卡 `VOICE-E2E-REPORT-001` 在 `triage_retest_and_signoff` 沿用同一份 [重新凍結覆核結果](./refreeze-review.ts)。先看 `refreezeReview.costConsistency.gaps`，再查有差異、缺件或尚未驗證預算的執行。退出碼仍只反映原本的版本與輸入檢查。
+
+```sh
+jq '.refreezeReview.costConsistency | {status, gaps, groups: [.groups[] | .runs |= map(select(.status != "matched" or .budgetVerified == false)) | select(.runs | length > 0)]}' "$REVIEW_JSON"
+```
+
+- [runReport](./run-report.mjs) 與 [reconcileReleaseCoverage](../voice-release-evidence/coverage.ts) 都使用 [reconcileMilestoneEvidence](./reconcile.mjs) 的 `scopeReports[].runCosts`。每筆來自 [projectRunCost](./cost-review.mjs)，多案共用一次執行仍只列一筆。發布端保留獨立的 `audioCostScopes`，不從逐案 `audioScopes` 推算費用。[runCoverage](../voice-release-evidence/run-coverage.ts) 在序列化前分離這些資料，僅將無輸入錯誤的 `forReview` 讀取綁定到當次發布物件。公開 JSON 或索引自填的用量摘要無法還原這份資料。
+- [compareRunCosts](./cost-consistency.ts) 依候選 SHA、profile 的 SHA-256、scope SHA-256 分組，以唯一 `runIdHash` 配對並核對時間。組內 `index` 從 0 起算，按兩側執行聯集的時間排序，同時以 run 雜湊定序。單側缺件看 `missing_audio_run` 或 `missing_release_run`，時間不同看 `attempt_time_mismatch`。比對結果不列原始 profile、執行雜湊、時間、金額、定價或收據。完整音訊報告仍須受控保管。
+- `fields` 列出不同的已報費用 `billedUsdMicros`、上限 `costCeilingUsdMicros`、未驗用量案數 `casesWithUnverifiedUsage`、超支 `budgetExceeded`、預算核實 `budgetVerified`。同一個 scope 投影漏傳或誤傳欄位須查核。若原始上限變動，正式驗證器要求重新固定 scope，兩端會分組列出缺件。
+- 有明確欄位差異為 `mismatch`，完整對應且五欄相同為 `matched`，其餘為 `unknown`。拒收、輸入錯誤、重複或無效投影會暫停整批核對。即使相符，兩側可能同時缺用量或超支。只有相符且原判決已核實才列 `budgetVerified=true`。零費用不能補足缺少的用量。保留 86 案、原始失敗、重測、人評與外部授權，核對不授予實測或驗收信用。
+
+#### DEV-18 驗證紀錄
+
+基準 `origin/dev` 為 #4258 的 `f4da54d68bc03f6c40bdb304e40630bab3b3796e`。使用合成控制端目錄、觀測、WAV 與收據，未替換正式讀取器或驗證器。機器證據在本工作樹 `.local/VOICE-E2E-REPORT-001-DEV-18/`。候選完整 SHA、限時命令、退出碼及計數見 `candidate/results.log`。
+
+| 觸發條件與驗收             | 核對依據與結果                                                                                                                                                                                                             | 證據與未驗項                                                                                                                                                                                                                                                                                     |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 固定同次執行只變更發布用量 | [usage-only](./refreeze-review.test.ts) 重新綁定案例、評審及 run 摘要，兩個入口均接受。第二次執行從 0 變為上限 200 微美元，原覆核逐字相同。修正後只列位置 1 的 `billedUsdMicros`，公開發布 JSON 與原失敗判讀維持相同。     | `timeout 60 node_modules/.bin/vitest run tests/unit/voice-audio-report/refreeze-review.test.ts -t usage-only --maxWorkers=1`。測試版 `03d6d4497701e561a8cb057fbfa6c20a1e64a89e` 的 `repro.log` 退出 1，修正版 `debf499cf7e1ce712331264b2bff04036363dea8` 的 `fixed.log` 退出 0，各有 46 項未選。 |
+| 共用、重試、預算與缺件     | [雙入口](./refreeze-review.test.ts) 兩案共用一次 73 微美元、缺用量與已報零、200 → 201 超支後重試、換序、改版、改上限、兩側各自拒收。[逐欄測試](./cost-consistency.test.ts) 固定識別改五欄，核對等時、缺件、重複及跨組。    | `candidate/focused.log`。只改固定 scope 內的上限屬投影層測試。                                                                                                                                                                                                                                   |
+| 發布隱私及回歸             | [發布入口](../voice-release-evidence/run-coverage.test.ts) 拒絕自填摘要，雙入口測試確認跨讀取隔離、公開 JSON 無法還原私有資料。兩目錄 Vitest、Node 音訊、工作流守門、嚴格型別、lint、格式、trailers 與差異檢查依候選重跑。 | `12c81c22ea3551b235220949ef4a8f98b5bdd923` 的 `initial/results.log` 記錄 Vitest 613、Node 246、工作流 4 項通過。新增跨版與拒收案例後見 `candidate/results.log`。Gemini 同版獨審、完整 CI 與 dev 合併由候選流程接續。未啟動服務、通話、部署或原卡外部驗收。                                       |
+
+#### DEV-18 首輪 CI 失敗與重驗
+
+[PR #4275](https://github.com/ajoe734/drts-fleet-platform/pull/4275) 首輪候選 `956c3066c82d0579573f44d7fd9bc512ad648d37` 已由 Gemini 獨審。[單元分片 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50752929359/job/156622674303) 在 #4258 基準上有 25 項失敗，全部來自重訂收據故障測試。其餘分片查詢時仍在執行。
+
+| 觸發情境                             | 定位與修正                                                                                                                                                                                                                           | 同一命令的重驗結果                                                                                                                        |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 重訂流程提前返回，未觸發收據寫入故障 | [#4268 的定位紀錄](../voice-w7-rebook-followup-20261212/README.md) 說明 `verifyStep` 缺少 `latestRequest`。合入 dev `bdc5955a34c36902631ab49f0a3843e17495b085`，沿用上游補齊請求與成對確認的測試資料。兩個報告目錄的程式及測試未變。 | 首輪本機 14 過、25 敗，退出 1，失敗名稱與 CI 完全相同。合入後 `2db9ab6a349a76630f9c893f16197c0551c10142` 共 45 過、0 敗、0 略過，退出 0。 |
+
+`timeout 90 node_modules/.bin/vitest run tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts --maxWorkers=1` 使用離線模擬連線。增量證據見 `.local/VOICE-E2E-REPORT-001-DEV-18/ci-50752929359/` 的 `shard1.txt`、`baseline.log`、`names.diff`、`merged.log` 與 `results.log`。新候選須重新獨審、跑完整 CI 並合併 dev。原卡的外部驗收仍待授權。
+
+### DEV-17 逐次語意評審與助理音訊
+
+`VOICE-E2E-REPORT-001-DEV-17` 合併後，原卡 `VOICE-E2E-REPORT-001` 在 `triage_retest_and_signoff` 沿用上方兩份快照與 [重新凍結覆核入口](./refreeze-review.ts)。覆核人可用下列指令找出待查的組別。組與執行位置均從 0 起算。完整音訊報告原有的評審與錄音雜湊仍須留在受控環境。
+
+```sh
+jq '.refreezeReview.scopeConsistency.cases[] | .caseId as $caseId | .groups | to_entries[] | select(.value.semantic.status != "matched") | {caseId: $caseId, group: .key, semantic: .value.semantic}' "$REVIEW_JSON"
+```
+
+- [compareGroup](./scope-consistency.ts) 要求同案、候選、profile、scope、唯一同序的 run、時間、正式歷史與執行身分均相符。每次取 [projectSemanticReview](./semantic-review.mjs) 的原始判決及計畫下限。改一筆判決會連帶改變案例摘要，故此處按執行身分綁定。修復歸屬仍獨立要求相同案例摘要。
+- [runCoverage](../voice-release-evidence/run-coverage.ts) 將評審欄位私下綁定至當次發布投影的執行物件。公開發布 JSON 不含這些欄位，重新解析或自行補欄也不能恢復綁定。[逐次核對](./semantic-consistency.ts) 依評審識別配對，忽略列序。差異只列 `index` 和固定 `fields`。人數下限、實際人數、評審集合分別為 `minimum_raters`、`rater_count`、`rater_set`。同一評審比較 `method`、`verdict`、`review_audio`。另比對觀測錄音 `observed_audio`，並重新計算評審所指錄音是否相符，對應關係改變列 `audio_binding`。即使兩側都指錯音訊，也會核對摘要是否不同。
+- 組內缺評審、缺觀測音訊、重複評審、欄位矛盾、拒收或綁定不全回 `unknown`。可定位的差異回 `mismatch`。兩側同樣人數不足或指錯音訊也不能判為 `matched`。正式 v2 契約只接受 `independent_human`，其他方法由讀取器拒收，方法差異碼另以投影層測試驗證。
+- 逐案 `semanticStatus` 優先列確定差異，所有組均相符才列相符。77 個 D2 案中沒有歷史或資料不足者待查，其餘 9 案為 `not_applicable`。相符只描述兩份來源的紀錄，保留原判決、退出碼、零實測信用與人工獨審及簽核要求。音訊位元組核實仍由原音訊讀取器處理。
+
+#### DEV-17 驗證紀錄
+
+由指定的 `1057366f3faa280cf7c67522ae32a72aa7f96716` 快轉至 `8e78a217a324e1c3d9ddbb41f59008ee684f7eae`，兩報表目錄相同。只合成來源快照、觀測、檔案及 WAV。證據位於本工作樹 `.local/VOICE-E2E-REPORT-001-DEV-17/`，最終同版 SHA、命令、退出碼與計數見 `candidate/results.log`，下表未執行項目由原卡或候選流程接續。
+
+| 觸發與驗收           | 正式路徑及結果                                                                                                                                                                                                   | 限時驗證與限制                                                                                                                                                                                                                                                            |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 同一失敗執行只改判決 | [verdict-only](./refreeze-review.test.ts) 固定 VA-L03 執行與正式失敗，兩份快照均通過檔案驗證。舊版覆核完全相同，修正後只報位置 0 的 `verdict`                                                                    | `b8d1075a00dd1f70fbea625771011036fe7b8ff2` 的 `repro.log` 退出 1，`7ceb3c1cd97f24b6a4b39e92031bbb8daf12123d` 的 `fixed.log` 退出 0。命令為 `timeout 60 node_modules/.bin/vitest run tests/unit/voice-audio-report/refreeze-review.test.ts -t verdict-only --maxWorkers=1` |
+| 評審、音訊與重試位置 | [投影測試](./semantic-consistency.test.ts) 涵蓋集合替換、方法、交換判決及音訊雙側錯綁。正式入口重封案例後驗證人數、下限、音訊、拒收、無評審、重複與換序。後次成功不抹除先前判決差異                              | `reader.log`、`order.log` 退出 0。只測合成輸入，未核發真人評審信用                                                                                                                                                                                                        |
+| 版本、完整性與保密   | [分組測試](./scope-consistency.test.ts) 及 [發布測試](../voice-release-evidence/run-coverage.test.ts) 涵蓋錯版、缺件、重複、注入、公開序列化與 86 案。另在讀取後改動最新正式狀態，原先仍給語意相符，修正後為未知 | `7d86148a1a4196b7a1a866ce0cca8d74d7d23d90` 加入測例後 `stale-repro.log` 退出 1，`828dd706c4c6922bc9284852df9c10ddff18a7ee` 的 `stale-fixed.log` 退出 0。沿用前述命令，篩選 `fixed-history`                                                                                |
+| 離線回歸及交接       | 兩報表目錄 Vitest、Node 音訊測試、工作流守門、兩目錄嚴格型別、lint、格式及 Git 檢查見 `candidate/results.log`                                                                                                    | Gemini 同版獨審、完整 hosted CI 與合併由候選流程追蹤。未啟動服務、通話、部署或代行原卡外部驗收                                                                                                                                                                            |
+
+### DEV-16 修復歸屬及重測範圍核對
+
+此增量交回原卡 `VOICE-E2E-REPORT-001` 的 `triage_retest_and_signoff`；不代行 86 案實測、真實通話、人評或外部簽核。沿用上方兩份正式快照入口。逐案讀 `refreezeReview.scopeConsistency.cases[].remediationStatus`，逐組讀 `groups[].remediation`：
+
+```sh
+jq '.refreezeReview.scopeConsistency.cases[] | select(.remediationStatus == "mismatch") | {caseId, groups: [.groups[] | select(.remediation.status == "mismatch") | .remediation.differences]}' "$REVIEW_JSON"
+```
+
+[compareGroup](./scope-consistency.ts) 先核對同案、候選、profile、scope 及完整同序且唯一的 run；[compareBoundRemediation](./remediation-consistency.ts) 再逐次核對兩個正式核對器已接受的私有案例摘要 `caseSha256`，相同失敗紀錄才比較歸屬（`layer`、`owner`、`fixTaskId`）及 `retestScope` 的案例集合。範圍依 [reconcileRemediation](./remediation-routing.mjs) 契約核對，順序不影響集合；缺少、無效或不同的案例摘要及缺少案例綁定、歸屬或範圍時回 `unknown`，不得從失敗階段或缺件推測。未有失敗或阻礙的組為 `not_applicable`；混合可比與不適用組遵循既有逐案彙整規則。發布讀取器只以同次投影的 attempt 物件 WeakMap 保留歸屬，不修改公開發布 JSON；序列化後無法恢復私有歸屬。差異只顯示組內位置與 `layer`、`owner`、`fix_task`、`retest_scope` 類別，不顯示任務、案例集合、案例摘要、執行或通話識別。原版本判決、退出碼與零實測信用不變。
+
+| 驗收／觸發                           | 正式依據及原始判斷 → 增量結果                                                                                                                                                                                                                                                                                                                                                                   | 證據與限制                                                                      |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 同案同執行不同合法範圍               | [兩目錄入口測試](./refreeze-review.test.ts) 固定候選、profile、scope、run、時間、關聯、失敗結果與後續重測，僅改 L03 失敗宣告的合法範圍（二案改為一案），其餘必要索引不變。兩份讀取器均接受。變更前 `compareD2Scopes` 未比較歸屬；測試去掉新增欄位後逐欄核對舊診斷相同；新診斷報 `retest_scope` 位置 0。                                                                                         | 合成 WAV、控制端快照；保留前後 release 公開 JSON 相同及原 findings 相同的斷言。 |
+| 同值、錯案、跨次、缺證、不適用及隱私 | [投影測試](./remediation-consistency.test.ts) 核對同值及集合換序、不同合法範圍、歸屬類別、錯案／錯置、雙次交換、缺證、公開 JSON 往返失綁及無失敗組。不完整組不報相符。                                                                                                                                                                                                                          | 不重建 owner 路由；正式入口測試核對輸出無原始識別。                             |
+| 回歸／交審                           | 起始 `origin/dev` 為 `5113ad7b788edf06993780ac0f2ffc68cc379acb`（已包含 #4216）。首次候選 `0c508ade0c18f9f207fe43230609a65ee495c8b1`：Vitest 兩目錄 557 過、Node 音訊 246 過、CI 守門 4 過；scoped TS、lint、格式檢查通過。root TS 退出 2，有 88 項非本卡 workspace exports／型別問題，無本卡診斷。R1 命令、SHA 與退出碼見本節下表及本工作樹 `.local/VOICE-E2E-REPORT-001-DEV-16/results.log`。 | 候選交 Codex 同版獨審，完整 CI／merge 待 lifecycle；不代表原卡驗收。            |
+
+#### Codex R1：不同失敗紀錄被誤認相符
+
+審查來源：PR #4234，候選 `0c508ade0c18f9f207fe43230609a65ee495c8b1`，Codex 退修 R1（2026-12-21）。[reconcileRemediation](./remediation-routing.mjs) 已驗證並保留每次 `caseSha256`；[run-coverage](../voice-release-evidence/run-coverage.ts) 用 WeakMap 綁同次正式投影；[compareGroup](./scope-consistency.ts) 只驗證同序唯一 run，原 [routing](./remediation-consistency.ts) 卻丟掉案例摘要，因此不同失敗紀錄甚至缺摘要時仍 `matched`。修正僅在既有私有投影逐次比對正式案例摘要；不同／缺少／非 64 位小寫 hex 皆 `unknown`，不公開摘要、不重算歸屬、不改任何驗收或版本判決。
+
+| Finding／驗收                   | 正式路徑與舊版重現 → 修正結果                                                                                                                                                                                                                                                                                                                                  | 命令／版次／證據                                                                                                                                                                                                                                       | 未驗                                                                    |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| R1 交換兩次失敗、錯摘要、缺摘要 | [正式入口](./refreeze-review.test.ts) 固定版本、profile、scope、run、時間、SIP 失敗，交換已重算並獲兩端讀取器接受的失敗身分。原版逐次摘要不同、執行 mismatch 但修復 matched；同版投影缺摘要亦 matched。修正版逐次為 unknown；同快照同摘要為 matched。 [投影單測](./remediation-consistency.test.ts) 核對錯綁、缺或無效摘要及雙次換序仍只要各位置同摘要可匹配。 | 首版 `0c508ade0c18f9f207fe43230609a65ee495c8b1` 執行限時 Vitest 2 敗／39 略過（正式斷言 matched≠unknown，投影 matched≠unknown），修正版見本輪交審 SHA；命令及輸出於 `.local/VOICE-E2E-REPORT-001-DEV-16/r1-repro.log`、`r1-fixed.log`、`results.log`。 | 合成快照／WAV，非真人通話；外部 CI／合併／86 案實測待 lifecycle／原卡。 |
+| 正向範圍與未執行                | [正式入口](./refreeze-review.test.ts) 相同摘要合法範圍差異仍僅 `retest_scope`，原報告與公開發布不變；同值 matched。投影測試保留無失敗 not_applicable、錯案、缺件及阻礙契約。                                                                                                                                                                                   | `058b2369fbea857bffdf3a2c35b3b1808c236aa7` 限時 Vitest 558 過／0 敗、Node 音訊 246 過／0 敗、CI 守門 4 過／0 敗，lint、格式退出 0。scoped tsc 首次退出 2（測試隱式 any／缺 `!`），修正後退出 0；最終候選重檢結果見本輪 `results.log`。                 | 同上。                                                                  |
+
+本輪證據檔在工作樹及 canonical root 的 `.local/VOICE-E2E-REPORT-001-DEV-16/`（只保存本輪小型增量 log）；交審 SHA、退出碼、精確命令及結果見 `results.log`。限時離線檢查：`timeout 180 node_modules/.bin/vitest run tests/unit/voice-audio-report/*.test.ts tests/unit/voice-release-evidence --maxWorkers=1`、`timeout 90 node --test tests/unit/voice-audio-report/*.test.mjs tests/e2e/voice-audio/evidence/evidence.test.mjs tests/e2e/voice-audio/ci/upload-summary.test.mjs tests/d2/voice-customer-service/budget-and-privacy.test.mjs`、`timeout 60 python3 -B -m unittest tools/ci/test_voice_audio_pr_checks.py`、同 DEV-11 scoped tsc／eslint／prettier、trailers 與 `git diff --check`。此回歸不聲稱全庫 typecheck 或 hosted CI 已過。
+
 ### DEV-15 交付核對
 
 起始 `origin/dev` 為 `5d5b7100411007d43bef08ce72c73b5ab17dc8ad`。從已推送的 `d819a0904` 接續，合入 `f3efa90b9e392d2a50b265c765e41639b8528a5c`，兩個報告目錄在該基準與 #4209 合併版 `59cd91010dc5d5c312fbd4b28b74c3d11f18aa95` 相同。沿用正式核對器。修正前為 `1af45f2422319b3dba8126bd22b065c5f23ac82b`，補測版為 `386d40baa6b6ac2b4510f4d01b266a0d34bc58c2`，程式及測試版為 `18d97d92892e093b6a33636444b63663507d2dc3`。本輪工作樹的 `.local/VOICE-E2E-REPORT-001-DEV-15/<短 SHA>/results.log` 記錄完整 SHA、命令與退出碼。最終候選見 handoff。

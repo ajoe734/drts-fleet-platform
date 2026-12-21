@@ -142,21 +142,33 @@ export async function executeCase({
   const cursor = instructions(plan.steps);
   const retired = new Set();
   let latestGeneration = 1;
-  const done = Promise.withResolvers();
+  let settled;
+  let done;
   let stopped = false;
   let pending;
   let disarm;
   let unsubscribe;
   let sending = false;
-  let deferredResult;
+  let deferred;
+
+  function settle(completion) {
+    if (settled) return;
+    stopped = true;
+    // Block callbacks immediately. Only a normal return from send commits
+    // the nested outcome. A throw reaches the outer guard after sending ends.
+    if (sending) {
+      deferred ??= completion;
+      return;
+    }
+    settled = completion;
+    if (completion.ok) done?.resolve(completion.value);
+    else done?.reject(completion.error);
+  }
 
   function finish(reason, gaps = []) {
     if (stopped) return;
-    stopped = true;
     if (pending?.mediaWait) pending.mediaWait.endedAtMs ??= state.atMs;
-    const outcome = result(reason, gaps);
-    if (sending) deferredResult = outcome;
-    else done.resolve(outcome);
+    settle({ ok: true, value: result(reason, gaps) });
   }
   function stopWaiting(reason) {
     const { step, mediaWait } = pending;
@@ -233,6 +245,8 @@ export async function executeCase({
     }
   }
 
+  // Only an in-window event for this call reaches the reducer. Return its
+  // boolean verdict to the recording tap, leaving ignored events undefined.
   function observe(event, now) {
     if (event.callIdHash !== callIdHash) return tick(now);
     if (event.atMs > now || event.type === "tick")
@@ -248,10 +262,15 @@ export async function executeCase({
         (event.type === "sip_bye" || event.type === "handoff_withdrawn")
       )
         finish(reduced.outcome.code);
-      return;
+      return false;
     }
     state = reduced.state;
     tick(now);
+    afterAcceptedEvent(event);
+    return true;
+  }
+
+  function afterAcceptedEvent(event) {
     if (event.type === "sip_bye") return finish("call_ended");
     if (event.type === "handoff_withdrawn") return finish("handoff_withdrawn");
     const { readback } = pending;
@@ -332,7 +351,7 @@ export async function executeCase({
     } finally {
       sending = false;
     }
-    if (deferredResult) done.resolve(deferredResult);
+    if (deferred) settle(deferred);
     else if (!stopped) advance();
   }
 
@@ -344,10 +363,9 @@ export async function executeCase({
         // Allow the reducer to see the source timestamp before clock time
         // unless the absolute deadline has already elapsed.
         if (now >= pending.deadlineMs) return tick(now);
-        action(input, now);
+        return action(input, now);
       } catch (error) {
-        stopped = true;
-        done.reject(error);
+        settle({ ok: false, error });
       }
     };
   }
@@ -369,13 +387,21 @@ export async function executeCase({
     }
     state = applyEvent(state, { type: "tick", atMs: clock.now() }).state;
     advance();
-    unsubscribe = source.subscribe({
-      event: guard(observe),
-      playback: onClock(playback),
-      end: onClock(() => stopWaiting("missing_event")),
-      error: onClock(() => finish("source_error")),
-    });
-    outcome = await done.promise;
+    if (!settled) {
+      unsubscribe = source.subscribe({
+        event: guard(observe),
+        playback: onClock(playback),
+        end: onClock(() => stopWaiting("missing_event")),
+        error: onClock(() => finish("source_error")),
+      });
+    }
+    if (settled) {
+      if (!settled.ok) throw settled.error;
+      outcome = settled.value;
+    } else {
+      done = Promise.withResolvers();
+      outcome = await done.promise;
+    }
   } finally {
     stopped = true;
     for (const cleanup of [removeAbortListener, cancelAlarm, unsubscribe]) {

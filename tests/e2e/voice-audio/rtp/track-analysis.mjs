@@ -137,6 +137,15 @@ export function unwrapSequenceNumbers(packets) {
   });
 }
 
+/** Map each extended sequence to its first packet index, in arrival order. */
+export function firstArrivalIndices(unwrappedSeq) {
+  const indices = new Map();
+  unwrappedSeq.forEach((seq, index) => {
+    if (!indices.has(seq)) indices.set(seq, index);
+  });
+  return indices;
+}
+
 function checkedArrivalTicks(arrivalMs, previousMs, sampleRateHz) {
   requireValue(Number.isFinite(arrivalMs), "invalid_arrival_time");
   if (previousMs !== null) {
@@ -208,22 +217,18 @@ function prepareTrack(packets, profile) {
     return baseTimestamp + expectedDelta;
   });
 
-  const firstArrivalIndexBySeq = new Map();
+  const firstArrivalIndexBySeq = firstArrivalIndices(unwrappedSeq);
   // Match Map's normalization of a -0 key when tracking bounds directly.
   let minSequence = Object.is(baseSeq, -0) ? 0 : baseSeq;
   let maxSequence = minSequence;
-  let duplicatePacketCount = 0;
+  const duplicatePacketCount =
+    unwrappedSeq.length - firstArrivalIndexBySeq.size;
   let reorderedPacketCount = 0;
-  unwrappedSeq.forEach((seq, index) => {
-    if (firstArrivalIndexBySeq.has(seq)) {
-      duplicatePacketCount += 1;
-      return;
-    }
-    firstArrivalIndexBySeq.set(seq, index);
+  for (const seq of firstArrivalIndexBySeq.keys()) {
     if (seq < minSequence) minSequence = seq;
     if (seq > maxSequence) maxSequence = seq;
     else if (seq < maxSequence) reorderedPacketCount += 1;
-  });
+  }
 
   return {
     ssrc: [...ssrcSet][0],

@@ -102,6 +102,7 @@ export function captureReplacementPlan(
   keys: RebookKeys,
   proposal: PreparedReplacement,
   callerPhone: string | null,
+  scenario?: "assigned-reservation",
 ) {
   const { payload } = proposal;
   strictEqual(proposal.status, "prepared", "replacement already answered");
@@ -150,12 +151,22 @@ export function captureReplacementPlan(
       Number.isSafeInteger(scope.scopeVersion),
     "qualification scope",
   );
-  strictEqual(payload.passengerCount, 6, "six passengers required");
+
   const capabilities =
     bookingRequirementsSchema.shape.requiredCapabilities.parse(
       payload.requiredCapabilities,
     );
-  ok(capabilities.includes("wheelchair"), "wheelchair required");
+  // #3887's supported control has its own exact load. Never infer the
+  // scenario from the proposal, which could silently downgrade VA-B11.
+  if (scenario === "assigned-reservation") {
+    strictEqual(product, "taxi_reservation");
+    strictEqual(payload.passengerCount, 1);
+    strictEqual(payload.luggageCount, 3);
+    deepStrictEqual(capabilities, []);
+  } else {
+    strictEqual(payload.passengerCount, 6, "six passengers required");
+    ok(capabilities.includes("wheelchair"), "wheelchair required");
+  }
   // Keep the asserted phone in memory only. A later proposal update must
   // not alter the expected product or capabilities used for the replay.
   return Object.freeze({
@@ -243,6 +254,8 @@ function assertDetail(plan: Plan, row: ReplacementRow, orderId: string) {
   );
   strictEqual(r.policyVersion, plan.policyVersion, "policy version");
   strictEqual(r.passengerCount, plan.passengerCount, "passenger count");
+  if (plan.passengerCount === 1)
+    strictEqual(r.luggageCount, 3, "luggage count");
   deepStrictEqual(
     r.requiredCapabilities,
     plan.capabilities,

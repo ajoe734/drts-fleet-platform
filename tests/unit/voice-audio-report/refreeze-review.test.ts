@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
 import type { Freeze } from "../voice-release-evidence/coverage";
-import { runCoverage } from "../voice-release-evidence/run-coverage";
+import {
+  runCoverage,
+  releaseCostsForReview,
+} from "../voice-release-evidence/run-coverage";
 import { compareD2Scopes } from "./scope-consistency";
 import { runRefreezeReview } from "./refreeze-review";
 import { afterEach, expect, it } from "vitest";
@@ -144,8 +147,15 @@ function snapshot({
   failureIdentities = [] as string[],
   omitChannel = false,
   failures = ["SIP_SIGNALING"],
+  remediationScope = retestScope,
   predecessor = null as string | null,
   skipSecondCase = false,
+  failedVerdict = "fail",
+  reviewOrder = "single",
+  secondCaseCharge = 0,
+  ceiling = 200,
+  failureCharge = null as number | null,
+  sharedRun = false,
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -157,10 +167,23 @@ function snapshot({
   const trace = (key: string) => artifact(Buffer.from(key));
   const hash = (key: string) => digestBytes(Buffer.from(key));
 
-  function livePass(
+  function usage(runKey: string, billedUsdMicros: number) {
+    return {
+      providerSessions: 1,
+      inputAudioMs: 60,
+      outputAudioMs: 60,
+      inputTokens: 10,
+      outputTokens: 8,
+      billedUsdMicros,
+      trace: trace(runKey + "-usage"),
+    };
+  }
+
+  function observedRecord(
     runKey: string,
     caseId: string,
     scope: ReturnType<typeof buildScope>,
+    failureStage?: string,
   ) {
     // Change only B04. Bind observations and delivery proof to the new
     // execution before computing case, review and run manifests.
@@ -344,15 +367,7 @@ function snapshot({
         unexpectedWrites: 0,
         readback: trace(runKey + "-db"),
       },
-      usage: {
-        providerSessions: 1,
-        inputAudioMs: 60,
-        outputAudioMs: 60,
-        inputTokens: 10,
-        outputTokens: 8,
-        billedUsdMicros: 0,
-        trace: trace(runKey + "-usage"),
-      },
+      usage: usage(runKey, caseId === "VA-B04" ? secondCaseCharge : 0),
     };
     const delivery = observed.provider.events[1]!;
     Object.assign(delivery, {
@@ -368,24 +383,41 @@ function snapshot({
         (_: unknown, i: number) => "negative_" + (i + 1),
       ),
     ];
+    const checkpoint = trace(runKey + "-sip-check");
+    const reviews = [
+      {
+        raterIdHash: hash(runKey + "-rater"),
+        method: "independent_human",
+        verdict: failureStage ? failedVerdict : "pass",
+        assistantWavSha256: assistant.wav.sha256,
+        assessment: trace(runKey + "-assessment"),
+      },
+    ];
+    if (failureStage && reviewOrder !== "single")
+      reviews.push({
+        ...reviews[0]!,
+        raterIdHash: hash(runKey + "-second-rater"),
+        verdict: "pass",
+        assessment: trace(runKey + "-second-assessment"),
+      });
     return {
       assertions: keys.map((key) => ({
         key,
         result: "pass",
         trace: trace(runKey + "-" + key),
       })),
-      semanticReviews: [
-        {
-          raterIdHash: hash(runKey + "-rater"),
-          method: "independent_human",
-          verdict: "pass",
-          assistantWavSha256: assistant.wav.sha256,
-          assessment: trace(runKey + "-assessment"),
-        },
-      ],
+      semanticReviews: reviewOrder === "reverse" ? reviews.reverse() : reviews,
       version: VERSION,
-      status: "pass",
-      evidenceLabel: LIVE,
+      ...(failureStage
+        ? {
+            status: "fail",
+            failure: {
+              firstFailedStage: failureStage,
+              lastSuccessfulStage: null,
+              trace: checkpoint,
+            },
+          }
+        : { status: "pass", evidenceLabel: LIVE }),
       execution: {
         startedAt: "2026-12-14T00:10:00.000Z",
         endedAt: "2026-12-14T00:10:01.000Z",
@@ -395,10 +427,10 @@ function snapshot({
         observed,
         checkpoints: [
           {
-            stage: "SIP_SIGNALING",
-            atMs: 10,
-            result: "pass",
-            trace: trace(`${runKey}-sip-check`),
+            stage: failureStage ?? "SIP_SIGNALING",
+            atMs: failureStage ? 950 : 10,
+            result: failureStage ? "fail" : "pass",
+            trace: checkpoint,
           },
         ],
       },
@@ -435,7 +467,7 @@ function snapshot({
         channels: 1,
         packetizationMs: 20,
       },
-      costCeilingUsdMicros: 200,
+      costCeilingUsdMicros: ceiling,
       executionAuthorization: trace(`${candidateSha}-${profile}-authorization`),
       budgetReservation: trace(`${candidateSha}-${profile}-reservation`),
       pricingSha256: hash(`${candidateSha}-${profile}-pricing`),
@@ -455,8 +487,10 @@ function snapshot({
       scope.configSha256 = hash("other-config");
     const stage = failures[number - 1];
     const suffix = failureIdentities[number - 1] ?? "";
-    const checkpoint = stage ? trace(runKey + "-checkpoint") : undefined;
-    const record = stage
+    const reviewed = stage === "DIALOGUE_SEMANTICS";
+    const checkpoint =
+      stage && !reviewed ? trace(runKey + "-checkpoint") : undefined;
+    const record = checkpoint
       ? {
           version: VERSION,
           status: "fail",
@@ -468,10 +502,15 @@ function snapshot({
             correlation: {
               attemptIdHash: hash("attempt" + suffix),
               callIdHash: hash("call" + suffix),
-              ...(!omitChannel && { channelIdHash: hash("channel" + suffix) }),
+              ...(!omitChannel && {
+                channelIdHash: hash("channel" + suffix),
+              }),
               workerSessionIdHash: hash("worker" + suffix),
             },
-            observed: {},
+            observed:
+              failureCharge === null
+                ? {}
+                : { usage: usage(runKey, failureCharge) },
             checkpoints: [
               ...(predecessor
                 ? [
@@ -494,7 +533,7 @@ function snapshot({
         }
       : skipSecondCase && caseId === "VA-B04"
         ? { version: VERSION, status: "not_run" }
-        : livePass(runKey, caseId, scope);
+        : observedRecord(runKey, caseId, scope, stage);
     const plan = {
       version: VERSION,
       cases: [
@@ -550,19 +589,23 @@ function snapshot({
       bundle: { run, plan, cases: [fullRecord] },
       pins,
       runSha256: manifestSha256(run),
-      ...(stage
-        ? {
-            remediation: {
-              [caseId]: {
-                layer: "harness",
-                owner: misroute ? "VOICE-E2E-RTP-001" : fixTaskId,
-                fixTaskId,
-                caseSha256,
-                retestScope,
+      // Leave diagnosis pending so a changed case digest cannot signal
+      // verdict drift through an unrelated routing comparison.
+      ...(reviewed
+        ? {}
+        : stage
+          ? {
+              remediation: {
+                [caseId]: {
+                  layer: "harness",
+                  owner: misroute ? "VOICE-E2E-RTP-001" : fixTaskId,
+                  fixTaskId,
+                  caseSha256,
+                  retestScope: remediationScope,
+                },
               },
-            },
-          }
-        : { retestOf: { fixTaskId: task } }),
+            }
+          : { retestOf: { fixTaskId: task } }),
     };
   }
   const audioAttempts = [
@@ -576,6 +619,21 @@ function snapshot({
         ]
       : []),
   ];
+  if (sharedRun) {
+    // One plan and one run manifest cover both successful cases.
+    const first = audioAttempts[failures.length]!;
+    const [second] = audioAttempts.splice(failures.length + 1, 1);
+    const { plan, run, cases } = first.bundle;
+    const record = { ...second!.bundle.cases[0]!, runIdHash: run.runIdHash };
+    const member = second!.bundle.run.cases[0]!;
+    member.caseSha256 = manifestSha256(record);
+    member.review!.reviewedCaseSha256 = member.caseSha256;
+    cases.push(record);
+    run.cases.push(member);
+    plan.cases.push(second!.bundle.plan.cases[0]!);
+    first.pins.planSha256 = run.planSha256 = manifestSha256(plan);
+    first.runSha256 = manifestSha256(run);
+  }
   const artifacts = [...objects].map(([immutable_ref, bytes], i) => {
     const file = "object" + i;
     if (!missing || i !== 0) writeFileSync(join(dir, file), bytes);
@@ -621,6 +679,450 @@ function attemptsFrom(dir: string): unknown[] {
   return JSON.parse(readFileSync(join(dir, "index.json"), "utf8"))
     .audioAttempts;
 }
+
+it("detects a usage-only change on one release run at the exact ceiling", async () => {
+  const audio = snapshot();
+  const alternate = snapshot({ secondCaseCharge: 200 });
+  const before = release(current, current, attemptsFrom(audio));
+  const after = release(current, current, attemptsFrom(alternate));
+  const same = await check(audio, before, 0);
+  const changed = await check(audio, after, 0);
+  const otherRead = await check(alternate, after, 0);
+  const costs = (report: typeof same.report) =>
+    report.scopeReports.find(
+      (s: { candidateSha: string }) => s.candidateSha === current,
+    ).runCosts;
+  const expected = structuredClone(costs(same.report));
+  expect(expected).toHaveLength(2);
+  expect(expected[1]).toMatchObject({
+    billedUsdMicros: 0,
+    costCeilingUsdMicros: 200,
+    budgetVerified: true,
+  });
+  expected[1].billedUsdMicros = 200;
+  expect(costs(otherRead.report)).toEqual(expected);
+  expect(changed.report).toEqual(same.report);
+  expect(changed.finding).toEqual(same.finding);
+  expect(changed.review.scopeConsistency).toEqual(same.review.scopeConsistency);
+  const published = runCoverage([after]);
+  expect(published.status).toBe(1);
+  expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
+  expect(published.stdout).toEqual(runCoverage([before]).stdout);
+  expect(JSON.stringify(changed.review) === JSON.stringify(same.review)).toBe(
+    false,
+  );
+  const group = changed.review.costConsistency.groups.find(
+    (g: { candidateSha: string }) => g.candidateSha === current,
+  );
+  expect(same.review.costConsistency.status).toBe("matched");
+  expect(changed.review.costConsistency.status).toBe("mismatch");
+  expect(group.runs).toEqual([
+    { index: 0, status: "matched", fields: [], budgetVerified: true },
+    {
+      index: 1,
+      status: "mismatch",
+      fields: ["billedUsdMicros"],
+      budgetVerified: false,
+    },
+  ]);
+  const changedRead = runCoverage([after], { forReview: true });
+  const originalRead = runCoverage([before], { forReview: true });
+  const privateCosts = (read: typeof changedRead) =>
+    releaseCostsForReview(read.release!)!.find(
+      (s) => s.candidateSha === current,
+    )!.runCosts;
+  expect(privateCosts(changedRead)).toEqual(expected);
+  expect(privateCosts(originalRead)).toEqual(costs(same.report));
+  expect(releaseCostsForReview(JSON.parse(changedRead.stdout))).toBeUndefined();
+  expect(changedRead.stdout).toEqual(published.stdout);
+  expect(JSON.stringify(changedRead.release)).not.toContain("billedUsdMicros");
+  for (const value of [
+    profile,
+    expected[1].runIdHash,
+    expected[1].attemptedAt,
+    audio,
+    after,
+    "voice-evidence://",
+    "budgetReservation",
+    "pricingSha256",
+  ]) {
+    expect(JSON.stringify(changed.review.costConsistency)).not.toContain(value);
+  }
+});
+
+it("counts one shared run once and keeps a zero subtotal with missing usage unverified", async () => {
+  const audio = snapshot({ sharedRun: true, secondCaseCharge: 73 });
+  const attempts = attemptsFrom(audio);
+  const { report, review } = await check(
+    audio,
+    release(current, current, attempts),
+    0,
+  );
+  const { costConsistency } = review;
+  expect(costConsistency.status).toBe("matched");
+  expect(costConsistency.groups).toHaveLength(2);
+  for (const group of costConsistency.groups) {
+    const active = group.candidateSha === current;
+    const scope = report.scopeReports.find(
+      (s: { candidateSha: string }) => s.candidateSha === group.candidateSha,
+    );
+    expect(scope.runCosts).toMatchObject([
+      {
+        billedUsdMicros: active ? 73 : 0,
+        casesWithUnverifiedUsage: active ? 0 : 1,
+        budgetVerified: active,
+      },
+    ]);
+    expect(group.runs).toEqual([
+      { index: 0, status: "matched", fields: [], budgetVerified: active },
+    ]);
+    if (active) {
+      for (const caseId of retestScope) {
+        const row = report.cases.find(
+          (r: { caseId: string }) => r.caseId === caseId,
+        );
+        expect(row.attempts.at(-1).runIdHash).toBe(scope.runCosts[0].runIdHash);
+      }
+    }
+  }
+  const swapped = await check(
+    audio,
+    release(current, current, attempts.reverse()),
+    0,
+  );
+  expect(swapped.review.costConsistency).toEqual(costConsistency);
+});
+
+it.each([
+  [null, 0, ["casesWithUnverifiedUsage", "budgetVerified"]],
+  [200, 201, ["billedUsdMicros", "budgetExceeded", "budgetVerified"]],
+] as const)(
+  "compares COST_BUDGET usage %s → %s before a same-scope retry",
+  async (from, to, fields) => {
+    const options = { baseline: current, failures: ["COST_BUDGET"] };
+    const audio = snapshot({ ...options, failureCharge: from });
+    const alternate = snapshot({ ...options, failureCharge: to });
+    const freeze = release(current, current, attemptsFrom(alternate));
+    const { report, review } = await check(audio, freeze);
+    expect(report.rejected).toEqual([]);
+    expect(report.scopeReports[0].runCosts[0].budgetVerified).toBe(
+      from === 200,
+    );
+    expect(review.scopeConsistency.releaseRejected).toEqual([]);
+    expect(review.costConsistency).toMatchObject({
+      status: "mismatch",
+      groups: [
+        {
+          runs: [
+            { index: 0, status: "mismatch", fields, budgetVerified: false },
+            { index: 1, status: "matched", fields: [] },
+            { index: 2, status: "matched", fields: [] },
+          ],
+        },
+      ],
+    });
+    expect(
+      report.cases.find((r: { caseId: string }) => r.caseId === "VA-L03")
+        .attempts,
+    ).toMatchObject([
+      { firstFailedStage: "COST_BUDGET", formalStatus: "failed" },
+      { formalStatus: "passed" },
+    ]);
+  },
+);
+
+it.each([{ candidate: previous }, { ceiling: 201 }])(
+  "never joins the same run hashes across a repinned scope %j",
+  async (options) => {
+    const audio = snapshot();
+    const alternate = snapshot(options);
+    const freeze = release(current, current, attemptsFrom(alternate));
+    const { review } = await check(audio, freeze, 0);
+    expect(review.scopeConsistency.releaseRejected).toEqual([]);
+    expect(review.costConsistency.status).toBe("unknown");
+    const missing = review.costConsistency.groups.flatMap(
+      (group: { runs: { gap?: string }[] }) =>
+        group.runs.map((run) => run.gap).filter(Boolean),
+    );
+    const count = "ceiling" in options ? 3 : 2;
+    expect(missing.sort()).toEqual([
+      ...Array(count).fill("missing_audio_run"),
+      ...Array(count).fill("missing_release_run"),
+    ]);
+  },
+);
+
+it("rejects a surviving cost prefix after the audio reader discards a duplicate", async () => {
+  const audio = snapshot();
+  const freeze = release(current, current, attemptsFrom(audio));
+  const path = join(audio, "index.json");
+  const index = JSON.parse(readFileSync(path, "utf8"));
+  index.audioAttempts.push(index.audioAttempts[0]);
+  writeFileSync(path, JSON.stringify(index));
+  const { report, review } = await check(audio, freeze, 2);
+  expect(report.rejected).toEqual([{ index: 3, code: "duplicate_run" }]);
+  expect(review.costConsistency).toEqual({
+    status: "unknown",
+    groups: [],
+    gaps: ["audio_input_error"],
+  });
+});
+
+it("detects a verdict-only change on the same failed execution", async () => {
+  const failures = ["DIALOGUE_SEMANTICS"];
+  const audio = snapshot({ failures });
+  const alternate = snapshot({ failures, failedVerdict: "pass" });
+  const before = release(current, current, attemptsFrom(audio));
+  const after = release(current, current, attemptsFrom(alternate));
+  const same = await check(audio, before);
+  const changed = await check(audio, after);
+  const otherRead = await check(alternate, after);
+  const select = (row: { caseId: string }) => row.caseId === "VA-L03";
+  const source = same.report.cases.find(select).attempts[0];
+  const other = otherRead.report.cases.find(select).attempts[0];
+  expect(source).toMatchObject({
+    formalStatus: "failed",
+    artifactsVerified: true,
+    semanticReview: {
+      reviews: [{ verdict: "fail", matchesObservedAudio: true }],
+    },
+  });
+  const expected = structuredClone(source);
+  expected.semanticReview.reviews[0].verdict = "pass";
+  expect(other).toEqual(expected);
+  expect(changed.report).toEqual(same.report);
+  expect(changed.finding).toEqual(same.finding);
+  const published = runCoverage([after]);
+  expect(published.status).toBe(1);
+  expect(JSON.parse(published.stdout).audioRejected).toEqual([]);
+  expect(published.stdout).toEqual(runCoverage([before]).stdout);
+  const row = changed.review.scopeConsistency.cases.find(select);
+  expect(row).toMatchObject({ status: "matched", executionStatus: "matched" });
+  expect(JSON.stringify(changed.review) === JSON.stringify(same.review)).toBe(
+    false,
+  );
+  expect(same.review.scopeConsistency.cases.find(select).semanticStatus).toBe(
+    "matched",
+  );
+  expect(row.semanticStatus).toBe("mismatch");
+  expect(row.groups[0].semantic).toEqual({
+    status: "mismatch",
+    differences: [{ index: 0, fields: ["verdict"] }],
+  });
+  for (const marker of [
+    source.semanticReview.reviews[0].raterIdHash,
+    source.semanticReview.observedAssistantWavSha256,
+    "independent_human",
+    "semanticReview",
+    audio,
+    after,
+    "voice-evidence://",
+  ]) {
+    expect(published.stdout).not.toContain(marker);
+    expect(JSON.stringify(changed.review)).not.toContain(marker);
+  }
+});
+
+it("keeps rater order immaterial and locates verdict drift before a same-scope pass", async () => {
+  const options = { baseline: current, failures: ["DIALOGUE_SEMANTICS"] };
+  const audio = snapshot({ ...options, reviewOrder: "forward" });
+  const read = async (failedVerdict: string) => {
+    const reordered = snapshot({
+      ...options,
+      failedVerdict,
+      reviewOrder: "reverse",
+    });
+    const freeze = release(current, current, attemptsFrom(reordered));
+    const { review } = await check(audio, freeze);
+    expect(review.scopeConsistency.gaps).toEqual([]);
+    const row = review.scopeConsistency.cases.find(
+      (c: { caseId: string }) => c.caseId === "VA-L03",
+    );
+    expect(row.groups).toMatchObject([
+      {
+        execution: { status: "matched" },
+        audio: { formalStatuses: ["failed", "passed"] },
+        release: { formalStatuses: ["failed", "passed"] },
+      },
+    ]);
+    return row.groups[0].semantic;
+  };
+  expect(await read("fail")).toEqual({ status: "matched", differences: [] });
+  expect(await read("pass")).toEqual({
+    status: "mismatch",
+    differences: [{ index: 0, fields: ["verdict"] }],
+  });
+});
+
+it.each([
+  ["other audio", "mismatch", ["audio_binding", "review_audio"]],
+  ["more raters", "mismatch", ["rater_count", "rater_set"]],
+  ["minimum", "mismatch", ["minimum_raters"]],
+  ["duplicate rater", "unknown", []],
+  ["no reviews", "unknown", []],
+  ["no media", "unknown", []],
+  ["invalid method", "unknown", []],
+] as const)(
+  "reads a resealed failed case with %s through both readers",
+  async (change, status, fields) => {
+    const audio = snapshot({ failures: ["DIALOGUE_SEMANTICS"] });
+    const attempts = attemptsFrom(audio);
+    const first = attempts[0] as {
+      bundle: {
+        cases: [
+          {
+            semanticReviews?: {
+              assistantWavSha256: string;
+              raterIdHash: string;
+              method: string;
+            }[];
+            execution: {
+              observed: { media?: { caller: { wav: { sha256: string } } } };
+            };
+          },
+        ];
+        plan: { cases: [{ minIndependentRaters: number }] };
+        run: { cases: [{ caseSha256: string }]; planSha256: string };
+      };
+      pins: { planSha256: string };
+      runSha256: string;
+    };
+    const {
+      cases: [record],
+      plan,
+      run,
+    } = first.bundle;
+    const review = record.semanticReviews![0]!;
+    if (change === "other audio")
+      review.assistantWavSha256 =
+        record.execution.observed.media!.caller.wav.sha256;
+    if (change === "more raters")
+      record.semanticReviews!.push({ ...review, raterIdHash: "c".repeat(64) });
+    if (change === "minimum") plan.cases[0].minIndependentRaters = 2;
+    if (change === "duplicate rater")
+      record.semanticReviews!.push({ ...review });
+    if (change === "no reviews") delete record.semanticReviews;
+    if (change === "no media") delete record.execution.observed.media;
+    if (change === "invalid method") review.method = "private-method";
+    first.pins.planSha256 = run.planSha256 = manifestSha256(plan);
+    run.cases[0].caseSha256 = manifestSha256(record);
+    first.runSha256 = manifestSha256(run);
+    const freeze = release(current, current, attempts);
+    const result = await check(audio, freeze);
+    const comparison = result.review.scopeConsistency;
+    expect(comparison.releaseRejected).toHaveLength(
+      change === "invalid method" ? 1 : 0,
+    );
+    const row = comparison.cases.find(
+      (c: { caseId: string }) => c.caseId === "VA-L03",
+    );
+    expect(row.semanticStatus).toBe(status);
+    expect(row.groups[0].semantic).toEqual(
+      fields.length
+        ? { status, differences: [{ index: 0, fields }] }
+        : { status },
+    );
+    const read = runCoverage([freeze], { forReview: true });
+    expect(read.status).toBe(1);
+    for (const value of [
+      review.assistantWavSha256,
+      review.raterIdHash,
+      review.method,
+      "c".repeat(64),
+      "voice-evidence://",
+    ]) {
+      expect(read.stdout).not.toContain(value);
+      expect(JSON.stringify(result.review)).not.toContain(value);
+    }
+    const publicRow = compareD2Scopes(
+      result.report.cases,
+      JSON.parse(read.stdout),
+      false,
+      false,
+    ).cases.find((c) => c.caseId === "VA-L03");
+    expect(publicRow!.semanticStatus).toBe("unknown");
+  },
+);
+
+it("detects a different valid retest scope on the same bound run without publishing routing", async () => {
+  const audio = snapshot({ task: "VOICE-E2E-RTP-001" });
+  const alternate = snapshot({
+    task: "VOICE-E2E-RTP-001",
+    remediationScope: ["VA-L03"],
+  });
+  const before = release(current, current, attemptsFrom(audio));
+  const after = release(current, current, attemptsFrom(alternate));
+  const same = await check(audio, before, 1);
+  const changed = await check(audio, after, 1);
+  const alternateRead = await check(alternate, after, 1);
+  const select = (row: { caseId: string }) => row.caseId === "VA-L03";
+  const failure = same.report.cases.find(select).attempts[0];
+  const other = alternateRead.report.cases.find(select).attempts[0];
+  expect(failure.remediation.retestScope).toEqual(retestScope);
+  expect(other.remediation.retestScope).toEqual(["VA-L03"]);
+  for (const key of [
+    "candidateSha",
+    "profile",
+    "scopeSha256",
+    "runIdHash",
+    "attemptedAt",
+    "formalStatus",
+    "correlation",
+    "harnessOutcome",
+  ])
+    expect(other[key]).toEqual(failure[key]);
+  expect(other.artifactsVerified).toBe(true);
+  expect(changed.report).toEqual(same.report);
+  expect(changed.finding).toEqual(same.finding);
+  // All pre-existing diagnostics miss this change: only the new private
+  // projection can distinguish two accepted and otherwise equal snapshots.
+  const previousDiagnostics = (
+    value: typeof changed.review.scopeConsistency,
+  ) => {
+    const copy = structuredClone(value);
+    for (const entry of copy.cases) {
+      delete (entry as Partial<typeof entry>).remediationStatus;
+      for (const group of entry.groups)
+        delete (group as Partial<typeof group>).remediation;
+    }
+    return copy;
+  };
+  expect(previousDiagnostics(changed.review.scopeConsistency)).toEqual(
+    previousDiagnostics(same.review.scopeConsistency),
+  );
+  expect(runCoverage([after]).status).toBe(1);
+  expect(JSON.parse(runCoverage([after]).stdout).audioRejected).toEqual([]);
+  expect(runCoverage([before]).stdout).toBe(runCoverage([after]).stdout);
+  const control = same.review.scopeConsistency.cases.find(select);
+  const row = changed.review.scopeConsistency.cases.find(select);
+  expect(row).toMatchObject({
+    status: "matched",
+    executionStatus: "matched",
+    remediationStatus: "mismatch",
+  });
+  expect(row.groups[0]).toMatchObject({
+    runBinding: "matched",
+    remediation: {
+      status: "mismatch",
+      differences: [{ index: 0, fields: ["retest_scope"] }],
+    },
+  });
+  expect(row.acceptanceStatus).toBe(control.acceptanceStatus);
+  expect(control.groups[0].remediation.status).toBe("matched");
+  expect(control.remediationStatus).toBe("unknown");
+  for (const marker of [
+    fixTaskId,
+    "VA-B04",
+    "retestScope",
+    audio,
+    after,
+    failure.runIdHash,
+    failure.correlation.callIdHash,
+  ])
+    expect(
+      JSON.stringify(changed.review.scopeConsistency.cases.find(select)),
+    ).not.toContain(marker);
+});
 
 it.each([
   ["attempt", "attemptIdHash", "attempt"],
@@ -689,6 +1191,7 @@ it.each([
     expect(control.executionStatus).toBe("matched");
     expect(row.groups[0].acceptance).toEqual(control.groups[0].acceptance);
     expect(row.executionStatus).toBe("mismatch");
+    expect(row.semanticStatus).toBe("unknown");
     expect(row.groups[0].execution).toEqual({
       status: "mismatch",
       differences: [{ index: 0, fields: [category] }],
@@ -717,6 +1220,38 @@ it("binds swapped executions to their original positions before a successful ret
   const compare = (release: typeof read.release) =>
     compareD2Scopes(cases, release ?? null, false, false).cases.find(select)!;
   const row = compare(read.release);
+  // Both formal readers accept the exchanged failures, but their verified
+  // case digests now describe different failure records at each bound run.
+  const audioFailures = cases.find(select).attempts.slice(0, 2);
+  const alternateResult = await runRefreezeReview([swapped, after]);
+  expect(alternateResult.status).toBe(1);
+  const alternate = JSON.parse(alternateResult.stdout);
+  expect(alternate.rejected).toEqual([]);
+  const digests = (attempts: { remediation: { caseSha256: string } }[]) =>
+    attempts.map((entry) => entry.remediation.caseSha256);
+  expect(digests(audioFailures)).not.toEqual(
+    digests(alternate.cases.find(select).attempts.slice(0, 2)),
+  );
+  expect(
+    compareD2Scopes(alternate.cases, read.release!, false, false).cases.find(
+      select,
+    )!.groups[0]!.remediation.status,
+  ).toBe("matched");
+  expect(row.remediationStatus).toBe("unknown");
+  expect(row.groups[0]!.remediation).toEqual({ status: "unknown" });
+  // Simulate a corrupt audio private projection after the formal read: no
+  // partial agreement is allowed even if all other routing fields match.
+  const missingDigest = structuredClone(alternate.cases);
+  delete missingDigest.find(select).byScope[0].attempts[0].remediation
+    .caseSha256;
+  const missingRow = compareD2Scopes(
+    missingDigest,
+    read.release!,
+    false,
+    false,
+  ).cases.find(select)!;
+  expect(missingRow.groups[0]!.remediation).toEqual({ status: "unknown" });
+  expect(JSON.stringify(row)).not.toContain(digests(audioFailures)[0]);
   const fields = ["attempt", "call", "channel", "worker_session"];
   expect(row).toMatchObject({
     status: "matched",
@@ -1093,6 +1628,25 @@ it("diagnoses fixed-history artifact gaps even when neither side fully accepts",
     attemptGaps: [],
   });
   expect(row.acceptanceStatus).toBe("mismatch");
+  expect(row.semanticStatus).toBe("matched");
+  const privateRead = runCoverage([freeze], { forReview: true }).release!;
+  const group = privateRead.cases
+    .find((c) => c.case_id === caseId)!
+    .items.find((item) => item.level === "D2_formal_composition_live_provider")!
+    .audioScopes[0]!;
+  // A stale summary must not pass solely because individual executions bind.
+  group.latestFormalStatus = "failed";
+  const stale = compareD2Scopes(
+    report.cases,
+    privateRead,
+    false,
+    false,
+  ).cases.find((c) => c.caseId === caseId)!;
+  expect(stale).toMatchObject({
+    status: "mismatch",
+    executionStatus: "matched",
+    semanticStatus: "unknown",
+  });
   const output = JSON.stringify(consistency);
   for (const value of [
     profile,
@@ -1194,6 +1748,7 @@ it.each(["lost failure", "changed profile"])(
     const drift = await check(audio, after, lost ? 1 : 0);
     expect(drift.report).toEqual(originalReview.report);
     expect(drift.finding).toEqual(originalReview.finding);
+    expect(drift.review.costConsistency.status).toBe("unknown");
     const consistency = drift.review.scopeConsistency;
     expect(consistency).toBeDefined();
     expect(originalReview.review.scopeConsistency.cases).toContainEqual(
@@ -1254,6 +1809,7 @@ it("separates run hashes from equal times and formal statuses", async () => {
       outcome: { status: "unknown" },
       stage: { status: "unknown" },
       execution: { status: "unknown" },
+      semantic: { status: "unknown" },
       gaps: ["run_id_mismatch"],
     });
   }
@@ -1264,6 +1820,11 @@ it("does not trust the surviving history after a duplicate run rejection", async
   const attempts = attemptsFrom(audio);
   const duplicate = release(current, current, [...attempts, attempts[0]]);
   const { review } = await check(audio, duplicate, 0);
+  expect(review.costConsistency).toEqual({
+    status: "unknown",
+    gaps: ["release_audio_rejected"],
+    groups: [],
+  });
   expect(review.scopeConsistency.gaps).toEqual(["release_audio_rejected"]);
   expect(review.scopeConsistency.releaseRejected).toEqual([
     { index: 3, code: "duplicate_run" },
@@ -1283,6 +1844,7 @@ it("does not trust the surviving history after a duplicate run rejection", async
     outcomeStatus: "unknown",
     stageStatus: "unknown",
     executionStatus: "unknown",
+    semanticStatus: "unknown",
     audioStatus: "passed",
     releaseD2: { verified: false, unexecuted: true, status: "not_run" },
     groups: [
@@ -1496,6 +2058,11 @@ it("discards a partial release projection on input error even with a valid merge
   });
   const { review } = await check(audio, freeze, 2);
   expect(review.releaseMergeSha).toBeNull();
+  expect(review.costConsistency).toEqual({
+    status: "unknown",
+    gaps: ["release_input_error"],
+    groups: [],
+  });
   expect(review.scopeConsistency.gaps).toEqual(["release_input_error"]);
   expect(
     review.scopeConsistency.cases.find(
@@ -1514,6 +2081,11 @@ it("preserves the original report's input issues and never credits an incomplete
   expect(report.inputIssues).not.toHaveLength(0);
   expect(finding.gaps).toContain("audio_input_error");
   expect(finding.gaps).toContain("unverified_failure_artifacts");
+  expect(review.costConsistency).toEqual({
+    status: "unknown",
+    gaps: ["audio_input_error"],
+    groups: [],
+  });
   expect(review.scopeConsistency.gaps).toEqual(["audio_input_error"]);
   expect(
     review.scopeConsistency.cases.find(
@@ -1524,6 +2096,7 @@ it("preserves the original report's input issues and never credits an incomplete
     outcomeStatus: "unknown",
     stageStatus: "unknown",
     executionStatus: "unknown",
+    semanticStatus: "unknown",
     groups: [{ acceptance: { status: "unknown" } }],
   });
   expect(
@@ -1557,6 +2130,7 @@ it("retains the full denominator without attempts and propagates fatal reader er
     expect(row.outcomeStatus).toBe(row.status);
     expect(row.stageStatus).toBe(row.status);
     expect(row.executionStatus).toBe(row.status);
+    expect(row.semanticStatus).toBe(row.status);
   }
   expect(
     rows.filter((row: { status: string }) => row.status === "unknown"),

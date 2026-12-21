@@ -10,8 +10,11 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { CostScope } from "../voice-audio-report/cost-consistency";
 import { bindReleaseExecution } from "../voice-audio-report/correlation-consistency";
+import { bindReleaseRemediation } from "../voice-audio-report/remediation-consistency";
 import { projectHarnessOutcome } from "../voice-audio-report/outcome-consistency";
+import { bindReleaseSemanticReview } from "../voice-audio-report/semantic-consistency";
 import { projectStages } from "../voice-audio-report/stage-consistency";
 import { reconcileReleaseCoverage, type CoverageInput } from "./coverage";
 
@@ -206,10 +209,15 @@ function gapCode(code: string) {
     .replace(/\.[a-f0-9]{64}.*$/, "");
 }
 
-export type ReleaseReport = ReturnType<typeof report>;
+export type ReleaseReport = ReturnType<typeof report>["release"];
+
+const reviewCosts = new WeakMap<ReleaseReport, CostScope[]>();
+export function releaseCostsForReview(release: ReleaseReport) {
+  return reviewCosts.get(release);
+}
 
 function report(input?: CoverageInput) {
-  const result = reconcileReleaseCoverage(input);
+  const { audioCostScopes, ...result } = reconcileReleaseCoverage(input);
   const merges = new Map<string, (string | null)[]>();
   const paths = new Map<string, string | null>();
   for (const receipt of input?.receipts ?? []) {
@@ -227,7 +235,7 @@ function report(input?: CoverageInput) {
           : null,
       );
   }
-  return {
+  const release = {
     ...result,
     audioRejected: result.audioRejected.map(({ index, code }) => ({
       index,
@@ -257,23 +265,25 @@ function report(input?: CoverageInput) {
           latestFormalStatus: scope.latestFormalStatus,
           fullyAccepted: scope.fullyAccepted,
           gaps: scope.gaps,
-          attempts: scope.attempts.map((attempt) =>
-            bindReleaseExecution(
-              {
-                runIdHash: identifier(attempt.runIdHash, digest),
-                ...projectHarnessOutcome(attempt.harnessOutcome),
-                ...projectStages(attempt),
-                attemptedAt: attempt.attemptedAt,
-                formalStatus: attempt.formalStatus,
-                gaps: attempt.gaps,
-              },
-              attempt.correlation,
-            ),
-          ),
+          attempts: scope.attempts.map((attempt) => {
+            const projected = {
+              runIdHash: identifier(attempt.runIdHash, digest),
+              ...projectHarnessOutcome(attempt.harnessOutcome),
+              ...projectStages(attempt),
+              attemptedAt: attempt.attemptedAt,
+              formalStatus: attempt.formalStatus,
+              gaps: attempt.gaps,
+            };
+            bindReleaseExecution(projected, attempt.correlation);
+            bindReleaseRemediation(projected, attempt.remediation, row.case_id);
+            bindReleaseSemanticReview(projected, attempt.semanticReview);
+            return projected;
+          }),
         })),
       })),
     })),
   };
+  return { release, audioCostScopes };
 }
 
 export function runCoverage(args: string[], { forReview = false } = {}) {
@@ -289,7 +299,10 @@ export function runCoverage(args: string[], { forReview = false } = {}) {
       source === "--initial"
         ? { input: undefined, inputIssues: [] }
         : loadDirectory(source);
-    const result = report(input);
+    const { release: result, audioCostScopes } = report(input);
+    // No cost data in the public report or in a partial read.
+    if (forReview && !inputIssues.length)
+      reviewCosts.set(result, audioCostScopes);
     const incomplete =
       result.issues.length ||
       result.audioRejected.length ||

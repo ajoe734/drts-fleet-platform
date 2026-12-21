@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { runCoverage } from "../voice-release-evidence/run-coverage";
+import { compareRunCosts, type CostScope } from "./cost-consistency";
+import {
+  runCoverage,
+  releaseCostsForReview,
+} from "../voice-release-evidence/run-coverage";
 import { compareD2Scopes, type AudioCase } from "./scope-consistency";
 
 type Result = { status: number; stdout: string; stderr: string };
@@ -18,6 +22,7 @@ type Attempt = {
   gaps: string[];
 };
 type AudioReport = {
+  scopeReports: CostScope[];
   cases: (AudioCase & { attempts: Attempt[] })[];
 };
 
@@ -176,6 +181,12 @@ function review(report: AudioReport, audioError: boolean, directory?: string) {
     prCandidateSha: pr,
     gaps,
     findings,
+    costConsistency: compareRunCosts(
+      report.scopeReports,
+      release ? releaseCostsForReview(release) : undefined,
+      audioError,
+      Boolean(release?.audioRejected.length),
+    ),
     scopeConsistency: compareD2Scopes(
       report.cases,
       release,

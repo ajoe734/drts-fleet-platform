@@ -17,6 +17,7 @@ import { displayOrderNo } from "../../../apps/referral-embed-web/lib/order-displ
 import { parsePdf } from "../../unit/billing-pdf-chinese-printable-content-20261016/pdf-parser";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import {
+  assertSafeOperationalDriverContactFixture,
   getOperationalDocumentFixture,
   prepareOperationalFleetSession,
   operationalRequestHeaders,
@@ -1100,28 +1101,32 @@ test(journeyName, async ({ browser, request }) => {
       const provisionSupply = async (
         supply: ExtraSupply,
         nonce: string,
-        phone: string,
+        contact: { email: string; mobile: string },
         effectiveUntilDate: string = future(),
       ) => {
         const effectiveFromDate = start();
         const uploadedDocuments: R14StageADocumentFact[] = [];
+        const driverBody = {
+          name: `合成測試司機 ${nonce.slice(-12)}`,
+          mobile: contact.mobile,
+          email: contact.email,
+          professionalDriverLicenseNo: `SIM-DL-${nonce}`,
+          professionalDriverLicenseExpiry: effectiveUntilDate,
+          taxiDriverRegistrationNo: `SIM-REG-${nonce}`,
+          taxiDriverRegistrationArea: "TPE",
+          taxiDriverRegistrationExpiry: effectiveUntilDate,
+          supportedServiceProductCodes: ["enterprise_dispatch"],
+          preferredVehicleSubmissionId: null,
+        };
+        // First approval can enqueue both SMS and email for this draft.
+        assertSafeOperationalDriverContactFixture(
+          driverBody,
+          "owned FULL driver",
+        );
         const driverDraft = await call(
           "fleet",
           "/control-plane-proxy/fleet-partner/supply-submissions/drivers",
-          {
-            method: "POST",
-            body: {
-              name: `合成測試司機 ${nonce.slice(-12)}`,
-              mobile: phone,
-              professionalDriverLicenseNo: `SIM-DL-${nonce}`,
-              professionalDriverLicenseExpiry: effectiveUntilDate,
-              taxiDriverRegistrationNo: `SIM-REG-${nonce}`,
-              taxiDriverRegistrationArea: "TPE",
-              taxiDriverRegistrationExpiry: effectiveUntilDate,
-              supportedServiceProductCodes: ["enterprise_dispatch"],
-              preferredVehicleSubmissionId: null,
-            },
-          },
+          { method: "POST", body: driverBody },
         );
         const driverSubmissionId = text(
           object(driverDraft.submission).submissionId,
@@ -1365,7 +1370,12 @@ test(journeyName, async ({ browser, request }) => {
             expected,
           );
           if (r14Manifest.decision === "stageA") {
-            await provisionSupply(firstSupply, nonce, phone, currentUtcDate);
+            await provisionSupply(
+              firstSupply,
+              nonce,
+              { email: "owned-first@reserved.invalid", mobile: "0900000091" },
+              currentUtcDate,
+            );
             requireFact(
               todayUtc() === currentUtcDate,
               "r14-stage-a:utc-day-changed-before-approval",
@@ -4401,9 +4411,11 @@ test(journeyName, async ({ browser, request }) => {
         ),
       );
       // Provision SECOND real supply through the original upload/review flow.
-      const secondPhone = `${phone.slice(0, -1)}${(Number(phone.slice(-1)) + 1) % 10}`;
       await finalizer.checkpoint("second-supply-provisioning");
-      await provisionSupply(extraSupply, `${nonce}-second`, secondPhone);
+      await provisionSupply(extraSupply, `${nonce}-second`, {
+        email: "owned-second@reserved.invalid",
+        mobile: "0900000092",
+      });
       const second = {
         driverId: text(extraSupply.driverId),
         vehicleId: text(extraSupply.vehicleId),

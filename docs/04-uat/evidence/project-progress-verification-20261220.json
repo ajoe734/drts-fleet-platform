@@ -1,0 +1,2678 @@
+{
+  "format": "drts_progress_verification_snapshot",
+  "schema_version": 1,
+  "document_date": "2026-12-20",
+  "timezone": "Asia/Taipei",
+  "verified_by": "ChatGPT (primary synthesis and three read-only peer audits)",
+  "repository": "ajoe734/drts-fleet-platform",
+  "source_baseline": {
+    "sha": "f12a8eeb5145f63aaeb405e3b38edc14b44957c8",
+    "tree": "e378dd4c901addb9af4db213900b3218c8bbd338",
+    "commit_time": "2026-12-20T15:15:05Z",
+    "url": "https://github.com/ajoe734/drts-fleet-platform/commit/f12a8eeb5145f63aaeb405e3b38edc14b44957c8"
+  },
+  "previous_report_baseline_sha": "59c65d7c50be389d734a69ec584f69de7c1b943b",
+  "observation_scope": "Pinned source review plus GitHub PR/run metadata, selected raw logs and downloaded existing full-booking receipt. Not a new execution or complete system UAT.",
+  "runtime_board_observed": false,
+  "runtime_board_mutated": false,
+  "adopted_by_supervisor": false,
+  "dispatch_receipt": null,
+  "pull_requests": [
+    {
+      "number": 4070,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4070",
+      "title": "[ReviewBus] VOICE-PREPARE-BOOKING-TASK-BINDING-20261216 Let a voice trip book when the model omits task_ref",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-17T02:34:57Z",
+      "merge_sha": "eb22694eab4892f529301f83df3aca917da50f55",
+      "head": "e1902c769f559ebdd97c6dafd20eea6a15168b71",
+      "head_ref": "claude2/voice-prepare-booking-task-binding-20261216",
+      "base": "dev",
+      "updated_at": "2026-12-17T02:35:00Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-PREPARE-BOOKING-TASK-BINDING-20261216",
+      "runs": [
+        {
+          "id": 49893832913,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49893832913",
+          "head_query": "e1902c769f559ebdd97c6dafd20eea6a15168b71"
+        },
+        {
+          "id": 49893832678,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49893832678",
+          "head_query": "e1902c769f559ebdd97c6dafd20eea6a15168b71"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4071,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4071",
+      "title": "VOICE-R03-NATURAL-RECORDING-CONSENT-20261210: wire a natural speech consent caller (clean, F1-F5)",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-16T12:23:49Z",
+      "merge_sha": "59c65d7c50be389d734a69ec584f69de7c1b943b",
+      "head": "c68e0b468602cbb033757467e59295dca9305c8b",
+      "head_ref": "claude2/voice-r03-natural-recording-consent-20261210-clean",
+      "base": "dev",
+      "updated_at": "2026-12-16T12:23:52Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-R03-NATURAL-RECORDING-CONSENT-20261210",
+      "runs": [
+        {
+          "id": 49787853187,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49787853187",
+          "head_query": "c68e0b468602cbb033757467e59295dca9305c8b"
+        },
+        {
+          "id": 49787853056,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49787853056",
+          "head_query": "c68e0b468602cbb033757467e59295dca9305c8b"
+        },
+        {
+          "id": 49786787955,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49786787955",
+          "head_query": "c68e0b468602cbb033757467e59295dca9305c8b"
+        },
+        {
+          "id": 49786787830,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49786787830",
+          "head_query": "c68e0b468602cbb033757467e59295dca9305c8b"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4075,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4075",
+      "title": "[ReviewBus] VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211 清掉語音只剩測試在用的舊 tool／port factory，維持單一正式入口",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-16T15:17:09Z",
+      "merge_sha": "b03b8b9d15861cf9f303e882cc34ddbd09157896",
+      "head": "5f6c7d7cc3ced800aa62e875dcfe5dc6dc51f5f6",
+      "head_ref": "gemini2/voice-r03-test-only-tool-factory-cleanup-20261211",
+      "base": "dev",
+      "updated_at": "2026-12-16T15:17:12Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211",
+      "runs": [
+        {
+          "id": 49812781203,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49812781203",
+          "head_query": "5f6c7d7cc3ced800aa62e875dcfe5dc6dc51f5f6"
+        },
+        {
+          "id": 49812781405,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49812781405",
+          "head_query": "5f6c7d7cc3ced800aa62e875dcfe5dc6dc51f5f6"
+        },
+        {
+          "id": 49812690122,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49812690122",
+          "head_query": "5f6c7d7cc3ced800aa62e875dcfe5dc6dc51f5f6"
+        },
+        {
+          "id": 49812690185,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49812690185",
+          "head_query": "5f6c7d7cc3ced800aa62e875dcfe5dc6dc51f5f6"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4143,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4143",
+      "title": "VOICE-E2E-ASTERISK-001-DEV-9: 將 Asterisk 生命週期證據綁定至 UA 啟動的通話",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-20T12:39:41Z",
+      "merge_sha": "f0eb4fe992b8dc9493a34d863cced5c694e21df5",
+      "head": "d9af4e01a90feed73cdd33c97ac3250c89e80ed7",
+      "head_ref": "codex2/voice-e2e-asterisk-001-dev-9",
+      "base": "dev",
+      "updated_at": "2026-12-20T12:39:44Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-E2E-ASTERISK-001-DEV-9",
+      "runs": [
+        {
+          "id": 50622265349,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50622265349",
+          "head_query": "d9af4e01a90feed73cdd33c97ac3250c89e80ed7"
+        },
+        {
+          "id": 50622265348,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50622265348",
+          "head_query": "d9af4e01a90feed73cdd33c97ac3250c89e80ed7"
+        },
+        {
+          "id": 50621909150,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50621909150",
+          "head_query": "d9af4e01a90feed73cdd33c97ac3250c89e80ed7"
+        },
+        {
+          "id": 50621909144,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50621909144",
+          "head_query": "d9af4e01a90feed73cdd33c97ac3250c89e80ed7"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4149,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4149",
+      "title": "[ReviewBus] VOICE-E2E-COMPOSE-001-DEV-9 強制 COMPOSE 派遣回讀唯一綁定前一步建單收據及相同案例",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-20T13:26:22Z",
+      "merge_sha": "4305face19eecd76c5607345f7017420f9e6d091",
+      "head": "08f744315b5b7f0f584d748af81e8e8f1edb348e",
+      "head_ref": "gemini/voice-e2e-compose-001-dev-9",
+      "base": "dev",
+      "updated_at": "2026-12-20T13:26:24Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-E2E-COMPOSE-001-DEV-9",
+      "runs": [
+        {
+          "id": 50627148300,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50627148300",
+          "head_query": "08f744315b5b7f0f584d748af81e8e8f1edb348e"
+        },
+        {
+          "id": 50627148333,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50627148333",
+          "head_query": "08f744315b5b7f0f584d748af81e8e8f1edb348e"
+        },
+        {
+          "id": 50626970045,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50626970045",
+          "head_query": "08f744315b5b7f0f584d748af81e8e8f1edb348e"
+        },
+        {
+          "id": 50626969990,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50626969990",
+          "head_query": "08f744315b5b7f0f584d748af81e8e8f1edb348e"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4150,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4150",
+      "title": "VOICE-E2E-REPORT-001-DEV-7: 將語音修復回歸結論綁定完整同版重測及逐案執行證據",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-20T13:30:40Z",
+      "merge_sha": "f48a9b1c7ca9a1ed81ad30b0fb9892cee6b237d6",
+      "head": "fa86fde77069c717230714d87e201d1b7ba195bb",
+      "head_ref": "codex/voice-e2e-report-001-dev-7",
+      "base": "dev",
+      "updated_at": "2026-12-20T13:30:43Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-E2E-REPORT-001-DEV-7",
+      "runs": [
+        {
+          "id": 50626562453,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50626562453",
+          "head_query": "fa86fde77069c717230714d87e201d1b7ba195bb"
+        },
+        {
+          "id": 50626562450,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50626562450",
+          "head_query": "fa86fde77069c717230714d87e201d1b7ba195bb"
+        },
+        {
+          "id": 50626457765,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50626457765",
+          "head_query": "fa86fde77069c717230714d87e201d1b7ba195bb"
+        },
+        {
+          "id": 50626457824,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50626457824",
+          "head_query": "fa86fde77069c717230714d87e201d1b7ba195bb"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4155,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4155",
+      "title": "VOICE-E2E-CI-001-DEV-10: 保留與檔案同名的 Node 離線測試案例",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-20T13:45:35Z",
+      "merge_sha": "7e16eeaac65b84868dec99353d71e68c4c916972",
+      "head": "9aa8654492155751148b0e271cb607b6a9bbcf24",
+      "head_ref": "codex/voice-e2e-ci-001-dev-10",
+      "base": "dev",
+      "updated_at": "2026-12-20T13:45:37Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-E2E-CI-001-DEV-10",
+      "runs": [
+        {
+          "id": 50629388366,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629388366",
+          "head_query": "9aa8654492155751148b0e271cb607b6a9bbcf24"
+        },
+        {
+          "id": 50629388401,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629388401",
+          "head_query": "9aa8654492155751148b0e271cb607b6a9bbcf24"
+        },
+        {
+          "id": 50629096893,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629096893",
+          "head_query": "9aa8654492155751148b0e271cb607b6a9bbcf24"
+        },
+        {
+          "id": 50629096955,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629096955",
+          "head_query": "9aa8654492155751148b0e271cb607b6a9bbcf24"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4157,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4157",
+      "title": "DEV-FIX-F5A34B893335E3D1: 等待選定行程的定位回應後再確認完成",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-20T14:22:25Z",
+      "merge_sha": "8af22fb3666c05851536366e6dca23717ebca70c",
+      "head": "8a489275c8a3c7ed126169a969bd9e7b307c9987",
+      "head_ref": "codex/dev-fix-f5a34b893335e3d1",
+      "base": "dev",
+      "updated_at": "2026-12-20T14:22:27Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "DEV-FIX-F5A34B893335E3D1",
+      "runs": [
+        {
+          "id": 50633716043,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50633716043",
+          "head_query": "8a489275c8a3c7ed126169a969bd9e7b307c9987"
+        },
+        {
+          "id": 50633716069,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50633716069",
+          "head_query": "8a489275c8a3c7ed126169a969bd9e7b307c9987"
+        },
+        {
+          "id": 50633271020,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50633271020",
+          "head_query": "8a489275c8a3c7ed126169a969bd9e7b307c9987"
+        },
+        {
+          "id": 50633270958,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50633270958",
+          "head_query": "8a489275c8a3c7ed126169a969bd9e7b307c9987"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4159,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4159",
+      "title": "fix(SR-LIVE-OPS-001-DEV): reject cross-base restore and sweep receipts",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-20T15:15:05Z",
+      "merge_sha": "f12a8eeb5145f63aaeb405e3b38edc14b44957c8",
+      "head": "50cd24e7dd90da7abd066b6c577135852aef47ad",
+      "head_ref": "pi/sr-live-ops-001-dev",
+      "base": "dev",
+      "updated_at": "2026-12-20T15:15:08Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "SR-LIVE-OPS-001-DEV",
+      "runs": [
+        {
+          "id": 50635287895,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50635287895",
+          "head_query": "50cd24e7dd90da7abd066b6c577135852aef47ad"
+        },
+        {
+          "id": 50635287880,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50635287880",
+          "head_query": "50cd24e7dd90da7abd066b6c577135852aef47ad"
+        },
+        {
+          "id": 50635086798,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50635086798",
+          "head_query": "50cd24e7dd90da7abd066b6c577135852aef47ad"
+        },
+        {
+          "id": 50635086748,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50635086748",
+          "head_query": "50cd24e7dd90da7abd066b6c577135852aef47ad"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4034,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4034",
+      "title": "VOICE-HANDOFF-ENQUEUE-ATOMICITY-20261215: 語音轉真人入列失敗時回滾通話狀態並保留完整原因",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "3f25a063451971fd638653b316fdd92ffe7d0312",
+      "head_ref": "codex/voice-handoff-enqueue-atomicity-20261215",
+      "base": "dev",
+      "updated_at": "2026-12-15T16:59:41Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-HANDOFF-ENQUEUE-ATOMICITY-20261215",
+      "runs": [
+        {
+          "id": 49596519413,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49596519413",
+          "head_query": "3f25a063451971fd638653b316fdd92ffe7d0312"
+        },
+        {
+          "id": 49596519455,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "failure",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49596519455",
+          "head_query": "3f25a063451971fd638653b316fdd92ffe7d0312"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": null,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 3887,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/3887",
+      "title": "[ReviewBus] VOICE-W7-REBOOK-PREFLIGHT-20261212 跨產品換車先查新方案，清楚分開取消與重訂的條件和確認",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "8667e5734ec339bbd62dd192641618952d976f7d",
+      "head_ref": "codex2/voice-w7-rebook-preflight-20261212-publish",
+      "base": "dev",
+      "updated_at": "2026-12-17T03:19:30Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-W7-REBOOK-PREFLIGHT-20261212",
+      "runs": [
+        {
+          "id": 49966447186,
+          "name": "Passenger real dispatch timeout and recovery",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49966447186",
+          "head_query": "8667e5734ec339bbd62dd192641618952d976f7d"
+        },
+        {
+          "id": 49966447000,
+          "name": "Ops declined-command recovery",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49966447000",
+          "head_query": "8667e5734ec339bbd62dd192641618952d976f7d"
+        },
+        {
+          "id": 49966447076,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49966447076",
+          "head_query": "8667e5734ec339bbd62dd192641618952d976f7d"
+        },
+        {
+          "id": 49966447137,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49966447137",
+          "head_query": "8667e5734ec339bbd62dd192641618952d976f7d"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "8325a1e71926be24e2f1a5f8bfc6d01d77b5f7ad",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4047,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4047",
+      "title": "[ReviewBus] DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209 司機端營運指示、配對抑制、動作回執與畫面刷新資訊",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-20T05:56:27Z",
+      "merge_sha": "4580909b4f6cdf6459e843719a3c6aa075f701d3",
+      "head": "a353bb0b9e6f5433ade17acc6d86b46b1070e3be",
+      "head_ref": "gemini2/driver-ops-instruction-and-action-receipts-20261209",
+      "base": "dev",
+      "updated_at": "2026-12-20T05:56:29Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209",
+      "runs": [
+        {
+          "id": 49779576160,
+          "name": "Passenger real dispatch timeout and recovery",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49779576160",
+          "head_query": "a353bb0b9e6f5433ade17acc6d86b46b1070e3be"
+        },
+        {
+          "id": 49779576194,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49779576194",
+          "head_query": "a353bb0b9e6f5433ade17acc6d86b46b1070e3be"
+        },
+        {
+          "id": 49779576361,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49779576361",
+          "head_query": "a353bb0b9e6f5433ade17acc6d86b46b1070e3be"
+        },
+        {
+          "id": 49779576183,
+          "name": "Ops Shell Remote Acceptance",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49779576183",
+          "head_query": "a353bb0b9e6f5433ade17acc6d86b46b1070e3be"
+        },
+        {
+          "id": 49779576161,
+          "name": "Ops declined-command recovery",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49779576161",
+          "head_query": "a353bb0b9e6f5433ade17acc6d86b46b1070e3be"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4065,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4065",
+      "title": "VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212: 修正 C07 schema 拒絕重播判讀並同步 harness §7 現況",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-16T12:59:16Z",
+      "merge_sha": "522aed85f59ecd8604d5c1d7769cadb5ba3674a3",
+      "head": "9f8a77b946e2c38815833d84a369a232bc441576",
+      "head_ref": "claude2/voice-w7-d2-provider-observations-20261212",
+      "base": "dev",
+      "updated_at": "2026-12-16T12:59:19Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212",
+      "runs": [
+        {
+          "id": 49793513122,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49793513122",
+          "head_query": "9f8a77b946e2c38815833d84a369a232bc441576"
+        },
+        {
+          "id": 49793512970,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49793512970",
+          "head_query": "9f8a77b946e2c38815833d84a369a232bc441576"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4072,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4072",
+      "title": "VOICE-E2E-REPORT-001: 更新進度證據與 Supervisor 16 項接續指令",
+      "state": "open",
+      "draft": true,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "ffbef55066ee3f6a3568df140df697515ee1a726",
+      "head_ref": "codex/supervisor-continuation-20261216",
+      "base": "dev",
+      "updated_at": "2026-12-16T12:44:06Z",
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "task_id": "VOICE-E2E-REPORT-001",
+      "runs": [
+        {
+          "id": 49799509426,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "failure",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49799509426",
+          "head_query": "ffbef55066ee3f6a3568df140df697515ee1a726"
+        },
+        {
+          "id": 49799509673,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49799509673",
+          "head_query": "ffbef55066ee3f6a3568df140df697515ee1a726"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "de17eae042f1d8f814e25a3199e24dfd970cd3a6",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 3984,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/3984",
+      "title": "VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211: 清除廢碼並補齊39份修正與驗收工作規格",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "afd2d1879fbc5d1f44a6ff419ca62d198026dab6",
+      "head_ref": "codex/project-remediation-20261215",
+      "base": "dev",
+      "updated_at": "2026-12-16T12:44:35Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211",
+      "runs": [
+        {
+          "id": 49770328652,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49770328652",
+          "head_query": "afd2d1879fbc5d1f44a6ff419ca62d198026dab6"
+        },
+        {
+          "id": 49770328738,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49770328738",
+          "head_query": "afd2d1879fbc5d1f44a6ff419ca62d198026dab6"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": null,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4057,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4057",
+      "title": "[ReviewBus] VOICE-E2E-ASTERISK-001-DEV-2 實作隔離 Asterisk 程序的受控啟停與 readiness 接線",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-16T03:54:42Z",
+      "merge_sha": "ee03a469bf72ed9e990df1fffa808e237f274a11",
+      "head": "e9202814f8492ca3ba9eeec8fa775b512149b26e",
+      "head_ref": "claude2/voice-e2e-asterisk-001-dev-2",
+      "base": "dev",
+      "updated_at": "2026-12-16T03:54:44Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-E2E-ASTERISK-001-DEV-2",
+      "runs": [
+        {
+          "id": 49707802764,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49707802764",
+          "head_query": "e9202814f8492ca3ba9eeec8fa775b512149b26e"
+        },
+        {
+          "id": 49707802738,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49707802738",
+          "head_query": "e9202814f8492ca3ba9eeec8fa775b512149b26e"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4032,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4032",
+      "title": "[ReviewBus] VOICE-E2E-ASTERISK-001-DEV-2 實作隔離 Asterisk 程序的受控啟停與 readiness 接線",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "1697d7746f0a3cb0ed434e972cb9f64a6ea342b9",
+      "head_ref": "claude/voice-e2e-asterisk-001-dev-2",
+      "base": "dev",
+      "updated_at": "2026-12-16T00:43:54Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-E2E-ASTERISK-001-DEV-2",
+      "runs": [
+        {
+          "id": 49685827732,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "failure",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49685827732",
+          "head_query": "1697d7746f0a3cb0ed434e972cb9f64a6ea342b9"
+        },
+        {
+          "id": 49685827482,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "failure",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49685827482",
+          "head_query": "1697d7746f0a3cb0ed434e972cb9f64a6ea342b9"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "d006726d83da70ae4cee674cd8d9da644165b4ae",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4062,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4062",
+      "title": "[ReviewBus] VOICE-E2E-CI-001-DEV-3 將三種離線測試執行器的原生結果轉為既有逐案核對格式",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-16T04:45:20Z",
+      "merge_sha": "40363312fc5182219dd0f9587f8ef85056750f8b",
+      "head": "86969a21cb4180f78d1a42dc2a3d446a7410b4e9",
+      "head_ref": "claude/voice-e2e-ci-001-dev-3",
+      "base": "dev",
+      "updated_at": "2026-12-16T04:45:22Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-E2E-CI-001-DEV-3",
+      "runs": [
+        {
+          "id": 49709322661,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49709322661",
+          "head_query": "86969a21cb4180f78d1a42dc2a3d446a7410b4e9"
+        },
+        {
+          "id": 49709322699,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49709322699",
+          "head_query": "86969a21cb4180f78d1a42dc2a3d446a7410b4e9"
+        },
+        {
+          "id": 49708853488,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49708853488",
+          "head_query": "86969a21cb4180f78d1a42dc2a3d446a7410b4e9"
+        },
+        {
+          "id": 49708853460,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49708853460",
+          "head_query": "86969a21cb4180f78d1a42dc2a3d446a7410b4e9"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4051,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4051",
+      "title": "[ReviewBus] VOICE-E2E-CI-001-DEV-3 將三種離線測試執行器的原生結果轉為既有逐案核對格式",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "f45c24b840ab622f6695ed00f0c2539c1b1c1a48",
+      "head_ref": "claude2/voice-e2e-ci-001-dev-3",
+      "base": "dev",
+      "updated_at": "2026-12-15T23:50:11Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-E2E-CI-001-DEV-3",
+      "runs": [
+        {
+          "id": 49677635730,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49677635730",
+          "head_query": "f45c24b840ab622f6695ed00f0c2539c1b1c1a48"
+        },
+        {
+          "id": 49677635872,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "failure",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49677635872",
+          "head_query": "f45c24b840ab622f6695ed00f0c2539c1b1c1a48"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": null,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4118,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4118",
+      "title": "VOICE-W7-REBOOK-FOLLOWUP-20261212-DEV-5: 重訂追蹤獨立提交與重連唯讀查證",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "8773f21f7bc85aaf3a285a23a77823e5e1cf2954",
+      "head_ref": "codex/voice-w7-rebook-followup-20261212-dev-5",
+      "base": "dev",
+      "updated_at": "2026-12-20T08:45:48Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-W7-REBOOK-FOLLOWUP-20261212-DEV-5",
+      "runs": [
+        {
+          "id": 50603587059,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50603587059",
+          "head_query": "8773f21f7bc85aaf3a285a23a77823e5e1cf2954"
+        },
+        {
+          "id": 50603587181,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "failure",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50603587181",
+          "head_query": "8773f21f7bc85aaf3a285a23a77823e5e1cf2954"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "a79a1d2ee5e9a8352faee25194e07ba8ab536635",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4104,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4104",
+      "title": "VOICE-W7-REBOOK-PG-20261212-DEV-3: 逐筆比對取消與重訂的公開收據和獨立 SQL 快照",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "e7c39f37581ea471af995a9b38048729597af7cd",
+      "head_ref": "codex2/voice-w7-rebook-pg-20261212-dev-3",
+      "base": "dev",
+      "updated_at": "2026-12-20T06:59:38Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "VOICE-W7-REBOOK-PG-20261212-DEV-3",
+      "runs": [
+        {
+          "id": 50593968018,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50593968018",
+          "head_query": "e7c39f37581ea471af995a9b38048729597af7cd"
+        },
+        {
+          "id": 50593968085,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "failure",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50593968085",
+          "head_query": "e7c39f37581ea471af995a9b38048729597af7cd"
+        },
+        {
+          "id": 50593811568,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50593811568",
+          "head_query": "e7c39f37581ea471af995a9b38048729597af7cd"
+        },
+        {
+          "id": 50593811633,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50593811633",
+          "head_query": "e7c39f37581ea471af995a9b38048729597af7cd"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "ae63923175a2cdf72a898a5ad66af6c55fee3f47",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4164,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4164",
+      "title": "VCS-TELEPHONY-001-DEV-2: 核對電話回撥期限、兩頁排序與 SLA 收據",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "611aeecf1bd7d6f710417c2df0af7e0b53d36fa1",
+      "head_ref": "codex/vcs-telephony-001-dev-2",
+      "base": "dev",
+      "updated_at": "2026-12-20T15:25:55Z",
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "task_id": "VCS-TELEPHONY-001-DEV-2",
+      "runs": [
+        {
+          "id": 50643660861,
+          "name": "CI",
+          "status": "queued",
+          "conclusion": null
+        },
+        {
+          "id": 50643660971,
+          "name": "CI (integration trunk)",
+          "status": "queued",
+          "conclusion": null
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "81ecccca7b19a6c5406a5a3ea2bf37a64f1e4570",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate",
+      "previous_observed_head": "d6775f0fed0c244737d1970b331832fb1a27b502",
+      "candidate_scope": "two evidence-validator files only; product callback null/epoch defect remains"
+    },
+    {
+      "number": 4166,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4166",
+      "title": "VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211: preserve full secret_mounts value in D2 probe workflow",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "b90b3a2ab097593c743d47055ff524532d5b9751",
+      "head_ref": "fix/d2-probe-secret-mounts-parsing-20261220",
+      "base": "dev",
+      "updated_at": "2026-12-20T15:19:51Z",
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "task_id": "VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211",
+      "runs": [
+        {
+          "id": 50642994717,
+          "name": "CI",
+          "status": "queued",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50642994717",
+          "head_query": "b90b3a2ab097593c743d47055ff524532d5b9751"
+        },
+        {
+          "id": 50642994723,
+          "name": "CI (integration trunk)",
+          "status": "queued",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50642994723",
+          "head_query": "b90b3a2ab097593c743d47055ff524532d5b9751"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "d6fa0a82ac53668a4ca318149bf0de746e0b0d66",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4136,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4136",
+      "title": "[ReviewBus] SR-LIVE-DRIVER-001-DEV-2 補齊司機真機證據中營運指示與動作回執的跨端一致性驗證",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "ca1da48b6749f496d5398d6439872c9ff7242881",
+      "head_ref": "codex2/sr-live-driver-001-dev-2",
+      "base": "dev",
+      "updated_at": "2026-12-20T15:01:14Z",
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "task_id": "SR-LIVE-DRIVER-001-DEV-2",
+      "runs": [
+        {
+          "id": 50640686167,
+          "name": "CI (integration trunk)",
+          "status": "queued",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50640686167",
+          "head_query": "ca1da48b6749f496d5398d6439872c9ff7242881"
+        },
+        {
+          "id": 50640686119,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50640686119",
+          "head_query": "ca1da48b6749f496d5398d6439872c9ff7242881"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "68a96d39365265129f608f8043518f5ca7722be7",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4146,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4146",
+      "title": "VOICE-E2E-RTP-001-DEV-11: 修正長時間 PCMU 擷取跨多次序號回繞時的堆疊溢位",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "631c09c25f856d3682cf3a71f60fe065cc2ba8a8",
+      "head_ref": "codex2/voice-e2e-rtp-001-dev-11",
+      "base": "dev",
+      "updated_at": "2026-12-20T15:08:33Z",
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "task_id": "VOICE-E2E-RTP-001-DEV-11",
+      "runs": [
+        {
+          "id": 50641771991,
+          "name": "CI (integration trunk)",
+          "status": "queued",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50641771991",
+          "head_query": "631c09c25f856d3682cf3a71f60fe065cc2ba8a8"
+        },
+        {
+          "id": 50641772092,
+          "name": "CI",
+          "status": "in_progress",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50641772092",
+          "head_query": "631c09c25f856d3682cf3a71f60fe065cc2ba8a8"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "b74ce9786447681dffe35edbb18e8b6a730ef505",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4152,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4152",
+      "title": "VOICE-E2E-ASTERISK-001-DEV-10: 拒絕晚於 ARI 通道結束的掛斷事件",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "5fb310dc56590d9bf5781402e1452f5c69396bcf",
+      "head_ref": "codex2/voice-e2e-asterisk-001-dev-10",
+      "base": "dev",
+      "updated_at": "2026-12-20T13:15:34Z",
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "task_id": "VOICE-E2E-ASTERISK-001-DEV-10",
+      "runs": [
+        {
+          "id": 50629971306,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "failure",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629971306",
+          "head_query": "5fb310dc56590d9bf5781402e1452f5c69396bcf"
+        },
+        {
+          "id": 50629971305,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629971305",
+          "head_query": "5fb310dc56590d9bf5781402e1452f5c69396bcf"
+        },
+        {
+          "id": 50629379006,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629379006",
+          "head_query": "5fb310dc56590d9bf5781402e1452f5c69396bcf"
+        },
+        {
+          "id": 50629379317,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50629379317",
+          "head_query": "5fb310dc56590d9bf5781402e1452f5c69396bcf"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "0344e5179045cd3e61ce70b6afa49eeb716ca180",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4165,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4165",
+      "title": "[ReviewBus] VOICE-E2E-FAULT-001-DEV-5 將雙向 RTP 捕獲的實測損傷綁定至故障觸發與恢復判定",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "6f336bd1a272e2d0781e9894327cc4f5f502ae6f",
+      "head_ref": "pi/voice-e2e-fault-001-dev-5",
+      "base": "dev",
+      "updated_at": "2026-12-20T15:22:41Z",
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "task_id": "VOICE-E2E-FAULT-001-DEV-5",
+      "runs": [
+        {
+          "id": 50643140540,
+          "name": "CI",
+          "status": "queued",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50643140540",
+          "head_query": "6f336bd1a272e2d0781e9894327cc4f5f502ae6f"
+        },
+        {
+          "id": 50643140560,
+          "name": "CI (integration trunk)",
+          "status": "queued",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50643140560",
+          "head_query": "6f336bd1a272e2d0781e9894327cc4f5f502ae6f"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "94deaaf9e41efd691b06464485ba186145b49fa8",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4162,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4162",
+      "title": "VOICE-E2E-CI-001-DEV-11: 保留 Python unittest 含空白的案例識別並核對原生子測試歸屬",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "57321110d6b74551c2e9974119dca9ceca9b1555",
+      "head_ref": "codex/voice-e2e-ci-001-dev-11",
+      "base": "dev",
+      "updated_at": "2026-12-20T14:35:40Z",
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "task_id": "VOICE-E2E-CI-001-DEV-11",
+      "runs": [
+        {
+          "id": 50638286097,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50638286097",
+          "head_query": "57321110d6b74551c2e9974119dca9ceca9b1555"
+        },
+        {
+          "id": 50638286028,
+          "name": "CI (integration trunk)",
+          "status": "queued",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50638286028",
+          "head_query": "57321110d6b74551c2e9974119dca9ceca9b1555"
+        },
+        {
+          "id": 50638010717,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50638010717",
+          "head_query": "57321110d6b74551c2e9974119dca9ceca9b1555"
+        },
+        {
+          "id": 50638010575,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50638010575",
+          "head_query": "57321110d6b74551c2e9974119dca9ceca9b1555"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "5d430b84f4d7b6652f6477b8e8bee3f4f2b366fb",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4163,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4163",
+      "title": "VOICE-E2E-REPORT-001-DEV-8: 分列語音逐案驗收責任與依證據核對的缺陷修復任務",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_sha": null,
+      "head": "403ab2f23b84c9df0554a4959cf9acaa34537a6d",
+      "head_ref": "codex2/voice-e2e-report-001-dev-8",
+      "base": "dev",
+      "updated_at": "2026-12-20T14:43:53Z",
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "task_id": "VOICE-E2E-REPORT-001-DEV-8",
+      "runs": [
+        {
+          "id": 50639147368,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50639147368",
+          "head_query": "403ab2f23b84c9df0554a4959cf9acaa34537a6d"
+        },
+        {
+          "id": 50639147332,
+          "name": "CI (integration trunk)",
+          "status": "in_progress",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50639147332",
+          "head_query": "403ab2f23b84c9df0554a4959cf9acaa34537a6d"
+        },
+        {
+          "id": 50638919730,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50638919730",
+          "head_query": "403ab2f23b84c9df0554a4959cf9acaa34537a6d"
+        },
+        {
+          "id": 50638919782,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50638919782",
+          "head_query": "403ab2f23b84c9df0554a4959cf9acaa34537a6d"
+        }
+      ],
+      "api_merge_commit_sha_not_actual_merge": "6bec0b92ee401d240a3bf865dbcd23ac6595e01b",
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4086,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4086",
+      "title": "[ReviewBus] VOICE-HANDOFF-ENQUEUE-ATOMICITY-REDO-20261217 語音轉真人入列：原因欄位容量與入列失敗回滾（重做 #4034）",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-20T06:01:19Z",
+      "merge_sha": "2ef6630d6036fcf5d6318ef57a92b0bcb43c2b2d",
+      "head": "aa6e467c8654f8eb8dd326c2aae729d28616d2d3",
+      "head_ref": "gemini2/voice-handoff-enqueue-atomicity-redo-20261217",
+      "base": "dev",
+      "updated_at": "2026-12-20T06:01:22Z",
+      "task_id": "VOICE-HANDOFF-ENQUEUE-ATOMICITY-REDO-20261217",
+      "runs": [
+        {
+          "id": 50005304217,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50005304217",
+          "head_query": "aa6e467c8654f8eb8dd326c2aae729d28616d2d3"
+        },
+        {
+          "id": 50005304272,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50005304272",
+          "head_query": "aa6e467c8654f8eb8dd326c2aae729d28616d2d3"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4074,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4074",
+      "title": "VCS-JOURNEYQA-001-DEV-2: 補齊正式錄音 API 對有效口頭同意的授權及正負向回歸",
+      "state": "closed",
+      "draft": false,
+      "merged": true,
+      "merged_at": "2026-12-16T15:10:22Z",
+      "merge_sha": "39690c7ab70fb0b918e87fc83209d739a362a564",
+      "head": "3093331ce347ca165ca9d95e00364ac7fed91222",
+      "head_ref": "gemini2/vcs-journeyqa-001-dev-2",
+      "base": "dev",
+      "updated_at": "2026-12-16T15:10:25Z",
+      "task_id": "VCS-JOURNEYQA-001-DEV-2",
+      "runs": [
+        {
+          "id": 49809153384,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49809153384",
+          "head_query": "3093331ce347ca165ca9d95e00364ac7fed91222"
+        },
+        {
+          "id": 49809153373,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49809153373",
+          "head_query": "3093331ce347ca165ca9d95e00364ac7fed91222"
+        },
+        {
+          "id": 49808561225,
+          "name": "CI",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49808561225",
+          "head_query": "3093331ce347ca165ca9d95e00364ac7fed91222"
+        },
+        {
+          "id": 49808561308,
+          "name": "CI (integration trunk)",
+          "status": "completed",
+          "conclusion": "cancelled",
+          "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49808561308",
+          "head_query": "3093331ce347ca165ca9d95e00364ac7fed91222"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "snapshot_scope": "metadata collected in this audit; refresh before changing a candidate"
+    },
+    {
+      "number": 4080,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4080",
+      "merged": true,
+      "state": "closed",
+      "head": "4ea037c412cbb3d1c8e71a49b325f13d78ed7aca",
+      "merge_sha": "c8be4bc11200702c1977df69327b6cf7033238fd",
+      "merged_at": "2026-12-20T05:57:36Z",
+      "runs": [
+        {
+          "id": 49982218284,
+          "name": "CI",
+          "conclusion": "success"
+        },
+        {
+          "id": 49982218320,
+          "name": "CI (integration trunk)",
+          "conclusion": "success"
+        }
+      ],
+      "merge_is_ancestor_of_baseline": true,
+      "task_id": "VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217"
+    }
+  ],
+  "actual_postgres_log_readbacks": [
+    {
+      "pr": 4070,
+      "candidate_sha": "e1902c769f559ebdd97c6dafd20eea6a15168b71",
+      "run_id": 49893832913,
+      "job_id": 153972340126,
+      "checkout_sha": "937991f83fbee8c2f843891466693c9fb30c1346",
+      "checkout_kind": "pull_request_test_merge",
+      "files_passed": 16,
+      "tests_passed": 269,
+      "tests_skipped": 0,
+      "focus": "task binding",
+      "focus_tests_passed": 14,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49893832913/job/153972340126",
+      "method": "read existing raw job log; not rerun in this session"
+    },
+    {
+      "pr": 4074,
+      "candidate_sha": "3093331ce347ca165ca9d95e00364ac7fed91222",
+      "run_id": 49809153373,
+      "job_id": 153462567080,
+      "checkout_sha": "14416148418a3803fce6eb971b4f44a98a56bf28",
+      "checkout_kind": "pull_request_test_merge",
+      "files_passed": 15,
+      "tests_passed": 255,
+      "tests_skipped": 0,
+      "focus": "natural recording consent",
+      "focus_tests_passed": 33,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49809153373/job/153462567080",
+      "method": "read existing raw job log; not rerun in this session"
+    },
+    {
+      "pr": 4086,
+      "candidate_sha": "aa6e467c8654f8eb8dd326c2aae729d28616d2d3",
+      "run_id": 50005304272,
+      "job_id": 154142109424,
+      "checkout_sha": "cf9002030a389d1c860855e6af70e93381cfc138",
+      "checkout_kind": "pull_request_test_merge",
+      "files_passed": 17,
+      "tests_passed": 281,
+      "tests_skipped": 0,
+      "focus": "handoff enqueue atomicity",
+      "focus_tests_passed": 12,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50005304272/job/154142109424",
+      "method": "read existing raw job log; not rerun in this session"
+    }
+  ],
+  "full_booking": {
+    "audit_date": "2026-12-20",
+    "repository": "ajoe734/drts-fleet-platform",
+    "audit_kind": "read-only GitHub API, raw job log and downloaded structured receipt; no new execution",
+    "dev_review_sha": "f12a8eeb5145f63aaeb405e3b38edc14b44957c8",
+    "pr": {
+      "number": 4054,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4054",
+      "state": "open",
+      "merged": false,
+      "head_sha": "4fc871a1e3c40bbefd21b188d0788f83d5dda277",
+      "base_sha_at_pr_snapshot": "eb22694eab4892f529301f83df3aca917da50f55",
+      "branch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "updated_at": "2026-12-17T03:07:12Z",
+      "task_id": "VOICE-E2E-LIVE-PROVIDER-001-DEV-4"
+    },
+    "workflow": {
+      "id": 49964927767,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49964927767",
+      "head_sha": "4fc871a1e3c40bbefd21b188d0788f83d5dda277",
+      "attempt": 1,
+      "conclusion": "failure",
+      "created_at": "2026-12-17T03:07:15Z",
+      "job_id": 154008892142,
+      "job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49964927767/job/154008892142",
+      "failed_steps": [
+        "Run both calls without retry",
+        "Collect only the structured receipt, including on failure"
+      ],
+      "artifact_upload": "success",
+      "job_delete": "success",
+      "newest_run_scope": "latest full-booking run returned for exact current PR4054 head; head's only three returned pull_request workflows are listed below"
+    },
+    "same_head_ci": [
+      {
+        "id": 49964927732,
+        "name": "CI",
+        "conclusion": "success"
+      },
+      {
+        "id": 49964927717,
+        "name": "CI (integration trunk)",
+        "conclusion": "success"
+      },
+      {
+        "id": 49964927767,
+        "name": "Voice full booking simulation",
+        "conclusion": "failure"
+      }
+    ],
+    "artifact": {
+      "id": 17077595268,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49964927767/artifacts/17077595268",
+      "expired": false,
+      "created_at": "2026-12-17T03:25:13Z",
+      "expires_at": "2026-12-24T03:25:12Z",
+      "zip_bytes": 7966,
+      "zip_sha256": "8c1ec6c7be75cec3568af7411aad2834688bbb97d884102da47e894ce68eab62",
+      "receipt_sha256": "2b3e53468f283c10bda2d7f64560a1b0dd6dd1078a51e29bd1719a2b25ebf538",
+      "receipt_read": true
+    },
+    "later_fix": {
+      "number": 4080,
+      "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4080",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-20T05:57:36Z",
+      "head_sha": "4ea037c412cbb3d1c8e71a49b325f13d78ed7aca",
+      "merge_sha": "c8be4bc11200702c1977df69327b6cf7033238fd",
+      "task_id": "VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217",
+      "ci": [
+        {
+          "id": 49982218284,
+          "name": "CI",
+          "conclusion": "success"
+        },
+        {
+          "id": 49982218320,
+          "name": "CI (integration trunk)",
+          "conclusion": "success"
+        }
+      ],
+      "present_in_review_dev": true,
+      "source_paths": [
+        "apps/voice-media-worker/src/server/native-voice-route.ts",
+        "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts",
+        "tests/unit/voice-gemini-confirmation-preempt-20261217/README.md",
+        "tests/unit/voice-gemini-confirmation-preempt-20261217/main-session-preempt.test.ts"
+      ],
+      "verification_level": "GitHub merge+CI metadata and local source read; author unit result claims not rerun here"
+    },
+    "conclusion": "Historical live run failed at confirmation after prepare_booking had succeeded. The related worker repair #4080 is now merged in dev; current PR4054 head and its live receipt predate that merge. Remaining task is to integrate current dev and obtain fresh exact-candidate end-to-end evidence, not duplicate the already-merged root-cause patch.",
+    "limitations": [
+      "No newly dispatched workflow, paid call, local service, deployment, task-board mutation or repository mutation by this audit.",
+      "Existing run is ARI loopback, not actual Asterisk/PBX proof; actual Asterisk/WAV evidence remains a separate acceptance item.",
+      "Run49964927767 failing is not proof that post-#4080 current dev still exhibits the same bug.",
+      "Both cases effects=0 is not a passing refusal test because neither persisted a completed refusal decision.",
+      "Ordinary CI success is not live full-booking acceptance.",
+      "The first B01 prepare_booking rejection later recovered; do not equate it to the prior task-binding root cause without fresh reproduction."
+    ],
+    "next_actions": [
+      {
+        "task_id": "VOICE-E2E-LIVE-PROVIDER-001-DEV-4",
+        "action": "Merge current dev containing #4070 and #4080 into existing candidate, preserve one original task and one harness, pin new worker/API/schema/candidate SHAs."
+      },
+      {
+        "task_id": "VOICE-E2E-LIVE-PROVIDER-001-DEV-4",
+        "action": "Run bounded hosted B01 and B01-reject under existing cumulative budget controls; no permission expansion implied by this report. Record primary/isolated connection correlation, post-readback caller audio, isolated decision, tool result, formal API/DB readback."
+      },
+      {
+        "task_id": "VOICE-E2E-LIVE-PROVIDER-001-DEV-4",
+        "action": "B01 must reach one valid order, dispatch and driver task/assignment and durable confirmation receipt according to existing strict evaluator. Refusal must actually resolve decision=reject and retain zero committing effects, not just time out."
+      },
+      {
+        "task_id": "VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217",
+        "action": "Keep merged repair and negative evidence boundaries. If fresh run still fails, attach exact source/call timing evidence and reopen/feedback via original task rather than weakening authority checks or creating alternate entry points."
+      }
+    ],
+    "receipt_summary": {
+      "candidate_sha": "4fc871a1e3c40bbefd21b188d0788f83d5dda277",
+      "run_id": "49964927767",
+      "sim_channel": "full_booking",
+      "stage": "finished",
+      "passed": false,
+      "prior_micros": 809217,
+      "run_micros": 315609,
+      "cumulative_micros": 1124826,
+      "caller": {
+        "checks": {
+          "affirm": true,
+          "confirm": true,
+          "contact": true,
+          "dropoff": true,
+          "pardon": true,
+          "party": true,
+          "pickup": true,
+          "reject": true,
+          "repeat": true,
+          "request": true,
+          "route": true,
+          "timing": true
+        },
+        "model_sha256": "bf30582eb1b012250a35b1a4a80e7dfbcf8485e7bb9de0d95efbbeef0e4ad86d",
+        "synthesizer": "sherpa-onnx-melo-tts-zh_en"
+      },
+      "cost_note": "Historical metered receipt values, not a new spend authorization or current billing total.",
+      "calls": [
+        {
+          "scenario": "B01",
+          "passed": false,
+          "stage": "confirm_and_dispatch",
+          "elapsed_ms": 166441,
+          "api_sha_match": true,
+          "candidate_sha": "4fc871a1e3c40bbefd21b188d0788f83d5dda277",
+          "connections": 1,
+          "counts": {
+            "assignments": 0,
+            "consumed": 0,
+            "dispatch": 0,
+            "jobs": 0,
+            "orders": 0,
+            "receipts": 0,
+            "tasks": 0
+          },
+          "final_session": {
+            "caller_present": true,
+            "confirmation": "awaiting_answer",
+            "decision": null,
+            "dialog": "admitted",
+            "dispatch": null,
+            "handoff_queued": false,
+            "media": "connecting",
+            "owner": "ai",
+            "proposal": "awaiting_confirmation",
+            "receipt": null,
+            "route_matches": true,
+            "session_sha256": "f3963a1bfe50ef00d8e25a9e4de0cbdccf6d6b5e251df7ba150f05e9982057ca",
+            "slot": "awaiting_answer",
+            "version": 9
+          },
+          "playback": {
+            "confirmation_sha256": "9f2eb90abcfc4918dd064d5700aeee5996e03c7f8e2bca62cb8bd01ebeef1f18",
+            "generation": 89,
+            "markers": 1,
+            "received_frames": 3301,
+            "sequence": 1
+          },
+          "media_path": "ari_loopback",
+          "provider": "gemini_live",
+          "model": "gemini-live-2.5-flash-native-audio",
+          "protocol": "v1beta1",
+          "protocol_observed": true,
+          "geo": "isolated_geocoding_fixture",
+          "geo_micros": 0,
+          "schema": {
+            "migrationCount": 147,
+            "migrationSha256": "cec168864ece34a9c48c1f0a2fd5ebdcd99c8e5b5544d2caedc38d9e5b9de0b5",
+            "postgis": "3.7.0",
+            "postgres": "16.16 (Debian 16.16-1.pgdg12+1)"
+          },
+          "collector_errors": 0,
+          "failures": [],
+          "cost_micros": 173661,
+          "api_signals": [
+            {
+              "kind": "tool_execution",
+              "outcome": "needs_input",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "ok",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "needs_input",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "needs_input",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "error_code": "RESOURCE_NOT_ACCESSIBLE",
+              "kind": "tool_execution",
+              "outcome": "rejected",
+              "status_code": 201,
+              "tool_name": "prepare_booking"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "ok",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "ok",
+              "status_code": 201,
+              "tool_name": "prepare_booking"
+            },
+            {
+              "error_code": "CONFIRMATION_NOT_ARMED",
+              "kind": "tool_execution",
+              "outcome": "rejected",
+              "status_code": 201,
+              "tool_name": "respond_to_confirmation"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "ok",
+              "status_code": 201,
+              "tool_name": "present_confirmation"
+            },
+            {
+              "kind": "confirmation_readback",
+              "status_code": 201
+            },
+            {
+              "error_code": "CONFIRMATION_SOURCE_AMBIGUOUS",
+              "kind": "tool_execution",
+              "outcome": "rejected",
+              "status_code": 201,
+              "tool_name": "respond_to_confirmation"
+            }
+          ],
+          "caller_branches": [
+            "request",
+            "pickup",
+            "pickup",
+            "route",
+            "repeat",
+            "dropoff",
+            "affirm",
+            "repeat",
+            "confirm"
+          ],
+          "location_calls": [
+            {
+              "candidates": 1,
+              "field": "pickup",
+              "has_location_ref": false,
+              "mode": "search",
+              "resolution_state": "candidates",
+              "tool": "resolve_location"
+            },
+            {
+              "candidates": 0,
+              "field": "pickup",
+              "has_location_ref": true,
+              "mode": "select",
+              "resolution_state": "operationally_validated",
+              "tool": "resolve_location"
+            },
+            {
+              "candidates": 0,
+              "field": "dropoff",
+              "has_location_ref": false,
+              "mode": "search",
+              "resolution_state": "collecting_clues",
+              "tool": "resolve_location"
+            },
+            {
+              "candidates": 1,
+              "field": "dropoff",
+              "has_location_ref": false,
+              "mode": "search",
+              "resolution_state": "candidates",
+              "tool": "resolve_location"
+            },
+            {
+              "dropoff_ref_selected": true,
+              "pickup_ref_selected": true,
+              "tool": "prepare_booking"
+            },
+            {
+              "candidates": 0,
+              "field": "dropoff",
+              "has_location_ref": true,
+              "mode": "select",
+              "resolution_state": "operationally_validated",
+              "tool": "resolve_location"
+            },
+            {
+              "dropoff_ref_selected": true,
+              "pickup_ref_selected": true,
+              "tool": "prepare_booking"
+            }
+          ]
+        },
+        {
+          "scenario": "B01-reject",
+          "passed": false,
+          "stage": "reject",
+          "elapsed_ms": 156185,
+          "api_sha_match": true,
+          "candidate_sha": "4fc871a1e3c40bbefd21b188d0788f83d5dda277",
+          "connections": 1,
+          "counts": {
+            "assignments": 0,
+            "consumed": 0,
+            "dispatch": 0,
+            "jobs": 0,
+            "orders": 0,
+            "receipts": 0,
+            "tasks": 0
+          },
+          "final_session": {
+            "caller_present": true,
+            "confirmation": "awaiting_answer",
+            "decision": null,
+            "dialog": "admitted",
+            "dispatch": null,
+            "handoff_queued": false,
+            "media": "connecting",
+            "owner": "ai",
+            "proposal": "awaiting_confirmation",
+            "receipt": null,
+            "route_matches": true,
+            "session_sha256": "766b8a03660798e1a8339988b78c7db70637f8d242226af9cd94a38860f04541",
+            "slot": "awaiting_answer",
+            "version": 4
+          },
+          "playback": {
+            "confirmation_sha256": "76d0328db84125f0e3a8707e66d6933b173abf8c1619f0eaecb0b6e62b920ab7",
+            "generation": 67,
+            "markers": 1,
+            "received_frames": 3392,
+            "sequence": 1
+          },
+          "media_path": "ari_loopback",
+          "provider": "gemini_live",
+          "model": "gemini-live-2.5-flash-native-audio",
+          "protocol": "v1beta1",
+          "protocol_observed": true,
+          "geo": "isolated_geocoding_fixture",
+          "geo_micros": 0,
+          "schema": {
+            "migrationCount": 147,
+            "migrationSha256": "cec168864ece34a9c48c1f0a2fd5ebdcd99c8e5b5544d2caedc38d9e5b9de0b5",
+            "postgis": "3.7.0",
+            "postgres": "16.16 (Debian 16.16-1.pgdg12+1)"
+          },
+          "collector_errors": 0,
+          "failures": [],
+          "cost_micros": 141948,
+          "api_signals": [
+            {
+              "kind": "tool_execution",
+              "outcome": "needs_input",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "needs_input",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "ok",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "ok",
+              "status_code": 201,
+              "tool_name": "resolve_location"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "ok",
+              "status_code": 201,
+              "tool_name": "prepare_booking"
+            },
+            {
+              "error_code": "CONFIRMATION_NOT_ARMED",
+              "kind": "tool_execution",
+              "outcome": "rejected",
+              "status_code": 201,
+              "tool_name": "respond_to_confirmation"
+            },
+            {
+              "kind": "tool_execution",
+              "outcome": "ok",
+              "status_code": 201,
+              "tool_name": "present_confirmation"
+            },
+            {
+              "kind": "confirmation_readback",
+              "status_code": 201
+            },
+            {
+              "error_code": "CONFIRMATION_SOURCE_AMBIGUOUS",
+              "kind": "tool_execution",
+              "outcome": "rejected",
+              "status_code": 201,
+              "tool_name": "respond_to_confirmation"
+            }
+          ],
+          "caller_branches": [
+            "request",
+            "pickup",
+            "route",
+            "affirm",
+            "repeat",
+            "repeat",
+            "reject"
+          ],
+          "location_calls": [
+            {
+              "candidates": 1,
+              "field": "pickup",
+              "has_location_ref": false,
+              "mode": "search",
+              "resolution_state": "candidates",
+              "tool": "resolve_location"
+            },
+            {
+              "candidates": 1,
+              "field": "dropoff",
+              "has_location_ref": false,
+              "mode": "search",
+              "resolution_state": "candidates",
+              "tool": "resolve_location"
+            },
+            {
+              "candidates": 0,
+              "field": "pickup",
+              "has_location_ref": true,
+              "mode": "select",
+              "resolution_state": "operationally_validated",
+              "tool": "resolve_location"
+            },
+            {
+              "candidates": 0,
+              "field": "dropoff",
+              "has_location_ref": true,
+              "mode": "select",
+              "resolution_state": "operationally_validated",
+              "tool": "resolve_location"
+            },
+            {
+              "dropoff_ref_selected": true,
+              "pickup_ref_selected": true,
+              "tool": "prepare_booking"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "source_review": {
+    "prepared_by": "ChatGPT independent source review (dec20_source_recheck)",
+    "baseline_sha": "f12a8eeb5145f63aaeb405e3b38edc14b44957c8",
+    "comparison_sha": "59c65d7c50be389d734a69ec584f69de7c1b943b",
+    "verification_scope": "Pinned source + git history + existing docs; no product code changes, unit/PG/PBX/provider execution or live deployment check.",
+    "files": [
+      {
+        "path": "apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts",
+        "blob_sha": "a67fa3e464927c65d8e0c4690f204726c2f2f1ef",
+        "sha256": "8e8e195dee94a52c327f5ab70aa99841945918aacaa113815b5ef0c7f703d8e9",
+        "size": 73615,
+        "identical_to_20261216_base": false,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts"
+      },
+      {
+        "path": "tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts",
+        "blob_sha": "d3dec39770b98579e82f5863cab2a23da6c44e33",
+        "sha256": "6698b5fdc4715ae76cf3014ea8265588fb13fcdebadb5accede41dd6ee0ed334",
+        "size": 39429,
+        "identical_to_20261216_base": false,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts"
+      },
+      {
+        "path": "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "blob_sha": "4b4a5b2028b8a4e08ee1f15a1ff2270919437844",
+        "sha256": "bafe7d203f340c4d9cb463e4f0cb3f4f29b8027db29a855f9b3f0e2902d0e96d",
+        "size": 220213,
+        "identical_to_20261216_base": false,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts"
+      },
+      {
+        "path": "apps/api/src/modules/passenger-app/otp/passenger-otp.service.ts",
+        "blob_sha": "d75e3a26b023d1cb6bc72cd706f53877a905f279",
+        "sha256": "78d010c1439d5a178e3813d64e28fe0fab3c3f16d835e1239fd9567ea086b6c5",
+        "size": 11989,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/passenger-app/otp/passenger-otp.service.ts"
+      },
+      {
+        "path": "packages/contracts/src/voice-agent-tools.ts",
+        "blob_sha": "70290d450f8856655b9f40c7559f5d8c0d640c84",
+        "sha256": "3f57bc6593115d5ae4f3b41aeddc522cf2f49894f13ad0490ab18985cfc5a15d",
+        "size": 56125,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/packages/contracts/src/voice-agent-tools.ts"
+      },
+      {
+        "path": "apps/api/src/modules/voice-booking/voice-callback.service.ts",
+        "blob_sha": "c604f7d863a1593a646aaa8f0463e213438aa355",
+        "sha256": "ab2f8013cb706cdaf59a7e8185f99271437398780ac1abd60c1f1440db5fe7f9",
+        "size": 75291,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-callback.service.ts"
+      },
+      {
+        "path": "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+        "blob_sha": "9bb3817eedbe8493add7115f8ffbece20460ce16",
+        "sha256": "68ff5eb88741b812c25d3483e6bd8e26d79d6f6f8f437bebdbb7061e0b3c5803",
+        "size": 16234,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts"
+      },
+      {
+        "path": "apps/voice-media-worker/src/server.ts",
+        "blob_sha": "1f2a1a974e977167146950c5186b02cd19406d32",
+        "sha256": "97c2f157502ba65ba3ac237f60db3a0c681ea713b9d52345a6f978923293e767",
+        "size": 32659,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/voice-media-worker/src/server.ts"
+      },
+      {
+        "path": "apps/voice-media-worker/src/server/native-provider-recovery.ts",
+        "blob_sha": "3b44e40b238dbf3accfaf0427d9ef54013b93a31",
+        "sha256": "ec067faa2c4a06e66ab2813312ea857f6b26985ed73079ee1b4bb95119605c9d",
+        "size": 61218,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/voice-media-worker/src/server/native-provider-recovery.ts"
+      },
+      {
+        "path": "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "blob_sha": "32e9b658fa91c3c3c5c5e8995a163ce9983d769d",
+        "sha256": "5423b8dd2f9fc8fa1e595d516894214ae036c773efa6117b93848153b427c829",
+        "size": 112755,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-booking.repository.ts"
+      },
+      {
+        "path": "docs/03-runbooks/voice-customer-service-cleanup-evidence.md",
+        "blob_sha": "8774595c39da0f90c0e5b39e911a28988afc9885",
+        "sha256": "4d895de52b9796c9aa25ba1e863d67b2ff989bf50f4cf68d13ca06ad5127ad29",
+        "size": 37899,
+        "identical_to_20261216_base": false,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/docs/03-runbooks/voice-customer-service-cleanup-evidence.md"
+      },
+      {
+        "path": "apps/passenger-web/package.json",
+        "blob_sha": "35de724fd38ff6562735243dd862e82cb9678031",
+        "sha256": "9dc81c010631fa925471294ca218e9fa5e9bc8b4018bf80ba7697af7ed439352",
+        "size": 621,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/passenger-web/package.json"
+      },
+      {
+        "path": "apps/concierge-portal-web/package.json",
+        "blob_sha": "d4e62ccd1b7838acf99a0633836a045084d16800",
+        "sha256": "b755b60c9f865f7c2b2aae6626092c1891c3b25bbb384917b040eec0a7d73d32",
+        "size": 630,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/concierge-portal-web/package.json"
+      },
+      {
+        "path": "apps/tenant-portal-web/package.json",
+        "blob_sha": "8370f45bb30b4200386c359534d76da067281005",
+        "sha256": "d8e6ac667707810394da75680b6c2b7209048a617fcef6258ec1d3fd5c13ffa9",
+        "size": 620,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/tenant-portal-web/package.json"
+      },
+      {
+        "path": "playwright.config.ts",
+        "blob_sha": "84f020a784827dd7976ccae8c33302110035d004",
+        "sha256": "74efae8492d9450d33e68cb80537670a3f4861183b4a2ca457ebd10ec9979032",
+        "size": 7806,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/playwright.config.ts"
+      },
+      {
+        "path": "playwright.concierge-map-booking.config.ts",
+        "blob_sha": "d4af866cb2558a27466c64a0aeb00021cde21334",
+        "sha256": "6e4d994516af49ceecf129758b876937af67c1c5b4e1becb9f7e2a4515c4e164",
+        "size": 2014,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/playwright.concierge-map-booking.config.ts"
+      },
+      {
+        "path": "playwright.tenant-map-booking.config.ts",
+        "blob_sha": "67a6a77e1189005829682a9461be619090df7cc5",
+        "sha256": "79da90b2c5b61db1384ce67e0650fefd1b78db43ab1ef97adaa5aebead582c75",
+        "size": 1780,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/playwright.tenant-map-booking.config.ts"
+      },
+      {
+        "path": ".github/workflows/ci.yml",
+        "blob_sha": "fd85e5611b9c7d71c5041d9a6fa71c35b81eb785",
+        "sha256": "e370c992527e1d111e5692e4173daab94128f793752360c10dccc308815cc7d2",
+        "size": 42836,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/.github/workflows/ci.yml"
+      },
+      {
+        "path": ".github/workflows/ci-integ.yml",
+        "blob_sha": "8170d93d0ca7d50c29a87b17114cc3fefad17761",
+        "sha256": "1d143b592a95b0d4907447f4a9392d1dbb29c053d7331e604edd5c4e0e0a18ed",
+        "size": 134324,
+        "identical_to_20261216_base": false,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/.github/workflows/ci-integ.yml"
+      },
+      {
+        "path": "tests/unit/voice-customer-service/query.test.ts",
+        "blob_sha": "79b5ab6fffd2d9bdd38bd3d19e43e832c267a7f4",
+        "sha256": "4e9c67dffe7c8d277029d76e95b82fcf38f4725119e708ce8e170d372381f0be",
+        "size": 16364,
+        "identical_to_20261216_base": false,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/unit/voice-customer-service/query.test.ts"
+      },
+      {
+        "path": "tests/unit/voice-customer-service/state.test.ts",
+        "blob_sha": "2969403eddeae4eae125a29f2ed3bd96ba85d58e",
+        "sha256": "2d16e0378ab379a8d2f44d792c4e4b43bd85f93678b4a0c17d26a1519ecd332c",
+        "size": 20020,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/unit/voice-customer-service/state.test.ts"
+      },
+      {
+        "path": "tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts",
+        "blob_sha": "90ce94798385f8704bd1366c31015ba746d4b027",
+        "sha256": "81cb9d52765a0ba8e619f14d922a516e6722a2455535685bd04dfc398cabdf1a",
+        "size": 46083,
+        "identical_to_20261216_base": true,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts"
+      },
+      {
+        "path": "tests/fixtures/voice-customer-service/cases-86.json",
+        "blob_sha": "a8c19a7b18e1a6a5e1dc606f9ed682b488df7fce",
+        "sha256": "2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5",
+        "size": 378332,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/fixtures/voice-customer-service/cases-86.json"
+      },
+      {
+        "path": "tests/unit/voice-gemini-confirmation-preempt-20261217/README.md",
+        "blob_sha": "cdc1a7d3271c433ecda9047a8d6b9912bccacac1",
+        "sha256": "4b9e3c317aa68b2dc1374942e8be7f0593160e07985c1d644eb30c0a24a53859",
+        "size": 25281,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/unit/voice-gemini-confirmation-preempt-20261217/README.md"
+      },
+      {
+        "path": "apps/voice-media-worker/src/server/native-voice-route.ts",
+        "blob_sha": "0ee5466a973c484638b13bd1ac42800737da89c4",
+        "sha256": "c3b36d1a182b3a4ac7c28999e90932c6f938ec46ae8c3302ee5f0f53ddf6ce54",
+        "size": 107331,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/voice-media-worker/src/server/native-voice-route.ts"
+      },
+      {
+        "path": "tests/unit/voice-audio-report/reconcile.mjs",
+        "blob_sha": "14af258edb042198b6cb381330934c6df14bcfbc",
+        "sha256": "c4742f98333d25dc566e860a74a16f977292f75615756ce0a4c93a71af04a5b5",
+        "size": 34586,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/unit/voice-audio-report/reconcile.mjs"
+      },
+      {
+        "path": ".github/workflows/voice-d2-live-provider-probe.yml",
+        "blob_sha": "ac3efc29567e586c878b4608950b130ab851dcdc",
+        "sha256": "a791267bcc12e4fe081a0a18e176f6e65d5e1dbd5af8fbf192774d0eb40c921a",
+        "size": 25464,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/.github/workflows/voice-d2-live-provider-probe.yml"
+      },
+      {
+        "path": "AI_COLLABORATION_GUIDE.md",
+        "blob_sha": "b421acdd27d110a9cfa4388dfaa3b1401db7e964",
+        "sha256": "04a601a232c585fa43be63e411aca42fac59c6942fff06def6612dc068512347",
+        "size": 20780,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/AI_COLLABORATION_GUIDE.md"
+      },
+      {
+        "path": "SUPERVISOR_OPERATING_MODEL.md",
+        "blob_sha": "8eab80f08bc7aeeb6875b598591605ae8f9dea68",
+        "sha256": "72726b3f6dd8f825aa41ddd4d1ad71a257c8b2653d4483bc4c5b07c4ce2021ac",
+        "size": 8833,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/SUPERVISOR_OPERATING_MODEL.md"
+      },
+      {
+        "path": "tools/development-orchestrator/skills/candidate-lifecycle.md",
+        "blob_sha": "0ca16e0fe54a20414366535b80c8586eedbdd5ad",
+        "sha256": "696cd2fd3cb71fdfe7e773f9a50061af97d215a556590aa90fa3279a23cb06f7",
+        "size": 8662,
+        "url": "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tools/development-orchestrator/skills/candidate-lifecycle.md"
+      }
+    ],
+    "findings": [
+      {
+        "finding": "recording_speech_api",
+        "state": "fixed_in_dev_source_regression_added",
+        "prior_refs": [
+          "C03",
+          "V05"
+        ],
+        "merge_pr": 4074,
+        "merge_sha": "39690c7ab70fb0b918e87fc83209d739a362a564",
+        "evidence": [
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts#L1624-L1804",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts#L704-L741"
+        ],
+        "observed": "readScopedRecordingConsent now accepts speech-consent with bounded reference; requires speech_llm method, speech_utterance timing, recording_disclosure purpose, affirmative flag, exact utterance/leg/sequence/echo and notice scope; DTMF remains separate. PG positive test asserts both tokens string and verifies claims. Old both-undefined equality weakness is superseded.",
+        "next": "Reuse merged implementation; validate consent/refusal/interruption and PBX recording ACK in full same-candidate audio journey. Do not open another prefix-fix implementation task.",
+        "verification": "source read only; no tests rerun by this agent"
+      },
+      {
+        "finding": "list_booking_filters",
+        "state": "confirmed_in_current_dev",
+        "prior_refs": [
+          "C09",
+          "V02"
+        ],
+        "existing_task_refs": [
+          "VCS-QUERY-001",
+          "VCS-COMPOSE-001"
+        ],
+        "evidence": [
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts#L1630-L1688",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/packages/contracts/src/voice-agent-tools.ts#L317-L325",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/docs/03-runbooks/voice-customer-service-cleanup-evidence.md#L176-L200"
+        ],
+        "observed": "Contract accepts from/to/status/hint. handleListBookings still names args _args and loops authorizedOrderIds without applying fields or stable sort. Cleanup evidence says old factory status/from/to tests were removed; this does not satisfy formal behavior.",
+        "scope": [
+          "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+          "packages/contracts/src/voice-agent-tools.ts",
+          "tests/unit/voice-customer-service/query.test.ts",
+          "tests/integration/voice-customer-service/"
+        ],
+        "positive_acceptance": [
+          "Formal gateway returns only authorized matching date/status/hint with deterministic stable order and empty result semantics.",
+          "Timezone boundary, same requestedAt tiebreak, absent dates, ambiguous hint cases."
+        ],
+        "negative_acceptance": [
+          "Filtering never expands authorized IDs; foreign, expired grant, unknown order retain fail-closed/read-unavailable behavior.",
+          "No restoration of removed query factory or hidden alternate query endpoint."
+        ],
+        "shared_writer": "voice-domain-tool-ports.ts must serialize with identity, callback and rebook owners."
+      },
+      {
+        "finding": "otp_method_delivery",
+        "state": "confirmed_in_current_dev",
+        "prior_refs": [
+          "C10",
+          "V03"
+        ],
+        "existing_task_refs": [
+          "VCS-AUTH-001",
+          "VOICE-R03-HISTORY-ORDER-AUTH-20261210"
+        ],
+        "evidence": [
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts#L995-L1160",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/passenger-app/otp/passenger-otp.service.ts#L221-L233",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/packages/contracts/src/voice-agent-tools.ts#L259-L265"
+        ],
+        "observed": "Four declared methods sms_otp/voice_otp/callback_otp/agent_assisted share otpService.request(provider=phone,purpose=login,target), which delivers through sms.sendOtp. Pending challenge/public projection records args.method despite actual SMS. No runtime success is inferred.",
+        "scope": [
+          "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+          "apps/api/src/modules/passenger-app/otp/passenger-otp.service.ts",
+          "packages/contracts/src/voice-agent-tools.ts",
+          "tests/unit/voice-customer-service/auth.test.ts"
+        ],
+        "positive_acceptance": [
+          "Expose methods only when actual delivery/agent process is implemented and bind challenge to observed actual method; demonstrate reachable landline verification or explicit natural handoff.",
+          "Each enabled method yields actual channel receipt, challenge purpose, expiry and existing grant scope."
+        ],
+        "negative_acceptance": [
+          "Unsupported requested method produces no fabricated challenge/success and no silent SMS substitution.",
+          "Callback-contact grant cannot escalate to booking/case/refund; retries cannot substitute a different delivery method."
+        ],
+        "shared_writer": "voice-domain-tool-ports.ts shared with query/callback/rebook; preserve existing identity ownership controls."
+      },
+      {
+        "finding": "callback_null_due_at",
+        "state": "confirmed_in_dev_product_gap_candidate_is_evidence_only",
+        "prior_refs": [
+          "C11",
+          "V14"
+        ],
+        "existing_task_refs": [
+          "VCS-CALLBACK-001",
+          "VOICE-R03-CALLBACK-RECIPIENT-BINDING-20261210"
+        ],
+        "candidate_pr_parent_observed": 4164,
+        "candidate_source_independently_read": true,
+        "evidence": [
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-callback.service.ts#L1460-L1490",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts#L529-L556",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts#L5562-L5578"
+        ],
+        "observed": "No schedule or unparsed window yields scheduledAt/dueAt null; durable callback invocation passes null; task mapper converts null due_at to 1970-01-01T00:00:00.000Z while record interface declares string.",
+        "next": "Original CALLBACK product owner repairs null projection through formal contract/API/PG/Ops/SLA. Existing PR4164 is the independent evidence-validator candidate; review/integrate it without treating it as a product fix or duplicating its validator.",
+        "scope": [
+          "apps/api/src/modules/voice-booking/voice-callback.service.ts",
+          "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+          "packages/contracts/src/",
+          "apps/ops-console-web/",
+          "tests/integration/voice-customer-service/"
+        ],
+        "positive_acceptance": [
+          "Null schedule roundtrip remains null or explicitly computed policy deadline with documented provenance, never synthetic epoch.",
+          "DB/service/contract/Ops UI/SLA calculation agree for unscheduled and explicit window callbacks."
+        ],
+        "negative_acceptance": [
+          "Unscheduled callback not incorrectly overdue/1970 and no arbitrary current-time replacement.",
+          "Explicit deadlines, claim/dial cancellation/idempotency, callback recipient binding unchanged."
+        ],
+        "candidate_verified_head": "611aeecf1bd7d6f710417c2df0af7e0b53d36fa1",
+        "candidate_verified_scope": "Parent and independent peer read PR4164 files: callback-due-evidence.ts and callback-due-evidence.test.ts only; no product change."
+      },
+      {
+        "finding": "tool_factory_cleanup",
+        "state": "13_removed_1_explicit_test_primitive_retained",
+        "prior_refs": [
+          "C13",
+          "V01",
+          "V09"
+        ],
+        "merge_pr": 4075,
+        "merge_sha": "b03b8b9d15861cf9f303e882cc34ddbd09157896",
+        "evidence": [
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/docs/03-runbooks/voice-customer-service-cleanup-evidence.md#L171-L227",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-booking.repository.ts#L3211-L3238",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/api/src/modules/voice-booking/voice-booking.repository.ts#L3338-L3402",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/unit/voice-customer-service/state.test.ts#L177-L180",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/tests/integration/voice-customer-service/dbqa-v0147.integration.test.ts#L639-L641"
+        ],
+        "observed": "Six obsolete tool files absent; createVoiceHandoffCoordinationPort and createVoiceConfirmationPort absent; migrated formal-path tests retained. createVoiceStatePersistencePort stays at repository3342 with unit and DBQA integration callers and is explicitly exempted in cleanup record. This overlaps PR3984 six-factory deletions; reconcile remaining non-overlap instead of blindly merging stale cleanup diff.",
+        "must_reuse": [
+          "VoiceDomainToolPorts.executeToolCall",
+          "VoiceConfirmationService",
+          "VoiceHandoffToolPorts",
+          "mapOperationReceiptRow",
+          "createVoiceStatePersistencePort until tests deliberately migrated"
+        ],
+        "next": "Root must reconcile original3984 non-overlap language/fixtures/ports and current4075; original3984 is not automatically fully merged or obsolete."
+      },
+      {
+        "finding": "legacy_worker_composition",
+        "state": "still_present_fixture_only_not_second_live_production_engine",
+        "prior_refs": [
+          "C13",
+          "V09"
+        ],
+        "evidence": [
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts#L31-L101",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/voice-media-worker/src/server.ts#L173-L200",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts#L103-L157"
+        ],
+        "observed": "server.ts still creates composeVoiceDialogueProvider + VoiceCallTurnCoordinator. Legacy provider productionCapable=false, strict env refuses, nonstrict requires explicit fixture opt-in. Same composition file also contains formal Native duplex factory.",
+        "scope": [
+          "apps/voice-media-worker/src/server.ts",
+          "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+          "apps/voice-media-worker/src/server/session-composer.ts",
+          "apps/voice-media-worker/src/server/media-worker-server.ts",
+          "tests/unit/audit-voice-application-wiring-20261003/"
+        ],
+        "positive_acceptance": [
+          "Trace entry graph and migrate still-valuable turn/fence/persistence assertions to canonical native route; remove obsolete runtime assembly/provider/env/test assumptions after references covered.",
+          "Retain admission/recording/recovery responsibilities whose POST /sessions use is still legitimate."
+        ],
+        "negative_acceptance": [
+          "Do not delete entire dialogue-provider-composition.ts or all /sessions endpoints by name.",
+          "Strict production never silently enables fixture/fallback; no permanent v1/v2 switch."
+        ]
+      },
+      {
+        "finding": "retired_app_shells",
+        "state": "source_and_ci_still_present_not_proof_of_live_deployment",
+        "prior_refs": [
+          "C13",
+          "P03",
+          "P04"
+        ],
+        "evidence": [
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/passenger-web/package.json",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/concierge-portal-web/package.json",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/tenant-portal-web/package.json",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/playwright.config.ts#L49-L66",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/playwright.concierge-map-booking.config.ts#L47-L55",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/playwright.tenant-map-booking.config.ts#L35-L42",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/.github/workflows/ci.yml#L385-L391",
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/.github/workflows/ci-integ.yml#L1189-L1195"
+        ],
+        "observed": "passenger-web/concierge-portal-web/tenant-portal-web retain dev/start/build packages, workspace membership and Playwright/CI refs. Concierge/Tenant README explicitly retired. This proves maintenance/entry residue, not active production deployment.",
+        "scope": [
+          "apps/passenger-web/",
+          "apps/concierge-portal-web/",
+          "apps/tenant-portal-web/",
+          "pnpm-workspace.yaml",
+          "pnpm-lock.yaml",
+          "playwright.config.ts",
+          "playwright.concierge-map-booking.config.ts",
+          "playwright.tenant-map-booking.config.ts",
+          ".github/workflows/ci.yml",
+          ".github/workflows/ci-integ.yml"
+        ],
+        "positive_acceptance": [
+          "Inventory and migrate map/identity/lifecycle/idempotency contracts into active surfaces before deleting packages/scripts and orphan CI/Playwright refs.",
+          "Maintain retired-host 404 and deployed-surface inventory guards, active passenger-app-web/referral/tenant-console responsibilities."
+        ],
+        "negative_acceptance": [
+          "No deletion of active passenger-app-web, no revival of retired deploytargets, no loss of retired404 safety checks."
+        ],
+        "shared_writer": "One workspace/lockfile/CI integrator; independent assertion migration leaves can parallelize."
+      },
+      {
+        "finding": "recovery_location_projection",
+        "state": "source_edge_case_still_requires_focused_validation",
+        "prior_refs": [
+          "C02",
+          "V07"
+        ],
+        "evidence": [
+          "https://github.com/ajoe734/drts-fleet-platform/blob/f12a8eeb5145f63aaeb405e3b38edc14b44957c8/apps/voice-media-worker/src/server/native-provider-recovery.ts#L468-L513"
+        ],
+        "observed": "recordLocation still returns for search without args.task_ref when prior or issued. API task-binding changed in4070 but this worker guard unchanged. This static observation is not proof of latest full-booking failure rootcause.",
+        "acceptance": [
+          "Same-session omitted-task search for second field / re-search preserves authoritative task/resolution refs across reconnect; stale version and cross-task refs remain rejected."
+        ]
+      }
+    ],
+    "prior_43_mapping_reviewed": true,
+    "runtime_board_observed": false
+  },
+  "followup_gate_failures": [
+    {
+      "pr": 4118,
+      "run_id": 50603587181,
+      "job_id": 156148821635,
+      "job": "ui-route-e2e",
+      "failure": "partner booking localization smoke zh routes canonical partner app failed /bank-demo-alpha-airport; WebServer JSON.parse Unexpected end of JSON input. Root cause attribution not established."
+    },
+    {
+      "pr": 4104,
+      "run_id": 50593968085,
+      "job_id": 156118691218,
+      "job": "Unit tests (shard 3/4)",
+      "failure": "driver-ops-forwarder-monotonicity.integration.test.ts stale-instance lost_race / direct concurrent epoch-1 write test raises ApiRequestError in relayDriverAccept when forwardedOrder.status is not broadcasted. Root cause attribution not established."
+    },
+    {
+      "pr": 4152,
+      "run_id": 50629971306,
+      "job_id": 156229941376,
+      "job": "Unit tests (shard 2/4)",
+      "failure": "voice-r03-history-order-auth-20261210/history-order-auth.test.ts Finding3 exact per-order attribution assertion deepEqual failed. Root cause attribution not established."
+    },
+    {
+      "pr": 4166,
+      "run_id": 50642240561,
+      "job_id": 156264819500,
+      "job": "Hosted D2 Live Provider Probe",
+      "workflow_conclusion": "success",
+      "dry_run": true,
+      "candidate_sha": "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d",
+      "planned_provider_sessions": 0,
+      "execution": "",
+      "failure": "gcloud.run.jobs.deploy argument --set-secrets Bad syntax for dict arg [VOICE_MEDIA_INTERNAL_KEY]. PR4166 fixes secret_mounts parsing; no actual provider success claimed."
+    }
+  ],
+  "prior_document_failure": {
+    "pr": 4072,
+    "head": "ffbef55066ee3f6a3568df140df697515ee1a726",
+    "run_id": 49799509426,
+    "job_id": 153427685710,
+    "cause": "four missing cited paths; candidate-only sources rendered as local and feedback template absent",
+    "raw_log_excerpt": [
+      "2026-12-16T12:47:52.4752464Z   docs/03-runbooks/project-supervisor-continuation-20261216.md: cites missing path `.github/workflows/voice-full-booking-sim.yml`",
+      "2026-12-16T12:47:52.4754826Z   docs/03-runbooks/project-supervisor-continuation-20261216.md: cites missing path `docs/04-uat/project-progress-feedback-20261216.md`",
+      "2026-12-16T12:47:52.4756774Z   docs/03-runbooks/project-supervisor-continuation-20261216.md: cites missing path `tests/e2e/voice-audio/provider/full-booking/README.md`",
+      "2026-12-16T12:47:52.4758892Z   docs/04-uat/project-progress-verification-20261216.md: cites missing path `docs/04-uat/project-progress-feedback-20261216.md`",
+      "2026-12-16T12:47:52.4760206Z [consistency] FAIL: 4 finding(s) introduced by this change."
+    ]
+  },
+  "callback_evidence_candidate": {
+    "number": 4164,
+    "url": "https://github.com/ajoe734/drts-fleet-platform/pull/4164",
+    "head": "611aeecf1bd7d6f710417c2df0af7e0b53d36fa1",
+    "state": "open",
+    "draft": false,
+    "merged": false,
+    "updated_at": "2026-12-20T15:25:55Z",
+    "files": [
+      {
+        "path": "tests/unit/voice-telephony-evidence/callback-due-evidence.test.ts",
+        "status": "added"
+      },
+      {
+        "path": "tests/unit/voice-telephony-evidence/callback-due-evidence.ts",
+        "status": "added"
+      }
+    ],
+    "runs": [
+      {
+        "id": 50643660861,
+        "name": "CI",
+        "status": "queued",
+        "conclusion": null
+      },
+      {
+        "id": 50643660971,
+        "name": "CI (integration trunk)",
+        "status": "queued",
+        "conclusion": null
+      }
+    ],
+    "scope_conclusion": "Evidence validator only; does not modify product callback mapper or close C11."
+  },
+  "platform_version_observation": {
+    "source": "GitHub branch and workflow_dispatch collection read; not a runtime deployment verification",
+    "main": {
+      "sha": "5dc60feff7d3b0c087433b3a985906cf35c091de",
+      "tree": "df410ea2b9ba4efa6415060bee9d0fe823619076",
+      "commit_time": "2026-12-20T15:03:05Z",
+      "url": "https://github.com/ajoe734/drts-fleet-platform/commit/5dc60feff7d3b0c087433b3a985906cf35c091de"
+    },
+    "observed_dispatch_runs": [
+      {
+        "id": 50642240561,
+        "name": "Voice D2 Live Provider Probe (VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211)",
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": "5dc60feff7d3b0c087433b3a985906cf35c091de",
+        "branch": "main",
+        "path": ".github/workflows/voice-d2-live-provider-probe.yml",
+        "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50642240561",
+        "created_at": "2026-12-20T15:12:48Z"
+      },
+      {
+        "id": 50640253375,
+        "name": "CI (integration trunk)",
+        "status": "in_progress",
+        "conclusion": null,
+        "head_sha": "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d",
+        "branch": "publish/v2026.12.20.0",
+        "path": ".github/workflows/ci-integ.yml",
+        "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50640253375",
+        "created_at": "2026-12-20T14:54:31Z"
+      },
+      {
+        "id": 50625552116,
+        "name": "Nightly publish (cut snapshot)",
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": "bd0d0e5473ad865d6d6b768e14981c8f29d22339",
+        "branch": "dev",
+        "path": ".github/workflows/nightly-publish.yml",
+        "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/50625552116",
+        "created_at": "2026-12-20T12:32:11Z"
+      },
+      {
+        "id": 49451297242,
+        "name": "Deploy — Dev",
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": "e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d",
+        "branch": "dev",
+        "path": ".github/workflows/deploy-dev.yml",
+        "url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/49451297242",
+        "created_at": "2026-12-15T02:59:20Z"
+      }
+    ]
+  },
+  "canonical_case_denominator": {
+    "path": "tests/fixtures/voice-customer-service/cases-86.json",
+    "cases": 86,
+    "d2_required": 77,
+    "non_d2_cases": [
+      "VA-M05",
+      "VA-R02",
+      "VA-R04",
+      "VA-R07",
+      "VA-R08",
+      "VA-A03",
+      "VA-A06",
+      "VA-A07",
+      "VA-A08"
+    ],
+    "is_execution_result": false
+  },
+  "verification_limits": [
+    "No product source changes in this documentation task.",
+    "No local product/DB/PBX/browser servers, new paid calls, manually dispatched workflow or deployment.",
+    "Merged source and historical scoped CI do not establish current candidate integrated acceptance.",
+    "No active Supervisor runtime task board or dispatch access; GitHub publication alone is not adoption.",
+    "V15-V18 and broad platform acceptance remain explicitly unverified here; no complete percentage inferred."
+  ],
+  "document_validation": {
+    "status": "passed_local_document_checks",
+    "checks": {
+      "docs_only_diff": 12,
+      "canonical_staged_findings": 0,
+      "relative_links_and_anchors": 119,
+      "instructions": 16,
+      "prior_work_items": 43,
+      "bidirectional_mapping": true,
+      "dependency_graph_acyclic": true,
+      "source_hashes_verified": 30,
+      "existing_receipt_hash_verified": true,
+      "runtime_claims_unobserved_and_unmutated": true
+    },
+    "repository_classification": {
+      "result": "passed",
+      "files": 8799
+    },
+    "generated_file_guard": "passed",
+    "staged_diff_check": "passed",
+    "independent_document_reviews": [
+      {
+        "focus": "full-booking and exact-candidate evidence",
+        "result": "passed",
+        "reviewer": "ChatGPT dec20_full_booking_evidence",
+        "note": "Not active-board product reviewer approval."
+      },
+      {
+        "focus": "current source, cleanup and task scopes",
+        "result": "passed_after_recorded_corrections",
+        "reviewer": "ChatGPT dec20_source_recheck",
+        "note": "Callback validator/product distinction and PG/migration test scopes corrected and re-read."
+      },
+      {
+        "focus": "PG checkout, merged replacements and original task mapping",
+        "result": "passed",
+        "reviewer": "ChatGPT dec20_merge_progress",
+        "note": "No runtime board adoption or dispatch claimed."
+      }
+    ],
+    "hosted_candidate_ci": "not_claimed_by_this_local_validation",
+    "product_tests_rerun_in_this_session": false
+  }
+}

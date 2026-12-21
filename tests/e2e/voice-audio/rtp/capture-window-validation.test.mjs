@@ -233,6 +233,7 @@ if (import.meta.main) {
   test("requires invite <= answer < end even when each WAV fits", () => {
     const input = fixture();
     input.sip.inviteMs = input.sip.answeredMs;
+    input.ari.channelStartedMs = input.sip.inviteMs;
     unchanged(input);
     input.sip.inviteMs++;
     assert.throws(() => buildTrackEvidence(input), {
