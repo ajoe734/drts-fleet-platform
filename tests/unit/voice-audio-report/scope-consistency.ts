@@ -111,7 +111,7 @@ function compareGroup(group: Group, incomplete: boolean, caseId: string) {
     stage: compareBoundStages(bound),
     execution,
     semantic: compareBoundSemantics(
-      execution.status === "matched" ? bound : null,
+      status === "matched" && execution.status === "matched" ? bound : null,
     ),
     remediation: compareBoundRemediation(bound, caseId),
     gaps,

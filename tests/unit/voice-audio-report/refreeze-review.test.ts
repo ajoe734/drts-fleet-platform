@@ -148,6 +148,7 @@ function snapshot({
   predecessor = null as string | null,
   skipSecondCase = false,
   failedVerdict = "fail",
+  reviewOrder = "single",
 } = {}) {
   const dir = directory();
   const objects = new Map<string, Buffer>();
@@ -372,21 +373,29 @@ function snapshot({
       ),
     ];
     const checkpoint = trace(runKey + "-sip-check");
+    const reviews = [
+      {
+        raterIdHash: hash(runKey + "-rater"),
+        method: "independent_human",
+        verdict: failureStage ? failedVerdict : "pass",
+        assistantWavSha256: assistant.wav.sha256,
+        assessment: trace(runKey + "-assessment"),
+      },
+    ];
+    if (failureStage && reviewOrder !== "single")
+      reviews.push({
+        ...reviews[0]!,
+        raterIdHash: hash(runKey + "-second-rater"),
+        verdict: "pass",
+        assessment: trace(runKey + "-second-assessment"),
+      });
     return {
       assertions: keys.map((key) => ({
         key,
         result: "pass",
         trace: trace(runKey + "-" + key),
       })),
-      semanticReviews: [
-        {
-          raterIdHash: hash(runKey + "-rater"),
-          method: "independent_human",
-          verdict: failureStage ? failedVerdict : "pass",
-          assistantWavSha256: assistant.wav.sha256,
-          assessment: trace(runKey + "-assessment"),
-        },
-      ],
+      semanticReviews: reviewOrder === "reverse" ? reviews.reverse() : reviews,
       version: VERSION,
       ...(failureStage
         ? {
@@ -695,6 +704,37 @@ it("detects a verdict-only change on the same failed execution", async () => {
     expect(published.stdout).not.toContain(marker);
     expect(JSON.stringify(changed.review)).not.toContain(marker);
   }
+});
+
+it("keeps rater order immaterial and locates verdict drift before a same-scope pass", async () => {
+  const options = { baseline: current, failures: ["DIALOGUE_SEMANTICS"] };
+  const audio = snapshot({ ...options, reviewOrder: "forward" });
+  const read = async (failedVerdict: string) => {
+    const reordered = snapshot({
+      ...options,
+      failedVerdict,
+      reviewOrder: "reverse",
+    });
+    const freeze = release(current, current, attemptsFrom(reordered));
+    const { review } = await check(audio, freeze);
+    expect(review.scopeConsistency.gaps).toEqual([]);
+    const row = review.scopeConsistency.cases.find(
+      (c: { caseId: string }) => c.caseId === "VA-L03",
+    );
+    expect(row.groups).toMatchObject([
+      {
+        execution: { status: "matched" },
+        audio: { formalStatuses: ["failed", "passed"] },
+        release: { formalStatuses: ["failed", "passed"] },
+      },
+    ]);
+    return row.groups[0].semantic;
+  };
+  expect(await read("fail")).toEqual({ status: "matched", differences: [] });
+  expect(await read("pass")).toEqual({
+    status: "mismatch",
+    differences: [{ index: 0, fields: ["verdict"] }],
+  });
 });
 
 it.each([
@@ -1371,6 +1411,25 @@ it("diagnoses fixed-history artifact gaps even when neither side fully accepts",
     attemptGaps: [],
   });
   expect(row.acceptanceStatus).toBe("mismatch");
+  expect(row.semanticStatus).toBe("matched");
+  const privateRead = runCoverage([freeze], { forReview: true }).release!;
+  const group = privateRead.cases
+    .find((c) => c.case_id === caseId)!
+    .items.find((item) => item.level === "D2_formal_composition_live_provider")!
+    .audioScopes[0]!;
+  // A stale summary must not pass solely because individual executions bind.
+  group.latestFormalStatus = "failed";
+  const stale = compareD2Scopes(
+    report.cases,
+    privateRead,
+    false,
+    false,
+  ).cases.find((c) => c.caseId === caseId)!;
+  expect(stale).toMatchObject({
+    status: "mismatch",
+    executionStatus: "matched",
+    semanticStatus: "unknown",
+  });
   const output = JSON.stringify(consistency);
   for (const value of [
     profile,
