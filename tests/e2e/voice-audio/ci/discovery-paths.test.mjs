@@ -30,12 +30,22 @@ function verify(snapshot, control, rows) {
     files: rows.map(({ file }) => ({ file, status })),
     tests: rows.map((row) => ({ ...row, status })),
   };
-  const bytes = manifestBytes({ checkoutSha: candidateSha, versions, report });
+  const bytes = manifestBytes({
+    checkoutSha: candidateSha,
+    workerSha: candidateSha,
+    apiSha: candidateSha,
+    schemaSha: candidateSha,
+    versions,
+    report,
+  });
   const receipt = verifyOfflineReceipt(
     {
       ...control,
       candidateSha,
       checkoutSha: candidateSha,
+      workerSha: candidateSha,
+      apiSha: candidateSha,
+      schemaSha: candidateSha,
       planSha256: snapshot.planSha256,
       missingModules: [],
       collectionVersions: versions,
