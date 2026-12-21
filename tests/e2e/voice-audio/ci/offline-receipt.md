@@ -8,7 +8,7 @@
 
 由 [COMPOSE](../compose/README.md) 控制收集與執行。以下為記憶體介面，兩個函式都不啟動 runner、不取用 URI、不寫檔。任一例外或 `offlinePassed !== true` 都須擋下並保留失敗證據。
 
-1. 控制端獨立鎖定 PR head 的完整非零 SHA，量測乾淨 checkout 的 HEAD，分別保存為 `candidateSha`、`checkoutSha`。兩者必須相同。PR merge ref 另記。依 [discovery 接線](README.md) 從候選樹取得完整 `trackedFiles`，由交付紀錄提供 `missingModules`。
+1. 控制端獨立鎖定 PR head 的完整非零 SHA，量測乾淨 checkout 的 HEAD，並獨立量測三個元件來源版本（皆為 40 位小寫十六進位非零 commit SHA），分別保存為 `candidateSha`、`checkoutSha`、`workerSha`、`apiSha`、`schemaSha`。五者必須齊備且一致。禁止由 `candidateSha` 或 `checkoutSha` 自動補齊未知實測值。PR merge ref 另記。依 [discovery 接線](README.md) 從候選樹取得完整 `trackedFiles`，由交付紀錄提供 `missingModules`。
 2. 在執行前用 [#4062 的三個 collect 函式](offline-results.md) 取得 `collectedTests`。Node 使用註冊樹及絕對檔案路徑，Vitest 使用 `ctx.collect()`，Python 使用 `TestLoader`。保存鎖定且核實的收集版本 `collectionVersions`，每份版本資料都需有 `{ node, vitest, python }` 三個非空字串。以下計畫摘要、收集資料及完整檔案樹一併保存在執行端無法改寫的位置。
 
 ```js
@@ -27,13 +27,16 @@ const { planSha256 } = buildOfflinePlan({
 });
 ```
 
-3. 獨立執行後由控制端量測 `executionVersions`，從程序終態取得整體 `status`。趁 Vitest 原生方法仍可呼叫時轉換結果。Node 的 `files` 是交給該次 runner 的 repo 相對路徑，`cwd` 是解析基準。兩個 `options` 都可傳既有的 `processOutcomeFor`。Python 每檔一列，`testIds` 沿用預收集值，`outcome.successes` 來自 `addSuccess`，`processOutcome` 必填。保留所有重複及失敗項。
+3. 獨立執行後由控制端量測 `executionVersions` 與三個元件來源版本（`workerSha`、`apiSha`、`schemaSha`），從程序終態取得整體 `status`。趁 Vitest 原生方法仍可呼叫時轉換結果。Node 的 `files` 是交給該次 runner 的 repo 相對路徑，`cwd` 是解析基準。兩個 `options` 都可傳既有的 `processOutcomeFor`。Python 每檔一列，`testIds` 沿用預收集值，`outcome.successes` 來自 `addSuccess`，`processOutcome` 必填。保留所有重複及失敗項。已移除忽略元件版本的舊編碼路徑；缺少或格式不符的 `metadata` 欄位（含 `workerSha`、`apiSha`、`schemaSha`、`candidateSha`、`checkoutSha`、全零 SHA 及未知欄位）一律拋出 `EvidenceError`。
 
 ```js
 const original = encodeOfflineReceipt(
   {
     candidateSha,
     checkoutSha,
+    workerSha,
+    apiSha,
+    schemaSha,
     planSha256,
     versions: executionVersions,
     status,
@@ -47,13 +50,16 @@ const original = encodeOfflineReceipt(
 const artifact = artifactRef(digestBytes(original));
 ```
 
-4. 受控採集端在產生原件時固定 `artifact`，隨同上述控制資料在獨立紀錄保存。稍後核對時只傳入該紀錄及取回的原始 `Buffer` 或 `Uint8Array`。不可從待驗檔重建引用、從報告回填控制欄位或另傳已解碼的報告。
+4. 受控採集端在產生原件時固定 `artifact`，隨同上述控制資料在獨立紀錄保存。稍後核對時只傳入該紀錄及取回的原始 `Buffer` 或 `Uint8Array`。不可從待驗檔重建引用、從報告或候選自動回填元件版本欄位或另傳已解碼的報告。
 
 ```js
 const result = verifyOfflineReceipt(
   {
     candidateSha,
     checkoutSha,
+    workerSha,
+    apiSha,
+    schemaSha,
     trackedFiles,
     collectedTests,
     missingModules,
@@ -66,7 +72,7 @@ const result = verifyOfflineReceipt(
 );
 ```
 
-[offline-receipt.mjs](offline-receipt.mjs) 用 `discoverOfflineFiles` 與 `buildOfflinePlan` 重建預期分母並比對原摘要。用 `verifyArtifactBytes` 重算同一份快照的 SHA-256，僅解碼這份快照，要求完全符合 `manifestBytes({ checkoutSha, versions, report })`。比對 checkout，逐一用 `assertRunnerVersion` 比對收集、實跑和收據版本。雜湊只能確認保存後的內容一致，控制端仍須確保原始量測、執行器和保存紀錄可信。
+[offline-receipt.mjs](offline-receipt.mjs) 用 `discoverOfflineFiles` 與 `buildOfflinePlan` 重建預期分母並比對原摘要。用 `verifyArtifactBytes` 重算同一份快照的 SHA-256，僅解碼這份快照，要求完全符合 `manifestBytes({ checkoutSha, workerSha, apiSha, schemaSha, versions, report })`。先核對候選、checkout 與 `control`/`receipt` 兩端的 `workerSha`、`apiSha`、`schemaSha`（各自非零且等於候選與 checkout），再逐一用 `assertRunnerVersion` 比對收集、實跑和收據版本。任一來源版本缺漏、全零、錯版或交換都在計分前拋出 `EvidenceError`。雜湊只能確認保存後的內容一致，控制端（正式量測入口屬 COMPOSE 既有負責人）仍須確保原始量測、執行器和保存紀錄可信；缺證期間維持拒絕。
 
 `verifyOfflineReport` 是唯一逐案判定。回傳保留 `expected`、`executed`、`passed`、`failed`、`skipped`、`cancelled`、`issues` 與 `missing`。另列 `notFound = missing.tests.length`，`observed` 保留原始轉換列供追查，包含未得分的重複項、todo 及錯版列。不得從這些列另算通過數。候選或計畫不符的報告整份不計分。來源缺失、內容受損或無法建計畫時拋錯，沒有可計分的收據。
 
@@ -110,3 +116,32 @@ git diff --check 2ef6630d6036fcf5d6318ef57a92b0bcb43c2b2d
 | 倉庫檢查   | `timeout 30s node tools/ci/check-repo-classification.mjs` 及 `timeout 30s python3 tools/ci/check_spec_source_archive.py` 均退出 0                                    | `4b34f9b049f4/{classification.log,archive.log}`     |
 
 本輪證據相對於主工作區的 `.local/VOICE-E2E-CI-001-DEV-4/trailer-repair/`。含本節的交審版本另以 SHA 前 12 碼分目錄保存完整複驗結果。最終 SHA 及替代 PR 見 handoff，仍須由 Gemini 獨審並核對同版 CI 與 dev 合併結果。
+
+## VOICE-E2E-CI-001-DEV-18 元件來源版本綁定
+
+`VOICE-E2E-CI-001-DEV-18` 基於 `origin/dev` `c0ed3bc80c2103e7fc8c7183dc0ead32c7fa4e0b`（PR [#4205](https://github.com/ajoe734/drts-fleet-platform/pull/4205) 合併提交）開發，依 [C16](../../../../docs/03-runbooks/project-supervisor-continuation-20261220.md#c16)（`ba38f088d0754113bc508a45f8beb064e0925537`）補齊離線收據的 `workerSha`、`apiSha`、`schemaSha` 來源版本綁定與跨版本拒絕回歸。母卡 `VOICE-E2E-CI-001` 保留原交付與外部驗收，未修改原卡或其候選。
+
+程式與測試提交版為 `b9abff93610817023c2abac3e7e40418f55a1442`（Node `v22.23.2`）。已盤點全部 `encodeOfflineReceipt` / `verifyOfflineReceipt` 呼叫端並一次更新，無忽略欄位的相容路徑：[offline-receipt.mjs](offline-receipt.mjs)、[offline-receipt.test.mjs](offline-receipt.test.mjs)、[offline-component-revisions.test.mjs](offline-component-revisions.test.mjs)、[discovery-paths.test.mjs](discovery-paths.test.mjs)、[node-terminal-accounting.test.mjs](node-terminal-accounting.test.mjs)、[python-identity-boundary.test.mjs](python-identity-boundary.test.mjs)、[todo-accounting.test.mjs](todo-accounting.test.mjs)、[vitest-identity-boundary.test.mjs](vitest-identity-boundary.test.mjs)。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+timeout 15s node .local/VOICE-E2E-CI-001-DEV-18/probe.mjs
+timeout 30s node --test "$ci/offline-component-revisions.test.mjs"
+timeout 60s node --test "$ci"/{offline-receipt,offline-component-revisions,discovery-paths,python-identity-boundary,todo-accounting,vitest-identity-boundary}.test.mjs
+timeout 120s node --test "$ci"/*.test.mjs
+timeout 15s node --check "$ci/offline-receipt.mjs" "$ci/offline-receipt.test.mjs" "$ci/offline-component-revisions.test.mjs" "$ci/discovery-paths.test.mjs" "$ci/node-terminal-accounting.test.mjs" "$ci/python-identity-boundary.test.mjs" "$ci/todo-accounting.test.mjs" "$ci/vitest-identity-boundary.test.mjs"
+timeout 30s pnpm exec eslint --max-warnings=0 "$ci/offline-receipt.mjs" "$ci/offline-receipt.test.mjs" "$ci/offline-component-revisions.test.mjs" "$ci/discovery-paths.test.mjs" "$ci/node-terminal-accounting.test.mjs" "$ci/python-identity-boundary.test.mjs" "$ci/todo-accounting.test.mjs" "$ci/vitest-identity-boundary.test.mjs"
+timeout 20s pnpm exec prettier --check "$ci/offline-receipt.mjs" "$ci/offline-receipt.test.mjs" "$ci/offline-receipt.md" "$ci/offline-component-revisions.test.mjs" "$ci/discovery-paths.test.mjs" "$ci/node-terminal-accounting.test.mjs" "$ci/python-identity-boundary.test.mjs" "$ci/todo-accounting.test.mjs" "$ci/vitest-identity-boundary.test.mjs"
+```
+
+機器證據存於本工作樹 `.local/VOICE-E2E-CI-001-DEV-18/`（含 `baseline.json`、`after-probe.json`、`b9abff936108/probe.json` 及最終候選 SHA 分目錄驗證摘要）。
+
+| Finding／驗收項                            | 原始碼依據與修改位置                                                                                                                                                                              | 舊版重現 → 修正版結果                                                                                                                                                                                                    | 命令、退出碼、執行版本與證據位置                                                                                                          | 未驗項與具體限制                                      |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| 三個元件 SHA 未納入收據與 artifact 雜湊    | `offline-receipt.mjs`：`encodeMetadataShape`、`controlShape`、`receiptShape`、`encodeOfflineReceipt`、`verifyOfflineReceipt`                                                                      | `c0ed3bc80` 探針 `sameBytes=true`、兩份收據 SHA-256 皆為 `68a61a3edf...` 且 `offlinePassed=true`；修正後 `sameBytes=false`（`ddb9178410...` vs `7dad5bf2b3...`），僅同候選通過 5/5，錯版於計分前拋出 `EvidenceError`     | `probe.mjs` 前後退出 0，Node `v22.23.2`；`.local/VOICE-E2E-CI-001-DEV-18/{baseline.json,after-probe.json}`                                | 正式執行期量測入口屬 COMPOSE 既有負責人，缺證維持拒絕 |
+| 缺值、全零、錯版、交換來源與重複鍵         | `offline-component-revisions.test.mjs`；`verifyOfflineReceipt` 核對 `control.<field>` 與 `receipt.<field>`                                                                                        | 同候選正例（含前導零非零 SHA）通過 5/5；逐欄缺值、畸形、全零、錯版、交換來源與重複 JSON 鍵均拒絕（`invalid_format`/`zero_component_sha`/`component_revision_mismatch`/`checkout_mismatch`/`noncanonical_manifest_file`） | `offline-component-revisions.test.mjs` 6/6、`offline-receipt` 等六檔 45/45（均退出 0、0 skip）                                            | 離線邊界模擬，未啟動服務或執行 hosted 工作            |
+| 移除舊編碼路徑與全部呼叫端同步             | 搜尋全部呼叫端後更新 6 支既有測試檔與 `offline-receipt.md`；無相容預設值                                                                                                                          | 舊版 `legacyEncodeError=null`；修正後舊 5 鍵 `metadata` 與缺欄位舊收據均拋 `invalid_format`，未知欄位拋 `unknown_field`                                                                                                  | `probe.mjs`（`metadata.workerSha: invalid_format`）與全部 8 支受影響測試檔、`node --check`、`eslint --max-warnings=0`、`prettier --check` | 未改 COMPOSE、workflow 或母卡候選                     |
+| 保留 Node/Vitest/Python 逐案判定與離線回歸 | `offline-receipt.test.mjs`、`discovery-paths.test.mjs`、`node-terminal-accounting.test.mjs`、`python-identity-boundary.test.mjs`、`todo-accounting.test.mjs`、`vitest-identity-boundary.test.mjs` | 既有 mixed 5 案（`notFound=1`、`skipped=1`、`failed=1`、`passed=2`）與 `todo`、`node-terminal`、Python/Vitest 邊界完整保留；若該混合收據任一元件 SHA 漂移則於計分前拋錯                                                  | `timeout 120s node --test "$ci"/*.test.mjs` 224/224 pass（0 fail、0 cancelled、0 skipped、0 todo、退出 0）                                | 不計入 D2、真通話、UI 或 86 案驗收通過數              |
+| 同候選獨審、必要 CI 與合併交回母卡         | 本卡 9 個 `write_scopes` 檔案；最終候選 SHA 與 PR 見 handoff                                                                                                                                      | 實作與離線回歸已完成                                                                                                                                                                                                     | 最終候選 SHA 同版檢查結果保存於 `.local/VOICE-E2E-CI-001-DEV-18/<final-sha-12>/`                                                          | 待 Codex2 同 SHA 獨審、必要 hosted CI 與 `dev` 合併   |
+
+母卡 `VOICE-E2E-CI-001` 接回位置：由 COMPOSE（`tests/e2e/voice-audio/compose/`）既有負責人於 D1 離線階段呼叫 `encodeOfflineReceipt` 與 `verifyOfflineReceipt`，獨立提供並保管 `workerSha`、`apiSha`、`schemaSha` 實測值與控制紀錄。本卡不代行 COMPOSE 接線、hosted 執行或母卡外部驗收。

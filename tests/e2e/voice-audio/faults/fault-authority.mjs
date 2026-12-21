@@ -226,10 +226,11 @@ function restoredSession(trigger, fault, recovery, booking) {
 // ID alone cannot distinguish a retry from a read of the old receipt.
 function reconciledDispatches(trigger, fault, recovery, booking) {
   if (!Array.isArray(recovery.dispatches)) return false;
-  const seen = new Set([
+  const seenTools = new Set([
     trigger.toolCallIdHash,
     ...trigger.rejectedToolCallIds,
   ]);
+  const statusExecutions = new Set();
   const restored = trigger.kind === "provider_disconnect";
   let reconciled = false;
   let last = restored ? recovery.snapshot.atMs : fault.atMs;
@@ -238,22 +239,36 @@ function reconciledDispatches(trigger, fault, recovery, booking) {
       !sameConnection(recovery, row) ||
       !between(row.atMs, last, recovery.atMs) ||
       !digest(row.toolCallIdHash) ||
-      seen.has(row.toolCallIdHash) ||
+      seenTools.has(row.toolCallIdHash) ||
       !id(row.toolName) ||
       !transaction.every((key) => id(row[key]))
     )
       return false;
-    seen.add(row.toolCallIdHash);
+    seenTools.add(row.toolCallIdHash);
     last = row.atMs;
+    // Native status reads each get a fresh execution on this connection,
+    // including reads for other tasks. Check the normalized opaque ref and
+    // its reply before filtering by transaction so either splice order fails.
+    const statusRead = row.toolName === "get_operation_status";
+    if (statusRead) {
+      const { executionRef } = row;
+      if (
+        !id(executionRef) ||
+        executionRef.trim() !== executionRef ||
+        executionRef.length > 160 ||
+        row.correlationRef !== executionRef ||
+        statusExecutions.has(executionRef)
+      )
+        return false;
+      statusExecutions.add(executionRef);
+    }
     // Other tasks can legitimately complete on the same call. Partial
     // overlap is evidence of a splice, not a reason to ignore the row.
     if (!transaction.some((key) => row[key] === trigger[key])) continue;
     if (!sameTransaction(trigger, row)) return false;
     if (["get_booking", "list_bookings"].includes(row.toolName)) continue;
     if (
-      row.toolName !== "get_operation_status" ||
-      !id(row.executionRef) ||
-      row.correlationRef !== row.executionRef ||
+      !statusRead ||
       !successful(row) ||
       row.outcome !== "ok" ||
       row.effect !== "create_booking" ||

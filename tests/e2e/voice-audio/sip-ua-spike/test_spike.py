@@ -89,6 +89,13 @@ def trace(dialog_id="test-dialog"):
     return sorted(rows, key=lambda record: float(record["frame.time_relative"]))
 
 
+def repeat_field(raw, field):
+    """Duplicate one literal member in serialized evidence, without a dict round trip."""
+    if field not in raw:
+        raise AssertionError(f"missing fixture field: {field}")
+    return raw.replace(field, f"{field}, {field}", 1)
+
+
 def make_manifest(
     timing_bytes=DEFAULT_TIMERFD_ELF,
     *,
@@ -311,6 +318,24 @@ class PackageTests(unittest.TestCase):
                 "pjproject_version": "2.17",
                 "srtp_version": "2.6.0",
             })
+
+    def test_package_rejects_duplicate_fields_even_with_matching_raw_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pbx.tar.gz"
+            valid = make_manifest().decode().replace("\n", "\r\n")
+            for field in ('"runtimeExecuted": false', '"external": false'):
+                with self.subTest(field=field):
+                    raw = repeat_field(valid, field).encode()
+                    pin = pin_for(path, *make_package_fixture(path, manifest_bytes=raw))
+                    with mock.patch.object(verify_capture, "PINNED_PBX_PACKAGE", pin):
+                        with self.assertRaisesRegex(EvidenceError, "invalid drts-build.json manifest"):
+                            inspect_package(path)
+            raw = valid.encode()
+            pin = pin_for(path, *make_package_fixture(path, manifest_bytes=raw))
+            with mock.patch.object(verify_capture, "PINNED_PBX_PACKAGE", pin):
+                result = inspect_package(path)
+            self.assertEqual(result["manifest_sha256"], sha256(raw))
+            self.assertEqual(result["manifest_bytes"], len(raw))
 
     def test_rejects_archive_and_manifest_size_or_hash_mismatch(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -585,7 +610,7 @@ class PackageTests(unittest.TestCase):
             repo = root / "repo"
             spike = repo / "tests/e2e/voice-audio/sip-ua-spike"
             spike.mkdir(parents=True)
-            for name in ("run-hosted.sh", "verify_capture.py", "audio.py"):
+            for name in ("run-hosted.sh", "verify_capture.py", "audio.py", "evidence_json.py"):
                 shutil.copy2(SPIKE_DIR / name, spike / name)
 
             def git(*args):
@@ -854,6 +879,29 @@ class TraceTests(unittest.TestCase):
         rows = self._late_return_trace(1.185, 12)
         _, _, report = validate_trace(rows, CALL_ID, require_return_triggered=False)
         self.assertGreaterEqual(report["overlapping_return_packets"], 6)
+
+    def test_duplicate_ua_and_peer_fields_rejected_before_writing_tracks(self):
+        for name, field in (("ua.json", '"answer_ms": 2'), ("peer.json", '"cleanup": "verified"')):
+            for nested in (False, True):
+                with self.subTest(name=name, nested=nested), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory)
+                    pcap, package, pin = make_baseline_fixture(
+                        path, dialog_id="test-dialog", pcap_bytes=b"offline fixture",
+                        ingress=tone(FIRST_HZ) * 7 + tone(INTERRUPT_HZ) * 7,
+                    )
+                    source = path / name
+                    raw = source.read_text()
+                    if nested:
+                        # Unknown metadata is otherwise ignored. Escaped names decode to the same key.
+                        raw = raw.replace('"private.example"', r'[{"key":1,"k\u0065y":1}]')
+                    else:
+                        raw = repeat_field(raw, field)
+                    source.write_text(raw)
+                    with mock.patch.object(verify_capture, "PINNED_PBX_PACKAGE", pin):
+                        with self.assertRaisesRegex(EvidenceError, "duplicate JSON field"):
+                            summarize_run(path, pcap, trace(), "a" * 40, package)
+                    for track in verify_capture.RECONSTRUCTED_TRACK_NAMES:
+                        self.assertFalse((path / track).exists())
 
     def test_wire_evidence_also_requires_pbx_ingress_wav(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -2400,6 +2448,97 @@ class ComparisonFixtures:
 class ComparisonResultsTests(ComparisonFixtures, unittest.TestCase):
     """Offline post-run SIPp/baresip comparison evidence checks sharing verify_capture's parsing path."""
 
+    def test_both_manifest_readers_reject_duplicate_fields_and_invalid_json(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            path = out / "comparison-manifest.json"
+            valid = path.read_text()
+            for case, raw in (
+                ("top", repeat_field(valid, '"evidence_class": ' + json.dumps(manifest["evidence_class"])).encode()),
+                ("nested", repeat_field(valid, '"caller_rtp_port": 16000').encode()),
+                ("syntax", b"{"), ("encoding", b"\xff"),
+            ):
+                with self.subTest(case=case):
+                    path.write_bytes(raw)
+                    message = r"invalid comparison-manifest\.json"
+                    if case in ("top", "nested"):
+                        message += ": duplicate JSON field"
+                    with self.subTest(stage="pre-run"), self.assertRaisesRegex(ComparisonInputError, message):
+                        validate_comparison_bundle(out)
+                    captures = self._captures(directory, manifest)
+                    with (
+                        self.subTest(stage="post-run"),
+                        self.assertRaisesRegex(comparison_results.ComparisonResultError, message),
+                    ):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_run_report_rejects_nested_duplicates_before_schema_checks(self):
+        with self._short_tmpdir() as directory:
+            path = Path(directory) / "report.json"
+            path.write_text('{"version":{"value":"private.example","value":"private.example"}}')
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "duplicate JSON field") as failure:
+                comparison_results._load_run_report(path)
+            self.assertNotIn("private.example", str(failure.exception))
+
+    def _comparison_cli(self, directory, candidate):
+        out, manifest = self._bundle_and_manifest(directory)
+        captures = self._captures(directory, manifest, candidate_sha=candidate)
+        argv = ["comparison_results.py", str(out), "--candidate-sha", candidate]
+        rows = {}
+        for name, dialog_id in (("sipp", "test-dialog"), ("baresip", BARESIP_DIALOG_ID)):
+            capture = captures[name]
+            pcap = out / f"{name}.pcap"
+            pcap.write_bytes(f"{name}-pcap-fixture".encode())
+            rows[pcap] = capture["rows"]
+            report = out / f"{name}.json"
+            report.write_text(json.dumps(capture["report"]))
+            argv.extend([
+                f"--{name}-directory", str(capture["directory"]), f"--{name}-pcap", str(pcap),
+                f"--{name}-call-id", dialog_id, f"--{name}-report", str(report),
+            ])
+
+        def invoke():
+            # Replace only tshark. Exercise the real CLI, file readers, validators and writers.
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(comparison_results, "trace_rows", rows.__getitem__),
+            ):
+                comparison_results.main()
+
+        return out, captures, invoke
+
+    def test_cli_rejects_duplicate_candidate_before_writing_receipt_or_tracks(self):
+        candidate, other = "a" * 40, "b" * 40
+        for name in comparison_results.UA_KEYS:
+            for first, last in ((other, candidate), (candidate, other), (candidate, candidate)):
+                with self.subTest(ua=name, first=first, last=last), self._short_tmpdir() as directory:
+                    out, captures, invoke = self._comparison_cli(directory, candidate)
+                    report = captures[name]["report"] | {"candidate_sha": last}
+                    (out / f"{name}.json").write_text('{"candidate_sha":"' + first + '",' + json.dumps(report)[1:])
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()) as stdout,
+                        contextlib.redirect_stderr(io.StringIO()) as stderr,
+                        self.assertRaises(SystemExit) as failure,
+                    ):
+                        invoke()
+                    self.assertEqual(failure.exception.code, 1)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertIn("invalid run report", stderr.getvalue())
+                    self.assertIn("duplicate JSON field", stderr.getvalue())
+                    self.assertFalse((out / "comparison-results.json").exists())
+                    for capture in captures.values():
+                        self.assertEqual(list(capture["directory"].iterdir()), [])
+
+    def test_cli_reads_valid_reports_for_both_uas(self):
+        with self._short_tmpdir() as directory:
+            out, captures, invoke = self._comparison_cli(directory, "a" * 40)
+            with contextlib.redirect_stdout(io.StringIO()):
+                invoke()
+            result = json.loads((out / "comparison-results.json").read_bytes())
+            self.assertEqual(result["candidate_sha"], "a" * 40)
+            for name, capture in captures.items():
+                self.assertEqual(result[name]["pcap_sha256"], capture["pcap_sha256"])
+
     def test_normal_duplex_comparison_passes_for_both_uas(self):
         with self._short_tmpdir() as directory:
             out, manifest = self._bundle_and_manifest(directory)
@@ -3261,6 +3400,16 @@ class ReconcileUAEvidenceTests(ComparisonFixtures, unittest.TestCase):
                          reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate))
         self.assertEqual(json.loads(summary.read_text()), self.summary)
         self.assertEqual(json.loads(comparison.read_text()), self.comparison)
+        for path in (summary, comparison):
+            valid = path.read_text()
+            for field in ('"candidate_sha": ' + json.dumps(self.candidate), '"packets": 55'):
+                with self.subTest(path=path.name, field=field):
+                    path.write_text(repeat_field(valid, field))
+                    result = invoke()
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stderr, "UA reconciliation failed: duplicate JSON field\n")
+            path.write_text(valid)
         duplicate = '{"candidate_sha":"private.example",' + json.dumps(self.comparison)[1:]
         for raw in (duplicate, "[]", "{", json.dumps(self.comparison | {"candidate_sha": "b" * 40})):
             with self.subTest(raw=raw[:20]):
