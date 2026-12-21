@@ -261,7 +261,7 @@ class NativeTasks {
   private readonly locations = new Map<string, LocationBinding>();
   private readonly mergedStops = new Map<
     string,
-    Partial<Record<LocationBinding["field"], string>>
+    { pickup?: string; dropoff?: string; followCorrections: boolean }
   >();
   private readonly pendingLocations = new Map<string, Task>();
   private readonly collectingBookings = new Set<string>();
@@ -472,9 +472,8 @@ class NativeTasks {
     return receipt ?? this.pendingLocations.values().next().value;
   }
 
-  // A prepared booking can use two independent collecting placeholders.
-  // Follow only the exact selections the API accepted, never the most recent
-  // search for that field. A correction changes location_ref but not its row.
+  // A booking can combine collecting rows or borrow a bound trip's stop.
+  // Track each accepted row even when the other one is not a placeholder.
   private rememberMergedStops(taskRef: string, call: VoiceAgentToolCall) {
     if (call.name !== "prepare_booking") return;
     this.mergedStops.delete(taskRef);
@@ -483,22 +482,34 @@ class NativeTasks {
         ([, location]) =>
           location.field === field &&
           location.locationRef === call.args[`${field}_location_ref`] &&
-          location.taskRef !== taskRef &&
-          this.collectingBookings.has(location.taskRef),
+          location.taskRef !== taskRef,
       );
       return matches.length === 1 ? matches[0] : undefined;
     };
     const pickup = source("pickup");
     const dropoff = source("dropoff");
-    if (!pickup || !dropoff || pickup[1].taskRef === dropoff[1].taskRef) return;
-    // A new selection on the same row may have been accepted for another
-    // trip. Keep even an empty entry so an older draft cannot fall back to
-    // its original location refs or follow subsequent edits of that row.
+    if (!pickup && !dropoff) return;
+    // Only a pair of independent placeholders allows edits in place.
+    // A distinct trip borrowing a stop can renew only the original pair.
+    const followCorrections =
+      !!pickup &&
+      !!dropoff &&
+      pickup[1].taskRef !== dropoff[1].taskRef &&
+      this.collectingBookings.has(pickup[1].taskRef) &&
+      this.collectingBookings.has(dropoff[1].taskRef);
+    // Retire each transferred row from the trip that followed it. Keep even
+    // an empty entry to prevent fallback to the old proposal. Other borrowers
+    // can still use an unchanged selection, never a replacement on that row.
     for (const stops of this.mergedStops.values()) {
-      if (stops.pickup === pickup[0]) delete stops.pickup;
-      if (stops.dropoff === dropoff[0]) delete stops.dropoff;
+      if (!stops.followCorrections) continue;
+      if (pickup && stops.pickup === pickup[0]) delete stops.pickup;
+      if (dropoff && stops.dropoff === dropoff[0]) delete stops.dropoff;
     }
-    this.mergedStops.set(taskRef, { pickup: pickup[0], dropoff: dropoff[0] });
+    this.mergedStops.set(taskRef, {
+      ...(pickup && { pickup: pickup[0] }),
+      ...(dropoff && { dropoff: dropoff[0] }),
+      followCorrections,
+    });
   }
 
   private invalidateLocation(ref: string, binding: LocationBinding) {
@@ -733,7 +744,9 @@ class NativeTasks {
               (l) =>
                 l.field === field &&
                 l.location_task_ref === merged[field] &&
-                this.collectingBookings.has(l.task_ref),
+                (merged.followCorrections
+                  ? this.collectingBookings.has(l.task_ref)
+                  : "location_ref" in l && l.location_ref === stops[key]),
             )
           : locations.filter((l) => l.field === field);
       const match = matches.length === 1 ? matches[0] : undefined;
