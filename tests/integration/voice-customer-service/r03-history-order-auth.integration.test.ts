@@ -19,7 +19,15 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   voiceAgentToolCallSchema,
@@ -419,6 +427,8 @@ describe.skipIf(!connectionString)(
       passengerPhone: string;
       bookerPhone?: string;
       passengerFieldPhone?: string;
+      requestedAt?: string;
+      status?: OwnedOrderRecord["status"];
       createdAt?: string;
       updatedAt?: string;
       usePrepareVoiceOrderShape?: boolean;
@@ -435,14 +445,15 @@ describe.skipIf(!connectionString)(
       const intentId = randomUUID();
       const passengerName = "測試乘客";
       const bookerPhone = input.bookerPhone ?? input.passengerPhone;
+      const product = input.requestedAt ? "taxi_reservation" : "taxi_realtime";
       const qualification: BookingQualification = {
         resourceScopeId: input.scopeId,
         scopeVersion: 1,
         runtimeProfileCode: "ordinary_taxi" as const,
-        serviceProductCode: "taxi_realtime" as const,
-        requestedAt: now,
+        serviceProductCode: product,
+        requestedAt: input.requestedAt ?? now,
         timeZone: "Asia/Taipei" as const,
-        timingMode: "on_demand" as const,
+        timingMode: input.requestedAt ? "scheduled" : "on_demand",
         pickup: {
           rawText: "台北市信義區市府路1號",
           selectedCandidateId: "cand_p",
@@ -477,7 +488,7 @@ describe.skipIf(!connectionString)(
         },
         serviceArea: {
           decision: "serviceable" as const,
-          serviceProductType: "taxi_realtime" as const,
+          serviceProductType: product,
           evaluatedAt: now,
           stops: [
             {
@@ -536,7 +547,8 @@ describe.skipIf(!connectionString)(
           name: passengerName,
           phone: input.passengerFieldPhone ?? input.passengerPhone,
         },
-        status: "created",
+        status: input.status ?? "created",
+        cancelledAt: input.status === "cancelled" ? updatedAt : null,
         createdAt: now,
         updatedAt,
         ...(input.usePrepareVoiceOrderShape
@@ -723,6 +735,128 @@ describe.skipIf(!connectionString)(
       expect(complete.outcome).toBe("ok");
       return complete;
     }
+
+    it("C09 filters OTP-authorized trips by Taipei pickup day, status and hint with stable time ties", async () => {
+      const brandId = `query_${randomUUID().slice(0, 8)}`;
+      const scopeId = await createScope({ brandId });
+      const session = await createVoiceSession({ scopeId, brandId });
+      const now = Date.now();
+      // Tomorrow starts at 16:00 UTC on today's Taipei calendar date.
+      const start = new Date(now + 8 * 3_600_000).setUTCHours(16, 0, 0, 0);
+      const tomorrow = new Date(start + 8 * 3_600_000)
+        .toISOString()
+        .slice(0, 10);
+      const common = {
+        scopeId,
+        brandId,
+        passengerPhone: "0912345678",
+        createdAt: new Date(now - 86_400_000).toISOString(),
+      };
+      const completed = await seedHistoricalOrder({
+        ...common,
+        status: "completed",
+      });
+      const midnight = new Date(start).toISOString();
+      const second = await seedHistoricalOrder({
+        ...common,
+        orderId: `b_${brandId}`,
+        requestedAt: midnight,
+        status: "cancelled",
+      });
+      const first = await seedHistoricalOrder({
+        ...common,
+        orderId: `a_${brandId}`,
+        requestedAt: midnight,
+      });
+      const late = await seedHistoricalOrder({
+        ...common,
+        requestedAt: new Date(start + 86_400_000 - 1).toISOString(),
+      });
+      const after = await seedHistoricalOrder({
+        ...common,
+        requestedAt: new Date(start + 86_400_000).toISOString(),
+      });
+      const foreign = await seedHistoricalOrder({
+        ...common,
+        passengerPhone: "0900111222",
+        requestedAt: midnight,
+        status: "cancelled",
+      });
+
+      const list = (args: Record<string, unknown>) =>
+        runGatewayTool(session, "list_bookings", args, randomUUID());
+      expect((await list({ hint: foreign.orderId })).outcome).toBe(
+        "needs_identity",
+      );
+      await completeOtpViaGateway(session, "+886912345678");
+      expect((await list({})).data.bookings).toMatchObject([
+        { booking_ref: after.orderId },
+        { booking_ref: late.orderId },
+        { booking_ref: first.orderId },
+        { booking_ref: second.orderId },
+        { booking_ref: completed.orderId },
+      ]);
+      const range = { from: tomorrow, to: tomorrow };
+      const expected = [
+        { booking_ref: late.orderId },
+        { booking_ref: first.orderId, requested_at: midnight },
+        { booking_ref: second.orderId, status: "cancelled" },
+      ];
+      expect((await list(range)).data.bookings).toMatchObject(expected);
+      const halfMs = `${tomorrow}T00:00:00.0005+08:00`;
+      expect(
+        (await list({ from: midnight, to: halfMs })).data.bookings,
+      ).toMatchObject([
+        { booking_ref: first.orderId },
+        { booking_ref: second.orderId },
+      ]);
+      expect(
+        (await list({ from: halfMs, to: tomorrow })).data.bookings,
+      ).toMatchObject([{ booking_ref: late.orderId }]);
+      expect(
+        (
+          await list({
+            from: `${tomorrow}T00:00+08:00`,
+            to: new Date(start + 86_400_000).toISOString(),
+          })
+        ).data.bookings,
+      ).toMatchObject(expected);
+      expect((await list({ status: "completed" })).data.bookings).toMatchObject(
+        [{ booking_ref: completed.orderId }],
+      );
+      expect(await list({ ...range, status: "completed" })).toMatchObject({
+        outcome: "ok",
+        data: { bookings: [] },
+      });
+      expect(await list({ from: "2026-02-30" })).toMatchObject({
+        outcome: "needs_input",
+        data: { bookings: [] },
+      });
+      const denied = await list({ hint: foreign.orderId });
+      expect(denied).toMatchObject({
+        outcome: "needs_input",
+        data: { bookings: [] },
+      });
+      expect(JSON.stringify(denied)).not.toContain(foreign.orderId);
+
+      // Pin only the relative-day queries in case the test straddles midnight.
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        const hint = "明天那一趟";
+        expect(await list({ hint })).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+        expect(await list({ hint, status: "cancelled" })).toMatchObject({
+          outcome: "ok",
+          data: {
+            bookings: [{ booking_ref: second.orderId, status: "cancelled" }],
+          },
+        });
+      } finally {
+        clock.mockRestore();
+      }
+    });
 
     it("authorizes historical orders after booking_access OTP on a new session (list_bookings, get_booking, prepare_booking_cancellation) across local/E.164/prepareVoiceOrder shapes", async () => {
       const brandA = `brand_a_${randomUUID().slice(0, 8)}`;

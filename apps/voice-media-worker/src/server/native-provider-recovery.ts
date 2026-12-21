@@ -207,37 +207,59 @@ function canLocate(task: Task) {
   );
 }
 
+function completedBooking(task: Task) {
+  return (
+    task.kind === "booking" &&
+    task.status === "succeeded" &&
+    validRef(task.operationRef) &&
+    task.resourceRefs?.some(validRef)
+  );
+}
+
 type LocationBinding = {
   taskRef: string;
   field: "pickup" | "dropoff";
   version: number;
+  expiresAt: number;
   locationRef?: string;
+  unverified?: true;
 };
+
+type MergedStop = {
+  ref: string;
+  use: "followCorrections" | "originalOnly" | "invalidateOnly";
+};
+type MergedStops = Partial<Record<LocationBinding["field"], MergedStop>>;
 
 type PendingLocationUpdate = {
   callId: string;
   voiceSessionId: string;
-  locationTaskRef: string;
   taskRef: string;
   field: "pickup" | "dropoff";
-  mode: "search" | "refine" | "select";
-  priorVersion: number;
-  expectedVersion: number;
-};
+} & (
+  | { mode: "search"; locationTaskRef?: never }
+  | {
+      mode: "search" | "refine" | "select";
+      locationTaskRef: string;
+      priorVersion: number;
+      expectedVersion: number;
+    }
+);
 
 function locationBinding(
   data: Record<string, unknown>,
 ): LocationBinding | undefined {
   const { task_ref, field, resolution_version, location_ref, expires_at } =
     data;
+  const expiresAt =
+    typeof expires_at === "string" ? Date.parse(expires_at) : NaN;
   if (
     !validRef(task_ref) ||
     (field !== "pickup" && field !== "dropoff") ||
     typeof resolution_version !== "number" ||
     !Number.isSafeInteger(resolution_version) ||
     resolution_version < 1 ||
-    typeof expires_at !== "string" ||
-    !(Date.parse(expires_at) > Date.now()) ||
+    !(expiresAt > Date.now()) ||
     (location_ref != null && !validRef(location_ref))
   )
     return;
@@ -245,8 +267,37 @@ function locationBinding(
     taskRef: task_ref,
     field,
     version: resolution_version,
+    expiresAt,
     ...(location_ref ? { locationRef: location_ref } : {}),
   };
+}
+
+// The caller has matched the execution, row, field and expected version.
+// Geo echoes the row on a candidate/clue denial only after its ownership
+// and version checks. A pickup clarification returns the unchanged version.
+function locationEditDidNotWrite(
+  mode: "refine" | "select",
+  prior: LocationBinding,
+  { outcome, error_code, data }: VoiceToolExecutionResult,
+) {
+  if (outcome === "rejected")
+    return (
+      (error_code === "RESOURCE_NOT_ACCESSIBLE" ||
+        (mode === "select" && error_code === "LOCATION_AMBIGUOUS")) &&
+      Object.keys(data).every(
+        (key) => key === "location_task_ref" || key === "reason",
+      )
+    );
+  return (
+    mode === "select" &&
+    outcome === "needs_input" &&
+    error_code === "LOCATION_AMBIGUOUS" &&
+    data.task_ref === prior.taskRef &&
+    data.field === prior.field &&
+    data.resolution_version === prior.version &&
+    data.operational_status === "needs_input" &&
+    !("location_ref" in data)
+  );
 }
 
 /** Receipt protection lasts for the call. Only confirmation eligibility
@@ -259,6 +310,8 @@ class NativeTasks {
   private readonly targets = new Map<string, string>();
   private readonly restoredDrafts = new Map<Task, string>();
   private readonly locations = new Map<string, LocationBinding>();
+  private readonly unverifiedSelections = new Set<string>();
+  private readonly mergedStops = new Map<string, MergedStops>();
   private readonly pendingLocations = new Map<string, Task>();
   private readonly collectingBookings = new Set<string>();
   private readonly deferredReceipts = new Set<Task>();
@@ -273,7 +326,13 @@ class NativeTasks {
   >();
   private requireFreshConfirmation = false;
 
-  beginRecovery(stored: Task[]) {
+  beginRecovery(stored: Task[], interrupted?: PendingLocationUpdate) {
+    if (interrupted && !interrupted.locationTaskRef) {
+      // The first search may already own a row, which rules out merging
+      // placeholders. Without its reply there is no row to query. Keep
+      // the draft partial across reconnects until both own stops verify.
+      this.mergedStops.set(interrupted.taskRef, {});
+    }
     const tasks = [...stored];
     this.collectingBookings.clear();
     for (const task of stored) {
@@ -343,6 +402,9 @@ class NativeTasks {
     );
     this.effects.set(task.taskRef, effect);
     this.known.set(task.taskRef, task);
+    // Reconciliation can bind a placeholder before the repaired snapshot
+    // records that it now owns an operation.
+    this.collectingBookings.delete(task.taskRef);
   }
 
   reconcile(
@@ -418,6 +480,8 @@ class NativeTasks {
           (editingTrip || !known || goal === known),
       );
       this.targets.set(task.taskRef, goal);
+      if (interrupted || !this.mergedStops.has(task.taskRef))
+        this.rememberMergedStops(task.taskRef, revalidation);
       // A later prepare replaces this task object. Its new proposal
       // cannot inherit permission to reuse an older connection's ID.
       if (task.activeProposalRef && this.retired.has(task.activeProposalRef)) {
@@ -463,6 +527,101 @@ class NativeTasks {
     return receipt ?? this.pendingLocations.values().next().value;
   }
 
+  // A booking can combine collecting rows or borrow a bound trip's stop.
+  // Track each accepted row even when the other one is not a placeholder.
+  private rememberMergedStops(taskRef: string, call: VoiceAgentToolCall) {
+    if (call.name !== "prepare_booking") return;
+    this.mergedStops.delete(taskRef);
+    const selected = (field: LocationBinding["field"]) => {
+      const matches = [...this.locations].filter(
+        ([, location]) =>
+          location.field === field &&
+          location.locationRef === call.args[`${field}_location_ref`],
+      );
+      return matches.length === 1 ? matches[0] : undefined;
+    };
+    const start = selected("pickup");
+    const end = selected("dropoff");
+    if (start?.[1].taskRef === taskRef && end?.[1].taskRef === taskRef) {
+      // A placeholder now owns a separate booking. Earlier drafts using
+      // its row can renew only their original pair, even if the other row
+      // is still collecting. Never restore a previously transferred stop.
+      for (const earlier of this.mergedStops.values()) {
+        if (earlier.pickup?.ref !== start[0] && earlier.dropoff?.ref !== end[0])
+          continue;
+        for (const stop of Object.values(earlier))
+          if (stop.use === "followCorrections") stop.use = "originalOnly";
+      }
+      return;
+    }
+    const pickup = start?.[1].taskRef !== taskRef ? start : undefined;
+    const dropoff = end?.[1].taskRef !== taskRef ? end : undefined;
+    // Only the proposal's own evidence can rule out a draft with no Geo
+    // bindings. Unrelated searches on this call must not change it.
+    if (
+      !pickup &&
+      !dropoff &&
+      !this.unverifiedSelections.has(call.args.pickup_location_ref) &&
+      !this.unverifiedSelections.has(call.args.dropoff_location_ref)
+    )
+      return;
+    // Only a pair of independent placeholders allows edits in place.
+    // A distinct trip borrowing a stop can renew only the original pair.
+    const followCorrections =
+      !!pickup &&
+      !!dropoff &&
+      pickup[1].taskRef !== dropoff[1].taskRef &&
+      this.collectingBookings.has(pickup[1].taskRef) &&
+      this.collectingBookings.has(dropoff[1].taskRef);
+    const stops: MergedStops = {};
+    for (const match of [pickup, dropoff]) {
+      if (!match) continue;
+      const [ref, { field }] = match;
+      // Another trip can share the current selection before the row changes.
+      // Stop projecting it on the earlier draft, but keep the dependency so
+      // a later write retires every proposal that still uses the old value.
+      for (const earlier of this.mergedStops.values()) {
+        const stop = earlier[field];
+        if (stop?.ref === ref && stop.use === "followCorrections")
+          stop.use = "invalidateOnly";
+      }
+      stops[field] = {
+        ref,
+        use: followCorrections ? "followCorrections" : "originalOnly",
+      };
+    }
+    this.mergedStops.set(taskRef, stops);
+  }
+
+  private invalidateLocation(ref: string, binding: LocationBinding) {
+    const invalidate = (taskRef: string) => {
+      const task = this.known.get(taskRef);
+      if (!task) return;
+      this.restoredDrafts.delete(task);
+      if (task.activeProposalRef) this.retire(task.activeProposalRef);
+    };
+    invalidate(binding.taskRef);
+    for (const [taskRef, stops] of this.mergedStops)
+      if (stops[binding.field]?.ref === ref) invalidate(taskRef);
+  }
+
+  private beginLocationEdit(
+    ref: string,
+    prior: LocationBinding,
+    mode: PendingLocationUpdate["mode"],
+  ) {
+    const task = this.known.get(prior.taskRef);
+    if (!task) return this.collectingBookings.has(prior.taskRef);
+    if (canLocate(task)) return true;
+    // A terminal row cannot be queried on reconnect. Block its borrowers
+    // while the edit is in flight. Defer retirement only for a versioned
+    // edit of a completed booking, which can prove the selection unchanged.
+    if (mode === "search" || !completedBooking(task))
+      this.invalidateLocation(ref, prior);
+    prior.unverified = true;
+    return false;
+  }
+
   // Only search without a task can mint a collecting booking. A supplied
   // string must never turn into a second server-issued task via a geo edit.
   private recordLocation(
@@ -470,19 +629,56 @@ class NativeTasks {
     result: VoiceToolExecutionResult,
     executionRef: string,
   ): Task | undefined {
-    if (result.outcome !== "needs_input" && result.outcome !== "ok") return;
-    const binding = locationBinding(result.data);
-    const ref = result.data.location_task_ref;
-    if (!binding || !validRef(ref)) return;
-    const { taskRef, version, field } = binding;
+    // A mismatched reply must invalidate the requested row's borrowers.
+    const ref =
+      args.mode === "search"
+        ? result.data.location_task_ref
+        : args.location_task_ref;
+    if (!validRef(ref)) return;
     const prior = this.locations.get(ref);
+    const matched =
+      result.tool === "resolve_location" &&
+      result.correlation_ref === executionRef &&
+      result.data.location_task_ref === ref;
+    if (args.mode !== "search" && prior) {
+      if (
+        prior.field !== args.field ||
+        prior.version !== args.expected_resolution_version
+      )
+        return;
+      if (prior.unverified) {
+        if (matched && locationEditDidNotWrite(args.mode, prior, result)) {
+          // Never recreate freshness lost to another edit or a reconnect.
+          delete prior.unverified;
+          return;
+        }
+        this.invalidateLocation(ref, prior);
+      }
+    }
+    if (!matched) return;
+    // Geo rejects a prohibited stop after replacing the selection. This
+    // write advances an existing row even on an unfinished trip.
+    const prohibited =
+      !!prior &&
+      args.mode === "select" &&
+      result.outcome === "rejected" &&
+      result.error_code === "PICKUP_NOT_SERVICEABLE" &&
+      result.data.operational_status === "ineligible" &&
+      validRef(result.data.location_ref) &&
+      result.data.location_ref !== prior.locationRef;
+    if (
+      !prohibited &&
+      result.outcome !== "needs_input" &&
+      result.outcome !== "ok"
+    )
+      return;
+    const binding = locationBinding(result.data);
+    if (!binding) return;
+    const { taskRef, version, field } = binding;
     const known = this.known.get(taskRef);
     const issued = !!known || this.collectingBookings.has(taskRef);
     if (
-      result.tool !== "resolve_location" ||
-      result.correlation_ref !== executionRef ||
       field !== args.field ||
-      (known && !canLocate(known)) ||
       (prior &&
         (taskRef !== prior.taskRef ||
           field !== prior.field ||
@@ -494,17 +690,28 @@ class NativeTasks {
         args.task_ref ? args.task_ref !== taskRef || !issued : prior || issued
       )
         return;
-    } else if (
-      !issued ||
-      ref !== args.location_task_ref ||
-      version !== args.expected_resolution_version + 1 ||
-      (prior && prior.version !== args.expected_resolution_version)
-    )
+    } else if (!issued || version !== args.expected_resolution_version + 1)
       return;
+    if (known && !canLocate(known)) {
+      // A completed booking stays a receipt. Track edits of its existing
+      // rows only as evidence for a later, independently accepted proposal.
+      if (!prior || !completedBooking(known)) return;
+      if (
+        args.mode !== "select" ||
+        result.outcome !== "ok" ||
+        result.data.operational_status !== "eligible"
+      )
+        delete binding.locationRef;
+      this.locations.set(ref, binding);
+      return;
+    }
+    // Keep the checked version and retire proposals using the old stop.
+    // The row is already in the snapshot. A denial grants no selection.
+    if (prohibited) delete binding.locationRef;
     this.locations.set(ref, binding);
+    this.invalidateLocation(ref, binding);
+    if (prohibited) return;
     if (!known) this.collectingBookings.add(taskRef);
-    if (known) this.restoredDrafts.delete(known);
-    if (known?.activeProposalRef) this.retire(known.activeProposalRef);
     const task: Task = known ?? {
       taskRef,
       kind: "booking",
@@ -529,9 +736,7 @@ class NativeTasks {
         prior.version !== call.args.expected_resolution_version
       )
         return;
-      const known = this.known.get(prior.taskRef);
-      const issued = !!known || this.collectingBookings.has(prior.taskRef);
-      if (!issued || (known && !canLocate(known))) return;
+      if (!this.beginLocationEdit(ref, prior, call.args.mode)) return;
       return {
         callId,
         voiceSessionId,
@@ -549,11 +754,14 @@ class NativeTasks {
     const matches = [...this.locations.entries()].filter(
       ([, l]) => l.taskRef === taskRef && l.field === field,
     );
+    if (!matches.length && this.mergedStops.has(taskRef)) {
+      const task = this.known.get(taskRef);
+      if (task && canLocate(task))
+        return { callId, voiceSessionId, taskRef, field, mode: "search" };
+    }
     if (matches.length !== 1) return;
     const [ref, prior] = matches[0]!;
-    const known = this.known.get(prior.taskRef);
-    const issued = !!known || this.collectingBookings.has(prior.taskRef);
-    if (!issued || (known && !canLocate(known))) return;
+    if (!this.beginLocationEdit(ref, prior, call.args.mode)) return;
     return {
       callId,
       voiceSessionId,
@@ -597,9 +805,7 @@ class NativeTasks {
               data.operational_status === "needs_input")
           : !binding.locationRef && data.operational_status === "not_checked");
       if (!matchesInterrupted) return;
-      const known = this.known.get(binding.taskRef);
-      if (known?.activeProposalRef) this.retire(known.activeProposalRef);
-      if (known) this.restoredDrafts.delete(known);
+      this.invalidateLocation(ref, binding);
     }
     this.locations.set(ref, binding);
     const clues = Array.isArray(data.current_clues)
@@ -648,12 +854,30 @@ class NativeTasks {
     };
   }
 
+  // readCollectingLocation omits rows of already completed bookings. Keep
+  // only their snapshot-listed bindings for checking an independently
+  // authorized departure. Never expose them as locations on the receipt.
+  completedStops(tasks: Task[], refs: string[]) {
+    const completed = new Map<string, LocationBinding>();
+    for (const ref of refs) {
+      const binding = this.locations.get(ref);
+      if (
+        binding?.locationRef &&
+        !binding.unverified &&
+        tasks.some((t) => t.taskRef === binding.taskRef && completedBooking(t))
+      )
+        completed.set(ref, binding);
+    }
+    return completed;
+  }
+
   // Keep the authorized draft's non-location terms. Only a verified
   // current field may supply a stop. A partial draft is not a tool call.
   projectPreparation(
     task: Task,
     call: VoiceAgentToolCall,
-    locations: NonNullable<ReturnType<NativeTasks["restoreLocation"]>>[],
+    verified: NonNullable<ReturnType<NativeTasks["restoreLocation"]>>[],
+    completed: ReadonlyMap<string, LocationBinding>,
   ) {
     const taskRef = task.taskRef;
     if (
@@ -661,21 +885,49 @@ class NativeTasks {
       call.name !== "prepare_booking_change"
     )
       return { revalidation: call };
-    const fields = new Set(
+    const locations = verified.filter((l) => l.task_ref === taskRef);
+    const merged = this.mergedStops.get(taskRef);
+    const ownFields = new Set(
       [...this.locations.values()]
         .filter((l) => l.taskRef === taskRef)
         .map((l) => l.field),
     );
-    if (!fields.size) return { revalidation: call };
+    if (!ownFields.size && !merged) return { revalidation: call };
     const stops: Record<string, unknown> = {
       ...(call.name === "prepare_booking" ? call.args : call.args.changes),
     };
     let complete = true;
-    for (const field of fields) {
+    for (const field of ["pickup", "dropoff"] as const) {
+      if (!ownFields.has(field) && !merged) continue;
       const key = field + "_location_ref";
       // Resolving another stop does not authorize adding it to a change.
       if (call.name === "prepare_booking_change" && !stops[key]) continue;
-      const matches = locations.filter((l) => l.field === field);
+      // The receipt and this later draft have both reconciled. Only keep
+      // the exact public ref returned for the draft, within its original TTL.
+      const stop = !ownFields.size ? merged?.[field] : undefined;
+      const saved = stop?.use === "originalOnly" && completed.get(stop.ref);
+      if (
+        saved &&
+        saved.expiresAt > Date.now() &&
+        saved.field === field &&
+        saved.locationRef === stops[key]
+      )
+        continue;
+      // Once a booking has its own location row, the API requires both
+      // stops on that task, even if the new selection is still incomplete.
+      const matches =
+        merged && !ownFields.size
+          ? verified.filter(
+              (l) =>
+                stop &&
+                stop.use !== "invalidateOnly" &&
+                l.field === field &&
+                l.location_task_ref === stop.ref &&
+                (stop.use === "followCorrections"
+                  ? this.collectingBookings.has(l.task_ref)
+                  : "location_ref" in l && l.location_ref === stops[key]),
+            )
+          : locations.filter((l) => l.field === field);
       const match = matches.length === 1 ? matches[0] : undefined;
       const current =
         match && "location_ref" in match ? match.location_ref : undefined;
@@ -718,8 +970,21 @@ class NativeTasks {
     waiting: boolean,
   ): Task | undefined {
     const executionRef = `exec_${callId}`;
-    if (call.name === "resolve_location")
-      return this.recordLocation(call.args, result, executionRef);
+    if (call.name === "resolve_location") {
+      const changed = this.recordLocation(call.args, result, executionRef);
+      const { location_ref, location_task_ref } = result.data;
+      // A returned selection without a verified row can only suppress
+      // fallback, never supply a stop or authorize a task.
+      if (
+        !changed &&
+        result.outcome === "ok" &&
+        validRef(location_ref) &&
+        (!validRef(location_task_ref) ||
+          this.locations.get(location_task_ref)?.locationRef !== location_ref)
+      )
+        this.unverifiedSelections.add(location_ref);
+      return changed;
+    }
     const { operation_ref, task_ref, proposal_ref, effect } = result.data;
     if (
       call.name === "respond_to_confirmation" &&
@@ -818,7 +1083,7 @@ class NativeTasks {
       activeProposalRef: proposal_ref,
     };
     this.bind(task, effect);
-    this.collectingBookings.delete(task_ref);
+    this.rememberMergedStops(task_ref, call);
     const target = preparationTarget(call);
     if (target) this.targets.set(task.taskRef, target);
     this.fresh.set(proposal_ref, task);
@@ -895,6 +1160,20 @@ class NativeTasks {
     return target !== previousTarget && revalidationTarget(call) !== restored;
   }
 
+  private hasUnavailableStop(proposalRef: string) {
+    const task = this.fresh.get(proposalRef);
+    const stops = task && this.mergedStops.get(task.taskRef);
+    return (
+      stops &&
+      Object.values(stops).some(({ ref }) => {
+        const row = this.locations.get(ref);
+        return (
+          !row?.locationRef || row.unverified || row.expiresAt <= Date.now()
+        );
+      })
+    );
+  }
+
   rejection(
     call: VoiceAgentToolCall,
     callId: string,
@@ -903,6 +1182,7 @@ class NativeTasks {
       (call.name === "present_confirmation" ||
         call.name === "respond_to_confirmation") &&
       (this.retired.has(call.args.proposal_ref) ||
+        this.hasUnavailableStop(call.args.proposal_ref) ||
         (this.requireFreshConfirmation &&
           !this.fresh.has(call.args.proposal_ref)))
     ) {
@@ -1551,7 +1831,11 @@ export class NativeProviderRecovery {
     check();
     const { voiceSessionId } = binding;
     requireValid(snapshot && content?.tasks?.length);
-    const tasks = this.tasks.beginRecovery(content.tasks);
+    const pendingLocation =
+      this.dispatchedLocation?.voiceSessionId === voiceSessionId
+        ? this.dispatchedLocation
+        : undefined;
+    const tasks = this.tasks.beginRecovery(content.tasks, pendingLocation);
     const pending = this.dispatched;
     let repair: Task | undefined;
     if (pending) {
@@ -1579,6 +1863,7 @@ export class NativeProviderRecovery {
     const locationRefs = tasks.some(canLocate)
       ? [...new Set(content.locationTaskRefs)]
       : [];
+    const completed = this.tasks.completedStops(tasks, locationRefs);
     let readToken: string | undefined;
     const readStatus = async (
       operationRef: string,
@@ -1641,7 +1926,6 @@ export class NativeProviderRecovery {
       );
       return { trustedContext, result };
     };
-    const pendingLocation = this.dispatchedLocation;
     const verified = [];
     for (const ref of locationRefs) {
       if (!validRef(ref)) continue;
@@ -1656,59 +1940,69 @@ export class NativeProviderRecovery {
         ref,
         result.data,
         tasks,
-        pendingLocation?.locationTaskRef === ref &&
-          pendingLocation.voiceSessionId === voiceSessionId
-          ? pendingLocation
-          : undefined,
+        pendingLocation?.locationTaskRef === ref ? pendingLocation : undefined,
       );
       if (location) verified.push(location);
     }
-    const projection = [];
-
+    // An interrupted prepare can claim rows from a task earlier in the
+    // snapshot. Reconcile all operations before projecting any draft.
+    const reconciled = [];
     for (const task of tasks) {
-      const { taskRef, kind, operationRef } = task;
       if (task.activeProposalRef) this.tasks.retire(task.activeProposalRef);
-      const details = {
-        task_ref: taskRef,
-        kind,
-        missing_fields: task.missingFields,
-      };
-      const locations = verified.filter(
-        (l) => l.task_ref === taskRef && Date.parse(l.expires_at) > Date.now(),
-      );
-      if (operationRef == null) {
+      if (task.operationRef == null) {
         requireValid(
           task.status === "collecting" || task.status === "abandoned",
         );
-        projection.push({
-          ...details,
-          status: task.status,
-          ...(locations.length ? { locations } : {}),
-        });
+        reconciled.push({ task });
         continue;
       }
       const { trustedContext, result } = await readStatus(
-        operationRef,
+        task.operationRef,
         task === repair ? "interrupted" : "operation",
       );
-      const { status, resource_ref, draft, revalidation } =
-        this.tasks.reconcile(
-          task,
-          trustedContext.executionRef,
-          result,
-          task === repair ? pending : undefined,
-        );
-      projection.push({
+      const receipt = this.tasks.reconcile(
+        task,
+        trustedContext.executionRef,
+        result,
+        task === repair ? pending : undefined,
+      );
+      reconciled.push({ task, receipt });
+    }
+
+    const current = verified.filter(
+      (l) => Date.parse(l.expires_at) > Date.now(),
+    );
+    const projection = reconciled.map(({ task, receipt }) => {
+      const details = {
+        task_ref: task.taskRef,
+        kind: task.kind,
+        missing_fields: task.missingFields,
+      };
+      if (!receipt) {
+        const locations = current.filter((l) => l.task_ref === task.taskRef);
+        return {
+          ...details,
+          status: task.status,
+          ...(locations.length ? { locations } : {}),
+        };
+      }
+      const { status, resource_ref, draft, revalidation } = receipt;
+      return {
         ...details,
         ...(revalidation
-          ? this.tasks.projectPreparation(task, revalidation, locations)
+          ? this.tasks.projectPreparation(
+              task,
+              revalidation,
+              current,
+              completed,
+            )
           : {}),
-        operation_ref: operationRef,
+        operation_ref: task.operationRef,
         status,
         resource_ref,
         revalidation_required: draft,
-      });
-    }
+      };
+    });
 
     // Finish only the interrupted mutation's snapshot write. Read-only
     // recovery still cannot advance input. Keep both media and tools paused

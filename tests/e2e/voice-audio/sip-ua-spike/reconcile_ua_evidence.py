@@ -11,6 +11,7 @@ from comparison_results import (
     CANDIDATE_SHA_RE, EXPECTED_OFFICIAL_SPIKE_DRIVER, HEX_SHA256_RE,
     PINNED_UA_VERSIONS, RUN_REPORT_FIELDS, RUN_REPORT_MANIFEST_FIELDS, UA_KEYS,
 )
+from evidence_json import load_evidence
 from verify_capture import (
     PINNED_PBX_PACKAGE, RECONSTRUCTED_TRACK_NAMES, REQUIRED_TIMING_MODULE, EvidenceError, require,
 )
@@ -143,17 +144,6 @@ def reconcile_ua_evidence(summary: dict, comparison: dict, *, candidate_sha: str
     }
 
 
-def _unique_object(pairs):
-    obj = dict(pairs)
-    require(len(obj) == len(pairs), "duplicate JSON field")
-    return obj
-
-
-def _load_receipt(path):
-    with path.open(encoding="utf-8") as receipt:
-        return json.load(receipt, object_pairs_hook=_unique_object)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--summary", type=Path, required=True)
@@ -162,7 +152,7 @@ def main():
     args = parser.parse_args()
     try:
         result = reconcile_ua_evidence(
-            _load_receipt(args.summary), _load_receipt(args.comparison_results), candidate_sha=args.candidate_sha,
+            load_evidence(args.summary), load_evidence(args.comparison_results), candidate_sha=args.candidate_sha,
         )
     except EvidenceError as error:
         parser.exit(1, f"UA reconciliation failed: {error}\n")

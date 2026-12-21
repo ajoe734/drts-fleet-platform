@@ -280,7 +280,7 @@ function validateFinalAcceptanceDocument(
         continue;
       }
       const state = row["核實狀態"] ?? "";
-      if (!state.includes("未核實") || !state.includes("待補")) {
+      if (state !== "未核實、待補") {
         errors.push(`unverified_key_bad_state:${key}`);
         fullSystemKeysUnverified = false;
       }
@@ -405,15 +405,27 @@ function validateFinalAcceptanceDocument(
       if (pid === "P04" || pid === "P10") {
         const conclusion = row["對帳結論與未解缺口"] ?? "";
         const statusCol = row["對應原任務與現況"] ?? "";
+        const [history, ...continuations] = statusCol.split("<br>");
         if (
-          !statusCol.includes("未核實") ||
-          !conclusion.includes("未解") ||
+          !history?.includes("歷史映射未核實") ||
+          !conclusion.startsWith("未解") ||
           !conclusion.includes("禁止臆造工作 ID")
         ) {
           errors.push(`p_unverified_guard_missing:${pid}`);
         }
+        const taskPrefix =
+          pid === "P04" ? "RETIRED-WEB-SHELLS-" : "AV-ROC-RECORDER-";
+        if (
+          !continuations.some((line) => line.includes(taskPrefix)) ||
+          /均無現行|無可掛接之現行任務/.test(Object.values(row).join(" "))
+        ) {
+          errors.push(`p_continuation_missing:${pid}`);
+        }
         if (pid === "P10" && !conclusion.includes("mock")) {
           errors.push("p10_mock_guard_missing");
+        }
+        if (pid === "P10" && !conclusion.includes("實車未驗收")) {
+          errors.push("p10_real_vehicle_guard_missing");
         }
       }
     }
@@ -591,30 +603,41 @@ describe("SR-ACCEPT-001-DEV-6 offline final-acceptance reconciliation", () => {
     expect(exclErrors).toContain("cap_unauthorized_exclusion:C001");
   });
 
-  it("rejects missing P04/P10 unresolved guards or missing checked sources on full_system_* keys", () => {
-    const { finalAcceptanceMd, findings, newGaps, capabilities, coverage } =
-      loadCanonicalInputs();
-
-    const droppedGuard = finalAcceptanceMd
-      .replace("禁止臆造工作 ID，亦嚴禁以 mock", "已補件，改以測試資料")
-      .replace("（2）**`ai-task-archive.jsonl`**", "（2）**`local-note-only`**")
-      .replaceAll(
-        "（2） **`ai-task-archive.jsonl`**",
-        "（2） **`local-note-only`**",
-      )
-      .replaceAll(
-        "(2) **`ai-task-archive.jsonl`**",
-        "(2) **`local-note-only`**",
+  it.each(["P04", "P10"])(
+    "keeps %s history unresolved alongside current work",
+    (id) => {
+      const sources = loadCanonicalInputs();
+      const row = new RegExp(`^\\| ${id} \\|.*$`, "m");
+      const mutated = sources.finalAcceptanceMd.replace(row, (line) =>
+        line.replace("歷史映射未核實", "歷史映射已核實"),
       );
-    const errors = validateFinalAcceptanceDocument(droppedGuard, {
-      findings,
-      newGaps,
-      capabilities,
-      coverage,
-    });
-    expect(errors).toContain("p_unverified_guard_missing:P10");
-    expect(errors).toContain(
-      "unverified_key_missing_source:full_system_candidate_sha:ai-task-archive.jsonl",
-    );
-  });
+      expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+        `p_unverified_guard_missing:${id}`,
+      );
+    },
+  );
+
+  it.each(["full_system_candidate_sha", "full_system_role_journey_evidence"])(
+    "requires checked sources and pending status for %s",
+    (key) => {
+      const sources = loadCanonicalInputs();
+      const row = new RegExp("^\\| `" + key + "` \\|.*$", "m");
+      const mutate = (from: string, to: string) =>
+        sources.finalAcceptanceMd.replace(row, (line) =>
+          line.replace(from, to),
+        );
+      expect(
+        validateFinalAcceptanceDocument(
+          mutate("ai-task-archive.jsonl", "local-note-only"),
+          sources,
+        ),
+      ).toContain(`unverified_key_missing_source:${key}:ai-task-archive.jsonl`);
+      expect(
+        validateFinalAcceptanceDocument(
+          mutate("未核實、待補", "驗收通過"),
+          sources,
+        ),
+      ).toContain(`unverified_key_bad_state:${key}`);
+    },
+  );
 });

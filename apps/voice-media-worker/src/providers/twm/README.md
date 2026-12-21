@@ -31,14 +31,14 @@ Codex remains the independent reviewer.
   The diagnostic receive API must be consumed only by the diagnostic pipeline.
   Dialogue orchestration must invalidate uncommitted turns and reconcile already
   pending commands before resuming; the adapter does not mutate booking state.
-- `VoiceLanguageRouter` exposes verified selection prompt assets for playback
-  before ASR. `shortPrompt` is a text menu, not a translated/multilingual audio
-  asset. Configured prompt recordings require human language/accent review.
-  DTMF 3 selects Hakka without recognizing Mandarin first. Switching emits the
-  chosen model and a new provider epoch, requires EOS/drain of the old stream,
-  and invalidates old uncommitted proof epochs via
-  `acceptsUncommittedConfirmation`. The caller executes the returned transition
-  instructions and preserves confirmed draft/accepted command state.
+- For each final ASR segment, `VoiceCallTurnCoordinator` passes the segment's
+  language code to `resolveReplyLanguage`. The session keeps its collected
+  details when the reply falls back to `cmn-TW`. `replyLanguagesFromEnv`
+  reads `VOICE_REPLY_VERIFIED_LANGUAGES`. The TTS adapter independently
+  checks the selected voice before sending a synthesis request.
+  The comparison collector tracks comprehension and output separately with
+  `evaluateLanguageCapabilityEvidence`. Verifying Taiwanese comprehension
+  and pronunciation requires recorded audio and language review.
 - TTS request fixtures retain provider model/name/textType independently of ASR
   model IDs. Hakka requires an explicit verified accent. Playback hooks execute
   clear before best-effort abort without waiting on an ACK. Clear failure is
@@ -53,18 +53,21 @@ Codex remains the independent reviewer.
 
 `tests/unit/uv-exec-011.test.ts` covers protocol ticket/readiness/frame limits,
 revision finality, drain expiry, all disconnect codes, isolated diagnostic replay,
-independent timer validation, DTMF/epoch switching, verified prompt/accent gates,
+independent timer validation, verified TTS language and accent gates,
 TTS request mapping, absent-controller cancellation evidence, clear/abort failure
-paths and production rejection.
+paths and production rejection. The network adapter test exercises request
+construction and rejection with a mock transport. The dialogue rules test
+checks that a language fallback preserves the pickup without forcing handoff.
+VOICE-LLM-07 checks per-turn selection and the limits of mixed-input evidence.
 
 Run:
 
 ```sh
-pnpm exec vitest run tests/unit/uv-exec-011.test.ts tests/unit/uv-exec-008.test.ts tests/unit/uv-exec-009.test.ts
-pnpm --filter @drts/voice-media-worker typecheck
-pnpm --filter @drts/voice-media-worker lint
+timeout 120s pnpm exec vitest run tests/unit/uv-exec-011.test.ts tests/unit/uv-exec-008.test.ts tests/unit/uv-exec-009.test.ts tests/unit/voice-customer-service/language.test.ts tests/unit/callcenter-ai-assist-20261111/voice-dialogue-rules.test.ts tests/unit/voice-llm-redesign-20261207/voice-llm-redesign.test.ts --maxWorkers=1
+timeout 150s pnpm --filter @drts/voice-media-worker typecheck
+timeout 150s pnpm --filter @drts/voice-media-worker lint
 ```
 
-These provide local fixture evidence for `twm_protocol_fixture_evidence`,
-`language_switch_evidence` and `asr_disconnect_replay_evidence`; they are not
-formal account acceptance or same-SHA independent review evidence.
+These checks cover local `twm_protocol_fixture_evidence`,
+`asr_disconnect_replay_evidence`, reply configuration and collector behavior.
+Formal account acceptance and independent review require separate evidence.

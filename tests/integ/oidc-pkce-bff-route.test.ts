@@ -1,16 +1,39 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+vi.mock(
+  "@drts/tenant-auth",
+  () => import("../../packages/tenant-auth/src/route-handlers"),
+);
 import {
   GET as tenantAuthGet,
   POST as tenantAuthPost,
-} from "../../apps/tenant-portal-web/app/api/auth/[...auth]/route";
+} from "../../apps/tenant-console-web/app/api/auth/[...auth]/route";
+import {
+  TENANT_CSRF_COOKIE_NAME,
+  TENANT_CSRF_HEADER_NAME,
+  TENANT_OIDC_STATE_COOKIE_NAME,
+  TENANT_SESSION_COOKIE_NAME,
+} from "../../packages/tenant-auth/src/constants";
+import {
+  decodeStateEnvelope,
+  encodeStateEnvelope,
+} from "../../packages/tenant-auth/src/session";
 import { GET as partnerAuthGet } from "../../apps/fleet-partner-portal-web/app/api/auth/[...auth]/route";
 import { OidcPkceService } from "../../apps/api/src/modules/auth/oidc-pkce.service";
 import { JwtAuthService } from "../../apps/api/src/common/auth/jwt-auth.service";
 import { deepToSnakeCase } from "../../apps/api/src/common/snake-case.interceptor";
 import { TenantPartnerService } from "../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import { AuditNotificationService } from "../../apps/api/src/modules/audit-notification/audit-notification.service";
+
+function expectExpiredCookie(response: Response, name: string) {
+  const cookie = response.headers
+    .getSetCookie()
+    .find((value) => value.startsWith(name + "="));
+  expect(cookie?.split(";")[0]).toBe(name + "=");
+  expect(cookie).toMatch(/;\s*Max-Age=0(?:;|$)/i);
+  expect(cookie).toContain("Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+}
 
 describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integration Suite", () => {
   const jwtAuthService = new JwtAuthService();
@@ -27,6 +50,8 @@ describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integrat
     process.env.AUTH_MODE = "local";
     process.env.OIDC_MOCK_MODE = "true";
     process.env.JWT_SECRET = "test_jwt_secret_key_32_characters_long_min!";
+    process.env.BFF_STATE_SECRET =
+      "test_bff_state_secret_32_characters_long_min!";
   });
 
   afterEach(() => {
@@ -34,16 +59,19 @@ describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integrat
     vi.restoreAllMocks();
   });
 
-  it("exercises Tenant Web App BFF login flow and sets HttpOnly drts_oidc_state cookie", async () => {
+  it("exercises Tenant Web App BFF login flow and sets HttpOnly drts_tenant_oidc_state cookie", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       if (url.toString().includes("/api/auth/tenant/login")) {
         const loginParams = oidcService.generateLoginParameters("tenant", {
-          redirectUri: "http://localhost:3000/api/auth/callback",
+          redirectUri: "http://localhost:3000/api/auth/tenant/callback",
         });
-        return new Response(JSON.stringify({ data: loginParams }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify(deepToSnakeCase({ data: loginParams })),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       return new Response("Not found", { status: 404 });
     });
@@ -60,44 +88,51 @@ describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integrat
     expect(location).toContain("response_type=code");
     expect(location).toContain("code_challenge_method=S256");
 
-    const stateCookie = res.cookies.get("drts_oidc_state");
+    const stateCookie = res.cookies.get(TENANT_OIDC_STATE_COOKIE_NAME);
     expect(stateCookie).toBeDefined();
     expect(stateCookie?.httpOnly).toBe(true);
 
-    const cookieData = JSON.parse(stateCookie!.value);
-    expect(cookieData.stateToken).toBeDefined();
-    expect(cookieData.codeVerifier).toBeUndefined();
-    expect(cookieData.returnUrl).toBe("/dashboard");
+    const cookieData = decodeStateEnvelope(stateCookie!.value);
+    expect(cookieData).not.toBeNull();
+    expect(cookieData?.stateToken).toBeDefined();
+    expect(cookieData?.codeVerifier).toBeUndefined();
+    expect(cookieData?.returnUrl).toBe("/dashboard");
   });
 
-  it("exercises Tenant Web App BFF callback flow, exchanges session with API via POST, and sets Secure HttpOnly drts_session cookie", async () => {
+  it("exercises Tenant Web App BFF callback flow, exchanges session with API via POST, and sets Secure HttpOnly drts_tenant_session cookie", async () => {
     const login = oidcService.generateLoginParameters("tenant", {
-      redirectUri: "http://localhost:3000/api/auth/callback",
+      redirectUri: "http://localhost:3000/api/auth/tenant/callback",
     });
 
     const req = new NextRequest(
       `http://localhost:3000/api/auth/callback?code=e2e_valid_code_001&state=${login.state}`,
     );
-    const cookiePayload = JSON.stringify({
+    const cookiePayload = encodeStateEnvelope({
       stateToken: login.stateToken,
+      state: login.state,
       returnUrl: "/dashboard",
     });
-    req.cookies.set("drts_oidc_state", cookiePayload);
+    req.cookies.set(TENANT_OIDC_STATE_COOKIE_NAME, cookiePayload);
 
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (url, init) => {
         if (url.toString().includes("/api/auth/tenant/callback-session")) {
           const command = JSON.parse((init?.body as string) || "{}");
-          const stateToken = (init?.headers as any)?.["x-oidc-state-token"];
+          const stateToken = new Headers(init?.headers).get(
+            "x-oidc-state-token",
+          );
           const session = await oidcService.exchangeTenantCallbackSession(
             command,
-            { stateToken },
+            stateToken ? { stateToken } : {},
           );
-          return new Response(JSON.stringify({ data: session }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
+          return new Response(
+            JSON.stringify(deepToSnakeCase({ data: session })),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
         }
         return new Response("Not found", { status: 404 });
       });
@@ -109,46 +144,47 @@ describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integrat
     expect(res.status).toBe(307);
     expect(res.headers.get("location")).toBe("http://localhost:3000/dashboard");
 
-    const sessionCookie = res.cookies.get("drts_session");
+    const sessionCookie = res.cookies.get(TENANT_SESSION_COOKIE_NAME);
     expect(sessionCookie).toBeDefined();
     expect(sessionCookie?.httpOnly).toBe(true);
-    expect(sessionCookie?.value).toBeDefined();
+    expect(sessionCookie?.value).toBeTruthy();
 
-    const csrfCookie = res.cookies.get("drts_csrf");
+    const csrfCookie = res.cookies.get(TENANT_CSRF_COOKIE_NAME);
     expect(csrfCookie).toBeDefined();
 
-    const stateCookie = res.cookies.get("drts_oidc_state");
-    expect(
-      stateCookie?.value === "" || stateCookie?.maxAge === 0 || !stateCookie,
-    ).toBe(true);
+    expectExpiredCookie(res, TENANT_OIDC_STATE_COOKIE_NAME);
   });
 
   it("rejects a protocol-relative returnUrl on Tenant Web App BFF callback and falls back to same-origin root", async () => {
     const login = oidcService.generateLoginParameters("tenant", {
-      redirectUri: "http://localhost:3000/api/auth/callback",
+      redirectUri: "http://localhost:3000/api/auth/tenant/callback",
     });
 
     const req = new NextRequest(
       `http://localhost:3000/api/auth/callback?code=e2e_valid_code_002&state=${login.state}`,
     );
-    const cookiePayload = JSON.stringify({
+    const cookiePayload = encodeStateEnvelope({
       stateToken: login.stateToken,
+      state: login.state,
       returnUrl: "//attacker.example",
     });
-    req.cookies.set("drts_oidc_state", cookiePayload);
+    req.cookies.set(TENANT_OIDC_STATE_COOKIE_NAME, cookiePayload);
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       if (url.toString().includes("/api/auth/tenant/callback-session")) {
         const command = JSON.parse((init?.body as string) || "{}");
-        const stateToken = (init?.headers as any)?.["x-oidc-state-token"];
+        const stateToken = new Headers(init?.headers).get("x-oidc-state-token");
         const session = await oidcService.exchangeTenantCallbackSession(
           command,
-          { stateToken },
+          stateToken ? { stateToken } : {},
         );
-        return new Response(JSON.stringify({ data: session }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify(deepToSnakeCase({ data: session })),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       return new Response("Not found", { status: 404 });
     });
@@ -164,30 +200,34 @@ describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integrat
 
   it("rejects a backslash returnUrl on Tenant Web App BFF callback and falls back to same-origin root", async () => {
     const login = oidcService.generateLoginParameters("tenant", {
-      redirectUri: "http://localhost:3000/api/auth/callback",
+      redirectUri: "http://localhost:3000/api/auth/tenant/callback",
     });
 
     const req = new NextRequest(
       `http://localhost:3000/api/auth/callback?code=e2e_valid_code_003&state=${login.state}`,
     );
-    const cookiePayload = JSON.stringify({
+    const cookiePayload = encodeStateEnvelope({
       stateToken: login.stateToken,
+      state: login.state,
       returnUrl: "/\\attacker.example",
     });
-    req.cookies.set("drts_oidc_state", cookiePayload);
+    req.cookies.set(TENANT_OIDC_STATE_COOKIE_NAME, cookiePayload);
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
       if (url.toString().includes("/api/auth/tenant/callback-session")) {
         const command = JSON.parse((init?.body as string) || "{}");
-        const stateToken = (init?.headers as any)?.["x-oidc-state-token"];
+        const stateToken = new Headers(init?.headers).get("x-oidc-state-token");
         const session = await oidcService.exchangeTenantCallbackSession(
           command,
-          { stateToken },
+          stateToken ? { stateToken } : {},
         );
-        return new Response(JSON.stringify({ data: session }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify(deepToSnakeCase({ data: session })),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       return new Response("Not found", { status: 404 });
     });
@@ -340,18 +380,48 @@ describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integrat
     expect(location).not.toContain("attacker.example");
   });
 
-  it("exercises logout flow and deletes HttpOnly session cookies", async () => {
-    const logoutReq = new NextRequest("http://localhost:3000/api/auth/logout");
+  it("exercises logout flow with CSRF/Origin enforcement and deletes HttpOnly session cookies", async () => {
     const logoutContext = { params: Promise.resolve({ auth: ["logout"] }) };
+
+    const missingCsrfReq = new NextRequest(
+      "http://localhost:3000/api/auth/logout",
+      { method: "POST" },
+    );
+    const missingCsrfRes = await tenantAuthPost(missingCsrfReq, logoutContext);
+    expect(missingCsrfRes.status).toBe(403);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (
+        url.toString().includes("/api/auth/logout") &&
+        init?.method === "POST"
+      ) {
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const logoutReq = new NextRequest("http://localhost:3000/api/auth/logout", {
+      method: "POST",
+      headers: {
+        origin: "http://localhost:3000",
+        [TENANT_CSRF_HEADER_NAME]: "valid-csrf-token",
+      },
+    });
+    logoutReq.cookies.set(TENANT_CSRF_COOKIE_NAME, "valid-csrf-token");
+    logoutReq.cookies.set(TENANT_SESSION_COOKIE_NAME, "active-session-token");
 
     const logoutRes = await tenantAuthPost(logoutReq, logoutContext);
     expect(logoutRes.status).toBe(200);
 
-    const sessionCookie = logoutRes.cookies.get("drts_session");
-    expect(
-      sessionCookie?.value === "" ||
-        sessionCookie?.maxAge === 0 ||
-        !sessionCookie,
-    ).toBe(true);
+    for (const cookieName of [
+      TENANT_SESSION_COOKIE_NAME,
+      TENANT_CSRF_COOKIE_NAME,
+      TENANT_OIDC_STATE_COOKIE_NAME,
+    ]) {
+      expectExpiredCookie(logoutRes, cookieName);
+    }
   });
 });

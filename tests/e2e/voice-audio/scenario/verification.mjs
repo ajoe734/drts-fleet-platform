@@ -232,8 +232,7 @@ export function detectForbiddenInjections({
   };
 }
 
-// Only the wrapper can attest which callbacks were delivered while the
-// executor was subscribed and inside its current guarded wait. Raw tap events
+// Only a live execution carries the per-delivery verdicts. Raw tap events
 // remain separate for injection diagnostics; never treat them as accepted.
 const executorObservations = new WeakMap();
 
@@ -255,14 +254,11 @@ function executionInjectionEvidence(events, executionResult) {
   ];
 }
 
-// A terminal callback may precede the wrapper's disarm in the same JS turn.
-// Only the earliest event prefix consistent with the executor's final business
-// state can be attested; later tap entries are diagnostics, not accepted data.
-function witnessedPrefix(entries, rejectedInputs, finalState) {
-  for (let count = 0; count <= entries.length; count++) {
-    const prefix = entries
-      .slice(0, count)
-      .filter(({ input }) => !rejectedInputs.has(input));
+// Only attest a prefix consistent with the executor's final business state.
+function witnessedPrefix(entries, finalState) {
+  const accepted = entries.filter((entry) => entry.accepted);
+  for (let count = 0; count <= accepted.length; count++) {
+    const prefix = accepted.slice(0, count);
     const replayable = prefix
       .map(({ copy }) => copy)
       .filter(
@@ -337,16 +333,8 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
         insufficientEvidence: true,
       };
     }
-    // Each callback gives the executor its own copy. Reducer rejections hold
-    // that exact delivery; neither original references nor clocks can identify
-    // repeated callbacks (including those after finish).
-    const rejectedInputs = new Set(
-      witnessed
-        ? (executionResult.rejections ?? []).map(({ event }) => event)
-        : [],
-    );
     const prefix = witnessed
-      ? witnessedPrefix(witnessed.events, rejectedInputs, executionResult.state)
+      ? witnessedPrefix(witnessed.events, executionResult.state)
       : null;
     const originalOutcomes = executionResult?.outcomes;
     const evidenceEvents = outcomeEvents(executionResult) ?? events;
@@ -462,7 +450,7 @@ function resolveTimeline({ events, executionResult, callIdHash }) {
       })),
       rejectionOccurrences: witnessed
         ? witnessed.events
-            .filter(({ input }) => rejectedInputs.has(input))
+            .filter(({ accepted }) => accepted === false)
             .map(({ copy, rawIndex }) => ({
               event: copy,
               sourceIndex: rawIndex,
@@ -4052,22 +4040,6 @@ export async function executeAndVerifyCase(
   }
   const recordedEvents = [];
   const deliveredEvents = [];
-  let activeWait = null;
-  let ended = false;
-  const rawClock = executionOptions.clock;
-  const guardedClock = rawClock && {
-    ...rawClock,
-    now: (...args) => rawClock.now(...args),
-    at(deadline, wake) {
-      const wait = { deadline };
-      activeWait = wait;
-      const disarm = rawClock.at(deadline, wake);
-      return () => {
-        if (activeWait === wait) activeWait = null;
-        disarm();
-      };
-    },
-  };
   const rawSource = executionOptions.source;
   const tappedSource = rawSource
     ? {
@@ -4077,36 +4049,13 @@ export async function executeAndVerifyCase(
             ...callbacks,
             event(observation) {
               const copy = structuredClone(observation);
-              const input = structuredClone(observation);
-              recordedEvents.push(copy);
-              // Mirror only the executor's public guard boundary. Its reducer
-              // and final state remain authoritative for acceptance/rejection.
-              if (
-                !ended &&
-                activeWait &&
-                rawClock.now() < activeWait.deadline &&
-                observation.callIdHash === executionOptions.callIdHash
-              ) {
-                deliveredEvents.push({
-                  copy,
-                  input,
-                  rawIndex: recordedEvents.length - 1,
-                });
-              }
-              callbacks.event(input);
-              // A foreign BYE or rejected withdrawal does not terminate this
-              // call. The guard may finish synchronously; its disarm then
-              // closes the witness window. Reducer rejections are removed
-              // from this window after executeCase resolves.
-              if (!activeWait) ended = true;
-            },
-            end(...args) {
-              callbacks.end(...args);
-              ended = true;
-            },
-            error(...args) {
-              callbacks.error(...args);
-              ended = true;
+              const rawIndex = recordedEvents.push(copy) - 1;
+              // Only the executor reads the clock and checks the active wait.
+              // Index before dispatch so nested callbacks retain source order.
+              const accepted = callbacks.event(structuredClone(copy));
+              if (accepted !== undefined)
+                deliveredEvents[rawIndex] = { copy, rawIndex, accepted };
+              return accepted;
             },
           });
         },
@@ -4116,12 +4065,13 @@ export async function executeAndVerifyCase(
   const execution = await executeCase({
     ...executionOptions,
     source: tappedSource,
-    clock: guardedClock,
   });
   // Serializable provenance survives structuredClone/JSON, including forbidden
   // raw tap entries. It is diagnostic, not a claim of reducer acceptance.
   execution.recordedEvidence = structuredClone(recordedEvents);
-  executorObservations.set(execution, { events: deliveredEvents });
+  executorObservations.set(execution, {
+    events: deliveredEvents.filter(Boolean),
+  });
 
   const verification = verifyScenarioRun({
     ...verificationOptions,

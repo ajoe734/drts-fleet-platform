@@ -44,7 +44,7 @@ function fixture({
     sequenceNumber: callerLeadIn.length,
     timestamp: callerLeadIn.length * 160,
     arrivalMs: 40,
-    payload: Buffer.alloc(160, 0x20),
+    payload: Buffer.alloc(160, Buffer.from([0x20, 0xa0])),
     speech: { speechCandidate: true, likelyEcho: false, echoChecked: true },
   };
   const callee = generations.map((generation, i) => ({
@@ -57,7 +57,10 @@ function fixture({
     sequenceNumber: sequences[i],
     timestamp: sequences[i] * 160,
     arrivalMs: arrivals[i],
-    payload: Buffer.alloc(160, i === silentIndex ? 0xff : 0x3c),
+    payload: Buffer.alloc(
+      160,
+      i === silentIndex ? 0xff : Buffer.from([0x3c, 0xbc]),
+    ),
     attribution: {
       callIdHash,
       playbackIdHash: playback(generation),
@@ -715,6 +718,7 @@ for (const [boundary, deadline, cutoff] of [
         silentIndex: 3,
         deadline,
       });
+      input.ari.channelEndedMs = 921;
       checkHangupBoundary(input, cutoff, 921, [900, 901]);
     }
   });

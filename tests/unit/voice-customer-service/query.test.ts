@@ -1,12 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
+  BookingQualification,
   OwnedOrderRecord,
   TrustedExecutionContext,
   VoiceCapabilityTokenClaims,
   VoiceOperationReceiptView,
 } from "@drts/contracts";
-import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
-import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import type {
   VoiceBookingRepository,
@@ -17,6 +17,7 @@ import type {
 import { VoiceDispatchProjectionService } from "../../../apps/api/src/modules/voice-booking/voice-dispatch-projection.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 
 const SID = "vs-query-1";
 const SCOPE_ID = "scope-taxi-1";
@@ -69,6 +70,10 @@ function makeRepoStub(config: {
     voiceSessionId: SID,
     callId: CALL_ID,
     resourceScopeId: SCOPE_ID,
+    routeProfileVersion: 1,
+    leaseEpoch: 1,
+    controlOwner: "ai",
+    lineBindingId: "line-1",
   };
   const intents: Partial<VoiceIntentRecord>[] = config.boundOrders.map((b) => ({
     intentId: b.intentId,
@@ -101,6 +106,8 @@ function makeRepoStub(config: {
     findResourceScopeById: async () => ({
       resourceScopeId: SCOPE_ID,
       brandId: "brand-1",
+      status: "active",
+      runtimeMapping: {},
     }),
     listSessionIntents: async () => intents as VoiceIntentRecord[],
     findIntentByOperationRef: async (_sid: string, opRef: string) =>
@@ -217,24 +224,24 @@ function makeOrder(overrides: Partial<OwnedOrderRecord>): OwnedOrderRecord {
 function makeOwnedMobilityStub(
   orders: ReadonlyMap<string, OwnedOrderRecord>,
 ): OwnedMobilityService {
-  return {
-    requireOrder: (orderId: string) => {
-      const order = orders.get(orderId);
-      if (!order) throw new Error("order not found");
-      return order;
-    },
-    getOrderForRead: async (orderId: string) => {
-      const order = orders.get(orderId);
-      if (!order) {
-        throw new ApiRequestError(404, "ORDER_NOT_FOUND", "Order not found.");
-      }
-      return order;
-    },
-    getActiveDispatchJobForOrder: () => null,
-    getLatestDispatchJobForOrder: () => null,
-    getActiveDispatchAssignmentForOrder: () => null,
-    getActiveDriverTaskForAssignment: () => null,
-  } as unknown as OwnedMobilityService;
+  const service = new OwnedMobilityService(
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    undefined,
+    {
+      isEnabled: () => true,
+      findOrderById: async (id: string) => orders.get(id) ?? null,
+    } as never,
+  );
+  // The in-memory dispatch projection reads synchronously from the same store.
+  vi.spyOn(service, "requireOrder").mockImplementation((id) => {
+    const order = orders.get(id);
+    if (!order) throw new Error("order not found");
+    return order;
+  });
+  return service;
 }
 
 function makePorts(
@@ -271,22 +278,20 @@ function makePorts(
       args: Record<string, unknown>,
       execRef: string,
     ) {
-      const authorizedOrderIds = await authorization.listAuthorizedOrderIds(
-        SID,
-        SCOPE_ID,
-      );
-      return ports.executeToolCall({ name, args } as never, {
-        claims: makeClaims(),
-        trustedContext: makeTrusted(execRef),
-        authorizedOrderIds,
-        verifiedCallScope: {
-          lineBindingId: "line-1",
-          resourceScope: {
-            brandId: "brand-1",
-            runtimeMapping: {},
-          },
+      const gateway = new VoiceToolGatewayService(
+        { authenticate: async () => makeClaims() } as never,
+        repo,
+        authorization,
+        ports,
+        {
+          headers: {},
+          deadline: Date.now() + 10_000,
+          signal: new AbortController().signal,
         },
-        signal: new AbortController().signal,
+      );
+      return gateway.executeToolCall({
+        toolCall: { name, args },
+        trustedContext: makeTrusted(execRef),
       });
     },
   };
@@ -389,6 +394,356 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
     expect(orders.get("ORD-B")?.status).toBe("created");
   });
 
+  describe("C09 list_bookings through the gateway", () => {
+    function fixture() {
+      const orders = new Map([
+        [
+          "before",
+          makeOrder({
+            orderId: "before",
+            createdAt: "2026-12-31T15:59:59.999Z",
+            status: "completed",
+          }),
+        ],
+        [
+          "b",
+          makeOrder({
+            orderId: "b",
+            createdAt: "2027-01-01T00:00+0800",
+            status: "cancelled",
+          }),
+        ],
+        ["a", makeOrder({ orderId: "a", createdAt: "2026-12-31T16:00Z" })],
+        [
+          "late",
+          makeOrder({
+            orderId: "late",
+            createdAt: "2027-01-01T15:59:59.999Z",
+            pickup: { ...makeOrder({}).pickup, address: "松山機場" },
+          }),
+        ],
+        [
+          "after",
+          makeOrder({ orderId: "after", createdAt: "2027-01-01T16:00Z" }),
+        ],
+        [
+          "expired",
+          makeOrder({
+            orderId: "expired",
+            createdAt: "2026-12-31T16:00Z",
+            status: "cancelled",
+          }),
+        ],
+      ]);
+      const read = vi.spyOn(orders, "get");
+      const repo = makeRepoStub({
+        boundOrders: [{ intentId: "intent", orderId: "before" }],
+        grantedOrderRefs: ["b", "late", "missing", "after", "a"],
+        expiredGrantOrderRefs: ["expired"],
+      });
+      const { run } = makePorts(repo, orders);
+      return {
+        read,
+        list: (args: Record<string, unknown>) =>
+          run("list_bookings", args, "exec-filter"),
+      };
+    }
+
+    function airportTrips(
+      first = "2026-12-31T16:00:00.000Z",
+      second = "2026-12-31T17:00:00.000Z",
+    ) {
+      const trip = (orderId: string, requestedAt: string) =>
+        makeOrder({
+          orderId,
+          status: "cancelled",
+          pickup: { ...makeOrder({}).pickup, address: "松山機場" },
+          bookingQualification: { requestedAt } as BookingQualification,
+        });
+      const orders = new Map([
+        ["A", trip("A", first)],
+        ["B", trip("B", second)],
+      ]);
+      const { run } = makePorts(
+        makeRepoStub({ boundOrders: [], grantedOrderRefs: ["A", "B"] }),
+        orders,
+      );
+      return {
+        orders,
+        get: (booking_ref: string) =>
+          run("get_booking", { booking_ref }, "exec-get-airport"),
+        list: (args: Record<string, unknown>) =>
+          run("list_bookings", args, "exec-airport"),
+      };
+    }
+
+    it.each(["明天那一趟", "松山機場"])(
+      "does not infer a unique %s trip from a transient read failure",
+      async (hint) => {
+        const clock = vi
+          .spyOn(Date, "now")
+          .mockReturnValue(Date.parse("2026-12-30T16:01Z"));
+        try {
+          const { list, orders } = airportTrips();
+          const args = { hint, status: "cancelled" };
+          const ambiguous = { outcome: "needs_input", data: { bookings: [] } };
+          expect(await list(args)).toMatchObject(ambiguous);
+
+          const get = orders.get.bind(orders);
+          const read = vi.spyOn(orders, "get").mockImplementation((id) => {
+            if (id === "B") throw new Error("read timed out");
+            return get(id);
+          });
+          expect(await list(args)).toMatchObject({
+            outcome: "unavailable",
+            retryable: true,
+            data: { bookings: [] },
+          });
+          expect((await list({})).data.bookings).toMatchObject([
+            { booking_ref: "A" },
+            { booking_ref: "B", status: "unknown" },
+          ]);
+          read.mockRestore();
+          expect(await list(args)).toMatchObject(ambiguous);
+          orders.delete("B");
+          expect(await list(args)).toMatchObject({
+            outcome: "ok",
+            data: { bookings: [{ booking_ref: "A" }] },
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
+
+    const halfMs = "2026-12-31T16:00:00.0005Z";
+    const sameHalfMs = "2027-01-01T00:00:00.000500+08:00";
+
+    it("filters and sorts reservations by the pickup shown by get_booking, never by creation time", async () => {
+      const { list, get, orders } = airportTrips();
+      const scheduled = {
+        dispatchSemantics: "reservation",
+        timingMode: "scheduled",
+        serviceProductCode: "taxi_reservation",
+      } as const;
+      // Legacy reservations have a window but no qualification snapshot.
+      orders.set(
+        "A",
+        makeOrder({
+          ...scheduled,
+          orderId: "A",
+          reservationWindowStart: "2027-01-01T00:00+08:00",
+        }),
+      );
+      orders.set(
+        "B",
+        makeOrder({
+          ...scheduled,
+          orderId: "B",
+          bookingQualification: {
+            timingMode: "scheduled",
+            requestedAt: halfMs,
+          } as BookingQualification,
+        }),
+      );
+      const expected = [
+        { booking_ref: "B", timing_mode: "scheduled", requested_at: halfMs },
+        {
+          booking_ref: "A",
+          timing_mode: "scheduled",
+          requested_at: "2026-12-31T16:00:00.000Z",
+        },
+      ];
+      expect((await list({})).data.bookings).toMatchObject(expected);
+      for (const booking of expected) {
+        expect((await get(booking.booking_ref)).data).toMatchObject(booking);
+      }
+      expect((await list({ from: halfMs })).data.bookings).toMatchObject([
+        expected[0],
+      ]);
+      expect(
+        (await list({ from: "2027-01-01", to: halfMs })).data.bookings,
+      ).toMatchObject([expected[1]]);
+    });
+
+    it.each(["2026-12-01T00:00:00.000Z", halfMs])(
+      "keeps a reservation with conflicting requestedAt %s unknown",
+      async (requestedAt) => {
+        const { list, orders } = airportTrips();
+        orders.set(
+          "A",
+          makeOrder({
+            orderId: "A",
+            dispatchSemantics: "reservation",
+            timingMode: "scheduled",
+            serviceProductCode: "taxi_reservation",
+            reservationWindowStart: "2027-01-01T00:00+08:00",
+            bookingQualification: {
+              timingMode: "scheduled",
+              requestedAt,
+            } as BookingQualification,
+          }),
+        );
+        expect((await list({})).data.bookings).toMatchObject([
+          { booking_ref: "B" },
+          { booking_ref: "A", timing_mode: null, requested_at: null },
+        ]);
+        expect(
+          (await list({ to: "2026-12-31T16:00:01Z" })).data.bookings,
+        ).toEqual([]);
+      },
+    );
+
+    it.each([
+      { args: { to: halfMs }, expected: "A" },
+      { args: { from: halfMs }, expected: "B" },
+      {
+        args: { from: "2026-12-31T16:00:00.000Z", to: sameHalfMs },
+        expected: "A",
+      },
+    ])(
+      "preserves sub-millisecond bounds for $args",
+      async ({ args, expected }) => {
+        expect(await airportTrips().list(args)).toMatchObject({
+          outcome: "ok",
+          data: { bookings: [{ booking_ref: expected }] },
+        });
+      },
+    );
+
+    it.each(["2026-12-31T16:00:00.000501Z", "2026-12-31T16:00:00.0005000001Z"])(
+      "compares pickup %s within a millisecond and respects equivalent offsets",
+      async (later) => {
+        const { list } = airportTrips(sameHalfMs, later);
+        expect((await list({})).data.bookings).toMatchObject([
+          { booking_ref: "B" },
+          { booking_ref: "A" },
+        ]);
+        expect(await list({ from: halfMs, to: later })).toMatchObject({
+          outcome: "ok",
+          data: { bookings: [{ booking_ref: "A" }] },
+        });
+        expect(
+          await list({ from: later, to: "2026-12-31T16:00:00.001Z" }),
+        ).toMatchObject({
+          outcome: "ok",
+          data: { bookings: [{ booking_ref: "B" }] },
+        });
+        expect(await list({ from: halfMs, to: sameHalfMs })).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+      },
+    );
+
+    it("orders by instant descending, ref ascending for ties, unknown times last", async () => {
+      const { list } = fixture();
+      const expected = ["after", "late", "a", "b", "before", "missing"].map(
+        (booking_ref) => ({ booking_ref }),
+      );
+      expect((await list({})).data.bookings).toMatchObject(expected);
+      expect((await list({})).data.bookings).toMatchObject(expected);
+    });
+
+    it("intersects inclusive Taipei dates, half-open offset instants and status without exposing missing rows", async () => {
+      const { list } = fixture();
+      expect(
+        (
+          await list({
+            from: "2026-12-31T16:00Z",
+            to: "2027-01-02T00:00+08:00",
+          })
+        ).data.bookings,
+      ).toMatchObject([
+        { booking_ref: "late" },
+        { booking_ref: "a" },
+        { booking_ref: "b" },
+      ]);
+      expect(
+        (
+          await list({
+            from: "2027-01-01",
+            to: "2027-01-01",
+            status: "created",
+          })
+        ).data.bookings,
+      ).toMatchObject([{ booking_ref: "late" }, { booking_ref: "a" }]);
+      expect(
+        (
+          await list({
+            from: "2027-01-01T23:30+08:00",
+            to: "2027-01-01",
+            hint: "信義區",
+            status: "created",
+          })
+        ).data.bookings,
+      ).toMatchObject([{ booking_ref: "late" }]);
+      expect(
+        await list({ from: "2027-01-01", status: "completed" }),
+      ).toMatchObject({ outcome: "ok", data: { bookings: [] } });
+      expect(
+        (await list({ to: "2026-12-31", status: "已完成" })).data.bookings,
+      ).toMatchObject([{ booking_ref: "before" }]);
+    });
+
+    it("resolves a single authorized trip only after all filters, using Taipei tomorrow at the year boundary", async () => {
+      const clock = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(Date.parse("2026-12-30T16:01Z"));
+      try {
+        const { list, read } = fixture();
+        const hint = "明天那一趟";
+        expect(await list({ hint })).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+        expect(await list({ hint, status: "已取消" })).toMatchObject({
+          outcome: "ok",
+          data: { bookings: [{ booking_ref: "b", status: "cancelled" }] },
+        });
+        expect(
+          await list({ hint, status: "cancelled", to: "2026-12-31" }),
+        ).toMatchObject({ outcome: "needs_input", data: { bookings: [] } });
+        expect(
+          await list({ hint: "明天下午那一趟", status: "已取消" }),
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+        expect((await list({ hint: "松山機場" })).data.bookings).toMatchObject([
+          { booking_ref: "late" },
+        ]);
+        expect((await list({ hint: "before" })).data.bookings).toMatchObject([
+          { booking_ref: "before" },
+        ]);
+        const denied = await list({ hint: "expired" });
+        expect(denied).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+        expect(denied).toEqual(await list({ hint: "不存在" }));
+        expect(read).not.toHaveBeenCalledWith("expired");
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it.each([
+      { from: "2026-02-29" },
+      { to: "2026-12-31T09:00+99:00" },
+      { from: "2027-01-02", to: "2027-01-01" },
+      { status: "未知狀態" },
+      { hint: "那一趟" },
+      { hint: "台北車站" },
+    ])("asks for clarification instead of guessing for %j", async (args) => {
+      expect(await fixture().list(args)).toMatchObject({
+        outcome: "needs_input",
+        data: { bookings: [] },
+        suggested_next_actions: ["list_bookings"],
+      });
+    });
+  });
+
   it("VA-S01: reports IDENTITY_REQUIRED when the call has no bound or granted bookings yet", async () => {
     const repo = makeRepoStub({ boundOrders: [] });
     const { run } = makePorts(repo);
@@ -397,7 +752,9 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
     expect(list.outcome).toBe("needs_identity");
     expect(list.error_code).toBe("IDENTITY_REQUIRED");
     expect(list.data.bookings).toEqual([]);
-    expect(list.suggested_next_actions).toContain("begin_identity_verification");
+    expect(list.suggested_next_actions).toContain(
+      "begin_identity_verification",
+    );
   });
 
   it("VA-R04/R08: list_bookings keeps an unreadable authorized order as status unknown, and get_booking fails closed with RESOURCE_NOT_ACCESSIBLE", async () => {

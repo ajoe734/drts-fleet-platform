@@ -50,6 +50,7 @@ export default async function HandoverPage() {
         }
       />
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}

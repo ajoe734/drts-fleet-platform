@@ -21,6 +21,7 @@ import {
   analyzeBidirectionalCall,
   buildTrackWav,
   describeTrackWav,
+  firstArrivalIndices,
   PCMU_TRACK_PROFILE,
   reconstructTrackPcm,
   unwrapSequenceNumbers,
@@ -179,34 +180,48 @@ function checkCapture(packets, callIdHash, channelIdHash, withInterrupt) {
 // A smaller sequence can be a reordered frame, including across wrap.
 function firstArrivals(packets, direction) {
   const track = packets.filter((packet) => packet.direction === direction);
-  const sequences = unwrapSequenceNumbers(track);
-  const seen = new Set();
-  return track.filter((_, i) => {
-    if (seen.has(sequences[i])) return false;
-    seen.add(sequences[i]);
-    return true;
-  });
+  const indices = firstArrivalIndices(unwrapSequenceNumbers(track));
+  return {
+    packets: Array.from(indices.values(), (index) => track[index]),
+    indices,
+  };
 }
 
 function checkInterruptWindow(fits) {
   check(fits, "media.bargeInCutoffMs", "interrupt_window_exceeds_sip_window");
 }
 
-function checkCaptureWindow(packets, sip, ari, media, withInterrupt) {
+function checkCaptureWindow(packets, receipts, sip, ari, media, withInterrupt) {
   const { inviteMs, answeredMs, endedMs } = sip;
+  const {
+    channelStartedMs,
+    bridgeJoinedMs,
+    externalMediaStartedMs,
+    channelEndedMs,
+  } = ari;
+  // Match validateTransport for the snapshotted call events. Only the
+  // complete bundle can bound worker readiness and execution duration.
   check(
     inviteMs <= answeredMs && answeredMs < endedMs,
     "sip",
     "invalid_sip_lifecycle",
   );
-  // The analyzer guarantees both tracks contain real, audible frames.
+  check(
+    inviteMs <= channelStartedMs &&
+      channelStartedMs <= Math.min(bridgeJoinedMs, externalMediaStartedMs) &&
+      Math.max(bridgeJoinedMs, externalMediaStartedMs) < endedMs &&
+      endedMs <= channelEndedMs,
+    "ari",
+    "invalid_ari_lifecycle",
+  );
+  // The analyzer guarantees a non-silent frame by RMS on each track.
   // Sample zero bounds the first receipt even when the earliest sequence
   // arrives later. Loss fills the WAV only and adds no arrival constraint.
-  const caller = firstArrivals(packets, "caller");
-  const assistant = firstArrivals(packets, "callee");
+  const caller = receipts.caller.packets;
+  const assistant = receipts.callee.packets;
   const firstAudio = firstAudioTime(sip, media);
   const bounds = [
-    [Math.max(inviteMs, answeredMs, ari.bridgeJoinedMs), packets[0]],
+    [Math.max(answeredMs, bridgeJoinedMs), packets[0]],
     [media.callerCaptureStartedMs, caller[0]],
     [media.assistantCaptureStartedMs, assistant[0]],
     [firstAudio, assistant.find(isAudible)],
@@ -326,12 +341,13 @@ function bindInterruptCutoff(
 }
 
 function projectTrack(context, role, direction, counters) {
-  const { media, packets, tracks, id, profile, rtp } = context;
+  const { media, receipts, tracks, id, profile, rtp } = context;
   const { analysis, description, wavBytes } = tracks[direction];
   const { channelIdHash } = rtp;
   const refs = media[role];
   const path = `media.${role}`;
-  const firstArrival = packets.find((packet) => packet.direction === direction);
+  const { packets, indices } = receipts[direction];
+  const firstArrival = packets[0];
   verifyArtifactBytes(refs.wav, wavBytes);
   const ssrcHash = id("ssrc", String(analysis.ssrc));
   const measured = {
@@ -385,10 +401,22 @@ function projectTrack(context, role, direction, counters) {
     pcm16Bytes.byteOffset,
     pcm16Bytes.byteLength,
   );
-  let zeros = 0;
-  for (let offset = 0; offset < samples.byteLength; offset += 2) {
-    if (samples.getInt16(offset, true) === 0) zeros++;
+  // Missing frames count toward WAV silence. Only first receipts supply
+  // extrema, including any actual zeros in those frames.
+  const frameSamples = profile.samplesPerPacket;
+  let zeros = analysis.lostPacketCount * frameSamples;
+  let minimum = Infinity;
+  let maximum = -Infinity;
+  for (const sequence of indices.keys()) {
+    const start = (sequence - analysis.minSequence) * frameSamples;
+    for (let i = start; i < start + frameSamples; i++) {
+      const sample = samples.getInt16(i * 2, true);
+      if (sample === 0) zeros++;
+      minimum = Math.min(minimum, sample);
+      maximum = Math.max(maximum, sample);
+    }
   }
+  check(maximum - minimum >= 8, `${path}.wav`, `silent_${role}_wav`);
   return {
     ...measured,
     channelIdHash,
@@ -470,8 +498,13 @@ export function buildTrackEvidence({
     withInterrupt,
   );
   const { profile, tracks } = analyzeBidirectionalCall(packets);
+  const receipts = {
+    caller: firstArrivals(packets, "caller"),
+    callee: firstArrivals(packets, "callee"),
+  };
   const captureWindow = checkCaptureWindow(
     packets,
+    receipts,
     sip,
     ari,
     media,
@@ -482,7 +515,7 @@ export function buildTrackEvidence({
     "media",
     "copied_track_audio",
   );
-  const context = { id, media, packets, tracks, profile, rtp };
+  const context = { id, media, receipts, tracks, profile, rtp };
   const caller = projectTrack(context, "caller", "caller", rtp.uaToPbx);
   const assistant = projectTrack(context, "assistant", "callee", rtp.pbxToUa);
   const result = { ...media, caller, assistant };

@@ -24,6 +24,12 @@
 
 同一前綴須保留 [C07](../../../../tools/voice-d2-live-provider/prepared-case-caller.mjs) 的 `provider_schema_rejected` 事件與 `toolCallIdHash`。同一 session 被拒的 ID 不可重用，新 ID 可獨立通過。相同 call 的矛盾 API 觀測、另一次派送或舊代輸出不得靠過濾或只取第一筆隱藏。每個目標事件附上同一工具的完整紀錄，額外的派送或結果以獨立事件保留，不可把原紀錄再複製一遍。計畫缺證會拋 `invalid_fault_plan`，事件缺證或衝突無法觸發工具故障。
 
+呼叫 `scheduleFaults(plan, events, nowMs)` 時須傳入完整觀測序列，保留其他代次與同時刻的事件。`toolHistory` 檢查所有 `atMs <= nowMs` 的紀錄。同一通話、同一 session 中，完整事件只要 `operationRef` 或 `toolCallIdHash` 任一相同，就須逐列符合計畫且整條 `toolEvents` 一致。兩個識別都不同的操作獨立排程。
+
+跨代重播只允許外層 `generation` 不同。該值須為正安全整數，其餘 15 個來源欄位須由事件本身提供並逐一等於計畫。內嵌各列仍須符合計畫的代次。符合條件的重播不能自行觸發，也不增加派送。若外層代次無效或其他來源欄位衝突，即使沿用完全相同的 `toolEvents`，`toolHistory` 仍回傳 `null`。
+
+若內嵌紀錄有舊代派送或輸出，或同一工具 ID 另見獨立的 `tool_dispatched`、`tool_execution`、`api_response_received`、`tool_result_sent`，`toolHistory` 就回傳 `null`。受理與提交的四種故障一併維持 `waiting`，到期轉為 `timeout`。`executeFault` 回傳 `ineligible`，不登記也不呼叫邊界。媒體故障仍依各自的觀測排程。
+
 [公開 provider 證據](../provider/native-tool-events.md) 已省略 turn，且現有私人投影未輸出 item 摘要。Gemini 的陣列也無法證實 delta 或 wire turn。這些來源單獨使用均不足。母卡須在授權 hosted 連線取得可信的原始關聯，區分 Gemini 加入代次前後的 call ID，無法觀測的義務保留 `not_run`／`unsupported`，不得合成紀錄補足。離線測試的 turn 等識別均為合成向量。
 
 ## 從事件決定觸發位置
@@ -179,7 +185,28 @@ const results = await Promise.all(
 
 所有工具探針都要交 `recovery.dispatches`，按時間保留原寫入之後的派送嘗試，包含未產生第二張收據的重做。確無派送時才可填空陣列。每列須有通話、session、當下連線與代次、`atMs`、新且未被拒的 `toolCallIdHash`、`toolName` 和上述三個交易識別。交錯的其他任務須各自獨立。只要命中其中一個交易識別就須三者全符，僅允許讀取。
 
-斷線和 API timeout 均須 `lookup: "get_operation_status"` 且有實際對應派送。還原後的讀取採新連線與新的執行識別，無須重現舊 wire turn 或 item。查詢須在 snapshot 讀取後（API timeout 則在故障後）至恢復時完成，`executionRef` 與 `correlationRef` 相符，2xx、無錯、`outcome: "ok"`、`status: "succeeded"`、`effect: "create_booking"`、`resourceRef` 指向原訂單。`get_booking`、`list_bookings` 可伴隨查詢，無法單獨證明恢復。原始 API 結果的 operation、task 和 resource 須與正式讀回關聯，收據 ID 來自持久命令。這些檢查和 `sameReceipt` 的單筆命令、交易次數及訂單版本檢查都要通過。
+斷線和 API timeout 均須 `lookup: "get_operation_status"` 且有原交易的實際派送。斷線從新連線讀取 snapshot 起算，無須重現舊 wire turn 或 item。API timeout 從原連線觀測到故障起算。兩者都核對至 `recovery.atMs`，包含起訖時刻。原交易的每筆狀態查詢須為 2xx、無錯、`outcome: "ok"`、`status: "succeeded"`、`effect: "create_booking"`，且 `resourceRef` 指向原訂單。原始 API 結果的 operation、task 和 resource 須與正式讀回關聯，收據 ID 來自持久命令。這些檢查和 `sameReceipt` 的單筆命令、交易次數及訂單版本檢查都要通過。
+
+#### 狀態查詢的執行識別
+
+[一般工具派送](../../../../apps/voice-media-worker/src/server/native-voice-route.ts) 在同一連線代次拒絕重複的工具 call ID。[buildTrustedExecutionContext](../../../../apps/voice-media-worker/src/server/voice-api-client.ts) 預設由 `providerCallId` 產生 `exec_${providerCallId}`。[NativeProviderRecovery.restore 的 readStatus](../../../../apps/voice-media-worker/src/server/native-provider-recovery.ts) 每次將 `providerCallId` 設為新的 `recovery_${randomUUID()}`。查詢位置或中斷的準備操作時，另指定含新 UUID 的 `reconcile_…` 作為 `executionRef`。[handleGetOperationStatus](../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts) 以請求的執行識別回覆。`checkOperation` 逐筆核對回覆關聯、task、operation、effect、狀態與資源。
+
+在同一份 `recovery.dispatches` 內，[reconciledDispatches](./fault-authority.mjs) 先核對通話、session、連線、代次及工具 ID，再對**全部** `get_operation_status` 逐筆檢查，最後才依交易分流。
+
+- `executionRef` 取自請求的 `trustedContext.executionRef`，`correlationRef` 取自該次回覆的 `correlation_ref`。兩者須完全相同，使用[契約](../../../../packages/contracts/src/voice-agent-tools.ts)的正規化 `opaqueRef`（無首尾空白，長度 1 至 160）。呼叫端須獨立觀測兩端，不能從工具雜湊反推或用請求補填回覆。
+- 每次狀態查詢須使用新的執行識別。即使換工具 ID、換交易或兩列同毫秒，也不能重用。不同交易的查詢先後順序不影響判定。去重只限本次恢復觀測，不跨通話或代次保存。不同查詢可讀取同一筆持久收據。
+- `get_booking`、`list_bookings` 可伴隨查詢，仍須通過工具 ID 與交易檢查，不占用狀態查詢的執行識別，也無法單獨證明恢復。其他獨立任務的查詢不替原交易提供證據。
+
+#### 建單收據與訂單歸屬
+
+同一通話可以建立多張訂單。每張語音訂單的成功建單收據須可追溯到同一個持久命令。
+
+- [語音設計 §7.2](../../../../docs/02-architecture/phase1-unattended-voice-booking-sd-20260906.md#72-action-key-與查重) 與 [V0086](../../../../infra/migrations/V0086__voice_persistence_domain_schema.sql) 以 `(brand_id, call_id, intent_id, action)` 去重。`command_id` 是收據主鍵，`order_id` 在收據表是外鍵。[V0011](../../../../infra/migrations/V0011__phase1_runtime_snapshots.sql) 以 `order_id` 為訂單主鍵，[V0088](../../../../infra/migrations/V0088__voice_runtime_identity_linkage.sql) 讓非空的 `voice_intent_id` 唯一。[V0147](../../../../infra/migrations/V0147__voice_continuous_llm_multi_task.sql) 解除一通一單限制，保留意圖去重，並限定同一 session 的非空 `operation_ref` 唯一。
+- [executeConfirmedProposalEffect](../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts) 將 `create_booking` 寫成 `create_owned_order` 收據。重送已消耗的確認時，[respondToProposalConfirmation](../../../../apps/api/src/modules/voice-booking/voice-confirmation.service.ts) 依原 session 與 operation 查回結果。[VoiceBookingCommandService.replay](../../../../apps/api/src/modules/voice-booking/voice-booking-command.service.ts) 也只在 payload hash 相符時回傳原收據。[booking-probe](../api-db/booking-probe.ts) 要求冪等重送前後的完整讀回相同。
+- [handleGetOperationStatus](../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts) 回傳的操作投影沒有命令 ID。觀測端須依 [createdBooking](../api-db/readback.ts) 核對 action key、操作、唯一命令、確認與訂單的 `voiceIntentId`，用持久 `commandId` 填 `receiptId`，用回覆的 `resource_ref` 填 `resourceRef`。不同查詢可讀回同一命令。契約沒有讓兩個不同的 `commandId` 代表同一次成功建單的別名規則。
+- 改訂的 [followup_ref](../../../../apps/api/src/modules/voice-booking/voice-rebook-followup.ts) 指向持久追蹤事件。用此參照查詢時，`handleGetOperationStatus` 回傳追蹤狀態及 `resource_ref: null`。即使回覆同時顯示 `replacement_status: "succeeded"`，也須查新單的建單操作並核對命令，不能用追蹤參照代替 `receiptId`。
+
+[reconciledDispatches](./fault-authority.mjs) 在每次判定中先用 `before.booking.orderId` 與 `before.booking.receiptId` 記下原單歸屬。交易分流前，只有 2xx、無錯、`outcome: "ok"`、`effect: "create_booking"`、`status: "succeeded"` 且有非空 `resourceRef` 的 `get_operation_status` 會登記建單收據。同一訂單出現不同收據就拒絕，包含交錯的其他任務。識別值逐字比對，不從工具名稱、ID 前綴或時間推定別名。`get_booking`、`list_bookings`、變更、取消與未成功的查詢均不登記建單歸屬。原交易仍須通過全部交易識別及 [sameReceipt](./fault-policy.mjs) 檢查。
 
 ## 驗證紀錄
 
@@ -755,3 +782,116 @@ timeout -k 5s 90s node --test --test-reporter=spec tests/e2e/voice-audio/faults/
 timeout -k 5s 240s node --test --test-reporter=spec tests/e2e/voice-audio/faults/*.test.mjs
 timeout -k 5s 90s node --test --test-reporter=spec tests/e2e/voice-audio/evidence/evidence.test.mjs
 ```
+
+### VOICE-E2E-FAULT-001-DEV-8 跨代工具紀錄
+
+起步時 `git fetch origin` 後的 `origin/dev` 與工作樹同為 `80f3b0794c3f794e2dee5c0f1650676cb9d50629`，已用 `git merge-base --is-ancestor` 確認包含 `8151f1458bcdc807bb4962a07c4446d71f14bfea`。合併後由原卡 `VOICE-E2E-FAULT-001` 在 `VOICE-E2E-COMPOSE-001` 的 `scheduleFaults → executeFault → assessExecutedRecovery` 接回。原卡保留 hosted 故障注入、實際通話和持久收據驗收。
+
+[跨代測例](./fault-authority-generation.test.mjs) 沿用 [observed](./fault-authority.test.mjs) 的合成來源，固定 20 ms、第 3 代受理與第 2 代提交。兩者通話、session、操作與工具 ID 相同，提交的每筆內嵌列也都是第 2 代。測例把排程所有列送入正式 [executeFault](./fault-execution.mjs) 並等待結算，以離線儲存、固定時鐘及計數函式代替外部邊界。
+
+| 驗收項         | 正式路徑與前後結果                                                                                                                                                                                                          | 證據及限制                                                                            |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| 同時刻兩種順序 | 基準版 [toolHistory](./fault-authority.mjs) 先略過第 2 代，兩個順序都誤觸發並派送 `hangup` 和 `worker_restart`。修後 `authorizedToolTrace` 逐列核對，兩種順序、受理與提交代次對調、舊收據尚待回覆均零觸發、零登記、零派送。 | `baseline-probe.log`、`probe-after.log`、`baseline.log`、`scoped.log`。只計離線邊界。 |
+| 獨立與內嵌紀錄 | [scheduleFaults](./fault-policy.mjs) 先查完整前綴再選觸發。中途版 `93f966f55` 已阻擋混合紀錄，但單筆舊收據回傳 `[]`。修後與獨立舊輸出同為 `null`，帳本均拒絕。                                                              | `history-red.log` 14 過、1 敗，退出 1。`history-after.log`、`scoped.log` 修後退出 0。 |
+| 前綴與隔離     | 21 ms 的矛盾在 20 ms 不影響受理，21 ms 重算時阻擋，30 ms 到期。其他通話、session、無關操作與工具不影響原結果。同代受理和提交各觸發兩種，合併觸發四種。混合排程只保留獨立的 `rtp_loss`。                                     | `scoped.log`。每個前綴使用獨立帳本，不回溯撤銷先前派送。                              |
+| 離線回歸       | 同一組 15 項在基準版 5 過、10 敗，退出 1。修後 15 過，包含於故障全套 308 過。另跑 RTP 排程與證據 126 過。修後各套均 0 敗、0 取消、0 略過、0 todo，退出 0。                                                                  | `faults.log`、`related.log`。Gemini 同 SHA 獨審、完整 CI 與 dev 合併由候選流程記錄。  |
+
+實作與測試版本 `be510efae91107aa1af87327dfb4d07a4810302c`，最終候選 SHA 見交接紀錄。Node.js v22.23.2、ESLint 9.39.4、Prettier 3.8.2。語法、lint、格式及 `git diff --check` 均退出 0。主工作區 `.local/voice-e2e-fault-001-dev-8/` 留存日誌與 `load-base.mjs`。基準比較以 `git show` 載入 `80f3b0794` 的 `fault-authority.mjs` 和 `fault-policy.mjs`，保留新版測例與相同帳本。
+
+#### DEV-8 跨代重播的外層來源
+
+Gemini 在 [PR #4222](https://github.com/ajoe734/drts-fleet-platform/pull/4222) 退回 `2b3cbbe27794e04352585ac26060e6793d2ceb05`。本輪取得的 `origin/dev` 為 `5113ad7b788edf06993780ac0f2ffc68cc379acb`，包含上述 `8151f1458`，與分支共同基準仍為 `80f3b0794`。修正與測試提交為 `bf0db39339d2c9d6b0e73aae75392124396bda26`。以下日誌位於主工作區 `.local/voice-e2e-fault-001-dev-8/reopen-2b3cbbe27/`。
+
+| 20 ms 觸發情境                                                           | 正式路徑與前後結果                                                                                                                                                               | 離線證據                                                                                  |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 沿用第 3 代內嵌列，外層改為第 2 代，再換操作、工具 ID 或同時換收據與連線 | 舊版只查內嵌列，受理事件兩種順序都誤派送 `hangup`、`worker_restart`。修後 `toolHistory → consistentToolReplay` 比對其餘 15 欄，受理與提交均回傳 `null`，零觸發、零登記、零派送。 | `probe-before.log`、`probe-after.log`、`fix-scoped.log`                                   |
+| 外層 `generation` 為 0 或 undefined                                      | 舊版同樣誤派送。修後 `validAuthority` 透過 `positive` 拒絕無效代次。只換合法代次仍可和當代事件共存，其他通話、session 與無關操作仍隔離。                                         | `fields.log` 逐欄核對，`fix-scoped.log` 含兩種順序、舊代完整紀錄、獨立輸出及 21 ms 前綴   |
+| 同組 25 項跨代測試                                                       | 起步基準 5 過 20 敗，退修候選 15 過 10 敗，均退出 1。修後 25 過，包含於 faults 318 過。RTP 排程及 evidence 126 過。另跑 RTP 全套 Node 356 過（含排程）及 Vitest 6 過。           | `original.log`、`previous.log`、`fix-*.log`。修後各套均退出 0，零失敗、取消、略過或待辦。 |
+
+工具版本同上，另用 Vitest 4.1.4。語法、ESLint、Prettier 和差異檢查均退出 0。最終候選 SHA 與 `candidate-*.log` 見交接紀錄。Gemini 同 SHA 獨審、完整 CI 及 dev 合併待候選流程確認。原卡的外部驗收仍待執行。
+
+從工作樹根目錄執行。前兩個測試命令用主工作區的載入鉤子重現起步基準與退修候選的缺陷，預期退出 1。其餘命令驗證修正版。
+
+```sh
+faults=tests/e2e/voice-audio/faults
+evidence=/home/lupin/workspace/drts-fleet-platform/.local/voice-e2e-fault-001-dev-8
+VERSION=80f3b0794c3f794e2dee5c0f1650676cb9d50629 timeout -k 5s 60s node --import "$evidence/load-base.mjs" --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
+VERSION=2b3cbbe27794e04352585ac26060e6793d2ceb05 timeout -k 5s 60s node --import "$evidence/load-base.mjs" --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
+timeout -k 5s 240s node --test --test-reporter=spec "$faults"/*.test.mjs
+timeout -k 5s 90s node --test --test-reporter=spec tests/e2e/voice-audio/{rtp/scheduled-impairments,evidence/evidence}.test.mjs
+timeout -k 5s 120s node --test --test-concurrency=2 --test-reporter=spec tests/e2e/voice-audio/rtp/*.test.mjs
+timeout -k 5s 90s pnpm exec vitest run tests/e2e/voice-audio/rtp/interrupt-cutoff-measurement.test.ts --maxWorkers=1 --no-cache
+timeout -k 5s 60s pnpm exec eslint --max-warnings=0 "$faults"/fault-{authority,policy,authority-generation.test}.mjs
+timeout -k 5s 60s pnpm exec prettier --check "$faults"/fault-{authority,policy,authority-generation.test}.mjs "$faults/README.md"
+git diff --check origin/dev...HEAD
+```
+
+### VOICE-E2E-FAULT-001-DEV-9 狀態查詢重播
+
+起步時 `git fetch origin` 後的 `origin/dev` 與工作樹同為 `733c82b3b9b827ad02c648c2206febab1b295d1a`（[#4222](https://github.com/ajoe734/drts-fleet-platform/pull/4222)）。[獨立測例](./fault-recovery-correlation.test.mjs) 以合成觀測、固定時鐘、離線儲存及計數函式代替外部邊界。每組測試都由 [scheduleFaults](./fault-policy.mjs) 排程，等 [executeFault](./fault-execution.mjs) 向離線邊界派送一次並結算後，逐例比對 `assessRecovery` 與 `assessExecutedRecovery` 的完整結果。兩者經 `observedRecovery → authorizedRecovery → reconciledDispatches` 核對查詢。[reconcileFault](./fault-reconciliation.mjs) 讀回持久觀測時也呼叫相同的 `assessRecovery`。
+
+最小反例提交 `f42866c04059533f60315ba076e1ba9fba74a51f` 只新增測例。第 40、45 ms 依序派送兩筆工具 ID 不同的查詢，兩筆的請求與回覆皆為 `exec_A`。對照組只把第二筆的兩個識別改為 `exec_B`。在 API timeout 和 provider 斷線重連下，兩入口均讓反例與對照組通過。加上跨交易兩種順序後共 8 項，2 過 6 敗，退出 1（`replay-before.log`）。
+
+下表比較修前 `e4fbd7c7fc46e4e010d4beaae3bbaea2d43e371d` 與修後 `b952f052f113debfbfa0fc074e16f4c0f0106bc2`。修前沿用起步基準的判定程式，兩版使用完全相同的 16 項測例。主工作區 `.local/voice-e2e-fault-001-dev-9/` 保存各命令、版本、結果與退出碼。
+
+| 驗收項           | 正式判定與結果                                                                                                                                                                              | 離線證據                                                                                                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| 同交易重播       | 修前僅以工具 ID 去重，重播回傳 `ok: true`。修後 `reconciledDispatches` 拒絕重複執行，兩入口均停在 `recovery`，回傳 `missing_recovery_proof`。換序、同毫秒、隔筆重播均拒絕，獨立查詢均通過。 | `baseline.log` 4 過 12 敗，退出 1。修後 `scoped.log` 16 過，退出 0。                                             |
+| 跨交易拼接及回覆 | 修前不同交易可共用同一執行識別，也允許識別帶尾端空白。修後在交易分流前核對識別與回覆，兩種順序、錯配、缺失及超長均拒絕。                                                                    | `baseline.log`、`scoped.log`。兩種故障均涵蓋。                                                                   |
+| 合法交錯與舊代   | 原交易可與獨立狀態查詢、其他任務、兩種訂單讀取交錯。伴隨讀取不能替代對帳。工具重複、被拒 ID、錯連線、舊代、時間倒退及交易僅一欄相同均拒絕。                                                 | `scoped.log`。另跑 #4222 的 `generation.log` 25 過，退出 0。                                                     |
+| 原收據及清理     | `sameReceipt` 仍拒絕換命令、換收據及重複提交。重播且有殘留資源時，修前只報清理失敗，修後先拒絕恢復並保留 `cleanup: "leaked"`。                                                              | `scoped.log`、`faults.log`。故障全套 334 過，含上述 16 及 25 項。                                                |
+| 相關回歸及交接   | RTP 與 evidence 共 476 過，插話截止量測 6 過。修後各套均退出 0，無失敗、取消、略過或待辦。                                                                                                  | `related.log`、`cutoff.log`。最終候選 SHA 見交接紀錄，同 SHA 的 Gemini 獨審、完整 CI 與 dev 合併由候選流程記錄。 |
+
+Node.js v22.23.2、pnpm 10.33.0、Vitest 4.1.4、ESLint 9.39.4、Prettier 3.8.2。語法、ESLint、Prettier 及差異檢查均退出 0。從對應提交的工作樹根目錄執行，第一條測試命令可重跑修前與修後的比較。
+
+```sh
+faults=tests/e2e/voice-audio/faults
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-recovery-correlation.test.mjs"
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-authority-generation.test.mjs"
+timeout -k 5s 240s node --test --test-concurrency=2 --test-reporter=spec "$faults"/*.test.mjs
+timeout -k 5s 120s node --test --test-concurrency=2 --test-reporter=spec tests/e2e/voice-audio/rtp/*.test.mjs tests/e2e/voice-audio/evidence/evidence.test.mjs
+timeout -k 5s 90s pnpm exec vitest run tests/e2e/voice-audio/rtp/interrupt-cutoff-measurement.test.ts --maxWorkers=1 --no-cache
+timeout -k 5s 60s pnpm exec eslint --max-warnings=0 "$faults"/fault-{authority,recovery-correlation.test}.mjs
+timeout -k 5s 60s pnpm exec prettier --check "$faults"/fault-{authority,recovery-correlation.test}.mjs "$faults/README.md"
+git diff --check 733c82b3b9b827ad02c648c2206febab1b295d1a...HEAD
+```
+
+合併後由母卡 `VOICE-E2E-FAULT-001` 在 `VOICE-E2E-COMPOSE-001` 的 `scheduleFaults → executeFault → assessExecutedRecovery` 接回。[API 觀測投影](../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs) 未提供這對執行與回覆識別，母卡須在授權 hosted 環境補齊可信關聯。實際通話、故障注入、重連、多任務、持久收據、清理及原 D2 驗收均保留給母卡，本輪均未執行。
+
+### VOICE-E2E-FAULT-001-DEV-10 不同建單收據指向同一訂單
+
+起步基準 `origin/dev` 為 `face3d4557ca786b7562834bc2e482e31509fe99`，包含 [#4251](https://github.com/ajoe734/drts-fleet-platform/pull/4251)（`fca49248ed00495c791d0052f398c133911a2bda`）。[新測例](./fault-recovery-order-identity.test.mjs) 沿用 [#4251 的 first、other](./fault-recovery-correlation.test.mjs)。兩筆的工具 ID、執行識別 `exec_A`／`exec_C` 和各自的 task、operation、receipt 都不同。只把 `other.resourceRef` 從 `order-two` 改為 `order`，在 40、45 ms 交換順序。命令、訂單讀回與單次提交計數不變。
+
+測試用合成觀測、固定時鐘、計數回呼及離線儲存代替外部邊界。每組以 [scheduleFaults](./fault-policy.mjs) 排程，再用 [executeFault](./fault-execution.mjs) 派送一次，比對 `assessRecovery` 與 `assessExecutedRecovery` 的完整結果。另取儲存的 claim、completion，附上邊界收據與複製的觀測，呼叫 [reconcileFault](./fault-reconciliation.mjs)。三者沿用 `assessRecovery → observedRecovery → authorizedRecovery → reconciledDispatches`，無新增入口或欄位。
+
+| 驗收項                   | 修前與修後結果                                                                                                                                            | 證據與限制                                                                                                                      |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 逾時、重連，兩種順序     | 修前三個入口都接受四組矛盾證據。修後兩個評估入口均停在 `recovery`，原因為 `missing_recovery_proof`。持久對帳為 `unknown`，保留同一原因及 20 ms 派送時間。 | `baseline.log` 初版 10 項中 4 過 6 敗，退出 1。加入交錯任務後，`before.log` 4 過 8 敗，退出 1。修後 `after.log` 12/12，退出 0。 |
+| 交錯訂單、合法回讀與重播 | 兩張不同訂單、同收據獨立查詢、伴隨讀取及其他效果均可交錯。兩個其他任務冒認同一張訂單也拒絕。重用執行識別仍失敗。                                          | `after.log`、`correlation.log`（#4251 的 16/16）。                                                                              |
+| 清理與故障回歸           | 有殘留通道時，修前只報 `cleanup_leaked`。修後優先回報恢復證據矛盾，兩個評估入口保留 `cleanup: "leaked"`，對帳在截止前保留 `pending`。                     | `faults.log` 346/346，含上述 12 及 16 項。                                                                                      |
+| 持久命令及冪等契約       | 上節的建單、確認重送及 API-DB 回讀路徑維持原行為。                                                                                                        | `idempotency.log` 17/17，`api-db.log` 332/332。使用離線資料庫替身，未驗真 PG。                                                  |
+
+初版反例為 `442e23e59e787f0f3dba8bb5608d696124509ff9`。完整反例 `8d73201f3f8c29c372acd80e2e52c25dacd8899f` 與修正版 `d7141c278556d898c4c0f7959c271813534755c0` 使用同一測試檔。主工作區 `.local/voice-e2e-fault-001-dev-10/` 保存各命令、版本與結果。Node.js v22.23.2、pnpm 10.33.0、Vitest 4.1.4、ESLint 9.39.4、Prettier 3.8.2。修後各套退出 0，無失敗、取消、略過或待辦。從各提交的儲存庫根目錄用 Bash 執行首條測試可比較修前與修後。
+
+```sh
+faults=tests/e2e/voice-audio/faults
+suite=$faults/fault-recovery-order-identity.test.mjs
+timeout -k 5s 60s node --test --test-reporter=spec "$suite"
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-recovery-correlation.test.mjs"
+timeout -k 5s 240s node --test --test-concurrency=2 --test-reporter=spec "$faults"/*.test.mjs
+timeout -k 5s 150s env -u VOICE_AUDIO_PG_CONTROL_URL -u DATABASE_URL -u UV_BOOKING_TEST_DATABASE_URL VOICE_AUDIO_HOSTED_PG=0 pnpm exec vitest run tests/e2e/voice-audio/api-db/{readback,handoff,dispatch}.test.ts --maxWorkers=1 --no-cache
+timeout -k 5s 120s env -u VOICE_AUDIO_PG_CONTROL_URL -u DATABASE_URL -u UV_BOOKING_TEST_DATABASE_URL VOICE_AUDIO_HOSTED_PG=0 pnpm exec vitest run tests/unit/voice-customer-service/{book,confirm}.test.ts --maxWorkers=1 --no-cache
+timeout -k 5s 15s node --check "$faults/fault-authority.mjs"
+timeout -k 5s 15s node --check "$suite"
+timeout -k 5s 90s pnpm exec eslint --max-warnings=0 "$faults/fault-authority.mjs" "$suite"
+timeout -k 5s 60s pnpm exec prettier --check "$faults/fault-authority.mjs" "$suite" "$faults/README.md"
+```
+
+#### 合併改訂修復後重驗
+
+Gemini 已審的 `d84fbcd3a7b8052f2fd26f36c9574fb1354b3b6e` 在 [#4267 的 CI 分片 1/4](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50742370592/job/156599823096) 失敗。[W7 故障測試](../../../unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts) 的測試資料缺少改訂請求，確認在寫入收據前就遭拒。離線重現 14 過、25 敗，退出 1，失敗案名與 CI 一致。[#4268](https://github.com/ajoe734/drts-fleet-platform/pull/4268) 已補齊預查、授權與成對確認。
+
+`8c22c0eaf3a645b06a8523d3637b80109d6fd9da` 合併 `dev` 的 `bdc5955a34c36902631ab49f0a3843e17495b085`，保留原故障判定與測例。W7 故障測試 45/45、[改訂追蹤](../../../unit/voice-w7-rebook-followup-20261212/workflow.test.ts) 18/18、故障模組 346/346（含歸屬 12 項及重播關聯 16 項）、API-DB 332/332、建單與確認 17/17 均為限時離線測試，退出 0。主工作區同一證據目錄的 `ci-50742370592.md` 和 `post4268-8c22c0eaf3a6-*.log` 記錄前後版本、命令與結果。
+
+最終候選 SHA 以交接紀錄為準，待 Gemini 同版獨審與完整 CI 通過後合併 dev。母卡 `VOICE-E2E-FAULT-001` 於 `VOICE-E2E-COMPOSE-001` 的 `scheduleFaults → executeFault → assessExecutedRecovery` 及重啟後的 `reconcileFault` 接回，仍須提供獨立 API 觀測與持久命令關聯。未改母卡或其候選。真實通話、故障注入、重連、持久交易與清理留待母卡外部驗收。

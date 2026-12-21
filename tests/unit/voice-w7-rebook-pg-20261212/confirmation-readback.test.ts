@@ -340,6 +340,25 @@ async function journey() {
 }
 
 describe("VA-B11 per-proposal confirmation readback", () => {
+  it("requires a fresh replay of immediate success without claiming a rollback", async () => {
+    const { armed, rollback, retry, replay } = await journey();
+    const verify = (...steps: RebookConfirmationObservation[]) =>
+      assertRebookConfirmationSequence(
+        keys,
+        pair,
+        armed,
+        steps,
+        "immediate-success",
+      );
+    verify(retry, replay);
+    expect(() => verify(retry)).toThrow("immediate success");
+    expect(() => verify(rollback, retry, replay)).toThrow("immediate success");
+    expect(() => verify(retry, retry)).toThrow();
+    expect(() =>
+      assertRebookConfirmationSequence(keys, pair, armed, [retry, replay]),
+    ).toThrow("rollback, retry and replay");
+  });
+
   it("rejects swapped cancellation and replacement IDs despite three consumed answers and valid operations", async () => {
     const { replay, attempts, check } = await journey();
     const rows = replay.confirmationRows.confirmations;

@@ -23,6 +23,7 @@ import {
   assertRebookFollowupSequence,
   type RebookFollowupObservation,
 } from "../../integration/voice-customer-service/w7-rebook/followup-readback";
+import { observeTracking } from "../../integration/voice-customer-service/w7-rebook/hosted-rebook";
 import type { RebookRows } from "../../integration/voice-customer-service/w7-rebook/operation-readback";
 import {
   assertReplacementRequirements,
@@ -552,6 +553,12 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
                     effect: "create_booking",
                     operation_ref: keys.replacement.operationRef,
                     receipt_status: "failed",
+                    replacement_operation_ref: keys.replacement.operationRef,
+                    replacement_status: "failed",
+                    followup_ref:
+                      observation.result.progress.pendingEvent?.eventRef,
+                    followup_status: "pending",
+                    message: observation.result.response.message,
                     error_code: "ORDER_VERSION_CHANGED",
                     original_booking_ref: bookingRef,
                     original_status: "cancelled",
@@ -600,6 +607,7 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
     return {
       ...(await observe(state, "read", trusted)),
       entry: "read" as const,
+      reconnectRows: snapshot(state),
     };
   }
   function check(steps: readonly RebookEvidenceObservation[]) {
@@ -679,6 +687,50 @@ describe("VA-B11 chronological rebook evidence", () => {
 });
 
 describe("command boundaries", () => {
+  it("requires a fresh unchanged confirmation snapshot on each reconnect", async () => {
+    const f = journey();
+    const refused = await f.command("failed");
+    const first = await f.read("failed");
+    const last = await f.read("failed");
+    const check = () => f.check([refused, first, last]);
+    last.reconnectRows.confirmations.reverse();
+    check();
+    last.reconnectRows.confirmations[0]!.confirmed_at = null;
+    expect(check).toThrow("confirmation changed");
+    last.reconnectRows = first.reconnectRows;
+    expect(check).toThrow("reused confirmation snapshot");
+    last.reconnectRows = refused.confirmationRows;
+    expect(check).toThrow("reused confirmation snapshot");
+  });
+
+  it("observes the actual immediate commit, reconnect and replay without opening tracking", async () => {
+    const f = journey();
+    const spy = observeTracking();
+    try {
+      const first = await f.command("succeeded");
+      expect(spy.take("sync", first.executionRef)).toEqual(first.result);
+      const read = await f.read("succeeded");
+      expect(() => spy.take("sync", read.executionRef)).toThrow();
+      expect(spy.take("read", read.executionRef)).toEqual(read.result);
+      const replay = await f.command("succeeded", "sync", true);
+      expect(() => spy.take("sync", first.executionRef)).toThrow();
+      expect(spy.take("sync", replay.executionRef)).toEqual(replay.result);
+      const check = () =>
+        assertRebookEvidenceSequence(
+          f.plan,
+          f.pair,
+          f.armed,
+          [first, read, replay],
+          "immediate-success",
+        );
+      check();
+      const other = await journey().command("drafting");
+      read.followups = other.followups;
+      expect(check).toThrow("unexpected follow-up");
+    } finally {
+      spy.restore();
+    }
+  });
   it("keeps lost follow-up acknowledgements and extra reads outside retry/replay counts", async () => {
     const f = journey();
     const rollback = await f.command("drafting", "lost_ack");
@@ -764,6 +816,27 @@ describe("command boundaries", () => {
     expect(() => f.check([refused, read, repeated])).toThrow(
       "business refusal is terminal",
     );
+  });
+
+  it("checks tracking added after the failed event without changing the event", async () => {
+    const f = journey();
+    const refused = await f.command("failed");
+    const { data } = refused.response!;
+    f.check([refused]);
+    for (const field of [
+      "message",
+      "followup_ref",
+      "followup_status",
+      "replacement_operation_ref",
+      "replacement_status",
+    ]) {
+      const saved = data[field];
+      data[field] = "wrong";
+      expect(() => f.check([refused])).toThrow();
+      data[field] = saved;
+    }
+    Object.assign(refused.rows.events[0]!.public_projection, data);
+    expect(() => f.check([refused])).toThrow();
   });
 
   it("rejects a success read hidden from a terminal refusal", async () => {
