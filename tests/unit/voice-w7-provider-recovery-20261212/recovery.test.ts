@@ -7355,8 +7355,7 @@ async function prepareLaterDeparture(
   trip: CompletedTrip,
   pickup: GeoResult,
   end: GeoResult,
-  timing: { mode: string; pickup_at?: string; time_zone?: string } = trip.args
-    .timing,
+  scheduled = false,
 ) {
   const { d, wire, args, prior } = trip;
   const next = {
@@ -7364,7 +7363,13 @@ async function prepareLaterDeparture(
     task_ref: undefined,
     pickup_location_ref: pickup.location_ref,
     dropoff_location_ref: end.location_ref,
-    timing,
+    timing: scheduled
+      ? {
+          mode: "scheduled",
+          pickup_at: new Date(Date.now() + 86_400_000).toISOString(),
+          time_zone: "Asia/Taipei",
+        }
+      : args.timing,
   };
   wire.propose("resumed", "later", "prepare_booking", next);
   await tick();
@@ -7409,11 +7414,7 @@ async function borrowAfterRejectedEdit(
   const start = newPickup
     ? await trip.select(await trip.search("pickup", "Elsewhere"))
     : pickup;
-  return prepareLaterDeparture(trip, start, dropoff, {
-    mode: "scheduled",
-    pickup_at: new Date(Date.now() + 86_400_000).toISOString(),
-    time_zone: "Asia/Taipei",
-  });
+  return prepareLaterDeparture(trip, start, dropoff, true);
 }
 
 it.each([
@@ -7546,6 +7547,31 @@ async function borrowFromCompletedTrip(source: string) {
   if (source === "both rejected") return borrowAfterRejectedEdit(trip, "both");
   const { f, d, wire, choice, dropoff, select, search, prior } = trip;
   const beforeEdits = f.store.writes.length;
+  if (source === "pickup needs clarification") {
+    const stop = trip.pickup;
+    const ref = stop.location_task_ref;
+    const row = d.locations.get(ref)!;
+    row.candidates.push({
+      ...row.candidates[0],
+      candidate_ref: "ambiguous",
+      pickup_point_options: [
+        { pickup_point_ref: "a" },
+        { pickup_point_ref: "b" },
+      ],
+    });
+    wire.propose("resumed", "ambiguous", "resolve_location", {
+      mode: "select",
+      field: "pickup",
+      location_task_ref: ref,
+      expected_resolution_version: stop.resolution_version,
+      candidate_ref: "ambiguous",
+    });
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["ambiguous", "needs_input"]);
+    expect(d.locations.get(ref)).toBe(row);
+    expect(f.store.writes).toHaveLength(beforeEdits);
+    return prepareLaterDeparture(trip, stop, dropoff, true);
+  }
   const version =
     source === "corrected after prohibition"
       ? await selectProhibitedStop(d, wire, dropoff)
@@ -7567,6 +7593,7 @@ async function borrowFromCompletedTrip(source: string) {
 it.each([
   { source: "pickup rejected", mode: "unchanged" },
   { source: "dropoff rejected", mode: "unchanged" },
+  { source: "pickup needs clarification", mode: "unchanged" },
   { source: "corrected after prohibition", mode: "unchanged" },
   { source: "both rejected", mode: "prohibited" },
   ...["unchanged", "reselected", "expired", "removed", "lost edit"].map(
