@@ -48,6 +48,7 @@ import {
   type RebookBinding,
   type RebookRequest,
 } from "./voice-rebook-preflight";
+import { rebookFollowup } from "./voice-rebook-followup";
 import {
   unsubmittedReplacement,
   recordRebookFailure,
@@ -4916,6 +4917,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       context.verifiedCallScope?.resourceScope.brandId ?? "default";
     const callId = session?.callId ?? context.claims.voiceSessionId;
 
+    // Only an independently confirmed create can open tracking. A rejection
+    // before the callback (including reused speech) is not a failed order.
+    let replacement: VoiceProposalRecord | undefined;
+    const syncReplacement = async (
+      proposal: VoiceProposalRecord,
+      replay = false,
+    ) =>
+      rebookFollowup(
+        repo,
+        context,
+        proposal.taskRef,
+        proposal.operationRef,
+        replay ? "replay" : "confirmed",
+      ).catch(() => null);
     let uncertainFailure: Record<string, unknown> | undefined;
     let onConfirmedInvoked = false;
     let onConfirmedResult:
@@ -4943,6 +4958,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           const binding = isRebook(proposal)
             ? (proposal.payload.rebook as RebookBinding)
             : null;
+          if (binding && proposal.effect === "create_booking")
+            replacement = proposal;
           if (binding) await tx.query("SAVEPOINT voice_rebook_effect");
           const effectOutcome = await this.executeConfirmedProposalEffect(
             proposal,
@@ -4984,15 +5001,27 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         },
       });
     } catch (err) {
+      // The repository has finished rollback (or lost the COMMIT reply).
+      // Preserve thrown transport errors for the caller's existing recovery
+      // contract. The tracking receipt is available through either operation.
+      const tracking = replacement && (await syncReplacement(replacement));
       if (uncertainFailure) {
         return {
           tool: "respond_to_confirmation",
           outcome: "pending",
           error_code: "OPERATION_PENDING",
-          error_message: "換車結果尚未確認，請分別查詢取消及重訂進度。",
+          error_message:
+            tracking?.response.message ??
+            (replacement
+              ? "原單已取消，新單結果與後續追蹤待確認，請分別查詢兩筆操作。"
+              : "換車結果尚未確認，請分別查詢取消及重訂進度。"),
           suggested_next_actions: ["get_operation_status"],
           correlation_ref: corr,
-          data: { ...uncertainFailure, receipt_status: "unknown" },
+          data: {
+            ...uncertainFailure,
+            ...tracking?.data,
+            receipt_status: tracking?.receipt?.state ?? "unknown",
+          },
         };
       }
       if (err instanceof ConfirmedEffectRejectedError) {
@@ -5038,6 +5067,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
 
     if (!res.ok) {
+      if (res.failedReplacement) {
+        const tracking = await syncReplacement(res.failedReplacement, true);
+        if (tracking?.receipt?.state === "failed")
+          return this.rejected(
+            "respond_to_confirmation",
+            res.errorCode,
+            tracking.response.message,
+            corr,
+            {
+              ...buildRecoveredReceiptProjection(
+                res.failedReplacement,
+                tracking.receipt,
+              ),
+              ...tracking.data,
+            },
+            ["get_operation_status", "request_handoff"],
+          );
+      }
       const rejected = this.rejected(
         "respond_to_confirmation",
         res.errorCode,
@@ -5069,9 +5116,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
 
     if (res.idempotentReplay && res.recoveredReceipt) {
+      const tracking =
+        isRebook(res.proposal) && res.proposal.effect === "create_booking"
+          ? await syncReplacement(res.proposal, true)
+          : null;
       return this.ok(
         "respond_to_confirmation",
-        buildRecoveredReceiptProjection(res.proposal, res.recoveredReceipt),
+        {
+          ...buildRecoveredReceiptProjection(
+            res.proposal,
+            res.recoveredReceipt,
+          ),
+          ...tracking?.data,
+        },
         corr,
       );
     }
@@ -5087,13 +5144,18 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
     const p = res.proposal;
     const executed = onConfirmedResult;
+    const tracking = replacement && (await syncReplacement(replacement));
     if (!executed.ok) {
       return this.rejected(
         "respond_to_confirmation",
         executed.errorCode,
-        executed.message,
+        replacement
+          ? executed.message +
+              (tracking?.response.followup ?? "後續追蹤狀態待確認。")
+          : executed.message,
         corr,
-        executed.data,
+        { ...executed.data, ...tracking?.data },
+        replacement ? ["get_operation_status", "request_handoff"] : undefined,
       );
     }
     // `respondToProposalConfirmation` above has already returned, which
@@ -5115,7 +5177,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       publicProjection: executed.data,
       occurredAt: new Date().toISOString(),
     });
-    return this.ok("respond_to_confirmation", executed.data, corr);
+    return this.ok(
+      "respond_to_confirmation",
+      { ...executed.data, ...tracking?.data },
+      corr,
+    );
   }
 
   private async executeConfirmedProposalEffect(
@@ -7145,11 +7211,63 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
     if (/^reconcile_location_[a-f0-9-]{36}$/.test(corr))
       return this.readCollectingLocation(operationRef, context);
-    const intent = await repo.findIntentByOperationRef(
-      context.claims.voiceSessionId,
-      operationRef,
-    );
-    if (!intent) {
+    const sid = context.claims.voiceSessionId;
+    // Resolve only within this session, then require the verified pair to
+    // reproduce the exact opening receipt before exposing any data.
+    const byTracking = operationRef.startsWith("rebook_followup_");
+    const lookup = byTracking
+      ? (await repo.listApplicationEvents(sid)).find(
+          (event) =>
+            event.eventRef === operationRef &&
+            event.eventType === "rebook_followup_pending",
+        )?.operationRef
+      : operationRef;
+    const intent = lookup && (await repo.findIntentByOperationRef(sid, lookup));
+    if (
+      intent &&
+      intent.taskRef &&
+      isReplacementTask(intent.taskRef) &&
+      (byTracking ||
+        (context.verifiedCallScope &&
+          intent.status !== "abandoned" &&
+          (intent.effect === "create_booking" ||
+            intent.status === "committed")))
+    ) {
+      const tracking = await rebookFollowup(
+        repo,
+        context,
+        intent.taskRef,
+        lookup,
+        "read",
+      );
+      if (
+        tracking &&
+        (!byTracking || tracking.data.followup_ref === operationRef)
+      ) {
+        const { data, receipt } = tracking;
+        return this.ok(
+          "get_operation_status",
+          {
+            ...data,
+            operation_ref: operationRef,
+            task_ref: intent.taskRef,
+            effect: byTracking ? "rebook_followup" : intent.effect,
+            status: byTracking
+              ? data.followup_status
+              : (receipt?.state ?? intent.status),
+            resource_ref: byTracking ? null : (receipt?.resourceRef ?? null),
+          },
+          corr,
+        );
+      }
+      return this.rejected(
+        "get_operation_status",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "無法核對換車操作授權與收據。",
+        corr,
+      );
+    }
+    if (!intent || byTracking) {
       return this.rejected(
         "get_operation_status",
         "RESOURCE_NOT_ACCESSIBLE",

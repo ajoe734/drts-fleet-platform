@@ -1087,6 +1087,7 @@ export class VoiceConfirmationService {
         ok: false;
         errorCode: VoiceToolErrorCode;
         message: string;
+        failedReplacement?: VoiceProposalRecord;
         expiry?: Record<string, unknown>;
       }
   > {
@@ -1163,7 +1164,27 @@ export class VoiceConfirmationService {
               )) ||
               recoveredReceipt.operationRef !== proposal.operationRef ||
               recoveredReceipt.taskRef !== proposal.taskRef ||
-              recoveredReceipt.effect !== proposal.effect ||
+              recoveredReceipt.effect !== proposal.effect
+            ) {
+              return {
+                ok: false,
+                errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                message: "無法核對本次換車操作收據。",
+              };
+            }
+            if (
+              proposal.effect === "create_booking" &&
+              recoveredReceipt.state === "failed" &&
+              recoveredReceipt.resourceRef === null
+            ) {
+              return {
+                ok: false,
+                errorCode: "CAPABILITY_UNAVAILABLE",
+                message: "重訂失敗，請查詢兩筆操作結果。",
+                failedReplacement: proposal,
+              };
+            }
+            if (
               recoveredReceipt.state !== "succeeded" ||
               !recoveredReceipt.resourceRef ||
               (proposal.effect === "cancel_booking") !==
