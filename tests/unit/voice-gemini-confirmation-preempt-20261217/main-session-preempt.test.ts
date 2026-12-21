@@ -503,17 +503,43 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
   }
 
   it.each([1, 5, 9, 10])(
-    "requires ten voiced packets before isolation (received %i)",
+    "isolates %i independently cleared packets, including short answers",
     async (count) => {
       await replayAnswer(
         Buffer.concat([readbackToneFrame(0), readbackToneFrame(160)]),
         Buffer.concat(
           Array.from({ length: count }, () => makeSpeechMuLawFrame()),
         ),
-        count < 10 ? undefined : "confirm",
+        "confirm",
       );
     },
   );
+
+  it.each([3, 8])(
+    "retires ten independent packets around a %i-packet single-path replay",
+    async (count) => {
+      let seed = 17;
+      const playback = Buffer.from(pcm16ToMuLaw(Int16Array.from({length: 4800}, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 18) - 8192;
+      })));
+      const side = (hz: number) => Array.from({length: 5}, () => makeSpeechMuLawFrame(hz));
+      const delay = count === 3 ? 0 : 2500;
+      const answer = (middle: Uint8Array) =>
+        Buffer.concat([...side(1501), middle, ...side(1661)]);
+      await replayAnswer(playback, answer(Buffer.alloc(0)), "confirm", delay);
+      await replayAnswer(playback, answer(playback.subarray(1601,1601+count*160)), undefined, delay);
+    },
+  );
+
+  it.each([1, 5, 9])("requires every packet of a short answer to clear the dev scan (%i packets)", async (count) => {
+    const playback = Buffer.concat([readbackToneFrame(0), readbackToneFrame(160)]);
+    for (const index of new Set([0, count-1])) {
+      const packets = Array.from({length: count}, () => makeSpeechMuLawFrame());
+      packets[index] = readbackToneFrame(0);
+      await replayAnswer(playback, Buffer.concat(packets), undefined);
+    }
+  });
 
   it.each([
     "direct",
@@ -564,14 +590,14 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     // The original Wire reflection and mixed replay controls have exactly
     // five voiced packets. The three middle packets replay material sent
     // over 16 s earlier, even when the caller starts immediately.
-    it.each(["reflection", "mix"] as const)(
+    it.each(["reflection", "mix", "direct"] as const)(
       "rejects a five-packet turn containing the delayed #4054 %s",
       async (kind) => {
         const playback = readFileSync(`${corpus}/summary.ulaw`);
         expect(playback.length).toBe(1246 * 160);
         const x = muLawToPcm16(playback);
         const replay =
-          kind === "reflection"
+          kind === "direct" ? playback.subarray(70975,70975+480) : kind === "reflection"
             ? pcm16ToMuLaw(
                 Int16Array.from({ length: 480 }, (_, i) =>
                   Math.round(
@@ -657,6 +683,11 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       },
       30000,
     );
+
+    it("isolates the ten voiced packets of 確認 after the long readback", async () => {
+      const answer = readFileSync(`${corpus}/a2-queren.ulaw`);
+      await replayAnswer(readFileSync(`${corpus}/summary.ulaw`), answer, "confirm");
+    });
 
     it("rejects delayed single-path replay of 25 packets even inside a longer answer", async () => {
       const playback = readFileSync(`${corpus}/summary.ulaw`);

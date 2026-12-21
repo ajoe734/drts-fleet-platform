@@ -766,7 +766,7 @@ describe("business confirmation packet windows", () => {
     }
   });
 
-  it.each([2, 3])(
+  it.each([1, 2, 3])(
     "requires fixed gains and delays across three near or eight distant packets (%i paths)",
     (paths) => {
       const playback = broadband(8000);
@@ -780,7 +780,7 @@ describe("business confirmation packet windows", () => {
             Int16Array.from({ length: frame }, (_, i) => {
               const k = start + j * frame + i;
               return Math.round(
-                0.4 * (x[k]! - x[k + 33]! + (paths === 3 ? x[k + 66]! : 0)) +
+                0.4 * (x[k]! - (paths >= 2 ? x[k + 33]! : 0) + (paths === 3 ? x[k + 66]! : 0)) +
                   350 * Math.sin(i * 0.71),
               );
             }),
