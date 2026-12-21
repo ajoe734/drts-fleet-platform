@@ -472,9 +472,13 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
       // identical delayed POST is indistinguishable from a new registration.
       // Require an explicit fresh idempotency key to re-enable the same token
       // on this binding. A token rebound between bindings of the same
-      // driver/device can be explicitly re-enabled after DELETE. History
-      // markers below also prevent reclaims once another holder takes it.
-      // Check before any active mutation.
+      // driver/device can be explicitly re-enabled after DELETE, even across
+      // more than one intervening rebind, as long as no *other* driver/device
+      // has since held the token. `token_rotated` is a permanent death marker
+      // (the driver/device that rotated away from this token replaced it with
+      // a newer one) and is checked globally: a stale token cannot resurrect
+      // under a different driver or device that later takes over the same
+      // binding/device slot. Check before any active mutation.
       const staleResult = await client.query<StaleTokenHistoryRow>(
         `
           SELECT status, status_reason
@@ -483,38 +487,33 @@ export class DriverPushTargetRepository implements DriverPushDeviceTargetResolve
             AND token_sha256 = $2
             AND (
               status = 'invalidated'
+              OR status_reason = 'token_rotated'
               OR (
                 driver_id = $5
                 AND device_id = $6
                 AND status = 'revoked'
-                AND (
-                  status_reason = 'token_rotated'
-                  OR (
-                    status_reason = 'token_rebound'
-                    AND NOT EXISTS (
-                      SELECT 1 FROM iam.driver_push_device_targets current_target
-                      WHERE current_target.provider = $1
-                        AND current_target.token_sha256 = $2
-                        AND current_target.driver_id = $5
-                        AND current_target.device_id = $6
-                        AND (
-                          current_target.status = 'active'
-                          OR (
-                            $4 = true
-                            AND current_target.binding_id = $3
-                            AND current_target.status = 'revoked'
-                            AND current_target.status_reason = 'driver_unregistered'
-                            AND NOT EXISTS (
-                              SELECT 1 FROM iam.driver_push_device_targets other_holder
-                              WHERE other_holder.provider = $1
-                                AND other_holder.token_sha256 = $2
-                                AND other_holder.status = 'active'
-                                AND (other_holder.driver_id <> $5 OR other_holder.device_id <> $6)
-                            )
-                          )
+                AND status_reason = 'token_rebound'
+                AND NOT EXISTS (
+                  SELECT 1 FROM iam.driver_push_device_targets current_target
+                  WHERE current_target.provider = $1
+                    AND current_target.token_sha256 = $2
+                    AND current_target.driver_id = $5
+                    AND current_target.device_id = $6
+                    AND (
+                      current_target.status = 'active'
+                      OR (
+                        $4 = true
+                        AND current_target.status = 'revoked'
+                        AND current_target.status_reason = 'driver_unregistered'
+                        AND NOT EXISTS (
+                          SELECT 1 FROM iam.driver_push_device_targets other_holder
+                          WHERE other_holder.provider = $1
+                            AND other_holder.token_sha256 = $2
+                            AND other_holder.status = 'active'
+                            AND (other_holder.driver_id <> $5 OR other_holder.device_id <> $6)
                         )
+                      )
                     )
-                  )
                 )
               )
               OR (

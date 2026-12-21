@@ -232,31 +232,30 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
             t.provider === provider &&
             t.token_sha256 === tokenSha &&
             (t.status === "invalidated" ||
+              t.status_reason === "token_rotated" ||
               (t.driver_id === driverId &&
                 t.device_id === deviceId &&
                 t.status === "revoked" &&
-                (t.status_reason === "token_rotated" ||
-                  (t.status_reason === "token_rebound" &&
-                    !targets.some(
-                      (current) =>
-                        current.provider === provider &&
-                        current.token_sha256 === tokenSha &&
-                        current.driver_id === driverId &&
-                        current.device_id === deviceId &&
-                        (current.status === "active" ||
-                          (hasExplicitKey &&
-                            current.binding_id === bindingId &&
-                            current.status === "revoked" &&
-                            current.status_reason === "driver_unregistered" &&
-                            !targets.some(
-                              (other) =>
-                                other.provider === provider &&
-                                other.token_sha256 === tokenSha &&
-                                other.status === "active" &&
-                                (other.driver_id !== driverId ||
-                                  other.device_id !== deviceId),
-                            ))),
-                    )))) ||
+                t.status_reason === "token_rebound" &&
+                !targets.some(
+                  (current) =>
+                    current.provider === provider &&
+                    current.token_sha256 === tokenSha &&
+                    current.driver_id === driverId &&
+                    current.device_id === deviceId &&
+                    (current.status === "active" ||
+                      (hasExplicitKey &&
+                        current.status === "revoked" &&
+                        current.status_reason === "driver_unregistered" &&
+                        !targets.some(
+                          (other) =>
+                            other.provider === provider &&
+                            other.token_sha256 === tokenSha &&
+                            other.status === "active" &&
+                            (other.driver_id !== driverId ||
+                              other.device_id !== deviceId),
+                        ))),
+                )) ||
               (t.binding_id === bindingId &&
                 t.status === "revoked" &&
                 t.status_reason === "driver_unregistered" &&
