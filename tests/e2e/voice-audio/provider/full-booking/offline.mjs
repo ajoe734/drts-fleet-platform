@@ -29,11 +29,14 @@ import {
   phrases,
   authorizeBudget,
   callCost,
+  callLimitMicros,
   cases,
   nextTurn,
   answerQuestion,
   usageSample,
+  maxCallMs,
   maxTurns,
+  stopMicros,
   pardonLimit,
 } from "./policy.mjs";
 import { priorSpend } from "./prior-spend.mjs";
@@ -603,6 +606,39 @@ test("same slot, playback watermark and generation gate both decisions", () => {
       );
     }
   }
+});
+
+test("both Vertex sockets share the call stop and leave room for delayed usage", async (t) => {
+  const trace = diagnostics();
+  const { normal, confirmation } = localVertex(t, trace.wrap);
+  const child = await confirmation();
+  const charge = (socket, tokens) =>
+    socket.frame({
+      usageMetadata: { promptTokenCount: tokens, totalTokenCount: tokens },
+    });
+  // Input is priced at three micros per token. Cross the threshold on
+  // the isolated socket with the smallest possible input-only sample.
+  charge(normal, 199_999);
+  await drain();
+  assert.ok(!trace.messages.some((msg) => msg.stop));
+  charge(child, 1);
+  await drain();
+  assert.equal(trace.messages.at(-1).stop, true);
+  const usage = trace.messages
+    .filter((msg) => msg.usage)
+    .map(({ socket, usage }) => ({ socket, ...usage }));
+  const cost = callCost({ connections: 2, usage, geo_micros: 0 });
+  assert.equal(cost.cost_micros, 600_000);
+  assert.equal(cost.cost_micros, stopMicros);
+  assert.equal(callLimitMicros - stopMicros, 150_000);
+});
+
+test("both calls fit the authorized duration and existing budget gate", () => {
+  assert.equal(maxCallMs, 235_000);
+  assert.ok(maxCallMs < 4 * 60_000);
+  assert.deepEqual(cases, ["B01", "B01-reject"]);
+  assert.equal(authorizeBudget(19, 1, 2_510_598), 2_510_598);
+  assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {

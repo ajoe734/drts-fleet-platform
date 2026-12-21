@@ -12,14 +12,14 @@
 - `VoiceApiClient` 使用根路徑。D2 透明觀察器只補 Nest 的 `/api` 前綴，保留工作負載認證與 capability，逐次比對 SHA。無模擬語音 API、注入工具、改寫身分或補登訂單。
 - W7 將地圖提供者隔離。本測試把合成邊界放在 Geocoding HTTP 回應，地址與 place ID 對應 D1 服務區內的兩個點。外部 Google Maps、Destinations 與真實地理費用均為零。正式 GoogleGeoProvider、VoiceLocationService、VoiceDomainToolPorts、確認交易、背景 runner 和派單不替換。
 - 來電者使用容器內的 MeloTTS。十二個分支必須先通過 PCMU 來回辨識，再連線給模型。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
-- Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 210 秒、10 個來電者回合及兩條 Vertex 連線（含獨立確認）。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
+- Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 235 秒、10 個來電者回合及兩條 Vertex 連線（含獨立確認）。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
 - 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `caller.checks`、`stall_code`、`stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
 
 ## 本卡費用
 
 - 2026-12-15 授權上限為所有 run 的 provider 加 Geo 合計 US$5。每通的 `usage_upper_micros` 依 Vertex 實際回報的 token 數和既有音訊費率上界估算，含重複輸入，未歸類 token 用輸出價。加上 `geo_micros` 得 `cost_micros`。單位為百萬分之一美元，與供應商帳單可能有差異。零連線且用量空白時 provider 費用為 0。有連線卻缺該連線的用量就停止，金額記為 null。
 - `prior-spend.mjs` 在雲端認證前以唯讀 Actions 權限核對前次執行紀錄。除已證實未建立 Job 的首輪外，逐筆核對 run ID、候選 SHA、通話、模型及費率，再按用量重算，失敗通話照計。序號只用於發現缺漏。缺收據、缺用量、嘗試重跑或先前已觸發停損時，停止並交 Supervisor 核對。
-- `prior_micros` 加 `run_micros` 得 `cumulative_micros`。啟動前需容納兩通各 US$0.75 並保留 US$0.50 安全餘額。每通達 US$0.45 即停止，剩餘 US$0.30 供延遲用量。這些餘額不列入支出。沿用原卡費率，未挪用其他案例的授權。
+- `prior_micros` 加 `run_micros` 得 `cumulative_micros`。啟動前需容納兩通各 US$0.75 並保留 US$0.50 安全餘額。每通達 US$0.60 即停止，剩餘 US$0.15 供延遲用量。這些餘額不列入支出。沿用原卡費率，未挪用其他案例的授權。
 
 ## 驗證紀錄
 
@@ -391,3 +391,12 @@ Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`
 | 長覆誦及舊失敗     | `compare.cmd` 在本版及記憶體載入 #4294 的 `f6b516fef09535f69574e14436321b3a64fc41af` 兩個變更模組，各比對 15 組輸出與六種正式方法的回傳。開關診斷前後一致，兩版原始探針仍各退出 1。同聲線 prior、pickup 接 reject 均未開隔離線，不同聲線正反各一次，重播五組皆零。比對退出 0 僅表示行為一致。 |
 
 主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/601fd472f/20261221T1906Z/`。見 `before.log`、`compare.log`、`overlay.mjs`、`checks.cmd`、`final-checks.txt`、`final-*.log`、`result.txt` 與 `SHA256SUMS`。限時離線檢查不啟動服務。產品碼、提示詞、工具目錄、分支與每通上限、驗收條件及 workflow 維持原版。未推送，未執行新 hosted 通話，費用不變。待 Supervisor 指示同步已合併的 #4294 後，重驗再決定是否推送。B01 建單與派單、B01-reject 有效拒絕、同候選 CI 及獨立審查仍待驗，原卡、COMPOSE 與 86-RUN smoke 第 2、3 項保持未過。
+
+### PR #4054 合併 #4294 後的通話上限與離線驗證
+
+自 `4a4d068083861fc4ea977044151585f8f9400520` 合併 `fba311912a2c43e13bf8e09bdd71cbfcb4d32d6b`。第 18 次 B01 到時中止，拒絕案在 prepare 後已用 380,304 micros。依 Supervisor 核准調整 `policy.mjs`，保留判準、來電分支、工具、提示詞、每通 10 回合和原預算閘。主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/4a4d06808/20261221T1954Z/`。
+
+- `resources.cmd` 的兩個新增案例在原上限退出 1，調整後退出 0。正式 `observeVertex` 在記憶體主線累計 599,997 micros 時繼續，隔離線再加 3 即停止。`cost.mjs` 以 `callCost` 重算 14 份收據的 293 筆用量，含 Geo 累計 US$2.510598。單筆最高 29,283 micros，150,000 的餘裕可涵蓋五筆歷史峰值，未來用量仍可能不同。GitHub run 50871366696（序號 19）只有 README 變動，建 Job 和執行都跳過。`history.mjs` 依正式 `priorSpend` 核對至該筆。
+- Job 的 900 秒扣除兩通各 235 秒後有 430 秒。第 18 次 [執行記錄](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50866879350/job/157003199382) 從資源配置完成至執行結束約 703 秒，含啟動及清理，減去通話 363.96 秒約餘 339 秒。用相同額外耗時估計兩通用滿需約 809 秒，仍有約 91 秒。這是實測推估，啟動或清理變慢仍可能逾時。
+- `followup.cmd`、`overlap.cmd` 各 16/16 只開一次隔離判斷。`question.cmd` 兩組各聽到三次 12 秒回覆，覆誦皆已作廢。`projection.cmd` 以記憶體傳輸、工具回覆與播放替身核對正式路由。主線兩份回覆均無摘要全文，分別指示立即呼叫 present_confirmation 和靜待來電者回答，播放端仍有兩份摘要。
+- `compare.cmd` 和 `verify-matrix.mjs` 的 15 組開關診斷結果一致。不同聲線 confirm、reject 各開一次，五組重播均為零。原探針退出 1，同聲線 prior、pickup 接 reject 仍未開啟，依核准保留兩項失敗。真子行程逾時及 SIGKILL 後仍有 `completed=1`、`readback_final=0`。限時離線命令及結果見 `checks.cmd`、`final-checks.txt` 及 `result.txt`。以上不計入 hosted 通話、PG、派單或 smoke 驗收。

@@ -14,13 +14,13 @@ export const profile = Object.freeze({
   pricingSha256,
 });
 export const cases = Object.freeze(["B01", "B01-reject"]);
-export const maxCallMs = 210_000;
+export const maxCallMs = 235_000;
 export const maxTurns = 10;
 
 // Leave room for both calls and delayed usage. This is a gate on a new
 // attempt, never a charge against the next attempt.
 export const callLimitMicros = 750_000;
-export const stopMicros = callLimitMicros * 0.6;
+export const stopMicros = callLimitMicros * 0.8;
 export function authorizeBudget(number, attempt, prior) {
   const spent = Number(prior);
   if (
