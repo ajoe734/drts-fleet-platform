@@ -78,6 +78,7 @@ it.each(["candidateSha", "scopeSha256", "profileSha256"] as const)(
     scope[key] = key === "candidateSha" ? "b".repeat(40) : digest("different");
     const row = compare();
     expect(row.status).toBe("unknown");
+    expect(row.semanticStatus).toBe("unknown");
     expect(row.groups.map((g) => g.gaps)).toEqual([
       ["missing_release_scope"],
       ["missing_audio_scope"],
@@ -94,6 +95,7 @@ it.each(["missing", "duplicate"] as const)(
       kind === "missing" ? null : scope.attempts[0]!.runIdHash;
     expect(compare()).toMatchObject({
       status: "unknown",
+      semanticStatus: "unknown",
       groups: [
         { runBinding: "unknown", gaps: ["missing_or_duplicate_run_id"] },
       ],
@@ -107,6 +109,7 @@ it("retains duplicate scopes without selecting a winner", () => {
   const row = compare();
   expect(row.status).toBe("unknown");
   expect(row.groups[0]).toMatchObject({
+    semantic: { status: "unknown" },
     gaps: ["duplicate_release_scope"],
     release: null,
     duplicateRelease: [
@@ -121,6 +124,7 @@ it("detects changed attempt times even for the same run hashes", () => {
   scope.attempts[0]!.attemptedAt = "2026-12-14T00:30:00.000Z";
   expect(compare().groups[0]).toMatchObject({
     status: "mismatch",
+    semantic: { status: "unknown" },
     gaps: ["attempt_time_mismatch"],
   });
 });
@@ -237,6 +241,7 @@ it("preserves a verified non-SIP D2 decision with no audio history", async () =>
     );
     expect(item).toMatchObject({
       status: "unknown",
+      semanticStatus: "unknown",
       audioStatus: "not_run",
       groups: [],
       releaseD2: {
