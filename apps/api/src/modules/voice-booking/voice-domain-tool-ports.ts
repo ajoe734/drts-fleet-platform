@@ -1734,11 +1734,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const day = hint && relativeBookingDay(hint);
     const items = [];
     for (const orderId of context.authorizedOrderIds) {
-      const order = this.domain?.ownedMobility
-        ? await this.domain.ownedMobility
-            .getOrderForRead(orderId)
-            .catch(() => null)
-        : null;
+      let order: OwnedOrderRecord | undefined;
+      try {
+        order = await this.domain?.ownedMobility?.getOrderForRead(orderId);
+      } catch (error) {
+        // A partial read can make an ambiguous hint look unique. Only a
+        // confirmed missing order can be ruled out without reading its fields.
+        const missing =
+          error instanceof ApiRequestError &&
+          error.getStatus() === 404 &&
+          error.code === "ORDER_NOT_FOUND";
+        if (!missing && (hint || status || args.from || args.to)) {
+          return {
+            ...this.unavailable(
+              "list_bookings",
+              "Unable to check all bookings. Please retry.",
+              corr,
+              { bookings: [] },
+            ),
+            retryable: true,
+          };
+        }
+      }
+      if (hint && !order) continue;
       const requestedAt =
         order?.bookingQualification?.requestedAt ?? order?.createdAt ?? null;
       const time = requestedAt ? Date.parse(requestedAt) : NaN;
