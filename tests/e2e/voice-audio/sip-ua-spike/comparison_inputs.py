@@ -31,6 +31,7 @@ from audio import (
     read_wav,
     ulaw_to_pcm,
 )
+from evidence_json import JSON_ERRORS, load_evidence
 
 LOOPBACK_HOST = "127.0.0.1"
 TARGET_USER = "media-spike"
@@ -1674,8 +1675,8 @@ def validate_comparison_bundle(output_dir: Path) -> dict[str, Any]:
     require(not manifest_path.is_symlink() and manifest_path.is_file(),
             f"missing comparison-manifest.json in {root}")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        manifest = load_evidence(manifest_path)
+    except JSON_ERRORS as error:
         raise ComparisonInputError(f"invalid comparison-manifest.json: {error}") from error
 
     resolved_files = _validate_manifest(manifest, root)

@@ -15,6 +15,7 @@ from audio import (
     CALLER_FRAMES, FIRST_HZ, INTERRUPT_HZ, MIN_MARKERS, RATE, RETURN_HZ, SAMPLES,
     count_tone, file_sha256, read_wav, sha256, ulaw_to_pcm, verify_ingress, write_wav,
 )
+from evidence_json import JSON_ERRORS, EvidenceError, load_evidence, parse_evidence
 
 FIELDS = (
     "frame.time_relative", "ip.src", "ip.dst", "udp.srcport", "udp.dstport",
@@ -122,10 +123,6 @@ PINNED_PBX_PACKAGE = PackagePin(
 )
 
 
-class EvidenceError(ValueError):
-    pass
-
-
 def require(condition, reason):
     if not condition:
         raise EvidenceError(reason)
@@ -158,8 +155,8 @@ def _verify_package(package, pin):
         require(manifest_sha256 == pin.manifest_sha256, "PBX package manifest SHA-256 mismatch")
 
         try:
-            manifest = json.loads(manifest_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            manifest = parse_evidence(manifest_bytes)
+        except JSON_ERRORS as error:
             raise EvidenceError("invalid drts-build.json manifest") from error
         require(isinstance(manifest, dict), "PBX package manifest must be a JSON object")
 
@@ -427,8 +424,8 @@ def write_reconstructed_tracks(directory, sent, received):
 
 
 def summarize_run(directory, pcap, rows, candidate, package):
-    ua = json.loads((directory / "ua.json").read_text())
-    peer = json.loads((directory / "peer.json").read_text())
+    ua = load_evidence(directory / "ua.json")
+    peer = load_evidence(directory / "peer.json")
     times = ("answer_ms", "media_ms", "bye_ms")
     require(
         ua["ua_version"] == "2.17" and ua["interrupt_after_rx_frames"] >= 3

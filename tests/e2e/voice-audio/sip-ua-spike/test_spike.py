@@ -585,7 +585,7 @@ class PackageTests(unittest.TestCase):
             repo = root / "repo"
             spike = repo / "tests/e2e/voice-audio/sip-ua-spike"
             spike.mkdir(parents=True)
-            for name in ("run-hosted.sh", "verify_capture.py", "audio.py"):
+            for name in ("run-hosted.sh", "verify_capture.py", "audio.py", "evidence_json.py"):
                 shutil.copy2(SPIKE_DIR / name, spike / name)
 
             def git(*args):
@@ -2399,6 +2399,59 @@ class ComparisonFixtures:
 
 class ComparisonResultsTests(ComparisonFixtures, unittest.TestCase):
     """Offline post-run SIPp/baresip comparison evidence checks sharing verify_capture's parsing path."""
+
+    def _comparison_cli(self, directory, candidate):
+        out, manifest = self._bundle_and_manifest(directory)
+        captures = self._captures(directory, manifest, candidate_sha=candidate)
+        argv = ["comparison_results.py", str(out), "--candidate-sha", candidate]
+        rows = {}
+        for name, dialog_id in (("sipp", "test-dialog"), ("baresip", BARESIP_DIALOG_ID)):
+            capture = captures[name]
+            pcap = out / f"{name}.pcap"
+            pcap.write_bytes(f"{name}-pcap-fixture".encode())
+            rows[pcap] = capture["rows"]
+            report = out / f"{name}.json"
+            report.write_text(json.dumps(capture["report"]))
+            argv.extend([
+                f"--{name}-directory", str(capture["directory"]), f"--{name}-pcap", str(pcap),
+                f"--{name}-call-id", dialog_id, f"--{name}-report", str(report),
+            ])
+        # Replace only tshark. Exercise the real CLI, file readers, validators and writers.
+        def invoke():
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(comparison_results, "trace_rows", rows.__getitem__):
+                comparison_results.main()
+
+        return out, captures, invoke
+
+    def test_cli_rejects_duplicate_candidate_before_writing_receipt_or_tracks(self):
+        candidate, other = "a" * 40, "b" * 40
+        for name in comparison_results.UA_KEYS:
+            for first, last in ((other, candidate), (candidate, other), (candidate, candidate)):
+                with self.subTest(ua=name, first=first, last=last), self._short_tmpdir() as directory:
+                    out, captures, invoke = self._comparison_cli(directory, candidate)
+                    report = captures[name]["report"] | {"candidate_sha": last}
+                    (out / f"{name}.json").write_text('{"candidate_sha":"' + first + '",' + json.dumps(report)[1:])
+                    with contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                            contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                            self.assertRaises(SystemExit) as failure:
+                        invoke()
+                    self.assertEqual(failure.exception.code, 1)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertIn("invalid run report", stderr.getvalue())
+                    self.assertIn("duplicate JSON field", stderr.getvalue())
+                    self.assertFalse((out / "comparison-results.json").exists())
+                    for capture in captures.values():
+                        self.assertEqual(list(capture["directory"].iterdir()), [])
+
+    def test_cli_reads_valid_reports_for_both_uas(self):
+        with self._short_tmpdir() as directory:
+            out, captures, invoke = self._comparison_cli(directory, "a" * 40)
+            with contextlib.redirect_stdout(io.StringIO()):
+                invoke()
+            result = json.loads((out / "comparison-results.json").read_bytes())
+            self.assertEqual(result["candidate_sha"], "a" * 40)
+            for name, capture in captures.items():
+                self.assertEqual(result[name]["pcap_sha256"], capture["pcap_sha256"])
 
     def test_normal_duplex_comparison_passes_for_both_uas(self):
         with self._short_tmpdir() as directory:
