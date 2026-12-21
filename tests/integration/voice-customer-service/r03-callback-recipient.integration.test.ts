@@ -4,8 +4,15 @@
  * grant, proposal, confirmation, contact ledger and callback are real. Only
  * the OTP provider and media/provider boundaries use synthetic inputs.
  */
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { VoiceAgentToolCall } from "@drts/contracts";
+import { DatabaseService } from "../../../apps/api/src/common/db";
+import { VoiceCallbackController } from "../../../apps/api/src/modules/voice-booking/voice-callback.controller";
+import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
+import { VoiceContactService } from "../../../apps/api/src/modules/voice-booking/voice-contact.service";
+import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import {
   decryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
@@ -17,6 +24,10 @@ import {
 } from "./w7-handoff-recovery/harness";
 
 const connectionString = process.env.UV_BOOKING_TEST_DATABASE_URL;
+const requireApi = createRequire(
+  new URL("../../../apps/api/package.json", import.meta.url),
+);
+const { Pool } = requireApi("pg") as typeof import("pg");
 const originalPhone = "0900000111";
 const phoneB = "0912000222";
 
@@ -26,6 +37,16 @@ describe.skipIf(!connectionString)(
     let h: W7PgHarness;
     beforeAll(async () => {
       h = await createW7PgHarness(connectionString!);
+      // Controller detail also reads command history, outside W7's voice migrations.
+      await h.pool.query(
+        readFileSync(
+          new URL(
+            "../../../infra/migrations/V0079__shared_idempotency_records.sql",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      );
     }, 60_000);
     afterAll(async () => {
       if (h) await h.close();
@@ -34,6 +55,7 @@ describe.skipIf(!connectionString)(
     async function readBackB(
       priorConsent: boolean,
       phoneA: string = originalPhone,
+      callbackWindow?: string,
     ) {
       const session = await h.seedSession({ callerPhone: phoneA });
       const { voiceSessionId } = session;
@@ -90,7 +112,8 @@ describe.skipIf(!connectionString)(
           name: "prepare_callback",
           args: {
             contact_ref: String(grant.contact_ref),
-            callback_window: new Date(Date.now() + 3_600_000).toISOString(),
+            callback_window:
+              callbackWindow ?? new Date(Date.now() + 3_600_000).toISOString(),
             pending_goal: "請專員回電",
           },
         });
@@ -124,6 +147,7 @@ describe.skipIf(!connectionString)(
       }
       return {
         voiceSessionId,
+        scopeId: session.scopeId,
         ...(await prepareAndReadBack()),
         prepareAndReadBack,
         grantRef: String(grant.grant_ref),
@@ -131,6 +155,214 @@ describe.skipIf(!connectionString)(
         previousRecipient: before!.activeRevisions.callbackRecipient!.revision,
       };
     }
+
+    it("keeps the confirmed undated recipient and public callback receipt together", async () => {
+      const proposal = await readBackB(true, originalPhone, "未指定");
+      const result = await proposal.confirm();
+      expect(result).toMatchObject({
+        outcome: "ok",
+        data: { effect: "schedule_callback", receipt_status: "succeeded" },
+      });
+      const taskId = String(result.data.callback_ref);
+      const api = new VoiceCallbackController(h.callbackService, h.sessionRepo);
+      const { task } = (await api.get(taskId)).data;
+      expect(task).toMatchObject({
+        taskId,
+        voiceSessionId: proposal.voiceSessionId,
+        contactPhone: phoneB,
+        consentRef: proposal.confirmationId,
+        contactRevisionNumber: proposal.latestRevision + 1,
+        dueAt: null,
+      });
+      expect((await api.receipt(task.actionKey)).data).toMatchObject({
+        receipt: { taskId, status: "succeeded" },
+        task: { taskId, dueAt: null },
+      });
+      expect((await api.list(proposal.scopeId)).data.items).toMatchObject([
+        { taskId, dueAt: null },
+      ]);
+      expect(await proposal.confirm()).toMatchObject({
+        outcome: "ok",
+        data: { callback_ref: taskId, idempotent_replay: true },
+      });
+    });
+
+    async function createForQueue(
+      schedule: { dueAt?: string | null; priority?: "urgent" },
+      scopeId?: string,
+    ) {
+      const session = await h.seedSession();
+      const { voiceSessionId, callerPhone } = session;
+      // W7 seeds an isolated scope per call. Group peer sessions before
+      // creating contacts so the controller resolves one queue from the DB.
+      if (scopeId) {
+        await h.pool.query(
+          "UPDATE voice.session SET resource_scope_id = $1 WHERE voice_session_id = $2",
+          [scopeId, voiceSessionId],
+        );
+      }
+      const consentRef = `consent-${voiceSessionId}`;
+      const contacts = await h.contactService.initializeContacts({
+        voiceSessionId,
+        callerPhone,
+        callbackRecipientRole: "custom",
+        customCallbackRecipient: { name: "聯絡人", phone: phoneB },
+        consentRef,
+      });
+      const request = {
+        contactRevisionNumber: contacts.latestRevisionNumber,
+        consentRef,
+        ...schedule,
+      };
+      const api = new VoiceCallbackController(h.callbackService, h.sessionRepo);
+      const { data } = await api.create(voiceSessionId, request, "c11");
+      expect(data.replayed).toBe(false);
+      expect(data.receipt).toMatchObject({
+        taskId: data.task.taskId,
+        status: "succeeded",
+      });
+      expect(data.task).toMatchObject({
+        voiceSessionId,
+        consentRef,
+        contactPhone: phoneB,
+        contactRevisionNumber: request.contactRevisionNumber,
+        resourceScopeId: scopeId ?? session.scopeId,
+        dueAt:
+          schedule.dueAt == null
+            ? null
+            : new Date(schedule.dueAt).toISOString(),
+      });
+      return { ...data, request };
+    }
+
+    it.each([
+      ["omitted", {}, null],
+      ["explicit null", { dueAt: null }, null],
+      [
+        "offset",
+        { dueAt: "2032-01-01T03:04:05.678+08:00" },
+        "2031-12-31T19:04:05.678Z",
+      ],
+    ] as const)(
+      "preserves %s dueAt on create, reads and a fresh PG connection",
+      async (_, schedule, dueAt) => {
+        const { task, request, receipt } = await createForQueue(schedule);
+        const {
+          taskId,
+          voiceSessionId,
+          resourceScopeId,
+          actionKey,
+          consentRef,
+          contactRevisionNumber,
+        } = task;
+        const expected = {
+          taskId,
+          voiceSessionId,
+          dueAt,
+          consentRef,
+          contactRevisionNumber,
+          contactPhone: phoneB,
+        };
+        async function checkReads(api: VoiceCallbackController) {
+          expect((await api.get(taskId)).data.task).toMatchObject(expected);
+          expect((await api.list(resourceScopeId)).data.items).toMatchObject([
+            expected,
+          ]);
+          expect((await api.receipt(actionKey)).data).toMatchObject({
+            task: expected,
+            receipt,
+          });
+        }
+        await checkReads(
+          new VoiceCallbackController(h.callbackService, h.sessionRepo),
+        );
+
+        const url = new URL(connectionString!);
+        url.pathname = `/${h.databaseName}`;
+        const pool = new Pool({ connectionString: url.toString(), max: 1 });
+        try {
+          const { rows } = await pool.query(
+            "SELECT due_at FROM voice.callback_task WHERE task_id = $1 AND voice_session_id = $2",
+            [taskId, voiceSessionId],
+          );
+          expect(rows).toEqual([
+            { due_at: dueAt === null ? null : new Date(dueAt) },
+          ]);
+          const database = new DatabaseService(pool);
+          const sessions = new VoiceSessionRepository(database);
+          const service = new VoiceCallbackService(
+            sessions,
+            database,
+            new VoiceContactService(sessions),
+          );
+          const cold = new VoiceCallbackController(service, sessions);
+          await checkReads(cold);
+          expect(
+            (await cold.create(voiceSessionId, { ...request, dueAt }, "c11"))
+              .data,
+          ).toMatchObject({
+            replayed: true,
+            task: expected,
+            receipt,
+          });
+          await expect(
+            cold.create(
+              voiceSessionId,
+              { ...request, dueAt: "1970-01-01T00:00:00Z" },
+              "c11",
+            ),
+          ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
+        } finally {
+          await pool.end();
+        }
+      },
+    );
+
+    it("orders nulls last within priority and only breaches active past deadlines", async () => {
+      const { task: unset } = await createForQueue({});
+      const scope = unset.resourceScopeId;
+      const past = { dueAt: "2020-01-01T00:00:00Z" };
+      const { task: future } = await createForQueue(
+        { dueAt: "2099-01-01T00:00:00Z" },
+        scope,
+      );
+      const { task: overdue } = await createForQueue(past, scope);
+      const { task: urgent } = await createForQueue(
+        { priority: "urgent" },
+        scope,
+      );
+      const { task: completed } = await createForQueue(past, scope);
+      const { task: cancelled } = await createForQueue(past, scope);
+      await h.callbackService.completeCallbackDurable({
+        taskId: completed.taskId,
+        expectedVersion: completed.version,
+        operatorId: "c11",
+      });
+      await h.callbackService.cancelCallbackDurable({
+        taskId: cancelled.taskId,
+        expectedVersion: cancelled.version,
+        reason: "withdrawn",
+      });
+      const api = new VoiceCallbackController(h.callbackService, h.sessionRepo);
+      const queue = (await api.list(scope)).data.items;
+      expect(
+        queue.map(({ taskId, status, dueAt }) => [taskId, status, dueAt]),
+      ).toEqual([
+        [urgent.taskId, "pending", null],
+        [overdue.taskId, "pending", overdue.dueAt],
+        [completed.taskId, "completed", completed.dueAt],
+        [cancelled.taskId, "cancelled", cancelled.dueAt],
+        [future.taskId, "pending", future.dueAt],
+        [unset.taskId, "pending", null],
+      ]);
+      // The synchronous SLA method only consults its in-memory map. Feed it
+      // the actual DB projections, including an overdue positive control.
+      const sla = new VoiceCallbackService();
+      for (const task of queue) sla["tasks"].set(task.taskId, task);
+      expect(
+        queue.filter((t) => sla.isSlaBreached(t.taskId)).map((t) => t.taskId),
+      ).toEqual([overdue.taskId]);
+    });
 
     it.each([
       ["first callback without existing consent", false, originalPhone],
