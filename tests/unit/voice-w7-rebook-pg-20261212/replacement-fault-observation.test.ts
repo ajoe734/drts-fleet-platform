@@ -3,11 +3,23 @@ import type {
   BookingQualification,
   BookingRequirements,
   NativeConfirmationUtterance,
+  OwnedOrderRecord,
   VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { Pool } from "pg";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
+import { newVoiceOrderDefaults } from "../../../apps/api/src/modules/owned-mobility/voice-order-preparation";
+import * as eligibility from "../../../apps/api/src/modules/vehicle-eligibility/booking-requirements";
+import type { VoiceApplicationEventRecord } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import {
+  qualificationHash,
+  rebookEvent,
+  rebookReadbackVersion,
+  rebookRefs,
+  rebookSeal,
+  requestProjection,
+} from "../../../apps/api/src/modules/voice-booking/voice-rebook-preflight";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { syncRebookFollowupAfterCreation } from "../../../apps/api/src/modules/voice-booking/rebooking/followup-transaction";
 import type { RebookRows } from "../../integration/voice-customer-service/w7-rebook/operation-readback";
@@ -65,7 +77,13 @@ const createdData = {
   status: "created",
 };
 
-function prepare(place: ReturnType<typeof createJourneyHarness>["place"]) {
+function prepare({ place, ports }: ReturnType<typeof createJourneyHarness>) {
+  const products = ports["domain"]!.products!;
+  const active = products.getRuntimeServiceProductByType(product)!;
+  const policy = products.assertRuntimeProfileServiceProductActive(
+    "ordinary_taxi",
+    product,
+  );
   const pickup = place("start", 25.05, 121.54);
   const dropoff = place("end", 25.07, 121.54);
   const requestedAt = new Date(Date.now() + 3_600_000).toISOString();
@@ -99,69 +117,175 @@ function prepare(place: ReturnType<typeof createJourneyHarness>["place"]) {
     bookerContact: { name: "booker", phone: caller },
     passengerContact: { name: "passenger", phone: "synthetic-passenger" },
     driverContactRole: "passenger",
-    policyVersion: "policy",
+    policyVersion: `voice-v1:${qualification.scopeVersion}:${policy.updatedAt}:${active.updatedAt}`,
     validationReference: randomUUID(),
   };
+  const now = new Date().toISOString();
+  const original: OwnedOrderRecord = {
+    ...newVoiceOrderDefaults(),
+    orderId: bookingRef,
+    orderNo: "VOICE-original",
+    orderSource: "phone",
+    orderDomain: "owned",
+    serviceBucket: "standard_taxi",
+    dispatchSemantics: "realtime",
+    timingMode: "on_demand",
+    serviceProductCode: "taxi_realtime",
+    runtimeProfileCode: "ordinary_taxi",
+    businessDispatchSubtype: null,
+    status: "created",
+    pickup: pickup.address,
+    dropoff: dropoff.address,
+    passenger: requirements.passengerContact,
+    bookingRequirements: {
+      ...requirements,
+      passengerCount: 1,
+      requiredCapabilities: [],
+    },
+    callId: session.callId,
+    voiceIntentId: keys.original.intentId,
+    aggregateVersion: keys.originalVersion,
+    recordingId: null,
+    reservationWindowStart: null,
+    reservationWindowEnd: null,
+    luggageCount: 0,
+    notes: null,
+    complianceFlags: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  const timing = {
+    mode: "scheduled" as const,
+    pickup_at: requestedAt,
+    time_zone: qualification.timeZone,
+  };
+  const projection = requestProjection(
+    original,
+    {
+      passenger_count: requirements.passengerCount,
+      required_capabilities: requirements.requiredCapabilities,
+      timing,
+    },
+    session.callId,
+    keys.leaseEpoch,
+    session.scopeId,
+    qualification.scopeVersion,
+  );
+  const resourceVersion = String(keys.originalVersion);
+  const event = {
+    voiceSessionId: session.sid,
+    taskRef: keys.taskRef,
+    operationRef: null,
+    handoffRef: null,
+    occurredAt: now,
+    createdAt: now,
+  };
+  const requestRef = "rebook_request";
+  const events: VoiceApplicationEventRecord[] = [
+    {
+      ...event,
+      applicationEventId: randomUUID(),
+      eventRef: requestRef,
+      eventSequence: 1,
+      eventType: rebookEvent,
+      resourceVersion,
+      causationRef: null,
+      publicProjection: projection,
+    },
+    {
+      ...event,
+      applicationEventId: randomUUID(),
+      eventRef: keys.attemptRef,
+      eventSequence: 2,
+      eventType: "booking_replacement_preflight",
+      resourceVersion: null,
+      causationRef: requestRef,
+      publicProjection: {},
+    },
+  ];
+  const expiresAt = projection.expires_at;
+  const rebook = {
+    ...verified.binding,
+    originalVersion: keys.originalVersion,
+    originalStatus: original.status,
+    originalHash: projection.original_hash,
+    identityGrantRef: "booking-grant",
+    lease: keys.leaseEpoch,
+    product,
+    expiresAt,
+    dispatchHash: null,
+    qualificationHash: qualificationHash({
+      callerPhone: caller,
+      bookingQualification: qualification,
+      bookingRequirements: requirements,
+    }),
+  };
+  const refs = rebookRefs(keys.attemptRef);
+  const shared = {
+    voiceSessionId: session.sid,
+    taskRef: keys.taskRef,
+    proposalVersion: 1,
+    resourceRefs: [bookingRef],
+    resourceVersions: { [bookingRef]: resourceVersion },
+    identityGrantRef: rebook.identityGrantRef,
+    readbackVersion: rebookReadbackVersion,
+    expiresAt,
+  };
+  const locations = ["pickup", "dropoff"];
   const payload = {
     qualificationScope,
-    timing: {
-      mode: "scheduled",
-      pickup_at: requestedAt,
-      time_zone: qualification.timeZone,
-    },
+    timing,
     passengerCount: requirements.passengerCount,
     requiredCapabilities: requirements.requiredCapabilities,
-    rebook: {
-      bookingRef: keys.originalOrderId,
-      callId: session.callId,
-      attemptRef: keys.attemptRef,
-      originalVersion: keys.originalVersion,
-      lease: keys.leaseEpoch,
-      product,
-      qualificationHash: computePayloadHash({
-        ...qualification,
-        callerPhone: caller,
-        validatedAt: undefined,
-        validUntil: undefined,
-        serviceArea: { ...qualification.serviceArea, evaluatedAt: undefined },
-        requirements: { ...requirements, validationReference: undefined },
-      }),
-    },
+    rebook,
+    readbackSeal: rebookSeal("replacement", locations),
   };
   const prepared = {
     ...keys.replacement,
+    ...shared,
     proposalId: randomUUID(),
-    voiceSessionId: session.sid,
-    taskRef: keys.taskRef,
+    proposalRef: refs.create,
     effect: "create_booking",
     status: "prepared",
-    resourceRefs: [keys.originalOrderId],
-    policyVersion: "policy",
+    confirmationPurpose: "create_booking",
+    authoritativeReadback: "replacement",
+    locationEvidenceRefs: locations,
+    policyVersion: requirements.policyVersion,
     payload,
     payloadHash: computePayloadHash(payload),
   };
   const plan = captureRebookEvidencePlan(keys, prepared, caller);
-  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const record = { ...prepared, status: "awaiting_confirmation" };
+  const cancelPayload = {
+    bookingRef,
+    expectedAggregateVersion: keys.originalVersion,
+    rebook,
+    replacementHash: record.payloadHash,
+    readbackSeal: rebookSeal("cancellation", []),
+  };
+  const cancelled = {
+    ...keys.cancellation,
+    ...shared,
+    proposalId: randomUUID(),
+    proposalRef: refs.cancel,
+    effect: "cancel_booking",
+    status: "consumed",
+    confirmationPurpose: "cancel_booking",
+    authoritativeReadback: "cancellation",
+    locationEvidenceRefs: [],
+    payload: cancelPayload,
+    payloadHash: computePayloadHash(cancelPayload),
+  };
   function capture(role: "cancellation" | "replacement") {
     const cancel = role === "cancellation";
-    const effect = cancel ? "cancel_booking" : "create_booking";
     const confirmationId = randomUUID();
     return captureRebookConfirmation(
       keys,
       role,
       {
         proposal: {
-          ...prepared,
-          ...keys[role],
-          proposalId: cancel ? randomUUID() : prepared.proposalId,
-          proposalRef: `prop_${cancel ? "cancel" : "new"}_${keys.attemptRef}`,
-          effect,
-          confirmationPurpose: effect,
-          proposalVersion: 1,
-          readbackVersion: "v1",
-          authoritativeReadback: role,
+          ...(cancel ? cancelled : record),
           status: "awaiting_confirmation",
-          expiresAt,
         },
         confirmationId,
         readbackPlaybackId: randomUUID(),
@@ -235,7 +359,7 @@ function prepare(place: ReturnType<typeof createJourneyHarness>["place"]) {
     qualification,
     requirements,
   };
-  return { plan, pair, armed, prepared, expiresAt, detail };
+  return { plan, pair, armed, record, cancelled, original, events, detail };
 }
 
 // Independent pool results, never SQL writes or final state seeded in PG.
@@ -336,10 +460,33 @@ function operations(created = false): RebookRows {
 function fixture() {
   const before = operations();
   const after = operations();
-  const query = vi.fn(async (sql: string) => ({ rows: [], command: sql }));
-  const release = vi.fn();
+  // Every checkout gets its own event buffer, including a second dispatch
+  // in the repeated-write test. The harness proxies preserve this property.
+  function client() {
+    const staged: VoiceApplicationEventRecord[] = [];
+    return {
+      staged,
+      query: vi.fn(async (sql: string) => {
+        if (sql === "COMMIT") events.push(...staged.splice(0));
+        if (sql === "ROLLBACK") staged.length = 0;
+        return {
+          rows: sql.includes("FROM admin.phase1_vehicle_eligibility_matrix")
+            ? [{ record: matrix }]
+            : [],
+          command: sql,
+        };
+      }),
+      release: vi.fn(),
+    };
+  }
+  const creation = client();
+  const { query, release } = creation;
+  const tracking = client();
   const pool = {
-    connect: vi.fn(async () => ({ query, release })),
+    connect: vi
+      .fn(async () => client())
+      .mockResolvedValueOnce(creation)
+      .mockResolvedValueOnce(tracking),
     query:
       vi.fn<() => Promise<{ rows: (RebookRows | RebookConfirmationRows)[] }>>(),
   };
@@ -348,14 +495,38 @@ function fixture() {
     paymentRefund: {} as never,
   });
   onTestFinished(h.close);
-  const { plan, pair, armed, prepared, expiresAt, detail } = prepare(h.place);
+  const { plan, pair, armed, record, cancelled, original, events, detail } =
+    prepare(h);
+  const matrix = h.ports["domain"]!.vehicleEligibility!.listMatrix().find(
+    (row) => row.licenseType === "taxi",
+  )!;
+  matrix.supportedProducts.push(product);
+  matrix.seatCount = 6;
+  // #4208 requires a synthetic six-person wheelchair plan. Real taxi policy
+  // sends it to a human. Stub only that eligibility decision for this exact
+  // qualification, keeping the product, matrix, seal and expiry checks live.
+  const check = eligibility.bookingRequirementFailures;
+  const capacity = vi
+    .spyOn(eligibility, "bookingRequirementFailures")
+    .mockImplementation((requirements, row) =>
+      requirements === detail.requirements && row === matrix
+        ? []
+        : check(requirements, row),
+    );
+  onTestFinished(() => capacity.mockRestore());
+  Object.assign(h.database, { getActiveTransactionClient: () => undefined });
+  vi.spyOn(h.service, "getOrderForRead").mockResolvedValue({
+    ...original,
+    status: "cancelled",
+    aggregateVersion: keys.originalVersion + 1,
+  });
   const confirmationRows = structuredClone(armed);
   pool.query
     .mockResolvedValueOnce({ rows: [before] })
     .mockResolvedValueOnce({ rows: [armed] })
     .mockResolvedValueOnce({ rows: [after] })
     .mockResolvedValueOnce({ rows: [confirmationRows] });
-  const { answer, proposal } = pair.replacement;
+  const { answer } = pair.replacement;
   const context: Parameters<typeof observeReplacementFault>[3] = h.makeCtx(
     session,
     trusted.executionRef,
@@ -370,14 +541,57 @@ function fixture() {
     providerResponseId: answer.providerResponseId,
     sourceUtteranceRefs: [answer.sourceUtteranceRef],
   });
-  const record = {
-    ...prepared,
-    proposalRef: proposal.proposal_ref,
-    status: "awaiting_confirmation",
-    confirmationPurpose: "create_booking",
-    locationEvidenceRefs: ["pickup", "dropoff"],
-    expiresAt,
-  };
+  context.authorizedOrderIds.push(bookingRef);
+  const intents = [
+    {
+      ...verified.cancellation,
+      action: "cancel_booking",
+      status: "committed",
+      targetResourceType: "order",
+      targetResourceRef: bookingRef,
+      boundOrderId: bookingRef,
+    },
+    {
+      ...verified.creation,
+      action: "create_owned_order",
+      status: "drafting",
+      boundOrderId: null,
+    },
+  ];
+  function slot(role: "cancellation" | "replacement") {
+    const consumed = role === "cancellation";
+    const proposal = consumed ? cancelled : record;
+    const { ticket, answer } = pair[role];
+    return {
+      ...proposal,
+      confirmationId: answer.confirmationId,
+      action: proposal.effect,
+      confirmationMethod: ticket.confirmation_method,
+      snapshotHash: ticket.snapshot_hash,
+      leaseEpoch: ticket.lease_epoch,
+      readbackPlaybackId: ticket.readback_playback_id,
+      state: consumed ? "consumed" : "awaiting_answer",
+      decision: consumed ? "confirm" : null,
+      inputEpoch: 0,
+      sourceUtteranceRefs: consumed ? [answer.sourceUtteranceRef] : [],
+      armedAfterPlaybackSeq: answer.startedAfterPlaybackSeq,
+      playbackGeneration: answer.playbackGeneration,
+      evidence: {
+        proposalRef: proposal.proposalRef,
+        proposalVersion: proposal.proposalVersion,
+        effect: proposal.effect,
+        readbackVersion: proposal.readbackVersion,
+        authoritativeReadback: proposal.authoritativeReadback,
+        armedAtInputEpoch: 0,
+        priorUtteranceRefs: consumed
+          ? []
+          : [pair.cancellation.answer.sourceUtteranceRef],
+        ...(consumed ? { confirmationUtterance: answer } : {}),
+      },
+    };
+  }
+  const previous = slot("cancellation");
+  const active = slot("replacement");
   Object.assign(h.repository, {
     async findSessionById() {
       return {
@@ -385,23 +599,61 @@ function fixture() {
         callId: session.callId,
         inputEpoch: 0,
         dialogState: "confirming",
+        activeConfirmationId: answer.confirmationId,
       };
+    },
+    async findResourceScopeById() {
+      return {
+        scopeId: session.scopeId,
+        brandId: session.brandId,
+        status: "active",
+        version: detail.qualification.scopeVersion,
+      };
+    },
+    async listActiveIdentityGrants() {
+      return [
+        {
+          voiceSessionId: session.sid,
+          purpose: "booking_access",
+          grantRef: record.identityGrantRef,
+          revokedAt: null,
+          expiresAt: record.expiresAt,
+          allowedResourceRefs: [bookingRef],
+        },
+      ];
+    },
+    async findIntentById(id: string) {
+      return intents.find((i) => i.intentId === id) ?? null;
+    },
+    async findIntentByOperationRef(sid: string, ref: string) {
+      return (
+        intents.find(
+          (i) => i.voiceSessionId === sid && i.operationRef === ref,
+        ) ?? null
+      );
     },
     async findProposalByRef(ref: string) {
-      return ref === record.proposalRef ? record : null;
+      return [record, cancelled].find((p) => p.proposalRef === ref) ?? null;
+    },
+    async findConsumedProposalConfirmation(sid: string, id: string) {
+      return sid === session.sid && id === cancelled.proposalId
+        ? previous
+        : null;
     },
     async findActiveSessionConfirmation() {
-      return {
-        ...record,
-        confirmationId: answer.confirmationId,
-        state: "awaiting_answer",
-        armedAfterPlaybackSeq: answer.startedAfterPlaybackSeq,
-        playbackGeneration: answer.playbackGeneration,
-        evidence: { armedAtInputEpoch: 0 },
-      };
+      return active;
     },
-    async findResolvedLocationByRef() {
-      return h.place("stop", 25, 121);
+    async findResolvedLocationByRef(_: string, ref: string) {
+      return ref === "pickup"
+        ? detail.qualification.pickup
+        : detail.qualification.dropoff;
+    },
+    async listApplicationEvents(
+      _sid: string,
+      _after: number,
+      tx?: ReturnType<typeof client>,
+    ) {
+      return structuredClone([...events, ...(tx?.staged ?? [])]);
     },
     async upsertCallResourceLink() {},
   });
@@ -419,10 +671,41 @@ function fixture() {
   vi.spyOn(h.service, "createVoiceOrder").mockImplementation(
     async (order) => order,
   );
+  const append = vi
+    .spyOn(h.repository, "appendApplicationEvent")
+    .mockImplementation(async (input, tx) => {
+      if (!tx || !("staged" in tx) || !Array.isArray(tx.staged))
+        throw new Error("missing event transaction");
+      const { staged } = tx;
+      const event = {
+        taskRef: null,
+        operationRef: null,
+        handoffRef: null,
+        resourceVersion: null,
+        causationRef: null,
+        ...input,
+        applicationEventId: randomUUID(),
+        eventSequence: events.length + staged.length + 1,
+        createdAt: input.occurredAt,
+      };
+      staged.push(event);
+      return event;
+    });
+  // Only the independent post-rollback projections consume the queued views.
+  // Confirmation and tracking both re-read receipts under their own locks.
   const views = vi
-    .spyOn(h.repository, "findOperationReceiptByExecutionRef")
+    .fn<typeof h.repository.findOperationReceiptByExecutionRef>()
     .mockResolvedValueOnce(receipt("cancellation", "succeeded"))
     .mockResolvedValueOnce(null);
+  vi.spyOn(
+    h.repository,
+    "findOperationReceiptByExecutionRef",
+  ).mockImplementation(async (sid, ref, tx) => {
+    if (!tx) return views(sid, ref);
+    return sid === session.sid && ref === keys.cancellation.operationRef
+      ? receipt("cancellation", "succeeded")
+      : null;
+  });
   const dispatch = h.ports.executeToolCall.bind(h.ports);
   const execute = vi.spyOn(h.ports, "executeToolCall");
   const arm = vi.spyOn(h, "failNextConfirmationWrite");
@@ -436,6 +719,13 @@ function fixture() {
     pool,
     query,
     release,
+    tracking,
+    events,
+    append,
+    intents,
+    active,
+    capacity,
+    matrix,
     execute,
     dispatch,
     arm,
@@ -579,6 +869,68 @@ function secondAnswer(answer: NativeConfirmationUtterance) {
 }
 
 describe("VA-B11 replacement receipt fault", () => {
+  it.each([
+    "request",
+    "preflight",
+    "authorization",
+    "prior answer",
+    "cancellation receipt",
+  ] as const)(
+    "refuses a missing %s before consumption or tracking",
+    async (missing) => {
+      const f = fixture();
+      switch (missing) {
+        case "request":
+          f.events.shift();
+          break;
+        case "preflight":
+          f.events.pop();
+          break;
+        case "authorization":
+          f.context.authorizedOrderIds.length = 0;
+          break;
+        case "prior answer":
+          vi.spyOn(
+            f.h.repository,
+            "findConsumedProposalConfirmation",
+          ).mockResolvedValue(null);
+          break;
+        case "cancellation receipt":
+          vi.mocked(
+            f.h.repository.findOperationReceiptByExecutionRef,
+          ).mockResolvedValue(null);
+          break;
+      }
+      const result = await f.dispatch(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: f.record.proposalRef, decision: "confirm" },
+        },
+        f.context,
+      );
+      expect(result).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+      });
+      expect(
+        f.query.mock.calls.some(([sql]) =>
+          sql.includes("UPDATE voice.confirmation"),
+        ),
+      ).toBe(false);
+      expect(f.h.service.createVoiceOrder).not.toHaveBeenCalled();
+      expect(f.append).not.toHaveBeenCalled();
+      expect(f.pool.connect).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps the synthetic capacity exception out of the real taxi policy", () => {
+    const f = fixture();
+    f.capacity.mockRestore();
+    expect(
+      eligibility.bookingRequirementFailures(f.detail.requirements, f.matrix),
+    ).toEqual(["BOOKING_REQUIREMENTS_UNSUPPORTED"]);
+  });
+
   it("cannot infer receipt write rejection from null", async () => {
     const f = await sequence(false);
     expect(f.rollback.response).toBeNull();
@@ -623,6 +975,7 @@ describe("VA-B11 replacement receipt fault", () => {
           answer.confirmationId,
           JSON.stringify([answer.sourceUtteranceRef]),
           expect.any(String),
+          JSON.stringify({ confirmationUtterance: answer }),
         ],
       ],
     ]);
@@ -711,7 +1064,11 @@ describe("VA-B11 replacement receipt fault", () => {
 
   it("rejects a receipt write attributed to the original intent", async () => {
     const f = fixture();
+    // Keep the simulated store internally consistent. The observer must
+    // compare the SQL intent with the independently captured plan.
     f.record.intentId = keys.original.intentId;
+    f.active.intentId = keys.original.intentId;
+    f.intents[1]!.intentId = keys.original.intentId;
     await expect(f.run()).rejects.toThrow(
       "injected connection loss before write",
     );
@@ -733,9 +1090,10 @@ describe("VA-B11 replacement receipt fault", () => {
 
   it("requires an acknowledged rollback on the faulting client", async () => {
     const f = fixture();
+    const runQuery = f.query.getMockImplementation()!;
     f.query.mockImplementation(async (sql) => {
       if (sql === "ROLLBACK") throw new Error("offline rollback failure");
-      return { rows: [], command: sql };
+      return runQuery(sql);
     });
     await expect(f.run()).rejects.toThrow("did not roll back");
     expect(f.views).not.toHaveBeenCalled();
@@ -981,10 +1339,38 @@ describe("VA-B11 replacement receipt fault", () => {
     expect(f.arm).toHaveBeenCalledBefore(f.execute);
     expect(f.query).toHaveBeenLastCalledWith("ROLLBACK", undefined);
     expect(f.release).toHaveBeenCalledOnce();
+    expect(f.pool.connect).toHaveBeenCalledTimes(2);
+    expect(f.release.mock.invocationCallOrder[0]).toBeLessThan(
+      f.pool.connect.mock.invocationCallOrder[1]!,
+    );
+    expect(f.tracking.query.mock.calls.map(([sql]) => sql)).toEqual([
+      "BEGIN",
+      "COMMIT",
+    ]);
+    expect(f.append).toHaveBeenCalledOnce();
+    expect(Reflect.get(f.append.mock.calls[0]![1]!, "staged")).toBe(
+      f.tracking.staged,
+    );
+    expect(f.append.mock.invocationCallOrder[0]).toBeGreaterThan(
+      f.tracking.query.mock.invocationCallOrder[0]!,
+    );
+    expect(f.append.mock.invocationCallOrder[0]).toBeLessThan(
+      f.tracking.query.mock.invocationCallOrder[1]!,
+    );
+    expect(f.events.slice(2)).toMatchObject([
+      {
+        eventType: "rebook_followup_pending",
+        operationRef: keys.replacement.operationRef,
+        publicProjection: { creation: null, formalCaseAccepted: false },
+      },
+    ]);
+    expect(f.tracking.release).toHaveBeenCalledOnce();
     expect(f.pool.query).toHaveBeenCalledTimes(4);
     const reads = f.pool.query.mock.invocationCallOrder;
     expect(reads[1]).toBeLessThan(f.execute.mock.invocationCallOrder[0]!);
-    expect(reads[2]).toBeGreaterThan(f.release.mock.invocationCallOrder[0]!);
+    expect(reads[2]).toBeGreaterThan(
+      f.tracking.release.mock.invocationCallOrder[0]!,
+    );
     expect(f.views.mock.calls).toEqual([
       [session.sid, keys.cancellation.operationRef],
       [session.sid, keys.replacement.operationRef],
