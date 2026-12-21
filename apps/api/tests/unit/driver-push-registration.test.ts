@@ -3,7 +3,12 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import * as util from "node:util";
 
-import type { PoolClient, QueryResult, QueryResultRow } from "pg";
+import {
+  Query,
+  type PoolClient,
+  type QueryResult,
+  type QueryResultRow,
+} from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError } from "../../src/common/api-envelope";
@@ -108,6 +113,57 @@ interface FakeRegistrationRequestRow {
   created_at: string;
 }
 
+function assertContiguousPgParameters(
+  rawSql: string,
+  values: readonly unknown[] = [],
+): void {
+  let parsed: { text?: string; types?: readonly (number | undefined)[] } = {};
+  let boundValues: readonly unknown[] = [];
+  const query = new Query(rawSql, [...values]);
+  const submitError = query.submit({
+    parsedStatements: {},
+    stream: {},
+    parse(message: { text?: string; types?: readonly (number | undefined)[] }) {
+      parsed = message;
+    },
+    bind(message: { values?: readonly unknown[] }) {
+      boundValues = message.values ?? [];
+    },
+    describe() {},
+    execute() {},
+    sync() {},
+    flush() {},
+    query() {},
+  } as unknown as Parameters<Query["submit"]>[0]);
+  if (submitError) {
+    throw submitError;
+  }
+  const strippedSql = (parsed.text ?? rawSql)
+    .replace(/--[^\n]*/g, "")
+    .replace(/'(?:''|[^'])*'/g, "''");
+  const referenced = new Set<number>();
+  for (const match of strippedSql.matchAll(/\$(\d+)\b/g)) {
+    referenced.add(Number(match[1]));
+  }
+  const missing: number[] = [];
+  for (let i = 1; i <= boundValues.length; i += 1) {
+    if (!referenced.has(i) && parsed.types?.[i - 1] === undefined) {
+      missing.push(i);
+    }
+  }
+  const outOfRange = [...referenced]
+    .filter((index) => index < 1 || index > boundValues.length)
+    .sort((a, b) => a - b);
+  if (missing.length > 0 || outOfRange.length > 0) {
+    throw Object.assign(
+      new Error(
+        `Non-contiguous pg parameters: bound=${boundValues.length} referenced=[${[...referenced].sort((a, b) => a - b).join(",")}] missing=[${missing.join(",")}] outOfRange=[${outOfRange.join(",")}]`,
+      ),
+      { code: "42P18" },
+    );
+  }
+}
+
 function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
   const bindings = initialBindings.map((row) => ({ ...row }));
   let targets: FakeTargetRow[] = [];
@@ -149,6 +205,7 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
     rawSql: string,
     values: readonly unknown[] = [],
   ): QueryResult<QueryResultRow> {
+    assertContiguousPgParameters(rawSql, values);
     const sql = rawSql.replace(/\s+/g, " ").trim();
 
     if (sql.includes("FROM iam.driver_device_bindings WHERE binding_id = $1")) {
@@ -255,8 +312,8 @@ function createSqlMockDatabase(initialBindings: FakeBindingRow[]) {
         "SELECT status, status_reason FROM iam.driver_push_device_targets",
       )
     ) {
-      const [provider, tokenSha, , hasExplicitKey, driverId, deviceId] =
-        values as [string, string, string, boolean, string, string];
+      const [provider, tokenSha, hasExplicitKey, driverId, deviceId] =
+        values as [string, string, boolean, string, string];
       const matches = targets
         .filter(
           (t) =>

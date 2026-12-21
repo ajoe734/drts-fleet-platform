@@ -6,7 +6,12 @@ import type {
   DriverOpsInstruction,
   DriverProfileRecord,
 } from "@drts/contracts";
-import type { PoolClient, QueryResult, QueryResultRow } from "pg";
+import {
+  Query,
+  type PoolClient,
+  type QueryResult,
+  type QueryResultRow,
+} from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BootstrapRequestIdentity } from "../../src/common/auth";
@@ -126,6 +131,57 @@ interface FakeRegistrationRequestRow {
   created_at: string;
 }
 
+function assertContiguousPgParameters(
+  rawSql: string,
+  values: readonly unknown[] = [],
+): void {
+  let parsed: { text?: string; types?: readonly (number | undefined)[] } = {};
+  let boundValues: readonly unknown[] = [];
+  const query = new Query(rawSql, [...values]);
+  const submitError = query.submit({
+    parsedStatements: {},
+    stream: {},
+    parse(message: { text?: string; types?: readonly (number | undefined)[] }) {
+      parsed = message;
+    },
+    bind(message: { values?: readonly unknown[] }) {
+      boundValues = message.values ?? [];
+    },
+    describe() {},
+    execute() {},
+    sync() {},
+    flush() {},
+    query() {},
+  } as unknown as Parameters<Query["submit"]>[0]);
+  if (submitError) {
+    throw submitError;
+  }
+  const strippedSql = (parsed.text ?? rawSql)
+    .replace(/--[^\n]*/g, "")
+    .replace(/'(?:''|[^'])*'/g, "''");
+  const referenced = new Set<number>();
+  for (const match of strippedSql.matchAll(/\$(\d+)\b/g)) {
+    referenced.add(Number(match[1]));
+  }
+  const missing: number[] = [];
+  for (let i = 1; i <= boundValues.length; i += 1) {
+    if (!referenced.has(i) && parsed.types?.[i - 1] === undefined) {
+      missing.push(i);
+    }
+  }
+  const outOfRange = [...referenced]
+    .filter((index) => index < 1 || index > boundValues.length)
+    .sort((a, b) => a - b);
+  if (missing.length > 0 || outOfRange.length > 0) {
+    throw Object.assign(
+      new Error(
+        `Non-contiguous pg parameters: bound=${boundValues.length} referenced=[${[...referenced].sort((a, b) => a - b).join(",")}] missing=[${missing.join(",")}] outOfRange=[${outOfRange.join(",")}]`,
+      ),
+      { code: "42P18" },
+    );
+  }
+}
+
 function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
   const bindings = initialBindings.map((b) => ({ ...b }));
   let targets: FakeTargetRow[] = [];
@@ -177,6 +233,7 @@ function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
     rawSql: string,
     values: readonly unknown[] = [],
   ): QueryResult<QueryResultRow> {
+    assertContiguousPgParameters(rawSql, values);
     const sql = rawSql.replace(/\s+/g, " ").trim();
 
     if (sql.includes("FROM iam.driver_device_bindings WHERE binding_id = $1")) {
@@ -263,8 +320,8 @@ function createResolutionMockDb(initialBindings: FakeBindingRow[]) {
         "SELECT status, status_reason FROM iam.driver_push_device_targets",
       )
     ) {
-      const [provider, tokenSha, , hasExplicitKey, driverId, deviceId] =
-        values as [string, string, string, boolean, string, string];
+      const [provider, tokenSha, hasExplicitKey, driverId, deviceId] =
+        values as [string, string, boolean, string, string];
       const matches = targets
         .filter(
           (t) =>
@@ -2367,6 +2424,111 @@ describe("DriverPushTargetRepository & DriverProfileModule resolution (offline)"
     await expect(repo.resolveActiveTargets(DRIVER_ID)).rejects.toBeInstanceOf(
       DriverPushTargetOperationError,
     );
+  });
+
+  it("emits contiguous pg wire-protocol parameters across registration, retry, rebind, revoke, resolution, and invalidation", async () => {
+    const h = createDeliveryHarness();
+    const idA = makeIdentity();
+    const body = {
+      platform: "ios",
+      appId: "tw.smarttransport.driver",
+      appVersion: "1.0.0",
+      token: TOKEN_1,
+    };
+
+    const firstHeaderless = await h.controller.registerPushDevice(idA, body);
+    expect(firstHeaderless.data.status).toBe("active");
+
+    const keyedFirst = await h.controller.registerPushDevice(
+      idA,
+      { ...body, appVersion: "1.0.1" },
+      "pg-param-req",
+      "pg-param-key",
+    );
+    expect(keyedFirst.data.status).toBe("active");
+
+    const keyedReplay = await h.controller.registerPushDevice(
+      idA,
+      { ...body, appVersion: "1.0.1" },
+      "pg-param-req",
+      "pg-param-key",
+    );
+    expect(keyedReplay.data.targetId).toBe(keyedFirst.data.targetId);
+
+    const rotated = await h.controller.registerPushDevice(idA, {
+      ...body,
+      token: TOKEN_2,
+    });
+    expect(rotated.data.status).toBe("active");
+
+    const nextBindingId = "drvbind-pg-param-next";
+    await replaceBinding(h, nextBindingId);
+    const idNext = makeIdentity(DRIVER_ID, nextBindingId);
+    const rebound = await h.controller.registerPushDevice(idNext, {
+      ...body,
+      token: TOKEN_2,
+    });
+    expect(rebound.data.status).toBe("active");
+
+    expect(
+      (await h.repository.resolveActiveTargets(DRIVER_ID)).map(
+        (t) => t.tokenSha256,
+      ),
+    ).toEqual([sha256(TOKEN_2)]);
+    expect(
+      await h.repository.findTargetForValidation(
+        DRIVER_ID,
+        DEVICE_1,
+        nextBindingId,
+      ),
+    ).not.toBeNull();
+
+    await h.repository.invalidateTarget({
+      driverId: DRIVER_ID,
+      bindingId: nextBindingId,
+      deviceId: DEVICE_1,
+      tokenSha256: sha256(TOKEN_2),
+      reason: "provider_invalid",
+      errorCode: "UNREGISTERED",
+    });
+
+    const freshToken = "synthetic-res-fcm-token-003";
+    await h.controller.registerPushDevice(idNext, {
+      ...body,
+      token: freshToken,
+    });
+    expect(
+      (await h.controller.unregisterPushDevice(idNext, nextBindingId)).data
+        .revoked,
+    ).toBe(true);
+
+    const dbMocks = h.mockDb.database as unknown as {
+      query: { mock: { calls: Array<[string, (readonly unknown[])?]> } };
+      connect: {
+        mock: {
+          results: Array<{
+            value: Promise<{
+              query: {
+                mock: { calls: Array<[string, (readonly unknown[])?]> };
+              };
+            }>;
+          }>;
+        };
+      };
+    };
+    let checked = 0;
+    for (const [sql, values] of dbMocks.query.mock.calls) {
+      assertContiguousPgParameters(sql, values ?? []);
+      checked += 1;
+    }
+    for (const result of dbMocks.connect.mock.results) {
+      const client = await result.value;
+      for (const [sql, values] of client.query.mock.calls) {
+        assertContiguousPgParameters(sql, values ?? []);
+        checked += 1;
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
   });
 });
 
