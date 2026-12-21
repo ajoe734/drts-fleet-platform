@@ -7399,7 +7399,7 @@ async function borrowAfterRejectedEdit(
     start.location_ref,
     dropoff.location_ref,
   ]);
-  return { ...trip, later, next };
+  return { ...trip, later, next, pickup: start, end: dropoff };
 }
 
 it.each([
@@ -7437,7 +7437,51 @@ it.each([
   },
 );
 
+async function borrowFromCompletedTrip(source: string) {
+  if (source === "pickup rejected") return borrowAfterRejectedEdit("pickup");
+  if (source === "dropoff rejected") return borrowAfterRejectedEdit("dropoff");
+  if (source === "both rejected") return borrowAfterRejectedEdit("both");
+  const trip = await completedSelectedTrip();
+  const { f, d, wire, args, choice, dropoff, select, search, prior } = trip;
+  const beforeEdits = f.store.writes.length;
+  const end =
+    source === "original"
+      ? dropoff
+      : await select(choice, dropoff.resolution_version);
+  expect(f.store.writes).toHaveLength(beforeEdits);
+  const pickup = await select(
+    await search(
+      "pickup",
+      "Elsewhere",
+      source === "both reselected" ? prior.taskRef : undefined,
+    ),
+  );
+  const next = {
+    ...args,
+    task_ref: undefined,
+    pickup_location_ref: pickup.location_ref,
+    dropoff_location_ref: end.location_ref,
+  };
+  if (source === "both reselected")
+    expect(f.store.writes).toHaveLength(beforeEdits);
+  wire.propose("resumed", "later", "prepare_booking", next);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
+  const later = [...d.proposals.values()].at(-1)!;
+  expect(later.taskRef).not.toBe(prior.taskRef);
+  expect(later.locationEvidenceRefs).toEqual([
+    pickup.location_ref,
+    end.location_ref,
+  ]);
+  return { ...trip, later, next, pickup, end };
+}
+
 it.each([
+  { source: "pickup rejected", mode: "unchanged" },
+  { source: "dropoff rejected", mode: "unchanged" },
+  ...["unchanged", "reselected", "expired", "removed", "lost edit"].map(
+    (mode) => ({ source: "both rejected", mode }),
+  ),
   ...["unchanged", "expired", "reselected", "removed"].map((mode) => ({
     source: "original",
     mode,
@@ -7452,38 +7496,8 @@ it.each([
 ])(
   "C02 omitted task_ref borrowed stop from a completed trip ($source, $mode)",
   async ({ source, mode }) => {
-    const { f, d, wire, args, choice, dropoff, select, search, prior } =
-      await completedSelectedTrip();
-    const beforeEdits = f.store.writes.length;
-    const end =
-      source === "original"
-        ? dropoff
-        : await select(choice, dropoff.resolution_version);
-    expect(f.store.writes).toHaveLength(beforeEdits);
-    const pickup = await select(
-      await search(
-        "pickup",
-        "Elsewhere",
-        source === "both reselected" ? prior.taskRef : undefined,
-      ),
-    );
-    const next = {
-      ...args,
-      task_ref: undefined,
-      pickup_location_ref: pickup.location_ref,
-      dropoff_location_ref: end.location_ref,
-    };
-    if (source === "both reselected")
-      expect(f.store.writes).toHaveLength(beforeEdits);
-    wire.propose("resumed", "later", "prepare_booking", next);
-    await tick();
-    expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
-    const later = [...d.proposals.values()].at(-1)!;
-    expect(later.taskRef).not.toBe(prior.taskRef);
-    expect(later.locationEvidenceRefs).toEqual([
-      pickup.location_ref,
-      end.location_ref,
-    ]);
+    const { f, d, wire, choice, select, prior, later, next, pickup, end } =
+      await borrowFromCompletedTrip(source);
     expect(f.store.writes.at(-1)!.content.locationTaskRefs).toEqual(
       expect.arrayContaining([pickup.location_task_ref, end.location_task_ref]),
     );
