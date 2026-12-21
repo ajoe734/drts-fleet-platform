@@ -49,6 +49,8 @@ describe("VCS-COMPOSE-001 single formal native entry composition", () => {
         VOICE_NATIVE_ROUTE_ENABLED: "true",
         VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
       };
+      // Strict deployments reject the route itself before session creation.
+      expect(composeNativeVoiceRoute(env).enabled).toBe(DRTS_ENV === "test");
       expect(
         createRuntimeHostedNativeVoiceAccess(env, new AbortController().signal),
       ).toBeUndefined();

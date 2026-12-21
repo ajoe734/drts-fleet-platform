@@ -108,6 +108,7 @@ describe("main keeps media controls separate from native conversation", () => {
       await expect(event).resolves.toMatchObject([
         { sessionId: "call", event: { type: "asr.segment.final" } },
       ]);
+      expect(attach).not.toHaveBeenCalled();
     } finally {
       await worker.stop();
     }
