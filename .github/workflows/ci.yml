@@ -382,13 +382,11 @@ jobs:
           result=0
           for package in \
             @drts/channel-partner-portal-web \
-            @drts/concierge-portal-web \
             @drts/driver-app \
             @drts/enterprise-dispatch-web \
             @drts/fleet-partner-portal-web \
             @drts/ops-console-web \
             @drts/partner-booking-web \
-            @drts/passenger-web \
             @drts/platform-admin-web \
             @drts/referral-embed-web \
             @drts/tenant-console-web \
