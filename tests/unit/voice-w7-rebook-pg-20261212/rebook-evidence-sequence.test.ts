@@ -552,6 +552,12 @@ function journey(taskRef = "task_rebook_1", attemptRef = "rebook_1") {
                     effect: "create_booking",
                     operation_ref: keys.replacement.operationRef,
                     receipt_status: "failed",
+                    replacement_operation_ref: keys.replacement.operationRef,
+                    replacement_status: "failed",
+                    followup_ref:
+                      observation.result.progress.pendingEvent?.eventRef,
+                    followup_status: "pending",
+                    message: observation.result.response.message,
                     error_code: "ORDER_VERSION_CHANGED",
                     original_booking_ref: bookingRef,
                     original_status: "cancelled",
@@ -764,6 +770,27 @@ describe("command boundaries", () => {
     expect(() => f.check([refused, read, repeated])).toThrow(
       "business refusal is terminal",
     );
+  });
+
+  it("checks tracking added after the failed event without changing the event", async () => {
+    const f = journey();
+    const refused = await f.command("failed");
+    const { data } = refused.response!;
+    f.check([refused]);
+    for (const field of [
+      "message",
+      "followup_ref",
+      "followup_status",
+      "replacement_operation_ref",
+      "replacement_status",
+    ]) {
+      const saved = data[field];
+      data[field] = "wrong";
+      expect(() => f.check([refused])).toThrow();
+      data[field] = saved;
+    }
+    Object.assign(refused.rows.events[0]!.public_projection, data);
+    expect(() => f.check([refused])).toThrow();
   });
 
   it("rejects a success read hidden from a terminal refusal", async () => {

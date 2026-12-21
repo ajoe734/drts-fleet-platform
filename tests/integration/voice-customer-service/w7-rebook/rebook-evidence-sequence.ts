@@ -33,8 +33,9 @@ export function captureRebookEvidencePlan(
   keys: RebookConfirmationKeys,
   proposal: Prepared,
   callerPhone: string | null,
+  scenario?: "assigned-reservation",
 ) {
-  const plan = captureReplacementPlan(keys, proposal, callerPhone);
+  const plan = captureReplacementPlan(keys, proposal, callerPhone, scenario);
   strictEqual(plan.taskRef, keys.taskRef, "prepared task");
   const binding = proposal.payload.rebook as Record<string, unknown>;
   strictEqual(binding.attemptRef, keys.attemptRef, "prepared attempt");
@@ -181,7 +182,7 @@ export type RebookEvidenceObservation =
 
 function assertResponse(
   keys: RebookConfirmationKeys,
-  { response, executionRef, expected, rows }: Command,
+  { response, executionRef, expected, rows, result }: Command,
   replay: boolean,
 ) {
   if (expected.state === "drafting") {
@@ -206,7 +207,29 @@ function assertResponse(
   strictEqual(data.receipt_status, expected.state, "response receipt");
   // #3887 records the original projection. buildRecoveredReceiptProjection
   // returns the same identity, but marks a replay and reports receipt state.
-  if (!replay)
+  if (expected.state === "failed") {
+    // recordRebookFailure writes before the separate tracking transaction.
+    // #4268 enriches the public reply only after that transaction settles.
+    const {
+      replacement_operation_ref,
+      replacement_status,
+      followup_ref,
+      followup_status,
+      message,
+      ...recorded
+    } = data;
+    deepStrictEqual(
+      rows.events[0]?.public_projection,
+      recorded,
+      "recorded response",
+    );
+    ok(result.progress.pendingEvent, "missing follow-up receipt");
+    strictEqual(replacement_operation_ref, keys.replacement.operationRef);
+    strictEqual(replacement_status, "failed");
+    strictEqual(followup_ref, result.progress.pendingEvent.eventRef);
+    strictEqual(followup_status, "pending");
+    strictEqual(message, result.response.message);
+  } else if (!replay)
     deepStrictEqual(
       rows.events[0]?.public_projection,
       data,
