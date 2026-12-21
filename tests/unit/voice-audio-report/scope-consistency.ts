@@ -5,6 +5,7 @@ import {
 import { compareBoundAcceptance } from "./acceptance-consistency";
 import { compareBoundExecutions } from "./correlation-consistency";
 import { compareBoundOutcomes } from "./outcome-consistency";
+import { compareBoundRemediation } from "./remediation-consistency";
 import { compareBoundStages, type StageFields } from "./stage-consistency";
 
 type History = {
@@ -19,6 +20,7 @@ type History = {
     formalStatus: string;
     harnessOutcome?: unknown;
     correlation?: unknown;
+    remediation?: unknown;
     gaps: string[];
   })[];
 };
@@ -48,7 +50,7 @@ function summarize(scope: Scope) {
 
 // Both readers guarantee increasing attemptedAt within a case and scope.
 // Compare in that order. Equal verdicts (even with equal times) are not IDs.
-function compareGroup(group: Group, incomplete: boolean) {
+function compareGroup(group: Group, incomplete: boolean, caseId: string) {
   const { audio, release, ...identity } = group;
   const gaps: string[] = [];
   for (const side of ["audio", "release"] as const) {
@@ -105,6 +107,7 @@ function compareGroup(group: Group, incomplete: boolean) {
     outcome: compareBoundOutcomes(bound),
     stage: compareBoundStages(bound),
     execution: compareBoundExecutions(bound),
+    remediation: compareBoundRemediation(bound, caseId),
     gaps,
     audio: a ? summarize(a) : null,
     release: r ? summarize(r) : null,
@@ -131,7 +134,9 @@ function compareScopes(row: AudioCase, scopes: Scope[], incomplete: boolean) {
   for (const scope of row.byScope)
     add("audio", { ...scope, profileSha256: profileSha256(scope.profile) });
   for (const scope of scopes) add("release", scope);
-  return [...groups.values()].map((group) => compareGroup(group, incomplete));
+  return [...groups.values()].map((group) =>
+    compareGroup(group, incomplete, row.caseId),
+  );
 }
 
 function caseStatus(required: boolean, statuses: string[]) {
@@ -211,6 +216,10 @@ export function compareD2Scopes(
       executionStatus: caseStatus(
         row.requiresD2Report,
         groups.map((g) => g.execution.status),
+      ),
+      remediationStatus: caseStatus(
+        row.requiresD2Report,
+        groups.map((g) => g.remediation.status),
       ),
       audioStatus,
       releaseD2: item

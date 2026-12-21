@@ -11,6 +11,7 @@ import {
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bindReleaseExecution } from "../voice-audio-report/correlation-consistency";
+import { bindReleaseRemediation } from "../voice-audio-report/remediation-consistency";
 import { projectHarnessOutcome } from "../voice-audio-report/outcome-consistency";
 import { projectStages } from "../voice-audio-report/stage-consistency";
 import { reconcileReleaseCoverage, type CoverageInput } from "./coverage";
@@ -258,7 +259,8 @@ function report(input?: CoverageInput) {
           fullyAccepted: scope.fullyAccepted,
           gaps: scope.gaps,
           attempts: scope.attempts.map((attempt) =>
-            bindReleaseExecution(
+            bindReleaseRemediation(
+              bindReleaseExecution(
               {
                 runIdHash: identifier(attempt.runIdHash, digest),
                 ...projectHarnessOutcome(attempt.harnessOutcome),
@@ -268,6 +270,9 @@ function report(input?: CoverageInput) {
                 gaps: attempt.gaps,
               },
               attempt.correlation,
+              ),
+              attempt.remediation,
+              row.case_id,
             ),
           ),
         })),
