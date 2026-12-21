@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { Injectable, Optional } from "@nestjs/common";
+import { driverAcceptanceLockKey } from "../driver-settings/driver-acceptance-lock";
 import { DatabaseService } from "../../common/db";
+import {
+  parsePersistedSuppressionRow,
+  type MatchingSuppressionScopeTarget,
+  type PersistedDriverMatchingSuppression,
+  type PersistedSuppressionRowInput,
+} from "../incident/driver-ops-instruction";
 import type {
   PlatformEligibility,
   PlatformCode,
@@ -60,19 +67,24 @@ export class PlatformPresenceRepository {
     return this.db?.isEnabled() ?? false;
   }
 
-  async listByDriver(driverId: string): Promise<PlatformPresenceRecord[]> {
-    if (!this.isEnabled()) return [];
+  async listByDriver(
+    driverId: string,
+    executor: Pick<DatabaseService, "query"> = this.db!,
+    lock = false,
+  ): Promise<PlatformPresenceRecord[]> {
+    if (!this.isEnabled() && executor === this.db) return [];
+    if (!executor) return [];
 
     // A read failure must surface as an error, not as "no presence data":
     // a caller (bind/unbind/online/etc.) that silently treated it as an
     // empty result would misreport a bound driver as not_bound.
-    const result = await this.db!.query<PresenceRow>(
+    const result = await executor.query<PresenceRow>(
       `SELECT driver_id, platform_code, account_id, online_status, eligibility,
               token_expires_at, reauth_required, last_online_at, last_offline_at,
               last_heartbeat_at, updated_at, record
        FROM ops.phase1_platform_presence
        WHERE driver_id = $1
-       ORDER BY platform_code`,
+       ORDER BY platform_code${lock ? " FOR UPDATE" : ""}`,
       [driverId],
     );
 
@@ -87,6 +99,9 @@ export class PlatformPresenceRepository {
     // A write failure must surface as an error, not as a quietly-accepted
     // success: a caller that swallowed this would report bind/unbind as
     // having worked when the transition never reached the database.
+    // FOR SHARE cannot protect a missing row. Serialize the first busy
+    // report in the INSERT itself, even when this is an autocommit write.
+    const busy = record.status === "busy";
     const jsonRecord = {
       ...record,
     };
@@ -95,9 +110,9 @@ export class PlatformPresenceRepository {
          driver_id, platform_code, account_id, online_status, eligibility,
          token_expires_at, reauth_required, last_online_at, last_offline_at,
          last_heartbeat_at, updated_at, record
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11
        )
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11::jsonb
+       ${busy ? "FROM pg_advisory_xact_lock(hashtextextended($12, 0))" : ""}
        ON CONFLICT (driver_id, platform_code)
        DO UPDATE SET
          account_id = EXCLUDED.account_id,
@@ -125,6 +140,7 @@ export class PlatformPresenceRepository {
         record.lastOfflineAt ? new Date(record.lastOfflineAt) : null,
         record.lastHeartbeatAt ? new Date(record.lastHeartbeatAt) : null,
         jsonRecord,
+        ...(busy ? [driverAcceptanceLockKey(record.driverId)] : []),
       ],
     );
 
@@ -533,10 +549,18 @@ export class PlatformPresenceRepository {
   // and surfaced as "suspended" via DriverLeaveService instead). Anything
   // else in this table -- ops/incident/SOS-triggered holds -- maps to the
   // distinct "incident_hold" binding state.
-  async hasActiveIncidentHold(driverId: string): Promise<boolean> {
-    if (!this.isEnabled()) return false;
+  async hasActiveIncidentHold(
+    driverId: string,
+    target?: MatchingSuppressionScopeTarget,
+    executor: Pick<DatabaseService, "query"> = this.db!,
+  ): Promise<boolean> {
+    if (!this.isEnabled() && executor === this.db) return false;
+    if (!executor) return false;
 
-    const result = await this.db!.query<{ held: boolean }>(
+    const platformCode = target?.platformCode?.trim().toLowerCase() || null;
+    const serviceBucket = target?.serviceBucket?.trim().toLowerCase() || null;
+
+    const result = await executor.query<{ held: boolean }>(
       `SELECT EXISTS (
          SELECT 1 FROM ops.phase1_driver_matching_suppressions
          WHERE driver_id = $1
@@ -544,10 +568,49 @@ export class PlatformPresenceRepository {
            AND lifted_at IS NULL
            AND expires_at > NOW()
            AND reason_code <> 'DRIVER_ON_LEAVE'
+           AND (
+             COALESCE(
+               NULLIF(BTRIM(record->>'effectiveStart'), ''),
+               NULLIF(BTRIM(record->>'startsAt'), '')
+             ) IS NULL
+             OR COALESCE(
+               NULLIF(BTRIM(record->>'effectiveStart'), ''),
+               NULLIF(BTRIM(record->>'startsAt'), '')
+             )::timestamptz <= NOW()
+           )
+           AND (
+             NULLIF(BTRIM(COALESCE(record->>'platformCode', '')), '') IS NULL
+             OR ($2::text IS NOT NULL AND LOWER(BTRIM(COALESCE(record->>'platformCode', ''))) = $2::text)
+           )
+           AND (
+             NULLIF(BTRIM(COALESCE(record->>'serviceBucket', '')), '') IS NULL
+             OR ($3::text IS NOT NULL AND LOWER(BTRIM(COALESCE(record->>'serviceBucket', ''))) = $3::text)
+           )
        ) AS held`,
-      [driverId],
+      [driverId, platformCode, serviceBucket],
     );
     return Boolean(result.rows[0]?.held);
+  }
+
+  async listDriverMatchingSuppressions(
+    driverId: string,
+    executor: Pick<DatabaseService, "query"> = this.db!,
+  ): Promise<PersistedDriverMatchingSuppression[]> {
+    if (!this.isEnabled() && executor === this.db) return [];
+    if (!executor) return [];
+
+    const result = await executor.query<PersistedSuppressionRowInput>(
+      `SELECT source_incident_id, driver_id, active, reason_code, expires_at, lifted_at, updated_at, record
+       FROM ops.phase1_driver_matching_suppressions
+       WHERE driver_id = $1
+       ORDER BY updated_at DESC`,
+      [driverId],
+    );
+    return result.rows
+      .map((row) => parsePersistedSuppressionRow(row))
+      .filter(
+        (item): item is PersistedDriverMatchingSuppression => item !== null,
+      );
   }
 
   private mapRow(row: PresenceRow): PlatformPresenceRecord {

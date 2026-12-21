@@ -1,43 +1,101 @@
 import { describe, expect, it, vi } from "vitest";
-import type { OwnedOrderRecord } from "@drts/contracts";
+import type {
+  BookingQualification,
+  BookingRequirements,
+  OwnedOrderRecord,
+  TrustedExecutionContext,
+  VoiceCapabilityTokenClaims,
+  VoiceResolvedLocation,
+} from "@drts/contracts";
 
-import {
-  createVoiceBookingCancellationEffectHandler,
-  createVoiceBookingChangeEffectHandler,
-  createVoiceBookingChangeToolPort,
-  type VoiceOrderTransactionWriter,
-} from "../../../apps/api/src/modules/voice-booking/voice-booking-change-tools";
-import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
-import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import type { VoiceVerifiedExecutionContext } from "../../../apps/api/src/modules/voice-booking/voice-customer-service-ports";
+import type { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
+import type {
+  VoiceBookingRepository,
+  VoiceProposalRecord,
+  VoiceQueryExecutor,
+  VoiceSessionRecord,
+} from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
+import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
+import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 
 const SID = "vs-change-1";
 const ORDER_ID = "ord_change_1";
+const SCOPE_ID = "scope-taxi-1";
 
-function makeCtx(): VoiceVerifiedExecutionContext {
+function makeClaims(): VoiceCapabilityTokenClaims {
   return {
-    trusted: {
-      voiceSessionId: SID,
-      resourceScopeId: "scope-taxi-1",
-      routeProfileVersion: 1,
-      controlOwner: "ai",
-      leaseEpoch: 1,
-      sessionVersion: 1,
-      providerConnectionGeneration: 1,
-      providerResponseId: "resp-1",
-      providerCallId: "pcall-1",
-      executionRef: "exec-change-1",
-      sourceUtteranceRefs: [],
-      inputEpoch: 1,
-      lastProcessedInputSequence: 1,
-    },
-    conversationMode: "active",
-    grant: null,
-    activeTaskRef: null,
+    iss: "drts_voice_capability_issuer",
+    aud: "voice-tool-gateway",
+    exp: Math.floor(Date.now() / 1000) + 300,
+    iat: Math.floor(Date.now() / 1000),
+    servicePrincipalId: "voice-worker-principal",
+    voiceSessionId: SID,
+    resourceScopeId: SCOPE_ID,
+    routeProfileVersion: 1,
+    leaseEpoch: 1,
+    scopes: ["session_execute", "order_read_bound"],
   };
 }
 
-function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord {
+function makeTrusted(executionRef = "exec-change-1"): TrustedExecutionContext {
+  return {
+    voiceSessionId: SID,
+    resourceScopeId: SCOPE_ID,
+    routeProfileVersion: 1,
+    controlOwner: "ai",
+    leaseEpoch: 1,
+    sessionVersion: 1,
+    providerConnectionGeneration: 1,
+    providerResponseId: "resp-1",
+    providerCallId: "pcall-1",
+    executionRef,
+    sourceUtteranceRefs: ["utt-1"],
+    confirmationEvidenceRef: "utt-1",
+    inputEpoch: 1,
+    lastProcessedInputSequence: 1,
+  };
+}
+
+function makeResolvedStop(
+  rawText: string,
+  address: string,
+  selectedCandidateId: string,
+): VoiceResolvedLocation {
+  const validUntil = new Date(Date.now() + 600_000).toISOString();
+  return {
+    rawText,
+    selectedCandidateId,
+    entranceId: null,
+    address: {
+      address,
+      lat: 25.0478,
+      lng: 121.5191,
+      coordinateSource: "provider_candidate",
+      geocodeConfidence: "exact",
+      resolvedAt: new Date().toISOString(),
+    },
+    resolutionVersion: "v1",
+    validUntil,
+  };
+}
+
+function makeOrder(
+  overrides: Partial<OwnedOrderRecord> = {},
+): OwnedOrderRecord {
+  const now = new Date().toISOString();
+  const validUntil = new Date(Date.now() + 600_000).toISOString();
+  const pickupStop = makeResolvedStop(
+    "台北車站東三門",
+    "台北車站東三門",
+    "cand_p",
+  );
+  const dropoffStop = makeResolvedStop(
+    "台北市信義區市府路1號",
+    "台北市信義區市府路1號",
+    "cand_d",
+  );
   return {
     orderId: ORDER_ID,
     orderNo: "VOICE-CHG-1",
@@ -54,7 +112,7 @@ function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord 
     dispatchSemantics: "realtime",
     businessDispatchSubtype: null,
     serviceProductCode: "taxi_realtime",
-    status: "driver_accepted",
+    status: "created",
     aggregateVersion: 3,
     timingMode: "on_demand",
     pickup: { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 },
@@ -63,14 +121,14 @@ function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord 
     passenger: { name: "王小明", phone: "0912345678" },
     cancelableUntil: null,
     scheduledPickupAt: null,
-    assignedVehicleId: "veh-1",
-    dispatchTicketId: "disp-1",
+    assignedVehicleId: null,
+    dispatchTicketId: null,
     cancelReason: null,
     runtimeProfileCode: "ordinary_taxi",
     luggageCount: 0,
     notes: null,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
     bookingRequirements: {
       passengerCount: 1,
       luggageCount: 0,
@@ -82,638 +140,646 @@ function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord 
       policyVersion: "scope-v1",
       validationReference: "prop_init",
     },
+    bookingQualification: {
+      resourceScopeId: SCOPE_ID,
+      scopeVersion: 1,
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+      requestedAt: now,
+      timeZone: "Asia/Taipei",
+      timingMode: "on_demand",
+      pickup: pickupStop,
+      dropoff: dropoffStop,
+      serviceArea: {
+        decision: "serviceable",
+        serviceProductType: "taxi_realtime",
+        evaluatedAt: now,
+        stops: [],
+        serviceAreaCodes: ["taipei-metro"],
+        geometryVersionRefs: ["v1"],
+        reasonCodes: [],
+        reasonMessages: [],
+      },
+      validatedAt: now,
+      validUntil,
+    },
     ...overrides,
   } as OwnedOrderRecord;
 }
 
-// exactOptionalPropertyTypes forbids `bookingRequirements: undefined` in an
-// override object; this drops the key entirely instead, matching a real
-// order that was created without ever having a requirements baseline.
 function makeOrderWithoutBookingRequirements(
   overrides: Partial<OwnedOrderRecord> = {},
 ): OwnedOrderRecord {
-  const { bookingRequirements: _bookingRequirements, ...order } = makeOrder(overrides);
-  void _bookingRequirements;
+  const {
+    bookingRequirements: _req,
+    bookingQualification: _qual,
+    ...order
+  } = makeOrder(overrides);
+  void _req;
+  void _qual;
   return order as OwnedOrderRecord;
 }
 
-function makeRepository(overrides: Record<string, unknown> = {}) {
-  return {
+function makeChangeHarness(options: {
+  initialOrder: OwnedOrderRecord;
+  authorizedOrderIds?: string[];
+  pickupPointStop?: VoiceResolvedLocation | null;
+  cancelOwnedOrder?: ReturnType<typeof vi.fn>;
+  commitVoiceOrderMutation?: ReturnType<typeof vi.fn>;
+}) {
+  let currentOrder = options.initialOrder;
+  const proposals = new Map<string, VoiceProposalRecord>();
+  const applicationEvents: Record<string, unknown>[] = [];
+  const vehicleEligibility = new VehicleEligibilityService({} as never);
+  const makeTx = () =>
+    ({
+      query: vi.fn(async () => ({
+        command: "SELECT",
+        oid: 0,
+        fields: [],
+        rows: [],
+        rowCount: 0,
+      })),
+    }) as unknown as VoiceQueryExecutor;
+
+  const setOrder = (next: OwnedOrderRecord) => {
+    currentOrder = next;
+  };
+
+  const repository = {
+    isEnabled: () => false,
+    withTransaction: vi.fn(
+      async <T>(fn: (tx: VoiceQueryExecutor) => Promise<T>) => fn(makeTx()),
+    ),
+    findSessionById: vi.fn(
+      async () =>
+        ({
+          voiceSessionId: SID,
+          callId: "call-chg-1",
+          resourceScopeId: SCOPE_ID,
+          conversationMode: "active",
+          leaseEpoch: 1,
+          controlOwner: "ai",
+          dialogState: "active",
+        }) as VoiceSessionRecord,
+    ),
+    findResourceScopeById: vi.fn(async () => ({
+      scopeId: SCOPE_ID,
+      resourceScopeId: SCOPE_ID,
+      brandId: "brand-1",
+      version: 1,
+      status: "active",
+      runtimeMapping: {},
+    })),
+    listSessionIntents: vi.fn(async () => [
+      {
+        intentId: "intent-owned",
+        action: "create_owned_order",
+        boundOrderId: ORDER_ID,
+      },
+    ]),
+    findReceiptByActionKey: vi.fn(async () => ({
+      status: "succeeded",
+      orderId: ORDER_ID,
+    })),
+    listCallResourceLinks: vi.fn(async () => []),
+    listActiveIdentityGrants: vi.fn(async () => []),
+    findResolvedPickupByPointRef: vi.fn(
+      async () => options.pickupPointStop ?? null,
+    ),
     createOrGetTaskIntent: vi.fn(async (input: Record<string, unknown>) => ({
       intentId: "intent-1",
+      voiceSessionId: SID,
+      boundOrderId: null,
+      status: "drafting",
       ...input,
     })),
-    createProposal: vi.fn(async (input: Record<string, unknown>) => ({
-      ...input,
-      proposalId: "proposal-id-1",
-      status: "prepared",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    })),
-    ...overrides,
-  } as unknown as Pick<
-    VoiceBookingRepository,
-    "createOrGetTaskIntent" | "createProposal"
-  >;
-}
+    createProposal: vi.fn(async (input: Record<string, unknown>) => {
+      const stored = {
+        ...input,
+        proposalId: "proposal-id-1",
+        status: "prepared",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      } as unknown as VoiceProposalRecord;
+      proposals.set(stored.proposalRef, stored);
+      return stored;
+    }),
+    bindIntentResource: vi.fn(async () => undefined),
+    upsertCallResourceLink: vi.fn(async () => undefined),
+    listApplicationEvents: vi.fn(async () => [...applicationEvents]),
+    appendApplicationEvent: vi.fn(
+      async (
+        input: Record<string, unknown>,
+        _executor?: VoiceQueryExecutor,
+        beforeInsert?: (tx: VoiceQueryExecutor) => Promise<void>,
+      ) => {
+        if (beforeInsert) await beforeInsert(makeTx());
+        const record = {
+          ...input,
+          eventSequence: applicationEvents.length + 1,
+        };
+        applicationEvents.push(record);
+        return record;
+      },
+    ),
+  } as unknown as VoiceBookingRepository;
 
-function makeProposalRecord(
-  effect: "change_booking" | "cancel_booking",
-  payload: Record<string, unknown>,
-  overrides: Record<string, unknown> = {},
-) {
+  const getOrderForRead = vi.fn(async () => currentOrder);
+  const cancelOwnedOrder =
+    options.cancelOwnedOrder ??
+    vi.fn(
+      async (
+        orderId: string,
+        _input: unknown,
+        _actor: unknown,
+        opts?: { verifyAggregatePrecondition?: (o: OwnedOrderRecord) => void },
+      ) => {
+        opts?.verifyAggregatePrecondition?.(currentOrder);
+        const next: OwnedOrderRecord = {
+          ...currentOrder,
+          orderId,
+          status: "cancelled",
+          aggregateVersion: (currentOrder.aggregateVersion ?? 1) + 1,
+        };
+        currentOrder = next;
+        return next;
+      },
+    );
+  const commitVoiceOrderMutation =
+    options.commitVoiceOrderMutation ??
+    vi.fn(
+      async (
+        _orderId: string,
+        _reason: string,
+        mutator: (
+          current: OwnedOrderRecord,
+          version: number,
+        ) => { order: OwnedOrderRecord; result: OwnedOrderRecord },
+      ) => {
+        const { order } = mutator(
+          currentOrder,
+          currentOrder.aggregateVersion ?? 1,
+        );
+        currentOrder = {
+          ...order,
+          aggregateVersion: (currentOrder.aggregateVersion ?? 1) + 1,
+        };
+        return { order: currentOrder };
+      },
+    );
+
+  const ownedMobility = {
+    getOrderForRead,
+    cancelOwnedOrder,
+    commitVoiceOrderMutation,
+  } as unknown as OwnedMobilityService;
+
+  const drafts = {
+    qualifyResolved: vi.fn(
+      async (
+        _sid: string,
+        input: {
+          pickup: VoiceResolvedLocation;
+          dropoff: VoiceResolvedLocation;
+          timingMode: "on_demand" | "scheduled";
+          requestedAt: string;
+          requirements: Omit<
+            BookingRequirements,
+            "policyVersion" | "validationReference"
+          >;
+        },
+      ) => {
+        const bookingRequirements: BookingRequirements = {
+          ...input.requirements,
+          policyVersion: "scope-v1",
+          validationReference: "qual-ref-2",
+        };
+        const bookingQualification: BookingQualification = {
+          ...(currentOrder.bookingQualification as BookingQualification),
+          pickup: input.pickup,
+          dropoff: input.dropoff,
+          timingMode: input.timingMode,
+          requestedAt: input.requestedAt,
+        };
+        return { bookingRequirements, bookingQualification };
+      },
+    ),
+  };
+
+  const confirmation = {
+    respondToProposalConfirmation: vi.fn(
+      async (input: {
+        proposalRef: string;
+        onConfirmed: (
+          tx: VoiceQueryExecutor,
+          proposal: VoiceProposalRecord,
+          confirmationId: string,
+        ) => Promise<void>;
+      }) => {
+        const stored = proposals.get(input.proposalRef)!;
+        await input.onConfirmed(
+          {
+            query: vi.fn(async () => ({
+              command: "SELECT",
+              oid: 0,
+              fields: [],
+              rows: [],
+              rowCount: 0,
+            })),
+          } as unknown as VoiceQueryExecutor,
+          stored,
+          "conf-1",
+        );
+        return {
+          ok: true as const,
+          status: "accepted" as const,
+          confirmationId: "conf-1",
+          proposal: stored,
+          idempotentReplay: false,
+        };
+      },
+    ),
+  };
+
+  const ports = new VoiceDomainToolPorts(
+    new VoiceHandoffToolPorts(repository, {} as never),
+    undefined,
+    undefined,
+    {
+      sessions: {} as never,
+      repository,
+      contacts: {} as never,
+      drafts: drafts as never,
+      confirmation: confirmation as never,
+      credential: "cred",
+    },
+    undefined,
+    undefined,
+    {
+      ownedMobility,
+      ownedMobilityRepository: {
+        findOrderForUpdate: vi.fn(async () => ({ order: currentOrder })),
+      } as unknown as OwnedMobilityRepository,
+      vehicleEligibility,
+      vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
+    },
+  );
+
+  const run = (
+    name: Parameters<VoiceDomainToolPorts["executeToolCall"]>[0]["name"],
+    args: Record<string, unknown>,
+    execRef = "exec-change-1",
+  ) =>
+    ports.executeToolCall({ name, args } as never, {
+      claims: makeClaims(),
+      trustedContext: makeTrusted(execRef),
+      authorizedOrderIds: options.authorizedOrderIds ?? [ORDER_ID],
+      verifiedCallScope: {
+        lineBindingId: "line-1",
+        resourceScope: {
+          brandId: "brand-1",
+          runtimeMapping: {},
+        },
+      },
+      signal: new AbortController().signal,
+    });
+
   return {
-    proposalId: "proposal-id-1",
-    proposalRef: "prop_1",
-    voiceSessionId: SID,
-    intentId: "intent-1",
-    taskRef: "task_1",
-    operationRef: "op_1",
-    proposalVersion: 1,
-    effect,
-    resourceRefs: [ORDER_ID],
-    payload,
-    payloadHash: computePayloadHash(payload),
-    resourceVersions: { [ORDER_ID]: "3" },
-    policyVersion: "policy-v1",
-    identityGrantRef: null,
-    locationEvidenceRefs: [],
-    amountMinor: null,
-    currency: null,
-    amountBasis: null,
-    authoritativeReadback: "readback",
-    readbackVersion: "v1",
-    confirmationPurpose: effect,
-    status: "awaiting_confirmation",
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    ...overrides,
+    ports,
+    repository,
+    proposals,
+    getOrderForRead,
+    cancelOwnedOrder,
+    commitVoiceOrderMutation,
+    drafts,
+    setOrder,
+    getCurrentOrder: () => currentOrder,
+    run,
   };
 }
 
-function makeEffectInput(
-  effect: "change_booking" | "cancel_booking",
-  payloadHash: string,
-  overrides: Record<string, unknown> = {},
-) {
-  return {
-    voiceSessionId: SID,
-    proposal: {
-      proposalRef: "prop_1",
-      proposalVersion: 1,
-      taskRef: "task_1",
-      operationRef: "op_1",
-      effect,
-      resourceRefs: [ORDER_ID],
-      payloadHash,
-      resourceVersions: { [ORDER_ID]: "3" },
-      policyVersion: "policy-v1",
-      locationEvidenceRefs: [],
-      authoritativeReadback: "readback",
-      readbackVersion: "v1",
-      confirmationPurpose: effect,
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    },
-    slot: {
-      slotId: "slot-1",
-      voiceSessionId: SID,
-      operationRef: "op_1",
-      proposalRef: "prop_1",
-      proposalVersion: 1,
-      effect,
-      purpose: effect,
-      readbackPlaybackId: "pb-1",
-      playbackGeneration: 1,
-      leaseEpoch: 1,
-      armedAfterPlaybackSeq: 1,
-      state: "armed",
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    },
-    evidence: {
-      evidenceRef: "ev-1",
-      voiceSessionId: SID,
-      callerLegId: "leg-1",
-      inputItemId: "item-1",
-      inputSequence: 1,
-      startedAfterPlaybackSeq: 0,
-      echoFiltered: true,
-      capturedAt: new Date().toISOString(),
-    },
-    grant: null,
-    ...overrides,
-    // biome-ignore-next-line: cast to the broader VoiceConfirmationEffectInput shape used by the handler
-  } as unknown as Parameters<
-    ReturnType<typeof createVoiceBookingChangeEffectHandler>["executeConfirmedEffect"]
-  >[0];
-}
-
-describe("VCS-CHANGE-001 prepareBookingChange", () => {
+describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_change", () => {
   it("rejects RESOURCE_NOT_ACCESSIBLE for a foreign order (no tenant/session impersonation)", async () => {
-    const port = createVoiceBookingChangeToolPort({
-      repository: makeRepository(),
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => []) },
-      orders: { getOrderForRead: vi.fn(async () => makeOrder()) },
+    const h = makeChangeHarness({
+      initialOrder: makeOrder(),
+      authorizedOrderIds: [],
     });
-    const result = await port.prepareBookingChange(
-      { booking_ref: ORDER_ID, changes: { luggage_count: 1 } },
-      makeCtx(),
-    );
+    const result = await h.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
+      changes: { luggage_count: 1 },
+    });
     expect(result.outcome).toBe("rejected");
     expect(result.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
   });
 
   it("rejects ORDER_VERSION_CHANGED for an already cancelled/completed order", async () => {
-    const port = createVoiceBookingChangeToolPort({
-      repository: makeRepository(),
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
-      orders: {
-        getOrderForRead: vi.fn(async () => makeOrder({ status: "cancelled" })),
-      },
-    });
-    const result = await port.prepareBookingChange(
-      { booking_ref: ORDER_ID, changes: { luggage_count: 1 } },
-      makeCtx(),
-    );
-    expect(result.outcome).toBe("rejected");
-    expect(result.error_code).toBe("ORDER_VERSION_CHANGED");
+    for (const status of ["cancelled", "completed"] as const) {
+      const h = makeChangeHarness({
+        initialOrder: makeOrder({ status }),
+      });
+      const result = await h.run("prepare_booking_change", {
+        booking_ref: ORDER_ID,
+        changes: { luggage_count: 1 },
+      });
+      expect(result.outcome).toBe("rejected");
+      expect(result.error_code).toBe("ORDER_VERSION_CHANGED");
+    }
   });
 
-  it("seals a typed diff (luggage/wheelchair/pickup point) and the order's current version, never mutating the order itself", async () => {
-    const getOrderForRead = vi.fn(async () => makeOrder());
-    const repo = makeRepository();
-    const port = createVoiceBookingChangeToolPort({
-      repository: repo,
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
-      orders: { getOrderForRead },
-    });
-    const result = await port.prepareBookingChange(
-      {
-        booking_ref: ORDER_ID,
-        changes: {
-          luggage_count: 2,
-          luggage_size: "oversized",
-          required_capabilities: ["wheelchair"],
-          pickup_point_ref: "pp_east3_gate",
-        },
+  it("seals a typed diff (luggage/passenger/pickup point) and the order's current version, never mutating the order itself", async () => {
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const result = await h.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
+      changes: {
+        luggage_count: 2,
+        passenger_count: 2,
+        pickup_point_ref: "pp_east3_gate",
       },
-      makeCtx(),
-    );
+    });
     expect(result.outcome).toBe("ok");
     expect(String(result.data.diff_summary)).toContain("行李");
     expect(String(result.data.diff_summary)).toContain("上車點");
-    expect(repo.createProposal).toHaveBeenCalledTimes(1);
-    const proposalInput = (repo.createProposal as ReturnType<typeof vi.fn>).mock
-      .calls[0]![0];
-    expect(proposalInput.effect).toBe("change_booking");
-    expect(proposalInput.payload.expectedAggregateVersion).toBe(3);
-    expect(proposalInput.payload.changes.luggage_count).toBe(2);
-    expect(proposalInput.payload.changes.required_capabilities).toEqual([
-      "wheelchair",
-    ]);
-    // Preparing a change only ever reads the order; the port given to it
-    // has no mutation capability at all, so it cannot have changed anything.
-    expect(getOrderForRead).toHaveBeenCalledWith(ORDER_ID);
+    expect(h.repository.createProposal).toHaveBeenCalledTimes(1);
+    const proposal = h.proposals.get(String(result.data.proposal_ref))!;
+    expect(proposal.effect).toBe("change_booking");
+    expect(proposal.payload.expectedAggregateVersion).toBe(3);
+    expect(
+      (proposal.payload.changes as Record<string, unknown>).luggage_count,
+    ).toBe(2);
+    expect(
+      (proposal.payload.changes as Record<string, unknown>).passenger_count,
+    ).toBe(2);
+    expect(
+      (proposal.payload.changes as Record<string, unknown>).pickup_point_ref,
+    ).toBe("pp_east3_gate");
+    expect(h.getOrderForRead).toHaveBeenCalledWith(ORDER_ID);
+    expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
   });
 
-  it("rejects CAPABILITY_UNAVAILABLE for passenger_count/luggage_size/required_capabilities on an order with no requirements baseline (F09: never silently drop the field)", async () => {
-    const port = createVoiceBookingChangeToolPort({
-      repository: makeRepository(),
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
-      orders: {
-        getOrderForRead: vi.fn(async () => makeOrderWithoutBookingRequirements()),
+  it("routes unsupported standard-taxi wheelchair/oversized requests to replacement preflight without creating a change proposal", async () => {
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const result = await h.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
+      changes: {
+        luggage_size: "oversized",
+        required_capabilities: ["wheelchair"],
       },
     });
-    const wheelchair = await port.prepareBookingChange(
-      { booking_ref: ORDER_ID, changes: { required_capabilities: ["wheelchair"] } },
-      makeCtx(),
-    );
-    expect(wheelchair.outcome).toBe("rejected");
-    expect(wheelchair.error_code).toBe("CAPABILITY_UNAVAILABLE");
-
-    const passengerCount = await port.prepareBookingChange(
-      { booking_ref: ORDER_ID, changes: { passenger_count: 2 } },
-      makeCtx(),
-    );
-    expect(passengerCount.outcome).toBe("rejected");
-    expect(passengerCount.error_code).toBe("CAPABILITY_UNAVAILABLE");
-
-    const luggageSize = await port.prepareBookingChange(
-      { booking_ref: ORDER_ID, changes: { luggage_size: "oversized" } },
-      makeCtx(),
-    );
-    expect(luggageSize.outcome).toBe("rejected");
-    expect(luggageSize.error_code).toBe("CAPABILITY_UNAVAILABLE");
-  });
-
-  it("still accepts a luggage_count-only change on an order with no requirements baseline (luggageCount has a top-level fallback field)", async () => {
-    const repo = makeRepository();
-    const port = createVoiceBookingChangeToolPort({
-      repository: repo,
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
-      orders: {
-        getOrderForRead: vi.fn(async () => makeOrderWithoutBookingRequirements()),
-      },
-    });
-    const result = await port.prepareBookingChange(
-      { booking_ref: ORDER_ID, changes: { luggage_count: 2 } },
-      makeCtx(),
-    );
     expect(result.outcome).toBe("ok");
-    expect(repo.createProposal).toHaveBeenCalledTimes(1);
+    expect(result.data.requires_rebooking).toBe(true);
+    expect(result.suggested_next_actions).toContain("prepare_booking");
+    expect(h.repository.createProposal).not.toHaveBeenCalled();
+    expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
   });
 });
 
-describe("VCS-CHANGE-001 prepareBookingCancellation", () => {
+describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_cancellation", () => {
   it("rejects RESOURCE_NOT_ACCESSIBLE for a foreign order", async () => {
-    const port = createVoiceBookingChangeToolPort({
-      repository: makeRepository(),
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => []) },
-      orders: { getOrderForRead: vi.fn(async () => makeOrder()) },
+    const h = makeChangeHarness({
+      initialOrder: makeOrder(),
+      authorizedOrderIds: [],
     });
-    const result = await port.prepareBookingCancellation(
-      { booking_ref: ORDER_ID },
-      makeCtx(),
-    );
+    const result = await h.run("prepare_booking_cancellation", {
+      booking_ref: ORDER_ID,
+      reason: "行程取消",
+    });
     expect(result.outcome).toBe("rejected");
     expect(result.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
   });
 
   it("discloses a known cancellation fee without mutating the order (asking about the fee is not cancelling)", async () => {
-    const cancelOwnedOrder = vi.fn();
-    const port = createVoiceBookingChangeToolPort({
-      repository: makeRepository(),
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
-      orders: {
-        getOrderForRead: vi.fn(async () =>
-          makeOrder({
-            cancellationFeeMinor: 50,
-          } as Partial<OwnedOrderRecord>),
-        ),
-      },
+    const h = makeChangeHarness({
+      initialOrder: makeOrder({ cancellationFeeMinor: 50 } as never),
     });
-    const result = await port.prepareBookingCancellation(
-      { booking_ref: ORDER_ID, reason: "行程取消" },
-      makeCtx(),
-    );
+    const result = await h.run("prepare_booking_cancellation", {
+      booking_ref: ORDER_ID,
+      reason: "先確認取消費用",
+    });
     expect(result.outcome).toBe("ok");
     expect(result.data.fee_known).toBe(true);
     expect(result.data.fee_minor).toBe(50);
-    // The prepare-side port has no `cancelOwnedOrder` capability at all --
-    // merely previewing the fee can never have invoked it.
-    expect(cancelOwnedOrder).not.toHaveBeenCalled();
+    expect(h.cancelOwnedOrder).not.toHaveBeenCalled();
   });
 
   it("never claims an unknown cancellation fee is free (no hardcoded fee, no fabricated zero)", async () => {
-    const port = createVoiceBookingChangeToolPort({
-      repository: makeRepository(),
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
-      orders: { getOrderForRead: vi.fn(async () => makeOrder()) },
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const result = await h.run("prepare_booking_cancellation", {
+      booking_ref: ORDER_ID,
+      reason: "改搭高鐵",
     });
-    const result = await port.prepareBookingCancellation(
-      { booking_ref: ORDER_ID, reason: "行程取消" },
-      makeCtx(),
-    );
     expect(result.outcome).toBe("ok");
     expect(result.data.fee_known).toBe(false);
     expect(result.data.fee_minor).toBeNull();
-    expect(String(result.data.policy_note)).not.toContain("免收手續費");
-    expect(String(result.data.policy_note)).not.toContain("50");
+    expect(String(result.data.policy_note)).toContain("不能預先宣稱免費");
+    expect(String(result.data.policy_note)).not.toContain("免收");
   });
 
   it("rejects ORDER_VERSION_CHANGED past a reservation's cancelable deadline", async () => {
-    const port = createVoiceBookingChangeToolPort({
-      repository: makeRepository(),
-      authorization: { listAuthorizedOrderIds: vi.fn(async () => [ORDER_ID]) },
-      orders: {
-        getOrderForRead: vi.fn(async () =>
-          makeOrder({
-            dispatchSemantics: "reservation",
-            cancelableUntil: new Date(Date.now() - 60_000).toISOString(),
-          }),
-        ),
-      },
+    const h = makeChangeHarness({
+      initialOrder: makeOrder({
+        dispatchSemantics: "reservation",
+        cancelableUntil: new Date(Date.now() - 60_000).toISOString(),
+      }),
     });
-    const result = await port.prepareBookingCancellation(
-      { booking_ref: ORDER_ID },
-      makeCtx(),
-    );
+    const result = await h.run("prepare_booking_cancellation", {
+      booking_ref: ORDER_ID,
+      reason: "行程取消",
+    });
     expect(result.outcome).toBe("rejected");
     expect(result.error_code).toBe("ORDER_VERSION_CHANGED");
   });
 });
 
-describe("VCS-CHANGE-001 change_booking effect: typed diff actually reaches the order", () => {
-  it("throws VOICE_ACTION_PAYLOAD_CONFLICT when the stored proposal payload hash does not match", async () => {
-    const payload = { bookingRef: ORDER_ID, changes: {}, expectedAggregateVersion: 3 };
-    const handler = createVoiceBookingChangeEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("change_booking", payload, { payloadHash: "tampered" }),
-        ),
-      },
-      orders: {
-        commitVoiceOrderMutation: vi.fn(),
-        cancelOwnedOrder: vi.fn(),
-      },
+describe("VCS-CHANGE-001 VoiceDomainToolPorts change_booking confirm: requalified diff reaches the order", () => {
+  it("writes luggage_count, passenger_count, and pickup_point_ref into bookingRequirements and the order", async () => {
+    const pickupPointStop = {
+      ...makeResolvedStop("台北車站東三門", "台北車站東三門", "cand_p"),
+      pickupPlan: { pickupPointRef: "pp_east3_gate" },
+    } as unknown as VoiceResolvedLocation;
+    const h = makeChangeHarness({
+      initialOrder: makeOrder(),
+      pickupPointStop,
     });
-    await expect(
-      handler.executeConfirmedEffect(
-        makeEffectInput("change_booking", computePayloadHash(payload)),
-      ),
-    ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
-  });
-
-  it("writes luggage/wheelchair/pickup_point_ref into bookingRequirements and the order, never just notes", async () => {
-    const payload = {
-      bookingRef: ORDER_ID,
+    const prep = await h.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
       changes: {
         luggage_count: 2,
-        luggage_size: "oversized",
-        required_capabilities: ["wheelchair"],
+        passenger_count: 2,
         pickup_point_ref: "pp_east3_gate",
       },
-      expectedAggregateVersion: 3,
-    };
-    const order = makeOrder();
-    const commitVoiceOrderMutation = vi.fn(
-      async (
-        _orderId: string,
-        _context: string,
-        prepare: (
-          current: OwnedOrderRecord,
-          currentVersion: number,
-        ) => { order: OwnedOrderRecord; result: OwnedOrderRecord },
-      ) => {
-        const { order: nextOrder, result } = prepare(order, order.aggregateVersion ?? 1);
-        return { ...result, aggregateVersion: (nextOrder.aggregateVersion ?? 1) + 1 };
-      },
-    );
-    const handler = createVoiceBookingChangeEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("change_booking", payload),
-        ),
-      },
-      orders: {
-        commitVoiceOrderMutation:
-          commitVoiceOrderMutation as unknown as VoiceOrderTransactionWriter["commitVoiceOrderMutation"],
-        cancelOwnedOrder: vi.fn(),
-      },
     });
-    const receipt = await handler.executeConfirmedEffect(
-      makeEffectInput("change_booking", computePayloadHash(payload)),
-    );
-    expect(receipt.state).toBe("succeeded");
-    expect(receipt.effect).toBe("change_booking");
-    expect(receipt.resourceRef).toBe(ORDER_ID);
-    expect(commitVoiceOrderMutation).toHaveBeenCalledTimes(1);
-    const [, , preparedCallback] = commitVoiceOrderMutation.mock.calls[0]!;
-    const { order: writtenOrder } = preparedCallback(order, order.aggregateVersion ?? 1);
-    expect(writtenOrder.luggageCount).toBe(2);
-    expect(writtenOrder.bookingRequirements?.luggageCount).toBe(2);
-    expect(writtenOrder.bookingRequirements?.luggageSize).toBe("oversized");
-    expect(writtenOrder.bookingRequirements?.requiredCapabilities).toEqual([
-      "wheelchair",
-    ]);
-    expect((writtenOrder.pickup as { addressId?: string }).addressId).toBe(
-      "pp_east3_gate",
-    );
+    expect(prep.outcome).toBe("ok");
+
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: String(prep.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirm.outcome).toBe("ok");
+    expect(h.commitVoiceOrderMutation).toHaveBeenCalledTimes(1);
+    const updated = h.getCurrentOrder();
+    expect(updated.luggageCount).toBe(2);
+    expect(updated.bookingRequirements?.luggageCount).toBe(2);
+    expect(updated.bookingRequirements?.passengerCount).toBe(2);
+    expect(updated.pickup.addressId).toBe("pp_east3_gate");
   });
 
-  it("throws CAPABILITY_UNAVAILABLE at commit time instead of silently dropping required_capabilities when the order has no requirements baseline (F09 safety net)", async () => {
-    const payload = {
-      bookingRef: ORDER_ID,
-      changes: { required_capabilities: ["wheelchair"] },
-      expectedAggregateVersion: 3,
-    };
-    const order = makeOrderWithoutBookingRequirements();
-    const commitVoiceOrderMutation = vi.fn(
-      async (
-        _orderId: string,
-        _context: string,
-        prepare: (
-          current: OwnedOrderRecord,
-          currentVersion: number,
-        ) => { order: OwnedOrderRecord; result: OwnedOrderRecord },
-      ) => {
-        const { result } = prepare(order, order.aggregateVersion ?? 1);
-        return result;
-      },
-    );
-    const handler = createVoiceBookingChangeEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("change_booking", payload),
-        ),
-      },
-      orders: {
-        commitVoiceOrderMutation:
-          commitVoiceOrderMutation as unknown as VoiceOrderTransactionWriter["commitVoiceOrderMutation"],
-        cancelOwnedOrder: vi.fn(),
-      },
+  it("routes vehicle-need changes on orders missing baseline to replacement preflight, and rejects CAPABILITY_UNAVAILABLE at confirm time when baseline is absent (F09/R03)", async () => {
+    for (const changes of [
+      { required_capabilities: ["wheelchair"] },
+      { passenger_count: 2 },
+      { luggage_count: 1 },
+    ]) {
+      const h = makeChangeHarness({
+        initialOrder: makeOrderWithoutBookingRequirements(),
+      });
+      const prep = await h.run("prepare_booking_change", {
+        booking_ref: ORDER_ID,
+        changes,
+      });
+      expect(prep.outcome).toBe("ok");
+      expect(prep.data.requires_rebooking).toBe(true);
+      expect(h.repository.createProposal).not.toHaveBeenCalled();
+      expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+    }
+
+    const hNoBaseline = makeChangeHarness({
+      initialOrder: makeOrderWithoutBookingRequirements(),
     });
-    await expect(
-      handler.executeConfirmedEffect(
-        makeEffectInput("change_booking", computePayloadHash(payload)),
-      ),
-    ).rejects.toMatchObject({ code: "CAPABILITY_UNAVAILABLE" });
+    const prepNote = await hNoBaseline.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
+      changes: { passenger_instructions: "東三門等候" },
+    });
+    expect(prepNote.outcome).toBe("ok");
+    const confirmNote = await hNoBaseline.run("respond_to_confirmation", {
+      proposal_ref: String(prepNote.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirmNote.outcome).toBe("rejected");
+    expect(confirmNote.error_code).toBe("CAPABILITY_UNAVAILABLE");
+    expect(hNoBaseline.commitVoiceOrderMutation).not.toHaveBeenCalled();
+
+    for (const changes of [{ passenger_count: 2 }, { luggage_count: 1 }]) {
+      const h = makeChangeHarness({ initialOrder: makeOrder() });
+      const prep = await h.run("prepare_booking_change", {
+        booking_ref: ORDER_ID,
+        changes,
+      });
+      expect(prep.outcome).toBe("ok");
+      h.setOrder(makeOrderWithoutBookingRequirements());
+      const confirm = await h.run("respond_to_confirmation", {
+        proposal_ref: String(prep.data.proposal_ref),
+        decision: "confirm",
+      });
+      expect(confirm.outcome).toBe("rejected");
+      expect(confirm.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+    }
   });
 
   it("rejects ORDER_VERSION_CHANGED when the order version drifted since preview, applying no field", async () => {
-    const payload = {
-      bookingRef: ORDER_ID,
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const prep = await h.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
       changes: { luggage_count: 2 },
-      expectedAggregateVersion: 3,
-    };
-    const order = makeOrder({ aggregateVersion: 9 }); // drifted since preview
-    const commitVoiceOrderMutation = vi.fn(
-      async (
-        _orderId: string,
-        _context: string,
-        prepare: (
-          current: OwnedOrderRecord,
-          currentVersion: number,
-        ) => { order: OwnedOrderRecord; result: OwnedOrderRecord },
-      ) => {
-        const { result } = prepare(order, order.aggregateVersion ?? 1);
-        return result;
-      },
-    );
-    const handler = createVoiceBookingChangeEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("change_booking", payload),
-        ),
-      },
-      orders: {
-        commitVoiceOrderMutation:
-          commitVoiceOrderMutation as unknown as VoiceOrderTransactionWriter["commitVoiceOrderMutation"],
-        cancelOwnedOrder: vi.fn(),
-      },
     });
-    await expect(
-      handler.executeConfirmedEffect(
-        makeEffectInput("change_booking", computePayloadHash(payload)),
-      ),
-    ).rejects.toMatchObject({ code: "ORDER_VERSION_CHANGED" });
+    expect(prep.outcome).toBe("ok");
+    h.setOrder(makeOrder({ aggregateVersion: 9 }));
+
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: String(prep.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirm.outcome).toBe("rejected");
+    expect(confirm.error_code).toBe("ORDER_VERSION_CHANGED");
+    expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+    expect(h.getCurrentOrder().luggageCount).toBe(0);
   });
 });
 
-describe("VCS-CHANGE-001 cancel_booking effect: legitimate cancel releases resources, drift re-validates", () => {
-  it("throws VOICE_ACTION_PAYLOAD_CONFLICT when the stored proposal payload hash does not match", async () => {
-    const payload = {
-      bookingRef: ORDER_ID,
-      reason: "行程取消",
-      feeMinor: null,
-      feeKnown: false,
-      expectedAggregateVersion: 3,
-    };
-    const handler = createVoiceBookingCancellationEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("cancel_booking", payload, { payloadHash: "tampered" }),
-        ),
-      },
-      orders: {
-        getOrderForRead: vi.fn(async () => makeOrder()),
-        commitVoiceOrderMutation: vi.fn(),
-        cancelOwnedOrder: vi.fn(),
-      },
-    });
-    await expect(
-      handler.executeConfirmedEffect(
-        makeEffectInput("cancel_booking", computePayloadHash(payload)),
-      ),
-    ).rejects.toMatchObject({ code: "VOICE_ACTION_PAYLOAD_CONFLICT" });
-  });
-
+describe("VCS-CHANGE-001 VoiceDomainToolPorts cancel_booking confirm: legitimate cancel & drift re-validation", () => {
   it("commits a legitimate cancellation through OwnedMobilityService.cancelOwnedOrder and releases the resource", async () => {
-    const payload = {
-      bookingRef: ORDER_ID,
-      reason: "行程取消",
-      feeMinor: null,
-      feeKnown: false,
-      expectedAggregateVersion: 3,
-    };
-    const cancelOwnedOrder = vi.fn(async (orderId: string, command: { reason: string }) =>
-      makeOrder({ orderId, status: "cancelled", cancelReason: command.reason }),
-    );
-    const handler = createVoiceBookingCancellationEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("cancel_booking", payload),
-        ),
-      },
-      orders: {
-        getOrderForRead: vi.fn(async () => makeOrder()), // unchanged since preview
-        commitVoiceOrderMutation: vi.fn(),
-        cancelOwnedOrder,
-      },
-    });
-    const receipt = await handler.executeConfirmedEffect(
-      makeEffectInput("cancel_booking", computePayloadHash(payload)),
-    );
-    expect(receipt.state).toBe("succeeded");
-    expect(receipt.effect).toBe("cancel_booking");
-    expect(receipt.resourceRef).toBe(ORDER_ID);
-    expect(cancelOwnedOrder).toHaveBeenCalledTimes(1);
-    // No tenant/system bypass option is ever passed -- only {reason}.
-    expect(cancelOwnedOrder).toHaveBeenCalledWith(ORDER_ID, {
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const prep = await h.run("prepare_booking_cancellation", {
+      booking_ref: ORDER_ID,
       reason: "行程取消",
     });
+    expect(prep.outcome).toBe("ok");
+
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: String(prep.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirm.outcome).toBe("ok");
+    expect(confirm.data).toMatchObject({
+      effect: "cancel_booking",
+      booking_ref: ORDER_ID,
+      status: "cancelled",
+      receipt_status: "succeeded",
+    });
+    expect(h.cancelOwnedOrder).toHaveBeenCalledWith(
+      ORDER_ID,
+      { reason: "行程取消" },
+      undefined,
+      expect.objectContaining({
+        executor: expect.anything(),
+        verifyAggregatePrecondition: expect.any(Function),
+      }),
+    );
   });
 
   it("rejects ORDER_VERSION_CHANGED (without cancelling) when the order version drifted since preview", async () => {
-    const payload = {
-      bookingRef: ORDER_ID,
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const prep = await h.run("prepare_booking_cancellation", {
+      booking_ref: ORDER_ID,
       reason: "行程取消",
-      feeMinor: null,
-      feeKnown: false,
-      expectedAggregateVersion: 3,
-    };
-    const cancelOwnedOrder = vi.fn();
-    const handler = createVoiceBookingCancellationEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("cancel_booking", payload),
-        ),
-      },
-      orders: {
-        getOrderForRead: vi.fn(async () => makeOrder({ aggregateVersion: 9 })),
-        commitVoiceOrderMutation: vi.fn(),
-        cancelOwnedOrder,
-      },
     });
-    await expect(
-      handler.executeConfirmedEffect(
-        makeEffectInput("cancel_booking", computePayloadHash(payload)),
-      ),
-    ).rejects.toMatchObject({ code: "ORDER_VERSION_CHANGED" });
-    expect(cancelOwnedOrder).not.toHaveBeenCalled();
+    h.setOrder(makeOrder({ aggregateVersion: 9 }));
+
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: String(prep.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirm.outcome).toBe("rejected");
+    expect(confirm.error_code).toBe("ORDER_VERSION_CHANGED");
+    expect(h.cancelOwnedOrder).not.toHaveBeenCalled();
   });
 
-  it("rejects ORDER_VERSION_CHANGED (without cancelling) when the previewed fee/policy drifted since preview", async () => {
-    const payload = {
-      bookingRef: ORDER_ID,
+  it("rejects ORDER_VERSION_CHANGED (without cancelling) when the previewed fee/policy drifted at the same version", async () => {
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const prep = await h.run("prepare_booking_cancellation", {
+      booking_ref: ORDER_ID,
       reason: "行程取消",
-      feeMinor: null,
-      feeKnown: false, // previewed as unknown/free-of-claim
-      expectedAggregateVersion: 3,
-    };
-    const cancelOwnedOrder = vi.fn();
-    const handler = createVoiceBookingCancellationEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("cancel_booking", payload),
-        ),
-      },
-      orders: {
-        getOrderForRead: vi.fn(async () =>
-          makeOrder({
-            cancellationFeeMinor: 120, // a fee appeared after the preview
-          } as Partial<OwnedOrderRecord>),
-        ),
-        commitVoiceOrderMutation: vi.fn(),
-        cancelOwnedOrder,
-      },
     });
-    await expect(
-      handler.executeConfirmedEffect(
-        makeEffectInput("cancel_booking", computePayloadHash(payload)),
-      ),
-    ).rejects.toMatchObject({ code: "ORDER_VERSION_CHANGED" });
-    expect(cancelOwnedOrder).not.toHaveBeenCalled();
+    expect(prep.data.fee_known).toBe(false);
+
+    // Same aggregateVersion=3, but fee changed from unknown to 120.
+    h.setOrder(
+      makeOrder({ aggregateVersion: 3, cancellationFeeMinor: 120 } as never),
+    );
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: String(prep.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirm.outcome).toBe("rejected");
+    expect(confirm.error_code).toBe("ORDER_VERSION_CHANGED");
+    expect(h.cancelOwnedOrder).not.toHaveBeenCalled();
   });
 
   it("rejects ORDER_VERSION_CHANGED (without cancelling) when the order is no longer cancelable at commit time", async () => {
-    const payload = {
-      bookingRef: ORDER_ID,
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const prep = await h.run("prepare_booking_cancellation", {
+      booking_ref: ORDER_ID,
       reason: "行程取消",
-      feeMinor: null,
-      feeKnown: false,
-      expectedAggregateVersion: 3,
-    };
-    const cancelOwnedOrder = vi.fn();
-    const handler = createVoiceBookingCancellationEffectHandler({
-      repository: {
-        findProposalByRef: vi.fn(async () =>
-          makeProposalRecord("cancel_booking", payload),
-        ),
-      },
-      orders: {
-        getOrderForRead: vi.fn(async () =>
-          makeOrder({ aggregateVersion: 3, status: "completed" }),
-        ),
-        commitVoiceOrderMutation: vi.fn(),
-        cancelOwnedOrder,
-      },
     });
-    await expect(
-      handler.executeConfirmedEffect(
-        makeEffectInput("cancel_booking", computePayloadHash(payload)),
-      ),
-    ).rejects.toMatchObject({ code: "ORDER_VERSION_CHANGED" });
-    expect(cancelOwnedOrder).not.toHaveBeenCalled();
+    h.setOrder(makeOrder({ aggregateVersion: 3, status: "completed" }));
+
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: String(prep.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirm.outcome).toBe("rejected");
+    expect(confirm.error_code).toBe("ORDER_VERSION_CHANGED");
+    expect(h.cancelOwnedOrder).not.toHaveBeenCalled();
   });
 });

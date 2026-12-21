@@ -386,6 +386,7 @@ function createHarness(initial: DriverTaskRecord[], requestedTaskId?: string) {
     "@drts/contracts": contracts,
     "react-native": {
       ActivityIndicator: Box,
+      Modal: Box,
       Image: ({ source }: Props) =>
         React.createElement("img", {
           src: source?.uri,
@@ -643,6 +644,12 @@ async function pick(h: ReturnType<typeof createHarness>, label: string) {
 function completeButton() {
   return screen.getByRole("button", { name: "完成行程" }) as HTMLButtonElement;
 }
+// Owned completion opens a confirm modal before submitting.
+async function completeTrip() {
+  fireEvent.click(completeButton());
+  const confirm = await screen.findByRole("button", { name: "確認完成" });
+  fireEvent.click(confirm);
+}
 function start() {
   return createHarness(
     [task("task-A", "on_trip"), task("task-B", "on_trip")],
@@ -706,7 +713,7 @@ describe("Driver current trip evidence and completion async custody", () => {
     await pick(h, "B");
     fillFareAndEvidence("B");
     expect(completeButton().disabled).toBe(false);
-    fireEvent.click(completeButton());
+    await completeTrip();
     await waitFor(() =>
       expect(
         h.requests.filter((request) => request.method === "POST"),
@@ -745,7 +752,7 @@ describe("Driver current trip evidence and completion async custody", () => {
     await pick(h, "A");
     fillFareAndEvidence("A");
     const held = h.holdCompletion("task-A");
-    fireEvent.click(completeButton());
+    await completeTrip();
     await held.started;
     h.select("task-B");
     mounted.rerender(<h.Trip />);
@@ -773,7 +780,7 @@ describe("Driver current trip evidence and completion async custody", () => {
     await pick(h, "B");
     fillFareAndEvidence("B");
     expect(completeButton().disabled).toBe(false);
-    fireEvent.click(completeButton());
+    await completeTrip();
     await waitFor(() =>
       expect(
         h.requests
@@ -801,7 +808,7 @@ describe("Driver current trip evidence and completion async custody", () => {
     fillFareAndEvidence("A");
     const stops = h.stopHeartbeat.mock.calls.length;
     const clock = h.latestDurationTimer();
-    fireEvent.click(completeButton());
+    await completeTrip();
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "完成行程" })).toBeNull(),
     );
@@ -827,7 +834,7 @@ describe("Driver current trip evidence and completion async custody", () => {
     await pick(h, "A");
     fillFareAndEvidence("A");
     const held = h.holdCompletion("task-A");
-    fireEvent.click(completeButton());
+    await completeTrip();
     await held.started;
     first.unmount();
     h.select("task-B");
@@ -868,7 +875,7 @@ describe("Driver current trip evidence and completion async custody", () => {
     fillFareAndEvidence("A");
     const heldRefresh = h.holdNextList();
     h.conflictNextCompletion("task-A");
-    fireEvent.click(completeButton());
+    await completeTrip();
     // Only the original automatic refresh after the real SDK409 can enter
     // this GET. Its original queue/error/refresh logic is not replaced.
     await heldRefresh.started;
@@ -899,7 +906,7 @@ describe("Driver current trip evidence and completion async custody", () => {
     ).toBe(map);
     await pick(h, "B");
     fillFareAndEvidence("B");
-    fireEvent.click(completeButton());
+    await completeTrip();
     await waitFor(() =>
       expect(
         h.requests

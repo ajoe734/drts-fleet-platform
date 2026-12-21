@@ -1,24 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import {
+  nativeConfirmationUtteranceSchema,
   bookingRequirementsSchema,
-  voiceToolErrorCodeSchema,
   type BookingQualification,
-  type PreparedProposal,
   type TrustedExecutionContext,
   type VoiceConfirmationDecision,
-  type VoiceConfirmationSlot,
   type VoiceOperationReceiptView,
   type VoiceToolErrorCode,
-  type VoiceToolExecutionResult,
-  type VoiceUtteranceEvidence,
 } from "@drts/contracts";
-import type {
-  VoiceConfirmationEffectHandler,
-  VoiceConfirmationPort,
-  VoiceStatePersistencePort,
-  VoiceVerifiedExecutionContext,
-} from "./voice-customer-service-ports";
 import { ApiRequestError } from "../../common/api-envelope";
 import {
   VoiceBookingRepository,
@@ -34,7 +24,18 @@ import {
   type QualifyVoiceBookingCommand,
 } from "./voice-booking-draft.service";
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
+import {
+  canConfirmRebookStep,
+  unsubmittedReplacement,
+  abandonReplacement,
+  abandonedRebookMessage,
+  hasRebookAccess,
+} from "./voice-rebook-confirmation";
+import { isRebook, type RebookBinding } from "./voice-rebook-preflight";
 import { VoiceEvidenceService } from "./voice-evidence.service";
+
+const expiredRebookMessage =
+  "原單已取消。重訂方案已過期，新單未提交也未建立。請查詢兩筆操作，並轉人工協助另訂，須重新確認。";
 
 export const VOICE_CONFIRMATION_ACCESS = Symbol("VOICE_CONFIRMATION_ACCESS");
 /** Authenticated coordinator capability, not model arguments. Implementations
@@ -811,6 +812,7 @@ export class VoiceConfirmationService {
     voiceSessionId: string;
     proposalRef: string;
     trustedContext: TrustedExecutionContext;
+    authorizedOrderIds?: string[];
   }): Promise<
     | {
         ok: true;
@@ -818,7 +820,12 @@ export class VoiceConfirmationService {
         readbackPlaybackId: string;
         proposal: VoiceProposalRecord;
       }
-    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        expiry?: Record<string, unknown>;
+      }
   > {
     return this.repository.withTransaction(async (tx) => {
       await tx.query(
@@ -869,11 +876,39 @@ export class VoiceConfirmationService {
         proposal.status === "consumed" ||
         Date.parse(proposal.expiresAt) <= Date.now()
       ) {
+        const expiry = await unsubmittedReplacement(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          "retire",
+        );
         return {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
-          message:
-            "Proposal expired or was superseded; re-prepare before confirming.",
+          message: expiry
+            ? proposal.status === "invalidated"
+              ? abandonedRebookMessage
+              : expiredRebookMessage
+            : "Proposal expired or was superseded; re-prepare before confirming.",
+          ...(expiry ? { expiry } : {}),
+        };
+      }
+
+      if (
+        !(await canConfirmRebookStep(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+        ))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "無法核對換車方案、授權或原單取消結果，請先查詢訂單狀態。",
         };
       }
 
@@ -940,6 +975,9 @@ export class VoiceConfirmationService {
             proposalVersion: proposal.proposalVersion,
             effect: proposal.effect,
             readbackVersion: proposal.readbackVersion,
+            ...(isRebook(proposal)
+              ? { priorUtteranceRefs: input.trustedContext.sourceUtteranceRefs }
+              : {}),
             authoritativeReadback: proposal.authoritativeReadback,
           }),
           proposal.expiresAt,
@@ -982,11 +1020,18 @@ export class VoiceConfirmationService {
     playbackGeneration: number;
   }): Promise<boolean> {
     return this.repository.withTransaction(async (tx) => {
+      // Preserve the rollout watermark, including a genuine inputEpoch=0.
+      // Native speech confirmation uses the worker's local-VAD playback
+      // boundary below: production speech_llm need not advance input_epoch.
       const updated = await tx.query(
         `UPDATE voice.confirmation
          SET state = 'awaiting_answer',
              armed_after_playback_seq = $3,
-             playback_generation = $4
+             playback_generation = $4,
+             evidence = COALESCE(evidence, '{}'::jsonb) || jsonb_build_object(
+               'armedAtInputEpoch',
+               (SELECT input_epoch FROM voice.session WHERE voice_session_id = $2)
+             )
          WHERE confirmation_id = $1
            AND voice_session_id = $2
            AND state = 'readback_playing'
@@ -1020,6 +1065,8 @@ export class VoiceConfirmationService {
     proposalRef: string;
     decision: VoiceConfirmationDecision;
     trustedContext: TrustedExecutionContext;
+    authorizedOrderIds?: string[];
+    signal?: AbortSignal;
     onConfirmed?: (
       tx: VoiceQueryExecutor,
       proposal: VoiceProposalRecord,
@@ -1031,11 +1078,18 @@ export class VoiceConfirmationService {
         status: "accepted" | "rejected" | "corrected" | "unclear";
         confirmationId: string;
         proposal: VoiceProposalRecord;
+        unsubmitted?: Record<string, unknown>;
         executionResult?: T;
         idempotentReplay?: boolean;
         recoveredReceipt?: VoiceOperationReceiptView;
       }
-    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        failedReplacement?: VoiceProposalRecord;
+        expiry?: Record<string, unknown>;
+      }
   > {
     return this.repository.withTransaction(async (tx) => {
       await tx.query(
@@ -1081,6 +1135,16 @@ export class VoiceConfirmationService {
         };
       }
       if (
+        isRebook(proposal) &&
+        session.sessionVersion !== input.trustedContext.sessionVersion
+      ) {
+        return {
+          ok: false,
+          errorCode: "OWNER_CHANGED",
+          message: "通話版本已變更，請先查詢換車操作結果。",
+        };
+      }
+      if (
         input.decision === "confirm" &&
         (proposal.status === "consumed" || proposal.status === "executed")
       ) {
@@ -1091,6 +1155,58 @@ export class VoiceConfirmationService {
             tx,
           );
         if (recoveredReceipt && input.onConfirmed) {
+          if (isRebook(proposal)) {
+            const binding = proposal.payload?.rebook as
+              | RebookBinding
+              | undefined;
+            if (
+              !binding ||
+              binding.callId !== session.callId ||
+              binding.lease !== session.leaseEpoch ||
+              binding.identityGrantRef !== proposal.identityGrantRef ||
+              !input.authorizedOrderIds?.includes(binding.bookingRef) ||
+              !(await hasRebookAccess(
+                this.repository,
+                tx,
+                session,
+                binding,
+                input.trustedContext,
+              )) ||
+              recoveredReceipt.operationRef !== proposal.operationRef ||
+              recoveredReceipt.taskRef !== proposal.taskRef ||
+              recoveredReceipt.effect !== proposal.effect
+            ) {
+              return {
+                ok: false,
+                errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                message: "無法核對本次換車操作收據。",
+              };
+            }
+            if (
+              proposal.effect === "create_booking" &&
+              recoveredReceipt.state === "failed" &&
+              recoveredReceipt.resourceRef === null
+            ) {
+              return {
+                ok: false,
+                errorCode: "CAPABILITY_UNAVAILABLE",
+                message: "重訂失敗，請查詢兩筆操作結果。",
+                failedReplacement: proposal,
+              };
+            }
+            if (
+              recoveredReceipt.state !== "succeeded" ||
+              !recoveredReceipt.resourceRef ||
+              (proposal.effect === "cancel_booking") !==
+                (recoveredReceipt.resourceRef === binding.bookingRef)
+            ) {
+              return {
+                ok: false,
+                errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                message: "無法核對本次換車操作收據。",
+              };
+            }
+          }
           const priorConfirmation = await tx.query<{
             confirmation_id: string;
           }>(
@@ -1118,16 +1234,54 @@ export class VoiceConfirmationService {
             "Proposal was already consumed; reconcile operation status via get_operation_status.",
         };
       }
-      if (Date.parse(proposal.expiresAt) <= Date.now()) {
-        await this.repository.updateProposalStatus(
-          proposal.proposalId,
-          "expired",
-          tx,
+      const revoked = {
+        ok: false,
+        errorCode: "NEWER_INPUT_PENDING",
+        message:
+          "Confirmation decision was revoked before transaction acceptance.",
+      } as const;
+      if (input.decision === "confirm") {
+        if (input.signal?.aborted) return revoked;
+        // The session lock serializes presentation, but a separate writer
+        // can still hold the answer row. Wait here, before checking expiry
+        // and reading the active slot, so the consuming UPDATE cannot be
+        // the first attempt to acquire that row after the final abort check.
+        await tx.query(
+          `SELECT confirmation_id FROM voice.confirmation
+           WHERE voice_session_id = $1 AND proposal_id = $2
+             AND state = 'awaiting_answer'
+           FOR UPDATE`,
+          [input.voiceSessionId, proposal.proposalId],
         );
+        if (input.signal?.aborted) return revoked;
+      }
+      if (
+        Date.parse(proposal.expiresAt) <= Date.now() ||
+        (isRebook(proposal) && proposal.status === "invalidated")
+      ) {
+        const expiry = await unsubmittedReplacement(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          "retire",
+        );
+        if (!isRebook(proposal))
+          await this.repository.updateProposalStatus(
+            proposal.proposalId,
+            "expired",
+            tx,
+          );
         return {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
-          message: "Proposal expired before confirmation.",
+          message: expiry
+            ? proposal.status === "invalidated"
+              ? abandonedRebookMessage
+              : expiredRebookMessage
+            : "Proposal expired before confirmation.",
+          ...(expiry ? { expiry } : {}),
         };
       }
 
@@ -1157,6 +1311,29 @@ export class VoiceConfirmationService {
       }
 
       if (input.decision === "reject" || input.decision === "correct") {
+        const endingReplacement =
+          proposal.effect === "create_booking" && isRebook(proposal);
+        if (endingReplacement) {
+          if (input.signal?.aborted || session.pendingInput) return revoked;
+          if (
+            active.state !== "awaiting_answer" ||
+            !(await canConfirmRebookStep(
+              this.repository,
+              tx,
+              session,
+              proposal,
+              input,
+              active,
+            ))
+          ) {
+            return {
+              ok: false,
+              errorCode: "CONFIRMATION_NOT_ARMED",
+              message: "無法核對換車授權、取消收據或本次更正回答。",
+            };
+          }
+          if (input.signal?.aborted) return revoked;
+        }
         await tx.query(
           `UPDATE voice.confirmation
            SET state = 'invalidated', decision = $2,
@@ -1170,7 +1347,9 @@ export class VoiceConfirmationService {
         );
         await this.repository.updateProposalStatus(
           proposal.proposalId,
-          input.decision === "correct" ? "invalidated" : "prepared",
+          endingReplacement || input.decision === "correct"
+            ? "invalidated"
+            : "prepared",
           tx,
         );
         await tx.query(
@@ -1184,6 +1363,17 @@ export class VoiceConfirmationService {
         return {
           ok: true,
           status: input.decision === "correct" ? "corrected" : "rejected",
+          ...(endingReplacement
+            ? {
+                unsubmitted: await abandonReplacement(
+                  this.repository,
+                  tx,
+                  proposal,
+                  input.trustedContext.executionRef,
+                  input.decision,
+                ),
+              }
+            : {}),
           confirmationId: active.confirmationId,
           proposal,
         };
@@ -1214,8 +1404,25 @@ export class VoiceConfirmationService {
         };
       }
       if (
+        !(await canConfirmRebookStep(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          active,
+        ))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "缺少有效換車方案、授權或本次覆誦後的獨立確認。",
+        };
+      }
+
+      if (
         session.pendingInput ||
-        input.trustedContext.inputEpoch < session.inputEpoch
+        input.trustedContext.inputEpoch !== session.inputEpoch
       ) {
         return {
           ok: false,
@@ -1223,6 +1430,46 @@ export class VoiceConfirmationService {
           message: "A newer caller utterance arrived before confirmation.",
         };
       }
+      // R03 F02: epoch is a concurrency fence, not proof of speech onset.
+      // Only the authenticated worker can attest local non-echo caller speech
+      // after this exact completed playback. The gateway strips model args
+      // from trustedContext; missing/legacy metadata must be replayed.
+      const armedAtInputEpoch =
+        active.evidence && typeof active.evidence === "object"
+          ? (active.evidence as Record<string, unknown>).armedAtInputEpoch
+          : undefined;
+      const evidence = nativeConfirmationUtteranceSchema.safeParse(
+        input.trustedContext.confirmationUtterance,
+      );
+      if (
+        typeof armedAtInputEpoch !== "number" ||
+        !Number.isSafeInteger(armedAtInputEpoch) ||
+        armedAtInputEpoch < 0 ||
+        armedAtInputEpoch > session.inputEpoch ||
+        !evidence.success ||
+        evidence.data.echoFiltered !== true ||
+        evidence.data.callerLegId !== input.voiceSessionId ||
+        input.trustedContext.voiceSessionId !== input.voiceSessionId ||
+        evidence.data.confirmationId !== active.confirmationId ||
+        evidence.data.providerResponseId !==
+          input.trustedContext.providerResponseId ||
+        evidence.data.providerCallId !== input.trustedContext.providerCallId ||
+        input.trustedContext.sourceUtteranceRefs.length !== 1 ||
+        input.trustedContext.sourceUtteranceRefs[0] !==
+          evidence.data.sourceUtteranceRef ||
+        evidence.data.startedAfterPlaybackSeq !==
+          active.armedAfterPlaybackSeq ||
+        evidence.data.playbackGeneration !== active.playbackGeneration
+      ) {
+        return {
+          ok: false,
+          errorCode: "CONFIRMATION_SOURCE_AMBIGUOUS",
+          message:
+            "Trusted post-readback caller evidence is missing or invalid; replay the confirmation summary before accepting.",
+        };
+      }
+
+      if (input.signal?.aborted) return revoked;
 
       const confirmedAt = new Date().toISOString();
       await tx.query(
@@ -1230,12 +1477,21 @@ export class VoiceConfirmationService {
          SET state = 'consumed',
              decision = 'confirm',
              source_utterance_refs = $2::jsonb,
+             evidence = evidence || $4::jsonb,
              confirmed_at = $3
          WHERE confirmation_id = $1`,
         [
           active.confirmationId,
           JSON.stringify(input.trustedContext.sourceUtteranceRefs),
           confirmedAt,
+          JSON.stringify(
+            isRebook(proposal)
+              ? {
+                  confirmationUtterance:
+                    input.trustedContext.confirmationUtterance,
+                }
+              : {},
+          ),
         ],
       );
       await this.repository.updateProposalStatus(
@@ -1263,794 +1519,4 @@ export class VoiceConfirmationService {
       };
     });
   }
-}
-
-export function assertValidConfirmationUtteranceEvidence(
-  slot: VoiceConfirmationSlot,
-  evidence: VoiceUtteranceEvidence | null | undefined,
-  expectedPurpose: string,
-  nowMs = Date.now(),
-): void {
-  if (
-    !Number.isFinite(Date.parse(slot.expiresAt)) ||
-    Date.parse(slot.expiresAt) <= nowMs
-  ) {
-    throw new ApiRequestError(
-      409,
-      "PROPOSAL_EXPIRED",
-      "Confirmation slot or proposal has expired.",
-    );
-  }
-  if (slot.purpose !== expectedPurpose) {
-    throw new ApiRequestError(
-      403,
-      "VOICE_PURPOSE_MISMATCH",
-      `Confirmation purpose '${slot.purpose}' cannot authorize '${expectedPurpose}'.`,
-    );
-  }
-  if (slot.state !== "armed" || slot.armedAfterPlaybackSeq === null) {
-    throw new ApiRequestError(
-      409,
-      "CONFIRMATION_NOT_ARMED",
-      `Confirmation slot is in '${slot.state}' state, not armed.`,
-    );
-  }
-  if (!evidence || evidence.voiceSessionId !== slot.voiceSessionId) {
-    throw new ApiRequestError(
-      409,
-      "CONFIRMATION_SOURCE_AMBIGUOUS",
-      "Valid caller utterance evidence is missing for this session.",
-    );
-  }
-  if (evidence.echoFiltered !== true) {
-    throw new ApiRequestError(
-      409,
-      "CONFIRMATION_SOURCE_AMBIGUOUS",
-      "Unfiltered or background/echo audio cannot arm or consume confirmation.",
-    );
-  }
-  if (evidence.startedAfterPlaybackSeq < slot.armedAfterPlaybackSeq) {
-    throw new ApiRequestError(
-      409,
-      "CONFIRMATION_NOT_ARMED",
-      "Caller utterance started before authoritative readback completed.",
-    );
-  }
-}
-
-export interface StoredConfirmationProposal {
-  readonly voiceSessionId: string;
-  readonly proposal: PreparedProposal;
-  status:
-    | "prepared"
-    | "awaiting_confirmation"
-    | "consumed"
-    | "invalidated"
-    | "expired";
-  readonly expiresAt: string;
-}
-
-export interface VoiceConfirmationSlotStore {
-  getSessionLeaseEpoch(voiceSessionId: string): number | null;
-  getProposal(
-    voiceSessionId: string,
-    proposalRef: string,
-  ): Promise<StoredConfirmationProposal | null>;
-  markProposalStatus(
-    voiceSessionId: string,
-    proposalRef: string,
-    status: StoredConfirmationProposal["status"],
-  ): Promise<void>;
-  getActiveSlot(voiceSessionId: string): Promise<VoiceConfirmationSlot | null>;
-  getSlotByProposal(
-    voiceSessionId: string,
-    proposalRef: string,
-  ): Promise<VoiceConfirmationSlot | null>;
-  saveSlot(slot: VoiceConfirmationSlot): Promise<void>;
-  getUtteranceEvidence(
-    voiceSessionId: string,
-    evidenceRef: string,
-  ): Promise<VoiceUtteranceEvidence | null>;
-  getReceiptByOperation(
-    operationRef: string,
-  ): Promise<VoiceOperationReceiptView | null>;
-  saveReceipt(receipt: VoiceOperationReceiptView): Promise<void>;
-  withTransaction?<T>(
-    work: (txStore: VoiceConfirmationSlotStore) => Promise<T>,
-  ): Promise<T>;
-}
-
-export class InMemoryVoiceConfirmationSlotStore implements VoiceConfirmationSlotStore {
-  readonly sessionLeases = new Map<string, number>();
-  readonly proposals = new Map<string, StoredConfirmationProposal>();
-  readonly slotsBySession = new Map<string, VoiceConfirmationSlot>();
-  readonly slotsByProposal = new Map<string, VoiceConfirmationSlot>();
-  readonly evidences = new Map<string, VoiceUtteranceEvidence>();
-  readonly receipts = new Map<string, VoiceOperationReceiptView>();
-
-  seedSession(voiceSessionId: string, leaseEpoch = 1): void {
-    this.sessionLeases.set(voiceSessionId, leaseEpoch);
-  }
-
-  seedProposal(
-    voiceSessionId: string,
-    proposal: PreparedProposal,
-    expiresAt: string,
-  ): void {
-    this.proposals.set(`${voiceSessionId}:${proposal.proposalRef}`, {
-      voiceSessionId,
-      proposal,
-      status: "prepared",
-      expiresAt,
-    });
-  }
-
-  seedUtteranceEvidence(evidence: VoiceUtteranceEvidence): void {
-    this.evidences.set(
-      `${evidence.voiceSessionId}:${evidence.evidenceRef}`,
-      evidence,
-    );
-  }
-
-  getSessionLeaseEpoch(voiceSessionId: string): number | null {
-    return this.sessionLeases.get(voiceSessionId) ?? null;
-  }
-
-  async getProposal(
-    voiceSessionId: string,
-    proposalRef: string,
-  ): Promise<StoredConfirmationProposal | null> {
-    return this.proposals.get(`${voiceSessionId}:${proposalRef}`) ?? null;
-  }
-
-  async markProposalStatus(
-    voiceSessionId: string,
-    proposalRef: string,
-    status: StoredConfirmationProposal["status"],
-  ): Promise<void> {
-    const entry = this.proposals.get(`${voiceSessionId}:${proposalRef}`);
-    if (entry) {
-      entry.status = status;
-    }
-  }
-
-  async getActiveSlot(
-    voiceSessionId: string,
-  ): Promise<VoiceConfirmationSlot | null> {
-    const slot = this.slotsBySession.get(voiceSessionId);
-    if (!slot) return null;
-    if (
-      slot.state === "readback_playing" ||
-      slot.state === "armed" ||
-      slot.state === "prepared"
-    ) {
-      return { ...slot };
-    }
-    return null;
-  }
-
-  async getSlotByProposal(
-    voiceSessionId: string,
-    proposalRef: string,
-  ): Promise<VoiceConfirmationSlot | null> {
-    const slot = this.slotsByProposal.get(`${voiceSessionId}:${proposalRef}`);
-    return slot ? { ...slot } : null;
-  }
-
-  async saveSlot(slot: VoiceConfirmationSlot): Promise<void> {
-    const copy = { ...slot };
-    this.slotsBySession.set(slot.voiceSessionId, copy);
-    this.slotsByProposal.set(
-      `${slot.voiceSessionId}:${slot.proposalRef}`,
-      copy,
-    );
-  }
-
-  async getUtteranceEvidence(
-    voiceSessionId: string,
-    evidenceRef: string,
-  ): Promise<VoiceUtteranceEvidence | null> {
-    return this.evidences.get(`${voiceSessionId}:${evidenceRef}`) ?? null;
-  }
-
-  async getReceiptByOperation(
-    operationRef: string,
-  ): Promise<VoiceOperationReceiptView | null> {
-    return this.receipts.get(operationRef) ?? null;
-  }
-
-  async saveReceipt(receipt: VoiceOperationReceiptView): Promise<void> {
-    this.receipts.set(receipt.operationRef, receipt);
-  }
-
-  async withTransaction<T>(
-    work: (txStore: VoiceConfirmationSlotStore) => Promise<T>,
-  ): Promise<T> {
-    const proposalsSnapshot = new Map<string, StoredConfirmationProposal>();
-    for (const [key, value] of this.proposals.entries()) {
-      proposalsSnapshot.set(key, { ...value });
-    }
-    const slotsBySessionSnapshot = new Map<string, VoiceConfirmationSlot>();
-    for (const [key, value] of this.slotsBySession.entries()) {
-      slotsBySessionSnapshot.set(key, { ...value });
-    }
-    const slotsByProposalSnapshot = new Map<string, VoiceConfirmationSlot>();
-    for (const [key, value] of this.slotsByProposal.entries()) {
-      slotsByProposalSnapshot.set(key, { ...value });
-    }
-    const receiptsSnapshot = new Map<string, VoiceOperationReceiptView>();
-    for (const [key, value] of this.receipts.entries()) {
-      receiptsSnapshot.set(key, { ...value });
-    }
-
-    try {
-      return await work(this);
-    } catch (err) {
-      this.proposals.clear();
-      for (const [key, value] of proposalsSnapshot.entries()) {
-        this.proposals.set(key, value);
-      }
-      this.slotsBySession.clear();
-      for (const [key, value] of slotsBySessionSnapshot.entries()) {
-        this.slotsBySession.set(key, value);
-      }
-      this.slotsByProposal.clear();
-      for (const [key, value] of slotsByProposalSnapshot.entries()) {
-        this.slotsByProposal.set(key, value);
-      }
-      this.receipts.clear();
-      for (const [key, value] of receiptsSnapshot.entries()) {
-        this.receipts.set(key, value);
-      }
-      throw err;
-    }
-  }
-}
-
-export function createVoiceConfirmationPort(options: {
-  readonly store: VoiceConfirmationSlotStore;
-  readonly statePersistence?: Pick<
-    VoiceStatePersistencePort,
-    "findOperationByExecutionRef" | "findOperationByActionKey"
-  >;
-  readonly now?: () => number;
-}): VoiceConfirmationPort {
-  const nowFn = options.now ?? (() => Date.now());
-  const { store, statePersistence } = options;
-
-  const runInStoreTransaction = <T>(
-    targetStore: VoiceConfirmationSlotStore,
-    work: (txStore: VoiceConfirmationSlotStore) => Promise<T>,
-  ): Promise<T> =>
-    targetStore.withTransaction
-      ? targetStore.withTransaction(work)
-      : work(targetStore);
-
-  const findExistingReceipt = async (
-    targetStore: VoiceConfirmationSlotStore,
-    voiceSessionId: string,
-    operationRef: string,
-    executionRef?: string,
-  ): Promise<VoiceOperationReceiptView | null> => {
-    const local = await targetStore.getReceiptByOperation(operationRef);
-    if (local) return local;
-    if (!statePersistence) return null;
-
-    const byOpRef = await statePersistence.findOperationByExecutionRef(
-      voiceSessionId,
-      operationRef,
-    );
-    if (byOpRef && byOpRef.operationRef === operationRef) {
-      return byOpRef;
-    }
-
-    if (executionRef && executionRef !== operationRef) {
-      const byExecRef = await statePersistence.findOperationByExecutionRef(
-        voiceSessionId,
-        executionRef,
-      );
-      if (byExecRef && byExecRef.operationRef === operationRef) {
-        return byExecRef;
-      }
-    }
-
-    const byActionKey =
-      await statePersistence.findOperationByActionKey(operationRef);
-    if (byActionKey && byActionKey.operationRef === operationRef) {
-      return byActionKey;
-    }
-
-    return null;
-  };
-
-  const reconcileConsumedReceipt = async (
-    targetStore: VoiceConfirmationSlotStore,
-    voiceSessionId: string,
-    proposalRef: string,
-    slot: VoiceConfirmationSlot,
-    receipt: VoiceOperationReceiptView,
-  ): Promise<VoiceConfirmationSlot> => {
-    const consumedSlot: VoiceConfirmationSlot = {
-      ...slot,
-      state: "consumed",
-    };
-    await runInStoreTransaction(targetStore, async (txStore) => {
-      await txStore.saveReceipt(receipt);
-      await txStore.saveSlot(consumedSlot);
-      await txStore.markProposalStatus(voiceSessionId, proposalRef, "consumed");
-    });
-    return consumedSlot;
-  };
-
-  const extractApiErrorMessage = (err: ApiRequestError): string => {
-    const response = err.getResponse();
-    if (response && typeof response === "object" && "error" in response) {
-      const inner = (response as { error?: { message?: unknown } }).error;
-      if (typeof inner?.message === "string" && inner.message.trim()) {
-        return inner.message;
-      }
-    }
-    return err.message;
-  };
-
-  const mapErrorResult = (
-    tool: "present_confirmation" | "respond_to_confirmation",
-    err: unknown,
-    correlationRef: string,
-  ): VoiceToolExecutionResult => {
-    if (err instanceof ApiRequestError) {
-      const parsedCode = voiceToolErrorCodeSchema.safeParse(err.code);
-      const code: VoiceToolErrorCode = parsedCode.success
-        ? parsedCode.data
-        : "CONFIRMATION_NOT_ARMED";
-      return {
-        tool,
-        outcome: "rejected",
-        error_code: code,
-        error_message: extractApiErrorMessage(err),
-        data: {},
-        correlation_ref: correlationRef,
-      };
-    }
-    throw err;
-  };
-
-  return {
-    async presentConfirmation(args, ctx): Promise<VoiceToolExecutionResult> {
-      const voiceSessionId = ctx.trusted.voiceSessionId;
-      const corr = `conf_${ctx.trusted.executionRef}`;
-      const liveLease = store.getSessionLeaseEpoch(voiceSessionId);
-      if (liveLease === null || liveLease !== ctx.trusted.leaseEpoch) {
-        return {
-          tool: "present_confirmation",
-          outcome: "rejected",
-          error_code: "OWNER_CHANGED",
-          error_message: "Session owner or lease epoch changed.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-
-      const storedProposal = await store.getProposal(
-        voiceSessionId,
-        args.proposal_ref,
-      );
-      if (!storedProposal) {
-        return {
-          tool: "present_confirmation",
-          outcome: "rejected",
-          error_code: "RESOURCE_NOT_ACCESSIBLE",
-          error_message: "Proposal not found for this voice session.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-      if (
-        ctx.conversationMode === "handoff_wait" &&
-        storedProposal.proposal.effect !== "schedule_callback"
-      ) {
-        return {
-          tool: "present_confirmation",
-          outcome: "rejected",
-          error_code: "HANDOFF_WAIT_ACTIVE",
-          error_message:
-            "Only callback confirmation is permitted while waiting for human handoff.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-      if (
-        storedProposal.status === "invalidated" ||
-        storedProposal.status === "expired" ||
-        storedProposal.status === "consumed" ||
-        !Number.isFinite(Date.parse(storedProposal.expiresAt)) ||
-        Date.parse(storedProposal.expiresAt) <= nowFn()
-      ) {
-        if (
-          storedProposal.status !== "consumed" &&
-          storedProposal.status !== "invalidated" &&
-          storedProposal.status !== "expired"
-        ) {
-          await store.markProposalStatus(
-            voiceSessionId,
-            args.proposal_ref,
-            "expired",
-          );
-        }
-        return {
-          tool: "present_confirmation",
-          outcome: "rejected",
-          error_code: "PROPOSAL_EXPIRED",
-          error_message: "Proposal expired or already finalized.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-
-      const previousSlot = await store.getActiveSlot(voiceSessionId);
-      if (previousSlot && previousSlot.proposalRef !== args.proposal_ref) {
-        await store.saveSlot({ ...previousSlot, state: "invalidated" });
-      }
-
-      const slot: VoiceConfirmationSlot = {
-        slotId: `slot_${randomUUID().slice(0, 12)}`,
-        voiceSessionId,
-        operationRef: storedProposal.proposal.operationRef,
-        proposalRef: storedProposal.proposal.proposalRef,
-        proposalVersion: storedProposal.proposal.proposalVersion,
-        effect: storedProposal.proposal.effect,
-        purpose:
-          storedProposal.proposal.confirmationPurpose ||
-          storedProposal.proposal.effect,
-        readbackPlaybackId: `pb_${randomUUID().slice(0, 12)}`,
-        playbackGeneration: ctx.trusted.providerConnectionGeneration,
-        leaseEpoch: ctx.trusted.leaseEpoch,
-        armedAfterPlaybackSeq: null,
-        state: "readback_playing",
-        expiresAt: storedProposal.expiresAt,
-      };
-      await store.saveSlot(slot);
-      await store.markProposalStatus(
-        voiceSessionId,
-        args.proposal_ref,
-        "awaiting_confirmation",
-      );
-
-      return {
-        tool: "present_confirmation",
-        outcome: "ok",
-        data: {
-          slot,
-          slot_id: slot.slotId,
-          readback_playback_id: slot.readbackPlaybackId,
-          authoritative_readback: storedProposal.proposal.authoritativeReadback,
-        },
-        correlation_ref: corr,
-      };
-    },
-
-    async markPlaybackCompleted(input): Promise<VoiceConfirmationSlot> {
-      const slot = await store.getSlotByProposal(
-        input.voiceSessionId,
-        input.proposalRef,
-      );
-      if (
-        !slot ||
-        slot.state !== "readback_playing" ||
-        slot.readbackPlaybackId !== input.readbackPlaybackId ||
-        slot.playbackGeneration !== input.playbackGeneration
-      ) {
-        throw new ApiRequestError(
-          409,
-          "CONFIRMATION_NOT_ARMED",
-          "Readback playback does not match the active readback slot.",
-        );
-      }
-      const armed: VoiceConfirmationSlot = {
-        ...slot,
-        state: "armed",
-        armedAfterPlaybackSeq: input.armedAfterPlaybackSeq,
-      };
-      await store.saveSlot(armed);
-      return armed;
-    },
-
-    async respondToConfirmation(
-      args,
-      ctx: VoiceVerifiedExecutionContext,
-      effectHandler: VoiceConfirmationEffectHandler,
-    ): Promise<VoiceToolExecutionResult> {
-      const voiceSessionId = ctx.trusted.voiceSessionId;
-      const corr = `conf_${ctx.trusted.executionRef}`;
-      const liveLease = store.getSessionLeaseEpoch(voiceSessionId);
-      if (liveLease === null || liveLease !== ctx.trusted.leaseEpoch) {
-        return {
-          tool: "respond_to_confirmation",
-          outcome: "rejected",
-          error_code: "OWNER_CHANGED",
-          error_message: "Session owner or lease epoch changed.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-
-      const storedProposal = await store.getProposal(
-        voiceSessionId,
-        args.proposal_ref,
-      );
-      if (!storedProposal) {
-        return {
-          tool: "respond_to_confirmation",
-          outcome: "rejected",
-          error_code: "RESOURCE_NOT_ACCESSIBLE",
-          error_message: "Proposal not found for this voice session.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-
-      if (
-        ctx.conversationMode === "handoff_wait" &&
-        storedProposal.proposal.effect !== "schedule_callback"
-      ) {
-        return {
-          tool: "respond_to_confirmation",
-          outcome: "rejected",
-          error_code: "HANDOFF_WAIT_ACTIVE",
-          error_message:
-            "Waiting for human handoff; cancel handoff before executing non-callback effects.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-
-      const existingSlot = await store.getSlotByProposal(
-        voiceSessionId,
-        args.proposal_ref,
-      );
-      if (!existingSlot) {
-        return {
-          tool: "respond_to_confirmation",
-          outcome: "rejected",
-          error_code: "CONFIRMATION_NOT_ARMED",
-          error_message: "No confirmation slot exists for this proposal.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-
-      if (args.decision === "confirm") {
-        const cachedReceipt = await findExistingReceipt(
-          store,
-          voiceSessionId,
-          existingSlot.operationRef,
-          ctx.trusted.executionRef,
-        );
-        if (cachedReceipt) {
-          const settledSlot =
-            existingSlot.state === "consumed"
-              ? existingSlot
-              : await reconcileConsumedReceipt(
-                  store,
-                  voiceSessionId,
-                  args.proposal_ref,
-                  existingSlot,
-                  cachedReceipt,
-                );
-          if (existingSlot.state === "consumed") {
-            const localReceipt = await store.getReceiptByOperation(
-              existingSlot.operationRef,
-            );
-            if (!localReceipt) {
-              await store.saveReceipt(cachedReceipt);
-            }
-          }
-          return {
-            tool: "respond_to_confirmation",
-            outcome: "ok",
-            data: {
-              status: "accepted",
-              idempotent_replay: true,
-              confirmation_id: settledSlot.slotId,
-              receipt: cachedReceipt,
-            },
-            correlation_ref: corr,
-          };
-        }
-        if (existingSlot.state === "consumed") {
-          return {
-            tool: "respond_to_confirmation",
-            outcome: "pending",
-            error_code: "OPERATION_PENDING",
-            error_message:
-              "Confirmation was consumed without a persisted receipt; reconcile operation status via get_operation_status.",
-            retryable: true,
-            suggested_next_actions: ["get_operation_status"],
-            data: {
-              status: "unknown",
-              recovery_required: true,
-              operation_ref: existingSlot.operationRef,
-              proposal_ref: existingSlot.proposalRef,
-              confirmation_id: existingSlot.slotId,
-            },
-            correlation_ref: corr,
-          };
-        }
-      }
-
-      const activeSlot = await store.getActiveSlot(voiceSessionId);
-      if (!activeSlot || activeSlot.slotId !== existingSlot.slotId) {
-        return {
-          tool: "respond_to_confirmation",
-          outcome: "rejected",
-          error_code: "CONFIRMATION_NOT_ARMED",
-          error_message:
-            "Proposal does not hold the single active confirmation slot.",
-          data: {},
-          correlation_ref: corr,
-        };
-      }
-
-      if (args.decision === "unclear") {
-        return {
-          tool: "respond_to_confirmation",
-          outcome: "needs_confirmation",
-          data: {
-            status: "unclear",
-            slot_id: activeSlot.slotId,
-            state: activeSlot.state,
-          },
-          correlation_ref: corr,
-        };
-      }
-
-      if (args.decision === "reject" || args.decision === "correct") {
-        const alreadyAcceptedReceipt = await findExistingReceipt(
-          store,
-          voiceSessionId,
-          activeSlot.operationRef,
-          ctx.trusted.executionRef,
-        );
-        if (alreadyAcceptedReceipt) {
-          await reconcileConsumedReceipt(
-            store,
-            voiceSessionId,
-            args.proposal_ref,
-            activeSlot,
-            alreadyAcceptedReceipt,
-          ).catch(() => undefined);
-          return {
-            tool: "respond_to_confirmation",
-            outcome: "rejected",
-            error_code: "CONFIRMATION_NOT_ARMED",
-            error_message:
-              "Operation was already accepted; check its status via get_operation_status rather than rolling back.",
-            suggested_next_actions: ["get_operation_status"],
-            data: {
-              status: "already_accepted",
-              receipt: alreadyAcceptedReceipt,
-            },
-            correlation_ref: corr,
-          };
-        }
-        await runInStoreTransaction(store, async (txStore) => {
-          await txStore.saveSlot({ ...activeSlot, state: "invalidated" });
-          await txStore.markProposalStatus(
-            voiceSessionId,
-            args.proposal_ref,
-            args.decision === "correct" ? "invalidated" : "prepared",
-          );
-        });
-        return {
-          tool: "respond_to_confirmation",
-          outcome: "ok",
-          data: {
-            status: args.decision === "correct" ? "corrected" : "rejected",
-            slot_id: activeSlot.slotId,
-          },
-          correlation_ref: corr,
-        };
-      }
-
-      const evidenceRef =
-        ctx.trusted.confirmationEvidenceRef ??
-        ctx.trusted.sourceUtteranceRefs[
-          ctx.trusted.sourceUtteranceRefs.length - 1
-        ];
-      const evidence = evidenceRef
-        ? await store.getUtteranceEvidence(voiceSessionId, evidenceRef)
-        : null;
-
-      try {
-        assertValidConfirmationUtteranceEvidence(
-          activeSlot,
-          evidence,
-          effectHandler.effect,
-          nowFn(),
-        );
-      } catch (err) {
-        return mapErrorResult("respond_to_confirmation", err, corr);
-      }
-
-      const consumedSlot: VoiceConfirmationSlot = {
-        ...activeSlot,
-        state: "consumed",
-      };
-      let receipt: VoiceOperationReceiptView;
-      let recoveredAfterError = false;
-      try {
-        receipt = await runInStoreTransaction(store, async (txStore) => {
-          const existingInTx = await findExistingReceipt(
-            txStore,
-            voiceSessionId,
-            activeSlot.operationRef,
-            ctx.trusted.executionRef,
-          );
-          if (existingInTx) {
-            await txStore.saveReceipt(existingInTx);
-            await txStore.saveSlot(consumedSlot);
-            await txStore.markProposalStatus(
-              voiceSessionId,
-              args.proposal_ref,
-              "consumed",
-            );
-            return existingInTx;
-          }
-
-          const executedReceipt = await effectHandler.executeConfirmedEffect({
-            voiceSessionId,
-            proposal: storedProposal.proposal,
-            slot: consumedSlot,
-            evidence: evidence!,
-            grant: ctx.grant,
-          });
-          // Persist receipt before marking slot/proposal consumed so neither
-          // transactional rollback nor partial non-transactional failures can
-          // leave a dead consumed-with-no-receipt state.
-          await txStore.saveReceipt(executedReceipt);
-          await txStore.saveSlot(consumedSlot);
-          await txStore.markProposalStatus(
-            voiceSessionId,
-            args.proposal_ref,
-            "consumed",
-          );
-          return executedReceipt;
-        });
-      } catch (err) {
-        const recovered = await findExistingReceipt(
-          store,
-          voiceSessionId,
-          activeSlot.operationRef,
-          ctx.trusted.executionRef,
-        );
-        if (recovered) {
-          await reconcileConsumedReceipt(
-            store,
-            voiceSessionId,
-            args.proposal_ref,
-            activeSlot,
-            recovered,
-          ).catch(() => undefined);
-          receipt = recovered;
-          recoveredAfterError = true;
-        } else if (err instanceof ApiRequestError) {
-          return mapErrorResult("respond_to_confirmation", err, corr);
-        } else {
-          throw err;
-        }
-      }
-
-      return {
-        tool: "respond_to_confirmation",
-        outcome: "ok",
-        data: {
-          status: "accepted",
-          ...(recoveredAfterError ? { recovered: true } : {}),
-          confirmation_id: consumedSlot.slotId,
-          receipt,
-        },
-        correlation_ref: corr,
-      };
-    },
-  };
 }

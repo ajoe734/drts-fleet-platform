@@ -220,6 +220,8 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                "ORCH_DISPATCH_CANDIDATE_SHA": task["candidate_sha"],
                "ORCH_DISPATCH_CANDIDATE_GENERATION": "old-generation"}
         with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(SystemExit, "Candidate changed"):
+                ai_status.command_start(state, [task["id"], "Stale retry"])
             with self.assertRaises(SystemExit):
                 ai_status.command_progress(state, [task["id"], "CI wait", "--wait-for-task", "NAV"])
             with self.assertRaises(SystemExit):
@@ -430,6 +432,23 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
         self.reconcile(state, "success")
         self.assert_review(state)
 
+    def test_late_owner_messages_do_not_restart_a_reviewed_candidate(self) -> None:
+        state = self.state()
+        self.handoff(state)
+        task = state["tasks"][0]
+        task.update(status="integrating", reviewed_sha=task["candidate_sha"], ci_status="success")
+        before = copy.deepcopy(task)
+        env = {"AI_NAME": task["owner"], "ORCH_RUN_ID": "retry", "ORCH_DISPATCH_ROLE": "owner",
+               "ORCH_DISPATCH_AGENT": task["owner"], "ORCH_DISPATCH_TASK_ID": task["id"],
+               "ORCH_DISPATCH_CANDIDATE_SHA": task["candidate_sha"],
+               "ORCH_DISPATCH_CANDIDATE_GENERATION": task["candidate_generation"]}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(SystemExit, "no longer awaiting owner work"):
+                ai_status.command_start(state, [task["id"], "Late start"])
+            self.assertEqual(task, before)
+            ai_status.command_progress(state, [task["id"], "Late CI report"])
+        self.assertEqual(task, {**before, "next": "Late CI report", "last_update": task["last_update"]})
+
     def test_real_reopen_and_changed_source_cannot_revive_review(self) -> None:
         for action in ("reopen", "changed_head", "owner_progress"):
             state = self.state()
@@ -452,17 +471,37 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
             self.assertEqual(task["status"], "in_progress")
             self.assertEqual(self.decision(state).target_agent, "Claude")
 
-    def test_reviewed_same_sha_ci_paths_remain_integrating(self) -> None:
-        for status in ("in_progress", "integrating"):
-            for ci in ("queued", "running", "success"):
+    def test_reviewed_same_sha_ci_updates_preserve_integration(self) -> None:
+        for ci in ("queued", "running", "success"):
+            state = self.state()
+            task = state["tasks"][0]
+            task.update(status="integrating", reviewed_sha=task["candidate_sha"], review_file="original-review.md")
+            self.reconcile(state, ci)
+            self.assertEqual(task["status"], "integrating")
+            self.assertEqual(task["reviewed_sha"], task["candidate_sha"])
+            self.assertEqual(task["review_file"], "original-review.md")
+            self.assertIsNone(self.decision(state))
+
+    def test_reviewed_owner_work_cannot_be_promoted_by_a_late_generic_observation(self) -> None:
+        for handoff in ("absent", "invalidated", "retained"):
+            with self.subTest(handoff=handoff):
                 state = self.state()
                 task = state["tasks"][0]
-                task.update(status=status, reviewed_sha=task["candidate_sha"], review_file="original-review.md")
-                self.reconcile(state, ci)
-                self.assertEqual(task["status"], "integrating")
-                self.assertEqual(task["reviewed_sha"], task["candidate_sha"])
-                self.assertEqual(task["review_file"], "original-review.md")
-                self.assertIsNone(self.decision(state))
+                if handoff != "absent":
+                    self.handoff(state)
+                    self.reconcile(state, "failure", PR_URL=FROZEN_C073_TASK["pr_url"])
+                task["reviewed_sha"] = task["candidate_sha"]
+                if handoff == "invalidated":
+                    with mock.patch.dict(os.environ, {"AI_NAME": task["owner"]}, clear=True):
+                        ai_status.command_start(state, [task["id"], "Explicit source repair"])
+                    self.assertIsNone(task["candidate_review_handoff"])
+                before = copy.deepcopy(state)
+                self.log.reset_mock()
+                for ci, merge in (("queued", ""), ("running", ""), ("success", ""), ("success", "c" * 40)):
+                    self.reconcile(state, ci, MERGE_SHA=merge,
+                                   OBSERVED_CANDIDATE_GENERATION=task["candidate_generation"])
+                    self.assertEqual(state, before)
+                self.log.assert_not_called()
 
     def test_mismatched_approval_is_never_treated_as_same_sha(self) -> None:
         state = self.state()
@@ -482,6 +521,15 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                 self.assertEqual(task["status"], "in_progress")
                 self.assertEqual(task["ci_status"], ci)
                 self.assertEqual(self.decision(state).target_agent, "Claude")
+
+    def test_failure_without_a_link_clears_earlier_ci_url(self) -> None:
+        state = self.state()
+        task = state["tasks"][0]
+        task.update(status="integrating", reviewed_sha=task["candidate_sha"], ci_status="running")
+        self.assertTrue(task["ci_run_url"])
+        self.reconcile(state, "failure", CI_RUN_URL="")
+        self.assertEqual(task["ci_status"], "failure")
+        self.assertFalse(task.get("ci_run_url"))
 
     def test_reviewed_failures_preserve_original_approval_and_failure_guards(self) -> None:
         for ci in ("failure", "closed", "merge_conflict"):
@@ -1405,6 +1453,7 @@ class CandidateLifecycleTest(unittest.TestCase):
     def test_reopen_clears_acceptance_evidence_and_new_candidate_waits_for_fresh_evidence(
         self, _exists: mock.Mock, _log: mock.Mock
     ) -> None:
+        next_sha = "2" * 40
         for initial_status in ("acceptance", "done"):
             with self.subTest(initial_status=initial_status):
                 state = self.state(required_acceptance=["staging_signoff"])
@@ -1435,7 +1484,7 @@ class CandidateLifecycleTest(unittest.TestCase):
                     os.environ,
                     {
                         "AI_NAME": "Codex",
-                        "CANDIDATE_SHA": "cand-222",
+                        "CANDIDATE_SHA": next_sha,
                         "CANDIDATE_BRANCH": "codex/task-001",
                         "PR_URL": "https://github.com/example/repo/pull/2",
                     },
@@ -1443,20 +1492,20 @@ class CandidateLifecycleTest(unittest.TestCase):
                 ):
                     ai_status.command_handoff(state, [task["id"], "Claude", "New candidate"])
                 self.assertEqual(task["status"], "review")
-                self.assertEqual(task["candidate_sha"], "cand-222")
+                self.assertEqual(task["candidate_sha"], next_sha)
 
                 with mock.patch.dict(
                     os.environ,
-                    {"AI_NAME": "Claude", "REVIEWED_SHA": "cand-222"},
+                    {"AI_NAME": "Claude", "REVIEWED_SHA": next_sha},
                     clear=True,
                 ):
                     ai_status.command_approve(state, [task["id"], "LGTM"])
                 self.assertEqual(task["status"], "integrating")
-                self.assertEqual(task["reviewed_sha"], "cand-222")
+                self.assertEqual(task["reviewed_sha"], next_sha)
 
                 env_reconcile = {
                     "AI_NAME": "Supervisor",
-                    "CANDIDATE_HEAD_SHA": "cand-222",
+                    "CANDIDATE_HEAD_SHA": next_sha,
                     "CANDIDATE_CI_STATUS": "success",
                     "MERGE_SHA": "merge-222",
                 }

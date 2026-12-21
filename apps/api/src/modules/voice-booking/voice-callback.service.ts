@@ -6,7 +6,11 @@ import { VoiceContactService, type ContactRole } from "./voice-contact.service";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import type { VoiceQueryExecutor } from "./voice-booking.repository";
 import { readVoiceRecordingContext } from "./voice-recording-context";
-import type { VoiceCallbackTaskView } from "@drts/contracts";
+import {
+  compareVoiceCallbackTasks,
+  verificationTargetSchema,
+  type VoiceCallbackTaskView,
+} from "@drts/contracts";
 import {
   encryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
@@ -49,7 +53,7 @@ export interface VoiceCallbackTaskRecord {
   consentSnapshotHash: string;
   reason: string;
   priority: CallbackPriority;
-  dueAt: string;
+  dueAt: string | null;
   scheduledAt: string | null;
   status: CallbackTaskStatus;
   ownerClaimLease: string | null;
@@ -128,6 +132,8 @@ export interface CreateVoiceCallbackInput {
 }
 
 export interface CreateVoiceCallbackDurableInput {
+  /** Server-resolved verification destination. Never persisted in plaintext. */
+  verifiedContactPhone?: string;
   contactRevisionNumber?: number | undefined;
   consentRef?: string | undefined;
   replacesTaskId?: string | undefined;
@@ -585,6 +591,7 @@ export class VoiceCallbackService {
               task.voiceSessionId === input.voiceSessionId) &&
             (!input.status || task.status === input.status),
         )
+        .sort(compareVoiceCallbackTasks)
         .map((task) => this.cloneTask(task));
     }
     const result = await this.databaseService!.query<{ task_id: string }>(
@@ -1221,10 +1228,10 @@ export class VoiceCallbackService {
    */
   isSlaBreached(taskId: string): boolean {
     const task = this.tasks.get(taskId);
-    if (!task) return false;
+    if (!task || task.dueAt === null) return false;
     if (task.status === "completed" || task.status === "cancelled")
       return false;
-    return new Date().getTime() > new Date(task.dueAt).getTime();
+    return Date.now() > Date.parse(task.dueAt);
   }
 
   /**
@@ -1314,7 +1321,7 @@ export class VoiceCallbackService {
     if (!task.actionKey.startsWith(`${task.voiceSessionId}:pbx_callback:`))
       return;
     const startsAt = Date.parse(task.scheduledAt ?? "");
-    const endsAt = Date.parse(task.dueAt);
+    const endsAt = Date.parse(task.dueAt ?? "");
     if (
       !Number.isFinite(startsAt) ||
       !Number.isFinite(endsAt) ||
@@ -1473,7 +1480,7 @@ export class VoiceCallbackService {
       consentSnapshotHash: row.consent_snapshot_hash,
       reason: row.reason ?? "",
       priority: (row.priority as CallbackPriority | null) ?? "normal",
-      dueAt: toIso(row.due_at) ?? new Date(0).toISOString(),
+      dueAt: toIso(row.due_at),
       scheduledAt: toIso(row.scheduled_at),
       status: row.status,
       ownerClaimLease: row.owner_claim_lease,
@@ -1612,6 +1619,9 @@ export class VoiceCallbackService {
     return this.sha256(
       JSON.stringify({
         voiceSessionId: input.voiceSessionId,
+        ...(input.verifiedContactPhone === undefined
+          ? {}
+          : { verifiedContactPhone: input.verifiedContactPhone }),
         contactPhoneEncrypted: input.contactPhoneEncrypted?.trim() ?? null,
         contactPhoneLookupToken: input.contactPhoneLookupToken ?? null,
         consentSnapshotHash: input.consentSnapshotHash?.trim() ?? null,
@@ -1831,11 +1841,39 @@ export class VoiceCallbackService {
         input.voiceSessionId,
         client,
       );
+      if (
+        input.verifiedContactPhone !== undefined &&
+        input.verifiedContactPhone !== effective?.callbackRecipient.phone
+      ) {
+        throw new ApiRequestError(
+          409,
+          "CALLBACK_CONTACT_REVISION_CHANGED",
+          "The verified phone does not match the current callback recipient.",
+        );
+      }
       let bindRevisionNumber: number | null = null;
       let sealedPhone = contactPhoneEncrypted;
       let lookupToken = input.contactPhoneLookupToken;
       let sealedConsentHash = consentSnapshotHash;
       if (this.contactService) {
+        // The voice caller has historically supplied a dialable number in
+        // this legacy field. Opaque client ciphertext grants no authority,
+        // but a supplied number must agree with the full ledger destination.
+        if (
+          effective &&
+          contactPhoneEncrypted !== undefined &&
+          contactPhoneEncrypted !== effective.callbackRecipient.phone &&
+          verificationTargetSchema.safeParse({
+            kind: "claimed_contact",
+            phone: contactPhoneEncrypted,
+          }).success
+        ) {
+          throw new ApiRequestError(
+            409,
+            "CALLBACK_CONTACT_REVISION_CHANGED",
+            "The supplied phone does not match the current callback recipient.",
+          );
+        }
         if (
           !effective ||
           effective.callbackRecipientRevisionNumber == null ||

@@ -1,3 +1,4 @@
+import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
 import { describe, expect, it, vi } from "vitest";
 import type {
   BookingQualification,
@@ -11,6 +12,7 @@ import { AuditNotificationService } from "../../../apps/api/src/modules/audit-no
 import { ComplaintService } from "../../../apps/api/src/modules/complaint/complaint.service";
 import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
 import { PaymentRefundService } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -189,8 +191,8 @@ function makeHarness(options?: {
   assertedCallerPhone?: string | null;
   orders?: OwnedOrderRecord[];
   refundGrants?: Array<Record<string, unknown>>;
+  extraGrants?: Array<Record<string, unknown>>;
   policyAutoMaxMinor?: number;
-  callbacksOverride?: Record<string, unknown>;
   complaintsOverride?: Record<string, unknown>;
   invokeOnConfirmed?: boolean;
 }) {
@@ -201,16 +203,19 @@ function makeHarness(options?: {
   const orders = new Map<string, OwnedOrderRecord>(
     (options?.orders ?? [makeOrder()]).map((o) => [o.orderId, o]),
   );
-  const grants = options?.refundGrants ?? [
-    {
-      grantId: "grant_refund_1",
-      grantRef: "grant_refund_1",
-      voiceSessionId: SID,
-      purpose: "refund_access",
-      allowedResourceRefs: [ORDER_ID],
-      revokedAt: null,
-      expiresAt: new Date(Date.now() + 300_000).toISOString(),
-    },
+  const grants = [
+    ...(options?.refundGrants ?? [
+      {
+        grantId: "grant_refund_1",
+        grantRef: "grant_refund_1",
+        voiceSessionId: SID,
+        purpose: "refund_access",
+        allowedResourceRefs: [ORDER_ID],
+        revokedAt: null,
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      },
+    ]),
+    ...(options?.extraGrants ?? []),
   ];
   const locations = new Map<string, Record<string, unknown>>([
     [
@@ -266,6 +271,7 @@ function makeHarness(options?: {
     })),
     findResourceScopeById: vi.fn(async () => ({
       scopeId: SCOPE_ID,
+      brandId: "brand_1",
       status: "active",
       version: 1,
       runtimeMapping: {
@@ -331,13 +337,20 @@ function makeHarness(options?: {
           (!resourceType || l.resourceType === resourceType),
       ),
     ),
-    listActiveIdentityGrants: vi.fn(async (_sid: string, purpose?: string) =>
-      grants.filter((g) => !purpose || g.purpose === purpose),
+    listActiveIdentityGrants: vi.fn(async (sid: string, purpose?: string) =>
+      grants.filter(
+        (g) => g.voiceSessionId === sid && (!purpose || g.purpose === purpose),
+      ),
     ),
     appendApplicationEvent: vi.fn(async (ev: Record<string, unknown>) => {
       events.push(ev);
       return ev;
     }),
+    listApplicationEvents: vi.fn(async (sid: string, afterSequence = 0) =>
+      events
+        .filter((event) => event.voiceSessionId === sid)
+        .slice(afterSequence),
+    ),
   };
 
   // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: create_booking's dispatch
@@ -440,6 +453,7 @@ function makeHarness(options?: {
     })),
   };
 
+  const vehicleEligibility = new VehicleEligibilityService({} as never);
   const ports = new VoiceDomainToolPorts(
     new VoiceHandoffToolPorts(repository as never, handoffService as never),
     undefined,
@@ -511,9 +525,10 @@ function makeHarness(options?: {
     undefined,
     {
       ownedMobility: ownedMobility as never,
+      vehicleEligibility,
+      vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
       complaints: options?.complaintsOverride as never,
       paymentRefund: paymentRefund as never,
-      callbacks: options?.callbacksOverride as never,
       handoffService: handoffService as never,
     },
   );
@@ -765,127 +780,127 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
   });
 
   it("F08: checks callback capability/phone before cancelling handoff and invokes createCallbackDurable with parsed window", async () => {
-    const missingCb = makeHarness({ assertedCallerPhone: null });
-    const prepFail = await missingCb.ports.executeToolCall(
-      {
-        name: "prepare_callback",
-        args: {
-          contact_ref: "contact_1",
-          callback_window: "2026-12-09T10:00:00+08:00",
-          pending_goal: "改約回撥",
-          replace_handoff_ref: "handoff_1",
-        },
-      },
-      missingCb.ctx("prep_cb_fail"),
-    );
-    // Add callback_contact grant so prepare succeeds
-    const hFail = makeHarness({
-      assertedCallerPhone: null,
-      refundGrants: [
-        {
-          grantId: "g_cb",
-          grantRef: "g_cb",
-          voiceSessionId: SID,
-          purpose: "callback_contact",
-          contactRef: "contact_1",
-          maskedDestination: "0912-***-678",
-        },
-      ],
+    const hFail = await createCallbackFixture({
+      claims: makeClaims(),
+      callId: CALL_ID,
+      withoutCallbacks: true,
     });
-    const prepCb = await hFail.ports.executeToolCall(
-      {
+    const handoff = await hFail.requestHandoff();
+    const cancel = vi.spyOn(hFail.handoffService, "cancelHandoff");
+    const prepare = (contact_ref: string) =>
+      hFail.execute({
         name: "prepare_callback",
         args: {
-          contact_ref: "contact_1",
+          contact_ref,
           callback_window: "2026-12-09T10:00:00+08:00",
           pending_goal: "改約回撥",
-          replace_handoff_ref: "handoff_1",
+          replace_handoff_ref: handoff,
         },
-      },
-      hFail.ctx("prep_cb_1"),
-    );
+      });
+    expect(await prepare("unverified")).toMatchObject({
+      outcome: "rejected",
+      error_code: "IDENTITY_REQUIRED",
+    });
+    const prepCb = await prepare(await hFail.verify());
     expect(prepCb.outcome).toBe("ok");
-    const execMissingSvc = await hFail.ports.executeToolCall(
-      {
-        name: "respond_to_confirmation",
-        args: {
-          proposal_ref: String(prepCb.data.proposal_ref),
-          decision: "confirm",
-        },
-      },
-      hFail.ctx("exec_cb_missing"),
+    const confirmMissing = await hFail.present(
+      String(prepCb.data.proposal_ref),
     );
-    expect(execMissingSvc.outcome).toBe("rejected");
-    expect(execMissingSvc.error_code).toBe("CAPABILITY_UNAVAILABLE");
-    expect(hFail.handoffService.cancelHandoff).not.toHaveBeenCalled();
+    expect(await confirmMissing()).toMatchObject({
+      outcome: "rejected",
+      error_code: "CAPABILITY_UNAVAILABLE",
+    });
+    expect(cancel).not.toHaveBeenCalled();
+    expect((await hFail.queue.getHandoffItem(handoff))?.status).toBe("queued");
+    expect(hFail.tasks).toHaveLength(0);
 
-    // Now test durable callback path with ISO window
-    const durableCalls: Array<Record<string, unknown>> = [];
-    const hDurable = makeHarness({
-      refundGrants: [
-        {
-          grantId: "g_cb",
-          grantRef: "g_cb",
-          voiceSessionId: SID,
-          purpose: "callback_contact",
-          contactRef: "contact_1",
-          maskedDestination: "0912-***-678",
-        },
-      ],
-      callbacksOverride: {
-        isDbBacked: () => true,
-        createCallbackDurable: vi.fn(async (input: Record<string, unknown>) => {
-          durableCalls.push(input);
-          return {
-            task: { taskId: "cb_durable_1" },
-            receipt: null,
-            replayed: false,
-          };
-        }),
+    const hDurable = await createCallbackFixture({
+      claims: makeClaims(),
+      callId: CALL_ID,
+    });
+    const handoffRef = await hDurable.requestHandoff();
+    const cancelDurable = vi.spyOn(hDurable.handoffService, "cancelHandoff");
+    const durable = vi.spyOn(hDurable.callbacks, "createCallbackDurable");
+    const prepDur = await hDurable.execute({
+      name: "prepare_callback",
+      args: {
+        contact_ref: await hDurable.verify(),
+        callback_window: "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
+        pending_goal: "改約回撥",
+        replace_handoff_ref: handoffRef,
       },
     });
-    const prepDur = await hDurable.ports.executeToolCall(
-      {
-        name: "prepare_callback",
-        args: {
-          contact_ref: "contact_1",
-          callback_window:
-            "2026-12-09T10:00:00+08:00..2026-12-09T11:00:00+08:00",
-          pending_goal: "改約回撥",
-          replace_handoff_ref: "handoff_1",
-        },
-      },
-      hDurable.ctx("prep_cb_dur"),
+    expect(prepDur.outcome).toBe("ok");
+    const confirmDurable = await hDurable.present(
+      String(prepDur.data.proposal_ref),
     );
-    const execDur = await hDurable.ports.executeToolCall(
-      {
-        name: "respond_to_confirmation",
-        args: {
-          proposal_ref: String(prepDur.data.proposal_ref),
-          decision: "confirm",
-        },
-      },
-      hDurable.ctx("exec_cb_dur"),
-    );
+    const execDur = await confirmDurable();
     expect(execDur.outcome).toBe("ok");
-    expect(execDur.data.callback_ref).toBe("cb_durable_1");
-    expect(hDurable.handoffService.cancelHandoff).toHaveBeenCalledTimes(1);
-    expect(durableCalls[0]?.scheduledAt).toBe("2026-12-09T02:00:00.000Z");
-    expect(durableCalls[0]?.dueAt).toBe("2026-12-09T03:00:00.000Z");
-    expect(prepFail.outcome).toBe("rejected");
+    expect(hDurable.tasks).toHaveLength(1);
+    expect(execDur.data.callback_ref).toBe(hDurable.tasks[0]!.task_id);
+    expect(cancelDurable).toHaveBeenCalledTimes(1);
+    expect((await hDurable.queue.getHandoffItem(handoffRef))?.status).toBe(
+      "cancelled",
+    );
+    expect(durable.mock.calls[0]?.[0]).toMatchObject({
+      scheduledAt: "2026-12-09T02:00:00.000Z",
+      dueAt: "2026-12-09T03:00:00.000Z",
+    });
   });
 
-  it("F09: persists luggage/pickup_point on change_booking after requalification, rejects wheelchair/oversized requirement changes under the formal qualification core, avoids claiming unknown cancel fee is free, and rejects drifted cancel commits", async () => {
-    const h = makeHarness();
+  function bookingGrant() {
+    return {
+      grantId: "grant_booking_f09",
+      grantRef: "grant_booking_f09",
+      voiceSessionId: SID,
+      purpose: "booking_access",
+      subjectRef: "phone:0912345678",
+      actorRole: "passenger",
+      verifiedMethod: "otp",
+      accountVerified: false,
+      allowedResourceRefs: [ORDER_ID],
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    };
+  }
 
-    // VOICE-R03-QUALIFICATION-REQUALIFY-20261210: change_booking now re-runs
-    // the same formal qualification core as create_booking
-    // (`qualifyResolved` -> `validateBookingRequirements`), which requires
-    // verified vehicle capability / human handling for wheelchair or
-    // oversized-luggage requests (SD §6.4) instead of silently persisting
-    // them -- previously change_booking bypassed this validation entirely
-    // and this exact request would have been accepted (old behavior).
-    const chgPrepUnsupported = await h.ports.executeToolCall(
+  it("F09: rejects a change confirmed with refund access alone", async () => {
+    const refundOnly = makeHarness();
+    const prepRefundOnly = await refundOnly.ports.executeToolCall(
+      {
+        name: "prepare_booking_change",
+        args: {
+          booking_ref: ORDER_ID,
+          changes: { luggage_count: 2 },
+        },
+      },
+      refundOnly.ctx("prep_chg_refund_only"),
+    );
+    expect(prepRefundOnly.outcome).toBe("ok");
+    const execRefundOnly = await refundOnly.ports.executeToolCall(
+      {
+        name: "respond_to_confirmation",
+        args: {
+          proposal_ref: String(prepRefundOnly.data.proposal_ref),
+          decision: "confirm",
+        },
+      },
+      refundOnly.ctx("exec_chg_refund_only"),
+    );
+    expect(execRefundOnly).toMatchObject({
+      outcome: "rejected",
+      error_code: "RESOURCE_NOT_ACCESSIBLE",
+    });
+    expect(refundOnly.orders.get(ORDER_ID)?.luggageCount).toBe(0);
+  });
+
+  it("F09: requires replacement preflight for wheelchair and oversized luggage before allowing cancellation", async () => {
+    const original = makeOrder();
+    const h = makeHarness({
+      orders: [structuredClone(original)],
+      extraGrants: [bookingGrant()],
+    });
+    const change = await h.ports.executeToolCall(
       {
         name: "prepare_booking_change",
         args: {
@@ -898,26 +913,45 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
       },
       h.ctx("prep_chg_unsupported"),
     );
-    expect(chgPrepUnsupported.outcome).toBe("ok");
-    await expect(
-      h.ports.executeToolCall(
-        {
-          name: "respond_to_confirmation",
-          args: {
-            proposal_ref: String(chgPrepUnsupported.data.proposal_ref),
-            decision: "confirm",
-          },
-        },
-        h.ctx("exec_chg_unsupported"),
-      ),
-    ).rejects.toMatchObject({ code: "BOOKING_REQUIREMENTS_UNSUPPORTED" });
-    expect(h.orders.get(ORDER_ID)?.bookingRequirements?.luggageSize).toBe(
-      "standard",
-    );
-    expect(
-      h.orders.get(ORDER_ID)?.bookingRequirements?.requiredCapabilities,
-    ).toEqual([]);
+    expect(change).toMatchObject({
+      outcome: "ok",
+      suggested_next_actions: ["prepare_booking"],
+      data: {
+        requires_rebooking: true,
+        task_ref: expect.stringMatching(/\S/),
+        booking_ref: ORDER_ID,
+        order_version: original.aggregateVersion,
+      },
+    });
+    expect(change.data.effect).toBeUndefined();
+    expect(change.data.proposal_ref).toBeUndefined();
+    expect(h.orders.get(ORDER_ID)).toStrictEqual(original);
 
+    // Omitting the task must not turn a pending replacement into a standalone cancellation.
+    for (const task of [{ task_ref: String(change.data.task_ref) }, {}]) {
+      const cancel = await h.ports.executeToolCall(
+        {
+          name: "prepare_booking_cancellation",
+          args: { booking_ref: ORDER_ID, ...task },
+        },
+        h.ctx(
+          task.task_ref ? "cancel_before_preflight" : "cancel_without_task",
+        ),
+      );
+      expect(cancel.outcome).toBe("unavailable");
+      expect(cancel.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(cancel.data.proposal_ref).toBeUndefined();
+      expect(h.orders.get(ORDER_ID)).toStrictEqual(original);
+    }
+    expect(h.repository.createProposal).not.toHaveBeenCalled();
+    expect(h.confirmation.respondToProposalConfirmation).not.toHaveBeenCalled();
+    expect(h.repository.bindIntentResource).not.toHaveBeenCalled();
+    expect(h.ownedMobility.commitVoiceOrderMutation).not.toHaveBeenCalled();
+    expect(h.ownedMobility.cancelOwnedOrder).not.toHaveBeenCalled();
+  });
+
+  it("F09: persists requalified luggage and pickup edits, keeps unknown cancellation fees distinct from free and rejects version drift", async () => {
+    const h = makeHarness({ extraGrants: [bookingGrant()] });
     const chgPrep = await h.ports.executeToolCall(
       {
         name: "prepare_booking_change",
@@ -932,6 +966,7 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
       h.ctx("prep_chg_1"),
     );
     expect(chgPrep.outcome).toBe("ok");
+    expect(chgPrep.data.effect).toBe("change_booking");
     const chgExec = await h.ports.executeToolCall(
       {
         name: "respond_to_confirmation",

@@ -96,8 +96,12 @@ describe("PartnerNotificationPanel", () => {
         />
       </LanguageProvider>,
     );
-    expect(await screen.findByRole("button", { name: /Send Test Event/i })).toBeDefined();
-    expect(await screen.findByRole("button", { name: /^Resend/i })).toBeDefined();
+    expect(
+      await screen.findByRole("button", { name: /Send Test Event/i }),
+    ).toBeDefined();
+    expect(
+      await screen.findByRole("button", { name: /^Resend/i }),
+    ).toBeDefined();
     fireEvent.click(await screen.findByRole("button", { name: /^Edit/i }));
     expect(await screen.findByRole("button", { name: /^Save/i })).toBeDefined();
   });
@@ -454,9 +458,13 @@ describe("PartnerNotificationPanel", () => {
 
     // Assert invocation and visible failure
     await waitFor(() =>
-      expect(mockClient.testPartnerEntryNotificationBinding).toHaveBeenCalledWith("test-entry-3")
+      expect(
+        mockClient.testPartnerEntryNotificationBinding,
+      ).toHaveBeenCalledWith("test-entry-3"),
     );
-    expect(mockClient.enablePartnerEntryNotificationBinding).not.toHaveBeenCalled();
+    expect(
+      mockClient.enablePartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
 
     // Assert visible failure
     await waitFor(() => {
@@ -470,9 +478,13 @@ describe("PartnerNotificationPanel", () => {
     fireEvent.click(testBtn);
 
     await waitFor(() => {
-      expect(mockClient.testPartnerEntryNotificationBinding).toHaveBeenCalledTimes(3);
+      expect(
+        mockClient.testPartnerEntryNotificationBinding,
+      ).toHaveBeenCalledTimes(3);
     });
-    expect(mockClient.enablePartnerEntryNotificationBinding).not.toHaveBeenCalled();
+    expect(
+      mockClient.enablePartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
 
     // Assert visible failure for rejection
     await waitFor(() => {
@@ -831,8 +843,8 @@ describe("PartnerNotificationPanel", () => {
           failureReason: "endpoint_unavailable",
           detail: "Cannot reach partner",
           retryDisposition: "configuration_blocked",
-          suggestedNextAttemptAt: new Date(Date.now() + 60000).toISOString()
-        }
+          suggestedNextAttemptAt: new Date(Date.now() + 60000).toISOString(),
+        },
       });
       await new Promise((r) => setTimeout(r, 10));
     });
@@ -846,8 +858,12 @@ describe("PartnerNotificationPanel", () => {
     ).not.toHaveBeenCalled();
 
     // ensure GETs are not called due to the stale failure
-    expect(newerMockClient.getPartnerEntryNotificationBinding).not.toHaveBeenCalled();
-    expect(newerMockClient.listPartnerNotificationDeliveries).not.toHaveBeenCalled();
+    expect(
+      newerMockClient.getPartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
+    expect(
+      newerMockClient.listPartnerNotificationDeliveries,
+    ).not.toHaveBeenCalled();
 
     // ensure no error message is displayed on new client because it's a stale failure
     expect(screen.queryByText(/Cannot reach partner/)).toBeNull();
@@ -910,8 +926,12 @@ describe("PartnerNotificationPanel", () => {
       await new Promise((r) => setTimeout(r, 10));
     });
 
-    expect(evenNewerMockClient.enablePartnerEntryNotificationBinding).not.toHaveBeenCalled();
-    expect(newerMockClient.enablePartnerEntryNotificationBinding).not.toHaveBeenCalled();
+    expect(
+      evenNewerMockClient.enablePartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
+    expect(
+      newerMockClient.enablePartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
 
     // 5. Current-validation direct Resume (successful)
     const validClient = {
@@ -957,8 +977,12 @@ describe("PartnerNotificationPanel", () => {
     });
 
     // Zero test calls, directly enable
-    expect(validClient.testPartnerEntryNotificationBinding).not.toHaveBeenCalled();
-    expect(validClient.enablePartnerEntryNotificationBinding).toHaveBeenCalledTimes(1);
+    expect(
+      validClient.testPartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
+    expect(
+      validClient.enablePartnerEntryNotificationBinding,
+    ).toHaveBeenCalledTimes(1);
 
     // 6. Genuine pending Resume across authority-only transition
     cleanup();
@@ -977,11 +1001,11 @@ describe("PartnerNotificationPanel", () => {
 
     // Make it stale to force a test
     validClient.getPartnerEntryNotificationBinding.mockResolvedValue({
-        version: 2,
-        webhookId: "even-newer-webhook",
-        eventTypes: ["eta_changed"],
-        state: "disabled",
-        // no validatedAt -> stale
+      version: 2,
+      webhookId: "even-newer-webhook",
+      eventTypes: ["eta_changed"],
+      state: "disabled",
+      // no validatedAt -> stale
     });
 
     let renderAuth: any;
@@ -997,7 +1021,8 @@ describe("PartnerNotificationPanel", () => {
       await new Promise((r) => setTimeout(r, 50));
     });
 
-    const getCountsBefore = validClient.getPartnerEntryNotificationBinding.mock.calls.length;
+    const getCountsBefore =
+      validClient.getPartnerEntryNotificationBinding.mock.calls.length;
 
     const resumeBtnAuth = await screen.findByRole("button", {
       name: /恢復/i,
@@ -1005,7 +1030,9 @@ describe("PartnerNotificationPanel", () => {
     fireEvent.click(resumeBtnAuth);
 
     // Assert test invocation before authority-only change
-    expect(validClient.testPartnerEntryNotificationBinding).toHaveBeenCalledTimes(1);
+    expect(
+      validClient.testPartnerEntryNotificationBinding,
+    ).toHaveBeenCalledTimes(1);
 
     // Authority transition (mounted)
     await act(async () => {
@@ -1034,8 +1061,12 @@ describe("PartnerNotificationPanel", () => {
       await new Promise((r) => setTimeout(r, 10));
     });
 
-    expect(validClient.enablePartnerEntryNotificationBinding).not.toHaveBeenCalled();
-    expect(validClient.getPartnerEntryNotificationBinding).toHaveBeenCalledTimes(getCountsBefore);
+    expect(
+      validClient.enablePartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
+    expect(
+      validClient.getPartnerEntryNotificationBinding,
+    ).toHaveBeenCalledTimes(getCountsBefore);
 
     // 7. Actual pending Resume -> unmount -> settlement
     renderAuth.unmount();
@@ -1069,7 +1100,9 @@ describe("PartnerNotificationPanel", () => {
     });
     fireEvent.click(resumeBtnUnmount);
 
-    expect(validClient.testPartnerEntryNotificationBinding).toHaveBeenCalledTimes(1);
+    expect(
+      validClient.testPartnerEntryNotificationBinding,
+    ).toHaveBeenCalledTimes(1);
 
     // Unmount before settlement
     renderUnmount.unmount();
@@ -1089,7 +1122,9 @@ describe("PartnerNotificationPanel", () => {
     });
 
     // Assert no stale enable
-    expect(validClient.enablePartnerEntryNotificationBinding).not.toHaveBeenCalled();
+    expect(
+      validClient.enablePartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
 
     // 8. Genuine pending Resume across entry-only transition
     validClient.testPartnerEntryNotificationBinding.mockClear();
@@ -1122,14 +1157,24 @@ describe("PartnerNotificationPanel", () => {
     });
     fireEvent.click(resumeBtnEntry);
 
-    expect(validClient.testPartnerEntryNotificationBinding).toHaveBeenCalledTimes(1);
+    expect(
+      validClient.testPartnerEntryNotificationBinding,
+    ).toHaveBeenCalledTimes(1);
 
     // Entry transition (mounted) changing ONLY entrySlug
-    const getCountsBeforeEntry = validClient.getPartnerEntryNotificationBinding.mock.calls.length;
-    const listCountsBeforeEntry = validClient.listPartnerNotificationDeliveries.mock.calls.length;
+    const getCountsBeforeEntry =
+      validClient.getPartnerEntryNotificationBinding.mock.calls.length;
+    const listCountsBeforeEntry =
+      validClient.listPartnerNotificationDeliveries.mock.calls.length;
 
     validClient.listPartnerNotificationDeliveries.mockResolvedValueOnce({
-      items: [{ outboxId: "new-entry-delivery-123", status: "failed", eventType: "eta_changed" }],
+      items: [
+        {
+          outboxId: "new-entry-delivery-123",
+          status: "failed",
+          eventType: "eta_changed",
+        },
+      ],
       total: 1,
     });
 
@@ -1146,13 +1191,23 @@ describe("PartnerNotificationPanel", () => {
     });
 
     // Assert exact initial binding AND delivery GET counts/arguments for the new entry
-    expect(validClient.getPartnerEntryNotificationBinding).toHaveBeenCalledTimes(getCountsBeforeEntry + 1);
-    expect(validClient.getPartnerEntryNotificationBinding).toHaveBeenLastCalledWith("new-test-entry");
-    expect(validClient.listPartnerNotificationDeliveries).toHaveBeenCalledTimes(listCountsBeforeEntry + 1);
-    expect(validClient.listPartnerNotificationDeliveries).toHaveBeenLastCalledWith("new-test-entry", { page: 1, pageSize: 50 });
+    expect(
+      validClient.getPartnerEntryNotificationBinding,
+    ).toHaveBeenCalledTimes(getCountsBeforeEntry + 1);
+    expect(
+      validClient.getPartnerEntryNotificationBinding,
+    ).toHaveBeenLastCalledWith("new-test-entry");
+    expect(validClient.listPartnerNotificationDeliveries).toHaveBeenCalledTimes(
+      listCountsBeforeEntry + 1,
+    );
+    expect(
+      validClient.listPartnerNotificationDeliveries,
+    ).toHaveBeenLastCalledWith("new-test-entry", { page: 1, pageSize: 50 });
 
-    const getCountsAfterEntryTransition = validClient.getPartnerEntryNotificationBinding.mock.calls.length;
-    const listCountsAfterEntryTransition = validClient.listPartnerNotificationDeliveries.mock.calls.length;
+    const getCountsAfterEntryTransition =
+      validClient.getPartnerEntryNotificationBinding.mock.calls.length;
+    const listCountsAfterEntryTransition =
+      validClient.listPartnerNotificationDeliveries.mock.calls.length;
 
     // Settle old request
     await act(async () => {
@@ -1170,9 +1225,15 @@ describe("PartnerNotificationPanel", () => {
     });
 
     // Assert no extra GETs or enable after old settlement
-    expect(validClient.enablePartnerEntryNotificationBinding).not.toHaveBeenCalled();
-    expect(validClient.getPartnerEntryNotificationBinding).toHaveBeenCalledTimes(getCountsAfterEntryTransition);
-    expect(validClient.listPartnerNotificationDeliveries).toHaveBeenCalledTimes(listCountsAfterEntryTransition);
+    expect(
+      validClient.enablePartnerEntryNotificationBinding,
+    ).not.toHaveBeenCalled();
+    expect(
+      validClient.getPartnerEntryNotificationBinding,
+    ).toHaveBeenCalledTimes(getCountsAfterEntryTransition);
+    expect(validClient.listPartnerNotificationDeliveries).toHaveBeenCalledTimes(
+      listCountsAfterEntryTransition,
+    );
 
     // Visible current-entry data
     expect(await screen.findByText("new-entry-delivery-123")).toBeDefined();
@@ -1265,12 +1326,16 @@ describe("PartnerNotificationPanel", () => {
     fireEvent.click(refreshBtn);
 
     await waitFor(() => {
-      expect(mockClient.listPartnerNotificationDeliveries).toHaveBeenCalledTimes(3);
+      expect(
+        mockClient.listPartnerNotificationDeliveries,
+      ).toHaveBeenCalledTimes(3);
     });
 
     await screen.findByText(t("partnerNotification.accepted_unknown", "zh"));
     expect(screen.queryByText("已受理重新入列")).toBeNull();
-    expect(screen.queryByText(t("partnerNotification.enqueued", "zh"))).toBeNull();
+    expect(
+      screen.queryByText(t("partnerNotification.enqueued", "zh")),
+    ).toBeNull();
     expect(screen.queryByText("排隊中")).toBeNull();
   });
 
@@ -1354,17 +1419,25 @@ describe("PartnerNotificationPanel", () => {
     fireEvent.click(refreshBtn);
 
     await waitFor(() => {
-      expect(mockClient.listPartnerNotificationDeliveries).toHaveBeenCalledTimes(3);
+      expect(
+        mockClient.listPartnerNotificationDeliveries,
+      ).toHaveBeenCalledTimes(3);
     });
 
     // Server is still queued/pending: in-flight display must be retained, not
     // downgraded or cleared.
     await waitFor(() => {
       expect(screen.queryByText("已受理重新入列")).not.toBeNull();
-      expect(screen.queryByText(t("partnerNotification.enqueued", "zh"))).not.toBeNull();
+      expect(
+        screen.queryByText(t("partnerNotification.enqueued", "zh")),
+      ).not.toBeNull();
     });
-    expect(screen.queryByText(t("partnerNotification.accepted_unknown", "zh"))).toBeNull();
-    expect(screen.queryByText(t("partnerNotification.historical_unknown", "zh"))).toBeNull();
+    expect(
+      screen.queryByText(t("partnerNotification.accepted_unknown", "zh")),
+    ).toBeNull();
+    expect(
+      screen.queryByText(t("partnerNotification.historical_unknown", "zh")),
+    ).toBeNull();
   });
 
   it("keeps the accepted retry locked (no second POST) while the post-retry readback is still pending (SR-PARTNER-NOTIFY-FIX-RETRY-READBACK-20260929 F1)", async () => {
@@ -1408,7 +1481,9 @@ describe("PartnerNotificationPanel", () => {
     fireEvent.click(retryBtn);
 
     await waitFor(() => {
-      expect(mockClient.retryPartnerNotificationDelivery).toHaveBeenCalledTimes(1);
+      expect(mockClient.retryPartnerNotificationDelivery).toHaveBeenCalledTimes(
+        1,
+      );
     });
 
     // The automatic refetch triggered by handleRetry has been issued but has
@@ -1425,7 +1500,9 @@ describe("PartnerNotificationPanel", () => {
       fireEvent.click(retryBtnAfterAccept);
     }
 
-    expect(mockClient.retryPartnerNotificationDelivery).toHaveBeenCalledTimes(1);
+    expect(mockClient.retryPartnerNotificationDelivery).toHaveBeenCalledTimes(
+      1,
+    );
 
     // Release the deferred readback so the test does not leave a pending
     // promise/timer behind.
@@ -1514,19 +1591,139 @@ describe("PartnerNotificationPanel", () => {
     await screen.findByRole("button", { name: /重送中/ });
 
     await waitFor(() => {
-      expect(mockClient.retryPartnerNotificationDelivery).toHaveBeenCalledTimes(1);
+      expect(mockClient.retryPartnerNotificationDelivery).toHaveBeenCalledTimes(
+        1,
+      );
     });
 
     await waitFor(() => {
-      expect(mockClient.listPartnerNotificationDeliveries).toHaveBeenCalledTimes(2);
+      expect(
+        mockClient.listPartnerNotificationDeliveries,
+      ).toHaveBeenCalledTimes(2);
     });
 
     // Authoritative delivered state must be reconciled on this very first
     // automatic readback - no additional manual refresh should be required.
     await waitFor(() => {
       expect(screen.queryByText("已受理重新入列")).toBeNull();
-      expect(screen.queryByText(t("partnerNotification.enqueued", "zh"))).toBeNull();
+      expect(
+        screen.queryByText(t("partnerNotification.enqueued", "zh")),
+      ).toBeNull();
     });
     await screen.findByText(t("partnerNotification.accepted_unknown", "zh"));
+  });
+
+  it("does not auto-subscribe trip_cancelled on existing bindings and submits it only when checked in edit view", async () => {
+    cleanup();
+    render(
+      <LanguageProvider defaultLocale="zh">
+        <PartnerNotificationPanel
+          entrySlug="test-entry"
+          tenantId="test-tenant"
+          canWriteBinding={true}
+          canReadWebhooks={true}
+          canWriteWebhooks={true}
+        />
+      </LanguageProvider>,
+    );
+
+    const editBtn = await screen.findByRole("button", { name: /編輯/ });
+    expect((await screen.findAllByText("eta_changed")).length).toBeGreaterThan(
+      0,
+    );
+    expect(screen.queryByText("trip_cancelled")).toBeNull();
+    expect(screen.queryByText("行程已取消")).toBeNull();
+
+    fireEvent.click(editBtn);
+
+    const cancelCheckbox = (await screen.findByLabelText(
+      /行程已取消/,
+    )) as HTMLInputElement;
+    expect(cancelCheckbox.checked).toBe(false);
+    expect(
+      screen.getByText("trip_cancelled → passenger.trip_cancelled.v1"),
+    ).toBeDefined();
+
+    fireEvent.click(cancelCheckbox);
+    expect(cancelCheckbox.checked).toBe(true);
+
+    const saveBtn = await screen.findByRole("button", { name: /儲存/i });
+    await waitFor(() =>
+      expect((saveBtn as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(
+        mockClient.updatePartnerEntryNotificationBinding,
+      ).toHaveBeenCalledWith(
+        "test-entry",
+        expect.objectContaining({
+          webhookId: "test-webhook",
+          eventTypes: ["eta_changed", "trip_cancelled"],
+          expectedVersion: 1,
+        }),
+      );
+    });
+    cleanup();
+  });
+
+  it("renders bilingual trip_cancelled labels in both readback and edit views for zh and en locales", async () => {
+    cleanup();
+    mockClient.getPartnerEntryNotificationBinding.mockResolvedValue({
+      state: "ready",
+      webhookId: "test-webhook",
+      eventTypes: ["eta_changed", "trip_cancelled"],
+      version: 2,
+    });
+
+    render(
+      <LanguageProvider defaultLocale="zh">
+        <PartnerNotificationPanel
+          entrySlug="test-entry"
+          tenantId="test-tenant"
+          canWriteBinding={true}
+          canReadWebhooks={true}
+          canWriteWebhooks={true}
+        />
+      </LanguageProvider>,
+    );
+
+    await screen.findByText("passenger.trip_cancelled.v1");
+    expect(screen.getByText("trip_cancelled")).toBeDefined();
+    expect(screen.getByText("行程已取消")).toBeDefined();
+
+    fireEvent.click(await screen.findByRole("button", { name: /編輯/ }));
+    const zhCancelCheckbox = (await screen.findByLabelText(
+      /行程已取消/,
+    )) as HTMLInputElement;
+    expect(zhCancelCheckbox.checked).toBe(true);
+
+    cleanup();
+
+    render(
+      <LanguageProvider defaultLocale="en">
+        <PartnerNotificationPanel
+          entrySlug="test-entry"
+          tenantId="test-tenant"
+          canWriteBinding={true}
+          canReadWebhooks={true}
+          canWriteWebhooks={true}
+        />
+      </LanguageProvider>,
+    );
+
+    await screen.findByText("passenger.trip_cancelled.v1");
+    expect(screen.getByText("trip_cancelled")).toBeDefined();
+    expect(screen.getByText("Trip cancelled")).toBeDefined();
+    expect(screen.queryByText("行程已取消")).toBeNull();
+
+    fireEvent.click(await screen.findByRole("button", { name: /^Edit/i }));
+    const enCancelCheckbox = (await screen.findByLabelText(
+      /Trip cancelled/i,
+    )) as HTMLInputElement;
+    expect(enCancelCheckbox.checked).toBe(true);
+    expect(screen.queryByText("行程已取消")).toBeNull();
+    cleanup();
   });
 });

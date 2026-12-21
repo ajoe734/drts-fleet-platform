@@ -37,7 +37,7 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 
 | 案例                    | 保留的既有信用／這次 Source                                                                                                                                                                                                                      | 待執行或具體未解條件                                                                                                                                             |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| UC01 首次使用與正常預約 | 五 OTP／terms 案例；trip／reliability／matching／crossAccount 各用獨立門號走普通 OTP／首次同意                                                                                                                                                                      | 新版五項 hosted、shared fresh account；真正 session 自然到期的完整瀏覽器旅程另驗，不能用壞 token 代替。                                                          |
+| UC01 首次使用與正常預約 | 五 OTP／terms 案例；trip／reliability／matching／crossAccount 各用獨立門號走普通 OTP／首次同意                                                                                                                                                   | 新版五項 hosted、shared fresh account；真正 session 自然到期的完整瀏覽器旅程另驗，不能用壞 token 代替。                                                          |
 | UC02 回訪付款與歷史     | default switch、放棄刪卡零 DELETE、在途卡真 409、取消後可刪；另一時區 context 真 OTP 讀同 account/method/order；401 後同／不同帳戶恢復 unit                                                                                                      | 新版完整 UI／PG／shared 證據；其他已結清歷史畫面與真自然到期回訪仍需適用操作。測試既有 UI 屬原 test/helper scope，不要求預先新增 payment/account 產品權限。      |
 | UC03 費用確認           | 原未勾不能送出保留；返回修改／新報價清舊勾選，新確認才送出                                                                                                                                                                                       | own hosted／shared；演練費用文案不是正式營運採認。                                                                                                               |
 | UC04 時間／quote TTL    | 原 .6 I 真十五分鐘過期、拒單、重新報價、唯一新單信用保留；新 reliability 選下一日午夜並由 UTC 第二裝置讀同絕對原單                                                                                                                               | 新版實際十五分鐘專用 suite／不同日曆操作；不借 .6 當新版本通過，原 15 分鐘及最少提前規則不改。                                                                   |
@@ -52,21 +52,21 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 | UC13 高分／不可改       | 新五星真 UI、兩次真改分409、原 rating 不變、重整隱藏入口；原 E 低分 first-write 信用保留                                                                                                                                                         | own hosted／shared；其他合法星等、標籤與文字組合不由兩分／五分自動算全驗。                                                                                       |
 | UC14 低分／聯絡意願     | 原 .6 B contact=true、E false／無案內部結果保留                                                                                                                                                                                                  | 同版共享及適用回歸；真人接案／通知送達／聯繫成功未驗，無需重造 CRM。                                                                                             |
 | UC15 三類申訴           | 原 lost-item 內部處理保留；新 fare／service 原表單→原單→Ops 五歷程與四次真稽核回執                                                                                                                                                               | own hosted／shared；PAX 失物同單 voice callback／真人聯繫／物品返還不能借另一 Voice 原單證明。                                                                   |
-| UC16 福利／輪椅         | 一般乘客預約已用合成供給驗到同單保留輪椅需求並完程。語音資格遇到輪椅能力需求時拒絕自動處理，須轉人工。 | 同版共享旅程、實車設備、合格車司、人工轉介與福利方案仍待驗，詳見下方兩條路徑。 |
+| UC16 福利／輪椅         | 一般乘客預約已用合成供給驗到同單保留輪椅需求並完程。語音資格遇到輪椅能力需求時拒絕自動處理，須轉人工。                                                                                                                                           | 同版共享旅程、實車設備、合格車司、人工轉介與福利方案仍待驗，詳見下方兩條路徑。                                                                                   |
 
 ## UC16：七既有產品、資格與供給來源
 
 `packages/contracts/src/index.ts::SERVICE_PRODUCT_TYPES` 列七產品；`service-product.service.ts` 的 timing／billing／license defaults 是 catalog 初始資料，**不是 live active、福利資格或可用車司證據**。`vehicle-eligibility.service.ts::resolveServiceProductForOwnedOrder` 優先讀原 intake 的 precise code；legacy ordinary 為 taxi_realtime，四個 business subtype 各映射同名產品。
 
-| Service product               | 真正入口／runtime 對應                                                                                                                       | 資格／費用來源與界線                                                                                                                                                                                        |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| taxi_realtime                 | 一般即時 API 與語音。語音使用 `ordinary_taxi` / `taxi_realtime` / `on_demand`。 | 服務區、車輛資格與跳表規則依原產品。UC06 媒合測試走一般 API、Driver、Ops，未涵蓋乘客網頁即時叫車或福利資格。 |
-| taxi_reservation              | 乘客網頁只接受預約，使用 `multi_taxi_direct` / `taxi_reservation` / `scheduled`。語音預約使用 `ordinary_taxi` / `taxi_reservation` / `scheduled`。 | 乘客建單須經 `prepareRuntimeProfileServiceProduct` 並核對營運授權、付款與報價歸屬。缺預約時間的快照回 `400 FARE_QUOTE_NOT_SCHEDULED`，建單的 `benefitReference` 為 null。語音資格另見下表。 |
-| enterprise_dispatch           | tenant／partner 既有 booking；business_dispatch serviceBucket＋enterprise_dispatch subtype                                                   | `listTenantServicePrograms` 的 allowedServiceProducts、pricingPlan／eligibilityRule／serviceRuleSet；企業預設月結或該 partner 合約各自採認，不當福利方案證據。                                              |
-| credit_card_airport_transfer  | partner entry→eligibility→booking，business_dispatch＋同名 subtype                                                                           | bank_card_inline／reference_required 合約、真 eligibility verification、issuerAuthorizationRef／benefitReference；卡友機場權益不能自動等同福利身分；航班、區域、固定價／車輛 permit 依原規則。              |
-| insurance_replacement_vehicle | 原 tenant／partner booking capability，需 active product／entry；business_dispatch＋同名 subtype                                             | 原 partner program／qualification／settlement；不從 inactive catalog default 推 live availability，也不造保險或福利憑證。                                                                                   |
-| travel_agency_transfer        | 原 tenant／partner booking capability，需 active product／entry；business_dispatch＋同名 subtype                                             | 原 partner program／qualification／settlement 與區域／車輛資格，不以一般預約的車司互替。                                                                                                                    |
-| third_party_forwarded_order   | forwarder／外部平台原流程；`ForwarderService.broadcastOrder` 明確查此產品的 eligible supply                                                  | external-defined timing／external-platform settlement；不硬套 owned runtime 或把外部付款、優惠當本 Passenger 已驗。                                                                                         |
+| Service product               | 真正入口／runtime 對應                                                                                                                             | 資格／費用來源與界線                                                                                                                                                                           |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| taxi_realtime                 | 一般即時 API 與語音。語音使用 `ordinary_taxi` / `taxi_realtime` / `on_demand`。                                                                    | 服務區、車輛資格與跳表規則依原產品。UC06 媒合測試走一般 API、Driver、Ops，未涵蓋乘客網頁即時叫車或福利資格。                                                                                   |
+| taxi_reservation              | 乘客網頁只接受預約，使用 `multi_taxi_direct` / `taxi_reservation` / `scheduled`。語音預約使用 `ordinary_taxi` / `taxi_reservation` / `scheduled`。 | 乘客建單須經 `prepareRuntimeProfileServiceProduct` 並核對營運授權、付款與報價歸屬。缺預約時間的快照回 `400 FARE_QUOTE_NOT_SCHEDULED`，建單的 `benefitReference` 為 null。語音資格另見下表。    |
+| enterprise_dispatch           | tenant／partner 既有 booking；business_dispatch serviceBucket＋enterprise_dispatch subtype                                                         | `listTenantServicePrograms` 的 allowedServiceProducts、pricingPlan／eligibilityRule／serviceRuleSet；企業預設月結或該 partner 合約各自採認，不當福利方案證據。                                 |
+| credit_card_airport_transfer  | partner entry→eligibility→booking，business_dispatch＋同名 subtype                                                                                 | bank_card_inline／reference_required 合約、真 eligibility verification、issuerAuthorizationRef／benefitReference；卡友機場權益不能自動等同福利身分；航班、區域、固定價／車輛 permit 依原規則。 |
+| insurance_replacement_vehicle | 原 tenant／partner booking capability，需 active product／entry；business_dispatch＋同名 subtype                                                   | 原 partner program／qualification／settlement；不從 inactive catalog default 推 live availability，也不造保險或福利憑證。                                                                      |
+| travel_agency_transfer        | 原 tenant／partner booking capability，需 active product／entry；business_dispatch＋同名 subtype                                                   | 原 partner program／qualification／settlement 與區域／車輛資格，不以一般預約的車司互替。                                                                                                       |
+| third_party_forwarded_order   | forwarder／外部平台原流程；`ForwarderService.broadcastOrder` 明確查此產品的 eligible supply                                                        | external-defined timing／external-platform settlement；不硬套 owned runtime 或把外部付款、優惠當本 Passenger 已驗。                                                                            |
 
 `TenantPartnerService.verifyPartnerEligibility` 先檢 accessible entry 與既有 identity，再執行既有合約，verification 綁 entry／program／business subtype，保存 benefitReference、issuerAuthorizationRef、decision／manual fallback。這只證既有機制存在。福利須原方案明確提供「服務產品、適用身分、區域、費用來源、入口、合格／不符／無供給／取消」對應；當前沒有該完整輸入或當次旅程 UUID，明列未驗。
 
@@ -74,25 +74,31 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 
 [#3804](https://github.com/ajoe734/drts-fleet-platform/pull/3804) 合入後，`voice-domain-tool-ports.ts` 的 `executeConfirmedProposalEffect` 在確認建單與改單的交易內都呼叫 `VoiceBookingDraftService.qualifyResolved`。它會重查通話、資源範圍與版本、產品是否啟用、時段及政策，並驗證地點效期、服務區和乘車需求。這兩種語音單都用 `ordinary_taxi`，不能帶多車隊的 `operatingAuthorizationId`。以 `Asia/Taipei` 核對含時區的絕對時間，以下時限只適用於語音資格。
 
-| 語音產品 | 派遣語意 / 時間模式 | `requestedAt` 與時窗 |
-| --- | --- | --- |
-| `taxi_realtime` | `realtime` / `on_demand` | 與現在相差至多 120 秒，無預約起迄時窗。 |
+| 語音產品           | 派遣語意 / 時間模式         | `requestedAt` 與時窗                            |
+| ------------------ | --------------------------- | ----------------------------------------------- |
+| `taxi_realtime`    | `realtime` / `on_demand`    | 與現在相差至多 120 秒，無預約起迄時窗。         |
 | `taxi_reservation` | `reservation` / `scheduled` | 時間須可解析，距現在超過 5 分鐘且不超過 30 天。 |
 
-在 `voice-order-preparation.ts` 路徑，`prepareVoiceOrder` 依確認過的時間模式決定派遣語意。`applyVoiceBookingQualification` 核對 `owned` / `phone` / `standard_taxi` 訂單的產品與資格，拒絕不相符的組合（`409 VOICE_PRODUCT_HANDOFF_REQUIRED`）或過期資格（`409 VOICE_QUALIFICATION_STALE`）。預約不能直接套用即時資格。明確改單切換時段時，須按變更後的資料重新判定。
+[prepareVoiceOrder](../../../apps/api/src/modules/owned-mobility/voice-order-preparation.ts) 依確認過的時間模式決定派遣語意。[applyVoiceBookingQualification](../../../apps/api/src/modules/owned-mobility/voice-booking-qualification.ts) 核對 `owned` / `phone` / `standard_taxi` 訂單與資格快照。**已有預約的訂單可以通過資格檢查。** 若原單的派遣語意為 `reservation`，產品碼未填或為 `taxi_reservation`，且有效快照符合上表預約列，便可走 `isScheduledReservation`。即時單同樣須匹配即時列。拿即時資格套用到預約單，或把其他產品轉為一般計程車，會得到 `409 VOICE_PRODUCT_HANDOFF_REQUIRED`。資格過期則回 `409 VOICE_QUALIFICATION_STALE`。明確改單切換時段時，須按新資料重新判定。
+
+[語音訂單單元測試](../../../tests/unit/voice-customer-service/ordercore.test.ts) 分別核對即時與預約建單、預約套用即時資格遭拒，以及一般計程車誤用 `multi_taxi_direct` 遭拒。建單測試使用模擬資料庫，未驗證真人來電或實際接送。
 
 ### UC16 輪椅需求的兩條路徑
 
 **乘客網頁預約**
 
-`booking-screen.tsx` 試算時送出 `serviceSelection.accessible=true`，報價未回傳輪椅需求時無法確認。`PassengerBookingService.createRide` 取用該乘客的報價快照。`OwnedMobilityService.bookingRequirementCandidateAllowed` 要求車輛能力啟用且車型為 `accessible`，供給不足時不得改派普通車。
+1. 乘客勾選「輪椅需求」後試算車資。核對 `POST /api/passenger-app/quotes` 請求與回覆均有 `serviceSelection.accessible=true`。若回覆漏掉需求，`booking-screen.tsx` 顯示「無法確認輪椅需求，請重新試算。」且不送出訂單。
+2. 確認叫車時以 `fareSnapshotId` 引用報價，無須再傳輪椅選項。`PassengerBookingService.createRide` 從該乘客的報價快照取用 `serviceSelection`。記下原單 `orderId`，在 Ops 一般派遣頁核對「輪椅需求」，由調度員手動指派合成車司 B。
+3. Driver 核對原單及所派任務，輸入車資並完程。乘客重整後仍應看見原單和輪椅需求，報價快照不變。Ops 讀回原單及唯一的司機任務，兩者均為 `completed` 且保留 `accessible=true`。核對任務的 `assignmentId`、`taskId` 與原指派一致。
 
-`tests/e2e/pax-review-shared-order-demo.spec.ts` 的 `wheelchair-review-b-same-order-facts` 可從報價快照追到原單、指派與司機任務。下列兩案均由 Ops 手動指派合成車司 B，Driver 完程後原單與任務仍保留輪椅需求。
+下表列出同一項[輪椅預約測試](../../../tests/e2e/pax-review-shared-order-demo.spec.ts) 的兩次完程紀錄。請依每次執行的 `wheelchair-review-b-same-order-facts` 附件核對該列的四個 UUID。兩次紀錄均顯示 `serviceSelection.accessible=true`、`autoTrialAssignmentUsed=false` 和 `vehicleId=pax-review-vehicle-b`。
 
-| 環境與原始附件 | 訂單 UUID | 任務 UUID |
-| --- | --- | --- |
-| 12 月 10 日舊共享 `2e8270f6c` · [16442446003](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48611000413/artifacts/16442446003) | `aa78d316-16fd-4f9c-ba84-82d04b03b164` | `9be2d16f-049c-495b-bb24-3ad343093315` |
-| #3786 隔離測試合併版 `d5d41aa64` · [16517891622](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48766616836/artifacts/16517891622) | `5599c315-ae63-41e6-b8c0-270a0a6f0ef2` | `a790709d-897f-4c1d-aeef-b2673983c04f` |
+| 環境與原始附件                                                                                                                                  | 報價快照 UUID                          | 訂單 UUID                              | 指派 UUID                              | 任務 UUID                              |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- |
+| 12 月 10 日舊共享 `2e8270f6c` · [16442446003](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48611000413/artifacts/16442446003)    | `4ebf006a-e26c-4fa7-a6b0-d3eea13c244c` | `aa78d316-16fd-4f9c-ba84-82d04b03b164` | `f0462742-89cc-4b67-9574-452c1116a9b1` | `9be2d16f-049c-495b-bb24-3ad343093315` |
+| #3786 隔離測試合併版 `d5d41aa64` · [16517891622](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48766616836/artifacts/16517891622) | `92f3ac38-d977-4bd8-95e8-1969e516df96` | `5599c315-ae63-41e6-b8c0-270a0a6f0ef2` | `aee2cb3d-9cdf-4971-88fa-e20b9ab256c3` | `a790709d-897f-4c1d-aeef-b2673983c04f` |
+
+[乘客預約單元測試](../../../tests/unit/pax-web-booking-ui-20261009/booking-ui.test.tsx) 另驗證缺少輪椅需求的報價無法確認。`OwnedMobilityService.bookingRequirementCandidateAllowed` 要求車輛能力啟用且車型為 `accessible`。[合成供給單元測試](../../../tests/unit/passenger-accessible-SIM-supply-20261108/sim-supply.test.ts) 驗證合格司機忙碌、車輛停派或指派時車型失效，原單仍保留需求，不產生普通車指派或司機任務。車型在指派交易中失效時回 `409 BOOKING_REQUIREMENTS_NOT_MET`。
 
 **語音能力需求**
 
@@ -115,9 +121,25 @@ Supervisor 正常補配兩個 API 原檔後，`passenger-booking.service.ts` 用
 
 原 `deploy-dev` 只執行 core／additional／quote／60 秒／decline，沒有新增 bureau suite。新增入口是**既有** `ci-integ.yml` 的 opt-in `shared-bureau-acceptance` job；原完整 CI jobs、門檻與 deadline 均保留。此 job 不部署，不變更 IAM／API enable／runtime；只沿用既有 WIF 身分、固定 `drts-dev-devcc-20260825/us-central1` 三個現存 Cloud Run service，並執行普通產品旅程。不得與 Root 正在進行的 shared acceptance 競跑。
 
-由原卡主控確認含 [#3786](https://github.com/ajoe734/drts-fleet-platform/pull/3786) 的快照已正常部署，再核對[門號清冊（#3800，`781e8da2a`）](https://github.com/ajoe734/drts-fleet-platform/blob/781e8da2a5ff79cbec87d9dbd178843fae7041eb/docs/04-uat/passenger-app-20261009/PAX-BUREAU-JOURNEY-COVERAGE-20261018.md#2026-12-11-共享開發環境驗收門號紀錄)及進行中的工作。**`0900000100`–`0900000115` 已耗用，不可重用。`0900000116`–`0900000124` 已保留，尚未派送。** 依下列九鍵順序遞增分配，`wrong` 為 `0900000117`，`crossAccount` 為 `0900000124`。開始旅程即視整段已耗用，派送後在原清冊補 run ID。
+先確認含 [#3786](https://github.com/ajoe734/drts-fleet-platform/pull/3786) 的快照已部署，再核對[門號清冊（#3800，`781e8da2a`）](https://github.com/ajoe734/drts-fleet-platform/blob/781e8da2a5ff79cbec87d9dbd178843fae7041eb/docs/04-uat/passenger-app-20261009/PAX-BUREAU-JOURNEY-COVERAGE-20261018.md#2026-12-11-共享開發環境驗收門號紀錄)及進行中的工作。`0900000100`–`0900000115` 已耗用。下方是該清冊預留的 `0900000116`–`0900000124`，**僅在本輪分配收據仍對應這段門號時使用**。派送後補記 run ID，旅程一開始便將整段列為已用，即使中途取消也不回收。
 
-原卡的同版驗收使用不可變的 `publish/v…` 分支作為 `PUBLISH_REF`，將該分支與部署收據核對過的同一個完整 40 位 SHA 作為 `RELEASE_SHA`。以下命令僅供原卡主控執行。
+```json
+{
+  "consent": "0900000116",
+  "wrong": "0900000117",
+  "resend": "0900000118",
+  "expiry": "0900000119",
+  "returning": "0900000120",
+  "trip": "0900000121",
+  "reliability": "0900000122",
+  "matching": "0900000123",
+  "crossAccount": "0900000124"
+}
+```
+
+`review-runtime.ts` 的 `disposablePhones.crossAccount` 固定為 `0900000119`，只供隔離測試。共享環境設有 `PAX_REVIEW_SHARED_DEV_SMOKE=true`，`bureauPhone` 依上方 JSON 取號。此例的 `0900000119` 已分給 `expiry`，UC10 第二帳號須用 `crossAccount` 的 `0900000124`，也不能借用 UC01 的 `wrong`。若缺鍵或重號，`shared-runtime-check.py` 會在旅程前分別回報 `Allocate all nine case identities` 或 `Case identities must be distinct`。
+
+將本輪分配收據的完整 JSON 物件存為 `PAX_BUREAU_PHONES` 字串。原卡主控核對不可變的 `publish/v…` 分支與部署收據後，以該分支為 `PUBLISH_REF`，用兩者一致的完整 40 位 SHA 設定 `RELEASE_SHA`，再執行以下命令。
 
 ```bash
 # PAX_BUREAU_PHONES 由本輪分配收據取得，JSON 僅含九鍵
@@ -258,15 +280,28 @@ Root／supervisor 的 `parallel-readonly-audit-20261019/bureau-16case-live-audit
 
 `PAX-BUREAU-JOURNEY-COVERAGE-20261018-DEV` 接回原卡 `PAX-BUREAU-JOURNEY-COVERAGE-20261018` 的 UC01、UC10、UC16 與共享驗收入口。原卡 [#3786](https://github.com/ajoe734/drts-fleet-platform/pull/3786) 的候選 `f3b9b40f5`、合併點 `19ca4f89a` 及上列兩項驗收維持原案。核對基準為含 #3804（`0c84d3253`）的 dev `5a490d70a`，至 `2756d655f` 相關程式與文件均未變動。
 
-| 觸發情境 | 核對與修訂結果 | 仍待原卡驗證 |
-| --- | --- | --- |
-| 文末空表容易導致門號重用 | [#3800](https://github.com/ajoe734/drts-fleet-platform/pull/3800) 於複核時仍開啟。保留 `781e8da2a` 的清冊，現行入口直接引用。首次檢查 [48684355224](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48684355224/job/149646008393) 未跑旅程，100–107 由 [48697385775](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48697385775/job/149697585008) 耗用，108–115 由 [48748650488](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48748650488/job/149858592849) 耗用。 | 116–124 保留未派送。派送前再核清冊與部署收據。 |
-| UC01／UC10 依舊文分配 | 將 dev 與 #3800 的八鍵範例交給 `shared-runtime-check.py`，兩者均回 `Allocate all nine case identities`。九鍵共用 `wrong` 時回 `Case identities must be distinct`。修訂後的九鍵通過前後檢查，Git 與 Cloud Run 使用測試替身。 | 舊共享 [48748650488](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48748650488) 三過、三敗、三未執行。重驗跨帳號、錯碼、離線證明及未執行的重寄、過期、回訪，保留全套逐案結果。 |
-| UC16 將語音拒絕套用到乘客預約，且漏列語音預約 | 依上方七產品表、兩筆原單及 #3804 確認路徑，分列乘客合成供給完程、無合格車時拒派普通車、語音即時與預約資格及能力拒絕。 | 回到原卡逐案核對適用性與缺證。三服務同版、共享實跑及上述實車與福利條件均未由本輪取得。 |
+| 觸發情境                                      | 核對與修訂結果                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | 仍待原卡驗證                                                                                                                                                                                 |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 文末空表容易導致門號重用                      | [#3800](https://github.com/ajoe734/drts-fleet-platform/pull/3800) 於複核時仍開啟。保留 `781e8da2a` 的清冊，現行入口直接引用。首次檢查 [48684355224](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48684355224/job/149646008393) 未跑旅程，100–107 由 [48697385775](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48697385775/job/149697585008) 耗用，108–115 由 [48748650488](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48748650488/job/149858592849) 耗用。 | 116–124 保留未派送。派送前再核清冊與部署收據。                                                                                                                                               |
+| UC01／UC10 依舊文分配                         | 將 dev 與 #3800 的八鍵範例交給 `shared-runtime-check.py`，兩者均回 `Allocate all nine case identities`。九鍵共用 `wrong` 時回 `Case identities must be distinct`。修訂後的九鍵通過前後檢查，Git 與 Cloud Run 使用測試替身。                                                                                                                                                                                                                                                                                | 舊共享 [48748650488](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48748650488) 三過、三敗、三未執行。重驗跨帳號、錯碼、離線證明及未執行的重寄、過期、回訪，保留全套逐案結果。 |
+| UC16 將語音拒絕套用到乘客預約，且漏列語音預約 | 依上方七產品表、兩筆原單及 #3804 確認路徑，分列乘客合成供給完程、無合格車時拒派普通車、語音即時與預約資格及能力拒絕。                                                                                                                                                                                                                                                                                                                                                                                      | 回到原卡逐案核對適用性與缺證。三服務同版、共享實跑及上述實車與福利條件均未由本輪取得。                                                                                                       |
 
 文件檢查在 `487688439` 通過。`git diff --check`、`git diff --check 5a490d70a HEAD` 與 `timeout 20s python3 -B -m unittest discover -s tests/unit/pax-bureau-journey-coverage-20261018 -p test_shared_runtime_check.py` 均退出 0，Python 8/8 通過。以 `git merge-tree --write-tree HEAD 781e8da2a` 試合併無衝突，清冊增刪逐行相同。
 
 補充單元測試使用相同產品程式（`dea28bb42`）。首次執行有五檔因共用依賴連結失效而未載入。僅在 Vitest 程序內指定既有外部套件路徑後，六檔 149/149 通過，退出 0。指令、版本與讀回見 `.local/pax-bureau-journey-coverage-20261018/codex2-dev-20261213T1333Z/` 的 `inputs-checks.log`、`probe.sh` 與 `unit.sh`。本輪只修文件，未啟動產品、瀏覽器或資料庫，未部署或派送共享驗收。
+
+### 2026-12-14 原案驗收複查 23ac34b2
+
+Claude2 退回 [#3786](https://github.com/ajoe734/drts-fleet-platform/pull/3786) 候選 `f3b9b40f5` 的文件。沿用 [#3900](https://github.com/ajoe734/drts-fleet-platform/pull/3900)（`111bb2e50`）已合入的九鍵說明與兩種語音資格，本輪只補操作與查證資料。
+
+| 觸發情境                        | 複查結果                                                                                                                                                                          | 尚待驗證                                               |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| UC01 錯碼與 UC10 跨帳號共用門號 | 舊版八鍵或重用 `wrong` 皆遭拒。從[共享驗收入口](#可執行的-shared-hosted-入口)直接取九鍵 JSON，正式檢查器在模擬 Git 和 Cloud Run 下通過前後核對。                                  | 各帳號首次同意、錯碼鎖定與跨帳號拒絕須由共享旅程驗證。 |
+| UC16 語音預約及乘客輪椅需求     | [語音資格](#語音即時與預約的資格)分列相符預約與跨產品拒絕。[乘客兩筆原單](#uc16-輪椅需求的兩條路徑)各自核對報價、訂單、人工指派及完程任務，另以單元測試核對無合格車時拒派普通車。 | 兩筆證據跨版本，實車、福利與人工轉介尚待查驗。         |
+
+上列第一項驗收 `pax-bureau-coverage_each-finding-real-evidence-and-applicability` 仍待逐案審查。第二項 `pax-bureau-coverage_same-release-hosted-journeys` 尚未取得同版共享證據。[舊共享報告](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48748650488/artifacts/16503790842) 為三過、三敗、三未執行。[#3786 隔離報告](https://github.com/ajoe734/drts-fleet-platform/actions/runs/48766616836/artifacts/16515608906) 九案通過，其中 `UC10-real-cross-account-refusal` 記錄原單 `2517408e-601e-4bd0-ab21-c95edb45d3ae` 的異帳號重送回 404。
+
+本輪在 `48bb4592b` 執行 `test_shared_runtime_check.py`，8/8 通過。在 `88d6100fb` 執行七檔 Vitest，155/155 通過。兩者退出碼均為 0。完整命令及結果見 `.local/pax-bureau-journey-coverage-20261018/codex2-reopen-23ac34b2-20261214T0841Z/`。未部署或派送共享驗收。
 
 ## Current16 Guide followup WIP — exact technical limits retained
 
@@ -344,7 +379,7 @@ validation, its own candidate/CI and review are not supplied by that runtime run
 | UC13 高分評價與送出後不可修改   | 4cf8共享原完程單五星後以1星及4星重送均回409；重整隱藏評價入口，原五星及不要求聯絡保持。61fa E兩星及拒絕改分仍是舊共享證據。                                                                                                                                | 其他合法星等、標籤、留言及快速重送組合未因本次五星分支全部通過。                                                                                                                   |
 | UC14 低分評價與客服聯絡意願     | 61fa B一星同意聯絡建立同單案、E兩星拒絕聯絡無案保留；2fd897原核心與加驗的隔離流程亦通過。4cf8本次五星不要求聯絡及另行車資／服務申訴，不能替代B／E低分分支。                                                                                                | 本版共享B／E低分頁面與案件讀回尚未執行；真人客服接案、實際聯繫及通知送達未證明，建案不代表已聯繫本人。                                                                             |
 | UC15 遺失物車資與服務申訴       | 4cf8共享同一完程單建立車資與服務兩案，各經備註、指派、解決及關閉，保留建立加四動作的精確五筆歷程，以及各四筆後續完成回執與稽核編號。61fa遺失物五次原回執仍屬舊共享證據，不與本輪四次混計。                                                                 | 本次沒有重跑遺失物分支；真人聯繫、電話與錄音、實際爭議處理、失物認領及物品返還均未執行，系統結案不代表物品已歸還。                                                                 |
-| UC16 福利優惠與輪椅無障礙服務   | 既有七種服務產品、資格／權益與輪椅能力需求的規格對應已有程式核對；2fd897隔離及4cf8共享八測試均沒有真正福利資格或無障礙車司完整正向旅程。一般預約、無福利參考值與合成車司不構成本案通過。                                                                   | 福利方案／身分／區域／費用、真正合格供給、完整選址至完程，以及無專車／資格不符／取消／照護者協助均待。原轉人工提示只證明系統拒絕處理，不能聲稱轉介成功、可用專車或永久排除原需求。 |
+| UC16 福利優惠與輪椅無障礙服務   | 既有七種服務產品、資格／權益與輪椅能力需求的規格對應已有程式核對；2fd897隔離及4cf8共享八測試均沒有真正福利資格或無障礙車司完整正向旅程。後續兩筆合成車司完程另見 [UC16 同單證據](#uc16-輪椅需求的兩條路徑)，仍未證實福利資格或實車供給。                   | 福利方案／身分／區域／費用、真正合格供給、完整選址至完程，以及無專車／資格不符／取消／照護者協助均待。原轉人工提示只證明系統拒絕處理，不能聲稱轉介成功、可用專車或永久排除原需求。 |
 
 保留所有原五組與完整UC01–16條件。E04正式開立業者／歷史營運業者／已結清付款／總額通行費規格及原USER未答條件仍待；本Guide不自行回答或新增USER問題。
 unknown COMMIT只採原booking/receipt範圍，非全部audit／outbox／通知送達；3s鎖競爭仍需同key/body正常重試。
@@ -493,21 +528,65 @@ Reviewer Gemini2 先核准候選 `86df25c6abb885418457ad46955f2cace95e85b1`（`r
 
 11-28 shared run `46132725001` 因 bureau 分配與 deploy-dev rehearsal（`rehearsal-passenger.ts` 的 `rehearsalPhones`）共用同一個 `0900000000`–`0900000099` 合成池而互相碰撞；12-08 `PAX-REHEARSAL-VERIFIED-CONTACT-PHONE-20261208`（#3689）已修復 rehearsal 側在 `REQUIRE_SMS_VERIFICATION=true` 下的 contact-phone 驗證，但未解決兩池共用的碰撞根因。本輪只新開一個與 rehearsal 互斥的區段供 bureau 專用，原 rehearsal 區段、`REQUIRE_SMS_VERIFICATION` 開關語意與其餘 UC01–16 範圍不變。
 
-> **歷史紀錄。** 12 月 9 日的八鍵與空表僅記錄分池當天的狀態。#3786 起請依上方[共享驗收入口](#可執行的-shared-hosted-入口)的九鍵與最新清冊分配。
+> 12 月 9 日分池時使用八鍵。自 #3786 起，新增的 `crossAccount` 專供 UC10 第二帳號。新一輪請依[共享驗收入口](#可執行的-shared-hosted-入口)核對最新清冊，登記九個互異門號。
 
 ### bureau-reserved 門號分配規則
 
 - `0900000000`–`0900000099`：保留給 deploy-dev rehearsal 專用（`rehearsal-passenger.ts` 的 `rehearsalPhones`），bureau 不得分配。`shared-runtime-check.py`、`review-runtime.ts` 的 `bureauPhone` 均唯讀檢查並拒絕此區段用於 `PAX_BUREAU_PHONES`。
-- `0900000100`–`0900000999`：新保留給 bureau shared run 專用（`PAX_BUREAU_PHONES` 的 consent／wrong／resend／expiry／returning／trip／reliability／matching 八個 keys）。兩區段互斥，故 bureau 與同時進行的 rehearsal 不再共用帳戶狀態（OTP 嘗試次數、first-consent、contactPhoneVerified 等皆為逐號碼累積）。
+- `0900000100`–`0900000999`：新保留給 bureau shared run 專用（`PAX_BUREAU_PHONES` 的 consent／wrong／resend／expiry／returning／trip／reliability／matching，以及 PR #3786 新增的 crossAccount，共九個 keys）。兩區段互斥，故 bureau 與同時進行的 rehearsal 不再共用帳戶狀態（OTP 嘗試次數、first-consent、contactPhoneVerified 等皆為逐號碼累積）。
 - review-demo OTP 入口（`review-demo.config.ts` 的 `isSyntheticReviewMobile`、`review-demo.controller.ts` 的 OTP 路由）放寬為同時接受上述兩區段的聯集 `0900000000`–`0900000999`；`reviewDemoEnabled` 的正式環境拒絕與既有非正式環境放行不變，故此聯集僅在 review demo 啟用且非 production 時才生效。
-- 已耗用區段（bureau 專用池內，依實際觸發的 shared run 記錄；尚未有任何 run 使用新區段觸發，故目前為空）：
-
-  | 日期 | run ID | 分配（consent/wrong/resend/expiry/returning/trip/reliability/matching） |
-  | ---- | ------ | ------------------------------------------------------------------------ |
-  | （尚無） | — | — |
-
-  觸發新的 `shared_bureau=true` 前，先在此表新增一列記錄本輪選用的八個號碼與對應 run ID，避免與其他尚未結束或未來的 run 重複分配同一帳戶；不得回收仍可能被其他 in-flight run 引用的號碼。
 
 其他必要檢查：`pnpm --filter @drts/api exec vitest run tests/unit/passenger-review-demo-otp.test.ts tests/unit/passenger-review-demo-synthetic-pool.test.ts` exit0（2 檔／14 pass）；`pnpm exec vitest run tests/unit/pax-bureau-journey-coverage-20261018/review-runtime.test.ts` exit0（4 pass）；`python3 -B -m unittest discover -s tests/unit/pax-bureau-journey-coverage-20261018 -p test_shared_runtime_check.py` exit0（8 pass）；`pnpm exec eslint --max-warnings=0` 針對本輪改動檔案 exit0；`pnpm --filter @drts/contracts run build` 後 `pnpm --filter @drts/api run typecheck` 僅餘與本輪無關的既有 VM 環境缺口（`express`／`otplib`／`nodemailer`／`@drts/control-plane-auth` 型別於本機 node_modules 缺失、`voice-booking` 對 `@drts/contracts` 舊型別名稱的既有落差），皆與 `review-demo`／bureau 測試檔案無關，非本輪改動引入。
 
 未執行／需人處理：Playwright／E2E 與 hosted `shared-bureau-acceptance` job 本輪僅改 source／單元測試／本文件，尚未在任何不可變候選上觸發；merge 後的 CI、reviewer 核准與 deploy-dev 綠燈皆待走 candidate lifecycle。
+
+## 2026-12-15 UC11 補繳後可評分時的同單付款訊息
+
+Claude2 複核 [#3946](https://github.com/ajoe734/drts-fleet-platform/pull/3946) 候選 `f6288afa67c4d47b15831cfff2fa021adcb0b917`（合併 `b77119d7e`）後退修。[dev 49402085866](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49402085866/job/152063096538) 的[附件組 16818373266](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49402085866/artifacts/16818373266) 第 48–53 項顯示 B 單 `1a662501…` 的同一筆 8500 分付款第二次已扣款，一星評分已送出，第 53 項原圖外層仍顯示「扣款失敗」。圖檔 SHA-256 為 `9e39082cf186bcee0d44e7e97a42e498a024a4fc9e8aa1a7d4681617968d73f5`。這次補測 10 秒重讀前的落差，保留前述退款裁決。
+
+| 觸發情境或驗收項                                                   | 正式行為與修改                                                                                                                                                                                                                           | 舊版與修正版結果                                                                                                                                                                | 證據與待驗項                                                                                                                  |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| 同單由失敗轉為可評分                                               | `MultiTaxiService.streamPassengerAuthority` 每 3 秒取權威資料。`ReviewRideControls.ratingPhase` 以相鄰行程的同單憑證連結限定範圍，觀察既有可評分、送出確認或已評分畫面。尚未讀到扣款完成或退款時，每次狀態轉換觸發一次 `readAuthority`。 | 立即成功兩版皆過。延後成功時，舊版在可評分、一星 POST、送出確認均顯示「扣款失敗」。修正版三次均顯示「付款完成」，只用原行程事件連線。                                           | `old-17.log`、`fixed-17.log`、`clock.log`。若日後改動並列結構、憑證路徑或評分標記，須重驗即時重讀。                           |
+| 讀取中、失敗、遲到、換單及退款                                     | `review-demo/translations.ts` 的「正在確認付款狀態」只用於等候讀回。付款結果沿用帳戶歸屬檢查後的同單紀錄或重試回應與 `passengerPaymentDisplay`。                                                                                         | 舊版沒有這次即時讀取。修正版讀取失敗保留原訊息，評分確認後重讀可顯示待客服處理。舊回應不覆蓋新結果或其他訂單。原 10 秒排程仍讀取 captured 到 refunded，只有 refunded 停止輪詢。 | 兩檔付款測試含一星與聯絡意願請求。持久化、支付結果、演練開關及 HTTP／EventSource 傳輸採替身。未修改重試政策、時限或截圖步驟。 |
+| `pax-bureau-coverage_each-finding-real-evidence-and-applicability` | 延續原五組、UC01–16 和七產品表，補本次反例及修正，保留 UC12 與旅遊結算判定。                                                                                                                                                             | 前候選的登錄只適用於該版。                                                                                                                                                      | 新候選仍須獨立審查及核對逐案證據。                                                                                            |
+| `pax-bureau-coverage_same-release-hosted-journeys`                 | 按[共享驗收入口](#可執行的-shared-hosted-入口)核對同一版本與九個身分。                                                                                                                                                                   | 本輪未執行。                                                                                                                                                                    | 待共享環境實測。比對 B 單原 UUID、付款 ID、次數、金額及送出評分當刻的外層文字與原圖，勿等下一輪排程才取證。                   |
+
+證據目錄 `.local/pax-bureau-journey-coverage-20261018/codex2-uc11-20261215T0147Z/` 的 `acceptance-delta.md` 和各日誌保留命令、退出碼與版本。Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4，均設逾時。
+
+- `098e49d92809ff63361b3e14d54192c05a4f42f1` 的同兩檔測試，以目錄內 `replay-old.sh` 直接載入 #3946 兩個產品檔，12 過 5 敗（exit 1）。`pnpm exec vitest run --maxWorkers=1 --reporter=verbose tests/unit/pax-bureau-journey-coverage-20261018/ride-controls-*.test.tsx` 修正版 17 過、0 略過（exit 0）。該版僅對齊測試內報價的單號與金額，產品同 `3c159cca9`。
+- `3c159cca9` 的真時鐘 `clock.sh` 掛載正式頁面與演練 Provider，2 過。延後成功組 3102 ms 事件轉可評分、3116 ms 重讀 captured、3139 ms 送出、3154 ms 確認。這些是本機測量值。五組 Vitest 共 560 過、0 敗，7 個 hosted PostgreSQL 案例略過。Python 共享檢查器 8 過，根目錄與乘客 Web 型別檢查、i18n、ESLint 及最終測試 TSX 型別檢查均 exit 0。
+
+## 2026-12-15 UC11 同單送出一星與確認的分段取證
+
+Codex 於 11:03:46 UTC 退回 [#3993](https://github.com/ajoe734/drts-fleet-platform/pull/3993) 的取證。候選 `48a5ffebdb2e11c6ddf2e4cb1f516d18f1e3fabb` 合併為 `8d760316a1f617393a4b4428d313cda7e548ebc7`。[隔離報告 16844545003](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49443716580/artifacts/16844545003) 的 B 單同筆 8500 分付款第一次失敗、第二次扣款完成，一星 POST 回應 201。附件 49 是首敗圖，53 已顯示「評分已送出」。兩張圖都無法證明按下送出時的付款文字。保留上節 #3946 的舊失敗原圖，未證實 #3993 的付款邏輯有相同問題。
+
+[草稿 #4031](https://github.com/ajoe734/drts-fleet-platform/pull/4031) 的 `04974d64568a50b8af49154d384f0a66e89fa703` 已有取樣函式與回歸案例。此次授權在 `tests/e2e/pax-review-shared-order-demo.spec.ts` 原檔 `c77262316cfe5ac06e70b74964a864a48f5f233d` 第 1817–1835 行與必要匯入接入取樣。以下按實際取樣順序核對，JSON 附件在結束監聽時才寫入。
+
+1. **送出前**確認一星和聯絡開關 ON，保留 `B-before-rating-click-pax` 乘客全頁 PNG。此圖只代表緊鄰點擊前的畫面。
+2. **點擊當刻**只操作原按鈕一次。`tests/e2e/pax-bureau-acceptance/uc11-rating-evidence.ts` 的 `observeRatingClick` 在 click 捕獲階段核對可見的 `review-order-id`、相鄰行程的同單憑證連結，讀取外層 section 唯一可見的 `p[role=status]`。`B-rating-submission.click` 可為「付款完成」或「正在確認付款狀態」。若仍是「扣款失敗」，即使稍後恢復也須判失敗。
+3. **評分請求**由 `observeRatingPost` 從前圖之後監聽至原讀回結束。按同源、同 UUID 的 `POST /api/passenger-app/rides/{UUID}/ratings` 路徑計次，帶查詢參數也計入。`B-rating-submission.post` 須恰有一次，且由原客戶端未加查詢的請求本身回應 201。同源異單只記 `otherRidePost` 為真並拒絕。異源和 GET 不計。附件不含請求內容、查詢參數、身分、憑證或任意頁面文字。
+4. **首次確認**從點擊起觀察同一畫面。「評分已送出」或「感謝您的評價」首次可見時，立即保存同單外層文字。`B-rating-submission.confirmation` 須為「付款完成」。當刻缺件、失敗或尚待確認，後來恢復仍判失敗。獨立的一星讀回、POST 回應與畫面更新可先後抵達，共用原來一次輪詢的期限。讀到一星就停止查分，不輪詢付款結果、不加時、不重送。
+5. **確認圖**由 `recordOrderEvidence` 在取得上述觀察後讀正式 PG 或共享同單 `/record`，附上 `B-captured-low-rating-case-pax` 及其他角色圖。逐張核對乘客原圖的 UUID、階段和可見文字，不能用後圖回推點擊或首次確認的樣本。始終缺確認標記時逾時失敗，不把未確認的畫面當成確認圖。失敗時仍保存已取樣資料並解除監聽。
+
+| 觸發情境或驗收項                                                   | 舊版與修正版核對                                                                                                                                                                                             | 限制與待驗項                                                                                                              |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| 送出時付款文字不同，事後確認相同                                   | 正式 `RideDetailPage` 與 `RatingCard` 重現完成、待確認及舊失敗三種送出狀態，確認都能顯示「付款完成」。離線執行原送出段，`04974d645` 三者皆過且缺當刻證據。`e3886b715` 拒絕失敗殘留，前兩種在確認完成時通過。 | 受控的 HTTP、事件、持久化、支付、演練開關、時鐘與 jsdom 僅作離線回歸。實際瀏覽器可見性待驗。                              |
+| 缺件、跨單或付款矛盾                                               | `verifyRatingEvidence` 拒絕缺樣本、跨單、重複 POST、缺圖或同圖。比對原 `pax-payment:{UUID}` 第一次 failed、第二次 captured、相同正整數金額和一星。保留聯絡意願為真、CRM 案號及原單連結、退款終態與原期限。   | 舊報告 16844545003 缺點擊樣本，核對時拒絕。離線事件、資料列與圖檔使用替身。PNG 各一份且非空、位元不同，仍須核對原圖內容。 |
+| `pax-bureau-coverage_each-finding-real-evidence-and-applicability` | 保留原五組、UC01–16、七產品及 59 情境。UC12 重連可切回準備中，旅遊包價、零額佔位、空帳本分列，五角色仍未對單。                                                                                               | 待新 SHA 的必要 CI、同單實跑、獨審、合併與逐案重核。                                                                      |
+| `pax-bureau-coverage_same-release-hosted-journeys`                 | 未部署，未認列。依[共享驗收入口](#可執行的-shared-hosted-入口)核對同版 API、Ops、Passenger 的版本與流量、九個身分及本節原件。                                                                                | 仍需同單、追加、60 秒接單、拒派恢復、報價過期五份原旅程，另核 shared_bureau 及機關同單。                                  |
+
+`e3886b71556b1be7fa3e9820ef09711884213563` 的三檔取證及正式組件測試 45 過。五組 Vitest 回歸 60 檔共 595 項，首次 586 過、2 敗、7 略過（exit 1）。`forwarder-owned-injection.test.ts` 的 direct 和 app 子程序分別在 60320、60453 ms 失敗，原上限 60 秒。單獨重跑該檔三案皆過（exit 0），未改時限。依檔案及案例名稱含重複次數核對，合併計 588 過、7 個 hosted PostgreSQL 案例略過。Python 共享檢查器 8 過，根目錄、乘客 Web、取證與組件型別檢查、ESLint 及 i18n 皆過。Prettier 核對同單測試的兩個修改區段，原司機啟用連結的整檔換行差異保留。命令、退出碼、反例與限制見 `.local/pax-bureau-journey-coverage-20261018/codex2-uc11-bind-20261215T1151Z/acceptance-delta.md`，原函式測試見 `.local/pax-bureau-journey-coverage-20261018/codex2-uc11-submit-20261215T1104Z/acceptance-delta.md`。
+
+### 2026-12-15 UC11 重複請求及首次確認的退修
+
+Codex 於 12:20:34 UTC 退回 [#4031](https://github.com/ajoe734/drts-fleet-platform/pull/4031) 的 `2a9498ae0a6a69273d86869f5d4e4e114b8d710a`。前輪已補點擊取樣，本輪修正兩項取證判斷。下表以相同 B 段傳輸替身比較該版與 `011c50c79700956fcc8a8cea23109be3fb39d531`，未推定實際訂單有重送或付款錯誤。
+
+| 觸發情境或驗收項                                                   | 依據與實測結果                                                                                                                                                                                                                    | 限制與待驗項                                                                    |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 正式請求之前或之後另送帶查詢的 POST                                | 乘客 BFF 的 `buildTargetUrl` 保留查詢，兩次均進入 `PassengerBookingController.rateRide` 的同一路徑。舊版兩種順序都只計一次並通過。`observeRatingPost` 改按路徑計兩次並拒絕。單獨帶查詢、借用其他回應、同網址重送和混單也拒絕。    | 待核同單實際 POST 與自身回應。                                                  |
+| 一星早於 201，或 201 早於畫面                                      | `persistPassengerRating` 提交後，`rateRide` 仍須等待 `afterCommit`，`RatingCard` 收到回應後才更新。舊版兩例均只取到空確認而誤拒。B 段改用 `ratingReadback` 與 `firstConfirmation`，兩例皆通過。確認標記先於回應、分數較晚也通過。 | 始終缺標記時失敗。仍需瀏覽器核對可見性及兩張原圖。                              |
+| 首次確認失敗，後來恢復                                             | 舊版讀到恢復後的「付款完成」而放行。新版保存「扣款失敗」並拒絕。正式元件另驗到點擊時完成、確認時失敗、再讀時恢復。保留同付款 ID、金額、次數、一星、聯絡意願及 CRM 的原斷言。                                                      | jsdom、傳輸、圖片與資料替身僅用於離線回歸。                                     |
+| `pax-bureau-coverage_each-finding-real-evidence-and-applicability` | 原五組、UC01–16、七產品、59 情境、UC12、旅遊與五角色限制均保留。                                                                                                                                                                  | 待新候選完整 CI、hosted PG、瀏覽器、Codex 獨審、合併及逐案核實。                |
+| `pax-bureau-coverage_same-release-hosted-journeys`                 | 未部署，未認列。沿用[共享驗收入口](#可執行的-shared-hosted-入口)。                                                                                                                                                                | 同版三服務、九身分、五份原旅程、shared_bureau 及機關同單，須另核本節 B 單原件。 |
+
+原 B 段 23 個離線情境逐項比對，三檔 Vitest 原 45 項與新增 12 項全過，Python 共享檢查 8 過，取證及元件型別、ESLint 皆過。命令、版本、退出碼、舊版失敗及新版本核對見 `.local/pax-bureau-journey-coverage-20261018/codex2-uc11-4031-20261215T1239Z/acceptance-delta.md`。舊候選的 49538112301 和 49538112218 本輪查詢時均為 pending，未採計。

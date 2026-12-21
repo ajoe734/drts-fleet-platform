@@ -3,6 +3,14 @@ export type Locale = "en" | "zh";
 type Params = Record<string, string | number>;
 
 const en = {
+  "site.closed": "Online booking is unavailable for this program.",
+  "site.signIn": "Sign in with your partner and reopen the booking link.",
+  "site.continue": "Continue with partner sign-in",
+  "site.cardInfo":
+    "Verify eligibility with the issuer before entering passenger contact and flight details.",
+  "site.guidance": "Booking help for {topic}",
+  "site.noDecision":
+    "This link does not show an individual eligibility decision. Return to the partner to check the current status.",
   "book.travel.plan.import":
     "Import a tour plan supplied by your operator (optional)",
   "book.travel.plan.recordScope":
@@ -197,6 +205,14 @@ const en = {
   "app.title": "Partner Booking",
   "app.description":
     "White-label partner booking surface. Tenant identity is selected via the tenant slug route segment.",
+  "public.home": "Partner booking home",
+  "public.program": "Program {code}",
+  "public.trips": "Your trips",
+  "public.tripsOriginalLink":
+    "Open your original partner booking link to view your trips.",
+  "public.help": "Booking help",
+  "public.helpNoContact": "This partner has not published a support contact.",
+  "public.unavailable": "Partner booking is temporarily unavailable.",
   "root.eyebrow": "Partner Booking · White Label",
   "root.title": "Pick a tenant slug to enter the partner booking funnel.",
   "root.description":
@@ -204,20 +220,19 @@ const en = {
   "root.knownTenants": "Known reference tenants",
   "root.openTenant": "Open /{slug}",
   "root.surface.website": "Website booking",
-  "root.surface.funnel": "Seven-state funnel",
+  "root.surface.funnel": "Online booking",
   "root.surface.embed": "Banking-app embed",
   "root.surface.selector": "Surface selector",
-  "program.selector.title": "Choose a frontend surface",
+  "program.selector.title": "Partner services",
   "program.selector.body":
-    "Credit-card airport transfer has separate website and banking-app embedded entry points. Insurance and travel programs reuse the website funnel. This selector keeps the surfaces separate.",
-  "program.selector.website.eyebrow": "Standalone website",
-  "program.selector.website.title": "Website booking",
-  "program.selector.website.body":
-    "White-label booking website for cardholders, themed per issuer brand.",
-  "program.selector.funnel.eyebrow": "Program funnel QA",
-  "program.selector.funnel.title": "Website funnel states",
+    "Choose a service. To book, open the link from your partner after signing in.",
+  "program.selector.website.eyebrow": "Partner",
+  "program.selector.website.title": "Home and support",
+  "program.selector.website.body": "Find your program and contact details.",
+  "program.selector.funnel.eyebrow": "Online booking",
+  "program.selector.funnel.title": "Book a ride",
   "program.selector.funnel.body":
-    "Fixed seven-screen funnel: entry, eligibility, review, success, tracking, error, manual review.",
+    "Check eligibility and enter passenger and trip details.",
   "program.selector.embed.eyebrow": "Mobile banking webview",
   "program.selector.embed.title": "Banking-app embed",
   "program.selector.embed.body":
@@ -700,6 +715,12 @@ const en = {
 } as const;
 
 const zh = {
+  "site.closed": "本方案尚未開放線上預約。",
+  "site.signIn": "請回到合作夥伴登入，再從原預約連結進入。",
+  "site.continue": "使用合作夥伴登入繼續",
+  "site.cardInfo": "請先向發卡機構確認資格，再填寫乘客聯絡方式及航班資料。",
+  "site.guidance": "預約協助 · {topic}",
+  "site.noDecision": "此連結無法顯示個人資格結果。請回到合作夥伴查詢最新狀態。",
   "book.travel.plan.import": "匯入業者團務計畫（選用）",
   "book.travel.plan.recordScope":
     "本筆預約為所選車次。實際司機與車輛請看行程進度，其他車次請另行預約。",
@@ -873,10 +894,18 @@ const zh = {
   "read.details": "方案資料",
   "read.cancel": "取消此預約",
   "read.cancelled": "此預約已取消。",
-  "read.cancelError": "無法取消此預約，可能已取消、已完成，或已超過可取消時間。",
+  "read.cancelError":
+    "無法取消此預約，可能已取消、已完成，或已超過可取消時間。",
   "app.title": "合作預約",
   "app.description":
     "DRTS 白標合作預約入口，依合作夥伴路由提供卡友機場接送與其他方案流程。",
+  "public.home": "合作預約首頁",
+  "public.program": "合作方案 {code}",
+  "public.trips": "您的行程",
+  "public.tripsOriginalLink": "請從原本的合作預約連結查看您的行程。",
+  "public.help": "預約協助",
+  "public.helpNoContact": "此合作夥伴尚未公開客服聯絡方式。",
+  "public.unavailable": "合作預約暫時無法使用。",
   "root.eyebrow": "合作預約 · 白標入口",
   "root.title": "選擇合作夥伴入口，進入對應的預約流程。",
   "root.description":
@@ -884,20 +913,18 @@ const zh = {
   "root.knownTenants": "已知參考租戶",
   "root.openTenant": "開啟 /{slug}",
   "root.surface.website": "網站預約",
-  "root.surface.funnel": "七步 funnel 狀態",
+  "root.surface.funnel": "線上預約",
   "root.surface.embed": "網銀 App 內嵌",
   "root.surface.selector": "surface 選單",
-  "program.selector.title": "選擇要檢視的前台 surface",
+  "program.selector.title": "合作方案服務",
   "program.selector.body":
-    "信用卡機場接送有網站預約與網銀 App 內嵌兩條入口；保險與旅行社 program 則沿用同一套網站 funnel。這頁只負責導覽，不混用畫面。",
-  "program.selector.website.eyebrow": "獨立網站",
-  "program.selector.website.title": "網站預約",
-  "program.selector.website.body":
-    "給信用卡客戶直接開啟的白牌預約網站，依銀行品牌套不同版型樣式。",
-  "program.selector.funnel.eyebrow": "方案漏斗 QA",
-  "program.selector.funnel.title": "網站預約狀態稿",
-  "program.selector.funnel.body":
-    "固定七步 funnel：入口、資格、確認、成功、追蹤、錯誤、人工審查。",
+    "請選擇服務。如需預約，請登入合作夥伴後開啟預約連結。",
+  "program.selector.website.eyebrow": "合作夥伴",
+  "program.selector.website.title": "首頁與客服",
+  "program.selector.website.body": "查詢合作方案與聯絡方式。",
+  "program.selector.funnel.eyebrow": "線上預約",
+  "program.selector.funnel.title": "預約行程",
+  "program.selector.funnel.body": "查驗預約資格，填寫乘客與行程資料。",
   "program.selector.embed.eyebrow": "行動銀行 webview",
   "program.selector.embed.title": "網銀 App 內嵌",
   "program.selector.embed.body":

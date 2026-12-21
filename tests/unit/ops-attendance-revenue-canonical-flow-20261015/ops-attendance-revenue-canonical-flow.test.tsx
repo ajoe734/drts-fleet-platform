@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { buffer } from "node:stream/consumers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   cleanup,
@@ -21,9 +22,13 @@ import type {
   TenantInvoiceRecord,
   VehicleRegistryRecord,
 } from "@drts/contracts";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { ReportingFilingController } from "../../../apps/api/src/modules/reporting-filing/reporting-filing.controller";
+import { ReportingFilingService } from "../../../apps/api/src/modules/reporting-filing/reporting-filing.service";
 import AttendancePage from "../../../apps/ops-console-web/app/attendance/page";
 import { GET as exportAttendanceGet } from "../../../apps/ops-console-web/app/attendance/export/route";
 import RevenuePage from "../../../apps/ops-console-web/app/revenue/page";
+import { buildRevenueExport } from "../../../apps/ops-console-web/app/revenue/revenue-export";
 import BillingPage from "../../../apps/ops-console-web/app/billing/page";
 import { OpsAttendanceExportButton } from "../../../apps/ops-console-web/components/ops-attendance-filter-export";
 import {
@@ -42,6 +47,7 @@ const mockServerClient = vi.hoisted(() => ({
   listAttendance: vi.fn(),
   listDrivers: vi.fn(),
   listOrders: vi.fn(),
+  getOpsRevenueExportDescriptor: vi.fn(),
   listDriverTasks: vi.fn(),
   listDriverStatements: vi.fn(),
   listVehicles: vi.fn(),
@@ -253,6 +259,7 @@ beforeEach(() => {
   mockServerClient.listAttendance.mockReset();
   mockServerClient.listDrivers.mockReset();
   mockServerClient.listOrders.mockReset();
+  mockServerClient.getOpsRevenueExportDescriptor.mockReset();
   mockServerClient.listDriverTasks.mockReset();
   mockServerClient.listDriverStatements.mockReset();
   mockServerClient.listVehicles.mockReset();
@@ -619,7 +626,94 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
       expect(channelRevSum).toBe(all30d.totalRevenueMinor);
     });
 
+    const quoted = ["tenant-a", "TASK-A", "300.00", "quoted"];
+    const zero = ["tenant-b", "TASK-ZERO", "0.00", "actual"];
+    const earlier = ["tenant-a", "TASK-OCT-EARLY", "520.00", "actual"];
+    it.each([
+      ["today", "all", "ops_finance_reviewer", [quoted, zero]],
+      ["yesterday", "all", "ops_manager", []],
+      ["7d", "all", "ops_manager", [quoted, zero]],
+      ["30d", "all", "ops_finance_reviewer", [quoted, earlier, zero]],
+      ["30d", "VEH-A", "ops_finance_reviewer", [quoted, zero]],
+      ["30d", "VEH-A", "ops_manager", [quoted, zero]],
+    ] as const)(
+      "matches the %s page for vehicle %s to the CSV downloaded by %s",
+      async (period, vehicleId, role, expectedTrips) => {
+        const reference = new Date(FIXED_NOW_ISO);
+        const filters = resolveRevenueFilters({
+          period,
+          serviceBucket: "standard_taxi",
+          vehicleId,
+        });
+        const orders = controlledOrders.map((order) => ({
+          ...order,
+          tenantId: order.orderId === "ORD-ZERO" ? "tenant-b" : "tenant-a",
+        }));
+        const tasks = controlledTasks.map((task) => {
+          if (task.taskId === "TASK-A") return { ...task, fare: null };
+          if (task.taskId === "TASK-OCT-EARLY")
+            return { ...task, vehicleId: "VEH-C" };
+          return task;
+        });
+        const page = buildRevenueInsights(
+          orders,
+          tasks,
+          [],
+          filters,
+          reference,
+        );
+        const { query } = buildRevenueExport(orders, tasks, filters, reference);
+        const controller = new ReportingFilingController(
+          new ReportingFilingService(
+            new AuditNotificationService(),
+            undefined,
+            undefined,
+            undefined,
+            {
+              listOrdersForRead: async () => orders,
+              listDriverTasksForRead: async () => tasks,
+            },
+          ),
+        );
+        const file = await controller.downloadOpsRevenueExport(
+          {
+            authMode: "jwt_bearer",
+            realm: "ops",
+            actorType: "ops_user",
+            actorId: "ops-1",
+            tenantId: null,
+            roles: [role],
+            roleFamilies: ["ops"],
+            scopes: ["reports:read", "driver:read", "owned:read"],
+            requestId: "revenue-parity",
+          },
+          Object.fromEntries(
+            Object.entries(query).map(([key, value]) => [key, String(value)]),
+          ),
+        );
+        const csv = (await buffer(file.getStream())).toString("utf8");
+        const [header, ...lines] = csv.split("\r\n");
+        expect(header).toContain('"fareSource"');
+        expect(lines).toHaveLength(page.completedTrips);
+        // These fixture fields contain no quotes or separators.
+        const rows = lines.map((line) => line.slice(1, -1).split('","'));
+        expect(rows.map((row) => [row[1], row[3], row[7], row[9]])).toEqual(
+          expectedTrips,
+        );
+        expect(
+          rows.reduce((sum, row) => sum + Math.round(Number(row[7]) * 100), 0),
+        ).toBe(page.totalRevenueMinor);
+      },
+    );
+
     it("renders mounted /revenue with consistent KPI, Insight, and Channel mix numbers plus selected-period Billed label instead of hardcoded (MTD)", async () => {
+      // The API has evaluated an ops_user with no export role.
+      mockServerClient.getOpsRevenueExportDescriptor.mockResolvedValue({
+        action: "export",
+        enabled: false,
+        riskLevel: "medium",
+        disabledReasonCode: "ops_revenue_role_required",
+      });
       mockServerClient.listOrders.mockResolvedValue(controlledOrders);
       mockServerClient.listDriverTasks.mockResolvedValue(controlledTasks);
       mockServerClient.listDriverStatements.mockResolvedValue(
@@ -674,12 +768,20 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
       expect(screen.getByText("0 / 1")).toBeTruthy();
       // Actual fare of TASK-B is NT$850 (85000 minor), appearing in both Billed KPI and Channel mix row
       expect(screen.getAllByText("$850").length).toBeGreaterThanOrEqual(2);
-      // Phase 1 export button remains disabled per approved packet
       const exportBtn = screen.getByRole("button", { name: /Export/i });
       expect((exportBtn as HTMLButtonElement).disabled).toBe(true);
+      expect(
+        screen.getByTitle(/finance reviewer or operations manager/i),
+      ).toBeTruthy();
       unmountChannel();
 
       // 2. Render Insight tab with the exact same filter scope and verify identical totals
+      // Same data, now with an ops_manager descriptor.
+      mockServerClient.getOpsRevenueExportDescriptor.mockResolvedValue({
+        action: "export",
+        enabled: true,
+        riskLevel: "medium",
+      });
       const insightElement = await RevenuePage({
         searchParams: Promise.resolve({
           tab: "insight",
@@ -692,6 +794,10 @@ describe("OPS-ATTENDANCE-REVENUE-CANONICAL-FLOW-20261015", () => {
       expect(screen.getByText("Billed (Today)")).toBeTruthy();
       expect(screen.getByText("0 / 1")).toBeTruthy();
       expect(screen.getAllByText("$850").length).toBeGreaterThanOrEqual(3);
+      expect(
+        (screen.getByRole("button", { name: /Export/i }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
       unmountInsight();
 
       // 3. Render with foreign vehicleId=VEH-FOREIGN-999 -> filtered_empty in both Insight and Channel mix, and chip reflected

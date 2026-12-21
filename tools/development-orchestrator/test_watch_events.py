@@ -60,7 +60,7 @@ class WatcherBookkeepingTests(unittest.TestCase):
             mock.patch.object(watch_events, "queue_delivery_event", side_effect=AssertionError("watcher should not queue runtime events")),
             mock.patch.object(watch_events, "save_runtime_state"),
         ):
-            changed = watch_events.run_scan(config, state, replay=False, provider_capabilities={})
+            changed = watch_events.run_scan(config, state, replay=False)
 
         self.assertTrue(changed)
         self.assertNotIn("tasks", state)
@@ -269,6 +269,8 @@ class RenderWakeupMessageTests(unittest.TestCase):
         self.assertIn("Task-ID: BE-APR-NOTIFY-001", rendered)
         self.assertIn(str(watch_events.task_board_cli_path()), rendered)
         self.assertIn("tools/development-orchestrator/skills/worker-anchor-commit.md", rendered)
+        self.assertIn("審查退回後，每輪只 push 一次", rendered)
+        self.assertIn("即將 yield 或結束 session 時，先 push 保存進度", rendered)
         self.assertNotIn("{{branch_protocol}}", rendered)
 
     def test_owner_protocol_preserves_published_branch_and_pending_candidate(self) -> None:
@@ -297,6 +299,9 @@ class RenderWakeupMessageTests(unittest.TestCase):
         self.assertIn("包括 anchor commit）不得 rebase/amend 或 force push", rendered)
         self.assertIn("git merge origin/dev", rendered)
         self.assertIn("只有確認從未發布、沒有 PR/candidate", rendered)
+        self.assertIn("gh pr create --draft --base dev", rendered)
+        self.assertIn("不要在 handoff 前等它", rendered)
+        self.assertNotIn("gh pr create --draft", review)
         self.assertNotIn("git fetch origin && git rebase", rendered)
 
     def test_branch_setup_recovers_remote_anchor_when_local_branch_is_missing(self) -> None:

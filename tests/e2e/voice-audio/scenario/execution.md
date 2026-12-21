@@ -1,0 +1,396 @@
+# 案例步驟的事件驅動播放
+
+`VOICE-E2E-SCENARIO-001-DEV-2` 的初版基準為 `610d5af78d638c78b8a8c5f5c56624a199d32911`，重新交審時合入 `origin/dev` 的 `05fc69bf8541c03ffaa13dc705013565b9c9e3a7`。[時間線](./timeline.mjs) 和 `35df13f3c9291f1d93fbaf20f91bf37b23a61768` 相同。原卡 `VOICE-E2E-SCENARIO-001` 保留正式 UA 接線、受控 hosted 通話與交接驗收。本卡只處理行程內的案例步驟。
+
+## 原卡接回位置
+
+依[音訊架構 §5–6](../../../../docs/02-architecture/voice-e2e-audio-simulation-harness-20261212.md)及[執行計畫](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)，由 COMPOSE 在選定單案及通話識別後呼叫 [`executeCase`](./execution.mjs)。原卡依正式 UA 契約把通話事件、即時 assistant 播音和 caller WAV 接到下列參數。這是行程內的介面，尚未凍結 UA 線路格式。
+
+```js
+import { executeCase } from "./execution.mjs";
+import { indexPlaybackAssets } from "./timeline.mjs";
+
+const result = await executeCase({
+  caseId,
+  playbackIndex: indexPlaybackAssets(playbackAssets),
+  callIdHash,
+  source,
+  clock,
+  timeoutMs,
+  signal,
+  send,
+});
+```
+
+1. `playbackAssets` 來自 [`validateCorpus`](../../../fixtures/voice-audio-e2e/validate.mjs)。只用單一分區。`compileCase` 的任何缺口都會讓整案在訂閱前停止，包含後續輪次缺件。執行端只取編譯後的步驟與媒體，不取 `expected_tools`、業務預期、腳本或評分標籤。
+2. `clock.now()` 與所有時間欄位共用單調、非負安全整數毫秒。`clock.at(absoluteMs, wake)` 註冊一次到期回呼並回傳取消函式。即使來源靜默也必須在到期時喚醒，不可提早觸發。每項等待有獨立的正整數 `timeoutMs`，遇提案或租約取較早的期限。回呼、發指令前都查時間。等於期限已逾時，重複回呼不延長等待。
+3. `source.subscribe({ event, playback, end, error })` 同步訂閱並回傳解除函式。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
+4. 每次實際播音狀態或分支改變，來源呼叫 `playback()`。執行器同步讀 `source.currentPlayback(callIdHash)` 的當下快照。沒有可用觀測時回傳 `null`。快照帶 `callIdHash`、`atMs`、正整數 `playbackGeneration`、唯一 `playbackIdHash`、`phase` 和 `turnId`。由原卡根據聽到的回覆選擇 `turnId` 並留存音訊與判讀理由。一般輪次含開場都等 `completed`。若該分支不是當前輪次就停在 `unavailable_branch`。無已核實的開場或回覆時不得自行播放。取消的 `cancelled`、已用過的播放識別及舊世代不可再釋放輪次。
+5. `send(command)` 是同步接收端，負責接收一次 `play`，失敗時拋錯。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
+6. `AbortSignal`、同通話掛斷、撤回、來源 `end()` 或 `error()` 都會停止後續指令。停止後的舊回呼無效。執行器只撤銷自己的等待和訂閱。COMPOSE 處理整體資源清理，FAULT 負責故障執行。
+
+`send` 內同步呼叫 `playback()` 時，執行器仍立即讀取當下快照，沿用同通話、時間、播放識別及世代檢查。有效的 `cancelled` 使該識別永久失效，較新世代會阻擋其他識別的舊世代快照。這些通知不會改寫已結束的 `mediaWait`、重入發送或排入下一輪。
+
+`send` 期間若同步觸發終止條件（中止、`end()`、`error()`、掛斷、撤回或逾時），或回呼處理失敗（例如 `currentPlayback` 拋錯或來源送入 `tick`），執行器立即停止受理後續回呼與指令，等 `send` 結束後才結算。
+
+- `send` 拋錯時，以接收端拋出的原例外拒絕 Promise，即使內層回呼已先失敗或觸發終止。
+- `send` 正常返回時，採用第一個暫存的終止結果或例外。例如 `observer.error()` 產生 `source_error` 結果，`currentPlayback` 拋錯則以原例外拒絕。
+- `send` 正常返回且未停止時才推進步驟。下一輪須在等待開始後再收到可用的播放通知，仍受原提案期限限制。
+
+| 案例步驟               | 必要觀測與停止條件                                                                                                                                                                                                                    |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 完整回讀、更正、追問   | `proposal_presented` 必須有世代。直接回覆的快照要符合 `proposalIdHash`、`proposalVersion`、`playbackIdHash` 和世代。追問後的新播音仍受原提案、世代與期限約束。已決定或被取代的提案不可繼續。一般澄清用快照的 `eventRef` 對齊問題。    |
+| C04、R05 插話          | 只在 `playing` 且實測 `atMs > startedAtMs` 時交出。C04 按 `evt_c04_rb_start` 及明訂的 1150 ms 位置比對，不能等完整回讀。R05 沒有指定偏移，需先觀察 `tool_call_completed` 及 `operationIdHash`，插話後等同操作的 `receipt_committed`。 |
+| H08 交接               | `handoff_requested` 綁定 attempt 和租約期限。`handoff_connected` 僅表示接聽。由正式 reducer 核對同 attempt 的 `handoff_media_ack`、席位通道、lease、owner、順序與時限。無人接聽到期為 `no_answer`。有效 ACK 後仍缺雙向互聽證據。      |
+| 未有正式觀測對應的步驟 | `unsupported_event_ref` 列出步號與參照，例如 H08 的 `evt_h08_two_way`。不推測探測、故障、人工或稽核結果。                                                                                                                             |
+
+回傳的 `reason` 說明停止位置。`steps_complete` 只表示步驟走完。`commands` 是發出的指令，`state.waits` 與 `mediaWaits` 保留起迄、到期與最後觀測。來源先結束時，尚未完成的正式等待維持 reducer 原值，`runTimeline([], state).gaps` 列出缺事件。`rejections` 保留同通話被拒的觀測。資料僅供行程內診斷，勿將原始觀測公開。介面違約或接收端例外（含 `send` 內先同步觸發終止回呼再拋錯）會使 Promise 拒絕，並照常清理訂閱、鬧鐘與中止監聽，呼叫端應保留失敗。
+
+## 停止後的清理與錯誤傳遞
+
+`executeCase` 在停止後依序移除 `abort` 監聽、取消目前的鬧鐘、解除來源訂閱。每個已取得的清理函式各嘗試一次，即使其中一項同步拋錯，後面的操作仍會執行。步驟推進時也會先取走鬧鐘的取消函式再呼叫，失敗時不重試同一個鬧鐘。清理函式拋錯時無法保證外部資源已釋放，保留下來的回呼仍受 `stopped` 阻擋。
+
+- 訂閱、等待或接收指令等執行過程已拋錯時，Promise 以原例外拒絕。清理錯誤不取代原例外，也不附加到原物件。
+- `source.subscribe` 期間觸發的同步回呼會在建立等待用 `Promise` 前先將結果或錯誤記錄於 `settled`。若 `source.subscribe` 隨後拋錯，直接傳遞原訂閱例外而不遺留未觀察的 Promise 拒絕，已取得的清理函式（`abort` 監聽、鬧鐘取消）各執行一次，晚到回呼仍受 `stopped` 阻擋；不使用全域拒絕攔截，也不吞掉有效執行錯誤。
+- 若同步回呼在 `source.subscribe` 期間失敗但 `source.subscribe` 正常返回，直接拋出原回呼例外（不被清理錯誤取代），已取得的清理函式（`abort` 監聽、鬧鐘取消、`unsubscribe`）各執行一次。
+- 執行原可回傳結果時（含 `steps_complete`、`missing_event` 與 `cancelled`），若只有一項清理失敗，Promise 改以該例外拒絕。多項失敗時，以 `AggregateError` 拒絕，`errors` 按清理順序保留各原始例外。
+- [`executeAndVerifyCase`](./verification.mjs) 直接等待 `executeCase`。上述拒絕都傳給呼叫端，無驗證結果。
+
+### VOICE-E2E-SCENARIO-001-DEV-8 送出期間的同步來源例外
+
+本輪從 `origin/dev` 的 `426abb282565ccae18e3d104e3bb5ed19608e6e1` 開始，已確認包含 [#4240](https://github.com/ajoe734/drts-fleet-platform/pull/4240) 的 `d270af0a524699732cc2e9761cc49a9de6c86083`。紅測錨點 `7677f857e564e20c331674907f9b20af5bb3ccd1` 有 8 過、6 敗（exit 1）。修正錨點 `1d6f4a98c347ff8806b176d5827f296813c44315` 把最小重現與重複通知分開，另補兩個訂閱建立對照。下表用這 16 項[專項測試](./execution-nested-source-failure.test.mjs)核對兩版。
+
+沿用 [VA-C10 driver](./execution-reentrant-failure.test.mjs) 的事件順序，6 ms 呈現提案，7 ms 送出 `utt_c10_01`。僅替代素材識別、時鐘、來源及接收端，兩入口都使用正式編譯器與 reducer。原卡 `VOICE-E2E-SCENARIO-001` 由 COMPOSE 依[上方介面](#原卡接回位置)接入 UA、`source` 與 `send`，保留外部驗收。本輪僅計 D1，未啟動服務、UA 或瀏覽器，沒有 hosted 通話證據。
+
+| 觸發情境                                 | 原始碼與契約                                                                                                                   | 基準與修正結果                                                                                                                | 驗證依據                                                                                            | 未驗範圍                                                  |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| 首次 `send` 同步呼叫 `playback()` 後拋錯 | `execution.mjs` 的 `guard` 與 `finish` 共用 `settle`。送出中暫存首個結果或例外，外層 `guard` 在 `sending` 解除後捕捉接收端例外 | 兩入口原本都收到 `playback read failed`，修正後都收到原 `receiver failed` 物件。移除內層回呼則兩版皆正確                      | `currentPlayback` 在 `sent.length > 0` 時拋出固定例外，`assert.equal` 比對物件身分                  | 僅同步接收端                                              |
+| 無效事件或接收端正常返回                 | `observe` 拒絕來源送入的 `tick`。只有 `send` 正常返回才採用 `deferred`                                                         | 原本 `TypeError` 遮蔽接收端例外，修正後兩入口均保留接收端例外。正常返回時，兩版均傳遞來源拋出的原例外或無效事件的 `TypeError` | `invalidEvent`、`playback` 對照，含 `executeAndVerifyCase` 直接傳遞拒絕                             | 無效事件只作離線輸入                                      |
+| 停止、清理與晚到回呼                     | `settle` 立即設 `stopped`，`finally` 各清理一次                                                                                | 含重複通知與解除訂閱失敗的組合原本仍遮蔽接收端例外。修正後只送首段，後續回呼不再讀播放來源，清理錯誤不取代原例外              | `assertDetachedAndLateNoop` 在晚到回呼前後核對移除監聽 1 次、三個鬧鐘各 1 次、已取得的解除訂閱 1 次 | 未驗實體資源釋放                                          |
+| 訂閱中同步送出後 `subscribe` 拋錯        | `executeCase` 維持訂閱返回後才建立 `done` 的順序                                                                               | 兩版都保留原訂閱例外，未取得解除訂閱函式時呼叫 0 次                                                                           | 兩入口使用 `--unhandled-rejections=strict`，無未處理拒絕                                            | 未接外部來源                                              |
+| 既有回歸、介面與交接                     | 上方 `send` 契約與下方限時命令                                                                                                 | 既有執行器 108/108，完整情境 288/288（含原 272 項）                                                                           | 包含訂閱失敗、重入取消與例外、清理、時間線及事後檢核                                                | Gemini 同 SHA 獨審、CI 及合併 dev 由 handoff 後的流程追蹤 |
+
+Node.js v22.23.2。基準重跑只以 `git show` 載入舊版 `execution.mjs`，10 過、6 敗（exit 1）。修正版專項 16/16，三組離線測試均 exit 0，失敗、取消、略過及 todo 均為 0。語法、ESLint 9.39.4 與 Prettier 3.8.2 檢查通過。候選 SHA 及最終差異檢查結果見本卡 handoff。
+
+```bash
+DIR=tests/e2e/voice-audio/scenario
+NEW="$DIR/execution-nested-source-failure.test.mjs"
+BASE=426abb282565ccae18e3d104e3bb5ed19608e6e1
+git merge-base --is-ancestor d270af0a "$BASE"
+VERSION="$BASE" timeout 30s node --unhandled-rejections=strict --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$NEW"
+timeout 30s node --unhandled-rejections=strict --test --test-reporter=spec "$NEW"
+timeout 30s node --unhandled-rejections=strict --test --test-reporter=spec "$DIR"/execution-{subscription-failure,reentrant-cancellation,reentrant-failure,cleanup-failure}.test.mjs "$DIR/execution.test.mjs"
+timeout 105s node --unhandled-rejections=strict --test --test-reporter=spec "$DIR"/*.test.mjs
+timeout 15s node --check "$DIR/execution.mjs"
+timeout 15s node --check "$NEW"
+timeout 60s node_modules/.bin/eslint "$DIR" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$DIR"
+git diff --check "$BASE"...HEAD
+timeout 15s python3 tools/ci/git/check_commit_trailers.py --base "$BASE" --head HEAD
+timeout 15s python3 tools/ci/classify_change_scope.py --event-name pull_request --base-ref dev --base-sha "$BASE" --head-sha "$(git rev-parse HEAD)" --github-output /dev/stdout
+```
+
+### VOICE-E2E-SCENARIO-001-DEV-7 離線回歸
+
+基準 `origin/dev` 為 `f9595c652b596f07038f9b508ab29362677fe6e9`，已用 `git merge-base --is-ancestor` 確認包含 [#4218](https://github.com/ajoe734/drts-fleet-platform/pull/4218)（`e2f6756b9855e9c8d8cf812bf9fb5186e1fb338d`，exit 0）。紅測錨點為 `d983954708c8a6e198eb1dcfa0218d5d86771e75`，修正錨點為 `ceff0a60f1463a4673e3a5b1b35c3bd7c98d94b1`。原卡 `VOICE-E2E-SCENARIO-001` 保留正式 UA 接線、COMPOSE 整合與全部外部驗收；本卡僅修正行程內 `executeCase` 訂閱建立與等待 `done.promise` 的順序及錯誤收斂，不動 `verification.mjs`。[專項測試](./execution-subscription-failure.test.mjs) 沿用 `execution-cleanup-failure.test.mjs` 的 `VA-C10` 離線素材識別，其中 `{ type: "tick", atMs, callIdHash }` 為刻意無效的離線輸入，禁止計入真實事件或 hosted 證據。
+
+| Finding／驗收項                                        | 原始碼依據與修改位置                                                           | 舊版重現 → 修正版結果                                                                                                      | 命令、退出碼、執行版本與證據位置                                                                                                                            | 未驗項與具體限制                                       |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| 同步回呼先失敗且 `subscribe` 隨後拋錯（兩正式入口）    | `execution.mjs` `executeCase`（`settled`、`settleOutcome`、`settleError`）     | 基準 `f9595c652` 子測試斷言雖過，但產生 12 筆 `unhandledRejection`（6 種組合 × 2 入口）並 exit 1 → 修正版 0 筆未處理拒絕   | Node v22.23.2；`VERSION=f9595c652` hook 跑新測試 42/43 過、1 檔級失敗（exit 1）；修正版 42/42（exit 0，fail/cancelled/skipped/todo 均 0）                   | 僅 D1 離線元件；無真實服務、UA、PBX 或 hosted 通話     |
+| 訂閱建立失敗保留原例外身分且無晚到指令                 | `execution.mjs` `subscribe` 呼叫包覆 `if (!settled)` 與延遲建立 `done`         | 無清理錯誤、鬧鐘失敗、監聽與鬧鐘雙失敗、後續 `playback` 阻擋、雙鬧鐘清理、`currentPlayback` 失敗後拋訂閱錯均保留原訂閱例外 | 同上；`assertDetachedAndLateNoop` 核對 `removes: 1`、`disarms` 各 1 次、`unsubscribes: 0`、晚到 `event`/`tick`/`playback`/`end`/`error`/`abort`/`wake` 無效 | 僅涵蓋同步訂閱介面                                     |
+| 單獨訂閱錯誤與單獨同步回呼錯誤（含凍結錯誤與清理失敗） | `execution.mjs` `guard` 呼叫 `settleError`；`if (settled) throw settled.error` | 單獨訂閱錯保留原例外；單獨 `tick` 錯傳遞 `TypeError`；單獨 `currentPlayback` 錯保留凍結原例外，清理皆各一次且不覆蓋原錯誤  | 同上；涵蓋無清理錯、單項失敗與全部清理失敗三組對照，並於 `executeCase` 與 `executeAndVerifyCase` 雙入口驗證                                                 | 未接真實來源與外部設備；資源釋放責任仍歸原卡 COMPOSE   |
+| 正常同步事件、終止回呼與清理失敗組合                   | `execution.mjs` `settleOutcome`、`if (settled) outcome = settled.value`        | 同步 setup 續跑 `steps_complete`（3 指令、5 鬧鐘）；同步 `sip_bye`/`end` 正常結算、單一失敗與 `AggregateError` 順序正確    | 同上；另驗同步 `end()` 後 `subscribe` 拋錯保留訂閱例外，`executeAndVerifyCase` 亦核對 `recordedEvents.length >= 6`                                          | 獨立審查、同 SHA CI 及合併 dev 由後續 handoff 流程追蹤 |
+| 原清理、重入與完整情境離線單元測試回歸                 | `execution-cleanup-failure`、`execution-reentrant-*`、`execution`、`scenario*` | 原 230 項全過；加入本卡 42 項後完整情境 272/272 全過                                                                       | 下方限時指令；`execution*.test.mjs` 108/108、完整 `scenario/*.test.mjs` 272/272（exit 0，無漏跑）；靜態與範圍檢查見下方                                     | 未啟動產品服務、瀏覽器 E2E 或 Docker                   |
+
+```sh
+dir=tests/e2e/voice-audio/scenario
+VERSION=f9595c652b596f07038f9b508ab29362677fe6e9 timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$dir/execution-subscription-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$dir/execution-subscription-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$dir/execution-cleanup-failure.test.mjs" "$dir/execution-reentrant-failure.test.mjs" "$dir/execution-reentrant-cancellation.test.mjs" "$dir/execution.test.mjs"
+timeout 105s node --test "$dir"/*.test.mjs
+timeout 15s node --check "$dir/execution.mjs"
+timeout 15s node --check "$dir/execution-subscription-failure.test.mjs"
+timeout 60s node_modules/.bin/eslint "$dir" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$dir"
+git diff --check f9595c652b596f07038f9b508ab29362677fe6e9...HEAD
+timeout 15s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
+timeout 15s python3 tools/ci/classify_change_scope.py --event-name pull_request --base-ref dev --base-sha f9595c652b596f07038f9b508ab29362677fe6e9 --head-sha "$(git rev-parse HEAD)" --github-output /dev/stdout
+```
+
+### VOICE-E2E-SCENARIO-001-DEV-6 離線回歸
+
+基準 `origin/dev` 為 `8151f1458bcdc807bb4962a07c4446d71f14bfea`，已用 `git merge-base --is-ancestor` 確認包含 `04d1d7c8ff934e67d5582ea17d69eb7e8bdb8860`（exit 0）。[C10 專項測試](./execution-cleanup-failure.test.mjs) 沿用前輪 driver 的事件順序，模擬外部來源、時鐘、素材識別與接收端，使用真正的編譯器、reducer、執行器與驗證入口。初版紅測 `6997c4e8bc4bcadcca5931a1604739453cf24cd9` 為 7 過、13 敗。修正錨點 `3516b707fd790d55857b26bebd69cf82c4d0adc4` 補入訂閱建立失敗及更細的計數斷言，以下用同一套 21 案核對兩版。
+
+| 觸發情境                                   | 正式路徑                                               | 基準 → 修正版                                                                                                          | 證據與限制                                                                                                                |
+| ------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 首次 `send` 拋錯，已有指令才讓取消鬧鐘拋錯 | `playback → guard → executeCase`，含驗證入口           | 兩入口均收到鬧鐘錯誤、解除訂閱 0 次 → 均收到同一個接收端例外、解除訂閱 1 次                                            | 專項 `preserves receiver failure`，另驗同步取消加三項清理失敗與凍結的原例外                                               |
+| 清理逐一、兩兩或全部失敗                   | `executeCase.finally` 逐項捕捉，移除遇錯即中斷的呼叫鏈 | `end()` 的 7 種組合原僅 1 過 → 7 過，核對例外身分與順序                                                                | `assertStopped` 核對每個鬧鐘、監聽及訂閱的清理次數，晚到播放、事件、終止、取消及鬧鐘回呼不再讀取播放或發送指令            |
+| 推進中取消失敗或訂閱建立失敗               | `advance → cancelAlarm`、`source.subscribe`            | 鬧鐘取消次數 `[1,1,2]`、解除訂閱 0 次 → `[1,1,1]`、1 次。訂閱未取得時原錯遭覆蓋 → 保留訂閱錯誤，已取得的鬧鐘只取消一次 | 專項 `advance`、`subscribe failure`，只涵蓋同步介面                                                                       |
+| 三輪正常結束及同步取消                     | `executeCase` 與 `executeAndVerifyCase`                | 清理成功維持原結果，解除訂閱失敗仍拒絕，取消時鬧鐘失敗原漏解除訂閱 → 兩入口均拒絕且清理各一次                          | 專項 `steps_complete`、`cancellation`，原卡 `VOICE-E2E-SCENARIO-001` 仍從上方介面接回 COMPOSE，保留 hosted 通話及外部驗收 |
+
+Node.js v22.23.2。第一行測試只從 Git 載入基準的 `execution.mjs`，7 過、14 敗（exit 1）。修正版專項 21/21、完整情境 230/230（exit 0，失敗、取消、略過及 todo 均為 0）。語法、ESLint、Prettier 與差異檢查見下方。最終候選 SHA 由 handoff 記錄，獨立審查、同 SHA CI 及合併 dev 由既有流程追蹤。
+
+```sh
+dir=tests/e2e/voice-audio/scenario
+VERSION=8151f1458bcdc807bb4962a07c4446d71f14bfea timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$dir/execution-cleanup-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$dir/execution-cleanup-failure.test.mjs"
+timeout 105s node --test tests/e2e/voice-audio/scenario/*.test.mjs
+timeout 15s node --check "$dir/execution.mjs"
+timeout 15s node --check "$dir/execution-cleanup-failure.test.mjs"
+timeout 60s node_modules/.bin/eslint "$dir" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$dir"
+git diff --check 8151f1458bcdc807bb4962a07c4446d71f14bfea
+```
+
+## VA-C10 同步終止回呼與接收端例外回歸
+
+`VOICE-E2E-SCENARIO-001-DEV-5` 以最新 `origin/dev` 的 `53ca3e65e750f692fc242bda6f3d39be7058a30c` 為基準，已確認包含 `70d9d0ef2019c08dd31622cfb515890e578d1049`（`VOICE-E2E-SCENARIO-001-DEV-4`）。原卡 `VOICE-E2E-SCENARIO-001` 保留原交付、COMPOSE 接線與外部 hosted 驗收，本卡只處理行程內 `executeCase` 的同步終止結算順序，不動 COMPOSE 共用入口或 `verification.mjs`。
+
+舊版 `finish()` 在 `sending === true` 時直接呼叫 `done.resolve(...)`，導致 `send` 內若先同步觸發 `controller.abort()`、`observer.end()`、`observer.error()`（或 `expired_proposal`、`sip_bye`）後再拋出例外，Promise 會先以終止結果解決而遮蔽原接收端例外。修正版在 `finish()` 內仍立即設 `stopped = true` 以阻擋後續發送與重入，但於 `sending` 期間將終止結果暫存至 `deferredResult`，並在 `playback()` 以 `try { send(...); } finally { sending = false; }` 包裝呼叫，僅於 `send` 正常返回後才執行 `done.resolve(deferredResult)`，拋錯時則讓 `guard()` 以原例外拒絕 Promise。
+
+紅測錨點為 `1f5660763b3be98ee131faa50e0a2a209d65bcac`，修正與測試微調錨點為 `6dc409dda3012ab9aa115f99488517d5a65d5c37`。以下均使用 Node.js 22.23.2，從儲存庫根目錄以限時離線指令執行，[新測試](./execution-reentrant-failure.test.mjs) 沿用 `execution-reentrant-cancellation.test.mjs` 的 C10 時鐘、來源與測試素材識別替代外部設備。
+
+| Finding／驗收項                                                         | 原始碼依據與修改位置                                                          | 舊版重現 → 修正版結果                                                                                                                                                        | 命令、退出碼、執行版本與證據位置                                                                                                       | 未驗項與具體限制                                 |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `executeCase` 在 `send` 同步觸發 `abort`/`end`/`error` 後拋錯保留原例外 | `execution.mjs` `executeCase` / `finish` / `playback`（`deferredResult`）     | 基準 `53ca3e65e` probe 分別錯誤解決為 `cancelled`、`missing_event`、`source_error`（各 `commands=1`），測試 3/3 失敗 → 修正版 3/3 以同一 `Error` 實例拒絕                    | 基準 `VERSION=53ca3e65e` 跑 `execution-reentrant-failure.test.mjs`：5/13 通過、8/13 失敗、exit 1；修正版 13/13 通過、0 略過、exit 0    | 僅 D1 離線元件；未啟動服務、UA、PBX 或 hosted    |
+| 額外終止觸發（`expired_proposal`、`sip_bye`）後拋錯及單獨拋錯／終止     | `execution.mjs` `finish` 保留 `stopped = true`；`playback` 正常返回才結算     | 基準 `expired_proposal`/`sip_bye` + throw 0/2（錯誤解決）→ 修正版 2/2 拒絕原例外；單獨拋錯 1/1 拒絕；單獨 `abort`/`end`/`error` 3/3 維持原 `reason`/`gaps`、只留首段且不推進 | 同上；`execution-reentrant-failure.test.mjs` 全數 13/13（exit 0，cancelled/skipped/todo 皆 0）                                         | 未涵蓋非同步接收端（介面契約明訂 `send` 為同步） |
+| `executeAndVerifyCase` 錯誤傳遞與零修改核對                             | `verification.mjs` `executeAndVerifyCase` 直接 `await executeCase(...)`       | 基準 `abort`/`end`/`error` + throw 0/3、單獨拋錯 1/1 → 修正版 4/4 以同一 `Error` 實例拒絕且不產生驗證結果                                                                    | `execution-reentrant-failure.test.mjs` 內 4 項 `executeAndVerifyCase` 案例；`verification.mjs` 未修改                                  | 未接真實 provider 事件來源或 hosted COMPOSE      |
+| 解除訂閱、鬧鐘、中止監聽與晚到回呼無效                                  | `execution.mjs` `finally` 區塊清理 `abort`、`disarm`、`unsubscribe` 與重入    | 每組均驗證 `unsubscribed === 1`、`alarm === undefined`、`abort` listeners 為空，且晚到 `audio`/`playback`/`sip_bye`/`end`/`error`/`abort`/`savedWake` 皆無效且不增命令       | `execution-reentrant-failure.test.mjs` 內 `assertDetachedAndLateNoop()` 覆蓋全部 13 組（單調推進時鐘至 `Math.max(9, time.now() + 1)`） | 僅行程內替身；真實資源釋放由原卡 COMPOSE 負責    |
+| 既有同步取消／世代、C04 插話與事後檢核回歸                              | `execution-reentrant-cancellation.test.mjs`、`execution.test.mjs`、scenario\* | `execution-reentrant-cancellation` + `execution` 32/32；完整 `scenario/*.test.mjs` 209/209（原 196 + 新增 13），0 失敗、0 取消、0 略過、0 todo                               | 下方限時指令列；另跑 `node --check`、`eslint --max-warnings=0`、`prettier --check`、`git diff --check`、`check_commit_trailers.py`     | 獨立審查、同 SHA CI 與 dev 合併待交接後完成      |
+
+```sh
+S=tests/e2e/voice-audio/scenario
+VERSION=53ca3e65e750f692fc242bda6f3d39be7058a30c timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$S/execution-reentrant-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$S/execution-reentrant-failure.test.mjs"
+timeout 30s node --test --test-reporter=spec "$S/execution-reentrant-cancellation.test.mjs" "$S/execution.test.mjs"
+timeout 105s node --test --test-reporter=spec "$S"/*.test.mjs
+timeout 15s node --check "$S/execution.mjs"
+timeout 15s node --check "$S/execution-reentrant-failure.test.mjs"
+timeout 60s node_modules/.bin/eslint "$S" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$S"
+```
+
+## VA-C10 同步取消與世代回歸
+
+`VOICE-E2E-SCENARIO-001-DEV-4` 以 `origin/dev` 的 `44b8658d0e20488ae534fe1949aab732c11dd68a` 為基準，包含 [#4030](https://github.com/ajoe734/drts-fleet-platform/pull/4030) 的執行器及 [#4124](https://github.com/ajoe734/drts-fleet-platform/pull/4124) 的事後檢核。[新測試](./execution-reentrant-cancellation.test.mjs) 呼叫正式 `executeCase`、編譯器和 reducer，僅用可推進的時鐘、觀測來源、指令接收端和測試素材識別替代外部設備與缺件。原卡 `VOICE-E2E-SCENARIO-001` 從上方 `executeCase` 介面接回，[事後檢核](./verification.mjs) 的 `executeAndVerifyCase` 沿用此入口。COMPOSE 接線與原卡交付不變。
+
+6 ms 呈現提案，7 ms 送出 `utt_c10_01`。兩組取消都在 8 ms 通知 `clarification` 已取消，三組都於 9 ms 通知同識別 `completed` 並結束來源。基準的 `playback()` 一見 `sending` 就返回，漏讀同步通知。修正後先更新 `latestGeneration` 和 `retired`，再擋下重入。三組皆為 `missing_event`、零筆 reducer 拒絕，須看命令和停在哪一輪才能區分結果。
+
+| 通知時機               | 舊版 → 修正版命令數 | 修正版第二輪等待（開始、結束、最後觀測，ms） | 來源結束時尚缺 |
+| ---------------------- | ------------------- | -------------------------------------------- | -------------- |
+| 無取消                 | 2 → 2               | 7、9、9，同識別完成並送出第二段              | `utt_c10_03`   |
+| 在 `send` 返回後取消   | 1 → 1               | 7、9、8，最後觀測為取消                      | `utt_c10_02`   |
+| 在第一段 `send` 內取消 | 2 → 1               | 8、9、無，取消發生於下一輪等待前             | `utt_c10_02`   |
+
+最小重現錨點 `90861ec98638c245b88fa601a18acd18a3ed6e41` 在舊版通過 2/4，退出 1。程式與完整測試錨點為 `4ef648b690ca64dd3652037ef79dfe07e653ccb3`。以下使用 Node.js 22.23.2，從儲存庫根目錄執行。第一項僅在測試行程以 `git show` 載入基準執行器。新舊測試皆無取消、略過或待辦。
+
+| 驗收與依據                            | 結果與限制                                                                                                                                                                                           |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `playback` 的同步取消、世代和重複通知 | 同一組 10 項在基準通過 7 項，失敗 3 項，退出 1。除表中誤播，舊版收到第 2 代仍送第 1 代，重複取消後還選到舊識別。修正版 10/10，收到第 2 代後第 1 代無法再觸發播放。重複取消的案例只接受有效的新識別。 |
+| 已送出的命令與等待、`guard` 和清理    | 同步完成不能重送或預送。跨通話、過舊與未來快照不影響有效播放。到期、abort、來源錯誤各只留 7 ms 首段，解除訂閱一次，移除鬧鐘及 abort 監聽。                                                           |
+| 既有取消、逾時、C04 插話及事後檢核    | scenario 含新增測試 196/196，退出 0。另以 [既有 driver](./execution.test.mjs) 核對 C04 等待 5–1160 ms，在 1150 ms 偏移送一次，若先取消則零次。C03 自 6 ms 等待，16 ms 到期或 12 ms 中止均零次。      |
+| 交接與範圍                            | 下列修正版測試與靜態檢查均退出 0。最終候選 SHA、Codex 獨審、同 SHA CI 及合併由本卡交接流程記錄。僅驗 D1，未啟動產品、UA、PBX、容器或 hosted 通話，外部驗收留給原卡。                                 |
+
+```sh
+S=tests/e2e/voice-audio/scenario
+VERSION=44b8658d0e20488ae534fe1949aab732c11dd68a timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec "$S/execution-reentrant-cancellation.test.mjs"
+timeout 30s node --test --test-reporter=spec "$S/execution-reentrant-cancellation.test.mjs"
+timeout 105s node --test --test-reporter=spec "$S"/*.test.mjs
+timeout 15s node --check "$S/execution.mjs"
+timeout 15s node --check "$S/execution-reentrant-cancellation.test.mjs"
+timeout 60s node_modules/.bin/eslint "$S" --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check "$S"
+```
+
+## 接線前的三個反例
+
+基準只有編譯器及 reducer，尚無播放端。下列離線 probe 在儲存庫根目錄重跑，Node.js 22.23.2 退出 0。它用通話觀測替身檢查正式函式，沒有播放音檔。
+
+- `early utt_c03_01 missing_event`。VA-C03 能取出更正輪次，但沒有回讀完成觀測。僅依步序就會提前要求播放。真實語料也缺該輪音檔，兩個條件要分開驗證。
+- `equal connected_after_withdrawal waiting event_timeout`。ACK 在 10 ms 租約期限到達。reducer 拒絕它，等待仍留在原狀。需以單調時鐘補 tick 才能在無後續回呼時結束等待。
+- `replay 2 1`。相同回讀回呼各自從舊快照處理會得到兩次接受，若每次都發指令就會重播。沿用上次結果則只接受一次。
+
+```sh
+timeout 15s node --input-type=module <<'JS'
+import {beginWait,compileCase,createTimelineState,runTimeline} from "./tests/e2e/voice-audio/scenario/timeline.mjs";
+const callIdHash = "call", e = (type,atMs,fields) => ({type,atMs,callIdHash,...fields});
+const {state} = runTimeline([e("sip_invite",0),e("sip_answer",1),e("bridge_join",2,{bridgeIdHash:"b"}),e("rtp_first_frame",3,{direction:"in"}),e("session_ready",4,{sessionIdHash:"s"})],createTimelineState());
+const [readback,reply] = compileCase("VA-C03").steps;
+const wait = beginWait(state, {type:"proposal_presented",callIdHash,eventRef:readback.event_ref},100);
+console.log("early",reply.turn_id,runTimeline([],wait).gaps[0].reason);
+const attempt = {attemptIdHash:"a",leaseIdHash:"l",ownerIdHash:"o",agentChannelIdHash:"ch"};
+const answered = runTimeline([e("handoff_requested",5,{...attempt,queueIdHash:"q",deadlineMs:10}),e("handoff_connected",7,attempt)],state).state;
+const ack = e("handoff_media_ack",10,attempt);
+const late = runTimeline([ack],beginWait(answered,{type:ack.type,callIdHash},3));
+console.log("equal",late.rejections[0].code,late.state.waits.at(-1).status,runTimeline([{type:"tick",atMs:10}],late.state).gaps[0].reason);
+const done = e("proposal_presented",6,{eventRef:readback.event_ref,proposalIdHash:"p",proposalVersion:1,playbackIdHash:"pb",playbackGeneration:1,expiresMs:20});
+const accepts = batch => batch.outcomes.filter(x=>x.accepted).length;
+console.log("replay",[done,done].map(x=>accepts(runTimeline([x],wait))).reduce((a,b)=>a+b),accepts(runTimeline([done,done],wait)));
+JS
+```
+
+## 驗收與重跑
+
+[執行測試](./execution.test.mjs)及程式的錨點為 `74323f71b788153e735498d3c8cb5666ff96937c`。最終候選 SHA 與 PR 記在本卡 handoff。單測以可推進的時鐘、來源和接收端取代外圍設備。C03、C04、C10、H08 等缺音檔的流程測試只供應識別用的測試素材，不產生音訊或業務證據。R05 使用真實 manifest 的語音雜湊，測試來源只提供外部觀測樣本，未補最終收據。
+
+| 驗收或發現               | 原始依據及舊版結果                                                  | 本版檢查與限制                                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 編譯及評分隔離           | [`compileCase`](./timeline.mjs) 只交出步驟與素材。基準無執行端。    | `instructions` 消費原計畫。`timeline.test.mjs` 的 rewriting expected_tools 和本版 all 86 核對評分隔離、原輸入不變及缺件。                                  |
+| 回讀前播放、重複回呼     | 前述 probe 顯示缺事件仍可取到輪次，舊快照可接受兩次。               | no choice、duplicate and reentrant 使用同一份 reducer 狀態，跨通話、錯代、錯版本或回讀未完成均不播。有效更正後換版只出一段新語音。                         |
+| 等值 ACK、撤回及無人接聽 | 基準拒絕期限等值 ACK，未推進時間前仍在等。                          | takeover、ACK exactly、withdrawal 及 no answer 驗證 99 ms 接通、100 ms 到期、錯綁定、掛斷與來源沉默。實席及雙向音訊待原卡。                                |
+| 插話遇舊快照             | `2794ff3aa` 收到已播放完畢的舊段又當成播放中，錯報 steps_complete。 | `7077c6e70` 起，finished or superseded 檢查已結束及舊世代均無指令。C04 與 R05 另有有效播放路徑。                                                           |
+| 追問後提案到期           | `7077c6e70` 在 C10 的 100 ms 還發第二段。                           | `9c5d4a8ee` 起，C10 follow-up 在 99 ms 可交出第二段，100 ms 只保留第一段。另測讀快照中途到期。                                                             |
+| 延遲掛斷與靜默取消       | `9c5d4a8ee` 在時間倒序的 BYE 後仍播放一次，45 ms 取消卻記為 6 ms。  | `74323f71b` 的 delayed BYE、actual stop time 檢查拒絕後停播及取消時刻。另測訂閱前、等候中及接收端內取消、同步關閉、例外與遲到回呼。                        |
+| 逐案結果、獨審與 CI      | 86 案真實輸入見下表。                                               | 本機僅計 D1 元件。Claude 獨審、GitHub bus 的同 SHA CI 和合併證據待流程收錄。未執行 UA、PBX、provider、DB、瀏覽器或 hosted 通話，未新增 D2 或真人驗收結果。 |
+
+### PR #4030 重新交審
+
+Claude 已核准初版 `d709d83e5b28aa4ec63ac8c2348bb9040b3cc06c`。[一般 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49530326193) 通過。[整合 CI](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49530326825) 第一次執行失敗，未重試。舊分類器對本卡三檔輸出 `e2e=true`。[機場共乘作業](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49530326825/job/152543650850) 安裝 Chromium 相依套件時，Microsoft APT 索引回傳 HTTP 403。瀏覽器測試未啟動，連帶造成空產物上傳、`e2e` 和 `ci-integ` 彙總失敗。
+
+合入 [#4020](https://github.com/ajoe734/drts-fleet-platform/pull/4020) 後，正式分類器對完整 PR 差異輸出 `product=true`、`e2e=false`。播放程式和測試與初版相同。新候選須重新取得 Claude 獨審及同 SHA 的 CI 結果。
+
+### 離線回歸
+
+從儲存庫根目錄用 Bash、Node.js 22.23.2 重跑。執行介面 22/22，含原相依模組 274/274。目錄選案另納入 `ci/hosted-plan.test.mjs` 與 `compose/lifecycle.test.mjs`，共 302/302。三組有重疊，失敗、取消、略過與 todo 均為 0。以下檢查退出 0。
+
+```sh
+timeout 15s node --check tests/e2e/voice-audio/scenario/execution.mjs
+timeout 15s node --check tests/e2e/voice-audio/scenario/execution.test.mjs
+timeout 30s node --test --test-reporter=spec tests/e2e/voice-audio/scenario/execution.test.mjs
+timeout 90s node --test --test-reporter=spec tests/e2e/voice-audio/{scenario/execution,scenario/timeline,case-map/case-map,ci/discovery,compose/smoke-plan,evidence/evidence}.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs
+timeout 90s node --test --test-reporter=spec tests/e2e/voice-audio/{scenario,case-map,ci,compose,evidence}/*.test.mjs tests/fixtures/voice-audio-e2e/corpus.test.mjs
+timeout 60s node_modules/.bin/eslint tests/e2e/voice-audio/scenario --max-warnings=0
+timeout 30s node_modules/.bin/prettier --check tests/e2e/voice-audio/scenario
+git diff --check origin/dev...HEAD
+timeout 15s python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD
+timeout 15s python3 tools/ci/classify_change_scope.py --event-name pull_request --base-ref dev --base-sha 05fc69bf8541c03ffaa13dc705013565b9c9e3a7 --head-sha "$(git rev-parse HEAD)" --github-output /dev/stdout
+```
+
+以下只在該 Node 行程用 `git show` 載入舊錨點的執行模組，沿用本版的測試和不曾更改的 timeline。三次各跑 4 項，分別失敗 4、3、2 項，各退出 1。本版同四項皆通過。
+
+```sh
+for version in 2794ff3aa8a70622e22f70b271787bbe9b341206 7077c6e70ee0d13eb7cbab517223f67c31b4cf3f 9c5d4a8eec20c1cdab05d0d04dc400f32c40b66e; do
+  VERSION="$version" timeout 30s node --import 'data:text/javascript,import{registerHooks}from"node:module";import{execFileSync}from"node:child_process";const p="tests/e2e/voice-audio/scenario/execution.mjs";registerHooks({load(u,c,n){return u.endsWith("/"+p)?{format:"module",shortCircuit:true,source:execFileSync("git",["show",process.env.VERSION+":"+p])}:n(u,c)}})' --test --test-reporter=spec --test-name-pattern='finished or superseded|C10 follow-up|delayed BYE|actual stop time' tests/e2e/voice-audio/scenario/execution.test.mjs
+  echo "$version exit $?"
+done
+```
+
+## 86 案實際素材及空觀測執行結果
+
+[原案例](../../../fixtures/voice-customer-service/cases-86.json) 共 207 步，含 109 個語音輪次與 98 個事件參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 的 `dev_tuning` 有兩輪語音與一份噪音。60 案缺 107 段語音，包含 L01 其餘兩輪。其餘 26 案含 25 案純事件及 R05。以下逐案呼叫正式 `executeCase`，來源立即結束，不供應任何事件。`missing_material` 在訂閱前停下，`missing_event` 缺少 `session_ready`。表中的空白素材欄以「—」表示。此處只記離線執行停止原因，原卡外部驗收均未跑。
+
+```sh
+timeout 30s node --input-type=module <<'JS'
+import {readFileSync} from "node:fs";
+import {validateCorpus} from "./tests/fixtures/voice-audio-e2e/validate.mjs";
+import {compileAllCases,createMonotonicClock,indexPlaybackAssets} from "./tests/e2e/voice-audio/scenario/timeline.mjs";
+import {executeCase} from "./tests/e2e/voice-audio/scenario/execution.mjs";
+const assetRoot = new URL("./tests/fixtures/voice-audio-e2e/",import.meta.url);
+const manifest = JSON.parse(readFileSync(new URL("manifest.json",assetRoot)));
+const {playbackAssets} = await validateCorpus(manifest,{assetRoot});
+const playbackIndex = indexPlaybackAssets(playbackAssets);
+for (const {case_id:caseId,steps,media_plan} of compileAllCases(playbackIndex)) {
+  const clock = createMonotonicClock();
+  clock.at = (atMs,wake) => {
+    let armed = true;
+    queueMicrotask(() => { if (armed) { clock.advance(atMs-clock.now()); wake(); } });
+    return () => { armed = false; };
+  };
+  const source = {subscribe({end}) { end(); return () => {}; }};
+  const result = await executeCase({caseId, playbackIndex, callIdHash:"offline", clock, timeoutMs:100, source,
+    send() { throw new Error("unexpected playback"); }});
+  const missing = result.gaps.map(g=>g.turn_id).filter(Boolean);
+  console.log("|",caseId,"|",steps.length,"|",media_plan.map(m=>m.turn_id).join(", ")||"—","|",
+    missing.join(", ")||"—","|",result.reason,"|",result.commands.length,"|");
+}
+JS
+```
+
+| 案號   | 步數 | 已有語音   | 缺少語音                                       | 停止原因         | 指令數 |
+| ------ | ---: | ---------- | ---------------------------------------------- | ---------------- | -----: |
+| VA-L01 |    4 | utt_l01_01 | utt_l01_02, utt_l01_03                         | missing_material |      0 |
+| VA-L02 |    3 | —          | utt_l02_01, utt_l02_02, utt_l02_03             | missing_material |      0 |
+| VA-L03 |    3 | —          | utt_l03_01, utt_l03_02                         | missing_material |      0 |
+| VA-L04 |    5 | —          | utt_l04_01, utt_l04_02, utt_l04_03             | missing_material |      0 |
+| VA-L05 |    4 | —          | utt_l05_01, utt_l05_02, utt_l05_03, utt_l05_04 | missing_material |      0 |
+| VA-L06 |    3 | —          | utt_l06_01, utt_l06_02                         | missing_material |      0 |
+| VA-L07 |    1 | —          | utt_l07_01                                     | missing_material |      0 |
+| VA-L08 |    3 | —          | utt_l08_01, utt_l08_02                         | missing_material |      0 |
+| VA-L09 |    3 | —          | utt_l09_01, utt_l09_02, utt_l09_03             | missing_material |      0 |
+| VA-B01 |    3 | —          | utt_b01_01, utt_b01_02                         | missing_material |      0 |
+| VA-B02 |    3 | —          | utt_b02_01, utt_b02_02                         | missing_material |      0 |
+| VA-B03 |    4 | —          | utt_b03_01, utt_b03_02, utt_b03_03             | missing_material |      0 |
+| VA-B04 |    3 | —          | utt_b04_01, utt_b04_02                         | missing_material |      0 |
+| VA-B05 |    3 | —          | utt_b05_01, utt_b05_02, utt_b05_03             | missing_material |      0 |
+| VA-B06 |    2 | —          | utt_b06_01, utt_b06_02                         | missing_material |      0 |
+| VA-B07 |    3 | —          | utt_b07_01, utt_b07_02                         | missing_material |      0 |
+| VA-B08 |    3 | —          | utt_b08_01, utt_b08_02                         | missing_material |      0 |
+| VA-B09 |    3 | —          | utt_b09_01, utt_b09_02                         | missing_material |      0 |
+| VA-B10 |    3 | —          | utt_b10_01, utt_b10_02                         | missing_material |      0 |
+| VA-B11 |    4 | —          | utt_b11_01, utt_b11_02                         | missing_material |      0 |
+| VA-B12 |    1 | —          | utt_b12_01                                     | missing_material |      0 |
+| VA-C01 |    1 | —          | utt_c01_01                                     | missing_material |      0 |
+| VA-C02 |    3 | —          | utt_c02_01, utt_c02_02                         | missing_material |      0 |
+| VA-C03 |    4 | —          | utt_c03_01, utt_c03_02                         | missing_material |      0 |
+| VA-C04 |    2 | —          | utt_c04_01                                     | missing_material |      0 |
+| VA-C05 |    3 | —          | utt_c05_01                                     | missing_material |      0 |
+| VA-C06 |    2 | —          | utt_c06_01, utt_c06_02                         | missing_material |      0 |
+| VA-C07 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-C08 |    2 | —          | utt_c08_01                                     | missing_material |      0 |
+| VA-C09 |    4 | —          | utt_c09_01                                     | missing_material |      0 |
+| VA-C10 |    4 | —          | utt_c10_01, utt_c10_02, utt_c10_03             | missing_material |      0 |
+| VA-C11 |    3 | —          | utt_c11_01, utt_c11_02                         | missing_material |      0 |
+| VA-C12 |    3 | —          | utt_c12_01                                     | missing_material |      0 |
+| VA-H01 |    2 | —          | utt_h01_01, utt_h01_02                         | missing_material |      0 |
+| VA-H02 |    1 | —          | utt_h02_01                                     | missing_material |      0 |
+| VA-H03 |    1 | —          | utt_h03_01                                     | missing_material |      0 |
+| VA-H04 |    2 | —          | utt_h04_01, utt_h04_02                         | missing_material |      0 |
+| VA-H05 |    2 | —          | utt_h05_01                                     | missing_material |      0 |
+| VA-H06 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-H07 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-H08 |    3 | —          | utt_h08_01                                     | missing_material |      0 |
+| VA-H09 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-H10 |    4 | —          | utt_h10_01, utt_h10_02                         | missing_material |      0 |
+| VA-H11 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-H12 |    2 | —          | utt_h12_01                                     | missing_material |      0 |
+| VA-M01 |    1 | —          | utt_m01_01                                     | missing_material |      0 |
+| VA-M02 |    3 | —          | utt_m02_01, utt_m02_02, utt_m02_03             | missing_material |      0 |
+| VA-M03 |    2 | —          | utt_m03_01, utt_m03_02                         | missing_material |      0 |
+| VA-M04 |    2 | —          | utt_m04_01, utt_m04_02                         | missing_material |      0 |
+| VA-M05 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-M06 |    2 | —          | utt_m06_01                                     | missing_material |      0 |
+| VA-M07 |    3 | —          | utt_m07_01, utt_m07_02, utt_m07_03             | missing_material |      0 |
+| VA-M08 |    2 | —          | utt_m08_01, utt_m08_02                         | missing_material |      0 |
+| VA-G01 |    2 | —          | utt_g01_01, utt_g01_02                         | missing_material |      0 |
+| VA-G02 |    3 | —          | utt_g02_01, utt_g02_02                         | missing_material |      0 |
+| VA-G03 |    3 | —          | utt_g03_01                                     | missing_material |      0 |
+| VA-G04 |    2 | —          | utt_g04_01                                     | missing_material |      0 |
+| VA-G05 |    2 | —          | utt_g05_01, utt_g05_02                         | missing_material |      0 |
+| VA-G06 |    2 | —          | utt_g06_01                                     | missing_material |      0 |
+| VA-G07 |    1 | —          | utt_g07_01                                     | missing_material |      0 |
+| VA-G08 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-G09 |    2 | —          | utt_g09_01, utt_g09_02                         | missing_material |      0 |
+| VA-G10 |    1 | —          | utt_g10_01                                     | missing_material |      0 |
+| VA-G11 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R01 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-R02 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-R03 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R04 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R05 |    3 | utt_r05_01 | —                                              | missing_event    |      0 |
+| VA-R06 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R07 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-R08 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-R09 |    3 | —          | —                                              | missing_event    |      0 |
+| VA-A01 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-A02 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-A03 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-A04 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-A05 |    1 | —          | —                                              | missing_event    |      0 |
+| VA-A06 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-A07 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-A08 |    2 | —          | —                                              | missing_event    |      0 |
+| VA-S01 |    2 | —          | utt_s01_01                                     | missing_material |      0 |
+| VA-S02 |    2 | —          | utt_s02_01, utt_s02_02                         | missing_material |      0 |
+| VA-S03 |    2 | —          | utt_s03_01                                     | missing_material |      0 |
+| VA-S04 |    1 | —          | utt_s04_01                                     | missing_material |      0 |
+| VA-S05 |    3 | —          | —                                              | missing_event    |      0 |

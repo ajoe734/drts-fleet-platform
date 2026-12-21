@@ -1,0 +1,643 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+type IssueRow = { 編號?: string; ID?: string };
+type CapabilityRow = {
+  ID: string;
+  狀態: string;
+  目前證據與限制: string;
+  "缺口／下一個驗收條件": string;
+};
+type CoverageMap = Record<
+  string,
+  {
+    implementation_tasks: string[];
+    verification_tasks: string[];
+    source_refs: string[];
+  }
+>;
+
+type MarkdownTable = {
+  headers: string[];
+  rows: Record<string, string>[];
+};
+
+const REPO_ROOT = path.resolve(__dirname, "../../../..");
+const UAT_DIR = path.join(REPO_ROOT, "docs/04-uat/system-remediation-20260906");
+
+const BARE_PLACEHOLDERS = new Set([
+  "",
+  "-",
+  "—",
+  "–",
+  "tbd",
+  "tba",
+  "n/a",
+  "na",
+  "none",
+  "todo",
+  "null",
+  "undefined",
+]);
+
+const EXPECTED_SPECIFIED_TASKS: ReadonlyArray<{
+  taskId: string;
+  sha: string;
+}> = [
+  {
+    taskId: "PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123",
+    sha: "1c48a4ef3d98beafaf1ab6c1c567651908f34717",
+  },
+  {
+    taskId: "SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123",
+    sha: "44f2a2665c8f3108d3d8b7986c75ac9c207ca291",
+  },
+  {
+    taskId: "SR-LIVE-MAIL-001",
+    sha: "d579f74831c16b24edde920083fa8e3360f454fc",
+  },
+  {
+    taskId: "SR-LIVE-OPS-001",
+    sha: "89502f7fc0ebf920db5143ef9568b9ad3d03a04d",
+  },
+  {
+    taskId: "UV-EXEC-028",
+    sha: "f4952385c4cfdbea142e426b33e5cd5d40b4e7a4",
+  },
+  {
+    taskId: "SR-LIVE-INVOICE-MAIL-20261007",
+    sha: "3f9a9afc5b9b002423ea97ddfc24ab9ac05c8310",
+  },
+  {
+    taskId: "SR-LIVE-GLOBAL-UX-20261007",
+    sha: "e7e6b85f98561e6b419d198c657018e038f2eefe",
+  },
+];
+
+const PARENT_DEPENDS_ON = [
+  "SR-RELEASE-001",
+  "SR-LIVE-ENTRY-001",
+  "SR-LIVE-MAIL-001",
+  "SR-LIVE-PUSH-001",
+  "SR-LIVE-DOC-001",
+  "SR-LIVE-FINANCE-001",
+  "SR-LIVE-MAP-001",
+  "SR-LIVE-DRIVER-001",
+  "SR-LIVE-FORWARD-001",
+  "SR-LIVE-OPS-001",
+  "UV-EXEC-028",
+  "SR-LIVE-INVOICE-MAIL-20261007",
+  "SR-LIVE-GLOBAL-UX-20261007",
+  "UV-EXEC-029",
+  "PUSH-CHANNEL-PG-QA-20261006",
+  "SR-GCP-ARTIFACT-ACTIVATION-20261004",
+  "C125-REAL-UPLOAD-STORAGE-20261005",
+  "SR-OPS-CAPACITY-FAILCLOSED-20261012",
+  "PAX-ACCOUNT-SESSION-20261009",
+  "PAX-FARE-QUOTE-20261009",
+] as const;
+
+function splitTableLine(line: string): string[] {
+  const trimmed = line.trim();
+  const body = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  return body.split("|").map((cell) => cell.trim());
+}
+
+function isSeparatorLine(line: string): boolean {
+  const cells = splitTableLine(line);
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function extractSection(markdown: string, headingPrefix: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const start = lines.findIndex((line) => line.startsWith(headingPrefix));
+  if (start === -1) {
+    throw new Error(`Missing section heading: ${headingPrefix}`);
+  }
+  const headingLevel = headingPrefix.match(/^#+/)?.[0].length ?? 2;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const m = lines[i]?.match(/^(#+)\s/);
+    if (m?.[1] && m[1].length <= headingLevel) {
+      end = i;
+      break;
+    }
+  }
+  return lines.slice(start, end).join("\n");
+}
+
+function extractTables(sectionMarkdown: string): MarkdownTable[] {
+  const lines = sectionMarkdown.split(/\r?\n/);
+  const tables: MarkdownTable[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const headerLine = lines[i] ?? "";
+    const sepLine = lines[i + 1] ?? "";
+    if (
+      headerLine.trim().startsWith("|") &&
+      sepLine.trim().startsWith("|") &&
+      isSeparatorLine(sepLine)
+    ) {
+      const headers = splitTableLine(headerLine);
+      const rows: Record<string, string>[] = [];
+      i += 2;
+      while (i < lines.length && (lines[i] ?? "").trim().startsWith("|")) {
+        const cells = splitTableLine(lines[i] ?? "");
+        if (cells.length !== headers.length) {
+          throw new Error(
+            `Column count mismatch (${cells.length} vs ${headers.length}) at row: ${lines[i]}`,
+          );
+        }
+        const record: Record<string, string> = {};
+        headers.forEach((h, idx) => {
+          record[h] = cells[idx] ?? "";
+        });
+        rows.push(record);
+        i += 1;
+      }
+      tables.push({ headers, rows });
+      continue;
+    }
+    i += 1;
+  }
+  return tables;
+}
+
+function isSubstantiveCell(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && !BARE_PLACEHOLDERS.has(trimmed.toLowerCase());
+}
+
+function validateFinalAcceptanceDocument(
+  finalAcceptanceMd: string,
+  sources: {
+    findings: IssueRow[];
+    newGaps: IssueRow[];
+    capabilities: CapabilityRow[];
+    coverage: CoverageMap;
+  },
+): string[] {
+  const errors: string[] = [];
+
+  if (
+    !finalAcceptanceMd.includes("不得宣稱母卡外部 live 驗收完成") ||
+    !finalAcceptanceMd.includes("尚未完成")
+  ) {
+    errors.push("missing_parent_non_claim_disclaimer");
+  }
+  for (const dep of PARENT_DEPENDS_ON) {
+    if (!finalAcceptanceMd.includes(dep)) {
+      errors.push(`missing_parent_dependency:${dep}`);
+    }
+  }
+
+  // Section 1: 44 issues
+  const issueSection = extractSection(finalAcceptanceMd, "## 1.");
+  const issueTables = extractTables(issueSection);
+  if (issueTables.length !== 1) {
+    errors.push(`issue_table_count:${issueTables.length}`);
+  } else {
+    const issueRows = issueTables[0]!.rows;
+    const expectedIssues = [...sources.findings, ...sources.newGaps].map(
+      (x) => x.編號 ?? x.ID ?? "",
+    );
+    const seenIssues = new Set<string>();
+    const issueToCaps = new Map<string, string[]>();
+    for (const [cid, entry] of Object.entries(sources.coverage)) {
+      for (const ref of entry.source_refs) {
+        const list = issueToCaps.get(ref) ?? [];
+        list.push(cid);
+        issueToCaps.set(ref, list);
+      }
+    }
+
+    if (issueRows.length !== 44) {
+      errors.push(`issue_row_count:${issueRows.length}`);
+    }
+
+    const requiredCols = [
+      "問題 ID",
+      "對應能力 ID",
+      "關聯任務（實作 / 驗收）",
+      "候選 SHA",
+      "獨立審查（review）",
+      "CI run",
+      "Merge SHA",
+      "Live 證據狀態",
+    ];
+    for (const row of issueRows) {
+      const iid = row["問題 ID"] ?? "";
+      if (!iid || seenIssues.has(iid)) {
+        errors.push(`issue_duplicate_or_empty:${iid}`);
+      }
+      seenIssues.add(iid);
+      for (const col of requiredCols) {
+        if (!isSubstantiveCell(row[col])) {
+          errors.push(`issue_empty_col:${iid}:${col}`);
+        }
+      }
+      const expectedCaps = (issueToCaps.get(iid) ?? []).sort();
+      const actualCaps = (row["對應能力 ID"] ?? "")
+        .split(/[,，\s]+/)
+        .filter((x) => /^C\d{3}$/.test(x))
+        .sort();
+      if (JSON.stringify(actualCaps) !== JSON.stringify(expectedCaps)) {
+        errors.push(`issue_cap_mismatch:${iid}`);
+      }
+      const taskText = row["關聯任務（實作 / 驗收）"] ?? "";
+      if (
+        taskText.includes("SR-LIVE-") &&
+        !(row["Live 證據狀態"] ?? "").includes("待驗")
+      ) {
+        errors.push(`issue_live_not_marked_pending:${iid}`);
+      }
+    }
+    for (const expectedId of expectedIssues) {
+      if (!seenIssues.has(expectedId)) {
+        errors.push(`issue_missing:${expectedId}`);
+      }
+    }
+  }
+
+  // Section 5: unverified full_system keys (checked before capability pass guard)
+  const unverifiedSection = extractSection(finalAcceptanceMd, "## 5.");
+  const unverifiedTables = extractTables(unverifiedSection);
+  let fullSystemKeysUnverified = true;
+  if (unverifiedTables.length !== 1 || unverifiedTables[0]!.rows.length !== 2) {
+    errors.push("unverified_table_invalid");
+  } else {
+    for (const key of [
+      "full_system_candidate_sha",
+      "full_system_role_journey_evidence",
+    ]) {
+      const row = unverifiedTables[0]!.rows.find((r) =>
+        (r["驗收鍵"] ?? "").includes(key),
+      );
+      if (!row) {
+        errors.push(`unverified_key_missing:${key}`);
+        continue;
+      }
+      const state = row["核實狀態"] ?? "";
+      if (state !== "未核實、待補") {
+        errors.push(`unverified_key_bad_state:${key}`);
+        fullSystemKeysUnverified = false;
+      }
+      const sourcesCol =
+        row["已查核來源（看板、ai-task-archive.jsonl、既有 PR）"] ?? "";
+      for (const requiredSource of [
+        "看板",
+        "ai-task-archive.jsonl",
+        "既有 PR",
+      ]) {
+        if (!sourcesCol.includes(requiredSource)) {
+          errors.push(`unverified_key_missing_source:${key}:${requiredSource}`);
+        }
+      }
+    }
+  }
+
+  // Section 2: 134 capabilities
+  const capSection = extractSection(finalAcceptanceMd, "## 2.");
+  const capTables = extractTables(capSection);
+  if (capTables.length !== 2) {
+    errors.push(`cap_table_count:${capTables.length}`);
+  } else {
+    const summaryRows = capTables[0]!.rows;
+    const capRows = capTables[1]!.rows;
+    const counts = { pass: 0, "deferred-excluded": 0, 待驗: 0 };
+    const seenCaps = new Set<string>();
+    const excludedSet = new Set(
+      sources.capabilities
+        .filter((c) => c.狀態 === "範圍排除")
+        .map((c) => c.ID),
+    );
+
+    if (capRows.length !== 134) {
+      errors.push(`cap_row_count:${capRows.length}`);
+    }
+
+    for (const row of capRows) {
+      const cid = row["能力 ID"] ?? "";
+      if (!cid || seenCaps.has(cid)) {
+        errors.push(`cap_duplicate_or_empty:${cid}`);
+      }
+      seenCaps.add(cid);
+      const status = row["總驗收狀態"] ?? "";
+      if (
+        status !== "pass" &&
+        status !== "deferred-excluded" &&
+        status !== "待驗"
+      ) {
+        errors.push(`cap_invalid_status:${cid}:${status}`);
+      } else {
+        counts[status] += 1;
+      }
+      const reason = row["來源理由／待驗缺口"] ?? "";
+      if (!isSubstantiveCell(reason)) {
+        errors.push(`cap_empty_reason:${cid}`);
+      }
+      if (status === "deferred-excluded") {
+        if (!excludedSet.has(cid)) {
+          errors.push(`cap_unauthorized_exclusion:${cid}`);
+        }
+        if (
+          !reason.includes("SR-SCOPE-001") &&
+          !reason.includes("capabilities.json")
+        ) {
+          errors.push(`cap_exclusion_missing_source:${cid}`);
+        }
+      }
+      if (excludedSet.has(cid) && status !== "deferred-excluded") {
+        errors.push(`cap_excluded_wrong_status:${cid}:${status}`);
+      }
+      if (fullSystemKeysUnverified && status === "pass") {
+        errors.push(`cap_premature_pass:${cid}`);
+      }
+    }
+
+    for (const c of sources.capabilities) {
+      if (!seenCaps.has(c.ID)) {
+        errors.push(`cap_missing:${c.ID}`);
+      }
+    }
+
+    if (counts.pass + counts["deferred-excluded"] + counts["待驗"] !== 134) {
+      errors.push("cap_total_not_134");
+    }
+
+    const summaryMap = new Map(
+      summaryRows.map((r) => [r["總驗收狀態"] ?? "", Number(r["筆數"])]),
+    );
+    if (
+      summaryMap.get("pass") !== counts.pass ||
+      summaryMap.get("deferred-excluded") !== counts["deferred-excluded"] ||
+      summaryMap.get("待驗") !== counts["待驗"] ||
+      summaryMap.get("總計") !== 134
+    ) {
+      errors.push("cap_summary_mismatch");
+    }
+  }
+
+  // Section 3: P01-P10
+  const pSection = extractSection(finalAcceptanceMd, "## 3.");
+  const pTables = extractTables(pSection);
+  if (pTables.length !== 1) {
+    errors.push(`p_table_count:${pTables.length}`);
+  } else {
+    const pRows = pTables[0]!.rows;
+    if (pRows.length !== 10) {
+      errors.push(`p_row_count:${pRows.length}`);
+    }
+    for (let idx = 1; idx <= 10; idx += 1) {
+      const pid = `P${String(idx).padStart(2, "0")}`;
+      const row = pRows.find((r) => r["原索引"] === pid);
+      if (!row) {
+        errors.push(`p_missing:${pid}`);
+        continue;
+      }
+      for (const value of Object.values(row)) {
+        if (!isSubstantiveCell(value)) {
+          errors.push(`p_empty_col:${pid}`);
+        }
+      }
+      if (pid === "P04" || pid === "P10") {
+        const conclusion = row["對帳結論與未解缺口"] ?? "";
+        const statusCol = row["對應原任務與現況"] ?? "";
+        const [history, ...continuations] = statusCol.split("<br>");
+        if (
+          !history?.includes("歷史映射未核實") ||
+          !conclusion.startsWith("未解") ||
+          !conclusion.includes("禁止臆造工作 ID")
+        ) {
+          errors.push(`p_unverified_guard_missing:${pid}`);
+        }
+        const taskPrefix =
+          pid === "P04" ? "RETIRED-WEB-SHELLS-" : "AV-ROC-RECORDER-";
+        if (
+          !continuations.some((line) => line.includes(taskPrefix)) ||
+          /均無現行|無可掛接之現行任務/.test(Object.values(row).join(" "))
+        ) {
+          errors.push(`p_continuation_missing:${pid}`);
+        }
+        if (pid === "P10" && !conclusion.includes("mock")) {
+          errors.push("p10_mock_guard_missing");
+        }
+        if (pid === "P10" && !conclusion.includes("實車未驗收")) {
+          errors.push("p10_real_vehicle_guard_missing");
+        }
+      }
+    }
+  }
+
+  // Section 4: 7 specified merged/prerequisite tasks
+  const spec7Section = extractSection(finalAcceptanceMd, "## 4.");
+  const spec7Tables = extractTables(spec7Section);
+  if (spec7Tables.length !== 1 || spec7Tables[0]!.rows.length !== 7) {
+    errors.push("spec7_table_invalid");
+  } else {
+    for (const expected of EXPECTED_SPECIFIED_TASKS) {
+      const row = spec7Tables[0]!.rows.find(
+        (r) => r["任務 ID"] === expected.taskId,
+      );
+      if (!row) {
+        errors.push(`spec7_missing:${expected.taskId}`);
+        continue;
+      }
+      if (!(row["候選／審查／CI／合併版本"] ?? "").includes(expected.sha)) {
+        errors.push(`spec7_sha_mismatch:${expected.taskId}`);
+      }
+      const hitCaps: string[] = [];
+      const hitIssues = new Set<string>();
+      for (const [cid, entry] of Object.entries(sources.coverage)) {
+        if (
+          entry.implementation_tasks.includes(expected.taskId) ||
+          entry.verification_tasks.includes(expected.taskId)
+        ) {
+          hitCaps.push(cid);
+          entry.source_refs.forEach((r) => hitIssues.add(r));
+        }
+      }
+      const actualHitCaps = (row["直接命中之能力（coverage.json）"] ?? "")
+        .split(/[,，\s]+/)
+        .filter((x) => /^C\d{3}$/.test(x))
+        .sort();
+      const actualHitIssues = (row["直接命中之問題（coverage.json）"] ?? "")
+        .split(/[,，\s]+/)
+        .filter((x) => /^[RN]\d{2}$/.test(x))
+        .sort();
+      if (JSON.stringify(actualHitCaps) !== JSON.stringify(hitCaps.sort())) {
+        errors.push(`spec7_cap_hit_mismatch:${expected.taskId}`);
+      }
+      if (
+        JSON.stringify(actualHitIssues) !==
+        JSON.stringify([...hitIssues].sort())
+      ) {
+        errors.push(`spec7_issue_hit_mismatch:${expected.taskId}`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+function loadCanonicalInputs() {
+  const readJson = <T>(relPath: string): T =>
+    JSON.parse(fs.readFileSync(path.join(UAT_DIR, relPath), "utf8")) as T;
+  return {
+    srAcceptMd: fs.readFileSync(path.join(UAT_DIR, "SR-ACCEPT-001.md"), "utf8"),
+    finalAcceptanceMd: fs.readFileSync(
+      path.join(UAT_DIR, "final-acceptance.md"),
+      "utf8",
+    ),
+    findings: readJson<IssueRow[]>("source/findings.json"),
+    newGaps: readJson<IssueRow[]>("source/new-gaps.json"),
+    capabilities: readJson<CapabilityRow[]>("source/capabilities.json"),
+    coverage: readJson<CoverageMap>("coverage.json"),
+  };
+}
+
+describe("SR-ACCEPT-001-DEV-6 offline final-acceptance reconciliation", () => {
+  it("preserves SR-ACCEPT-001.md 107 prerequisites, 44-issue mapping, and DEV-6 handback record", () => {
+    const { srAcceptMd, coverage, findings, newGaps } = loadCanonicalInputs();
+
+    const activeSection = extractSection(srAcceptMd, "## 尚待核實的前置");
+    const activeTables = extractTables(activeSection);
+    expect(activeTables.length).toBeGreaterThanOrEqual(2);
+    expect(activeTables[0]!.rows).toHaveLength(15);
+    expect(activeTables[1]!.rows).toHaveLength(7);
+
+    const archiveSection = extractSection(srAcceptMd, "## 歸檔前置的版本核對");
+    const archiveTables = extractTables(archiveSection);
+    expect(archiveTables.length).toBeGreaterThanOrEqual(2);
+    expect(archiveTables[0]!.rows).toHaveLength(88);
+    expect(archiveTables[1]!.rows).toHaveLength(4);
+    expect(15 + 88 + 4).toBe(107);
+
+    const mappingSection = extractSection(srAcceptMd, "## 44 項問題對應的能力");
+    const mappingTables = extractTables(mappingSection);
+    expect(mappingTables[0]!.rows).toHaveLength(44);
+    const expectedIds = [...findings, ...newGaps].map(
+      (x) => x.編號 ?? x.ID ?? "",
+    );
+    expect(mappingTables[0]!.rows.map((r) => r["問題"])).toEqual(expectedIds);
+    for (const row of mappingTables[0]!.rows) {
+      const iid = row["問題"] ?? "";
+      const mappedCaps = (row["能力 ID"] ?? "")
+        .split(/[,，\s]+/)
+        .filter((x) => /^C\d{3}$/.test(x))
+        .sort();
+      const expectedCaps = Object.entries(coverage)
+        .filter(([, entry]) => entry.source_refs.includes(iid))
+        .map(([cid]) => cid)
+        .sort();
+      expect(mappedCaps).toEqual(expectedCaps);
+    }
+
+    expect(srAcceptMd).toContain("SR-ACCEPT-001-DEV 前置版");
+    expect(srAcceptMd).toContain("SR-ACCEPT-001-DEV-6 比對與接回紀錄");
+    expect(srAcceptMd).toContain("a9fe501a14bc84e17fd06f0c7728892095e9c16d");
+    expect(srAcceptMd).toContain("e2dd20654caaec53fc2a282738672a0ef6aade13");
+    expect(srAcceptMd).toContain("eb22694eab4892f529301f83df3aca917da50f55");
+  });
+
+  it("validates final-acceptance.md across 44 issues, 134 capabilities, P01-P10, 7 specified tasks, and unverified keys", () => {
+    const { finalAcceptanceMd, findings, newGaps, capabilities, coverage } =
+      loadCanonicalInputs();
+
+    const errors = validateFinalAcceptanceDocument(finalAcceptanceMd, {
+      findings,
+      newGaps,
+      capabilities,
+      coverage,
+    });
+    expect(errors).toEqual([]);
+  });
+
+  it("rejects empty or placeholder cells in any of the 44-issue evidence columns", () => {
+    const { finalAcceptanceMd, findings, newGaps, capabilities, coverage } =
+      loadCanonicalInputs();
+
+    const mutated = finalAcceptanceMd.replace(
+      /^(\| R02 \|[^|]*\|[^|]*\|[^|]*\|[^|]*\|)[^|]*(\|.*)$/m,
+      "$1 — $2",
+    );
+    expect(mutated).not.toBe(finalAcceptanceMd);
+    const errors = validateFinalAcceptanceDocument(mutated, {
+      findings,
+      newGaps,
+      capabilities,
+      coverage,
+    });
+    expect(errors).toContain("issue_empty_col:R02:CI run");
+  });
+
+  it("rejects 134-capability sum mismatch, unauthorized exclusions, and premature pass claims", () => {
+    const { finalAcceptanceMd, findings, newGaps, capabilities, coverage } =
+      loadCanonicalInputs();
+
+    const wrongStatus = finalAcceptanceMd.replace(
+      /(\| C001 \|[^\n]*\| )待驗( \| )/,
+      "$1pass$2",
+    );
+    const passErrors = validateFinalAcceptanceDocument(wrongStatus, {
+      findings,
+      newGaps,
+      capabilities,
+      coverage,
+    });
+    expect(passErrors).toContain("cap_premature_pass:C001");
+    expect(passErrors).toContain("cap_summary_mismatch");
+
+    const badExclusion = finalAcceptanceMd.replace(
+      /(\| C001 \|[^\n]*\| )待驗( \| )/,
+      "$1deferred-excluded$2",
+    );
+    const exclErrors = validateFinalAcceptanceDocument(badExclusion, {
+      findings,
+      newGaps,
+      capabilities,
+      coverage,
+    });
+    expect(exclErrors).toContain("cap_unauthorized_exclusion:C001");
+  });
+
+  it.each(["P04", "P10"])(
+    "keeps %s history unresolved alongside current work",
+    (id) => {
+      const sources = loadCanonicalInputs();
+      const row = new RegExp(`^\\| ${id} \\|.*$`, "m");
+      const mutated = sources.finalAcceptanceMd.replace(row, (line) =>
+        line.replace("歷史映射未核實", "歷史映射已核實"),
+      );
+      expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+        `p_unverified_guard_missing:${id}`,
+      );
+    },
+  );
+
+  it.each(["full_system_candidate_sha", "full_system_role_journey_evidence"])(
+    "requires checked sources and pending status for %s",
+    (key) => {
+      const sources = loadCanonicalInputs();
+      const row = new RegExp("^\\| `" + key + "` \\|.*$", "m");
+      const mutate = (from: string, to: string) =>
+        sources.finalAcceptanceMd.replace(row, (line) =>
+          line.replace(from, to),
+        );
+      expect(
+        validateFinalAcceptanceDocument(
+          mutate("ai-task-archive.jsonl", "local-note-only"),
+          sources,
+        ),
+      ).toContain(`unverified_key_missing_source:${key}:ai-task-archive.jsonl`);
+      expect(
+        validateFinalAcceptanceDocument(
+          mutate("未核實、待補", "驗收通過"),
+          sources,
+        ),
+      ).toContain(`unverified_key_bad_state:${key}`);
+    },
+  );
+});

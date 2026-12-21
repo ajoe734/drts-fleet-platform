@@ -18,7 +18,10 @@ import {
   View,
 } from "react-native";
 import {
+  type DriverMatchingSuppression,
+  type DriverOpsInstruction,
   type DriverTaskAction,
+  type DriverTaskListResponse,
   type EmptyStateEnvelope,
   type NotificationRecord,
   PLATFORM_CODE_FORWARDER_SANDBOX,
@@ -31,6 +34,8 @@ import {
   type PlatformPresenceRecord,
   type PlatformPresenceSummary,
   type ShiftRecord,
+  type UiRefreshMetadata,
+  type UnifiedDriverTaskListResponse,
   type UnifiedDriverTaskView,
 } from "@drts/contracts";
 import type { CanvasTone } from "@drts/ui-web/canvas-tokens";
@@ -45,6 +50,11 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverMatchingSuppressionBanner,
+  DriverOpsInstructionList,
+  DriverRefreshMetadataBar,
+} from "../components/ops-instruction/driver-ops-instruction";
 import {
   buildFallbackUnifiedDriverTaskView,
   hasUnifiedTaskSyncIssue,
@@ -86,6 +96,9 @@ type WorkspaceRoute =
 
 type WorkspaceLoadResult = {
   taskViews: UnifiedDriverTaskView[];
+  taskRefresh: UiRefreshMetadata | null;
+  taskOpsInstructions: DriverOpsInstruction[];
+  taskMatchingSuppressions: DriverMatchingSuppression[];
   orderMap: Record<string, DriverTaskOrderSummary>;
   taskFallbackMode: boolean;
   taskLoadError: string | null;
@@ -219,6 +232,9 @@ const REFRESH_TIER_INTERVAL_MS: Record<RefreshTier, number | null> = {
 
 const INITIAL_WORKSPACE: WorkspaceLoadResult = {
   taskViews: [],
+  taskRefresh: null,
+  taskOpsInstructions: [],
+  taskMatchingSuppressions: [],
   orderMap: {},
   taskFallbackMode: false,
   taskLoadError: null,
@@ -717,16 +733,73 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
 
   const loadTaskViews = async (): Promise<{
     tasks: UnifiedDriverTaskView[];
+    refresh: UiRefreshMetadata | null;
+    opsInstructions: DriverOpsInstruction[];
+    matchingSuppressions: DriverMatchingSuppression[];
     fallbackMode: boolean;
   }> => {
     try {
+      const clientWithMeta = client as typeof client & {
+        listUnifiedDriverTasksWithMeta?: () => Promise<UnifiedDriverTaskListResponse>;
+      };
+      if (typeof clientWithMeta.listUnifiedDriverTasksWithMeta === "function") {
+        const metaResult = await clientWithMeta.listUnifiedDriverTasksWithMeta();
+        if (Array.isArray(metaResult)) {
+          return {
+            tasks: metaResult,
+            refresh: null,
+            opsInstructions: [],
+            matchingSuppressions: [],
+            fallbackMode: false,
+          };
+        }
+        return {
+          tasks: metaResult.items ?? [],
+          refresh: metaResult.refresh ?? null,
+          opsInstructions: metaResult.opsInstructions ?? [],
+          matchingSuppressions: metaResult.matchingSuppressions ?? [],
+          fallbackMode: false,
+        };
+      }
       const tasks = await client.listUnifiedDriverTasks();
-      return { tasks, fallbackMode: false };
+      return {
+        tasks,
+        refresh: null,
+        opsInstructions: [],
+        matchingSuppressions: [],
+        fallbackMode: false,
+      };
     } catch (unifiedError) {
       try {
+        const clientWithLegacyMeta = client as typeof client & {
+          listDriverTasksWithMeta?: () => Promise<DriverTaskListResponse>;
+        };
+        if (typeof clientWithLegacyMeta.listDriverTasksWithMeta === "function") {
+          const legacyResponse =
+            await clientWithLegacyMeta.listDriverTasksWithMeta();
+          if (
+            legacyResponse &&
+            typeof legacyResponse === "object" &&
+            !Array.isArray(legacyResponse) &&
+            Array.isArray(legacyResponse.items)
+          ) {
+            return {
+              tasks: legacyResponse.items.map(
+                buildFallbackUnifiedDriverTaskView,
+              ),
+              refresh: legacyResponse.refresh ?? null,
+              opsInstructions: legacyResponse.opsInstructions ?? [],
+              matchingSuppressions: legacyResponse.matchingSuppressions ?? [],
+              fallbackMode: true,
+            };
+          }
+        }
         const legacyTasks = await client.listDriverTasks();
         return {
           tasks: legacyTasks.map(buildFallbackUnifiedDriverTaskView),
+          refresh: null,
+          opsInstructions: [],
+          matchingSuppressions: [],
           fallbackMode: true,
         };
       } catch {
@@ -752,6 +825,9 @@ async function loadWorkspaceData(): Promise<WorkspaceLoadResult> {
 
   if (tasksResult.status === "fulfilled") {
     next.taskViews = tasksResult.value.tasks;
+    next.taskRefresh = tasksResult.value.refresh;
+    next.taskOpsInstructions = tasksResult.value.opsInstructions;
+    next.taskMatchingSuppressions = tasksResult.value.matchingSuppressions;
     next.taskFallbackMode = tasksResult.value.fallbackMode;
 
     next.orderMap = await loadDriverOrderSummaries(
@@ -2862,6 +2938,67 @@ export default function WorkspaceIndex() {
           body={localizeDriverText(workspace.platformLoadError)}
         />
       ) : null}
+
+      <DriverRefreshMetadataBar
+        refresh={workspace.platformSummary?.refresh ?? workspace.taskRefresh}
+        fallbackGeneratedAt={workspace.loadedAt}
+      />
+
+      <DriverMatchingSuppressionBanner
+        suppressions={Array.from(
+          new Map(
+            [
+              ...(workspace.platformSummary?.matchingSuppressions ?? []),
+              ...workspace.taskMatchingSuppressions,
+            ].map((item) => [item.suppressionId, item]),
+          ).values(),
+        )}
+      />
+
+      <DriverOpsInstructionList
+        instructions={Array.from(
+          new Map(
+            [
+              ...(workspace.platformSummary?.opsInstructions ?? []),
+              ...workspace.taskOpsInstructions,
+            ].map((item) => [item.instructionId, item]),
+          ).values(),
+        )}
+        canHandleAction={(instruction, descriptor) =>
+          (Boolean(instruction.platformCode) &&
+            (descriptor.action === "reauth" ||
+              descriptor.action === "go_offline" ||
+              descriptor.action === "go_online" ||
+              descriptor.action === "bind" ||
+              descriptor.action === "unbind")) ||
+          Boolean(instruction.taskId || instruction.platformCode)
+        }
+        onActionPress={(instruction, descriptor) => {
+          if (
+            instruction.platformCode &&
+            (descriptor.action === "reauth" ||
+              descriptor.action === "go_offline" ||
+              descriptor.action === "go_online" ||
+              descriptor.action === "bind" ||
+              descriptor.action === "unbind")
+          ) {
+            router.push({
+              pathname: "/platform-presence",
+              params: {
+                platformCode: instruction.platformCode,
+                action: descriptor.action,
+              },
+            });
+          } else if (instruction.taskId) {
+            router.push({
+              pathname: "/trip",
+              params: { taskId: instruction.taskId },
+            });
+          } else if (instruction.platformCode) {
+            navigateTo("/platform-presence");
+          }
+        }}
+      />
 
       {persistentSosNotification ? (
         <Banner

@@ -22,6 +22,7 @@ from common import (
     load_config,
     load_json,
     load_status,
+    normalize_agent_id,
     relpath,
     render_template,
     run_command,
@@ -32,15 +33,18 @@ from common import (
 )
 from github_command_parser import GitHubCommand, parse_command
 from control_plane.domain.chair_policy import (
-    candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, retained_ci_retry,
+    candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
 )
 from control_plane.domain.dispatch_policy import claim_snapshot, material_task_fingerprint
+from control_plane.domain.task_records import _task_branch
 from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
 
 COMMENT_MARKER = "<!-- pantheon-bus -->"
+UI_E2E_WORKFLOW = ".github/workflows/ci-integ.yml"
+UI_E2E_ENVIRONMENT = "ui-e2e-after-approval"
 MAX_PROCESSED_IDS = 2000
 
 
@@ -109,6 +113,65 @@ def trim_text(value: str | None, limit: int = 400) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 3].rstrip() + "..."
+
+
+_HTTP_STATUS_IN_TEXT_RE = re.compile(r"\bhttp\s+(\d{3})\b", re.IGNORECASE)
+
+
+def classify_candidate_read_error(exc: Exception) -> str:
+    """A safe, de-identified label for an isolated single-candidate GitHub
+    read failure (DEV-FIX-1992273A4B060926).
+
+    Raw `gh` stderr can carry account identifiers, emails, or other repo
+    detail that must never land in the activity log. Every per-candidate
+    isolation site logs only this classification -- never `str(exc)` -- plus
+    the already-structured, safe locating fields (task_id, github_pr).
+    """
+    text = str(exc)
+    match = _HTTP_STATUS_IN_TEXT_RE.search(text)
+    if match:
+        return f"github_http_{match.group(1)}"
+    if "did not return" in text.lower():
+        return "malformed_response"
+    return "github_read_error"
+
+
+def note_workflow_run_lookup_failure(
+    config: dict[str, Any],
+    unverified_candidates: set[str] | None,
+    task_id: Any,
+    pr_number: int,
+) -> None:
+    """Record a single candidate's unverifiable CI read (DEV-FIX-1992273A4B060926
+    F1/F1d).
+
+    `candidate_pr_observation`/`candidate_ci_status` set
+    `workflowRunLookupFailed` on the observation for several distinct reasons
+    that all amount to the same thing -- this round's CI evidence for this
+    one candidate cannot be trusted: the Actions fetch itself failing, a
+    fetch that succeeded but returned data foreign to this head (missing,
+    conflicting, or foreign-head workflow runs), or the PR read itself
+    reporting a state/check-rollup shape `gh` never legitimately returns.
+    Every call site that reads that flag isolates it the same de-identified
+    way: mark the task unverified for the rest of this sync cycle (so a
+    later, unrelated stage never treats a stale board field as freshly
+    reconfirmed) and log only the PR number and task id, never raw GitHub
+    response text.
+    """
+    if unverified_candidates is not None:
+        unverified_candidates.add(str(task_id))
+    write_activity_log(
+        config,
+        {
+            "type": "github_candidate_workflow_run_lookup_failed",
+            "task_id": task_id,
+            "message": (
+                f"PR #{pr_number} CI evidence unavailable or unverifiable this round; "
+                "not trusting CI evidence."
+            ),
+            "github_pr": pr_number,
+        },
+    )
 
 
 def infer_repo_slug(config: dict[str, Any], bus_state: dict[str, Any]) -> str | None:
@@ -198,9 +261,61 @@ def run_gh_process(args: list[str], *, timeout_seconds: float) -> subprocess.Com
         return subprocess.CompletedProcess(["gh", *args], process.returncode or 0, stdout, stderr)
 
 
+# Connectivity, auth, and rate-limit failures are global: they apply to
+# every candidate in this round, not just the one being read when `gh`
+# reported them. They must reach the caller's offline backoff rather than
+# being isolated as a single candidate's bad read (DEV-FIX-1992273A4B060926).
+# Prior rounds only matched specific `gh` phrasings for these failures, which
+# missed other equally-valid wordings for the exact same condition (e.g.
+# "HTTP 401: Unauthorized" with no "bad credentials"/"requires authentication"
+# text at all). Detecting the HTTP status code itself, not just one vendor's
+# chosen phrase for it, covers every wording of the same global condition.
+_GLOBAL_GITHUB_FAILURE_MARKERS = (
+    "error connecting to api.github.com",
+    "check your internet connection",
+    "dial tcp",
+    "no such host",
+    "bad credentials",
+    "requires authentication",
+    "rate limit exceeded",
+    "too many requests",
+    "exceeded a secondary rate limit",
+)
+# 401 (auth failure) and 429 (rate limited) are unconditionally global: no
+# wording of either ever describes a single candidate's own state. 403 is
+# ambiguous -- it is also returned for an ordinary single-resource permission
+# denial -- so it only counts as global alongside an explicit rate-limit or
+# abuse-detection signal in the same message.
+_UNCONDITIONAL_GLOBAL_HTTP_STATUS = frozenset({"401", "429"})
+_RATE_LIMIT_SIGNAL_RE = re.compile(r"rate limit|abuse detection", re.IGNORECASE)
+
+
+def _is_global_github_failure(combined: str) -> bool:
+    lowered = combined.lower()
+    if any(marker in lowered for marker in _GLOBAL_GITHUB_FAILURE_MARKERS):
+        return True
+    status_match = _HTTP_STATUS_IN_TEXT_RE.search(combined)
+    if not status_match:
+        return False
+    status = status_match.group(1)
+    if status in _UNCONDITIONAL_GLOBAL_HTTP_STATUS:
+        return True
+    if status == "403" and _RATE_LIMIT_SIGNAL_RE.search(combined):
+        return True
+    return False
+
+
 def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
     if not command_exists("gh"):
-        raise GitHubBusError("GitHub CLI `gh` is not installed.")
+        # A missing `gh` binary fails every candidate's read the same way,
+        # not just the one being attempted right now -- it is exactly the
+        # kind of global condition the offline backoff exists for, not a
+        # per-candidate read error to isolate and retry immediately
+        # (DEV-FIX-1992273A4B060926).
+        message = "GitHub CLI `gh` is not installed."
+        if allow_offline:
+            raise GitHubBusOffline(message)
+        raise GitHubBusError(message)
     timeout_seconds = 8.0
     try:
         cfg = load_config()
@@ -217,13 +332,13 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
     if proc.returncode == 0:
         return proc
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-    lowered = combined.lower()
-    if allow_offline and (
-        "error connecting to api.github.com" in lowered
-        or "check your internet connection" in lowered
-        or "dial tcp" in lowered
-        or "no such host" in lowered
-    ):
+    # `gh`'s own exit-code contract (`gh help exit-codes`) reserves 4 for
+    # "the command requires authentication" unconditionally -- it is a
+    # global identity failure regardless of what wording that particular
+    # `gh` version put in stderr, so it must reach the offline backoff
+    # the same way the 401/429 status-code and phrase markers below do
+    # (DEV-FIX-1992273A4B060926).
+    if allow_offline and (proc.returncode == 4 or _is_global_github_failure(combined)):
         raise GitHubBusOffline(trim_text(combined, 600))
     raise GitHubBusError(trim_text(combined, 600))
 
@@ -231,7 +346,17 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
 def gh_json(args: list[str]) -> Any:
     proc = run_gh(args)
     text = (proc.stdout or "").strip()
-    return json.loads(text) if text else None
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        # A single candidate's response being truncated/invalid JSON is that
+        # candidate's own bad read, not a global outage -- it must isolate
+        # like any other malformed response, never propagate past the
+        # per-candidate catch as a raw, unclassified exception
+        # (DEV-FIX-1992273A4B060926).
+        raise GitHubBusError(f"GitHub did not return parseable JSON ({exc.__class__.__name__})") from exc
 
 
 def ensure_temp_body(text: str) -> Path:
@@ -314,6 +439,10 @@ def repair_missing_label(
 
     try:
         run_gh(["label", "create", label, "--repo", repo])
+    except GitHubBusOffline:
+        # A global outage is not this label's problem to isolate; let the
+        # caller apply the usual backoff (DEV-FIX-1992273A4B060926).
+        raise
     except GitHubBusError as create_exc:
         _LABELS_UNAVAILABLE.setdefault(repo, set()).add(label)
         write_activity_log(
@@ -369,6 +498,38 @@ def parse_number_from_url(url: str) -> int | None:
     return None
 
 
+def _coerce_pr_number(value: Any) -> int | None:
+    """Validate a PR/issue number from a GitHub read or the board cache.
+
+    A plain truthiness check (the prior behavior) lets a malformed-but-exit-0
+    `gh` response -- e.g. `number` coming back as a non-numeric string --
+    through to a bare `int()` call. That raises `ValueError`, which is not a
+    `GitHubBusError`: it escapes every per-candidate isolation `except
+    GitHubBusError` in this module and aborts the whole sync round. Worse, if
+    the bad value is cached into `review_pr["number"]` first, every later
+    round's cache-hit path re-raises the same `ValueError` with zero GitHub
+    requests, so the candidate can never recover even once GitHub is back up
+    (DEV-FIX-1992273A4B060926).
+
+    `str.isdigit()` is not a safe guard for this: it returns `True` for
+    Unicode digit characters (e.g. the superscript "²") that `int()`
+    still cannot parse, which raised the exact same escaping `ValueError`
+    this function exists to prevent. Attempt the conversion directly and
+    treat any failure as "not a usable number" (DEV-FIX-1992273A4B060926).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        try:
+            coerced = int(value.strip())
+        except ValueError:
+            return None
+        return coerced if coerced > 0 else None
+    return None
+
+
 def find_existing_issue(repo: str, task_id: str) -> dict[str, Any] | None:
     data = gh_json(["issue", "list", "--repo", repo, "--state", "open", "--search", f'"[OpsBus] {task_id}" in:title', "--json", "number,title,url,state,labels"])
     if isinstance(data, list) and data:
@@ -392,9 +553,58 @@ def find_existing_pr(repo: str, branch: str, base: str) -> dict[str, Any] | None
         "number,title,url,headRefName,headRefOid,state",
     ]
     data = gh_json(args)
-    if isinstance(data, list) and data:
-        return data[0]
-    return None
+    if not isinstance(data, list):
+        # `null`/non-array JSON is a malformed read, not evidence the PR
+        # doesn't exist -- treating it as "no PR" sent the caller to create
+        # a duplicate PR instead of isolating this candidate's bad read
+        # (DEV-FIX-1992273A4B060926).
+        raise GitHubBusError("GitHub did not return pr list as a JSON array")
+    if not data:
+        return None
+    row = data[0]
+    if not isinstance(row, dict) or _coerce_pr_number(row.get("number")) is None:
+        # A present-but-invalid `number` (e.g. a non-numeric string) is a
+        # malformed read, not a usable PR reference. Raising here keeps it
+        # out of the board cache entirely, instead of letting a bare int()
+        # downstream raise ValueError and poison review_pr forever.
+        raise GitHubBusError("GitHub returned a PR list entry with an invalid number")
+    if str(row.get("headRefName") or "") != branch:
+        # `--head branch` asks GitHub to filter by head branch; a result
+        # for a different branch is not "no PR" (which would send the
+        # caller to create a duplicate) nor a usable match -- it is a
+        # malformed read. Returning it let the caller cache this task's own
+        # `branch` alongside the wrong PR's number, which then looked
+        # self-consistent to `cached_pr_matches_candidate` forever: a
+        # review for an unrelated PR on the wrong branch could clear this
+        # candidate's real signoff, and the cache never fell back to a
+        # fresh branch search even once the real PR became findable
+        # (DEV-FIX-1992273A4B060926).
+        raise GitHubBusError("GitHub returned a PR list entry for a different head branch")
+    if str(row.get("state") or "").upper() != "OPEN":
+        # `--state open` asked GitHub to filter to only OPEN PRs; a row that
+        # still comes back MERGED/CLOSED despite that filter is not "no PR"
+        # (which would send the caller to `pr create`, risking a duplicate)
+        # and it is not a usable match either -- it is a malformed/stale
+        # read. Returning it let the caller adopt a historical PR on this
+        # branch/sha as if it were this candidate's own live PR, driving an
+        # unbound candidate straight to a fabricated `done`/`closed`
+        # transition from a MERGED/CLOSED row the "open" filter was supposed
+        # to exclude (DEV-FIX-1992273A4B060926 F1). An already formally
+        # bound `pr_url` never reaches this function at all (`bound_task_pr`
+        # short-circuits it above its callers), so its own legitimate
+        # MERGED/CLOSED transitions are unaffected.
+        raise GitHubBusError("GitHub returned a pr list entry that violates the requested open-state filter")
+    number = _coerce_pr_number(row.get("number"))
+    if str(row.get("url") or "") != f"https://github.com/{repo}/pull/{number}":
+        # A `url` that does not name the exact repo/number just matched is a
+        # malformed/foreign read, not this PR's real identity --
+        # `candidate_pr_observation` already rejects the same shape for
+        # `pr view`; `pr list` needs the same guard so a fabricated string
+        # cannot reach the board cache or an activity-log `github_url`
+        # field as if it were this PR's canonical URL
+        # (DEV-FIX-1992273A4B060926 F1/F3).
+        raise GitHubBusError("GitHub returned a PR list entry with a mismatched url")
+    return row
 
 
 def bound_task_pr(task: dict[str, Any], branch: str, candidate_sha: str) -> dict[str, Any] | None:
@@ -413,7 +623,11 @@ def bound_task_pr(task: dict[str, Any], branch: str, candidate_sha: str) -> dict
 
 
 def cached_pr_matches_candidate(review_pr: Any, branch: str, candidate_sha: str) -> bool:
-    if not isinstance(review_pr, dict) or not review_pr.get("number"):
+    if not isinstance(review_pr, dict) or _coerce_pr_number(review_pr.get("number")) is None:
+        # A cache entry with an invalid number cannot be trusted as a hit --
+        # treat it as a miss so the caller clears it and re-queries GitHub
+        # instead of raising the same error every round with zero requests
+        # (DEV-FIX-1992273A4B060926).
         return False
     return (
         str(review_pr.get("branch") or "") == branch
@@ -438,11 +652,20 @@ def sync_optional_pr_metadata(
         return
     try:
         run_gh(args)
+    except GitHubBusOffline:
+        # A global outage is not this PR's optional metadata to isolate;
+        # let the caller apply the usual backoff instead of logging and
+        # swallowing it as an ordinary label/reviewer failure
+        # (DEV-FIX-1992273A4B060926). `GitHubBusOffline` is a subclass of
+        # `GitHubBusError`, so this must be caught first.
+        raise
     except GitHubBusError as exc:
         if repair_missing_label(config, repo, effective_labels, exc):
             try:
                 run_gh(args)
                 return
+            except GitHubBusOffline:
+                raise
             except GitHubBusError as retry_exc:
                 exc = retry_exc
         write_activity_log(
@@ -476,11 +699,17 @@ def sync_optional_issue_metadata(
         return
     try:
         run_gh(args)
+    except GitHubBusOffline:
+        # Same reasoning as `sync_optional_pr_metadata`
+        # (DEV-FIX-1992273A4B060926).
+        raise
     except GitHubBusError as exc:
         if repair_missing_label(config, repo, effective_labels, exc):
             try:
                 run_gh(args)
                 return
+            except GitHubBusOffline:
+                raise
             except GitHubBusError as retry_exc:
                 exc = retry_exc
         write_activity_log(
@@ -580,7 +809,10 @@ def close_ops_issue(config: dict[str, Any], entry: dict[str, Any], task_id: str,
     return True
 
 
-def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
+def upsert_review_pr(
+    config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, task: dict[str, Any],
+    *, unverified_candidates: set[str] | None = None,
+) -> bool:
     entry = task_bus_entry(bus_state, task["id"])
     pr_ref = entry.get("review_pr")
     candidate_sha = str(task.get("candidate_sha") or "").strip()
@@ -598,12 +830,38 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         ):
             return False
         observation = candidate_pr_observation(repo, int(task_pr["number"]))
+        if observation.get("workflowRunLookupFailed"):
+            # This read's PR identity/readiness fields (state, head,
+            # branch, draft) below come from the same `gh pr view` call and
+            # are independent of the Actions run-provenance lookup that
+            # failed -- they stay trustworthy, so this is not reason to
+            # abandon the PR-metadata sync. But this candidate's CI
+            # evidence this round is unverifiable the same way any other
+            # Actions lookup failure is, and this read happens before
+            # `reconcile_candidate_lifecycle` ever runs this cycle -- not
+            # recording that here left the auto-merge gate with nothing to
+            # block on if a later, unrelated read this same round happened
+            # to report success (DEV-FIX-1992273A4B060926 F1d).
+            note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], int(task_pr["number"]))
         if (
             observation.get("state") != "OPEN"
             or observation.get("headRefOid") != candidate_sha
             or observation.get("headRefName") != candidate_branch
             or not isinstance(observation.get("isDraft"), bool)
         ):
+            # This read disagrees with (or cannot confirm) the handoff-bound
+            # identity -- a genuine drift ahead of `candidate_sha`, a
+            # transient foreign/malformed field, or a PR that already
+            # closed. Returning False here only ever skipped *this*
+            # function's own PR-metadata sync; it never told the rest of
+            # this same sync cycle not to trust this PR. A later,
+            # independent re-read of the identical PR this same round
+            # (another reconciliation pass, the auto-merge gate's own
+            # re-read) that happened to come back clean went on to report
+            # success and request a merge as if this disagreement had never
+            # happened (DEV-FIX-1992273A4B060926 F1d).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task["id"]))
             return False
         # Cache equality is not freshness: observe on every tick, including
         # identical warm entries. Errors propagate to the normal outbound
@@ -668,6 +926,50 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     if not cached_pr_matches_candidate(pr_ref, branch, candidate_sha):
         pr_ref = None
         entry["review_pr"] = None
+    elif pr_ref.get("number"):
+        # This cache has no `pr_url` binding (the bound-handoff branch above
+        # already returned): it is only self-consistent with this task's own
+        # branch/sha fields, never re-confirmed against GitHub since it was
+        # written. Sending `pr edit`/`--add-reviewer`/`pr ready` straight to
+        # it let a stale or wrong-branch number take those actions on a
+        # foreign PR before the mismatch was ever noticed -- the identity
+        # check below (and the later ready-check re-observation) only ran
+        # for PRs this call itself just created or re-discovered
+        # (DEV-FIX-1992273A4B060926 F1/F3). A confirmed mismatch is treated
+        # exactly like any other cache miss, below.
+        live = candidate_pr_observation(repo, int(pr_ref["number"]))
+        if live.get("workflowRunLookupFailed"):
+            note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], int(pr_ref["number"]))
+        live_state = str(live.get("state") or "").upper()
+        if live_state not in {"OPEN", "CLOSED", "MERGED"} or not isinstance(live.get("isDraft"), bool):
+            # `gh pr view --json state` only ever returns OPEN/CLOSED/MERGED,
+            # and `isDraft` is always a real bool when the read itself
+            # succeeded -- anything else (a null/missing/other-typed state,
+            # or a non-bool `isDraft`) is a malformed read, not evidence the
+            # PR actually moved. Evicting the cache below without marking it
+            # unverified let a later, independent re-read of the identical
+            # PR this same round (another reconciliation pass, the
+            # auto-merge gate's own re-read) that happened to come back
+            # clean go on to report success and request a merge as if this
+            # malformed read had never happened (DEV-FIX-1992273A4B060926
+            # F1d-3).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task["id"]))
+            pr_ref = None
+            entry["review_pr"] = None
+        elif (
+            live.get("headRefOid") != candidate_sha
+            or live.get("headRefName") != branch
+            or live_state != "OPEN"
+        ):
+            # A warm cache can be self-consistent on branch/sha alone while
+            # GitHub's own read shows the PR already CLOSED/MERGED, or the
+            # head/branch has genuinely drifted ahead -- that is confirmed,
+            # legitimate GitHub state, not an unverifiable read, so a fresh
+            # cache miss and re-search next round is the correct response,
+            # same as any other cache miss, below.
+            pr_ref = None
+            entry["review_pr"] = None
     variables = {
         "marker": COMMENT_MARKER,
         "task_id": task["id"],
@@ -713,12 +1015,49 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         if pr_ref and pr_ref.get("number"):
             number = int(pr_ref["number"])
             run_gh(["pr", "edit", str(number), "--repo", repo, "--title", title, "--body-file", str(body_file)])
-            pr = dict(pr_ref)
+            # `pr_ref`'s own `url` is an unbound cache field, never
+            # independently validated against repo/number the way
+            # `find_existing_pr` validates a freshly-listed PR's `url` --
+            # reusing it verbatim here let a stale or fabricated cached url
+            # reach `review_pr`/the `github_review_pr_synced` activity log
+            # as if it were this PR's real, canonical address
+            # (DEV-FIX-1992273A4B060926 F1/F3).
+            pr = {"number": number, "url": f"https://github.com/{repo}/pull/{number}"}
         else:
             found = find_existing_pr(repo, branch, base)
             if found:
                 number = int(found["number"])
-                if str(found.get("headRefOid") or "") != candidate_sha:
+                # `found` is a `pr list` row, read at an earlier moment and
+                # missing `isDraft` entirely. Editing on its word alone let a
+                # PR that had since moved (wrong branch/sha, no longer OPEN)
+                # or whose draft status this function could not even
+                # determine the type of take a mutating `pr edit` +
+                # `--add-reviewer` write before any mismatch was noticed --
+                # re-confirm identity, open state, and a real draft boolean
+                # with a fresh `pr view` first (DEV-FIX-1992273A4B060926 F1).
+                live = candidate_pr_observation(repo, number)
+                if live.get("workflowRunLookupFailed"):
+                    note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], number)
+                if (
+                    live.get("headRefOid") != candidate_sha
+                    or live.get("headRefName") != branch
+                    or str(live.get("state") or "").upper() != "OPEN"
+                    or not isinstance(live.get("isDraft"), bool)
+                ):
+                    # This candidate has no `pr_url` binding -- `found` came
+                    # from a branch search this round, written speculatively
+                    # before this `live` re-read could confirm it. Returning
+                    # False here only ever skipped this function's own
+                    # edit/create write; it never told the rest of this same
+                    # sync cycle not to trust this PR, so a later,
+                    # independent re-read of the identical PR this same
+                    # round (another reconciliation pass, the auto-merge
+                    # gate's own re-read) that happened to come back clean
+                    # went on to report success and request a merge as if
+                    # this disagreement had never happened
+                    # (DEV-FIX-1992273A4B060926 F1d-3).
+                    if unverified_candidates is not None:
+                        unverified_candidates.add(str(task["id"]))
                     return False
                 run_gh(["pr", "edit", str(number), "--repo", repo, "--title", title, "--body-file", str(body_file)])
                 pr = {"number": number, "url": found.get("url"), "title": title, "headRefName": branch}
@@ -735,7 +1074,31 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     if pr.get("number"):
         sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         observation = candidate_pr_observation(repo, int(pr["number"]))
-        if observation.get("isDraft"):
+        if observation.get("workflowRunLookupFailed"):
+            note_workflow_run_lookup_failure(config, unverified_candidates, task["id"], int(pr["number"]))
+        # The edit/create above, and any live check before it, read the PR
+        # at an earlier moment -- a push (or a stale earlier read) can still
+        # move it before this observation. Trusting a drifted PR here would
+        # either start full CI on a commit/branch this task never handed
+        # off (if marked ready) or cache this task's own branch/sha as a
+        # self-consistent hit for a PR that is not actually confirmed to be
+        # it (the `review_pr` write below) (DEV-FIX-1992273A4B060926 F1/F3).
+        if (
+            observation.get("headRefOid") != candidate_sha
+            or observation.get("headRefName") != branch
+            or str(observation.get("state") or "").upper() != "OPEN"
+            or not isinstance(observation.get("isDraft"), bool)
+        ):
+            # A non-boolean `isDraft` (missing, null, or a truthy-but-wrong
+            # type like the string "false") is as unusable as a head/branch/
+            # state mismatch: a plain truthiness check below would otherwise
+            # call `pr ready` on an unverified draft flag and this function
+            # would still record the sync as successful
+            # (DEV-FIX-1992273A4B060926 F1).
+            raise GitHubBusError(
+                f"PR #{pr['number']} head/branch/state/draft no longer matches the handed-off candidate"
+            )
+        if observation["isDraft"]:
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
 
     entry["review_pr"] = {
@@ -771,7 +1134,8 @@ def run_ai_status(
     env: dict[str, str] = {}
     if actor:
         env["AI_NAME"] = actor
-    env.update({key: value for key, value in (extra_env or {}).items() if value})
+    # An explicit empty observation must mask any inherited CI or merge evidence.
+    env.update(extra_env or {})
     result = run_task_board_command(
         config,
         command,
@@ -829,6 +1193,44 @@ def recover_workflow_runs(
     return recovered
 
 
+def _status_check_rollup_malformed(checks: Any) -> bool:
+    """True iff `checks` -- already reduced via `data.get("statusCheckRollup")
+    or []` -- is neither a legitimately absent/empty rollup nor a
+    well-formed list of check dicts.
+
+    `gh pr view --json statusCheckRollup` never legitimately returns
+    anything else. A non-list, non-empty value (e.g. an object), a list
+    entry that is not a check dict at all (e.g. `None`), or a dict entry
+    whose `name`/`status`/`conclusion`/`detailsUrl` is some other JSON type,
+    is exactly as unverifiable as a failed Actions-run lookup. Sharing this
+    one predicate between `candidate_pr_observation` (fetch-time isolation)
+    and `candidate_ci_status` (classification-time isolation, also exercised
+    directly with hand-built observations that skip the fetch boundary)
+    keeps both call sites flagging the same malformed shapes instead of one
+    of them silently resolving a non-list rollup to "queued"/"running" with
+    no diagnostic and no `unverified_candidates` mark
+    (DEV-FIX-1992273A4B060926 F1-2).
+    """
+    if not checks:
+        return False
+    if not isinstance(checks, list):
+        return True
+    for check in checks:
+        if not isinstance(check, dict):
+            return True
+        name = check.get("name")
+        if name is not None and not isinstance(name, str):
+            return True
+        if not isinstance(check.get("status") or "", str):
+            return True
+        if not isinstance(check.get("conclusion") or "", str):
+            return True
+        details_url = check.get("detailsUrl")
+        if details_url is not None and not isinstance(details_url, str):
+            return True
+    return False
+
+
 def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     data = gh_json(
         [
@@ -843,15 +1245,101 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     )
     if not isinstance(data, dict):
         raise GitHubBusError(f"GitHub did not return PR #{number} metadata")
+    raw_url = data.get("url")
+    # A missing, blank, or wrongly-typed `url` (None, "", whitespace-only, or
+    # a list) previously collapsed through `str(... or "").strip()` into an
+    # empty string, and the mismatch check below only fired when `url` was
+    # truthy -- so an invalid url silently skipped the check entirely instead
+    # of being isolated like any other malformed response. That let every
+    # caller of this function (`upsert_review_pr`'s bound-PR, cache-hit, and
+    # cold-search branches) keep treating the rest of a single bad read as
+    # trustworthy and send `pr edit`/`--add-reviewer`/`pr ready`/`pr merge`
+    # for a PR this function never actually confirmed the identity of
+    # (DEV-FIX-1992273A4B060926 F1).
+    if not isinstance(raw_url, str):
+        raise GitHubBusError(f"GitHub did not return a url for PR #{number}")
+    url = raw_url.strip()
+    # A present `url` that does not name the exact PR just requested is not
+    # this PR's metadata at all -- e.g. a malformed/foreign response for
+    # `pr view <number>` reporting some other PR's url. Trusting it let a
+    # caller rewrite the task's bound `pr_url` to point at the wrong PR and
+    # keep reading/merging that PR for every later round, since the board
+    # cache has no other way to notice the switch (DEV-FIX-1992273A4B060926).
+    if url != f"https://github.com/{repo}/pull/{number}":
+        raise GitHubBusError(f"GitHub returned PR #{number} metadata with a mismatched url")
+    # Only the stripped `url` above was ever validated -- returning the raw,
+    # un-normalized field left incidental whitespace (observed from GitHub on
+    # a noisy read) flowing straight into `PR_URL`/`pr_url` comparisons. The
+    # board always stores the stripped value (bin/ai_status.py's own
+    # `.strip()` on `PR_URL`), so an unstripped observation never matched the
+    # value already on the task and kept re-triggering a redundant
+    # `candidate_reconciled` transaction every single round even though
+    # nothing had actually changed (DEV-FIX-1992273A4B060926 F1/F1c).
+    data["url"] = url
     data["number"] = number
     checks = data.get("statusCheckRollup") or []
+    if _status_check_rollup_malformed(checks):
+        # A rollup this ill-shaped (e.g. GitHub returning an object instead
+        # of an array, or a list containing a bare `None`/a dict with a
+        # non-string `name`) is not "no checks yet" -- `... or []` above
+        # only normalizes an absent/empty field, and the `isinstance(checks,
+        # list)` guard just below silently skips all per-item validation
+        # whenever this field is not a list at all. Every caller of this
+        # function already isolates `workflowRunLookupFailed` the moment it
+        # is set (DEV-FIX-1992273A4B060926 F1d) -- some of them (e.g.
+        # `upsert_review_pr`'s bound-PR branch) never look at
+        # `statusCheckRollup` themselves and would otherwise treat this read
+        # as a clean, fully-confirmed observation. Flagging it here, at the
+        # read boundary, isolates this one candidate's malformed response
+        # for every caller instead of only the ones that happen to also call
+        # `candidate_ci_status` this same round (DEV-FIX-1992273A4B060926
+        # F1-2).
+        data["workflowRunLookupFailed"] = True
+    if isinstance(checks, list):
+        # A check's own `detailsUrl` feeds `action_run_id`/`github_actions_run_id`
+        # (chair_policy.py), which requires an exact `re.fullmatch` and therefore
+        # silently fails to parse a run id out of an otherwise-valid link that
+        # merely carries incidental whitespace. That parse failure suppressed
+        # `observed_run_ids` below, which skipped the Actions-run lookup
+        # entirely and let a genuinely failed run's check row be trusted at
+        # face value as a completed success. Normalizing once here, before any
+        # parsing or comparison, keeps every downstream read and the raw
+        # committed link's genuine wording consistent (DEV-FIX-1992273A4B060926
+        # F1/F1c).
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            details_url = check.get("detailsUrl")
+            if details_url is None:
+                # A legitimate external check reports no Actions link at
+                # all; that is ordinary, already-handled evidence, not a
+                # malformed field.
+                continue
+            if not isinstance(details_url, str):
+                # `detailsUrl` is some other JSON type (e.g. GitHub ever
+                # wrapping it in an array). `action_run_id`'s `isinstance`
+                # guard silently treats that exactly like a legitimate
+                # external check with no Actions link at all, so this
+                # check's own status/conclusion gets trusted at face value
+                # with zero Actions queries -- and a later
+                # `str(check.get("detailsUrl") or "")` stringifies the
+                # malformed value into a URL-shaped string that gets
+                # written straight into `ci_run_url` as if it were a real
+                # link. Rejecting it here, at the read boundary and before
+                # any parsing or comparison, isolates only this one
+                # candidate's read this round instead of mistaking
+                # malformed data for a passing, unlinked check
+                # (DEV-FIX-1992273A4B060926 F1).
+                raise GitHubBusError(f"GitHub returned PR #{number} with a malformed check detailsUrl")
+            check["detailsUrl"] = details_url.strip()
     observed_run_ids = {
         run_id for check in checks
         if isinstance(check, dict) and (run_id := action_run_id(check)) is not None
     } if isinstance(checks, list) else set()
     if str(data.get("state") or "").upper() == "OPEN" and observed_run_ids:
         head = str(data.get("headRefOid") or "")
-        if not re.fullmatch(r"[0-9a-f]{40}", head):
+        target_branch = data.get("headRefName")
+        if not re.fullmatch(r"[0-9a-f]{40}", head) or not isinstance(target_branch, str) or not target_branch.strip():
             data["workflowRunLookupFailed"] = True
             return data
         try:
@@ -863,9 +1351,64 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             if not pages or any(not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) for page in pages):
                 raise GitHubBusError("GitHub did not return workflow run metadata")
             runs = [run for page in pages for run in page["workflow_runs"]]
-            known_ids = {run["id"] for run in runs if isinstance(run, dict) and isinstance(run.get("id"), int)}
+            known_ids = {
+                run["id"] for run in runs
+                if isinstance(run, dict) and isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool)
+            }
             missing_run_ids = observed_run_ids - known_ids
-            data["workflowRuns"] = recover_workflow_runs(repo, head, runs, missing_run_ids) if missing_run_ids else runs
+            all_runs = recover_workflow_runs(repo, head, runs, missing_run_ids) if missing_run_ids else runs
+            data["workflowRuns"] = all_runs
+            # The fetch above can succeed (a well-formed JSON list) while the
+            # run data itself is unusable as evidence: a run id this
+            # observation's own checks reference reports a `head_sha` foreign
+            # to `headRefOid`, two pages disagree about the same run id, or a
+            # run is missing required workflow context. `latest_workflow_checks`
+            # already contains exactly that validation, but every existing
+            # caller only reaches it later this same cycle -- often via a
+            # second, independently-fetched observation of the identical PR
+            # (another reconciliation pass, the auto-merge gate's own re-read)
+            # that happens to come back clean. Validating this fetch's own
+            # result against this fetch's own checks immediately, at the read
+            # boundary, lets *this* read flag itself before any caller ever
+            # inspects it -- instead of the flag only ever landing on
+            # whichever unrelated read happened to hit `candidate_ci_status`
+            # (DEV-FIX-1992273A4B060926 F1d).
+            try:
+                latest_workflow_checks(data)
+            except (ValueError, TypeError):
+                data["workflowRunLookupFailed"] = True
+            else:
+                # Drop CheckRuns belonging to foreign branches (e.g. a sibling
+                # PR sharing the same head commit) once target-branch
+                # provenance is verified.
+                foreign_run_ids = {
+                    run["id"] for run in all_runs
+                    if isinstance(run, dict)
+                    and isinstance(run.get("id"), int)
+                    and not isinstance(run.get("id"), bool)
+                    and run.get("head_sha") == head
+                    and isinstance(run.get("head_branch"), str)
+                    and run["head_branch"]
+                    and run["head_branch"] != target_branch
+                }
+                if foreign_run_ids and isinstance(data.get("statusCheckRollup"), list):
+                    data["statusCheckRollup"] = [
+                        check for check in data["statusCheckRollup"]
+                        if not isinstance(check, dict) or action_run_id(check) not in foreign_run_ids
+                    ]
+            # Filter workflowRuns to same-head, target-branch runs regardless
+            # of validation outcome so foreign runs never leak downstream,
+            # while preserving all same-branch runs for failed_run_id recovery.
+            data["workflowRuns"] = [
+                run for run in all_runs
+                if isinstance(run, dict)
+                and run.get("head_sha") == head
+                and run.get("head_branch") == target_branch
+            ]
+        except GitHubBusOffline:
+            # Connectivity/global-outage signals are not this PR's problem
+            # to isolate; let the caller apply the usual backoff.
+            raise
         except GitHubBusError:
             # Missing provenance cannot prove either supersession or a pass.
             data["workflowRunLookupFailed"] = True
@@ -873,14 +1416,17 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
 
 
 def action_run_id(check: dict[str, Any]) -> int | None:
-    match = re.fullmatch(
-        r"https://github\.com/[^/]+/[^/]+/actions/runs/(\d+)(?:/job/\d+)?(?:\?[^#]*)?",
-        str(check.get("detailsUrl") or ""),
-    )
-    return int(match.group(1)) if match else None
+    return github_actions_run_id(check.get("detailsUrl"))
 
 
-def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list[dict[str, Any]]]:
+def _workflow_context(run: dict[str, Any]) -> tuple[Any, ...]:
+    return (run.get("workflow_id"), run.get("event"), run.get("head_branch"),
+            tuple(sorted(pr["number"] for pr in run["pull_requests"])))
+
+
+def latest_workflow_checks(
+    observation: dict[str, Any], *, required_run_id: int | None = None,
+) -> tuple[list[Any], list[dict[str, Any]]]:
     """Discard an older run only with matching head and workflow context."""
     checks = observation.get("statusCheckRollup") or []
     if observation.get("workflowRunLookupFailed"):
@@ -890,29 +1436,66 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
     rows = observation["workflowRuns"]
     if not isinstance(rows, list):
         raise ValueError("Invalid workflow run provenance")
+    target_branch = observation.get("headRefName")
+    if not isinstance(target_branch, str) or not target_branch.strip():
+        raise ValueError("Missing target branch")
     observed_ids = {action_run_id(check) for check in checks if isinstance(check, dict)} - {None}
+    # A draft-checkpoint run is a different, lesser kind of evidence than a
+    # genuine full-CI run even when both share the same workflow file and
+    # therefore the same (workflow_id, event, head_branch, pr_numbers)
+    # context -- the draft shortcut reports under DRAFT_CHECKPOINT_CHECK_NAME
+    # in place of FULL_CI_CHECK_NAME while the PR is a draft. Folding both
+    # into the same supersession bucket let a later draft-checkpoint run
+    # silently discard an earlier genuine run's checks (including a real
+    # failure) just for being newer, resolving a never-fully-tested
+    # candidate as success (DEV-FIX-1992273A4B060926 F1). Keying each run's
+    # context on whether it reported the draft-checkpoint check keeps the
+    # two kinds of run in separate supersession buckets so neither can
+    # silently stand in for the other. Using `_draft_checkpoint_run_ids`
+    # here (rather than matching the draft-named check alone) matters: a
+    # run that reports *both* the draft-checkpoint shortcut and a genuine
+    # `ci-integ` check for the same run id is contradictory data, not a
+    # pure draft-checkpoint run. Classifying it as draft anyway put it in
+    # the same supersession bucket as a later, truly-draft-only run, which
+    # then evicted the earlier run's genuine failure before
+    # `candidate_ci_status` ever got a chance to isolate it -- recomputing
+    # the draft/genuine split downstream, after supersession already
+    # discarded the evicted run's checks, was too late to recover them
+    # (DEV-FIX-1992273A4B060926 F1a).
+    draft_run_ids = _draft_checkpoint_run_ids(checks)
+    # A partial rollup may omit the original failure. Require its metadata
+    # and apply the same head, branch and supersession rules as visible jobs.
+    if required_run_id is not None:
+        observed_ids.add(required_run_id)
     by_id: dict[int, dict[str, Any]] = {}
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+        if not isinstance(row, dict) or not isinstance(row.get("id"), int) or isinstance(row.get("id"), bool):
             raise ValueError("Invalid workflow run identity")
         if row["id"] in by_id and row != by_id[row["id"]]:
             raise ValueError("Conflicting workflow run snapshots")
         by_id[row["id"]] = row
     contexts: dict[int, tuple[Any, ...]] = {}
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    foreign_branch_run_ids: set[int] = set()
     for run_id in observed_ids:
         run = by_id.get(run_id)
         if not run or not run.get("head_sha") or run.get("head_sha") != observation.get("headRefOid"):
             raise ValueError("Missing or foreign-head workflow run")
-        if observation.get("headRefName") and run.get("head_branch") != observation["headRefName"]:
-            raise ValueError("Foreign-branch workflow run")
+        run_branch = run.get("head_branch")
+        if not isinstance(run_branch, str) or not run_branch.strip():
+            raise ValueError("Incomplete workflow context")
+        if run_branch != target_branch:
+            if run_id == required_run_id:
+                raise ValueError("Foreign-branch workflow run")
+            foreign_branch_run_ids.add(run_id)
+            continue
         created = _parse_iso(run.get("created_at"))
         prs = run.get("pull_requests")
-        if not created or not run.get("workflow_id") or not run.get("event") or not run.get("head_branch") or not isinstance(prs, list):
+        if not created or not run.get("workflow_id") or not run.get("event") or not isinstance(prs, list):
             raise ValueError("Incomplete workflow context")
         if any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
             raise ValueError("Incomplete pull-request context")
-        context = (run["workflow_id"], run["event"], run["head_branch"], tuple(sorted(pr["number"] for pr in prs)))
+        context = _workflow_context(run) + (run_id in draft_run_ids,)
         contexts[run_id] = context
         previous = latest.get(context)
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
@@ -921,13 +1504,16 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
     observed_workflow_ids = {context[0] for context in latest}
     pr_number = observation.get("number")
     for run_id, run in by_id.items():
-        if run_id in observed_ids or run.get("head_sha") != observation.get("headRefOid"):
+        if (
+            run_id in observed_ids
+            or run.get("head_sha") != observation.get("headRefOid")
+            or run.get("head_branch") != target_branch
+        ):
             continue
         prs = run.get("pull_requests")
         is_pr_run = (
             isinstance(pr_number, int)
             and run.get("event") == "pull_request"
-            and run.get("head_branch") == observation.get("headRefName")
             and isinstance(prs, list)
             and any(isinstance(pr, dict) and pr.get("number") == pr_number for pr in prs)
         )
@@ -941,18 +1527,126 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
             or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs)
         ):
             raise ValueError("Incomplete newer workflow context")
-        context = (run.get("workflow_id"), run.get("event"), run.get("head_branch"), tuple(sorted(pr["number"] for pr in prs)))
+        context = _workflow_context(run) + (run_id in draft_run_ids,)
         previous = latest.get(context)
         if previous is None and not is_pr_run:
             continue
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
             latest[context] = run
+    if foreign_branch_run_ids and not latest:
+        raise ValueError("Foreign-branch workflow run")
     retained = [
         check for check in checks
-        if not isinstance(check, dict) or action_run_id(check) is None
-        or latest[contexts[action_run_id(check)]]["id"] == action_run_id(check)
+        if not isinstance(check, dict)
+        or (run_id := action_run_id(check)) is None
+        or (run_id in contexts and latest[contexts[run_id]]["id"] == run_id)
     ]
     return retained, list(latest.values())
+
+
+def _check_run_job_id(check: dict[str, Any]) -> int:
+    """A job's numeric id from its own `detailsUrl`, or -1 if unparsable.
+
+    GitHub assigns job ids as a strictly increasing sequence, so a higher
+    id is always the later-created job even when two rows report an
+    identical `startedAt` (second-granularity timestamps can genuinely
+    tie for two jobs within the same run). Used only to break such ties
+    deterministically below; it is not candidate identity.
+    """
+    match = re.search(r"/job/(\d+)", str(check.get("detailsUrl") or ""))
+    return int(match[1]) if match else -1
+
+
+def _check_run_completed_ok(check: dict[str, Any]) -> bool:
+    """Only a row GitHub itself reports COMPLETED is resolved, trustworthy
+    evidence. A row that already carries a successful `conclusion` while
+    `status` is something else (e.g. still in flight, or simply null) is
+    not actually resolved -- conclusion alone previously let such a row
+    count as "ok" in the tie below, so a genuine tie between it and an
+    actually-COMPLETED row flip-flopped between "running" and "success"
+    purely by processing order instead of always surfacing the unresolved
+    state (DEV-FIX-1992273A4B060926 F1 round 21).
+    """
+    return (
+        str(check.get("status") or "").upper() == "COMPLETED"
+        and str(check.get("conclusion") or "").upper() in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+    )
+
+
+def _check_tie_rank(check: dict[str, Any]) -> tuple[int, str]:
+    """A deterministic, order-independent rank for two rows that already
+    agree on outcome and whose `startedAt` cannot be used to order them.
+
+    Job id is a property of the data (GitHub assigns it as a strictly
+    increasing sequence), so it ranks first and reproduces the existing
+    round-19/20 behavior. It is not enough on its own: two rows can share
+    no parseable job id at all (e.g. two plain external checks, or the
+    same `.../job/10` link reported twice with only a differing query
+    string) and still disagree only in `detailsUrl`. Falling through to
+    rollup order for that remaining tie let the exact same two rows pick a
+    different URL every round depending on which happened to be read
+    first, writing a redundant `candidate_reconciled` transaction each
+    time even though nothing had actually changed. Ranking by the URL
+    string itself instead is, like job id, a property of the data, so the
+    same pair always resolves to the same winner regardless of input
+    order (DEV-FIX-1992273A4B060926 F1c round 21).
+    """
+    return (_check_run_job_id(check), str(check.get("detailsUrl") or ""))
+
+
+def _check_outcome_bucket(check: dict[str, Any]) -> int:
+    """Priority rank for which row represents a (workflow, job, run) group:
+    failure (2) outranks incomplete/in-flight (1), which outranks a
+    resolved success (0).
+
+    A resolved GitHub failure is itself trustworthy, completed evidence --
+    the same standard `_check_run_completed_ok` already applies to success
+    -- so it must win a group's representative slot over a success it
+    cannot be proven to supersede, and an incomplete/in-flight row (no
+    resolved outcome at all) must likewise not be silently out-ranked by a
+    success it cannot be proven to supersede either. Picking the
+    representative by job id alone let a later-created, still-unresolved
+    or still-failing job (e.g. a rerun whose real start time is unknown)
+    lose to an earlier, already-known-time success purely because an
+    intervening row with a provable later time had meanwhile displaced it
+    as "the" non-ok row to compare against that success -- resolving the
+    exact same three rows to "success" in some orderings and not others
+    (DEV-FIX-1992273A4B060926 F1 round 22).
+    """
+    if _check_run_completed_ok(check):
+        return 0
+    if str(check.get("conclusion") or "").upper() in FAILED_WORKFLOW_CONCLUSIONS:
+        return 2
+    return 1
+
+
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _check_selection_key(check: dict[str, Any]) -> tuple[Any, ...]:
+    """Full, data-only ranking key for picking one representative row out of
+    a group of rows that all survived `latest_check_runs`' dominance filter
+    (see there). Every field here is a property of the row's own data, not
+    of rollup or processing order, so the same set of rows always resolves
+    to the same representative regardless of the order they are read in.
+
+    After `_check_outcome_bucket`, a row with a provable `startedAt` is
+    preferred over one with none: among rows that cannot be proven to
+    supersede each other by time, a known, later timestamp is still better
+    evidence of which successful rerun actually recovered than a row this
+    function has no time for at all (DEV-FIX-1992273A4B060926 F1c round
+    22). `_check_tie_rank` and the raw conclusion/status strings settle any
+    remaining tie.
+    """
+    started = _parse_iso(check.get("startedAt"))
+    return (
+        _check_outcome_bucket(check),
+        started is not None,
+        started or _EPOCH,
+        _check_tie_rank(check),
+        str(check.get("conclusion") or ""),
+        str(check.get("status") or ""),
+    )
 
 
 def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list[dict[str, Any]]:
@@ -965,20 +1659,139 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
     the outcome completed successfully. Keep only the most recently
     started entry per name so a superseded run cannot outvote its
     replacement.
+
+    `startedAt` is compared as parsed time, not raw text: GitHub can
+    report the exact same instant in more than one valid ISO-8601 spelling
+    (a `Z`/`+00:00` suffix, with or without fractional seconds), and a
+    plain string comparison disagrees with real time whenever the two
+    rows' spellings differ in length before they diverge -- it can even
+    rank a genuinely *later*, millisecond-precision timestamp as earlier
+    than an earlier, second-precision one. That let a genuinely later
+    rerun's result get silently dropped (or a stale result win) depending
+    only on incidental formatting, not on which row was actually newer
+    (DEV-FIX-1992273A4B060926 F1 round 21).
+
+    A row is only ever dropped from a group when some *other* row in that
+    same group has a strictly later, provably-parsed `startedAt` -- i.e. it
+    is provably superseded. A row with a missing or unparseable
+    `startedAt` can never be proven earlier than anything, so it is never
+    dropped by this step, and rows tied for the latest known time are all
+    kept too. This is a whole-group, order-independent computation (every
+    row is compared against every other row in its group at once), not a
+    left-to-right fold: folding one incoming row at a time against only
+    the single survivor-so-far let an earlier non-ok row with an unknown
+    time lose a tie-break to an intervening row that merely happened to
+    have a *provable* (if earlier) time, after which that intervening
+    row's provable time let a later success legitimately outvote it --
+    silently discarding the original unknown-time row's veto on an
+    unrelated technicality of fold order, and resolving the exact same
+    three rows to "success" in some processing orders and "running"/
+    "failure" in others (DEV-FIX-1992273A4B060926 F1 round 22).
+
+    Once a group's survivors are known, `_check_selection_key` -- itself
+    built entirely from each row's own data, never from rollup or fold
+    order -- picks exactly one of them to represent the group, favoring an
+    unresolved or failing survivor over a success it was never proven to
+    supersede (DEV-FIX-1992273A4B060926 F1 round 20, extended round 21 to
+    cover status as well as conclusion, and round 22 to make that
+    preference whole-group rather than pairwise-fold-order-dependent), and
+    otherwise favoring a provable, later `startedAt` and then stable
+    evidence so the same group always resolves to the same URL
+    (DEV-FIX-1992273A4B060926 F1c round 21, round 22).
     """
-    latest: dict[tuple[str, str, int | None], dict[str, Any]] = {}
+    groups: dict[tuple[str, str, int | None], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str, int | None]] = []
     for check in checks:
         if not isinstance(check, dict):
             continue
         key = (str(check.get("workflowName") or ""), str(check.get("name") or ""), action_run_id(check) if separate_runs else None)
-        started = str(check.get("startedAt") or "")
-        existing = latest.get(key)
-        if existing is None or started >= str(existing.get("startedAt") or ""):
-            latest[key] = check
-    return list(latest.values())
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(check)
+
+    representatives = []
+    for key in order:
+        rows = groups[key]
+        started_at = [_parse_iso(row.get("startedAt")) for row in rows]
+        survivors = [
+            row for row, own_started in zip(rows, started_at)
+            if own_started is None
+            or not any(other is not None and other > own_started for other in started_at)
+        ]
+        representatives.append(max(survivors, key=_check_selection_key))
+    return representatives
 
 
 IN_FLIGHT_WORKFLOW_STATUSES = frozenset({"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"})
+FAILED_WORKFLOW_CONCLUSIONS = frozenset({"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"})
+# Only these conclusions are a resolved, non-failing pass. Any other value --
+# including GitHub's own "STALE" (the check ran against a commit that is no
+# longer this PR's head) or an unrecognized future conclusion -- must not be
+# treated as proof of success; it isolates to "running"/pending until GitHub
+# reports one of these or an explicit failure (DEV-FIX-1992273A4B060926).
+SUCCESSFUL_WORKFLOW_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+# skills/candidate-lifecycle.md step 1: a draft PR's `ci-integ` aggregate
+# check short-circuits to a cheap owner-checkpoint pass and is reported
+# under this literal name -- it is not candidate CI, even though the
+# workflow run it belongs to genuinely completes with conclusion SUCCESS
+# (the run's own status/conclusion cannot distinguish a real full run from
+# this shortcut; only this check's name can). The real aggregate check,
+# once full CI actually runs, reports plainly as `ci-integ`
+# (DEV-FIX-1992273A4B060926 F1).
+DRAFT_CHECKPOINT_CHECK_NAME = "ci-integ (draft checkpoint)"
+FULL_CI_CHECK_NAME = "ci-integ"
+
+
+def _is_draft_checkpoint_check(check: Any) -> bool:
+    return isinstance(check, dict) and check.get("name") == DRAFT_CHECKPOINT_CHECK_NAME
+
+
+def _draft_checkpoint_run_ids(checks: list[Any]) -> set[int]:
+    """Run ids that reported only the draft-checkpoint shortcut for ci-integ,
+    never a genuine ci-integ check.
+
+    Matching a draft-checkpoint check by run id alone let a draft check whose
+    own `detailsUrl` is empty or otherwise unparsable -- and therefore has no
+    run id of its own (`action_run_id` returns None) -- escape every
+    run-id-keyed exclusion entirely, letting that unlinked stale draft veto a
+    newer genuine success as an ordinary, unlinked failure
+    (DEV-FIX-1992273A4B060926 F1b). Callers must also exclude a check
+    directly by `_is_draft_checkpoint_check`; this run-id set only widens
+    that exclusion to a run's *other*, non-draft-named rows, and only once
+    the run has no genuine ci-integ check to contradict it -- a run id
+    reporting both a draft-checkpoint check and a genuine ci-integ check is
+    contradictory data, not a pure draft-checkpoint run, and excluding it
+    wholesale previously let a genuine same-run failure check get silently
+    skipped alongside the draft row it happened to share a run id with
+    (DEV-FIX-1992273A4B060926 F1a).
+    """
+    draft_ids = {
+        action_run_id(check) for check in checks if _is_draft_checkpoint_check(check)
+    } - {None}
+    genuine_ids = {
+        action_run_id(check) for check in checks
+        if isinstance(check, dict) and check.get("name") == FULL_CI_CHECK_NAME
+    } - {None}
+    return draft_ids - genuine_ids
+
+
+def _ci_evidence_sort_key(check: dict[str, Any]) -> tuple[bool, str, int]:
+    """Order candidate evidence so the genuine ci-integ aggregate check always
+    wins ties over any other job name sharing its workflow run.
+
+    Picking a URL by raw rollup order -- an accident of GitHub's own JSON
+    ordering, not evidence -- previously let two otherwise-identical
+    observations of the same two-successful-job run (e.g. an aggregate
+    `ci-integ` check plus a per-job `candidate` check) resolve to two
+    different URLs. Worse, the ordinary reconciliation path (first entry
+    wins) and the CI-recovery path (last entry wins) disagreed with each
+    other on the exact same observation, so a single retry's recovery
+    transaction and the very next, unrelated reconciliation pass over the
+    identical data wrote two different `ci_run_url` values for the same
+    candidate generation (DEV-FIX-1992273A4B060926 F1c).
+    """
+    return (check.get("name") != FULL_CI_CHECK_NAME, str(check.get("name") or ""), action_run_id(check) or 0)
 
 
 def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
@@ -990,59 +1803,201 @@ def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
     return status in IN_FLIGHT_WORKFLOW_STATUSES and not conclusion
 
 
-def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
-    """Map GitHub's check rollup to the small lifecycle vocabulary."""
-    if str(observation.get("state") or "").upper() == "MERGED":
+def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "") -> tuple[str, str]:
+    """Map GitHub's check rollup to the small lifecycle vocabulary.
+
+    `preferred_url`: the caller's own already-recorded `ci_run_url` for this
+    exact candidate head, if any. When the candidate still resolves to
+    "success" and `preferred_url` still names one of this observation's
+    currently successful checks, keep reporting that same URL instead of
+    whichever check the ordinary (name, then run id) ordering would have
+    picked. A candidate can legitimately have more than one passing
+    workflow (e.g. the workflow a prior retry recovered, plus an unrelated
+    sibling); re-selecting a different one of them on every ordinary sync
+    of unchanged data -- or a merely SKIPPED job over the one that actually
+    recovered -- made still-valid recovery evidence look like a fresh
+    result and write a duplicate `candidate_reconciled` transaction with
+    nothing new to report (DEV-FIX-1992273A4B060926 F1c).
+    """
+    state = str(observation.get("state") or "").upper()
+    if state == "MERGED":
         return "success", ""
-    if str(observation.get("state") or "").upper() != "OPEN":
+    if state == "CLOSED":
         return "closed", ""
+    if state != "OPEN":
+        # `gh pr view --json state` only ever returns OPEN/CLOSED/MERGED.
+        # Anything else (missing, null, or some other value) is a malformed
+        # read, not evidence the PR was closed -- the caller writes "closed"
+        # straight through run_ai_status as a revert-to-in_progress signal,
+        # so misreading null as closed on one bad read silently abandoned
+        # review tracking for the candidate (DEV-FIX-1992273A4B060926).
+        # Returning plain "running" here previously left this read
+        # indistinguishable from a genuinely still-open, still-pending PR:
+        # the caller recorded it (or skipped recording only because nothing
+        # had changed) with no diagnostic and no `unverified_candidates`
+        # mark, so a later, unrelated read of the same candidate this same
+        # round that happened to come back clean went on to report success
+        # and request a merge as if this malformed read had never happened
+        # (DEV-FIX-1992273A4B060926 F1). Setting the same flag used for an
+        # Actions-provenance failure isolates it the same de-identified way.
+        observation["workflowRunLookupFailed"] = True
+        return "running", ""
     if str(observation.get("mergeStateStatus") or "").upper() == "DIRTY":
         return "merge_conflict", ""
 
     checks = observation.get("statusCheckRollup") or []
-    if not isinstance(checks, list) or not checks:
+    if _status_check_rollup_malformed(checks):
+        # A malformed rollup is not "no check for that job" -- a non-list,
+        # non-empty value (e.g. GitHub returning an object instead of an
+        # array) previously fell through the old `not isinstance(checks,
+        # list) or not checks` guard into plain "queued" with no diagnostic
+        # and no `unverified_candidates` mark, and the dict-only filtering
+        # that used to live directly below would otherwise silently drop a
+        # malformed list entry and let an empty remaining rollup read as a
+        # false "success" instead of unresolved CI
+        # (DEV-FIX-1992273A4B060926 F1/F1-2). The same applies when an entry
+        # is a dict but `status`/`conclusion` is some other JSON type (e.g.
+        # an object): `str(check.get("conclusion") or "")` would stringify
+        # it into a non-empty, non-matching value that reads as a completed,
+        # non-failing check instead of an unresolved one. A `name` that is
+        # some other JSON type (e.g. `{}` or `[]`) is unhashable -- building
+        # the name set below before validating it raised a bare `TypeError`
+        # that escaped every per-candidate isolation point above this
+        # function, reaching only the top-level bus handler, which treated
+        # one candidate's malformed field as a global outage and backed off
+        # every other candidate this cycle (DEV-FIX-1992273A4B060926 F1).
+        # `detailsUrl` being some other JSON type (e.g. an array) is this
+        # same shape of bug: `candidate_pr_observation` already rejects it
+        # at the read boundary, but this function is also exercised with
+        # hand-built observations that skip that boundary entirely, so it
+        # must not trust a malformed `detailsUrl` either (DEV-FIX-1992273A4B060926
+        # F1). As with the malformed-`state` case above, plain "running" is
+        # indistinguishable from genuinely incomplete CI -- without the same
+        # flag, a later read of the same candidate this same round that
+        # happened to come back clean could still report success and
+        # request a merge as if this malformed rollup had never happened
+        # (DEV-FIX-1992273A4B060926 F1).
+        observation["workflowRunLookupFailed"] = True
+        return "running", ""
+    if not checks and not observation.get("workflowRuns"):
         return "queued", ""
     details_url = ""
+    preferred_match = ""
+    failures: dict[int | None, str] = {}
     pending = False
     try:
         checks, workflow_runs = latest_workflow_checks(observation)
     except (ValueError, TypeError):
+        # Not just an ordinary still-running workflow: the Actions
+        # provenance for this read is missing, conflicting, or foreign to
+        # this observation's own head (e.g. a run whose `head_sha` does not
+        # match `headRefOid`) -- `latest_workflow_checks` only ever raises
+        # for exactly those cases, never for genuinely incomplete CI (that
+        # reads through to the `pending`/`failures` evaluation below
+        # instead). Setting the same flag `candidate_pr_observation` uses
+        # for its own fetch failures lets every caller that already checks
+        # `observation.get("workflowRunLookupFailed")` isolate this read
+        # the same way, instead of this "running" value being written
+        # through as if it were ordinary CI progress
+        # (DEV-FIX-1992273A4B060926 F1d).
+        observation["workflowRunLookupFailed"] = True
         return "running", ""
+    # Recompute the draft-vs-full-CI name set from what actually survived
+    # supersession, not the raw pre-supersession rollup: a genuine failing
+    # run can itself be evicted by a newer, unrelated run sharing its exact
+    # (workflow_id, event, head_branch, pr_numbers) context -- e.g. a
+    # still-queued rerun with no check rows yet -- leaving only an
+    # unrelated draft-checkpoint check behind. Checking the raw rollup's
+    # names here still saw the now-evicted genuine check and concluded
+    # draft_only=False, letting the surviving draft-only evidence resolve
+    # to "success" even though no genuine ci-integ check actually passed
+    # (DEV-FIX-1992273A4B060926 F1).
+    check_names = {check.get("name") for check in checks if isinstance(check, dict)}
+    # Only the draft-checkpoint shortcut may have reported for the ci-integ
+    # workflow so far -- full CI may not have actually run on this head yet.
+    # Do not act on this signal until the failure/pending evaluation below
+    # has run: short-circuiting here before that evaluation would also
+    # swallow a genuine failure reported by a *different*, unrelated
+    # workflow (e.g. CI/lint) alongside an unrelated draft checkpoint,
+    # masking it as "running" forever instead of surfacing it
+    # (DEV-FIX-1992273A4B060926 F1).
+    draft_only = DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names
+    # A draft-checkpoint run's own check/run-level outcome is never
+    # candidate evidence -- not a pass, not a failure, and not an evidence
+    # URL. It is kept in its own supersession context above precisely so a
+    # later draft run cannot discard an earlier genuine run's checks; but
+    # once a stale draft context and a genuine context are both retained
+    # side by side, folding the draft's own terminal conclusion (e.g. an
+    # old CANCELLED) into `failures` let that stale draft veto a newer,
+    # genuine SUCCESS on the same candidate, and letting its URL win
+    # `details_url or check_url` on pure rollup-ordering made the reported
+    # ci_run_url flip between the draft and the genuine job across
+    # otherwise-identical observations of the same head
+    # (DEV-FIX-1992273A4B060926 F1). See `_draft_checkpoint_run_ids` for why
+    # exclusion is keyed on the check's own name first, and only widened to
+    # its run id when that run id has no genuine ci-integ check of its own
+    # (F1a, F1b).
+    draft_run_ids = _draft_checkpoint_run_ids(checks)
     runs_by_id = {
         run["id"]: run
         for run in workflow_runs
         if isinstance(run, dict) and isinstance(run.get("id"), int)
     }
-    for check in latest_check_runs(checks, separate_runs=bool(workflow_runs)):
+    for check in sorted(
+        latest_check_runs(checks, separate_runs=bool(workflow_runs)), key=_ci_evidence_sort_key,
+    ):
+        if _is_draft_checkpoint_check(check):
+            continue
+        run_id = action_run_id(check)
+        if run_id in draft_run_ids:
+            continue
         conclusion = str(check.get("conclusion") or "").upper()
         status = str(check.get("status") or "").upper()
         check_url = str(check.get("detailsUrl") or "")
         details_url = details_url or check_url
-        if conclusion in {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
-            return "failure", check_url or details_url
-        if conclusion == "CANCELLED":
-            run_id = action_run_id(check)
+        if (preferred_url and check_url == preferred_url and status == "COMPLETED"
+                and conclusion in SUCCESSFUL_WORKFLOW_CONCLUSIONS):
+            preferred_match = check_url
+        if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
             # Before GitHub publishes a replacement run or final workflow
             # conclusion, a completed CANCELLED job within an exact matched
             # workflow still queued/in progress is incomplete CI.
-            if run_id is not None and _is_inflight_workflow_run(runs_by_id.get(run_id)):
+            if conclusion == "CANCELLED" and _is_inflight_workflow_run(runs_by_id.get(run_id)):
                 pending = True
                 continue
-            return "failure", check_url or details_url
-        if status != "COMPLETED" or not conclusion:
+            failures.setdefault(run_id, check_url)
+        if status != "COMPLETED" or conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
             pending = True
     for run in workflow_runs:
+        if run.get("id") in draft_run_ids:
+            continue
         conclusion = str(run.get("conclusion") or "").upper()
-        if conclusion in {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}:
-            return "failure", str(run.get("html_url") or details_url)
+        if conclusion in FAILED_WORKFLOW_CONCLUSIONS:
+            url = str(run.get("html_url") or "")
+            failures.setdefault(run["id"], url if github_actions_run_id(url) == run["id"] else "")
         # New dependent jobs may not have check rows yet. The workflow itself
         # must finish before its partial set of successful jobs can prove CI.
         if str(run.get("status") or "").upper() != "COMPLETED" or conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
             pending = True
-    return ("running" if pending else "success"), details_url
+    if failures:
+        # The board stores one run. Never attribute an unlinked failure or
+        # failures from distinct workflows to an arbitrary visible job.
+        return "failure", next(iter(failures.values())) if len(failures) == 1 else ""
+    if not checks:
+        return ("running" if workflow_runs else "queued"), ""
+    if draft_only:
+        # Nothing failed, but the only evidence for the ci-integ workflow
+        # itself is still the draft-checkpoint shortcut -- that is never
+        # candidate evidence (skills/candidate-lifecycle.md,
+        # ci-integ.yml), so this cannot resolve to "success" even though
+        # nothing failed (DEV-FIX-1992273A4B060926 F1).
+        return "running", ""
+    return ("running" if pending else "success"), (preferred_match or details_url)
 
 
-def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> tuple[bool, str]:
+def candidate_ci_recovery_observation_succeeded(
+    observation: dict[str, Any], *, failed_run_id: int | None = None,
+) -> tuple[bool, str]:
     """Stricter than candidate_ci_status, for explicit CI recovery only.
 
     candidate_ci_status maps MERGED to success and accepts SKIPPED/NEUTRAL
@@ -1057,13 +2012,52 @@ def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> 
     if ci_status != "success":
         return False, ""
     try:
-        checks, workflow_runs = latest_workflow_checks(observation)
+        checks, workflow_runs = latest_workflow_checks(observation, required_run_id=failed_run_id)
     except (ValueError, TypeError):
         return False, ""
     if not workflow_runs:
         return False, ""
+    # A draft-checkpoint run is never candidate evidence, for recovery any
+    # more than for `candidate_ci_status` -- it must not stand in for the
+    # genuine full-CI job this recovery is verifying, nor block recovery
+    # by itself being incomplete/non-success (DEV-FIX-1992273A4B060926 F1).
+    # Excluded the same way as `candidate_ci_status`: by the check's own
+    # name first (a draft check's own `detailsUrl` may be empty and
+    # therefore have no run id to match on, F1b), widened to its run id
+    # only once that run id has no genuine ci-integ check to contradict it
+    # (F1a).
+    draft_run_ids = _draft_checkpoint_run_ids(checks)
+    checks = [
+        check for check in checks
+        if not _is_draft_checkpoint_check(check) and action_run_id(check) not in draft_run_ids
+    ]
+    workflow_runs = [run for run in workflow_runs if run.get("id") not in draft_run_ids]
+    if not workflow_runs:
+        return False, ""
+    failed_context = None
+    if failed_run_id is not None:
+        failed = next(run for run in observation["workflowRuns"] if run["id"] == failed_run_id)
+        # Even a superseded URL may have been inherited from a green sibling.
+        # Require an actual failed run or evidence that it was rerun.
+        attempt = failed.get("run_attempt")
+        conclusion = str(failed.get("conclusion") or "").upper()
+        if str(failed.get("status") or "").upper() != "COMPLETED" or not (
+            conclusion in FAILED_WORKFLOW_CONCLUSIONS
+            or (conclusion == "SUCCESS" and isinstance(attempt, int) and attempt >= 2)
+        ):
+            return False, ""
+        failed_context = _workflow_context(failed)
     successful_jobs: dict[int, str] = {}
-    for row in latest_check_runs(checks, separate_runs=True):
+    # Sorted the same way as `candidate_ci_status` so both paths pick the
+    # same job's URL when a run reports more than one successful check
+    # (e.g. a per-job `candidate` check alongside the aggregate `ci-integ`
+    # check) -- previously this loop's plain dict assignment kept whichever
+    # row happened to be last in rollup order while `candidate_ci_status`
+    # kept the first, so a retry's recovery transaction and the very next
+    # ordinary reconciliation pass over the identical observation recorded
+    # two different `ci_run_url` values for the same candidate generation
+    # (DEV-FIX-1992273A4B060926 F1c).
+    for row in sorted(latest_check_runs(checks, separate_runs=True), key=_ci_evidence_sort_key):
         conclusion = str(row.get("conclusion") or "").upper()
         if (
             str(row.get("status") or "").upper() != "COMPLETED"
@@ -1072,7 +2066,7 @@ def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> 
             return False, ""
         run_id = action_run_id(row)
         if conclusion == "SUCCESS" and run_id is not None:
-            successful_jobs[run_id] = row["detailsUrl"]
+            successful_jobs.setdefault(run_id, row["detailsUrl"])
     recovery_url = ""
     for run in workflow_runs:
         job_url = successful_jobs.get(run["id"])
@@ -1080,6 +2074,8 @@ def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> 
             return False, ""
         if not job_url:
             return False, ""
+        if failed_context is not None and _workflow_context(run) != failed_context:
+            continue
         if not recovery_url and any(pr["number"] == pr_number for pr in run["pull_requests"]):
             recovery_url = job_url
     return bool(recovery_url), recovery_url
@@ -1097,11 +2093,11 @@ def candidate_pr_for_task(
     task_pr = bound_task_pr(task, branch, candidate_sha)
     if task_pr:
         entry["review_pr"] = task_pr
-        return int(task_pr["number"])
+        return task_pr["number"]
 
     review_pr = entry.get("review_pr")
     if cached_pr_matches_candidate(review_pr, branch, candidate_sha):
-        return int(review_pr["number"])
+        return _coerce_pr_number(review_pr["number"])
     if review_pr:
         # A task can be re-handed-off with a new candidate. Never let the
         # previous PR's head invalidate the replacement candidate.
@@ -1110,16 +2106,164 @@ def candidate_pr_for_task(
     if not branch or branch == "not_applicable":
         return None
     found = find_existing_pr(repo, branch, default_branch(config))
-    if not found or not found.get("number") or str(found.get("headRefOid") or "") != candidate_sha:
+    if not found or str(found.get("headRefOid") or "") != candidate_sha:
+        return None
+    number = _coerce_pr_number(found.get("number"))
+    if number is None:
+        # find_existing_pr already validates this, but never cache or trust
+        # a number that somehow still fails to coerce.
         return None
     entry["review_pr"] = {
-        "number": found["number"],
+        "number": number,
         "url": found.get("url"),
         "branch": branch,
         "head_sha": candidate_sha,
         "state": "open",
     }
-    return int(found["number"])
+    return number
+
+
+def _has_active_worker(runtime_state: dict[str, Any], task_id: str) -> bool:
+    return any(w.get("task_id") == task_id and is_active_worker(w)
+               for w in runtime_state.get("workers", {}).values())
+
+
+def _retry_has_local_work(
+    config: dict[str, Any], task: dict[str, Any], runtime_state: dict[str, Any],
+) -> bool:
+    """Check both the published branch and where the owner actually worked."""
+    if not config.get("paths", {}).get("status_file"):
+        return False
+    root = config_path(config, "status_file").parent
+    owner = normalize_agent_id(task["owner"])
+    override = str(task.get("execution_branch") or "").strip()
+    branches: dict[str, set[str]] = {
+        task["candidate_branch"]: set(),
+        override or _task_branch(owner, task["id"]): set(),
+    }
+    # Worker history can outlive a branch override. Ignore reviewer worktrees
+    # and dispatches fenced to older candidates, even on the same task.
+    for worker in runtime_state.get("workers", {}).values():
+        if worker.get("task_id") != task["id"] or normalize_agent_id(worker.get("agent_id")) != owner:
+            continue
+        metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
+        if metadata.get("dispatch_role", "owner") != "owner" or any(
+            metadata.get(f"dispatch_{key}", task[key]) != task[key]
+            for key in ("candidate_sha", "candidate_generation")
+        ):
+            continue
+        branch = worker.get("task_branch") or metadata.get("task_branch")
+        workspace = worker.get("workspace_root") or metadata.get("workspace_root")
+        if branch:
+            paths = branches.setdefault(branch, set())
+            if workspace:
+                paths.add(workspace)
+
+    try:
+        for branch, paths in branches.items():
+            ref = f"refs/heads/{branch}"
+            result = subprocess.check_output(
+                ["git", "for-each-ref", "--format=%(refname)%00%(objectname)%00%(worktreepath)", ref],
+                cwd=root, stderr=subprocess.PIPE, timeout=5,
+            )
+            if not result.startswith(ref.encode() + b"\0"):
+                if paths or branch == override:
+                    return True
+                continue  # No local ref for a remote candidate or unused default.
+            _, tip, workspace = result.removesuffix(b"\n").split(b"\0", 2)
+            if tip != task["candidate_sha"].encode():
+                return True
+            # Never run Git in an arbitrary worker-supplied directory. A
+            # detached or switched workspace is not evidence of a clean retry.
+            if any(os.fsencode(path) != workspace for path in paths):
+                return True
+            if workspace and subprocess.check_output(
+                ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal"],
+                cwd=workspace, stderr=subprocess.PIPE, timeout=5,
+            ):
+                return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+    return False
+
+
+def release_ui_e2e(
+    config: dict[str, Any],
+    entry: dict[str, Any],
+    repo: str,
+    task: dict[str, Any],
+    observation: dict[str, Any],
+) -> bool:
+    """Start the UI E2E jobs that wait for this exact candidate's approval.
+
+    ci-integ holds them on a GitHub environment, so a candidate that review
+    sends back never uses their runner time. Approving the environment resumes
+    the same run on the same SHA. CI recovery needs the whole run to finish
+    before the task can return to review, so it releases them as well.
+    """
+    if task.get("status") == "review" or (
+        task.get("status") == "integrating" and task.get("reviewed_sha") != task.get("candidate_sha")
+    ):
+        return False
+    task_branch = str(task.get("candidate_branch") or "").strip()
+    obs_branch = str(observation.get("headRefName") or "").strip()
+    if task_branch and obs_branch and obs_branch != task_branch:
+        return False
+    target_branch = task_branch or obs_branch
+    for run in observation.get("workflowRuns") or []:
+        if (
+            run.get("head_sha") != task.get("candidate_sha")
+            or (target_branch and run.get("head_branch") != target_branch)
+            or run.get("event") != "pull_request"
+            or not str(run.get("path") or "").startswith(UI_E2E_WORKFLOW)
+            or str(run.get("status") or "").lower() == "completed"
+        ):
+            continue
+        # A rerun asks for approval again, so remember the attempt as well.
+        attempt = f"{run['id']}:{run.get('run_attempt')}"
+        if entry.get("ui_e2e_released") == attempt:
+            continue
+        path = f"repos/{repo}/actions/runs/{run['id']}/pending_deployments"
+        try:
+            waiting = [
+                row["environment"]["id"] for row in gh_json(["api", path]) or []
+                if row["environment"]["name"] == UI_E2E_ENVIRONMENT
+            ]
+            if not waiting:
+                continue
+            run_gh([
+                "api", "--method", "POST", path, "-f", "state=approved",
+                "-f", f"comment=Released by the GitHub bus for {task['id']}",
+                *(arg for environment_id in waiting for arg in ("-F", f"environment_ids[]={environment_id}")),
+            ])
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            # One candidate must not stop the bus. The next sync tries again.
+            if entry.get("ui_e2e_release_failed") != attempt:
+                entry["ui_e2e_release_failed"] = attempt
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_ui_e2e_release_failed",
+                        "task_id": task.get("id"),
+                        "message": trim_text(str(exc), 600),
+                        "github_run": run["id"],
+                    },
+                )
+            continue
+        entry["ui_e2e_released"] = attempt
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_ui_e2e_released",
+                "task_id": task.get("id"),
+                "message": f"Released UI E2E for candidate {str(task['candidate_sha'])[:12]}.",
+                "github_run": run["id"],
+            },
+        )
+        return True
+    return False
 
 
 def reconcile_candidate_lifecycle(
@@ -1129,8 +2273,16 @@ def reconcile_candidate_lifecycle(
     repo: str,
     *,
     runtime_state: dict[str, Any] | None = None,
+    unverified_candidates: set[str] | None = None,
 ) -> bool:
-    """Write GitHub CI/merge evidence only through ai-status' candidate transaction."""
+    """Write GitHub CI/merge evidence only through ai-status' candidate transaction.
+
+    `unverified_candidates`, when given, collects the id of every task whose
+    GitHub read was isolated this round (DEV-FIX-1992273A4B060926): the
+    caller must not let a later stage of the same sync cycle (auto-merge)
+    act on that task's possibly-stale board fields as if they had just been
+    reconfirmed.
+    """
     if not (config.get("github_bus", {}) or {}).get("candidate_reconcile_enabled", True):
         return False
 
@@ -1140,9 +2292,12 @@ def reconcile_candidate_lifecycle(
         retry = runtime_state is not None and retained_ci_retry(status, task)
         if retry:
             if (not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", task["pr_url"])
-                    or any(w.get("task_id") == task["id"] and is_active_worker(w)
-                           for w in runtime_state.get("workers", {}).values())):
+                    or _has_active_worker(runtime_state, task["id"])):
                 continue
+            failed_run_id = github_actions_run_id(task.get("ci_run_url"), pr_url=task["pr_url"])
+            if not failed_run_id:
+                continue
+            retry_snapshot = claim_snapshot(task)
         elif blocked:
             # Refresh eligible waits outside the Chair window as well. The
             # board stays blocked until Chair verification.
@@ -1155,21 +2310,58 @@ def reconcile_candidate_lifecycle(
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if not candidate_sha or candidate_sha == "not_applicable":
             continue
-        number = candidate_pr_for_task(config, bus_state, repo, task)
-        if not number:
+        try:
+            number = candidate_pr_for_task(config, bus_state, repo, task)
+            if not number:
+                continue
+            observation = candidate_pr_observation(repo, number)
+        except GitHubBusOffline:
+            # Connectivity/global-outage signals still apply to every
+            # candidate this round; let the caller apply the usual backoff.
+            raise
+        except GitHubBusError as exc:
+            # A single candidate's malformed or missing GitHub read must not
+            # abort reconciliation for every other candidate in this round.
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            if not str(task.get("pr_url") or "").strip():
+                # `candidate_pr_for_task` already wrote this number into the
+                # cache (from a branch search or a prior round) before this
+                # observation could confirm it -- for an unbound candidate
+                # that cache has no standing of its own once GitHub's `pr
+                # view` of exactly that number fails. Keeping it would make
+                # `cached_pr_matches_candidate` treat it as a self-consistent
+                # hit forever (it only compares this task's own branch/sha,
+                # never GitHub's), repeating the same unverifiable number
+                # every future round instead of falling back to a fresh
+                # branch search once this round's failure clears
+                # (DEV-FIX-1992273A4B060926 F1).
+                task_bus_entry(bus_state, str(task["id"])).pop("review_pr", None)
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_sync_deferred",
+                    "task_id": task.get("id"),
+                    "message": f"Cannot verify candidate PR: {classify_candidate_read_error(exc)}",
+                },
+            )
             continue
-        observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
+        if head_sha == candidate_sha:
+            entry = task_bus_entry(bus_state, str(task["id"]))
+            changed = release_ui_e2e(config, entry, repo, task, observation) or changed
         if retry:
             # Failure sent the task to its owner. Only the same, strictly verified
             # open PR can return to its previous route. No merge or new approval.
-            if (head_sha != candidate_sha or observation.get("url") != task["pr_url"]
+            if (retry_snapshot != claim_snapshot(task) or head_sha != candidate_sha
+                    or observation.get("url") != task["pr_url"]
                     or observation.get("headRefName") != task["candidate_branch"]
                     or observation.get("number") != number or observation.get("isDraft") is not False
                     or observation.get("mergeCommit")):
                 continue
-            recovered, recovery_url = candidate_ci_recovery_observation_succeeded(observation)
-            if not recovered or not recovery_url.startswith(f"https://github.com/{repo}/actions/runs/"):
+            recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
+                observation, failed_run_id=failed_run_id)
+            if not recovered or not github_actions_run_id(recovery_url, pr_url=task["pr_url"]):
                 continue
         if blocked and (
             head_sha != candidate_sha or observation.get("url") != task["pr_url"]
@@ -1199,7 +2391,34 @@ def reconcile_candidate_lifecycle(
             # lineage changes only through a fresh handoff transaction.
             # Otherwise a WIP anchor can silently replace a reviewed SHA and
             # cause CI or auto-merge to describe the wrong commit.
+            #
+            # This observation itself is also not yet reconfirmed identity
+            # for review/merge purposes this round -- a null/garbled
+            # `headRefOid` lands here exactly like a legitimate drift ahead,
+            # and previously let `poll_pr_reviews`/`request_candidate_auto_merge`
+            # keep acting on a bound PR's cached number as if this round had
+            # just reconfirmed it. Mark it unverified like any other bad
+            # read so this round's review/dedup/merge stages leave it alone;
+            # the formal `pr_url` binding (if any) is still preserved below,
+            # and normal processing resumes once a round reconfirms the head
+            # (DEV-FIX-1992273A4B060926 F1).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
             entry = task_bus_entry(bus_state, str(task["id"]))
+            if not str(task.get("pr_url") or "").strip():
+                # This candidate's PR identity came from the mutable
+                # cache/branch-search path (`candidate_pr_for_task`), not an
+                # immutable `pr_url` binding. A bound PR legitimately drifts
+                # ahead of `candidate_sha` between handoffs (the comment
+                # above), but an unbound cache has no such standing -- once
+                # GitHub's head no longer matches, keeping the cached number
+                # would let `cached_pr_matches_candidate` keep treating it as
+                # a self-consistent hit (it stores this task's own
+                # branch/sha, not GitHub's) forever, repeating the same
+                # wrong-or-stale PR read every future round instead of
+                # falling back to a fresh branch search
+                # (DEV-FIX-1992273A4B060926).
+                entry.pop("review_pr", None)
             mismatch = {"candidate_sha": candidate_sha, "head_sha": head_sha, "pr": number}
             if entry.get("candidate_head_mismatch") != mismatch:
                 entry["candidate_head_mismatch"] = mismatch
@@ -1209,8 +2428,14 @@ def reconcile_candidate_lifecycle(
                         "type": "github_candidate_head_mismatch",
                         "task_id": task.get("id"),
                         "candidate_sha": candidate_sha,
+                        # `head_sha` is GitHub/external input (observed
+                        # `headRefOid`); it must not be written to the log
+                        # verbatim, even truncated -- the PR number plus
+                        # this task's own known candidate_sha already
+                        # locate the event without it
+                        # (DEV-FIX-1992273A4B060926 F3).
                         "message": (
-                            f"PR #{number} head {head_sha[:12] or '-'} differs from handoff "
+                            f"PR #{number} head no longer matches handoff "
                             f"candidate {candidate_sha[:12]}; awaiting a fresh handoff."
                         ),
                         "github_pr": number,
@@ -1218,11 +2443,156 @@ def reconcile_candidate_lifecycle(
                 )
                 changed = True
             continue
+        task_branch = str(task.get("candidate_branch") or "").strip()
+        if task_branch and str(observation.get("headRefName") or "") != task_branch:
+            # Same head SHA but a different branch name than the task's own
+            # candidate_branch (e.g. a bound PR's branch was renamed on
+            # GitHub, or a stale cache/lookup resolved to the wrong PR) is
+            # not a confirmed match for this candidate. Committing
+            # CANDIDATE_BRANCH from this observation would silently
+            # overwrite the task's branch record with an unverified value
+            # instead of isolating the mismatch like any other bad read
+            # (DEV-FIX-1992273A4B060926).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            if not str(task.get("pr_url") or "").strip():
+                # This candidate's PR identity came from the mutable
+                # cache/branch-search path (`candidate_pr_for_task`), not
+                # the task's own immutable `pr_url` binding. Once an
+                # observation proves that cached number is for the wrong
+                # branch, keeping it would make `cached_pr_matches_candidate`
+                # keep treating it as a self-consistent hit (it cached the
+                # task's own branch name alongside the wrong PR's number)
+                # forever, repeating the same wrong PR every future round
+                # instead of falling back to a fresh branch search. A task
+                # with an officially bound `pr_url` keeps its binding as-is
+                # (DEV-FIX-1992273A4B060926).
+                task_bus_entry(bus_state, str(task["id"])).pop("review_pr", None)
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_branch_mismatch",
+                    "task_id": task.get("id"),
+                    # Only the task's own known branch name (not GitHub's
+                    # externally-sourced `headRefName` value) is safe to
+                    # record here -- the latter is attacker/foreign-input
+                    # controlled and must never be written to the activity
+                    # log verbatim (DEV-FIX-1992273A4B060926 F3).
+                    "message": (
+                        f"PR #{number} branch no longer matches handoff candidate branch "
+                        f"{task_branch}; not trusting this read."
+                    ),
+                    "github_pr": number,
+                },
+            )
+            continue
         # The head matches the handoff again: the drift marker, if any, is stale.
         task_bus_entry(bus_state, str(task["id"])).pop("candidate_head_mismatch", None)
-        ci_status, ci_run_url = candidate_ci_status(observation)
+        if (not str(task.get("pr_url") or "").strip()
+                and str(observation.get("state") or "").upper() != "OPEN"):
+            # This candidate has no formal `pr_url` binding yet -- `number`
+            # just came from `candidate_pr_for_task`'s branch search or an
+            # as-yet-unconfirmed cache entry, written speculatively before
+            # this observation could confirm it. The branch and head above
+            # already match, but `pr list --state open` (and a warm cache)
+            # only ever claims the PR *should* be OPEN -- trusting the rest
+            # of this `pr view` without first confirming that claim (a
+            # null/missing state, or a historical MERGED/CLOSED PR that
+            # happens to share this branch/sha) previously let a single bad
+            # or stale read permanently bind this candidate to the wrong
+            # PR: writing its `pr_url` through the native transaction
+            # below, then polling and acting on *that* PR's reviews (even
+            # reopening the task on a review attached to an unconfirmed
+            # PR), or recording a speculative/stale MERGED oid as this
+            # candidate's own completion evidence. Isolate it like any
+            # other unverifiable read instead of adopting it
+            # (DEV-FIX-1992273A4B060926 F1).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            task_bus_entry(bus_state, str(task["id"])).pop("review_pr", None)
+            write_activity_log(
+                config,
+                {
+                    "type": "github_candidate_pr_identity_unconfirmed",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"PR #{number} is not confirmed open for this unbound "
+                        "candidate; not trusting this read."
+                    ),
+                    "github_pr": number,
+                },
+            )
+            continue
+        # An ordinary (non-retry) pass over this same candidate head should
+        # not manufacture a new transaction merely because some other
+        # passing check now sorts ahead of the one this task's board
+        # record already settled on -- pass that recorded URL through so
+        # still-valid evidence stays stable (DEV-FIX-1992273A4B060926 F1c).
+        #
+        # `workflowRunLookupFailed` is checked *after* calling
+        # `candidate_ci_status` below, not before, because the flag can be
+        # set two different ways: `candidate_pr_observation` sets it itself
+        # when the Actions run-list fetch fails outright, but a fetch that
+        # succeeds can still return a run whose own `head_sha` is foreign to
+        # this observation's `headRefOid` -- `latest_workflow_checks` only
+        # discovers that mismatch by raising `ValueError`, deep inside this
+        # same `candidate_ci_status` call. Checking the flag only
+        # beforehand caught the first case but not the second: an
+        # unverifiable-but-not-yet-fetch-failed read fell through to the
+        # plain "running" `except` branch below with no flag set, so this
+        # round's write proceeded and `unverified_candidates` stayed empty,
+        # leaving `request_candidate_auto_merge`'s gate nothing to block a
+        # same-round merge on once some other read this round happened to
+        # report success (DEV-FIX-1992273A4B060926 F1d). Calling
+        # `candidate_ci_status` unconditionally first is safe even when the
+        # flag was already set by the fetch itself: `latest_workflow_checks`
+        # re-raises on the already-true flag and `candidate_ci_status`
+        # re-sets it to the same value, so this costs one redundant
+        # evaluation and changes nothing else.
+        ci_status, ci_run_url = candidate_ci_status(
+            observation, preferred_url=str(task.get("ci_run_url") or ""))
+        if observation.get("workflowRunLookupFailed"):
+            # Isolate it exactly like any other single-candidate read
+            # failure: leave the board's existing CI/merge fields untouched
+            # and let the next round's fresh read confirm or refute them
+            # (DEV-FIX-1992273A4B060926 F1d).
+            note_workflow_run_lookup_failure(config, unverified_candidates, task.get("id"), number)
+            continue
         merge = observation.get("mergeCommit") or {}
-        merge_sha = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
+        merge_oid = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
+        # Only an actually-MERGED PR with a well-formed commit oid is merge
+        # evidence. An OPEN PR can carry a speculative/stale `mergeCommit`
+        # preview from GitHub, and a malformed oid proves nothing -- writing
+        # either straight through as `merge_sha` let `command_reconcile_candidate`
+        # record the task `done` with a fabricated merge SHA before any real
+        # merge happened (DEV-FIX-1992273A4B060926).
+        is_merged = str(observation.get("state") or "").upper() == "MERGED"
+        merge_sha = merge_oid if is_merged and re.fullmatch(r"[0-9a-f]{40}", merge_oid) else ""
+        if is_merged and not merge_sha:
+            # `candidate_ci_status` maps any MERGED state straight to
+            # "success" -- a separate, deliberately permissive classifier
+            # also used for CI *recovery* checks elsewhere, which already
+            # layer their own stricter verification on top of it. This
+            # write path has no such extra layer: recording
+            # ci_status=success/ci_sha=<this candidate> from the exact
+            # same malformed oid that `merge_sha` above just refused to
+            # trust would still confirm half of the same unprovable merge
+            # evidence -- a MERGED PR without a well-formed oid must stay
+            # unresolved here, like any other unverifiable observation
+            # (DEV-FIX-1992273A4B060926). Previously this only degraded
+            # `ci_status` to "running" in place and fell through to the
+            # ordinary write below -- with no diagnostic and no
+            # `unverified_candidates` mark, so a later, unrelated read of
+            # the same candidate this same cycle's second reconciliation
+            # pass (or the auto-merge gate's own re-read) that happened to
+            # come back clean went on to report "success" and request a
+            # merge as if this malformed MERGED/oid read had never happened.
+            # Isolating it exactly like any other single-candidate read
+            # failure -- note it and skip this candidate entirely this
+            # round -- lets the next round's fresh read confirm or refute
+            # it instead (DEV-FIX-1992273A4B060926 F1-1).
+            note_workflow_run_lookup_failure(config, unverified_candidates, task.get("id"), number)
+            continue
         env = {
             "CANDIDATE_HEAD_SHA": head_sha,
             "CANDIDATE_CI_STATUS": ci_status,
@@ -1234,7 +2604,9 @@ def reconcile_candidate_lifecycle(
         if task.get("candidate_generation"):
             env["OBSERVED_CANDIDATE_GENERATION"] = task["candidate_generation"]
         if retry:
-            env["OBSERVED_RETRY_SNAPSHOT"] = claim_snapshot(task)
+            if _retry_has_local_work(config, task, runtime_state) or _has_active_worker(runtime_state, task["id"]):
+                continue
+            env["OBSERVED_RETRY_SNAPSHOT"] = retry_snapshot
             env["CI_RUN_URL"] = recovery_url
         if blocked:
             env["OBSERVED_BLOCKED_CI"] = "1"
@@ -1242,8 +2614,7 @@ def reconcile_candidate_lifecycle(
             env["OBSERVED_CI_RECOVERY_SUCCESS"] = "1" if recovered else "0"
             if recovered:
                 env["CI_RUN_URL"] = recovery_url
-        # Compare the fields the board transaction can persist. An empty URL
-        # leaves prior evidence intact, and a task in review cannot record a merge.
+        # A fresh failure supersedes the previous URL even when it has no link.
         observed_fields = {
             "ci_sha": head_sha,
             "ci_status": ci_status,
@@ -1252,12 +2623,23 @@ def reconcile_candidate_lifecycle(
             observed_fields["ci_recovery_generation"] = task["candidate_generation"] if recovered else ""
         for env_name, field in (("CANDIDATE_BRANCH", "candidate_branch"), ("PR_URL", "pr_url"),
                                 ("CI_RUN_URL", "ci_run_url")):
-            if env[env_name]:
+            if env[env_name] or (field == "ci_run_url" and ci_status == "failure"):
                 observed_fields[field] = env[env_name]
         if task.get("status") == "integrating" and merge_sha:
             observed_fields["merge_sha"] = merge_sha
         if all(str(task.get(field) or "") == value for field, value in observed_fields.items()):
             continue
+        # Every GitHub read that could legitimately differ per candidate (a
+        # wrong branch, a stale/mismatched SHA, an unverified PR identity) is
+        # already isolated above, before this point -- the board transaction
+        # is only ever asked to record an observation this function has
+        # already confirmed matches the handoff. A `GitHubBusError` surfacing
+        # from here is therefore not a per-candidate read problem to isolate;
+        # it is the native transaction itself rejecting (or failing to
+        # commit) a write this function believed was valid, which must reach
+        # the caller's top-level stop-and-backoff the same way any other
+        # unexpected failure does -- not be swallowed and retried/merged this
+        # same round (DEV-FIX-1992273A4B060926).
         run_ai_status(
             config,
             "reconcile-candidate",
@@ -1283,7 +2665,13 @@ def request_candidate_auto_merge(
     bus_state: dict[str, Any],
     status: dict[str, Any],
     repo: str,
+    *,
+    unverified_candidates: set[str] | None = None,
 ) -> bool:
+    """`unverified_candidates`: task ids whose GitHub read was isolated to a
+    single-candidate failure earlier this same sync cycle (DEV-FIX-1992273A4B060926).
+    Their `ci_sha`/`ci_status` fields may be an unverified, stale green light
+    from a previous round -- never request a merge for them this round."""
     settings = (config.get("github_bus", {}) or {}).get("auto_merge", {}) or {}
     if not settings.get("enabled", False):
         return False
@@ -1291,12 +2679,27 @@ def request_candidate_auto_merge(
     for task in status.get("tasks", []):
         if task.get("status") != "integrating":
             continue
+        if unverified_candidates and str(task.get("id")) in unverified_candidates:
+            continue
         candidate_sha = str(task.get("candidate_sha") or "")
         if not candidate_sha or task.get("reviewed_sha") != candidate_sha:
             continue
         if task.get("ci_sha") != candidate_sha or task.get("ci_status") != "success":
             continue
-        number = candidate_pr_for_task(config, bus_state, repo, task)
+        try:
+            number = candidate_pr_for_task(config, bus_state, repo, task)
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_auto_merge_deferred",
+                    "task_id": task.get("id"),
+                    "message": f"Cannot resolve candidate PR: {classify_candidate_read_error(exc)}",
+                },
+            )
+            continue
         if not number:
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
@@ -1304,26 +2707,97 @@ def request_candidate_auto_merge(
             continue
         try:
             observation = candidate_pr_observation(repo, number)
+        except GitHubBusOffline:
+            raise
         except GitHubBusError as exc:
             write_activity_log(
                 config,
                 {
                     "type": "candidate_auto_merge_deferred",
                     "task_id": task.get("id"),
-                    "message": trim_text(f"Cannot verify PR head: {exc}", 600),
+                    "message": f"Cannot verify PR head: {classify_candidate_read_error(exc)}",
                     "github_pr": number,
                 },
             )
             continue
-        if str(observation.get("headRefOid") or "") != candidate_sha:
+        if str(observation.get("state") or "").upper() != "OPEN":
+            # Only a still-OPEN PR is a candidate for *requesting* a merge.
+            # A PR already MERGED or CLOSED must be reconciled through
+            # `reconcile_candidate_lifecycle`'s own strict MERGED/oid check,
+            # not treated as a green light to ask GitHub to merge it again --
+            # that let a MERGED observation with a malformed `mergeCommit.oid`
+            # still pass the live-CI check below and request a redundant
+            # merge, recording `auto_merge_candidate_sha` for evidence this
+            # function never actually verified (DEV-FIX-1992273A4B060926).
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_auto_merge_deferred",
+                    "task_id": task.get("id"),
+                    "message": f"PR #{number} is no longer open; not requesting another merge.",
+                    "github_pr": number,
+                },
+            )
+            continue
+        if observation.get("isDraft") is not False:
+            # A merge must only be requested once the PR's draft flag is
+            # verified exactly boolean False. A still-True draft (even after
+            # a failed `pr ready` elsewhere this cycle), a missing key, or a
+            # non-boolean value is not evidence it is ready -- requesting
+            # `--auto --squash` anyway and recording `auto_merge_candidate_sha`
+            # would still claim merge-readiness evidence this function never
+            # actually confirmed (DEV-FIX-1992273A4B060926 F1).
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_auto_merge_deferred",
+                    "task_id": task.get("id"),
+                    "message": f"PR #{number} draft status is not confirmed false; not requesting another merge.",
+                    "github_pr": number,
+                },
+            )
+            continue
+        task_branch = str(task.get("candidate_branch") or "").strip()
+        head_matches = str(observation.get("headRefOid") or "") == candidate_sha
+        # `candidate_pr_observation` always requests `headRefName` and an
+        # OPEN PR always reports it, so a missing key here is itself a
+        # malformed read -- not evidence this observation has "no opinion"
+        # on the branch to exempt from the check.
+        branch_matches = not task_branch or str(observation.get("headRefName") or "") == task_branch
+        if not head_matches or not branch_matches:
+            # A same-SHA PR on a different branch than the reviewed
+            # candidate's own `candidate_branch` is not the reviewed
+            # candidate -- requesting a merge for it, or recording its oid as
+            # `auto_merge_candidate_sha`, would act on the wrong PR entirely
+            # (DEV-FIX-1992273A4B060926).
             write_activity_log(
                 config,
                 {
                     "type": "candidate_auto_merge_deferred",
                     "task_id": task.get("id"),
                     "message": (
-                        f"PR #{number} head no longer matches reviewed candidate "
-                        f"{candidate_sha[:12]}; awaiting a fresh handoff."
+                        f"PR #{number} head/branch no longer matches reviewed candidate "
+                        f"{candidate_sha[:12]} on {task_branch or '-'}; awaiting a fresh handoff."
+                    ),
+                    "github_pr": number,
+                },
+            )
+            continue
+        # The board's cached `ci_status` can be stale: it may have been set by
+        # an earlier reconciliation pass this same cycle, before CI finished
+        # re-running on this same head and came back failing. The head match
+        # above only proves the PR has not moved; it says nothing about
+        # whether that head is still green right now (DEV-FIX-1992273A4B060926).
+        live_ci_status, _ = candidate_ci_status(observation)
+        if live_ci_status != "success":
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_auto_merge_deferred",
+                    "task_id": task.get("id"),
+                    "message": (
+                        f"PR #{number} head {candidate_sha[:12]} no longer reports success "
+                        f"CI ({live_ci_status}); not trusting this cycle's cached CI status."
                     ),
                     "github_pr": number,
                 },
@@ -1349,6 +2823,10 @@ def request_candidate_auto_merge(
         entry.pop("premerge_blocked_sha", None)
         try:
             run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash"])
+        except GitHubBusOffline:
+            # A global outage while requesting the merge is not this
+            # candidate's problem to isolate; let the caller back off.
+            raise
         except GitHubBusError as exc:
             write_activity_log(
                 config,
@@ -1693,21 +3171,133 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
     return changed
 
 
-def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+def _review_entry_is_well_formed(review: Any) -> bool:
+    """A review entry this module can safely act on or safely ignore.
+
+    `id` is required and must be an actual integer: GitHub's review `id` is
+    always an int. Before this check, anything merely non-`None` passed --
+    a string shaped like an email address was then written into the
+    `github_pr_review_state_unrecognized`/commit-mismatch diagnostics
+    verbatim, and a non-hashable value like `{}` was still used as the
+    de-duplication key and, on a matching-commit `APPROVED` state, could
+    sign off and request a merge for the candidate on data this module
+    never actually confirmed identifies a real review
+    (DEV-FIX-1992273A4B060926 F3). `user`, when present, must be a dict so
+    `.get("login")` below cannot raise AttributeError on a malformed entry.
+    `login`, `state` and `body`, when present, must each be a string: a
+    non-string `login` reached `.strip()` below and a non-string `body`
+    reached `trim_text()`'s `re.sub()`, both raising uncaught
+    `AttributeError`/`TypeError` that escaped this module's per-candidate
+    isolation and aborted every remaining candidate's review poll in the
+    same round (DEV-FIX-1992273A4B060926).
+    """
+    if not isinstance(review, dict):
+        return False
+    review_id = review.get("id")
+    if not isinstance(review_id, int) or isinstance(review_id, bool):
+        return False
+    user = review.get("user")
+    if user is not None:
+        if not isinstance(user, dict):
+            return False
+        login = user.get("login")
+        if login is not None and not isinstance(login, str):
+            return False
+    state = review.get("state")
+    if state is not None and not isinstance(state, str):
+        return False
+    body = review.get("body")
+    return body is None or isinstance(body, str)
+
+
+def poll_pr_reviews(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    repo: str,
+    *,
+    unverified_candidates: set[str] | None = None,
+) -> bool:
+    """`unverified_candidates`: see `reconcile_candidate_lifecycle`. A PR whose
+    reviews could not be fetched this cycle is not confirmed clean either, so
+    the later auto-merge pass must not trust this round's board fields for it
+    (DEV-FIX-1992273A4B060926)."""
     changed = False
     seen = set(bus_state.get("processed_review_ids", []))
     for task in status.get("tasks", []):
         if str(task.get("status") or "").lower() not in REVIEW_POLL_STATUSES:
             continue
+        if unverified_candidates is not None and str(task.get("id")) in unverified_candidates:
+            # An earlier reconciliation pass this same cycle could not
+            # confirm this candidate's PR identity (e.g. its `pr view` read
+            # was malformed, or its cached number no longer matched GitHub's
+            # observed branch/head). The board's cached `review_pr` number
+            # is exactly the value that reconciliation just failed to
+            # confirm -- querying its reviews and acting on them (approve/
+            # reopen) here would trust that same unconfirmed identity a
+            # second time in the same round, instead of leaving this
+            # candidate's reviews genuinely unchecked until identity is
+            # reconfirmed (DEV-FIX-1992273A4B060926).
+            continue
         entry = (bus_state.get("tasks", {}) or {}).get(task["id"]) or {}
         pr_ref = entry.get("review_pr") or {}
         number = pr_ref.get("number")
         if not number:
+            # This candidate's PR identity has not been resolved yet this
+            # round (e.g. a transient gap earlier this cycle, or a just-
+            # discarded bad cache). Its reviews genuinely were not checked
+            # this round -- if a later reconciliation pass this same cycle
+            # resolves the number and the board's cached CI fields happen
+            # to already read green, the auto-merge pass must not treat
+            # that as "reviews were clean this round" and merge on a
+            # review check that never actually ran (DEV-FIX-1992273A4B060926).
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
             continue
-        reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
-        if not isinstance(reviews, list):
+        try:
+            reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError as exc:
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            write_activity_log(
+                config,
+                {
+                    "type": "github_pr_reviews_sync_deferred",
+                    "task_id": task.get("id"),
+                    "message": f"Cannot fetch PR reviews: {classify_candidate_read_error(exc)}",
+                    "github_pr": number,
+                },
+            )
+            continue
+        if not isinstance(reviews, list) or any(not _review_entry_is_well_formed(review) for review in reviews):
+            # `gh` exited 0 but returned a shape that is not a valid reviews
+            # list (e.g. `null`/`{}`, or a list with a malformed entry). This
+            # is not "no reviews yet" -- it is an unverified read that must
+            # not let the next stage trust this round's cached board fields
+            # (DEV-FIX-1992273A4B060926). A review missing `id` was
+            # previously just skipped below with the read otherwise treated
+            # as clean -- a CHANGES_REQUESTED review silently dropped for a
+            # bad `id` let auto-merge see no objection this round. A `user`
+            # that isn't a dict used to raise AttributeError on
+            # `.get("login")` below, which isn't a GitHubBusError: it
+            # escaped this function's per-candidate isolation and skipped
+            # every later task's review poll in the same round, too.
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
+            write_activity_log(
+                config,
+                {
+                    "type": "github_pr_reviews_sync_deferred",
+                    "task_id": task.get("id"),
+                    "message": "Cannot fetch PR reviews: malformed_response",
+                    "github_pr": number,
+                },
+            )
             continue
         allowed = allowed_logins(config, task)
+        candidate_sha = str(task.get("candidate_sha") or "")
         for review in reviews:
             review_id = review.get("id")
             if review_id is None:
@@ -1716,23 +3306,147 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             if key in seen:
                 continue
             actor = ((review.get("user") or {}).get("login") or "").strip()
+            if not actor:
+                # An empty/unresolvable login (e.g. `user: {}`) is not the
+                # same thing as a real, identified non-reviewer account --
+                # permanently deduping it here would mean that if GitHub
+                # later resolves the SAME review id to an allowed reviewer's
+                # login, it is silently skipped forever instead of acted on
+                # (DEV-FIX-1992273A4B060926). Leave it unprocessed and retry
+                # next round; don't trust this round's cached fields either.
+                if unverified_candidates is not None:
+                    unverified_candidates.add(str(task.get("id")))
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_pr_review_actor_unresolved",
+                        "task_id": task["id"],
+                        "message": f"PR #{number} review {review_id} has no resolvable reviewer login; leaving unprocessed.",
+                        "github_pr": number,
+                    },
+                )
+                continue
             if allowed and actor not in allowed:
                 seen.add(key)
                 continue
             state_value = str(review.get("state") or "").upper()
             body = trim_text(review.get("body"), 240)
+            review_sha = review.get("commit_id")
+            review_sha = review_sha.strip() if isinstance(review_sha, str) else ""
+            if review_sha and review_sha != candidate_sha:
+                if not re.fullmatch(r"[0-9a-f]{40}", review_sha):
+                    # A `commit_id` that is present but not a well-formed
+                    # 40-hex SHA carries no real commit identity -- it is
+                    # genuinely ambiguous, exactly like a missing commit_id
+                    # below, never a *definite* other commit. Treating it as
+                    # settled history (the branch below) previously let a
+                    # real CHANGES_REQUESTED silently drop as permanently
+                    # moot on malformed data, clearing the way for
+                    # auto-merge to treat the candidate as clean
+                    # (DEV-FIX-1992273A4B060926). Don't submit an
+                    # inapplicable transaction, and don't dedupe it away --
+                    # retry once GitHub reports a well-formed `commit_id`.
+                    if unverified_candidates is not None:
+                        unverified_candidates.add(str(task.get("id")))
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "github_pr_review_commit_mismatch",
+                            "task_id": task["id"],
+                            "message": f"PR #{number} review {review_id} commit does not match the current candidate; not acting on it.",
+                            "github_pr": number,
+                        },
+                    )
+                    continue
+                # A well-formed `commit_id` naming a definite, present
+                # commit other than the current candidate is not applicable
+                # to it right now -- but it is not necessarily permanently
+                # moot either: a later handoff can promote this exact same
+                # commit to be the new candidate_sha (e.g. the owner pushed
+                # it before an out-of-band handoff, or it becomes the next
+                # generation's SHA). Permanently deduping by `review_id`
+                # alone here discarded that generation's legitimate signoff
+                # the moment `candidate_sha` caught up to it, because this
+                # same key was already marked `seen` while an earlier
+                # candidate held the branch (DEV-FIX-1992273A4B060926).
+                # Leave it unprocessed and don't dedupe; only act on it (and
+                # dedupe) once it genuinely matches the current candidate,
+                # below. This applies regardless of `state_value`
+                # (APPROVED/CHANGES_REQUESTED/DISMISSED/anything else): none
+                # of them are applicable to a different commit.
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_pr_review_commit_mismatch",
+                        "task_id": task["id"],
+                        "message": f"PR #{number} review {review_id} commit does not match the current candidate; not acting on it.",
+                        "github_pr": number,
+                    },
+                )
+                continue
+            if state_value in {"APPROVED", "CHANGES_REQUESTED"} and not review_sha and candidate_sha:
+                # A missing `commit_id` must never be silently backfilled
+                # with the current `candidate_sha` -- that would fabricate a
+                # signoff/objection GitHub never actually attached to any
+                # commit. Unlike a definite other-commit mismatch above,
+                # this is genuinely ambiguous: don't submit an inapplicable
+                # transaction, and don't dedupe it away -- leave the
+                # existing signoff/state untouched and retry once GitHub
+                # reports a `commit_id` (DEV-FIX-1992273A4B060926).
+                if unverified_candidates is not None:
+                    unverified_candidates.add(str(task.get("id")))
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_pr_review_commit_mismatch",
+                        "task_id": task["id"],
+                        "message": f"PR #{number} review {review_id} commit does not match the current candidate; not acting on it.",
+                        "github_pr": number,
+                    },
+                )
+                continue
             if state_value == "APPROVED":
+                if task.get("status") != "review":
+                    # Approval only applies while the task is awaiting
+                    # review. A duplicate/late APPROVED for a task already
+                    # `integrating` (or moved on) on the same commit is not
+                    # new information -- resubmitting it would just have the
+                    # native transaction reject it as inapplicable, which is
+                    # not this round's global outage to back off from
+                    # (DEV-FIX-1992273A4B060926).
+                    seen.add(key)
+                    continue
                 run_ai_status(
                     config,
                     "approve",
                     task["id"],
                     f"GitHub PR approved via PR #{number} by @{actor}.",
                     actor=str(task.get("reviewer") or "").strip() or None,
-                    extra_env={"REVIEWED_SHA": str(review.get("commit_id") or task.get("candidate_sha") or "")},
+                    extra_env={"REVIEWED_SHA": review_sha},
                 )
                 write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}.", "github_pr": number})
                 changed = True
+                # A second review in this SAME batch (e.g. a duplicate
+                # APPROVED from another account) must be checked against
+                # what this transaction just actually did, not the stale
+                # snapshot taken before this loop started -- otherwise the
+                # next iteration's `task.get("status") != "review"` check
+                # above still reads "review" and resubmits an approve the
+                # native command now rejects as inapplicable, which
+                # escapes uncaught and aborts the whole round instead of
+                # being a harmless no-op (DEV-FIX-1992273A4B060926). This
+                # mirrors exactly what `command_approve` itself just did,
+                # without re-reading the board from disk.
+                task = {**task, "status": "integrating", "reviewed_sha": review_sha}
             elif state_value == "CHANGES_REQUESTED":
+                if str(task.get("status") or "").lower() not in REVIEW_POLL_STATUSES:
+                    # Already reopened (or otherwise moved on) earlier in
+                    # this same batch; a second CHANGES_REQUESTED for the
+                    # same task is not new information -- resubmitting it
+                    # would just have the native transaction reject it as
+                    # inapplicable (DEV-FIX-1992273A4B060926).
+                    seen.add(key)
+                    continue
                 detail = f"GitHub PR requested changes via PR #{number} by @{actor}."
                 if body:
                     detail += f" {body}"
@@ -1742,9 +3456,15 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                     task["id"],
                     detail,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
+                    extra_env={"REVIEWED_SHA": review_sha},
                 )
                 write_activity_log(config, {"type": "github_review_changes_requested", "task_id": task["id"], "message": detail, "github_pr": number})
                 changed = True
+                # Same reasoning as the APPROVED branch above: mirror
+                # `command_reopen`'s own transition locally so a second
+                # CHANGES_REQUESTED later in this batch is gated correctly
+                # (DEV-FIX-1992273A4B060926).
+                task = {**task, "status": "in_progress"}
             elif state_value == "COMMENTED":
                 note = f"GitHub PR comment via PR #{number} by @{actor}."
                 if body:
@@ -1757,12 +3477,59 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
                 )
                 changed = True
+            else:
+                # An unrecognized or missing `state` (e.g. `PENDING`,
+                # `DISMISSED`, or a future GitHub review state this module
+                # does not act on) is not equivalent to "nothing to do" --
+                # marking this id processed here would permanently dedupe
+                # away a later poll where GitHub resolves the SAME review id
+                # to `CHANGES_REQUESTED`/`APPROVED`, leaving the candidate
+                # stuck with no signoff and no way to ever see that review
+                # again (DEV-FIX-1992273A4B060926). Leave it unprocessed so
+                # the next poll re-evaluates it, and don't let auto-merge
+                # trust this round's cached fields for the task either.
+                if unverified_candidates is not None:
+                    unverified_candidates.add(str(task.get("id")))
+                write_activity_log(
+                    config,
+                    {
+                        "type": "github_pr_review_state_unrecognized",
+                        "task_id": task["id"],
+                        # The raw `state` text is GitHub/external input and
+                        # must not be written to the log verbatim; the type
+                        # above plus the PR/review id already locate this
+                        # event without it (DEV-FIX-1992273A4B060926 F3).
+                        "message": f"PR #{number} review {review_id} has an unrecognized state; leaving unprocessed.",
+                        "github_pr": number,
+                    },
+                )
+                continue
             seen.add(key)
     bus_state["processed_review_ids"] = list(seen)
     return changed
 
 
-def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], runtime_state: dict[str, Any], repo: str) -> bool:
+def sync_outbound(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    runtime_state: dict[str, Any],
+    repo: str,
+    *,
+    unverified_candidates: set[str] | None = None,
+) -> bool:
+    """`unverified_candidates`: see `reconcile_candidate_lifecycle`. A PR edit/
+    ready write that fails here (e.g. `pr ready` rejected with HTTP 422 while
+    genuinely still a draft) leaves no cache update behind, but the later
+    reconciliation/review/auto-merge passes this same cycle each take their
+    own fresh `candidate_pr_observation` read independently -- that read can
+    legitimately disagree with the failed write (GitHub lagging, a retry
+    racing this one, etc). Trusting that later read as proof the write's
+    failure no longer matters let a round whose own `pr ready` call this
+    task just failed still request `pr merge --auto --squash` for it
+    (DEV-FIX-1992273A4B060926 F1). Marking the task unverified instead defers
+    the merge decision to the next ordinary round, once a read is not
+    following this round's own failed write."""
     changed = False
     blocked_tasks = {task.get("id"): task for task in status.get("tasks", []) if task.get("status") == "blocked"}
     candidate_tasks = [
@@ -1773,14 +3540,24 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
 
     for task in candidate_tasks:
         try:
-            changed = upsert_review_pr(config, bus_state, status, repo, task) or changed
+            changed = upsert_review_pr(
+                config, bus_state, status, repo, task, unverified_candidates=unverified_candidates,
+            ) or changed
+        except GitHubBusOffline:
+            # A global outage surfaced while reading/writing this candidate's
+            # PR is not this candidate's problem to isolate; let the caller
+            # apply the usual backoff instead of treating every other
+            # candidate as reachable this round (DEV-FIX-1992273A4B060926).
+            raise
         except GitHubBusError as exc:
+            if unverified_candidates is not None:
+                unverified_candidates.add(str(task.get("id")))
             write_activity_log(
                 config,
                 {
                     "type": "github_review_pr_failed",
                     "task_id": task.get("id"),
-                    "message": trim_text(str(exc), 600),
+                    "message": f"Cannot sync candidate PR: {classify_candidate_read_error(exc)}",
                     "github_repo": repo,
                 },
             )
@@ -1791,6 +3568,15 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
         details = f"Waiting for: {blocker.get('waiting_for')}" if blocker else (task.get("waiting_for") or "-")
         try:
             changed = upsert_ops_issue(config, bus_state, repo, task, reason, details) or changed
+        except GitHubBusOffline:
+            # Same reasoning as the candidate PR sync loop above: a global
+            # outage surfaced while syncing one blocked task's ops issue is
+            # not that task's problem to isolate. `GitHubBusOffline` is a
+            # `GitHubBusError` subclass, so without this the parent-class
+            # catch below swallowed it as an ordinary per-task failure and
+            # let every other blocked/candidate task in the round proceed as
+            # if GitHub were reachable (DEV-FIX-1992273A4B060926).
+            raise
         except GitHubBusError as exc:
             write_activity_log(
                 config,
@@ -1993,15 +3779,32 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
 
     try:
         changed = False
-        changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
+        # Collects task ids whose GitHub read was isolated to a single-candidate
+        # failure anywhere in this cycle's two reconciliation passes, so the
+        # auto-merge pass below never acts on their possibly-stale board
+        # fields as if they had just been reconfirmed (DEV-FIX-1992273A4B060926).
+        unverified_candidates: set[str] = set()
+        changed = sync_outbound(
+            config, bus_state, status, runtime_state, repo,
+            unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
-        changed = reconcile_candidate_lifecycle(config, bus_state, status, repo, runtime_state=runtime_state) or changed
+        changed = reconcile_candidate_lifecycle(
+            config, bus_state, status, repo, runtime_state=runtime_state,
+            unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
-        changed = poll_pr_reviews(config, bus_state, status, repo) or changed
+        changed = poll_pr_reviews(
+            config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
-        changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
+        changed = reconcile_candidate_lifecycle(
+            config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
-        changed = request_candidate_auto_merge(config, bus_state, status, repo) or changed
+        changed = request_candidate_auto_merge(
+            config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+        ) or changed
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
         status = load_status(config)

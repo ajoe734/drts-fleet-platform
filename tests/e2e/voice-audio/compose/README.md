@@ -1,0 +1,624 @@
+# Staged deadlines, resource ownership and abnormal cleanup for COMPOSE
+
+`VOICE-E2E-COMPOSE-001-DEV-2` under `VOICE-E2E-COMPOSE-001`
+([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
+§4.2: "凍結介面與 profile，串唯一測試入口、readiness、資源隔離、teardown"). The
+original card keeps its own delivery, its single `run.mjs` entry point and
+external hosted acceptance; this card only adds an independently verifiable,
+offline-tested control module for the part of that job that is generic across
+every cross-module resource COMPOSE will eventually acquire: a bounded
+per-stage deadline, a bounded overall deadline, reverse-order cleanup on
+partial failure, idempotent cancellation, and run-to-run isolation. It never
+starts Asterisk, PJSIP, SIP, a provider session, PostgreSQL, Docker or a
+browser, never defines a second smoke/case selection or a second entry point,
+and never changes `smoke-plan.mjs`, `asterisk/readiness.mjs`,
+`scenario/timeline.mjs`, `api-db/`, the original card or its candidate.
+
+## Scope: cross-module resources, not the single-call timeline
+
+Reading the existing leaves first makes the boundary concrete:
+
+- [`scenario/timeline.mjs`](../scenario/timeline.mjs) is a pure event reducer
+  for **one call's** SIP/bridge/RTP/session/tool/receipt/handoff timeline. Its
+  `TEARDOWN_STEPS` (`sip_bye_or_hangup` → `release_bridge_and_external_media`
+  → `close_provider_session` → `release_db_scope`) describe the order a real
+  call winds down _inside_ a single already-acquired session.
+- [`asterisk/readiness.mjs`](../asterisk/readiness.mjs) judges one already
+  -captured execution record's build/pre-start/in-call/post-hangup evidence
+  against pinned values; it never acquires or releases anything itself.
+- [`api-db/postgres-run.ts`](../api-db/postgres-run.ts)'s
+  `withVoiceAudioDatabase` is the reference for what _one_ resource's own
+  acquire/cleanup discipline looks like: a per-run database, an identity pin
+  (`requestedOid`) checked before cleanup is ever allowed to run, and a
+  `finally` that tears the database down regardless of how `use()` exits.
+
+None of the above composes _across_ resource kinds, and none of them bounds
+how long the whole set of acquisitions may take before the run gives up and
+unwinds what it already has. That composition — "COMPOSE" in the execution
+plan's own sense — is this module's only job: `lifecycle.mjs` takes an
+ordered list of **stages** (one per cross-module resource: a database, a PBX
+channel/bridge/ExternalMedia set, a provider session, ...) and runs their
+`acquire`/`release` functions under the deadline and cleanup contract below.
+It does not know what a database or a PBX channel is; `run.mjs` supplies that
+by wrapping the leaves above as stages.
+
+## The contract
+
+```js
+import {
+  runLifecycle,
+  createManualScheduler,
+  createLifecycleCancellation,
+} from "./lifecycle.mjs";
+
+const result = await runLifecycle({
+  runId, // non-empty string, unique per invocation
+  stages, // [{ id, acquire(ctx), release(resource, info), timeoutMs }, ...]
+  scheduler, // { now(), setTimer(delayMs, cb), clearTimer(token) }
+  overallTimeoutMs, // positive integer budget through resource handoff
+  cancellation, // optional createLifecycleCancellation(); caller can cancel() mid-run
+  onStageSettled, // optional (report) => void|Promise, called after each stage settles
+});
+```
+
+- **Stages run strictly in order.** Each stage's deadline is
+  `min(now + stage.timeoutMs, overallDeadlineMs)` — a stage can never overrun
+  the run's own overall budget even if its own `timeoutMs` is larger, and a
+  stage reached after the overall deadline has already elapsed is skipped
+  (`overall_deadline_elapsed`) without ever calling `acquire`.
+- **The budget includes the final observer.** After awaiting the last
+  `onStageSettled`, `runLifecycle` can return `ready` only when
+  `settledAtMs < startedAtMs + overallTimeoutMs`. The deadline check and
+  the ready result use the same clock reading. If an otherwise successful
+  run reaches or passes the deadline, the last stage stays `acquired`.
+  The run records `overall_deadline_elapsed` against that stage's ID and
+  unwinds the stack. Both `resources` and `dispose` are then `null`.
+- **The first failure wins.** Once a stage times out, is rejected by its own
+  `acquire`, or is cancelled, every later stage is reported `skipped` and
+  never attempted. `result.firstFailure` is fixed at that point and is never
+  replaced by a later cleanup failure or by the failing stage's own
+  late-arriving settlement. At handoff, an existing failure (including
+  `on_stage_settled_failed`) takes precedence over cancellation, which in
+  turn takes precedence over expiry. A cancelled run still reports
+  `status: "cancelled"` even if an earlier failure owns `firstFailure`.
+- **Reverse-order cleanup on failure.** Everything already in
+  `result.stages` as `acquired` is released via its own `stage.release` in
+  the reverse of acquisition order. One resource's `release` throwing never
+  stops the rest — each release is attempted and recorded independently
+  (`result.cleanup`: `released` | `release_failed`).
+- **Late arrivals are never leaked, and never resume the run.** A stage's
+  `acquire` call is never abandoned just because it lost the race to its own
+  deadline or to cancellation — this module always waits for it (however
+  late) and, if it produced a resource, releases it too
+  (`result.lateArrivals`: `late_released` | `late_release_failed` |
+  `late_failed`). A late arrival can only ever add a `lateArrivals` entry; it
+  never starts the next stage and never touches `firstFailure`.
+- **Cancellation and dispose are idempotent.** `cancellation.cancel()` called
+  twice, or called after the run has already finished, notifies listeners at
+  most once and never re-triggers cleanup. On a `ready` run, `result.dispose()`
+  is the normal-teardown path (same reverse-order release); calling it twice
+  returns the same settled report instead of releasing twice.
+- **Isolation is structural, not a checked invariant.** `runLifecycle` keeps
+  its acquired stack only in its own call's closure. Two concurrent calls —
+  even sharing one `scheduler` — cannot observe or release each other's
+  resources, because there is no module-level mutable state for either run to
+  reach into.
+
+## Controlled clock, not real time
+
+`createManualScheduler(startMs)` only advances when a test calls
+`advance(ms)`; `setTimer`/`clearTimer` never touch a real timer. This is the
+only scheduler this module defines — tests drive every deadline and race
+explicitly, and this module never starts a service, Docker, SIP session or
+browser to produce one. A hosted `run.mjs` supplies its own scheduler
+implementing the same `now`/`setTimer`/`clearTimer` contract (e.g. a thin
+wrapper over real timers); `runLifecycle` never assumes which one it is
+given.
+
+`onStageSettled(report)` receives a private snapshot after each stage.
+The caller can record progress without changing the recorded stage outcome.
+The tests advance the clock here to cover both the next stage's admission
+and the final handoff. The budget limits when ownership can transfer.
+The observer, cleanup and any late acquisitions are still awaited and may
+finish after the deadline.
+
+## Reuse boundary
+
+- `lifecycle.mjs` never redefines the smoke selection or any module's
+  readiness judgment. `lifecycle.test.mjs` proves this two ways: it calls the
+  real `loadSmokePlan()` / `SMOKE_STEP_IDS` from
+  [`compose/smoke-plan.mjs`](./smoke-plan.mjs) directly and checks the ten
+  selections and their order are unchanged after importing this module, and
+  it wires a stage whose `acquire` calls the real `buildSmokePlan`/
+  `judgeReadiness` (from [`asterisk/readiness.mjs`](../asterisk/readiness.mjs))
+  to demonstrate that missing or forged readiness evidence stops the run at
+  that stage — `lifecycle.mjs` supplies the "stop and clean up" behavior
+  generically; the readiness judgment itself always comes from the
+  already-merged module that owns it.
+- `api-db/postgres-run.ts`'s `withVoiceAudioDatabase` already shows the
+  single-resource acquire/cleanup shape (identity pin, verified teardown);
+  `run.mjs` is expected to wrap it (and the Asterisk channel/bridge/
+  ExternalMedia lifecycle, and the provider session) as one stage apiece,
+  rather than this module reimplementing any of them.
+
+## Required checks for the ten smoke steps
+
+At the selection stage of `VOICE-E2E-COMPOSE-001`, the parent `run.mjs` can
+call [`loadSmokePlan()`](./smoke-plan.mjs) or pass its existing case map to
+`buildSmokePlan(caseMap)`. Both return the ten steps in
+[acceptance §4.2 order](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md#42-再擴為既有-10-smoke).
+Steps, cases, support cases and variants all remain `not_run`. The parent
+task owns execution and hosted acceptance.
+
+At module load, `orderedSteps` binds each order to its ID using an independent
+[`loadCaseMap().smoke`](../case-map/case-map.mjs) result. `requireStepChecks`
+then checks each input step against its own required names. Check order can
+vary. Moving a check to another step or repeating a different check leaves
+the original requirement unmet. The planner reports `missing_checks:<step-id>`
+unless an existing tool-loop, receipt, variant or case-binding error takes
+priority.
+
+Step 3 must reuse step 2's booking receipt and still include
+`dispatch_job_and_driver_task_or_offer`. Step 4 may add
+`same_booking_receipt_as_step_2` alongside its own checks. Step 9 still
+rejects duplicate checks and exclusively selects the API-timeout variant.
+VA-R06 remains the D2 case and VA-R04 provides D1 support.
+
+## Required evidence levels for selected cases
+
+Each `required` and `d1_support` entry must retain its case's full
+`required_evidence_levels` from the [formal map](../case-map/case-map.mjs).
+Selecting a D2 case preserves its D1 and D3 obligations under
+[acceptance §3.2](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md#32-77-個-d2-義務與其餘-9-案).
+For example, VA-G01 needs stratified human audio while VA-B01 needs real
+DB evidence. Exchanging those two levels would keep the counts but lose
+both requirements.
+
+[`buildSmokePlan`](./smoke-plan.mjs) uses the same private `formalCases`
+as the approval checks. `matchesRequiredEvidenceLevels` compares each
+selection to its frozen list by case ID. Each level must appear exactly
+once. `referenceEntry` preserves the supplied order in a fresh array,
+including separate copies for steps 2 and 3. Sparse lists and duplicate
+levels raise `invalid_evidence_levels:<case-id>`.
+
+Receipt, provider fault and case coverage checks still diagnose a lost D2
+level first. Step 9 keeps its dedicated errors for adding D4 to VA-R06,
+changing VA-R04's two D1 levels or promoting VA-R04 to D2. Other changes
+to the required set raise `invalid_evidence_levels:<case-id>`.
+
+## Shared D2 media and execution environment
+
+At module load, [`snapshotD2Profile`](./smoke-plan.mjs) freezes the scalar
+fields, RTP settings and transcoding requirements from the same private
+[`loadCaseMap()`](../case-map/case-map.mjs) result as the step and case
+checks. `buildSmokePlan` checks the caller's own `d2_profile` against that
+snapshot before returning a plan. A mismatch retains the step 9 scope
+error `invalid_provider_fault_scope:provider_api_fault`.
+
+- `matchesRequiredD2Environment` checks the evidence class, WAV input,
+  isolated SIP path, separate caller and assistant capture, formal worker,
+  live provider, API and database, and isolated dispatch supply. The
+  carrier PSTN flag must be the boolean `false`.
+- `rtp` must supply its own `codec` (`PCMU`), `clock_hz` (8000), `channels`
+  (1) and `packetization_ms` (20). Numeric strings fail the check.
+- `sameNonEmptySet` requires each formal `transcoding_evidence` item once.
+  The source and target formats, command and version, and input and output
+  hashes may appear in any order. The planner leaves the input unchanged.
+
+## Live provider profile, audio input and protocol features for selected D2 cases
+
+For every required D2 selection, [`buildSmokePlan`](./smoke-plan.mjs) checks
+the evidence levels plus the full per-case `prerequisites.d2` contract. At
+module load, `snapshotD2Prerequisites` freezes each case's formal `profile`,
+`audio_input` (`utterance_refs` and `needs_scenario_audio_trigger`) and
+`provider_protocol_features` into the private `REQUIRED_CASES` map from the
+same `formalCases` load used for approvals and evidence levels.
+
+- `profile` must be the case's own `D2_sip_audio_live_provider` string; the
+  evidence level `D2_formal_composition_live_provider` cannot substitute.
+- `audio_input` must be a plain own object carrying its own `utterance_refs`
+  (dense array matching the formal ordered list element-for-element, so
+  reordering, duplicates, sparse holes, inherited slots and cross-case swaps
+  are rejected) and its own strict boolean `needs_scenario_audio_trigger`
+  matching both the formal snapshot and `utterance_refs.length === 0`.
+- `provider_protocol_features` must be a dense own array matching the formal
+  set via `sameSet`, which preserves formal empty arrays (`[]`) while
+  rejecting missing, inherited, non-array, sparse, extra, cross-case or
+  unofficial capability entries.
+
+The check leaves the caller's input, the returned plan and its digest
+unchanged. `requireD2Prerequisites` reports `invalid_d2_profile:<case-id>`
+and attaches `case_id` to the error. Step 9 calls the same check inside
+`requireProviderFaultScopePreserved` so VA-R06 keeps
+`invalid_provider_fault_case:provider_api_fault` with `case_id` set to
+`VA-R06`. VA-R04 still requires null D2 prerequisites as D1 support. Its
+separate API-timeout variant keeps its own live profile check.
+
+## Pending approvals for selected cases
+
+At the same selection point, `buildSmokePlan(caseMap)` checks each D2 case
+against the `unverified_approvals.d2` list for its own `case_id`. The planner
+freezes these lists from the same private [case map](../case-map/case-map.mjs)
+used for the step checks. Editing the input catalog, another case, or a
+previous result cannot change the requirements.
+
+Each required key must occur exactly once. Reordering is valid and
+`pending_approvals` preserves the supplied order in a separate array for
+each selection, including both uses of VA-B01. An empty or mismatched
+list raises `missing_approval:<case-id>:d2`. Removing an item never grants
+approval. The parent `VOICE-E2E-COMPOSE-001` still needs to verify the
+actual approval receipts before execution.
+
+Catalog, receipt and step-specific diagnostics retain priority. For example,
+removing `isolated_dispatch_pool` from VA-B01 breaks the step 3 receipt
+binding. Step 9 checks VA-R06 against its own D2 list, VA-R04 against its
+D1 support requirements and the API-timeout variant against its separate
+live execution and dispatch requirements.
+
+## How `VOICE-E2E-COMPOSE-001` wires this in
+
+Per the execution plan, COMPOSE's job is to "串唯一測試入口、readiness、資源隔離、
+teardown" behind the one `run.mjs` entry point. With this card merged,
+`run.mjs` is expected to:
+
+1. Build one `stage` per cross-module resource it needs for a run (API-DB via
+   `withVoiceAudioDatabase`-style acquire/release, the Asterisk/PBX
+   channel+bridge+ExternalMedia lifecycle gated on `judgeReadiness`, the
+   provider session, ...), each with its own bounded `timeoutMs`.
+2. Call `runLifecycle({ runId, stages, scheduler, overallTimeoutMs })` with a
+   real scheduler (wrapping real timers) and a bounded overall deadline for
+   the whole acquisition phase.
+3. On `status: "ready"`, drive the actual call through
+   [`scenario/timeline.mjs`](../scenario/timeline.mjs)'s `applyEvent`/
+   `runTimeline` using `result.resources`, then call `result.dispose()` for
+   normal teardown once the call's own `TEARDOWN_STEPS` have completed.
+4. On `status: "failed"` or `"cancelled"`, report `result.firstFailure`,
+   `result.cleanup` and `result.lateArrivals` as this run's evidence; no
+   further stage or call is attempted.
+
+Real resource acquisition, the real scheduler, and the hosted run itself
+remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
+composition module and its interface.
+
+## Offline verification
+
+### Per-case D2 audio input and protocol contract (`VOICE-E2E-COMPOSE-001-DEV-20`)
+
+The starting `origin/dev` was `f9595c652b596f07038f9b508ab29362677fe6e9`,
+including #4223 (`VOICE-E2E-COMPOSE-001-DEV-19`). The
+[regression tests](./smoke-d2-input-contract.test.mjs) derive all 15 unique
+D2 case IDs directly from `buildSmokePlan(loadCaseMap())` (VA-B01 counted once
+across steps 2 and 3) and derive feature capabilities and audio-ref partitions
+from the formal map without hardcoding case lists or utterance IDs.
+
+A baseline probe against unmodified `smoke-plan.mjs` at `f9595c652` deleted
+`audio_input` or `provider_protocol_features` one case at a time across all
+15 selected D2 cases: all 15 `audio_input` deletions and all 15
+`provider_protocol_features` deletions still returned ten steps. The test-only
+anchor commit `465d4eae6` failed 236 of 247 tests (11 passed, 0 skipped, exit
+1). The fix anchor commit `539f5c169` replaced `requireD2Profile` and both
+existing callers with `requireD2Prerequisites` backed by the frozen
+`REQUIRED_CASES` snapshot and `sameSet` / `sameOrderedList`.
+
+| Finding / Acceptance item                                                                                                     | Source & change                                                                                    | Before (`f9595c652` / `465d4eae6`) → After (`539f5c169`)                                                                                                                            | Command, exit code & evidence                                                                                 | Unverified scope                        |
+| ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| Formal ten-step plan & `not_run` status                                                                                       | [`smoke-plan.mjs`](./smoke-plan.mjs) `buildSmokePlan`, `loadSmokePlan`                             | Ten ordered `not_run` steps, input unmutated → identical plan, VA-R04 stays `d1_support` with `prerequisites.d2 === null`                                                           | `smoke-d2-input-contract.test.mjs` pass (exit 0)                                                              | Hosted `run.mjs` wiring & live calls    |
+| Single-field deletion of `audio_input` or `provider_protocol_features` across 15 D2 cases                                     | `snapshotD2Prerequisites`, `requireD2Prerequisites`                                                | 15/15 `audio_input` + 15/15 `provider_protocol_features` accepted (10 steps) → 30/30 rejected with `case_id`                                                                        | Baseline node probe & `465d4eae6` (11 pass / 236 fail, exit 1) → `539f5c169` (247/247 pass, exit 0)           | Live audio playback/capture             |
+| Ordered `utterance_refs`, strict boolean `needs_scenario_audio_trigger`, duplicates, sparse/inherited slots, cross-case swaps | `matchesRequiredD2AudioInput`, `sameOrderedList`                                                   | Reordering, duplicates, holes, inherited slots, cross-case swaps, flipped or non-boolean triggers accepted → all rejected with `case_id`                                            | Included in 247/247 focused run (exit 0, 0 skipped)                                                           | Real utterance WAV provenance           |
+| Exact `provider_protocol_features` preserving formal `[]`                                                                     | `sameSet` in `requireD2Prerequisites`                                                              | Missing, inherited, mistyped, sparse, cross-case official (`tool_arguments_delta`), and unofficial values accepted → all rejected; formal `[]` preserved                            | Included in 247/247 focused run (exit 0, 0 skipped)                                                           | Live provider protocol telemetry        |
+| Step 9 diagnostics, priority & D1 isolation                                                                                   | `requireProviderFaultScopePreserved` calling `requireD2Prerequisites(requiredRow, faultCaseError)` | VA-R06 missing input fields accepted → rejects with `invalid_provider_fault_case:provider_api_fault` and `case_id: "VA-R06"`; step 4 errors never mask step 9 / D1 / receipt errors | Related 308/308, smoke 1,015/1,015, COMPOSE 1,085/1,085, case-map + hosted-plan 40/40 (all exit 0, 0 skipped) | Hosted acceptance & real DB/PBX run     |
+| Independent review, CI & dev merge back to parent                                                                             | Draft PR targeting `dev`                                                                           | Local anchor commits only → handoff to `Codex` on pushed candidate SHA                                                                                                              | `prettier`, `eslint --max-warnings=0`, `node --check` (exit 0)                                                | Codex review, hosted CI, merge to `dev` |
+
+Run from the repository root in Bash with Node v22.23.2.
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 15s node --check "$d/smoke-plan.mjs" "$d/smoke-d2-input-contract.test.mjs"
+timeout 30s node_modules/.bin/prettier --check "$d/smoke-plan.mjs" "$d/smoke-d2-input-contract.test.mjs" "$d/README.md"
+timeout 60s node_modules/.bin/eslint "$d/smoke-plan.mjs" "$d/smoke-d2-input-contract.test.mjs" --max-warnings=0
+timeout 30s node --test --test-reporter=tap "$d/smoke-d2-input-contract.test.mjs"
+timeout 30s node --test --test-reporter=tap "$d"/smoke-{d1-outbox-isolation,d2-environment-contract,d2-profile-coverage,provider-fault-binding}.test.mjs
+timeout 30s node --test --test-reporter=tap "$d"/smoke*.test.mjs
+timeout 30s node --test --test-reporter=tap "$d"/*.test.mjs
+timeout 30s node --test --test-reporter=tap tests/e2e/voice-audio/case-map/case-map.test.mjs tests/e2e/voice-audio/ci/hosted-plan.test.mjs
+```
+
+After independent Codex review and required CI on the same candidate and merge
+to `dev`, `VOICE-E2E-COMPOSE-001` consumes this check automatically through
+its existing `run.mjs` selection call to `loadSmokePlan()` or
+`buildSmokePlan(caseMap)`. No workflow was changed, no runtime environment was
+started, and these offline tests do not count as live calls or hosted
+acceptance.
+
+### Shared D2 environment (`VOICE-E2E-COMPOSE-001-DEV-19`)
+
+The starting `origin/dev` was `a598ef10883c2c5223bbc285f4b554abc7f1fa23`,
+including #4214 (`80f3b0794c3f794e2dee5c0f1650676cb9d50629`). The
+[regression tests](./smoke-d2-environment-contract.test.mjs) call
+`buildSmokePlan` with a fresh `loadCaseMap()` for each mutation. Each single
+deletion of `input`, `rtp`, `transcoding_evidence`, `sip`, `capture`, `worker`,
+`provider`, `database`, `carrier_pstn_required` or `dispatch_supply_when_needed`
+returned ten steps on that baseline. All ten now raise the scope error.
+
+| Input                                                                        | Original planner at `e94ed3a12` | Fix at `a1cd6f454`                                                  |
+| ---------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------- |
+| Formal profile or reordered evidence                                         | Ten ordered `not_run` steps     | Identical plan                                                      |
+| Missing, inherited or array profile                                          | Two accepted                    | All rejected                                                        |
+| Missing, inherited, null or array-wrapped top-level field                    | 41 of 44 accepted               | All rejected                                                        |
+| Wrong scalar values or evidence supplied as text                             | 11 of 12 accepted               | All rejected                                                        |
+| Array with RTP fields or a missing, inherited, mistyped or changed RTP field | 17 accepted                     | All rejected                                                        |
+| Missing, duplicated, sparse, inherited, unknown or extra evidence            | 12 accepted                     | All rejected                                                        |
+| Edit a previously valid input                                                | Changed channel count accepted  | Channel change and evidence deletion rejected, fresh profile intact |
+
+Run from the repository root in Bash with Node v22.23.2.
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test --test-reporter=tap "$d/smoke-d2-environment-contract.test.mjs"
+timeout 30s node --test --test-reporter=tap "$d"/smoke-{d1-outbox-isolation,d2-profile-coverage,provider-fault-binding}.test.mjs
+timeout 30s node --test --test-reporter=tap "$d"/smoke*.test.mjs
+timeout 30s node --test --test-reporter=tap "$d"/*.test.mjs
+timeout 30s node --test --test-reporter=tap tests/e2e/voice-audio/{case-map/case-map,ci/hosted-plan}.test.mjs
+```
+
+The focused file passed 7 and failed 84 at the test-only commit (exit 1).
+All 84 failures were missing exceptions. At the fix, it passed 91/91.
+The existing per-case profile, VA-R04 outbox isolation and step 9 fault
+tests passed 217/217. Smoke passed 768/768 and COMPOSE including smoke
+passed 838/838. Case-map and offline hosted-plan passed 40/40. All five
+commands exited 0 at the fix. Both versions skipped zero tests.
+
+After independent Codex review and CI on the same candidate and merge to
+`dev`, `VOICE-E2E-COMPOSE-001` can use the check at its `run.mjs` selection
+stage through `loadSmokePlan()` or `buildSmokePlan(caseMap)`. The parent
+retains hosted execution, paid calls and external acceptance.
+
+### D2 prerequisites by case (`VOICE-E2E-COMPOSE-001-DEV-17`)
+
+The starting `origin/dev` was `70d9d0ef2019c08dd31622cfb515890e578d1049`,
+including #4204 (`09afe396717c1e8d9f26724678457b87ab38fe30`). The
+[regression tests](./smoke-d2-profile-coverage.test.mjs) deduplicate
+`loadCaseMap().smoke` by `d2_case_ids`, reload the formal map for every
+mutation and call `buildSmokePlan`. Step 1 has no D2 cases. Steps 2 and 3
+share VA-B01.
+
+Each cell shows the planner's decision before → after changing the code.
+The second mutation sets only `profile` to `D2_deterministic_media_only`.
+
+| Step    | Case                    | Null D2 prerequisites | Deterministic profile |
+| ------- | ----------------------- | --------------------- | --------------------- |
+| 2 and 3 | VA-B01                  | accept → reject       | accept → reject       |
+| 4       | VA-C04                  | accept → reject       | accept → reject       |
+| 5       | VA-G01                  | accept → reject       | accept → reject       |
+| 5       | VA-G04                  | accept → reject       | accept → reject       |
+| 5       | VA-G05                  | accept → reject       | accept → reject       |
+| 6       | VA-M01                  | accept → reject       | accept → reject       |
+| 6       | VA-M02                  | accept → reject       | accept → reject       |
+| 7       | VA-H01                  | accept → reject       | accept → reject       |
+| 7       | VA-H04                  | accept → reject       | accept → reject       |
+| 7       | VA-H08                  | accept → reject       | accept → reject       |
+| 8       | VA-R09                  | accept → reject       | accept → reject       |
+| 9       | VA-R06                  | reject → reject       | reject → reject       |
+| 10      | VA-B02                  | accept → reject       | accept → reject       |
+| 10      | VA-B03                  | accept → reject       | accept → reject       |
+| 10      | VA-B04                  | accept → reject       | accept → reject       |
+| All     | Invalid inputs accepted | 14 → 0                | 14 → 0                |
+
+Missing profiles, array-wrapped strings and evidence levels used as profiles
+each went from 14 accepted to zero. VA-B01 and VA-R06 also reject missing
+D2 keys, arrays carrying a profile and inherited profiles. VA-R06 now reports
+its ID even when the variant is missing. Step 9 scope, support, case and
+variant errors still take priority over a bad step 4 profile. Both versions
+kept all ten steps, cases, support and variants at `not_run` with formal
+and reordered inputs.
+
+```sh
+timeout 30s node --test --test-reporter=tap tests/e2e/voice-audio/compose/smoke-d2-profile-coverage.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/compose/smoke*.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/compose/*.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/case-map/case-map.test.mjs tests/e2e/voice-audio/ci/hosted-plan.test.mjs
+```
+
+Node v22.23.2 ran the focused file at `7ecc1f656` (12 passed, 75 failed,
+exit 1) and `a383f41e0` (87 passed, exit 0). The original failures comprise
+74 accepted inputs and one missing VA-R06 error ID. At `a383f41e0` all smoke
+tests passed 644/644, COMPOSE including smoke passed 714/714 and case-map
+plus offline hosted-plan passed 40/40. All three commands exited 0.
+No tests were skipped.
+
+After independent Codex review and CI on the submitted SHA and merge to
+`dev`, `VOICE-E2E-COMPOSE-001` picks up validation through its existing
+`run.mjs` selection call to `loadSmokePlan()` or `buildSmokePlan(caseMap)`.
+The parent still owns hosted authorization and per-case execution evidence.
+These offline tests grant no hosted acceptance credit.
+
+### Evidence levels by case (`VOICE-E2E-COMPOSE-001-DEV-16`)
+
+The [regression tests](./smoke-evidence-level-coverage.test.mjs) change
+one row per fresh copy of `loadCaseMap()` and call `buildSmokePlan`.
+The starting `origin/dev` was `44b8658d0`, including #4199 (`15312b324`).
+With Node v22.23.2 the test-only commit `d887857f2` passed 46 and failed
+117 (exit 1). The fix at `773fe9f36` passed all 163 (exit 0). Neither run
+skipped any tests.
+
+Each cell counts **invalid inputs accepted per case** before → after.
+Deletion and replacement each try every level once. A replacement uses
+a different real level at the same array length. VA-B01 counts once.
+
+| Step                     | Cases                  | D2 alone | Add D4 | Delete one | Replace one |
+| ------------------------ | ---------------------- | -------- | ------ | ---------- | ----------- |
+| 2 and 3                  | VA-B01                 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 4                        | VA-C04                 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 5                        | VA-G01, VA-G04, VA-G05 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 6                        | VA-M01, VA-M02         | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 7                        | VA-H01, VA-H04, VA-H08 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 8                        | VA-R09                 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| 9                        | VA-R06                 | 1 → 0    | 0 → 0  | 2 → 0      | 2 → 0       |
+| 10                       | VA-B02, VA-B03, VA-B04 | 1 → 0    | 1 → 0  | 3 → 0      | 3 → 0       |
+| Total across 15 D2 cases |                        | 15 → 0   | 14 → 0 | 44 → 0     | 44 → 0      |
+
+Both versions kept all ten steps, cases, support and variants at `not_run`
+with reordered levels. Both rejected removal or substitution of either
+VA-R04 level, promotion to D2, duplicates and sparse lists. Removing a
+VA-C04 level alongside a missing D2 on VA-B01 or VA-R06 preserved the
+receipt or provider fault error respectively.
+
+```sh
+d=tests/e2e/voice-audio
+timeout 30s node --test --test-reporter=tap "$d/compose/smoke-evidence-level-coverage.test.mjs"
+for file in "$d"/compose/smoke*.test.mjs; do timeout 30s node --test "$file" || exit 1; done
+timeout 30s node --test "$d"/compose/smoke*.test.mjs
+timeout 30s node --test "$d"/compose/*.test.mjs
+timeout 30s node --test "$d/case-map/case-map.test.mjs" "$d/ci/hosted-plan.test.mjs"
+```
+
+All eight existing smoke files passed (394 tests). Approval coverage had
+89, case coverage 57, formal case coverage 15, plan 21, provider fault
+binding 97, receipt binding 52, required checks 35 and variant ownership 28.
+All smoke files passed 557/557, COMPOSE including smoke passed 627/627,
+and case-map plus offline hosted-plan passed 40/40 (exit 0, zero skipped).
+
+After Codex review and CI on the same candidate and merge to `dev`,
+`VOICE-E2E-COMPOSE-001` picks up the check in its existing `run.mjs`
+selection stage through `loadSmokePlan()` or `buildSmokePlan(caseMap)`.
+Hosted execution and acceptance remain with the parent task.
+
+### D2 approval coverage (`VOICE-E2E-COMPOSE-001-DEV-14`)
+
+The [coverage tests](./smoke-approval-coverage.test.mjs) enumerate the D2
+case IDs returned by [`buildSmokePlan`](./smoke-plan.mjs), count VA-B01
+once and remove one key per fresh copy of the formal input. The starting
+`origin/dev` was `a16316f1ea3149898feb359a96a7edc73d48cd65`, with the
+same planner and case map as #4184 (`32a451c3d`). The test-only commit
+`722bfac1c` reproduces the original behavior. Node v22.23.2 ran all 89
+tests there (11 passed, 78 failed, exit 1) and at `b42fd2c7f` (89 passed,
+0 failed, exit 0). Neither run skipped any tests.
+
+| Input                                                                                              | Original result                                  | Result with `requireD2Approvals`                                         |
+| -------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------ |
+| Formal plan and reordered keys                                                                     | Ten `not_run` steps with all role-specific lists | Same lists in supplied order                                             |
+| VA-B01 without `live_provider_budget`                                                              | Selected in steps 2 and 3                        | `missing_approval:VA-B01:d2`                                             |
+| All 75 single deletions across 15 cases, including the example above                               | 71 accepted, 4 rejected                          | 75 rejected, preserving the VA-B01 receipt error and three VA-R06 errors |
+| D3 substitution, duplicate replacement, Geo/SIP swap, catalog alias, empty list and two extra keys | All seven accepted                               | All seven rejected                                                       |
+| Missing step 4 approval alongside a check, D1, timeout variant or catalog error                    | Four specific diagnostics                        | Same four diagnostics                                                    |
+
+```sh
+d=tests/e2e/voice-audio
+timeout 30s node --test --test-reporter=tap "$d/compose/smoke-approval-coverage.test.mjs"
+timeout 30s node --test "$d"/compose/smoke*.test.mjs
+timeout 30s node --test "$d"/compose/*.test.mjs
+timeout 30s node --test "$d/case-map/case-map.test.mjs"
+timeout 30s node --test "$d/ci/hosted-plan.test.mjs"
+```
+
+The smoke suite passed 379/379. The full COMPOSE suite passed 449/449,
+including smoke. Case-map passed 30/30 and offline hosted-plan passed
+10/10. Each regression command exited 0 with zero skipped. After Codex
+review, CI and merge to `dev` on the submitted candidate, the parent task
+uses the existing `loadSmokePlan()` or `buildSmokePlan(caseMap)` call in
+its selection stage. Hosted execution and acceptance remain with the parent.
+
+### Required smoke checks (`VOICE-E2E-COMPOSE-001-DEV-13`)
+
+The [regression tests](./smoke-required-checks.test.mjs) call
+`buildSmokePlan` on fresh case maps. Node v22.23.2 ran the same 35 tests
+against the original module from `66ee69736` (includes `cc65d9ce6`) and
+the fix at `1c774c703`. The original passed 11 and failed 24 (exit 1).
+The fix passed all 35 (exit 0). Both runs skipped zero tests.
+
+| Input                                                         | Original result                  | Corrected result                           |
+| ------------------------------------------------------------- | -------------------------------- | ------------------------------------------ |
+| Reverse the input steps                                       | Ten ordered steps, all `not_run` | Same checks and statuses                   |
+| Remove one required check at a time                           | 21 accepted, 6 rejected          | 27 rejected, original six errors preserved |
+| Swap step 2 confirmation and step 3 dispatch readback         | Accepted                         | Rejected at step 2                         |
+| Replace step 7 teardown with a duplicate                      | Accepted                         | Rejected at step 7                         |
+| Add a valid step 2 receipt reference to step 4                | Accepted                         | Accepted with reordered checks             |
+| Replace a step 4 check with that reference                    | Accepted                         | Rejected at step 4                         |
+| Omit a step 4 check alongside a variant, case or step 9 error | Specific error for each conflict | Same three errors                          |
+
+The first checkpoint (`d77917b3f`) masked those last three errors with
+`missing_checks:barge_in`. The fix keeps step 9 validation inside
+`requireProviderFaultScopePreserved` and checks the remaining steps at
+the end of `buildSmokePlan`.
+
+```sh
+timeout 30s node --test tests/e2e/voice-audio/compose/smoke-required-checks.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/compose/smoke*.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/compose/*.test.mjs
+timeout 30s node --test tests/e2e/voice-audio/case-map/case-map.test.mjs tests/e2e/voice-audio/ci/hosted-plan.test.mjs
+```
+
+The smoke suite passed 290/290. The full COMPOSE directory passed 360/360,
+including smoke. The case-map and offline hosted-plan tests passed 40/40.
+Each command exited 0 with zero skipped. Codex review, CI and merge to
+`dev` are tracked against the submitted candidate separately.
+
+### Lifecycle and resource checks
+
+```sh
+d=tests/e2e/voice-audio/compose
+timeout 30s node --test "$d/lifecycle-final-deadline.test.mjs"
+timeout 30s node --test "$d"/lifecycle*.test.mjs "$d"/resource-pin*.test.mjs
+timeout 30s node --test "$d"/*.test.mjs
+timeout 90s node --expose-gc --test tests/e2e/voice-audio/*/*.test.mjs tests/fixtures/voice-audio-e2e/*.test.mjs
+timeout 15s node --check "$d/lifecycle.mjs"
+timeout 15s node --check "$d/lifecycle-final-deadline.test.mjs"
+timeout 30s node_modules/.bin/prettier --check "$d"
+timeout 60s node_modules/.bin/eslint "$d" --max-warnings=0
+git diff --check origin/dev...HEAD
+```
+
+### Final handoff regression (`VOICE-E2E-COMPOSE-001-DEV-8`)
+
+The [seven cases](./lifecycle-final-deadline.test.mjs) call
+[`runLifecycle`](./lifecycle.mjs) with immediate synthetic resources,
+`createManualScheduler()`, a 20 ms stage timeout and a 10 ms overall budget.
+Node v22.23.2 loaded the original module from `git show b3c3cfd6e:tests/e2e/voice-audio/compose/lifecycle.mjs`
+for the comparison. The focused run went from 4 passed and 3 failed (exit 1)
+to 7 passed (exit 0) at `a99325e99`. No cases were skipped.
+
+| Check                                                          | Original result               | Corrected result                                                                                                        |
+| -------------------------------------------------------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Async final observer at 9, 10 and 11 ms                        | All three returned `ready`    | Only 9 ms transfers ownership. At 10 and 11 ms the run fails and releases once.                                         |
+| Two observers spend 4 and 6 ms from a 50 ms start              | Returned `ready` at 60 ms     | Both snapshots stay isolated. Cleanup attempts B then A once each and records B's release error separately from expiry. |
+| Cancellation, observer rejection and prior acquisition failure | Original first cause retained | Same reasons and error identities after expiry.                                                                         |
+
+The lifecycle and resource pin tests passed 70/70 and the full COMPOSE
+directory passed 91/91 (exit 0). The broader voice run passed 1,262 and
+failed 10 (exit 1, zero skipped). The same ten [media receipt tests](../ci/media-receipt.test.mjs)
+failed on the baseline. [The existing diagnosis](../ci/upload-summary.md)
+describes the JSON array passed to a track analyzer requiring `Uint8Array`.
+
+After Codex review, required CI and merge to `dev`, `VOICE-E2E-COMPOSE-001`
+uses this check through the same `run.mjs` call to `runLifecycle` before
+starting the call timeline. Hosted acceptance stays with that parent task.
+
+### Original verification (`VOICE-E2E-COMPOSE-001-DEV-2`)
+
+18 `node --test` cases in `lifecycle.test.mjs` cover: normal completion with
+idempotent `dispose()`; a plain `acquire` rejection stopping the next stage
+and cleaning up in reverse order; the minimal counterexample from this card's
+brief (stage A acquired, stage B times out and only resolves afterward while
+A's own cleanup simultaneously fails — stage C never starts, the recorded
+failure stays B's timeout, and B's late resource is still reclaimed); a late
+arrival that itself fails; mid-stage cancellation with a repeated, idempotent
+`cancel()`; one resource's cleanup failure not blocking the rest; two
+concurrent runs sharing one scheduler never touching each other's resources;
+direct reuse of the real `smoke-plan`/`asterisk readiness` contracts as a
+stage gate (missing or forged evidence stops the run); `loadSmokePlan()`'s
+ten selections and order unchanged after importing this module; the overall
+deadline bounding a stage's longer own timeout; and a stage reached after the
+overall deadline already elapsed being skipped without ever starting. Running
+`lifecycle.test.mjs` together with the full `tests/e2e/voice-audio/*/*.test.mjs`
+suite (273 cases) confirms no interference with `smoke-plan.test.mjs`'s own
+ten-selection assertions or any other existing suite. Prettier and ESLint
+(`--max-warnings=0`) both ran directly in this worktree and passed, with no
+dependency-link workaround needed.
+
+| Acceptance                                                                                                                                               | Implementation                                                                                                                                    | Pending evidence                                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Direct reuse of merged smoke-plan/readiness contracts; missing version/readiness evidence forbids proceeding                                             | Tests wire real `buildSmokePlan`/`judgeReadiness` as a stage's `acquire`; a rejection there stops the run before the next stage                   | —                                                                                 |
+| Staged and overall deadlines both bounded; timeout/cancel never starts the next stage; late return never overwrites the first failure                    | `stageDeadlineMs = min(now+stage.timeoutMs, overallDeadlineMs)`; `firstFailure` set once; `lateHandled` never calls `recordFailure`               | —                                                                                 |
+| Partial-failure cleanup in reverse acquisition order; repeated cancel never double-releases; no cross-run cleanup                                        | `cleanupStack` reverse iteration; `createLifecycleCancellation`'s idempotent `cancel()`; `createDisposer`'s cached promise; no module-level state | —                                                                                 |
+| Time-bounded offline tests for normal completion, partial failure, timeout, cancel, cleanup failure, cross-run isolation; ten smoke selections unchanged | 18 cases above, all pure/offline against a manual scheduler; combined run with the full existing suite                                            | —                                                                                 |
+| No new entry point, registry or workflow; no hosted-pass claim; merges after same-candidate CI and independent review                                    | Only `lifecycle.mjs`/`lifecycle.test.mjs`/`README.md` added; no CLI, no workflow wiring, no claim of a hosted run in this document                | Claude's independent review, GitHub CI and dev merge on the handoff candidate SHA |

@@ -35,6 +35,7 @@ from control_plane.usecases.task_board_commands import (  # noqa: E402
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
 )
+from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import implementation_owners, validate_task_eligibility
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
@@ -56,6 +57,7 @@ from control_plane.domain.chair_policy import (  # noqa: E402
     CANDIDATE_CI_RECOVERED,
     CANDIDATE_CI_RECOVERY_IDENTITY_KEYS,
     candidate_ci_blockers_recoverable,
+    github_actions_run_id,
     open_task_blockers,
     candidate_ci_recovery_identity,
     retained_ci_retry,
@@ -70,6 +72,11 @@ CURRENT_WORK_FILE = ROOT / "current-work.md"
 DASHBOARD_DIR = ROOT / "tools" / "development-orchestrator" / "dashboard"
 
 KNOWN_AGENTS = {
+    "Antigravity2": {
+        "capability_lane": ["spec-review", "acceptance", "api-implementation", "critique"],
+        "default_branch": "feat/antigravity2-review",
+        "target_workload": 0,
+    },
     "Claude": {
         "capability_lane": ["governance-review", "architecture-arbitration", "control-plane"],
         "default_branch": "feat/claude-governance-review",
@@ -113,6 +120,8 @@ KNOWN_AGENTS = {
 }
 
 AGENT_ALIASES = {
+    "agy2": "Antigravity2",
+    "antigravity2": "Antigravity2",
     "copilot": "Copilot",
     "copilot host": "Copilot",
     "copilot_host": "Copilot",
@@ -1844,14 +1853,19 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
             handoff["resolved_at"] = iso_now()
 
 def validate_role_change(task: dict[str, Any], owner: str, reviewer: str) -> None:
-    # Check against the old record, before changing either role. This covers
-    # both supervisor entry points, including simultaneous owner/reviewer moves.
-    if reviewer != task.get("reviewer") and reviewer in implementation_owners(task):
-        raise SystemExit("A current or former implementation owner cannot take over review")
+    if reviewer != task.get("reviewer") and not reviewer_eligible(task, reviewer):
+        raise SystemExit("Reviewer conflicts with implementation owner or eligibility")
     if owner != task.get("owner"):
         previous = implementation_owners(task)
         if previous:
             task["previous_owners"] = sorted(previous)
+
+
+def reviewer_eligible(task: dict[str, Any], reviewer: str) -> bool:
+    """Read-only preflight shared by management and the locked board writer."""
+    reviewer = canonical_agent_name(reviewer)
+    return (reviewer in KNOWN_AGENTS and
+            task_is_dispatch_eligible_for_agent(task, reviewer, "reviewer", root=ROOT))
 
 
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
@@ -1891,6 +1905,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         validate_task_eligibility(task)
         state["tasks"].append(task)
     else:
+        if task.get("status") == "review" and (task.get("reviewer") != reviewer or task.get("owner") != owner):
+            raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
         validate_role_change(task, owner, reviewer)
         task["owner"] = owner
         task["reviewer"] = reviewer
@@ -1956,7 +1972,6 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     if expected_reviewer and expected_reviewer != old_reviewer:
         raise SystemExit(f"{task_id} reviewer changed before reassignment")
 
-    validate_task_eligibility({**task, "owner": owner, "reviewer": reviewer})
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
     status = str(task.get("status") or "").lower()
@@ -1975,7 +1990,14 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     if reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
         raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is {status}")
 
-    validate_role_change(task, owner, reviewer)
+    # Owner changes during review have already been refused above. Even
+    # retaining a reviewer outside the old list requires current proof.
+    check_review = not owner_changed and (status == "review" or reviewer_changed)
+    if check_review and not reviewer_eligible(task, reviewer):
+        raise SystemExit("Reviewer conflicts with implementation owner or eligibility")
+    validate_task_eligibility({**task, "owner": owner, "reviewer": reviewer}, reviewer_checked=check_review)
+    if owner_changed:
+        validate_role_change(task, owner, reviewer)
     if status == "review" and reviewer_changed and candidate_review_handoff_is_current(task):
         task["candidate_review_handoff"] = {
             "owner": owner, "reviewer": reviewer, "candidate_sha": task["candidate_sha"],
@@ -2259,11 +2281,25 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
             f"Cannot start {task_id} from {task['status']}; use note/progress for a status report, "
             "record-acceptance for evidence, or an explicit reviewer reopen for code changes"
         )
+    if task.get("candidate_sha"):
+        require_dispatched_candidate(task)
+        if os.environ.get("ORCH_RUN_ID") and task.get("status") in {"review", "integrating", "blocked"}:
+            raise SystemExit("Candidate is no longer awaiting owner work")
+        # CI failure redispatches the owner even when the reviewer already
+        # approved this generation. Acknowledging that dispatch is not a
+        # reopen. Explicit authoring and unreviewed starts still invalidate.
+        retry_dispatch = (
+            os.environ.get("ORCH_RUN_ID")
+            and os.environ.get("ORCH_DISPATCH_ROLE") == "owner"
+            and os.environ.get("ORCH_DISPATCH_AGENT") == actor
+            and os.environ.get("ORCH_DISPATCH_TASK_ID") == task_id
+            and task.get("reviewed_sha") == task["candidate_sha"]
+            and retained_ci_retry(state, task)
+        )
+        if not retry_dispatch:
+            task["candidate_review_handoff"] = None
     timestamp = iso_now()
     record_implementation_owner(task, actor)
-    if task.get("candidate_sha"):
-        # Explicit owner work requires a fresh handoff, even at the same SHA.
-        task["candidate_review_handoff"] = None
     task["status"] = "in_progress"
     task["last_update"] = timestamp
     task["next"] = message
@@ -2274,7 +2310,7 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
 
 def require_dispatched_candidate(task: dict[str, Any]) -> None:
     if os.environ.get("ORCH_RUN_ID") and any(
-        os.environ.get("ORCH_DISPATCH_" + key.upper()) != task[key]
+        os.environ.get("ORCH_DISPATCH_" + key.upper()) != (task.get(key) or "")
         for key in ("candidate_sha", "candidate_generation")
     ):
         raise SystemExit("Candidate changed since owner dispatch")
@@ -2327,10 +2363,12 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can progress {task_id}")
     if len(args) > 2:
         wait_for_ci_dependencies(state, task, args[3:])
-    if task.get("status") in {"acceptance", "done"}:
-        # Acceptance workers report verification progress without changing the
-        # already merged candidate. Reopening implementation is a separate
-        # reviewer action; a status report must never discard its provenance.
+    if task.get("status") in {"acceptance", "done"} or (
+        task.get("status") == "integrating" and task.get("candidate_sha")
+        and task.get("reviewed_sha") == task["candidate_sha"]
+    ):
+        # A late progress report after CI recovery or merge must not discard
+        # the reviewed candidate. Reopening implementation is a separate action.
         command_note(state, args)
         return
     timestamp = iso_now()
@@ -2682,6 +2720,8 @@ def command_approve(state: dict[str, Any], args: list[str]) -> None:
     if not candidate_required(task):
         validate_completion_handoffs(state, task, message)
 
+    if not reviewer_eligible(task, actor):
+        raise SystemExit("Reviewer is not independent for this candidate")
     timestamp = iso_now()
     task["reviewed_sha"] = reviewed_sha
     task["last_update"] = timestamp
@@ -2749,7 +2789,9 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         or observed_generation != task.get("candidate_generation") or head_sha != candidate_sha
         or os.environ.get("CANDIDATE_BRANCH") != task["candidate_branch"]
         or os.environ.get("PR_URL") != task["pr_url"]
-        or ci_status != "success" or merge_sha or not os.environ.get("CI_RUN_URL")
+        or ci_status != "success" or merge_sha
+        or not github_actions_run_id(task.get("ci_run_url"), pr_url=task["pr_url"])
+        or not github_actions_run_id(os.environ.get("CI_RUN_URL"), pr_url=task["pr_url"])
     ):
         return
     observed_blocked = os.environ.get("OBSERVED_BLOCKED_CI") == "1"
@@ -2780,6 +2822,13 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         )
         return
 
+    # An ordinary observation may have left the bus before CI failed or the
+    # owner resumed work. Only the fenced retry above can return a reviewed
+    # candidate from owner work to integration, never a delayed rollup/merge.
+    if (task.get("status") == "in_progress" and task.get("reviewed_sha") == candidate_sha
+            and not retry and ci_status not in {"failure", "merge_conflict", "closed"}):
+        return
+
     observed_branch = os.environ.get("CANDIDATE_BRANCH", "").strip()
     if observed_branch and task.get("candidate_branch") and task["candidate_branch"] != observed_branch:
         raise SystemExit("CANDIDATE_BRANCH must match the frozen handoff branch")
@@ -2804,6 +2853,8 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         value = os.environ.get(env_name, "").strip()
         if value:
             task[key] = value
+        elif key == "ci_run_url" and ci_status == "failure":
+            task.pop(key, None)
     if ci_status:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha

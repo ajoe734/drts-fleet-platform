@@ -2,17 +2,24 @@
 /* global document, getComputedStyle, innerWidth */
 import { pathToFileURL } from "node:url";
 import {
+  assertNoSensitiveReceiptFields,
+  classifyViewerRefusalErrorCode,
+  evaluatePlatformAdminAuditCheck,
+} from "./shared-dev-access-audit.mjs";
+import {
   api,
   assertRecord,
   body,
   check,
+  clickResponse,
   cloudHeaders,
   detailCell,
   openContext,
-  openRole,
   pageAlerts,
   probe,
+  readApiResponse,
   readDetail,
+  recordNormalRoleLogin,
   switchLanguage,
   taipeiTime,
   visit,
@@ -23,7 +30,6 @@ import {
   MISSING_RECORD_ID,
   authenticatedNarrowShellViewports,
   crossTabLocalePersistence,
-  exportForbiddenForViewer,
   illegalLocaleCookieFallback,
   inviteTokenPreservedAcrossLocale,
   loginRedirectUriPreservedAcrossLocale,
@@ -35,6 +41,7 @@ import {
   redirectUriBounce,
   tripExportsRouteStateReceipt,
   tripRecordDetailRouteStateReceipt,
+  verifyRouteStateReceiptSet,
 } from "./shared-dev-locale-matrix.mjs";
 
 export const COPY = {
@@ -464,31 +471,79 @@ async function rejection(page, cfg, kind, locale) {
   };
 }
 
+export async function verifyViewerTripExportsForbidden(
+  page,
+  cfg,
+  locale,
+  expectImpl,
+) {
+  const expect = expectImpl ?? (await import("@playwright/test")).expect;
+  const forwardedToApi = cfg?.apiRequestIdForwarded === true;
+  await visit(page, "/trip-records/exports", cfg);
+  await language(page, locale, MATRIX_COPY[locale].tripExports, expect);
+  const response = await clickResponse(
+    page,
+    "trip-records/export-jobs/preview",
+    "POST",
+    () =>
+      page
+        .getByRole("button", {
+          name: MATRIX_COPY[locale].previewBtn,
+          exact: true,
+        })
+        .click(),
+  );
+  const res = await readApiResponse(response, 403, { forwardedToApi });
+  await expect(pageAlerts(page)).toHaveText(
+    MATRIX_COPY[locale].tripExportsForbidden,
+  );
+  const verdict = classifyViewerRefusalErrorCode(res.errorCode, {
+    errorEnvelopeFormat: res.errorEnvelopeFormat,
+    envelope: res.envelope,
+  });
+  const receipt = {
+    path: "/trip-records/exports",
+    locale,
+    routeState: "permission",
+    status: verdict.status,
+    ...(verdict.reason ? { reason: verdict.reason } : {}),
+    role: "viewer",
+    httpStatus: 403,
+    errorCode: verdict.projectedErrorCode,
+    observedAt: res.observedAt,
+    requestId: res.requestIdInfo.requestId,
+    requestIdProvenance: res.requestIdInfo.provenance,
+    visibleText: MATRIX_COPY[locale].tripExportsForbidden,
+    unauthenticatedCoveredBy: "matrix:redirect-uri-bounce:tripExports",
+  };
+  assertNoSensitiveReceiptFields(receipt);
+  return receipt;
+}
+
 export async function main() {
   await probe("locale", async (browser, cfg, record) => {
+    const windowStartedAt = new Date().toISOString();
+    const roleBindings = {};
+    const operations = [];
     await publicEntries(browser, cfg, record);
     await unauthenticatedPathMatrix(browser, cfg, record);
-    // §3.6 audit read-back needs a platform-admin account bound to
-    // agency:access_audit:read (platform realm, not Ops); §3.7 needs a real
-    // Google OIDC agency account and a deliverable invite mailbox. Neither is
-    // available to this probe, so both stay pending rather than faked; the
-    // existing password-login fixture accounts remain the authorized
-    // substitute for every session-bound check above.
-    await record("matrix:platform-admin-audit-chain", async () => ({
-      status: "pending",
-      reason:
-        "no platform-admin account bound to agency:access_audit:read scope available to this probe; cannot call GET /api/platform-admin/agency-access-logs",
-    }));
+    // §3.7 needs a real Google OIDC agency account and a deliverable invite
+    // mailbox; neither is available to this probe, so it stays pending rather
+    // than faked. §3.6 audit read-back is evaluated after role operations via
+    // the formal evaluatePlatformAdminAuditCheck() entrypoint.
     await record("matrix:real-oauth-invite-smtp-round-trip", async () => ({
       status: "pending",
       reason:
         "no real Google OIDC agency account or deliverable invite mailbox available to this probe",
     }));
     for (const role of ["viewer", "exporter"]) {
-      let opened;
-      await record(`${role}:locale-normal-ui-login`, async () => {
-        opened = await openRole(browser, role, cfg);
-        return { role, sessionBound: true };
+      const opened = await recordNormalRoleLogin({
+        browser,
+        role,
+        cfg,
+        record,
+        label: `${role}:locale-normal-ui-login`,
+        roleBindings,
       });
       if (!opened) continue;
       try {
@@ -647,15 +702,53 @@ export async function main() {
             },
           );
           if (role === "viewer") {
-            await record(
+            const forbiddenFacts = await record(
               `viewer:matrix:tripExports-forbidden:${locale}`,
               async () => {
                 const { expect } = await import("@playwright/test");
-                return exportForbiddenForViewer(page, cfg, locale, expect);
+                return verifyViewerTripExportsForbidden(
+                  page,
+                  cfg,
+                  locale,
+                  expect,
+                );
               },
             );
+            if (forbiddenFacts && forbiddenFacts.status !== "fail") {
+              const observedReasonCode =
+                typeof forbiddenFacts.errorCode === "string" &&
+                forbiddenFacts.errorCode.trim()
+                  ? forbiddenFacts.errorCode.trim()
+                  : null;
+              operations.push({
+                operationKey: `viewer:tripExports-forbidden:${locale}`,
+                locale,
+                role: "viewer",
+                agencyId: cfg.fixture.agencyId,
+                action: "export_preview",
+                resourceType: "trip_record_export",
+                expectedOutcome: "denied",
+                expectedReasonCode: observedReasonCode,
+                ...(observedReasonCode === "AUTH_SCOPE_DENIED" ||
+                observedReasonCode === "AUTH_REALM_DENIED"
+                  ? { denialLayer: "guard" }
+                  : {}),
+                expectedResourceId: null,
+                expectedFilter: {},
+                expectedRowCount: null,
+                expectedTotalCount: null,
+                expectedManifestHash: null,
+                httpStatus: forbiddenFacts.httpStatus ?? 403,
+                requestId: forbiddenFacts.requestId ?? null,
+                requestIdProvenance:
+                  forbiddenFacts.requestIdProvenance ??
+                  "unavailable-bff-proxy-strips-x-request-id",
+                observedAt:
+                  forbiddenFacts.observedAt ?? new Date().toISOString(),
+              });
+            }
           }
-          await record(
+          const tripExportsReceipt = await record(
             `${role}:matrix:route-state:tripExports:${locale}`,
             async () => {
               const { expect } = await import("@playwright/test");
@@ -669,6 +762,61 @@ export async function main() {
               );
             },
           );
+          if (role === "exporter" && tripExportsReceipt?.routeStates) {
+            const emptyState = tripExportsReceipt.routeStates.empty;
+            if (emptyState?.status === "verified") {
+              operations.push({
+                operationKey: `exporter:tripExports-empty:${locale}`,
+                locale,
+                role: "exporter",
+                agencyId: cfg.fixture.agencyId,
+                action: "export_preview",
+                resourceType: "trip_record_export",
+                expectedOutcome: "success",
+                expectedResourceId: null,
+                expectedFilter:
+                  typeof emptyState.recordId === "string" &&
+                  emptyState.recordId.trim()
+                    ? { recordId: emptyState.recordId.trim() }
+                    : {},
+                expectedRowCount: 0,
+                expectedTotalCount: emptyState.previewCount ?? 0,
+                expectedManifestHash: null,
+                httpStatus: emptyState.apiStatus ?? 201,
+                requestId: null,
+                requestIdProvenance:
+                  "unavailable-bff-proxy-strips-x-request-id",
+                observedAt: new Date().toISOString(),
+              });
+            }
+            const errorState = tripExportsReceipt.routeStates.error;
+            if (errorState?.status === "verified") {
+              operations.push({
+                operationKey: `exporter:tripExports-error:${locale}`,
+                locale,
+                role: "exporter",
+                agencyId: cfg.fixture.agencyId,
+                action: "export_preview",
+                resourceType: "trip_record_export",
+                expectedOutcome: "error",
+                expectedReasonCode:
+                  typeof errorState.errorCode === "string" &&
+                  errorState.errorCode.trim()
+                    ? errorState.errorCode.trim()
+                    : null,
+                expectedResourceId: null,
+                expectedFilter: { month: "2099-13" },
+                expectedRowCount: null,
+                expectedTotalCount: null,
+                expectedManifestHash: null,
+                httpStatus: errorState.apiStatus ?? 400,
+                requestId: null,
+                requestIdProvenance:
+                  "unavailable-bff-proxy-strips-x-request-id",
+                observedAt: new Date().toISOString(),
+              });
+            }
+          }
         }
         // §3.4 item 8 (Pager) for the two paths newly covered here.
         await record(
@@ -722,6 +870,24 @@ export async function main() {
         await opened.context.close();
       }
     }
+    await record("matrix:platform-admin-audit-chain", async () =>
+      evaluatePlatformAdminAuditCheck(cfg, {
+        window: {
+          startedAt: windowStartedAt,
+          finishedAt: new Date().toISOString(),
+        },
+        roleBindings,
+        operations,
+      }),
+    );
+    // §3.2 full-set completeness gate, last so it sees every route-state
+    // receipt this run recorded above. Verifies the denominator itself
+    // (every expected route × role × locale receipt present exactly once,
+    // correctly tagged), not just how many route-state receipts happened to
+    // be produced.
+    await record("matrix:route-state-receipt-completeness", async () =>
+      verifyRouteStateReceiptSet(record),
+    );
   });
 }
 

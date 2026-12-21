@@ -26,6 +26,8 @@
     "@drts/ui-tokens": "workspace:*",
     "@drts/ui-web": "workspace:*",
     "@expo/vector-icons": "^15.1.1",
+    "@react-native-firebase/app": "23.8.8",
+    "@react-native-firebase/messaging": "23.8.8",
     "@react-navigation/native": "^7.5.0",
     "expo": "~54.0.37",
     "expo-constants": "~18.0.14",

@@ -1,0 +1,1616 @@
+{
+  "format": "drts_existing_task_continuation_supplement",
+  "format_version": 1,
+  "document_date": "2026-12-16",
+  "timezone": "Asia/Taipei",
+  "prepared_by": "ChatGPT",
+  "repository": "ajoe734/drts-fleet-platform",
+  "source_baseline_sha": "59c65d7c50be389d734a69ec584f69de7c1b943b",
+  "report": "docs/04-uat/project-progress-verification-20261216.md",
+  "execution_document": "docs/03-runbooks/project-supervisor-continuation-20261216.md",
+  "evidence": "docs/04-uat/evidence/project-progress-verification-20261216.json",
+  "definition_status": "published_specification_pending_runtime_adoption",
+  "is_runtime_board": false,
+  "is_automatic_import_payload": false,
+  "runtime_board_observed": false,
+  "runtime_board_mutated": false,
+  "adopted_by_supervisor": false,
+  "applied_receipt": null,
+  "dispatch_receipt": null,
+  "authorization": "User requested documentation, GitHub publication and Supervisor continuation. This snapshot does not certify runtime adoption or dispatch.",
+  "prior_specs": {
+    "pr": 3984,
+    "head_sha": "afd2d1879fbc5d1f44a6ff419ca62d198026dab6",
+    "count": 43,
+    "voice": 18,
+    "audio": 15,
+    "platform": 10,
+    "merged_at_observation": false,
+    "historical_initial_count": 39
+  },
+  "instruction_count": 16,
+  "registration": {
+    "authority": "Existing active-release STATUS_CLI -> TaskBoardCommandExecutor -> canonical ai-status.json",
+    "steps": [
+      "Read current and archived original tasks",
+      "Reconcile existing successors and retain assigned roles",
+      "Merge verified task_spec_ref/write_scopes/required_acceptance via existing assign metadata transaction",
+      "Read each task back and record adoption receipt",
+      "Use existing candidate lifecycle and actual dispatch receipts"
+    ],
+    "prohibited": [
+      "Do not bulk-import this JSON as ai-status.json",
+      "Do not use document-local instruction IDs as task IDs",
+      "Do not infer active ownership/status from PR prose",
+      "Do not use note as a metadata update",
+      "Do not alter candidate/history/gates through arbitrary metadata"
+    ]
+  },
+  "instructions": [
+    {
+      "instruction_id": "C01",
+      "title": "採納本次規格、對帳已合併成果與原 43 項",
+      "priority": "P0",
+      "existing_task_refs": [
+        "VOICE-E2E-REGISTER-001",
+        "VOICE-E2E-REPORT-001",
+        "SR-ACCEPT-001"
+      ],
+      "previous_work_item_refs": [
+        "A01",
+        "V04",
+        "V06",
+        "V10",
+        "V13"
+      ],
+      "observed_delivery_state": "文件待現場 Supervisor 採納；本次未讀或寫 runtime board。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c01",
+      "source_paths": [
+        "tools/development-orchestrator/bin/ai_status.py",
+        "tools/development-orchestrator/control_plane/usecases/task_board_commands.py"
+      ],
+      "proposed_write_scopes": [],
+      "implementation_steps": [
+        "用 active-release STATUS_CLI 讀現行單卡及歸檔索引；以原 task、PR、finding 對回既有開發／repair／acceptance 卡。Cxx/Vxx/Axx/Pxx 都不是新 task ID。",
+        "將 #4071、#4057、#4062、#4055、#3968、#4059、#4063 等已合併成果標成重用基礎；留下原實際驗收義務。不要再把 #4032/#4051/#4069 等被取代 PR 當未開發阻礙。",
+        "保留 task_spec_ref 原有規格入口與完整驗收；用本文件章節連回原規格。透過 assign + TASK_METADATA_JSON 更新經核對的 metadata，隨後 show 讀回。note 不能代替 metadata 更新。",
+        "對已接受／已歸檔卡依既有 reviewer/reopen 或有來源的後續修復卡處理，不用同 ID 重新建卡，不修改候選歷史。"
+      ],
+      "positive_acceptance": [
+        "43 個既有文件索引均有 resolved canonical task 或明確未解 mapping；owner/reviewer/候選與原 gates 可讀回。",
+        "採納收據記錄實際文件 commit、active release、單卡讀回 hash；真正派出 worker 後另記 dispatch/run ID。"
+      ],
+      "negative_acceptance": [
+        "沒有收據時不能寫「已派工／已執行」；不能建立第二份 ai-status、第二個 dispatcher 或依 prose 自動覆寫任務。"
+      ],
+      "evidence_required": [
+        "adoption receipt、單卡 metadata before/after 摘要與 hash、原卡/歸檔映射、未解項清單"
+      ],
+      "writer_coordination": "由現場真正 Supervisor 操作現有交易。這裡的程式路徑僅供核對，不授權修改控制平面程式。",
+      "validation_depends_on": [],
+      "related_prs": [],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update",
+      "scope_note": "Source paths are read-only governance references; adoption uses existing runtime metadata transaction, no control-plane source change."
+    },
+    {
+      "instruction_id": "C02",
+      "title": "修正省略 task_ref 的旅程綁定，補齊資格回歸與恢復投影",
+      "priority": "P0",
+      "existing_task_refs": [
+        "VOICE-PREPARE-BOOKING-TASK-BINDING-20261216",
+        "VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212",
+        "VOICE-R03-QUALIFICATION-REQUALIFY-20261210"
+      ],
+      "previous_work_item_refs": [
+        "V06",
+        "V07",
+        "V10"
+      ],
+      "observed_delivery_state": "#4070 e94b849… 候選新增 PG 7/7 通過；完整 R03 為 244 pass / 1 fail，尚不能接受。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c02",
+      "source_paths": [
+        "apps/api/src/modules/geo/voice-location.service.ts",
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/voice-media-worker/src/server/native-provider-recovery.ts",
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+        "tests/unit/voice-w7-provider-recovery-20261212"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/geo/voice-location.service.ts",
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/voice-media-worker/src/server/native-provider-recovery.ts",
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+        "tests/unit/voice-w7-provider-recovery-20261212"
+      ],
+      "implementation_steps": [
+        "從 run 49787037130/job 153385876445 的 r03-qualification 失敗重現：on_demand→scheduled/out-of-area 案例在準備階段預期 ok 卻 rejected。先取正式錯誤與階段，不推定所有失敗同一根因。",
+        "沿 #4070 的唯一未綁定有效 task 推導設計，讓同一旅程 pickup/dropoff/search/select/prepare 使用同一 task；多候選或已鎖定訂單不得猜配。",
+        "對照 native-provider-recovery.ts recordLocation：省略 task_ref 的第二地點或重查不得被舊 prior/issued 條件丟棄；同時保留跨旅程隔離與版本檢查。",
+        "與 #3887 共同核對 savePreparedProposal、資格快照與時間改動；完成合法新旅程正向後，重跑不合法改單負向。保留 session、scope、lease、expiry、版本與確認保護。"
+      ],
+      "positive_acceptance": [
+        "自然對話省略 task_ref 仍能完成一筆訂單；同一通兩筆不同旅程各自獨立。",
+        "原新增 7 案及完整適用 R03 PG gate 同候選通過、零 skip；重查/重選/斷線恢復保留正確地點與命令收據。"
+      ],
+      "negative_acceptance": [
+        "跨 session、跨旅程、過期地點、舊 resolution version、已綁定訂單的錯誤地點都拒絕；不得把資格測試改成接受非預期 rejected。"
+      ],
+      "evidence_required": [
+        "舊失敗與新成功的同義案例、完整 checkout/head/merge-ref SHA、PG run/job、恢復投影與業務讀回"
+      ],
+      "writer_coordination": "Geo/domain/recovery 與 C07、C09、C10、C12 共用檔案需單一 writer；測試與錯誤分析可平行。",
+      "validation_depends_on": [],
+      "related_prs": [
+        4070,
+        3887,
+        3968
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C03",
+      "title": "讓有效口頭錄音同意取得同一正式錄音授權",
+      "priority": "P0",
+      "existing_task_refs": [
+        "VOICE-R03-NATURAL-RECORDING-CONSENT-20261210",
+        "VCS-RECORDING-001"
+      ],
+      "previous_work_item_refs": [
+        "V05"
+      ],
+      "observed_delivery_state": "#4071 已合併 Worker 捕捉；API readScopedRecordingConsent 仍只認 DTMF，屬已讀碼缺口。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c03",
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts",
+        "apps/voice-media-worker/src/server/pbx-recording-consent.ts",
+        "tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts",
+        "apps/voice-media-worker/src/server/pbx-recording-consent.ts",
+        "tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts"
+      ],
+      "implementation_steps": [
+        "重用 #4071 的告知後 speech slot、可信 caller evidence、同視窗競爭與取消流程；不重新實作 Worker。",
+        "追完 issueRecordingAuthority/verifyPairedRecordingDisclosure→readScopedRecordingConsent。除了 asterisk-dtmf 前綴，還有 digit/timingSource 專屬檢查；依已保存的 speech_llm evidence 支援同一 issuer，不能偽裝成按鍵事件。",
+        "把有效口頭肯定 PG 案例改為要求實際有效 authority；現有 returned/issued 是否存在的相等比較允許兩者皆 undefined，不能當正向成功。",
+        "在授權隔離 PBX 驗證 authority→啟動錄音→ack→停止/finalize，記錄拒絕時可繼續服務的正式政策。"
+      ],
+      "positive_acceptance": [
+        "完成告知後、同通/同 leg/同 media epoch 的有效口頭肯定真的產生可驗證 authority；DTMF 合法正向仍通過。",
+        "PBX 實際依該 authority 啟停並有對應 receipt；錄音證據與業務確認用途分離。"
+      ],
+      "negative_acceptance": [
+        "拒絕、模糊、告知前回答、回音、過期或重播、錯誤 session/lease/leg/media epoch、callback 同意均不得授權錄音。"
+      ],
+      "evidence_required": [
+        "正式 API/PG 正負結果、notice/consent/authority 關聯、PBX ack/finalize 與受控音訊 artifact hash"
+      ],
+      "writer_coordination": "API scope 由 Supervisor 加回原卡或既有後續卡；與 C13 admission 清理協調，不能新增 speech 專屬第二 issuer。",
+      "validation_depends_on": [],
+      "related_prs": [
+        4071
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C04",
+      "title": "讓最新完整語音叫車正向與拒絕案例真正通過",
+      "priority": "P0",
+      "existing_task_refs": [
+        "VOICE-E2E-LIVE-PROVIDER-001-DEV-4",
+        "VOICE-E2E-LIVE-PROVIDER-001",
+        "VOICE-E2E-SCENARIO-001",
+        "VOICE-E2E-API-DB-001",
+        "VOICE-E2E-EVIDENCE-001",
+        "VOICE-E2E-CORPUS-001"
+      ],
+      "previous_work_item_refs": [
+        "A03",
+        "A06",
+        "A07",
+        "A08",
+        "A09"
+      ],
+      "observed_delivery_state": "#4054 最新 39f44bd… run 49765085017 的兩通均 failed；正式 API/PG 已接通，media_path 仍是 ari_loopback。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c04",
+      "source_paths": [
+        "tests/e2e/voice-audio/provider/full-booking",
+        "tests/e2e/voice-audio/scenario",
+        "tests/e2e/voice-audio/api-db",
+        "tests/e2e/voice-audio/evidence"
+      ],
+      "proposed_write_scopes": [
+        "tests/e2e/voice-audio/provider/full-booking",
+        "tests/e2e/voice-audio/scenario",
+        "tests/e2e/voice-audio/api-db",
+        "tests/e2e/voice-audio/evidence"
+      ],
+      "implementation_steps": [
+        "沿 #4054 原 branch/harness 修正並保留嚴格判準。B01 在 pickup search 後 no_branch；以安全的 provider/tool/audio 觀察定位是回覆、caller branch 或等待條件，不用擴大 timeout 掩蓋。",
+        "接入 C02 修復後，讓 B01-reject 不再於三次 prepare_booking 收到 RESOURCE_NOT_ACCESSIBLE 而提早停止。針對同一症狀逐步定位，不以 PR 已合併代替實跑。",
+        "caller WAV 分支依真實回覆/事件選擇；expected tools 僅事後判讀。保留正式 controller/gateway/domain、真 PG、真 provider，外部 Geo fixture 明列。",
+        "在既有授權 hosted 環境和既有額度內執行；先修確定缺陷再重跑，收據收集失敗也要保留原失敗、cleanup 及費用。共用 workflow 由 CI writer 處理。"
+      ],
+      "positive_acceptance": [
+        "B01 同一通：LLM 自主找地點與選定→準備→可聽覆誦→該輪新自然確認→唯一 order/dispatch/driver task/receipt 可讀回。",
+        "B01-reject 同樣到達有效提案與覆誦，再收到真正拒絕，業務副作用為零；兩通分開判定。"
+      ],
+      "negative_acceptance": [
+        "未到確認就停住且零訂單仍是失敗；不能由 harness 呼叫業務工具、預建訂單、注入同意或刪案例來補 pass。"
+      ],
+      "evidence_required": [
+        "source/image/schema/provider/model/corpus/case SHA、caller/assistant 分軌與來源、工具/提案/決定/收據/DB關聯、費用與cleanup"
+      ],
+      "writer_coordination": "原 DEV-4 owner 統整。full-booking 路徑目前在 #4054 候選而非本次 dev；先取該候選再修改。準備素材與caller分析不等待 C02。最終自然錄音驗收另依 C03，不把所有工作綁成一個 barrier。",
+      "validation_depends_on": [
+        "C02"
+      ],
+      "related_prs": [
+        4054,
+        4070
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update",
+      "candidate_only_sources": [
+        {
+          "path": "tests/e2e/voice-audio/provider/full-booking",
+          "ref": "39f44bd0d9db2c0c88beed81f99dee2e31ae2d54",
+          "pr": 4054,
+          "verified_file": "README.md",
+          "blob_sha": "754bdeb52983d01a19af0ca2b35d4aba64bf7783"
+        }
+      ]
+    },
+    {
+      "instruction_id": "C05",
+      "title": "把已合併 Asterisk、RTP、COMPOSE 元件接成真 SIP/WAV 閉環",
+      "priority": "P0",
+      "existing_task_refs": [
+        "VOICE-E2E-ASTERISK-001",
+        "VOICE-E2E-SIP-UA-SPIKE-001",
+        "VOICE-E2E-RTP-001",
+        "VOICE-E2E-COMPOSE-001"
+      ],
+      "previous_work_item_refs": [
+        "A02",
+        "A04",
+        "A05",
+        "A13"
+      ],
+      "observed_delivery_state": "#4057 程序控制、RTP 截止/量測與 COMPOSE 元件已存在；最新整通證據仍是 ARI loopback。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c05",
+      "source_paths": [
+        "tests/e2e/voice-audio/asterisk",
+        "tests/e2e/voice-audio/rtp",
+        "tests/e2e/voice-audio/compose",
+        "tests/e2e/voice-audio/sip-ua-spike",
+        "tests/e2e/voice-audio/sip-ua-preflight"
+      ],
+      "proposed_write_scopes": [
+        "tests/e2e/voice-audio/asterisk",
+        "tests/e2e/voice-audio/rtp",
+        "tests/e2e/voice-audio/compose",
+        "tests/e2e/voice-audio/sip-ua-spike",
+        "tests/e2e/voice-audio/sip-ua-preflight"
+      ],
+      "implementation_steps": [
+        "重用 #4057 runtime/readiness、既有 UA driver、RTP 分軌與 COMPOSE lifecycle/resource pins；不要重開 #4032 舊實作或另造第二個啟動腳本。",
+        "先做真 Asterisk 最小雙向 SIP/RTP 正向，確認 outbound 有音訊，再做截斷返回音訊負向；維持同來源、隔離 namespace 與程序所有權。",
+        "再將 C04 的正式 Worker/provider/API/PG 綁到真 Asterisk Stasis/Bridge/ExternalMedia，逐階段讀 readiness、媒體與業務證據。",
+        "沿既有 COMPOSE 入口加 profile/adapter 並註明所有 synthetic 邊界；正常/故障/取消均回收本輪資源，不能停止其他輪或正式 PBX。"
+      ],
+      "positive_acceptance": [
+        "一通真 Asterisk SIP/WAV 經正式產品鏈到唯一建單/派單/司機任務並有 caller 回程音訊；來源版本一致。",
+        "插話後舊音訊殘留、截止延遲、loss/jitter、掛斷與cleanup 有實際捕捉及可重算量測。"
+      ],
+      "negative_acceptance": [
+        "無返回音訊負向只有在上游確有送出音訊時才有效；synthetic ARI/離線 fake process 不能取得真 Asterisk acceptance。"
+      ],
+      "evidence_required": [
+        "Asterisk build/runtime/version、SIP事件、雙向RTP/WAV與hash、COMPOSE階段receipt、同通DB讀回、正負控制與cleanup"
+      ],
+      "writer_coordination": "COMPOSE/啟動契約一位 writer；ASTERISK、UA、RTP 可以獨立平行。最小媒體驗證不依賴 C04；最終業務閉環消費 C04 結果。PSTN 不是前置條件。",
+      "validation_depends_on": [
+        "C04"
+      ],
+      "related_prs": [
+        4057,
+        4056,
+        4066,
+        4050,
+        4026
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C06",
+      "title": "補正式 provider 觀測與故障恢復證據，不跨連線拼接",
+      "priority": "P1",
+      "existing_task_refs": [
+        "VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212",
+        "VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212",
+        "VOICE-E2E-FAULT-001",
+        "VOICE-E2E-EVIDENCE-001"
+      ],
+      "previous_work_item_refs": [
+        "V04",
+        "V07",
+        "A07",
+        "A10"
+      ],
+      "observed_delivery_state": "#4055 evaluator 已合併；#4065 為後續候選。R01 實際 provider observer 接線與不支援事件仍須逐項讀回。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c06",
+      "source_paths": [
+        "tests/d2/voice-customer-service",
+        "tests/e2e/voice-audio/provider",
+        "tests/e2e/voice-audio/faults",
+        "tools/voice-d2-live-provider",
+        "apps/voice-media-worker/src/server/native-provider-recovery.ts"
+      ],
+      "proposed_write_scopes": [
+        "tests/d2/voice-customer-service",
+        "tests/e2e/voice-audio/provider",
+        "tests/e2e/voice-audio/faults",
+        "tools/voice-d2-live-provider",
+        "apps/voice-media-worker/src/server/native-provider-recovery.ts"
+      ],
+      "implementation_steps": [
+        "重用 #4055 同連線/同工具事件判讀與 #3968 產品恢復；核對 #4065 最新 candidate 的 C07 重播拒絕與新ID受理。",
+        "把 observer 接到本次真正 live provider connection，保留 connection/session/turn/item/call/generation 來源；查 Gemini 未提供的 arguments.delta 是否屬該原義務的可支持事件，不用合成事件補齊。",
+        "對真斷線、重連、多task、命令已成功但回覆遺失、舊世代輸出做故障注入；與 C02 recovery projection 修復一起驗。"
+      ],
+      "positive_acceptance": [
+        "同一工具的輸入、完成、結果屬同一權威連線及turn；重連後已完成命令以receipt對帳且不重做。",
+        "受支持的原D2義務有實際 provider 證據；其餘列 not_run/unsupported 與具體解法，不偷偷加 pass。"
+      ],
+      "negative_acceptance": [
+        "跨連線事件拼接、被拒 call ID 重播、矛盾派送證據、舊 generation/舊確認均拒絕。"
+      ],
+      "evidence_required": [
+        "真provider觀測bundle、故障時間線與對帳、每個D2義務結果、scope/version與raw artifact hash"
+      ],
+      "writer_coordination": "observer/harness owner 可先做接線與離線拒絕測試；產品 recovery 由 C02 共用writer處理。",
+      "validation_depends_on": [
+        "C02"
+      ],
+      "related_prs": [
+        4055,
+        4065,
+        3968
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C07",
+      "title": "收斂跨產品重訂候選與取消後部分成功處理",
+      "priority": "P1",
+      "existing_task_refs": [
+        "VOICE-W7-REBOOK-PREFLIGHT-20261212",
+        "VOICE-W7-REBOOK-FOLLOWUP-20261212",
+        "VOICE-W7-REBOOK-PG-20261212"
+      ],
+      "previous_work_item_refs": [
+        "V08"
+      ],
+      "observed_delivery_state": "#3887 最新 7b239b8… CI/integration 已成功，沿原 reviewer 收斂；不再寫成 PG 尚未執行。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c07",
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-draft.service.ts",
+        "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-draft.service.ts",
+        "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts"
+      ],
+      "implementation_steps": [
+        "先審原 #3887 exact head 與所有未解 finding；#4044 PG receipt、#4052 durable followup 已合併者直接重用。",
+        "與 C02 協調 shared proposal/task binding 變更；前置可售性、資格與兩筆旅程不得互相套用。",
+        "以真正先查新方案、分別說明取消與新訂單條件、各自確認的音訊旅程補驗；取消成功新訂單失敗必須能恢復追蹤並正確告知。"
+      ],
+      "positive_acceptance": [
+        "跨產品合法重訂有兩階段確認及可追溯操作receipt；部分成功、重送、重連後讀回一致。"
+      ],
+      "negative_acceptance": [
+        "不可售新方案不得先取消；不把一個同意跨用在兩個不同承諾；失敗不得謊稱整組成功或再次取消。"
+      ],
+      "evidence_required": [
+        "同候選review/CI/merge、正負PG案例、B11語音與業務readback、partial-success/followup receipt"
+      ],
+      "writer_coordination": "domain/proposal writer 與 C02 共用，其他agent可平行檢查PG及準備B11素材。",
+      "validation_depends_on": [],
+      "related_prs": [
+        3887,
+        4044,
+        4052
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C08",
+      "title": "完成轉人工原子性與實際接手閉環",
+      "priority": "P1",
+      "existing_task_refs": [
+        "VOICE-HANDOFF-ENQUEUE-ATOMICITY-20261215",
+        "VCS-HANDOFF-001",
+        "VCS-PBX-001",
+        "VCS-TELEPHONY-001",
+        "VCS-CALLBACK-001"
+      ],
+      "previous_work_item_refs": [
+        "V12"
+      ],
+      "observed_delivery_state": "#4034 3f25a063… 真PG16/16與unit16/16已通過；CI仍有兩個migration allocation invariant失敗。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c08",
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-handoff.service.ts",
+        "apps/api/src/modules/voice-booking/voice-handoff-tool-ports.ts",
+        "apps/voice-media-worker/src/handoff/pbx-handoff-worker.ts",
+        "infra/migrations",
+        "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "docs/04-uat/system-remediation-20260906/schema-allocation.json",
+        "tests/unit/system-remediation/sr-partner-notify-con-20260917/sr-partner-notify-con-20260917.test.ts",
+        "tests/unit/system-remediation/sr-recovery-contracts-20260911/sr-recovery-contracts-20260911.test.ts"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-handoff.service.ts",
+        "apps/api/src/modules/voice-booking/voice-handoff-tool-ports.ts",
+        "apps/voice-media-worker/src/handoff/pbx-handoff-worker.ts",
+        "infra/migrations",
+        "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts",
+        "docs/04-uat/system-remediation-20260906/schema-allocation.json",
+        "tests/unit/system-remediation/sr-partner-notify-con-20260917/sr-partner-notify-con-20260917.test.ts",
+        "tests/unit/system-remediation/sr-recovery-contracts-20260911/sr-recovery-contracts-20260911.test.ts"
+      ],
+      "implementation_steps": [
+        "依 repository 既有 schema allocation 規則處理 #4034 新 migration V0149 與保留配置 max148 不一致；核實正式分配，再修兩個 invariant，不能放寬range測試。",
+        "保留長原因完整寫入、入列失敗回滾 session/control owner 與併發/replay PG保護。不得把過去某通500無SQLSTATE推定為已證實同一DB原因。",
+        "由LLM自主 request_handoff 或客戶語意要求發起，經入列、排隊/撤回、座席接受、媒體接手與AI停止，另驗無座席回撥替代。"
+      ],
+      "positive_acceptance": [
+        "兩個allocation invariant與必要CI同候選通過；原16PG/16unit回歸保留。",
+        "request_handoff→隊列→實際席位/媒體ack→owner切換都有同通receipt；取消排隊與callback替代可完成。"
+      ],
+      "negative_acceptance": [
+        "入列/轉接失敗不得留下半切換；不得雙重接手；客戶拒絕回撥不得建立callback。"
+      ],
+      "evidence_required": [
+        "migration分配與CI結果、PG rollback/replay、真正席位接手/媒體ack、callback readback"
+      ],
+      "writer_coordination": "migration分配與其他schema writer協調；handoff/C11 callback交易邊界一位writer。",
+      "validation_depends_on": [],
+      "related_prs": [
+        4034
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C09",
+      "title": "讓查單參數在正式已授權資料集合內生效",
+      "priority": "P1",
+      "existing_task_refs": [
+        "VCS-QUERY-001",
+        "VCS-COMPOSE-001"
+      ],
+      "previous_work_item_refs": [
+        "V02"
+      ],
+      "observed_delivery_state": "本次dev讀碼確認 handleListBookings 的 _args 尚未使用。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c09",
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "packages/contracts/src/voice-agent-tools.ts",
+        "tests/unit/voice-customer-service",
+        "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "packages/contracts/src/voice-agent-tools.ts",
+        "tests/unit/voice-customer-service",
+        "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts"
+      ],
+      "implementation_steps": [
+        "沿原正式查單service處理from/to/status/hint與穩定排序；先確定時區/日期邊界及可解指代，避免由模型自行挑未授權訂單。",
+        "在 #3984 formal-domain-regression 的承接測試上補正式caller；保留舊expected-fail證據並於真正修復後改為正常正向斷言。"
+      ],
+      "positive_acceptance": [
+        "授權集合內日期、狀態、那筆/上一筆指代與排序正確；空集合明確可對話澄清。"
+      ],
+      "negative_acceptance": [
+        "跨帳戶/tenant/過期grant不讀；含糊hint不得默選錯單；測試不得把filter缺失當預期行為。"
+      ],
+      "evidence_required": [
+        "正式domain/PG篩選與時區測試、原red→新green、工具回覆與權限集合對照"
+      ],
+      "writer_coordination": "domain/contracts與C02/C10/C12單一writer；測試檔承接先與#3984owner對齊。",
+      "validation_depends_on": [],
+      "related_prs": [
+        3984
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C10",
+      "title": "讓身份驗證宣告、實際通道與授權一致，補市話流程",
+      "priority": "P1",
+      "existing_task_refs": [
+        "VCS-AUTH-001",
+        "VOICE-R03-HISTORY-ORDER-AUTH-20261210"
+      ],
+      "previous_work_item_refs": [
+        "V03"
+      ],
+      "observed_delivery_state": "本次dev仍宣告四method，但正式begin一律phone OTP→sms.sendOtp。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c10",
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/passenger-app/otp/passenger-otp.service.ts",
+        "packages/contracts/src/voice-agent-tools.ts",
+        "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/passenger-app/otp/passenger-otp.service.ts",
+        "packages/contracts/src/voice-agent-tools.ts",
+        "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts"
+      ],
+      "implementation_steps": [
+        "盤點既有SMS/語音/回撥/座席能力與原卡scope；讓工具可用method、真正delivery、challenge與grant一致，無法提供者回可恢復unavailable與有效替代。",
+        "補市話可實際完成的正式驗證鏈；不以ANI直接授權歷史訂單，不把SMS送出標成voice_otp/callback_otp/agent_assisted成功。",
+        "從全新session且無預先授權訂單開始，成功驗證後才解析scope內可讀訂單並進入查單/改單/取消。"
+      ],
+      "positive_acceptance": [
+        "手機與市話各有實際支持的驗證正向；method/delivery/grant一致且身份取得後能完成原自助業務。"
+      ],
+      "negative_acceptance": [
+        "錯誤OTP、重放、過期、跨用途/跨session拒絕；callback_contact不能升級booking_access；無可用method不得聲稱成功。"
+      ],
+      "evidence_required": [
+        "provider delivery及驗證receipt、正式grant與查單readback、方法能力表與正負PG案例"
+      ],
+      "writer_coordination": "auth/domain/contracts同writer；method能力不能用新的意圖分類器或強制人工替代整體自助範圍。",
+      "validation_depends_on": [],
+      "related_prs": [],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C11",
+      "title": "修正未指定回撥時間的投影與SLA語意",
+      "priority": "P1",
+      "existing_task_refs": [
+        "VCS-CALLBACK-001",
+        "VOICE-R03-CALLBACK-RECIPIENT-BINDING-20261210"
+      ],
+      "previous_work_item_refs": [
+        "V14"
+      ],
+      "observed_delivery_state": "本次dev mapDbTaskRow仍把null due_at投影成1970-01-01。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c11",
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-callback.service.ts",
+        "packages/contracts/src/voice-callback-operations.ts",
+        "apps/ops-console-web/app/callcenter/voice-callbacks/page.tsx",
+        "apps/ops-console-web/app/callcenter/page.tsx",
+        "tests/unit/voice-customer-service"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-callback.service.ts",
+        "packages/contracts/src/voice-callback-operations.ts",
+        "apps/ops-console-web/app/callcenter/voice-callbacks/page.tsx",
+        "apps/ops-console-web/app/callcenter/page.tsx",
+        "tests/unit/voice-customer-service"
+      ],
+      "implementation_steps": [
+        "依原產品規則定義未指定回撥時間與SLA，統一write/read projection/contracts/isSlaBreached/排序/顯示。",
+        "重用#3966收件人版本與同意交易；新增正式durable service/PG讀回正反例，將#3984對應expected-fail於修復後改正常斷言。"
+      ],
+      "positive_acceptance": [
+        "有時間保持原值；null/未指定在API與Ops顯示相同語意，不變epoch、不因此顯示逾期。"
+      ],
+      "negative_acceptance": [
+        "過期對象/同意/修改版本仍拒絕；不能把1970列作「修正後預期」，不可降低原回撥交易義務。"
+      ],
+      "evidence_required": [
+        "durable PG行與response、Ops顯示/排序/SLA驗證、recipient/consent regression"
+      ],
+      "writer_coordination": "callback與handoff取代交易交集由C08共同writer；Ops兩頁與contracts一併收斂。",
+      "validation_depends_on": [],
+      "related_prs": [
+        3984,
+        3966
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C12",
+      "title": "逐項承接後續審查的V15–V18，不以摘要覆蓋finding",
+      "priority": "P1/P2",
+      "existing_task_refs": [
+        "VCS-BOOK-001",
+        "VCS-CHANGE-001",
+        "VCS-HANDOFF-001",
+        "VCS-CONFIRM-001",
+        "VCS-REFUND-001",
+        "VCS-ORDERCORE-001",
+        "VOICE-R03-QUALIFICATION-REQUALIFY-20261210",
+        "VOICE-R03-CONFIRM-TX-DISPATCH-20261210"
+      ],
+      "previous_work_item_refs": [
+        "V15",
+        "V16",
+        "V17",
+        "V18"
+      ],
+      "observed_delivery_state": "四項為#3984後續開發者複核補充；本輪不冒稱已重新動態重現所有四項。實作前對最新整合候選再核。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c12",
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-draft.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.service.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.repository.ts",
+        "tests/integration/voice-customer-service"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+        "apps/api/src/modules/voice-booking/voice-booking-draft.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.service.ts",
+        "apps/api/src/modules/owned-mobility/owned-mobility.repository.ts",
+        "tests/integration/voice-customer-service"
+      ],
+      "implementation_steps": [
+        "V15：需專人產品的正式工具結果應給LLM可使用的handoff建議與原因，讓模型依語意選request_handoff；不自動把所有預約取消轉人工。",
+        "V16：確認後執行前重驗提案內容hash，逐一核對booking/change/refund等已列動作，重用canonical-json與正式proposal。",
+        "V17：正式資格guard已有者只補缺的正負回歸；缺資格或需求資料的改單不得繼續，不重寫已存在guard。",
+        "V18：confirm時重新確認最新order狀態與revision，改單不得修改已完成訂單；取消也補同樣競態與負向，沿正式交易保持原子性。"
+      ],
+      "positive_acceptance": [
+        "四finding各有最新SHA、正式caller與舊/新結果；已修項給反證，未修項提供實作與範圍。"
+      ],
+      "negative_acceptance": [
+        "payload確認後變更、終態競態、缺資格不得產生副作用；不把handoff建議改為傳統意圖路由。"
+      ],
+      "evidence_required": [
+        "對應原V15–V18逐項表、正式domain/PG正負與並發結果、工具回覆/handoff建議證據"
+      ],
+      "writer_coordination": "按原43項中V15–V18詳細規格承接，不另建四張重複卡；domain共享writer與C02/C07/C09/C10協調。",
+      "validation_depends_on": [],
+      "related_prs": [
+        3984,
+        3887
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C13",
+      "title": "合併既有清理候選，再完成embedded/legacy與退休入口清理",
+      "priority": "P1/P2",
+      "existing_task_refs": [
+        "VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211",
+        "VCS-CLEANUP-001",
+        "VCS-COMPOSE-001",
+        "SR-FLEET-DATA-001",
+        "REFERRAL-EMBED-MIGRATE-20260616",
+        "SYS-UI-005"
+      ],
+      "previous_work_item_refs": [
+        "V01",
+        "V09",
+        "P03",
+        "P04"
+      ],
+      "observed_delivery_state": "#3984最新afd2d187… CI綠但未merge；基準dev仍含六個工廠與舊heuristic。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c13",
+      "source_paths": [
+        "apps/api/src/modules/voice-booking/voice-confirmation.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "apps/voice-media-worker/src/server.ts",
+        "apps/voice-media-worker/src/server/media-worker-server.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+        "apps/passenger-web",
+        "apps/concierge-portal-web",
+        "apps/tenant-portal-web",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+        "playwright.config.ts",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci-integ.yml"
+      ],
+      "proposed_write_scopes": [
+        "apps/api/src/modules/voice-booking/voice-confirmation.service.ts",
+        "apps/api/src/modules/voice-booking/voice-booking.repository.ts",
+        "apps/voice-media-worker/src/server.ts",
+        "apps/voice-media-worker/src/server/media-worker-server.ts",
+        "apps/voice-media-worker/src/dialogue/dialogue-provider-composition.ts",
+        "apps/passenger-web",
+        "apps/concierge-portal-web",
+        "apps/tenant-portal-web",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+        "playwright.config.ts",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci-integ.yml"
+      ],
+      "implementation_steps": [
+        "先沿#3984原review/merge完成六factory、heuristic、Channel複製資料與Fleet training stub的既有刪除；保留最新開發者43項規格與expected-fail修改，不重做第二個cleanup PR。",
+        "V09先把confirm/state/no-pbx/replay/DBQA測試移到正式service/repository，逐案保存有效拒絕/回放/持久化/交易；再刪createVoiceConfirmationPort/createVoiceStatePersistencePort等影子工廠。保留正式mapOperationReceiptRow。",
+        "按symbol拆除server的fixture-only dialogue/coordinator/session composer與額外POST /sessions/WS接線；同檔composeNativeVoiceDuplexSessionFactory、admission、recording、drain等正式功能保留。fixture-only不等於已證明兩套production同時運行。",
+        "P04先把map/OIDC/lifecycle/idempotency測試移到現行正式caller，再刪三個退休app的可執行殼、workspace/lock/CI/playwright/i18n入口。保留退役404契約與短README。",
+        "P03保留真正Academy功能，後續只收斂Fleet dashboard/drivers訓練指標，不把訓練重報未開發。"
+      ],
+      "positive_acceptance": [
+        "每個被刪symbol有caller/import盤點與測試承接；正式鏈與原案例分母不減。",
+        "退休apps不再可啟動/建置或進CI，現行UI正常，退役URL仍符合404；rg找不到未遷移import。"
+      ],
+      "negative_acceptance": [
+        "不能因檔名含legacy/mock就整檔刪除，不能刪正式native factory、receipt mapper、有效回歸或退役保護；不新增v2/compat入口。"
+      ],
+      "evidence_required": [
+        "原PR最新head與merge、刪前/刪後caller表、承接測試對照、正式功能回歸、entry/workspace/CI inventory"
+      ],
+      "writer_coordination": "C13按API/Worker/退休UI切片給不同writer；共用server、contracts、lockfile與CI各一位writer。P04 canonical歸檔映射先由Supervisor解析。",
+      "validation_depends_on": [],
+      "related_prs": [
+        3984
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C14",
+      "title": "驗國台語混說與模糊地點，再完成原86案分層矩陣",
+      "priority": "P1",
+      "existing_task_refs": [
+        "VCS-LANGGEOQA-001",
+        "VCS-LANGUAGE-001",
+        "VCS-GEO-001",
+        "VCS-EVAL-001",
+        "VOICE-E2E-CORPUS-001",
+        "VOICE-E2E-CASE-MAP-001",
+        "VOICE-E2E-86-RUN-001"
+      ],
+      "previous_work_item_refs": [
+        "V11",
+        "A03",
+        "A11",
+        "A14"
+      ],
+      "observed_delivery_state": "已有案例/語料/量測工具；本輪未取得完整同版86案與真人國台語品質通過證據。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c14",
+      "source_paths": [
+        "tests/fixtures/voice-customer-service/cases-86.json",
+        "tests/fixtures/voice-customer-service/stratified-corpus-plan.json",
+        "tests/fixtures/voice-audio-e2e",
+        "tests/e2e/voice-audio/case-map",
+        "apps/voice-media-worker/src/language/language-router.ts"
+      ],
+      "proposed_write_scopes": [
+        "tests/fixtures/voice-customer-service/cases-86.json",
+        "tests/fixtures/voice-customer-service/stratified-corpus-plan.json",
+        "tests/fixtures/voice-audio-e2e",
+        "tests/e2e/voice-audio/case-map",
+        "apps/voice-media-worker/src/language/language-router.ts"
+      ],
+      "implementation_steps": [
+        "維持LLM持續多輪理解與工具選擇；國台語可混用、更正、插話、同通切換，不用數字選單或regex intent gate縮小服務範圍。",
+        "補「XX與YY交叉口便當店旁邊」等候選查找、追問、方位/道路側、同名地標、停靠可行性及最後確認；來源不足時澄清，不能猜精確座標。",
+        "沿原86案例與77個D2義務：先一通、10 smoke，再按D0–D4與D2-Audio-SIP逐案報告；speech synthetic與真人holdout分開。",
+        "準備語料與雙語評分可平行；通過分母保持原manifest，不能把130定義檢查、單元測試數或只有語音包數當已跑案例。"
+      ],
+      "positive_acceptance": [
+        "同版每案有來源、模型/語言、音訊、語意正確性、工具決策與業務結果；原定品質門檻由原規格量測。",
+        "候選不唯一時自然追問，經使用者確認的可停靠上車點才進正式建單。"
+      ],
+      "negative_acceptance": [
+        "混語、低信心、地點歧義不得臆造結果或自動強制人工；未執行/失敗/skip分列，不補虛構百分比。"
+      ],
+      "evidence_required": [
+        "case-map逐案run、corpus provenance/hash、真人標註與評分、原規格門檻、音訊和業務收據"
+      ],
+      "writer_coordination": "語料、案例、地圖驗證可立即並行；最終Audio-SIP列只有C05真鏈證據才給credit，D3真人與席位義務保留原owner。",
+      "validation_depends_on": [
+        "C05"
+      ],
+      "related_prs": [],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C15",
+      "title": "承接全平台剩餘驗收，先收斂現有候選而非重開發",
+      "priority": "P1/P2",
+      "existing_task_refs": [
+        "ENTERPRISE-EMBED-S2-FLOW-20261209",
+        "PARTNER-BOOKING-PUBLIC-AND-PROGRAM-REAL-FLOWS-20261209",
+        "PARTNER-BOOKING-CANCEL-20261209",
+        "DRIVER-AUTO-ACCEPT-RADIUS-IN-DISPATCH-20261209",
+        "DRIVER-PLATFORM-BINDING-STATES-20261209",
+        "DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209",
+        "SR-LIVE-DRIVER-001",
+        "NATIVE-SIGNED-BUILD-READBACK-20261123",
+        "SR-LIVE-FINANCE-001",
+        "SR-LIVE-FORWARD-001",
+        "BUREAU-R11-EXISTING-TRIP-RECORD-SOURCE-FOLLOWTHROUGH-20261025",
+        "BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025",
+        "SR-LIVE-DOC-001",
+        "SR-LIVE-PUSH-001",
+        "SR-LIVE-MAIL-001",
+        "SR-ACCEPT-001"
+      ],
+      "previous_work_item_refs": [
+        "P01",
+        "P02",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10"
+      ],
+      "observed_delivery_state": "#4047 a353bb0… 最新CI/integration與已列journey工作流成功；其餘P項本輪是明確承接而非重新全量動態稽核。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c15",
+      "source_paths": [
+        "apps/enterprise-dispatch-web",
+        "apps/partner-booking-web",
+        "apps/driver-app",
+        "apps/passenger-app",
+        "apps/api/src/modules/billing-settlement",
+        "apps/api/src/modules/forwarder",
+        "apps/api/src/modules/agency-access",
+        "docs/03-runbooks/system-remediation-20260906",
+        "docs/04-uat/system-remediation-20260906"
+      ],
+      "proposed_write_scopes": [
+        "apps/enterprise-dispatch-web",
+        "apps/partner-booking-web",
+        "apps/driver-app",
+        "apps/passenger-app",
+        "apps/api/src/modules/billing-settlement",
+        "apps/api/src/modules/forwarder",
+        "apps/api/src/modules/agency-access",
+        "docs/03-runbooks/system-remediation-20260906",
+        "docs/04-uat/system-remediation-20260906"
+      ],
+      "implementation_steps": [
+        "P01：企業embed與Partner公用/方案/取消，取最新修復merge與同一訂單UI→API→PG旅程；P02：接單半徑/auto-accept與binding實際派單、正負範圍。已完成者只補所缺驗收。",
+        "P05：#4047交原reviewer審查；真機以同版驗登入/背景定位/離線補送/推播/SOS/營運指示/動作receipt。PAX簽章build、3DS返回、store/連線按原卡證據，不能從web CI推定真機。",
+        "P06：PSP正式成功/失敗/webhook/重送/對帳與retry_capture；P07：Forwarder正式provider契約、平台權威receipt與回復。外部契約缺少時列精確交付，不把adapter stub算成功。",
+        "P08：Agency權威資料來源與實際部署後只讀查詢/授權/拒絕。P09：PDF檔案可取回、push/mail實際收件證據及重試去重。",
+        "P10：AV/ROC/Recorder按原Phase2任務找canonical ID、真設備介面與receipt；mock/in-memory不能算實車。先映射既有任務，不憑空定新ID或刪仍有價值的介面。"
+      ],
+      "positive_acceptance": [
+        "每個P項保留原詳細規格，逐一給最新task/owner/候選/已驗/待驗/外部交付；成功需UI/裝置/provider/DB/部署中適用的同版證據。"
+      ],
+      "negative_acceptance": [
+        "不得用所有PR合併或unit pass聲稱全平台完成；不能把語音阻礙變成所有非語音任務的依賴。"
+      ],
+      "evidence_required": [
+        "原P01–P10詳細規格的逐項接受證據、真機/provider/readback、精確缺件及後續owner"
+      ],
+      "writer_coordination": "依原43項按獨立app/adapter平行；C13只處理P03/P04。#4047綠CI不自動等於真機完整驗收。",
+      "validation_depends_on": [],
+      "related_prs": [
+        4047
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    },
+    {
+      "instruction_id": "C16",
+      "title": "收斂同候選CI、驗收、發布與開發者回饋",
+      "priority": "P0/P1",
+      "existing_task_refs": [
+        "VOICE-E2E-CI-001",
+        "VOICE-E2E-REPORT-001",
+        "VOICE-R03-F4-CANDIDATE-REFREEZE-20261211",
+        "VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211",
+        "VCS-RELEASE-001",
+        "SR-ACCEPT-001"
+      ],
+      "previous_work_item_refs": [
+        "V10",
+        "V13",
+        "A07",
+        "A12",
+        "A15"
+      ],
+      "observed_delivery_state": "元件合併、CI、正式通話、真Asterisk、真人/真機與部署仍需分開給證據。",
+      "task_spec_ref": "docs/03-runbooks/project-supervisor-continuation-20261216.md#c16",
+      "source_paths": [
+        "tests/e2e/voice-audio/ci",
+        "tests/e2e/voice-audio/evidence",
+        "docs/04-uat/voice-customer-service-release-candidate.md",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci-integ.yml",
+        ".github/workflows/deploy-dev.yml"
+      ],
+      "proposed_write_scopes": [
+        "tests/e2e/voice-audio/ci",
+        "tests/e2e/voice-audio/evidence",
+        "docs/04-uat/voice-customer-service-release-candidate.md",
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci-integ.yml",
+        ".github/workflows/deploy-dev.yml"
+      ],
+      "implementation_steps": [
+        "沿#4062離線runner結果轉換與既有case-map/evidence，將未發現、skip、fail、pass分開；#4054的ui-shared-order-e2e失敗與live-call失敗分案處理，不混同根因。",
+        "選定整合候選後固定source/worker/API image/migration/provider/model/corpus/case-map；CI的實際checkout若是PR merge-ref須另記，不能直接當PR head或已merge。",
+        "owner完成scoped checks後以draft PR→正式handoff→bus ready→原reviewer exact SHA審查→CI/merge→required_acceptance。文件PR亦不冒稱已正式交審。",
+        "每個里程碑立即更新同一驗收報告；最終共享dev/發布另附部署workflow與服務/image/schema讀回，不以GitHub合併當上線。不同意finding者用下方反證格式回覆原項。"
+      ],
+      "positive_acceptance": [
+        "每項驗收由同一可追溯候選/實際checkout與artifact支撐；有不相符版本即不給該候選credit。",
+        "原task required_acceptance全部逐鍵有receipt後才依既有lifecycle完成；已合併能力不因報進度而重開。"
+      ],
+      "negative_acceptance": [
+        "不以PR測試merge SHA、partial CI、expected-fail、skip、定義數或未驗部署拼成總pass；無adoption receipt不得宣稱Supervisor已執行。"
+      ],
+      "evidence_required": [
+        "candidate/review/CI/merge/acceptance對照、artifact與source hash、部署服務讀回、逐finding書面回覆"
+      ],
+      "writer_coordination": "CI和release指標一位writer；各owner平行交原artifact，report owner只讀核對不代改產品。",
+      "validation_depends_on": [],
+      "related_prs": [
+        4062,
+        4054,
+        3984
+      ],
+      "owner_and_reviewer": "preserve_current_board_roles_after_readback",
+      "registration": "reconcile_current_and_archived_tasks_before_metadata_update"
+    }
+  ],
+  "prior_work_item_mapping": [
+    {
+      "work_item_id": "V01",
+      "title": "本輪已做：移除無 caller 的工具工廠、語言 heuristic 與複製資料，保留正式回歸",
+      "existing_task_refs": [
+        "VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211",
+        "VCS-CLEANUP-001"
+      ],
+      "continuation_instructions": [
+        "C13"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V02",
+      "title": "正式查單支援日期、狀態、指代與穩定排序",
+      "existing_task_refs": [
+        "VCS-QUERY-001",
+        "VCS-COMPOSE-001"
+      ],
+      "continuation_instructions": [
+        "C09"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V03",
+      "title": "身份驗證方法與實際通道一致，補可用市話流程",
+      "existing_task_refs": [
+        "VCS-AUTH-001",
+        "VOICE-R03-HISTORY-ORDER-AUTH-20261210"
+      ],
+      "continuation_instructions": [
+        "C10"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V04",
+      "title": "統一 provider 工具 schema 與正式 validator，定位無效 Geo 提案",
+      "existing_task_refs": [
+        "VCS-CONTRACT-001",
+        "VCS-GEMINI-001",
+        "VCS-OPENAI-001"
+      ],
+      "continuation_instructions": [
+        "C01",
+        "C06"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V05",
+      "title": "把自然錄音同意接到正式開場語音輪",
+      "existing_task_refs": [
+        "VOICE-R03-NATURAL-RECORDING-CONSENT-20261210",
+        "VCS-RECORDING-001",
+        "VCS-COMPOSE-001"
+      ],
+      "continuation_instructions": [
+        "C03"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V06",
+      "title": "把 Geo 額度、真地圖與普通計程車上車資格接進正式工具",
+      "existing_task_refs": [
+        "VOICE-R03-GEO-PORTS-WIRING-20261211",
+        "VOICE-R03-GEO-GOOGLE-DESTINATIONS-20261211",
+        "VOICE-R03-GEO-ORDINARY-TAXI-PICKUP-ALIGN-20261211"
+      ],
+      "continuation_instructions": [
+        "C01",
+        "C02"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V07",
+      "title": "完成正式 native provider 斷線與 pending 命令恢復",
+      "existing_task_refs": [
+        "VOICE-W7-PROVIDER-SESSION-RECOVERY-20261212"
+      ],
+      "continuation_instructions": [
+        "C02",
+        "C06"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V08",
+      "title": "取消後重訂先驗新方案，補部分成功與補償",
+      "existing_task_refs": [
+        "VOICE-W7-REBOOK-PREFLIGHT-20261212",
+        "VOICE-W7-REBOOK-FOLLOWUP-20261212",
+        "VOICE-W7-REBOOK-PG-20261212"
+      ],
+      "continuation_instructions": [
+        "C07"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V09",
+      "title": "移除仍掛在正式啟動組合的舊語音路徑與嵌入式影子工廠",
+      "existing_task_refs": [
+        "VCS-COMPOSE-001",
+        "VCS-CLEANUP-001",
+        "VOICE-R03-TEST-ONLY-TOOL-FACTORY-CLEANUP-20261211"
+      ],
+      "continuation_instructions": [
+        "C13"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V10",
+      "title": "已合併R03修復只做同版正式旅程回歸，不重複開發",
+      "existing_task_refs": [
+        "VOICE-R03-CONFIRM-UTTERANCE-EVIDENCE-20261210",
+        "VOICE-R03-QUALIFICATION-REQUALIFY-20261210",
+        "VOICE-R03-HISTORY-ORDER-AUTH-20261210",
+        "VOICE-R03-CALLBACK-RECIPIENT-BINDING-20261210",
+        "VCS-DBQA-001",
+        "VCS-JOURNEYQA-001"
+      ],
+      "continuation_instructions": [
+        "C01",
+        "C02",
+        "C16"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V11",
+      "title": "國台語混用與模糊上車點的能力分層驗收",
+      "existing_task_refs": [
+        "VCS-LANGGEOQA-001",
+        "VCS-LANGUAGE-001",
+        "VCS-GEO-001",
+        "VCS-EVAL-001"
+      ],
+      "continuation_instructions": [
+        "C14"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V12",
+      "title": "LLM主動轉人工、排隊撤回、實際接手與回撥收據閉環",
+      "existing_task_refs": [
+        "VCS-HANDOFF-001",
+        "VCS-PBX-001",
+        "VCS-TELEPHONY-001",
+        "VCS-CALLBACK-001"
+      ],
+      "continuation_instructions": [
+        "C08"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V13",
+      "title": "凍結新整合候選、修正current指標並取得同版發布證據",
+      "existing_task_refs": [
+        "VOICE-R03-F4-CANDIDATE-REFREEZE-20261211",
+        "VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211",
+        "VCS-RELEASE-001",
+        "SR-ACCEPT-001"
+      ],
+      "continuation_instructions": [
+        "C01",
+        "C16"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V14",
+      "title": "回撥未指定時間不能投影成1970，統一dueAt與逾時語意",
+      "existing_task_refs": [
+        "VCS-CALLBACK-001",
+        "VOICE-R03-CALLBACK-RECIPIENT-BINDING-20261210"
+      ],
+      "continuation_instructions": [
+        "C11"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V15",
+      "title": "產品需專人處理時，把轉人工建議交給模型",
+      "existing_task_refs": [
+        "VCS-BOOK-001",
+        "VCS-CHANGE-001",
+        "VCS-HANDOFF-001",
+        "VOICE-R03-QUALIFICATION-REQUALIFY-20261210"
+      ],
+      "continuation_instructions": [
+        "C12"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V16",
+      "title": "確認後執行前，所有動作統一重驗提案內容雜湊",
+      "existing_task_refs": [
+        "VCS-CONFIRM-001",
+        "VCS-BOOK-001",
+        "VCS-CHANGE-001",
+        "VCS-REFUND-001"
+      ],
+      "continuation_instructions": [
+        "C12"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V17",
+      "title": "補測試：訂單缺少資格或需求資料時不得改單",
+      "existing_task_refs": [
+        "VCS-CHANGE-001",
+        "VOICE-R03-QUALIFICATION-REQUALIFY-20261210"
+      ],
+      "continuation_instructions": [
+        "C12"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "V18",
+      "title": "確認時重驗訂單狀態：修正改單會改到已完成訂單，並補取消的測試",
+      "existing_task_refs": [
+        "VCS-CHANGE-001",
+        "VCS-ORDERCORE-001",
+        "VOICE-R03-CONFIRM-TX-DISPATCH-20261210"
+      ],
+      "continuation_instructions": [
+        "C12"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A01",
+      "title": "對回原 15 張音訊卡、開發子卡與現行驗收規格",
+      "existing_task_refs": [
+        "VOICE-E2E-REGISTER-001"
+      ],
+      "continuation_instructions": [
+        "C01"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A02",
+      "title": "完成真 Asterisk 雙向媒體診斷並固定唯一 UA driver contract",
+      "existing_task_refs": [
+        "VOICE-E2E-SIP-UA-SPIKE-001",
+        "VOICE-E2E-SIP-UA-SPIKE-001-DEV"
+      ],
+      "continuation_instructions": [
+        "C05"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A03",
+      "title": "補齊一通閉環與十個 smoke 的多輪音訊分支及分層來源",
+      "existing_task_refs": [
+        "VOICE-E2E-CORPUS-001"
+      ],
+      "continuation_instructions": [
+        "C04",
+        "C14"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A04",
+      "title": "將固定 PBX package 組成兩階段真 Asterisk hosted runtime",
+      "existing_task_refs": [
+        "VOICE-E2E-ASTERISK-001"
+      ],
+      "continuation_instructions": [
+        "C05"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A05",
+      "title": "收斂唯一音訊注入擷取 driver 與故障量測",
+      "existing_task_refs": [
+        "VOICE-E2E-RTP-001"
+      ],
+      "continuation_instructions": [
+        "C05"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A06",
+      "title": "建立事件驅動多輪 caller 及逐案業務成功判準",
+      "existing_task_refs": [
+        "VOICE-E2E-SCENARIO-001"
+      ],
+      "continuation_instructions": [
+        "C04"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A07",
+      "title": "把實際媒體與業務收據接入唯一 evidence bundle",
+      "existing_task_refs": [
+        "VOICE-E2E-EVIDENCE-001"
+      ],
+      "continuation_instructions": [
+        "C04",
+        "C06",
+        "C16"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A08",
+      "title": "以正式音訊產生的 API/PG 副作用驗證訂單與派遣",
+      "existing_task_refs": [
+        "VOICE-E2E-API-DB-001"
+      ],
+      "continuation_instructions": [
+        "C04"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A09",
+      "title": "串正式 Worker 真模型觀測、工具契約與 API 結果回送",
+      "existing_task_refs": [
+        "VOICE-E2E-LIVE-PROVIDER-001",
+        "VOICE-E2E-LIVE-PROVIDER-001-DEV"
+      ],
+      "continuation_instructions": [
+        "C04"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A10",
+      "title": "逐案驗證音訊、API、provider 故障與權威恢復",
+      "existing_task_refs": [
+        "VOICE-E2E-FAULT-001"
+      ],
+      "continuation_instructions": [
+        "C06"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A11",
+      "title": "補原86案各層級素材與執行證據對照",
+      "existing_task_refs": [
+        "VOICE-E2E-CASE-MAP-001"
+      ],
+      "continuation_instructions": [
+        "C14"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A12",
+      "title": "接唯一 hosted D2 啟動契約與嚴格結果收集",
+      "existing_task_refs": [
+        "VOICE-E2E-CI-001"
+      ],
+      "continuation_instructions": [
+        "C16"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A13",
+      "title": "串唯一正式 D2-Audio-SIP 首通叫車閉環",
+      "existing_task_refs": [
+        "VOICE-E2E-COMPOSE-001"
+      ],
+      "continuation_instructions": [
+        "C05"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A14",
+      "title": "同版執行首通、十smoke及原分層86案矩陣",
+      "existing_task_refs": [
+        "VOICE-E2E-86-RUN-001"
+      ],
+      "continuation_instructions": [
+        "C14"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "A15",
+      "title": "持續獨立覆核每個里程碑並接回原總驗收",
+      "existing_task_refs": [
+        "VOICE-E2E-REPORT-001"
+      ],
+      "continuation_instructions": [
+        "C16"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P01",
+      "title": "把已合併的企業與 Partner 修復納入同版真實流程驗收",
+      "existing_task_refs": [
+        "ENTERPRISE-EMBED-S2-FLOW-20261209",
+        "PARTNER-BOOKING-PUBLIC-AND-PROGRAM-REAL-FLOWS-20261209",
+        "PARTNER-BOOKING-CANCEL-20261209"
+      ],
+      "continuation_instructions": [
+        "C15"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P02",
+      "title": "司機偏好實際參與派單與 auto-accept",
+      "existing_task_refs": [
+        "DRIVER-AUTO-ACCEPT-RADIUS-IN-DISPATCH-20261209",
+        "DRIVER-PLATFORM-BINDING-STATES-20261209"
+      ],
+      "continuation_instructions": [
+        "C15"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P03",
+      "title": "Fleet 舊訓練空殼已移除；後續收斂訓練指標讀模",
+      "existing_task_refs": [
+        "SR-FLEET-DATA-001",
+        "FLEET-TRAINING-AUTHORIZED-CALLER-20261015",
+        "SR-ACADEMY-FE-001"
+      ],
+      "continuation_instructions": [
+        "C13"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P04",
+      "title": "完整退役 passenger-web / concierge / tenant-portal executable shells",
+      "existing_task_refs": [
+        "REFERRAL-EMBED-MIGRATE-20260616",
+        "SYS-UI-005"
+      ],
+      "continuation_instructions": [
+        "C13"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P05",
+      "title": "Native/Driver 裝置驗收，不重建 web/native 業務 engine",
+      "existing_task_refs": [
+        "SR-LIVE-DRIVER-001",
+        "SR-LIVE-DRIVER-001-DEV",
+        "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV",
+        "NATIVE-SIGNED-BUILD-READBACK-20261123",
+        "PAX-NATIVE-STORE-20261009",
+        "PAX-NATIVE-PRODUCTION-CONNECTION-READBACK-20261123",
+        "DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209"
+      ],
+      "continuation_instructions": [
+        "C15"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P06",
+      "title": "PSP 回執與 retry_capture 的真實 provider 閉環",
+      "existing_task_refs": [
+        "SR-LIVE-FINANCE-001",
+        "INVOICE-MAIL-LIVE-WIRE-CONTRACT-20261123",
+        "SR-LIVE-MAIL-001"
+      ],
+      "continuation_instructions": [
+        "C15"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P07",
+      "title": "Forwarder 真平台 adapter 與權威回執",
+      "existing_task_refs": [
+        "SR-LIVE-FORWARD-001",
+        "SR-LIVE-FORWARD-001-DEV",
+        "DRIVER-PLATFORM-BINDING-STATES-20261209"
+      ],
+      "continuation_instructions": [
+        "C15"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P08",
+      "title": "Agency 真資料來源與部署後讀取驗收",
+      "existing_task_refs": [
+        "BUREAU-R11-EXISTING-TRIP-RECORD-SOURCE-FOLLOWTHROUGH-20261025",
+        "BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025"
+      ],
+      "continuation_instructions": [
+        "C15"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P09",
+      "title": "文件/PDF/通知的可取回輸出，與程式修復分開結案",
+      "existing_task_refs": [
+        "SR-LIVE-DOC-001",
+        "SR-LIVE-PUSH-001",
+        "SR-LIVE-MAIL-001",
+        "SR-ACCEPT-001"
+      ],
+      "continuation_instructions": [
+        "C15"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    },
+    {
+      "work_item_id": "P10",
+      "title": "AV/ROC/Recorder 保留介面，先讓模擬與實車能力有清楚界線",
+      "existing_task_refs": [],
+      "continuation_instructions": [
+        "C15"
+      ],
+      "detailed_spec_source": "https://github.com/ajoe734/drts-fleet-platform/blob/afd2d1879fbc5d1f44a6ff419ca62d198026dab6/docs/03-runbooks/project-remediation-work-items-20261215.md",
+      "task_resolution_required": true,
+      "freshness": "2026-12-15 detailed specification carried forward; apply only the explicit 2026-12-16 observations and revalidate each current candidate"
+    }
+  ],
+  "validation_dependency_semantics": "Dependencies apply to the stated final integrated evidence, not blanket start barriers. Each instruction names preparatory work that may proceed in parallel.",
+  "adoption_receipt_template": {
+    "format": "drts_supervisor_continuation_adoption_receipt",
+    "document_commit_sha": null,
+    "observed_at": null,
+    "active_release_sha": null,
+    "status_root_identity": null,
+    "runtime_board_observed": false,
+    "runtime_board_mutated": false,
+    "applied_receipt": null,
+    "task_mappings": [],
+    "dispatch_receipt": null
+  }
+}

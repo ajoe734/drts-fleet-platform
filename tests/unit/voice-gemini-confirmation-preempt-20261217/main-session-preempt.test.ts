@@ -1,0 +1,1429 @@
+import { describe, expect, it } from "vitest";
+import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
+import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import type {
+  NativeVoiceTransportLike,
+  NativeVoiceTransportEvent,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
+import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+import {
+  NativeVoiceCallRoute,
+  type NativeVoiceCallRouteOptions,
+  type NativeVoiceToolCallMeta,
+} from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import type { VoiceToolExecutionResult } from "@drts/contracts";
+
+// Same wire double as confirmation-providers.test.ts (R03).
+class Wire implements NativeVoiceTransportLike {
+  readonly sent: Record<string, unknown>[] = [];
+  private readonly listeners = new Map<
+    string,
+    (event: NativeVoiceTransportEvent) => void
+  >();
+  closed = false;
+  private sequence = 0;
+  addEventListener(
+    type: string,
+    listener: (event: NativeVoiceTransportEvent) => void,
+  ) {
+    this.listeners.set(type, listener);
+  }
+  send(data: string | Uint8Array) {
+    this.sent.push(JSON.parse(data.toString()));
+  }
+  open() {
+    this.listeners.get("open")?.({});
+  }
+  message(event: object) {
+    this.listeners.get("message")?.({
+      data: JSON.stringify({ event_id: `e${++this.sequence}`, ...event }),
+    });
+  }
+  close() {
+    this.closed = true;
+    this.listeners.get("close")?.({});
+  }
+}
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** Distinct from `makeSpeechMuLawFrame`'s 233 Hz caller tone (bridge-fixture.ts)
+ * so the echo reference's correlation check (`ConfirmationEchoReference`,
+ * `../../../apps/voice-media-worker/src/media/confirmation-echo-reference.ts`)
+ * reports a definite non-echo for the caller's post-readback speech. */
+function readbackToneFrame(sampleOffset: number): Uint8Array {
+  const pcm = Int16Array.from({ length: 160 }, (_, i) => {
+    const n = sampleOffset + i;
+    return Math.round(6_000 * Math.sin((2 * Math.PI * n) / 20));
+  });
+  return pcm16ToMuLaw(pcm);
+}
+
+const PROPOSAL_REF = "prop_gemini_preempt_1";
+
+interface ConfirmCallRecord {
+  callId: string;
+  meta?: NativeVoiceToolCallMeta | undefined;
+  decision: string;
+  proposalRef: string;
+}
+
+interface SetupRouteOptions {
+  playConfirmationReadback?: NativeVoiceCallRouteOptions["playConfirmationReadback"];
+  onRespondToConfirmation?: (
+    record: ConfirmCallRecord,
+    defaultResult: VoiceToolExecutionResult,
+  ) => Promise<VoiceToolExecutionResult>;
+}
+
+function setupGeminiConfirmationRoute(options: SetupRouteOptions = {}) {
+  const sockets: Wire[] = [];
+  const adapter = new GeminiLiveDuplexSession(
+    () => {
+      const socket = new Wire();
+      sockets.push(socket);
+      return socket;
+    },
+    {
+      url: "wss://fixture.invalid",
+      headers: {},
+      model: "models/test",
+      voice: "Aoede",
+    },
+  );
+  const confirmCalls: ConfirmCallRecord[] = [];
+  const playConfirmationReadback: NonNullable<
+    NativeVoiceCallRouteOptions["playConfirmationReadback"]
+  > =
+    options.playConfirmationReadback ??
+    (async (_result, _signal, meta) => {
+      meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+      meta?.onReadbackFrameTransmitted?.(readbackToneFrame(160));
+      meta?.onArmed?.(1);
+      return true;
+    });
+
+  const route = new NativeVoiceCallRoute({
+    sessionId: "gemini-preempt-session",
+    scopeId: "gemini-preempt-scope",
+    principalId: "native_voice_provider",
+    pbx: { sendAudio: () => undefined, flush: () => undefined },
+    outputSampleRateHz: 8_000,
+    createDuplexSession: () => adapter,
+    executeToolCall: async (proposal, callId, _signal, meta) => {
+      if (proposal.name === "present_confirmation") {
+        return {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {
+            proposal_ref: proposal.args.proposal_ref,
+            confirmation_id: "conf_gemini_preempt_1",
+            authoritative_readback: "確認明天早上九點從甲地到乙地嗎？",
+          },
+          correlation_ref: callId,
+        };
+      }
+      if (proposal.name !== "respond_to_confirmation") {
+        throw new Error(`Unexpected tool ${proposal.name}`);
+      }
+      const record: ConfirmCallRecord = {
+        callId,
+        meta,
+        decision: proposal.args.decision,
+        proposalRef: proposal.args.proposal_ref,
+      };
+      confirmCalls.push(record);
+      const hasEvidence =
+        !!meta?.confirmationUtterance &&
+        (meta?.sourceUtteranceRefs.length ?? 0) > 0;
+      const defaultResult: VoiceToolExecutionResult =
+        proposal.args.decision !== "confirm"
+          ? {
+              tool: "respond_to_confirmation",
+              outcome: "ok",
+              data: { status: proposal.args.decision },
+              correlation_ref: callId,
+            }
+          : hasEvidence
+            ? {
+                tool: "respond_to_confirmation",
+                outcome: "ok",
+                data: { status: "accepted" },
+                correlation_ref: callId,
+              }
+            : {
+                tool: "respond_to_confirmation",
+                outcome: "rejected",
+                error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+                data: {},
+                correlation_ref: callId,
+              };
+      if (options.onRespondToConfirmation) {
+        return options.onRespondToConfirmation(record, defaultResult);
+      }
+      return defaultResult;
+    },
+    playConfirmationReadback,
+  });
+
+  return { route, adapter, sockets, confirmCalls };
+}
+
+function setupOpenAiConfirmationRoute() {
+  const sockets: Wire[] = [];
+  const adapter = new OpenAiRealtimeDuplexSession(
+    () => {
+      const socket = new Wire();
+      sockets.push(socket);
+      return socket;
+    },
+    "wss://fixture.invalid",
+    "fixture",
+  );
+  const confirmCalls: ConfirmCallRecord[] = [];
+  const route = new NativeVoiceCallRoute({
+    sessionId: "openai-preempt-session",
+    scopeId: "openai-preempt-scope",
+    principalId: "native_voice_provider",
+    pbx: { sendAudio: () => undefined, flush: () => undefined },
+    outputSampleRateHz: 8_000,
+    createDuplexSession: () => adapter,
+    executeToolCall: async (proposal, callId, _signal, meta) => {
+      if (proposal.name === "present_confirmation") {
+        return {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {
+            proposal_ref: proposal.args.proposal_ref,
+            confirmation_id: "conf_openai_preempt_1",
+            authoritative_readback: "確認明天早上九點從甲地到乙地嗎？",
+          },
+          correlation_ref: callId,
+        };
+      }
+      if (proposal.name !== "respond_to_confirmation") {
+        throw new Error(`Unexpected tool ${proposal.name}`);
+      }
+      confirmCalls.push({
+        callId,
+        meta,
+        decision: proposal.args.decision,
+        proposalRef: proposal.args.proposal_ref,
+      });
+      const hasEvidence =
+        !!meta?.confirmationUtterance &&
+        (meta?.sourceUtteranceRefs.length ?? 0) > 0;
+      return hasEvidence
+        ? {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: { status: "accepted" },
+            correlation_ref: callId,
+          }
+        : {
+            tool: "respond_to_confirmation",
+            outcome: "rejected",
+            error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+            data: {},
+            correlation_ref: callId,
+          };
+    },
+    playConfirmationReadback: async (_result, _signal, meta) => {
+      meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+      meta?.onReadbackFrameTransmitted?.(readbackToneFrame(160));
+      meta?.onArmed?.(1);
+      return true;
+    },
+  });
+  return { route, adapter, sockets, confirmCalls };
+}
+
+async function waitFor(fn: () => void, timeoutMs = 1_500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown;
+  while (Date.now() < deadline) {
+    try {
+      fn();
+      return;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+  throw lastErr;
+}
+
+/** Drives present_confirmation -> readback completion on the primary
+ * (main-dialogue) Gemini socket, returning it armed and ready for caller
+ * speech, exactly like the real worker's own tool-call/readback sequence. */
+async function armConfirmation(primary: Wire) {
+  primary.open();
+  primary.message({ setupComplete: { sessionId: "main" } });
+  await tick();
+  primary.message({
+    toolCall: {
+      functionCalls: [
+        {
+          id: "present1",
+          name: "present_confirmation",
+          args: { proposal_ref: PROPOSAL_REF },
+        },
+      ],
+    },
+  });
+  await waitFor(() => {
+    expect(
+      primary.sent.some((frame) =>
+        JSON.stringify(frame).includes("confirmation_readback_completed"),
+      ),
+    ).toBe(true);
+  });
+  // End the present_confirmation turn (as the real provider eventually does)
+  // so the main session has no stale active response left to barge-in
+  // against -- otherwise the caller's first post-readback speech frame
+  // mutes the (never-finished) present_confirmation turn and every
+  // subsequent tool call on it is silently dropped by the provider.
+  primary.message({ serverContent: { turnComplete: true } });
+  await tick();
+}
+
+async function armOpenAiConfirmation(socket: Wire) {
+  socket.open();
+  socket.message({ type: "session.created", session: { id: "openai-main" } });
+  await tick();
+  socket.message({
+    type: "response.created",
+    response: { id: "r_present", status: "in_progress" },
+  });
+  socket.message({
+    type: "response.function_call_arguments.done",
+    response_id: "r_present",
+    item_id: "item_present",
+    call_id: "present1",
+    name: "present_confirmation",
+    arguments: JSON.stringify({ proposal_ref: PROPOSAL_REF }),
+  });
+  await waitFor(() => {
+    expect(
+      socket.sent.some((frame) =>
+        JSON.stringify(frame).includes("confirmation_readback_completed"),
+      ),
+    ).toBe(true);
+  });
+  socket.message({
+    type: "response.done",
+    response: {
+      id: "r_present",
+      status: "completed",
+      output: [
+        {
+          type: "function_call",
+          id: "item_present",
+          call_id: "present1",
+          name: "present_confirmation",
+          arguments: JSON.stringify({ proposal_ref: PROPOSAL_REF }),
+        },
+      ],
+    },
+  });
+  await tick();
+}
+
+function sendSilenceFrames(route: NativeVoiceCallRoute, count: number) {
+  for (let frame = 0; frame < count; frame++) {
+    route.handleInboundAudio(new Uint8Array(160).fill(0xff));
+  }
+}
+
+function assertNonPiiShortCircuitReply(
+  socket: Wire,
+  callId: string,
+  expectedSubstrings: string[] = [],
+) {
+  const reply = socket.sent.at(-1) as {
+    toolResponse?: {
+      functionResponses?: Array<{
+        id: string;
+        name: string;
+        response: {
+          outcome: string;
+          error_code?: string;
+          error_message?: string;
+          retryable?: boolean;
+        };
+      }>;
+    };
+  };
+  expect(reply).toMatchObject({
+    toolResponse: {
+      functionResponses: [
+        {
+          id: callId,
+          name: "respond_to_confirmation",
+          response: {
+            outcome: "rejected",
+            error_code: "CONFIRMATION_NOT_ARMED",
+            retryable: false,
+          },
+        },
+      ],
+    },
+  });
+  const replyText = JSON.stringify(reply);
+  expect(replyText).not.toContain("甲地");
+  expect(replyText).not.toContain("乙地");
+  expect(replyText).not.toContain(PROPOSAL_REF);
+  const errorMessage =
+    reply.toolResponse?.functionResponses?.[0]?.response.error_message ?? "";
+  for (const snippet of expectedSubstrings) {
+    expect(errorMessage.toLowerCase()).toContain(snippet.toLowerCase());
+  }
+}
+
+describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
+  it("preserves the isolated judgment and answers the main session's own confirm with a fixed, non-PII result instead of retiring it", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+
+      // Caller speaks after the readback finished playing.
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+
+      // The worker opened an isolated judgment on a fresh child connection.
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({ setupComplete: { sessionId: "isolated" } });
+      await tick();
+      expect(isolated.closed).toBe(false);
+
+      // Main dialogue model races ahead and calls respond_to_confirmation(confirm)
+      // itself, before the isolated judgment resolves (no confirmationRequestId).
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "mainConfirm1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      // Fixed behavior: the isolated channel survives the race...
+      expect(isolated.closed).toBe(false);
+      // ...the main model's own call never reaches real tool execution...
+      expect(confirmCalls.some((c) => c.callId.endsWith(":mainConfirm1"))).toBe(
+        false,
+      );
+      // ...and it gets a fixed, non-PII reply instead.
+      assertNonPiiShortCircuitReply(primary, "mainConfirm1");
+
+      // The isolated judgment now delivers its own, worker-verified confirm.
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "iso1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      const isolatedCall = confirmCalls.find((c) =>
+        c.callId.startsWith("confirmation_"),
+      );
+      expect(isolatedCall).toBeDefined();
+      expect(isolatedCall?.meta?.confirmationUtterance).toBeDefined();
+      expect(isolatedCall?.meta?.sourceUtteranceRefs).toHaveLength(1);
+      expect(isolated.closed).toBe(true);
+
+      expect(isolated.sent.at(-1)).toMatchObject({
+        toolResponse: {
+          functionResponses: [{ id: "iso1", response: { outcome: "ok" } }],
+        },
+      });
+      const finalReply = primary.sent.at(-1)! as {
+        clientContent: { turns: Array<{ parts: Array<{ text: string }> }> };
+      };
+      expect(finalReply).toMatchObject({
+        clientContent: { turnComplete: true },
+      });
+      const relayedText = finalReply.clientContent.turns[0]!.parts[0]!.text;
+      expect(relayedText).toContain("[CONFIRMATION_RESULT]");
+      expect(
+        JSON.parse(relayedText.replace("[CONFIRMATION_RESULT] ", "")),
+      ).toMatchObject({ outcome: "ok", data: { status: "accepted" } });
+    } finally {
+      route.close();
+    }
+  });
+
+  it("F1 / F3(a): prevents collecting-phase preemption (hosted run 49964927767 connections=1 race) and lets callerSegment open the isolated connection", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+
+      // Caller starts speaking, but less than 300ms of silence has elapsed
+      // (5 silent frames = 100ms): callerSegment is still collecting and no
+      // isolated connection has opened yet (connections=1).
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 5);
+      await tick();
+      expect(sockets).toHaveLength(1);
+
+      // Main session emits respond_to_confirmation(confirm) during collection.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "mainCollectingConfirm1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      // Must NOT reach executeToolCall and must NOT abort callerSegment.
+      expect(confirmCalls).toHaveLength(0);
+      expect(sockets).toHaveLength(1);
+      assertNonPiiShortCircuitReply(primary, "mainCollectingConfirm1");
+
+      // Feed the remaining silence frames to reach >=300ms; the preserved
+      // callerSegment must still open the isolated child connection.
+      sendSilenceFrames(route, 10);
+      await tick();
+      expect(sockets).toHaveLength(2);
+
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({ setupComplete: { sessionId: "isolated-after-f1" } });
+      await tick();
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoCollecting1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]?.callId.startsWith("confirmation_")).toBe(true);
+      expect(confirmCalls[0]?.meta?.confirmationUtterance).toBeDefined();
+      expect(confirmCalls[0]?.meta?.sourceUtteranceRefs).toHaveLength(1);
+      expect(isolated.closed).toBe(true);
+      const finalReply = primary.sent.at(-1)! as {
+        clientContent: { turns: Array<{ parts: Array<{ text: string }> }> };
+      };
+      expect(finalReply.clientContent.turns[0]!.parts[0]!.text).toContain(
+        '"status":"accepted"',
+      );
+    } finally {
+      route.close();
+    }
+  });
+
+  it("F2 / F3(b): does not abort a claimed in-flight isolated decision when the main session races confirm before executeToolCall settles", async () => {
+    let resolveIsolated!: (result: VoiceToolExecutionResult) => void;
+    const isolatedInFlight = new Promise<VoiceToolExecutionResult>(
+      (resolve) => {
+        resolveIsolated = resolve;
+      },
+    );
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      onRespondToConfirmation: async (record, defaultResult) => {
+        if (record.callId.startsWith("confirmation_")) {
+          return isolatedInFlight.then(() => defaultResult);
+        }
+        return defaultResult;
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({ setupComplete: { sessionId: "isolated-inflight" } });
+      await tick();
+
+      // Isolated child responds first -> claimConfirmation marks claimed=true
+      // synchronously and executeToolCall starts and stays in flight.
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoInFlight1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await waitFor(() => {
+        expect(confirmCalls).toHaveLength(1);
+      });
+      const isolatedCall = confirmCalls[0]!;
+      expect(isolatedCall.callId.startsWith("confirmation_")).toBe(true);
+      expect(isolatedCall.meta?.confirmationUtterance).toBeDefined();
+      expect(isolatedCall.meta?.confirmationSignal?.aborted).toBe(false);
+      expect(isolatedCall.meta?.isConfirmationCurrent?.(1)).toBe(true);
+      expect(isolated.closed).toBe(false);
+
+      // While isolated executeToolCall is STILL pending, main session sends
+      // respond_to_confirmation(confirm).
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "mainInFlightRace1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      // Immediately (while isolated call is still pending):
+      // 1. Primary gets its non-PII short-circuit toolResponse without waiting
+      //    behind toolMutationTail.
+      assertNonPiiShortCircuitReply(primary, "mainInFlightRace1");
+      // 2. Main confirm never invoked executeToolCall.
+      expect(confirmCalls).toHaveLength(1);
+      // 3. The claimed in-flight isolated decision & child socket were NOT aborted.
+      expect(isolated.closed).toBe(false);
+      expect(isolatedCall.meta?.confirmationSignal?.aborted).toBe(false);
+      expect(isolatedCall.meta?.isConfirmationCurrent?.(1)).toBe(true);
+
+      // Now let the isolated executeToolCall settle.
+      resolveIsolated({
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: { status: "accepted" },
+        correlation_ref: isolatedCall.callId,
+      });
+      await tick();
+
+      expect(isolated.sent.at(-1)).toMatchObject({
+        toolResponse: {
+          functionResponses: [
+            { id: "isoInFlight1", response: { outcome: "ok" } },
+          ],
+        },
+      });
+      expect(isolated.closed).toBe(true);
+      const finalReply = primary.sent.at(-1)! as {
+        clientContent: { turns: Array<{ parts: Array<{ text: string }> }> };
+      };
+      expect(finalReply.clientContent.turns[0]!.parts[0]!.text).toContain(
+        '"status":"accepted"',
+      );
+    } finally {
+      route.close();
+    }
+  });
+
+  it("Supervisor F4: short-circuits a post-readback pre-speech main-session confirm before caller speaks without calling API or clearing armed readback", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+
+      // Readback is armed, caller has NOT spoken yet (no callerSegment, no confirmationDecision).
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "preSpeechConfirm1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      // Short-circuited: never sent to executeToolCall (no CONFIRMATION_SOURCE_AMBIGUOUS),
+      // fixed non-PII reply instructs waiting for caller response and not replaying.
+      expect(confirmCalls).toHaveLength(0);
+      assertNonPiiShortCircuitReply(primary, "preSpeechConfirm1", [
+        "wait",
+        "not replay",
+      ]);
+
+      // Armed readback survived: caller subsequently speaks and confirms via isolated child.
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({ setupComplete: { sessionId: "isolated-after-f4" } });
+      await tick();
+      isolated.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "isoAfterF4",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      expect(confirmCalls).toHaveLength(1);
+      expect(confirmCalls[0]?.callId.startsWith("confirmation_")).toBe(true);
+      expect(confirmCalls[0]?.meta?.confirmationUtterance).toBeDefined();
+      expect(confirmCalls[0]?.meta?.sourceUtteranceRefs).toHaveLength(1);
+      expect(isolated.closed).toBe(true);
+    } finally {
+      route.close();
+    }
+  });
+
+  it.each(["reject", "correct", "unclear"] as const)(
+    "F3(c): does not short-circuit a main-session %s while an isolated decision is pending",
+    async (decision) => {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendSilenceFrames(route, 15);
+        await tick();
+        const isolated = sockets[1]!;
+        isolated.open();
+        isolated.message({ setupComplete: { sessionId: "isolated" } });
+        await tick();
+
+        const callId = `main_${decision}_1`;
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: callId,
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision },
+              },
+            ],
+          },
+        });
+        await tick();
+
+        const call = confirmCalls.find((c) => c.callId.endsWith(`:${callId}`));
+        expect(call).toBeDefined();
+        expect(call?.decision).toBe(decision);
+        expect(isolated.closed).toBe(true);
+        expect(primary.sent.at(-1)).toMatchObject({
+          toolResponse: {
+            functionResponses: [
+              {
+                id: callId,
+                name: "respond_to_confirmation",
+                response: { outcome: "ok", data: { status: decision } },
+              },
+            ],
+          },
+        });
+      } finally {
+        route.close();
+      }
+    },
+  );
+
+  it("Supervisor F4: allows main-session reject to succeed after isolated child closes/fails", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+      const isolated = sockets[1]!;
+      isolated.open();
+      isolated.message({ setupComplete: { sessionId: "isolated-fail" } });
+      await tick();
+
+      // Isolated child closes without producing a decision.
+      isolated.close();
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "mainRejectAfterFailure1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "reject" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      const call = confirmCalls.find((c) =>
+        c.callId.endsWith(":mainRejectAfterFailure1"),
+      );
+      expect(call).toBeDefined();
+      expect(call?.decision).toBe("reject");
+      expect(primary.sent.at(-1)).toMatchObject({
+        toolResponse: {
+          functionResponses: [
+            {
+              id: "mainRejectAfterFailure1",
+              response: { outcome: "ok", data: { status: "reject" } },
+            },
+          ],
+        },
+      });
+    } finally {
+      route.close();
+    }
+  });
+
+  it("F3(d): rejects unarmed main-session confirm and mismatched proposal_ref on both main and isolated channels", async () => {
+    // (d1) Unarmed main-session confirm before present_confirmation
+    {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        primary.open();
+        primary.message({ setupComplete: { sessionId: "main-unarmed" } });
+        await tick();
+
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "unarmedConfirm1",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+              },
+            ],
+          },
+        });
+        await tick();
+
+        const call = confirmCalls.find((c) =>
+          c.callId.endsWith(":unarmedConfirm1"),
+        );
+        expect(call).toBeDefined();
+        expect(call?.meta?.confirmationUtterance).toBeUndefined();
+        expect(call?.meta?.sourceUtteranceRefs).toEqual([]);
+        expect(primary.sent.at(-1)).toMatchObject({
+          toolResponse: {
+            functionResponses: [
+              {
+                id: "unarmedConfirm1",
+                response: { error_code: "CONFIRMATION_SOURCE_AMBIGUOUS" },
+              },
+            ],
+          },
+        });
+      } finally {
+        route.close();
+      }
+    }
+
+    // (d2a) Main-session confirm with mismatched proposal_ref is NOT short-circuited
+    {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "mismatchMainConfirm1",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: "prop_other", decision: "confirm" },
+              },
+            ],
+          },
+        });
+        await tick();
+
+        const call = confirmCalls.find((c) =>
+          c.callId.endsWith(":mismatchMainConfirm1"),
+        );
+        expect(call).toBeDefined();
+        expect(call?.meta?.confirmationUtterance).toBeUndefined();
+        expect(call?.meta?.sourceUtteranceRefs).toEqual([]);
+        expect(primary.sent.at(-1)).toMatchObject({
+          toolResponse: {
+            functionResponses: [
+              {
+                id: "mismatchMainConfirm1",
+                response: { error_code: "CONFIRMATION_SOURCE_AMBIGUOUS" },
+              },
+            ],
+          },
+        });
+      } finally {
+        route.close();
+      }
+    }
+
+    // (d2b) Isolated child confirm with mismatched proposal_ref carries no evidence and is rejected
+    {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendSilenceFrames(route, 15);
+        await tick();
+
+        const isolated = sockets[1]!;
+        isolated.open();
+        isolated.message({
+          setupComplete: { sessionId: "isolated-mismatch" },
+        });
+        await tick();
+
+        isolated.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "isoMismatch1",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: "prop_other", decision: "confirm" },
+              },
+            ],
+          },
+        });
+        await tick();
+
+        const call = confirmCalls.find((c) =>
+          c.callId.startsWith("confirmation_"),
+        );
+        expect(call).toBeDefined();
+        expect(call?.meta?.confirmationUtterance).toBeUndefined();
+        expect(call?.meta?.sourceUtteranceRefs).toEqual([]);
+        // Mismatch retires the isolated decision and closes the child socket
+        // without relaying an accepted [CONFIRMATION_RESULT].
+        expect(isolated.closed).toBe(true);
+        expect(
+          primary.sent.some((frame) =>
+            JSON.stringify(frame).includes("[CONFIRMATION_RESULT]"),
+          ),
+        ).toBe(false);
+      } finally {
+        route.close();
+      }
+    }
+  });
+
+  it("F3(d): rejects echo-only audio and pre-readback speech from arming isolated confirmation", async () => {
+    // (d3) Echo-only audio after readback never opens an isolated child
+    {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+
+        // Feed exact reflected readback frames -> local echo filter classifies as likelyEcho.
+        route.handleInboundAudio(readbackToneFrame(0));
+        route.handleInboundAudio(readbackToneFrame(160));
+        sendSilenceFrames(route, 15);
+        await tick();
+
+        expect(sockets).toHaveLength(1);
+        expect(confirmCalls).toHaveLength(0);
+      } finally {
+        route.close();
+      }
+    }
+
+    // (d4) Pre-readback speech is cleared on readback and cannot supply confirmation evidence
+    {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        primary.open();
+        primary.message({ setupComplete: { sessionId: "main-prereadback" } });
+        await tick();
+
+        // Caller speaks BEFORE present_confirmation runs.
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendSilenceFrames(route, 15);
+        await tick();
+        expect(sockets).toHaveLength(1);
+
+        // Now present_confirmation completes and arms readback.
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "presentPreSpeech1",
+                name: "present_confirmation",
+                args: { proposal_ref: PROPOSAL_REF },
+              },
+            ],
+          },
+        });
+        await waitFor(() => {
+          expect(
+            primary.sent.some((frame) =>
+              JSON.stringify(frame).includes("confirmation_readback_completed"),
+            ),
+          ).toBe(true);
+        });
+        primary.message({ serverContent: { turnComplete: true } });
+        await tick();
+
+        // Still no post-readback speech -> no isolated child opened.
+        expect(sockets).toHaveLength(1);
+        // Any mismatched confirm still receives empty sourceUtteranceRefs (pre-readback refs were cleared).
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "postReadbackOther1",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: "prop_other", decision: "confirm" },
+              },
+            ],
+          },
+        });
+        await tick();
+        const call = confirmCalls.find((c) =>
+          c.callId.endsWith(":postReadbackOther1"),
+        );
+        expect(call?.meta?.sourceUtteranceRefs).toEqual([]);
+        expect(call?.meta?.confirmationUtterance).toBeUndefined();
+      } finally {
+        route.close();
+      }
+    }
+  });
+
+  it("F3(e): mid-readback caller barge-in invalidates confirmation and blocks isolated or direct confirm", async () => {
+    let resolveReadback!: (completed: boolean) => void;
+    let readbackStarted!: () => void;
+    const readbackStartedPromise = new Promise<void>((resolve) => {
+      readbackStarted = resolve;
+    });
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      playConfirmationReadback: (_result, signal, meta) => {
+        meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+        meta?.onArmed?.(1);
+        readbackStarted();
+        return new Promise<boolean>((resolve) => {
+          resolveReadback = resolve;
+          signal.addEventListener("abort", () => resolve(false), {
+            once: true,
+          });
+        });
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: { sessionId: "main-bargein" } });
+      await tick();
+
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "presentBargeIn1",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await readbackStartedPromise;
+
+      // Caller barges in mid-readback with non-echo speech.
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      await waitFor(() => {
+        expect(
+          primary.sent.some((frame) =>
+            JSON.stringify(frame).includes("confirmation_readback_interrupted"),
+          ),
+        ).toBe(true);
+      });
+      expect(
+        primary.sent.some((frame) =>
+          JSON.stringify(frame).includes("confirmation_readback_completed"),
+        ),
+      ).toBe(false);
+      // Ensure the deferred resolver would not succeed after abort.
+      resolveReadback(false);
+      primary.message({ serverContent: { turnComplete: true } });
+      await tick();
+
+      // Post-barge-in speech + silence must NOT open an isolated child because
+      // the interrupted readback never armed completedReadback.
+      sendSilenceFrames(route, 15);
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(1);
+
+      // A main-session confirm must NOT be short-circuited and must be rejected
+      // with empty evidence.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "bargeInConfirm1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await tick();
+
+      const call = confirmCalls.find((c) =>
+        c.callId.endsWith(":bargeInConfirm1"),
+      );
+      expect(call).toBeDefined();
+      expect(call?.meta?.confirmationUtterance).toBeUndefined();
+      expect(call?.meta?.sourceUtteranceRefs).toEqual([]);
+      expect(primary.sent.at(-1)).toMatchObject({
+        toolResponse: {
+          functionResponses: [
+            {
+              id: "bargeInConfirm1",
+              response: { error_code: "CONFIRMATION_SOURCE_AMBIGUOUS" },
+            },
+          ],
+        },
+      });
+    } finally {
+      route.close();
+    }
+  });
+
+  it("F3(f): rejects delayed/superseded isolated judgment on new caller onset and rejects replay of accepted isolated judgment", async () => {
+    // (f1) Superseded by new caller speech onset
+    {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+
+        // First caller utterance opens isolated child #1.
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendSilenceFrames(route, 15);
+        await tick();
+        const isolated1 = sockets[1]!;
+        isolated1.open();
+        isolated1.message({ setupComplete: { sessionId: "isolated-1" } });
+        await tick();
+        expect(isolated1.closed).toBe(false);
+
+        // New caller speech onset supersedes isolated #1 before it answers.
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+        await tick();
+        expect(isolated1.closed).toBe(true);
+
+        // Delayed toolCall arriving on retired isolated #1 is rejected/ignored.
+        isolated1.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "staleIso1",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+              },
+            ],
+          },
+        });
+        await tick();
+        expect(confirmCalls).toHaveLength(0);
+
+        // Second utterance completes and opens isolated #2, which succeeds.
+        sendSilenceFrames(route, 15);
+        await tick();
+        expect(sockets).toHaveLength(3);
+        const isolated2 = sockets[2]!;
+        isolated2.open();
+        isolated2.message({ setupComplete: { sessionId: "isolated-2" } });
+        await tick();
+        isolated2.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "freshIso2",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+              },
+            ],
+          },
+        });
+        await tick();
+
+        expect(confirmCalls).toHaveLength(1);
+        expect(confirmCalls[0]?.meta?.confirmationUtterance).toBeDefined();
+        expect(confirmCalls[0]?.meta?.sourceUtteranceRefs).toHaveLength(1);
+        expect(isolated2.closed).toBe(true);
+      } finally {
+        route.close();
+      }
+    }
+
+    // (f2) Replaying an already-accepted isolated judgment produces no extra execution
+    {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendSilenceFrames(route, 15);
+        await tick();
+
+        const isolated = sockets[1]!;
+        isolated.open();
+        isolated.message({ setupComplete: { sessionId: "isolated-replay" } });
+        await tick();
+        const isoCall = {
+          toolCall: {
+            functionCalls: [
+              {
+                id: "isoOnce1",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+              },
+            ],
+          },
+        };
+        isolated.message(isoCall);
+        await tick();
+        expect(confirmCalls).toHaveLength(1);
+        expect(isolated.closed).toBe(true);
+
+        // Replay the same isolated toolCall after acceptance -> ignored.
+        isolated.message(isoCall);
+        await tick();
+        expect(confirmCalls).toHaveLength(1);
+
+        // Post-acceptance main-session confirm also never succeeds (readback cleared).
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "postAcceptMain1",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+              },
+            ],
+          },
+        });
+        await tick();
+        expect(confirmCalls).toHaveLength(2);
+        const postAcceptCall = confirmCalls[1]!;
+        expect(postAcceptCall.callId.endsWith(":postAcceptMain1")).toBe(true);
+        expect(postAcceptCall.meta?.confirmationUtterance).toBeUndefined();
+        expect(postAcceptCall.meta?.sourceUtteranceRefs).toEqual([]);
+      } finally {
+        route.close();
+      }
+    }
+  });
+
+  it("F3(g): preserves OpenAI Realtime route parity and unchanged behavior", async () => {
+    // 1. Uncorrelated automatic main-session confirm on OpenAI is NOT Gemini-short-circuited:
+    //    it still retires confirmation input (restoring create_response: true) and reaches
+    //    executeToolCall with empty evidence -> CONFIRMATION_SOURCE_AMBIGUOUS.
+    {
+      const { route, sockets, confirmCalls } = setupOpenAiConfirmationRoute();
+      try {
+        const socket = sockets[0]!;
+        await armOpenAiConfirmation(socket);
+
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+        await tick();
+        expect(socket.sent.at(-1)).toMatchObject({
+          type: "session.update",
+          session: {
+            audio: { input: { turn_detection: { create_response: false } } },
+          },
+        });
+
+        sendSilenceFrames(route, 15);
+        await tick();
+        expect(socket.sent.at(-1)).toMatchObject({
+          type: "response.create",
+          response: {
+            metadata: { confirmation_request_id: expect.any(String) },
+          },
+        });
+
+        // Uncorrelated automatic response (no confirmation_request_id metadata)
+        socket.message({
+          type: "response.created",
+          response: { id: "r_auto", status: "in_progress", metadata: null },
+        });
+        socket.message({
+          type: "response.function_call_arguments.done",
+          response_id: "r_auto",
+          item_id: "item_auto",
+          call_id: "autoConfirm1",
+          name: "respond_to_confirmation",
+          arguments: JSON.stringify({
+            proposal_ref: PROPOSAL_REF,
+            decision: "confirm",
+          }),
+        });
+        await tick();
+
+        const autoCall = confirmCalls.find((c) => c.callId === "autoConfirm1");
+        expect(autoCall).toBeDefined();
+        expect(autoCall?.meta?.confirmationUtterance).toBeUndefined();
+        expect(autoCall?.meta?.sourceUtteranceRefs).toEqual([]);
+        expect(
+          socket.sent.some(
+            (msg) =>
+              msg.type === "conversation.item.create" &&
+              (msg.item as { call_id?: string; output?: string })?.call_id ===
+                "autoConfirm1" &&
+              (
+                msg.item as { call_id?: string; output?: string }
+              )?.output?.includes("CONFIRMATION_SOURCE_AMBIGUOUS"),
+          ),
+        ).toBe(true);
+        expect(
+          socket.sent.some(
+            (msg) =>
+              msg.type === "session.update" &&
+              (
+                msg.session as {
+                  audio?: {
+                    input?: { turn_detection?: { create_response?: boolean } };
+                  };
+                }
+              )?.audio?.input?.turn_detection?.create_response === true,
+          ),
+        ).toBe(true);
+      } finally {
+        route.close();
+      }
+    }
+
+    // 2. Correlated isolated OpenAI confirmation succeeds with worker-verified evidence.
+    {
+      const { route, sockets, confirmCalls } = setupOpenAiConfirmationRoute();
+      try {
+        const socket = sockets[0]!;
+        await armOpenAiConfirmation(socket);
+
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+        sendSilenceFrames(route, 15);
+        await tick();
+
+        const reqCreate = [...socket.sent]
+          .reverse()
+          .find((m) => m.type === "response.create") as {
+          response: { metadata: { confirmation_request_id: string } };
+        };
+        const confirmationRequestId =
+          reqCreate.response.metadata.confirmation_request_id;
+        expect(typeof confirmationRequestId).toBe("string");
+
+        const argsJson = JSON.stringify({
+          proposal_ref: PROPOSAL_REF,
+          decision: "confirm",
+        });
+        socket.message({
+          type: "response.created",
+          response: {
+            id: "r_iso_openai",
+            status: "in_progress",
+            metadata: { confirmation_request_id: confirmationRequestId },
+          },
+        });
+        socket.message({
+          type: "response.function_call_arguments.done",
+          response_id: "r_iso_openai",
+          item_id: "item_iso_openai",
+          call_id: "isoOpenAiConfirm1",
+          name: "respond_to_confirmation",
+          arguments: argsJson,
+        });
+        socket.message({
+          type: "response.done",
+          response: {
+            id: "r_iso_openai",
+            status: "completed",
+            metadata: { confirmation_request_id: confirmationRequestId },
+            output: [
+              {
+                type: "function_call",
+                id: "item_iso_openai",
+                call_id: "isoOpenAiConfirm1",
+                name: "respond_to_confirmation",
+                arguments: argsJson,
+              },
+            ],
+          },
+        });
+        await tick();
+
+        const isoCall = confirmCalls.find(
+          (c) => c.callId === "isoOpenAiConfirm1",
+        );
+        expect(isoCall).toBeDefined();
+        expect(isoCall?.meta?.confirmationUtterance).toBeDefined();
+        expect(isoCall?.meta?.sourceUtteranceRefs).toHaveLength(1);
+        expect(
+          socket.sent.some(
+            (msg) =>
+              msg.type === "conversation.item.create" &&
+              (msg.item as { call_id?: string; output?: string })?.call_id ===
+                "isoOpenAiConfirm1" &&
+              (
+                msg.item as { call_id?: string; output?: string }
+              )?.output?.includes('"status":"accepted"'),
+          ),
+        ).toBe(true);
+        expect(
+          socket.sent.some(
+            (msg) =>
+              msg.type === "session.update" &&
+              (
+                msg.session as {
+                  audio?: {
+                    input?: { turn_detection?: { create_response?: boolean } };
+                  };
+                }
+              )?.audio?.input?.turn_detection?.create_response === true,
+          ),
+        ).toBe(true);
+      } finally {
+        route.close();
+      }
+    }
+  });
+});

@@ -17,6 +17,7 @@ def validate(folder, candidate, run_id, attempt):
         require(record.get("candidate_sha") == candidate and record.get("run_url") == run_url and record.get("run_attempt") == attempt, "candidate_or_run_mismatch")
         require(record.get("target") == f"{SOURCE}-drill-{run_id}-{attempt}" and record.get("project") == PROJECT and record.get("source") == SOURCE and record.get("region") == REGION, "target_mismatch")
         require(bool(re.fullmatch("[0-9a-f]{40}", record.get("base_sha", ""))), "base_missing")
+    require(restore["base_sha"] == sweep["base_sha"], "base_mismatch")
     require(ready.get("candidate_sha") == candidate and ready.get("service_account") == SA and re.fullmatch("[0-9a-f]{64}", ready.get("audit_sha256", "")), "operator_readiness_missing")
     require(0 <= (timestamp(restore.get("started_at")) - timestamp(ready.get("checked_at"))).total_seconds() <= 86400, "operator_readiness_stale")
     require(restore.get("status") == "restore_readback_passed" and restore.get("cleanup", {}).get("status") == "deleted", "restore_or_cleanup_failed")

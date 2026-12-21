@@ -7,6 +7,7 @@ import type {
   BookingQualification,
 } from "./booking-requirements";
 export * from "./booking-requirements";
+export * from "./subsidy-rule";
 import type { PassengerServiceSelection } from "./passenger-app";
 import { PLATFORM_CODES } from "./platform-codes";
 import type { PlatformCode } from "./platform-codes";
@@ -22,6 +23,7 @@ import type {
   ActionReceipt,
   CrossAppResourceLink,
   DriverMatchingSuppression,
+  DriverOpsInstruction,
   EmptyStateEnvelope,
   RefreshTier,
   ResourceActionDescriptor,
@@ -4158,6 +4160,8 @@ export interface DispatchAssignmentRecord {
   driverId: string;
   assignmentType: "metered" | "fixed_price";
   status: DispatchAssignmentStatus;
+  /** Autonomous round persisted before publication. Absent on manual/legacy offers. */
+  assignmentVersion?: number;
   /** Persisted offer deadline; absent legacy offers require reconciliation. */
   acceptanceDeadline?: string | null;
   acceptedAt: string | null;
@@ -4216,6 +4220,11 @@ export interface DriverTaskRecord extends Partial<DriverDeclaredSurnameSnapshot>
   proof: CompletionProofBundle | null;
   complianceGates?: ComplianceGateRecord[];
   forwardedStatus?: string | null;
+  availableActions?: ResourceActionDescriptor[];
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
+  actionReceipt?: ActionReceipt;
+  refresh?: UiRefreshMetadata;
 }
 
 /** Normal partner read projection only; never persisted into the owned order. */
@@ -4377,7 +4386,26 @@ export interface UnifiedDriverTaskView {
   /** Already batch-read display data; omitted by older task-view producers. */
   orderSummary?: DriverTaskOrderSummary | null;
   deadlineAt: string | null;
+  offerEpoch?: number | null;
   updatedAt: string;
+  availableActions?: ResourceActionDescriptor[];
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
+  refresh?: UiRefreshMetadata;
+}
+
+export interface DriverTaskListResponse {
+  items: DriverTaskRecord[];
+  refresh?: UiRefreshMetadata;
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
+}
+
+export interface UnifiedDriverTaskListResponse {
+  items: UnifiedDriverTaskView[];
+  refresh?: UiRefreshMetadata;
+  opsInstructions?: DriverOpsInstruction[];
+  matchingSuppressions?: DriverMatchingSuppression[];
 }
 
 export type OpsDispatchStreamEventType =
@@ -4654,6 +4682,8 @@ export interface DriverRegistryRecord {
   retiredAt: string | null;
   profileUpdatedAt: string | null;
   deviceBindings: DriverDeviceBindingSummary[];
+  matchingSuppression?: DriverMatchingSuppression | null;
+  matchingSuppressions?: DriverMatchingSuppression[];
 }
 
 export interface UpdateVehicleComplianceCommand {
@@ -7001,6 +7031,7 @@ export interface RelayDriverAcceptCommand {
 
 export interface DriverForwardedOrderAcceptCommand {
   driverId?: string;
+  expectedOfferEpoch?: number;
 }
 
 export interface RelayDriverRejectCommand {
@@ -7011,6 +7042,7 @@ export interface RelayDriverRejectCommand {
 export interface DriverForwardedOrderRejectCommand {
   driverId?: string;
   reason?: string | null;
+  expectedOfferEpoch?: number;
 }
 
 export interface SyncForwardedOrderStatusCommand {
@@ -7064,6 +7096,18 @@ export interface ForwardedOrderManualFallbackRecord {
   notes: string | null;
 }
 
+export interface ForwardedOrderDriverActionAuditBinding {
+  auditId: string;
+  requestId: string;
+  actionName: string;
+  driverId: string;
+  offerEpoch: number;
+  action: Extract<DriverTaskAction, "accept" | "reject">;
+  actorType?: AuditLogRecord["actorType"];
+  tenantId?: string | null;
+  createdAt?: string;
+}
+
 export interface ForwardedOrderRecord {
   mirrorOrderId: string;
   platformCode: PlatformCode;
@@ -7080,8 +7124,38 @@ export interface ForwardedOrderRecord {
   lastSyncError: ForwarderSyncErrorRecord | null;
   manualFallback: ForwardedOrderManualFallbackRecord;
   reconciliationJob: ReconciliationJobRecord | null;
+  offerEpoch?: number;
+  driverActionAudits?: ForwardedOrderDriverActionAuditBinding[];
+  // Cross-instance claim on the right to call the platform adapter's accept
+  // endpoint for one specific (offerEpoch, driverId) round, persisted on the
+  // same canonical row so a second service instance racing the same relay
+  // can detect an in-progress (or just-completed) claim via one more
+  // read/write of this row instead of calling the adapter a second time.
+  acceptRelayClaim?: ForwardedOrderAcceptRelayClaim | null;
+  acceptRelayClaims?: Record<string, ForwardedOrderAcceptRelayClaim> | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ForwardedOrderAcceptRelayClaim {
+  offerEpoch: number;
+  driverId: string;
+  requestId: string;
+  // Identifies the SERVICE PROCESS INSTANCE holding this claim (distinct
+  // from `requestId`, which a retried client request can legitimately reuse
+  // across two different instances, e.g. behind a load balancer).
+  instanceId: string;
+  // Uniquely identifies this specific claim acquisition so neither
+  // same-process concurrent callers nor a delayed release from an earlier
+  // expired acquisition can collide with a newer claim holder.
+  claimId?: string;
+  // Distinguishes pre-dispatch `"claimed"` (recoverable after staleness timeout
+  // if the holder crashed before calling the adapter) from `"dispatched"` (external
+  // adapter.accept has been committed for dispatch and must NOT be reclaimed
+  // on timeout by a same-round retry).
+  state?: "claimed" | "dispatched";
+  dispatchedAt?: string | null;
+  claimedAt: string;
 }
 
 export const FORWARDED_DRIVER_ACTION_OUTCOMES = [
@@ -7107,6 +7181,7 @@ export interface ForwardedDriverActionResponse {
   driverMessage: string;
   taskView: UnifiedDriverTaskView | null;
   managementCorrelationIds: ForwardedDriverActionCorrelationIds;
+  actionReceipt?: ActionReceipt;
 }
 
 export interface AdapterHealthRecord {
@@ -7368,6 +7443,8 @@ export interface IncidentRecord {
   serviceRecoveryActions: ServiceRecoveryActionRecord[];
   availableActions?: ResourceActionDescriptor[];
   matchingSuppression?: DriverMatchingSuppression | null;
+  opsInstructions?: DriverOpsInstruction[];
+  actionReceipt?: ActionReceipt;
   createdAt: string;
   updatedAt: string;
 }
@@ -7492,11 +7569,20 @@ export interface AttendanceRecord {
 // Driver Settings / Profile
 // ---------------------------------------------------------------------------
 
+// Only owned dispatch currently supports automatic acceptance. Forwarder
+// platform codes must not grant authority over an external provider's offers.
+export type DriverAutoAcceptPreferences = { owned?: boolean };
+
 export interface DriverSettings {
   driverId: string;
   language: string;
   notificationsEnabled: boolean;
+  /** Legacy preference only. Never implies consent on any platform. */
   autoAcceptEnabled: boolean;
+  autoAcceptByPlatform?: DriverAutoAcceptPreferences;
+  /** Server capability. Not writable through settings. */
+  autoAcceptAllowed?: DriverAutoAcceptPreferences;
+  /** Kilometres. Null uses the owned dispatch default of 5 km. */
   maxAcceptRadius: number | null;
   preferredAreas: string[];
   updatedAt: string;
@@ -7506,6 +7592,7 @@ export interface UpdateDriverSettingsCommand {
   language?: string;
   notificationsEnabled?: boolean;
   autoAcceptEnabled?: boolean;
+  autoAcceptByPlatform?: DriverAutoAcceptPreferences;
   maxAcceptRadius?: number | null;
   preferredAreas?: string[];
 }
@@ -7534,6 +7621,8 @@ export interface DriverProfileRecord {
   bankAccount: DriverProfileBankAccount | null;
   deviceBindings: DriverDeviceBindingSummary[];
   updatedAt: string;
+  actionReceipt?: ActionReceipt;
+  refresh?: UiRefreshMetadata;
 }
 
 export interface CreateDriverProfileCommand {
@@ -8093,6 +8182,7 @@ export * from "./platform-codes";
 export * from "./platform-adapter-registry";
 export * from "./iam-policy-catalog";
 export * from "./ui-runtime";
+export * from "./ops-revenue-export";
 export * from "./phase1-delta-supply-eligibility";
 export * from "./phase2-tesla-fsd-sandbox";
 export * from "./phase1-p5-s3-multi-taxi";

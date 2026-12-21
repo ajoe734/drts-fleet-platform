@@ -3,6 +3,7 @@ import { createIdempotencyKey } from "@drts/api-client";
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { compareVoiceCallbackTasks } from "@drts/contracts";
 import type {
   VoiceCallbackOperation,
   VoiceCallbackCreateRequest,
@@ -62,7 +63,8 @@ export default function VoiceCallbacksPage() {
             ...(filter ? { status: filter } : {}),
           })
         : [];
-      if (sequence === queueRead.current) setTasks(rows);
+      if (sequence === queueRead.current)
+        setTasks([...rows].sort(compareVoiceCallbackTasks));
     },
     [],
   );
@@ -305,10 +307,6 @@ export default function VoiceCallbacksPage() {
     value
       ? new Date(value).toLocaleString(locale === "zh" ? "zh-TW" : "en")
       : "—";
-  // The existing callback API represents an unset deadline with the epoch.
-  // Show its absence instead of presenting a fictitious 1970 deadline.
-  const dueTime = (value: string) =>
-    value === "1970-01-01T00:00:00.000Z" ? "—" : time(value);
   const panel = {
     border: "1px solid #556577",
     borderRadius: 10,
@@ -419,7 +417,7 @@ export default function VoiceCallbacksPage() {
                     {row.reason || row.taskId} · {copy.statuses[row.status]}
                   </button>
                   <div>
-                    {copy.priority[row.priority]} · {dueTime(row.dueAt)}
+                    {copy.priority[row.priority]} · {time(row.dueAt)}
                   </div>
                   <small>{row.taskId}</small>
                 </li>
@@ -482,7 +480,7 @@ export default function VoiceCallbacksPage() {
                 <dt>{copy.owner}</dt>
                 <dd>{task.assignedOperatorId || copy.none}</dd>
                 <dt>{copy.due}</dt>
-                <dd>{dueTime(task.dueAt)}</dd>
+                <dd>{time(task.dueAt)}</dd>
                 <dt>{copy.scheduled}</dt>
                 <dd>{time(task.scheduledAt)}</dd>
                 <dt>{copy.version}</dt>

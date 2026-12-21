@@ -1032,12 +1032,23 @@ describe("SOS screen · review follow-up (safety)", () => {
       }),
     );
     let finishAttachments: (value: unknown) => void = () => {};
+    let attachmentsFinished = false;
     const confirmedAttachment = {
       ...delivered.attachments[0],
       uploadState: "confirmed",
       serverAttachmentId: "att-1",
       scanStatus: "clean",
       lastError: null,
+    };
+    const resolveFirstAttachments = () => {
+      if (attachmentsFinished) return;
+      attachmentsFinished = true;
+      finishAttachments({
+        attachments: [confirmedAttachment],
+        confirmedCount: 1,
+        unavailableCount: 0,
+        failedCount: 0,
+      });
     };
     mocks.syncAttachments
       .mockReturnValueOnce(
@@ -1074,7 +1085,11 @@ describe("SOS screen · review follow-up (safety)", () => {
         findResendButton(renderer).props.onPress();
         await settle();
       });
-      expect(mocks.submitDriverSosEvent).toHaveBeenCalledTimes(1);
+      expect(mocks.submitDriverSosEvent).not.toHaveBeenCalled();
+      expect(mocks.syncAttachments).toHaveBeenCalledTimes(1);
+      expect(mocks.syncAttachments.mock.calls[0][0].sosEventId).toBe(
+        delivered.receipt.sosEventId,
+      );
 
       // ...when the driver adds a supplement photo.
       await act(async () => {
@@ -1087,12 +1102,7 @@ describe("SOS screen · review follow-up (safety)", () => {
       });
 
       await act(async () => {
-        finishAttachments({
-          attachments: [confirmedAttachment],
-          confirmedCount: 1,
-          unavailableCount: 0,
-          failedCount: 0,
-        });
+        resolveFirstAttachments();
         await settle();
       });
       await act(async () => {
@@ -1105,14 +1115,23 @@ describe("SOS screen · review follow-up (safety)", () => {
       expect(lastSaved.supplements[0].attachments[0].uri).toBe(
         "file:///supplement-photo.jpg",
       );
-      // The queued sync ran after the first one and uploaded the photo.
-      expect(mocks.submitDriverSosEvent).toHaveBeenCalledTimes(2);
+      // The queued sync ran after the first one using the existing receipt and uploaded the photo.
+      expect(mocks.submitDriverSosEvent).not.toHaveBeenCalled();
+      expect(mocks.syncAttachments).toHaveBeenCalledTimes(2);
+      expect(mocks.syncAttachments.mock.calls[1][0].sosEventId).toBe(
+        delivered.receipt.sosEventId,
+      );
       const uploaded = mocks.syncAttachments.mock.calls
         .at(-1)![0]
         .attachments.map((attachment: any) => attachment.uri);
       expect(uploaded).toContain("file:///supplement-photo.jpg");
       expect(lastSaved.supplements[0].state).toBe("complete");
     } finally {
+      await act(async () => {
+        resolveFirstAttachments();
+        await settle();
+        await settle();
+      });
       act(() => renderer.unmount());
     }
   });

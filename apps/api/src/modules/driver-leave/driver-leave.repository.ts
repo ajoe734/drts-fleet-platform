@@ -1,6 +1,6 @@
 import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
 import { ApiRequestError } from "../../common/api-envelope";
-import { isDriverIdentityMatching } from "../../common/auth";
+import { isDriverIdentityMatching, normalizeDriverId } from "../../common/auth";
 import {
   DRIVER_LEAVE_ERROR_CODES,
   type DriverLeaveQueryFilter,
@@ -362,6 +362,30 @@ export class DriverLeaveRepository {
     return items.map((i) => structuredClone(i));
   }
 
+  isDriverOnLeaveSync(
+    driverId: string,
+    nowMs: number = Date.now(),
+  ): boolean | undefined {
+    if (this.isEnabled()) {
+      return undefined;
+    }
+    const normalized = normalizeDriverId(driverId);
+    if (!normalized) {
+      return false;
+    }
+    for (const leave of this.leaves.values()) {
+      if (leave.driverId !== normalized || leave.status !== "approved") {
+        continue;
+      }
+      const startMs = new Date(leave.startTime).getTime();
+      const endMs = new Date(leave.endTime).getTime();
+      if (nowMs >= startMs && nowMs <= endMs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async findOverlapping(
     driverId: string,
     startTime: string,
@@ -614,12 +638,14 @@ export class DriverLeaveRepository {
     executor?: { query: DatabaseService["query"] },
   ): Promise<void> {
     const sourceKey = leaveId;
+    const nowIso = new Date().toISOString();
     const suppressionRecord = {
       driverId,
       reason: "DRIVER_ON_LEAVE",
       leaveId,
       effectiveStart: startTime,
       effectiveEnd: endTime,
+      createdAt: nowIso,
     };
 
     if (this.isEnabled()) {

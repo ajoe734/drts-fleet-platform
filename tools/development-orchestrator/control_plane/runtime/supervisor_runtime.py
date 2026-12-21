@@ -11,6 +11,7 @@ import random
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -34,16 +35,13 @@ from approval_queue import prune_stale_approvals, resolve_approval
 from adapters.base import DeliveryRequest
 from branch_routing import route_task
 from control_plane.domain.dispatch_policy import (
-    DispatchDecision as DomainDispatchDecision,
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
-    build_dispatch_event as build_domain_dispatch_event,
     material_task_fingerprint,
     claim_snapshot,
     immediate_unlock_counts,
     transferable_acceptance,
     pending_acceptance_review,
-    ready_dispatch_signature as domain_ready_dispatch_signature,
     resolve_dispatch_target as resolve_domain_dispatch_target,
 )
 from control_plane.domain.worker_lifecycle import (
@@ -58,7 +56,7 @@ from control_plane.domain.worker_lifecycle import (
     consume_result as consume_worker_result,
     is_active_worker,
     is_terminal_worker,
-    redispatch_is_deferred,
+    redispatch_is_deferred as attempt_is_deferred,
 )
 from control_plane.domain.failure_policy import (
     classify_failure as classify_domain_failure,
@@ -85,6 +83,7 @@ from control_plane.domain.chair_policy import (
     open_task_blockers,
 )
 from control_plane.infra.approval_repo import load_approval_state
+from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import (
     _has_dispatchable_backlog,
     _task_branch,
@@ -95,7 +94,6 @@ from control_plane.domain.task_records import (
     outstanding_queue_event_references,
     ready_dispatch_signature,
     task_index_from_status,
-    task_is_dispatch_eligible_for_agent,
     task_is_noncanonical_report,
     task_role_for_dispatch_reason,
     workspace_baseline_cover_task_ids,
@@ -151,6 +149,7 @@ from control_plane.infra.artifact_retention import (
     prune_stale_releases,
 )
 from control_plane.infra.worktree_maintenance import (
+    _diagnostic as _worktree_diagnostic,
     _disk_guard_path,
     _disk_guard_should_cleanup,
     _prune_worktree_archive,
@@ -159,6 +158,7 @@ from control_plane.infra.worktree_maintenance import (
     disk_usage_snapshot,
     prune_stale_worker_worktrees,
     worktree_cleanup_settings,
+    worktree_entries,
 )
 from control_plane.projections.control_plane_summary import (
     refresh_control_plane_summary,
@@ -942,25 +942,6 @@ def _execution_branch(repo_root: Path, request: DeliveryRequest) -> str:
     return (result.stdout or "").strip() or default_branch
 
 
-def _worktree_entries(repo_root: Path) -> list[dict[str, str]]:
-    result = _git_capture(repo_root, ["worktree", "list", "--porcelain"])
-    if result.returncode != 0:
-        return []
-    entries: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            if current:
-                entries.append(current)
-                current = {}
-            continue
-        key, _, value = line.partition(" ")
-        current[key] = value.strip()
-    if current:
-        entries.append(current)
-    return entries
-
-
 def _path_is_within(path: Path, parent: Path) -> bool:
     try:
         path.resolve().relative_to(parent.resolve())
@@ -981,8 +962,13 @@ def _worktree_for_branch(
     excluded = exclude.resolve() if exclude else None
     required_parent = within.resolve() if within else None
     excluded_parent = exclude_within.resolve() if exclude_within else None
-    for entry in _worktree_entries(repo_root):
-        if entry.get("branch") == ref and entry.get("worktree"):
+    try:
+        entries = worktree_entries(repo_root)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Never reuse a guessed path. Let Git check branch occupancy on add.
+        return None
+    for entry in entries:
+        if entry.get("branch") == ref:
             path = Path(entry["worktree"]).resolve()
             if excluded is not None and path == excluded:
                 continue
@@ -995,8 +981,13 @@ def _worktree_for_branch(
 
 
 def _current_branch(path: Path) -> str | None:
-    result = _git_capture(path, ["branch", "--show-current"])
-    if result.returncode != 0:
+    # An unrelated checkout can occupy the preferred owner path. If we
+    # cannot confirm its branch, keep looking for an available suffix.
+    try:
+        result = _git_capture(path, ["branch", "--show-current"])
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if result.returncode != 0 or result.stderr:
         return None
     return (result.stdout or "").strip() or None
 
@@ -1142,17 +1133,6 @@ def _reviewer_candidate_commit(
     return "", False
 
 
-def _current_commit(path: Path) -> str | None:
-    result = _git_capture(path, ["rev-parse", "--verify", "--quiet", "HEAD"])
-    value = (result.stdout or "").strip()
-    return value if result.returncode == 0 and value else None
-
-
-def _worktree_is_dirty(path: Path) -> bool:
-    result = _git_capture(path, ["status", "--porcelain"])
-    return result.returncode != 0 or bool((result.stdout or "").strip())
-
-
 def _reusable_review_worktree(path: Path, commit: str) -> bool:
     """True only when `path` is still exactly what a fresh reviewer allocation would be.
 
@@ -1165,15 +1145,31 @@ def _reusable_review_worktree(path: Path, commit: str) -> bool:
     back before (see SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923 R3-N1). Such
     a path is left untouched and a fresh one is allocated instead.
     """
-    return (
-        _current_commit(path) == commit
-        and not _worktree_is_dirty(path)
-        and _current_branch(path) is None
-    )
+    try:
+        # Don't discover the enclosing repository through a missing .git.
+        if not stat.S_ISREG((path / ".git").lstat().st_mode):
+            return False
+        head = _git_capture(path, ["rev-parse", "--is-inside-work-tree", "--verify", "--quiet", "HEAD"])
+        if head.returncode or head.stderr or head.stdout.splitlines() != ["true", commit]:
+            return False
+        # Filenames and warnings can contain arbitrary bytes. Git can exit
+        # zero with only a warning when it cannot read a directory.
+        status = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"],
+            cwd=path, capture_output=True, timeout=30.0,
+        )
+        if status.returncode or status.stdout or status.stderr:
+            return False
+        # Only a successful, empty answer proves HEAD is detached.
+        branch = _git_capture(path, ["branch", "--show-current"])
+        return branch.returncode == 0 and not (branch.stdout or branch.stderr)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # Even entering the old workspace as Git's cwd can fail.
+        return False
 
 
-def _candidate_reviewer_worktree_path(review_base: Path, agent_id: str, task_id: str, commit: str) -> Path:
-    """Pick a path for a reviewer's detached workspace, reusing a clean one already on `commit`.
+def _select_review_worktree(review_base: Path, agent_id: str, task_id: str, commit: str) -> tuple[Path, bool]:
+    """Return the detached workspace path and whether it is safe to reuse.
 
     Never resets or force-checks-out an existing path: if something already
     occupies the natural slug and isn't already a clean, still-detached
@@ -1183,14 +1179,19 @@ def _candidate_reviewer_worktree_path(review_base: Path, agent_id: str, task_id:
     is left untouched (see SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923).
     """
     slug = f"{_agent_task_slug(agent_id, task_id)}-{commit[:12]}"
-    candidate = review_base / slug
-    if not candidate.exists() or _reusable_review_worktree(candidate, commit):
-        return candidate
-    for index in range(2, 20):
-        suffixed = review_base / f"{slug}-{index}"
-        if not suffixed.exists() or _reusable_review_worktree(suffixed, commit):
-            return suffixed
-    return review_base / f"{slug}-{new_runtime_id('rev')}"
+    for index in range(1, 20):
+        candidate = review_base / (slug if index == 1 else f"{slug}-{index}")
+        try:
+            # A link can resolve outside the isolated reviewer directory.
+            if not stat.S_ISDIR(candidate.lstat().st_mode):
+                continue
+        except FileNotFoundError:
+            return candidate, False
+        except OSError:
+            continue
+        if _reusable_review_worktree(candidate, commit):
+            return candidate, True
+    return review_base / f"{slug}-{new_runtime_id('rev')}", False
 
 
 def ensure_reviewer_review_workspace(
@@ -1247,8 +1248,8 @@ def ensure_reviewer_review_workspace(
 
     review_base = _reviewer_workspace_base(base)
     review_base.mkdir(parents=True, exist_ok=True)
-    destination = _candidate_reviewer_worktree_path(review_base, request.agent_id, request.task_id or "", commit)
-    if _is_git_worktree(destination) and _reusable_review_worktree(destination, commit):
+    destination, reuse = _select_review_worktree(review_base, request.agent_id, request.task_id or "", commit)
+    if reuse:
         return destination.resolve(), commit, base_branch, "existing_review_worktree"
 
     result = _git_capture(repo_root, ["worktree", "add", "--detach", str(destination), commit], timeout=90.0)
@@ -1634,7 +1635,15 @@ def attach_workspace_metadata(
     marker = "\n\nSupervisor-assigned workspace:"
     marker_index = request.message.find(marker)
     base_message = request.message[:marker_index] if marker_index != -1 else request.message
-    request.message = base_message.rstrip() + notice + acceptance_review_notice
+    # Adapters write the prompt as UTF-8 and hash it for the activity log.
+    # Keep the actual cwd in metadata, argv and the environment byte-exact.
+    display_notice = _worktree_diagnostic(notice)
+    if display_notice != notice:
+        display_notice += (
+            "- The workspace path above contains escaped bytes. Use the assigned cwd "
+            "or \"$ORCH_WORKSPACE_ROOT\" for filesystem operations.\n"
+        )
+    request.message = base_message.rstrip() + display_notice + acceptance_review_notice
 
 
 def summarize_runtime(state: dict[str, Any], approval_state: dict[str, Any]) -> dict[str, Any]:
@@ -2108,17 +2117,9 @@ def _codex_models_changed(config: dict[str, Any], report: dict[str, Any]) -> boo
 def load_provider_report(config: dict[str, Any]) -> dict[str, Any]:
     try:
         supervisor_cfg = config.get("supervisor", {})
-        if supervisor_cfg.get("auto_refresh_provider_capabilities", True):
-            report = build_provider_capabilities(config)
-            write_provider_capabilities(config, report=report)
-            return report
         path = config_path(config, "provider_capabilities")
         report = load_json(path, default={}) or {}
-        # Probing every tick is too expensive, which is why auto-refresh is off.
-        # But a cache that is never refreshed can strand a healthy lane: one
-        # stale or wrong auth_ready=False removes it from dispatch with no
-        # pause, no error and no log line. Re-probe on an interval so the cache
-        # can heal itself; an undateable or missing report refreshes at once.
+        # The native poll interval must not drive provider CLI calls.
         interval = float(
             supervisor_cfg.get("provider_capabilities_refresh_interval_seconds", 900.0)
         )
@@ -3532,7 +3533,7 @@ def is_agent_dispatch_paused(
     request_metadata: dict[str, Any] | None = None,
 ) -> bool:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
-    report = provider_report or load_provider_report(config)
+    report = load_provider_report(config) if provider_report is None else provider_report
     provider_info = provider_info_for_agent(config, report, normalized)
     if provider_info.get("auth_ready") is False:
         return True
@@ -3560,10 +3561,7 @@ def is_agent_dispatch_paused(
 
 
 def _force_recovery_probe(config: dict[str, Any]) -> dict[str, Any] | None:
-    """Force a fresh provider capability probe, bypassing the cached
-    provider_capabilities.json (which is stale when
-    auto_refresh_provider_capabilities is False). Best-effort: returns None on
-    failure so a probe error never crashes the tick."""
+    """Recheck login evidence once when all dispatchable lanes are stuck."""
     try:
         report = build_provider_capabilities(config)
         write_provider_capabilities(config, report=report)
@@ -3671,7 +3669,6 @@ def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
         "Copilot": ["Codex", "Codex2", "Claude2", "Claude", "Gemini", "Gemini2"],
     }
     settings.setdefault("owner_fallbacks", default_fallbacks)
-    settings.setdefault("reviewer_fallbacks", default_fallbacks)
     return settings
 
 
@@ -4180,6 +4177,14 @@ def agent_supports_auto_delivery(
     return True
 
 
+def reviewer_candidates_for(config: dict[str, Any], settings: dict[str, Any], current: str) -> list[str]:
+    """Preserve configured order without losing newly registered reviewers."""
+    registered = known_agent_display_names(config)
+    preferred = normalized_mapping_values(settings.get("reviewer_fallbacks", {}), current)
+    return [name for name in dict.fromkeys([*preferred, *sorted(registered)])
+            if name in registered and name != current]
+
+
 def first_viable_agent(
     config: dict[str, Any],
     preferred: list[str],
@@ -4411,12 +4416,6 @@ def prune_completed_dispatch_pauses(
     tasks = status.get("tasks", [])
     if not isinstance(tasks, list):
         return False
-    # Both call sites in control_plane/usecases/supervisor_tick.py pass config
-    # and provider_report, so reaching for load_config() only ever covered for a
-    # caller that did not -- and it covered badly: on the `{}` that a missing
-    # config used to load as, `auto_refresh_provider_capabilities` defaults on,
-    # so load_provider_report would probe every provider from a function whose
-    # job is to prune a list. Without a config there is simply no report.
     if provider_report is None:
         provider_report = load_provider_report(config) if config else {}
     task_by_id = {
@@ -4576,7 +4575,7 @@ def proactive_claim_plan_for_idle_agent(
         agent_loads,
     )
     if claim_role == "reviewer":
-        fallback_candidates = normalized_mapping_values(reassignment_settings.get("reviewer_fallbacks", {}), assigned_agent)
+        fallback_candidates = reviewer_candidates_for(config, reassignment_settings, assigned_agent)
     else:
         fallback_candidates = normalized_mapping_values(reassignment_settings.get("owner_fallbacks", {}), assigned_agent)
     # Full lanes are otherwise considered viable and shadow the next idle fallback.
@@ -4620,7 +4619,7 @@ def proactive_claim_plan_for_idle_agent(
         reviewer_candidates.append(reviewer)
     if owner and owner != reviewer:
         reviewer_candidates.append(owner)
-    reviewer_candidates.extend(normalized_mapping_values(reassignment_settings.get("reviewer_fallbacks", {}), assigned_agent))
+    reviewer_candidates.extend(reviewer_candidates_for(config, reassignment_settings, assigned_agent))
     if helper_settings.get("availability_first", True) or helper_settings.get("allow_any_idle_lane", True):
         reviewer_candidates.extend(ordered_idle)
 
@@ -4791,7 +4790,7 @@ def maybe_reassign_task_after_worker_failure(
     reviewer = str(task.get("reviewer") or "")
 
     if task_status in review_statuses and reviewer == failing_agent:
-        candidates = normalized_mapping_values(settings.get("reviewer_fallbacks", {}), failing_agent)
+        candidates = reviewer_candidates_for(config, settings, failing_agent)
         new_reviewer = first_viable_agent(
             config,
             candidates,
@@ -4846,8 +4845,7 @@ def maybe_reassign_task_after_worker_failure(
         if not new_owner:
             return None
         reviewer_candidates = [reviewer]
-        reviewer_candidates.extend(normalized_mapping_values(settings.get("reviewer_fallbacks", {}), failing_agent))
-        reviewer_candidates.extend(normalized_mapping_values(settings.get("owner_fallbacks", {}), failing_agent))
+        reviewer_candidates.extend(reviewer_candidates_for(config, settings, failing_agent))
         new_reviewer = first_viable_agent(
             config,
             reviewer_candidates,
@@ -5275,6 +5273,62 @@ def record_progress_streak(
     return count
 
 
+def unchanged_acceptance_wait(
+    worker: dict[str, Any], receipt: dict[str, Any], task: dict[str, Any], streak: int,
+) -> bool:
+    """Only slow repeated owner polls on the same, incomplete acceptance."""
+    review = task.get("acceptance_review_request")
+    if review and (not isinstance(review, dict) or review.get("state") != "declined"):
+        return False
+    if (streak < 2 or task.get("status") != "acceptance"
+            or receipt.get("command") != "progress" or receipt.get("role") != "owner"
+            or receipt.get("outcome") != "progress"
+            or not task.get("owner") or worker.get("task_id") != task.get("id")
+            or normalize_agent_id(worker.get("agent_id") or "") != normalize_agent_id(task["owner"])):
+        return False
+    required = task.get("required_acceptance")
+    evidence = task.get("acceptance_evidence") or {}
+    return (isinstance(required, list) and isinstance(evidence, dict)
+            and any(isinstance(key, str) and key.strip() and not evidence.get(key) for key in required))
+
+
+def redispatch_is_deferred(workers, task_id, agent_id, *, now=None, task=None, tasks_by_id=None):
+    """Recover a committed acceptance wait even after worker records are pruned."""
+    if (task and task.get("status") == "acceptance" and tasks_by_id is not None
+            and task.get("id") == task_id and task.get("owner")
+            and normalize_agent_id(task["owner"]) == normalize_agent_id(agent_id)):
+        receipts = task.get("worker_outcomes")
+        if isinstance(receipts, dict) and len(receipts) >= 2:
+            # The status transaction keeps the last 32 receipts in commit
+            # order. Neither a note nor a restart can refresh the deadline.
+            pair = list(receipts.values())[-2:]
+            fingerprint = material_task_fingerprint(task, tasks_by_id)
+            if all(isinstance(row, dict) and row.get("agent") == task["owner"]
+                   and row.get("progress_fingerprint") == fingerprint
+                   and row.get("candidate_sha") == task.get("candidate_sha")
+                   and row.get("candidate_generation") == task.get("candidate_generation")
+                   and unchanged_acceptance_wait({"task_id": task_id, "agent_id": agent_id}, row, task, 2)
+                   for row in pair):
+                latest = pair[-1]
+                observed = latest.get("observed_tooling_release")
+                if isinstance(observed, str) and re.fullmatch(r"orchestrator-[a-f0-9]{12}", observed):
+                    from control_plane.infra.reviewed_release import reviewed_release
+                    target = reviewed_release(task)
+                    if target and re.fullmatch(r"orchestrator-[a-f0-9]{12}", REPO_ROOT.name):
+                        if REPO_ROOT.name != observed:
+                            return False
+                        if observed != "orchestrator-" + target[:12]:
+                            return True
+                at = parse_runtime_timestamp(latest.get("at"))
+                current = parse_runtime_timestamp(now) if isinstance(now, str) else now
+                current = current or datetime.now(timezone.utc)
+                if at and at <= current < at + timedelta(hours=6):
+                    return True
+    return attempt_is_deferred(
+        workers, task_id, agent_id, now=now, task=task, tasks_by_id=tasks_by_id,
+    )
+
+
 def consume_progress_outcome(
     config: dict[str, Any],
     worker: dict[str, Any],
@@ -5290,7 +5344,9 @@ def consume_progress_outcome(
     Given the runtime state and the task as the attempt left it, the wait
     doubles for each consecutive attempt that changed nothing material, up to
     progress_retry_max_seconds. Any material change starts over at
-    progress_retry_seconds.
+    progress_retry_seconds. A repeated acceptance wait gets a separate
+    bounded poll for off-board evidence. Material changes bypass it in
+    redispatch_is_deferred, including a new request for independent review.
     """
     current = now or datetime.now(timezone.utc)
     completed_at = current.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -5308,6 +5364,10 @@ def consume_progress_outcome(
         worker["progress_fingerprint"] = fingerprint
         streak = record_progress_streak(state, worker, fingerprint, current)
         delay = min(worker_progress_retry_max_seconds(config), delay * 2 ** min(streak - 1, 16))
+        if unchanged_acceptance_wait(worker, outcome, task, streak):
+            # A clock is still necessary for external receipts that have no
+            # native change event. Notes do not renew the deadline.
+            delay = max(delay, 6 * 3600)
         retry_after = current + timedelta(seconds=delay)
         worker["progress_streak"] = streak
         worker["redispatch_after"] = retry_after.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -6089,7 +6149,7 @@ def poll_workers(
 
     stall_after = float(config.get("supervisor", {}).get("stall_after_seconds", 300))
     now = datetime.now(timezone.utc)
-    provider_report = provider_report or load_provider_report(config)
+    provider_report = load_provider_report(config) if provider_report is None else provider_report
     workers = state.setdefault("workers", {})
     codex_exits: dict[str, WorkerFailureSignal | None] = {}
 
@@ -6731,9 +6791,6 @@ def higher_priority_ready_task_exists(
         return False
     settings = ready_dispatch_settings(config)
     policy = ReadyDispatchPolicy.from_config(config)
-    schema = config.get("schema", {})
-    owner_field = schema.get("assignee_field", "owner")
-    reviewer_field = schema.get("reviewer_field", "reviewer")
     active_task_agents: set[tuple[str, str]] = set()
     pending_task_agents: set[tuple[str, str]] = set()
     if state is not None:
@@ -8209,7 +8266,6 @@ def _approval_is_routine_safe(approval: dict[str, Any]) -> bool:
     tokens = shlex.split(command)
     if not tokens:
         return False
-    normalized = " ".join(tokens)
     if tokens[:2] == ["git", "push"]:
         disallowed = {"--force", "-f", "--force-with-lease", "--mirror", "--delete", "--all", "--tags", "--prune"}
         if any(token in disallowed for token in tokens[2:]):
@@ -10039,7 +10095,7 @@ def dispatch_ready_tasks(
     domain_policy = ReadyDispatchPolicy.from_config(config)
     active_statuses = set(ACTIVE_RUNTIME_STATUSES)
     max_dispatches_per_tick = max(1, int(settings.get("max_dispatches_per_tick", 4)))
-    provider_report = provider_report or load_provider_report(config)
+    provider_report = load_provider_report(config) if provider_report is None else provider_report
 
     agent_ids = list(config.get("agents", {}).keys())
     dispatcher_state = state.setdefault("ready_dispatcher", {})
@@ -10244,7 +10300,7 @@ def _has_any_dispatchable_lane(
     provider_report: dict[str, Any] | None = None,
 ) -> bool:
     settings = ready_dispatch_settings(config)
-    report = provider_report or load_provider_report(config)
+    report = load_provider_report(config) if provider_report is None else provider_report
     for agent_id, agent in (config.get("agents", {}) or {}).items():
         configured_display_name = str(agent.get("display_name") or agent.get("name") or agent_id).strip()
         if not configured_display_name or display_name_is_legacy_alias(configured_display_name):
@@ -10264,6 +10320,7 @@ def break_full_deadlock(
     config: dict[str, Any],
     state: dict[str, Any],
     status: dict[str, Any],
+    provider_report: dict[str, Any] | None = None,
 ) -> bool:
     """Last-resort recovery when no worker occupies a slot and no runnable queue
     event remains (suspended approval bindings are retained), backlog remains, and either
@@ -10279,7 +10336,9 @@ def break_full_deadlock(
     if not settings.get("deadlock_breaker_enabled", True):
         return False
     recovery = state.get("deadlock_recovery", {})
-    if recovery.get("operator_attention") and _has_any_dispatchable_lane(config, state):
+    if recovery.get("operator_attention") and _has_any_dispatchable_lane(
+        config, state, provider_report=provider_report
+    ):
         recovery.pop("operator_attention")
         write_activity_log(config, {
             "type": "deadlock_recovered",
@@ -10298,7 +10357,6 @@ def break_full_deadlock(
     if not chair_blocked:
         if not active_provider_pause_records(state):
             return False
-        provider_report = load_provider_report(config)
         if _has_any_dispatchable_lane(config, state, provider_report=provider_report):
             return False
 
