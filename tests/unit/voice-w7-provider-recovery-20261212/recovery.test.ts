@@ -6935,7 +6935,14 @@ it("C02 omitted task_ref keeps two trips separate across a correction and discon
   expect(second.status).toBe("prepared");
 });
 
-it.each(["pickup", "corrected pickup", "dropoff", "both", "lost reply"])(
+it.each([
+  "pickup",
+  "corrected pickup",
+  "dropoff",
+  "both",
+  "lost reply",
+  "lost reply on pickup task",
+])(
   "C02 omitted task_ref transfers the selected row only to the second trip (%s)",
   async (mode) => {
     const {
@@ -6952,6 +6959,8 @@ it.each(["pickup", "corrected pickup", "dropoff", "both", "lost reply"])(
     } = await preparedOmittedTrip();
     const movesPickup = mode !== "dropoff";
     const movesDropoff = mode === "dropoff" || mode === "both";
+    const bindsPickupTask = mode === "lost reply on pickup task";
+    const interrupted = mode === "lost reply" || bindsPickupTask;
     const p = await select(
       await search(
         "pickup",
@@ -6963,7 +6972,11 @@ it.each(["pickup", "corrected pickup", "dropoff", "both", "lost reply"])(
       await search(
         "dropoff",
         "Start",
-        movesDropoff ? dropoff.task_ref : undefined,
+        bindsPickupTask
+          ? p.task_ref
+          : movesDropoff
+            ? dropoff.task_ref
+            : undefined,
       ),
     );
     expect(p.location_task_ref === pickup.location_task_ref).toBe(movesPickup);
@@ -6972,7 +6985,7 @@ it.each(["pickup", "corrected pickup", "dropoff", "both", "lost reply"])(
     );
     const gate = deferred();
     onTestFinished(gate.release);
-    if (mode === "lost reply") {
+    if (interrupted) {
       const execute = f.store.execute!;
       f.store.execute = async (req) => {
         const result = await execute(req);
@@ -6982,12 +6995,12 @@ it.each(["pickup", "corrected pickup", "dropoff", "both", "lost reply"])(
     }
     first.propose("initial", "second", "prepare_booking", {
       ...args,
+      ...(bindsPickupTask ? { task_ref: p.task_ref } : {}),
       pickup_location_ref: p.location_ref,
       dropoff_location_ref: q.location_ref,
     });
     await tick();
-    if (mode === "lost reply")
-      expect(first.outputs().at(-1)?.[0]).not.toBe("second");
+    if (interrupted) expect(first.outputs().at(-1)?.[0]).not.toBe("second");
     else expect(first.outputs().at(-1)).toEqual(["second", "ok"]);
     expect(d.proposals.size).toBe(2);
     const second = [...d.proposals.values()][1]!;
@@ -7004,7 +7017,7 @@ it.each(["pickup", "corrected pickup", "dropoff", "both", "lost reply"])(
     const wire = await reconnect();
     gate.release();
     await tick();
-    expect(f.store.writes).toHaveLength(writes + Number(mode === "lost reply"));
+    expect(f.store.writes).toHaveLength(writes + Number(interrupted));
     expect(d.proposals.size).toBe(2);
     const checkTrips = (connection: Wire, latest: GeoResult) => {
       const { tasks } = restoredProjection(connection);
