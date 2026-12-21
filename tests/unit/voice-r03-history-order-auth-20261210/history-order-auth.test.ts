@@ -347,9 +347,10 @@ function createGatewayHarness(options: HarnessOptions) {
       vehicleEligibility,
       vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
       otp: {
+        providers: vi.fn(() => ({ providers: ["phone"] as const })),
         request: vi.fn(async () => ({
           success: true,
-          challenge: "chal-token",
+          challenge: "chal-token".padEnd(43, "0"),
         })),
         verify: vi.fn(async () => ({ result: "logged_in" })),
       } as never,
@@ -1107,7 +1108,11 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
         undefined,
         {
           otp: {
-            request: vi.fn(async () => ({ success: true, challenge: "ch" })),
+            providers: vi.fn(() => ({ providers: ["phone"] as const })),
+            request: vi.fn(async () => ({
+              success: true,
+              challenge: "ch".padEnd(43, "0"),
+            })),
             verify: vi.fn(async () => ({ result: "logged_in" })),
           } as never,
         },
@@ -2169,9 +2174,10 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
           cancelOwnedOrder,
         } as never,
         otp: {
+          providers: vi.fn(() => ({ providers: ["phone"] as const })),
           request: vi.fn(async () => ({
             success: true,
-            challenge: "chal-token",
+            challenge: "chal-token".padEnd(43, "0"),
           })),
           verify: vi.fn(async () => ({ result: "logged_in" })),
         } as never,

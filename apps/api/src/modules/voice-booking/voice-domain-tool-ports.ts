@@ -119,6 +119,10 @@ import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.serv
 import { VoiceGeoCallBudget } from "./voice-geo-call-budget";
 import { VoiceHandoffToolPorts } from "./voice-handoff-tool-ports";
 import { VoiceHandoffService } from "./voice-handoff.service";
+import {
+  availableVoiceIdentityMethods,
+  deliverVoiceIdentityOtp,
+} from "./voice-identity-otp-delivery";
 import { VoicePolicyService } from "./voice-policy.service";
 import {
   decryptDialogueSnapshotContent,
@@ -1214,48 +1218,56 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    let otpResponse: { challenge?: string } | undefined;
-    try {
-      otpResponse = await otpService.request(
-        {
-          provider: "phone",
-          purpose: "login",
-          target: destination,
-        },
-        null,
-        "127.0.0.1",
-      );
-    } catch (err) {
-      if (err instanceof ApiRequestError && err.getStatus() === 400) {
+    // Only methods backed by a currently connected delivery channel may proceed;
+    // an unsupported or momentarily unavailable method must be reported honestly
+    // rather than silently falling through to SMS while still recording the
+    // requested label (see voice-identity-otp-delivery.ts).
+    const delivery = await deliverVoiceIdentityOtp(
+      otpService,
+      args.method,
+      destination,
+    );
+    if (!delivery.ok) {
+      if (delivery.reason === "request_rejected") {
         return this.rejected(
           "begin_identity_verification",
           "IDENTITY_REQUIRED",
-          err.message,
+          "Target phone number is invalid for OTP delivery.",
           corr,
+        );
+      }
+      if (
+        delivery.reason === "unsupported_method" ||
+        delivery.reason === "sms_unavailable"
+      ) {
+        return this.unavailable(
+          "begin_identity_verification",
+          delivery.reason === "unsupported_method"
+            ? `Verification method "${args.method}" has no connected delivery channel.`
+            : "SMS delivery is currently unavailable.",
+          corr,
+          {
+            available_methods: availableVoiceIdentityMethods(otpService),
+          },
         );
       }
       return this.unavailable(
         "begin_identity_verification",
-        err instanceof Error
-          ? err.message
-          : "Failed to dispatch OTP challenge.",
+        "Failed to dispatch OTP challenge.",
         corr,
       );
     }
 
+    const method = delivery.method;
     const challengeRef = `chal_${randomUUID().slice(0, 12)}`;
-    const otpChallenge =
-      typeof otpResponse?.challenge === "string" &&
-      otpResponse.challenge.length > 0
-        ? otpResponse.challenge
-        : challengeRef;
+    const otpChallenge = delivery.challenge;
     const expiresAt = new Date(Date.now() + 300_000).toISOString();
     const maskedDestination = maskPhone(destination);
     const challengeRecord: PendingVerificationChallenge = {
       challengeRef,
       voiceSessionId: sid,
       purpose: args.purpose,
-      method: args.method,
+      method,
       otpChallenge,
       destination,
       maskedDestination,
@@ -1287,7 +1299,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         publicProjection: {
           challenge_ref: challengeRef,
           purpose: args.purpose,
-          method: args.method,
+          method,
           masked_destination: maskedDestination,
           expires_at: expiresAt,
           sealed_payload: {
@@ -1308,7 +1320,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       {
         challenge_ref: challengeRef,
         purpose: args.purpose,
-        method: args.method,
+        method,
         masked_destination: maskedDestination,
         expires_at: expiresAt,
       },

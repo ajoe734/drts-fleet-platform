@@ -232,10 +232,14 @@ function makeAuthRepositoryStub(
 
   const otpState = new Map<string, string>();
   let chalSeq = 0;
-  const makePorts = (expectedCode = "246810") => {
+  const makePorts = (expectedCode = "246810", smsAvailable = true) => {
     const otp = {
+      providers: vi.fn(() => ({
+        providers: smsAvailable ? (["phone"] as const) : [],
+      })),
       request: vi.fn(async (input: { target: string }) => {
-        const challenge = `chal_tok_${++chalSeq}`;
+        // deliverVoiceIdentityOtp requires a 43-char base64url-shaped challenge.
+        const challenge = `chal_tok_${++chalSeq}`.padEnd(43, "0");
         otpState.set(challenge, `${input.target}:${expectedCode}`);
         return { success: true, challenge };
       }),
@@ -439,10 +443,12 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
     });
     const { authSvc, run } = h.makePorts("112233");
 
-    // callback_otp succeeds for callback_contact, masks destination, and stays strictly callback-only.
+    // sms_otp succeeds for callback_contact, masks destination, and stays strictly callback-only.
+    // callback_otp/voice_otp/agent_assisted have no connected delivery channel and are
+    // covered separately below (VOICE-AUTH-CHANNEL-PARITY-20261220).
     const cbBegin = await run("begin_identity_verification", {
       purpose: "callback_contact",
-      method: "callback_otp",
+      method: "sms_otp",
       target: { kind: "claimed_contact", phone: "0223456789" },
     });
     expect(cbBegin.outcome).toBe("ok");
@@ -472,7 +478,7 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
       actorKind: "authorized_proxy",
       allowedScopes: ["callback_contact"],
       boundBookingRefs: [],
-      verifiedMethod: "callback_otp",
+      verifiedMethod: "sms_otp",
       issuedAt: "2026-12-08T05:00:00.000Z",
       expiresAt: "2026-12-08T06:00:00.000Z",
       revokedAt: null,
@@ -499,7 +505,7 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
     // Attempting to escalate a callback-only contact_ref to booking_access is rejected.
     const escalateAni = await run("begin_identity_verification", {
       purpose: "booking_access",
-      method: "callback_otp",
+      method: "sms_otp",
       target: { kind: "contact_ref", contact_ref: cbContactRef },
     });
     expect(escalateAni.outcome).toBe("rejected");
@@ -579,10 +585,10 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
       ),
     ).rejects.toMatchObject({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
 
-    // 3. Unmatched claimed_contact for callback_contact via voice_otp stays strictly callback-only.
+    // 3. Unmatched claimed_contact for callback_contact via sms_otp stays strictly callback-only.
     const cbClaimedBegin = await run("begin_identity_verification", {
       purpose: "callback_contact",
-      method: "voice_otp",
+      method: "sms_otp",
       target: { kind: "claimed_contact", phone: "0223456789" },
     });
     expect(cbClaimedBegin.outcome).toBe("ok");
@@ -681,5 +687,42 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
     });
     expect(expiredContact.outcome).toBe("rejected");
     expect(expiredContact.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+  });
+
+  it("reports unsupported or unavailable verification methods honestly instead of silently sending SMS (VOICE-AUTH-CHANNEL-PARITY-20261220)", async () => {
+    const h = makeAuthRepositoryStub("vs-channel-gating", null, {
+      orders: [makeOrder("ORD-GATING-1", "0912000999")],
+    });
+    const { run } = h.makePorts("246810");
+
+    // voice_otp, callback_otp and agent_assisted have no connected delivery
+    // channel: the request must be refused up front, not silently routed to
+    // the real SMS adapter while the response still claims the requested method.
+    for (const method of [
+      "voice_otp",
+      "callback_otp",
+      "agent_assisted",
+    ] as const) {
+      const begin = await run("begin_identity_verification", {
+        purpose: "booking_access",
+        method,
+        target: { kind: "claimed_contact", phone: "0912000999" },
+      });
+      expect(begin.outcome).toBe("unavailable");
+      expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(begin.data.available_methods).toEqual(["sms_otp"]);
+    }
+
+    // sms_otp itself must also fail honestly (not fabricate a challenge) once
+    // the only connected provider is reported unavailable.
+    const { run: runNoSms } = h.makePorts("246810", false);
+    const smsDown = await runNoSms("begin_identity_verification", {
+      purpose: "booking_access",
+      method: "sms_otp",
+      target: { kind: "claimed_contact", phone: "0912000999" },
+    });
+    expect(smsDown.outcome).toBe("unavailable");
+    expect(smsDown.error_code).toBe("CAPABILITY_UNAVAILABLE");
+    expect(smsDown.data.available_methods).toEqual([]);
   });
 });

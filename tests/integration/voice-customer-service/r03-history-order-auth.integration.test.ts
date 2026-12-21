@@ -736,6 +736,42 @@ describe.skipIf(!connectionString)(
       return complete;
     }
 
+    it("VOICE-AUTH-CHANNEL-PARITY-20261220 rejects verification methods with no connected delivery channel against the real PassengerOtpService instead of silently sending SMS", async () => {
+      const brandId = `chan_${randomUUID().slice(0, 8)}`;
+      const scopeId = await createScope({ brandId });
+      const session = await createVoiceSession({ scopeId, brandId });
+      const phone = "0912000777";
+
+      for (const method of [
+        "voice_otp",
+        "callback_otp",
+        "agent_assisted",
+      ] as const) {
+        const begin = await runGatewayTool(
+          session,
+          "begin_identity_verification",
+          {
+            purpose: "booking_access",
+            method,
+            target: { kind: "claimed_contact", phone },
+          },
+          `begin_gating_${method}`,
+        );
+        expect(begin.outcome).toBe("unavailable");
+        expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
+        expect(begin.data.available_methods).toEqual(["sms_otp"]);
+        // No SMS must have been dispatched for these unsupported methods.
+        expect(sentOtpByPhone.has(normalizePhoneForOwnershipMatch(phone))).toBe(
+          false,
+        );
+      }
+
+      // sms_otp remains genuinely available and still succeeds via the real
+      // PassengerOtpService/SmsPort wiring.
+      const complete = await completeOtpViaGateway(session, phone);
+      expect(complete.data.purpose).toBe("booking_access");
+    });
+
     it("C09 filters OTP-authorized trips by Taipei pickup day, status and hint with stable time ties", async () => {
       const brandId = `query_${randomUUID().slice(0, 8)}`;
       const scopeId = await createScope({ brandId });
