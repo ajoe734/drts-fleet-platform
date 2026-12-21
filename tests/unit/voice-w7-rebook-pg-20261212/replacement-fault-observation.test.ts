@@ -674,7 +674,9 @@ function fixture() {
   const append = vi
     .spyOn(h.repository, "appendApplicationEvent")
     .mockImplementation(async (input, tx) => {
-      const { staged } = tx as unknown as ReturnType<typeof client>;
+      if (!tx || !("staged" in tx) || !Array.isArray(tx.staged))
+        throw new Error("missing event transaction");
+      const { staged } = tx;
       const event = {
         taskRef: null,
         operationRef: null,
@@ -867,6 +869,68 @@ function secondAnswer(answer: NativeConfirmationUtterance) {
 }
 
 describe("VA-B11 replacement receipt fault", () => {
+  it.each([
+    "request",
+    "preflight",
+    "authorization",
+    "prior answer",
+    "cancellation receipt",
+  ] as const)(
+    "refuses a missing %s before consumption or tracking",
+    async (missing) => {
+      const f = fixture();
+      switch (missing) {
+        case "request":
+          f.events.shift();
+          break;
+        case "preflight":
+          f.events.pop();
+          break;
+        case "authorization":
+          f.context.authorizedOrderIds.length = 0;
+          break;
+        case "prior answer":
+          vi.spyOn(
+            f.h.repository,
+            "findConsumedProposalConfirmation",
+          ).mockResolvedValue(null);
+          break;
+        case "cancellation receipt":
+          vi.mocked(
+            f.h.repository.findOperationReceiptByExecutionRef,
+          ).mockResolvedValue(null);
+          break;
+      }
+      const result = await f.dispatch(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: f.record.proposalRef, decision: "confirm" },
+        },
+        f.context,
+      );
+      expect(result).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+      });
+      expect(
+        f.query.mock.calls.some(([sql]) =>
+          sql.includes("UPDATE voice.confirmation"),
+        ),
+      ).toBe(false);
+      expect(f.h.service.createVoiceOrder).not.toHaveBeenCalled();
+      expect(f.append).not.toHaveBeenCalled();
+      expect(f.pool.connect).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps the synthetic capacity exception out of the real taxi policy", () => {
+    const f = fixture();
+    f.capacity.mockRestore();
+    expect(
+      eligibility.bookingRequirementFailures(f.detail.requirements, f.matrix),
+    ).toEqual(["BOOKING_REQUIREMENTS_UNSUPPORTED"]);
+  });
+
   it("cannot infer receipt write rejection from null", async () => {
     const f = await sequence(false);
     expect(f.rollback.response).toBeNull();
@@ -1284,8 +1348,7 @@ describe("VA-B11 replacement receipt fault", () => {
       "COMMIT",
     ]);
     expect(f.append).toHaveBeenCalledOnce();
-    expect(f.append.mock.calls[0]![1]).toHaveProperty(
-      "staged",
+    expect(Reflect.get(f.append.mock.calls[0]![1]!, "staged")).toBe(
       f.tracking.staged,
     );
     expect(f.append.mock.invocationCallOrder[0]).toBeGreaterThan(
