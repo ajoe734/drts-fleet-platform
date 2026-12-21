@@ -673,16 +673,16 @@ export async function cancellationCommitted(
 ) {
   if (!request?.attemptRef) return false;
   const refs = rebookRefs(request.attemptRef);
-  const cancel = await repo.findProposalByRef(refs.cancel, tx);
-  if (cancel?.status === "consumed") return true;
   const receipt = await repo.findOperationReceiptByExecutionRef(
     sid,
     refs.cancelOp,
     tx,
   );
-  return (
-    !!receipt && receipt.state !== "failed" && receipt.state !== "rejected"
-  );
+  // Confirmation consumes the answer before the cancellation savepoint.
+  // Only a definitive failure lets us supersede a consumed proposal.
+  if (receipt) return receipt.state !== "failed" && receipt.state !== "rejected";
+  const cancel = await repo.findProposalByRef(refs.cancel, tx);
+  return cancel?.status === "consumed";
 }
 
 // Publish the attempt before looking up locations or products. Even a failed
