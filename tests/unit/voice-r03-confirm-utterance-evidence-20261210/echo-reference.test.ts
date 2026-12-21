@@ -348,6 +348,24 @@ describe("per-playback G.711 confirmation echo reference", () => {
     }
   });
 
+  const corpus = process.env.DRTS_CONFIRMATION_PCMU;
+  if (corpus) {
+    it("reproduces the isolated frame 19 collision on the 24.92s single-rider readback", () => {
+      const outgoing = readFileSync(`${corpus}/summary.ulaw`);
+      const answer = readFileSync(`${corpus}/reject.ulaw`);
+      expect(outgoing.length).toBe(1246 * frame);
+      const ref = referenceFor(outgoing);
+      try {
+        const pcm = muLawToPcm16(answer);
+        expect(ref.isLikelyEcho(pcm.subarray(19 * frame, 20 * frame))).toBe(
+          true,
+        );
+      } finally {
+        ref.dispose();
+      }
+    });
+  }
+
   it.each([false, true])(
     "screens a 24.92s Mandarin readback with repeated history=%s",
     (repeat) => {
