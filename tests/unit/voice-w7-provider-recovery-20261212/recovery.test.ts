@@ -7313,6 +7313,93 @@ it("C02 omitted task_ref keeps two trips separate across a correction and discon
   expect(second.status).toBe("prepared");
 });
 
+// B binds one of A's placeholders directly, keeping its original selection.
+async function directlyBoundTrip(
+  field: GeoResult["field"],
+  mode: "scheduled" | "on_demand" | "lost reply",
+) {
+  const trip = await preparedOmittedTrip();
+  const { first, d, f, search, select, args } = trip;
+  const other = field === "pickup" ? "dropoff" : "pickup";
+  const stop = trip[field];
+  const added = await select(await search(other, "Elsewhere", stop.task_ref));
+  const next = {
+    ...args,
+    task_ref: stop.task_ref,
+    [`${other}_location_ref`]: added.location_ref,
+    timing: mode === "on_demand" ? args.timing : {
+      mode: "scheduled",
+      pickup_at: new Date(Date.now() + 86400000).toISOString(),
+      time_zone: "Asia/Taipei",
+    },
+  };
+  const gate = mode === "lost reply" ? holdToolReply(f, "other") : undefined;
+  first.propose("initial", "other", "prepare_booking", next);
+  await tick();
+  if (gate) expect(first.outputs().at(-1)?.[0]).not.toBe("other");
+  else expect(first.outputs().at(-1)).toEqual(["other", "ok"]);
+  expect(d.proposals.size).toBe(2);
+  const second = [...d.proposals.values()][1]!;
+  expect(second).toMatchObject({
+    taskRef: stop.task_ref,
+    locationEvidenceRefs: [next.pickup_location_ref, next.dropoff_location_ref],
+  });
+  return { ...trip, added, next, second, gate };
+}
+
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    (["scheduled", "lost reply", "on_demand"] as const).map((mode) => ({field, mode})),
+  ),
+)(
+  "C02 omitted task_ref direct binding of $field restores both original routes ($mode)",
+  async ({field, mode}) => {
+    const trip = await directlyBoundTrip(field, mode);
+    const { f, d, original, second, args, added, next, gate } = trip;
+    const writes = f.store.writes.length;
+    const wire = await trip.reconnect();
+    gate?.release();
+    await tick();
+    expect(f.store.writes).toHaveLength(writes + Number(!!gate));
+    expect(f.store.writes.at(-1)!.content).toMatchObject({
+      locationTaskRefs: [trip.pickup, trip.dropoff, added].map(s => s.location_task_ref),
+      tasks: expect.arrayContaining([expect.objectContaining({
+        taskRef: original.taskRef, activeProposalRef: original.proposalRef,
+      })]),
+    });
+    const renew = { ...args, task_ref: original.taskRef };
+    const checkRoutes = (connection: Wire) => {
+      const {tasks} = restoredProjection(connection);
+      const draft = (ref: string) => tasks.find(t => t.task_ref === ref);
+      expect(draft(second.taskRef)).toMatchObject({
+        operation_ref: second.operationRef,
+        revalidation: { name: "prepare_booking", args: next },
+      });
+      expect.soft(draft(original.taskRef)).toMatchObject({
+        operation_ref: original.operationRef,
+        revalidation: { name: "prepare_booking", args: renew },
+      });
+    };
+    checkRoutes(wire);
+    wire.propose("resumed", "renewA", "prepare_booking", renew);
+    await tick();
+    expect(wire.outputs().at(-1)).toEqual(["renewA", "ok"]);
+    expect([...d.proposals.values()].at(-1)).toMatchObject({
+      operationRef: original.operationRef,
+      locationEvidenceRefs: original.locationEvidenceRefs,
+    });
+    expect(original.status).toBe("invalidated");
+    expect(second.status).toBe("prepared");
+    expect(d.rows.size).toBe(2);
+    wire.close();
+    await tick(500);
+    const third = f.wires[2]!;
+    third.ready();
+    await tick();
+    checkRoutes(third);
+  },
+);
+
 it.each([
   "pickup",
   "corrected pickup",
