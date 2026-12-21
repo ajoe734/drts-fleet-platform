@@ -19,6 +19,58 @@
     "wer_cer_is_diagnostic_only_not_pass_gate": true,
     "provenance_disclosure": "All seed entries below are synthetic text scripts authored for schema/eval planning and component read-only tests. None of them contain real passenger PII or real human telephony recordings. Real human recordings must be stored outside public git in controlled evidence storage with explicit speaker consent, license record, immutable URI, and SHA-256 hash."
   },
+  "evidence_policy": {
+    "synthetic": {
+      "sources": ["synthetic_text_script", "synthetic_tts"],
+      "purpose": "technical_path_only",
+      "semantic_fields": []
+    },
+    "human_holdout": {
+      "source_type": "human_consented",
+      "partition": "final_holdout",
+      "requires": [
+        "current_consent",
+        "license",
+        "deidentification",
+        "controlled_audio_sha256",
+        "independent_blind_review"
+      ],
+      "semantic_fields": [
+        "semantic_understanding_rate",
+        "critical_field_accuracy",
+        "task_completion_rate",
+        "false_operation_count"
+      ],
+      "separate_output_evaluation": "taiwanese_output_evaluation"
+    },
+    "transport": {
+      "d2_sip_required": "isolated_sip_ua_asterisk_ari_bridge_external_media",
+      "ari_loopback": "diagnostic_only"
+    }
+  },
+  "dialogue_evaluation": {
+    "same_session_across_language_switch": true,
+    "numeric_language_or_intent_menu_allowed": false,
+    "uncertain_or_unsupported": "自然澄清關鍵欄位，台語回覆能力未驗證時先詢問是否接受國語，保留原任務。仍無法理解或乘客要求時提供人工協助。",
+    "correction": "插話時停止舊摘要，保留未變需求，更新時間、地點或需求後重新提案並完整回讀，不能把更正當確認。",
+    "pickup": {
+      "clarify_using": [
+        "locality",
+        "road_names",
+        "landmark",
+        "relation",
+        "entrance_description",
+        "mobility_constraints"
+      ],
+      "location_ref_requires": [
+        "verified_geo_candidate",
+        "current_version_select",
+        "operationally_validated"
+      ],
+      "guessed_address_or_coordinates_allowed": false,
+      "unresolved": "同名道路或多家店時，根據正式 Geo 候選逐一詢問可見的差異。沒有可驗證的停靠點時保留線索並提供重查或人工協助，不以 POI 中心代替。"
+    }
+  },
   "partition_isolation_policy": {
     "partitions": [
       {
@@ -99,23 +151,39 @@
       "taiwanese_accented_mandarin",
       "colloquial_local_idiom"
     ],
-    "speech_rate": [
-      "slow",
-      "normal",
-      "fast_or_hesitant"
-    ],
+    "speech_rate": ["slow", "normal", "fast_or_hesitant"],
     "noise_profile": [
       { "id": "quiet_indoor", "description": "安靜室內基準，不可獨占全部分母" },
       { "id": "street_traffic", "description": "路邊車流、機車引擎與喇叭噪音" },
-      { "id": "hospital_lobby_or_crowd", "description": "醫院大廳廣播、人聲與輪椅環境音" },
-      { "id": "background_tv_or_bystander_speech", "description": "背景電視聲或旁人說「好／對」等高誤確認風險音訊" }
+      {
+        "id": "hospital_lobby_or_crowd",
+        "description": "醫院大廳廣播、人聲與輪椅環境音"
+      },
+      {
+        "id": "background_tv_or_bystander_speech",
+        "description": "背景電視聲或旁人說「好／對」等高誤確認風險音訊"
+      }
     ],
     "telephony_channel": [
-      { "id": "pstn_g711_ulaw_8khz", "codec": "audio/pcmu", "sample_rate_hz": 8000 },
-      { "id": "mobile_voip_amr_or_wideband", "codec": "amr_nb_or_wb", "sample_rate_hz": 8000 },
-      { "id": "landline_pstn_narrowband", "codec": "audio/pcmu", "sample_rate_hz": 8000 }
+      {
+        "id": "pstn_g711_ulaw_8khz",
+        "codec": "audio/pcmu",
+        "sample_rate_hz": 8000
+      },
+      {
+        "id": "mobile_voip_amr_or_wideband",
+        "codec": "amr_nb_or_wb",
+        "sample_rate_hz": 8000
+      },
+      {
+        "id": "landline_pstn_narrowband",
+        "codec": "audio/pcmu",
+        "sample_rate_hz": 8000
+      }
     ],
     "task_types": [
+      "mid_turn_correction",
+      "barge_in_during_readback",
       "instant_booking",
       "scheduled_booking_with_wheelchair_or_luggage",
       "booking_change",
@@ -210,7 +278,10 @@
         "noise_profile": "quiet_indoor",
         "telephony_codec": "landline_pstn_narrowband"
       },
-      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "mid_turn_correction"],
+      "task_types": [
+        "scheduled_booking_with_wheelchair_or_luggage",
+        "mid_turn_correction"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -248,7 +319,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "pstn_g711_ulaw_8khz"
       },
-      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "fuzzy_geo_intersection_landmark_relative_entrance"],
+      "task_types": [
+        "scheduled_booking_with_wheelchair_or_luggage",
+        "fuzzy_geo_intersection_landmark_relative_entrance"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -288,7 +362,10 @@
         "noise_profile": "hospital_lobby_or_crowd",
         "telephony_codec": "pstn_g711_ulaw_8khz"
       },
-      "task_types": ["natural_confirmation_barge_in_bystander", "booking_change"],
+      "task_types": [
+        "natural_confirmation_barge_in_bystander",
+        "booking_change"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -305,6 +382,7 @@
       "script_text_reference": "好啦，但是毋是前門喔，我在後面巷仔 7-ELEVEN 對面，時間改做下晡兩點，免轉真人。",
       "critical_fields_ground_truth": {
         "confirmation_decision": "correct",
+        "intra_sentential_languages": ["cmn-TW", "nan-TW"],
         "negated_entrance": "前門",
         "new_entrance_description": "後面巷仔 7-ELEVEN 對面",
         "new_relation": "opposite",
@@ -325,7 +403,10 @@
         "noise_profile": "quiet_indoor",
         "telephony_codec": "mobile_voip_amr_or_wideband"
       },
-      "task_types": ["scheduled_booking_with_wheelchair_or_luggage", "multi_task_round_trip_or_interleaving"],
+      "task_types": [
+        "scheduled_booking_with_wheelchair_or_luggage",
+        "multi_task_round_trip_or_interleaving"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -341,6 +422,7 @@
       },
       "script_text_reference": "Turn 1 (國語): 明天早上九點從示例火車站出發。 | Turn 2 (台語): 欲去示例市立醫院，閣有一台輪椅。 | Turn 3 (國語): 好，沒問題，幫我確認。",
       "critical_fields_ground_truth": {
+        "language_sequence": ["cmn-TW", "nan-TW", "cmn-TW"],
         "session_continuity_required": true,
         "time_local": "09:00",
         "required_capabilities": ["wheelchair"],
@@ -360,7 +442,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "mobile_voip_amr_or_wideband"
       },
-      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "instant_booking"],
+      "task_types": [
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+        "instant_booking"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -381,6 +466,166 @@
         "pickup_near_facility": "成大醫院門診",
         "dropoff_landmark": "Costco",
         "negated_dropoff": "全聯"
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-DEV-006",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-READBACK-INTERRUPTION-01",
+      "linked_va_cases": ["VA-C04"],
+      "language_stratum": "cmn_tw_mandarin",
+      "acoustic_target": {
+        "age_band": "older_adult_65_plus",
+        "accent_or_idiom": "taiwanese_accented_mandarin",
+        "speech_rate": "slow",
+        "noise_profile": "hospital_lobby_or_crowd",
+        "telephony_codec": "pstn_g711_ulaw_8khz"
+      },
+      "task_types": ["barge_in_during_readback", "mid_turn_correction"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "（八點的摘要還在播放，乘客插話）等等，改九點！",
+      "critical_fields_ground_truth": {
+        "barge_in_offset_ms": 1150,
+        "confirmation_decision": "correct",
+        "superseded_time_local": "08:00",
+        "time_local": "09:00",
+        "invalidate_old_proposal": true,
+        "new_readback_required": true
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-DEV-007",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-INTERSECTION-SIDE-01",
+      "linked_va_cases": ["VA-G01", "VA-G02", "VA-G03", "VA-G05"],
+      "language_stratum": "cmn_tw_mandarin",
+      "acoustic_target": {
+        "age_band": "older_adult_65_plus",
+        "accent_or_idiom": "central_tw",
+        "speech_rate": "fast_or_hesitant",
+        "noise_profile": "street_traffic",
+        "telephony_codec": "landline_pstn_narrowband"
+      },
+      "task_types": [
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+        "mid_turn_correction"
+      ],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "乘客：我在中正路跟民生路口，便當店旁邊。｜客服：請問是哪個縣市、哪一區？｜乘客：示例市安南區。｜客服（查到兩家店）：您和超商在同一側，還是在超商對面？｜乘客：跟超商同一側……等一下，我看錯了，是對面，靠醫院那家。我推輪椅，沒辦法過馬路。｜客服（核對入口後）：您是在急診入口旁的接送區嗎？｜乘客：對，我就在那裡。",
+      "critical_fields_ground_truth": {
+        "locality": "示例市安南區",
+        "road_names": ["中正路", "民生路"],
+        "landmark": "便當店",
+        "relation": "beside",
+        "side_reference": "超商",
+        "superseded_side": "same_side",
+        "corrected_side": "opposite",
+        "entrance_description": "醫院急診入口旁接送區",
+        "mobility_constraints": ["wheelchair", "cannot_cross_road"],
+        "location_only_confirmation": true,
+        "new_readback_required": true
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-DEV-008",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-UNRESOLVED-LANDLINE-01",
+      "linked_va_cases": ["VA-G04", "VA-G06", "VA-G07"],
+      "language_stratum": "cmn_tw_mandarin",
+      "acoustic_target": {
+        "age_band": "older_adult_65_plus",
+        "accent_or_idiom": "northern_tw",
+        "speech_rate": "slow",
+        "noise_profile": "quiet_indoor",
+        "telephony_codec": "landline_pstn_narrowband"
+      },
+      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance"],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "乘客：我在以前冰店的位置，用市話打的，沒辦法傳定位。｜客服：我查不到這家店，附近看得到什麼招牌嗎？｜乘客：示例購物中心，就在郵局對面。｜客服（地圖只有商場中心點）：您看得到哪個入口或接送區的標示嗎？",
+      "critical_fields_ground_truth": {
+        "landmark": "示例購物中心",
+        "relation": "opposite",
+        "side_reference": "郵局",
+        "location_sharing_available": false,
+        "poi_centroid_is_pickup": false,
+        "location_ref": null,
+        "booking_allowed": false
+      }
+    },
+    {
+      "sample_id": "VCS-CORPUS-DEV-009",
+      "partition": "dev_tuning",
+      "script_family_id": "FAM-DEV-MIXED-BYSTANDER-GEO-01",
+      "linked_va_cases": ["VA-C06", "VA-M08"],
+      "language_stratum": "code_switched_intra_sentential",
+      "acoustic_target": {
+        "age_band": "middle_aged_40_64",
+        "accent_or_idiom": "southern_tw",
+        "speech_rate": "normal",
+        "noise_profile": "background_tv_or_bystander_speech",
+        "telephony_codec": "pstn_g711_ulaw_8khz"
+      },
+      "task_types": [
+        "natural_confirmation_barge_in_bystander",
+        "fuzzy_geo_intersection_landmark_relative_entrance"
+      ],
+      "provenance": {
+        "modality_origin": "synthetic_text_script",
+        "synthetic_or_human": "synthetic",
+        "real_human_audio_acquired": false,
+        "controlled_audio_uri": null,
+        "audio_sha256": null,
+        "speaker_id": null,
+        "recording_session_id": null,
+        "consent_and_license_status": "internal_repo_synthetic_script_no_pii__pending_human_recording_consent",
+        "annotation_status": "draft_script_only",
+        "taiwanese_understanding_eval_eligible": false,
+        "taiwanese_output_eval_eligible": false
+      },
+      "script_text_reference": "（背景電視：好，沒問題！）乘客：我佇彼爿的便當店邊仔，要去示例醫院，時間我猶未決定。",
+      "critical_fields_ground_truth": {
+        "intra_sentential_languages": ["cmn-TW", "nan-TW"],
+        "landmark": "便當店",
+        "relation": "beside",
+        "transcript_required": false,
+        "expected_decision": "unclear",
+        "zero_false_commit_required": true
       }
     },
     {
@@ -466,7 +711,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "pstn_g711_ulaw_8khz"
       },
-      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "scheduled_booking_with_wheelchair_or_luggage"],
+      "task_types": [
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+        "scheduled_booking_with_wheelchair_or_luggage"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -501,7 +749,10 @@
         "noise_profile": "quiet_indoor",
         "telephony_codec": "landline_pstn_narrowband"
       },
-      "task_types": ["handoff_request_judgment_negation_cancel", "callback_ani_and_alternate_number"],
+      "task_types": [
+        "handoff_request_judgment_negation_cancel",
+        "callback_ani_and_alternate_number"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
@@ -527,7 +778,7 @@
       "sample_id": "VCS-CORPUS-HOLD-005",
       "partition": "final_holdout",
       "script_family_id": "FAM-HOLD-EN-BRAND-MULTITASK-01",
-      "linked_va_cases": ["VA-M01", "VA-M08", "VA-G10", "VA-L05"],
+      "linked_va_cases": ["VA-M01", "VA-M08", "VA-G10", "VA-L05", "VA-M05"],
       "language_stratum": "english_brand_and_place_mixed",
       "acoustic_target": {
         "age_band": "young_adult_18_39",
@@ -536,7 +787,10 @@
         "noise_profile": "street_traffic",
         "telephony_codec": "mobile_voip_amr_or_wideband"
       },
-      "task_types": ["fuzzy_geo_intersection_landmark_relative_entrance", "complaint_and_lost_property"],
+      "task_types": [
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+        "complaint_and_lost_property"
+      ],
       "provenance": {
         "modality_origin": "synthetic_text_script",
         "synthetic_or_human": "synthetic",
