@@ -1,0 +1,52 @@
+# AV、ROC 與車載 Recorder 的驗收邊界
+
+任務 `AV-ROC-RECORDER-SIM-REAL-BOUNDARY-20261220` 對應 [C15 / P10（PR #4072 指定版本）](https://github.com/ajoe734/drts-fleet-platform/blob/ba38f088d0754113bc508a45f8beb064e0925537/docs/03-runbooks/project-supervisor-continuation-20261220.md#c15)。這是 Phase 2 獨立能力，不阻擋 Phase 1 人駕派遣或計程車語音閉環。
+
+**目前可驗證模擬流程。實車驗收尚未執行。** ROC 可讀到新鮮的模擬遙測、健康的模擬錄影機及已封存的範例檔案。這些結果都不能簽為實車通過。
+
+## 如何判讀讀回
+
+| 來源與條件     | ROC 能證明的內容                                                                | 驗收處置                                                                       |
+| -------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `simulation`   | API 回傳 `refresh.source = sandbox`、讀取失敗使用範例，或讀到車輛詳情內建的檔案 | 僅驗證介面、流程、狀態與拒絕行為。任一輸入為模擬，衍生證據及報表整列限於模擬。 |
+| `unverified`   | 僅有 `live`、`cache` 或 `static` 傳送資訊，沒有可核實的裝置證據                 | 來源待查，不能認列實車，也不逕稱已知模擬。                                     |
+| `real_vehicle` | 需要下列同車、同裝置、同事件及同版的外部證據                                    | 現有 ROC 讀回一律拒絕此主張。不得手改標籤、拼接其他版本紀錄或以通過 CI 抵用。  |
+
+`apps/roc-console-web/lib/roc-evidence-boundary.ts` 的 `supportsRocEvidenceClaim` 只接受符合條件的模擬主張。`rocEvidenceScope` 合併來源，`lib/roc-page-data.ts` 在證據與報表輸出 `evidenceScope`，車輛範例檔案固定標記為模擬。`components/roc-screen-primitives.tsx` 的 `RocRefreshBanner` 在新鮮讀回時也顯示中英文限制，另保留過期及範例提示。
+
+`RocEvidenceSource` 描述資訊角色。Tesla 事件、安全員報告、ROC 處置分別保留，缺少原廠事件時顯示 `not_exposed_by_provider`。缺少 ROC 回應時不推定錄影機有拍攝。`device_recorded`、`sealed`、`ready`、`healthy` 及 `ActionReceipt.auditId` 均無法單獨證明實車來源。
+
+## 保留的介面與責任
+
+- **Phase 1 接點**依 [服務契約 §9](../../phase1_service_contracts_v1.md) 保留 `vehicle.automation_mode`、`order.service_bucket=av_pilot`、`av.eligibility.checked`、`av.mission.created`、`av.takeover.created`、`av.recovery.required`。本次未改事件、共用 DTO、資料表、派遣或計費。
+- **AV** 的 [Phase 2 契約](../../packages/contracts/src/phase2-tesla-fsd-sandbox.ts) 區分 `Phase2SourceMetadata`、供應商能力、遙測、監理事件及命令收據。`apps/api/src/modules/tesla-integration` 保留 OAuth、車輛探索與綁定、虛擬金鑰、遙測設定與投影、命令白名單和收據。`TeslaIntegrationService.configureTelemetry` 對 `public_mock` 和 `fleet_api` 都會呼叫 `buildMockPublicSample`。保留 `TeslaRemoteCommandPort`、`tesla-telemetry` 的 `TeslaVehicleStatePort` 與 `TeslaPublicTelemetryAdapter`、`tesla-regulatory-events` 的 `TeslaRegulatoryEventProvider`。公開遙測不能代替監理事件。
+- **ROC** 的 [RocOperationsController](../../apps/api/src/modules/roc-operations/roc-operations.controller.ts) 限 `system`、`ops`。六個 GET 位於 `/api/roc/` 下的 `overview`、`vehicles`、`trips`、`takeovers`、`alerts`、`provider-health`，皆標示 `sandbox`。前端沿用 `ops_user`、控制平面代理與後端 `availableActions`。當警示或用來比對的車輛、接管案件來自範例時，`resolveAlerts` 不提供寫入操作。正式資料的證據頁只轉送 `POST /api/roc/alerts/:alertId/start-evidence-freeze`，保留理由、後端收據及錯誤。ROC 不提供遠端駕駛。調查、原件、法律保全及監理提交由平台管理端負責，沿用 [ROC 畫面權責](../05-ui/roc-console-takeover-alerts-incidents-evidence-reports-screen-requirements-20260626.md) 與 `CrossAppResourceLink`。
+- **Recorder** 的 [VehicleEvidenceController](../../apps/api/src/modules/vehicle-evidence/vehicle-evidence.controller.ts) 限 `platform`、`ops`，依操作檢查合規、預覽及調查權限。`/api/vehicle-evidence` 保留註冊、健康、停止新派單訊號、片段索引、書籤及上傳重試。內部 `EvidenceRecorderAdapter` 保留 `captureWindow` 和 `verifyChecksum`。`VehicleEvidenceService` 使用記憶體索引，`mock_recorder` 可產生 `onboard_recorder` 來源及 `mock-recorder-v1` 清單。模擬校驗值來自識別碼，模擬驗證固定成功。非模擬廠商缺 adapter 時拒絕註冊並回傳 `RECORDER_ADAPTER_REQUIRED`。必要錄影機不健康時保留 `RECORDER_UNHEALTHY` 與 `SandboxDispatchGateService` 阻擋條件。
+- [V0037](../../infra/migrations/V0037__phase2_av_sandbox_evidence_skeleton.sql) 預留 `av_sandbox`、`av_evidence.evidence_manifests` 和 `evidence_manifest_items`。清單識別碼為 UUID，來源、時間、簽章參照、SHA-256 及保管狀態有各自欄位。現有模擬清單不證明原件已落庫或可取回。
+
+## 實車接回與拒收條件
+
+1. 在核准環境記錄部署 SHA、測試時窗、沙盒核准區域與路線、合格安全員、ROC 值班人員及車輛綁定。由授權供應商取得同車的真實車況、事件識別碼、記錄與接收時間、版本及可驗證的來源憑證。分開保存安全員報告與 ROC 處置，以接管關聯碼對照時間差及爭議。
+2. 在服務端接入實機 adapter，核對車輛、錄影機、裝置、韌體與時鐘。實測鏡頭、加密、儲存、末段、上傳佇列及故障停派。取回同一事件時窗的原件，從實際內容重算校驗值，核對清單、保管歷程、保留期限、凍結與授權稽核。
+3. 由權威後端驗證上述綁定並提供可追溯的實車來源契約，再擴充 ROC 判定及正反例。按同一版本、車輛、裝置與事件獨立複核。遇模擬混入、缺件、校驗不符、時間或歸屬衝突時拒收並保留差異。只提供畫面截圖、健康狀態或自填 `real_vehicle` 不得放行。
+
+## 離線重跑與交付證據
+
+基線 `5113ad7b7`。在 `7fbd1fae6` 只調整 ROC 本地匯入路徑以避開根目錄 Vitest 的 tenant 別名，並加入四個重現案例。程式與測試版 `bc6f7d096` 使用 Node 22.23.2、pnpm 10.33.0、Vitest 4.1.4。以下從 repo 根目錄用 Bash 執行。
+
+```bash
+T=tests/unit/av-roc-recorder-boundary-20261220
+timeout 75s pnpm exec vitest run "$T"
+timeout 150s pnpm --filter @drts/api exec vitest run --maxWorkers=2 tests/unit/{roc-operations.controller,roc-operations.service,tesla-integration.service,vehicle-evidence.controller,vehicle-evidence.service,sandbox-dispatch-gate.service}.test.ts
+timeout 120s pnpm --filter @drts/roc-console-web typecheck
+timeout 120s pnpm --filter @drts/roc-console-web lint
+timeout 90s pnpm exec eslint "$T" --max-warnings=0
+timeout 60s python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD
+```
+
+| 觸發條件或驗收項                            | 正式依據與重現結果                                                                                           | 驗證及限制                                                                                               |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| 新鮮沙盒、封存範例、缺 ROC 回應、報表 ready | `roc-readback.test.tsx` 呼叫頁面載入與伺服器渲染。舊版四例失敗（退出 1），`b40e73d88` 四例通過（退出 0）     | 保留來源及狀態，正確標示範圍。未執行瀏覽器測試。                                                         |
+| 部分或全部讀取失敗、範例與 API 同車號       | `b40e73d88` 加入範例寫入回歸後，兩例失敗（退出 1），仍提供凍結等操作。`afb19e9e4` 修正後 13 例通過（退出 0） | `bc6f7d096` 增驗 `submitRocWriteAction` 與收據，兩檔共 14 例通過（退出 0）。只替換網路讀寫，無外部操作。 |
+| AV、ROC、Recorder 契約與實車拒收            | `av-recorder.test.ts` 直接執行服務、模擬 adapter 和六個控制器讀取，涵蓋兩種遙測模式、健康轉故障與缺 adapter  | 已含於上述 14 例。另跑 API 六檔 20 例、ROC 型別與兩項 lint 均退出 0。未驗 PG、供應商、硬體或部署。       |
+| `same_sha_independent_review_ci_dev_merge`  | 首輪交審，無前輪退修。文件一致性檢查及完整候選 SHA 見本任務 handoff                                          | Gemini 獨審、同 SHA 完整 CI 與 dev 合併由候選流程記錄。草稿檢查、離線結果及合併均不抵實車驗收。          |
