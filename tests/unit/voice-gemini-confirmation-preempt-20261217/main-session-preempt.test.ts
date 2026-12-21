@@ -4,6 +4,7 @@ import {
   muLawToPcm16,
   pcm16ToMuLaw,
 } from "../../../apps/voice-media-worker/src/media/audio-codec";
+import { ConfirmationEchoReference } from "../../../apps/voice-media-worker/src/media/confirmation-echo-reference";
 import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type {
   NativeVoiceTransportLike,
@@ -64,6 +65,9 @@ function readbackToneFrame(sampleOffset: number): Uint8Array {
   return pcm16ToMuLaw(pcm);
 }
 
+const SUMMARY = "確認明天早上九點從甲地到乙地嗎？";
+const SUMMARY_FALLBACK = "明早九點從甲地到乙地，請確認。";
+const EXPIRES_AT = "2026-12-21T19:00:00Z";
 const PROPOSAL_REF = "prop_gemini_preempt_1";
 
 interface ConfirmCallRecord {
@@ -117,14 +121,26 @@ function setupGeminiConfirmationRoute(options: SetupRouteOptions = {}) {
     outputSampleRateHz: 8_000,
     createDuplexSession: () => adapter,
     executeToolCall: async (proposal, callId, _signal, meta) => {
-      if (proposal.name === "present_confirmation") {
+      if (
+        proposal.name === "prepare_booking" ||
+        proposal.name === "present_confirmation"
+      ) {
         return {
-          tool: "present_confirmation",
+          tool: proposal.name,
+          suggested_next_actions: [
+            proposal.name === "prepare_booking"
+              ? "present_confirmation"
+              : "respond_to_confirmation",
+          ],
           outcome: "ok",
           data: {
-            proposal_ref: proposal.args.proposal_ref,
-            confirmation_id: "conf_gemini_preempt_1",
-            authoritative_readback: "確認明天早上九點從甲地到乙地嗎？",
+            proposal_ref: PROPOSAL_REF,
+            ...(proposal.name === "present_confirmation"
+              ? { confirmation_id: "conf_gemini_preempt_1" }
+              : {}),
+            expires_at: EXPIRES_AT,
+            authoritative_readback: SUMMARY,
+            readback_summary: SUMMARY_FALLBACK,
           },
           correlation_ref: callId,
         };
@@ -262,10 +278,34 @@ async function waitFor(fn: () => void, timeoutMs = 1_500): Promise<void> {
 /** Drives present_confirmation -> readback completion on the primary
  * (main-dialogue) Gemini socket, returning it armed and ready for caller
  * speech, exactly like the real worker's own tool-call/readback sequence. */
-async function armConfirmation(primary: Wire, previous?: Uint8Array) {
+async function armConfirmation(
+  primary: Wire,
+  previous?: Uint8Array,
+  prepare = false,
+) {
   primary.open();
   primary.message({ setupComplete: { sessionId: "main" } });
   await tick();
+  if (prepare) {
+    primary.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "prepare1",
+            name: "prepare_booking",
+            args: {
+              pickup_location_ref: "loc-1",
+              dropoff_location_ref: "loc-2",
+              timing: { mode: "on_demand" },
+              passenger_count: 1,
+            },
+          },
+        ],
+      },
+    });
+    await tick();
+    primary.message({ serverContent: { turnComplete: true } });
+  }
   if (previous) {
     for (let i = 0; i < previous.length; i += 160) {
       const pcm = muLawToPcm16(previous.subarray(i, i + 160));
@@ -359,6 +399,20 @@ function fadingPacket() {
   return pcm16ToMuLaw(muLawToPcm16(makeSpeechMuLawFrame()).map((x) => x / 20));
 }
 
+function sendGeminiAudio(primary: Wire, audio: Uint8Array) {
+  const pcm = muLawToPcm16(audio);
+  const samples = new Int16Array(pcm.length * 3);
+  for (let i = 0; i < pcm.length; i++) samples.fill(pcm[i]!, 3 * i, 3 * i + 3);
+  const data = Buffer.from(samples.buffer).toString("base64");
+  primary.message({
+    serverContent: {
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }],
+      },
+    },
+  });
+}
+
 function playPackets(
   playback: Uint8Array,
 ): NonNullable<SetupRouteOptions["playConfirmationReadback"]> {
@@ -430,6 +484,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     expectDecision: "confirm" | "reject" | undefined,
     delay = 0,
     previous?: Uint8Array,
+    followUpSeconds?: number,
   ) {
     let transmitted = 0;
     const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
@@ -453,6 +508,26 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       vi.useFakeTimers({ toFake: ["performance"] });
       await armConfirmation(sockets[0]!, previous);
       expect(transmitted).toBe(previous?.length ?? 0);
+      if (followUpSeconds !== undefined) {
+        const primary = sockets[0]!;
+        const recorded = vi.spyOn(
+          ConfirmationEchoReference.prototype,
+          "recordFollowUp",
+        );
+        const speech = Buffer.concat(
+          Array.from({ length: 50 }, () => readbackToneFrame(0)),
+        );
+        for (let i = 0; i < followUpSeconds; i++) {
+          sendGeminiAudio(primary, speech);
+          vi.advanceTimersByTime(1000);
+        }
+        primary.message({ serverContent: { turnComplete: true } });
+        expect
+          .soft(recorded.mock.results.map((r) => r.value))
+          .toEqual(Array(Math.min(followUpSeconds, 5)).fill(true));
+        recorded.mockRestore();
+        expect.soft(transmitted).toBe(Math.min(followUpSeconds, 5) * 8000);
+      }
       vi.advanceTimersByTime(delay);
       const expected: Uint8Array[] = [];
       let end = 0;
@@ -523,6 +598,76 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       route.close();
     }
   }
+
+  it("keeps the prepare and present summaries off the main Gemini wire", async () => {
+    const played = vi.fn(playPackets(readbackToneFrame(0)));
+    const { route, sockets } = setupGeminiConfirmationRoute({
+      playConfirmationReadback: played,
+    });
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary, undefined, true);
+      const results = primary.sent.flatMap(
+        (frame) =>
+          (
+            frame.toolResponse as
+              | { functionResponses: { response: VoiceToolExecutionResult }[] }
+              | undefined
+          )?.functionResponses ?? [],
+      );
+      expect(results).toHaveLength(2);
+      for (const [index, { response }] of results.entries()) {
+        expect.soft(response).toMatchObject({
+          tool: index === 0 ? "prepare_booking" : "present_confirmation",
+          suggested_next_actions: [
+            index === 0 ? "present_confirmation" : "respond_to_confirmation",
+          ],
+          data: {
+            proposal_ref: PROPOSAL_REF,
+            expires_at: EXPIRES_AT,
+            readback_instruction: expect.stringContaining(
+              index === 0 ? "present_confirmation" : "靜待",
+            ),
+          },
+        });
+        expect.soft(JSON.stringify(response)).not.toContain(SUMMARY);
+        expect.soft(JSON.stringify(response)).not.toContain(SUMMARY_FALLBACK);
+      }
+      expect(played.mock.calls[0]![0].data).toMatchObject({
+        authoritative_readback: SUMMARY,
+        readback_summary: SUMMARY_FALLBACK,
+      });
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 16);
+      await tick();
+      sockets[1]!.open();
+      expect(JSON.stringify(sockets[1]!.sent)).toContain(SUMMARY);
+    } finally {
+      route.close();
+    }
+  });
+
+  it.each(["confirm", "reject"] as const)(
+    "isolates %s after 6s of follow-up speech",
+    async (decision) => {
+      const seed = readFileSync(
+        "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+      );
+      await replayAnswer(
+        Buffer.concat([seed, seed, seed, seed], 1246 * 160),
+        Buffer.concat(
+          Array.from({ length: 10 }, () =>
+            makeSpeechMuLawFrame(decision === "confirm" ? 1501 : 1661),
+          ),
+        ),
+        decision,
+        0,
+        undefined,
+        6,
+      );
+    },
+    15000,
+  );
 
   it.each([1, 5, 9, 10])(
     "isolates %i independently cleared packets, including short answers",
