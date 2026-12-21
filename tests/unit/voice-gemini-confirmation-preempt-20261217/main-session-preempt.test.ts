@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
+import { readFileSync } from "node:fs";
+import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
 import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import type {
   NativeVoiceTransportLike,
@@ -382,6 +386,103 @@ function assertNonPiiShortCircuitReply(
 }
 
 describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
+  it.each([
+    ["confirm", 1501],
+    ["reject", 1661],
+  ] as const)(
+    "delivers the independent caller audio and isolated %s after 24.92s of playback",
+    async (decision, frequency) => {
+      const seed = readFileSync(
+        "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+      );
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+        playConfirmationReadback: async (_result, _signal, meta) => {
+          for (let i = 0; i < 1246; i++) {
+            const start = (i * 160) % seed.length;
+            meta?.onReadbackFrameTransmitted?.(
+              seed.subarray(start, start + 160),
+            );
+          }
+          meta?.onArmed?.(1);
+          return true;
+        },
+      });
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        const frames = [
+          makeSpeechMuLawFrame(frequency),
+          makeSpeechMuLawFrame(3162 - frequency),
+        ];
+        for (const frame of frames) route.handleInboundAudio(frame);
+        expect(sockets).toHaveLength(1);
+        sendSilenceFrames(route, 15);
+        await tick();
+        expect(sockets).toHaveLength(2);
+        const isolated = sockets[1]!;
+        isolated.open();
+        isolated.message({ setupComplete: { sessionId: "isolated" } });
+        await tick();
+        // The child receives the complete caller segment, upsampled to 16 kHz.
+        const audio = isolated.sent.find(
+          (message) => (message.realtimeInput as { audio?: unknown })?.audio,
+        )?.realtimeInput as { audio: { data: string } };
+        const bytes = Buffer.from(audio.audio.data, "base64");
+        const original = muLawToPcm16(Buffer.concat(frames));
+        expect(bytes.length).toBe(4 * original.length);
+        expect(original.map((_, i) => bytes.readInt16LE(4 * i + 2))).toEqual(
+          original,
+        );
+        isolated.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "iso",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision },
+              },
+            ],
+          },
+        });
+        await tick();
+        expect(confirmCalls).toHaveLength(1);
+        const call = confirmCalls[0]!;
+        expect(call).toMatchObject({
+          decision,
+          proposalRef: PROPOSAL_REF,
+          callId: expect.stringMatching(/^confirmation_/),
+        });
+        expect(call.meta?.sourceUtteranceRefs).toHaveLength(1);
+        if (decision === "confirm") {
+          expect(call.meta?.confirmationUtterance).toMatchObject({
+            sourceUtteranceRef: call.meta!.sourceUtteranceRefs[0],
+            echoFiltered: true,
+            startedAfterPlaybackSeq: 1,
+          });
+        } else {
+          expect(call.meta?.confirmationUtterance).toBeUndefined();
+        }
+        expect(isolated.closed).toBe(true);
+        const reply = primary.sent.at(-1)!.clientContent as {
+          turns: { parts: { text: string }[] }[];
+        };
+        expect(
+          JSON.parse(
+            reply.turns[0]!.parts[0]!.text.replace(
+              "[CONFIRMATION_RESULT] ",
+              "",
+            ),
+          ),
+        ).toMatchObject({
+          outcome: "ok",
+          data: { status: decision === "confirm" ? "accepted" : "reject" },
+        });
+      } finally {
+        route.close();
+      }
+    },
+  );
+
   it("preserves the isolated judgment and answers the main session's own confirm with a fixed, non-PII result instead of retiring it", async () => {
     const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
     try {

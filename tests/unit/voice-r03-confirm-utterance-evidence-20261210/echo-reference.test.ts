@@ -306,6 +306,42 @@ describe("per-playback G.711 confirmation echo reference", () => {
     expect(ref.isLikelyEcho(replay(277, -0.45))).toBeUndefined();
   });
 
+  it.each([false, true])(
+    "screens a 24.92s Mandarin readback with repeated history=%s",
+    (repeat) => {
+      const seed = readFileSync(
+        "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+      );
+      const audio = Buffer.concat([seed, seed, seed, seed], 1246 * frame);
+      const ref = new ConfirmationEchoReference(
+        repeat ? [audio.subarray(-24000)] : [],
+      );
+      try {
+        for (let i = 0; i < audio.length; i += frame)
+          ref.recordSent(audio.subarray(i, i + frame));
+        for (const frequency of [1501, 1661])
+          expect(
+            ref.isLikelyEcho(muLawToPcm16(makeSpeechMuLawFrame(frequency))),
+          ).toBe(false);
+        const played = muLawToPcm16(audio);
+        expect(ref.isLikelyEcho(played.subarray(2945, 2945 + frame))).toBe(
+          true,
+        );
+        for (const delay of [1, 31, 32, 33, 239, 240]) {
+          const mixed = played
+            .slice(2945, 2945 + frame)
+            .map((x, i) => Math.round(0.5 * (x - played[2945 + i - delay]!)));
+          expect(
+            ref.isLikelyEcho(muLawToPcm16(pcm16ToMuLaw(mixed))),
+            `lag ${delay}`,
+          ).not.toBe(false);
+        }
+      } finally {
+        ref.dispose();
+      }
+    },
+  );
+
   it("fails closed if the bounded scan cannot exclude echo across a dense readback", () => {
     const ref = new ConfirmationEchoReference();
     const packet = prompt.subarray(0, frame);
