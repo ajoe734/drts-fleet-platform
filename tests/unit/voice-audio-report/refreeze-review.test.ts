@@ -805,7 +805,7 @@ it("binds swapped executions to their original positions before a successful ret
   expect(alternateResult.status).toBe(1);
   const alternate = JSON.parse(alternateResult.stdout);
   expect(alternate.rejected).toEqual([]);
-  const digests = (attempts: typeof audioFailures) =>
+  const digests = (attempts: { remediation: { caseSha256: string } }[]) =>
     attempts.map((entry) => entry.remediation.caseSha256);
   expect(digests(audioFailures)).not.toEqual(
     digests(alternate.cases.find(select).attempts.slice(0, 2)),
@@ -816,7 +816,7 @@ it("binds swapped executions to their original positions before a successful ret
     )!.groups[0]!.remediation.status,
   ).toBe("matched");
   expect(row.remediationStatus).toBe("unknown");
-  expect(row.groups[0].remediation).toEqual({ status: "unknown" });
+  expect(row.groups[0]!.remediation).toEqual({ status: "unknown" });
   // Simulate a corrupt audio private projection after the formal read: no
   // partial agreement is allowed even if all other routing fields match.
   const missingDigest = structuredClone(alternate.cases);
