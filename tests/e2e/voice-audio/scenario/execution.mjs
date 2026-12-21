@@ -166,9 +166,15 @@ export async function executeCase({
     finish(reason, gaps);
   }
 
-  function advance(event) {
-    disarm?.();
+  function cancelAlarm() {
+    // Consume the handle before invoking the clock, even if it throws.
+    const cancelCurrent = disarm;
     disarm = undefined;
+    cancelCurrent?.();
+  }
+
+  function advance(event) {
+    cancelAlarm();
     const { value, done: complete } = cursor.next(event);
     if (complete) {
       if (value)
@@ -353,8 +359,14 @@ export async function executeCase({
   }
   const wake = onClock();
   const cancel = onClock(() => finish("cancelled"));
+  let removeAbortListener;
+  let outcome;
+  const cleanupErrors = [];
   try {
-    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal) {
+      signal.addEventListener("abort", cancel, { once: true });
+      removeAbortListener = () => signal.removeEventListener("abort", cancel);
+    }
     state = applyEvent(state, { type: "tick", atMs: clock.now() }).state;
     advance();
     unsubscribe = source.subscribe({
@@ -363,11 +375,21 @@ export async function executeCase({
       end: onClock(() => stopWaiting("missing_event")),
       error: onClock(() => finish("source_error")),
     });
-    return await done.promise;
+    outcome = await done.promise;
   } finally {
     stopped = true;
-    signal?.removeEventListener("abort", cancel);
-    disarm?.();
-    unsubscribe?.();
+    for (const cleanup of [removeAbortListener, cancelAlarm, unsubscribe]) {
+      try {
+        cleanup?.();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
   }
+  // An execution failure propagates unchanged through finally. Only replace
+  // a resolved outcome when cleanup itself failed.
+  if (cleanupErrors.length === 1) throw cleanupErrors[0];
+  if (cleanupErrors.length > 1)
+    throw new AggregateError(cleanupErrors, "Scenario cleanup failed");
+  return outcome;
 }

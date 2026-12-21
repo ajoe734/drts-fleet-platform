@@ -213,9 +213,22 @@ function snapshotD1Outbox(outbox) {
   });
 }
 
+function snapshotD2Profile({ rtp, transcoding_evidence, ...fields }) {
+  return Object.freeze({
+    fields: Object.freeze(fields),
+    rtp: Object.freeze({ ...rtp }),
+    transcodingEvidence: Object.freeze([...transcoding_evidence]),
+  });
+}
+
 // Keep the formal requirements independent of the caller's mutable case map.
 // Steps own checks and selections. Cases own levels, prerequisites and approvals.
-const { smoke: formalSmoke, cases: formalCases } = loadCaseMap();
+const {
+  smoke: formalSmoke,
+  cases: formalCases,
+  d2_profile: formalD2Profile,
+} = loadCaseMap();
+const REQUIRED_D2_PROFILE = snapshotD2Profile(formalD2Profile);
 const REQUIRED_STEPS = orderedSteps(formalSmoke).map((step) => ({
   checks: Object.freeze(step.checks),
   d2: Object.freeze(step.d2_case_ids),
@@ -382,6 +395,28 @@ function matchesRequiredD1Isolation(row) {
   );
 }
 
+function matchesRequiredFields(value, expected) {
+  return (
+    isPlainObject(value) &&
+    Object.keys(expected).every(
+      (key) => Object.hasOwn(value, key) && value[key] === expected[key],
+    )
+  );
+}
+
+function matchesRequiredD2Environment(caseMap) {
+  const profile = caseMap.d2_profile;
+  const { fields, rtp, transcodingEvidence } = REQUIRED_D2_PROFILE;
+  return (
+    Object.hasOwn(caseMap, "d2_profile") &&
+    matchesRequiredFields(profile, fields) &&
+    Object.hasOwn(profile, "rtp") &&
+    matchesRequiredFields(profile.rtp, rtp) &&
+    Object.hasOwn(profile, "transcoding_evidence") &&
+    sameNonEmptySet(profile.transcoding_evidence, transcodingEvidence)
+  );
+}
+
 function requireD2Profile(row, message = `invalid_d2_profile:${row.case_id}`) {
   const expected = REQUIRED_CASES.get(row.case_id)?.d2Profile;
   const { prerequisites } = row;
@@ -540,11 +575,11 @@ function requireReceiptReuseIsBinding(plan, byId) {
 // Acceptance item 3: step 9 must keep the R06 live-provider disconnect case,
 // the R04 D1-only support evidence, and the API-timeout variant distinct,
 // and must not let R04 drift into the D2 obligation it does not carry.
-function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
+function requireProviderFaultScopePreserved(plan, byId, caseMap) {
   const fault = plan.find((step) => step.id === PROVIDER_API_FAULT_STEP);
   requireValue(fault, `missing_smoke_step:${PROVIDER_API_FAULT_STEP}`);
   requireValue(
-    expectedD2Profile === D2_PROFILE_EVIDENCE_CLASS,
+    matchesRequiredD2Environment(caseMap),
     `invalid_provider_fault_scope:${PROVIDER_API_FAULT_STEP}`,
   );
 
@@ -615,7 +650,7 @@ function requireProviderFaultScopePreserved(plan, byId, expectedD2Profile) {
     `invalid_receipt_binding:${variant.id}`,
   );
   requireValue(
-    variant.profile === expectedD2Profile,
+    variant.profile === REQUIRED_D2_PROFILE.fields.evidence_class,
     `invalid_variant:${PROVIDER_API_FAULT_STEP}:${variant.id}`,
   );
   requireRoleApprovals(
@@ -705,11 +740,7 @@ export function buildSmokePlan(caseMap) {
 
   requireToolLoopPrecedesBooking(plan);
   requireReceiptReuseIsBinding(plan, byId);
-  requireProviderFaultScopePreserved(
-    plan,
-    byId,
-    caseMap.d2_profile?.evidence_class,
-  );
+  requireProviderFaultScopePreserved(plan, byId, caseMap);
   requireCaseCoverage(plan, byId);
   for (const row of byId.values()) {
     requireValue(
