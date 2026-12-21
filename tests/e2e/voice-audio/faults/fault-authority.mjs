@@ -71,6 +71,16 @@ export function authorizedToolEvent(plan, event) {
   );
 }
 
+// A replay may differ only in its outer generation. Validate that generation
+// with the rest of the envelope, then bind every trace row to the original plan.
+function consistentToolReplay(plan, event) {
+  return (
+    validAuthority(event) &&
+    fields.every((key) => key === "generation" || event[key] === plan[key]) &&
+    authorizedToolTrace(plan, event)
+  );
+}
+
 // Per-call trace in observation order. Do not search for a good subsequence:
 // a second dispatch, even under another generation or name, is a conflict.
 function authorizedToolTrace(plan, event) {
@@ -146,12 +156,10 @@ export function toolHistory(plan, events, nowMs) {
         event.toolCallIdHash !== plan.toolCallIdHash
       )
         continue;
-      // Only current envelopes can trigger. Even an out-of-scope generation
-      // must carry the very same trace, with every row bound to the plan.
       const consistent =
         event.generation === plan.generation
           ? authorizedToolEvent(plan, event)
-          : authorizedToolTrace(plan, event);
+          : consistentToolReplay(plan, event);
       if (!consistent || (trace && !isDeepStrictEqual(trace, event.toolEvents)))
         return null;
       trace = event.toolEvents;
