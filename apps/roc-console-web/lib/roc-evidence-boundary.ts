@@ -3,7 +3,8 @@ import type { UiRefreshMetadata } from "@drts/contracts";
 export type RocEvidenceClaim = "simulation" | "real_vehicle";
 export type RocEvidenceScope = "simulation" | "unverified";
 
-interface RocReadback {
+export interface RocReadback {
+  evidenceScope?: RocEvidenceScope;
   refresh: UiRefreshMetadata;
   usingFallback: boolean;
 }
@@ -20,14 +21,14 @@ interface RocInput {
 // Refresh metadata describes delivery, not hardware attestation. No current
 // ROC endpoint supplies independently verified vehicle/recorder evidence.
 export function supportsRocEvidenceClaim(
-  readback: RocReadback | RocPageReadback,
+  readback: RocReadback,
   claim: RocEvidenceClaim,
 ): boolean {
   return (
     claim === "simulation" &&
     (readback.usingFallback ||
       readback.refresh.source === "sandbox" ||
-      ("evidenceScope" in readback && readback.evidenceScope === "simulation"))
+      readback.evidenceScope === "simulation")
   );
 }
 

@@ -9,7 +9,10 @@ import {
   type RocAlertViewModel,
   type RocVehicleViewModel,
 } from "../lib/roc-page-data";
-import type { RocPageReadback } from "../lib/roc-evidence-boundary";
+import {
+  supportsRocEvidenceClaim,
+  type RocReadback,
+} from "../lib/roc-evidence-boundary";
 import type { RocEvidenceSource } from "../lib/roc-fixtures";
 
 const EVIDENCE_TONE: Record<RocEvidenceSource, CanvasPillTone> = {
@@ -156,14 +159,11 @@ export function RocStatePill({
   );
 }
 
-export function RocRefreshBanner({
-  refresh,
-  usingFallback,
-  evidenceScope,
-  locale,
-}: RocPageReadback & { locale: Locale }) {
+export function RocRefreshBanner(props: RocReadback & { locale: Locale }) {
+  const { refresh, usingFallback, locale } = props;
+  const simulation = supportsRocEvidenceClaim(props, "simulation");
   const messages = [
-    t(`runtime.${evidenceScope}`, locale),
+    t(simulation ? "runtime.simulation" : "runtime.unverified", locale),
     usingFallback && t("runtime.fallback", locale),
     refresh.dataFreshness !== "fresh" && t("runtime.refreshHint", locale),
   ];

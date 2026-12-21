@@ -15,12 +15,17 @@ import { RocRefreshBanner } from "../../../apps/roc-console-web/components/roc-s
 import { supportsRocEvidenceClaim } from "../../../apps/roc-console-web/lib/roc-evidence-boundary";
 import {
   FALLBACK_ALERTS,
+  FALLBACK_OVERVIEW,
   FALLBACK_PROVIDER_HEALTH,
   FALLBACK_TAKEOVERS,
   FALLBACK_VEHICLES,
 } from "../../../apps/roc-console-web/lib/roc-fixtures";
 import {
   getRocAlertsPageData,
+  getRocHandoverPageData,
+  getRocIncidentsPageData,
+  getRocOverviewPageData,
+  getRocVehiclesPageData,
   getRocTakeoverPageData,
   getRocEvidencePageData,
   getRocReportsPageData,
@@ -41,6 +46,7 @@ vi.mock("../../../apps/roc-console-web/lib/server-locale", () => ({
 
 const options = { source: "sandbox", staleAfterMs: 5000 } as const;
 const responses = {
+  "/api/roc/overview": buildUiReadModelResource(FALLBACK_OVERVIEW, options),
   "/api/roc/takeovers": buildUiReadModelList(FALLBACK_TAKEOVERS, options),
   "/api/roc/vehicles": buildUiReadModelList(FALLBACK_VEHICLES, options),
   "/api/roc/alerts": buildUiReadModelList(FALLBACK_ALERTS, options),
@@ -90,6 +96,7 @@ it.each([
         source: takeovers,
       });
       expect(data.usingFallback).toBe(alerts === "offline");
+      expect(data.evidenceScope).toBe(scope);
       expect(rows.length).toBeGreaterThan(0);
       for (const row of rows) expect(row.evidenceScope).toBe(scope);
       expect(supportsRocEvidenceClaim(data, "real_vehicle")).toBe(false);
@@ -123,6 +130,40 @@ it.each([
   },
 );
 
+it("keeps a secondary sandbox warning when there are no rows", async () => {
+  get.mockImplementation(async (path: keyof typeof responses) =>
+    path === "/api/roc/takeovers"
+      ? buildUiReadModelList([], { ...options, source: "live" })
+      : responses[path],
+  );
+  vi.mocked(getServerLocale).mockResolvedValue("en");
+  for (const Page of [EvidencePage, ReportsPage]) {
+    expect(renderToStaticMarkup(await Page())).toContain("Simulation only");
+  }
+});
+
+it("includes secondary alerts across other multi-source ROC pages", async () => {
+  get.mockImplementation(async (path: keyof typeof responses) => {
+    const response = responses[path];
+    return path === "/api/roc/alerts"
+      ? response
+      : { ...response, refresh: { ...response.refresh, source: "live" } };
+  });
+  for (const data of await Promise.all([
+    getRocOverviewPageData(),
+    getRocVehiclesPageData(),
+    getRocVehicleDetailPageData("AV-7715"),
+    getRocTakeoverPageData(),
+    getRocIncidentsPageData(),
+    getRocHandoverPageData(),
+  ])) {
+    expect(data.refresh.source).toBe("live");
+    expect(data.usingFallback).toBe(false);
+    expect(data.evidenceScope).toBe("simulation");
+    expect(supportsRocEvidenceClaim(data, "real_vehicle")).toBe(false);
+  }
+});
+
 it("labels even a fresh, successful sandbox read as simulation", async () => {
   const data = await getRocEvidencePageData();
   expect(data.usingFallback).toBe(false);
@@ -136,8 +177,17 @@ it("labels even a fresh, successful sandbox read as simulation", async () => {
 });
 
 it("keeps sealed fixture files in simulation even on a successful vehicle lookup", async () => {
+  get.mockImplementation(async (path: keyof typeof responses) => {
+    const response = responses[path];
+    return { ...response, refresh: { ...response.refresh, source: "live" } };
+  });
   const data = await getRocVehicleDetailPageData("AV-7720");
   expect(data.usingFallback).toBe(false);
+  expect(data.evidenceScope).toBe("simulation");
+  expect(supportsRocEvidenceClaim(data, "real_vehicle")).toBe(false);
+  const withoutFiles = await getRocVehicleDetailPageData("AV-7715");
+  expect(withoutFiles.evidenceFiles).toEqual([]);
+  expect(withoutFiles.evidenceScope).toBe("unverified");
   expect(data.evidenceFiles).toContainEqual(
     expect.objectContaining({
       source: "device_recorded",

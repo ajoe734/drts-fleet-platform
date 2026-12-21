@@ -70,7 +70,11 @@ export default async function IncidentsPage() {
               key={incident.incidentId}
               title={
                 <span
-                  style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                  }}
                 >
                   {incident.incidentId} · {incident.title}
                   <Pill
@@ -128,8 +132,7 @@ export default async function IncidentsPage() {
                   },
                   {
                     k: t("reports.columns.evidence", locale),
-                    v:
-                      incident.source === "takeover_discrepancy" ? "1" : "—",
+                    v: incident.source === "takeover_discrepancy" ? "1" : "—",
                     mono: true,
                   },
                 ]}
