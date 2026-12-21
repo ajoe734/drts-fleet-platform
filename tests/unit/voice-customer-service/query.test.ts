@@ -5,8 +5,7 @@ import type {
   VoiceCapabilityTokenClaims,
   VoiceOperationReceiptView,
 } from "@drts/contracts";
-import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
-import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import type {
   VoiceBookingRepository,
@@ -224,24 +223,24 @@ function makeOrder(overrides: Partial<OwnedOrderRecord>): OwnedOrderRecord {
 function makeOwnedMobilityStub(
   orders: ReadonlyMap<string, OwnedOrderRecord>,
 ): OwnedMobilityService {
-  return {
-    requireOrder: (orderId: string) => {
-      const order = orders.get(orderId);
-      if (!order) throw new Error("order not found");
-      return order;
-    },
-    getOrderForRead: async (orderId: string) => {
-      const order = orders.get(orderId);
-      if (!order) {
-        throw new ApiRequestError(404, "ORDER_NOT_FOUND", "Order not found.");
-      }
-      return order;
-    },
-    getActiveDispatchJobForOrder: () => null,
-    getLatestDispatchJobForOrder: () => null,
-    getActiveDispatchAssignmentForOrder: () => null,
-    getActiveDriverTaskForAssignment: () => null,
-  } as unknown as OwnedMobilityService;
+  const service = new OwnedMobilityService(
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    undefined,
+    {
+      isEnabled: () => true,
+      findOrderById: async (id: string) => orders.get(id) ?? null,
+    } as never,
+  );
+  // The in-memory dispatch projection reads synchronously from the same store.
+  vi.spyOn(service, "requireOrder").mockImplementation((id) => {
+    const order = orders.get(id);
+    if (!order) throw new Error("order not found");
+    return order;
+  });
+  return service;
 }
 
 function makePorts(
@@ -448,6 +447,117 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
           run("list_bookings", args, "exec-filter"),
       };
     }
+
+    function airportTrips(
+      first = "2026-12-31T16:00:00.000Z",
+      second = "2026-12-31T17:00:00.000Z",
+    ) {
+      const trip = (orderId: string, requestedAt: string) =>
+        makeOrder({
+          orderId,
+          status: "cancelled",
+          pickup: { ...makeOrder({}).pickup, address: "松山機場" },
+          bookingQualification: {
+            requestedAt,
+          } as OwnedOrderRecord["bookingQualification"],
+        });
+      const orders = new Map([
+        ["A", trip("A", first)],
+        ["B", trip("B", second)],
+      ]);
+      const { run } = makePorts(
+        makeRepoStub({ boundOrders: [], grantedOrderRefs: ["A", "B"] }),
+        orders,
+      );
+      return {
+        orders,
+        list: (args: Record<string, unknown>) =>
+          run("list_bookings", args, "exec-airport"),
+      };
+    }
+
+    it.each(["明天那一趟", "松山機場"])(
+      "does not infer a unique %s trip from a transient read failure",
+      async (hint) => {
+        const clock = vi
+          .spyOn(Date, "now")
+          .mockReturnValue(Date.parse("2026-12-30T16:01Z"));
+        try {
+          const { list, orders } = airportTrips();
+          const args = { hint, status: "cancelled" };
+          const ambiguous = { outcome: "needs_input", data: { bookings: [] } };
+          expect(await list(args)).toMatchObject(ambiguous);
+
+          const get = orders.get.bind(orders);
+          const read = vi.spyOn(orders, "get").mockImplementation((id) => {
+            if (id === "B") throw new Error("read timed out");
+            return get(id);
+          });
+          expect(await list(args)).toMatchObject({
+            outcome: "unavailable",
+            retryable: true,
+            data: { bookings: [] },
+          });
+          expect((await list({})).data.bookings).toMatchObject([
+            { booking_ref: "A" },
+            { booking_ref: "B", status: "unknown" },
+          ]);
+          read.mockRestore();
+          expect(await list(args)).toMatchObject(ambiguous);
+          orders.delete("B");
+          expect(await list(args)).toMatchObject({
+            outcome: "ok",
+            data: { bookings: [{ booking_ref: "A" }] },
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
+
+    const halfMs = "2026-12-31T16:00:00.0005Z";
+    const sameHalfMs = "2027-01-01T00:00:00.000500+08:00";
+    it.each([
+      { args: { to: halfMs }, expected: "A" },
+      { args: { from: halfMs }, expected: "B" },
+      {
+        args: { from: "2026-12-31T16:00:00.000Z", to: sameHalfMs },
+        expected: "A",
+      },
+    ])(
+      "preserves sub-millisecond bounds for $args",
+      async ({ args, expected }) => {
+        expect(await airportTrips().list(args)).toMatchObject({
+          outcome: "ok",
+          data: { bookings: [{ booking_ref: expected }] },
+        });
+      },
+    );
+
+    it.each(["2026-12-31T16:00:00.000501Z", "2026-12-31T16:00:00.0005000001Z"])(
+      "compares pickup %s within a millisecond and respects equivalent offsets",
+      async (later) => {
+        const { list } = airportTrips(sameHalfMs, later);
+        expect((await list({})).data.bookings).toMatchObject([
+          { booking_ref: "B" },
+          { booking_ref: "A" },
+        ]);
+        expect(await list({ from: halfMs, to: later })).toMatchObject({
+          outcome: "ok",
+          data: { bookings: [{ booking_ref: "A" }] },
+        });
+        expect(
+          await list({ from: later, to: "2026-12-31T16:00:00.001Z" }),
+        ).toMatchObject({
+          outcome: "ok",
+          data: { bookings: [{ booking_ref: "B" }] },
+        });
+        expect(await list({ from: halfMs, to: sameHalfMs })).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+      },
+    );
 
     it("orders by instant descending, ref ascending for ties, unknown times last", async () => {
       const { list } = fixture();
