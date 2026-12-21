@@ -219,7 +219,9 @@ rejects(
   multiRefIds[0],
   `cross-case audio_input replaced with ${triggerOnlyIds[0]}`,
   (d2, input) => {
-    d2.audio_input = structuredClone(d2Of(input, triggerOnlyIds[0]).audio_input);
+    d2.audio_input = structuredClone(
+      d2Of(input, triggerOnlyIds[0]).audio_input,
+    );
   },
 );
 for (const id of triggerOnlyIds) {
@@ -227,9 +229,7 @@ for (const id of triggerOnlyIds) {
     id,
     `cross-case audio_input replaced with ${multiRefIds[0]}`,
     (d2, input) => {
-      d2.audio_input = structuredClone(
-        d2Of(input, multiRefIds[0]).audio_input,
-      );
+      d2.audio_input = structuredClone(d2Of(input, multiRefIds[0]).audio_input);
     },
   );
 }
