@@ -344,3 +344,28 @@ Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`
 **本機診斷**。第 17 次執行後在 harness 新增 `diagnostics.readback`，不回填舊收據。以 worker 的 `confirmation_readback_completed` 起算，第一筆非 false 的語音幀及收音序號從 1 起算。記錄檢查結果、最大毫秒、隔離判斷、方法呼叫及例外、釋放次數與前十次相對毫秒，以及主連線的收發計數和關閉碼。Gemini 無選配 begin 方法時記 `begin_available=0`。通話後 IPC 缺失或格式錯誤記 null。原判準不變。
 
 `7d13234bb` 的 `local-checks.txt`、`local-*.log` 記錄限時離線 58、19、469 項通過，型別、lint、格式、語法、匯入及 trailers 均通過。`observed.cmd` 核對 12 組開線、捨棄和語音幀結果與原版相同。`ipc.cmd` 以原始碼對應編譯模組路徑，僅測載入和 IPC。新診斷未在 hosted 執行，仍需 Supervisor 核定後才能推送。
+
+### C04 第 18 次執行前的聲線對照
+
+候選 `7b7d9adfc` 合入 #4290、#4292。沿用第 17 次的記憶體 Wire 探針，以 20 ms 步進，播完 1246 幀覆誦後再回答。正式通話的回音歷史只收系統送出的音訊。下列 `prior`、`pickup` 則刻意用 `caller.py` 產生與來電者相同聲線的歷史。
+
+- **同聲線的兩組拒絕回答仍遭捨棄。** `prior`（173 幀）接 `reject` 在索引 49 判定未定，`pickup`（155 幀）接 `reject` 在索引 47 判定未定。兩組都沒有開啟隔離連線，不能算完成拒絕。兩組 `confirm` 都在索引 72 開啟一次。
+- 換用不同聲線 `cmn+f3`（280 幀），`confirm` 和 `reject` 分別在索引 72 和 76 開啟一次隔離連線。無歷史、尾段、`prior`、`pickup` 和不同聲線這五組重播都沒有開線。
+- 探針索引從 0 起算。`observed.log` 中上述兩組未定分別對應從 1 起算的第 18、16 個有聲幀及第 50、48 個收音封包。這些數字只描述離線對照，兩通實測另查各自收據的 `diagnostics.readback`。
+
+主工作區證據在 `.local/voice-e2e-live-provider-001-dev-4/694509793/20261221T1807Z/`。原 `wire.cmd` 與擴充的 `compare.cmd` 均退出 1，詳見 `original.log`、`wire.log`。15 組觀測前後行為一致，見 `observed.log`、`identity.log`。同版離線 58、19、475、14 項測試及型別、lint、格式檢查通過，見 `local-checks.txt`。
+
+### C04 第 18 次執行結果
+
+[PR #4054 的 run 50866879350，job 157003199382](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50866879350/job/157003199382) 測試的是 `7b7d9adfcff9ea150cf3a5af7351c287a0a2da37`。**兩案均失敗**。兩通都有不同的合成 Call-ID 及 session，SIP INVITE、BYE 都回 200，雙向 RTP/WAV 雜湊齊全。正式 API 版本相符，隔離庫為 PostgreSQL 16.16、PostGIS 3.7.0，149 個遷移。兩通均使用 `ari_loopback` 及 Vertex `gemini-live-2.5-flash-native-audio`（`v1beta1`），各一條主連線、零條隔離確認連線。通話 API 沒有 429。
+
+- **B01** 用兩個已驗證的選點完成 `prepare_booking`。主連線序號 338 呼叫 `present_confirmation` 成功，覆誦完成回報 201。代次 108、序號 1、標記 1。依 `conversation.mjs` 的播放及提案核對，第 4954 個回傳包後送出 82 幀 confirm。收音共 5208 包。覆誦回報後，主連線序號 455 的 `respond_to_confirmation` 要求 confirm，API 回 201，業務結果為 `rejected / CONFIRMATION_SOURCE_AMBIGUOUS`。提案仍為 `awaiting_confirmation`，票據仍為 `awaiting_answer`。沒有完成隔離確認、建單或派單。
+- **B01 的觀測缺口**。通話耗時 210070 ms，停在 `confirm_and_dispatch`。`diagnostics.readback=null`，無法取得逐幀檢查、首個非 false 有聲幀及收音序號、隔離判斷、請求、釋放或主線事件計數。`runtime.mjs` 的 `exercise` 在 210000 ms 設有中止及終止 worker 的計時器，`collectReadback` 在 `dial` 結束後才取 IPC 統計。收據無法確認缺失原因。多出的 254 包以回答開始前的收音量為基準，無法據此證明主線在回答播完後的活動，也無法判定回音檢查結果。`voice-confirmation.service.ts` 兩處可回傳該錯誤，缺少來源與證據驗證失敗無法再細分。
+- **B01-reject** 在四次選點請求收到 `ORDER_VERSION_CHANGED` 後，最終以驗證過的兩點完成 `prepare_booking`。第六輪後停在 `model_response / branch_limit`，未呼叫 `present_confirmation`，未覆誦、未送出 reject、未呼叫 `respond_to_confirmation`。最終 session 無提案，確認狀態為 `absent`。觀測器的完成、收音、有聲幀、各種檢查結果、隔離判斷、請求、釋放、覆誦後主線事件計數皆為零，兩個首幀欄位皆為 null。
+- **分支重現**。六輪依序為 `request / route / affirm / affirm / pickup / affirm`。尚未達十輪上限，只有 affirm 達三次。將此歷史與合成問句交給 `policy.mjs` 的 `nextTurn`，第三次 affirm 允許，第四次觸發 `needs_input_loop`，由 `conversation.mjs` 的 `stallCode` 歸為 `branch_limit`。同一歷史仍允許 pickup。此對照沒有還原當次問句。
+
+兩通的資料庫讀回均為 `decision=null`，`consumed`、`receipts`、`orders`、`dispatch`、`jobs`、`assignments`、`tasks` 各為 0。拒絕案沒有有效提案覆誦後的拒絕與票據失效證據。原卡、COMPOSE 及 86-RUN smoke 第 2、3 項均未通過本次驗收，沒有真 PBX 證據。
+
+主工作區增量在 `.local/voice-e2e-live-provider-001-dev-4/7b7d9adfc/20261221T1834Z/`。原件 `17467447129.zip` SHA-256 為 `f66d5f969235d152e8afb2ec31fb7c31092b2d2edd7b194c47fb5064cfcd4495`，`receipt.json` 為 `5871d75519942b88a1e0396be0cdd8d8e3d7fd85723c20632e485c5abe31ee5d`。從工作樹執行 `timeout 55s bash "$e/verify.cmd"`（`e` 為該目錄絕對路徑）退出 0，核對兩個失敗結果、分支對照與歷史原件，詳見 `verify.log`。依 `callCost` 重算 27、25 筆用量樣本，分別 US$0.321045、US$0.380304，Geo 均為零。本次 US$0.701349，累計 US$2.510598，上限 US$5。
+
+`jobs.json` 記錄執行與收集步驟失敗。`collect.py` 在檢查通過條件前已寫出收據，上傳及 `Remove this job` 成功。`withVoiceAudioDatabase` 及 `entry.sh` 有清理流程，沒有逐庫 DROP 或 PostgreSQL 停止成功的獨立回執。一般 CI 50866879113 成功，整合 CI 50866879242 查詢時仍在執行。
