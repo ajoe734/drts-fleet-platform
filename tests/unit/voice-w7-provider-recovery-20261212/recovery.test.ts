@@ -7343,10 +7343,12 @@ it.each([
     mode,
   })),
   { source: "one reselected", mode: "unchanged" },
-  ...["unchanged", "expired", "reselected"].map((mode) => ({
-    source: "both reselected",
-    mode,
-  })),
+  ...["unchanged", "expired", "reselected", "removed", "lost edit"].map(
+    (mode) => ({
+      source: "both reselected",
+      mode,
+    }),
+  ),
 ])(
   "C02 omitted task_ref borrowed stop from a completed trip ($source, $mode)",
   async ({ source, mode }) => {
@@ -7358,10 +7360,12 @@ it.each([
     const prior = [...d.proposals.values()][0]!;
     await confirmProposal(f, d, prior.proposalRef);
     const wire = await reconnect();
+    const beforeEdits = f.store.writes.length;
     const end =
       source === "original"
         ? dropoff
         : await select(choice, dropoff.resolution_version);
+    expect(f.store.writes).toHaveLength(beforeEdits);
     const pickup = await select(
       await search(
         "pickup",
@@ -7375,6 +7379,8 @@ it.each([
       pickup_location_ref: pickup.location_ref,
       dropoff_location_ref: end.location_ref,
     };
+    if (source === "both reselected")
+      expect(f.store.writes).toHaveLength(beforeEdits);
     wire.propose("resumed", "later", "prepare_booking", next);
     await tick();
     expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
@@ -7408,11 +7414,28 @@ it.each([
       const latest = await select(choice, end.resolution_version);
       expect(latest.location_ref).not.toBe(end.location_ref);
     }
+    const gate = mode === "lost edit" ? holdToolReply(f, "edit") : undefined;
+    if (gate) {
+      wire.propose("resumed", "edit", "resolve_location", {
+        mode: "select",
+        field: "dropoff",
+        location_task_ref: end.location_task_ref,
+        expected_resolution_version: end.resolution_version,
+        candidate_ref: choice.candidates[0]!.candidate_ref,
+      });
+      await tick();
+      expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
+      expect(d.locations.get(end.location_task_ref)!.resolutionVersion).toBe(
+        end.resolution_version + 1,
+      );
+    }
     const writes = f.store.writes.length;
     wire.close();
     await tick(500);
     const final = f.wires[2]!;
     final.ready();
+    await tick();
+    gate?.release();
     await tick();
     const { tasks } = restoredProjection(final);
     const receipt = tasks.find((t) => t.task_ref === prior.taskRef)!;
@@ -7454,6 +7477,51 @@ it.each([
     expect(d.rows.size).toBe(2);
   },
 );
+
+it("C02 omitted task_ref borrowed stop never falls back to two unlisted rows of a completed trip", async () => {
+  const { f, d, original, args, reconnect, search, select } =
+    await preparedOmittedTrip();
+  await confirmProposal(f, d, original.proposalRef);
+  const wire = await reconnect();
+  // The completed task had used placeholders. Its own new rows have
+  // never belonged to the snapshot and cannot be read back as collecting.
+  const pickup = await select(
+    await search("pickup", "Elsewhere", original.taskRef),
+  );
+  const dropoff = await select(
+    await search("dropoff", "Start", original.taskRef),
+  );
+  wire.propose("resumed", "later", "prepare_booking", {
+    ...args,
+    pickup_location_ref: pickup.location_ref,
+    dropoff_location_ref: dropoff.location_ref,
+  });
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["later", "ok"]);
+  const later = [...d.proposals.values()].at(-1)!;
+  for (const stop of [pickup, dropoff])
+    expect(f.store.writes.at(-1)!.content.locationTaskRefs).not.toContain(
+      stop.location_task_ref,
+    );
+  const writes = f.store.writes.length;
+  wire.close();
+  await tick(500);
+  const final = f.wires[2]!;
+  final.ready();
+  await tick();
+  const draft = restoredProjection(final).tasks.find(
+    (t) => t.task_ref === later.taskRef,
+  )!;
+  expect(draft.revalidation).toBeUndefined();
+  expect(draft.partial_preparation!.args).not.toHaveProperty(
+    "pickup_location_ref",
+  );
+  expect(draft.partial_preparation!.args).not.toHaveProperty(
+    "dropoff_location_ref",
+  );
+  expect(f.store.writes).toHaveLength(writes);
+  expect(d.proposals.size).toBe(2);
+});
 
 it.each(["pickup", "dropoff"] as const)(
   "C02 omitted task_ref interrupted first own %s search leaves only the terms of the merged draft",
