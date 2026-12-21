@@ -7523,10 +7523,14 @@ it("C02 omitted task_ref borrowed stop never falls back to two unlisted rows of 
   expect(d.proposals.size).toBe(2);
 });
 
-it.each(["pickup", "dropoff"] as const)(
-  "C02 omitted task_ref interrupted first own %s search leaves only the terms of the merged draft",
-  async (field) => {
-    const { f, d, first, args, original, reconnect } =
+it.each(
+  (["pickup", "dropoff"] as const).flatMap((field) =>
+    [false, true].map((complete) => ({ field, complete })),
+  ),
+)(
+  "C02 omitted task_ref interrupted first own $field search across two reconnects (complete=$complete)",
+  async ({ field, complete }) => {
+    const { f, d, first, args, original, reconnect, search, select } =
       await preparedOmittedTrip();
     const gate = holdToolReply(f, "own");
     const writes = f.store.writes.length;
@@ -7581,8 +7585,107 @@ it.each(["pickup", "dropoff"] as const)(
     expect(wire.outputs().at(-1)).toEqual(["renew", "rejected"]);
     expect(f.store.writes).toHaveLength(writes);
     expect(d.proposals.size).toBe(1);
+    const corrected = complete
+      ? {
+          pickup_location_ref: (
+            await select(await search("pickup", "Elsewhere", original.taskRef))
+          ).location_ref,
+          dropoff_location_ref: (
+            await select(await search("dropoff", "Start", original.taskRef))
+          ).location_ref,
+        }
+      : undefined;
+    wire.close();
+    await tick(500);
+    const final = f.wires[2]!;
+    final.ready();
+    await tick();
+    const second = restoredProjection(final).tasks.findIndex(
+      (t) => t.task_ref === original.taskRef,
+    );
+    if (!corrected) {
+      const stillPartial = restoredProjection(final).tasks[second]!;
+      expect(stillPartial.revalidation).toBeUndefined();
+      expect(stillPartial.partial_preparation).toEqual(
+        draft.partial_preparation,
+      );
+      expect(stillPartial.locations).toBeUndefined();
+      expect(f.store.writes).toHaveLength(writes);
+      return;
+    }
+    const call = restoredPreparation(final, second);
+    expect(call.args).toMatchObject({
+      ...args,
+      ...corrected,
+      task_ref: original.taskRef,
+    });
+    final.start("last");
+    final.propose("last", "corrected", call.name, call.args);
+    await tick();
+    expect(final.outputs().at(-1)).toEqual(["corrected", "ok"]);
+    expect(d.rows.size).toBe(1);
+    expect([...d.proposals.values()].at(-1)).toMatchObject({
+      operationRef: original.operationRef,
+      locationEvidenceRefs: [
+        corrected.pickup_location_ref,
+        corrected.dropoff_location_ref,
+      ],
+    });
   },
 );
+
+it("C02 omitted task_ref interrupted first own search leaves another trip with a rejected search intact", async () => {
+  const { f, d, first, args, original, search, select, reconnect } =
+    await preparedOmittedTrip();
+  const other = {
+    ...args,
+    pickup_location_ref: (await select(await search("pickup", "End")))
+      .location_ref,
+    dropoff_location_ref: (await select(await search("dropoff", "Start")))
+      .location_ref,
+  };
+  first.propose("initial", "return", "prepare_booking", other);
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["return", "ok"]);
+  const second = [...d.proposals.values()].at(-1)!;
+  const writes = f.store.writes.length;
+  const edit = { mode: "search", field: "pickup", description: "Elsewhere" };
+  d.state.session.conversationMode = "connecting";
+  first.propose("initial", "denied", "resolve_location", {
+    ...edit,
+    task_ref: second.taskRef,
+  });
+  await tick();
+  expect(first.outputs().at(-1)).toEqual(["denied", "rejected"]);
+  expect(d.locations.size).toBe(4);
+  d.state.session.conversationMode = "active";
+  const gate = holdToolReply(f, "own");
+  first.propose("initial", "own", "resolve_location", {
+    ...edit,
+    task_ref: original.taskRef,
+  });
+  await tick();
+  expect(d.locations.size).toBe(5);
+  const wire = await reconnect();
+  gate.release();
+  await tick();
+  expect(f.store.writes).toHaveLength(writes);
+  const { tasks } = restoredProjection(wire);
+  const call = restoredPreparation(
+    wire,
+    tasks.findIndex((t) => t.task_ref === second.taskRef),
+  );
+  expect(call.args).toMatchObject({ ...other, task_ref: second.taskRef });
+  expect(
+    tasks.find((t) => t.task_ref === original.taskRef)!.revalidation,
+  ).toBeUndefined();
+  wire.propose("resumed", "valid", call.name, call.args);
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual(["valid", "ok"]);
+  expect([...d.proposals.values()].at(-1)!.operationRef).toBe(
+    second.operationRef,
+  );
+});
 
 it.each(["pickup", "dropoff"] as const)(
   "C02 omitted task_ref requires both stops on the booking task after its own %s correction",
