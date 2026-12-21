@@ -270,7 +270,7 @@ export class DriverPushRegistrationService {
     };
   }
 
-  async registerDevice(
+  async registerPushTarget(
     identity: BootstrapRequestIdentity | null,
     body: unknown,
     requestId?: string,

@@ -38,7 +38,7 @@ export class DriverPushRegistrationController {
     const resolvedRequestId = trimmedRequestId ?? randomUUID();
     const effectiveIdempotencyKey =
       trimmedIdempotencyKey ?? trimmedRequestId ?? null;
-    const registered = await this.registrationService.registerDevice(
+    const registered = await this.registrationService.registerPushTarget(
       identity,
       body,
       resolvedRequestId,
