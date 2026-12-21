@@ -748,6 +748,86 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     15000,
   );
 
+  it.each(["unanswered", "question", "collecting", "judging"] as const)(
+    "plays complete replies after overflow protection ends (%s)",
+    async (phase) => {
+      const sent: Uint8Array[] = [];
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+        playConfirmationReadback: playPackets(longPrompt()),
+        pbx: {
+          sendAudio: (_id, chunk, transmit) => {
+            sent.push(chunk);
+            transmit?.();
+          },
+          flush: () => undefined,
+        },
+      });
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        const second = Buffer.concat(
+          Array.from({ length: 50 }, () => readbackToneFrame(0)),
+        );
+        function reply() {
+          const start = sent.length;
+          for (let i = 0; i < 12; i++) sendGeminiAudio(primary, second);
+          primary.message({ serverContent: { turnComplete: true } });
+          return Buffer.concat(sent.slice(start));
+        }
+        function speak() {
+          for (let i = 0; i < 10; i++)
+            route.handleInboundAudio(makeSpeechMuLawFrame(1501));
+        }
+        if (phase !== "unanswered") {
+          speak();
+          if (phase === "collecting") expect(reply()).toHaveLength(40000);
+          sendSilenceFrames(route, 16);
+          await tick();
+          expect(sockets).toHaveLength(2);
+          const child = sockets[1]!;
+          child.open();
+          child.message({ setupComplete: { sessionId: "isolated" } });
+          await tick();
+          if (phase === "judging") expect(reply()).toHaveLength(40000);
+          child.message({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: "question",
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: PROPOSAL_REF, decision: "unclear" },
+                },
+              ],
+            },
+          });
+          await tick();
+          expect(confirmCalls.map((call) => call.decision)).toEqual([
+            "unclear",
+          ]);
+        } else {
+          // Only the first oversized response may be cut before caller onset.
+          expect(reply()).toHaveLength(40000);
+        }
+        const expected = Buffer.concat(Array(12).fill(second));
+        const replies = [reply(), reply(), reply()];
+        expect(replies.map((audio) => audio.length)).toEqual([
+          96000, 96000, 96000,
+        ]);
+        for (const audio of replies) expect(audio.equals(expected)).toBe(true);
+
+        // Once unindexed speech was allowed, a later yes needs a fresh readback.
+        const count = sockets.length;
+        speak();
+        sendSilenceFrames(route, 16);
+        await tick();
+        expect(sockets).toHaveLength(count);
+      } finally {
+        route.close();
+      }
+    },
+    15000,
+  );
+
   it("keeps OpenAI readback private and cancels an oversized response before PBX admission", async () => {
     const sent: Uint8Array[] = [];
     const { route, sockets } = setupOpenAiConfirmationRoute({
