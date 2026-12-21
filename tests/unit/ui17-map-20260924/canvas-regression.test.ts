@@ -1,13 +1,30 @@
-import { describe, test, expect } from "vitest";
+import { afterEach, describe, test, expect, vi } from "vitest";
 import { evaluateAddressSubmitGate } from "../../../packages/ui-web/src/address-map-app-support";
 import {
   buildCallcenterMapOrderCommand,
   getCallcenterMapBookingGate,
 } from "../../../apps/ops-console-web/app/callcenter/map-booking";
 import {
+  createDefaultPartnerBookingDraft,
   getPartnerMapSubmitGate,
   type PartnerBookingDraftValues,
 } from "../../../apps/partner-booking-web/lib/partner-booking-form";
+
+import {
+  createPartnerSessionFromAccessToken,
+  getPublicPartnerEntry,
+} from "../../../apps/partner-booking-web/lib/api-client";
+import { submitPartnerProgramBooking } from "../../../apps/partner-booking-web/lib/submit-partner-booking";
+
+// Resolve the embedded airport error mapper with its own app aliases.
+vi.mock(
+  "@/lib/api-client",
+  () => import("../../../apps/partner-booking-web/lib/api-client"),
+);
+vi.mock(
+  "@/lib/translations",
+  () => import("../../../apps/partner-booking-web/lib/translations"),
+);
 
 describe("UI17-MAP-20260924 gate behavior regressions", () => {
   const validAddress = {
@@ -284,7 +301,7 @@ describe("R7b/R7c real component/handler regressions", () => {
     });
   });
 
-  test("active partner booking map gate allows outage fallback with pins, blocks not_serviceable, and requires coordinates without text fallback", () => {
+  describe("active partner booking", () => {
     const providerDown = {
       available: false,
       degraded: true,
@@ -314,43 +331,162 @@ describe("R7b/R7c real component/handler regressions", () => {
       reasonCodes: ["ok"],
     };
 
-    expect(
-      getPartnerMapSubmitGate({
-        draft,
-        pickup: validAddress,
-        dropoff: validAddress,
-        serviceability: serviceable,
-        providerState: providerDown,
-      }),
-    ).toEqual({
-      blocking: false,
-      code: "dispatch_manual_review_required",
-    });
+    test("allows outage fallback with pins, blocks outside the area and requires coordinates", () => {
+      expect(
+        getPartnerMapSubmitGate({
+          draft,
+          pickup: validAddress,
+          dropoff: validAddress,
+          serviceability: serviceable,
+          providerState: providerDown,
+        }),
+      ).toEqual({
+        blocking: false,
+        code: "dispatch_manual_review_required",
+      });
 
-    expect(
-      getPartnerMapSubmitGate({
-        draft,
-        pickup: validAddress,
-        dropoff: validAddress,
-        serviceability: notServiceable,
-        providerState: providerDown,
-      }),
-    ).toEqual({
-      blocking: true,
-      code: "outside_service_area",
-    });
+      expect(
+        getPartnerMapSubmitGate({
+          draft,
+          pickup: validAddress,
+          dropoff: validAddress,
+          serviceability: notServiceable,
+          providerState: providerDown,
+        }),
+      ).toEqual({
+        blocking: true,
+        code: "outside_service_area",
+      });
 
-    expect(
-      getPartnerMapSubmitGate({
-        draft: { pickupAddress: "", dropoffAddress: "" },
-        pickup: null,
-        dropoff: null,
-        serviceability: null,
-        providerState: providerDown,
-      }),
-    ).toEqual({
-      blocking: true,
-      code: "coordinates_required",
+      expect(
+        getPartnerMapSubmitGate({
+          draft: { pickupAddress: "", dropoffAddress: "" },
+          pickup: null,
+          dropoff: null,
+          serviceability: null,
+          providerState: providerDown,
+        }),
+      ).toEqual({
+        blocking: true,
+        code: "coordinates_required",
+      });
     });
+    afterEach(() => vi.unstubAllGlobals());
+
+    test.each(["degraded", "healthy", "outside"] as const)(
+      "serializes the %s map decision at the partner booking POST",
+      async (scenario) => {
+        const entry = {
+          tenantId: "tenant-map",
+          partnerId: "partner-map",
+          programId: "program-map",
+          entrySlug: "sim-airport",
+          businessDispatchSubtype: "credit_card_airport_transfer",
+          status: "active",
+          activeFlag: true,
+          eligibilityMode: "none",
+        };
+        const record = {
+          bookingId: "booking-map",
+          orderId: "order-map",
+          tenantId: entry.tenantId,
+          partnerId: entry.partnerId,
+          partnerProgramId: entry.programId,
+          partnerEntrySlug: entry.entrySlug,
+          eligibilityVerificationId: null,
+          businessDispatchSubtype: entry.businessDispatchSubtype,
+          flightNo: "SIM101",
+          terminal: "T1",
+          direction: "dropoff" as const,
+        };
+        const posts: unknown[] = [];
+        const ok = (data: unknown) =>
+          Response.json({ data, meta: { requestId: "map-review" } });
+        vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+          const path = new URL(url).pathname;
+          if (init?.method === "POST") {
+            posts.push({ path, body: JSON.parse(String(init.body)) });
+            return ok({ booking: record, order: record });
+          }
+          if (path === "/api/partner/entries/sim-airport") return ok(entry);
+          if (
+            path === "/api/partner/bookings/booking-map" ||
+            path === "/api/partner/orders/order-map"
+          )
+            return ok(record);
+          throw new Error("Unexpected partner request " + path);
+        });
+        const siteSession = createPartnerSessionFromAccessToken(
+          "sim-session",
+          await getPublicPartnerEntry(entry.entrySlug),
+        );
+        const dropoff = {
+          ...validAddress,
+          address: draft.dropoffAddress,
+          lat: 25.0797,
+          lng: 121.2342,
+        };
+        const result = await submitPartnerProgramBooking({
+          siteSession,
+          tenantSlug: entry.entrySlug,
+          locale: "en",
+          partnerUserRef: null,
+          referenceToken: null,
+          eligibilityVerificationId: null,
+          submission: {
+            draft: {
+              ...createDefaultPartnerBookingDraft("2099-06-05T08:00:00Z"),
+              ...draft,
+              passengerName: "Map passenger",
+              passengerPhone: "0912000000",
+              cardTier: "SIM",
+              direction: record.direction,
+              flightNo: record.flightNo,
+              terminal: record.terminal,
+            },
+            pickup: validAddress,
+            dropoff,
+            idempotencyKey: "sim-map-" + scenario,
+            serviceability:
+              scenario === "outside" ? notServiceable : serviceable,
+            providerState:
+              scenario === "healthy"
+                ? { available: true, degraded: false, reasonCode: "available" }
+                : providerDown,
+          },
+        });
+        if (scenario === "outside") {
+          expect(result).toMatchObject({
+            ok: false,
+            errorCode: "PARTNER_BOOKING_INVALID",
+          });
+          expect(posts).toHaveLength(0);
+          return;
+        }
+        expect(result).toMatchObject({
+          ok: true,
+          confirmation: {
+            bookingId: record.bookingId,
+            orderId: record.orderId,
+          },
+        });
+        expect(posts).toMatchObject([
+          {
+            path: "/api/partner/bookings",
+            body: { pickup: validAddress, dropoff },
+          },
+        ]);
+        if (scenario === "healthy") {
+          expect(posts[0]).not.toHaveProperty("body.mapFallbackReview");
+        } else {
+          expect(posts[0]).toHaveProperty("body.mapFallbackReview", {
+            reasonCode: "dispatch_manual_review_required",
+            providerAvailable: false,
+            providerDegraded: true,
+            providerReasonCode: "provider_unhealthy",
+          });
+        }
+      },
+    );
   });
 });

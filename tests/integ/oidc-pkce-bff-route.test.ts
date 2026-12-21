@@ -26,6 +26,15 @@ import { deepToSnakeCase } from "../../apps/api/src/common/snake-case.intercepto
 import { TenantPartnerService } from "../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import { AuditNotificationService } from "../../apps/api/src/modules/audit-notification/audit-notification.service";
 
+function expectExpiredCookie(response: Response, name: string) {
+  const cookie = response.headers
+    .getSetCookie()
+    .find((value) => value.startsWith(name + "="));
+  expect(cookie?.split(";")[0]).toBe(name + "=");
+  expect(cookie).toMatch(/;\s*Max-Age=0(?:;|$)/i);
+  expect(cookie).toContain("Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+}
+
 describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integration Suite", () => {
   const jwtAuthService = new JwtAuthService();
   const tenantPartnerService = new TenantPartnerService(
@@ -143,10 +152,7 @@ describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integrat
     const csrfCookie = res.cookies.get(TENANT_CSRF_COOKIE_NAME);
     expect(csrfCookie).toBeDefined();
 
-    const stateCookie = res.cookies.get(TENANT_OIDC_STATE_COOKIE_NAME);
-    expect(
-      stateCookie?.value === "" || stateCookie?.maxAge === 0 || !stateCookie,
-    ).toBe(true);
+    expectExpiredCookie(res, TENANT_OIDC_STATE_COOKIE_NAME);
   });
 
   it("rejects a protocol-relative returnUrl on Tenant Web App BFF callback and falls back to same-origin root", async () => {
@@ -415,10 +421,7 @@ describe("E2E-IAM-IDP-001: Web App BFF Cookie & OIDC PKCE Route Handler Integrat
       TENANT_CSRF_COOKIE_NAME,
       TENANT_OIDC_STATE_COOKIE_NAME,
     ]) {
-      const cookie = logoutRes.cookies.get(cookieName);
-      expect(cookie?.value === "" || cookie?.maxAge === 0 || !cookie).toBe(
-        true,
-      );
+      expectExpiredCookie(logoutRes, cookieName);
     }
   });
 });
