@@ -772,6 +772,58 @@ describe.skipIf(!connectionString)(
       expect(complete.data.purpose).toBe("booking_access");
     });
 
+    it("VOICE-AUTH-CHANNEL-PARITY-20261220 rejects a landline/non-mobile destination for sms_otp honestly against the real PassengerOtpService, with zero persisted writes, and records the actual delivery channel on a subsequent success", async () => {
+      const brandId = `chan_landline_${randomUUID().slice(0, 8)}`;
+      const scopeId = await createScope({ brandId });
+      const session = await createVoiceSession({ scopeId, brandId });
+      const landlinePhone = "0223456789";
+
+      const begin = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: landlinePhone },
+        },
+        "begin_landline",
+      );
+      expect(begin.outcome).toBe("unavailable");
+      expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      // SMS itself is connected; only this specific landline destination
+      // cannot receive it, so the model may retry with another number.
+      expect(begin.data.available_methods).toEqual(["sms_otp"]);
+      expect(begin.suggested_next_actions).toEqual([
+        "begin_identity_verification",
+        "request_handoff",
+      ]);
+      // No SMS dispatched, and no challenge/grant row persisted for the
+      // rejected destination.
+      expect(
+        sentOtpByPhone.has(normalizePhoneForOwnershipMatch(landlinePhone)),
+      ).toBe(false);
+      const grantCountAfterRejection = await pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM voice.identity_grant WHERE voice_session_id = $1",
+        [session.voiceSessionId],
+      );
+      expect(grantCountAfterRejection.rows[0]?.count).toBe("0");
+
+      // A genuinely SMS-capable mobile number on the same session still
+      // succeeds, and the persisted grant records the actual channel used.
+      const mobilePhone = "0912000888";
+      const complete = await completeOtpViaGateway(
+        session,
+        mobilePhone,
+        "booking_access",
+        "landline_fallback",
+      );
+      const grantRow = await pool.query<{ verified_method: string }>(
+        "SELECT verified_method FROM voice.identity_grant WHERE grant_ref = $1",
+        [String(complete.data.grant_ref)],
+      );
+      expect(grantRow.rows[0]?.verified_method).toBe("sms_otp");
+    });
+
     it("C09 filters OTP-authorized trips by Taipei pickup day, status and hint with stable time ties", async () => {
       const brandId = `query_${randomUUID().slice(0, 8)}`;
       const scopeId = await createScope({ brandId });

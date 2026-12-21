@@ -8,6 +8,7 @@ import type {
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { canonicalOtpTarget } from "../../../apps/api/src/modules/passenger-app/otp/passenger-otp.service";
 import type { PassengerOtpService } from "../../../apps/api/src/modules/passenger-app/otp/passenger-otp.service";
 import { VoiceBookingAuthorizationService } from "../../../apps/api/src/modules/voice-booking/voice-booking-authorization.service";
 import type {
@@ -233,26 +234,32 @@ function makeAuthRepositoryStub(
   const otpState = new Map<string, string>();
   let chalSeq = 0;
   const makePorts = (expectedCode = "246810", smsAvailable = true) => {
-    const otp = {
-      providers: vi.fn(() => ({
-        providers: smsAvailable ? (["phone"] as const) : [],
-      })),
-      request: vi.fn(async (input: { target: string }) => {
+    const providers = vi.fn(() => ({
+      providers: smsAvailable ? (["phone"] as const) : [],
+    }));
+    const request = vi.fn(
+      async (input: { provider: "phone"; target: string }) => {
+        // Run the real target validation PassengerOtpService performs (e.g.
+        // a TW landline fails canonicalOtpTarget) so a rejected destination
+        // is never masked by a double that fabricates success regardless of
+        // the destination's shape.
+        canonicalOtpTarget(input.provider, input.target);
         // deliverVoiceIdentityOtp requires a 43-char base64url-shaped challenge.
         const challenge = `chal_tok_${++chalSeq}`.padEnd(43, "0");
         otpState.set(challenge, `${input.target}:${expectedCode}`);
         return { success: true, challenge };
-      }),
-      verify: vi.fn(
-        async (input: { target: string; code: string; challenge: string }) => {
-          const expected = otpState.get(input.challenge);
-          if (expected !== `${input.target}:${input.code}`) {
-            throw new ApiRequestError(400, "INVALID_OTP", "Invalid OTP code.");
-          }
-          return { result: "logged_in" };
-        },
-      ),
-    } as unknown as PassengerOtpService;
+      },
+    );
+    const verify = vi.fn(
+      async (input: { target: string; code: string; challenge: string }) => {
+        const expected = otpState.get(input.challenge);
+        if (expected !== `${input.target}:${input.code}`) {
+          throw new ApiRequestError(400, "INVALID_OTP", "Invalid OTP code.");
+        }
+        return { result: "logged_in" };
+      },
+    );
+    const otp = { providers, request, verify } as unknown as PassengerOtpService;
 
     const authSvc = new VoiceBookingAuthorizationService(repository);
     const ports = new VoiceDomainToolPorts(
@@ -304,7 +311,7 @@ function makeAuthRepositoryStub(
       });
     };
 
-    return { ports, authSvc, run };
+    return { ports, authSvc, run, otp: { providers, request, verify } };
   };
 
   return {
@@ -443,16 +450,19 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
     });
     const { authSvc, run } = h.makePorts("112233");
 
-    // sms_otp succeeds for callback_contact, masks destination, and stays strictly callback-only.
+    // sms_otp succeeds for callback_contact against a genuinely SMS-capable
+    // mobile claimed_contact (the caller's own ANI "0223456789" above is a
+    // landline and is covered by the dedicated landline rejection test
+    // below), masks destination, and stays strictly callback-only.
     // callback_otp/voice_otp/agent_assisted have no connected delivery channel and are
     // covered separately below (VOICE-AUTH-CHANNEL-PARITY-20261220).
     const cbBegin = await run("begin_identity_verification", {
       purpose: "callback_contact",
       method: "sms_otp",
-      target: { kind: "claimed_contact", phone: "0223456789" },
+      target: { kind: "claimed_contact", phone: "0955000111" },
     });
     expect(cbBegin.outcome).toBe("ok");
-    expect(cbBegin.data.masked_destination).toBe("0223***789");
+    expect(cbBegin.data.masked_destination).toBe("0955***111");
 
     const cbComplete = await run("complete_identity_verification", {
       challenge_ref: String(cbBegin.data.challenge_ref),
@@ -585,11 +595,13 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
       ),
     ).rejects.toMatchObject({ code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
 
-    // 3. Unmatched claimed_contact for callback_contact via sms_otp stays strictly callback-only.
+    // 3. Unmatched claimed_contact for callback_contact via sms_otp (a genuinely
+    // SMS-capable mobile number; landline rejection is covered separately
+    // below) stays strictly callback-only.
     const cbClaimedBegin = await run("begin_identity_verification", {
       purpose: "callback_contact",
       method: "sms_otp",
-      target: { kind: "claimed_contact", phone: "0223456789" },
+      target: { kind: "claimed_contact", phone: "0955000111" },
     });
     expect(cbClaimedBegin.outcome).toBe("ok");
     const cbClaimedComplete = await run("complete_identity_verification", {
@@ -693,7 +705,7 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
     const h = makeAuthRepositoryStub("vs-channel-gating", null, {
       orders: [makeOrder("ORD-GATING-1", "0912000999")],
     });
-    const { run } = h.makePorts("246810");
+    const { run, otp } = h.makePorts("246810");
 
     // voice_otp, callback_otp and agent_assisted have no connected delivery
     // channel: the request must be refused up front, not silently routed to
@@ -711,11 +723,18 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
       expect(begin.outcome).toBe("unavailable");
       expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
       expect(begin.data.available_methods).toEqual(["sms_otp"]);
+      expect(begin.suggested_next_actions).toEqual([
+        "begin_identity_verification",
+        "request_handoff",
+      ]);
     }
+    // None of the unsupported methods above may ever reach the real SMS
+    // adapter: the gate runs before otp.request is called at all.
+    expect(otp.request).not.toHaveBeenCalled();
 
     // sms_otp itself must also fail honestly (not fabricate a challenge) once
     // the only connected provider is reported unavailable.
-    const { run: runNoSms } = h.makePorts("246810", false);
+    const { run: runNoSms, otp: otpNoSms } = h.makePorts("246810", false);
     const smsDown = await runNoSms("begin_identity_verification", {
       purpose: "booking_access",
       method: "sms_otp",
@@ -724,5 +743,43 @@ describe("VCS-AUTH-001 voice identity, proxy grant & callback contacts via Voice
     expect(smsDown.outcome).toBe("unavailable");
     expect(smsDown.error_code).toBe("CAPABILITY_UNAVAILABLE");
     expect(smsDown.data.available_methods).toEqual([]);
+    expect(smsDown.suggested_next_actions).toEqual(["request_handoff"]);
+    expect(otpNoSms.request).not.toHaveBeenCalled();
+  });
+
+  it("rejects a landline/non-mobile destination for sms_otp honestly, with actionable alternatives and no persisted grant (VOICE-AUTH-CHANNEL-PARITY-20261220 F3)", async () => {
+    const h = makeAuthRepositoryStub("vs-channel-landline", null, {
+      orders: [makeOrder("ORD-LANDLINE-1", "0223456789")],
+    });
+    const { run, otp } = h.makePorts("246810");
+
+    const begin = await run("begin_identity_verification", {
+      purpose: "booking_access",
+      method: "sms_otp",
+      target: { kind: "claimed_contact", phone: "0223456789" },
+    });
+    expect(begin.outcome).toBe("unavailable");
+    expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
+    // SMS itself is connected (unlike the sms_unavailable case above); only
+    // this specific landline destination is undeliverable, so the model may
+    // retry with another number before offering a handoff.
+    expect(begin.data.available_methods).toEqual(["sms_otp"]);
+    expect(begin.suggested_next_actions).toEqual([
+      "begin_identity_verification",
+      "request_handoff",
+    ]);
+    // The real canonicalOtpTarget rejection happens before any challenge is
+    // minted or stored, and before otp.verify is ever reachable.
+    expect(h.createIdentityGrant).not.toHaveBeenCalled();
+    expect(otp.verify).not.toHaveBeenCalled();
+
+    // A genuinely SMS-capable mobile number on the same session still
+    // succeeds immediately afterward.
+    const retry = await run("begin_identity_verification", {
+      purpose: "booking_access",
+      method: "sms_otp",
+      target: { kind: "claimed_contact", phone: "0912000999" },
+    });
+    expect(retry.outcome).toBe("ok");
   });
 });

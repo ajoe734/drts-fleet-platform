@@ -916,6 +916,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     message: string,
     corr: string,
     data: Record<string, unknown> = {},
+    suggestedNextActions?: VoiceAgentToolCall["name"][],
   ): VoiceToolExecutionResult {
     return {
       tool,
@@ -923,6 +924,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       error_code: "CAPABILITY_UNAVAILABLE",
       error_message: message,
       data,
+      ...(suggestedNextActions
+        ? { suggested_next_actions: suggestedNextActions }
+        : {}),
       correlation_ref: corr,
     };
   }
@@ -1151,6 +1155,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "begin_identity_verification",
         "OTP verification service unavailable.",
         corr,
+        { available_methods: availableVoiceIdentityMethods(otpService) },
+        ["request_handoff"],
       );
     }
 
@@ -1229,26 +1235,35 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
     if (!delivery.ok) {
       if (delivery.reason === "request_rejected") {
-        return this.rejected(
+        // The connected SMS channel itself refused this specific
+        // destination (e.g. a landline cannot receive SMS at all), not a
+        // wrong/expired code. Offer a real alternative instead of a dead end.
+        const available = availableVoiceIdentityMethods(otpService);
+        return this.unavailable(
           "begin_identity_verification",
-          "IDENTITY_REQUIRED",
-          "Target phone number is invalid for OTP delivery.",
+          "This phone number cannot receive an SMS verification code (for example, a landline). Ask for a mobile number that can receive SMS, or offer a live-agent handoff.",
           corr,
+          { available_methods: available },
+          available.length > 0
+            ? ["begin_identity_verification", "request_handoff"]
+            : ["request_handoff"],
         );
       }
       if (
         delivery.reason === "unsupported_method" ||
         delivery.reason === "sms_unavailable"
       ) {
+        const available = availableVoiceIdentityMethods(otpService);
         return this.unavailable(
           "begin_identity_verification",
           delivery.reason === "unsupported_method"
             ? `Verification method "${args.method}" has no connected delivery channel.`
             : "SMS delivery is currently unavailable.",
           corr,
-          {
-            available_methods: availableVoiceIdentityMethods(otpService),
-          },
+          { available_methods: available },
+          available.length > 0
+            ? ["begin_identity_verification", "request_handoff"]
+            : ["request_handoff"],
         );
       }
       return this.unavailable(
@@ -1799,7 +1814,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           error_code: "IDENTITY_REQUIRED",
           error_message:
             "No bookings are bound to this call yet; complete identity verification to look up historical bookings.",
-          data: { bookings: [] },
+          data: {
+            bookings: [],
+            available_methods: availableVoiceIdentityMethods(
+              this.domain?.otp,
+            ),
+          },
           suggested_next_actions: ["begin_identity_verification"],
           correlation_ref: corr,
         };
@@ -4754,6 +4774,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "IDENTITY_REQUIRED",
         "An active refund_access identity grant covering this booking is required.",
         corr,
+        { available_methods: availableVoiceIdentityMethods(this.domain?.otp) },
+        ["begin_identity_verification"],
       );
     }
 
@@ -4936,6 +4958,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "IDENTITY_REQUIRED",
         "A verified callback contact_ref is required before scheduling a callback.",
         corr,
+        { available_methods: availableVoiceIdentityMethods(this.domain?.otp) },
+        ["begin_identity_verification"],
       );
     }
     // The queue is a binding for edits, never an instruction to cancel.
