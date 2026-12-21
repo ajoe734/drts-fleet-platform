@@ -347,6 +347,9 @@ class NativeTasks {
     );
     this.effects.set(task.taskRef, effect);
     this.known.set(task.taskRef, task);
+    // Reconciliation can bind a placeholder before the repaired snapshot
+    // records that it now owns an operation.
+    this.collectingBookings.delete(task.taskRef);
   }
 
   reconcile(
@@ -875,7 +878,6 @@ class NativeTasks {
       activeProposalRef: proposal_ref,
     };
     this.bind(task, effect);
-    this.collectingBookings.delete(task_ref);
     this.rememberMergedStops(task_ref, call);
     const target = preparationTarget(call);
     if (target) this.targets.set(task.taskRef, target);
