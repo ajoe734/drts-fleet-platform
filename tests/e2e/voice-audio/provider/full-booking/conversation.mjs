@@ -258,13 +258,24 @@ export function verdict(report) {
     !rx.lost &&
     rx.packets === report.forwarded &&
     !!report.playback &&
-    !!report.decision &&
+    report.connections === 2 &&
+    report.diagnostics?.connections_by_role?.dialogue === 1 &&
+    report.diagnostics.connections_by_role.confirmation === 1 &&
+    report.diagnostics.location_calls?.some(
+      (call) =>
+        call.tool === "prepare_booking" &&
+        call.succeeded &&
+        call.pickup_ref_selected &&
+        call.dropoff_ref_selected,
+    ) &&
+    report.decision?.role === "confirmation" &&
     report.diagnostics?.tool_calls?.some(
       (call) =>
         call.tool === "respond_to_confirmation" &&
         call.accepted &&
         call.role === report.decision.role &&
-        call.socket === (call.role === "confirmation" ? 2 : 1),
+        call.socket === 2 &&
+        call.decision === (expected ? "confirm" : "reject"),
     ) &&
     turns.length >= 2 &&
     turns.at(-1).after_rx_packets === report.playback.received_frames &&
@@ -300,7 +311,6 @@ export function verdict(report) {
     ].every((k) => counts[k] === expected) &&
     (expected
       ? !!report.booking &&
-        report.decision.role === "confirmation" &&
         report.decision.source_count === 1 &&
         report.booking.confirmation_sha256 ===
           report.playback.confirmation_sha256 &&

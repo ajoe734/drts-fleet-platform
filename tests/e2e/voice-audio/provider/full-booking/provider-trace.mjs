@@ -47,6 +47,9 @@ function projectCall(call, contracts) {
     mode:
       schema?.properties?.mode?.enum?.find((m) => m === args?.mode) ??
       "unknown",
+    ...(tool === "respond_to_confirmation"
+      ? { decision: parsed.success ? parsed.data.args.decision : "invalid" }
+      : {}),
     args_shape:
       args === undefined
         ? "omitted"
@@ -175,7 +178,10 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
               declarations?.length === 1 &&
               declarations[0].name === "respond_to_confirmation"
                 ? "confirmation"
-                : "dialogue";
+                : declarations?.length > 1
+                  ? "dialogue"
+                  : "unknown";
+            trace(seq, { setupRole: role });
           }
           for (const item of frame.toolResponse?.functionResponses ?? []) {
             const tool = contracts.VOICE_AGENT_TOOL_NAMES.find(
@@ -208,6 +214,25 @@ export function observeVertex(Socket, { endpoint, contracts, publish, stop }) {
       this.#sent?.(data);
       return result;
     }
+  };
+}
+
+// Count distinct setups, even when the provider never proposes a tool.
+// A socket without setup still counts toward the separate billing total.
+export function connectionCounts(events) {
+  const roles = new Map();
+  for (const { socket, trace } of events) {
+    if (!trace?.setupRole) continue;
+    const previous = roles.get(socket);
+    roles.set(
+      socket,
+      previous && previous !== trace.setupRole ? "unknown" : trace.setupRole,
+    );
+  }
+  const values = [...roles.values()];
+  return {
+    dialogue: values.filter((role) => role === "dialogue").length,
+    confirmation: values.filter((role) => role === "confirmation").length,
   };
 }
 

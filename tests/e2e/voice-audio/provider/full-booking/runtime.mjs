@@ -16,7 +16,7 @@ import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
 import { profile, maxCallMs } from "./policy.mjs";
-import { providerDiagnostics } from "./provider-trace.mjs";
+import { connectionCounts, providerDiagnostics } from "./provider-trace.mjs";
 import db from "./database.ts";
 import { converse, until, verdict } from "./conversation.mjs";
 import { dial, readbackSpeech } from "./media.mjs";
@@ -190,6 +190,7 @@ export function projectLocationDiagnostics(
   args,
   data,
   knownLocationRefs,
+  succeeded,
 ) {
   const field = contracts.voiceLocationFieldSchema.safeParse(args?.field)
     .success
@@ -206,7 +207,8 @@ export function projectLocationDiagnostics(
       typeof data?.location_ref === "string" && data.location_ref
         ? data.location_ref
         : null;
-    if (locationRef) knownLocationRefs.add(locationRef);
+    if (succeeded && mode === "select" && locationRef)
+      knownLocationRefs.set(locationRef, field);
     return {
       tool: "resolve_location",
       mode,
@@ -218,12 +220,13 @@ export function projectLocationDiagnostics(
   }
   return {
     tool: "prepare_booking",
+    succeeded,
     pickup_ref_selected:
       typeof args?.pickup_location_ref === "string" &&
-      knownLocationRefs.has(args.pickup_location_ref),
+      knownLocationRefs.get(args.pickup_location_ref) === "pickup",
     dropoff_ref_selected:
       typeof args?.dropoff_location_ref === "string" &&
-      knownLocationRefs.has(args.dropoff_location_ref),
+      knownLocationRefs.get(args.dropoff_location_ref) === "dropoff",
   };
 }
 
@@ -275,7 +278,7 @@ function observeAnswer(answer, body) {
 // VoiceApiClient sends root-absolute paths. Add Nest's global /api prefix
 // at the loopback ingress. Do not change credentials, bodies or outcomes.
 export function ingressOptions(live, report, upstream = fetch) {
-  const knownLocationRefs = new Set();
+  const knownLocationRefs = new Map();
   return {
     upstreamBaseUrl: api,
     expectedCandidateSha: report.candidate_sha,
@@ -329,6 +332,7 @@ export function ingressOptions(live, report, upstream = fetch) {
               toolCall.args,
               body?.data?.data,
               knownLocationRefs,
+              response.ok && body?.data?.outcome === "ok",
             ),
           );
         }
@@ -552,6 +556,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       }
     }
     report.tools = collector.events;
+    report.diagnostics.connections_by_role = connectionCounts(trace);
     report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
     report.collector_errors =
       collector.failures.length +

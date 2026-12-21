@@ -11,7 +11,11 @@ import apiClient from "../../../../../apps/voice-media-worker/src/server/voice-a
 import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
 import { setImmediate as drain } from "node:timers/promises";
 
-import { observeVertex, providerDiagnostics } from "./provider-trace.mjs";
+import {
+  connectionCounts,
+  observeVertex,
+  providerDiagnostics,
+} from "./provider-trace.mjs";
 import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
   profile,
@@ -235,7 +239,7 @@ test("D2 keeps API error codes on their own failures without changing response b
 });
 
 test("location diagnostics project only integers, booleans and fixed enums, never raw refs or addresses", () => {
-  const refs = new Set();
+  const refs = new Map();
   assert.deepEqual(
     projectLocationDiagnostics(
       "resolve_location",
@@ -249,6 +253,7 @@ test("location diagnostics project only integers, booleans and fixed enums, neve
         resolution_state: "selection_required",
       },
       refs,
+      true,
     ),
     {
       tool: "resolve_location",
@@ -269,6 +274,7 @@ test("location diagnostics project only integers, booleans and fixed enums, neve
         location_ref: "loc_private_ref",
       },
       refs,
+      true,
     ),
     {
       tool: "resolve_location",
@@ -289,19 +295,45 @@ test("location diagnostics project only integers, booleans and fixed enums, neve
       },
       undefined,
       refs,
+      true,
     ),
     {
       tool: "prepare_booking",
+      succeeded: true,
       pickup_ref_selected: false,
       dropoff_ref_selected: true,
     },
+  );
+  for (const [mode, succeeded] of [
+    ["search", true],
+    ["select", false],
+  ]) {
+    projectLocationDiagnostics(
+      "resolve_location",
+      { mode, field: "pickup" },
+      { location_ref: "unselected" },
+      refs,
+      succeeded,
+    );
+    assert.equal(refs.has("unselected"), false);
+  }
+  assert.equal(
+    projectLocationDiagnostics(
+      "prepare_booking",
+      { pickup_location_ref: "loc_private_ref" },
+      null,
+      refs,
+      true,
+    ).pickup_ref_selected,
+    false,
   );
   // Unmapped or injected values can never leave this function as free text.
   const sanitized = projectLocationDiagnostics(
     "resolve_location",
     { mode: "'; DROP TABLE", field: "桃園市中壢區" },
     { candidates: "not-an-array", resolution_state: "made_up_state" },
-    new Set(),
+    new Map(),
+    false,
   );
   assert.deepEqual(sanitized, {
     tool: "resolve_location",
@@ -406,6 +438,7 @@ test("location diagnostics reach the receipt through the real ingress without le
     },
     {
       tool: "prepare_booking",
+      succeeded: true,
       pickup_ref_selected: true,
       dropoff_ref_selected: false,
     },
@@ -1444,6 +1477,7 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     tool: "respond_to_confirmation",
     role: "confirmation",
     socket: 2,
+    decision: "confirm",
     accepted: true,
   };
   const r = {
@@ -1459,7 +1493,19 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     protocol_observed: true,
     playback: { ...ids, received_frames: 6 },
     decision: { role: "confirmation", source_count: 1 },
-    diagnostics: { tool_calls: [confirmation] },
+    connections: 2,
+    diagnostics: {
+      connections_by_role: { dialogue: 1, confirmation: 1 },
+      tool_calls: [confirmation],
+      location_calls: [
+        {
+          tool: "prepare_booking",
+          pickup_ref_selected: true,
+          dropoff_ref_selected: true,
+          succeeded: true,
+        },
+      ],
+    },
     collector_errors: 0,
     usage: [{}],
     tools: names.map((toolName) => ({ kind: "tool_call", toolName })),
@@ -1481,7 +1527,26 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     { playback: { ...ids, received_frames: 7 } },
     { decision: null },
     { decision: { role: "confirmation", source_count: 0 } },
-    { diagnostics: { tool_calls: [{ ...confirmation, socket: 1 }] } },
+    { connections: 1 },
+    {
+      diagnostics: {
+        ...r.diagnostics,
+        connections_by_role: { dialogue: 2, confirmation: 0 },
+      },
+    },
+    {
+      diagnostics: {
+        ...r.diagnostics,
+        tool_calls: [{ ...confirmation, socket: 1 }],
+      },
+    },
+    {
+      diagnostics: {
+        ...r.diagnostics,
+        tool_calls: [{ ...confirmation, decision: "reject" }],
+      },
+    },
+    { diagnostics: { ...r.diagnostics, location_calls: [] } },
     { counts: { ...counts, orders: 0 } },
     { tools: [] },
     { usage: [] },
@@ -1494,6 +1559,11 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
   const refusal = {
     ...r,
     scenario: "B01-reject",
+    decision: { role: "confirmation", source_count: 0 },
+    diagnostics: {
+      ...r.diagnostics,
+      tool_calls: [{ ...confirmation, decision: "reject" }],
+    },
     turns: [{}, { branch: "reject", after_rx_packets: 6 }],
     rejection: true,
     booking: null,
@@ -1504,10 +1574,18 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     ...refusal,
     decision: { role: "dialogue", source_count: 0 },
     diagnostics: {
-      tool_calls: [{ ...confirmation, role: "dialogue", socket: 1 }],
+      ...refusal.diagnostics,
+      tool_calls: [
+        { ...confirmation, decision: "reject", role: "dialogue", socket: 1 },
+      ],
     },
   };
-  assert.equal(verdict(mainRejection), true);
+  assert.equal(verdict(mainRejection), false);
+  assert.equal(
+    verdict({ ...refusal, decision: mainRejection.decision }),
+    false,
+  );
+  assert.equal(verdict({ ...refusal, diagnostics: r.diagnostics }), false);
   assert.equal(verdict({ ...mainRejection, decision: null }), false);
   assert.equal(verdict({ ...refusal, rejection: false }), false);
   for (const key in counts)
@@ -2007,6 +2085,46 @@ test("Gemini schema, actual sends and API ingress are separate observations", as
     rows.at(-1).fields.find((f) => f.key === "description"),
     { key: "description", empty: true },
   );
+});
+
+test("isolated setup is counted even without a decision and only contract decision codes leave the observer", async (t) => {
+  for (const decision of [
+    "confirm",
+    "reject",
+    "unclear",
+    "correct",
+    privateMarker,
+  ]) {
+    const trace = diagnostics();
+    const { confirmation } = localVertex(t, trace.wrap);
+    await drain();
+    assert.deepEqual(connectionCounts(trace.messages), {
+      dialogue: 1,
+      confirmation: 0,
+    });
+    const child = await confirmation();
+    assert.deepEqual(connectionCounts(trace.messages), {
+      dialogue: 1,
+      confirmation: 1,
+    });
+    assert.deepEqual(trace.rows(), []);
+    child.calls({
+      id: "isolated",
+      name: "respond_to_confirmation",
+      args: { proposal_ref: privateMarker, decision },
+    });
+    await drain();
+    const [row] = trace.rows();
+    assert.equal(row.role, "confirmation");
+    assert.equal(
+      row.decision,
+      decision === privateMarker ? "invalid" : decision,
+    );
+    assert.deepEqual(connectionCounts(trace.messages), {
+      dialogue: 1,
+      confirmation: 1,
+    });
+  }
 });
 
 test("Gemini confirmation and dialogue never share IDs, responses, or next turns", async (t) => {
