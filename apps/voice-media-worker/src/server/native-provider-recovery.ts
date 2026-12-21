@@ -722,8 +722,10 @@ class NativeTasks {
       const key = field + "_location_ref";
       // Resolving another stop does not authorize adding it to a change.
       if (call.name === "prepare_booking_change" && !stops[key]) continue;
+      // Once a booking has its own location row, the API requires both
+      // stops on that task, even if the new selection is still incomplete.
       const matches =
-        merged && !ownFields.has(field)
+        merged && !ownFields.size
           ? verified.filter(
               (l) =>
                 l.field === field &&
