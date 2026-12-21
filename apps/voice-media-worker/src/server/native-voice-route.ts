@@ -644,16 +644,12 @@ export class NativeVoiceCallRoute {
       // A failed first packet never creates a segment. Only an onset after
       // this readback or a still-collecting answer can arm a notice. In
       // particular, a suffix after interruption cannot re-arm one.
-      const notice = this.completedReadback?.discardNotice;
       if (
-        notice &&
         (startsUtterance || this.callerSegment) &&
         (assessment.likelyEcho || !assessment.echoChecked)
       )
-        notice.pending = true;
-      // Cancel a dispatched decision before any new input callbacks. Never
-      // trim an uncertain or reflected syllable out of a collecting segment.
-      this.retireConfirmationInput();
+        this.discardConfirmationAnswer(false);
+      else this.retireConfirmationInput();
     }
     if (assessment.speechCandidate && !assessment.likelyEcho) {
       if (!this.inSpeech) {
@@ -663,13 +659,7 @@ export class NativeVoiceCallRoute {
         // A genuine onset itself clears the output fence. Validate ownership
         // before that clear, retaining the original generation for the API.
         const readback = this.completedReadback;
-        if (
-          !startsUtterance &&
-          readback?.discardNotice &&
-          (this.activeItemId || this.pendingNativeOutput?.outboundStarted)
-        )
-          readback.discardNotice.pending = false;
-        this.handleBargeIn();
+        this.handleBargeIn(startsUtterance);
         if (readback && readback === this.completedReadback) {
           readback.currentGeneration = this.fence.getGeneration();
         }
@@ -823,14 +813,14 @@ export class NativeVoiceCallRoute {
    * Safe to call repeatedly (each step is independently idempotent) and
    * safe with nothing active (both steps become no-ops).
    */
-  private handleBargeIn(): void {
+  private handleBargeIn(startsUtterance: boolean): void {
     // VAD also calls this on resumption after a brief pause. Only an
     // interruption of actual output invalidates a collecting answer.
-    if (
-      this.callerSegment &&
-      (this.activeItemId || this.pendingNativeOutput?.outboundStarted)
-    )
-      this.retireConfirmationInput();
+    if (this.activeItemId || this.pendingNativeOutput?.outboundStarted) {
+      if (this.callerSegment) this.retireConfirmationInput();
+      if (!startsUtterance && this.completedReadback?.discardNotice)
+        this.completedReadback.discardNotice.pending = false;
+    }
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
     const alreadyCleared = this.abortPendingNativeOutput();
@@ -1405,11 +1395,24 @@ export class NativeVoiceCallRoute {
       !(Date.now() < notice.expiresAt)
     )
       return;
+    const eventRef = `evt_retry_${randomUUID().slice(0, 10)}`;
+    // Apply the same local proposal validity check as a new readback,
+    // including retired proposals and expired location bindings.
+    if (
+      this.recovery?.tasks.rejection(
+        {
+          name: "present_confirmation",
+          args: { proposal_ref: readback.proposalRef },
+        },
+        eventRef,
+      )
+    )
+      return;
     const limitReached = ++notice.sent === 3;
     if (limitReached) delete readback.discardNotice;
     try {
       this.duplexSession.appendApplicationEvent?.({
-        event_ref: `evt_retry_${randomUUID().slice(0, 10)}`,
+        event_ref: eventRef,
         session_ref: this.options.sessionId,
         event_sequence: 0,
         event_type: limitReached
@@ -1481,7 +1484,10 @@ export class NativeVoiceCallRoute {
     // A real decision now owns the next response, including a main-session
     // rejection/correction. The preemptive wait reply bypasses this method.
     if (
-      this.completedReadback?.proposalRef === event.proposal.args.proposal_ref
+      this.completedReadback?.proposalRef ===
+        event.proposal.args.proposal_ref &&
+      (event.confirmationRequestId ||
+        event.proposal.args.decision !== "unclear")
     )
       delete this.completedReadback.discardNotice;
     const decision = this.confirmationDecision;
@@ -1767,9 +1773,15 @@ export class NativeVoiceCallRoute {
         return;
       if (
         this.completedReadback?.discardNotice &&
-        result.outcome === "ok" &&
-        event.proposal.name.startsWith("prepare_") &&
-        result.data.proposal_ref !== this.completedReadback.proposalRef
+        ((result.outcome === "ok" &&
+          event.proposal.name.startsWith("prepare_") &&
+          typeof result.data.proposal_ref === "string" &&
+          result.data.proposal_ref !== this.completedReadback.proposalRef) ||
+          (event.proposal.name === "respond_to_confirmation" &&
+            event.proposal.args.proposal_ref ===
+              this.completedReadback.proposalRef &&
+            (result.error_code === "PROPOSAL_EXPIRED" ||
+              result.error_code === "CONFIRMATION_NOT_ARMED")))
       )
         delete this.completedReadback.discardNotice;
       if (this.recovery) {

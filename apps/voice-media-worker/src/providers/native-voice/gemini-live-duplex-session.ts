@@ -400,7 +400,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     // caller text or a proposal identifier into the recovery turn.
     const prompt =
       event.event_type === "confirmation_answer_discarded"
-        ? "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請現在開口請來電者再明確回答一次，不要呼叫確認工具。"
+        ? "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請立即用語音請來電者再明確回答一次。不要呼叫 respond_to_confirmation。"
         : event.event_type === "confirmation_answer_retry_limit"
           ? "[CONFIRMATION_ANSWER_RETRY_LIMIT] 仍未取得可用的答覆，不代表同意、拒絕或更正。請呼叫 present_confirmation 由系統重新覆誦，或開口詢問來電者是否要轉真人。"
           : undefined;
