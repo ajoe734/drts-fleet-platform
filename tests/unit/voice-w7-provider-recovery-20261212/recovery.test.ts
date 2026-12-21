@@ -6685,7 +6685,16 @@ async function locationCall() {
     response = "resumed";
     return wire;
   }
-  return { f, d, first: wire, search, select, reconnect, locate };
+  return {
+    f,
+    d,
+    first: wire,
+    search,
+    select,
+    reconnect,
+    locate,
+    lastResult: () => last,
+  };
 }
 
 async function omittedTrip(alternative?: GeocodeCandidate) {
@@ -6935,21 +6944,24 @@ async function rejectUnknownCandidate(
 }
 
 async function expectReadback(
-  { first, f, d }: PreparedTrip,
+  trip: PreparedTrip | CompletedTrip,
   proposal: PreparedTrip["original"],
   id: string,
   expected: "ok" | "rejected",
 ) {
+  const { f, d } = trip;
+  const resumed = "wire" in trip;
+  const wire = resumed ? trip.wire : trip.first;
   const calls = f.calls.length;
   const playbacks = f.playReadback.mock.calls.length;
   const confirmations = d.confirmations.size;
-  first.propose("initial", id, "present_confirmation", {
+  wire.propose(resumed ? "resumed" : "initial", id, "present_confirmation", {
     proposal_ref: proposal.proposalRef,
   });
   await tick();
   const count = Number(expected === "ok");
   expect({
-    output: first.outputs().at(-1),
+    output: wire.outputs().at(-1),
     calls: f.calls.length - calls,
     playbacks: f.playReadback.mock.calls.length - playbacks,
     confirmations: d.confirmations.size - confirmations,
@@ -7742,6 +7754,47 @@ async function prepareLaterDeparture(
   ]);
   return { ...trip, later, next, pickup, end };
 }
+
+async function editWithoutWrite(trip: CompletedTrip, stop: GeoResult) {
+  const { f, d, wire } = trip;
+  const ref = stop.location_task_ref;
+  const row = d.locations.get(ref)!;
+  const writes = f.store.writes.length;
+  const id = "bad-" + stop.field;
+  wire.propose("resumed", id, "resolve_location", {
+    mode: "select",
+    field: stop.field,
+    location_task_ref: ref,
+    expected_resolution_version: stop.resolution_version,
+    candidate_ref: "unknown-candidate",
+  });
+  await tick();
+  expect(wire.outputs().at(-1)).toEqual([id, "rejected"]);
+  expect(trip.lastResult()).toMatchObject({
+    outcome: "rejected",
+    error_code: "RESOURCE_NOT_ACCESSIBLE",
+    data: { location_task_ref: ref },
+  });
+  expect(d.locations.get(ref)).toBe(row);
+  expect(row).toMatchObject({
+    resolutionVersion: stop.resolution_version,
+    locationRef: stop.location_ref,
+  });
+  expect(f.store.writes).toHaveLength(writes);
+}
+
+it.each(["pickup", "dropoff"] as const)(
+  "C02 omitted task_ref edit after borrowing keeps readback on rejected %s select",
+  async (field) => {
+    const trip = await completedSelectedTrip();
+    const { pickup, dropoff, prior } = trip;
+    const { later } = await prepareLaterDeparture(trip, pickup, dropoff, true);
+    expect(prior.status).toBe("consumed");
+    await editWithoutWrite(trip, trip[field]);
+    await expectReadback(trip, later, "read", "ok");
+    expect(prior.status).toBe("consumed");
+  },
+);
 
 async function borrowAfterRejectedEdit(
   trip: CompletedTrip,
