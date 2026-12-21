@@ -6707,6 +6707,19 @@ async function preparedOmittedTrip() {
   return { ...trip, original };
 }
 
+// Let the gateway finish the mutation before losing the provider reply.
+function holdToolReply(f: Fixture, callId: string) {
+  const gate = deferred();
+  onTestFinished(gate.release);
+  const execute = f.store.execute!;
+  f.store.execute = async (req) => {
+    const result = await execute(req);
+    if (req.trustedContext.providerCallId === callId) await gate.ready;
+    return result;
+  };
+  return gate;
+}
+
 it.each([false, true])(
   "C02 omitted task_ref restores both selections before prepare (repeat search=%s)",
   async (repeat) => {
@@ -6846,14 +6859,7 @@ it.each(["pickup", "dropoff"] as const)(
 it("C02 omitted task_ref recovers a committed selection before its reply without replay", async () => {
   const { f, d, first, dropoff, original, args, reconnect } =
     await preparedOmittedTrip();
-  const gate = deferred();
-  onTestFinished(gate.release);
-  const execute = f.store.execute!;
-  f.store.execute = async (request) => {
-    const result = await execute(request);
-    if (request.toolCall.name === "resolve_location") await gate.ready;
-    return result;
-  };
+  const gate = holdToolReply(f, "inflight");
   const ref = dropoff.location_task_ref;
   const count = f.calls.length;
   const writes = f.store.writes.length;
@@ -6983,16 +6989,7 @@ it.each([
     expect(q.location_task_ref === dropoff.location_task_ref).toBe(
       movesDropoff,
     );
-    const gate = deferred();
-    onTestFinished(gate.release);
-    if (interrupted) {
-      const execute = f.store.execute!;
-      f.store.execute = async (req) => {
-        const result = await execute(req);
-        if (req.trustedContext.providerCallId === "second") await gate.ready;
-        return result;
-      };
-    }
+    const gate = interrupted ? holdToolReply(f, "second") : undefined;
     first.propose("initial", "second", "prepare_booking", {
       ...args,
       ...(bindsPickupTask ? { task_ref: p.task_ref } : {}),
@@ -7015,7 +7012,7 @@ it.each([
         : p;
     const writes = f.store.writes.length;
     const wire = await reconnect();
-    gate.release();
+    gate?.release();
     await tick();
     expect(f.store.writes).toHaveLength(writes + Number(interrupted));
     expect(d.proposals.size).toBe(2);
@@ -7107,16 +7104,7 @@ async function prepareWithBorrowedStop(
     expect(selected.location_ref).not.toBe(prior.location_ref);
   }
   const args = { ...route, [`${field}_location_ref`]: selected.location_ref };
-  const gate = deferred();
-  onTestFinished(gate.release);
-  if (loseReply) {
-    const execute = f.store.execute!;
-    f.store.execute = async (req) => {
-      const result = await execute(req);
-      if (req.trustedContext.providerCallId === "second") await gate.ready;
-      return result;
-    };
-  }
+  const gate = loseReply ? holdToolReply(f, "second") : undefined;
   const count = d.proposals.size;
   first.propose("initial", "second", "prepare_booking", args);
   await tick();
@@ -7145,7 +7133,7 @@ it.each(
       await prepareWithBorrowedStop(trip, field, trip[field], loseReply);
     const writes = f.store.writes.length;
     const wire = await reconnect();
-    gate.release();
+    gate?.release();
     await tick();
     expect(f.store.writes).toHaveLength(writes + Number(loseReply));
     expect(d.proposals.size).toBe(3);
@@ -7272,6 +7260,80 @@ it.each(
     expect(f.store.writes).toHaveLength(writes);
     expect(d.proposals.size).toBe(2);
     expect(d.rows.size).toBe(2);
+  },
+);
+
+it.each(["collecting", "bound"])(
+  "C02 omitted task_ref borrowed stop retires the proposal when the %s row changes before disconnect",
+  async (source) => {
+    const base = await locationCall();
+    const { first, f, search } = base;
+    const { selected, borrowed, second } = await prepareWithBorrowedStop(
+      base,
+      "pickup",
+    );
+    const row = source === "collecting" ? selected : borrowed;
+    await search(row.field, "Station", row.task_ref);
+    const count = f.calls.length;
+    first.propose("initial", "read", "present_confirmation", {
+      proposal_ref: second.proposalRef,
+    });
+    await tick();
+    expect(first.outputs().at(-1)).toEqual(["read", "rejected"]);
+    expect(f.calls).toHaveLength(count);
+    expect(f.playReadback).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["pickup", "dropoff"] as const)(
+  "C02 omitted task_ref borrowed stop cannot follow a committed %s reselect with a lost reply",
+  async (field) => {
+    const trip = await preparedOmittedTrip();
+    const { f, d, first, original, reconnect } = trip;
+    const { selected, second } = await prepareWithBorrowedStop(
+      trip,
+      field,
+      trip[field],
+    );
+    const ref = selected.location_task_ref;
+    const gate = holdToolReply(f, "reselect");
+    const writes = f.store.writes.length;
+    const count = f.calls.length;
+    first.propose("initial", "reselect", "resolve_location", {
+      mode: "select",
+      field,
+      location_task_ref: ref,
+      expected_resolution_version: selected.resolution_version,
+      candidate_ref: d.locations.get(ref)!.selectedCandidateRef,
+    });
+    await tick();
+    expect(first.outputs().at(-1)?.[0]).toBe("second");
+    const saved = d.locations.get(ref)!;
+    expect(saved.resolutionVersion).toBe(selected.resolution_version + 1);
+    expect(saved.locationRef).not.toBe(selected.location_ref);
+    const wire = await reconnect();
+    gate.release();
+    await tick();
+    const { tasks } = restoredProjection(wire);
+    expect(
+      tasks.find((t) => t.task_ref === selected.task_ref)?.locations,
+    ).toMatchObject([
+      { location_task_ref: ref, location_ref: saved.locationRef },
+    ]);
+    for (const proposal of [original, second]) {
+      const draft = tasks.find((t) => t.task_ref === proposal.taskRef)!;
+      expect(draft.revalidation).toBeUndefined();
+      expect(draft.partial_preparation!.args).not.toHaveProperty(
+        `${field}_location_ref`,
+      );
+    }
+    expect(
+      f.calls
+        .slice(count + 1)
+        .every((c) => c.toolCall.name === "get_operation_status"),
+    ).toBe(true);
+    expect(f.store.writes).toHaveLength(writes);
+    expect(d.proposals.size).toBe(3);
   },
 );
 
