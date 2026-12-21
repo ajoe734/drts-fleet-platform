@@ -670,6 +670,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       const replayChallenge = await makeInstance({
         request,
         verify,
+        providers,
       }).executeToolCall(
         {
           name: "complete_identity_verification",

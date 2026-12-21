@@ -265,6 +265,15 @@ export const verificationMethodSchema = z.enum([
   "agent_assisted",
 ]);
 
+// Only sms_otp has a delivery adapter; the other methods are never connected,
+// so the LLM-facing schema advertises only this list. verificationMethodSchema
+// above stays permissive so a legacy method still reaches
+// handleBeginIdentityVerification's unsupported_method response instead of
+// failing args parsing.
+export const IMPLEMENTED_VERIFICATION_METHODS = [
+  "sms_otp",
+] as const satisfies readonly (typeof verificationMethodSchema.options)[number][];
+
 export const verificationTargetSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -789,7 +798,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
         },
         method: {
           type: "string",
-          enum: verificationMethodSchema.options,
+          enum: IMPLEMENTED_VERIFICATION_METHODS,
         },
         target: {
           type: "object",
