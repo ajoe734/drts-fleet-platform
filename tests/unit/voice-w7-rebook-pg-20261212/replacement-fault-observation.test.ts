@@ -460,26 +460,33 @@ function operations(created = false): RebookRows {
 function fixture() {
   const before = operations();
   const after = operations();
-  const query = vi.fn(async (sql: string) => ({
-    rows: sql.includes("FROM admin.phase1_vehicle_eligibility_matrix")
-      ? [{ record: matrix }]
-      : [],
-    command: sql,
-  }));
-  const release = vi.fn();
-  const staged: VoiceApplicationEventRecord[] = [];
-  const tracking = {
-    query: vi.fn(async (sql: string) => {
-      if (sql === "COMMIT") events.push(...staged.splice(0));
-      if (sql === "ROLLBACK") staged.length = 0;
-      return { rows: [], command: sql };
-    }),
-    release: vi.fn(),
-  };
+  // Every checkout gets its own event buffer, including a second dispatch
+  // in the repeated-write test. The harness proxies preserve this property.
+  function client() {
+    const staged: VoiceApplicationEventRecord[] = [];
+    return {
+      staged,
+      query: vi.fn(async (sql: string) => {
+        if (sql === "COMMIT") events.push(...staged.splice(0));
+        if (sql === "ROLLBACK") staged.length = 0;
+        return {
+          rows: sql.includes("FROM admin.phase1_vehicle_eligibility_matrix")
+            ? [{ record: matrix }]
+            : [],
+          command: sql,
+        };
+      }),
+      release: vi.fn(),
+    };
+  }
+  const creation = client();
+  const { query, release } = creation;
+  const tracking = client();
   const pool = {
     connect: vi
-      .fn(async () => tracking)
-      .mockResolvedValueOnce({ query, release }),
+      .fn(async () => client())
+      .mockResolvedValueOnce(creation)
+      .mockResolvedValueOnce(tracking),
     query:
       vi.fn<() => Promise<{ rows: (RebookRows | RebookConfirmationRows)[] }>>(),
   };
@@ -641,8 +648,12 @@ function fixture() {
         ? detail.qualification.pickup
         : detail.qualification.dropoff;
     },
-    async listApplicationEvents() {
-      return structuredClone([...events, ...staged]);
+    async listApplicationEvents(
+      _sid: string,
+      _after: number,
+      tx?: ReturnType<typeof client>,
+    ) {
+      return structuredClone([...events, ...(tx?.staged ?? [])]);
     },
     async upsertCallResourceLink() {},
   });
@@ -662,7 +673,8 @@ function fixture() {
   );
   const append = vi
     .spyOn(h.repository, "appendApplicationEvent")
-    .mockImplementation(async (input) => {
+    .mockImplementation(async (input, tx) => {
+      const { staged } = tx as unknown as ReturnType<typeof client>;
       const event = {
         taskRef: null,
         operationRef: null,
@@ -1272,6 +1284,16 @@ describe("VA-B11 replacement receipt fault", () => {
       "COMMIT",
     ]);
     expect(f.append).toHaveBeenCalledOnce();
+    expect(f.append.mock.calls[0]![1]).toHaveProperty(
+      "staged",
+      f.tracking.staged,
+    );
+    expect(f.append.mock.invocationCallOrder[0]).toBeGreaterThan(
+      f.tracking.query.mock.invocationCallOrder[0]!,
+    );
+    expect(f.append.mock.invocationCallOrder[0]).toBeLessThan(
+      f.tracking.query.mock.invocationCallOrder[1]!,
+    );
     expect(f.events.slice(2)).toMatchObject([
       {
         eventType: "rebook_followup_pending",

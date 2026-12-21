@@ -1,4 +1,7 @@
 {
   "extends": "../../../tsconfig.json",
-  "include": ["./*.ts"]
+  "include": [
+    "./*.ts",
+    "../voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts"
+  ]
 }
