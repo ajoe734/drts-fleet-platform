@@ -226,6 +226,10 @@ export function fixture({ withMatrix = true } = {}) {
         intent_status: intent.status,
         bound_order_id: intent.boundOrderId,
         intent_updated_at: new Date(),
+        receipt_status:
+          access.receipt?.intentId === intent.intentId
+            ? access.receipt.status
+            : null,
         ...(cmd
           ? {
               receipt_status: "succeeded",

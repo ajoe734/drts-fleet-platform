@@ -2783,3 +2783,136 @@ describe("Codex review of 29162cf4c", () => {
     });
   });
 });
+
+describe("Gemini F1 cancellation receipt recovery", () => {
+  it.each(["preview", "change", "refresh"])(
+    "retries via %s after a consumed cancellation fails",
+    async (entry) => {
+      const h = fixture();
+      const { oldRef, newRef } = await h.pair();
+      const cancel = h.proposals.get(oldRef)!;
+      const create = h.proposals.get(newRef)!;
+      const phone = h.caller.phone;
+      await h.arm(oldRef);
+      h.caller.phone = "";
+      const failure = await h.confirm(oldRef);
+      h.caller.phone = phone;
+      expect(failure).toMatchObject({
+        outcome: "rejected",
+        data: {
+          operation_ref: cancel.operationRef,
+          receipt_status: "failed",
+          effect: "cancel_booking",
+        },
+      });
+      expect(cancel.status).toBe("consumed");
+      expect(h.order.status).toBe("created");
+      const status = async () =>
+        (
+          await h.run("get_operation_status", {
+            operation_ref: cancel.operationRef,
+          })
+        ).data;
+      const original = await status();
+      expect(original).toMatchObject({ status: "failed" });
+      expect((await h.confirm(oldRef)).outcome).toBe("rejected");
+      expect((await h.cancellation(cancel.taskRef)).outcome).toBe("rejected");
+
+      let task = cancel.taskRef;
+      if (entry === "refresh") {
+        h.order.aggregateVersion++;
+        const stale = await h.run("prepare_booking_change", {
+          booking_ref: "original",
+          task_ref: task,
+          changes: { passenger_count: 3 },
+        });
+        expect(stale.error_code).toBe("ORDER_VERSION_CHANGED");
+      }
+      if (entry !== "preview") {
+        const changed = await h.change({ timing: { mode: "on_demand" } });
+        expect(changed).toMatchObject({
+          outcome: "ok",
+          data: {
+            requires_rebooking: true,
+            order_version: h.order.aggregateVersion,
+          },
+        });
+        task = String(changed.data.task_ref);
+        expect(task === cancel.taskRef).toBe(entry === "change");
+        if (entry === "refresh")
+          expect((await h.preview(cancel.taskRef)).outcome).toBe("rejected");
+      }
+      const preview = await h.preview(task);
+      expect(preview).toMatchObject({
+        outcome: "ok",
+        data: { effect: "create_booking" },
+      });
+      const retry = await h.cancellation(task);
+      expect(retry).toMatchObject({
+        outcome: "ok",
+        data: {
+          effect: "cancel_booking",
+          replacement_proposal_ref: preview.data.proposal_ref,
+        },
+      });
+      expect(
+        new Set([
+          cancel.operationRef,
+          create.operationRef,
+          retry.data.operation_ref,
+          preview.data.operation_ref,
+        ]).size,
+      ).toBe(4);
+      expect((await h.present(newRef)).outcome).not.toBe("ok");
+      expect((await h.confirm(newRef, "yes-create")).outcome).toBe("rejected");
+      expect(h.cancel).not.toHaveBeenCalled();
+      expect(h.create).not.toHaveBeenCalled();
+      expect(h.order.status).toBe("created");
+      expect(await status()).toEqual(original);
+
+      const nextCancel = String(retry.data.proposal_ref);
+      await h.arm(nextCancel, ["utt_call-session_2"]);
+      const confirm = () =>
+        gatewayConfirm(h, nextCancel, ["utt_call-session_3"]);
+      expect((await confirm()).data.status).toBe("cancelled");
+      expect((await confirm()).data.idempotent_replay).toBe(true);
+      expect((await h.present(newRef)).outcome).not.toBe("ok");
+      expect(h.cancel).toHaveBeenCalledOnce();
+      expect(h.create).not.toHaveBeenCalled();
+      expect(await status()).toEqual(original);
+    },
+  );
+
+  it.each(["succeeded", "pending", "accepted", "missing", "rejected"])(
+    "checks a consumed cancellation with %s receipt before superseding either step",
+    async (state) => {
+      const h = fixture();
+      const { oldRef } = await h.pair();
+      const cancel = h.proposals.get(oldRef)!;
+      // Keep the order active so an order-state guard cannot mask a missing receipt check.
+      cancel.status = "consumed";
+      if (state === "accepted")
+        h.intents.get(cancel.intentId)!.status = "confirming";
+      else if (state !== "missing")
+        h.access.receipt = { intentId: cancel.intentId, status: state };
+      const receipt = await h.repo.findOperationReceiptByExecutionRef(
+        h.session.voiceSessionId,
+        cancel.operationRef,
+      );
+      expect(receipt?.state ?? "missing").toBe(state);
+      const before = h.events.length;
+      const preview = await h.preview(cancel.taskRef);
+      const change = await h.change({ timing: { mode: "on_demand" } });
+      if (state === "rejected") {
+        expect(preview.outcome).toBe("ok");
+        expect(change.outcome).toBe("ok");
+      } else {
+        expect(preview.error_code).toBe("RESOURCE_NOT_ACCESSIBLE");
+        expect(change.error_code).toBe("ORDER_VERSION_CHANGED");
+        expect(h.events).toHaveLength(before);
+      }
+      expect(h.cancel).not.toHaveBeenCalled();
+      expect(h.create).not.toHaveBeenCalled();
+    },
+  );
+});
