@@ -13,6 +13,7 @@ This directory implements the offline-verifiable Asterisk control and verificati
 - **`VOICE-E2E-ASTERISK-001-DEV-8`** isolates the [active call observer](#active-call-observer) from the ARI record used for correlation. See the [observer tests](#dev-8-observer-isolation).
 - **`VOICE-E2E-ASTERISK-001-DEV-9`** binds the [UA session](#ua-session-identity) to the evidence for both hangup and interruption. See the [session tests](#dev-9-ua-session-correlation).
 - **`VOICE-E2E-ASTERISK-001-DEV-10`** checks the [hangup event time](#call-timeline) against the ARI channel lifetime. See the [boundary tests](#dev-10-hangup-timeline).
+- **`VOICE-E2E-ASTERISK-001-DEV-11`** requires [confirmed runtime exit](#post-call-cleanup) before reporting zero orphans after hangup or interruption. See the [stop tests](#dev-11-runtime-stop-evidence).
 
 > **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
 > Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. All `*.test.mjs` files in this directory run offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
@@ -67,7 +68,7 @@ Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `wait
 - Exports: `RUNTIME_STATUSES` (`["starting", "ready", "failed", "cancelled", "stopped"]`), `startRuntime(request)`, `cancelRuntime(runNamespaceHash)`, `stopRuntime(runNamespaceHash)`, `inspectRuntime(runNamespaceHash)`.
 - Enforces `isolation.environment === "isolated_hosted"`, single-use `runNamespaceHash`, fail-closed `foreignAtSpawn` process handle self-reporting, PID/object reuse prevention, bounded readiness wait via `checkBuild`/`checkPreStart`, and bounded idempotent `SIGTERM` -> `SIGKILL` release. See [`runtime.md`](./runtime.md) for the full state machine and race-hardening specification.
 
-### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5` / `DEV-7` / `DEV-8` / `DEV-9` / `DEV-10`)
+### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5` / `DEV-7` / `DEV-8` / `DEV-9` / `DEV-10` / `DEV-11`)
 
 - Exports:
   - `LIFECYCLE_STATUSES`: `Object.freeze(["pass", "fail", "blocked", "cancelled"])`
@@ -136,7 +137,13 @@ Execution guarantees:
 
 - **Zero module-level mutable state**: Concurrent invocations under distinct `runNamespaceHash` values are structurally isolated.
 - **Pre-ready cancellation** calls `cancelRuntime(runNamespaceHash)` when the signal fires during startup. The UA stays idle. See the cancellation contract below.
-- **Guaranteed teardown & stop**: Once `startRuntime` reaches `"ready"`, `stopRuntime(runNamespaceHash)` always runs in `finally` even if `ua.*`, `onCallActive`, or `probes.*` throws; failures in `stopRuntime` surface as `status: "fail", reason: "runtime_stop_failed"`.
+- Once `startRuntime` reaches `"ready"`, the coordinator calls **`stopRuntime(runNamespaceHash)` once** in `finally`, even if a UA method, observer or probe throws.
+
+#### Post-call cleanup
+
+For both `completed` and `interrupted`, the coordinator runs the configured teardown and collects `probePostHangup` before stopping the runtime. Both `zeroOrphans` flags require seven measured zeroes, settled cleanup bound to the observed ARI resources, a verified [UA session](#ua-session-identity) and confirmed exit. Confirmation requires `runtime.stop.ok === true` and both `runtime.stop.status` and `runtime.finalStatus` equal to `"stopped"`. The standalone `verifyLifecycleEvidence` checks the supplied records alone.
+
+If exit is unconfirmed, `runtime_stop_failed` takes priority in `reason` and `errors[0].code`. The runtime retains the underlying reason, such as `stop_timeout`. The same `requireRuntimeExit` check applies to cancellation and post-call cleanup. It changes an otherwise passing `orphanCheck` to `fail` with the runtime error code, keeps the measured counts and sets both flags to false. Existing residual, blocked and missing evidence verdicts retain their original reasons and counts.
 
 #### UA session identity
 
@@ -198,7 +205,7 @@ Once the UA has started, normal and interrupted calls use `probePostHangup` and 
 | RTP counter anomalies                                            | Missing `rtp`, zero `pbxToUa` packets/bytes, `externalMediaIdHash` mismatch vs `inCall.ari`, `uaToPbx` `120` pkts / `19199` bytes, identical `ssrcHash`                                                  | `status: "fail"` (`missing_evidence` / `rtp_correlation_failed`: `rtp_pbx_to_ua_empty`, `rtp_external_media_id_mismatch`, `rtp_ua_to_pbx_pcmu_payload_mismatch`, `rtp_ssrc_not_distinct`) | `lifecycle.test.mjs` §6    |
 | RTP PCMU payload, distinct SSRC & `lostPackets` matrix (`DEV-4`) | `19199`/`19201`/`19360` & `18879`/`18881`/`19040` bytes, identical `ssrcHash`, `lostPackets` substitution/folding, zero `payloadBytes`, safe-int `BigInt` boundary, normal & interrupted RTP regressions | Distinct `pass` / `blocked` (`missing_evidence`) / `fail` (`rtp_correlation_failed`), preserved orphan & SIP precedence, ID correlation, teardown, `zeroOrphans: true`, `SIGTERM` stop    | `rtp-correlation.test.mjs` |
 | Hangup cause & SIP correlation anomalies                         | Missing `hangup` or `sip`, SIP/ARI `hangupCause` mismatch, abnormal cause (`41`) or `initiatedBy: "abort"` on `completed` call, `callIdHash` / `channelIdHash` mismatch, non-monotonic SIP timestamps    | `status: "fail"` (`hangup_correlation_failed` / `sip_correlation_failed` / `missing_evidence`)                                                                                            | `lifecycle.test.mjs` §7    |
-| Stop failure & exception safety                                  | `stop_timeout` (`exitOn: []`), `ua.startCall` throws, `ua.hangupCall` throws, `probeInCall` throws                                                                                                       | `runtime_stop_failed` (`fail`) or error code with `teardownCall` + `stopRuntime` still executed                                                                                           | `lifecycle.test.mjs` §8    |
+| Stop failure & exception safety                                  | `stop_timeout` (`exitOn: []`), `ua.startCall` throws, `ua.hangupCall` throws, `probeInCall` throws                                                                                                       | Stop timeout takes priority with both `zeroOrphans` flags false. Adapter errors remain in `errors`.                                                                                       | `lifecycle.test.mjs` §8    |
 | Security & concurrent namespace isolation                        | `environment: "production"` (even pre-aborted), malformed `ua`, concurrent `nsA` pass + `nsB` fail                                                                                                       | `EvidenceError` thrown without spawn; concurrent runs isolated with independent `stopRuntime`                                                                                             | `lifecycle.test.mjs` §9    |
 | Pure `verifyLifecycleEvidence` aggregation                       | Full `completed` & `interrupted`, missing `rtp` (`blocked`), missing `build` + residual bridge (`fail` beats `blocked`), malformed envelope                                                              | Exact `pass` / `blocked` / `fail` verdicts and `EvidenceError` throws                                                                                                                     | `lifecycle.test.mjs` §10   |
 
@@ -216,6 +223,30 @@ Once the UA has started, normal and interrupted calls use `probePostHangup` and 
 ---
 
 ## Offline Verification & Results
+
+### DEV-11 runtime stop evidence
+
+Base `03d0c9698c63d8676a70d162d92a7b52f3218929` contains [#4152](https://github.com/ajoe734/drts-fleet-platform/pull/4152) at `42caf0153`. Its Asterisk directory matched that merge. The [stop suite](./runtime-stop-evidence.test.mjs) reuses [`createHarness` and `FakeProcess`](./lifecycle.test.mjs) with injected process, clock, UA and probe adapters. It calls the real coordinator, runtime and readiness functions. Both outcomes use a 20 ms stop timeout and 5 ms grace period. The interrupted call aborts in `onCallActive`.
+
+Run the first command at test-only commit `cfdf1bb94e771ad9eed0064d3c9fbf8e06aad5d4` and fix `5bf68b806e30415e1cc4507021af2e45eb4400d6`. The remaining commands cover the expanded cases at `bdc9bfe0abdfdf089ded462b6cc84ab6ec1f2eff`.
+
+```sh
+v=tests/e2e/voice-audio
+d="$v/asterisk"
+timeout 30s node --test "$d/runtime-stop-evidence.test.mjs"
+timeout 30s node --test "$d/runtime-stop-evidence.test.mjs" "$d/lifecycle.test.mjs" "$d/cancellation-evidence.test.mjs"
+timeout 60s node --expose-gc --test --test-concurrency=1 "$d"/*.test.mjs
+timeout 60s node --test --test-concurrency=1 "$v/compose/lifecycle.test.mjs" "$v/evidence/evidence.test.mjs" "$v/rtp/track-evidence.test.mjs" "$v/rtp/ari-lifecycle-validation.test.mjs" "$v/rtp/interrupt-evidence-binding.test.mjs"
+```
+
+| Check                                   | Observation                                                                                                                                                                                                                                                                                    | Node 22.23.2 offline result                                                                                                                                 |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Completed and interrupted, `exitOn: []` | After SIGTERM and SIGKILL, `runAsteriskLifecycle` returned `runtime_stop_failed` and `stop_timeout` but copied a passing snapshot with both flags true. `requireRuntimeExit` now reports `fail` and both flags false with all seven zeroes intact.                                             | Two timeout failures and two passes (exit 1) became four passes (exit 0).                                                                                   |
+| Both outcomes, `exitOn: ["SIGTERM"]`    | Matched UA and ARI resources, one UA end method, one teardown, one post-hangup probe and confirmed exit                                                                                                                                                                                        | Both controls retained `pass` and both flags true. A separate forwarding counter observed one `stopRuntime` call per namespace across all seven stop tests. |
+| Independent failures and cancellation   | Residual provider sessions and offers retain both counts and reasons. Missing SIP keeps `ua_session_unverified`. A throwing probe keeps `missing_evidence`, null counts and the adapter error after the stop error. Cancellation and successful stops without cleanup evidence remain covered. | Focused suites passed 66/66 (exit 0).                                                                                                                       |
+| Full regression                         | Includes the DEV-10 hangup bounds, UA identity, cancellation and GC checks, plus adjacent COMPOSE, evidence and RTP suites                                                                                                                                                                     | Asterisk passed 362/362 on base and 370/370 after the fix. Adjacent suites passed 268/268 (exit 0, no failures, skips or cancellations).                    |
+
+Gemini review and full CI must cover the same candidate before merge to `dev`. The original `VOICE-E2E-ASTERISK-001` retains its candidate and hosted acceptance. Its hosted Asterisk stage supplies the real adapters to `runAsteriskLifecycle` and verifies process exit and resource cleanup for both call outcomes.
 
 ### DEV-10 hangup timeline
 
