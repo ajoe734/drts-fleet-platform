@@ -74,6 +74,7 @@ interface ConfirmCallRecord {
 }
 
 interface SetupRouteOptions {
+  pbx?: NativeVoiceCallRouteOptions["pbx"];
   playConfirmationReadback?: NativeVoiceCallRouteOptions["playConfirmationReadback"];
   onRespondToConfirmation?: (
     record: ConfirmCallRecord,
@@ -112,7 +113,7 @@ function setupGeminiConfirmationRoute(options: SetupRouteOptions = {}) {
     sessionId: "gemini-preempt-session",
     scopeId: "gemini-preempt-scope",
     principalId: "native_voice_provider",
-    pbx: { sendAudio: () => undefined, flush: () => undefined },
+    pbx: options.pbx ?? { sendAudio: () => undefined, flush: () => undefined },
     outputSampleRateHz: 8_000,
     createDuplexSession: () => adapter,
     executeToolCall: async (proposal, callId, _signal, meta) => {
@@ -261,10 +262,29 @@ async function waitFor(fn: () => void, timeoutMs = 1_500): Promise<void> {
 /** Drives present_confirmation -> readback completion on the primary
  * (main-dialogue) Gemini socket, returning it armed and ready for caller
  * speech, exactly like the real worker's own tool-call/readback sequence. */
-async function armConfirmation(primary: Wire) {
+async function armConfirmation(primary: Wire, previous?: Uint8Array) {
   primary.open();
   primary.message({ setupComplete: { sessionId: "main" } });
   await tick();
+  if (previous) {
+    for (let i = 0; i < previous.length; i += 160) {
+      const pcm = muLawToPcm16(previous.subarray(i, i + 160));
+      const samples = Int16Array.from(
+        Array.from(pcm).flatMap((x) => [x, x, x]),
+      );
+      const data = Buffer.from(samples.buffer).toString("base64");
+      primary.message({
+        serverContent: {
+          modelTurn: {
+            parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }],
+          },
+        },
+      });
+      vi.advanceTimersByTime(20);
+    }
+    primary.message({ serverContent: { turnComplete: true } });
+    await tick();
+  }
   primary.message({
     toolCall: {
       functionCalls: [
@@ -409,6 +429,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     answer: Buffer,
     expectDecision: "confirm" | "reject" | undefined,
     delay = 0,
+    previous?: Uint8Array,
   ) {
     // Fake `performance` ALONE before the route (and its
     // `RecentCarrierAudio` playout clock) exists at all. `estimatePlayoutStart`
@@ -424,7 +445,15 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     // playout clock yet, and backdating `Date` this early has nothing to do
     // with it.
     vi.useFakeTimers({ toFake: ["performance"] });
+    let transmitted = 0;
     const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      pbx: {
+        sendAudio: (_id, chunk, sent) => {
+          transmitted += chunk.length;
+          sent?.();
+        },
+        flush: () => undefined,
+      },
       playConfirmationReadback: async (_result, _signal, meta) => {
         // Re-arm with `Date` also faked (backdated so downstream freshness
         // checks see the whole readback as already having happened) only
@@ -444,7 +473,9 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       },
     });
     try {
-      await armConfirmation(sockets[0]!);
+      vi.useFakeTimers({ toFake: ["performance"] });
+      await armConfirmation(sockets[0]!, previous);
+      expect(transmitted).toBe(previous?.length ?? 0);
       vi.advanceTimersByTime(delay);
       const expected: Uint8Array[] = [];
       let end = 0;
@@ -529,8 +560,13 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     },
   );
 
+  const priorSpeech = () =>
+    readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+    ).subarray(0, 24000);
+
   it.each([3, 8])(
-    "retires ten independent packets around a %i-packet single-path replay",
+    "rejects %i-packet single and triple replays surrounded by speech, including after previous dialogue",
     async (count) => {
       let seed = 17;
       const playback = Buffer.from(
@@ -553,7 +589,25 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         undefined,
         delay,
       );
+      const previous = priorSpeech();
+      const x = muLawToPcm16(playback);
+      const triple = pcm16ToMuLaw(
+        Int16Array.from({ length: count * 160 }, (_, i) => {
+          const j = 1601 + i;
+          return Math.round(0.4 * (x[j]! - x[j + 33]! + x[j + 66]!));
+        }),
+      );
+      await replayAnswer(
+        playback,
+        answer(Buffer.alloc(0)),
+        "confirm",
+        delay,
+        previous,
+      );
+      for (const echo of [playback.subarray(1601, 1601 + count * 160), triple])
+        await replayAnswer(playback, answer(echo), undefined, delay, previous);
     },
+    15000,
   );
 
   it.each([1, 5, 9])(
@@ -632,8 +686,60 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     },
   );
 
+  it("retires the whole answer if resumed speech interrupts queued output", async () => {
+    let queued = 0;
+    const { route, sockets } = setupGeminiConfirmationRoute({
+      pbx: {
+        sendAudio: () => {
+          queued++;
+          return "queued";
+        },
+        flush: () => undefined,
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      for (let i = 0; i < 10; i++)
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 1);
+      primary.message({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: Buffer.alloc(960, 1).toString("base64"),
+                },
+              },
+            ],
+          },
+        },
+      });
+      await tick();
+      expect(queued).toBe(1);
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 16);
+      await tick();
+      expect(sockets).toHaveLength(1);
+    } finally {
+      route.close();
+    }
+  });
+
   const corpus = process.env.DRTS_CONFIRMATION_PCMU;
   if (corpus) {
+    it("isolates #4054 confirm after dialogue and a 24.92 second readback", async () => {
+      await replayAnswer(
+        readFileSync(`${corpus}/summary.ulaw`),
+        readFileSync(`${corpus}/confirm.ulaw`),
+        "confirm",
+        0,
+        priorSpeech(),
+      );
+    }, 15000);
+
     // The original Wire reflection and mixed replay controls have exactly
     // five voiced packets. The three middle packets replay material sent
     // over 16 s earlier, even when the caller starts immediately.

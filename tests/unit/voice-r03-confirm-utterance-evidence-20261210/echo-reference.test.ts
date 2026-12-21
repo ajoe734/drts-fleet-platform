@@ -860,6 +860,104 @@ describe("business confirmation packet windows", () => {
     },
   );
 
+  // Only the final eight-packet window spans both bursts. Noisy copies
+  // pass the peak screen but fail the full fit. Separate them by more
+  // than the reflection delay so that each needs its own full scan.
+  function pendingWindow(copies: number, echo = false) {
+    const history = new RecentCarrierAudio();
+    history.recordSent("prior", prompt);
+    const ref = history.beginReadback();
+    history.clear();
+    const playback = broadband(9 * frame);
+    playback.fill(255, frame, 7 * frame + 66);
+    const x = muLawToPcm16(playback);
+    const answer = muLawToPcm16(
+      pcm16ToMuLaw(
+        Int16Array.from({ length: 8 * frame }, (_, i) =>
+          Math.round(0.4 * (x[i]! - x[i + 33]! + x[i + 66]!)),
+        ),
+      ),
+    );
+    const decoy = pcm16ToMuLaw(
+      answer.map((v, i) =>
+        v === 0 ? 0 : Math.round(0.6 * v + 0.6 * x[(i + 79) % frame]!),
+      ),
+    );
+    const pad = new Uint8Array(2 * frame).fill(255);
+    for (const audio of [
+      ...Array<Uint8Array>(copies).fill(decoy),
+      ...(echo ? [playback] : []),
+    ]) {
+      for (const chunk of [pad, audio])
+        for (let i = 0; i < chunk.length; i += frame)
+          ref.recordSent(chunk.subarray(i, i + frame));
+    }
+    let now = performance.now() + 30000;
+    const feed = (packet: Int16Array, voiced: boolean, left = 15) =>
+      ref.checkAnswerPacket(packet, voiced, (now += 20), left);
+    function speak(overflow = false) {
+      for (let i = 0; i < 8; i++) expect(feed(caller, true)).toBe(false);
+      for (let i = 0; i < 8; i++) {
+        const result = feed(
+          answer.subarray(i * frame, (i + 1) * frame),
+          i === 0 || i === 7,
+        );
+        expect(result).toBe(overflow && i === 7 ? undefined : false);
+      }
+      // Ten voiced packets cannot bypass an unfinished fit.
+      expect(ref.canIsolateAnswer()).toBe(false);
+    }
+    return { ref, speak, feed };
+  }
+
+  it.each([false, true])(
+    "finishes a distant queued fit during silence (three-path echo=%s)",
+    (echo) => {
+      const { ref, speak, feed } = pendingWindow(20, echo);
+      try {
+        speak();
+        let result: boolean | undefined = false;
+        for (let i = 1; i <= 15 && result === false; i++)
+          result = feed(new Int16Array(frame), false, 15 - i);
+        expect(result).toBe(echo);
+        expect(ref.canIsolateAnswer()).toBe(!echo);
+      } finally {
+        ref.dispose();
+      }
+    },
+  );
+
+  it("keeps unfinished work ineligible at 300 ms and discards it on reset or changed playback", () => {
+    const { ref, speak, feed } = pendingWindow(90);
+    try {
+      speak();
+      for (let i = 1; i <= 15; i++)
+        expect(feed(new Int16Array(frame), false, 15 - i)).toBe(false);
+      expect(ref.canIsolateAnswer()).toBe(false);
+      ref.resetAnswer();
+      for (let i = 0; i < 10; i++) expect(feed(caller, true)).toBe(false);
+      expect(ref.canIsolateAnswer()).toBe(true);
+      ref.resetAnswer();
+      speak();
+      expect(ref.recordFollowUp("new", prompt)).toBe(true);
+      expect(feed(new Int16Array(frame), false)).toBeUndefined();
+      expect(ref.canIsolateAnswer()).toBe(false);
+    } finally {
+      ref.dispose();
+    }
+  }, 15000);
+
+  it("rejects and clears overflowing far candidates with prior audio", () => {
+    const { ref, speak, feed } = pendingWindow(126);
+    try {
+      speak(true);
+      for (let i = 0; i < 10; i++) expect(feed(caller, true)).toBe(false);
+      expect(ref.canIsolateAnswer()).toBe(true);
+    } finally {
+      ref.dispose();
+    }
+  });
+
   it("refuses dense periodic candidates on exhaustion even after a valid onset", () => {
     const ref = new RecentCarrierAudio().beginReadback();
     try {

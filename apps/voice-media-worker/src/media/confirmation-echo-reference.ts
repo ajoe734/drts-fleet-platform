@@ -250,7 +250,8 @@ function fitNeighbourhood(
   cached?: {
     sum: Float64Array;
     power: Float64Array;
-    dot: (start: number) => number;
+    dots: Float64Array;
+    cross: Float64Array;
   },
 ): boolean | undefined {
   const n = input.length;
@@ -281,8 +282,8 @@ function fitNeighbourhood(
       const k = first + j;
       sz = cached.sum[k + n]! - cached.sum[k]!;
       zz = cached.power[k + n]! - cached.power[k]!;
-      zy = cached.dot(k);
-      for (let i = 0; i < n; i++) xz += pcm[k + i]! * pcm[anchor + i]!;
+      zy = cached.dots[j]!;
+      xz = cached.cross[j]!;
     } else {
       for (let i = 0; i < n; i++) {
         const z = pcm[first + j + i]!;
@@ -488,7 +489,23 @@ const MAX_NEAR_MS = 2000;
 const MIN_WINDOWED_SPEECH = 10; // 200 ms of voiced packets, excluding pauses
 const TURN_SAMPLES = FRAME * FAR_FRAMES;
 
+// At most 192 neighbourhoods, each with <= 481 raw correlations and
+// sharing a snapshot of at most eight packets with its sibling fits.
+const MAX_PENDING_FITS = 192;
+// Reusing cross products must not allow unbounded triple enumeration.
+const MAX_FITS_PER_PACKET = 12;
+interface PendingFit {
+  input: Int16Array;
+  sum: number;
+  variance: number;
+  anchor: number;
+  left: number;
+  dots: Float64Array;
+  lagCost: number;
+}
+
 class AnswerEchoScan {
+  readonly #fits: PendingFit[] = [];
   readonly #spectra: Float64Array[] = [];
   readonly #kernel = new Float64Array(2 * FFT_SIZE);
   readonly #scratch = new Float64Array(2 * FFT_SIZE);
@@ -528,7 +545,10 @@ class AnswerEchoScan {
     // An incomplete follow-up head may still change. Keep its transforms
     // out of the cache. Changing the reference during a turn invalidates
     // the accumulated correlations, never just the prefix of the turn.
-    if (this.#count) this.#count = -1;
+    if (this.#count) {
+      this.reset();
+      this.#count = -1;
+    }
     const size = FRAME + stable;
     const before = this.#spectra.length;
     const samples = size - this.#indexed;
@@ -604,14 +624,11 @@ class AnswerEchoScan {
   // After seven quiet packets even the longest future window starts
   // after the last voiced packet. Spend this packet's budget on at most
   // one strict check. A mid-answer pause cannot retire a future long turn.
-  get quietForStrictCheck() {
+  get #quietForStrictCheck() {
     return (this.#voiced & ((1 << (FAR_FRAMES - 1)) - 1)) === 0;
   }
 
-  checkPending(reference: ConfirmationEchoReference, quietPacketsLeft: number) {
-    // Start as late as possible in the turn gap, one check per packet.
-    // A caller resuming mid-pause may yet reach the full windowed path.
-    if (this.#pending.length <= quietPacketsLeft) return;
+  #checkPending(reference: ConfirmationEchoReference) {
     const packet = this.#pending.pop();
     if (!packet) return;
     if (
@@ -629,6 +646,7 @@ class AnswerEchoScan {
   canIsolate() {
     return (
       this.#count > 0 &&
+      this.#fits.length === 0 &&
       this.#speech > 0 &&
       (this.#speech >= MIN_WINDOWED_SPEECH ||
         this.#strictChecks === this.#speech)
@@ -637,6 +655,11 @@ class AnswerEchoScan {
 
   reset() {
     this.#clearPending();
+    for (const fit of this.#fits) {
+      fit.input.fill(0);
+      fit.dots.fill(0);
+    }
+    this.#fits.length = 0;
     this.#speech = 0;
     this.#strictChecks = 0;
     this.#count = 0;
@@ -647,13 +670,15 @@ class AnswerEchoScan {
     this.#dots.length = 0;
   }
 
-  // A false result only clears the windows ending here. No packet on
-  // its own qualifies a turn. True and unknown both retire the entire turn.
+  // False permits continued collection only. The turn cannot qualify
+  // until canIsolate also confirms that every deferred fit cleared.
   check(
     input: Int16Array,
     voiced: boolean,
     length: number,
     now: number,
+    reference: ConfirmationEchoReference,
+    quietPacketsLeft: number,
   ): boolean | undefined {
     if (
       this.#count < 0 ||
@@ -667,7 +692,15 @@ class AnswerEchoScan {
     this.#voiced = (this.#voiced << 1) | Number(voiced);
     this.#arrivals.copyWithin(0, 1);
     this.#arrivals[FAR_FRAMES - 1] = now;
-    if (this.quietForStrictCheck) return false;
+    if (this.#quietForStrictCheck) {
+      // A strict short-answer scan owns a whole packet. Keep its original
+      // deadline even when there are outstanding window checks.
+      if (this.#pending.length && this.#pending.length > quietPacketsLeft) {
+        this.#checkPending(reference);
+        return false;
+      }
+      return this.#drainFits();
+    }
     if (voiced) {
       this.#speech++;
       if (this.#speech === MIN_WINDOWED_SPEECH) this.#clearPending();
@@ -709,11 +742,70 @@ class AnswerEchoScan {
       const result = this.#reflections(frames, end);
       if (result !== false) return result;
     }
+    return this.#drainFits();
+  }
+
+  #drainFits(): boolean | undefined {
+    // Consecutive peaks often differ by just one sample. Slide each
+    // raw reference/reference dot by the same offset as the anchor. G.711
+    // products and their sums are exact integers in Float64. Never carry
+    // this scratch vector or a reference to the rolling FFT into a new call.
+    let previous: PendingFit | undefined;
+    let cross: Float64Array | undefined;
+    for (let i = 0; i < MAX_FITS_PER_PACKET && this.#fits.length; i++) {
+      const fit = this.#fits[0]!;
+      const { lagCost, input, sum, variance, anchor, left, dots } = fit;
+      const n = input.length;
+      const step =
+        previous &&
+        previous.input === input &&
+        previous.dots.length === dots.length &&
+        anchor - previous.anchor === left - previous.left
+          ? anchor - previous.anchor
+          : n;
+      const slide = 2 * step < n;
+      const cost = lagCost + 2 * n + dots.length * (slide ? 2 * step : n);
+      if (cost > this.#remaining) break;
+      this.#remaining -= cost;
+      cross ??= new Float64Array(2 * MAX_EXTENDED_REFLECTION_DELAY + 1);
+      const pcm = this.pcm;
+      for (let j = 0; j < dots.length; j++) {
+        let raw = 0;
+        const k = left + j;
+        if (slide) {
+          raw = cross[j]!;
+          for (let t = -step; t < 0; t++)
+            raw +=
+              pcm[anchor + n + t]! * pcm[k + n + t]! -
+              pcm[anchor + t]! * pcm[k + t]!;
+        } else {
+          for (let t = 0; t < n; t++) raw += pcm[anchor + t]! * pcm[k + t]!;
+        }
+        cross[j] = raw;
+      }
+      previous = fit;
+      const result = fitNeighbourhood(
+        this.pcm,
+        input,
+        sum,
+        variance,
+        anchor,
+        left,
+        left + dots.length - 1,
+        { sum: this.#sum, power: this.#power, dots, cross },
+      );
+      if (result !== false) return result;
+      this.#fits.shift();
+      dots.fill(0);
+      if (this.#fits[0]?.input !== input) input.fill(0);
+    }
     return false;
   }
 
   #reflections(frames: number, end: number): boolean | undefined {
     const n = frames * FRAME;
+    this.#remaining -= 2 * n;
+    if (this.#remaining < 0) return undefined;
     const input = this.#input.subarray(TURN_SAMPLES - n);
     let sum = 0,
       power = 0,
@@ -738,7 +830,7 @@ class AnswerEchoScan {
       first = i === FRAME ? 1 : i;
     }
     if (last <= first) return false;
-    this.#remaining -= 2 * n + 8 * (last - first);
+    this.#remaining -= 8 * (last - first);
     if (this.#remaining < 0) return undefined;
     const dots = this.#dots;
     const pcm = this.pcm;
@@ -755,11 +847,11 @@ class AnswerEchoScan {
           d2![i + 5 * FRAME]! +
           d1![i + 6 * FRAME]! +
           d0![i + 7 * FRAME]!;
-    // Finish the single-path scan before spending the remaining budget
-    // on neighbourhoods. A dense cluster must not obscure a direct replay
-    // farther along the same window. Reserve only fits we can afford.
-    const anchors: { a: number; left: number; right: number }[] = [];
-    let reserved = 0;
+    // Finish the direct scan even on overflow. Never retain total or its
+    // rolling FFT buffers. The reference prefix sums remain valid until
+    // extend invalidates the entire turn.
+    let snapshot: Int16Array | undefined;
+    let overflow = false;
     let prev = total(first - 1),
       current = total(first);
     for (let a = first; a < last; a++) {
@@ -800,31 +892,30 @@ class AnswerEchoScan {
         !(xx > 0 && xy * xy >= xx * (variance * 0.55 ** 2))
       )
         continue;
-      if (reserved > this.#remaining) continue;
+      if (this.#fits.length === MAX_PENDING_FITS) {
+        overflow = true;
+        continue;
+      }
       const delay = MAX_EXTENDED_REFLECTION_DELAY;
       const left = Math.max(first, a - delay),
         right = Math.min(last - 1, a + delay);
       const width = right - left + 1;
       const lags = Math.min(delay, width - 1);
-      reserved += n * (2 + width) + lags * (n + 2 * (width - 1) - (lags + 1));
-      if (reserved <= this.#remaining) anchors.push({ a, left, right });
-    }
-    if (reserved > this.#remaining) return undefined;
-    this.#remaining -= reserved;
-    for (const { a, left, right } of anchors) {
-      const result = fitNeighbourhood(
-        pcm,
-        input,
+      // Each lag needs one full dot and width - lag - 1 sliding updates.
+      const lagCost = lags * (n + 2 * (width - 1) - (lags + 1));
+      const local = new Float64Array(width);
+      for (let j = 0; j < width; j++) local[j] = total(left + j);
+      this.#fits.push({
+        input: (snapshot ??= input.slice()),
         sum,
         variance,
-        a,
+        anchor: a,
         left,
-        right,
-        { sum: this.#sum, power: this.#power, dot: total },
-      );
-      if (result !== false) return result;
+        dots: local,
+        lagCost,
+      });
     }
-    return false;
+    return overflow ? undefined : false;
   }
 }
 
@@ -1186,10 +1277,15 @@ export class ConfirmationEchoReference {
     if (this.#disposed || !this.#audible) return undefined;
     const scan = this.#answer;
     if (!scan) return undefined;
-    const result = scan.check(input, voiced, this.#length, arrivedAt);
+    const result = scan.check(
+      input,
+      voiced,
+      this.#length,
+      arrivedAt,
+      this,
+      quietPacketsLeft,
+    );
     if (result !== false) scan.reset();
-    else if (scan.quietForStrictCheck)
-      scan.checkPending(this, quietPacketsLeft);
     return result;
   }
 
