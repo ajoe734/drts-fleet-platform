@@ -1,5 +1,13 @@
 import { describe, test, expect } from "vitest";
 import { evaluateAddressSubmitGate } from "../../../packages/ui-web/src/address-map-app-support";
+import {
+  buildCallcenterMapOrderCommand,
+  getCallcenterMapBookingGate,
+} from "../../../apps/ops-console-web/app/callcenter/map-booking";
+import {
+  getPartnerMapSubmitGate,
+  type PartnerBookingDraftValues,
+} from "../../../apps/partner-booking-web/lib/partner-booking-form";
 
 describe("UI17-MAP-20260924 gate behavior regressions", () => {
   const validAddress = {
@@ -99,8 +107,10 @@ describe("UI17-MAP-20260924 gate behavior regressions", () => {
   });
 });
 
-import { evaluateTenantSubmitGate, evaluateManualApply } from "../../../packages/ui-web/src/address-map-app-support";
-import { buildCallCenterMapFallbackReview } from "../../../apps/concierge-portal-web/lib/map-booking";
+import {
+  evaluateTenantSubmitGate,
+  evaluateManualApply,
+} from "../../../packages/ui-web/src/address-map-app-support";
 
 describe("R7b/R7c real component/handler regressions", () => {
   const validAddress = {
@@ -175,34 +185,172 @@ describe("R7b/R7c real component/handler regressions", () => {
     expect(valid.reason).toBe("reason");
   });
 
-  test("buildCallCenterMapFallbackReview: explicitly allows fallback on outage with pins, but blocks outside/missing", () => {
-    // Normal fallback
-    const fallback = buildCallCenterMapFallbackReview({
-      mapGate: {
-        blocking: false,
-        code: "dispatch_manual_review_required",
-      },
-      providerState: {
-        available: false,
-        degraded: true,
-        reasonCode: "provider_unhealthy",
-      },
-    });
-    expect(fallback).not.toBeNull();
-    expect(fallback?.providerDegraded).toBe(true);
+  test("active ops callcenter map gate allows manual_review with provenance, blocks outside/missing/error, and preserves order coordinates", () => {
+    const providerPickup = {
+      ...validAddress,
+      geocodeProvider: "mock-geo",
+      providerCandidateId: "cand-101",
+      pinnedByActorId: "agent-001",
+      pinnedAt: "2026-12-20T00:00:00.000Z",
+    };
+    const manualDropoff = {
+      address: "Taipei Main Station",
+      coordinateSource: "manual_pin" as const,
+      lat: 25.0478,
+      lng: 121.517,
+      manualOverrideReason: "caller confirmed entrance",
+      pinnedByActorId: "agent-001",
+      pinnedAt: "2026-12-20T00:01:00.000Z",
+    };
+    const evalBase = {
+      serviceProductType: "taxi_realtime" as const,
+      evaluatedAt: "2026-12-20T00:02:00.000Z",
+      stops: [],
+      serviceAreaCodes: ["TPE"],
+      geometryVersionRefs: ["boundary:TPE:v1"],
+      reasonCodes: [],
+      reasonMessages: [],
+    };
 
-    // Blocked by outside (which evaluates as blocking: true from submitGate)
-    const blockedFallback = buildCallCenterMapFallbackReview({
-      mapGate: {
-        blocking: true,
-        code: "outside_service_area",
-      },
-      providerState: {
-        available: false,
-        degraded: true,
-        reasonCode: "provider_unhealthy",
-      },
+    expect(
+      getCallcenterMapBookingGate({
+        pickup: providerPickup,
+        dropoff: manualDropoff,
+        serviceability: { ...evalBase, decision: "manual_review" },
+        previewStatus: "ready",
+      }),
+    ).toEqual({
+      canSubmit: true,
+      decision: "manual_review",
     });
-    expect(blockedFallback).toBeNull(); // Because the gate is blocking, we don't proceed to fallback review
+
+    expect(
+      getCallcenterMapBookingGate({
+        pickup: providerPickup,
+        dropoff: manualDropoff,
+        serviceability: { ...evalBase, decision: "not_serviceable" },
+        previewStatus: "ready",
+      }),
+    ).toEqual({
+      canSubmit: false,
+      reason: "serviceability_blocked",
+    });
+
+    expect(
+      getCallcenterMapBookingGate({
+        pickup: { address: "Text only pickup" },
+        dropoff: manualDropoff,
+        serviceability: { ...evalBase, decision: "serviceable" },
+        previewStatus: "ready",
+      }),
+    ).toEqual({
+      canSubmit: false,
+      reason: "pickup_coordinates_required",
+    });
+
+    expect(
+      getCallcenterMapBookingGate({
+        pickup: providerPickup,
+        dropoff: manualDropoff,
+        serviceability: null,
+        previewStatus: "error",
+      }),
+    ).toEqual({
+      canSubmit: false,
+      reason: "serviceability_preview_unavailable",
+    });
+
+    expect(
+      buildCallcenterMapOrderCommand({
+        callId: "call-001",
+        agentId: "agent-001",
+        pickup: providerPickup,
+        dropoff: manualDropoff,
+        passengerName: " Test Passenger ",
+        passengerPhone: "",
+        fallbackPassengerPhone: "0912345678",
+        notes: " gate 1 ",
+      }),
+    ).toMatchObject({
+      callId: "call-001",
+      agentId: "agent-001",
+      pickup: providerPickup,
+      dropoff: manualDropoff,
+      passenger: {
+        name: "Test Passenger",
+        phone: "0912345678",
+      },
+      notes: "gate 1",
+    });
+  });
+
+  test("active partner booking map gate allows outage fallback with pins, blocks not_serviceable, and requires coordinates without text fallback", () => {
+    const providerDown = {
+      available: false,
+      degraded: true,
+      reasonCode: "provider_unhealthy" as const,
+    };
+    const draft: Pick<
+      PartnerBookingDraftValues,
+      "pickupAddress" | "dropoffAddress"
+    > = {
+      pickupAddress: "Taipei 101",
+      dropoffAddress: "Taoyuan Airport T1",
+    };
+    const notServiceable = {
+      decision: "not_serviceable" as const,
+      serviceProductType: "credit_card_airport_transfer" as const,
+      evaluatedAt: "2026-12-20T00:00:00.000Z",
+      stops: [],
+      serviceAreaCodes: [],
+      geometryVersionRefs: [],
+      reasonCodes: ["out_of_area"],
+      reasonMessages: [],
+    };
+    const serviceable = {
+      ...notServiceable,
+      decision: "serviceable" as const,
+      serviceAreaCodes: ["TPE"],
+      reasonCodes: ["ok"],
+    };
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft,
+        pickup: validAddress,
+        dropoff: validAddress,
+        serviceability: serviceable,
+        providerState: providerDown,
+      }),
+    ).toEqual({
+      blocking: false,
+      code: "dispatch_manual_review_required",
+    });
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft,
+        pickup: validAddress,
+        dropoff: validAddress,
+        serviceability: notServiceable,
+        providerState: providerDown,
+      }),
+    ).toEqual({
+      blocking: true,
+      code: "outside_service_area",
+    });
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft: { pickupAddress: "", dropoffAddress: "" },
+        pickup: null,
+        dropoff: null,
+        serviceability: null,
+        providerState: providerDown,
+      }),
+    ).toEqual({
+      blocking: true,
+      code: "coordinates_required",
+    });
   });
 });

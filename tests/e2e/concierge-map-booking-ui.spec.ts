@@ -1,3 +1,23 @@
+/**
+ * C13 / P04 Stage 1 migration mapping (`RETIRED-WEB-SHELLS-TEST-MIGRATION-20261220`):
+ *
+ * This spec has zero imports from `apps/concierge-portal-web`. It is retained
+ * temporarily because `.github/workflows/ci-integ.yml` (Stage 1) still invokes
+ * `playwright.concierge-map-booking.config.ts` until Stage 2
+ * (`RETIRED-WEB-SHELLS-DECOMMISSION-20261220`) removes the retired shell and CI
+ * entry. Every behavior asserted below is covered on active surfaces:
+ *   1. Dispatchable coordinates submission -> `apps/ops-console-web/tests/unit/callcenter-map-booking.test.ts`
+ *      and `tests/unit/ui17-map-20260924/canvas-regression.test.ts`
+ *   2. Provider-outage manual review fallback with pins -> `tests/unit/ui17-map-20260924/canvas-regression.test.ts`
+ *      and `apps/partner-booking-web/tests/integration/noncore-booking-submit.test.ts`
+ *   3. Outage without coordinates blocked -> `tests/unit/ui17-map-20260924/canvas-regression.test.ts`
+ *      and `tests/e2e/tenant-map-booking-ui.spec.ts`
+ *   4. Outside service area blocked -> `tests/unit/ui17-map-20260924/canvas-regression.test.ts`,
+ *      `apps/ops-console-web/tests/unit/callcenter-map-booking.test.ts`, and
+ *      `tests/e2e/map-fleets-closeout-proof.spec.ts`
+ *   5. Backend refusal and manual-pin recovery -> `tests/e2e/map-fleets-closeout-proof.spec.ts`
+ *   6. Pointer/keyboard/drag/map-click persistence -> `tests/e2e/tenant-map-booking-ui.spec.ts`
+ */
 import { expect, test, type Page, type Route } from "@playwright/test";
 
 type JsonEnvelope<T> = {
