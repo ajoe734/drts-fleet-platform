@@ -140,20 +140,22 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
     REAL_BARE_GROUP_QUOTA_LINE = "Model quota exhausted for gemini group"
 
     def test_bare_group_quota_line_reproduces_real_terminal_output_detection(self):
-        # adapters/antigravity.py:261 is the only adapter that stamps
-        # `mode="antigravity"`; that is the one CLI that emits this bare
-        # spelling, so the signal is only authoritative under that mode.
+        # adapters/antigravity.py:261 is one of the Gemini-family adapters
+        # (alongside adapters/gemini.py:274, which shares the same Google
+        # quota backend and phrasing) known to emit this bare spelling, so
+        # the signal is authoritative under its mode.
         signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
         self.assertIsNotNone(signal)
         self.assertEqual(signal.reason, self.REAL_BARE_GROUP_QUOTA_LINE)
-        self.assertEqual(signal.source, "antigravity_group_quota_exhausted")
+        self.assertEqual(signal.source, "group_quota_exhausted")
         self.assertTrue(signal.provider_pause_authorized)
 
-    def test_bare_group_quota_line_requires_the_antigravity_mode(self):
+    def test_bare_group_quota_line_requires_a_gemini_family_mode(self):
         # The same literal line under any other adapter's mode (or no mode at
-        # all) must not gain quota authority: only the antigravity CLI wrapper
-        # is known to emit this bare spelling for a real exhausted lane.
-        for mode in (None, "gemini", "copilot_local", "codex", "claude_cli", "pi", "file_inbox"):
+        # all) must not gain quota authority: only the Gemini-family CLIs
+        # (gemini, antigravity) are known to emit this bare spelling for a
+        # real exhausted lane.
+        for mode in (None, "copilot_local", "codex", "claude_cli", "pi", "file_inbox"):
             with self.subTest(mode=mode):
                 self.assertIsNone(detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode=mode))
 

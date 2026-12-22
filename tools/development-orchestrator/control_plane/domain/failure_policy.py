@@ -110,6 +110,14 @@ UNKNOWN_CRITICAL_MARKERS = frozenset(
 # `fullmatch`, not a substring marker, so ordinary program output that
 # merely mentions the word "quota" elsewhere in a longer message cannot
 # misclassify as this.
+#
+# The text alone cannot tell genuine provenance from a citation, though: the
+# exact sentence can also appear as an extracted JSON field value (e.g. a
+# stream result's `response`, not its native `error`) or quoted verbatim by
+# another worker's own output. `classify_failure` below only honors this
+# pattern when its caller's `authorized` is True; a caller holding the
+# original `WorkerFailureSignal` must pass its `provider_pause_authorized`
+# explicitly instead of relying on the default.
 GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
     r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
 )
@@ -137,34 +145,6 @@ SERVER_UNAVAILABLE_MARKERS = frozenset(
 # and reject word/dot neighbours so request ids ("abc502def"), versions
 # ("1.502"), and longer numbers ("5031") do not look like an outage.
 SERVER_UNAVAILABLE_CODE_PATTERN = re.compile(r"(?<![\w.])50[234](?![\w.])")
-
-# The antigravity CLI wrapper prints this bare, unenveloped line -- no
-# "Error:" prefix, no `--output-format stream-json` JSON -- and nothing else,
-# when the whole model group (not just this account's individual allotment)
-# backing the lane is out of quota. Unlike the generic markers above, this is
-# matched with `fullmatch`, not substring containment, and `classify_failure`
-# only honors it when its caller's `authorized` is True: the detector sets
-# `WorkerFailureSignal.provider_pause_authorized` to False when this exact
-# sentence is merely an extracted JSON field value (e.g. a stream result's
-# `response`, not its native `error`) or a citation quoted by another
-# worker's output -- cases where the string is identical but the provenance
-# is not this reader's own terminal exit. `authorized` must therefore be
-# threaded explicitly by every caller that classifies on behalf of a single,
-# already-provenance-checked failure signal; it is not something this module
-# can re-derive from the text alone. The one shared home for the pattern: the
-# detector (`control_plane.infra.worker_failure_detector`) imports it from
-# here so both the raw-line gate and this classifier agree.
-ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
-    r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
-)
-
-
-def antigravity_group_quota_exhausted_group(reason: str | None) -> str | None:
-    """The model group named by a bare `Model quota exhausted for <group> group`
-    line, or `None` if `reason` is not exactly that line."""
-    match = ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN.fullmatch(str(reason or "").strip())
-    return match.group("group").strip().lower() if match else None
-
 
 LOCAL_TZ = ZoneInfo("Asia/Taipei")
 ISO_RESET_HINT_PATTERN = re.compile(
@@ -310,16 +290,14 @@ def classify_failure(
     # check (log-reading paths discard the signal object and keep only its
     # text). A caller that still holds the original `WorkerFailureSignal` must
     # pass its `provider_pause_authorized` explicitly -- see the pattern's
-    # module docstring above for why the text alone cannot decide this.
-    if authorized and antigravity_group_quota_exhausted_group(reason) is not None:
+    # module docstring above for why the text alone cannot decide this. A
+    # fullmatch of the entire reason string is checked before any substring
+    # marker below: there is no other content in `reason` left for a
+    # transport, capacity, or auth marker to coexist with once this matches.
+    if authorized and group_quota_exhausted_model_group(reason) is not None:
         return FailureDecision(FailureKind.QUOTA_TERMINAL, False, "quota/terminal")
     provider = str(worker.get("provider") or worker.get("agent_id") or "").strip().lower()
     normalized = str(reason or "").lower()
-    # A fullmatch of the entire reason string, checked before any substring
-    # marker: there is no other content in `reason` left for a transport,
-    # capacity, or auth marker to coexist with once this matches.
-    if group_quota_exhausted_model_group(reason) is not None:
-        return FailureDecision(FailureKind.QUOTA_TERMINAL, False, "quota/terminal")
     rate_info = _rejected_rate_limit_info(reason)
     if rate_info is not None:
         if str(rate_info.get("rateLimitType") or "") in {"five_hour", "seven_day"}:
