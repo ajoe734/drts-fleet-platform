@@ -84,7 +84,13 @@ vi.mock(
 );
 
 // The mocked registration captures the production test callback unchanged.
-await import("../../e2e/pax-real-quote-expiry.spec");
+const { cleanupUnfinishedCancel } = await import(
+  "../../e2e/pax-real-quote-expiry.spec"
+);
+const mockedAuthority = vi.mocked(
+  (await import("../../e2e/pax-review-shared-order/additional-journey"))
+    .authority,
+);
 const journey = harness.register.mock.calls[0]![1];
 const original = "Original confirmation is prepared but never submitted";
 const quoted = "Original quote has the unchanged real fifteen-minute expiry";
@@ -103,6 +109,7 @@ beforeEach(() => {
   vi.stubEnv("PAX_REVIEW_PUBLIC_PASSENGER", "false");
   harness.boundedStep.mockClear();
   harness.linkedOrders.mockReset().mockResolvedValue([]);
+  mockedAuthority.mockReset();
   harness.setup.clear();
   harness.setup.set(
     "Prepare existing synthetic external supply through the original Ops page",
@@ -325,3 +332,63 @@ it.each(["linked-orders", "screenshot"])(
     });
   },
 );
+
+function fakeCleanupInfo() {
+  return { attach: vi.fn(async () => {}) };
+}
+
+it("skips re-posting a cancel for an order the authoritative status already shows cancelled", async () => {
+  mockedAuthority.mockResolvedValueOnce({ order: { status: "cancelled" } });
+  const post = vi.fn();
+  const pax = { request: { post } } as unknown as Parameters<
+    typeof cleanupUnfinishedCancel
+  >[0];
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cleanupUnfinishedCancel(pax, "order-already-cancelled", info),
+  ).resolves.toBe("already-cancelled");
+
+  expect(mockedAuthority).toHaveBeenCalledWith(pax, "order-already-cancelled");
+  expect(post).not.toHaveBeenCalled();
+  expect(info.attach).not.toHaveBeenCalled();
+});
+
+it("still submits a real cancel for a different, not-yet-cancelled order", async () => {
+  mockedAuthority.mockResolvedValueOnce({ order: { status: "reserved" } });
+  const post = vi.fn(async () => ({ status: () => 201 }));
+  const pax = { request: { post } } as unknown as Parameters<
+    typeof cleanupUnfinishedCancel
+  >[0];
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cleanupUnfinishedCancel(pax, "order-still-pending", info),
+  ).resolves.toBe("cancel-passed");
+
+  expect(mockedAuthority).toHaveBeenCalledWith(pax, "order-still-pending");
+  expect(post).toHaveBeenCalledWith(
+    expect.stringContaining("order-still-pending"),
+    expect.objectContaining({
+      data: { reason: "quote_expiry_acceptance_own_order_cleanup" },
+    }),
+  );
+  expect(info.attach).toHaveBeenCalledWith(
+    "quote-expiry-own-created-order-cleanup",
+    expect.anything(),
+  );
+});
+
+it("surfaces a non-201 cancel response as a thrown failure instead of a silent pass", async () => {
+  mockedAuthority.mockResolvedValueOnce({ order: { status: "reserved" } });
+  const post = vi.fn(async () => ({ status: () => 409 }));
+  const pax = { request: { post } } as unknown as Parameters<
+    typeof cleanupUnfinishedCancel
+  >[0];
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cleanupUnfinishedCancel(pax, "order-conflict", info),
+  ).rejects.toThrow();
+  expect(post).toHaveBeenCalledOnce();
+});

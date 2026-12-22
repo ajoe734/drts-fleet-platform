@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import {
   authority,
   bind,
@@ -216,6 +216,38 @@ async function linkedOrders(pax: Page, snapshotId: string) {
   );
 }
 
+type CancelCleanupOutcome = "cancel-passed" | "already-cancelled";
+
+// A step that throws after the browser's own cancel click already reached the
+// backend (e.g. the response arrived after this step's own wait budget) still
+// leaves `cancelled` false. Re-posting a cancel for that same order would only
+// ever get rejected by the backend, so check the authoritative status first
+// instead of re-submitting a cancel the order has already received.
+export async function cleanupUnfinishedCancel(
+  pax: Page,
+  orderId: string,
+  info: Pick<TestInfo, "attach">,
+): Promise<CancelCleanupOutcome> {
+  const existing = await authority(pax, orderId);
+  if (existing.order.status === "cancelled") return "already-cancelled";
+  const response = await pax.request.post(
+    `${PAX}/api/passenger-app/rides/${orderId}/cancel`,
+    {
+      headers: { Origin: new URL(PAX).origin },
+      data: { reason: "quote_expiry_acceptance_own_order_cleanup" },
+    },
+  );
+  await info.attach("quote-expiry-own-created-order-cleanup", {
+    contentType: "application/json",
+    body: JSON.stringify({
+      orderId,
+      actualCancelHTTPStatus: response.status(),
+    }),
+  });
+  expect(response.status()).toBe(201);
+  return "cancel-passed";
+}
+
 test("a real fifteen-minute quote expires without booking, then requotes and cancels one real order", async ({
   browser,
 }, info) => {
@@ -231,6 +263,7 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
     cleanup: (
       | "cancel-passed"
       | "cancel-failed"
+      | "already-cancelled"
       | "close-passed"
       | "close-failed"
     )[];
@@ -694,22 +727,9 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
   } finally {
     try {
       if (orderId && !cancelled) {
-        const response = await pax.request.post(
-          `${PAX}/api/passenger-app/rides/${orderId}/cancel`,
-          {
-            headers: { Origin: new URL(PAX).origin },
-            data: { reason: "quote_expiry_acceptance_own_order_cleanup" },
-          },
+        confirmation.cleanup.push(
+          await cleanupUnfinishedCancel(pax, orderId, info),
         );
-        await info.attach("quote-expiry-own-created-order-cleanup", {
-          contentType: "application/json",
-          body: JSON.stringify({
-            orderId,
-            actualCancelHTTPStatus: response.status(),
-          }),
-        });
-        expect(response.status()).toBe(201);
-        confirmation.cleanup.push("cancel-passed");
       }
     } catch (error) {
       cleanupError = error;
