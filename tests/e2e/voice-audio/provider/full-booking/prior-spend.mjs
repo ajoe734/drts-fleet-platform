@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -37,6 +38,47 @@ function hasNoSpendEvidence(jobs) {
   );
 }
 
+// The #2 artifact aged out on Dec 22. Its two API boot failures were
+// already repriced from the original receipt by #3 (b489f69a8). Require
+// that exact successor receipt as independent evidence of the prefix cost.
+// Restrict this recovery to the single authorized #21, with the exact total.
+const originalBranch = "codex/voice-e2e-live-provider-001-dev-4";
+function archivedBoot(run, jobs) {
+  return (
+    run.databaseId === 49445262508 &&
+    run.headSha === "02efbbe6df537bee06421b4052ecfeb580c511e8" &&
+    run.headBranch === originalBranch &&
+    run.conclusion === "failure" &&
+    jobs?.some(
+      (job) =>
+        job.id === 152204651679 &&
+        job.run_id === run.databaseId &&
+        job.name === JOB_NAME &&
+        job.conclusion === "failure" &&
+        job.steps?.some(
+          (s) => s.name === EXECUTE_STEP_NAME && s.conclusion === "failure",
+        ) &&
+        job.steps?.some(
+          (s) =>
+            s.name === "Run actions/upload-artifact@v4" &&
+            s.conclusion === "success",
+        ),
+    )
+  );
+}
+
+function verifiedSuccessor(run, receipt) {
+  return (
+    run.databaseId === 49450363819 &&
+    run.headSha === "b489f69a8e170be4912ff79276d69da479a2fa6a" &&
+    run.headBranch === originalBranch &&
+    run.conclusion === "failure" &&
+    receipt?.prior_micros === 0 &&
+    createHash("sha256").update(JSON.stringify(receipt)).digest("hex") ===
+      "38afab0b8ef37b5e5a588d9bf334db2928f22d89ee1138eeaa3adcdd2a1cb4e5"
+  );
+}
+
 export function priorSpend(env, runs, receiptFor, jobsFor) {
   const number = Number(env.GITHUB_RUN_NUMBER);
   // Accept any owner prefix for this task's branch suffix instead of a
@@ -52,6 +94,10 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
     .filter((r) => r.number < number)
     .sort((a, b) => a.number - b.number);
   if (history.length !== number - 1) throw Error("budget_history_missing");
+  const authorizedRun =
+    number === 21 &&
+    env.GITHUB_HEAD_REF === "claude2/voice-e2e-live-provider-001-dev-4";
+  let verifyBoot = false;
   let spent = 0;
   for (const [index, run] of history.entries()) {
     if (
@@ -72,9 +118,16 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
     )
       continue;
     const receipt = receiptFor(run);
+    if (verifyBoot && run.number === 3 && !verifiedSuccessor(run, receipt))
+      throw Error("budget_receipt_invalid");
     if (receipt == null) {
-      if (!hasNoSpendEvidence(jobsFor(run)))
-        throw Error("budget_receipt_invalid");
+      const jobs = jobsFor(run);
+      if (authorizedRun && run.number === 2) {
+        if (!archivedBoot(run, jobs)) throw Error("budget_receipt_invalid");
+        verifyBoot = true;
+        continue;
+      }
+      if (!hasNoSpendEvidence(jobs)) throw Error("budget_receipt_invalid");
       continue;
     }
     if (
@@ -118,6 +171,8 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
       spent += callCost(call).cost_micros;
     }
   }
+  if (authorizedRun && spent !== 2_607_546)
+    throw Error("budget_history_invalid");
   return authorizeBudget(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT, spent);
 }
 

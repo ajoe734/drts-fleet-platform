@@ -1001,6 +1001,50 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
     assert.fail("jobsFor should only be consulted for runs without a receipt");
   };
   assert.equal(priorSpend(env, history, receiptFor, jobsFor), 595);
+  // An expired artifact must not be replaced by generic zero spend
+  // evidence or an unverified successor with prior_micros set to zero.
+  const through20 = history.concat(
+    Array.from({ length: 12 }, (_, i) => ({
+      ...base,
+      number: i + 9,
+      databaseId: i + 9,
+      headSha: "c".repeat(40),
+      headBranch: claude2Branch,
+      conclusion: "skipped",
+    })),
+  );
+  const current = { ...env, GITHUB_RUN_NUMBER: "21" };
+  const bootJob = {
+    name: jobName,
+    id: 152204651679,
+    run_id: 49445262508,
+    conclusion: "failure",
+    steps: [
+      { name: executeStep, conclusion: "failure" },
+      { name: "Run actions/upload-artifact@v4", conclusion: "success" },
+    ],
+  };
+  const skipped = [{ name: jobName, conclusion: "skipped" }];
+  const missingBoot = (r) =>
+    r.number === 2
+      ? null
+      : r.number === 3
+        ? { ...receiptFor(r), prior_micros: 0 }
+        : receiptFor(r);
+  const jobs = (r) => (r.number <= 8 ? jobsFor(r) : skipped);
+  assert.throws(
+    () => priorSpend(current, through20, receiptFor, jobs),
+    /budget_history_invalid/,
+  );
+  for (const proof of [skipped, [bootJob]]) {
+    assert.throws(
+      () =>
+        priorSpend(current, through20, missingBoot, (r) =>
+          r.number === 2 ? proof : jobs(r),
+        ),
+      /budget_receipt_invalid/,
+    );
+  }
   // Run 7's job data alone no longer shows the whole-job skip.
   assert.throws(() =>
     priorSpend(env, history, receiptFor, (run) =>
