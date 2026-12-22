@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import * as http from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { channel } from "node:diagnostics_channel";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -378,53 +378,69 @@ it("reads the completed order over a fresh connection after an earlier real same
 });
 
 it("still fails fast, without retrying, if a prior read skipped opsRequest and left a now-stale socket pooled", async () => {
+  const serverSockets: Socket[] = [];
   const { server, origin, key } = await startServer((_req, res) => {
     res.end(
       JSON.stringify({ data: { order_id: orderId, status: "completed" } }),
     );
   });
-  // Stand in for a same-origin GET that -- unlike every real
-  // pax-review-shared-order-demo.spec.ts call site -- does not go through
-  // opsRequest and so does not close its own connection. This models a
-  // precondition consistent with the ECONNRESET runs (50886658585,
-  // 50914340974); those historical job logs record the GET's own read
-  // ECONNRESET but not the failing request's reusedSocket flag, so this is a
-  // reproduction of a mechanism that explains them, not a replay of the
-  // historical sockets themselves.
-  await realGet(`${origin}/control-plane-proxy/driver/tracking-status`, {});
-  await new Promise((resolve) => setImmediate(resolve));
-  const pooled = sharedAgent.freeSockets[key];
-  vitestExpect(pooled?.length).toBe(1);
-  const staleSocket = pooled?.[0];
-  if (!staleSocket) throw new Error("expected a pooled stale socket");
-
-  // The Ops server's keep-alive window expiring during later UI work leaves
-  // that pooled socket dead from the server side before the next read.
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-
-  const starts = channel("http.client.request.start");
-  let reusedTheStaleSocket = false;
-  const observe = (event: unknown) => {
-    const { request } = event as { request: http.ClientRequest };
-    reusedTheStaleSocket =
-      request.reusedSocket === true &&
-      (request.socket as unknown) === staleSocket;
-  };
-  starts.subscribe(observe);
-  const get = vi.fn(realGet);
+  server.on("connection", (socket) => serverSockets.push(socket));
   try {
-    const { ops } = workspace(get);
-    const { readCompletedByOps } = runInNewContext(executable, {
-      expect: expectShim,
-      OPS: origin,
-      console,
-    });
-    await vitestExpect(readCompletedByOps(ops, orderId)).rejects.toThrow(
-      "ECONNRESET",
-    );
+    // Stand in for a same-origin GET that -- unlike every real
+    // pax-review-shared-order-demo.spec.ts call site -- does not go through
+    // opsRequest and so does not close its own connection. This models a
+    // precondition consistent with the ECONNRESET runs (50886658585,
+    // 50914340974); those historical job logs record the GET's own read
+    // ECONNRESET but not the failing request's reusedSocket flag, so this is
+    // a reproduction of a mechanism that explains them, not a replay of the
+    // historical sockets themselves.
+    await realGet(`${origin}/control-plane-proxy/driver/tracking-status`, {});
+    await new Promise((resolve) => setImmediate(resolve));
+    const pooled = sharedAgent.freeSockets[key];
+    vitestExpect(pooled?.length).toBe(1);
+    const staleSocket = pooled?.[0];
+    if (!staleSocket) throw new Error("expected a pooled stale socket");
+    vitestExpect(serverSockets.length).toBe(1);
+
+    const starts = channel("http.client.request.start");
+    let reusedTheStaleSocket = false;
+    const observe = (event: unknown) => {
+      const { request } = event as { request: http.ClientRequest };
+      reusedTheStaleSocket =
+        request.reusedSocket === true &&
+        (request.socket as unknown) === staleSocket;
+    };
+    starts.subscribe(observe);
+    const get = vi.fn(realGet);
+    try {
+      // Kill the server's side of that pooled connection with a TCP RST,
+      // then immediately (no awaited macrotask in between) run the readback
+      // through the same stale socket. The Playwright Agent only evicts a
+      // dead free socket once the event loop actually polls for the
+      // incoming RST notification; every step between here and the real
+      // `http.request()` call inside readCompletedByOps is a plain resolved
+      // -promise microtask (the fake UI fixture), so none of them give that
+      // notification a chance to arrive first. That keeps the reuse -- the
+      // actual bug precondition -- deterministic instead of racing an
+      // unbounded `server.close()` teardown against it, which could let the
+      // Agent notice and open a fresh connection instead (observed on CI as
+      // a spurious ECONNREFUSED rather than the real ECONNRESET).
+      serverSockets[0]!.resetAndDestroy();
+      const { ops } = workspace(get);
+      const { readCompletedByOps } = runInNewContext(executable, {
+        expect: expectShim,
+        OPS: origin,
+        console,
+      });
+      await vitestExpect(readCompletedByOps(ops, orderId)).rejects.toThrow(
+        "ECONNRESET",
+      );
+    } finally {
+      starts.unsubscribe(observe);
+    }
+    vitestExpect(reusedTheStaleSocket).toBe(true);
+    vitestExpect(get).toHaveBeenCalledTimes(1);
   } finally {
-    starts.unsubscribe(observe);
+    server.close();
   }
-  vitestExpect(reusedTheStaleSocket).toBe(true);
-  vitestExpect(get).toHaveBeenCalledTimes(1);
 });
