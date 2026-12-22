@@ -530,6 +530,40 @@ describe("per-playback G.711 confirmation echo reference", () => {
     },
   );
 
+  it("isolates a single genuine voiced packet after a readback too long for the strict scan's own budget (VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222)", () => {
+    // Below MIN_WINDOWED_SPEECH (one voiced packet), the only path to
+    // `canIsolateAnswer()` is the strict single-packet scan
+    // (`AnswerEchoScan#checkPending`). Once the readback is long enough
+    // that its own pre-check (`requiredProjections * HALF >
+    // MAX_SAMPLE_PRODUCTS`) refuses to even attempt `isLikelyEcho`, being
+    // unable to afford that attempt must not be treated the same as a
+    // confirmed echo or an actually ambiguous result -- a single real,
+    // independent answer must still reach the isolated judgment.
+    const seed = readFileSync(
+      "tests/fixtures/voice-audio-e2e/seeds/r05-barge-in.ulaw",
+    );
+    const audio = Buffer.concat([seed, seed, seed, seed], 1246 * frame);
+    const ref = new RecentCarrierAudio().beginReadback();
+    try {
+      for (let i = 0; i < audio.length; i += frame)
+        ref.recordSent(audio.subarray(i, i + frame));
+      const now = performance.now() + 30000;
+      expect(ref.checkAnswerPacket(caller, true, now)).toBe(false);
+      let result: boolean | undefined = false;
+      for (let i = 1; i <= 15; i++)
+        result = ref.checkAnswerPacket(
+          new Int16Array(frame),
+          false,
+          now + 20 * i,
+          15 - i,
+        );
+      expect(result).toBe(false);
+      expect(ref.canIsolateAnswer()).toBe(true);
+    } finally {
+      ref.dispose();
+    }
+  });
+
   it("fails closed if the bounded scan cannot exclude echo across a dense readback", () => {
     const ref = new ConfirmationEchoReference();
     const packet = prompt.subarray(0, frame);

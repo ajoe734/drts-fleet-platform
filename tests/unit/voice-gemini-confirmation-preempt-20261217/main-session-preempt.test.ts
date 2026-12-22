@@ -1065,6 +1065,35 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         expect(prompts(primary)).toEqual([]);
         sendSilenceFrames(route, 1);
         await tick();
+        if (source === "short") {
+          // VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222: a readback
+          // too long for the single-packet strict scan to finish within
+          // budget is not itself evidence of an echo. Nine genuine (non-echo)
+          // voiced packets after a 24.92 s readback must still reach the
+          // isolated judgment, unlike a genuine echo or an actually
+          // ambiguous short answer (covered by the other two sources).
+          expect(sockets).toHaveLength(2);
+          const isolated = sockets[1]!;
+          isolated.open();
+          isolated.message({ setupComplete: { sessionId: "isolated" } });
+          await tick();
+          isolated.message({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: "iso",
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+                },
+              ],
+            },
+          });
+          await tick();
+          expect(confirmCalls).toHaveLength(1);
+          expect(confirmCalls[0]).toMatchObject({ decision: "confirm" });
+          expect(confirmCalls[0]!.meta?.confirmationUtterance).toBeDefined();
+          return;
+        }
         expect(sockets).toHaveLength(1);
         expect(confirmCalls).toHaveLength(0);
         expect(
@@ -1163,8 +1192,14 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     try {
       const primary = sockets[0]!;
       await armConfirmation(primary);
-      for (let i = 0; i < 9; i++)
-        route.handleInboundAudio(makeSpeechMuLawFrame(1501));
+      // VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222: a genuine short
+      // answer no longer discards just because the readback is too long
+      // for the single-packet strict scan to finish within budget (see the
+      // "short" source above), so this setup now needs a genuinely
+      // ambiguous (not merely budget-unverifiable) answer to still reach
+      // a reask -- an uncertain packet, like the sibling parametrized test.
+      for (let i = 0; i < 12; i++)
+        route.handleInboundAudio(new Uint8Array(160).fill(0x1e));
       sendSilenceFrames(route, 15);
       expect(prompts(primary)).toEqual([prompt(reask)]);
       await preempt(primary, "late");
@@ -1763,9 +1798,14 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
             route.handleInboundAudio(makeSpeechMuLawFrame(1501));
         }
         if (phase === "reask" || phase === "limit") {
+          // VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222: a genuine
+          // short answer no longer discards just because the readback is
+          // too long for the single-packet strict scan to finish within
+          // budget, so reaching a reask here needs a genuinely ambiguous
+          // (not merely budget-unverifiable) packet instead.
           for (let i = 0; i < (phase === "limit" ? 3 : 1); i++) {
-            for (let j = 0; j < 9; j++)
-              route.handleInboundAudio(makeSpeechMuLawFrame(1501));
+            for (let j = 0; j < 12; j++)
+              route.handleInboundAudio(new Uint8Array(160).fill(0x1e));
             sendSilenceFrames(route, 15);
           }
           expect(prompts(primary)).toHaveLength(phase === "limit" ? 3 : 1);

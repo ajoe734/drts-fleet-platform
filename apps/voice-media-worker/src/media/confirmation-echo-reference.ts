@@ -518,6 +518,7 @@ class AnswerEchoScan {
   #count = 0;
   #speech = 0;
   #strictChecks = 0;
+  #strictSkipped = 0;
   #requiredProjections = 0;
   readonly #pending: Int16Array[] = [];
   #voiced = 0;
@@ -631,12 +632,17 @@ class AnswerEchoScan {
   #checkPending(reference: ConfirmationEchoReference) {
     const packet = this.#pending.pop();
     if (!packet) return;
-    if (
-      this.#requiredProjections * HALF <= MAX_SAMPLE_PRODUCTS &&
-      reference.isLikelyEcho(packet) === false
-    )
+    if (this.#requiredProjections * HALF > MAX_SAMPLE_PRODUCTS) {
+      // Too dense a reference to even attempt the strict scan within
+      // budget is not evidence of an echo -- unlike a confirmed match or a
+      // genuinely ambiguous one (`isLikelyEcho` actually ran and could not
+      // rule it out), both of which must still poison this turn. Count it
+      // separately so a readback too long to exhaustively verify can never
+      // by itself force a real, independent short answer to be discarded.
+      if (this.#strictChecks >= 0) this.#strictSkipped++;
+    } else if (reference.isLikelyEcho(packet) === false) {
       this.#strictChecks++;
-    else {
+    } else {
       this.#strictChecks = -1;
       this.#clearPending();
     }
@@ -649,7 +655,7 @@ class AnswerEchoScan {
       this.#fits.length === 0 &&
       this.#speech > 0 &&
       (this.#speech >= MIN_WINDOWED_SPEECH ||
-        this.#strictChecks === this.#speech)
+        this.#strictChecks + this.#strictSkipped === this.#speech)
     );
   }
 
@@ -662,6 +668,7 @@ class AnswerEchoScan {
     this.#fits.length = 0;
     this.#speech = 0;
     this.#strictChecks = 0;
+    this.#strictSkipped = 0;
     this.#count = 0;
     this.#voiced = 0;
     this.#input.fill(0);
