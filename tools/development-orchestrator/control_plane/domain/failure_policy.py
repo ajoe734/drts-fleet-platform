@@ -123,6 +123,34 @@ SERVER_UNAVAILABLE_MARKERS = frozenset(
 # ("1.502"), and longer numbers ("5031") do not look like an outage.
 SERVER_UNAVAILABLE_CODE_PATTERN = re.compile(r"(?<![\w.])50[234](?![\w.])")
 
+# The antigravity CLI wrapper prints this bare, unenveloped line -- no
+# "Error:" prefix, no `--output-format stream-json` JSON -- and nothing else,
+# when the whole model group (not just this account's individual allotment)
+# backing the lane is out of quota. Unlike the generic markers above, this is
+# matched with `fullmatch`, not substring containment, and `classify_failure`
+# only honors it when its caller's `authorized` is True: the detector sets
+# `WorkerFailureSignal.provider_pause_authorized` to False when this exact
+# sentence is merely an extracted JSON field value (e.g. a stream result's
+# `response`, not its native `error`) or a citation quoted by another
+# worker's output -- cases where the string is identical but the provenance
+# is not this reader's own terminal exit. `authorized` must therefore be
+# threaded explicitly by every caller that classifies on behalf of a single,
+# already-provenance-checked failure signal; it is not something this module
+# can re-derive from the text alone. The one shared home for the pattern: the
+# detector (`control_plane.infra.worker_failure_detector`) imports it from
+# here so both the raw-line gate and this classifier agree.
+ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
+    r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
+)
+
+
+def antigravity_group_quota_exhausted_group(reason: str | None) -> str | None:
+    """The model group named by a bare `Model quota exhausted for <group> group`
+    line, or `None` if `reason` is not exactly that line."""
+    match = ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN.fullmatch(str(reason or "").strip())
+    return match.group("group").strip().lower() if match else None
+
+
 LOCAL_TZ = ZoneInfo("Asia/Taipei")
 ISO_RESET_HINT_PATTERN = re.compile(
     r"\b(?:retry time(?: of)?|retry at|resets?(?: at)?)\s+"
@@ -243,8 +271,20 @@ def infer_rejected_rate_limit_resume_at(reason: str | None) -> float | None:
 
 
 def classify_failure(
-    config: Mapping[str, Any], worker: Mapping[str, Any], reason: str | None
+    config: Mapping[str, Any],
+    worker: Mapping[str, Any],
+    reason: str | None,
+    *,
+    authorized: bool = True,
 ) -> FailureDecision:
+    # `authorized` defaults to True because most callers only ever see this
+    # literal text after it already passed the detector's raw-line provenance
+    # check (log-reading paths discard the signal object and keep only its
+    # text). A caller that still holds the original `WorkerFailureSignal` must
+    # pass its `provider_pause_authorized` explicitly -- see the pattern's
+    # module docstring above for why the text alone cannot decide this.
+    if authorized and antigravity_group_quota_exhausted_group(reason) is not None:
+        return FailureDecision(FailureKind.QUOTA_TERMINAL, False, "quota/terminal")
     provider = str(worker.get("provider") or worker.get("agent_id") or "").strip().lower()
     normalized = str(reason or "").lower()
     rate_info = _rejected_rate_limit_info(reason)

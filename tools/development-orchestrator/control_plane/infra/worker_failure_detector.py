@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from control_plane.domain.failure_policy import antigravity_group_quota_exhausted_group
+
 
 @dataclass(frozen=True)
 class WorkerFailureSignal:
@@ -64,13 +66,15 @@ WORKER_FAILURE_PATTERNS = (
     re.compile(r"^An unexpected critical error occurred", re.IGNORECASE),
     re.compile(r"^fatal:", re.IGNORECASE),
 )
-# The antigravity CLI wrapper prints this bare, unenveloped line -- no
-# "Error:" prefix, no `--output-format stream-json` JSON -- and nothing else,
+# `antigravity_group_quota_exhausted_group` (imported from
+# `control_plane.domain.failure_policy`, the shared home for this pattern so
+# the classifier and this raw-line gate agree) matches the bare, unenveloped
+# `Model quota exhausted for <group> group` line the antigravity CLI wrapper
+# prints with no "Error:" prefix and no `--output-format stream-json` JSON
 # when the whole model group (not just this account's individual allotment)
-# backing the lane is out of quota. Unlike the generic patterns above this is
-# matched with `fullmatch`, not `search`, and only against a genuine raw
-# process line (see its one call site in `detect_failure_signal_in_lines`),
-# never against an extracted JSON string value: a report, commit message, or
+# backing the lane is out of quota. It is only checked here with `fullmatch`
+# against a genuine raw process line (see its one call site below), never
+# against an extracted JSON string value: a report, commit message, or
 # assistant turn that merely quotes this exact sentence while discussing the
 # bug would otherwise read as its own authoritative quota failure. That call
 # site further requires the worker's adapter `mode` to be `"antigravity"` --
@@ -81,9 +85,6 @@ WORKER_FAILURE_PATTERNS = (
 # "Previous worker log: ~~~text ... ~~~" excerpt pasted by a reviewer, or
 # another mode's own unrelated output) would otherwise misattribute an
 # unrelated account's quota exhaustion.
-ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
-    r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
-)
 JSON_WORKER_FAILURE_PATTERN = re.compile(
     r"quota_exhausted|oauth quota exceeded|free daily quota has been reached|"
     r"you have no quota|no quota remaining|payment required|"
@@ -227,17 +228,6 @@ def _is_result_level_provider_blocker(candidate: str) -> bool:
         "restricted_dasher_user",
     )
     return any(marker in normalized for marker in markers)
-
-
-def antigravity_group_quota_exhausted_group(reason: str | None) -> str | None:
-    """The model group named by a bare `Model quota exhausted for <group> group`
-    line, or `None` if `reason` is not exactly that line.
-
-    Exposed so the runtime's shared failure classifier can route this one raw
-    provenance signal to `quota_terminal` without re-deriving the pattern.
-    """
-    match = ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN.fullmatch(str(reason or "").strip())
-    return match.group("group").strip().lower() if match else None
 
 
 def _is_antigravity_result_event(payload: dict[str, Any]) -> bool:

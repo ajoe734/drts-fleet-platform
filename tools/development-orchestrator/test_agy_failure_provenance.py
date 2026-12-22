@@ -406,3 +406,77 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
             )
             self.assertEqual(slot2, "gemini")
             self.assertFalse(cooling2)
+
+    def test_authorized_bare_quota_exit_evidence_agrees_with_the_pause_decision(self):
+        # Codex/Claude2 review F2 first half: `classify_worker_failure` (which
+        # gates pause_provider/rotation) and `worker_evidence.summarize_worker_failure`
+        # (which the terminal-outcome path used to label `worker["last_error_kind"]`
+        # and the persisted evidence file) disagreed for this exact signal --
+        # the former said quota_terminal, the latter "terminal", because the
+        # bare line carried no marker `classify_failure` recognized without
+        # being told this call is authorized. Reproduces the real, non-rotation
+        # lane exit end to end through `handle_worker_failure_signal` and
+        # checks the in-memory record it leaves, not just the pause registry.
+        signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
+        self.assertIsNotNone(signal)
+        self.assertTrue(signal.provider_pause_authorized)
+
+        config = {"agents": {"gemini": {"provider": "gemini"}}}
+        worker = {
+            "provider": "gemini", "agent_id": "gemini", "pid": 12345, "run_id": "run-authorized",
+            "mode": "antigravity",
+        }
+        state: dict = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            config["paths"] = {"evidence_dir": tmp}
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid"),
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None)):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, {}, worker, signal, current_mode="execution", live=False,
+                )
+        self.assertEqual((handled, changed), (True, True))
+        self.assertIn("gemini", state.get("provider_pauses", {}))
+        self.assertTrue(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
+        # The evidence the terminal path recorded must agree with the pause
+        # decision above -- not fall back to the generic "terminal" label a
+        # naive, authorization-blind classify_failure fix would still produce
+        # for this call path.
+        self.assertEqual(worker["last_error_kind"], "quota/terminal")
+
+    def test_unauthorized_bare_quota_citation_evidence_is_not_upgraded_via_the_terminal_path(self):
+        # The counterpart to the test above, and the exact regression an
+        # authorization-blind fix to `classify_failure` would reintroduce:
+        # this same literal sentence, carried as an unauthorized citation (the
+        # detector already marks `provider_pause_authorized=False`), must
+        # stay "terminal" all the way through the non-live terminal-outcome
+        # path -- not just at the top-level `classify_worker_failure` call --
+        # since nothing authorized a pause or rotation for it.
+        event = json.dumps({"event": "result", "result": {
+            "status": "ERROR", "response": self.REAL_BARE_GROUP_QUOTA_LINE,
+        }})
+        signal = detect_failure_signal_in_lines([event], mode="antigravity")
+        self.assertIsNotNone(signal)
+        self.assertFalse(signal.provider_pause_authorized)
+
+        config = {"agents": {"gemini": {"provider": "gemini"}}}
+        worker = {
+            "provider": "gemini", "agent_id": "gemini", "pid": 12345, "run_id": "run-unauthorized",
+            "mode": "antigravity",
+        }
+        state: dict = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            config["paths"] = {"evidence_dir": tmp}
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None)):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, {}, worker, signal, current_mode="execution", live=False,
+                )
+        self.assertEqual((handled, changed), (True, True))
+        terminate.assert_not_called()
+        self.assertEqual(state.get("provider_pauses", {}), {})
+        self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
+        self.assertEqual(worker["last_error_kind"], "terminal")
