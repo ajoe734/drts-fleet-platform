@@ -232,6 +232,9 @@ interface PendingNativeOutput {
 
 const DEFAULT_MAX_BUFFERED_AUDIO_MS = 10_000;
 export const MAX_NATIVE_READBACK_AUDIO_MS = 30_000;
+/** Covers synthesis, real-time playout of the longest readback and its API
+ * acknowledgement. A tool call's own deadline is far shorter than playout. */
+const NATIVE_READBACK_DEADLINE_MS = 45_000;
 /** Conservative default for 8-bit G.711 samples; real calibration is the
  * live-acceptance task's concern (UV-EXEC-027/028), not this wiring. */
 const DEFAULT_VAD_RMS_THRESHOLD = 400;
@@ -496,7 +499,7 @@ export class NativeVoiceCallRoute {
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
       clear: () => {
-        this.gemini?.cancelEmptyTurnNudge();
+        this.gemini?.holdEmptyTurnNudge();
         let flushed = false;
         try {
           options.pbx.flush(options.sessionId);
@@ -709,7 +712,7 @@ export class NativeVoiceCallRoute {
     }
     if (assessment.speechCandidate && !assessment.likelyEcho) {
       // A continuing syllable need not cause another barge-in.
-      this.gemini?.cancelEmptyTurnNudge();
+      this.gemini?.holdEmptyTurnNudge();
       if (!this.inSpeech) {
         const silenceGapMs = this.silentSinceSpeechMs;
         this.silentSinceSpeechMs = 0;
@@ -762,6 +765,8 @@ export class NativeVoiceCallRoute {
     } else {
       this.inSpeech = false;
       this.silentSinceSpeechMs += frameDurationMs;
+      if (this.confirmationSilenceMs >= turnGapMs)
+        this.gemini?.resumeEmptyTurnNudge();
       if (this.nativeInput && !this.nativeInput.stopped) {
         delete this.nativeInput.resumedLocalSpeechAt;
       }
@@ -2053,7 +2058,11 @@ export class NativeVoiceCallRoute {
         const readbackCancel = new AbortController();
         this.activeReadbackCancel = readbackCancel;
         this.armedConfirmationProposalRef = event.proposal.args.proposal_ref;
-        const readbackSignal = AbortSignal.any([signal, readbackCancel.signal]);
+        const readbackSignal = AbortSignal.any([
+          connection,
+          readbackCancel.signal,
+          AbortSignal.timeout(NATIVE_READBACK_DEADLINE_MS),
+        ]);
         let armedLease: number | undefined;
         const readbackMeta: NativeConfirmationReadbackMeta = {
           onArmed: (leaseEpoch) => {
@@ -2337,7 +2346,7 @@ export class NativeVoiceCallRoute {
         if (!Number.isFinite(expiresIn) || expiresIn < 1) return;
         const readbackSignal = AbortSignal.any([
           pending.cancellation.signal,
-          AbortSignal.timeout(Math.min(expiresIn, 45_000)),
+          AbortSignal.timeout(Math.min(expiresIn, NATIVE_READBACK_DEADLINE_MS)),
         ]);
         await this.options.playReadback(
           readback,
