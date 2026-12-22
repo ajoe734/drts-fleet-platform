@@ -122,6 +122,22 @@ function setupGeminiConfirmationRoute(options: SetupRouteOptions = {}) {
     createDuplexSession: () => adapter,
     executeToolCall: async (proposal, callId, _signal, meta) => {
       if (
+        proposal.name === "request_handoff" ||
+        proposal.name === "cancel_handoff"
+      ) {
+        const waiting = proposal.name === "request_handoff";
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {
+            handoff_ref: "queue1",
+            status: waiting ? "queued" : "cancelled",
+            conversation_mode: waiting ? "handoff_wait" : "active",
+          },
+          correlation_ref: `exec_${callId}`,
+        };
+      }
+      if (
         proposal.name === "prepare_booking" ||
         proposal.name === "present_confirmation"
       ) {
@@ -718,8 +734,279 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       ]);
       vi.advanceTimersByTime(72_000);
       expect(prompts(primary)).toEqual([prompt(nudge)]);
+      sendGeminiAudio(primary, readbackToneFrame(0));
+      expect(sendAudio).toHaveBeenCalledTimes(1);
       expect(sockets).toHaveLength(1);
       expect(confirmCalls).toHaveLength(0);
+    } finally {
+      route.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    "caller",
+    "continuing speech",
+    "audio",
+    "tool",
+    "invalid tool",
+    "interruption",
+    "transfer",
+    "disconnect",
+    "reconnect",
+    "close",
+  ])("cancels a pending empty turn on %s", async (reason) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { route, sockets, adapter } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: {} });
+      if (reason === "continuing speech")
+        route.handleInboundAudio(makeSpeechMuLawFrame());
+      emptyTurn(primary);
+      vi.advanceTimersByTime(2999);
+      switch (reason) {
+        case "caller":
+        case "continuing speech":
+          route.handleInboundAudio(makeSpeechMuLawFrame());
+          break;
+        case "audio":
+          sendGeminiAudio(primary, readbackToneFrame(0));
+          primary.message({ serverContent: { turnComplete: true } });
+          break;
+        case "tool":
+        case "invalid tool":
+          primary.message({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: "call",
+                  name:
+                    reason === "tool"
+                      ? "respond_to_confirmation"
+                      : "unsupported",
+                  args: { proposal_ref: PROPOSAL_REF, decision: "reject" },
+                },
+              ],
+            },
+          });
+          await tick();
+          expect(primary.sent.at(-1)).toHaveProperty("toolResponse");
+          primary.message({ serverContent: { turnComplete: true } });
+          break;
+        case "interruption":
+          primary.message({
+            serverContent: { interrupted: true, turnComplete: true },
+          });
+          break;
+        case "transfer":
+          expect(
+            route.fence.transfer(
+              route.fence.issueAccess("native_voice_provider")!,
+              "human",
+              "agent",
+            ),
+          ).toBe(true);
+          emptyTurn(primary);
+          break;
+        case "disconnect":
+          primary.close();
+          break;
+        case "reconnect": {
+          const ready = adapter.reconnect();
+          sockets[1]!.open();
+          sockets[1]!.message({ setupComplete: {} });
+          await ready;
+          emptyTurn(primary);
+          break;
+        }
+        case "close":
+          route.close();
+          break;
+      }
+      vi.advanceTimersByTime(6000);
+      expect(sockets.flatMap(prompts)).toEqual([]);
+    } finally {
+      route.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("coalesces empty boundaries, resets after audio and fails the provider after two consecutive nudges", () => {
+    vi.useFakeTimers();
+    const { route, sockets, adapter } = setupGeminiConfirmationRoute();
+    const ended = vi.fn();
+    adapter.onEvent((event) => {
+      if (event.kind === "ended") ended(event.reason);
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: {} });
+      for (let i = 0; i < 2; i++) {
+        emptyTurn(primary);
+        emptyTurn(primary);
+        vi.advanceTimersByTime(3000);
+      }
+      expect(prompts(primary)).toEqual([prompt(nudge), prompt(nudge)]);
+      emptyTurn(primary);
+      vi.advanceTimersByTime(2999);
+      sendGeminiAudio(primary, readbackToneFrame(0));
+      primary.message({ serverContent: { turnComplete: true } });
+      vi.advanceTimersByTime(3000);
+      expect(ended).not.toHaveBeenCalled();
+      for (let i = 0; i < 3; i++) {
+        primary.message({ serverContent: { turnComplete: true } });
+        vi.advanceTimersByTime(3000);
+      }
+      expect(prompts(primary)).toHaveLength(4);
+      expect(ended).toHaveBeenCalledExactlyOnceWith("transport_error");
+      expect(primary.closed).toBe(true);
+      expect(route.isConnected()).toBe(false);
+    } finally {
+      route.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("suppresses empty turns during handoff wait until the API confirms cancellation", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { route, sockets } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: {} });
+      for (const call of [
+        {
+          id: "request",
+          name: "request_handoff",
+          args: {
+            initiated_by: "customer_request",
+            reason_summary: "轉接",
+            customer_goal: "詢問",
+          },
+        },
+        {
+          id: "cancel",
+          name: "cancel_handoff",
+          args: { handoff_ref: "queue1" },
+        },
+      ]) {
+        primary.message({ toolCall: { functionCalls: [call] } });
+        primary.message({ serverContent: { turnComplete: true } });
+        await tick();
+        expect(primary.sent.at(-1)).toMatchObject({
+          toolResponse: {
+            functionResponses: [{ id: call.id, response: { outcome: "ok" } }],
+          },
+        });
+        emptyTurn(primary);
+        vi.advanceTimersByTime(3000);
+        expect(prompts(primary)).toEqual(
+          call.id === "request" ? [] : [prompt(nudge)],
+        );
+      }
+    } finally {
+      route.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not queue an empty turn during readback, even if playback finishes before the deadline", async () => {
+    let finish!: (value: boolean) => void;
+    const { route, sockets } = setupGeminiConfirmationRoute({
+      playConfirmationReadback: () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: {} });
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "present",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      primary.message({ serverContent: { turnComplete: true } });
+      await tick();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      emptyTurn(primary);
+      finish(true);
+      await tick();
+      vi.advanceTimersByTime(3000);
+      expect(prompts(primary)).toEqual([]);
+    } finally {
+      route.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["collecting", "judging", "discarded"])(
+    "defers to confirmation handling when an empty turn arrives while %s",
+    async (phase) => {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        if (phase === "discarded") {
+          emptyTurn(primary);
+          sendEcho(route, 14);
+          emptyTurn(primary);
+          sendSilenceFrames(route, 1);
+          emptyTurn(primary);
+        } else {
+          route.handleInboundAudio(makeSpeechMuLawFrame());
+          if (phase === "judging") {
+            sendSilenceFrames(route, 15);
+            await tick();
+            sockets[1]!.open();
+            sockets[1]!.message({ setupComplete: {} });
+            await tick();
+          }
+          emptyTurn(primary);
+        }
+        vi.advanceTimersByTime(3000);
+        expect(sockets.flatMap(prompts)).toEqual(
+          phase === "discarded" ? [prompt(reask)] : [],
+        );
+        expect(confirmCalls).toHaveLength(0);
+      } finally {
+        route.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not nudge OpenAI after an empty response.done", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { route, sockets } = setupOpenAiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ type: "session.created", session: { id: "main" } });
+      await tick();
+      expect(route.isConnected()).toBe(true);
+      const before = primary.sent.length;
+      primary.message({
+        type: "response.created",
+        response: { id: "empty", status: "in_progress" },
+      });
+      primary.message({
+        type: "response.done",
+        response: { id: "empty", status: "completed", output: [] },
+      });
+      vi.advanceTimersByTime(6000);
+      expect(primary.sent).toHaveLength(before);
     } finally {
       route.close();
       vi.useRealTimers();

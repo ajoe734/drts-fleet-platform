@@ -270,8 +270,16 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   }
 
   cancelEmptyTurnNudge(): void {
+    if (!this.nudgeTimer) return;
     clearTimeout(this.nudgeTimer);
     this.nudgeTimer = undefined;
+  }
+
+  // Only output from the model breaks a run of empty turns. A caller
+  // repeating their request must not give a silent model unlimited retries.
+  private noteModelOutput(): void {
+    this.cancelEmptyTurnNudge();
+    this.consecutiveNudges = 0;
   }
 
   private scheduleEmptyTurnNudge(): void {
@@ -288,12 +296,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       }
       this.consecutiveNudges++;
       try {
-        this.send({
-          clientContent: {
-            turns: [{ role: "user", parts: [{ text: EMPTY_TURN_PROMPT }] }],
-            turnComplete: true,
-          },
-        });
+        this.sendClientText(EMPTY_TURN_PROMPT, true);
       } catch {
         // send() already failed this connection. Never replay on recovery.
       }
@@ -460,21 +463,18 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           ? "[CONFIRMATION_ANSWER_RETRY_LIMIT] 仍未取得可用的答覆，不代表同意、拒絕或更正。請呼叫 present_confirmation 由系統重新覆誦，或開口詢問來電者是否要轉真人。"
           : undefined;
     if (prompt) this.cancelEmptyTurnNudge();
+    this.sendClientText(
+      prompt ??
+        `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
+      prompt !== undefined,
+    );
+  }
+
+  private sendClientText(text: string, turnComplete: boolean): void {
     this.send({
       clientContent: {
-        turns: [
-          {
-            role: "user",
-            parts: [
-              {
-                text:
-                  prompt ??
-                  `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
-              },
-            ],
-          },
-        ],
-        turnComplete: prompt !== undefined,
+        turns: [{ role: "user", parts: [{ text }] }],
+        turnComplete,
       },
     });
   }
@@ -607,13 +607,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       const content = asObject(message.serverContent);
       if (content?.interrupted === true) this.muteCurrentTurn();
       const calls = asObject(message.toolCall)?.functionCalls;
-      if (Array.isArray(calls) && calls.length) {
-        // Even a rejected or replayed call is activity. It may never
-        // generate a responseId or a tool_proposal event.
-        this.receivedToolCall = true;
-        this.cancelEmptyTurnNudge();
-        this.consecutiveNudges = 0;
-      }
       if (Array.isArray(calls))
         this.receiveTools(connection, calls, cancelledIds);
       const parts = asObject(content?.modelTurn)?.parts;
@@ -646,6 +639,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     ) {
       this.disconnect("closed_by_provider");
       return;
+    }
+    // Even a rejected or replayed call is activity. It may never
+    // generate a responseId or a tool_proposal event.
+    if (calls.length && !this.mutedTurn) {
+      this.receivedToolCall = true;
+      this.noteModelOutput();
     }
     for (const raw of calls) {
       if (this.connection !== connection || this.mutedTurn) return;
@@ -741,10 +740,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       }
       if (!samples.length) continue;
-      if (!this.emittedAudio) {
-        this.cancelEmptyTurnNudge();
-        this.consecutiveNudges = 0;
-      }
+      if (!this.emittedAudio) this.noteModelOutput();
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
       this.emittedAudio = true;
