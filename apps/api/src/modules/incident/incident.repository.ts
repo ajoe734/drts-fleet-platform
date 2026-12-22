@@ -1,9 +1,6 @@
 import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
 
-import type {
-  IncidentRecord,
-  IncidentTimelineEntry,
-} from "@drts/contracts";
+import type { IncidentRecord, IncidentTimelineEntry } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -206,7 +203,9 @@ export class IncidentRepository {
     prepare: (current: IncidentRecord | null) => {
       changes: PersistIncidentChanges;
       options?: PersistIncidentOptions;
-      publish: (actual?: IncidentRecord) => T;
+      /** Runs after COMMIT. `inserted` is true only when this commit created
+       * the incident row, so a replayed or overwriting write reads as false. */
+      publish: (actual?: IncidentRecord, inserted?: boolean) => T;
     },
   ): Promise<T> {
     const client = await this.databaseService!.connect();
@@ -251,7 +250,12 @@ export class IncidentRepository {
         client,
       );
       await client.query("COMMIT");
-      return plan.publish(persisted?.incidents[0]);
+      const actual = persisted?.incidents[0];
+      return plan.publish(
+        actual,
+        actual !== undefined &&
+          persisted?.inserted?.includes(actual.incidentId) === true,
+      );
     } catch (error) {
       try {
         await client.query("ROLLBACK");
@@ -268,7 +272,10 @@ export class IncidentRepository {
     changes: PersistIncidentChanges,
     options?: PersistIncidentOptions,
     executor: Pick<DatabaseService, "query"> = this.databaseService!,
-  ): Promise<{ incidents: IncidentRecord[]; newClaims: string[] } | undefined> {
+  ): Promise<
+    | { incidents: IncidentRecord[]; newClaims: string[]; inserted?: string[] }
+    | undefined
+  > {
     if (!this.isEnabled()) {
       return {
         incidents: [...(changes.incidents ?? [])],
@@ -278,6 +285,7 @@ export class IncidentRepository {
 
     const persistedIncidents: IncidentRecord[] = [];
     const newClaims: string[] = [];
+    const inserted: string[] = [];
     const assignmentOnly = new Set(options?.assignmentOnlyIncidentIds ?? []);
     const writes: Promise<unknown>[] = [];
     const assignIntent = new Set(options?.assignIntentIncidentIds ?? []);
@@ -331,7 +339,9 @@ export class IncidentRepository {
           ? incident.updatedAt
           : null;
       const preserveAssignment = !assignIntent.has(incident.incidentId);
-      const result = await executor.query<JsonRecordRow>(
+      const result = await executor.query<
+        JsonRecordRow & { inserted?: boolean }
+      >(
         `
             INSERT INTO ops.phase1_incidents (
               incident_id, incident_no, status, severity, category,
@@ -369,7 +379,7 @@ export class IncidentRepository {
                   )
                 ELSE EXCLUDED.record
               END
-            RETURNING record
+            RETURNING record, (xmax = 0) AS inserted
           `,
         [
           incident.incidentId,
@@ -399,6 +409,7 @@ export class IncidentRepository {
       persistedIncidents.push(
         this.parseRecord<IncidentRecord>(row.record, "ops.phase1_incidents"),
       );
+      if (row.inserted === true) inserted.push(incident.incidentId);
     }
 
     for (const timeline of changes.timelines ?? []) {
@@ -459,7 +470,7 @@ export class IncidentRepository {
     }
 
     await Promise.all(writes);
-    return { incidents: persistedIncidents, newClaims };
+    return { incidents: persistedIncidents, newClaims, inserted };
   }
 
   /** A row lock arbitrates actual durable ownership. No full-record snapshot
@@ -737,6 +748,23 @@ export class IncidentRepository {
           "ops.phase1_incidents",
         )
       : null;
+  }
+
+  /** Durable state of one incident's matching hold, bypassing replica memory. */
+  async loadSuppression(
+    incidentId: string,
+  ): Promise<PersistedDriverMatchingSuppression | null> {
+    if (!this.isEnabled()) return null;
+    const result =
+      await this.databaseService!.query<PersistedSuppressionRowInput>(
+        `
+          SELECT source_incident_id, driver_id, active, reason_code, expires_at, lifted_at, updated_at, record
+          FROM ops.phase1_driver_matching_suppressions
+          WHERE source_incident_id = $1
+        `,
+        [incidentId],
+      );
+    return result.rows[0] ? parsePersistedSuppressionRow(result.rows[0]) : null;
   }
 
   /** Append a Fleet reply on the original Incident row; preserve the first receipt. */
