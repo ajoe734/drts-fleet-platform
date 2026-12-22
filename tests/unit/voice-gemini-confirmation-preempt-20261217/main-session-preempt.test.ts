@@ -477,6 +477,24 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     previous?: Uint8Array,
     followUpSeconds?: number,
   ) {
+    // Fake `Date` and `performance` together, once, before the route (and
+    // its `RecentCarrierAudio` playout clock) exists at all. `estimatePlayoutStart`
+    // reads `performance.now()` the moment the readback is armed -- inside
+    // `armConfirmation` below, well before `playConfirmationReadback` itself
+    // runs -- so faking it only inside that callback let a real,
+    // test-runtime-dependent `performance.now()` leak into the playout
+    // clock's baseline first, silently inflating every subsequent estimated
+    // playout time by that (non-deterministic, setup-cost-dependent)
+    // leftover and making the near-field echo window falsely swallow
+    // genuine caller audio. `armConfirmation`'s own `previous`-dialogue leg
+    // (below) can advance this same fake `performance` clock well before
+    // `playConfirmationReadback` ever runs, so re-installing fake timers
+    // later (which always resets `performance.now()` back to 0, discarding
+    // whatever it already advanced to) would silently wipe that elapsed
+    // time and desynchronize history's timestamps from the readback's own.
+    // Only `vi.setSystemTime` below, never a re-install, touches the clock
+    // again.
+    vi.useFakeTimers({ toFake: ["Date", "performance"] });
     let transmitted = 0;
     const { route, adapter, sockets, confirmCalls } =
       setupGeminiConfirmationRoute({
@@ -488,6 +506,12 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           flush: () => undefined,
         },
         playConfirmationReadback: async (_result, _signal, meta) => {
+          // Backdate `Date` only (so downstream freshness checks see the
+          // whole readback as already having happened) once the actual
+          // frame-pacing starts. `performance` is already faked and keeps
+          // advancing from wherever it is -- `setSystemTime` only moves the
+          // already-faked `Date`, never resets `performance.now()`.
+          vi.setSystemTime(Date.now() - playback.length / 8);
           for (let i = 0; i < playback.length; i += 160) {
             meta?.onReadbackFrameTransmitted?.(playback.subarray(i, i + 160));
             vi.advanceTimersByTime(20);
@@ -497,7 +521,6 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         },
       });
     try {
-      vi.useFakeTimers({ toFake: ["performance"] });
       await armConfirmation(sockets[0]!, previous);
       expect(transmitted).toBe(previous?.length ?? 0);
       if (followUpSeconds !== undefined) {
@@ -1103,9 +1126,18 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
                   39 * 160,
                   42 * 160,
                 );
+        // Fake `performance` ALONE before the route exists, so no real,
+        // test-runtime-dependent `performance.now()` leaks into the
+        // playout clock's baseline (see `replayAnswer` above). `Date`
+        // stays real until the frame-pacing loop below actually needs it
+        // backdated.
+        vi.useFakeTimers({ toFake: ["performance"] });
         const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
           playConfirmationReadback: async (_result, _signal, meta) => {
-            // Pace the carrier without waiting 24.92 s or advancing provider timers.
+            // Pace the carrier without waiting 24.92 s or advancing provider
+            // timers. `performance` restarts at 0 again here, but nothing
+            // advanced it since the bare install above, so this is a
+            // continuation, not a reset.
             vi.useFakeTimers({
               toFake: ["Date", "performance"],
               now: Date.now() - 24_920,

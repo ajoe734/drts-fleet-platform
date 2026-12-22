@@ -407,12 +407,16 @@ export class NativeVoiceCallRoute {
       ) {
         this.clearConfirmationReadback();
       } else if (history) {
-        history.recordSent(responseId, chunk);
+        // Shared timeline: the estimated playout start computed here is the
+        // one both the call-wide history and this readback's own reference
+        // stamp this exact chunk with (VOICE-ECHO-PLAYOUT-CLOCK-20261221).
+        const sentAt = history.estimatePlayoutStart(chunk.length);
+        history.recordSent(responseId, chunk, sentAt);
         if (
           this.echoReference &&
           (!readback ||
             access.generation !== readback.currentGeneration ||
-            !this.echoReference.recordFollowUp(responseId, chunk))
+            !this.echoReference.recordFollowUp(responseId, chunk, sentAt))
         ) {
           this.clearConfirmationReadback();
         }
@@ -444,9 +448,23 @@ export class NativeVoiceCallRoute {
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
       clear: () => {
+        let flushed = false;
         try {
           options.pbx.flush(options.sessionId);
+          flushed = true;
         } finally {
+          // A genuine PBX flush (barge-in, stop, or a generation/ownership
+          // change -- every path into `fence.localClear()`/`transfer()`)
+          // discards whatever was already handed to the leg. Whatever this
+          // route sends next genuinely starts from real time, not from the
+          // stale estimated completion of a turn the flush just discarded.
+          // A thrown flush leaves the physical result "unknown" (see
+          // `VoiceMediaOutputFence.localClear`'s own catch), never
+          // confirmed cleared -- resetting the clock on an unconfirmed
+          // flush could make a still-draining leg look emptied, which
+          // would underestimate (shrink) the next turn's playout instead
+          // of only ever widening it (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1).
+          if (flushed) this.recentOutput?.resetPlayoutClock();
           if (
             this.confirmationDecision &&
             this.completedReadback &&
@@ -1766,11 +1784,30 @@ export class NativeVoiceCallRoute {
               this.fence.getGeneration() === readbackGeneration &&
               this.readbackPlaybackSeq === readbackSequence
             ) {
-              reference.recordSent(frame);
-              history.recordSent(readbackSequence, frame);
+              // The real playback loop hands every frame of the readback
+              // to the PBX leg back to back, far faster than the leg
+              // actually plays them out. Stamp each frame with its
+              // estimated playout start -- not this hand-off instant --
+              // on the SAME timeline `history` uses for every other chunk
+              // (VOICE-ECHO-PLAYOUT-CLOCK-20261221), so the near-field (2s)
+              // echo window sees this readback's trailing frames as
+              // recently played, not as sent a whole readback ago.
+              const sentAt = history.estimatePlayoutStart(frame.length);
+              reference.recordSent(frame, sentAt);
+              history.recordSent(readbackSequence, frame, sentAt);
             }
           },
         };
+        // The estimated clock position right before this readback's first
+        // frame is handed off. `awaitPlaybackBoundary` (inside
+        // `playConfirmationReadback`) is the one authoritative signal that
+        // playout genuinely finished; if that real boundary lands later
+        // than every `estimatePlayoutStart` hand-off assumed (e.g. the PBX
+        // leg delayed the actual start of audible playout), everything
+        // stamped since this baseline was estimated too early, which would
+        // shrink the near-field window around it. Reconcile forward, never
+        // back (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1).
+        const readbackPlayoutBaseline = history.estimatePlayoutStart(0);
         let completed = false;
         try {
           completed = await this.options.playConfirmationReadback(
@@ -1778,6 +1815,14 @@ export class NativeVoiceCallRoute {
             readbackSignal,
             readbackMeta,
           );
+          if (completed) {
+            const delta = history.reconcilePlayoutBoundary(
+              readbackPlayoutBaseline,
+              performance.now(),
+            );
+            if (delta > 0)
+              reference.shiftSentAtFrom(readbackPlayoutBaseline, delta);
+          }
           if (
             readbackSignal.aborted ||
             this.echoReference !== reference ||

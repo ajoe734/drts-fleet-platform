@@ -1019,3 +1019,409 @@ describe("business confirmation packet windows", () => {
     }
   });
 });
+
+// VOICE-ECHO-PLAYOUT-CLOCK-20261221: the real playback loop hands every
+// frame of a readback to the PBX leg back to back, far faster than the leg
+// actually plays it out -- `sentAt` must track the estimated playout
+// timeline (RecentCarrierAudio.estimatePlayoutStart), never the mere
+// hand-off instant, or the 2s near-field (3-frame) rule starves for
+// anything recent enough to compare against.
+describe("estimated playout clock (VOICE-ECHO-PLAYOUT-CLOCK-20261221)", () => {
+  function clockBroadband(length: number) {
+    let seed = 13;
+    return pcm16ToMuLaw(
+      Int16Array.from({ length }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 18) - 8192;
+      }),
+    );
+  }
+  const playbackTone = clockBroadband(8_000);
+
+  it("matches the paced-playout 3-frame near-field rejection when the readback is handed to the PBX in a burst", () => {
+    const x = muLawToPcm16(playbackTone);
+    const start = 1_600;
+    const packets = Array.from({ length: 3 }, (_, j) =>
+      muLawToPcm16(
+        pcm16ToMuLaw(
+          Int16Array.from({ length: frame }, (_, i) => {
+            const k = start + j * frame + i;
+            return Math.round(0.4 * x[k]! + 350 * Math.sin(i * 0.71));
+          }),
+        ),
+      ),
+    );
+    function decisionsFor(paced: boolean, delayMs: number) {
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        const history = new RecentCarrierAudio();
+        const ref = history.beginReadback();
+        for (let i = 0; i < playbackTone.length; i += frame) {
+          if (paced) {
+            ref.recordSent(playbackTone.subarray(i, i + frame));
+            vi.advanceTimersByTime(20);
+          } else {
+            // The whole readback is sent in one synchronous burst --
+            // `performance.now()` never advances during this loop.
+            ref.recordSent(
+              playbackTone.subarray(i, i + frame),
+              history.estimatePlayoutStart(frame),
+            );
+          }
+        }
+        const results: (boolean | undefined)[] = [];
+        for (let i = 0; i < 3; i++)
+          results.push(
+            ref.checkAnswerPacket(
+              packets[i]!,
+              true,
+              start / 8 + delayMs + 20 * i,
+            ),
+          );
+        ref.dispose();
+        return results;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    for (const delayMs of [800, 1_900]) {
+      expect(decisionsFor(false, delayMs), `delay ${delayMs}`).toEqual(
+        decisionsFor(true, delayMs),
+      );
+    }
+    expect(decisionsFor(true, 800)).toEqual([false, false, true]);
+  });
+
+  it("advances each frame's start from the later of real time and the previous frame's estimated completion", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const history = new RecentCarrierAudio();
+      const starts = Array.from({ length: 5 }, () =>
+        history.estimatePlayoutStart(frame),
+      );
+      // 20ms/frame reconstructed purely from the running clock, even though
+      // real time (frozen under fake timers) never advanced.
+      expect(starts).toEqual([0, 20, 40, 60, 80]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes from real time instead of compounding drift after a MEDIA_XOFF/XON-style backpressure pause", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const history = new RecentCarrierAudio();
+      history.estimatePlayoutStart(frame); // ends at 20
+      history.estimatePlayoutStart(frame); // ends at 40
+      // MEDIA_XOFF held the leg; MEDIA_XON only released the next frame
+      // 500ms of real time later -- longer than the two queued frames'
+      // own 40ms of estimated playout, so the pause is itself the longer
+      // interval and must win.
+      vi.advanceTimersByTime(500);
+      expect(history.estimatePlayoutStart(frame)).toBe(500);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never lets a flush (barge-in, stop, or a generation/ownership change) carry stale drift into what comes next", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const driftedWithoutReset = new RecentCarrierAudio();
+      const resetAfterFlush = new RecentCarrierAudio();
+      for (let i = 0; i < 50; i++) {
+        driftedWithoutReset.estimatePlayoutStart(frame);
+        resetAfterFlush.estimatePlayoutStart(frame);
+      }
+      // Both drifted ~1000ms ahead of real time from the burst above.
+      vi.advanceTimersByTime(5);
+      // The route's `sink.clear()` calls this on every real PBX flush
+      // (`fence.localClear()`/`transfer()`): barge-in, stop, and every
+      // generation/ownership switch all route through it.
+      resetAfterFlush.resetPlayoutClock();
+      expect(driftedWithoutReset.estimatePlayoutStart(frame)).toBe(1_000);
+      expect(resetAfterFlush.estimatePlayoutStart(frame)).toBe(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("RecentCarrierAudio.clear() also resets the estimated playout clock", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const history = new RecentCarrierAudio();
+      for (let i = 0; i < 10; i++) history.estimatePlayoutStart(frame);
+      vi.advanceTimersByTime(3);
+      history.clear();
+      expect(history.estimatePlayoutStart(frame)).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an ordinary response that resumes right after a readback on the same estimated playout timeline", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const history = new RecentCarrierAudio();
+      const ref = history.beginReadback();
+      // The readback itself is burst-sent, like the real playback loop.
+      for (let i = 0; i < 10; i++)
+        ref.recordSent(
+          prompt.subarray(0, frame),
+          history.estimatePlayoutStart(frame),
+        );
+      // No barge-in or flush happened: the next ordinary business response
+      // starts right away, still burst-sent, on the SAME shared clock.
+      const sentAt = history.estimatePlayoutStart(frame);
+      expect(sentAt).toBe(200); // continues the readback's 10*20ms, not "now"
+      expect(
+        ref.recordFollowUp("next", prompt.subarray(0, frame), sentAt),
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the true 20ms playout cadence through a full burst-sent 30s readback, and still retires on overflow", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const history = new RecentCarrierAudio();
+      const ref = history.beginReadback();
+      const silence = new Uint8Array(frame).fill(0xff);
+      let sentAt = -1;
+      for (let i = 0; i < prompt.length; i += frame) {
+        sentAt = history.estimatePlayoutStart(frame);
+        ref.recordSent(prompt.subarray(i, i + frame), sentAt);
+      }
+      for (let i = prompt.length; i < 30 * 8_000; i += frame) {
+        sentAt = history.estimatePlayoutStart(frame);
+        ref.recordSent(silence, sentAt);
+      }
+      // Burst-sending the whole 30s readback still reconstructs the true
+      // 20ms-per-frame playout cadence, exactly like a paced send would.
+      expect(sentAt).toBe(((30 * 8_000) / frame - 1) * 20);
+      expect(ref.isLikelyEcho(replay(277, -0.45))).toBe(true);
+      expect(ref.isLikelyEcho(caller)).toBe(false);
+      // One more frame overflows MAX_SAMPLES -- retirement is unaffected by
+      // the timing change.
+      ref.recordSent(silence, history.estimatePlayoutStart(frame));
+      expect(ref.isLikelyEcho(caller)).toBeUndefined();
+      expect(ref.isLikelyEcho(replay(277, -0.45))).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // F2 (2026-12-21 retire): Gemini's ordinary-response path hands an
+  // entire multi-frame delta to `writePbxAudio`/`recordFollowUp` as ONE
+  // chunk, timed with a single `estimatePlayoutStart(chunk.length)` call --
+  // unlike the readback path above, which always calls
+  // `estimatePlayoutStart(frame)` once per 20 ms frame. Stamping every
+  // sample of that one big chunk with the single start time it was handed
+  // off at (instead of each frame's own later estimated instant) made a
+  // burst multi-frame delta disagree with the same audio delivered
+  // frame-by-frame.
+  it("matches the paced per-frame decision when an entire multi-frame ordinary response is handed to recordFollowUp as one chunk", () => {
+    const x = muLawToPcm16(playbackTone);
+    const start = 1_600;
+    const packets = Array.from({ length: 3 }, (_, j) =>
+      muLawToPcm16(
+        pcm16ToMuLaw(
+          Int16Array.from({ length: frame }, (_, i) => {
+            const k = start + j * frame + i;
+            return Math.round(0.4 * x[k]! + 350 * Math.sin(i * 0.71));
+          }),
+        ),
+      ),
+    );
+    function decisionsFor(oneChunk: boolean, delayMs: number) {
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        const history = new RecentCarrierAudio();
+        const ref = history.beginReadback();
+        // A short readback frame first, purely so `recordFollowUp` below
+        // has an audible reference to extend (mirrors the real route,
+        // which always plays a readback before any ordinary response).
+        ref.recordSent(
+          prompt.subarray(0, frame),
+          history.estimatePlayoutStart(frame),
+        );
+        if (oneChunk) {
+          const sentAt = history.estimatePlayoutStart(playbackTone.length);
+          expect(ref.recordFollowUp("ordinary", playbackTone, sentAt)).toBe(
+            true,
+          );
+        } else {
+          for (let i = 0; i < playbackTone.length; i += frame) {
+            const sentAt = history.estimatePlayoutStart(frame);
+            expect(
+              ref.recordFollowUp(
+                "ordinary",
+                playbackTone.subarray(i, i + frame),
+                sentAt,
+              ),
+            ).toBe(true);
+          }
+        }
+        const results: (boolean | undefined)[] = [];
+        for (let i = 0; i < 3; i++)
+          results.push(
+            ref.checkAnswerPacket(
+              packets[i]!,
+              true,
+              start / 8 + delayMs + 20 * i,
+            ),
+          );
+        ref.dispose();
+        return results;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    for (const delayMs of [800, 1_900]) {
+      expect(decisionsFor(true, delayMs), `delay ${delayMs}`).toEqual(
+        decisionsFor(false, delayMs),
+      );
+    }
+    expect(decisionsFor(false, 800)).toEqual([false, false, true]);
+  });
+
+  // F2 (2026-12-21 second retire): the fix above still reset its own
+  // per-sample frame floor to 0 at the START of every `recordFollowUp`
+  // chunk, so a provider delta whose boundary falls MID-frame (not a
+  // multiple of FRAME, as real deltas do -- e.g. a 2000-sample delta
+  // followed by a 2800-sample one) silently dropped the 140-sample
+  // residual the first chunk left behind instead of continuing to count
+  // it, understating every later sample's playout time by up to one
+  // frame. Split the same ordinary response at a non-frame-aligned offset
+  // and require the exact same decisions as the frame-by-frame baseline.
+  it("matches the paced per-frame decision when a multi-frame ordinary response is split at a non-frame-aligned offset", () => {
+    const x = muLawToPcm16(playbackTone);
+    const start = 1_600;
+    const packets = Array.from({ length: 3 }, (_, j) =>
+      muLawToPcm16(
+        pcm16ToMuLaw(
+          Int16Array.from({ length: frame }, (_, i) => {
+            const k = start + j * frame + i;
+            return Math.round(0.4 * x[k]! + 350 * Math.sin(i * 0.71));
+          }),
+        ),
+      ),
+    );
+    function decisionsFor(splits: number[], delayMs: number) {
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        const history = new RecentCarrierAudio();
+        const ref = history.beginReadback();
+        ref.recordSent(
+          prompt.subarray(0, frame),
+          history.estimatePlayoutStart(frame),
+        );
+        let offset = 0;
+        for (const splitLength of splits) {
+          const chunk = playbackTone.subarray(offset, offset + splitLength);
+          const sentAt = history.estimatePlayoutStart(chunk.length);
+          expect(ref.recordFollowUp("ordinary", chunk, sentAt)).toBe(true);
+          offset += splitLength;
+        }
+        expect(offset).toBe(playbackTone.length);
+        const results: (boolean | undefined)[] = [];
+        for (let i = 0; i < 3; i++)
+          results.push(
+            ref.checkAnswerPacket(
+              packets[i]!,
+              true,
+              start / 8 + delayMs + 20 * i,
+            ),
+          );
+        ref.dispose();
+        return results;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    const frameByFrame = Array.from(
+      { length: playbackTone.length / frame },
+      () => frame,
+    );
+    for (const delayMs of [800, 1_900, 2_010]) {
+      expect(
+        decisionsFor([500, playbackTone.length - 500], delayMs),
+        `delay ${delayMs}`,
+      ).toEqual(decisionsFor(frameByFrame, delayMs));
+    }
+  });
+
+  // F1 (2026-12-21 retire): `awaitPlaybackBoundary` is the one
+  // authoritative signal that a readback genuinely finished playing. If
+  // the real completion lands later than every `estimatePlayoutStart`
+  // hand-off assumed (the PBX leg delayed the actual start of audible
+  // playout), the near-field window around those frames must only widen,
+  // never shrink.
+  it("reconcilePlayoutBoundary widens (never shrinks) the near-field window when the real boundary lands later than estimated", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const history = new RecentCarrierAudio();
+      const baseline = history.estimatePlayoutStart(0);
+      for (let i = 0; i < 10; i++) history.estimatePlayoutStart(frame); // ends at 200
+      // The PBX leg actually finished playing 300ms later than every
+      // hand-off assumed.
+      const delta = history.reconcilePlayoutBoundary(baseline, 500);
+      expect(delta).toBe(300);
+      // Every timestamp recorded since `baseline` moved forward by the
+      // same 300ms gap -- it can only ever widen the near-field window
+      // around them, never narrow it.
+      expect(history.estimatePlayoutStart(0)).toBe(500);
+      // A later, genuinely-earlier-or-equal boundary never pulls the
+      // generous existing estimate back (that would shrink the window).
+      expect(history.reconcilePlayoutBoundary(baseline, 500)).toBe(0);
+      expect(history.reconcilePlayoutBoundary(baseline, 100)).toBe(0);
+      expect(history.estimatePlayoutStart(0)).toBe(500);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shiftSentAtFrom mirrors a playout-boundary reconciliation onto this readback's own timeline", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const history = new RecentCarrierAudio();
+      const ref = history.beginReadback();
+      const baseline = history.estimatePlayoutStart(0);
+      const packets = Array.from({ length: 3 }, (_, j) =>
+        muLawToPcm16(
+          pcm16ToMuLaw(
+            Int16Array.from({ length: frame }, (_, i) => {
+              const k = j * frame + i;
+              return Math.round(
+                0.4 * muLawToPcm16(playbackTone)[k]! + 350 * Math.sin(i * 0.71),
+              );
+            }),
+          ),
+        ),
+      );
+      for (let i = 0; i < 5; i++) {
+        const sentAt = history.estimatePlayoutStart(frame);
+        ref.recordSent(
+          playbackTone.subarray(i * frame, (i + 1) * frame),
+          sentAt,
+        );
+      }
+      // The PBX actually finished playing those 5 frames 300ms later than
+      // estimated (ends at 100 -> real boundary at 400).
+      const delta = history.reconcilePlayoutBoundary(baseline, 400);
+      expect(delta).toBe(300);
+      ref.shiftSentAtFrom(baseline, delta);
+      // The near-field rule at an arrival time consistent with the
+      // *corrected* (later) timeline still finds the 3-frame echo -- it
+      // would have fallen outside an uncorrected, too-early near window.
+      const results = [0, 1, 2].map((i) =>
+        ref.checkAnswerPacket(packets[i]!, true, 400 + 1_900 + 20 * i),
+      );
+      expect(results).toEqual([false, false, true]);
+      ref.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
