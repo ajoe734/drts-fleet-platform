@@ -23,6 +23,7 @@ import type {
   NativeVoiceDuplexEvent,
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
+import { GeminiLiveDuplexSession } from "../providers/native-voice/gemini-live-duplex-session";
 import { isStrictVoiceMediaEnvironment } from "./environment";
 import type { GetSessionResult, VoiceApiClient } from "./voice-api-client";
 import {
@@ -350,6 +351,8 @@ export class NativeVoiceCallRoute {
   private toolMutationTail: Promise<void> = Promise.resolve();
   private readonly activeReadPromises = new Set<Promise<void>>();
   private activeToolExecutions = 0;
+  private readonly gemini?: GeminiLiveDuplexSession;
+  private dialogueActive = true;
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
   private readbackPlaybackSeq = 0;
@@ -464,6 +467,7 @@ export class NativeVoiceCallRoute {
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
       clear: () => {
+        this.gemini?.cancelEmptyTurnNudge();
         let flushed = false;
         try {
           options.pbx.flush(options.sessionId);
@@ -504,6 +508,12 @@ export class NativeVoiceCallRoute {
     });
     this.outputEpoch = this.fence.getOutputEpoch();
     this.duplexSession = options.createDuplexSession(this.fence);
+    if (this.duplexSession instanceof GeminiLiveDuplexSession) {
+      this.gemini = this.duplexSession;
+      const mode = options.providerRecovery?.binding.conversationMode;
+      this.dialogueActive = mode === undefined || mode === "active";
+      this.gemini.enableEmptyTurnRecovery(() => this.canNudge());
+    }
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
       isLikelyEcho: (samples) =>
@@ -544,6 +554,8 @@ export class NativeVoiceCallRoute {
           }
           this.toolConnection = new AbortController();
           this.readyConnectionGeneration = generation;
+          // Recovery verifies an active session before resuming.
+          this.dialogueActive = true;
         },
         this.revoke,
       );
@@ -667,6 +679,8 @@ export class NativeVoiceCallRoute {
       else this.retireConfirmationInput();
     }
     if (assessment.speechCandidate && !assessment.likelyEcho) {
+      // A continuing syllable need not cause another barge-in.
+      this.gemini?.cancelEmptyTurnNudge();
       if (!this.inSpeech) {
         const silenceGapMs = this.silentSinceSpeechMs;
         this.silentSinceSpeechMs = 0;
@@ -815,6 +829,22 @@ export class NativeVoiceCallRoute {
       !this.closed &&
       !this.recovery?.pending &&
       this.duplexSession.isConnected()
+    );
+  }
+
+  private canNudge(): boolean {
+    const notice = this.completedReadback?.discardNotice;
+    return (
+      this.isConnected() &&
+      this.readyConnectionGeneration === this.providerGeneration() &&
+      this.options.providerRecovery?.isPbxAttached?.() !== false &&
+      this.fence.issueAccess(this.options.principalId)?.owner === "ai" &&
+      this.dialogueActive &&
+      !this.activeToolExecutions &&
+      !this.suppressProviderAudioForReadback &&
+      !this.callerSegment &&
+      !this.confirmationDecision &&
+      (!notice || notice.phase === "idle" || Date.now() >= notice.expiresAt)
     );
   }
 
@@ -1743,6 +1773,10 @@ export class NativeVoiceCallRoute {
         checkSession: (session) => {
           this.recovery?.checkToolSession(session);
           waitingForHandoff = session.conversationMode === "handoff_wait";
+          if (this.gemini && isConnectionCurrent())
+            this.dialogueActive =
+              session.conversationMode === undefined ||
+              session.conversationMode === "active";
         },
         providerConnectionGeneration,
         isConnectionCurrent,
@@ -1848,6 +1882,16 @@ export class NativeVoiceCallRoute {
           this.close();
           return;
         }
+      }
+      // The AI can still own the PBX fence while a human is being dialled.
+      // Only the API result (including a minimal request acknowledgement)
+      // can change the dialogue mode observed at tool admission.
+      if (this.gemini && result.outcome === "ok") {
+        const mode = result.data.conversation_mode;
+        if (typeof mode === "string") this.dialogueActive = mode === "active";
+        else if (event.proposal.name === "request_handoff")
+          this.dialogueActive = false;
+        else if (result.data.replaced_handoff_ref) this.dialogueActive = true;
       }
       try {
         this.duplexSession.submitToolResult?.(

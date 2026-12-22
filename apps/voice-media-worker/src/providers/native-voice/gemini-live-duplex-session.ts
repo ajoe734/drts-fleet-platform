@@ -22,6 +22,9 @@ const INPUT_MIME = "audio/pcm;rate=16000";
 const OUTPUT_MIME = "audio/pcm;rate=24000";
 const MAX_TOOL_CALLS = 512;
 const MAX_MESSAGE_BYTES = 1024 * 1024;
+const EMPTY_TURN_GRACE_MS = 3_000;
+const EMPTY_TURN_PROMPT =
+  "[EMPTY_TURN] 請依目前進度立即用語音回應來電者。這是系統提醒，不是來電者的答覆，不代表同意、拒絕或更正。不要呼叫 respond_to_confirmation。";
 
 type JsonObject = Record<string, unknown>;
 
@@ -80,6 +83,10 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private responseId: string | null = null;
   private mutedTurn = false;
   private emittedAudio = false;
+  private receivedToolCall = false;
+  private canNudge: (() => boolean) | undefined;
+  private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
+  private consecutiveNudges = 0;
   private previousInput: number | undefined;
   private outputSum = 0;
   private outputCount = 0;
@@ -256,6 +263,46 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     );
   }
 
+  // Opt in only on the main call. A confirmation child has no dialogue
+  // to resume. The route owns caller VAD, readback and media ownership.
+  enableEmptyTurnRecovery(canNudge: () => boolean): void {
+    this.canNudge = canNudge;
+  }
+
+  cancelEmptyTurnNudge(): void {
+    if (!this.nudgeTimer) return;
+    clearTimeout(this.nudgeTimer);
+    this.nudgeTimer = undefined;
+  }
+
+  // Only output from the model breaks a run of empty turns. A caller
+  // repeating their request must not give a silent model unlimited retries.
+  private noteModelOutput(): void {
+    this.cancelEmptyTurnNudge();
+    this.consecutiveNudges = 0;
+  }
+
+  private scheduleEmptyTurnNudge(): void {
+    const connection = this.connection;
+    if (!connection || this.nudgeTimer || !this.canNudge?.()) return;
+    // Coalesce adjacent empty boundaries. Even after two prompts, wait
+    // for a possible second half of the response before failing the wire.
+    this.nudgeTimer = setTimeout(() => {
+      this.nudgeTimer = undefined;
+      if (connection !== this.connection || !this.canNudge?.()) return;
+      if (this.consecutiveNudges >= 2) {
+        this.fail(connection, "Gemini Live returned repeated empty turns");
+        return;
+      }
+      this.consecutiveNudges++;
+      try {
+        this.sendClientText(EMPTY_TURN_PROMPT, true);
+      } catch {
+        // send() already failed this connection. Never replay on recovery.
+      }
+    }, EMPTY_TURN_GRACE_MS);
+  }
+
   requestConfirmationDecision(
     input: NativeConfirmationInput,
     signal: AbortSignal,
@@ -415,21 +462,19 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         : event.event_type === "confirmation_answer_retry_limit"
           ? "[CONFIRMATION_ANSWER_RETRY_LIMIT] 仍未取得可用的答覆，不代表同意、拒絕或更正。請呼叫 present_confirmation 由系統重新覆誦，或開口詢問來電者是否要轉真人。"
           : undefined;
+    if (prompt) this.cancelEmptyTurnNudge();
+    this.sendClientText(
+      prompt ??
+        `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
+      prompt !== undefined,
+    );
+  }
+
+  private sendClientText(text: string, turnComplete: boolean): void {
     this.send({
       clientContent: {
-        turns: [
-          {
-            role: "user",
-            parts: [
-              {
-                text:
-                  prompt ??
-                  `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
-              },
-            ],
-          },
-        ],
-        turnComplete: prompt !== undefined,
+        turns: [{ role: "user", parts: [{ text }] }],
+        turnComplete,
       },
     });
   }
@@ -595,6 +640,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       this.disconnect("closed_by_provider");
       return;
     }
+    // Even a rejected or replayed call is activity. It may never
+    // generate a responseId or a tool_proposal event.
+    if (calls.length && !this.mutedTurn) {
+      this.receivedToolCall = true;
+      this.noteModelOutput();
+    }
     for (const raw of calls) {
       if (this.connection !== connection || this.mutedTurn) return;
       const call = asObject(raw);
@@ -689,6 +740,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       }
       if (!samples.length) continue;
+      if (!this.emittedAudio) this.noteModelOutput();
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
       this.emittedAudio = true;
@@ -728,6 +780,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private muteCurrentTurn(): void {
     if (this.mutedTurn) return;
+    this.cancelEmptyTurnNudge();
     this.mutedTurn = true;
     this.turnToolCallIds.clear();
     for (const id of this.toolCalls.keys()) this.toolCalls.set(id, null);
@@ -739,6 +792,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const responseId = this.responseId;
     const muted = this.mutedTurn;
     const emittedAudio = this.emittedAudio;
+    const empty = !muted && !emittedAudio && !this.receivedToolCall;
     const openedThisTurn = new Set(this.turnToolCallIds);
     this.resetTurn();
     for (const id of this.toolCalls.keys()) {
@@ -746,6 +800,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         this.toolCalls.set(id, null);
       }
     }
+    if (empty) this.scheduleEmptyTurnNudge();
     if (!responseId || muted) return;
     if (emittedAudio)
       this.emit({
@@ -762,6 +817,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.responseId = null;
     this.mutedTurn = false;
     this.emittedAudio = false;
+    this.receivedToolCall = false;
     this.outputSum = 0;
     this.outputCount = 0;
     this.turnToolCallIds.clear();
@@ -774,6 +830,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   }
 
   private disconnect(reason?: NativeVoiceEndedReason): void {
+    this.cancelEmptyTurnNudge();
     this.evaluation?.close();
     const connection = this.connection;
     const oldResponse = this.responseId;
