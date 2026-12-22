@@ -39,7 +39,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { PoolClient } from "pg";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
@@ -1124,5 +1132,122 @@ describe.skipIf(!connectionString)(
       );
       expect(finalOrder.rows[0]!.status).toBe("cancelled");
     });
+
+    // VOICE-CONFIRM-TERMINAL-STATE-V18-20261220: another connection commits
+    // after confirmation has read the order and before it locks the row. Only
+    // the check on the locked row can see it. Workflow writes may move the
+    // status without raising the version, so both kinds of drift are covered.
+    it.each(
+      (["change_booking", "cancel_booking"] as const).flatMap((effect) =>
+        [
+          { status: "completed", version: 1, handoff: false },
+          { status: "cancelled", version: 1, handoff: false },
+          { status: "created", version: 2, handoff: false },
+          { status: "enroute_pickup", version: 1, handoff: true },
+        ].map((drift) => ({ effect, ...drift })),
+      ),
+    )(
+      "(f) $effect leaves an order that became $status v$version after the read untouched",
+      async ({ effect, status, version, handoff }) => {
+        const setupSession = await seedSession();
+        const createProposal = await seedProposal(
+          setupSession,
+          "create_booking",
+          createPayload(),
+        );
+        const created = await ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: {
+              proposal_ref: createProposal.proposalRef,
+              decision: "confirm",
+            },
+          },
+          makeCtx(setupSession, "r03_race_setup", createProposal),
+        );
+        expect(created.outcome).toBe("ok");
+        const orderId = String(created.data.booking_ref);
+        const projection = service.getOrder(orderId);
+
+        const session = await seedSession(setupSession);
+        const identityGrantRef = await seedBookingAccessGrant(session, orderId);
+        const proposal = await seedProposal(
+          session,
+          effect,
+          {
+            bookingRef: orderId,
+            expectedAggregateVersion: 1,
+            ...(effect === "change_booking"
+              ? { changes: { passenger_instructions: "請在側門等候" } }
+              : { reason: "改期", feeKnown: false }),
+          },
+          { identityGrantRef },
+        );
+
+        const durableState = async () => {
+          const result = await pool.query<Record<string, unknown>>(
+            `SELECT
+              (SELECT to_jsonb(o) FROM ops.phase1_owned_orders o WHERE order_id=$1) AS order_row,
+              (SELECT count(*)::int FROM ops.phase1_dispatch_jobs WHERE order_id=$1) AS jobs,
+              (SELECT count(*)::int FROM ops.phase1_dispatch_trace_logs WHERE order_id=$1) AS traces,
+              (SELECT count(*)::int FROM voice.work_item) AS work_items`,
+            [orderId],
+          );
+          return result.rows[0]!;
+        };
+        let afterPeer: Record<string, unknown> | undefined;
+        const readOrder = service.getOrderForRead.bind(service);
+        const read = vi
+          .spyOn(service, "getOrderForRead")
+          .mockImplementationOnce(async (id) => {
+            const preview = await readOrder(id);
+            await pool.query(
+              `UPDATE ops.phase1_owned_orders
+               SET status = $2,
+                   record = record || jsonb_build_object('status', $2::text, 'aggregateVersion', $3::int)
+               WHERE order_id = $1`,
+              [id, status, version],
+            );
+            afterPeer = await durableState();
+            return preview;
+          });
+        try {
+          const result = await ports.executeToolCall(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
+            },
+            makeCtx(session, "r03_race", proposal),
+          );
+          expect(result).toMatchObject({
+            outcome: "rejected",
+            error_code: "ORDER_VERSION_CHANGED",
+          });
+          expect(result.suggested_next_actions).toEqual(
+            handoff ? ["request_handoff"] : undefined,
+          );
+          expect(read).toHaveBeenCalledTimes(1);
+        } finally {
+          read.mockRestore();
+        }
+
+        expect(afterPeer).toMatchObject({
+          order_row: { status, aggregate_version: version },
+        });
+        expect(await durableState()).toEqual(afterPeer);
+        expect(await counts(proposal.intentId)).toEqual({
+          orders: 0,
+          links: 0,
+          receipts: 0,
+          audits: 0,
+        });
+        expect(service.getOrder(orderId)).toEqual(projection);
+        const confirmationState = await pool.query<{ state: string }>(
+          "SELECT state FROM voice.confirmation WHERE intent_id = $1",
+          [proposal.intentId],
+        );
+        expect(confirmationState.rows[0]!.state).toBe("awaiting_answer");
+      },
+    );
   },
 );
