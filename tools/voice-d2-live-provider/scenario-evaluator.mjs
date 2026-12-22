@@ -1589,6 +1589,22 @@ function evaluateArgumentDispatchBinding(
   ]);
 }
 
+// VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211: job-runner.mjs's own bounded
+// `media_ws_connected` wait (ari-loopback-leg.mjs) times out silently on a
+// genuine admission/media-attach failure -- the case still reaches
+// `worker_started` but never `session_opened`. That is a PROVABLE, narrower
+// failure than the generic catch-all: every later per-case subcheck below
+// (setup ack, tool dispatch, operation accepted, disconnect, receipts) can
+// only ever fire downstream of a real `session_opened`, so its absence after
+// a genuine `worker_started` already pins the gap to the media leg, without
+// inferring anything about a case whose worker never started at all. Never
+// changes `status` (still `not_run`) and never fabricates a passing check.
+function sessionMediaNotConnectedReason(hasEvent) {
+  return hasEvent("worker_started") && !hasEvent("session_opened")
+    ? "live_session_media_not_connected"
+    : "no_hosted_evidence";
+}
+
 /**
  * Pure, deterministic evaluator for the 8 VCS-INTEGRATION-001 D2 cases.
  *
@@ -1726,7 +1742,7 @@ export function evaluateAllCases({
       if (!accepted) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: sessionMediaNotConnectedReason(hasEvent),
           subchecks: [{ name: "genuine_operation_accepted", passed: false }],
           evidence_refs: ["timeline.json#VA-R05"],
           observed_events_count: caseEvents.length,
@@ -1766,7 +1782,7 @@ export function evaluateAllCases({
       if (!disconnected) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: sessionMediaNotConnectedReason(hasEvent),
           subchecks: [{ name: "provider_disconnect_observed", passed: false }],
           evidence_refs: ["timeline.json#VA-R06"],
           observed_events_count: caseEvents.length,
@@ -1928,7 +1944,7 @@ export function evaluateAllCases({
       if (!bootObserved) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: sessionMediaNotConnectedReason(hasEvent),
           subchecks: [
             {
               name: "static_sole_entry_and_no_legacy_router",
@@ -1963,7 +1979,7 @@ export function evaluateAllCases({
       if (!setupAck) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: sessionMediaNotConnectedReason(hasEvent),
           subchecks: [
             {
               name: "nineteen_tool_schema_and_catalog_matrix",
@@ -2008,7 +2024,7 @@ export function evaluateAllCases({
       if (!workerStarted || !toolExecuted) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: sessionMediaNotConnectedReason(hasEvent),
           subchecks: [
             {
               name: "formal_main_started_without_test_factory",
@@ -2072,7 +2088,7 @@ export function evaluateAllCases({
       if (receipts.length === 0) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: sessionMediaNotConnectedReason(hasEvent),
           subchecks: [
             { name: "static_abcde_formal_caller_matrix", passed: staticOk },
             {
