@@ -98,6 +98,21 @@ CAPACITY_MARKERS = frozenset(
 UNKNOWN_CRITICAL_MARKERS = frozenset(
     {"an unexpected critical error occurred", "[object object]"}
 )
+# Some Gemini-family CLIs exit with only this bare line -- no "Error:"
+# prefix, no structured JSON -- when the whole model group backing the lane
+# (not just this account's individual allotment) is out of quota. It is
+# observed from both the Gemini CLI itself (adapters/gemini.py, the real
+# incident this recognizes) and the Antigravity wrapper (adapters/
+# antigravity.py), which share the same Google quota backend and phrasing.
+# It carries none of the substring markers above, so without this exact
+# anchored match it fell through to the generic terminal bucket and the
+# lane kept being redispatched immediately instead of pausing. Matched with
+# `fullmatch`, not a substring marker, so ordinary program output that
+# merely mentions the word "quota" elsewhere in a longer message cannot
+# misclassify as this.
+GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
+    r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
+)
 # Transport-layer outages that providers sometimes report through an
 # auth-shaped message. The Antigravity CLI, for example, wraps a failed
 # quota-summary fetch as "Eligibility check failed: ... UNAVAILABLE (code 503)",
@@ -176,6 +191,19 @@ def _parse_duration_seconds(body: str) -> int | None:
     return total if matched and total > 0 else None
 
 
+def group_quota_exhausted_model_group(reason: str | None) -> str | None:
+    """The model group named by a bare `Model quota exhausted for <group>
+    group` line, or `None` if `reason` is not exactly that line.
+
+    Exposed so `worker_failure_detector`'s raw-line provenance check (infra)
+    and this module's own `classify_failure` agree on the exact same
+    pattern -- the domain layer owns the pattern, infra imports it, never
+    the reverse (see test_runtime_module_boundaries).
+    """
+    match = GROUP_QUOTA_EXHAUSTED_PATTERN.fullmatch(str(reason or "").strip())
+    return match.group("group").strip().lower() if match else None
+
+
 def _is_transport_outage(normalized: str) -> bool:
     return any(
         marker in normalized for marker in SERVER_UNAVAILABLE_MARKERS
@@ -247,6 +275,11 @@ def classify_failure(
 ) -> FailureDecision:
     provider = str(worker.get("provider") or worker.get("agent_id") or "").strip().lower()
     normalized = str(reason or "").lower()
+    # A fullmatch of the entire reason string, checked before any substring
+    # marker: there is no other content in `reason` left for a transport,
+    # capacity, or auth marker to coexist with once this matches.
+    if group_quota_exhausted_model_group(reason) is not None:
+        return FailureDecision(FailureKind.QUOTA_TERMINAL, False, "quota/terminal")
     rate_info = _rejected_rate_limit_info(reason)
     if rate_info is not None:
         if str(rate_info.get("rateLimitType") or "") in {"five_hour", "seven_day"}:
