@@ -560,12 +560,15 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       listApplicationEvents: vi.fn(async () => events),
     };
 
+    // deliverVoiceIdentityOtp validates a 43-char base64url-shaped challenge.
+    const otpChallengeToken = "otp-challenge-token-43chars0000000000000000";
     const request = vi.fn(async () => ({
       success: true,
-      challenge: "otp-challenge-token-43chars",
+      challenge: otpChallengeToken,
       message: "ok",
     }));
     const verify = vi.fn(async () => ({ result: "logged_in" }));
+    const providers = vi.fn(() => ({ providers: ["phone"] as const }));
 
     const prevKey = process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY;
     const prevVer = process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION;
@@ -577,6 +580,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       const makeInstance = (otp?: {
         request: typeof request;
         verify: typeof verify;
+        providers: typeof providers;
       }) =>
         new VoiceDomainToolPorts(
           new VoiceHandoffToolPorts(repo as never, {} as never),
@@ -611,7 +615,11 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       expect(noOtp.error_code).toBe("CAPABILITY_UNAVAILABLE");
 
       // Separate instance #1 begins verification -> calls otp.request + stores sealed event
-      const begin = await makeInstance({ request, verify }).executeToolCall(
+      const begin = await makeInstance({
+        request,
+        verify,
+        providers,
+      }).executeToolCall(
         {
           name: "begin_identity_verification",
           args: {
@@ -629,12 +637,14 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         "127.0.0.1",
       );
       expect(JSON.stringify(events[0])).not.toContain("+886912345678");
-      expect(JSON.stringify(events[0])).not.toContain(
-        "otp-challenge-token-43chars",
-      );
+      expect(JSON.stringify(events[0])).not.toContain(otpChallengeToken);
 
       // Separate instance #2 completes verification -> calls otp.verify + issues grant
-      const complete = await makeInstance({ request, verify }).executeToolCall(
+      const complete = await makeInstance({
+        request,
+        verify,
+        providers,
+      }).executeToolCall(
         {
           name: "complete_identity_verification",
           args: {
@@ -650,7 +660,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
           provider: "phone",
           target: "+886912345678",
           code: "123456",
-          challenge: "otp-challenge-token-43chars",
+          challenge: otpChallengeToken,
         },
         null,
       );
@@ -660,6 +670,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       const replayChallenge = await makeInstance({
         request,
         verify,
+        providers,
       }).executeToolCall(
         {
           name: "complete_identity_verification",

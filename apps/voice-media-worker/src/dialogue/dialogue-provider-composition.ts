@@ -22,6 +22,7 @@ import type {
   NativeVoiceTurnDetection,
 } from "../providers/native-voice/types";
 import type { VoiceMediaOutputFence } from "../media/output-fence";
+import type { VoiceVerificationMethod } from "@drts/contracts";
 
 /** `OpenAiRealtimeDuplexSession`'s own `turn_detection` type
  * (`../providers/native-voice/types.ts`) does not declare these two GA
@@ -227,6 +228,23 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
   | ((
       sessionId: string,
       fence: VoiceMediaOutputFence,
+      /** Threaded straight into `OpenAiRealtimeDuplexSession`'s/
+       * `GeminiLiveDuplexSession`'s own `availableVerificationMethods`
+       * option (see each session's own doc). The caller resolves this
+       * per-call -- e.g. from `VoiceApiClient.admitPbxCall`'s own
+       * `availableVerificationMethods` field -- before invoking this
+       * factory. VOICE-AUTH-CHANNEL-PARITY-20261220 (C10-1): this is the
+       * one production composition entry point every real call site uses
+       * (`native-voice-route.ts`'s `attachNativeVoiceCallBridge`, and the
+       * recording-consent/readback confirmation slots that call the
+       * resulting factory with only 2 args) -- so a caller that omits
+       * this, or whose own admission projection could not resolve it
+       * (old API response, unconfigured SMS, a landline leg with no
+       * reachable channel), is normalized to `[]` below, never silently
+       * promoted to today's static `IMPLEMENTED_VERIFICATION_METHODS`
+       * default. Pass the resolved live array through explicitly to
+       * advertise it. */
+      availableVerificationMethods?: readonly VoiceVerificationMethod[],
     ) => NativeAudioDuplexSession)
   | undefined {
   const env = config.env ?? process.env;
@@ -256,7 +274,11 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
       ? undefined
       : (config.vertexTokenSource ??
         new GoogleMetadataVertexAiAccessTokenSource());
-    return () =>
+    return (
+      _sessionId: string,
+      _fence: VoiceMediaOutputFence,
+      availableVerificationMethods?: readonly VoiceVerificationMethod[],
+    ) =>
       new GeminiLiveDuplexSession(transportFactory, {
         url,
         headers: cfg.staticToken
@@ -267,6 +289,7 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
           : {}),
         model: `projects/${project}/locations/${cfg.location}/publishers/google/models/${cfg.modelId}`,
         voice: cfg.voice,
+        availableVerificationMethods: availableVerificationMethods ?? [],
       });
   }
 
@@ -287,13 +310,20 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
     env.VOICE_NATIVE_REALTIME_URL?.trim() || NATIVE_VOICE_REALTIME_URL;
   const inputTranscriptionModel =
     env.VOICE_NATIVE_INPUT_TRANSCRIPTION_MODEL?.trim();
-  return (_sessionId: string, fence: VoiceMediaOutputFence) => {
+  return (
+    _sessionId: string,
+    fence: VoiceMediaOutputFence,
+    availableVerificationMethods?: readonly VoiceVerificationMethod[],
+  ) => {
     const session = new OpenAiRealtimeDuplexSession(
       transportFactory,
       url,
       token,
       NATIVE_VOICE_DUPLEX_PROFILE,
-      { fence },
+      {
+        fence,
+        availableVerificationMethods: availableVerificationMethods ?? [],
+      },
     );
     if (inputTranscriptionModel)
       session.configureInputTranscription(inputTranscriptionModel);
@@ -315,6 +345,7 @@ export function composeNativeVoiceDuplexSessionFactory(
   | ((
       sessionId: string,
       fence: VoiceMediaOutputFence,
+      availableVerificationMethods?: readonly VoiceVerificationMethod[],
     ) => NativeAudioDuplexSession)
   | undefined {
   const env = config.env ?? process.env;

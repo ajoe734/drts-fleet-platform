@@ -12,6 +12,7 @@ import {
   type VoiceToolErrorCode,
   type VoiceToolExecutionResult,
   DEFAULT_PRODUCT_TIMEZONE,
+  IMPLEMENTED_VERIFICATION_METHODS,
   OWNED_ORDER_STATUSES,
   bookingTimingSchema,
   convertCalendarRangeToInstantRange,
@@ -119,6 +120,10 @@ import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.serv
 import { VoiceGeoCallBudget } from "./voice-geo-call-budget";
 import { VoiceHandoffToolPorts } from "./voice-handoff-tool-ports";
 import { VoiceHandoffService } from "./voice-handoff.service";
+import {
+  availableVoiceIdentityMethods,
+  deliverVoiceIdentityOtp,
+} from "./voice-identity-otp-delivery";
 import { VoicePolicyService } from "./voice-policy.service";
 import {
   decryptDialogueSnapshotContent,
@@ -912,6 +917,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     message: string,
     corr: string,
     data: Record<string, unknown> = {},
+    suggestedNextActions?: VoiceAgentToolCall["name"][],
   ): VoiceToolExecutionResult {
     return {
       tool,
@@ -919,8 +925,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       error_code: "CAPABILITY_UNAVAILABLE",
       error_message: message,
       data,
+      ...(suggestedNextActions
+        ? { suggested_next_actions: suggestedNextActions }
+        : {}),
       correlation_ref: corr,
     };
+  }
+
+  // The next step offered to the model must follow the currently available
+  // delivery channels, not just the existence of the begin_identity_verification
+  // tool: suggesting it when no method is connected only sends the caller into
+  // a guaranteed CAPABILITY_UNAVAILABLE retry instead of a real alternative.
+  private identityVerificationNextActions(
+    availableMethods: readonly string[],
+  ): VoiceAgentToolCall["name"][] {
+    return availableMethods.length > 0
+      ? ["begin_identity_verification", "request_handoff"]
+      : ["request_handoff"];
   }
 
   private async handleSearchKnowledge(
@@ -1147,6 +1168,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "begin_identity_verification",
         "OTP verification service unavailable.",
         corr,
+        { available_methods: availableVoiceIdentityMethods(otpService) },
+        ["request_handoff"],
       );
     }
 
@@ -1214,48 +1237,67 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    let otpResponse: { challenge?: string } | undefined;
-    try {
-      otpResponse = await otpService.request(
-        {
-          provider: "phone",
-          purpose: "login",
-          target: destination,
-        },
-        null,
-        "127.0.0.1",
-      );
-    } catch (err) {
-      if (err instanceof ApiRequestError && err.getStatus() === 400) {
-        return this.rejected(
+    // Only methods backed by a currently connected delivery channel may proceed;
+    // an unsupported or momentarily unavailable method must be reported honestly
+    // rather than silently falling through to SMS while still recording the
+    // requested label (see voice-identity-otp-delivery.ts).
+    const delivery = await deliverVoiceIdentityOtp(
+      otpService,
+      args.method,
+      destination,
+    );
+    if (!delivery.ok) {
+      const available = availableVoiceIdentityMethods(otpService);
+      const nextActions = this.identityVerificationNextActions(available);
+      if (delivery.reason === "request_rejected") {
+        // The connected SMS channel itself refused this specific
+        // destination (e.g. a landline cannot receive SMS at all), not a
+        // wrong/expired code. Offer a real alternative instead of a dead end.
+        return this.unavailable(
           "begin_identity_verification",
-          "IDENTITY_REQUIRED",
-          err.message,
+          "This phone number cannot receive an SMS verification code (for example, a landline). Ask for a mobile number that can receive SMS, or offer a live-agent handoff.",
           corr,
+          { available_methods: available },
+          nextActions,
         );
       }
+      if (
+        delivery.reason === "unsupported_method" ||
+        delivery.reason === "sms_unavailable"
+      ) {
+        return this.unavailable(
+          "begin_identity_verification",
+          delivery.reason === "unsupported_method"
+            ? `Verification method "${args.method}" has no connected delivery channel.`
+            : "SMS delivery is currently unavailable.",
+          corr,
+          { available_methods: available },
+          nextActions,
+        );
+      }
+      // A genuinely transient delivery failure (provider timeout, malformed
+      // response) rather than a destination/method rejection. The channel
+      // itself may still be usable, so offer the same retry/handoff guidance
+      // instead of a dead-end message with no next step.
       return this.unavailable(
         "begin_identity_verification",
-        err instanceof Error
-          ? err.message
-          : "Failed to dispatch OTP challenge.",
+        "Failed to dispatch OTP challenge. Please try again or offer a live-agent handoff.",
         corr,
+        { available_methods: available },
+        nextActions,
       );
     }
 
+    const method = delivery.method;
     const challengeRef = `chal_${randomUUID().slice(0, 12)}`;
-    const otpChallenge =
-      typeof otpResponse?.challenge === "string" &&
-      otpResponse.challenge.length > 0
-        ? otpResponse.challenge
-        : challengeRef;
+    const otpChallenge = delivery.challenge;
     const expiresAt = new Date(Date.now() + 300_000).toISOString();
     const maskedDestination = maskPhone(destination);
     const challengeRecord: PendingVerificationChallenge = {
       challengeRef,
       voiceSessionId: sid,
       purpose: args.purpose,
-      method: args.method,
+      method,
       otpChallenge,
       destination,
       maskedDestination,
@@ -1287,7 +1329,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         publicProjection: {
           challenge_ref: challengeRef,
           purpose: args.purpose,
-          method: args.method,
+          method,
           masked_destination: maskedDestination,
           expires_at: expiresAt,
           sealed_payload: {
@@ -1308,7 +1350,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       {
         challenge_ref: challengeRef,
         purpose: args.purpose,
-        method: args.method,
+        method,
         masked_destination: maskedDestination,
         expires_at: expiresAt,
       },
@@ -1358,6 +1400,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         "IDENTITY_REQUIRED",
         "Verification code is invalid or expired.",
         corr,
+      );
+    }
+    // A challenge issued under a prior release can carry a method label
+    // (voice_otp/callback_otp/agent_assisted) that was never actually backed
+    // by its own delivery channel — it was silently routed through SMS and
+    // recorded under the requested label. Honoring it now would still mint a
+    // grant that misrepresents how the caller was really verified, so any
+    // method not currently implemented must be re-verified from scratch
+    // rather than accepted here, even if its underlying SMS code is correct.
+    if (
+      !(IMPLEMENTED_VERIFICATION_METHODS as readonly string[]).includes(
+        challenge.method,
+      )
+    ) {
+      const available = availableVoiceIdentityMethods(otpService);
+      return this.rejected(
+        "complete_identity_verification",
+        "IDENTITY_REQUIRED",
+        "This verification method is no longer supported. Please start a new verification.",
+        corr,
+        { available_methods: available },
+        this.identityVerificationNextActions(available),
       );
     }
 
@@ -1781,14 +1845,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             )
           : false;
       if (!hasActiveBookingGrant) {
+        const available = availableVoiceIdentityMethods(this.domain?.otp);
         return {
           tool: "list_bookings",
           outcome: "needs_identity",
           error_code: "IDENTITY_REQUIRED",
           error_message:
             "No bookings are bound to this call yet; complete identity verification to look up historical bookings.",
-          data: { bookings: [] },
-          suggested_next_actions: ["begin_identity_verification"],
+          data: {
+            bookings: [],
+            available_methods: available,
+          },
+          suggested_next_actions:
+            this.identityVerificationNextActions(available),
           correlation_ref: corr,
         };
       }
@@ -4737,11 +4806,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       this.isRefundGrantAuthorizedForOrder(g, args.booking_ref),
     );
     if (!activeGrant) {
+      const available = availableVoiceIdentityMethods(this.domain?.otp);
       return this.rejected(
         "prepare_refund",
         "IDENTITY_REQUIRED",
         "An active refund_access identity grant covering this booking is required.",
         corr,
+        { available_methods: available },
+        this.identityVerificationNextActions(available),
       );
     }
 
@@ -4919,11 +4991,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ? await this.booking!.contacts.getCallbackContactVersion(sid)
       : null;
     if (!destination || contactVersion === null) {
+      const available = availableVoiceIdentityMethods(this.domain?.otp);
       return this.rejected(
         "prepare_callback",
         "IDENTITY_REQUIRED",
         "A verified callback contact_ref is required before scheduling a callback.",
         corr,
+        { available_methods: available },
+        this.identityVerificationNextActions(available),
       );
     }
     // The queue is a binding for edits, never an instruction to cancel.

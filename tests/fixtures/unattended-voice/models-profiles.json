@@ -244,7 +244,7 @@
             },
             "method": {
               "type": "string",
-              "enum": ["sms_otp", "voice_otp", "callback_otp", "agent_assisted"]
+              "enum": ["sms_otp"]
             },
             "target": {
               "type": "object",
