@@ -213,6 +213,24 @@ const camel = (value: any): any =>
         )
       : value;
 
+// Playwright's APIRequestContext GETs share one keep-alive Node agent per
+// worker, keyed by host:port. `connection: close` on *this* request cannot
+// stop it from being handed a socket some *earlier* same-origin GET left in
+// that agent's free-socket pool; Node's Agent.addRequest reuses whatever is
+// free regardless of the new request's own headers. If that earlier read
+// didn't also close its own connection, the pooled socket can go stale
+// during later UI work and reset on reuse (read ECONNRESET, runs
+// 50886658585, 50914340974) on a GET that has nothing to do with the one
+// that pooled it. Every Ops control-plane-proxy GET goes through this
+// helper so none of them ever leaves a reusable socket for a later one to
+// inherit.
+async function opsRequest(ops: Page, path: string) {
+  return ops.request.get(`${OPS}${path}`, {
+    headers: { connection: "close" },
+    maxRetries: 0,
+  });
+}
+
 async function authority(page: Page, id: string) {
   const response = await page.request.get(
     `${PAX}/api/passenger-app/rides/${id}`,
@@ -412,14 +430,7 @@ async function readCompletedByOps(ops: Page, orderId: string) {
   await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
     "completed",
   );
-  // The payment/rating polls and receipt download preceding this readback
-  // can outlast the Ops server's keep-alive window; a pooled socket then
-  // resets on reuse (readCompletedByOps GET ECONNRESET, runs 50886658585,
-  // 50914340974). Force a fresh connection instead of reusing one.
-  const response = await ops.request.get(
-    `${OPS}/control-plane-proxy/orders/${orderId}`,
-    { headers: { connection: "close" }, maxRetries: 0 },
-  );
+  const response = await opsRequest(ops, `/control-plane-proxy/orders/${orderId}`);
   expect(response.status()).toBe(200);
   expect(camel(await response.json()).data).toMatchObject({
     orderId,
@@ -469,9 +480,7 @@ async function submitLostItemForCompletedRide(
     body: await pax.screenshot({ fullPage: true }),
     contentType: "image/png",
   });
-  const readback = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}`,
-  );
+  const readback = await opsRequest(ops, `/control-plane-proxy/complaints/${caseNo}`);
   expect(readback.status()).toBe(200);
   const complaint = camel(await readback.json()).data;
   expect(complaint).toMatchObject({
@@ -491,8 +500,9 @@ async function submitLostItemForCompletedRide(
   await expect(
     ops.getByText(description, { exact: false }).first(),
   ).toBeVisible();
-  const timelineResponse = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}/timeline`,
+  const timelineResponse = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}/timeline`,
   );
   expect(timelineResponse.status()).toBe(200);
   const timeline = camel(await timelineResponse.json()).data.items;
@@ -590,8 +600,9 @@ async function submitLostItemForCompletedRide(
       .getByTestId("complaint-list-activity")
       .getByText(handlingNote, { exact: true }),
   ).toBeVisible();
-  const updatedCaseResponse = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}`,
+  const updatedCaseResponse = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}`,
   );
   expect(updatedCaseResponse.status()).toBe(200);
   const updatedCase = camel(await updatedCaseResponse.json()).data;
@@ -600,8 +611,9 @@ async function submitLostItemForCompletedRide(
     relatedOrderId: orderId,
     status: "under_investigation",
   });
-  const updatedTimelineResponse = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}/timeline`,
+  const updatedTimelineResponse = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}/timeline`,
   );
   expect(updatedTimelineResponse.status()).toBe(200);
   const updatedTimeline = camel(await updatedTimelineResponse.json()).data
@@ -711,9 +723,7 @@ async function completeInternalLostItemCase(
         .getByTestId("complaint-list-activity")
         .getByText(step.note, { exact: true }),
     ).toBeVisible();
-    const read = await ops.request.get(
-      `${OPS}/control-plane-proxy/complaints/${caseNo}`,
-    );
+    const read = await opsRequest(ops, `/control-plane-proxy/complaints/${caseNo}`);
     expect(read.status()).toBe(200);
     const record = camel(await read.json()).data;
     expect(record).toMatchObject({
@@ -728,8 +738,9 @@ async function completeInternalLostItemCase(
         closingNote: step.note,
       });
     }
-    const timelineResponse = await ops.request.get(
-      `${OPS}/control-plane-proxy/complaints/${caseNo}/timeline`,
+    const timelineResponse = await opsRequest(
+      ops,
+      `/control-plane-proxy/complaints/${caseNo}/timeline`,
     );
     expect(timelineResponse.status()).toBe(200);
     const timeline = camel(await timelineResponse.json()).data.items;
@@ -758,8 +769,9 @@ async function completeInternalLostItemCase(
       .getByTestId("complaint-list-actions")
       .getByRole("button", { name: "新增備註", exact: true }),
   ).toHaveCount(0);
-  const exportResponse = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}/export`,
+  const exportResponse = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}/export`,
   );
   expect(exportResponse.status()).toBe(200);
   const exported = camel(await exportResponse.json()).data;
@@ -846,8 +858,9 @@ async function verifyRealCaseAudit(
   let auditRecord: any;
   await expect
     .poll(async () => {
-      const read = await ops.request.get(
-        `${OPS}/control-plane-proxy/audit?auditId=${encodeURIComponent(receipt.auditId)}`,
+      const read = await opsRequest(
+        ops,
+        `/control-plane-proxy/audit?auditId=${encodeURIComponent(receipt.auditId)}`,
       );
       expect(read.status()).toBe(200);
       const records = camel(await read.json()).data.items;
@@ -1207,8 +1220,9 @@ async function finish(
         await expect
           .poll(
             async () => {
-              const response = await ops.request.get(
-                `${OPS}/control-plane-proxy/driver/tracking-status?driverId=pax-review-driver-a`,
+              const response = await opsRequest(
+                ops,
+                `/control-plane-proxy/driver/tracking-status?driverId=pax-review-driver-a`,
               );
               expect(response.status()).toBe(200);
               return camel(await response.json()).data.locationFreshness;
@@ -1990,9 +2004,7 @@ test(threeRoleJourney, async ({ browser }, info) => {
         // This is a reservation outside its confirmation window. The real
         // no-supply branch queues it for redispatch rather than escalating a
         // realtime order. Verify that authority and the empty candidate list.
-        const queued = await ops.request.get(
-          `${OPS}/control-plane-proxy/orders/${cancelled}`,
-        );
+        const queued = await opsRequest(ops, `/control-plane-proxy/orders/${cancelled}`);
         expect(queued.status()).toBe(200);
         expect(camel(await queued.json()).data).toMatchObject({
           orderId: cancelled,
@@ -2003,8 +2015,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
         const queuedJob = await ops
           .getByTestId("ops-review-job-id")
           .innerText();
-        const noCandidates = await ops.request.get(
-          `${OPS}/control-plane-proxy/dispatch/tasks/${queuedJob}/candidates`,
+        const noCandidates = await opsRequest(
+          ops,
+          `/control-plane-proxy/dispatch/tasks/${queuedJob}/candidates`,
         );
         expect(noCandidates.status()).toBe(200);
         expect(camel(await noCandidates.json()).data.items).toEqual([]);
@@ -2377,18 +2390,14 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
           )
           .toEqual(enteredFare);
         expect(completed.payment.amount.amountMinor).toBe(minimum * 100);
-        const read = await ops.request.get(
-          `${OPS}/control-plane-proxy/orders/${orderId}`,
-        );
+        const read = await opsRequest(ops, `/control-plane-proxy/orders/${orderId}`);
         expect(read.status()).toBe(200);
         expect(camel(await read.json()).data).toMatchObject({
           orderId,
           status: "completed",
           serviceSelection: { accessible: true },
         });
-        const tasks = await ops.request.get(
-          `${OPS}/control-plane-proxy/driver/tasks`,
-        );
+        const tasks = await opsRequest(ops, `/control-plane-proxy/driver/tasks`);
         expect(tasks.status()).toBe(200);
         const ownTasks = camel(await tasks.json()).data.items.filter(
           (task: any) => task.orderId === orderId,
