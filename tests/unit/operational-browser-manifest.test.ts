@@ -252,6 +252,12 @@ describe("operational browser journeys manifest guard", () => {
         expect.objectContaining({
           baseUrlEnv: "DRTS_DEV_API_BASE_URL",
           path: "/api/tenant/bookings",
+          method: "POST",
+          body: expect.objectContaining({
+            businessDispatchSubtype: "enterprise_dispatch",
+            reservationWindowStart: "{{futureReservationWindowStart}}",
+            reservationWindowEnd: "{{futureReservationWindowEnd}}",
+          }),
           headers: expect.objectContaining({
             authorization: "Bearer {{tenantSessionToken}}",
             "x-tenant-id": "10000000-0000-0000-0000-000000000201",

@@ -482,6 +482,7 @@ describe("SR-PARTNER-NOTIFY-CON-20260917: Partner Passenger Notification Contrac
         ...(content.driver_onboarding_allocations || []).map(
           (a: any) => a.version,
         ),
+        ...(content.driver_push_allocations || []).map((a: any) => a.version),
       ];
       expect(new Set(allVersions).size).toBe(allVersions.length);
     });
@@ -506,6 +507,7 @@ describe("SR-PARTNER-NOTIFY-CON-20260917: Partner Passenger Notification Contrac
         ...(allocation.complaint_command_allocations || []),
         ...(allocation.sos_duty_allocations || []),
         ...(allocation.driver_onboarding_allocations || []),
+        ...(allocation.driver_push_allocations || []),
       ]) {
         expect(
           diskFiles.filter((file) => file.startsWith(`${alloc.version}_`)),
@@ -539,6 +541,7 @@ describe("SR-PARTNER-NOTIFY-CON-20260917: Partner Passenger Notification Contrac
         ...(content.portal_password_login_allocations || []),
         ...(content.audit_log_actor_ref_allocations || []),
         ...(content.driver_onboarding_allocations || []),
+        ...(content.driver_push_allocations || []),
       ];
       const maxAllocated = Math.max(
         100,

@@ -3,7 +3,9 @@
  * D1 API/PG coverage for VOICE-R03-NATURAL-RECORDING-CONSENT-20261210.
  * The exported W7 harness runs the dbqa-v0147 migrations (including V0125)
  * in a disposable database. Only the PBX/media provider and HTTP transport
- * are simulated. The parent task owns live bridge wiring and speech grants.
+ * are simulated. C03 exercises the formal speech grant and finalize queue;
+ * live PBX PCM/media ACK and sealed manifest verification belong to C05
+ * (VOICE-E2E-ASTERISK-001), not this database journey.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
@@ -41,7 +43,10 @@ import {
   createNaturalRecordingConsentRecorder,
   type NaturalRecordingConsentInput,
 } from "../../../apps/voice-media-worker/src/server/pbx-recording-consent";
-import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { attachAuthorizedPbxRecording } from "../../../apps/voice-media-worker/src/server/pbx-recording-attachment";
+import { PbxCallAuthorityVerifier } from "../../../apps/voice-media-worker/src/pbx/pbx-call-authority-verifier";
+import { RecordingContinuation } from "../../../apps/voice-media-worker/src/recording/recording-continuation";
 import {
   createW7PgHarness,
   WORKLOAD_IDENTITY,
@@ -67,21 +72,24 @@ describe.skipIf(!connectionString)(
     let admission: VoicePbxAdmissionService;
     let controller: VoiceBookingController;
     let directory: string;
+    let policyService: VoicePolicyService;
+    let profileId: string;
+    let baseRecordingPolicy: VoiceRecordingEligibilityPolicy;
 
     beforeAll(async () => {
       pg = await createW7PgHarness(connectionString!);
       directory = await mkdtemp(join(tmpdir(), "r03-notice-"));
       await writeFile(join(directory, `${audioSha256}.ulaw`), audio);
 
-      const profileId = randomUUID();
+      profileId = randomUUID();
       vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_ID", profileId);
       vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_VERSION", "1");
       await pg.pool.query(
         "INSERT INTO voice.resource_scope (brand_id, granted_by) VALUES ($1, 'r03')",
         [brandId],
       );
-      const policy = new VoicePolicyService(pg.bookingRepo, pg.database);
-      const { lineBindingId } = await policy.upsertLineBindingDurable(
+      policyService = new VoicePolicyService(pg.bookingRepo, pg.database);
+      const { lineBindingId } = await policyService.upsertLineBindingDurable(
         undefined,
         {
           ...line,
@@ -89,7 +97,24 @@ describe.skipIf(!connectionString)(
           operatingProfileId: "r03",
         },
       );
-      await policy.publishRouteProfileDurable(undefined, {
+      baseRecordingPolicy = {
+        enabled: true,
+        consentEvidenceRef: "r03-approval",
+        disclosureTextVersion: "r03-v1",
+        noticeAudio: {
+          sha256: audioSha256,
+          format: "ulaw",
+          expectedDigit: "1",
+        },
+        scope: {
+          brandIds: [brandId],
+          providerAccountIds: [line.providerAccountId],
+          lineBindingIds: [lineBindingId],
+        },
+        effectiveFrom: "2020-01-01T00:00:00.000Z",
+        expiresAt: null,
+      };
+      await policyService.publishRouteProfileDurable(undefined, {
         profileId,
         version: 1,
         languages: ["zh-TW"],
@@ -97,29 +122,13 @@ describe.skipIf(!connectionString)(
         capabilities: {},
         retryPolicy: {},
         humanFallback: {},
-        recordingPolicy: {
-          enabled: true,
-          consentEvidenceRef: "r03-approval",
-          disclosureTextVersion: "r03-v1",
-          noticeAudio: {
-            sha256: audioSha256,
-            format: "ulaw",
-            expectedDigit: "1",
-          },
-          scope: {
-            brandIds: [brandId],
-            providerAccountIds: [line.providerAccountId],
-            lineBindingIds: [lineBindingId],
-          },
-          effectiveFrom: "2020-01-01T00:00:00.000Z",
-          expiresAt: null,
-        } satisfies VoiceRecordingEligibilityPolicy,
+        recordingPolicy: { ...baseRecordingPolicy },
       });
       admission = new VoicePbxAdmissionService(
         new VoiceLineScopeService(pg.bookingRepo),
         pg.bookingRepo,
         pg.capabilityService,
-        policy,
+        policyService,
       );
       controller = new VoiceBookingController(
         new VoiceBookingMetricsService(),
@@ -384,26 +393,35 @@ describe.skipIf(!connectionString)(
         callerLegId?: string;
         echoFiltered?: boolean;
         purpose?: NaturalRecordingConsentInput["purpose"];
+        capturedAt?: string;
+        startedAfterPlaybackSeq?: number;
+        noticeSourceEventId?: string;
+        mediaEpoch?: number;
+        sequence?: number;
+        evidenceRef?: string;
       },
     ) {
       const { appliedThroughSequence } = notice.receipt;
+      const sequence = options.sequence ?? appliedThroughSequence + 1;
       const input: NaturalRecordingConsentInput = {
         voiceSessionId: call.sessionId,
         capabilityToken: call.lineCapability.token,
         purpose: options.purpose ?? "recording_disclosure",
-        noticeSourceEventId: notice.command.sourceEventId,
+        noticeSourceEventId:
+          options.noticeSourceEventId ?? notice.command.sourceEventId,
         granted: options.granted,
-        sequence: appliedThroughSequence + 1,
-        mediaEpoch: notice.command.mediaEpoch,
+        sequence,
+        mediaEpoch: options.mediaEpoch ?? notice.command.mediaEpoch,
         utterance: {
           voiceSessionId: call.sessionId,
           callerLegId: options.callerLegId ?? call.carrierLegId,
-          evidenceRef: randomUUID(),
+          evidenceRef: options.evidenceRef ?? randomUUID(),
           inputItemId: randomUUID(),
-          inputSequence: appliedThroughSequence + 1,
-          startedAfterPlaybackSeq: appliedThroughSequence,
+          inputSequence: sequence,
+          startedAfterPlaybackSeq:
+            options.startedAfterPlaybackSeq ?? appliedThroughSequence,
           echoFiltered: options.echoFiltered ?? true,
-          capturedAt: call.at(1500),
+          capturedAt: options.capturedAt ?? call.at(1500),
         },
       };
       const submitted: Command[] = [];
@@ -424,7 +442,7 @@ describe.skipIf(!connectionString)(
       expect(persisted[1]).toMatchObject({
         eventType: PBX_RECORDING_CONSENT,
         sourceEventId: `speech-consent:${input.utterance.evidenceRef}`,
-        sequence: 2,
+        sequence,
         occurredAt: input.utterance.capturedAt,
         payload: {
           method: "speech_llm",
@@ -442,6 +460,45 @@ describe.skipIf(!connectionString)(
         },
       });
       return { command, receipt };
+    }
+
+    function buildSpeechConsentCommand(
+      call: Call,
+      notice: Submission,
+      overrides: {
+        sourceEventId?: string;
+        occurredAt?: string;
+        sequence?: number;
+        mediaEpoch?: number;
+        payload?: Record<string, unknown>;
+      } = {},
+    ): Command {
+      const evidenceRef = randomUUID();
+      const sequence =
+        overrides.sequence ?? notice.receipt.appliedThroughSequence + 1;
+      return {
+        sourceEventId:
+          overrides.sourceEventId ?? `speech-consent:${evidenceRef}`,
+        occurredAt: overrides.occurredAt ?? call.at(1500),
+        sequence,
+        mediaEpoch: overrides.mediaEpoch ?? notice.command.mediaEpoch,
+        eventType: PBX_RECORDING_CONSENT,
+        payload: {
+          noticeSourceEventId: notice.command.sourceEventId,
+          method: "speech_llm",
+          consentPurpose: "recording_disclosure",
+          granted: true,
+          sourceUtteranceRef: evidenceRef,
+          inputItemId: randomUUID(),
+          callerLegId: call.carrierLegId,
+          inputSequence: sequence,
+          startedAfterPlaybackSeq: notice.receipt.appliedThroughSequence,
+          echoFiltered: true,
+          timingSource: "speech_utterance",
+          replay: false,
+          ...overrides.payload,
+        },
+      };
     }
 
     async function expectDenied(call: Call, { command, receipt }: Submission) {
@@ -649,27 +706,277 @@ describe.skipIf(!connectionString)(
       expect(await call.events()).toEqual(events);
     });
 
-    it("persists an affirmative speech_llm answer and reports the separate issuer decision", async () => {
+    it("issues scoped recording authority for a valid affirmative speech_llm answer after completed playback", async () => {
       const call = await admit();
       const { notice } = await playNotice(call);
       const { command, receipt } = await recordSpeech(call, notice, {
         granted: true,
       });
-      // At f7812209 readScopedRecordingConsent only recognizes asterisk-dtmf.
-      // Compare the API with a fresh issuer read, leaving the future valid
-      // speech grant to the parent task. Never log the token or utterance.
-      const issued = await issue(call, command);
       const returned = receipt.recordingAuthorityToken;
-      expect(returned !== undefined).toBe(issued !== undefined);
-      if (issued !== undefined) {
-        verify(call, issued);
-        verify(call, returned);
-      }
-      console.info("R03 speech_llm consent", {
-        appliedThroughSequence: receipt.appliedThroughSequence,
-        authorityIssued: issued !== undefined,
-        authorityReturned: returned !== undefined,
+      const issued = await issue(call, command);
+      expect(returned).toBeTypeOf("string");
+      expect(issued).toBeTypeOf("string");
+      verify(call, returned);
+      verify(call, issued);
+
+      const other = await admit();
+      expect(await issue(call, command, other.carrierLegId)).toBeUndefined();
+      expect(
+        await admission.issueRecordingAuthority(
+          other.lineCapability.claims,
+          other.carrierLegId,
+          command.mediaEpoch,
+          command.sourceEventId,
+        ),
+      ).toBeUndefined();
+      expect(
+        await admission.issueRecordingAuthority(
+          other.lineCapability.claims,
+          call.carrierLegId,
+          command.mediaEpoch,
+          command.sourceEventId,
+        ),
+      ).toBeUndefined();
+      expect(
+        await admission.issueRecordingAuthority(
+          call.lineCapability.claims,
+          call.carrierLegId,
+          command.mediaEpoch + 1,
+          command.sourceEventId,
+        ),
+      ).toBeUndefined();
+    });
+
+    it("keeps a silent notice and subsequent hangup unrecorded in formal session state", async () => {
+      const call = await admit();
+      const { notice, answer } = await playNotice(call);
+      expect(answer).toBeUndefined();
+      expect(await call.events()).toMatchObject([expectApplied(call, notice)]);
+      const unsent = buildSpeechConsentCommand(call, notice);
+      expect(await issue(call, unsent)).toBeUndefined();
+      expect(
+        await pg.bookingRepo.readRecordingContinuation(call.sessionId),
+      ).toEqual([]);
+      const before = await pg.sessionService.getSession(call.sessionId);
+      const closed = await pg.sessionService.closeSessionWithFinalizeRecording({
+        voiceSessionId: call.sessionId,
+        expectedSessionVersion: before.sessionVersion,
+        expectedLeaseEpoch: before.leaseEpoch,
+        pbxCarrierLegId: call.carrierLegId,
+        closeEvent: {
+          eventType: "call.ended",
+          source: "media_worker",
+          occurredAt: call.at(2000),
+          payload: { reason: "caller_sip_bye" },
+        },
       });
+      expect(closed.session).toMatchObject({
+        dialogState: "closed",
+        mediaState: "ended",
+      });
+      expect(closed.workItemEnqueued).toBe(true);
+      const unrecorded = await pg.pool.query<{ payload_ref: string }>(
+        "SELECT payload_ref FROM voice.work_item WHERE dedupe_key = $1",
+        [`finalize_recording:ai:${call.sessionId}`],
+      );
+      expect(unrecorded.rows).toHaveLength(1);
+      expect(JSON.parse(unrecorded.rows[0]!.payload_ref)).toMatchObject({
+        voiceSessionId: call.sessionId,
+        callId: call.callId,
+        brandId,
+        recordingId: null,
+      });
+      await expect(
+        admission.issueFinalizeAuthority(call.sessionId, {
+          brandId,
+          callId: call.callId,
+          legId: call.carrierLegId,
+          recordingId: "unissued-recording",
+        }),
+      ).rejects.toMatchObject({
+        code: "VOICE_PBX_RECORDING_ADMISSION_UNAVAILABLE",
+      });
+      expect(await issue(call, unsent)).toBeUndefined();
+      expect(
+        await pg.bookingRepo.readRecordingContinuation(call.sessionId),
+      ).toEqual([]);
+      expect(await call.events()).toMatchObject([
+        expectApplied(call, notice),
+        { eventType: "call.ended", payload: { reason: "caller_sip_bye" } },
+      ]);
+    });
+
+    it("carries the same formal speech grant through API callback, scoped attachment and call close", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const verified = new PbxCallAuthorityVerifier(
+        async (token, operation) => {
+          const claims = admission.verifyCallAuthorityToken(token, operation);
+          return { ...claims, scope: claims.scope };
+        },
+      );
+      // The transport and PBX recorder are external; admission, grant, journal,
+      // and close/finalize queue all use the production API and repository.
+      const continuation = new RecordingContinuation(
+        {} as never,
+        {
+          append: (id, event) =>
+            pg.bookingRepo.appendRecordingContinuation(id, event),
+          read: (id, scope) =>
+            pg.bookingRepo.readRecordingContinuation(id, scope),
+        },
+        { subscribe: () => ({ close() {} }) } as never,
+      );
+      const attached: string[] = [];
+      const client = new VoiceApiClient(
+        {
+          baseUrl: "https://fixture-api.invalid",
+          fetchImpl: async (_url, init) => {
+            const command = JSON.parse(String(init?.body)) as Command;
+            const response = await controller.recordPbxRecordingEvidence(
+              call.sessionId,
+              WORKLOAD_IDENTITY,
+              `Bearer ${call.lineCapability.token}`,
+              command,
+            );
+            return Response.json(response);
+          },
+          onPbxRecordingAuthority: async (id, token) => {
+            const attachment = await attachAuthorizedPbxRecording(
+              verified,
+              continuation,
+              id,
+              call.carrierLegId,
+              token,
+              () => true,
+            );
+            expect(attachment).toBeDefined();
+            attached.push(attachment!.scope!.recordingId);
+            attachment!.close();
+          },
+        },
+        { getToken: async () => "fixture-workload" },
+      );
+      const record = createNaturalRecordingConsentRecorder(client);
+      const sequence = notice.receipt.appliedThroughSequence + 1;
+      const evidenceRef = randomUUID();
+      const receipt = await record({
+        voiceSessionId: call.sessionId,
+        capabilityToken: call.lineCapability.token,
+        purpose: "recording_disclosure",
+        noticeSourceEventId: notice.command.sourceEventId,
+        granted: true,
+        sequence,
+        mediaEpoch: 0,
+        utterance: {
+          voiceSessionId: call.sessionId,
+          callerLegId: call.carrierLegId,
+          evidenceRef,
+          inputItemId: randomUUID(),
+          inputSequence: sequence,
+          startedAfterPlaybackSeq: notice.receipt.appliedThroughSequence,
+          echoFiltered: true,
+          capturedAt: call.at(1500),
+        },
+      });
+      const token = receipt.recordingAuthorityToken;
+      verify(call, token);
+      const scope = admission.verifyCallAuthorityToken(token!, "admit").scope!;
+      expect(attached).toEqual([scope.recordingId]);
+      expect(
+        await pg.bookingRepo.readRecordingContinuation(call.sessionId),
+      ).toMatchObject([
+        { kind: "admission", scope },
+        { kind: "attachment", scope },
+      ]);
+      const before = await pg.sessionService.getSession(call.sessionId);
+      const closed = await pg.sessionService.closeSessionWithFinalizeRecording({
+        voiceSessionId: call.sessionId,
+        expectedSessionVersion: before.sessionVersion,
+        expectedLeaseEpoch: before.leaseEpoch,
+        recordingId: scope.recordingId,
+        pbxCarrierLegId: call.carrierLegId,
+        closeEvent: {
+          eventType: "call.ended",
+          source: "media_worker",
+          occurredAt: call.at(2000),
+          payload: { reason: "caller_sip_bye" },
+        },
+      });
+      expect(closed).toMatchObject({
+        workItemEnqueued: true,
+        session: {
+          dialogState: "closed",
+          mediaState: "ended",
+          recordingState: "finalizing",
+        },
+      });
+      const work = await pg.pool.query<{ payload_ref: string }>(
+        "SELECT payload_ref FROM voice.work_item WHERE dedupe_key = $1",
+        [`finalize_recording:ai:${call.sessionId}`],
+      );
+      expect(work.rows).toHaveLength(1);
+      expect(JSON.parse(work.rows[0]!.payload_ref)).toMatchObject({
+        voiceSessionId: call.sessionId,
+        brandId: scope.brandId,
+        callId: scope.callId,
+        recordingId: scope.recordingId,
+      });
+      expect(
+        await issue(call, {
+          eventType: PBX_RECORDING_CONSENT,
+          sourceEventId: `speech-consent:${evidenceRef}`,
+          mediaEpoch: 0,
+        } as Command),
+      ).toBeUndefined();
+    });
+
+    it("does not let a second speech_llm or DTMF answer override a speech_llm refusal on the same notice", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const refusal = await recordSpeech(call, notice, { granted: false });
+      await expectDenied(call, refusal);
+
+      const secondSpeech = buildSpeechConsentCommand(call, notice, {
+        sequence: refusal.receipt.appliedThroughSequence + 1,
+        occurredAt: call.at(1700),
+      });
+      const secondReceipt = await post(
+        call.sessionId,
+        call.lineCapability.token,
+        secondSpeech,
+      );
+      expect(await call.events()).toMatchObject([
+        { eventType: PBX_RECORDING_NOTICE },
+        { payload: { method: "speech_llm", granted: false } },
+        expectApplied(call, { command: secondSpeech, receipt: secondReceipt }),
+      ]);
+      await expectDenied(call, {
+        command: secondSpeech,
+        receipt: secondReceipt,
+      });
+
+      const dtmfCommand: Command = {
+        sourceEventId: nextDtmfId(),
+        occurredAt: call.at(1800),
+        sequence: secondReceipt.appliedThroughSequence + 1,
+        mediaEpoch: notice.command.mediaEpoch,
+        eventType: PBX_RECORDING_CONSENT,
+        payload: {
+          noticeSourceEventId: notice.command.sourceEventId,
+          digit: "1",
+          durationMs: 80,
+          asteriskId: "r03-pbx",
+          timingSource: "provider",
+          replay: false,
+        },
+      };
+      const dtmfReceipt = await post(
+        call.sessionId,
+        call.lineCapability.token,
+        dtmfCommand,
+      );
+      await expectDenied(call, { command: dtmfCommand, receipt: dtmfReceipt });
     });
 
     it("preserves a speech_llm refusal against replay with a changed decision", async () => {
@@ -733,6 +1040,262 @@ describe.skipIf(!connectionString)(
         recordSpeech(call, notice, { granted: true, echoFiltered: false }),
       ).rejects.toThrow("recording_consent_utterance_not_echo_filtered");
       expect(await call.events()).toMatchObject([expectApplied(call, notice)]);
+    });
+
+    it.each([
+      {
+        reason: "ambiguous granted value",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            payload: { granted: "unclear" },
+          }),
+      },
+      {
+        reason: "omitted granted value",
+        build: (call: Call, notice: Submission) => {
+          const command = buildSpeechConsentCommand(call, notice);
+          delete (command.payload as Record<string, unknown>).granted;
+          return command;
+        },
+      },
+      {
+        reason: "pre-notice utterance timestamp",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            occurredAt: call.at(1000),
+          }),
+      },
+      {
+        reason: "utterance started before notice playback sequence",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            payload: { startedAfterPlaybackSeq: 0 },
+          }),
+      },
+      {
+        reason: "unfiltered echo at API boundary",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            payload: { echoFiltered: false },
+          }),
+      },
+      {
+        reason: "expired answer window (> 60s after notice)",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            occurredAt: call.at(62_000),
+          }),
+      },
+      {
+        reason: "replayed speech input",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            payload: { replay: true },
+          }),
+      },
+      {
+        reason: "wrong sourceEventId prefix",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            sourceEventId: `custom-speech:${randomUUID()}`,
+          }),
+      },
+      {
+        reason: "mismatched sourceUtteranceRef",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            payload: { sourceUtteranceRef: randomUUID() },
+          }),
+      },
+      {
+        reason: "wrong timingSource",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            payload: { timingSource: "provider" },
+          }),
+      },
+      {
+        reason: "wrong method",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            payload: { method: "dtmf" },
+          }),
+      },
+      {
+        reason: "disallowed booking consentPurpose",
+        build: (call: Call, notice: Submission) =>
+          buildSpeechConsentCommand(call, notice, {
+            payload: { consentPurpose: "create_booking" },
+          }),
+      },
+    ])("withholds speech_llm authority for $reason", async ({ build }) => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const command = build(call, notice);
+      const receipt = await post(
+        call.sessionId,
+        call.lineCapability.token,
+        command,
+      );
+      expect(await call.events()).toMatchObject([
+        expectApplied(call, notice),
+        expectApplied(call, { command, receipt }),
+      ]);
+      await expectDenied(call, { command, receipt });
+    });
+
+    it("withholds speech_llm authority when the recording policy expires before consent", async () => {
+      await policyService.publishRouteProfileDurable(undefined, {
+        profileId,
+        version: 2,
+        languages: ["zh-TW"],
+        models: {},
+        capabilities: {},
+        retryPolicy: {},
+        humanFallback: {},
+        recordingPolicy: {
+          ...baseRecordingPolicy,
+          expiresAt: new Date(Date.now() + 30_000).toISOString(),
+        },
+      });
+      vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_VERSION", "2");
+      try {
+        const call = await admit();
+        const { notice } = await playNotice(call);
+        const answer = await recordSpeech(call, notice, {
+          granted: true,
+          capturedAt: call.at(40_000),
+        });
+        await expectDenied(call, answer);
+      } finally {
+        vi.stubEnv("VOICE_PBX_ROUTE_PROFILE_VERSION", "1");
+      }
+    });
+
+    it("denies speech_llm consent persisted under a non-PBX session event source", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const command = buildSpeechConsentCommand(call, notice);
+      const controlResult = await controller.recordControlEvent(
+        call.sessionId,
+        { authorization: `Bearer ${call.lineCapability.token}` },
+        {
+          source: "voice_media_worker",
+          sourceEventId: command.sourceEventId,
+          legId: call.carrierLegId,
+          occurredAt: command.occurredAt,
+          sequence: command.sequence,
+          mediaEpoch: command.mediaEpoch,
+          eventType: command.eventType,
+          payload: command.payload,
+        },
+      );
+      expect(controlResult.data).toMatchObject({
+        applied: true,
+        appliedThroughSequence: command.sequence,
+      });
+      expect(await issue(call, command)).toBeUndefined();
+    });
+
+    it("cannot revive a speech_llm grant by replaying the same answer after clear", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const answer = await recordSpeech(call, notice, { granted: true });
+      verify(call, answer.receipt.recordingAuthorityToken);
+      const clear = await controller.recordControlEvent(
+        call.sessionId,
+        { authorization: `Bearer ${call.lineCapability.token}` },
+        {
+          source: "voice_media_worker",
+          sourceEventId: randomUUID(),
+          occurredAt: call.at(1700),
+          eventType: "clear",
+          sequence: answer.receipt.appliedThroughSequence + 1,
+          mediaEpoch: answer.command.mediaEpoch,
+        },
+      );
+      expect(clear.data).toMatchObject({
+        applied: true,
+        appliedThroughSequence: 3,
+      });
+      const receipt = await post(
+        call.sessionId,
+        call.lineCapability.token,
+        answer.command,
+      );
+      expect(receipt).toMatchObject({
+        deduped: true,
+        applied: false,
+        gap: false,
+        appliedThroughSequence: 3,
+      });
+      await expectDenied(call, { command: answer.command, receipt });
+    });
+
+    it("rejects old capability and speech_llm consent across lease epochs and media epochs", async () => {
+      const call = await admit();
+      const { notice } = await playNotice(call);
+      const answer = await recordSpeech(call, notice, { granted: true });
+      verify(call, answer.receipt.recordingAuthorityToken);
+      const events = await call.events();
+
+      const human = await pg.sessionService.claimControlOwner(
+        call.sessionId,
+        answer.receipt.session.sessionVersion,
+        call.lineCapability.claims.leaseEpoch,
+        "human",
+      );
+      const current = await pg.sessionService.claimControlOwner(
+        call.sessionId,
+        human.sessionVersion,
+        human.leaseEpoch,
+        "ai",
+      );
+      expect(current.leaseEpoch).toBeGreaterThan(
+        call.lineCapability.claims.leaseEpoch,
+      );
+      await expect(
+        post(call.sessionId, call.lineCapability.token, answer.command),
+      ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+      expect(await issue(call, answer.command)).toBeUndefined();
+
+      const renewed = await admission.admitCall(WORKLOAD_IDENTITY, {
+        ...line,
+        providerCallId: call.providerCallId,
+      });
+      expect(renewed.lineCapability.claims).toMatchObject({
+        voiceSessionId: call.sessionId,
+        leaseEpoch: current.leaseEpoch,
+      });
+      expect(
+        await issue(
+          { ...call, lineCapability: renewed.lineCapability },
+          answer.command,
+        ),
+      ).toBeUndefined();
+      expect(await call.events()).toEqual(events);
+
+      const mediaEpochCall = await admit();
+      const mediaNotice = await playNotice(mediaEpochCall);
+      const mediaAnswer = await recordSpeech(
+        mediaEpochCall,
+        mediaNotice.notice,
+        { granted: true },
+      );
+      verify(mediaEpochCall, mediaAnswer.receipt.recordingAuthorityToken);
+      await pg.pool.query(
+        "UPDATE voice.call_leg SET media_epoch = 1 WHERE leg_id = $1",
+        [mediaEpochCall.carrierLegId],
+      );
+      expect(await issue(mediaEpochCall, mediaAnswer.command)).toBeUndefined();
+      expect(
+        await admission.issueRecordingAuthority(
+          mediaEpochCall.lineCapability.claims,
+          mediaEpochCall.carrierLegId,
+          1,
+          mediaAnswer.command.sourceEventId,
+        ),
+      ).toBeUndefined();
     });
   },
 );

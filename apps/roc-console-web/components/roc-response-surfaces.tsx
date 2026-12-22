@@ -6,10 +6,10 @@ import {
   CanvasEmptyState as EmptyState,
   CanvasPill as Pill,
 } from "@drts/ui-web";
-import { rocTheme } from "@/lib/roc-theme";
-import type { Locale } from "@/lib/translations";
-import { t } from "@/lib/translations";
-import { formatShortTime } from "@/lib/roc-page-data";
+import { rocTheme } from "../lib/roc-theme";
+import type { Locale } from "../lib/translations";
+import { t } from "../lib/translations";
+import { formatShortTime } from "../lib/roc-page-data";
 
 export function RocResponseEmptyState({
   locale,

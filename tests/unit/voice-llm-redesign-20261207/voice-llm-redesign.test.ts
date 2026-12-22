@@ -30,6 +30,11 @@ import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-bookin
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import { VoiceConfirmationController } from "../../../apps/voice-media-worker/src/dialogue/confirmation/confirmation-controller";
+import {
+  evaluateLanguageCapabilityEvidence,
+  replyLanguagesFromEnv,
+  resolveReplyLanguage,
+} from "../../../apps/voice-media-worker/src/language/language-router";
 import type {
   NativeAudioDuplexSession,
   NativeVoiceDuplexEvent,
@@ -1404,6 +1409,31 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
     await expect(h.runTool("list_bookings", {})).rejects.toThrow(
       "voice_session_not_owner",
     );
+  });
+
+  it("VOICE-LLM-07: switches verified replies per turn without treating mixed input as proof of output capability", () => {
+    const verifiedBoth = replyLanguagesFromEnv({
+      VOICE_REPLY_VERIFIED_LANGUAGES: "nan-TW",
+    });
+    expect(resolveReplyLanguage(undefined, verifiedBoth)).toBe("cmn-TW");
+    expect(resolveReplyLanguage("nan-TW", verifiedBoth)).toBe("nan-TW");
+    expect(resolveReplyLanguage("cmn-TW", verifiedBoth)).toBe("cmn-TW");
+    expect(resolveReplyLanguage("hak-TW", replyLanguagesFromEnv({}))).toBe(
+      "cmn-TW",
+    );
+
+    const evidence = evaluateLanguageCapabilityEvidence({
+      demandedComprehensionLanguages: ["cmn-TW", "nan-TW"],
+      comprehensionChecksTotal: 0,
+      comprehensionChecksCorrect: 0,
+      requiredOutputLanguage: "nan-TW",
+      verifiedOutputLanguages: replyLanguagesFromEnv({}),
+    });
+    expect(evidence.find((row) => row.language === "nan-TW")).toMatchObject({
+      comprehensionEvidenced: null,
+      outputEvidenced: false,
+      outputFallbackLanguage: "cmn-TW",
+    });
   });
 
   it("VOICE-LLM-08: schedules parallel reads, serializes mutations, avoids duplicate tool submissions, coalesces requestResponse, and truncates on confirmedAudioMs", async () => {

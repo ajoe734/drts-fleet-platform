@@ -9,17 +9,28 @@ points so the team can answer three different questions quickly:
 
 ## Start Here
 
-- [ChatGPT progress, dead-code cleanup and verification — 2026-12-15](04-uat/project-remediation-verification-20261215.md)
-  Current fixed-SHA audit, actual deletions, formal-caller regressions, remaining
-  duplicate paths, and corrected interpretation of the hosted SIP/model simulation.
-- [Actionable remediation work items and parallel ownership — 2026-12-15](03-runbooks/project-remediation-work-items-20261215.md)
-  43 document work items mapped back to existing tasks, with exact scopes,
-  reuse/removal plans, dependencies, positive/negative acceptance and evidence.
-  [Machine-readable supplement](03-runbooks/project-remediation-task-supplement-20261215.json)
-  is a reviewable specification, not a second runtime task board.
-- [Voice factory cleanup and test migration evidence — 2026-12-15](04-uat/voice-factory-cleanup-verification-20261215.md)
-  Removed factories, retained production-service tests, formal replacements,
-  three explicit unfinished behaviors, and embedded confirmation/state follow-up.
+- [ChatGPT current progress verification and actual voice-call evidence — 2026-12-20](04-uat/project-progress-verification-20261220.md)
+  Reconciles merged fixes, current product gaps, real call failures and missing
+  post-fix acceptance; distinguishes product work from evidence-only candidates.
+- [Supervisor continuation instructions and all 43 prior-work mappings — 2026-12-20](03-runbooks/project-supervisor-continuation-20261220.md)
+  Retains C01–C16, original tasks and M0–M5; provides concrete changes, shared-file
+  ownership, positive/negative acceptance and adoption readback.
+  [Machine-readable supplement](03-runbooks/project-supervisor-continuation-20261220.json)
+  is a specification, not another task board or automatic import payload.
+- [Developer feedback and Supervisor adoption receipt template — 2026-12-20](04-uat/project-progress-feedback-20261220.md)
+  Explicitly unfilled; no developer agreement, runtime dispatch or pass is fabricated.
+- [Historical ChatGPT verification — 2026-12-16](04-uat/project-progress-verification-20261216.md)
+  Retained for provenance; its old candidate failures are superseded by the
+  explicit corrections in the current report.
+- [Remediation work items V01–V18 (43 items) — 2026-12-15](03-runbooks/project-remediation-work-items-20261215.md)
+  Detailed scopes, positive/negative acceptance and evidence for the 43 items the
+  continuation documents above map from, including V15–V18 added by a later
+  re-check. [Machine-readable supplement](03-runbooks/project-remediation-task-supplement-20261215.json)
+  is a specification, not a second runtime task board.
+- [Remediation verification and old-test mapping — 2026-12-15](04-uat/project-remediation-verification-20261215.md)
+  Historical audit. The factory deletions it describes were merged through #4075
+  and #4229; [old-test mapping](04-uat/voice-factory-cleanup-verification-20261215.md)
+  records where each removed case is covered and which behaviors stay unfinished.
 - [ChatGPT whole-project progress review — 2026-12-13](04-uat/project-progress-review-20261213.md)
   Historical source/PR/Actions snapshot with thirteen findings. The 2026-12-15
   verification above updates merged fixes and remaining work without rewriting

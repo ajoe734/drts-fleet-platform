@@ -15,6 +15,7 @@ import {
 import {
   PLATFORM_CODE_FORWARDER_SANDBOX,
   PLATFORM_CODE_REGISTRY,
+  type ActionReceipt,
   type EmptyReason,
   type PlatformCode,
   type PlatformPresenceAdapterStatusRecord,
@@ -32,6 +33,12 @@ import {
   Shell,
   driverCanvasTheme,
 } from "@/components/canvas-primitives";
+import {
+  DriverActionReceiptBanner,
+  DriverMatchingSuppressionBanner,
+  DriverOpsInstructionList,
+  DriverRefreshMetadataBar,
+} from "@/components/ops-instruction/driver-ops-instruction";
 import {
   formatDriverError,
   getDriverClient,
@@ -563,6 +570,30 @@ function getOptionalFocusEffect(): (effect: () => void | (() => void)) => void {
 }
 
 const useOptionalFocusEffect = getOptionalFocusEffect();
+
+function useOptionalLocalSearchParams(): {
+  platformCode?: string | string[];
+  action?: string | string[];
+} {
+  try {
+    const candidate = (ExpoRouter as Record<string, unknown>)[
+      "useLocalSearchParams"
+    ];
+    if (typeof candidate === "function") {
+      return (
+        (
+          candidate as () => {
+            platformCode?: string | string[];
+            action?: string | string[];
+          }
+        )() ?? {}
+      );
+    }
+  } catch {
+    // Tests that mock expo-router without useLocalSearchParams fall back cleanly.
+  }
+  return {};
+}
 
 function getDataSourceLabel(source: string): string | null {
   switch (source) {
@@ -1355,6 +1386,9 @@ export default function PlatformPresenceScreen() {
   const [actionError, setActionError] = useState<string | (() => string) | null>(
     null,
   );
+  const [actionReceipt, setActionReceipt] = useState<ActionReceipt | null>(
+    null,
+  );
   const [networkOnline, setNetworkOnline] = useState<boolean>(
     readNavigatorOnline,
   );
@@ -1716,6 +1750,7 @@ export default function PlatformPresenceScreen() {
       setConfirmValidationError(null);
       setActionError(null);
       setError(null);
+      setActionReceipt(null);
       setLoading(false);
       setRefreshing(false);
       setLastLoadedAt(null);
@@ -2095,10 +2130,10 @@ export default function PlatformPresenceScreen() {
         attentionCount,
       ])
     : undefined;
-  const dataSource = summary?.refreshMeta?.source ?? "live";
+  const dataSource = summary?.refresh?.source ?? "live";
   const refreshLine = [
     driverMessage("m1796", [
-      formatCompactDateTime(summary?.refreshMeta?.generatedAt ?? lastLoadedAt),
+      formatCompactDateTime(summary?.refresh?.generatedAt ?? lastLoadedAt),
     ]),
     driverMessage("m0739"),
     dataSource === "live" ? null : getDataSourceLabel(dataSource),
@@ -2141,6 +2176,9 @@ export default function PlatformPresenceScreen() {
     if (updated.driverId) {
       currentDriverIdRef.current = updated.driverId;
     }
+    if (updated.actionReceipt) {
+      setActionReceipt(updated.actionReceipt);
+    }
     const updatePresences = (existing: PlatformPresenceRecord[]) => {
       const index = existing.findIndex(
         (entry) => entry.platformCode === updated.platformCode,
@@ -2172,7 +2210,7 @@ export default function PlatformPresenceScreen() {
   const isDeviceOffline =
     !readNavigatorOnline() ||
     !networkOnline ||
-    summary?.refreshMeta?.source === "cache";
+    summary?.refresh?.source === "cache";
 
   const runPresenceMutation = async (
     platformCode: PlatformCode,
@@ -2621,6 +2659,58 @@ export default function PlatformPresenceScreen() {
   const handleGoOffline = (item: EnrichedPresence) =>
     openActionConfirmation(item, "go_offline", false);
 
+  const routeParams = useOptionalLocalSearchParams();
+  const requestedPlatformCode = Array.isArray(routeParams.platformCode)
+    ? routeParams.platformCode[0]
+    : routeParams.platformCode;
+  const requestedPlatformAction = Array.isArray(routeParams.action)
+    ? routeParams.action[0]
+    : routeParams.action;
+  const handledRouteActionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const normalizedPlatform = requestedPlatformCode?.trim();
+    const normalizedAction = requestedPlatformAction?.trim();
+    if (!normalizedPlatform || !normalizedAction) {
+      handledRouteActionRef.current = null;
+      return;
+    }
+    const routeActionKey = `${normalizedPlatform}:${normalizedAction}`;
+    if (handledRouteActionRef.current === routeActionKey) {
+      return;
+    }
+    const targetItem = enrichedPresences.find(
+      (item) => item.record.platformCode === normalizedPlatform,
+    );
+    if (!targetItem) {
+      return;
+    }
+    if (normalizedAction === "reauth") {
+      const reauthAction = getRecordAction(targetItem.record, "reauth");
+      if (reauthAction?.enabled && targetItem.reauthUrl) {
+        handledRouteActionRef.current = routeActionKey;
+        void handleReauth(targetItem);
+      }
+      return;
+    }
+    if (
+      normalizedAction === "bind" ||
+      normalizedAction === "unbind" ||
+      normalizedAction === "go_online" ||
+      normalizedAction === "go_offline"
+    ) {
+      const liveAction = getRecordAction(targetItem.record, normalizedAction);
+      if (liveAction?.enabled) {
+        handledRouteActionRef.current = routeActionKey;
+        openActionConfirmation(
+          targetItem,
+          normalizedAction,
+          Boolean(liveAction.requiresReason),
+        );
+      }
+    }
+  }, [enrichedPresences, requestedPlatformCode, requestedPlatformAction]);
+
   if (!isProvisioned) {
     return <Redirect href="/onboarding" />;
   }
@@ -2695,6 +2785,22 @@ export default function PlatformPresenceScreen() {
           {refreshLine}
         </Text>
       ) : null}
+
+      <DriverRefreshMetadataBar
+        refresh={summary?.refresh}
+        fallbackGeneratedAt={lastLoadedAt}
+      />
+
+      <DriverActionReceiptBanner
+        receipt={actionReceipt}
+        onDismiss={() => setActionReceipt(null)}
+      />
+
+      <DriverMatchingSuppressionBanner
+        suppressions={summary?.matchingSuppressions}
+      />
+
+      <DriverOpsInstructionList instructions={summary?.opsInstructions} />
 
       {showFilters ? (
         <PresenceFilterTabs activeFilter={activeFilter} onChange={setFilter} />

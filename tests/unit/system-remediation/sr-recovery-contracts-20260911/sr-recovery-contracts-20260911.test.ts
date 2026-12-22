@@ -146,6 +146,7 @@ describe("SR-RECOVERY-CONTRACTS-20260911: Proof, Push-Receipt & Adapter-Registry
         ...(content.portal_password_login_allocations || []),
         ...(content.audit_log_actor_ref_allocations || []),
         ...(content.driver_onboarding_allocations || []),
+        ...(content.driver_push_allocations || []),
       ];
 
       // No duplicate versions across all allocations
@@ -193,6 +194,7 @@ describe("SR-RECOVERY-CONTRACTS-20260911: Proof, Push-Receipt & Adapter-Registry
         ...(content.portal_password_login_allocations || []),
         ...(content.audit_log_actor_ref_allocations || []),
         ...(content.driver_onboarding_allocations || []),
+        ...(content.driver_push_allocations || []),
       ];
       const diskFiles = fs.existsSync(migrationsDir)
         ? fs.readdirSync(migrationsDir)
@@ -241,6 +243,7 @@ describe("SR-RECOVERY-CONTRACTS-20260911: Proof, Push-Receipt & Adapter-Registry
         ...(content.portal_password_login_allocations || []),
         ...(content.audit_log_actor_ref_allocations || []),
         ...(content.driver_onboarding_allocations || []),
+        ...(content.driver_push_allocations || []),
       ];
       const maxAllocated = Math.max(
         100,

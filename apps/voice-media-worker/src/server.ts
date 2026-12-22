@@ -7,7 +7,6 @@ import {
 import { VoiceSessionComposer } from "./server/session-composer";
 import { VoiceCallTurnCoordinator } from "./dialogue/call-turn-coordinator";
 import {
-  composeVoiceDialogueProvider,
   composeNativeVoiceDuplexSessionFactory,
   createRuntimeHostedNativeVoiceAccess,
   nativeVoiceProviderSupportsDuplexReadback,
@@ -56,8 +55,10 @@ import {
   attachNativeVoiceCallBridge,
   composeNativeVoiceRoute,
   createPbxNativeAttachGate,
+  createRecordingConsentConfirmationSlot,
   type NativeVoiceOutputAuthority,
   type NativeVoiceReadbackPlayer,
+  type RecordingConsentNoticeWindow,
 } from "./server/native-voice-route";
 import type { VoiceMediaOutputFence } from "./media/output-fence";
 import type {
@@ -116,36 +117,15 @@ async function main(
     nativeBookingWavRenderer?: NativeBookingWavRenderer;
     nativeConfirmationReadbackAudioPlayer?: NativeConfirmationReadbackAudioPlayer;
     nativeDialogueProvider?: () => VoiceDialogueProvider;
-    /** Builds this call's own native (speech-to-speech) duplex session
-     * for `attachNativeVoiceCallBridge` below. Absent in every real
-     * invocation of `main()` today -- no verified native-voice provider
-     * account or real network transport exists yet (UV-EXEC-027/028; see
-     * `./providers/native-voice/openai-realtime-duplex-session.ts`'s own
-     * doc) -- which keeps the native route off regardless of
-     * `VOICE_NATIVE_ROUTE_ENABLED`. Tests inject a fake transport through
-     * this same seam to exercise the real `PbxGateway` ->
-     * `NativeVoiceCallRoute` wiring below, the same convention
-     * `callAuthorityVerifier` already uses. */
+    /** Overrides the hosted native transport for an already admitted PBX call. */
     nativeVoiceDuplexSessionFactory?: (
       sessionId: string,
       fence: VoiceMediaOutputFence,
     ) => NativeAudioDuplexSession;
-    /** A real network transport for `composeNativeVoiceDuplexSessionFactory`
-     * (`./dialogue/dialogue-provider-composition.ts`) to build the above
-     * factory from, when `nativeVoiceDuplexSessionFactory` itself is not
-     * directly supplied. Absent in every real invocation of `main()`
-     * today -- see that composition function's own doc for why -- which
-     * keeps its result `undefined` there regardless of any
-     * `VOICE_NATIVE_REALTIME_API_KEY`/`VOICE_NATIVE_REALTIME_URL`
-     * configuration. Tests inject an in-memory transport through this
-     * same seam. */
     nativeVoiceTransportFactory?: NativeVoiceTransportFactory;
   } = {},
 ) {
-  const composition = composeVoiceMediaProviders();
-  // Opt-in, fail-closed-when-absent (see
-  // ./server/voice-api-client-factory.ts) -- `undefined` in every
-  // environment this worker runs in today.
+  const media = composeVoiceMediaProviders();
   const voiceApiClient = createVoiceApiClient(
     process.env,
     (sessionId, token, signal) =>
@@ -157,44 +137,9 @@ async function main(
           );
         }),
   );
-  // AUDIT-VOICE-APPLICATION-WIRING-20261003 R4-entry: the real consumer
-  // `MediaWorkerServer.admitSession`'s `POST /sessions` handler now calls
-  // to resolve a `VoiceSessionBinding` for a call-authority-admitted
-  // session, before `sessionComposer.attach()` ever runs for it. Still
-  // `undefined` in every environment this worker runs in today (no
-  // `voiceApiClient`), and even when configured, resolution genuinely
-  // fails until apps/api has a durable `voice.session` row for the admitted
-  // id -- the real, still-missing SD §4.1 provider webhook is the actual
-  // remaining external gate, not this wiring.
   const sessionBindingResolver = voiceApiClient
     ? createVoiceSessionBindingResolver(voiceApiClient)
     : undefined;
-  // The dialogue *provider* always stays fixture-mode here regardless of
-  // `composition.productionCapable`: no live VoiceDialogueProvider
-  // implementation exists at all yet (see
-  // ./providers/native-voice/native-voice-adapter.ts), so `production:
-  // true` would make every turn fail closed with `voice_fixture_forbidden`
-  // rather than ever actually speaking to a caller. R4 residual ("no
-  // explicit non-strict fixture opt-in"): `composeVoiceDialogueProvider`
-  // (see its own doc) now refuses to construct this provider at all in a
-  // strict environment, and requires an explicit
-  // `VOICE_DIALOGUE_PROVIDER_NAME=fixture` opt-in otherwise -- the same
-  // fail-closed-unless-configured convention `composeVoiceMediaProviders`
-  // already enforces for ASR/TTS, instead of this worker silently
-  // defaulting to fixture mode just because nothing else exists.
-  // `createProvider` throws per-attach (never at process startup) when
-  // unconfigured; `MediaWorkerServer`'s existing WS-upgrade handler already
-  // catches exactly that and closes the channel instead of crashing (see
-  // `provider-composition.ts`'s own `createAdapters` for the same
-  // established per-session fail-closed convention).
-  const dialogueComposition = composeVoiceDialogueProvider();
-  const turnCoordinator = new VoiceCallTurnCoordinator(
-    dialogueComposition.createProvider,
-    undefined,
-    undefined,
-    false,
-    voiceApiClient,
-  );
   const recordingJournal: RecordingContinuationJournal | undefined =
     voiceApiClient
       ? {
@@ -256,10 +201,41 @@ async function main(
         : undefined,
     voiceApiClient,
   );
+  // Only the PBX bridge starts business dialogue. The recording notice can
+  // use the same factory for its separate, consent-only slot before attach.
+  const nativeVoiceRouteDecision = composeNativeVoiceRoute();
+  const hostedAccessAbortController = new AbortController();
+  const hostedAccess = createRuntimeHostedNativeVoiceAccess(
+    process.env,
+    hostedAccessAbortController.signal,
+  );
+  const nativeVoiceDuplexSessionFactory =
+    options.nativeVoiceDuplexSessionFactory ??
+    composeNativeVoiceDuplexSessionFactory({
+      ...(options.nativeVoiceTransportFactory
+        ? { transportFactory: options.nativeVoiceTransportFactory }
+        : hostedAccess
+          ? { hostedAccess }
+          : {}),
+    });
   const noticeDirectory = process.env.VOICE_PBX_RECORDING_NOTICE_DIR?.trim();
+  const speechRecordingConsent =
+    nativeVoiceRouteDecision.enabled && nativeVoiceDuplexSessionFactory
+      ? (window: RecordingConsentNoticeWindow, signal: AbortSignal) =>
+          createRecordingConsentConfirmationSlot(
+            nativeVoiceDuplexSessionFactory,
+            window,
+            signal,
+          )
+      : undefined;
   const recordingNotice =
     pbxGateway && voiceApiClient && noticeDirectory
-      ? attachPbxRecordingConsent(pbxGateway, voiceApiClient, noticeDirectory)
+      ? attachPbxRecordingConsent(
+          pbxGateway,
+          voiceApiClient,
+          noticeDirectory,
+          speechRecordingConsent,
+        )
       : undefined;
   const beforeNativeAttach = voiceApiClient
     ? createPbxNativeAttachGate(voiceApiClient, recordingNotice)
@@ -293,41 +269,14 @@ async function main(
     options.recordingSource ?? pbxRecordingSource,
     recordingJournal,
   );
+  // Authorized WebSockets carry media controls and recording subscriptions.
+  // ASR events must never start another dialogue or execute tools.
   const sessionComposer = new VoiceSessionComposer(
-    composition.providerFactory,
-    turnCoordinator,
+    media.providerFactory,
+    undefined,
     recordingContinuation,
   );
 
-  // UV-NATIVE-002: the real worker execution-entry wiring -- bridges this
-  // same `pbxGateway`'s own `media.ready`/`audio.inbound`/`media.closed`
-  // events onto a per-session `NativeVoiceCallRoute` (see
-  // ./server/native-voice-route.ts's own doc). `options.
-  // nativeVoiceDuplexSessionFactory` is `undefined` in every real
-  // invocation of `main()` today, but (VOICE-LLM-REDESIGN-20261207 F01)
-  // `composeNativeVoiceDuplexSessionFactory` below falls back to the
-  // `hostedAccess` it builds from `createRuntimeHostedNativeVoiceAccess`, so
-  // `attachNativeVoiceCallBridge` only returns its no-op bridge when neither
-  // an injected factory nor a configured hosted provider account
-  // (`VOICE_NATIVE_ROUTE_ENABLED`/`VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED`
-  // plus the matching provider key) is present -- the existing ASR/TTS
-  // `VoiceSessionComposer` path above is the fallback route whenever that
-  // native composition is unavailable, not unconditionally.
-  const nativeVoiceRouteDecision = composeNativeVoiceRoute();
-  const hostedAccessAbortController = new AbortController();
-  const hostedAccess = createRuntimeHostedNativeVoiceAccess(
-    process.env,
-    hostedAccessAbortController.signal,
-  );
-  const nativeVoiceDuplexSessionFactory =
-    options.nativeVoiceDuplexSessionFactory ??
-    composeNativeVoiceDuplexSessionFactory({
-      ...(options.nativeVoiceTransportFactory
-        ? { transportFactory: options.nativeVoiceTransportFactory }
-        : hostedAccess
-          ? { hostedAccess }
-          : {}),
-    });
   const recordingConfirmationLedger =
     options.recordingConfirmationLedger ??
     (voiceApiClient
@@ -459,8 +408,8 @@ async function main(
         ? createConfirmationTtsWavRenderer(confirmationTtsComposition.adapter)
         : undefined
       : (createRuntimeConfirmationWavRenderer(
-          composition.providerFactory,
-          composition.productionCapable,
+          media.providerFactory,
+          media.productionCapable,
         ) ??
         (confirmationTtsComposition.adapter &&
         confirmationTtsComposition.productionCapable
@@ -568,8 +517,6 @@ async function main(
       : undefined;
 
   const runtimeReadiness = computeVoiceRuntimeReadiness({
-    legacyCompositionCapable: composition.productionCapable,
-    legacyNotCapableReason: composition.notCapableReason,
     nativeRouteEnabled: nativeVoiceRouteDecision.enabled,
     hasNativeDuplexSessionFactory: Boolean(nativeVoiceDuplexSessionFactory),
     hasPbxGateway: Boolean(pbxGateway),
@@ -644,18 +591,7 @@ async function main(
     runtimeReadiness.notCapableReason
   ) {
     console.warn(
-      `[voice-media-worker] ${runtimeReadiness.notCapableReason} /ready will report not-ready in a staging/production environment.`,
-    );
-  }
-  if (isStrictVoiceMediaEnvironment()) {
-    console.warn(
-      `[voice-media-worker] ${dialogueComposition.notCapableReason} Every attach() will fail closed in this staging/production environment.`,
-    );
-  } else if (process.env.VOICE_DIALOGUE_PROVIDER_NAME?.trim() !== "fixture") {
-    console.warn(
-      "[voice-media-worker] VOICE_DIALOGUE_PROVIDER_NAME is not set to 'fixture'; every attach() will " +
-        "fail closed until this non-strict environment explicitly opts into fixture-mode dialogue " +
-        "(see ./dialogue/dialogue-provider-composition.ts).",
+      `[voice-media-worker] ${runtimeReadiness.notCapableReason} /ready will report not-ready.`,
     );
   }
   if (!callAuthorityVerifier)
@@ -679,10 +615,6 @@ async function main(
       `[voice-media-worker] Confirmation readback playback is not configured (${confirmationReadbackUnavailableReason}); transactional intents will fail closed and recommend human handoff.`,
     );
   }
-  console.warn(
-    "[voice-media-worker] Bound dialogue turns use the first-party API for durable snapshots, ordered control events, location, qualification and immutable readback. " +
-      "Provider/model/issuer/recording-fork/storage resources remain explicit configured or SIM boundaries; no playback completion or WebSocket close constitutes consent or recorder closure.",
-  );
 
   let draining = false;
   const handleShutdown = async (signal: string) => {
@@ -719,38 +651,42 @@ if (require.main === module) {
 }
 
 export function computeVoiceRuntimeReadiness(input: {
-  legacyCompositionCapable: boolean;
-  legacyNotCapableReason: string;
   nativeRouteEnabled: boolean;
   hasNativeDuplexSessionFactory: boolean;
   hasPbxGateway: boolean;
   hasVoiceApiClient: boolean;
-  hasConfirmationReadbackPlayer?: boolean;
+  hasConfirmationReadbackPlayer: boolean;
   confirmationReadbackNotCapableReason?: string;
 }): {
   productionCapable: boolean;
   notCapableReason: string | undefined;
 } {
-  const hasConfirmationReadback = input.hasConfirmationReadbackPlayer !== false;
-  const nativeVoiceCoreConfigured = Boolean(
-    input.nativeRouteEnabled &&
-    input.hasNativeDuplexSessionFactory &&
-    input.hasPbxGateway &&
-    input.hasVoiceApiClient,
-  );
-  const nativeVoiceProductionCapable =
-    nativeVoiceCoreConfigured && hasConfirmationReadback;
-  const productionCapable =
-    input.legacyCompositionCapable || nativeVoiceProductionCapable;
-  const notCapableReason = productionCapable
-    ? undefined
-    : input.nativeRouteEnabled
-      ? !nativeVoiceCoreConfigured
-        ? "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured."
-        : (input.confirmationReadbackNotCapableReason ??
-          "Native voice route is enabled, but confirmation readback playback is not configured; transactional confirmations cannot be armed.")
-      : input.legacyNotCapableReason;
-  return { productionCapable, notCapableReason };
+  if (!input.nativeRouteEnabled) {
+    return {
+      productionCapable: false,
+      notCapableReason: "Native voice route is disabled.",
+    };
+  }
+  if (
+    !input.hasNativeDuplexSessionFactory ||
+    !input.hasPbxGateway ||
+    !input.hasVoiceApiClient
+  ) {
+    return {
+      productionCapable: false,
+      notCapableReason:
+        "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured.",
+    };
+  }
+  if (!input.hasConfirmationReadbackPlayer) {
+    return {
+      productionCapable: false,
+      notCapableReason:
+        input.confirmationReadbackNotCapableReason ??
+        "Native voice route is enabled, but confirmation readback playback is not configured; transactional confirmations cannot be armed.",
+    };
+  }
+  return { productionCapable: true, notCapableReason: undefined };
 }
 
 export { main };

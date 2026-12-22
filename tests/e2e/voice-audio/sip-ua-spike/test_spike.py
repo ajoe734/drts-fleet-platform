@@ -28,6 +28,7 @@ from comparison_inputs import (
 )
 import comparison_results
 import verify_capture
+from reconcile_ua_evidence import reconcile_ua_evidence
 from verify_capture import (
     ELF_MAGIC, FIELDS, MANIFEST_MEMBER, PINNED_PBX_PACKAGE, REQUIRED_TIMING_MODULE,
     TIMING_MODULE_MEMBER, EvidenceError, PackagePin, inspect_package, summarize_run,
@@ -86,6 +87,13 @@ def trace(dialog_id="test-dialog"):
     rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 25 + [0] * 10 + [INTERRUPT_HZ] * 20)
     rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 55)
     return sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+
+
+def repeat_field(raw, field):
+    """Duplicate one literal member in serialized evidence, without a dict round trip."""
+    if field not in raw:
+        raise AssertionError(f"missing fixture field: {field}")
+    return raw.replace(field, f"{field}, {field}", 1)
 
 
 def make_manifest(
@@ -310,6 +318,24 @@ class PackageTests(unittest.TestCase):
                 "pjproject_version": "2.17",
                 "srtp_version": "2.6.0",
             })
+
+    def test_package_rejects_duplicate_fields_even_with_matching_raw_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pbx.tar.gz"
+            valid = make_manifest().decode().replace("\n", "\r\n")
+            for field in ('"runtimeExecuted": false', '"external": false'):
+                with self.subTest(field=field):
+                    raw = repeat_field(valid, field).encode()
+                    pin = pin_for(path, *make_package_fixture(path, manifest_bytes=raw))
+                    with mock.patch.object(verify_capture, "PINNED_PBX_PACKAGE", pin):
+                        with self.assertRaisesRegex(EvidenceError, "invalid drts-build.json manifest"):
+                            inspect_package(path)
+            raw = valid.encode()
+            pin = pin_for(path, *make_package_fixture(path, manifest_bytes=raw))
+            with mock.patch.object(verify_capture, "PINNED_PBX_PACKAGE", pin):
+                result = inspect_package(path)
+            self.assertEqual(result["manifest_sha256"], sha256(raw))
+            self.assertEqual(result["manifest_bytes"], len(raw))
 
     def test_rejects_archive_and_manifest_size_or_hash_mismatch(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -584,7 +610,7 @@ class PackageTests(unittest.TestCase):
             repo = root / "repo"
             spike = repo / "tests/e2e/voice-audio/sip-ua-spike"
             spike.mkdir(parents=True)
-            for name in ("run-hosted.sh", "verify_capture.py", "audio.py"):
+            for name in ("run-hosted.sh", "verify_capture.py", "audio.py", "evidence_json.py"):
                 shutil.copy2(SPIKE_DIR / name, spike / name)
 
             def git(*args):
@@ -642,6 +668,25 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(bad_archive.returncode, 2)
             self.assertIn("pinned #3866 archive size and approved SHA-256", bad_archive.stderr)
             self.assertFalse(run_dir.exists())
+
+
+def make_baseline_fixture(path, *, dialog_id, pcap_bytes, ingress):
+    make_inputs(path)
+    write_wav(path / "ua-return.wav", tone(RETURN_HZ) * 7)
+    write_wav(path / "pbx-ingress.wav", ingress)
+    (path / "ua.json").write_text(json.dumps({
+        "ua_version": "2.17", "interrupt_after_rx_frames": 3, "call_id_sha256": sha256(dialog_id.encode()),
+        "answer_ms": 2, "media_ms": 3, "bye_ms": 4, "extra": "private.example",
+    }))
+    (path / "peer.json").write_text(json.dumps({
+        "cleanup": "verified", "pbx_channel_sha256": "b" * 64,
+        "bridge_sha256": "c" * 64, "external_media_sha256": "d" * 64,
+        "extra": "private.example",
+    }))
+    pcap = path / "sip-rtp.pcap"
+    pcap.write_bytes(pcap_bytes)
+    package = path / "pbx.tar.gz"
+    return pcap, package, pin_for(package, *make_package_fixture(package))
 
 
 class TraceTests(unittest.TestCase):
@@ -835,30 +880,39 @@ class TraceTests(unittest.TestCase):
         _, _, report = validate_trace(rows, CALL_ID, require_return_triggered=False)
         self.assertGreaterEqual(report["overlapping_return_packets"], 6)
 
+    def test_duplicate_ua_and_peer_fields_rejected_before_writing_tracks(self):
+        for name, field in (("ua.json", '"answer_ms": 2'), ("peer.json", '"cleanup": "verified"')):
+            for nested in (False, True):
+                with self.subTest(name=name, nested=nested), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory)
+                    pcap, package, pin = make_baseline_fixture(
+                        path, dialog_id="test-dialog", pcap_bytes=b"offline fixture",
+                        ingress=tone(FIRST_HZ) * 7 + tone(INTERRUPT_HZ) * 7,
+                    )
+                    source = path / name
+                    raw = source.read_text()
+                    if nested:
+                        # Unknown metadata is otherwise ignored. Escaped names decode to the same key.
+                        raw = raw.replace('"private.example"', r'[{"key":1,"k\u0065y":1}]')
+                    else:
+                        raw = repeat_field(raw, field)
+                    source.write_text(raw)
+                    with mock.patch.object(verify_capture, "PINNED_PBX_PACKAGE", pin):
+                        with self.assertRaisesRegex(EvidenceError, "duplicate JSON field"):
+                            summarize_run(path, pcap, trace(), "a" * 40, package)
+                    for track in verify_capture.RECONSTRUCTED_TRACK_NAMES:
+                        self.assertFalse((path / track).exists())
+
     def test_wire_evidence_also_requires_pbx_ingress_wav(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             path = Path(directory)
-            make_inputs(path)
-            write_wav(path / "ua-return.wav", tone(RETURN_HZ) * 7)
-            write_wav(path / "pbx-ingress.wav", tone(FIRST_HZ) * 7)
-            (path / "ua.json").write_text(json.dumps({
-                "ua_version": "2.17", "interrupt_after_rx_frames": 3, "call_id_sha256": CALL_ID,
-                "answer_ms": 2, "media_ms": 3, "bye_ms": 4, "extra": "private.example",
-            }))
-            (path / "peer.json").write_text(json.dumps({
-                "cleanup": "verified", "pbx_channel_sha256": "b" * 64,
-                "bridge_sha256": "c" * 64, "external_media_sha256": "d" * 64,
-                "extra": "private.example",
-            }))
-            pcap = path / "sip-rtp.pcap"
-            pcap.write_bytes(b"offline fixture, no packets")
-            package = path / "pbx.tar.gz"
-            manifest_bytes, timing_bytes = make_package_fixture(package)
+            pcap, package, pin = make_baseline_fixture(
+                path, dialog_id="test-dialog", pcap_bytes=b"offline fixture, no packets", ingress=tone(FIRST_HZ) * 7,
+            )
 
             with self.assertRaisesRegex(EvidenceError, "PBX package archive"):
                 summarize_run(path, pcap, trace(), "a" * 40, package)
 
-            pin = pin_for(package, manifest_bytes, timing_bytes)
             with mock.patch.object(verify_capture, "PINNED_PBX_PACKAGE", pin):
                 with self.assertRaisesRegex(ValueError, "second caller WAV missing"):
                     summarize_run(path, pcap, trace(), "a" * 40, package)
@@ -875,8 +929,8 @@ class TraceTests(unittest.TestCase):
             self.assertEqual(summary["pbx_package_manifest_sha256"], pin.manifest_sha256)
             self.assertEqual(summary["pbx_package"]["required_timing_module"], REQUIRED_TIMING_MODULE)
             self.assertEqual(summary["pbx_package"]["source_commit"], pin.lock["sourceCommit"])
-            self.assertEqual(summary["pbx_package"]["timing_module_bytes"], len(timing_bytes))
-            self.assertEqual(summary["pbx_package"]["timing_module_sha256"], sha256(timing_bytes))
+            self.assertEqual(summary["pbx_package"]["timing_module_bytes"], len(DEFAULT_TIMERFD_ELF))
+            self.assertEqual(summary["pbx_package"]["timing_module_sha256"], sha256(DEFAULT_TIMERFD_ELF))
 
 
 class ComparisonInputsTests(unittest.TestCase):
@@ -2313,9 +2367,7 @@ class ComparisonInputsTests(unittest.TestCase):
             self.assertIn("exactly 1 baresip loopback account", tampered_cli.stderr)
 
 
-class ComparisonResultsTests(unittest.TestCase):
-    """Offline post-run SIPp/baresip comparison evidence checks sharing verify_capture's parsing path."""
-
+class ComparisonFixtures:
     def _short_tmpdir(self):
         return tempfile.TemporaryDirectory(prefix="drts-sip-cmp-result-")
 
@@ -2391,6 +2443,101 @@ class ComparisonResultsTests(unittest.TestCase):
                 ),
             },
         }
+
+
+class ComparisonResultsTests(ComparisonFixtures, unittest.TestCase):
+    """Offline post-run SIPp/baresip comparison evidence checks sharing verify_capture's parsing path."""
+
+    def test_both_manifest_readers_reject_duplicate_fields_and_invalid_json(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            path = out / "comparison-manifest.json"
+            valid = path.read_text()
+            for case, raw in (
+                ("top", repeat_field(valid, '"evidence_class": ' + json.dumps(manifest["evidence_class"])).encode()),
+                ("nested", repeat_field(valid, '"caller_rtp_port": 16000').encode()),
+                ("syntax", b"{"), ("encoding", b"\xff"),
+            ):
+                with self.subTest(case=case):
+                    path.write_bytes(raw)
+                    message = r"invalid comparison-manifest\.json"
+                    if case in ("top", "nested"):
+                        message += ": duplicate JSON field"
+                    with self.subTest(stage="pre-run"), self.assertRaisesRegex(ComparisonInputError, message):
+                        validate_comparison_bundle(out)
+                    captures = self._captures(directory, manifest)
+                    with (
+                        self.subTest(stage="post-run"),
+                        self.assertRaisesRegex(comparison_results.ComparisonResultError, message),
+                    ):
+                        comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
+
+    def test_run_report_rejects_nested_duplicates_before_schema_checks(self):
+        with self._short_tmpdir() as directory:
+            path = Path(directory) / "report.json"
+            path.write_text('{"version":{"value":"private.example","value":"private.example"}}')
+            with self.assertRaisesRegex(comparison_results.ComparisonResultError, "duplicate JSON field") as failure:
+                comparison_results._load_run_report(path)
+            self.assertNotIn("private.example", str(failure.exception))
+
+    def _comparison_cli(self, directory, candidate):
+        out, manifest = self._bundle_and_manifest(directory)
+        captures = self._captures(directory, manifest, candidate_sha=candidate)
+        argv = ["comparison_results.py", str(out), "--candidate-sha", candidate]
+        rows = {}
+        for name, dialog_id in (("sipp", "test-dialog"), ("baresip", BARESIP_DIALOG_ID)):
+            capture = captures[name]
+            pcap = out / f"{name}.pcap"
+            pcap.write_bytes(f"{name}-pcap-fixture".encode())
+            rows[pcap] = capture["rows"]
+            report = out / f"{name}.json"
+            report.write_text(json.dumps(capture["report"]))
+            argv.extend([
+                f"--{name}-directory", str(capture["directory"]), f"--{name}-pcap", str(pcap),
+                f"--{name}-call-id", dialog_id, f"--{name}-report", str(report),
+            ])
+
+        def invoke():
+            # Replace only tshark. Exercise the real CLI, file readers, validators and writers.
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(comparison_results, "trace_rows", rows.__getitem__),
+            ):
+                comparison_results.main()
+
+        return out, captures, invoke
+
+    def test_cli_rejects_duplicate_candidate_before_writing_receipt_or_tracks(self):
+        candidate, other = "a" * 40, "b" * 40
+        for name in comparison_results.UA_KEYS:
+            for first, last in ((other, candidate), (candidate, other), (candidate, candidate)):
+                with self.subTest(ua=name, first=first, last=last), self._short_tmpdir() as directory:
+                    out, captures, invoke = self._comparison_cli(directory, candidate)
+                    report = captures[name]["report"] | {"candidate_sha": last}
+                    (out / f"{name}.json").write_text('{"candidate_sha":"' + first + '",' + json.dumps(report)[1:])
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()) as stdout,
+                        contextlib.redirect_stderr(io.StringIO()) as stderr,
+                        self.assertRaises(SystemExit) as failure,
+                    ):
+                        invoke()
+                    self.assertEqual(failure.exception.code, 1)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertIn("invalid run report", stderr.getvalue())
+                    self.assertIn("duplicate JSON field", stderr.getvalue())
+                    self.assertFalse((out / "comparison-results.json").exists())
+                    for capture in captures.values():
+                        self.assertEqual(list(capture["directory"].iterdir()), [])
+
+    def test_cli_reads_valid_reports_for_both_uas(self):
+        with self._short_tmpdir() as directory:
+            out, captures, invoke = self._comparison_cli(directory, "a" * 40)
+            with contextlib.redirect_stdout(io.StringIO()):
+                invoke()
+            result = json.loads((out / "comparison-results.json").read_bytes())
+            self.assertEqual(result["candidate_sha"], "a" * 40)
+            for name, capture in captures.items():
+                self.assertEqual(result[name]["pcap_sha256"], capture["pcap_sha256"])
 
     def test_normal_duplex_comparison_passes_for_both_uas(self):
         with self._short_tmpdir() as directory:
@@ -3047,3 +3194,228 @@ class ComparisonResultsTests(unittest.TestCase):
             captures = self._captures(directory, manifest)
             result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
             self.assertEqual(result["evidence_class"], "sip_ua_comparison_result")
+
+
+class ReconcileUAEvidenceTests(ComparisonFixtures, unittest.TestCase):
+    candidate = "a" * 40
+
+    def setUp(self):
+        self.root = Path(self.enterContext(self._short_tmpdir()))
+        self.bundle, manifest = self._bundle_and_manifest(self.root)
+        self.comparison = comparison_results.compare_results(
+            self.bundle, candidate_sha=self.candidate, captures=self._captures(self.root, manifest),
+        )
+        self.summary = self._baseline()
+
+    def _baseline(self, *, dialog_id="test-dialog-pjsua2", pcap_bytes=b"pjsua2-pcap-fixture", candidate=candidate):
+        path = Path(tempfile.mkdtemp(dir=self.root))
+        pcap, package, pin = make_baseline_fixture(
+            path, dialog_id=dialog_id, pcap_bytes=pcap_bytes,
+            ingress=tone(FIRST_HZ) * 7 + tone(INTERRUPT_HZ) * 7,
+        )
+        # Replace only the external package pin. Both producers parse their own synthetic rows and WAVs.
+        with mock.patch.object(verify_capture, "PINNED_PBX_PACKAGE", pin):
+            return summarize_run(path, pcap, trace(dialog_id), candidate, package)
+
+    def test_three_independent_calls_may_share_reconstructed_audio(self):
+        for name in comparison_results.UA_KEYS:
+            for track, digest in self.comparison[name]["reconstructed_wav_sha256"].items():
+                self.assertEqual(self.summary["wav_sha256"][track], digest)
+        before = copy.deepcopy((self.summary, self.comparison))
+        result = reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
+        self.assertEqual(before, (self.summary, self.comparison))
+        self.assertEqual(result["candidate_sha"], self.candidate)
+        self.assertEqual(result["evidence_class"], "media_only_deterministic")
+        self.assertEqual(result["verification"], "offline_ua_reconciliation")
+        self.assertEqual(result["hosted"], "not_run")
+        self.assertEqual(result["no_return"], "not_checked")
+        self.assertEqual(result["live_d2_passes"], 0)
+        self.assertEqual(set(result["captures"]), {"pjsua2", "sipp", "baresip"})
+        for name, capture in result["captures"].items():
+            source = self.summary if name == "pjsua2" else self.comparison[name]
+            self.assertEqual(capture["call_id_sha256"], source["trace"]["call_id_sha256"])
+            self.assertEqual(capture["pcap_sha256"], source["pcap_sha256"])
+            if name == "pjsua2":
+                self.assertEqual(capture["version"], source["ua"]["ua_version"])
+                self.assertEqual(capture["interrupt_after_rx_frames"], 3)
+                self.assertNotIn("scheduled_playback_only", capture)
+            else:
+                self.assertIs(capture["return_triggered_interruption"], False)
+                self.assertIs(capture["scheduled_playback_only"], True)
+                self.assertEqual(capture["dynamic_barge_in_status"], "not_run")
+                self.assertEqual(capture["fault_injection_status"], "not_run")
+                self.assertNotIn("interrupt_after_rx_frames", capture)
+
+    def test_independently_valid_receipts_can_disagree(self):
+        # Reproduce the gap without editing any producer output. Only one input differs each time.
+        for overrides, field in (
+            ({"candidate": "b" * 40}, "candidate_sha"),
+            ({"dialog_id": "test-dialog"}, "reused call_id_sha256"),
+            ({"dialog_id": BARESIP_DIALOG_ID}, "reused call_id_sha256"),
+            ({"pcap_bytes": b"sipp-pcap-fixture"}, "reused pcap_sha256"),
+            ({"pcap_bytes": b"baresip-pcap-fixture"}, "reused pcap_sha256"),
+        ):
+            with self.subTest(overrides=overrides):
+                summary = self._baseline(**overrides)
+                with self.assertRaisesRegex(EvidenceError, field):
+                    reconcile_ua_evidence(summary, self.comparison, candidate_sha=self.candidate)
+
+    def test_full_external_candidate_must_match_both_receipts_and_each_report(self):
+        with self.assertRaisesRegex(EvidenceError, "candidate_sha"):
+            reconcile_ua_evidence(self.summary, self.comparison, candidate_sha="b" * 40)
+        for candidate in ("a" * 39, "A" * 40, "g" * 40, None, 42):
+            with self.subTest(candidate=candidate):
+                summary = self.summary | {"candidate_sha": candidate}
+                comparison = copy.deepcopy(self.comparison)
+                for obj in (comparison, comparison["sipp"], comparison["baresip"]):
+                    obj["candidate_sha"] = candidate
+                with self.assertRaisesRegex(EvidenceError, "candidate_sha"):
+                    reconcile_ua_evidence(summary, comparison, candidate_sha=candidate)
+        for name in ("comparison", "sipp", "baresip"):
+            with self.subTest(section=name):
+                comparison = copy.deepcopy(self.comparison)
+                record = comparison if name == "comparison" else comparison[name]
+                record["candidate_sha"] = "b" * 40
+                with self.assertRaisesRegex(EvidenceError, "candidate_sha"):
+                    reconcile_ua_evidence(self.summary, comparison, candidate_sha=self.candidate)
+
+    def test_comparison_cannot_reuse_a_capture_or_disagree_with_its_trace(self):
+        for field in ("call_id_sha256", "pcap_sha256"):
+            with self.subTest(field=field):
+                comparison = copy.deepcopy(self.comparison)
+                comparison["baresip"][field] = comparison["sipp"][field]
+                if field == "call_id_sha256":
+                    comparison["baresip"]["trace"][field] = comparison["sipp"][field]
+                with self.assertRaisesRegex(EvidenceError, "reused " + field):
+                    reconcile_ua_evidence(self.summary, comparison, candidate_sha=self.candidate)
+        for name in comparison_results.UA_KEYS:
+            for nested in (True, False):
+                with self.subTest(name=name, nested=nested):
+                    comparison = copy.deepcopy(self.comparison)
+                    record = comparison[name]["trace"] if nested else comparison[name]
+                    record["call_id_sha256"] = "1" * 64
+                    with self.assertRaisesRegex(EvidenceError, "Call-ID disagrees"):
+                        reconcile_ua_evidence(self.summary, comparison, candidate_sha=self.candidate)
+
+    def test_malformed_identities_even_when_report_matches_trace(self):
+        for name in ("pjsua2", "sipp", "baresip"):
+            for field in ("call_id_sha256", "pcap_sha256"):
+                for bad in (None, 123, "a" * 63, "z" * 64, "A" * 64, "a" * 64 + "\n"):
+                    with self.subTest(ua=name, field=field, bad=bad):
+                        summary, comparison = copy.deepcopy((self.summary, self.comparison))
+                        record = summary if name == "pjsua2" else comparison[name]
+                        if field == "call_id_sha256":
+                            record["trace"][field] = bad
+                        if name != "pjsua2" or field == "pcap_sha256":
+                            record[field] = bad
+                        with self.assertRaisesRegex(EvidenceError, field):
+                            reconcile_ua_evidence(summary, comparison, candidate_sha=self.candidate)
+
+    def test_each_receipt_field_is_required(self):
+        def omissions(obj):
+            for key, value in obj.items():
+                yield key, {k: v for k, v in obj.items() if k != key}
+                if isinstance(value, dict):
+                    for path, partial in omissions(value):
+                        yield f"{key}.{path}", obj | {key: partial}
+
+        for path, pair in omissions({"summary": self.summary, "comparison": self.comparison}):
+            with self.subTest(missing=path), self.assertRaises(EvidenceError):
+                reconcile_ua_evidence(pair.get("summary"), pair.get("comparison"), candidate_sha=self.candidate)
+
+    def test_invalid_media_and_cleanup_cannot_stand_in_for_completed_evidence(self):
+        for path, field, value in (
+            ("summary.trace", "overlapping_return_packets", 5),
+            ("summary.pcm_profile", "channels", True),
+            ("summary.pbx", "cleanup", "pending"),
+            ("summary.pbx_package", "archive_sha256", "0" * 64),
+            ("summary.pbx_package", "pjproject_version", "2.16"),
+            ("summary.wav_sha256", "ua-return.wav", None),
+            ("comparison.sipp.trace", "dialog", ["INVITE"]),
+            ("comparison.sipp.trace.pbx_to_caller", "packets", 1),
+            ("comparison.baresip.trace.caller_to_pbx", "arrival_jitter_ms", float("nan")),
+            ("comparison.baresip.reconstructed_wav_sha256", "return-rtp.wav", "invalid"),
+        ):
+            with self.subTest(path=path, field=field):
+                pair = copy.deepcopy({"summary": self.summary, "comparison": self.comparison})
+                record = pair
+                for key in path.split("."):
+                    record = record[key]
+                record[field] = value
+                with self.assertRaises(EvidenceError):
+                    reconcile_ua_evidence(**pair, candidate_sha=self.candidate)
+
+    def test_wrong_class_driver_version_or_ua(self):
+        for field, change in (
+            ("summary", {"evidence_class": "media_only_deterministic"}),
+            ("summary", {"ua": self.summary["ua"] | {"ua_version": "2.16"}}),
+            ("comparison", {"evidence_class": "sip_ua_comparison_inputs_offline"}),
+            ("official_spike_driver", {"ua": "sipp"}),
+            ("official_spike_driver", {"version": "2.16"}),
+            ("official_spike_driver", {"verifier": "other.py"}),
+            ("sipp", {"ua": "baresip"}), ("baresip", {"ua": "sipp"}),
+            ("sipp", {"version": "3.7.0"}), ("baresip", {"version": "4.13.0"}),
+        ):
+            with self.subTest(field=field, change=change):
+                pair = copy.deepcopy({"summary": self.summary, "comparison": self.comparison})
+                record = pair[field] if field in pair else pair["comparison"][field]
+                record.update(change)
+                with self.assertRaises(EvidenceError):
+                    reconcile_ua_evidence(**pair, candidate_sha=self.candidate)
+
+    def test_return_trigger_and_scheduled_capabilities_cannot_be_exchanged_or_promoted(self):
+        for change in ({"interrupt_after_rx_frames": 2}, {"interrupt_after_rx_frames": 3.0},
+                       {"answer_ms": True}, {"media_ms": -1}, {"scheduled_playback_only": True}):
+            with self.subTest(callback=change), self.assertRaises(EvidenceError):
+                summary = self.summary | {"ua": self.summary["ua"] | change}
+                reconcile_ua_evidence(summary, self.comparison, candidate_sha=self.candidate)
+        for name in comparison_results.UA_KEYS:
+            for change in ({"return_triggered_interruption": True}, {"return_triggered_interruption": 0},
+                           {"scheduled_playback_only": False}, {"scheduled_playback_only": 1},
+                           {"dynamic_barge_in_status": "passed"}, {"fault_injection_status": "passed"},
+                           {"interrupt_after_rx_frames": 3}):
+                with self.subTest(ua=name, change=change), self.assertRaises(EvidenceError):
+                    comparison = self.comparison | {name: self.comparison[name] | change}
+                    reconcile_ua_evidence(self.summary, comparison, candidate_sha=self.candidate)
+        for change in ({"hosted": "passed"}, {"no_return": "passed"}):
+            with self.subTest(change=change), self.assertRaises(EvidenceError):
+                reconcile_ua_evidence(self.summary, self.comparison | change, candidate_sha=self.candidate)
+
+    def test_cli_reads_only_the_two_receipts_and_rejects_ambiguous_json(self):
+        summary = self.root / "summary.json"
+        comparison = self.root / "comparison-results.json"
+        summary.write_text(json.dumps(self.summary))
+        comparison.write_text(json.dumps(self.comparison))
+
+        def invoke():
+            return subprocess.run(
+                [sys.executable, "-B", SPIKE_DIR / "reconcile_ua_evidence.py", "--summary", summary,
+                 "--comparison-results", comparison, "--candidate-sha", self.candidate],
+                text=True, capture_output=True, timeout=10, check=False,
+            )
+
+        result = invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate))
+        self.assertEqual(json.loads(summary.read_text()), self.summary)
+        self.assertEqual(json.loads(comparison.read_text()), self.comparison)
+        for path in (summary, comparison):
+            valid = path.read_text()
+            for field in ('"candidate_sha": ' + json.dumps(self.candidate), '"packets": 55'):
+                with self.subTest(path=path.name, field=field):
+                    path.write_text(repeat_field(valid, field))
+                    result = invoke()
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stderr, "UA reconciliation failed: duplicate JSON field\n")
+            path.write_text(valid)
+        duplicate = '{"candidate_sha":"private.example",' + json.dumps(self.comparison)[1:]
+        for raw in (duplicate, "[]", "{", json.dumps(self.comparison | {"candidate_sha": "b" * 40})):
+            with self.subTest(raw=raw[:20]):
+                comparison.write_text(raw)
+                result = invoke()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("private.example", result.stderr)

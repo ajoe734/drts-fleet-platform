@@ -247,6 +247,12 @@ function fitNeighbourhood(
   anchor: number,
   first: number,
   last: number,
+  cached?: {
+    sum: Float64Array;
+    power: Float64Array;
+    dots: Float64Array;
+    cross: Float64Array;
+  },
 ): boolean | undefined {
   const n = input.length;
   let sx = 0,
@@ -272,12 +278,20 @@ function fitNeighbourhood(
       zz = 0,
       zy = 0,
       xz = 0;
-    for (let i = 0; i < n; i++) {
-      const z = pcm[first + j + i]!;
-      sz += z;
-      zz += z * z;
-      zy += z * input[i]!;
-      xz += z * pcm[anchor + i]!;
+    if (cached) {
+      const k = first + j;
+      sz = cached.sum[k + n]! - cached.sum[k]!;
+      zz = cached.power[k + n]! - cached.power[k]!;
+      zy = cached.dots[j]!;
+      xz = cached.cross[j]!;
+    } else {
+      for (let i = 0; i < n; i++) {
+        const z = pcm[first + j + i]!;
+        sz += z;
+        zz += z * z;
+        zy += z * input[i]!;
+        xz += z * pcm[anchor + i]!;
+      }
     }
     xz -= (sx * sz) / n;
     sums[j] = sz;
@@ -333,13 +347,10 @@ class ReflectionBounds {
     return (index + 1) * BLOCK <= this.#end ? this.#blocks[index] : undefined;
   }
 
-  extend(pcm: Int16Array, length: number) {
+  extend(pcm: Int16Array, length: number, budget = MAX_SAMPLE_PRODUCTS) {
     const size = this.#sums.length;
     // Limit work even if a provider supplies an entire response at once.
-    const stop = Math.min(
-      length,
-      this.#end + Math.floor(MAX_SAMPLE_PRODUCTS / (LAGS + 2)),
-    );
+    const stop = Math.min(length, this.#end + Math.floor(budget / (LAGS + 2)));
     for (; this.#end < stop; ++this.#end) {
       const end = this.#end;
       // Advancing two samples slides the projected window by one pair.
@@ -384,24 +395,638 @@ class ReflectionBounds {
   }
 }
 
+// Overlap-save correlation. Each complex block carries two consecutive real
+// blocks. A real caller kernel acts on both independently. Cache the forward
+// transforms as carrier packets arrive, so a caller packet only needs one
+// forward transform and one inverse per pair of blocks.
+const FFT_SIZE = 1024;
+const STRIDE = FFT_SIZE - FRAME;
+// The two shortest stages use only additions and sign changes.
+const FFT_PRODUCTS = 2 * FFT_SIZE * (Math.log2(FFT_SIZE) - 2);
+const cos = Float64Array.from({ length: FFT_SIZE / 2 }, (_, i) =>
+  Math.cos((2 * Math.PI * i) / FFT_SIZE),
+);
+const sin = Float64Array.from({ length: FFT_SIZE / 2 }, (_, i) =>
+  Math.sin((2 * Math.PI * i) / FFT_SIZE),
+);
+
+// Combine the length-two and length-four butterflies. The only
+// nontrivial twiddle is +/- i (exchange the two components and negate one).
+function butterflies4(block: Float64Array, inverse: boolean) {
+  const N = FFT_SIZE;
+  for (let a = 0; a < N; a += 4) {
+    const b = a + N;
+    const r0 = block[a]!,
+      r1 = block[a + 1]!,
+      r2 = block[a + 2]!,
+      r3 = block[a + 3]!;
+    const i0 = block[b]!,
+      i1 = block[b + 1]!,
+      i2 = block[b + 2]!,
+      i3 = block[b + 3]!;
+    block[a] = r0 + r1 + r2 + r3;
+    block[b] = i0 + i1 + i2 + i3;
+    if (inverse) {
+      block[a + 1] = r0 - r1 - i2 + i3;
+      block[b + 1] = i0 - i1 + r2 - r3;
+      block[a + 2] = r0 + r1 - r2 - r3;
+      block[b + 2] = i0 + i1 - i2 - i3;
+      block[a + 3] = r0 - r1 + i2 - i3;
+      block[b + 3] = i0 - i1 - r2 + r3;
+    } else {
+      block[a + 1] = r0 + r2 - r1 - r3;
+      block[b + 1] = i0 + i2 - i1 - i3;
+      block[a + 2] = r0 - r2 + i1 - i3;
+      block[b + 2] = i0 - i2 - r1 + r3;
+      block[a + 3] = r0 - r2 - i1 + i3;
+      block[b + 3] = i0 - i2 + r1 - r3;
+    }
+  }
+}
+
+// Forward decimation in frequency and inverse decimation in time use the
+// same bit-reversed frequency order. Normalisation is done on extraction.
+function transform(block: Float64Array, inverse: boolean) {
+  const N = FFT_SIZE;
+  if (inverse) butterflies4(block, true);
+  for (
+    let half = inverse ? 4 : N / 2;
+    half >= 4 && half < N;
+    half = inverse ? half * 2 : half / 2
+  ) {
+    const step = N / (2 * half);
+    for (let start = 0; start < N; start += 2 * half) {
+      for (let a = start, k = 0; a < start + half; a++, k += step) {
+        const b = a + half;
+        const ar = block[a]!,
+          ai = block[a + N]!,
+          br = block[b]!,
+          bi = block[b + N]!;
+        const c = cos[k]!,
+          s = sin[k]!;
+        if (inverse) {
+          const re = br * c - bi * s,
+            im = bi * c + br * s;
+          block[a] = ar + re;
+          block[a + N] = ai + im;
+          block[b] = ar - re;
+          block[b + N] = ai - im;
+        } else {
+          block[a] = ar + br;
+          block[a + N] = ai + bi;
+          block[b] = (ar - br) * c + (ai - bi) * s;
+          block[b + N] = (ai - bi) * c - (ar - br) * s;
+        }
+      }
+    }
+  }
+  if (!inverse) butterflies4(block, false);
+}
+
+const NEAR_FRAMES = 3;
+const FAR_FRAMES = 8;
+const MAX_NEAR_MS = 2000;
+const MIN_WINDOWED_SPEECH = 10; // 200 ms of voiced packets, excluding pauses
+const TURN_SAMPLES = FRAME * FAR_FRAMES;
+
+// At most 192 neighbourhoods, each with <= 481 raw correlations and
+// sharing a snapshot of at most eight packets with its sibling fits.
+const MAX_PENDING_FITS = 192;
+// Reusing cross products must not allow unbounded triple enumeration.
+const MAX_FITS_PER_PACKET = 12;
+interface PendingFit {
+  input: Int16Array;
+  sum: number;
+  variance: number;
+  anchor: number;
+  left: number;
+  dots: Float64Array;
+  lagCost: number;
+}
+
+class AnswerEchoScan {
+  readonly #fits: PendingFit[] = [];
+  readonly #spectra: Float64Array[] = [];
+  readonly #kernel = new Float64Array(2 * FFT_SIZE);
+  readonly #scratch = new Float64Array(2 * FFT_SIZE);
+  readonly #sum = new Float64Array(MAX_SAMPLES + 2 * FRAME + 1);
+  readonly #power = new Float64Array(this.#sum.length);
+  readonly #deltaPower = new Float64Array(this.#sum.length);
+  readonly #input = new Int16Array(TURN_SAMPLES);
+  readonly #arrivals = new Float64Array(FAR_FRAMES);
+  readonly #dots: Float64Array[] = [];
+  #count = 0;
+  #speech = 0;
+  #strictChecks = 0;
+  #strictSkipped = 0;
+  #requiredProjections = 0;
+  readonly #pending: Int16Array[] = [];
+  #voiced = 0;
+  #indexed = 0;
+  #remaining = 0;
+
+  constructor(
+    private readonly pcm: Int16Array,
+    private readonly sentAt: Float64Array,
+    private readonly historyLength: number,
+  ) {}
+
+  #block(start: number) {
+    const block = new Float64Array(2 * FFT_SIZE);
+    block.set(this.pcm.subarray(start, start + FFT_SIZE));
+    block.set(
+      this.pcm.subarray(start + STRIDE, start + STRIDE + FFT_SIZE),
+      FFT_SIZE,
+    );
+    transform(block, false);
+    this.#spectra.push(block);
+  }
+
+  extend(stable: number) {
+    // An incomplete follow-up head may still change. Keep its transforms
+    // out of the cache. Changing the reference during a turn invalidates
+    // the accumulated correlations, never just the prefix of the turn.
+    if (this.#count) {
+      this.reset();
+      this.#count = -1;
+    }
+    const size = FRAME + stable;
+    const before = this.#spectra.length;
+    const samples = size - this.#indexed;
+    // A nonconstant adjacent-pair projection costs HALF products in
+    // #scanLongReadback. Unequal final pairs prove a nonconstant window.
+    // Count only complete, stable windows outside reusable history. Above
+    // budget the strict scan can still find echo, but cannot return false.
+    const first = Math.max(this.#indexed, 2 * FRAME + this.historyLength - 1);
+    for (let i = first; i < size; i++) {
+      if (
+        this.pcm[i]! + this.pcm[i - 1]! !==
+        this.pcm[i - 2]! + this.pcm[i - 3]!
+      )
+        this.#requiredProjections++;
+    }
+    let start = this.#spectra.length * 2 * STRIDE;
+    while (start + STRIDE + FFT_SIZE <= size) {
+      this.#block(start);
+      start += 2 * STRIDE;
+    }
+    this.#prefix(size);
+    return 2 * samples + (this.#spectra.length - before) * FFT_PRODUCTS;
+  }
+
+  #prefix(stop: number) {
+    for (let i = this.#indexed; i < stop; i++) {
+      const x = this.pcm[i]!,
+        d = x - (this.pcm[i - 1] ?? 0);
+      this.#sum[i + 1] = this.#sum[i]! + x;
+      this.#power[i + 1] = this.#power[i]! + x * x;
+      this.#deltaPower[i + 1] = this.#deltaPower[i]! + d * d;
+    }
+    this.#indexed = stop;
+  }
+
+  #correlate(input: Int16Array, size: number, dots: Float64Array) {
+    const N = FFT_SIZE,
+      y = this.#kernel,
+      z = this.#scratch;
+    const blocks = Math.ceil(size / (2 * STRIDE));
+    const cached = this.#spectra.length;
+    this.#remaining -=
+      (1 + blocks - cached) * FFT_PRODUCTS + blocks * (FFT_PRODUCTS + 4 * N);
+    if (this.#remaining < 0) return false;
+    y.fill(0);
+    y.set(input);
+    transform(y, false);
+    for (let j = 0; j < blocks; j++) {
+      const start = j * 2 * STRIDE;
+      if (j >= cached) this.#block(start);
+      const x = this.#spectra[j]!;
+      for (let i = 0; i < N; i++) {
+        z[i] = x[i]! * y[i]! + x[i + N]! * y[i + N]!;
+        z[i + N] = x[i + N]! * y[i]! - x[i]! * y[i + N]!;
+      }
+      transform(z, true);
+      // G.711 decodes to multiples of four. Rounding back to integer
+      // products removes FFT noise before centring or accumulating.
+      for (let i = 0; i < STRIDE; i++) {
+        dots[start + i] = Math.round(z[i]! / N);
+        dots[start + i + STRIDE] = Math.round(z[i + N]! / N);
+      }
+    }
+    this.#spectra.length = cached;
+    return true;
+  }
+
+  #clearPending() {
+    for (const packet of this.#pending) packet.fill(0);
+    this.#pending.length = 0;
+  }
+
+  // After seven quiet packets even the longest future window starts
+  // after the last voiced packet. Spend this packet's budget on at most
+  // one strict check. A mid-answer pause cannot retire a future long turn.
+  get #quietForStrictCheck() {
+    return (this.#voiced & ((1 << (FAR_FRAMES - 1)) - 1)) === 0;
+  }
+
+  #checkPending(reference: ConfirmationEchoReference) {
+    const packet = this.#pending.pop();
+    if (!packet) return;
+    if (this.#requiredProjections * HALF > MAX_SAMPLE_PRODUCTS) {
+      // Too dense a reference to even attempt the strict scan within
+      // budget is not evidence of an echo -- unlike a confirmed match or a
+      // genuinely ambiguous one (`isLikelyEcho` actually ran and could not
+      // rule it out), both of which must still poison this turn. Count it
+      // separately so a readback too long to exhaustively verify can never
+      // by itself force a real, independent short answer to be discarded.
+      if (this.#strictChecks >= 0) this.#strictSkipped++;
+    } else if (reference.isLikelyEcho(packet) === false) {
+      this.#strictChecks++;
+    } else {
+      this.#strictChecks = -1;
+      this.#clearPending();
+    }
+    packet.fill(0);
+  }
+
+  canIsolate() {
+    return (
+      this.#count > 0 &&
+      this.#fits.length === 0 &&
+      this.#speech > 0 &&
+      (this.#speech >= MIN_WINDOWED_SPEECH ||
+        this.#strictChecks + this.#strictSkipped === this.#speech)
+    );
+  }
+
+  reset() {
+    this.#clearPending();
+    for (const fit of this.#fits) {
+      fit.input.fill(0);
+      fit.dots.fill(0);
+    }
+    this.#fits.length = 0;
+    this.#speech = 0;
+    this.#strictChecks = 0;
+    this.#strictSkipped = 0;
+    this.#count = 0;
+    this.#voiced = 0;
+    this.#input.fill(0);
+    this.#kernel.fill(0);
+    this.#scratch.fill(0);
+    this.#dots.length = 0;
+  }
+
+  // False permits continued collection only. The turn cannot qualify
+  // until canIsolate also confirms that every deferred fit cleared.
+  check(
+    input: Int16Array,
+    voiced: boolean,
+    length: number,
+    now: number,
+    reference: ConfirmationEchoReference,
+    quietPacketsLeft: number,
+  ): boolean | undefined {
+    if (
+      this.#count < 0 ||
+      input.length !== FRAME ||
+      !Number.isFinite(now) ||
+      (this.#count > 0 && now < this.#arrivals[FAR_FRAMES - 1]!)
+    )
+      return undefined;
+    this.#remaining = MAX_SAMPLE_PRODUCTS;
+    this.#count++;
+    this.#voiced = (this.#voiced << 1) | Number(voiced);
+    this.#arrivals.copyWithin(0, 1);
+    this.#arrivals[FAR_FRAMES - 1] = now;
+    if (this.#quietForStrictCheck) {
+      // A strict short-answer scan owns a whole packet. Keep its original
+      // deadline even when there are outstanding window checks.
+      if (this.#pending.length && this.#pending.length > quietPacketsLeft) {
+        this.#checkPending(reference);
+        return false;
+      }
+      return this.#drainFits();
+    }
+    if (voiced) {
+      this.#speech++;
+      if (this.#speech === MIN_WINDOWED_SPEECH) this.#clearPending();
+      else if (this.#speech < MIN_WINDOWED_SPEECH && this.#strictChecks >= 0)
+        this.#pending.push(input.slice());
+    }
+    const end = FRAME + length;
+    const size = end + FRAME;
+    const indexed = this.#indexed;
+    this.#remaining -= 2 * (size - indexed);
+    this.#prefix(size);
+    this.#indexed = indexed;
+    this.#input.copyWithin(0, FRAME);
+    this.#input.set(input, TURN_SAMPLES - FRAME);
+    const dots =
+      this.#dots.length === FAR_FRAMES
+        ? this.#dots.pop()!
+        : new Float64Array(size);
+    if (dots.length !== size) return undefined;
+    this.#dots.unshift(dots);
+    let sum = 0,
+      power = 0;
+    for (const x of input) {
+      sum += x;
+      power += x * x;
+    }
+    this.#remaining -= FRAME;
+    if (power === 0) dots.fill(0);
+    else if (!this.#correlate(input, size, dots)) return undefined;
+
+    if (voiced) {
+      const variance = power - (sum * sum) / FRAME;
+      if (variance < FRAME * MIN_VARIANCE) return undefined;
+    }
+    for (const frames of [NEAR_FRAMES, FAR_FRAMES]) {
+      // The elapsed speech span includes internal sub-VAD packets. Do
+      // not extend a short coincidence with leading or trailing silence.
+      if (!voiced || !(this.#voiced & (1 << (frames - 1)))) continue;
+      const result = this.#reflections(frames, end);
+      if (result !== false) return result;
+    }
+    return this.#drainFits();
+  }
+
+  #drainFits(): boolean | undefined {
+    // Consecutive peaks often differ by just one sample. Slide each
+    // raw reference/reference dot by the same offset as the anchor. G.711
+    // products and their sums are exact integers in Float64. Never carry
+    // this scratch vector or a reference to the rolling FFT into a new call.
+    let previous: PendingFit | undefined;
+    let cross: Float64Array | undefined;
+    for (let i = 0; i < MAX_FITS_PER_PACKET && this.#fits.length; i++) {
+      const fit = this.#fits[0]!;
+      const { lagCost, input, sum, variance, anchor, left, dots } = fit;
+      const n = input.length;
+      const step =
+        previous &&
+        previous.input === input &&
+        previous.dots.length === dots.length &&
+        anchor - previous.anchor === left - previous.left
+          ? anchor - previous.anchor
+          : n;
+      const slide = 2 * step < n;
+      const cost = lagCost + 2 * n + dots.length * (slide ? 2 * step : n);
+      if (cost > this.#remaining) break;
+      this.#remaining -= cost;
+      cross ??= new Float64Array(2 * MAX_EXTENDED_REFLECTION_DELAY + 1);
+      const pcm = this.pcm;
+      for (let j = 0; j < dots.length; j++) {
+        let raw = 0;
+        const k = left + j;
+        if (slide) {
+          raw = cross[j]!;
+          for (let t = -step; t < 0; t++)
+            raw +=
+              pcm[anchor + n + t]! * pcm[k + n + t]! -
+              pcm[anchor + t]! * pcm[k + t]!;
+        } else {
+          for (let t = 0; t < n; t++) raw += pcm[anchor + t]! * pcm[k + t]!;
+        }
+        cross[j] = raw;
+      }
+      previous = fit;
+      const result = fitNeighbourhood(
+        this.pcm,
+        input,
+        sum,
+        variance,
+        anchor,
+        left,
+        left + dots.length - 1,
+        { sum: this.#sum, power: this.#power, dots, cross },
+      );
+      if (result !== false) return result;
+      this.#fits.shift();
+      dots.fill(0);
+      if (this.#fits[0]?.input !== input) input.fill(0);
+    }
+    return false;
+  }
+
+  #reflections(frames: number, end: number): boolean | undefined {
+    const n = frames * FRAME;
+    this.#remaining -= 2 * n;
+    if (this.#remaining < 0) return undefined;
+    const input = this.#input.subarray(TURN_SAMPLES - n);
+    let sum = 0,
+      power = 0,
+      delta = 0;
+    for (let i = 0; i < n; i++) {
+      const y = input[i]!;
+      power += y * y;
+      sum += y;
+      if (i) delta += (y - input[i - 1]!) ** 2;
+    }
+    const variance = power - (sum * sum) / n;
+    if (variance < n * MIN_VARIANCE) return false;
+    const last = end + FRAME - n;
+    let first = 1;
+    if (frames === NEAR_FRAMES) {
+      const oldest = this.#arrivals[FAR_FRAMES - frames]! - MAX_NEAR_MS;
+      // Measure from the first packet in this window, not from the end
+      // of playback. The zero-padded head belongs to the first send.
+      let i = end;
+      while (i > FRAME && this.sentAt[i - 1]! >= oldest) i--;
+      if (i === end) return false;
+      first = i === FRAME ? 1 : i;
+    }
+    if (last <= first) return false;
+    this.#remaining -= 8 * (last - first);
+    if (this.#remaining < 0) return undefined;
+    const dots = this.#dots;
+    const pcm = this.pcm;
+    const mean = sum / n;
+    const [d0, d1, d2, d3, d4, d5, d6, d7] = dots;
+    const total = (i: number) =>
+      frames === NEAR_FRAMES
+        ? d2![i]! + d1![i + FRAME]! + d0![i + 2 * FRAME]!
+        : d7![i]! +
+          d6![i + FRAME]! +
+          d5![i + 2 * FRAME]! +
+          d4![i + 3 * FRAME]! +
+          d3![i + 4 * FRAME]! +
+          d2![i + 5 * FRAME]! +
+          d1![i + 6 * FRAME]! +
+          d0![i + 7 * FRAME]!;
+    // Finish the direct scan even on overflow. Never retain total or its
+    // rolling FFT buffers. The reference prefix sums remain valid until
+    // extend invalidates the entire turn.
+    let snapshot: Int16Array | undefined;
+    let overflow = false;
+    let prev = total(first - 1),
+      current = total(first);
+    for (let a = first; a < last; a++) {
+      const next = total(a + 1);
+      // <diff(x),diff(y)> from the adjacent raw correlations, including
+      // the two endpoint corrections. A differentiated peak can expose
+      // cancelling copies even when the raw peak is small.
+      const diff =
+        2 * current -
+        prev -
+        next +
+        input[0]! * (pcm[a - 1]! - pcm[a]!) +
+        input[n - 1]! * (pcm[a + n]! - pcm[a + n - 1]!);
+      const dx = this.#deltaPower[a + n]! - this.#deltaPower[a + 1]!;
+      const sx = this.#sum[a + n]! - this.#sum[a]!;
+      const xx = this.#power[a + n]! - this.#power[a]! - (sx * sx) / n;
+      const xy = current - sx * mean;
+      prev = current;
+      current = next;
+      // A single path has the same duration and timing constraints as
+      // reflections. Recheck the combined dot on the original PCM, even
+      // when the search interval is too narrow for two other paths.
+      if (xx > 0 && xy * xy >= xx * (variance * AMBIGUOUS_SQUARED)) {
+        this.#remaining -= n;
+        if (this.#remaining < 0) return undefined;
+        let raw = 0;
+        for (let i = 0; i < n; i++) raw += pcm[a + i]! * input[i]!;
+        const fit = (raw - sx * mean) ** 2 / xx;
+        if (fit >= MATCH_SQUARED * variance) return true;
+        if (fit >= AMBIGUOUS_SQUARED * variance) return undefined;
+      }
+      // Screen only. The difference threshold is the single-frame
+      // detector's 1/3. Also seed strong raw peaks just below the equal
+      // power, uncorrelated three-path value 1/sqrt(3). Cancellation or
+      // interference can hide all actual paths in both projections.
+      if (
+        !(dx > 0 && diff * diff >= dx * (delta / 9)) &&
+        !(xx > 0 && xy * xy >= xx * (variance * 0.55 ** 2))
+      )
+        continue;
+      if (this.#fits.length === MAX_PENDING_FITS) {
+        overflow = true;
+        continue;
+      }
+      const delay = MAX_EXTENDED_REFLECTION_DELAY;
+      const left = Math.max(first, a - delay),
+        right = Math.min(last - 1, a + delay);
+      const width = right - left + 1;
+      const lags = Math.min(delay, width - 1);
+      // Each lag needs one full dot and width - lag - 1 sliding updates.
+      const lagCost = lags * (n + 2 * (width - 1) - (lags + 1));
+      const local = new Float64Array(width);
+      for (let j = 0; j < width; j++) local[j] = total(left + j);
+      this.#fits.push({
+        input: (snapshot ??= input.slice()),
+        sum,
+        variance,
+        anchor: a,
+        left,
+        dots: local,
+        lagCost,
+      });
+    }
+    return overflow ? undefined : false;
+  }
+}
+
 /** A call-local ring of transmitted G.711 bytes. Retain response boundaries
  * independently of packet sizes, without retaining provider events or IDs
  * for every delta. Old audio can only exclude a candidate. */
 export class RecentCarrierAudio {
   #audio = new Uint8Array(HISTORY_SAMPLES);
+  #times = new Float64Array(HISTORY_SAMPLES);
   #starts = new Uint8Array(HISTORY_SAMPLES);
   #next = 0;
   #length = 0;
   #source: string | number | undefined;
+  // The real playback loop hands successive chunks to the PBX leg back to
+  // back, far faster than they are actually played out (the leg itself
+  // paces the wire). Stamping a chunk with its mere hand-off time makes a
+  // long readback's trailing frames look sent long before they are truly
+  // audible, starving the 2 s near-field echo window of anything to
+  // compare against. Track the estimated playout timeline instead: each
+  // chunk starts no earlier than "now" and no earlier than the previous
+  // chunk's own estimated completion.
+  #playoutClockEnd = 0;
+  // How many samples into an unfinished 20 ms frame `#playoutClockEnd`
+  // already is, i.e. (total samples ever recorded) mod FRAME. Carried
+  // across `recordSent` calls -- never reset by a mere gap in sending,
+  // only by a genuine discontinuity (`resetPlayoutClock`/`clear`) -- so a
+  // provider delta whose length isn't a multiple of FRAME still lines up
+  // with the single continuous frame grid instead of restarting its own
+  // frame numbering at 0 on every call (VOICE-ECHO-PLAYOUT-CLOCK-20261221
+  // F2).
+  #frameResidual = 0;
 
-  recordSent(source: string | number, chunk: Uint8Array): void {
+  /** Estimated `performance.now()`-scale start of this chunk's actual
+   * playout to the caller. Shared by every `recordSent` call on this
+   * instance and by the `ConfirmationEchoReference` of the readback this
+   * instance is currently tracking (`beginReadback`), so history and
+   * readback timestamps stay on one timeline. */
+  estimatePlayoutStart(sampleCount: number): number {
+    const start = Math.max(performance.now(), this.#playoutClockEnd);
+    this.#playoutClockEnd = start + sampleCount / 8; // 8 kHz G.711 mu-law
+    return start;
+  }
+
+  /** A real PBX flush (barge-in, stop, or a generation/ownership change)
+   * discards whatever was handed off but never actually played; playout of
+   * whatever comes next genuinely resumes from real time, not from the
+   * stale estimate of a turn that no longer exists. */
+  resetPlayoutClock(): void {
+    this.#playoutClockEnd = 0;
+    this.#frameResidual = 0;
+  }
+
+  /** Called once a genuine playback boundary confirms this readback's audio
+   * actually finished playing (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1). If the
+   * real completion is later than estimated -- e.g. the PBX leg delayed the
+   * start of audible playout past every `estimatePlayoutStart` hand-off --
+   * shift every timestamp recorded since `baseline` forward by the gap, so
+   * the 2 s near-field window around them can only widen, never shrink.
+   * If reality instead finished sooner, the existing (later) estimate is
+   * already the more generous one and is left untouched. Returns the delta
+   * applied, for the caller to apply the same shift to a readback's own
+   * `ConfirmationEchoReference` timeline. */
+  reconcilePlayoutBoundary(baseline: number, actualNow: number): number {
+    if (!(actualNow > this.#playoutClockEnd)) return 0;
+    const delta = actualNow - this.#playoutClockEnd;
+    this.#playoutClockEnd = actualNow;
+    const first =
+      (this.#next + HISTORY_SAMPLES - this.#length) % HISTORY_SAMPLES;
+    for (let i = 0; i < this.#length; i++) {
+      const idx = (first + i) % HISTORY_SAMPLES;
+      if (this.#times[idx]! >= baseline) this.#times[idx]! += delta;
+    }
+    return delta;
+  }
+
+  recordSent(
+    source: string | number,
+    chunk: Uint8Array,
+    sentAt = performance.now(),
+  ): void {
     // Numbers identify local prompt sequences, strings provider responses.
     const start = Math.max(0, chunk.length - HISTORY_SAMPLES);
+    // A single provider delta can carry far more than one 20 ms frame
+    // (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2). `sentAt` is this whole
+    // chunk's own estimated playout start, and every sample plays out at a
+    // fixed 8 kHz; the 20 ms frame grid itself is a single continuous
+    // timeline shared across every call, so sample `i`'s own frame-floored
+    // instant depends on `#frameResidual` -- how far into an unfinished
+    // frame the PRIOR call already left off -- not merely on `i` within
+    // this one chunk. Resetting that to 0 on every call (as a bare
+    // `Math.floor(i / FRAME)` does) silently drops a residual left by a
+    // chunk boundary that fell mid-frame (as real provider deltas do),
+    // understating later samples' playout time -- shrinking, never just
+    // widening, the near-field window around them.
+    const residual = this.#frameResidual;
+    const base = sentAt - residual / 8;
     for (let i = start; i < chunk.length; i++) {
       this.#starts[this.#next] = i === 0 && source !== this.#source ? 1 : 0;
+      this.#times[this.#next] =
+        base + Math.floor((residual + i) / FRAME) * (FRAME / 8);
       this.#audio[this.#next] = chunk[i]!;
       this.#next = (this.#next + 1) % HISTORY_SAMPLES;
     }
+    this.#frameResidual = (residual + chunk.length) % FRAME;
     this.#length = Math.min(HISTORY_SAMPLES, this.#length + chunk.length);
     this.#source = source;
   }
@@ -409,7 +1034,23 @@ export class RecentCarrierAudio {
   beginReadback(): ConfirmationEchoReference {
     const clipped =
       this.#length === HISTORY_SAMPLES && !this.#starts[this.#next];
-    return new ConfirmationEchoReference(this.#responses(), clipped);
+    const times = new Float64Array(this.#length);
+    const first =
+      (this.#next + HISTORY_SAMPLES - this.#length) % HISTORY_SAMPLES;
+    for (let i = 0; i < times.length; i++)
+      times[i] = this.#times[(first + i) % HISTORY_SAMPLES]!;
+    // The snapshot handed to the new reference only covers the visible
+    // window; carry forward the frame phase at ITS start, not at 0, so the
+    // reference's own later appends land on the exact same frame grid this
+    // history keeps tracking (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2).
+    const residualAtStart =
+      (((this.#frameResidual - this.#length) % FRAME) + FRAME) % FRAME;
+    return new ConfirmationEchoReference(
+      this.#responses(),
+      clipped,
+      times,
+      residualAtStart,
+    );
   }
 
   *#responses(): Generator<Uint8Array> {
@@ -435,8 +1076,10 @@ export class RecentCarrierAudio {
   clear(): void {
     this.#audio.fill(0);
     this.#starts.fill(0);
+    this.#times.fill(0);
     this.#length = this.#next = 0;
     this.#source = undefined;
+    this.resetPlayoutClock();
   }
 }
 
@@ -455,29 +1098,63 @@ export class ConfirmationEchoReference {
   #audible = false;
   #disposed = false;
   #lastResponseId: string | symbol | undefined;
+  #queuedSamples = 0;
+  readonly #queuedByResponse = new Map<string, number>();
   #responseStart = 0;
   #clippedHead = 0;
   readonly #historyLength: number;
 
-  constructor(previousResponses: Iterable<Uint8Array> = [], clipped = false) {
+  readonly #sentAt: Float64Array | undefined;
+  #answer: AnswerEchoScan | undefined;
+  // Mirrors `RecentCarrierAudio.#frameResidual` for this reference's own
+  // timeline (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2): how far into an
+  // unfinished 20 ms frame the LAST sample already seeded/appended left
+  // off, so a later `recordSent`/`recordFollowUp` call lines its own
+  // samples up on the exact same continuous frame grid `RecentCarrierAudio`
+  // tracks, rather than restarting frame numbering at 0.
+  #frameResidual: number;
+
+  constructor(
+    previousResponses: Iterable<Uint8Array> = [],
+    clipped = false,
+    historyTimes?: Float64Array,
+    initialFrameResidual = 0,
+  ) {
+    if (historyTimes) this.#sentAt = new Float64Array(this.#samples.length);
+    this.#frameResidual = initialFrameResidual;
+    let position = 0;
     for (const response of previousResponses) {
       if (!this.#length && clipped && response.length < MIN_INPUT)
         this.#clippedHead = response.length;
       if (!this.#append(Symbol(), response)) break;
+      if (historyTimes && this.#sentAt)
+        this.#sentAt.set(
+          historyTimes.subarray(position, position + response.length),
+          FRAME + this.#length - response.length,
+        );
+      position += response.length;
     }
     this.#historyLength = this.#length;
+    if (this.#sentAt && !this.#disposed) {
+      this.#answer = new AnswerEchoScan(
+        this.#samples,
+        this.#sentAt,
+        this.#historyLength,
+      );
+      this.#answer.extend(this.#length);
+    }
     // Only recordSent on this playback can set #audible. The prefix has
     // no authority and shares the current comparison and storage limits.
   }
 
-  recordSent(frame: Uint8Array): void {
+  recordSent(frame: Uint8Array, sentAt = performance.now()): void {
     if (this.#disposed) return;
     if (!(frame instanceof Uint8Array) || frame.length !== FRAME) {
       // A gap or truncation destroys the correspondence with the sent leg.
       this.dispose();
       return;
     }
-    if (!this.#append(undefined, frame)) return;
+    if (!this.#append(undefined, frame, sentAt)) return;
     const pcm = this.#samples.subarray(this.#length, this.#length + FRAME);
     let sum = 0;
     let power = 0;
@@ -497,18 +1174,86 @@ export class ConfirmationEchoReference {
     this.#audible ||= variance >= Math.max(FRAME * MIN_VARIANCE, 4 * peak ** 2);
   }
 
+  /** Mirrors `RecentCarrierAudio.reconcilePlayoutBoundary` on this
+   * readback's own timeline once that call has confirmed a genuine
+   * playback boundary ran later than estimated, so both timelines agree
+   * (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1). `delta` is always >= the
+   * caller's own clamping to "never shrink"; a non-positive delta is a
+   * no-op here too. */
+  shiftSentAtFrom(baseline: number, delta: number): void {
+    if (this.#disposed || !this.#sentAt || delta <= 0) return;
+    const end = FRAME + this.#length;
+    for (let i = FRAME; i < end; i++) {
+      if (this.#sentAt[i]! >= baseline) this.#sentAt[i]! += delta;
+    }
+  }
+
+  /** Reserve space before PBX admission, without indexing unsent audio.
+   * The carrier drains in FIFO order and each response is contiguous.
+   * Charge one padded boundary per queued response unless its first
+   * samples have already crossed the wire. A discarded first delta must
+   * leave the boundary reserved for any remaining deltas of that turn. */
+  reserveFollowUp(
+    responseId: string,
+    samples: number,
+  ): "invalid" | "full" | (() => void) {
+    if (
+      this.#disposed ||
+      !this.#audible ||
+      !Number.isSafeInteger(samples) ||
+      samples <= 0
+    )
+      return "invalid";
+    const pending = this.#queuedByResponse;
+    const count = pending.get(responseId) ?? 0;
+    let boundaries = pending.size + (count ? 0 : 1);
+    if (
+      typeof this.#lastResponseId === "string" &&
+      (this.#lastResponseId === responseId || pending.has(this.#lastResponseId))
+    )
+      boundaries--;
+    if (
+      this.#length +
+        this.#queuedSamples +
+        samples +
+        boundaries * RESPONSE_BOUNDARY >
+      MAX_SAMPLES
+    )
+      return "full";
+
+    pending.set(responseId, count + 1);
+    this.#queuedSamples += samples;
+    let released = false;
+    return () => {
+      if (released || this.#disposed) return;
+      released = true;
+      this.#queuedSamples -= samples;
+      const remaining = pending.get(responseId)! - 1;
+      if (remaining) pending.set(responseId, remaining);
+      else pending.delete(responseId);
+    };
+  }
+
   /** Provider deltas can have arbitrary packet boundaries. Keep contiguous
    * samples within a response, and preserve the silence-padded edges of
    * earlier playback. Follow-up audio can never qualify a missing prompt. */
-  recordFollowUp(responseId: string, chunk: Uint8Array): boolean {
+  recordFollowUp(
+    responseId: string,
+    chunk: Uint8Array,
+    sentAt = performance.now(),
+  ): boolean {
     if (!this.#audible) {
       this.dispose();
       return false;
     }
-    return this.#append(responseId, chunk);
+    return this.#append(responseId, chunk, sentAt);
   }
 
-  #append(responseId: string | symbol | undefined, chunk: Uint8Array): boolean {
+  #append(
+    responseId: string | symbol | undefined,
+    chunk: Uint8Array,
+    sentAt = performance.now(),
+  ): boolean {
     // The PBX does not measure the pause between responses. Keep both the
     // padded edges and the contiguous transition in the same bounded scan:
     //   ... tail | silence | head | silence | tail | full new response
@@ -533,6 +1278,28 @@ export class ConfirmationEchoReference {
     const pcm = muLawToPcm16(chunk);
     const offset = FRAME + this.#length;
     this.#samples.set(pcm, offset);
+    if (this.#sentAt) {
+      // The zero-padded response-boundary gap (if any) is not real audio
+      // and never advances the frame grid; a single flat stamp for it is
+      // enough. The chunk itself can carry far more than one 20 ms frame
+      // (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F2); `sentAt` is this chunk's
+      // own estimated playout start, and the 20 ms frame grid is one
+      // continuous timeline shared with `RecentCarrierAudio`, so sample
+      // `i`'s own frame-floored instant depends on `#frameResidual` --
+      // how far into an unfinished frame the PRIOR call already left off
+      // -- not merely on `i` within this one chunk. Resetting that to 0 on
+      // every call (as a bare `Math.floor(i / FRAME)` does) silently drops
+      // a residual left by a chunk boundary that fell mid-frame (as real
+      // provider deltas do), understating later samples' playout time --
+      // shrinking, never just widening, the near-field window around them.
+      this.#sentAt.fill(sentAt, this.#length + FRAME - extra, offset);
+      const residual = this.#frameResidual;
+      const base = sentAt - residual / 8;
+      for (let i = 0; i < chunk.length; i++)
+        this.#sentAt[offset + i] =
+          base + Math.floor((residual + i) / FRAME) * (FRAME / 8);
+      this.#frameResidual = (residual + chunk.length) % FRAME;
+    }
     const headRemaining = this.#responseStart + FRAME - offset;
     if (headRemaining > 0)
       this.#samples.set(pcm.subarray(0, headRemaining), offset - 3 * FRAME);
@@ -542,8 +1309,47 @@ export class ConfirmationEchoReference {
     // the next delta. Only index samples that can no longer change.
     const stable =
       headRemaining > chunk.length ? this.#length - 3 * FRAME : this.#length;
-    (this.#bounds ??= new ReflectionBounds()).extend(this.#samples, stable);
+    const spent = this.#answer?.extend(stable) ?? 0;
+    // Defer history indexing for the legacy in-playback VAD until the
+    // first actual send. Its budget is shared with the streamed index.
+    if (!this.#sentAt || this.#answer)
+      (this.#bounds ??= new ReflectionBounds()).extend(
+        this.#samples,
+        stable,
+        MAX_SAMPLE_PRODUCTS - spent - FRAME,
+      );
     return true;
+  }
+
+  /** Streaming business confirmation only. Consent and in-playback VAD
+   * still require the independent, single-packet assessment below. */
+  checkAnswerPacket(
+    input: Int16Array,
+    voiced: boolean,
+    arrivedAt: number,
+    quietPacketsLeft = 0,
+  ): boolean | undefined {
+    if (this.#disposed || !this.#audible) return undefined;
+    const scan = this.#answer;
+    if (!scan) return undefined;
+    const result = scan.check(
+      input,
+      voiced,
+      this.#length,
+      arrivedAt,
+      this,
+      quietPacketsLeft,
+    );
+    if (result !== false) scan.reset();
+    return result;
+  }
+
+  canIsolateAnswer(): boolean {
+    return !this.#disposed && this.#answer?.canIsolate() === true;
+  }
+
+  resetAnswer() {
+    this.#answer?.reset();
   }
 
   /** True for echo, false for a distinct waveform, undefined if inconclusive. */
@@ -954,6 +1760,11 @@ export class ConfirmationEchoReference {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#queuedByResponse.clear();
+    this.#queuedSamples = 0;
+    this.#answer?.reset();
+    this.#answer = undefined;
+    this.#sentAt?.fill(0);
     this.#bounds = undefined;
     this.#samples.fill(0);
     this.#samples = new Int16Array(0);

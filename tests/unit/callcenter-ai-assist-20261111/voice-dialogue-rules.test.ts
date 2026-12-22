@@ -6,6 +6,7 @@ import {
   type VoiceDialogueOutput,
 } from "@drts/contracts";
 
+import { VoiceCallTurnCoordinator } from "../../../apps/voice-media-worker/src/dialogue/call-turn-coordinator";
 import {
   VoiceDialogueEngine,
   withHandoffRequest,
@@ -220,5 +221,61 @@ describe("reply language", () => {
     expect([...verified].sort()).toEqual(["cmn-TW", "nan-TW"]);
     expect(resolveReplyLanguage("nan-TW", verified)).toBe("nan-TW");
     expect(resolveReplyLanguage("hak-TW", verified)).toBe("cmn-TW");
+  });
+
+  it("keeps the pickup and replies in Mandarin without a forced handoff when Taiwanese output is unverified", async () => {
+    vi.stubEnv("VOICE_REPLY_VERIFIED_LANGUAGES", "");
+    const propose = vi
+      .fn<(request: VoiceDialogueRequest) => Promise<VoiceDialogueOutput>>()
+      .mockResolvedValueOnce({ ...booking, text: "請問您要去哪裡？" })
+      .mockResolvedValueOnce({ ...unclear, text: "請問是哪一個高鐵站？" });
+    const coordinator = new VoiceCallTurnCoordinator(() => ({
+      mode: "fixture",
+      profileVersion: "p1",
+      propose,
+    }));
+    const attachment = coordinator.attach("s");
+    const speak = vi
+      .fn<(text: string, language: string) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const speaker = { speak, currentMediaEpoch: () => 1 };
+    try {
+      const turns = [
+        ["cmn-TW", "從台北車站出發"],
+        ["nan-TW", "這馬欲坐車去高鐵站"],
+      ] as const;
+      for (const [index, [language, text]] of turns.entries()) {
+        coordinator.handle(
+          attachment,
+          {
+            type: "asr.segment.final",
+            sessionId: "s",
+            mediaEpoch: 1,
+            controlSequence: index + 1,
+            occurredAt: new Date().toISOString(),
+            payload: {
+              segmentId: `seg-${index + 1}`,
+              revision: 1,
+              final: true,
+              text,
+              language,
+            },
+          },
+          speaker,
+        );
+        await vi.waitFor(() => expect(speak).toHaveBeenCalledTimes(index + 1));
+      }
+      expect(propose.mock.calls[1]![0]).toMatchObject({
+        transcript: "這馬欲坐車去高鐵站",
+        verifiedContext: { collected: { pickup: "台北車站" } },
+      });
+      expect(speak.mock.calls[1]!.slice(0, 2)).toEqual([
+        "請問是哪一個高鐵站？",
+        "cmn-TW",
+      ]);
+    } finally {
+      coordinator.release(attachment);
+      vi.unstubAllEnvs();
+    }
   });
 });

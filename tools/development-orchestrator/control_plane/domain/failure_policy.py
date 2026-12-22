@@ -98,6 +98,29 @@ CAPACITY_MARKERS = frozenset(
 UNKNOWN_CRITICAL_MARKERS = frozenset(
     {"an unexpected critical error occurred", "[object object]"}
 )
+# Some Gemini-family CLIs exit with only this bare line -- no "Error:"
+# prefix, no structured JSON -- when the whole model group backing the lane
+# (not just this account's individual allotment) is out of quota. It is
+# observed from both the Gemini CLI itself (adapters/gemini.py, the real
+# incident this recognizes) and the Antigravity wrapper (adapters/
+# antigravity.py), which share the same Google quota backend and phrasing.
+# It carries none of the substring markers above, so without this exact
+# anchored match it fell through to the generic terminal bucket and the
+# lane kept being redispatched immediately instead of pausing. Matched with
+# `fullmatch`, not a substring marker, so ordinary program output that
+# merely mentions the word "quota" elsewhere in a longer message cannot
+# misclassify as this.
+#
+# The text alone cannot tell genuine provenance from a citation, though: the
+# exact sentence can also appear as an extracted JSON field value (e.g. a
+# stream result's `response`, not its native `error`) or quoted verbatim by
+# another worker's own output. `classify_failure` below only honors this
+# pattern when its caller's `authorized` is True; a caller holding the
+# original `WorkerFailureSignal` must pass its `provider_pause_authorized`
+# explicitly instead of relying on the default.
+GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
+    r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
+)
 # Transport-layer outages that providers sometimes report through an
 # auth-shaped message. The Antigravity CLI, for example, wraps a failed
 # quota-summary fetch as "Eligibility check failed: ... UNAVAILABLE (code 503)",
@@ -176,6 +199,19 @@ def _parse_duration_seconds(body: str) -> int | None:
     return total if matched and total > 0 else None
 
 
+def group_quota_exhausted_model_group(reason: str | None) -> str | None:
+    """The model group named by a bare `Model quota exhausted for <group>
+    group` line, or `None` if `reason` is not exactly that line.
+
+    Exposed so `worker_failure_detector`'s raw-line provenance check (infra)
+    and this module's own `classify_failure` agree on the exact same
+    pattern -- the domain layer owns the pattern, infra imports it, never
+    the reverse (see test_runtime_module_boundaries).
+    """
+    match = GROUP_QUOTA_EXHAUSTED_PATTERN.fullmatch(str(reason or "").strip())
+    return match.group("group").strip().lower() if match else None
+
+
 def _is_transport_outage(normalized: str) -> bool:
     return any(
         marker in normalized for marker in SERVER_UNAVAILABLE_MARKERS
@@ -243,8 +279,23 @@ def infer_rejected_rate_limit_resume_at(reason: str | None) -> float | None:
 
 
 def classify_failure(
-    config: Mapping[str, Any], worker: Mapping[str, Any], reason: str | None
+    config: Mapping[str, Any],
+    worker: Mapping[str, Any],
+    reason: str | None,
+    *,
+    authorized: bool = True,
 ) -> FailureDecision:
+    # `authorized` defaults to True because most callers only ever see this
+    # literal text after it already passed the detector's raw-line provenance
+    # check (log-reading paths discard the signal object and keep only its
+    # text). A caller that still holds the original `WorkerFailureSignal` must
+    # pass its `provider_pause_authorized` explicitly -- see the pattern's
+    # module docstring above for why the text alone cannot decide this. A
+    # fullmatch of the entire reason string is checked before any substring
+    # marker below: there is no other content in `reason` left for a
+    # transport, capacity, or auth marker to coexist with once this matches.
+    if authorized and group_quota_exhausted_model_group(reason) is not None:
+        return FailureDecision(FailureKind.QUOTA_TERMINAL, False, "quota/terminal")
     provider = str(worker.get("provider") or worker.get("agent_id") or "").strip().lower()
     normalized = str(reason or "").lower()
     rate_info = _rejected_rate_limit_info(reason)

@@ -21,10 +21,8 @@ import type {
 
 /**
  * VOICE-LLM-REDESIGN-20261207 (VCS-CONTRACT-001):
- * Shared persistence/media/domain contracts used alongside the single
- * `/tool-executions` gateway. Tool routing is owned by VoiceDomainToolPorts;
- * the retired test-only identity/booking/query/change/refund/callback factory
- * interfaces are intentionally absent.
+ * Shared contracts for the `/tool-executions` gateway and its downstream
+ * services. VoiceDomainToolPorts owns tool routing.
  */
 
 export interface VoiceVerifiedExecutionContext {
@@ -38,6 +36,12 @@ export interface VoiceVerifiedExecutionContext {
 // STATE / Persistence Ports (VCS-STATE-001)
 // ---------------------------------------------------------------------------
 
+/**
+ * createVoiceStatePersistencePort adapts VoiceBookingRepository for state.test.ts
+ * (task, proposal, link and event persistence) and dbqa-v0147.integration.test.ts
+ * (VA-R02 retries across five effects). Keep it until repository-level tests
+ * cover the same mappings and deduplication assertions.
+ */
 export interface VoiceStatePersistencePort {
   getOrCreateSessionTask(input: {
     voiceSessionId: string;
@@ -160,7 +164,7 @@ export interface VoicePlaybackCoordinatorPort {
 }
 
 // ---------------------------------------------------------------------------
-// ORDERCORE / BOOK / QUERY / CHANGE / CASE / REFUND Ports (W3)
+// ORDERCORE / CASE Ports (W3)
 // ---------------------------------------------------------------------------
 
 export interface VoiceOrderTransactionPort {
@@ -250,7 +254,7 @@ export interface VoiceKnowledgeSearchPort {
 }
 
 // ---------------------------------------------------------------------------
-// HANDOFF, CALLBACK, RECORDING & UI Projection Ports (W5)
+// HANDOFF, RECORDING & UI Projection Ports (W5)
 // ---------------------------------------------------------------------------
 
 export interface VoiceHandoffCoordinationPort {

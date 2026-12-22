@@ -171,13 +171,33 @@ async function runNegativeConfigSubprocessCheck(workerEntrypointPath) {
 }
 
 /**
+ * Resolves the reported model_version for the selected live voice provider
+ * without letting the workflow's default Gemini model ID leak onto OpenAI runs.
+ */
+export function resolveProfileModelVersion(provider, env = process.env) {
+  if (provider === "openai_realtime") {
+    return env.VOICE_NATIVE_OPENAI_MODEL_ID?.trim() || "gpt-realtime";
+  }
+  return (
+    env.VOICE_NATIVE_GEMINI_MODEL_ID?.trim() ||
+    "gemini-live-2.5-flash-native-audio"
+  );
+}
+
+/**
  * Probes upstream API /health read-only and inspects x-drts-candidate-sha
  * without mutating any DB or passenger state.
+ *
+ * Probes unauthenticated first because apps/api's @OpenRoute() /health rejects
+ * arbitrary Google OIDC Bearer tokens with HTTP 401 (JWT_INVALID). Falls back
+ * to a metadata OIDC Bearer token only when an IAM frontend rejects the
+ * unauthenticated request (401/403 without x-drts-candidate-sha).
  */
-async function probeUpstreamApiHealth({
+export async function probeUpstreamApiHealth({
   apiBaseUrl,
   expectedCandidateSha,
   requireExactMatch,
+  fetchImpl = fetch,
 }) {
   if (!apiBaseUrl) {
     return {
@@ -192,27 +212,36 @@ async function probeUpstreamApiHealth({
     };
   }
   try {
-    const headers = {};
-    // Try fetching an OIDC identity token from GCP metadata for private Cloud Run API.
-    try {
-      const idRes = await fetch(
-        `${METADATA_ROOT}/instance/service-accounts/default/identity?audience=${encodeURIComponent(apiBaseUrl)}`,
-        {
-          headers: { "Metadata-Flavor": "Google" },
-          signal: AbortSignal.timeout(3000),
-        },
-      );
-      if (idRes.ok) {
-        const token = (await idRes.text()).trim();
-        if (token) headers.Authorization = `Bearer ${token}`;
-      }
-    } catch {
-      // Unauthenticated /health fallback if metadata unavailable.
-    }
-    const res = await fetch(new URL("/health", apiBaseUrl), {
-      headers,
+    const healthUrl = new URL("/health", apiBaseUrl);
+    let res = await fetchImpl(healthUrl, {
       signal: AbortSignal.timeout(5000),
     });
+    if (
+      (res.status === 401 || res.status === 403) &&
+      !res.headers.get("x-drts-candidate-sha")
+    ) {
+      // Cloud Run IAM frontend rejected unauthenticated access before reaching apps/api.
+      try {
+        const idRes = await fetchImpl(
+          `${METADATA_ROOT}/instance/service-accounts/default/identity?audience=${encodeURIComponent(apiBaseUrl)}`,
+          {
+            headers: { "Metadata-Flavor": "Google" },
+            signal: AbortSignal.timeout(3000),
+          },
+        );
+        if (idRes.ok) {
+          const token = (await idRes.text()).trim();
+          if (token) {
+            res = await fetchImpl(healthUrl, {
+              headers: { Authorization: `Bearer ${token}` },
+              signal: AbortSignal.timeout(5000),
+            });
+          }
+        }
+      } catch {
+        // Keep the original IAM rejection response if metadata is unavailable.
+      }
+    }
     const shaMatch = evaluateUpstreamShaMatch({
       expectedCandidateSha,
       observedHeaderSha: res.headers.get("x-drts-candidate-sha"),
@@ -316,10 +345,21 @@ async function runJob() {
   const negativeConfigCheck =
     await runNegativeConfigSubprocessCheck(workerEntrypoint);
 
-  const bridge = createLiveObservationBridge({ startedAtMs });
+  const bridge = createLiveObservationBridge({
+    startedAtMs,
+    expectedWireProvider:
+      provider === "gemini_live" ? "gemini_vertex" : "openai",
+  });
   const fixtureStatus = {};
   const preparedAudio = {};
   let executedSyntheticCalls = 0;
+  const workerBoot = {
+    spawned: false,
+    worker_ready: false,
+    ari_ws_connected: false,
+    exit_code: null,
+    executed_synthetic_calls: 0,
+  };
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
 
   if (!budgetReservation.ok) {
@@ -364,30 +404,64 @@ async function runJob() {
         ariWsConnected = true;
       });
 
+      // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]: once
+      // this run's own genuine API observations show VA-R06's isolated
+      // receipt+expired-proposal precondition, fire the harness's own
+      // precondition-gated, single-shot fault marker (see
+      // live-observation-bridge.mjs's triggerTestHarnessFaultDisconnect
+      // doc comment) -- a no-op for every other selected case/run, and a
+      // no-op for VA-R06 itself once already triggered or not yet eligible.
+      const onObservation = (obs) => {
+        bridge.onApiObservation(obs);
+        if (inputs.cases.includes("VA-R06")) {
+          bridge.triggerTestHarnessFaultDisconnect("VA-R06");
+        }
+      };
       const apiProxy = await startApiObserverProxy({
         upstreamBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
         expectedCandidateSha: inputs.candidate_sha,
         requireExactShaMatch: true,
         onRequest: (reqMeta) => bridge.onApiRequest(reqMeta),
-        onObservation: (obs) => bridge.onApiObservation(obs),
+        onObservation,
       });
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);
       const c07Selected = inputs.cases.includes("VA-C07");
+      // Opt-in, default-off real provider-wire observation (see
+      // provider-wire-observer.mjs): only the three cases that genuinely
+      // need native-provider-observation.ts's wire fidelity (call id,
+      // connection, sequence, provider turn, tool name) pay for the IPC
+      // channel; every other case run never subscribes.
+      const providerWireSelected = inputs.cases.some((id) =>
+        ["VA-R01", "VA-R03", "VA-R06"].includes(id),
+      );
       const observer = fileURLToPath(
         new URL("./c07-provider-observer.mjs", import.meta.url),
+      );
+      const providerWireObserver = fileURLToPath(
+        new URL("./provider-wire-observer.mjs", import.meta.url),
       );
       const workerEnv = { ...process.env };
       delete workerEnv.D2_PREPARED_GRANT_BASE64;
       let activeC07Fixture;
       const workerChild = spawn(
         process.execPath,
-        [...(c07Selected ? ["--import", observer] : []), workerEntrypoint],
+        [
+          ...(c07Selected ? ["--import", observer] : []),
+          ...(providerWireSelected ? ["--import", providerWireObserver] : []),
+          workerEntrypoint,
+        ],
         {
-          stdio: ["ignore", "pipe", "pipe", ...(c07Selected ? ["ipc"] : [])],
+          stdio: [
+            "ignore",
+            "pipe",
+            "pipe",
+            ...(c07Selected || providerWireSelected ? ["ipc"] : []),
+          ],
           env: {
             ...workerEnv,
             ...(c07Selected ? { D2_C07_OBSERVE: "1" } : {}),
+            ...(providerWireSelected ? { D2_PROVIDER_WIRE_OBSERVE: "1" } : {}),
             NODE_ENV: "production",
             DRTS_ENV: "development",
             VOICE_MEDIA_PORT: String(workerPort),
@@ -407,12 +481,17 @@ async function runJob() {
         },
       );
       // Never leak raw child stdout/stderr to Cloud Logging.
+      workerBoot.spawned = true;
       workerChild.stdout.on("data", () => {});
       workerChild.stderr.on("data", () => {});
-      if (c07Selected) {
+      if (c07Selected || providerWireSelected) {
         workerChild.on("message", (row) => {
-          const observation = activeC07Fixture?.projectProviderRejection(row);
-          if (observation) bridge.onProviderSchemaRejection(observation);
+          if (row?.kind === "provider_schema_rejection") {
+            const observation = activeC07Fixture?.projectProviderRejection(row);
+            if (observation) bridge.onProviderSchemaRejection(observation);
+          } else if (row?.kind === "provider_wire_observation") {
+            bridge.onProviderWireObservation(row.event);
+          }
         });
       }
 
@@ -444,6 +523,8 @@ async function runJob() {
             await new Promise((r) => setTimeout(r, 100));
           }
         }
+        workerBoot.worker_ready = workerReady;
+        workerBoot.ari_ws_connected = ariWsConnected;
 
         if (workerReady) {
           bridge.onWorkerStarted({
@@ -706,6 +787,8 @@ async function runJob() {
           bridge.finalizeVaA01SharedBoot({ selectedCases: inputs.cases });
         }
       } finally {
+        workerBoot.exit_code = workerChild.exitCode;
+        workerBoot.executed_synthetic_calls = executedSyntheticCalls;
         workerChild.kill("SIGTERM");
         await apiProxy.close();
         await ariServer.close();
@@ -713,7 +796,8 @@ async function runJob() {
     }
   }
 
-  const { timeline, apiObservations, mediaAudioSummaries } = bridge.getState();
+  const { timeline, apiObservations, evaluationEvents, mediaAudioSummaries } =
+    bridge.getState();
 
   const evaluatedCases =
     inputs.dry_run || !budgetReservation.ok
@@ -722,7 +806,16 @@ async function runJob() {
           selectedCases: inputs.cases,
           dryRun: inputs.dry_run,
           provider,
-          events: timeline,
+          // `timeline` alone is the public, validateEvidenceEvent-allowlisted
+          // artifact written to timeline.json below. `evaluationEvents`
+          // (bridge.getState()) preserves the TRUE chronological order
+          // between those same validated entries and the raw provider-wire
+          // entries (full native-provider-observation.ts fidelity, never
+          // allowlist-stripped) needed for VA-R01/VA-R03/VA-R06 evaluation
+          // -- never written to disk, and never reconstructed by
+          // concatenating `timeline` and the wire events separately, which
+          // would destroy their real interleaving.
+          events: evaluationEvents,
           apiObservations,
           mediaAudioSummaries,
           staticInspection,
@@ -740,9 +833,7 @@ async function runJob() {
   const profileIdentity = {
     provider:
       provider === "gemini_live" ? "vertex_gemini_live" : "openai_realtime",
-    model_version:
-      process.env.VOICE_NATIVE_GEMINI_MODEL_ID?.trim() ||
-      "gemini-live-2.5-flash-native-audio",
+    model_version: resolveProfileModelVersion(provider, process.env),
     audio_config_version: `${SYNTHETIC_AUDIO_CATALOG_VERSION}:ulaw-8khz-20ms`,
     prompt_version: SYNTHETIC_AUDIO_CATALOG_VERSION,
     tool_contract_version:
@@ -769,8 +860,11 @@ async function runJob() {
       metadata_server_reachable: metadataCheck.reachable,
       metadata_token_obtained: metadataCheck.token_obtained,
       api_health_reachable: apiProbe.reachable,
+      api_health_http_status: apiProbe.http_status ?? null,
+      api_probe_ok: apiProbe.ok,
       api_sha_match: apiProbe.sha_match,
       negative_config_subprocess_check: negativeConfigCheck,
+      worker_boot: workerBoot,
     },
     schema_check: staticInspection.migrations,
     executed_at: executedAt,

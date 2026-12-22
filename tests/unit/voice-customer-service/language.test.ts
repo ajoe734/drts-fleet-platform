@@ -16,11 +16,26 @@ import {
 } from "../../../apps/voice-media-worker/src/providers/native-voice/comparison-collector";
 import type { NativeVoiceDuplexEvent } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 
+describe("reply language configuration", () => {
+  it("allows only verified language codes and falls back independently on each turn", () => {
+    const verified = replyLanguagesFromEnv({
+      VOICE_REPLY_VERIFIED_LANGUAGES: " nan-TW, unknown, nan-TW ",
+    });
+    expect(resolveReplyLanguage("nan-TW", verified)).toBe("nan-TW");
+    expect(resolveReplyLanguage("cmn-TW", verified)).toBe("cmn-TW");
+    expect(resolveReplyLanguage("unknown", verified)).toBe("cmn-TW");
+    expect(resolveReplyLanguage("hak-TW", verified)).toBe("cmn-TW");
+    expect(resolveReplyLanguage(null, verified)).toBe("cmn-TW");
+    expect(resolveReplyLanguage("nan-TW", replyLanguagesFromEnv({}))).toBe(
+      "cmn-TW",
+    );
+  });
+});
+
 /**
- * VOICE-LLM-VERIFY-20261208 F14: the unused transcript-cue heuristic was
- * removed during the 2026-12-15 cleanup. A text marker test cannot stand in
- * for verified Taiwanese comprehension/output evidence. These tests cover
- * the retained capability bookkeeping: `evaluateLanguageCapabilityEvidence`
+ * VOICE-LLM-VERIFY-20261208 F14: transcript markers cannot establish
+ * Taiwanese comprehension or pronunciation. These tests exercise
+ * `evaluateLanguageCapabilityEvidence`
  * (the shared pure function) and the comparison collector's per-case and
  * per-profile cohort reporting built on it. The scenarios/audio below are
  * ad hoc unit-test doubles for exercising collector logic, not the EVAL

@@ -132,6 +132,7 @@ export default async function VehiclesPage() {
         subtitle={t("vehicles.subtitle", locale)}
       />
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}

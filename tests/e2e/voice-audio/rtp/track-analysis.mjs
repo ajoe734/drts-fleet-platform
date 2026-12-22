@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isUint8Array } from "node:util/types";
 import {
   decodeWavPcm16,
   encodeWavPcm16,
@@ -32,23 +33,75 @@ function isUintInRange(value, max) {
   return Number.isInteger(value) && value >= 0 && value <= max;
 }
 
-/** Validates a declared capture profile against the fixed PCMU 8 kHz contract. */
-export function validateTrackProfile(profile) {
+function matchesPacketizationRatioForErrorClassification(
+  packetizationMs,
+  sampleRateHz,
+  samplesPerPacket,
+) {
+  if (typeof samplesPerPacket !== "number") return false;
+  if (
+    typeof packetizationMs === "bigint" ||
+    typeof packetizationMs === "symbol"
+  ) {
+    return false;
+  }
+  try {
+    return (packetizationMs * sampleRateHz) / 1000 === samplesPerPacket;
+  } catch {
+    return false;
+  }
+}
+
+function validateProfileContract(profile, nonCanonicalFramingError) {
+  const {
+    payloadType,
+    sampleRateHz,
+    channels,
+    packetizationMs,
+    samplesPerPacket,
+  } = profile;
   requireValue(
-    profile.payloadType !== 0 || profile.sampleRateHz === 8000,
+    payloadType === PCMU_TRACK_PROFILE.payloadType,
+    "unsupported_profile_override",
+  );
+  requireValue(
+    sampleRateHz === PCMU_TRACK_PROFILE.sampleRateHz,
     "unsupported_sample_rate_for_pcmu_payload_type",
   );
-  requireValue(profile.channels === 1, "unsupported_channel_count");
   requireValue(
-    (profile.packetizationMs * profile.sampleRateHz) / 1000 ===
-      profile.samplesPerPacket,
+    channels === PCMU_TRACK_PROFILE.channels,
+    "unsupported_channel_count",
+  );
+  // Strict accept path: only exact numeric 20 ms / 160 samples may pass.
+  if (
+    packetizationMs === PCMU_TRACK_PROFILE.packetizationMs &&
+    samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket
+  ) {
+    return profile;
+  }
+  // Rejection-only classification preserving baseline error codes without
+  // allowing coerced or non-finite values to be accepted.
+  requireValue(
+    matchesPacketizationRatioForErrorClassification(
+      packetizationMs,
+      sampleRateHz,
+      samplesPerPacket,
+    ),
     "inconsistent_packetization_profile",
   );
-  return profile;
+  throw new Error(nonCanonicalFramingError);
+}
+
+/** Validates a declared capture profile against the fixed PCMU 8 kHz / 20 ms contract. */
+export function validateTrackProfile(profile) {
+  return validateProfileContract(profile, "unsupported_profile_override");
 }
 
 function mergeProfile(options) {
-  return validateTrackProfile({ ...PCMU_TRACK_PROFILE, ...options?.profile });
+  return validateProfileContract(
+    { ...PCMU_TRACK_PROFILE, ...options?.profile },
+    "invalid_payload_sample_count",
+  );
 }
 
 // Circular distance from `reference` to `current` within a fixed-width
@@ -77,40 +130,69 @@ export function unwrapSequenceNumbers(packets) {
     }
     const highestRaw =
       ((highest % SEQUENCE_MODULO) + SEQUENCE_MODULO) % SEQUENCE_MODULO;
-    const unwrapped = highest + wrapAwareDelta(raw, highestRaw, SEQUENCE_MODULO);
+    const unwrapped =
+      highest + wrapAwareDelta(raw, highestRaw, SEQUENCE_MODULO);
     if (unwrapped > highest) highest = unwrapped;
     return unwrapped;
   });
 }
 
-function requireNonDecreasingArrival(packets) {
-  for (let index = 1; index < packets.length; index += 1) {
+/** Map each extended sequence to its first packet index, in arrival order. */
+export function firstArrivalIndices(unwrappedSeq) {
+  const indices = new Map();
+  unwrappedSeq.forEach((seq, index) => {
+    if (!indices.has(seq)) indices.set(seq, index);
+  });
+  return indices;
+}
+
+function checkedArrivalTicks(arrivalMs, previousMs, sampleRateHz) {
+  requireValue(Number.isFinite(arrivalMs), "invalid_arrival_time");
+  if (previousMs !== null) {
     requireValue(
-      packets[index].arrivalMs >= packets[index - 1].arrivalMs,
+      arrivalMs >= previousMs,
       "arrival_times_must_be_non_decreasing",
     );
+  } else {
+    // A non-negative start and non-decreasing order cover the whole capture.
+    requireValue(arrivalMs >= 0, "invalid_arrival_time");
   }
+  const ticks = (arrivalMs / 1000) * sampleRateHz;
+  requireValue(Number.isFinite(ticks), "arrival_ticks_overflow");
+  return ticks;
 }
 
 // Shared validation, sequence/timestamp unwrap, and duplicate/reorder
 // classification for one single-SSRC, single-direction packet array.
 function prepareTrack(packets, profile) {
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_track");
-  requireNonDecreasingArrival(packets);
 
   const ssrcSet = new Set();
+  const arrivalTicks = [];
+  const payloads = [];
+  let previousMs = null;
   for (const packet of packets) {
+    const arrivalMs = packet?.arrivalMs;
+    arrivalTicks.push(
+      checkedArrivalTicks(arrivalMs, previousMs, profile.sampleRateHz),
+    );
+    previousMs = arrivalMs;
     requireValue(isUintInRange(packet.ssrc, 0xffffffff), "invalid_ssrc");
     ssrcSet.add(packet.ssrc);
     requireValue(
       packet.payloadType === profile.payloadType,
       "unexpected_payload_type",
     );
-    const length = packet.payload?.length ?? packet.payload?.byteLength;
+    // Keep the checked byte view for reconstruction, including Buffer slices.
+    const payload = packet.payload;
+    requireValue(isUint8Array(payload), "invalid_payload_bytes");
+    // Read the native view size even if the instance shadows byteLength.
     requireValue(
-      length === profile.samplesPerPacket,
+      Reflect.get(Uint8Array.prototype, "byteLength", payload) ===
+        profile.samplesPerPacket,
       "invalid_payload_sample_count",
     );
+    payloads.push(payload);
     requireValue(
       isUintInRange(packet.timestamp, 0xffffffff),
       "invalid_timestamp",
@@ -135,46 +217,50 @@ function prepareTrack(packets, profile) {
     return baseTimestamp + expectedDelta;
   });
 
-  const firstArrivalIndexBySeq = new Map();
-  let runningMaxUnique = -Infinity;
-  let duplicatePacketCount = 0;
+  const firstArrivalIndexBySeq = firstArrivalIndices(unwrappedSeq);
+  // Match Map's normalization of a -0 key when tracking bounds directly.
+  let minSequence = Object.is(baseSeq, -0) ? 0 : baseSeq;
+  let maxSequence = minSequence;
+  const duplicatePacketCount =
+    unwrappedSeq.length - firstArrivalIndexBySeq.size;
   let reorderedPacketCount = 0;
-  unwrappedSeq.forEach((seq, index) => {
-    if (firstArrivalIndexBySeq.has(seq)) {
-      duplicatePacketCount += 1;
-      return;
-    }
-    firstArrivalIndexBySeq.set(seq, index);
-    if (seq < runningMaxUnique) reorderedPacketCount += 1;
-    else runningMaxUnique = seq;
-  });
+  for (const seq of firstArrivalIndexBySeq.keys()) {
+    if (seq < minSequence) minSequence = seq;
+    if (seq > maxSequence) maxSequence = seq;
+    else if (seq < maxSequence) reorderedPacketCount += 1;
+  }
 
   return {
     ssrc: [...ssrcSet][0],
+    arrivalTicks,
+    payloads,
     unwrappedSeq,
     unwrappedTimestamps,
     firstArrivalIndexBySeq,
+    minSequence,
+    maxSequence,
     duplicatePacketCount,
     reorderedPacketCount,
   };
 }
 
 /**
- * Analyzes one single-SSRC directional packet array: loss, duplicate,
- * reorder and arrival-jitter counts, computed from sequence/timestamp
- * unwrapping rather than assumed strict contiguity.
+ * Analyzes loss, duplicates, reordering and jitter for one SSRC and direction.
+ * packetLossRate is the fraction of missing positions in the inclusive
+ * unwrapped sequence range. The range contains at least one received packet.
  */
 export function analyzeTrackPackets(packets, options = {}) {
   const profile = mergeProfile(options);
   const prepared = prepareTrack(packets, profile);
-  const { unwrappedSeq, unwrappedTimestamps, firstArrivalIndexBySeq } =
-    prepared;
-
-  const uniqueSequences = [...firstArrivalIndexBySeq.keys()];
-  const minSequence = Math.min(...uniqueSequences);
-  const maxSequence = Math.max(...uniqueSequences);
+  const {
+    unwrappedSeq,
+    unwrappedTimestamps,
+    firstArrivalIndexBySeq,
+    minSequence,
+    maxSequence,
+  } = prepared;
   const expectedPacketCount = maxSequence - minSequence + 1;
-  const receivedPacketCount = uniqueSequences.length;
+  const receivedPacketCount = firstArrivalIndexBySeq.size;
   const lostPacketCount = expectedPacketCount - receivedPacketCount;
 
   let jitterTicks = 0;
@@ -183,16 +269,21 @@ export function analyzeTrackPackets(packets, options = {}) {
     const seq = unwrappedSeq[index];
     if (firstArrivalIndexBySeq.get(seq) !== index) continue; // skip duplicates
     const timestampTicks = unwrappedTimestamps[index];
-    const arrivalTicks = (packets[index].arrivalMs / 1000) * profile.sampleRateHz;
+    const arrivalTicks = prepared.arrivalTicks[index];
     if (previous) {
       const difference = Math.abs(
-        arrivalTicks - previous.arrivalTicks - (timestampTicks - previous.timestampTicks),
+        arrivalTicks -
+          previous.arrivalTicks -
+          (timestampTicks - previous.timestampTicks),
       );
       jitterTicks += (difference - jitterTicks) / JITTER_SMOOTHING;
+      requireValue(Number.isFinite(jitterTicks), "non_finite_jitter");
     }
     previous = { timestampTicks, arrivalTicks };
   }
 
+  const jitterMs = (jitterTicks / profile.sampleRateHz) * 1000;
+  requireValue(Number.isFinite(jitterMs), "non_finite_jitter");
   return {
     ssrc: prepared.ssrc,
     minSequence,
@@ -202,7 +293,8 @@ export function analyzeTrackPackets(packets, options = {}) {
     duplicatePacketCount: prepared.duplicatePacketCount,
     reorderedPacketCount: prepared.reorderedPacketCount,
     lostPacketCount,
-    jitterMs: (jitterTicks / profile.sampleRateHz) * 1000,
+    packetLossRate: lostPacketCount / expectedPacketCount,
+    jitterMs,
   };
 }
 
@@ -215,24 +307,17 @@ export function analyzeTrackPackets(packets, options = {}) {
 export function reconstructTrackPcm(packets, options = {}) {
   const profile = mergeProfile(options);
   const prepared = prepareTrack(packets, profile);
-  const sequences = [...prepared.firstArrivalIndexBySeq.keys()];
-  const minSequence = Math.min(...sequences);
-  const maxSequence = Math.max(...sequences);
+  const { firstArrivalIndexBySeq, minSequence, maxSequence } = prepared;
   const totalFrameCount = maxSequence - minSequence + 1;
+  const receivedFrameCount = firstArrivalIndexBySeq.size;
   const frameBytes = profile.samplesPerPacket;
 
   const ulawBytes = new Uint8Array(totalFrameCount * frameBytes).fill(
     PCMU_SILENCE_BYTE,
   );
-  let receivedFrameCount = 0;
-  for (const [seq, arrivalIndex] of prepared.firstArrivalIndexBySeq) {
+  for (const [seq, arrivalIndex] of firstArrivalIndexBySeq) {
     const frameOffset = (seq - minSequence) * frameBytes;
-    const payload = packets[arrivalIndex].payload;
-    ulawBytes.set(
-      payload instanceof Uint8Array ? payload : Uint8Array.from(payload),
-      frameOffset,
-    );
-    receivedFrameCount += 1;
+    ulawBytes.set(prepared.payloads[arrivalIndex], frameOffset);
   }
 
   return {
@@ -315,23 +400,40 @@ export function isMulawClipByte(byte) {
  * two-way PCMU call. Each record in `packets` carries an explicit
  * `direction` label (default roles: "caller" and "callee"), `ssrc`,
  * `payloadType`, `sequenceNumber`, `timestamp`, `arrivalMs` and `payload`
- * (a 160-byte mu-law frame). No socket, UA or codec state is created here --
+ * (a 160-byte Uint8Array or Buffer, even on duplicates).
+ * Custom roles must be two distinct, nonblank strings matched verbatim.
+ * Each tracks[role].analysis includes its own packetLossRate.
+ * No socket, UA or codec state is created here --
  * this operates purely on the packet array already captured elsewhere.
  */
 export function analyzeBidirectionalCall(packets, options = {}) {
   const profile = mergeProfile(options);
-  const roles = options.roles ?? ["caller", "callee"];
+  const configured = options.roles ?? ["caller", "callee"];
   requireValue(
-    Array.isArray(roles) && roles.length === 2 && roles[0] !== roles[1],
+    Array.isArray(configured) && configured.length === 2,
+    "invalid_roles_configuration",
+  );
+  // Use the same two labels for validation, Map lookup and output keys.
+  const roles = [configured[0], configured[1]];
+  requireValue(
+    roles.every((role) => typeof role === "string" && role.trim().length > 0) &&
+      new Set(roles).size === 2,
     "invalid_roles_configuration",
   );
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_capture");
-  requireNonDecreasingArrival(packets);
 
   const byRole = new Map(roles.map((role) => [role, []]));
+  let previousMs = null;
   for (const packet of packets) {
+    // Check the merged order too. A backwards step can span two directions.
+    const arrivalMs = packet?.arrivalMs;
+    checkedArrivalTicks(arrivalMs, previousMs, profile.sampleRateHz);
+    previousMs = arrivalMs;
     const bucket = byRole.get(packet.direction);
-    requireValue(bucket !== undefined, `unknown_source_direction:${packet.direction}`);
+    requireValue(
+      bucket !== undefined,
+      `unknown_source_direction:${packet.direction}`,
+    );
     bucket.push(packet);
   }
 
@@ -351,7 +453,7 @@ export function analyzeBidirectionalCall(packets, options = {}) {
     "cross_direction_ssrc_reuse",
   );
 
-  const tracks = {};
+  const tracks = new Map();
   for (const role of roles) {
     const rolePackets = byRole.get(role);
     const analysis = analyzeTrackPackets(rolePackets, { profile });
@@ -362,7 +464,7 @@ export function analyzeBidirectionalCall(packets, options = {}) {
       description.silentFrameCount < description.totalFrameCount,
       `empty_echo:${role}`,
     );
-    tracks[role] = {
+    tracks.set(role, {
       analysis,
       reconstruction: {
         minSequence: reconstruction.minSequence,
@@ -373,8 +475,9 @@ export function analyzeBidirectionalCall(packets, options = {}) {
       },
       wavBytes,
       description,
-    };
+    });
   }
 
-  return { profile, roles, tracks };
+  // Define own enumerable properties even for labels such as "__proto__".
+  return { profile, roles, tracks: Object.fromEntries(tracks) };
 }
