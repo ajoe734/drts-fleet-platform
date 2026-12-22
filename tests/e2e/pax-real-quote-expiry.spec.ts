@@ -170,6 +170,10 @@ const requireApi = createRequire(
 const { Pool } = requireApi("pg") as typeof import("pg");
 const TTL_MS = 15 * 60_000;
 const ACTION_TIMEOUT_MS = 15_000;
+// Same budget click() itself would otherwise spend waiting for the button to
+// become actionable; this does not add time beyond ACTION_TIMEOUT_MS, it just
+// lets the wait happen before the target check instead of inside click().
+const CANCEL_TARGET_POLL_INTERVAL_MS = 200;
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const CONFIRMATION_SUBSTEP_TIMEOUT_MS = 30_000;
 const CONFIRMATION_TIMEOUT_MS = 120_000;
@@ -413,17 +417,42 @@ type CancelTargetMatch = "matched" | "page-mismatch" | "ambiguous-buttons";
 // must run, and must pass, before any click or dialog accept below — a
 // mismatch (wrong page, or more than one matching button) must fail closed
 // without touching the button, the dialog, or any other order.
+//
+// The cancel button itself only mounts once PassengerRidePage finishes its
+// own ride-authority fetch (components/ride/passenger-ride-page.tsx); right
+// after booking, the page can still be rendering its loading state, so a
+// single immediate count() can observe a transient 0 that has nothing to do
+// with a wrong page or an actual UI regression. That transient 0 must not be
+// read as "ambiguous-buttons" — it must keep waiting, within the same budget
+// click() itself would otherwise spend, until the button renders or the
+// budget runs out. Once at least one button is observed, the result is
+// treated as final: a stable multi-button render or a confirmed wrong page
+// is a real mismatch, not something more waiting would resolve.
 async function confirmCancelTarget(
   pax: Page,
   orderId: string,
-  targetButtonCount: number,
-): Promise<CancelTargetMatch> {
-  if (targetButtonCount !== 1) return "ambiguous-buttons";
+): Promise<{ match: CancelTargetMatch; targetButtonCount: number }> {
+  const button = pax.getByRole("button", { name: "取消行程", exact: true });
+  const maxAttempts = Math.ceil(
+    ACTION_TIMEOUT_MS / CANCEL_TARGET_POLL_INTERVAL_MS,
+  );
+  let targetButtonCount = await button.count();
+  for (
+    let attempt = 0;
+    targetButtonCount === 0 && attempt < maxAttempts;
+    attempt++
+  ) {
+    await pax.waitForTimeout(CANCEL_TARGET_POLL_INTERVAL_MS);
+    targetButtonCount = await button.count();
+  }
+  if (targetButtonCount !== 1)
+    return { match: "ambiguous-buttons", targetButtonCount };
   const expectedPath = `/rides/${encodeURIComponent(orderId)}`;
-  if (new URL(pax.url()).pathname !== expectedPath) return "page-mismatch";
+  if (new URL(pax.url()).pathname !== expectedPath)
+    return { match: "page-mismatch", targetButtonCount };
   const shown = await pax.getByTestId("review-order-id").textContent();
-  if (shown !== orderId) return "page-mismatch";
-  return "matched";
+  if (shown !== orderId) return { match: "page-mismatch", targetButtonCount };
+  return { match: "matched", targetButtonCount };
 }
 
 type CancelAttemptDiagnostic = {
@@ -459,18 +488,14 @@ export async function cancelRecoveredOrder(
   const cancelPath = `/api/passenger-app/rides/${orderId}/cancel`;
   const ownTrace = trace ?? traceSameOrderCancelTraffic(pax, orderId);
   const diagnostic: CancelAttemptDiagnostic = {
-    targetButtonCount: await pax
-      .getByRole("button", { name: "取消行程", exact: true })
-      .count(),
+    targetButtonCount: 0,
     targetMatch: "page-mismatch",
     dialogSeenAtMs: null,
   };
   try {
-    diagnostic.targetMatch = await confirmCancelTarget(
-      pax,
-      orderId,
-      diagnostic.targetButtonCount,
-    );
+    const target = await confirmCancelTarget(pax, orderId);
+    diagnostic.targetButtonCount = target.targetButtonCount;
+    diagnostic.targetMatch = target.match;
     if (diagnostic.targetMatch !== "matched")
       throw new Error(
         `cancelRecoveredOrder refused to act: target check=${diagnostic.targetMatch}`,

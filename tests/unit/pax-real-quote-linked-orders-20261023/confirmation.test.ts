@@ -521,6 +521,10 @@ type FakeClickEvent =
 
 type FakeCancelPaxOptions = {
   buttonCount?: number;
+  // Models the button's count() across successive polls instead of a fixed
+  // value, e.g. [0, 0, 1] for "still loading, then rendered". The last entry
+  // sticks once exhausted. Takes precedence over `buttonCount` when set.
+  buttonCountSequence?: number[];
   requestReachesBackend?: boolean;
   response?: { status: number } | { timeout: true };
   events?: FakeClickEvent[];
@@ -623,8 +627,17 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
     }
   });
   const first = vi.fn(() => ({ click: firstClick }));
+  let buttonCountPoll = 0;
   const locator = {
-    count: vi.fn(async () => options.buttonCount ?? 1),
+    count: vi.fn(async () => {
+      if (options.buttonCountSequence) {
+        const sequence = options.buttonCountSequence;
+        const value = sequence[Math.min(buttonCountPoll, sequence.length - 1)];
+        buttonCountPoll++;
+        return value;
+      }
+      return options.buttonCount ?? 1;
+    }),
     first,
   };
   const dialogValue = {
@@ -652,6 +665,9 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
   );
   const shownOrderId =
     "shownOrderId" in options ? options.shownOrderId : "target-order";
+  // Resolves immediately: the fake never needs to simulate real elapsed
+  // time, only the number of times confirmCancelTarget re-polls count().
+  const waitForTimeout = vi.fn(async () => {});
   const raw = {
     url: () => options.pageUrl ?? TARGET_PAGE_URL,
     getByRole: vi.fn(() => locator),
@@ -662,6 +678,7 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
     off,
     waitForEvent,
     waitForResponse,
+    waitForTimeout,
   };
   return {
     raw,
@@ -772,6 +789,82 @@ it("refuses to click or confirm when the page URL matches but its own review-ord
     expect(firstClick).not.toHaveBeenCalled();
     expect(dialogValue.accept).not.toHaveBeenCalled();
   }
+});
+
+it("waits for the cancel button to render instead of refusing on a momentarily-empty count, then clicks and confirms exactly once", async () => {
+  // Reproduces the reopened finding: right after booking, PassengerRidePage
+  // can still be rendering its loading state while review-order-id (a
+  // separate component) already shows the correct order. A single early
+  // count() of 0 must not be read as ambiguous-buttons; it must keep
+  // re-checking, within the same budget click() itself would otherwise
+  // spend, until the button mounts.
+  const { pax, firstClick, dialogValue, raw } = fakeCancelPax({
+    buttonCountSequence: [0, 0, 1],
+    response: { status: 201 },
+  });
+  const info = fakeCleanupInfo();
+
+  const response = await cancelRecoveredOrder(pax, "target-order", info);
+
+  expect(response.status()).toBe(201);
+  const diagnostic = diagnosticFrom(info);
+  expect(diagnostic.targetMatch).toBe("matched");
+  expect(diagnostic.targetButtonCount).toBe(1);
+  expect(raw.waitForTimeout).toHaveBeenCalledTimes(2);
+  expect(firstClick).toHaveBeenCalledOnce();
+  expect(dialogValue.accept).toHaveBeenCalledOnce();
+});
+
+it("refuses to click or confirm when the cancel button never renders for the whole wait budget", async () => {
+  const { pax, firstClick, dialogValue } = fakeCancelPax({
+    buttonCountSequence: [0],
+  });
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cancelRecoveredOrder(pax, "target-order", info),
+  ).rejects.toThrow(/ambiguous-buttons/);
+
+  const diagnostic = diagnosticFrom(info);
+  expect(diagnostic.targetMatch).toBe("ambiguous-buttons");
+  expect(diagnostic.targetButtonCount).toBe(0);
+  expect(firstClick).not.toHaveBeenCalled();
+  expect(dialogValue.accept).not.toHaveBeenCalled();
+});
+
+it("refuses to click or confirm when the button that eventually renders turns out to belong to a different order's page", async () => {
+  const { pax, firstClick, dialogValue } = fakeCancelPax({
+    buttonCountSequence: [0, 1],
+    pageUrl: "https://passenger.invalid/rides/order-b",
+    shownOrderId: "order-b",
+  });
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cancelRecoveredOrder(pax, "target-order", info),
+  ).rejects.toThrow(/page-mismatch/);
+
+  const diagnostic = diagnosticFrom(info);
+  expect(diagnostic.targetMatch).toBe("page-mismatch");
+  expect(firstClick).not.toHaveBeenCalled();
+  expect(dialogValue.accept).not.toHaveBeenCalled();
+});
+
+it("refuses to click or confirm when more than one matching button appears after the initial empty count", async () => {
+  const { pax, firstClick, dialogValue } = fakeCancelPax({
+    buttonCountSequence: [0, 2],
+  });
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cancelRecoveredOrder(pax, "target-order", info),
+  ).rejects.toThrow(/ambiguous-buttons/);
+
+  const diagnostic = diagnosticFrom(info);
+  expect(diagnostic.targetMatch).toBe("ambiguous-buttons");
+  expect(diagnostic.targetButtonCount).toBe(2);
+  expect(firstClick).not.toHaveBeenCalled();
+  expect(dialogValue.accept).not.toHaveBeenCalled();
 });
 
 it("distinguishes a same-order request the browser observed dispatching before a timeout from one it never observed at all", async () => {
