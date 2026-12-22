@@ -32,10 +32,16 @@ const LIMITS = Object.freeze({
   collectionMs: 480000,
 });
 const failureDiagnoses = new WeakMap();
-function fail(code = "MALFORMED_METADATA", diagnosis = "UNKNOWN") {
+const failureImageMismatches = new WeakMap();
+function fail(
+  code = "MALFORMED_METADATA",
+  diagnosis = "UNKNOWN",
+  imageMismatch,
+) {
   const e = new Error(code);
   e.code = code;
   failureDiagnoses.set(e, diagnosis);
+  if (imageMismatch) failureImageMismatches.set(e, imageMismatch);
   throw e;
 }
 function guard(env, head) {
@@ -204,9 +210,54 @@ function trafficIdentity(data) {
   )
     fail("INSUFFICIENT_OBSERVATION", "TRAFFIC");
 }
-const imageType = str(
-  /^us-central1-docker\.pkg\.dev\/(?:drts-prod-devcc-20260825\/[a-z0-9_-]+|drts-dev-devcc-20260825\/drts)\/(?:api|platform-admin-web|ops-console-web|fleet-partner-portal-web|tenant-console-web|bank-console-web|referral-embed-web|enterprise-dispatch-web|channel-partner-portal-web|passenger-app-web|agency-portal-web|migrate)(?:@sha256:[a-f0-9]{64}|:[a-f0-9]{40})$/,
-);
+// One contract decides both acceptance and the fixed mismatch category. The
+// category names a failing segment only; it never carries any image content.
+const IMAGE_CONTRACT = Object.freeze({
+  host: "us-central1-docker.pkg.dev",
+  repositories: new Map([
+    [TARGET.project, /^[a-z0-9_-]+$/],
+    [SHARED_REGISTRY.project, /^drts$/],
+  ]),
+  names: Object.freeze([
+    "api",
+    "platform-admin-web",
+    "ops-console-web",
+    "fleet-partner-portal-web",
+    "tenant-console-web",
+    "bank-console-web",
+    "referral-embed-web",
+    "enterprise-dispatch-web",
+    "channel-partner-portal-web",
+    "passenger-app-web",
+    "agency-portal-web",
+    "migrate",
+  ]),
+  version: /^(?:@sha256:[a-f0-9]{64}|:[a-f0-9]{40})$/,
+});
+const IMAGE_MISMATCHES = Object.freeze([
+  "TYPE",
+  "REGISTRY_HOST",
+  "PROJECT",
+  "REPOSITORY",
+  "IMAGE_NAME",
+  "VERSION_FORMAT",
+]);
+function imageMismatch(value) {
+  if (typeof value !== "string") return "TYPE";
+  const [host, project, repository = "", ...rest] = value.split("/");
+  if (host !== IMAGE_CONTRACT.host) return "REGISTRY_HOST";
+  const repositoryType = IMAGE_CONTRACT.repositories.get(project);
+  if (!repositoryType) return "PROJECT";
+  const image = rest.join("/");
+  const [name] = image.split(/[@:]/);
+  const version = image.slice(name.length);
+  if (!repositoryType.test(repository)) return "REPOSITORY";
+  if (!IMAGE_CONTRACT.names.includes(name)) return "IMAGE_NAME";
+  if (!IMAGE_CONTRACT.version.test(version)) return "VERSION_FORMAT";
+  // Only the repository segment is unbounded, so it owns the length limit.
+  return value.length > 1024 ? "REPOSITORY" : undefined;
+}
+const imageType = (v) => imageMismatch(v) === undefined;
 const groupType = str(
   /^https:\/\/www\.googleapis\.com\/compute\/v1\/projects\/drts-prod-devcc-20260825\/regions\/us-central1\/networkEndpointGroups\/[a-z][a-z0-9-]{0,62}$/,
 );
@@ -377,6 +428,7 @@ function validate(value, schema, maxArray = LIMITS.pageSize) {
             : schema === revisionSchema.serviceAccount
               ? "RUNTIME_IDENTITY"
               : "TYPE_OR_SCHEMA",
+        schema === imageType ? imageMismatch(value) : undefined,
       );
     return value;
   }
@@ -821,6 +873,9 @@ function errorRecord(op, error) {
     ...(failureObservations.get(error) || {}),
     diagnosis: failureDiagnoses.get(error) || "UNKNOWN",
     code: SAFE_CODES.includes(error?.code) ? error.code : "REQUEST_FAILED",
+    ...(failureImageMismatches.has(error)
+      ? { imageMismatch: failureImageMismatches.get(error) }
+      : {}),
     ...(Number.isInteger(error?.httpStatus) &&
     error.httpStatus >= 100 &&
     error.httpStatus <= 599
@@ -1347,6 +1402,7 @@ function serialize(report) {
       httpStatus: (v) => Number.isInteger(v) && v >= 100 && v <= 599,
       code: enumOf(...SAFE_CODES),
       diagnosis: enumOf(...SAFE_DIAGNOSES),
+      imageMismatch: enumOf(...IMAGE_MISMATCHES),
       data: () => true,
     });
     requireFields(record, ["id", "kind", "status"]);
@@ -1354,6 +1410,14 @@ function serialize(report) {
       if (!["service", "job", "revision"].includes(record.kind)) fail();
       canonicalRunName(record.observedResource, projectNumber);
     }
+    // Optional: reports saved before this field existed remain serializable.
+    if (
+      record.imageMismatch !== undefined &&
+      (!["blocked", "partial"].includes(record.status) ||
+        record.diagnosis !== "IMAGE_CONTRACT" ||
+        record.code !== "MALFORMED_METADATA")
+    )
+      fail();
     if (record.status === "partial") {
       if (
         !partialSchemas[record.kind] ||
@@ -1390,6 +1454,7 @@ function serialize(report) {
           r.resource === record.resource &&
           r.code === record.code &&
           r.diagnosis === record.diagnosis &&
+          r.imageMismatch === record.imageMismatch &&
           r.observedResource === record.observedResource,
       );
       if (!record.id.endsWith(":partial") || !blocked) fail();
