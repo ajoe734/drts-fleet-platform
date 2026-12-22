@@ -559,24 +559,29 @@ describe("VOICE-CONFIRM-MODEL-MISBEHAVIOUR-SWEEP-20261222", () => {
   });
 
   describe("scenario 2: caller asks to replay after the summary already finished", () => {
-    it("a second present_confirmation after playback completed, before the caller answers, still ends in exactly one order", async () => {
+    it("a bare second present_confirmation after playback completed, before any caller interaction, is gated (no replay) and still ends in exactly one order", async () => {
       vi.useFakeTimers();
       const h = setupGeminiConfirmationRoute();
       try {
         const primary = await prepareAndPresent(h);
         await finishPlayback(primary);
         await waitForCompleted(primary);
+        // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: the model re-calling
+        // present_confirmation for the same proposal with nothing having
+        // happened since completion (no caller segment, no claimed
+        // decision, no discard-notice retry invite) is the DEV-4 spam
+        // pattern, not a legitimate caller-requested replay -- it must be
+        // gated with a fixed instruction, not replayed.
         presentConfirmation(primary, "present_replay_1");
         await vi.advanceTimersByTimeAsync(1_100);
         primary.message({ serverContent: { turnComplete: true } });
         await tick();
-        await waitFor(() => {
-          expect(
-            primary.sent.filter((f) =>
-              JSON.stringify(f).includes("confirmation_readback_completed"),
-            ).length,
-          ).toBeGreaterThanOrEqual(2);
-        });
+        expect(
+          marker(primary, "確認摘要正在播放或已播放。請靜待來電者回答"),
+        ).toBe(1);
+        expect(marker(primary, "confirmation_readback_completed")).toBe(1);
+        expect(h.counters.starts).toBe(1);
+        expect(h.counters.aborts).toBe(0);
         speakGenuineAnswer(h.route);
         await tick();
         await openIsolatedChildAndDecide(h, "confirm");

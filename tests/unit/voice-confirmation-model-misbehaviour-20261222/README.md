@@ -24,23 +24,42 @@ VOICE-LOOPBACK-PLAYBACK-MARKER-20261221 修正前「立即回覆播完」的模�
 `outcome==="ok"` 作為代理指標（`orderRequests()`），因為同樣呼叫但
 `outcome!=="ok"`（例如 `CONFIRMATION_SOURCE_AMBIGUOUS`）不會建立任何訂單。
 
-## 情境涵蓋與結果（本機 dev，`48684f183`）
+## 情境涵蓋與結果（兩張相依卡合併後重跑，`origin/dev` `29958ee29`）
 
-| 情境                                       | 子案                                               | 結果             | 備註                                                                                                                                                                                                                                                                       |
-| ------------------------------------------ | -------------------------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| (1) 播放中同提案重複 present_confirmation  | 1/3/20 次                                          | PASS             | 本卡僅驗證「最終仍能播完、確認一次」；逐次中止播放的 idempotency 缺陷由 VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 專責重現與修正（write_scope 含 `main-session-preempt.test.ts`，不在本卡範圍）                                                                         |
-| (2) 播完後要求再聽一次                     | 1 次重播                                           | PASS             | 同上，僅驗證最終結果                                                                                                                                                                                                                                                       |
-| (3) 主連線自行呼叫 respond_to_confirmation | 播放中/播完後 × confirm/reject                     | PASS             | 播放中：`completedReadback` 尚未武裝，直接進 `executeToolCall` 被拒絕（`confirm`）或安全接受（`reject`），不影響進行中播放；播完後：F4 短路（`CONFIRMATION_NOT_ARMED`）攔截 `confirm`，`reject` 為 safe-fail 不需短路                                                      |
-| (4) 來電者拒絕後主連線聲稱 confirm         | 1 案                                               | PASS             | 真實 `reject` 不清除 `completedReadback`；後續冒稱 `confirm` 被 F4 短路攔截                                                                                                                                                                                                |
-| (5) 空回合                                 | 播放中 1 次 / 等待回答 1、2 次 / 連續 3 次關閉連線 | PASS             | 播放中 `canNudge()` 因 `suppressProviderAudioForReadback` 為真而不提示；等待回答時每次 3 秒提示恰一次；第 3 次（`consecutiveNudges>=2`）觸發 `fail()` 關閉連線，無 recovery 時乾淨 retire，0 建單                                                                          |
-| (6) 覆誦後主連線繼續說話                   | 2、12、30 秒                                       | **FAIL（發現）** | 見下方「發現」                                                                                                                                                                                                                                                             |
-| (7) 來電者回答被回音檢查丟棄               | 1、2、3 次                                         | PASS             | 1、2 次皆為 `reask`（`[CONFIRMATION_ANSWER_DISCARDED]`）；第 3 次為 `limit`（`[CONFIRMATION_ANSWER_RETRY_LIMIT]`），之後真人語音仍可正常觸發隔離判斷                                                                                                                       |
-| (8) 播放中插話                             | 1 案                                               | PASS             | 真實（非回音）語音中止播放恰一次，送出 `confirmation_readback_interrupted`，不留下隔離連線                                                                                                                                                                                 |
-| (9) 播放中呼叫其他工具                     | search_service_knowledge / 新 prepare_booking      | PASS             | 兩者皆不在 `claimConfirmation` 的清除清單（只有 `present_confirmation`/`request_handoff`），不中止進行中播放；`search_service_knowledge`（parallel_read）實際上會排在目前 mutation（present_confirmation 自己的 `await playConfirmationReadback`）之後才執行，而非真正併行 |
-| (10) 斷線與重連                            | 播放中 / 等待回答時斷線                            | PASS             | 範圍限定：驗證斷線當下乾淨 retire（0 建單、無殘留隔離判斷）與全新一通電話互不污染計數；不含 `NativeProviderRecovery` 完整續傳重放語意（該語意有專屬套件 `tests/unit/voice-w7-provider-recovery-20261212`）                                                                 |
-| (11) 轉真人要求                            | 播放中 / 等待回答時                                | PASS             | `request_handoff` 一律清除 `completedReadback`；播放中中止一次、0 建單；之後冒稱 `confirm` 不再進一步放行                                                                                                                                                                  |
+兩張相依卡（VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222、
+VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222）皆已合併 dev；本分支已
+`git merge origin/dev`（無衝突）並重跑本卡測試，26/26 全數通過。情境 (2)
+的斷言已依 VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 的新契約更新：
+播放完成、來電者尚未互動時，主連線空手重呼 `present_confirmation`
+現在改為收到固定提示並被攔截（不重播、不中止），而非沿用修正前「重播並
+再完成一次」的舊行為；最終仍恰一次建單不變。情境 (6) 三案在合併
+VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222 後轉為 PASS（原發現見本
+文件下方「已修正發現」一節）。
 
-## 發現：情境 (6) 覆誦後主連線繼續說話，容量上限觸發後來電者真實答覆被誤判回音丟棄
+## 情境涵蓋與結果（本機 dev，`48684f183`，首次執行，已於上方更新區段取代）
+
+| 情境                                       | 子案                                               | 結果 | 備註                                                                                                                                                                                                                                                                       |
+| ------------------------------------------ | -------------------------------------------------- | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (1) 播放中同提案重複 present_confirmation  | 1/3/20 次                                          | PASS | 本卡僅驗證「最終仍能播完、確認一次」；逐次中止播放的 idempotency 缺陷由 VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 專責重現與修正（write_scope 含 `main-session-preempt.test.ts`，不在本卡範圍）                                                                         |
+| (2) 播完後要求再聽一次                     | 1 次重播                                           | PASS | 同上，僅驗證最終結果                                                                                                                                                                                                                                                       |
+| (3) 主連線自行呼叫 respond_to_confirmation | 播放中/播完後 × confirm/reject                     | PASS | 播放中：`completedReadback` 尚未武裝，直接進 `executeToolCall` 被拒絕（`confirm`）或安全接受（`reject`），不影響進行中播放；播完後：F4 短路（`CONFIRMATION_NOT_ARMED`）攔截 `confirm`，`reject` 為 safe-fail 不需短路                                                      |
+| (4) 來電者拒絕後主連線聲稱 confirm         | 1 案                                               | PASS | 真實 `reject` 不清除 `completedReadback`；後續冒稱 `confirm` 被 F4 短路攔截                                                                                                                                                                                                |
+| (5) 空回合                                 | 播放中 1 次 / 等待回答 1、2 次 / 連續 3 次關閉連線 | PASS | 播放中 `canNudge()` 因 `suppressProviderAudioForReadback` 為真而不提示；等待回答時每次 3 秒提示恰一次；第 3 次（`consecutiveNudges>=2`）觸發 `fail()` 關閉連線，無 recovery 時乾淨 retire，0 建單                                                                          |
+| (6) 覆誦後主連線繼續說話                   | 2、12、30 秒                                       | PASS | 原先失敗，由 VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222 修正（見下方「已修正發現」）；修正後重跑三案皆 PASS                                                                                                                                                          |
+| (7) 來電者回答被回音檢查丟棄               | 1、2、3 次                                         | PASS | 1、2 次皆為 `reask`（`[CONFIRMATION_ANSWER_DISCARDED]`）；第 3 次為 `limit`（`[CONFIRMATION_ANSWER_RETRY_LIMIT]`），之後真人語音仍可正常觸發隔離判斷                                                                                                                       |
+| (8) 播放中插話                             | 1 案                                               | PASS | 真實（非回音）語音中止播放恰一次，送出 `confirmation_readback_interrupted`，不留下隔離連線                                                                                                                                                                                 |
+| (9) 播放中呼叫其他工具                     | search_service_knowledge / 新 prepare_booking      | PASS | 兩者皆不在 `claimConfirmation` 的清除清單（只有 `present_confirmation`/`request_handoff`），不中止進行中播放；`search_service_knowledge`（parallel_read）實際上會排在目前 mutation（present_confirmation 自己的 `await playConfirmationReadback`）之後才執行，而非真正併行 |
+| (10) 斷線與重連                            | 播放中 / 等待回答時斷線                            | PASS | 範圍限定：驗證斷線當下乾淨 retire（0 建單、無殘留隔離判斷）與全新一通電話互不污染計數；不含 `NativeProviderRecovery` 完整續傳重放語意（該語意有專屬套件 `tests/unit/voice-w7-provider-recovery-20261212`）                                                                 |
+| (11) 轉真人要求                            | 播放中 / 等待回答時                                | PASS | `request_handoff` 一律清除 `completedReadback`；播放中中止一次、0 建單；之後冒稱 `confirm` 不再進一步放行                                                                                                                                                                  |
+
+## 已修正發現：情境 (6) 覆誦後主連線繼續說話，容量上限觸發後來電者真實答覆被誤判回音丟棄
+
+> 以下為本卡首次執行（`48684f183`）時的原始發現記錄。VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222
+> 已查明根因並修正：`AnswerEchoScan#checkPending` 把「預算內無法驗證」等同
+> 「確認回音」，將 `strictChecks` 毒化為 `-1` 永久鎖死 `canIsolate()`；修正後
+> 改記 `strictSkipped`，`canIsolate()` 核對 `strictChecks+strictSkipped===speech`，
+> 真回音/真不確定仍正確毒化。修正已合併 dev（`29958ee29`），本卡情境 6 三案
+> 重跑後皆 PASS，詳見上方「情境涵蓋與結果（兩張相依卡合併後重跑）」。
 
 **現象**：覆誦完整播完、來電者尚未開口時，若主連線（AI 自己的語音輸出）在覆誦完成
 後繼續「說話」，一旦這段後續語音的採樣數使
@@ -102,31 +121,39 @@ VOICE-LOOPBACK-PLAYBACK-MARKER-20261221 修正前「立即回覆播完」的模�
 無關），而真實確認摘要（多個地點、時間、乘客人數的完整覆誦）極可能超過 1.5 秒，
 這可能是高機率在真實付費通話中發生的問題，而非邊緣案例。
 
-## 未修正發現交付
+## 發現交付紀錄
 
-- 情境 (6) 的發現以 blocker 交 Supervisor 開立新修正卡（非 (1)(2)，那兩項已由
-  VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 涵蓋）。
-- 本卡只新增測試、不改動產品碼；上述修正卡合併後，情境 6 的三個子案須改為
-  PASS，才依原流程將本卡測試合併 dev。
+- 情境 (6) 的發現已以 blocker 交 Supervisor 開立修正卡
+  VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222（已合併 dev），
+  情境 (1)(2) 已由 VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 涵蓋（已合併
+  dev）。本卡全程只新增測試、未改動產品碼。
+- 兩張修正卡合併後，本分支已 `git merge origin/dev` 並重跑，26/26 全數通過；
+  情境 (2) 的斷言依新契約更新（見上方合併後結果一節），無需放寬或 skip 任何
+  既有斷言。
 
 ## 命令與結果
 
-- `pnpm exec vitest run tests/unit/voice-confirmation-model-misbehaviour-20261222/confirmation-model-misbehaviour.test.ts`
-  （26 tests，exit 1：23 passed / 3 failed，約 4.5 秒，證據：
-  `.local/voice-confirm-model-misbehaviour-sweep-20261222/run-20261222T052900Z.log`，
+- 合併兩張相依卡後重跑：
+  `pnpm exec vitest run tests/unit/voice-confirmation-model-misbehaviour-20261222/confirmation-model-misbehaviour.test.ts`
+  （26 tests，exit 0：26 passed，約 3.7 秒，證據：
+  `.local/voice-confirm-model-misbehaviour-sweep-20261222/run-20261222T073408Z-post-dev-merge.log`，
   未複製進 git）
+- 首次執行（合併前，`48684f183`）：同指令 26 tests，exit 1：23 passed / 3
+  failed（情境 6），約 4.5 秒，證據：
+  `.local/voice-confirm-model-misbehaviour-sweep-20261222/run-20261222T052900Z.log`，
+  未複製進 git
 - Targeted typecheck：`tsc --noEmit -p tests/unit/voice-confirmation-model-misbehaviour-20261222/tsconfig.json`
-  （exit 0）
-- `NODE_OPTIONS="--max-old-space-size=4096" pnpm run typecheck`
-  （全 monorepo，89 errors，均非本卡新增檔案；本卡檔案 0 errors）
+  （exit 0，合併後重跑）
 - `eslint tests/unit/voice-confirmation-model-misbehaviour-20261222 --max-warnings=0`
-  （exit 0）
+  （exit 0，合併後重跑）
 - `prettier --check tests/unit/voice-confirmation-model-misbehaviour-20261222`
-  （exit 0）
+  （exit 0，合併後重跑）
 
 ## 未驗項
 
 - 真實 Gemini Live/PBX 連線與付費模擬不在本機範圍（下一次
   VOICE-E2E-LIVE-PROVIDER-001-DEV 付費測試驗證）。
 - 情境 (10) 不含 `NativeProviderRecovery` 完整續傳重放語意（見上表備註）。
-- 情境 (6) 根因未精確定位到單一行號，由後續修正卡進一步 trace。
+- VOICE-ECHO-ANSWER-DISCARD-LONG-READBACK-20261222 的審查記錄另指出：覆誦
+  ≥5 秒時既有 windowed 比對路徑另有一項與本卡修正無關的誤判，已記錄為該卡
+  範圍外的後續追蹤項，不在本卡（情境 6 用 19.92 秒覆誦）驗證範圍內重現。
