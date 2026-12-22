@@ -1297,7 +1297,12 @@ export class VoiceConfirmationService {
         return {
           ok: false,
           errorCode: "CONFIRMATION_NOT_ARMED",
-          message: "This proposal is not the active confirmation target.",
+          message:
+            !active &&
+            proposal.status === "prepared" &&
+            Date.parse(proposal.expiresAt) > Date.now()
+              ? "The system has not played the official summary for this confirmation. If the caller wants to proceed, call present_confirmation with the same proposal_ref. Do not read the summary yourself, search for locations again, or prepare a new proposal."
+              : "This proposal is not the active confirmation target.",
         };
       }
 
