@@ -5,6 +5,7 @@ import type {
   CanonicalIdentityMembershipRecord,
   CanonicalIdentityPrincipalRecord,
   CanonicalIdentityRoleBindingRecord,
+  OpsJobRole,
   PlatformAdminUserRole,
 } from "@drts/contracts";
 
@@ -128,6 +129,31 @@ export function buildPlatformAdminRoleBindingRecord(input: {
     validTo: null,
     createdAt: input.createdAt,
     updatedAt: input.updatedAt,
+  };
+}
+
+/** One stable row per membership and job role; reassigning reuses the row. */
+export function buildOpsJobRoleBindingRecord(input: {
+  membershipId: string;
+  roleCode: OpsJobRole;
+  actorPrincipalId: string;
+  now: string;
+  validTo: string | null;
+}): CanonicalIdentityRoleBindingRecord {
+  return {
+    roleBindingId: createPlatformAdminStableId(
+      "role_binding_ops_job",
+      `${input.membershipId}:${input.roleCode}`,
+    ),
+    sourceRef: `platform_admin_user:${input.membershipId}:ops_job_role:${input.roleCode}`,
+    membershipId: input.membershipId,
+    roleCode: input.roleCode,
+    grantedByPrincipalId: input.actorPrincipalId,
+    approvalId: null,
+    validFrom: input.now,
+    validTo: input.validTo,
+    createdAt: input.now,
+    updatedAt: input.now,
   };
 }
 

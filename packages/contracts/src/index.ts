@@ -9,6 +9,7 @@ import type {
 export * from "./booking-requirements";
 export * from "./subsidy-rule";
 import type { PassengerServiceSelection } from "./passenger-app";
+import type { OpsJobRoleAssignment, OpsJobRoleChange } from "./ops-job-roles";
 import { PLATFORM_CODES } from "./platform-codes";
 import type { PlatformCode } from "./platform-codes";
 export * from "./iam-contracts";
@@ -7832,6 +7833,8 @@ export interface PlatformAdminUserRecord {
   displayName: string;
   roleCode: PlatformAdminUserRole;
   status: PlatformAdminUserStatus;
+  /** Active Ops job roles held on top of `roleCode`; empty for other accounts. */
+  opsJobRoles?: OpsJobRoleAssignment[];
   createdAt: string;
   updatedAt: string;
 }
@@ -7846,6 +7849,7 @@ export interface CreatePlatformAdminUserCommand {
 export interface UpdatePlatformAdminUserRoleCommand {
   roleCode: PlatformAdminUserRole;
   status?: PlatformAdminUserStatus;
+  opsJobRoles?: OpsJobRoleChange;
   reason: string;
 }
 
@@ -8183,6 +8187,7 @@ export * from "./platform-adapter-registry";
 export * from "./iam-policy-catalog";
 export * from "./ui-runtime";
 export * from "./ops-revenue-export";
+export * from "./ops-job-roles";
 export * from "./phase1-delta-supply-eligibility";
 export * from "./phase2-tesla-fsd-sandbox";
 export * from "./phase1-p5-s3-multi-taxi";
