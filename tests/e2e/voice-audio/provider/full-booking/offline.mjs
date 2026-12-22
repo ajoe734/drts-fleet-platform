@@ -1,3 +1,6 @@
+import { AriLoopbackProtocolCore } from "../../../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
+import { paceReturnAudio } from "./playback.mjs";
+
 import test from "node:test";
 import { spawn } from "node:child_process";
 import { publishReadback } from "./readback-ipc.mjs";
@@ -3061,4 +3064,179 @@ test("readback preserves the actual follow-up result and optional reservation re
   assert.equal(recorded, true);
   release?.();
   reference.dispose();
+});
+
+// Replace the UDP peer and WS send boundary only. Run the actual loopback
+// FIFO, packetizer and caller capture, with independently delayed delivery.
+function pacedLeg(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let elapsed = 0;
+  const now = () => elapsed;
+  t.mock.method(performance, "now", now);
+  const core = new AriLoopbackProtocolCore({
+    ariUsername: "unit",
+    ariPassword: "unit",
+    stasisAppName: "test",
+  });
+  const id = core.handleAriHttpRequest({
+    method: "POST",
+    path: "/ari/channels/externalMedia",
+    query: { app: "test", format: "ulaw", data: "session" },
+    authHeader: "Basic " + Buffer.from("unit:unit").toString("base64"),
+  }).body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
+  const rx = capture(),
+    packets = [],
+    replies = [];
+  let disabled = false;
+  const playback = paceReturnAudio(
+    {
+      ariServer: { core },
+      setNoReturnMode(value) {
+        disabled = value;
+      },
+    },
+    rx,
+    (packet) => packets.push(packet),
+    now,
+  );
+  t.after(playback.stop);
+  assert(disabled && core.externalPlaybackPacing);
+  core.mediaSockets.set(id, { sendText: (text) => replies.push(text) });
+  core.emit("media_ws_connected", { connectionId: id });
+  const frame = (value) => core.handleWorkerMediaFrame(id, value);
+  return {
+    rx,
+    playback,
+    packets,
+    replies,
+    frame,
+    tick(ms) {
+      elapsed += ms;
+      t.mock.timers.tick(ms);
+    },
+    close() {
+      core.closeMediaConnection(id);
+    },
+  };
+}
+const markerA = "aaaaaaaa-1111-4111-8111-111111111111";
+const markerB = "bbbbbbbb-1111-4111-8111-111111111111";
+
+test("paced RTP waits for the UA to receive and play all 1250 packets, drains once per WS message", (t) => {
+  const { rx, playback, packets, replies, frame, tick } = pacedLeg(t);
+  const bytes = Buffer.alloc(200000, 55);
+  frame(bytes);
+  frame("STOP_MEDIA_BUFFERING " + markerA);
+  frame(Buffer.alloc(80, 56));
+  frame("STOP_MEDIA_BUFFERING " + markerB);
+  tick(26000); // A local timer or send-based drain would be wrong here.
+  assert.equal(rx.count, 0);
+  assert.equal(packets.length, 1);
+  assert.deepEqual(replies, []);
+  for (let i = 0; i < 1250; i++) {
+    assert.equal(packets.length, i + 1);
+    playback.receive(packets[i]);
+    tick(19);
+    assert(!playback.drained);
+    assert.equal(playback.stats.drained_messages, 0);
+    assert.equal(replies.length, 0);
+    tick(1);
+  }
+  assert.equal(playback.stats.drained_messages, 1);
+  assert.equal(playback.stats.first_marker_ms, 51000);
+  assert.equal(playback.stats.first_marker_rx, 1250);
+  assert.deepEqual(rx.since(0), bytes);
+  assert.deepEqual(replies, ["MEDIA_BUFFERING_COMPLETED " + markerA]);
+  playback.receive(packets[1250]);
+  tick(9);
+  assert(!playback.drained);
+  tick(1);
+  assert(playback.drained);
+  assert.equal(rx.summary().lost, false);
+  assert.equal(playback.stats.drained_messages, 2);
+  assert.equal(playback.stats.markers, 2);
+  assert.deepEqual(
+    replies,
+    [markerA, markerB].map((id) => "MEDIA_BUFFERING_COMPLETED " + id),
+  );
+});
+
+test("paced RTP cancels unsent packets and stale markers on FLUSH, even with an old packet in flight", (t) => {
+  const { rx, playback, packets, replies, frame, tick, close } = pacedLeg(t);
+  frame(Buffer.alloc(3200, 55));
+  frame("STOP_MEDIA_BUFFERING " + markerA);
+  frame("FLUSH_MEDIA");
+  frame(Buffer.alloc(160, 56));
+  frame("STOP_MEDIA_BUFFERING " + markerB);
+  assert.equal(packets.length, 1);
+  playback.receive(packets[0]);
+  tick(20);
+  assert.deepEqual(replies, []);
+  assert.equal(packets.length, 2);
+  playback.receive(packets[0]);
+  playback.receive(packets[1]);
+  tick(20);
+  assert.deepEqual(replies, ["MEDIA_BUFFERING_COMPLETED " + markerB]);
+  assert.deepEqual(rx.since(1), Buffer.alloc(160, 56));
+  assert.equal(playback.stats.cancelled_messages, 1);
+  frame(Buffer.alloc(320, 57));
+  frame("STOP_MEDIA_BUFFERING " + markerA);
+  playback.receive(packets[2]);
+  close();
+  tick(1000);
+  assert.equal(packets.length, 3);
+  assert.equal(playback.stats.cancelled_messages, 2);
+  assert.equal(playback.stats.drained_messages, 1);
+  assert.equal(replies.length, 1);
+});
+
+test("receipt counts only successful main wire recovery sends, including before readback", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const readback = observeRoute();
+  t.after(readback.restore);
+  const { normal, session, confirmation } = localVertex(t, (Socket) =>
+    observeVertex(Socket, {
+      endpoint,
+      contracts,
+      readback,
+      publish() {},
+      stop() {
+        assert.fail("unexpected stop");
+      },
+    }),
+  );
+  const { stats } = readback;
+  let changes = 0;
+  readback.onChange = () => changes++;
+  session.enableEmptyTurnRecovery(() => true);
+  normal.frame({ serverContent: { turnComplete: true } });
+  await drain();
+  t.mock.timers.tick(2999);
+  assert.equal(stats.empty_turn_nudges, 0);
+  t.mock.timers.tick(1);
+  assert.equal(stats.empty_turn_nudges, 1);
+  assert.equal(changes, 1);
+  assert(!readback.active());
+  session.appendApplicationEvent({
+    event_type: "confirmation_readback_completed",
+    public_projection: { privateMarker },
+  });
+  session.appendApplicationEvent({
+    event_type: "confirmation_answer_discarded",
+  });
+  session.appendApplicationEvent({
+    event_type: "confirmation_answer_retry_limit",
+  });
+  const child = await confirmation();
+  const reask = normal.sent.find((data) =>
+    data.includes("[CONFIRMATION_ANSWER_DISCARDED]"),
+  );
+  assert(reask);
+  child.send(reask);
+  normal.failSend = true;
+  assert.throws(() => normal.send(reask));
+  assert.equal(stats.confirmation_reasks, 1);
+  assert.equal(stats.confirmation_retry_limits, 1);
+  assert(validReadbackStats(stats));
+  assert(!formatSafeStructuredLog(stats).includes(privateMarker));
 });

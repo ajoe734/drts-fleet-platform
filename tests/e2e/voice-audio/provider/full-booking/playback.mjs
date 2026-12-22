@@ -22,18 +22,24 @@ export function paceReturnAudio(bridge, rx, send, now) {
     first_marker_ms: null,
     first_marker_rx: null,
   };
-  let connection, flight, timer, stopped = false;
+  let connection,
+    flight,
+    timer,
+    stopped = false;
 
   // One outstanding packet. Time starts on actual UA receipt, never on
   // send(). A missing packet cannot release this or a subsequent marker.
   function pump() {
     const message = queue[0];
     if (stopped || flight || !message) return;
-    const payload = message.bytes.subarray(message.offset, message.offset + 160);
+    const payload = message.bytes.subarray(
+      message.offset,
+      message.offset + 160,
+    );
     message.offset += payload.length;
     flight = {
       message,
-      packet: encodeRtpPacket({sequenceNumber, timestamp, ssrc, payload}),
+      packet: encodeRtpPacket({ sequenceNumber, timestamp, ssrc, payload }),
     };
     sequenceNumber = (sequenceNumber + 1) & 0xffff;
     timestamp = (timestamp + payload.length) >>> 0;
@@ -69,11 +75,11 @@ export function paceReturnAudio(bridge, rx, send, now) {
     flight = undefined;
   }
 
-  core.on("media_ws_connected", ({connectionId}) => {
+  core.on("media_ws_connected", ({ connectionId }) => {
     if (connection !== undefined) stop();
     connection = connectionId;
   });
-  core.on("media_buffering_completed", ({connectionId}) => {
+  core.on("media_buffering_completed", ({ connectionId }) => {
     if (connectionId !== connection || stopped) return;
     stats.markers++;
     stats.first_marker_ms ??= now();
@@ -91,7 +97,7 @@ export function paceReturnAudio(bridge, rx, send, now) {
     } else {
       const bytes = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
       if (!bytes.length) throw Error("empty_media_frame");
-      queue.push({bytes, offset:0});
+      queue.push({ bytes, offset: 0 });
       pump();
     }
     return reply;
@@ -106,7 +112,9 @@ export function paceReturnAudio(bridge, rx, send, now) {
       timer = setTimeout(finishPacket, Math.ceil(rx.remainingMs));
     },
     get drained() {
-      return !flight && !queue.length && rx.drained && rx.count === stats.forwarded;
+      return (
+        !flight && !queue.length && rx.drained && rx.count === stats.forwarded
+      );
     },
   };
 }

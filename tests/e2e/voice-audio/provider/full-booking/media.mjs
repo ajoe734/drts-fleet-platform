@@ -163,7 +163,14 @@ async function exchange(sip, peer, method, message) {
   }
 }
 
-export async function dial({ bridge, dnis, report, dialogue, onClipSent, now }) {
+export async function dial({
+  bridge,
+  dnis,
+  report,
+  dialogue,
+  onClipSent,
+  now,
+}) {
   const sip = createSocket("udp4"),
     audio = createSocket("udp4"),
     outbound = createSocket("udp4");
@@ -174,7 +181,9 @@ export async function dial({ bridge, dnis, report, dialogue, onClipSent, now }) 
     sip.bind(0, host);
     audio.bind(0, host);
     outbound.bind(0, host);
-    await Promise.all([sip, audio, outbound].map(socket=>once(socket, "listening")));
+    await Promise.all(
+      [sip, audio, outbound].map((socket) => once(socket, "listening")),
+    );
     const peer = {
       targetHost: host,
       targetPort: bridge.sipPort,
@@ -186,7 +195,12 @@ export async function dial({ bridge, dnis, report, dialogue, onClipSent, now }) 
       callId: report.call_id,
       fromTag: randomUUID(),
     };
-    playback = paceReturnAudio(bridge, rx, (packet) => outbound.send(packet, peer.localRtpPort, host), now);
+    playback = paceReturnAudio(
+      bridge,
+      rx,
+      (packet) => outbound.send(packet, peer.localRtpPort, host),
+      now,
+    );
     report.diagnostics.playout = playback.stats;
     const returnPort = outbound.address().port;
     audio.on("message", (packet, remote) => {

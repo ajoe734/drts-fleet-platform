@@ -78,6 +78,27 @@ function projectCall(call, contracts) {
 const digest = (id) =>
   typeof id === "string" && id ? hashOpaqueId(id) : undefined;
 
+function observeRecovery(data, readback) {
+  let content;
+  try {
+    content = JSON.parse(data).clientContent;
+  } catch {
+    return;
+  }
+  if (content?.turnComplete !== true || content.turns?.length !== 1) return;
+  const turn = content.turns[0];
+  if (turn?.role !== "user" || turn.parts?.length !== 1) return;
+  const text = turn.parts[0]?.text;
+  if (typeof text !== "string") return;
+  if (text.startsWith("[EMPTY_TURN] ")) readback.stats.empty_turn_nudges++;
+  else if (text.startsWith("[CONFIRMATION_ANSWER_DISCARDED] "))
+    readback.stats.confirmation_reasks++;
+  else if (text.startsWith("[CONFIRMATION_ANSWER_RETRY_LIMIT] "))
+    readback.stats.confirmation_retry_limits++;
+  else return;
+  readback.onChange?.();
+}
+
 // One observation queue per socket. Stamp arrival before decoding. Only
 // the observer waits for a Blob, never a transport listener or send().
 export function observeVertex(
@@ -202,6 +223,17 @@ export function observeVertex(
         });
       });
       this.#sent = (data) => {
+        // Empty-turn recovery can precede the first readback. Count only
+        // successful primary socket sends, never a scheduled or cancelled
+        // timer, tool response, transcript or isolated decision request.
+        if (
+          socket === 1 &&
+          readback &&
+          typeof data === "string" &&
+          data.includes('"clientContent"')
+        ) {
+          observeRecovery(data, readback);
+        }
         const counts = dialogue();
         if (
           counts &&

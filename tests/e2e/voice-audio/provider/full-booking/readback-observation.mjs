@@ -5,6 +5,9 @@ import { readbackClock } from "./readback-ipc.mjs";
 // and RTP evidence remain independent. Keep no arguments, audio or error text.
 function emptyStats() {
   return {
+    empty_turn_nudges: 0,
+    confirmation_reasks: 0,
+    confirmation_retry_limits: 0,
     completed: 0,
     created: 0,
     cleared: 0,
