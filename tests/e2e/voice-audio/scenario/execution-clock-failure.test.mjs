@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { executeCase } from "./execution.mjs";
-import { REJECTIONS, compileCase, indexPlaybackAssets } from "./timeline.mjs";
+import {
+  REJECTIONS,
+  compileAllCases,
+  compileCase,
+  indexPlaybackAssets,
+} from "./timeline.mjs";
 import { VERIFICATION_REASONS, executeAndVerifyCase } from "./verification.mjs";
 
 const caseId = "VA-C10";
@@ -42,7 +49,7 @@ const playbackIndex = indexPlaybackAssets(
     })),
 );
 
-function driver(run, failures = {}) {
+function driver(run, failures = {}, input = { caseId, playbackIndex }) {
   const controller = new AbortController();
   const { signal } = controller;
   const remove = signal.removeEventListener.bind(signal);
@@ -64,9 +71,8 @@ function driver(run, failures = {}) {
     clean("remove");
   };
   const options = {
-    caseId,
+    ...input,
     callIdHash,
-    playbackIndex,
     signal,
     timeoutMs: 10,
     clock: {
@@ -115,6 +121,25 @@ function driver(run, failures = {}) {
   assert.equal(alarms[0].deadline, 10);
   assert.equal(getEventListeners(signal, "abort").length, 1);
 
+  function assertCleanup(deadlines = [10], turns = []) {
+    assert.equal(playbackReads, turns.length);
+    assert.deepEqual(
+      sent.map(({ media }) => media.turn_id),
+      turns,
+    );
+    assert.deepEqual(getEventListeners(signal, "abort"), []);
+    assert.deepEqual(
+      alarms.map(({ deadline, disarms }) => [deadline, disarms]),
+      deadlines.map((deadline) => [deadline, 1]),
+    );
+    assert.deepEqual(cleanup, [
+      ...deadlines.slice(1).map(() => "disarm"),
+      "remove",
+      "disarm",
+      "unsubscribe",
+    ]);
+  }
+
   return {
     done,
     observer,
@@ -129,40 +154,53 @@ function driver(run, failures = {}) {
       assert.equal(reads, before + 1);
       return accepted;
     },
-    assertStopped(deadlines = [10], turns = []) {
+    assertCleanup,
+    assertStopped(deadlines, turns) {
       const stoppedReads = reads;
-      function check() {
-        assert.equal(reads, stoppedReads);
-        assert.equal(playbackReads, turns.length);
-        assert.deepEqual(
-          sent.map(({ media }) => media.turn_id),
-          turns,
-        );
-        assert.deepEqual(getEventListeners(signal, "abort"), []);
-        assert.deepEqual(
-          alarms.map(({ deadline, disarms }) => [deadline, disarms]),
-          deadlines.map((deadline) => [deadline, 1]),
-        );
-        assert.deepEqual(cleanup, [
-          ...deadlines.slice(1).map(() => "disarm"),
-          "remove",
-          "disarm",
-          "unsubscribe",
-        ]);
-      }
-      check();
+      assertCleanup(deadlines, turns);
       observer.event(invite);
       observer.playback();
       observer.end();
       observer.error();
       controller.abort();
       for (const alarm of alarms) alarm.wake();
-      check();
+      assert.equal(reads, stoppedReads);
+      assertCleanup(deadlines, turns);
     },
   };
 }
 
+const assetRoot = new URL(
+  "../../../fixtures/voice-audio-e2e/",
+  import.meta.url,
+);
+const manifest = JSON.parse(
+  readFileSync(new URL("manifest.json", assetRoot), "utf8"),
+);
+const { playbackAssets } = await validateCorpus(manifest, { assetRoot });
+const realIndex = indexPlaybackAssets(playbackAssets);
+const plans = compileAllCases(realIndex);
+// Cases with missing material stop before subscribe (see execution.test.mjs).
+const subscribable = plans.filter((plan) => plan.gaps.length === 0);
+
 for (const run of [executeCase, executeAndVerifyCase]) {
+  test(
+    `86-case manifest: ${run.name} rejects on the first invite clock failure alone`,
+    { timeout: 2000 },
+    async () => {
+      assert.equal(plans.length, 86);
+      assert.equal(subscribable.length, 26);
+      for (const { case_id: id } of subscribable) {
+        const d = driver(run, {}, { caseId: id, playbackIndex: realIndex });
+        const failure = new Error(`${id} invite clock failed`);
+        assert.doesNotThrow(() => d.event(invite, invite.atMs, failure), id);
+        await assert.rejects(d.done, (error) => error === failure, id);
+        assert.equal(d.reads, 2, id);
+        d.assertCleanup();
+      }
+    },
+  );
+
   for (const failCleanup of [false, true]) {
     test(
       `C10 ${run.name} post-subscribe clock failure, cleanup throws=${failCleanup}`,
