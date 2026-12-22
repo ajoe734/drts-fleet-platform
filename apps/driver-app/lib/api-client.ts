@@ -113,6 +113,21 @@ export function getDriverSessionEpoch(): number {
   return driverSessionEpoch;
 }
 
+const driverSessionEpochListeners = new Set<() => void>();
+
+/** Notifies on sign-in, sign-out and driver change, but not on token refresh. */
+export function subscribeDriverSessionEpoch(listener: () => void): () => void {
+  driverSessionEpochListeners.add(listener);
+  return () => {
+    driverSessionEpochListeners.delete(listener);
+  };
+}
+
+/** The app config embedded in this build (app.config.ts). */
+export function getDriverAppConfig(): typeof Constants.expoConfig {
+  return Constants.expoConfig;
+}
+
 /**
  * `session_ended`: the session expired or was revoked (automatic sign-out);
  * an undelivered SOS is kept. `logout`: the driver logged out on purpose.
@@ -153,6 +168,7 @@ function applySession(
   session: DriverDeviceProvisioningSession | null,
   options?: { resetEpoch?: boolean },
 ) {
+  const previousEpoch = driverSessionEpoch;
   const previousDriverId =
     provisionedSession?.driverId ?? DEV_DRIVER_ID ?? null;
   const nextDriverId = session?.driverId ?? DEV_DRIVER_ID ?? null;
@@ -171,6 +187,15 @@ function applySession(
     sessionEpoch: driverSessionEpoch,
     resetEpoch: options?.resetEpoch,
   });
+  if (driverSessionEpoch !== previousEpoch) {
+    for (const listener of Array.from(driverSessionEpochListeners)) {
+      try {
+        listener();
+      } catch {
+        // A listener must never block sign-in or sign-out.
+      }
+    }
+  }
 }
 
 function setDriverIdentityIssue(message: string | null) {
