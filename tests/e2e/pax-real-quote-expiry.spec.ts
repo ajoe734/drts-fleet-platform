@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Page,
+  type Request,
+  type TestInfo,
+} from "@playwright/test";
 import {
   authority,
   bind,
@@ -222,14 +228,25 @@ type CancelCleanupOutcome = "cancel-passed" | "already-cancelled";
 // backend (e.g. the response arrived after this step's own wait budget) still
 // leaves `cancelled` false. Re-posting a cancel for that same order would only
 // ever get rejected by the backend, so check the authoritative status first
-// instead of re-submitting a cancel the order has already received.
+// instead of re-submitting a cancel the order has already received. The
+// check must confirm the *same* orderId is cancelled: a misread or wrong-order
+// authority response must never be read as "nothing left to do" here, and
+// must never cause this helper to touch any order other than the one passed
+// in, so a readback failure always still attempts the real cancel for it.
+function isConfirmedCancelled(
+  orderId: string,
+  snapshot: { order: { orderId?: string; status: string } },
+) {
+  return snapshot.order.orderId === orderId && snapshot.order.status === "cancelled";
+}
+
 export async function cleanupUnfinishedCancel(
   pax: Page,
   orderId: string,
   info: Pick<TestInfo, "attach">,
 ): Promise<CancelCleanupOutcome> {
-  const existing = await authority(pax, orderId);
-  if (existing.order.status === "cancelled") return "already-cancelled";
+  if (isConfirmedCancelled(orderId, await authority(pax, orderId)))
+    return "already-cancelled";
   const response = await pax.request.post(
     `${PAX}/api/passenger-app/rides/${orderId}/cancel`,
     {
@@ -244,8 +261,85 @@ export async function cleanupUnfinishedCancel(
       actualCancelHTTPStatus: response.status(),
     }),
   });
+  if (response.status() === 201) return "cancel-passed";
+  // The browser's own cancel attempt can still land between the read above
+  // and this re-post, so the backend correctly refuses a second cancel with
+  // a conflict. Only a confirmed same-order cancelled status may read that as
+  // success; any other outcome is a genuine cleanup failure.
+  if (isConfirmedCancelled(orderId, await authority(pax, orderId)))
+    return "already-cancelled";
   expect(response.status()).toBe(201);
   return "cancel-passed";
+}
+
+type CancelAttemptDiagnostic = {
+  targetButtonCount: number;
+  dialogSeenAtMs: number | null;
+  sameOrderRequestSeenAtMs: number | null;
+  sameOrderResponseSeenAtMs: number | null;
+  sameOrderResponseStatus: number | null;
+};
+
+// The current-ride detail page renders at most one 取消行程 button for the one
+// orderId its own URL embeds (never a per-order list), so `targetButtonCount`
+// only guards a future UI regression. What actually distinguishes "the click
+// never reached the backend" from "the backend accepted this exact order's
+// POST but answered after this attempt's own wait budget" is the recorded
+// request/response timing below; a bare TimeoutError here cannot tell them
+// apart, and must not be read as evidence for either cause by itself.
+export async function cancelRecoveredOrder(
+  pax: Page,
+  orderId: string,
+  info: Pick<TestInfo, "attach">,
+) {
+  const cancelPath = `/api/passenger-app/rides/${orderId}/cancel`;
+  const diagnostic: CancelAttemptDiagnostic = {
+    targetButtonCount: await pax
+      .getByRole("button", { name: "取消行程", exact: true })
+      .count(),
+    dialogSeenAtMs: null,
+    sameOrderRequestSeenAtMs: null,
+    sameOrderResponseSeenAtMs: null,
+    sameOrderResponseStatus: null,
+  };
+  const onRequest = (request: Request) => {
+    if (
+      diagnostic.sameOrderRequestSeenAtMs === null &&
+      new URL(request.url()).pathname === cancelPath &&
+      request.method() === "POST"
+    )
+      diagnostic.sameOrderRequestSeenAtMs = Date.now();
+  };
+  pax.on("request", onRequest);
+  try {
+    const dialog = pax.waitForEvent("dialog").then(async (value) => {
+      expect(value.type()).toBe("confirm");
+      expect(value.message()).toBe("確定要取消這趟行程嗎？");
+      diagnostic.dialogSeenAtMs = Date.now();
+      await value.accept();
+    });
+    const [response] = await Promise.all([
+      pax.waitForResponse(
+        (value) =>
+          new URL(value.url()).pathname === cancelPath &&
+          value.request().method() === "POST",
+      ),
+      dialog,
+      pax
+        .getByRole("button", { name: "取消行程", exact: true })
+        .first()
+        .click(),
+    ]);
+    diagnostic.sameOrderResponseSeenAtMs = Date.now();
+    diagnostic.sameOrderResponseStatus = response.status();
+    return response;
+  } finally {
+    pax.off("request", onRequest);
+    await info.attach("quote-expiry-recovered-cancel-attempt-diagnostic", {
+      contentType: "application/json",
+      body: JSON.stringify(diagnostic),
+    });
+  }
 }
 
 test("a real fifteen-minute quote expires without booking, then requotes and cancels one real order", async ({
@@ -630,24 +724,7 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
     await step(
       "Passenger cancels the recovered order and Ops reads the same UUID",
       async () => {
-        const dialog = pax.waitForEvent("dialog").then(async (value) => {
-          expect(value.type()).toBe("confirm");
-          expect(value.message()).toBe("確定要取消這趟行程嗎？");
-          await value.accept();
-        });
-        const [response] = await Promise.all([
-          pax.waitForResponse(
-            (value) =>
-              new URL(value.url()).pathname ===
-                `/api/passenger-app/rides/${orderId}/cancel` &&
-              value.request().method() === "POST",
-          ),
-          dialog,
-          pax
-            .getByRole("button", { name: "取消行程", exact: true })
-            .first()
-            .click(),
-        ]);
+        const response = await cancelRecoveredOrder(pax, orderId, info);
         expect(response.status()).toBe(201);
         expect((await authority(pax, orderId)).order.status).toBe("cancelled");
         cancelled = true;
