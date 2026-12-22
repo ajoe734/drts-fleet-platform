@@ -158,7 +158,6 @@ class DispatchSafetyTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "worker_process_tree_cpu_ticks", return_value={}))
         self.enterContext(mock.patch.object(runtime, "worker_unit_cpu_usage", return_value=None))
         self.enterContext(mock.patch.object(runtime, "reap_finished_children", return_value=0))
-        self.enterContext(mock.patch.object(runtime.OptionalAutomation, "reconcile", return_value=False))
         for name in ("maintain_disk_guard", "ensure_candidate_lifecycle_migration", "sync_github_bus",
                      "cleanup_inactive_worker_worktrees", "refresh_control_plane_summary", "_sd_notify",
                      "log_runtime_summary"):
