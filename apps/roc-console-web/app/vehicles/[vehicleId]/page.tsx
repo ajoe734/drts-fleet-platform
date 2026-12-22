@@ -121,6 +121,7 @@ export default async function VehicleDetailPage({
         </Pill>
       </div>
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}

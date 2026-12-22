@@ -3,6 +3,7 @@ import {
   parseVoiceProviderToolCall,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
+  type VoiceVerificationMethod,
 } from "@drts/contracts";
 import { VoiceMediaProviderError } from "../../media-provider";
 import {
@@ -101,6 +102,15 @@ export interface OpenAiRealtimeDuplexSessionOptions {
    * source yet; a verified wiring is for whichever task first correlates
    * this session with a live `VoiceMediaOutputFence` sequence counter. */
   getPlaybackSequence?: () => number;
+  /** Currently-deliverable identity-verification methods (apps/api's
+   * `availableVoiceIdentityMethods`, surfaced over the wire today via
+   * `VoiceApiClient.admitPbxCall`'s `availableVerificationMethods` field)
+   * this session should advertise via `begin_identity_verification`'s
+   * `method` enum -- narrowed or, if empty, the tool removed entirely; see
+   * `buildProviderToolCatalog`'s own doc (`@drts/contracts`). Omitted
+   * (every composition caller today -- no native-voice provider account is
+   * verified yet, UV-EXEC-027/028) keeps the static enum, unchanged. */
+  availableVerificationMethods?: readonly VoiceVerificationMethod[];
 }
 
 export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
@@ -185,6 +195,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   private readonly seenEventIdSet = new Set<string>();
   private readonly callerLegId: string;
   private readonly getPlaybackSequence: () => number;
+  private readonly availableVerificationMethods:
+    | readonly VoiceVerificationMethod[]
+    | undefined;
   /** Queued application events a transport gap (not yet connected, or
    * between reconnects) prevented from being sent immediately -- flushed as
    * soon as a new transport opens, instead of being dropped (VCS-OPENAI-001
@@ -275,11 +288,18 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     );
     this.callerLegId = options.callerLegId ?? "";
     this.getPlaybackSequence = options.getPlaybackSequence ?? (() => 0);
+    this.availableVerificationMethods = options.availableVerificationMethods;
     this.sessionConfig = {
       type: "realtime",
       output_modalities: ["audio"],
       instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
-      tools: getRealtimeVoiceTools(),
+      tools: getRealtimeVoiceTools(
+        this.availableVerificationMethods
+          ? {
+              availableVerificationMethods: this.availableVerificationMethods,
+            }
+          : undefined,
+      ),
       audio: {
         input: {
           format: toOpenAiRealtimeGaAudioFormat(profile.inputAudioFormat),
@@ -664,7 +684,14 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       response: {
         output_modalities: ["audio"],
         instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
-        tools: getRealtimeVoiceTools(),
+        tools: getRealtimeVoiceTools(
+          this.availableVerificationMethods
+            ? {
+                availableVerificationMethods:
+                  this.availableVerificationMethods,
+              }
+            : undefined,
+        ),
       },
     });
   }

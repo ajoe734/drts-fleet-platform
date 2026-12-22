@@ -701,12 +701,26 @@ describe("NATIVE-EXISTING-EAS-HOSTED-BUILD-LOOKUP-20261123", () => {
     expect(wf).toContain(
       "run: node operations/verification/native-existing-builds/lookup.cjs guard",
     );
-    expect(wf).toContain(
-      "run: node operations/verification/native-existing-builds/lookup.cjs lookup",
+    const steps = wf.split("\n      - ");
+    const readback = steps.find((step) =>
+      step.includes(
+        "run: node operations/verification/native-existing-builds/lookup.cjs lookup",
+      ),
     );
-    expect(wf).toContain(
+    expect(readback).toContain("id: existing_build_lookup");
+    expect(readback).toContain("if: ${{ inputs.mode == 'lookup-existing' }}");
+    const uploads = steps.filter((step) =>
+      step.includes("uses: actions/upload-artifact"),
+    );
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]).toContain(
+      "if: ${{ always() && inputs.mode == 'lookup-existing' && steps.existing_build_lookup.outputs.receipt_written == 'true' }}",
+    );
+    expect(uploads[0]).toContain(
       "path: .artifacts/native-existing-builds/driver-existing-builds-receipt.json",
     );
+    expect(uploads[0]).toContain("include-hidden-files: true");
+    expect(uploads[0]).toContain("if-no-files-found: error");
     expect(wf).toContain(
       "if: ${{ (inputs.mode || 'build') == 'build' && inputs.submit == false }}",
     );

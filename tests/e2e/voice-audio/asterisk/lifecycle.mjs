@@ -186,6 +186,34 @@ function validateSignal(signal, path) {
   );
 }
 
+// Capture the UA's own ID before any probes run. Keep an invalid session
+// distinct from verification of a standalone record with no UA involved.
+function captureUaIdentity(session) {
+  try {
+    const callIdHash =
+      session != null && Object.hasOwn(session, "callIdHash")
+        ? session.callIdHash
+        : undefined;
+    if (callIdHash === undefined) return { reason: "ua_call_id_missing" };
+    hash(callIdHash, "lifecycle.ua.callIdHash");
+    return { callIdHash };
+  } catch {
+    // An unreadable ID must not prevent control of the live handle.
+    return { reason: "ua_call_id_invalid" };
+  }
+}
+
+function checkUaCorrelation(identity, sipCheck, sip) {
+  if (identity.reason) return { status: "fail", reasons: [identity.reason] };
+  if (!sipCheck.sipValid) {
+    return { status: sipCheck.status, reasons: ["ua_sip_unverified"] };
+  }
+  // SIP is already bound to ARI, both RTP directions and the hangup.
+  return identity.callIdHash === sip.callIdHash
+    ? { status: "pass", reasons: [] }
+    : { status: "fail", reasons: ["ua_sip_call_id_mismatch"] };
+}
+
 function checkSipCorrelation(sip, inCallCheck, inCall) {
   if (sip === undefined) {
     return {
@@ -343,6 +371,11 @@ function checkHangupCorrelation(
     if (hangup.endedMs < ari.externalMediaStartedMs) {
       reasons.push("hangup_before_external_media_start");
     }
+    // The event and channel end share the execution clock, even if the
+    // probe retrieves the hangup after teardown.
+    if (hangup.endedMs > ari.channelEndedMs) {
+      reasons.push("hangup_after_channel_end");
+    }
   }
   return {
     status: reasons.length ? "fail" : "pass",
@@ -411,6 +444,10 @@ function aggregateStatuses(statuses) {
  * ExternalMedia/RTP/hangup-cause correlation plus extended zero-orphan checks.
  */
 export function verifyLifecycleEvidence(record) {
+  return verifyEvidence(record, null);
+}
+
+function verifyEvidence(record, uaIdentity) {
   const path = "lifecycle";
   check(isPlainObject(record), path, "expected_object");
   commitSha(record.candidateSha, `${path}.candidateSha`);
@@ -446,6 +483,8 @@ export function verifyLifecycleEvidence(record) {
 
   const sipRaw = checkSipCorrelation(record.sip, inCallCheck, record.inCall);
   const sipCheck = { status: sipRaw.status, reasons: sipRaw.reasons };
+  const uaCheck =
+    uaIdentity && checkUaCorrelation(uaIdentity, sipRaw, record.sip);
   const rtpCheck = checkRtpCorrelation(
     record.rtp,
     runNamespaceHash,
@@ -464,8 +503,15 @@ export function verifyLifecycleEvidence(record) {
     record.sip,
   );
   const orphanCheck = checkZeroOrphans(record.postHangup, postHangupCheck);
+  if (uaCheck && uaCheck.status !== "pass" && orphanCheck.zeroOrphans) {
+    // Keep measured counts. They cannot attest cleanup of the started call.
+    orphanCheck.status = "blocked";
+    orphanCheck.zeroOrphans = false;
+    orphanCheck.reasons.push("ua_session_unverified");
+  }
 
   const correlationStatus = aggregateStatuses([
+    ...(uaCheck ? [uaCheck.status] : []),
     sipCheck.status,
     rtpCheck.status,
     hangupCheck.status,
@@ -475,9 +521,7 @@ export function verifyLifecycleEvidence(record) {
     preStartCheck.status,
     inCallCheck.status,
     postHangupCheck.status,
-    sipCheck.status,
-    rtpCheck.status,
-    hangupCheck.status,
+    correlationStatus,
     orphanCheck.status,
   ]);
 
@@ -495,6 +539,7 @@ export function verifyLifecycleEvidence(record) {
     },
     correlation: {
       status: correlationStatus,
+      ...(uaCheck ? { ua: uaCheck } : {}),
       sip: sipCheck,
       rtp: rtpCheck,
       hangup: hangupCheck,
@@ -547,6 +592,8 @@ function deriveEvidenceFailureReason(evidence) {
     return "orphan_resources_remaining";
   if (evidence.correlation.sip.status === "fail")
     return "sip_correlation_failed";
+  if (evidence.correlation.ua?.status === "fail")
+    return "ua_correlation_failed";
   if (evidence.correlation.rtp.status === "fail")
     return "rtp_correlation_failed";
   if (evidence.correlation.hangup.status === "fail")
@@ -794,7 +841,7 @@ export async function runAsteriskLifecycle(request) {
   let finalStatus = null;
   let abortedAfterReady = false;
   let uaCalled = false;
-  let callSession = null;
+  let uaIdentity = { reason: "ua_call_id_missing" };
   let callOutcome = "completed";
   const errors = [];
   let capturedBuild;
@@ -825,14 +872,17 @@ export async function runAsteriskLifecycle(request) {
             `inspectRuntime status was ${afterStartSnapshot?.status}`,
         });
       } else {
+        let handle;
         try {
           uaCalled = true;
-          callSession = await ua.startCall({
+          const session = await ua.startCall({
             runNamespaceHash,
             candidateSha,
             preStart: captureEvidence(capturedPreStart),
             signal,
           });
+          uaIdentity = captureUaIdentity(session);
+          handle = session?.handle;
         } catch (error) {
           errors.push({
             code: "ua_start_failed",
@@ -843,8 +893,8 @@ export async function runAsteriskLifecycle(request) {
         const baseCtx = {
           runNamespaceHash,
           candidateSha,
-          callIdHash: callSession?.callIdHash,
-          handle: callSession?.handle,
+          callIdHash: uaIdentity.callIdHash,
+          handle,
         };
 
         if (errors.length === 0) {
@@ -962,24 +1012,36 @@ export async function runAsteriskLifecycle(request) {
     );
   }
 
-  const evidence = verifyLifecycleEvidence({
-    candidateSha,
-    runNamespaceHash,
-    callOutcome,
-    build: capturedBuild,
-    preStart: capturedPreStart,
-    inCall,
-    postHangup,
-    sip,
-    rtp,
-    hangup,
-  });
+  const evidence = verifyEvidence(
+    {
+      candidateSha,
+      runNamespaceHash,
+      callOutcome,
+      build: capturedBuild,
+      preStart: capturedPreStart,
+      inCall,
+      postHangup,
+      sip,
+      rtp,
+      hangup,
+    },
+    uaIdentity,
+  );
 
   if (!stopOk) {
     errors.unshift({
       code: "runtime_stop_failed",
       detail: stopResult?.reason ?? "stopRuntime did not confirm stopped",
     });
+    // Counts probed before a confirmed exit cannot attest the runtime
+    // process itself left no orphaned resources; mirror finishCancellation's
+    // runtimeError handling so completed/interrupted calls cannot report
+    // zero orphans off an unconfirmed stop.
+    if (evidence.orphanCheck.status === "pass") {
+      evidence.orphanCheck.status = "fail";
+      evidence.orphanCheck.zeroOrphans = false;
+      evidence.orphanCheck.reasons.push("runtime_stop_failed");
+    }
   }
 
   let status;

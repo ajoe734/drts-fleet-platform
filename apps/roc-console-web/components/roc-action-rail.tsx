@@ -12,7 +12,7 @@ import {
   submitRocWriteAction,
   type ActionReceipt,
   type ResourceActionDescriptor,
-} from "@/lib/action-runtime";
+} from "../lib/action-runtime";
 
 const theme = buildCanvasTheme({
   surface: "roc",
@@ -120,9 +120,7 @@ export function RocActionRail({ items, labels }: RocActionRailProps) {
               border: `1px solid ${theme.border}`,
             }}
           >
-            <div
-              style={{ display: "flex", flexDirection: "column", gap: 4 }}
-            >
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <span
                 style={{
                   fontSize: 13,

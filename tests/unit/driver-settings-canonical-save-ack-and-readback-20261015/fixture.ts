@@ -52,20 +52,27 @@ export function createSettingsFixture() {
   let enabled = true;
   let automatic = false;
 
-  const query = vi.fn((sql: string, params?: unknown[]) => {
-    if (!params) {
+  const query = vi.fn((sql: string, params: unknown[] = []) => {
+    if (/^\s*SELECT\b/i.test(sql)) {
       expect(sql).toContain("FROM ops.phase1_driver_settings");
-      const sorted = [...records.values()].sort((a, b) =>
-        b.updatedAt.localeCompare(a.updatedAt),
-      );
+      if (params.length) {
+        expect(sql).toContain("driver_id = ANY($1::text[])");
+        expect(params).toHaveLength(1);
+        expect(params[0]).toBeInstanceOf(Array);
+      }
+      const requested = params.length ? new Set(params[0] as string[]) : null;
+      const sorted = [...records.entries()]
+        .filter(([id]) => !requested || requested.has(id))
+        .sort(([, a], [, b]) => b.updatedAt.localeCompare(a.updatedAt));
       return Promise.resolve({
-        rows: sorted.map((entry) => ({
+        rows: sorted.map(([driverId, entry]) => ({
+          driver_id: driverId,
           record: JSON.parse(entry.json) as DriverSettings,
         })),
       });
     }
 
-    expect(sql).toContain("INSERT INTO ops.phase1_driver_settings");
+    expect(sql).toMatch(/^\s*INSERT INTO ops\.phase1_driver_settings\b/i);
     expect(sql).toContain("$3::jsonb");
     expect(params).toHaveLength(3);
     const driverId = params[0] as string;

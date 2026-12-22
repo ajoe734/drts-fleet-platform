@@ -19,7 +19,15 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   voiceAgentToolCallSchema,
@@ -319,6 +327,57 @@ describe.skipIf(!connectionString)(
       },
     );
 
+    // Same wiring, but against the real PassengerOtpService with no SMS
+    // provider configured at all (VOICE-AUTH-CHANNEL-PARITY-20261220 C10-1):
+    // proves the currently-offline state is honored through the real
+    // gateway, not just a mocked otp service.
+    const otpServiceSmsUnconfigured = new PassengerOtpService(
+      createMemoryOtpStore(),
+      {
+        findOrCreateByIdentity: async (_provider: string, target: string) => ({
+          drtsPassengerId: `pax_${target}`,
+        }),
+        issueSession: async (drtsPassengerId: string) => ({
+          accessToken: `tok_${drtsPassengerId}`,
+          refreshToken: `ref_${drtsPassengerId}`,
+        }),
+      } as never,
+      null,
+      {
+        availability: () => "not_configured",
+        sendOtp: async () => {
+          throw new Error("sendOtp must never be called when not_configured");
+        },
+      } as never,
+      {
+        pepper: "voice-r03-history-order-auth-otp-pepper-32chars",
+        fromEmail: "",
+        ipHourlyLimit: 100,
+        trustedProxyHops: 0,
+      },
+    );
+    const domainPortsSmsUnconfigured = new VoiceDomainToolPorts(
+      new VoiceHandoffToolPorts(repository, handoffService),
+      undefined,
+      undefined,
+      {
+        sessions: {} as never,
+        sessionRepository,
+        contacts: {} as never,
+        repository,
+        drafts,
+        confirmation: confirmationService,
+        credential: "r03-history-order-auth",
+      },
+      undefined,
+      undefined,
+      {
+        ownedMobility: owned,
+        otp: otpServiceSmsUnconfigured,
+        handoffService,
+      },
+    );
+
     beforeAll(async () => {
       process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION = "v1";
       process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY = randomBytes(
@@ -419,6 +478,8 @@ describe.skipIf(!connectionString)(
       passengerPhone: string;
       bookerPhone?: string;
       passengerFieldPhone?: string;
+      requestedAt?: string;
+      status?: OwnedOrderRecord["status"];
       createdAt?: string;
       updatedAt?: string;
       usePrepareVoiceOrderShape?: boolean;
@@ -435,14 +496,15 @@ describe.skipIf(!connectionString)(
       const intentId = randomUUID();
       const passengerName = "測試乘客";
       const bookerPhone = input.bookerPhone ?? input.passengerPhone;
+      const product = input.requestedAt ? "taxi_reservation" : "taxi_realtime";
       const qualification: BookingQualification = {
         resourceScopeId: input.scopeId,
         scopeVersion: 1,
         runtimeProfileCode: "ordinary_taxi" as const,
-        serviceProductCode: "taxi_realtime" as const,
-        requestedAt: now,
+        serviceProductCode: product,
+        requestedAt: input.requestedAt ?? now,
         timeZone: "Asia/Taipei" as const,
-        timingMode: "on_demand" as const,
+        timingMode: input.requestedAt ? "scheduled" : "on_demand",
         pickup: {
           rawText: "台北市信義區市府路1號",
           selectedCandidateId: "cand_p",
@@ -477,7 +539,7 @@ describe.skipIf(!connectionString)(
         },
         serviceArea: {
           decision: "serviceable" as const,
-          serviceProductType: "taxi_realtime" as const,
+          serviceProductType: product,
           evaluatedAt: now,
           stops: [
             {
@@ -536,7 +598,8 @@ describe.skipIf(!connectionString)(
           name: passengerName,
           phone: input.passengerFieldPhone ?? input.passengerPhone,
         },
-        status: "created",
+        status: input.status ?? "created",
+        cancelledAt: input.status === "cancelled" ? updatedAt : null,
         createdAt: now,
         updatedAt,
         ...(input.usePrepareVoiceOrderShape
@@ -580,6 +643,7 @@ describe.skipIf(!connectionString)(
       args: Record<string, unknown>,
       execRef: string,
       answer?: Awaited<ReturnType<typeof captureR03CallerEvidence>>,
+      domainPortsOverride: VoiceDomainToolPorts = domainPorts,
     ) {
       const issued = capabilityService.issue(WORKLOAD_IDENTITY, {
         voiceSessionId: session.voiceSessionId,
@@ -593,7 +657,7 @@ describe.skipIf(!connectionString)(
         capabilityGuard,
         repository,
         authorization,
-        domainPorts,
+        domainPortsOverride,
         {
           headers: { authorization: `Bearer ${issued.token}` },
           deadline: Date.now() + 20_000,
@@ -687,6 +751,25 @@ describe.skipIf(!connectionString)(
       return order;
     }
 
+    async function identityChallengeIssuedRows(voiceSessionId: string) {
+      const res = await pool.query<{ method: string | null }>(
+        `SELECT public_projection->>'method' AS method
+         FROM voice.application_event
+         WHERE voice_session_id = $1 AND event_type = 'identity_verification_challenge_issued'
+         ORDER BY event_sequence ASC`,
+        [voiceSessionId],
+      );
+      return res.rows;
+    }
+
+    async function identityGrantCount(voiceSessionId: string) {
+      const res = await pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM voice.identity_grant WHERE voice_session_id = $1",
+        [voiceSessionId],
+      );
+      return Number(res.rows[0]?.count ?? "0");
+    }
+
     async function completeOtpViaGateway(
       session: { voiceSessionId: string; scopeId: string },
       phone: string,
@@ -723,6 +806,313 @@ describe.skipIf(!connectionString)(
       expect(complete.outcome).toBe("ok");
       return complete;
     }
+
+    it("VOICE-AUTH-CHANNEL-PARITY-20261220 rejects verification methods with no connected delivery channel against the real PassengerOtpService instead of silently sending SMS", async () => {
+      const brandId = `chan_${randomUUID().slice(0, 8)}`;
+      const scopeId = await createScope({ brandId });
+      const session = await createVoiceSession({ scopeId, brandId });
+      const phone = "0912000777";
+
+      for (const method of [
+        "voice_otp",
+        "callback_otp",
+        "agent_assisted",
+      ] as const) {
+        const begin = await runGatewayTool(
+          session,
+          "begin_identity_verification",
+          {
+            purpose: "booking_access",
+            method,
+            target: { kind: "claimed_contact", phone },
+          },
+          `begin_gating_${method}`,
+        );
+        expect(begin.outcome).toBe("unavailable");
+        expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
+        expect(begin.data.available_methods).toEqual(["sms_otp"]);
+        // No SMS must have been dispatched for these unsupported methods.
+        expect(sentOtpByPhone.has(normalizePhoneForOwnershipMatch(phone))).toBe(
+          false,
+        );
+      }
+      // No challenge was ever issued or persisted, and no grant exists, for
+      // any of the three rejected methods above.
+      expect(await identityChallengeIssuedRows(session.voiceSessionId)).toEqual(
+        [],
+      );
+      expect(await identityGrantCount(session.voiceSessionId)).toBe(0);
+
+      // sms_otp remains genuinely available and still succeeds via the real
+      // PassengerOtpService/SmsPort wiring.
+      const complete = await completeOtpViaGateway(session, phone);
+      expect(complete.data.purpose).toBe("booking_access");
+
+      // Exactly one challenge was ever issued (for the successful sms_otp
+      // attempt), and its recorded method matches the grant it produced.
+      const issuedRows = await identityChallengeIssuedRows(
+        session.voiceSessionId,
+      );
+      expect(issuedRows).toEqual([{ method: "sms_otp" }]);
+      const grantRow = await pool.query<{ verified_method: string }>(
+        "SELECT verified_method FROM voice.identity_grant WHERE grant_ref = $1",
+        [String(complete.data.grant_ref)],
+      );
+      expect(grantRow.rows[0]?.verified_method).toBe(issuedRows[0]?.method);
+    });
+
+    it("VOICE-AUTH-CHANNEL-PARITY-20261220 rejects a landline/non-mobile destination for sms_otp honestly against the real PassengerOtpService, with zero persisted writes, and records the actual delivery channel on a subsequent success", async () => {
+      const brandId = `chan_landline_${randomUUID().slice(0, 8)}`;
+      const scopeId = await createScope({ brandId });
+      const session = await createVoiceSession({ scopeId, brandId });
+      const landlinePhone = "0223456789";
+
+      const begin = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: landlinePhone },
+        },
+        "begin_landline",
+      );
+      expect(begin.outcome).toBe("unavailable");
+      expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      // SMS itself is connected; only this specific landline destination
+      // cannot receive it, so the model may retry with another number.
+      expect(begin.data.available_methods).toEqual(["sms_otp"]);
+      expect(begin.suggested_next_actions).toEqual([
+        "begin_identity_verification",
+        "request_handoff",
+      ]);
+      // No SMS dispatched, and no challenge/grant row persisted for the
+      // rejected destination.
+      expect(
+        sentOtpByPhone.has(normalizePhoneForOwnershipMatch(landlinePhone)),
+      ).toBe(false);
+      expect(await identityGrantCount(session.voiceSessionId)).toBe(0);
+      expect(await identityChallengeIssuedRows(session.voiceSessionId)).toEqual(
+        [],
+      );
+
+      // The same landline in its +886 international format must be rejected
+      // identically, against the real PassengerOtpService's canonicalOtpTarget
+      // normalization, instead of being accepted and failing later at the SMS
+      // adapter with no persisted-write guarantee.
+      const landlinePhoneIntl = "+886223456789";
+      const beginIntl = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone: landlinePhoneIntl },
+        },
+        "begin_landline_intl",
+      );
+      expect(beginIntl.outcome).toBe("unavailable");
+      expect(beginIntl.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(beginIntl.data.available_methods).toEqual(["sms_otp"]);
+      expect(beginIntl.suggested_next_actions).toEqual([
+        "begin_identity_verification",
+        "request_handoff",
+      ]);
+      expect(
+        sentOtpByPhone.has(normalizePhoneForOwnershipMatch(landlinePhoneIntl)),
+      ).toBe(false);
+      expect(await identityGrantCount(session.voiceSessionId)).toBe(0);
+      expect(await identityChallengeIssuedRows(session.voiceSessionId)).toEqual(
+        [],
+      );
+
+      // A genuinely SMS-capable mobile number on the same session still
+      // succeeds, and the persisted grant records the actual channel used.
+      const mobilePhone = "0912000888";
+      const complete = await completeOtpViaGateway(
+        session,
+        mobilePhone,
+        "booking_access",
+        "landline_fallback",
+      );
+      const grantRow = await pool.query<{ verified_method: string }>(
+        "SELECT verified_method FROM voice.identity_grant WHERE grant_ref = $1",
+        [String(complete.data.grant_ref)],
+      );
+      expect(grantRow.rows[0]?.verified_method).toBe("sms_otp");
+      const issuedRows = await identityChallengeIssuedRows(
+        session.voiceSessionId,
+      );
+      expect(issuedRows).toEqual([{ method: "sms_otp" }]);
+      expect(grantRow.rows[0]?.verified_method).toBe(issuedRows[0]?.method);
+    });
+
+    it("VOICE-AUTH-CHANNEL-PARITY-20261220 rejects begin_identity_verification through the real gateway when no SMS provider is configured at all, suggesting a handoff instead of a dead-end retry", async () => {
+      const brandId = `chan_offline_${randomUUID().slice(0, 8)}`;
+      const scopeId = await createScope({ brandId });
+      const session = await createVoiceSession({ scopeId, brandId });
+      const phone = "0912000444";
+
+      const begin = await runGatewayTool(
+        session,
+        "begin_identity_verification",
+        {
+          purpose: "booking_access",
+          method: "sms_otp",
+          target: { kind: "claimed_contact", phone },
+        },
+        "begin_offline",
+        undefined,
+        domainPortsSmsUnconfigured,
+      );
+      expect(begin.outcome).toBe("unavailable");
+      expect(begin.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(begin.data.available_methods).toEqual([]);
+      expect(begin.suggested_next_actions).toEqual(["request_handoff"]);
+      expect(sentOtpByPhone.has(normalizePhoneForOwnershipMatch(phone))).toBe(
+        false,
+      );
+      expect(await identityGrantCount(session.voiceSessionId)).toBe(0);
+      expect(await identityChallengeIssuedRows(session.voiceSessionId)).toEqual(
+        [],
+      );
+
+      // The same session's list_bookings also follows the offline state
+      // instead of suggesting a tool call that is guaranteed to fail.
+      const list = await runGatewayTool(
+        session,
+        "list_bookings",
+        {},
+        "list_offline",
+        undefined,
+        domainPortsSmsUnconfigured,
+      );
+      expect(list.outcome).toBe("needs_identity");
+      expect(list.data.available_methods).toEqual([]);
+      expect(list.suggested_next_actions).toEqual(["request_handoff"]);
+    });
+
+    it("C09 filters OTP-authorized trips by Taipei pickup day, status and hint with stable time ties", async () => {
+      const brandId = `query_${randomUUID().slice(0, 8)}`;
+      const scopeId = await createScope({ brandId });
+      const session = await createVoiceSession({ scopeId, brandId });
+      const now = Date.now();
+      // Tomorrow starts at 16:00 UTC on today's Taipei calendar date.
+      const start = new Date(now + 8 * 3_600_000).setUTCHours(16, 0, 0, 0);
+      const tomorrow = new Date(start + 8 * 3_600_000)
+        .toISOString()
+        .slice(0, 10);
+      const common = {
+        scopeId,
+        brandId,
+        passengerPhone: "0912345678",
+        createdAt: new Date(now - 86_400_000).toISOString(),
+      };
+      const completed = await seedHistoricalOrder({
+        ...common,
+        status: "completed",
+      });
+      const midnight = new Date(start).toISOString();
+      const second = await seedHistoricalOrder({
+        ...common,
+        orderId: `b_${brandId}`,
+        requestedAt: midnight,
+        status: "cancelled",
+      });
+      const first = await seedHistoricalOrder({
+        ...common,
+        orderId: `a_${brandId}`,
+        requestedAt: midnight,
+      });
+      const late = await seedHistoricalOrder({
+        ...common,
+        requestedAt: new Date(start + 86_400_000 - 1).toISOString(),
+      });
+      const after = await seedHistoricalOrder({
+        ...common,
+        requestedAt: new Date(start + 86_400_000).toISOString(),
+      });
+      const foreign = await seedHistoricalOrder({
+        ...common,
+        passengerPhone: "0900111222",
+        requestedAt: midnight,
+        status: "cancelled",
+      });
+
+      const list = (args: Record<string, unknown>) =>
+        runGatewayTool(session, "list_bookings", args, randomUUID());
+      expect((await list({ hint: foreign.orderId })).outcome).toBe(
+        "needs_identity",
+      );
+      await completeOtpViaGateway(session, "+886912345678");
+      expect((await list({})).data.bookings).toMatchObject([
+        { booking_ref: after.orderId },
+        { booking_ref: late.orderId },
+        { booking_ref: first.orderId },
+        { booking_ref: second.orderId },
+        { booking_ref: completed.orderId },
+      ]);
+      const range = { from: tomorrow, to: tomorrow };
+      const expected = [
+        { booking_ref: late.orderId },
+        { booking_ref: first.orderId, requested_at: midnight },
+        { booking_ref: second.orderId, status: "cancelled" },
+      ];
+      expect((await list(range)).data.bookings).toMatchObject(expected);
+      const halfMs = `${tomorrow}T00:00:00.0005+08:00`;
+      expect(
+        (await list({ from: midnight, to: halfMs })).data.bookings,
+      ).toMatchObject([
+        { booking_ref: first.orderId },
+        { booking_ref: second.orderId },
+      ]);
+      expect(
+        (await list({ from: halfMs, to: tomorrow })).data.bookings,
+      ).toMatchObject([{ booking_ref: late.orderId }]);
+      expect(
+        (
+          await list({
+            from: `${tomorrow}T00:00+08:00`,
+            to: new Date(start + 86_400_000).toISOString(),
+          })
+        ).data.bookings,
+      ).toMatchObject(expected);
+      expect((await list({ status: "completed" })).data.bookings).toMatchObject(
+        [{ booking_ref: completed.orderId }],
+      );
+      expect(await list({ ...range, status: "completed" })).toMatchObject({
+        outcome: "ok",
+        data: { bookings: [] },
+      });
+      expect(await list({ from: "2026-02-30" })).toMatchObject({
+        outcome: "needs_input",
+        data: { bookings: [] },
+      });
+      const denied = await list({ hint: foreign.orderId });
+      expect(denied).toMatchObject({
+        outcome: "needs_input",
+        data: { bookings: [] },
+      });
+      expect(JSON.stringify(denied)).not.toContain(foreign.orderId);
+
+      // Pin only the relative-day queries in case the test straddles midnight.
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        const hint = "明天那一趟";
+        expect(await list({ hint })).toMatchObject({
+          outcome: "needs_input",
+          data: { bookings: [] },
+        });
+        expect(await list({ hint, status: "cancelled" })).toMatchObject({
+          outcome: "ok",
+          data: {
+            bookings: [{ booking_ref: second.orderId, status: "cancelled" }],
+          },
+        });
+      } finally {
+        clock.mockRestore();
+      }
+    });
 
     it("authorizes historical orders after booking_access OTP on a new session (list_bookings, get_booking, prepare_booking_cancellation) across local/E.164/prepareVoiceOrder shapes", async () => {
       const brandA = `brand_a_${randomUUID().slice(0, 8)}`;

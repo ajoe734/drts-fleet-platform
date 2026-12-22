@@ -80,12 +80,21 @@ export function canonicalOtpTarget(
     return normalized.toLowerCase();
   }
   if (provider !== "phone") validation();
+  // Taiwan mobile is always country code 886 followed by 9 and 8 more digits,
+  // in local (09...) or international (+886.../886...) form. Any other
+  // Taiwan-targeted number (a landline, in either format) is rejected here,
+  // before any OTP record exists or SMS is attempted, so both formats of the
+  // same non-mobile destination fail identically instead of one slipping
+  // past this check only to fail later at the SMS adapter.
+  const taiwanCountryCode = /^\+?886([0-9]{7,9})$/.exec(normalized);
   const phone = /^09[0-9]{8}$/.test(normalized)
     ? `+886${normalized.slice(1)}`
-    : /^8869[0-9]{8}$/.test(normalized)
-      ? `+${normalized}`
+    : taiwanCountryCode
+      ? /^9[0-9]{8}$/.test(taiwanCountryCode[1]!)
+        ? `+886${taiwanCountryCode[1]}`
+        : null
       : normalized;
-  if (!/^\+[1-9][0-9]{7,14}$/.test(phone)) validation();
+  if (phone === null || !/^\+[1-9][0-9]{7,14}$/.test(phone)) validation();
   return phone;
 }
 function fields(

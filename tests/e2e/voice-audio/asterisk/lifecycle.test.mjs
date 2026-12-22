@@ -1088,6 +1088,12 @@ test("runAsteriskLifecycle fails with runtime_stop_failed when stopRuntime times
   assert.equal(result.runtime.stop.reason, "stop_timeout");
   assert.equal(result.runtime.finalStatus, "failed");
   assert.deepEqual(harness.proc.calls, ["SIGTERM", "SIGKILL"]);
+  // Counts probed before a confirmed exit cannot attest the process left no
+  // orphaned resources, even though all seven measured counters were zero.
+  // See runtime-stop-evidence.test.mjs for the completed/interrupted matrix.
+  assert.equal(result.zeroOrphans, false);
+  assert.equal(result.orphanCheck.zeroOrphans, false);
+  assert.notEqual(result.orphanCheck.status, "pass");
 });
 
 test("runAsteriskLifecycle still runs teardown and stopRuntime when ua.startCall or ua.hangupCall throws", async () => {

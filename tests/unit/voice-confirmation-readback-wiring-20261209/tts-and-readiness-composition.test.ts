@@ -220,8 +220,6 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: TTS adapters, 
   it("computeVoiceRuntimeReadiness reports not-ready with explicit reason when confirmation readback is absent", () => {
     expect(
       computeVoiceRuntimeReadiness({
-        legacyCompositionCapable: false,
-        legacyNotCapableReason: "twm_unconfigured",
         nativeRouteEnabled: true,
         hasNativeDuplexSessionFactory: true,
         hasPbxGateway: true,

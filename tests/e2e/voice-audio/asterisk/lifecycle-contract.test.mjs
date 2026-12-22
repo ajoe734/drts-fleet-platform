@@ -13,7 +13,7 @@ const h = (label) => digestBytes(Buffer.from(label));
 const artifact = (label) => artifactRef(h(label));
 
 // Same synthetic execution as resource-identity.test.mjs. Each negative
-// control changes just one observation in a fresh, otherwise valid call.
+// control isolates one fault in a fresh, otherwise valid call.
 function execution(callOutcome, runNamespaceHash = h("run-A")) {
   const callIdHash = h("call");
   const resourceIds = {
@@ -170,6 +170,8 @@ for (const outcome of ["completed", "interrupted"]) {
       const observation =
         field === "answeredMs" ? record.sip : record.inCall.ari;
       observation[field] = value;
+      // Only SIP should outlast the channel in this control.
+      if (field === "channelEndedMs") record.hangup.endedMs = value;
       const result = verifyLifecycleEvidence(record);
       assert.equal(result.readiness.status, "pass");
       assert.equal(result.status, "fail");

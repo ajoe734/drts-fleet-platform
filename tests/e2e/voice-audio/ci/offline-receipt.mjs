@@ -32,12 +32,88 @@ function fromRunner(result, suffix) {
   return result;
 }
 
+const ZERO_SHA = "0".repeat(40);
+const componentShaKeys = Object.freeze(["workerSha", "apiSha", "schemaSha"]);
+
+const supplied = (value, path) =>
+  check(value !== undefined, path, "missing_input");
+const nonEmptyText = (value, path) =>
+  check(typeof value === "string" && value.trim() !== "", path, "empty_value");
+const version = (value, path) =>
+  check(
+    typeof value === "string" && value.trim() !== "",
+    path,
+    "missing_version",
+  );
+const versions = shape({ node: version, vitest: version, python: version });
+const encodeMetadataShape = shape({
+  candidateSha: commitSha,
+  checkoutSha: commitSha,
+  workerSha: commitSha,
+  apiSha: commitSha,
+  schemaSha: commitSha,
+  planSha256: hash,
+  versions,
+  status: nonEmptyText,
+});
+const runnersShape = shape({
+  node: supplied,
+  vitest: supplied,
+  python: supplied,
+});
+const controlShape = shape({
+  candidateSha: commitSha,
+  checkoutSha: commitSha,
+  workerSha: commitSha,
+  apiSha: commitSha,
+  schemaSha: commitSha,
+  trackedFiles: supplied,
+  collectedTests: supplied,
+  missingModules: supplied,
+  planSha256: hash,
+  collectionVersions: versions,
+  executionVersions: versions,
+  artifact: controlledArtifact,
+});
+const receiptShape = shape({
+  checkoutSha: commitSha,
+  workerSha: commitSha,
+  apiSha: commitSha,
+  schemaSha: commitSha,
+  versions,
+  report: supplied,
+});
+
 // Capture live reporter objects while their methods are still available.
 // Preserve every occurrence, including repeated files and native task ids.
-export function encodeOfflineReceipt(
-  { candidateSha, checkoutSha, planSha256, versions, status },
-  { node, vitest, python },
-) {
+export function encodeOfflineReceipt(metadata, runners) {
+  encodeMetadataShape(metadata, "metadata");
+  runnersShape(runners, "runners");
+  const {
+    candidateSha,
+    checkoutSha,
+    workerSha,
+    apiSha,
+    schemaSha,
+    planSha256,
+    versions: receiptVersions,
+    status,
+  } = metadata;
+  const { node, vitest, python } = runners;
+  check(
+    candidateSha !== ZERO_SHA,
+    "metadata.candidateSha",
+    "zero_candidate_sha",
+  );
+  check(checkoutSha !== ZERO_SHA, "metadata.checkoutSha", "zero_checkout_sha");
+  const metadataComponents = { workerSha, apiSha, schemaSha };
+  for (const field of componentShaKeys) {
+    check(
+      metadataComponents[field] !== ZERO_SHA,
+      `metadata.${field}`,
+      "zero_component_sha",
+    );
+  }
   const results = [
     fromRunner(
       mapNodeTestResults(node.events, node.files, node.options),
@@ -56,7 +132,14 @@ export function encodeOfflineReceipt(
   ];
   return manifestBytes({
     checkoutSha,
-    versions,
+    workerSha,
+    apiSha,
+    schemaSha,
+    versions: {
+      node: receiptVersions.node,
+      vitest: receiptVersions.vitest,
+      python: receiptVersions.python,
+    },
     report: {
       candidateSha,
       planSha256,
@@ -66,32 +149,6 @@ export function encodeOfflineReceipt(
     },
   });
 }
-
-const supplied = (value, path) =>
-  check(value !== undefined, path, "missing_input");
-const version = (value, path) =>
-  check(
-    typeof value === "string" && value.trim() !== "",
-    path,
-    "missing_version",
-  );
-const versions = shape({ node: version, vitest: version, python: version });
-const controlShape = shape({
-  candidateSha: commitSha,
-  checkoutSha: commitSha,
-  trackedFiles: supplied,
-  collectedTests: supplied,
-  missingModules: supplied,
-  planSha256: hash,
-  collectionVersions: versions,
-  executionVersions: versions,
-  artifact: controlledArtifact,
-});
-const receiptShape = shape({
-  checkoutSha: commitSha,
-  versions,
-  report: supplied,
-});
 
 function readReceipt(reference, bytes) {
   // Hash and parse the same snapshot. Never accept a separately decoded
@@ -118,13 +175,30 @@ function readReceipt(reference, bytes) {
 // independent measurements. A provenance error aborts before scoring.
 export function verifyOfflineReceipt(control, bytes) {
   controlShape(control, "control");
-  const { candidateSha, checkoutSha, collectionVersions, executionVersions } =
-    control;
+  const {
+    candidateSha,
+    checkoutSha,
+    workerSha,
+    apiSha,
+    schemaSha,
+    collectionVersions,
+    executionVersions,
+  } = control;
   check(
-    candidateSha !== "0".repeat(40) && candidateSha === checkoutSha,
+    candidateSha !== ZERO_SHA && candidateSha === checkoutSha,
     "control",
     "candidate_mismatch",
   );
+  const controlComponents = { workerSha, apiSha, schemaSha };
+  for (const field of componentShaKeys) {
+    const value = controlComponents[field];
+    check(value !== ZERO_SHA, `control.${field}`, "zero_component_sha");
+    check(
+      value === candidateSha && value === checkoutSha,
+      `control.${field}`,
+      "component_revision_mismatch",
+    );
+  }
   const snapshot = buildOfflinePlan({
     candidateSha,
     files: discoverOfflineFiles(control.trackedFiles),
@@ -135,6 +209,17 @@ export function verifyOfflineReceipt(control, bytes) {
 
   const receipt = readReceipt(control.artifact, bytes);
   check(receipt.checkoutSha === checkoutSha, "receipt", "checkout_mismatch");
+  for (const field of componentShaKeys) {
+    const value = receipt[field];
+    check(value !== ZERO_SHA, `receipt.${field}`, "zero_component_sha");
+    check(
+      value === controlComponents[field] &&
+        value === candidateSha &&
+        value === checkoutSha,
+      `receipt.${field}`,
+      "component_revision_mismatch",
+    );
+  }
   for (const runner of ["node", "vitest", "python"]) {
     assertRunnerVersion(
       runner,

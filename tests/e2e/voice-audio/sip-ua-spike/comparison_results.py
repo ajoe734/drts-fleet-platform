@@ -70,6 +70,7 @@ from comparison_inputs import (
     _validate_sipp_command,
     parse_and_validate_sipp_xml,
 )
+from evidence_json import JSON_ERRORS, load_evidence
 from verify_capture import EvidenceError, trace_rows, validate_trace, write_reconstructed_tracks
 
 UA_KEYS = ("sipp", "baresip")
@@ -211,8 +212,8 @@ def _load_manifest(bundle_dir: Path) -> dict[str, Any]:
         f"missing comparison-manifest.json: {manifest_path}",
     )
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        manifest = load_evidence(manifest_path)
+    except JSON_ERRORS as error:
         raise ComparisonResultError(f"invalid comparison-manifest.json: {error}") from error
     require(isinstance(manifest, dict), "comparison-manifest.json must be a JSON object")
     require(
@@ -638,8 +639,8 @@ def compare_results(
 
 def _load_run_report(path: Path) -> Any:
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        return load_evidence(Path(path))
+    except JSON_ERRORS as error:
         raise ComparisonResultError(f"invalid run report ({path}): {error}") from error
 
 
