@@ -22,10 +22,11 @@
  *    those remain owned by `VCS-TELEPHONY-001` / `VCS-INTEGRATION-001`.
  */
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { OwnedOrderRecord } from "@drts/contracts";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   buildW7BookingSnapshot,
@@ -2075,9 +2076,7 @@ describe.skipIf(!connectionString)(
           effect: "create_booking",
           resourceRefs: [],
           payload,
-          payloadHash: createHash("sha256")
-            .update(JSON.stringify(payload))
-            .digest("hex"),
+          payloadHash: computePayloadHash(payload),
           resourceVersions: {},
           policyVersion: `scope-v${q.scopeVersion}`,
           locationEvidenceRefs,

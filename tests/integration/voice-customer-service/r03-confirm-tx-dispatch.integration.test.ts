@@ -41,6 +41,7 @@ import { createRequire } from "node:module";
 import type { PoolClient } from "pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { GeoService } from "../../../apps/api/src/modules/geo/geo.service";
@@ -516,8 +517,8 @@ describe.skipIf(!connectionString)(
           proposal_id,proposal_ref,voice_session_id,intent_id,task_ref,operation_ref,
           proposal_version,effect,payload,payload_hash,policy_version,
           authoritative_readback,readback_version,confirmation_purpose,status,expires_at,location_evidence_refs,identity_grant_ref
-         ) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8::jsonb,'hash-r03',$9,
-          'readback','v1',$10,'awaiting_confirmation',$11,$12::jsonb,$13)`,
+         ) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8::jsonb,$9,$10,
+          'readback','v1',$11,'awaiting_confirmation',$12,$13::jsonb,$14)`,
         [
           proposalId,
           proposalRef,
@@ -527,6 +528,7 @@ describe.skipIf(!connectionString)(
           operationRef,
           effect,
           JSON.stringify(proposalPayload),
+          computePayloadHash(proposalPayload),
           effect === "create_booking" ? `scope-v${scope.version}` : "policy-v1",
           confirmationPurpose,
           expiresAt,

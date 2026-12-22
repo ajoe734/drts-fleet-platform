@@ -481,17 +481,22 @@ function parseSealedEventPayload(raw: unknown): SealedEventPayload | null {
 class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
   readonly data?: Record<string, unknown>;
+  readonly suggestedNextActions?: VoiceAgentToolCall["name"][];
 
   constructor(input: {
     errorCode: VoiceToolErrorCode;
     message: string;
     data?: Record<string, unknown>;
+    suggestedNextActions?: VoiceAgentToolCall["name"][];
   }) {
     super(input.message);
     this.name = "ConfirmedEffectRejectedError";
     this.errorCode = input.errorCode;
     if (input.data !== undefined) {
       this.data = input.data;
+    }
+    if (input.suggestedNextActions !== undefined) {
+      this.suggestedNextActions = input.suggestedNextActions;
     }
   }
 }
@@ -3498,7 +3503,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         `${timingLabel}，上車地點 ${pickupAddr}，下車地點 ${dropoffAddr}，乘客 ${args.passenger_count} 位，行李 ${payload.luggageCount} 件`,
       );
     }
-    const payloadHash = hashPayload(payload);
+    const payloadHash = computePayloadHash(payload);
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
 
     const proposal = await this.savePreparedProposal(
@@ -4559,7 +4564,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         targetResourceRef: args.booking_ref,
         resourceRefs: [args.booking_ref],
         payload,
-        payloadHash: hashPayload(payload),
+        payloadHash: computePayloadHash(payload),
         resourceVersions: {
           [args.booking_ref]: String(order.aggregateVersion ?? 1),
         },
@@ -4692,7 +4697,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           ...(args.case_ref ? [args.case_ref] : []),
         ],
         payload,
-        payloadHash: hashPayload(payload),
+        payloadHash: computePayloadHash(payload),
         resourceVersions: {},
         policyVersion: "case-intake-v1",
         locationEvidenceRefs: [],
@@ -4891,7 +4896,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         targetResourceRef: args.booking_ref,
         resourceRefs: [args.booking_ref],
         payload,
-        payloadHash: hashPayload(payload),
+        payloadHash: computePayloadHash(payload),
         resourceVersions: {},
         policyVersion: `refund-policy-v1:auto-${policyAutoMaxMinor}`,
         identityGrantRef: activeGrantRef,
@@ -5309,6 +5314,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           err.message,
           corr,
           err.data,
+          err.suggestedNextActions,
         );
       }
       throw err;
@@ -5455,8 +5461,22 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         errorCode: VoiceToolErrorCode;
         message: string;
         data?: Record<string, unknown>;
+        suggestedNextActions?: VoiceAgentToolCall["name"][];
       }
   > {
+    // Unified re-check across every supported proposal action: the
+    // canonical hash of the payload read back from storage must still
+    // match the hash sealed at prepare time before any effect-specific
+    // logic runs. Catches tampering or any payload/hash divergence with a
+    // single fail-closed gate instead of relying on each effect branch to
+    // remember its own check.
+    if (computePayloadHash(proposal.payload) !== proposal.payloadHash) {
+      return {
+        ok: false,
+        errorCode: "CAPABILITY_UNAVAILABLE",
+        message: "提案內容與記錄雜湊不一致，請重新準備提案。",
+      };
+    }
     const rebook = isRebook(proposal)
       ? (proposal.payload.rebook as RebookBinding)
       : null;
@@ -6080,9 +6100,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       } as const;
       if (
         !canPrepareVoiceChange(currentOrder) ||
-        dispatched !== (typeof dispatchHash === "string") ||
-        (dispatched &&
-          computePayloadHash(proposal.payload) !== proposal.payloadHash)
+        dispatched !== (typeof dispatchHash === "string")
       )
         return invalidVehicle;
       const assigned =
@@ -7786,22 +7804,37 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
    * into a `{ok:false}` effect result when (and only when) its code is a
    * valid `VoiceToolErrorCode` the voice tool contract can carry -- e.g.
    * the area-review failure is remapped onto the pre-existing
-   * `PICKUP_NOT_SERVICEABLE` code callers already handle. Anything else
-   * (`VOICE_PRODUCT_HANDOFF_REQUIRED`, `VOICE_QUALIFICATION_STALE`,
-   * `VOICE_SESSION_NOT_OWNER`, `VOICE_ABSOLUTE_TIME_REQUIRED`,
-   * `VOICE_RESERVATION_WINDOW_INVALID`, `BOOKING_REQUIREMENTS_UNSUPPORTED`,
-   * ...) is not in that contract and is returned as `null` so the caller
-   * rethrows it as a genuine failure instead of inventing a tool error code
-   * for it. */
-  private mapQualificationError(
-    err: unknown,
-  ): { ok: false; errorCode: VoiceToolErrorCode; message: string } | null {
+   * `PICKUP_NOT_SERVICEABLE` code callers already handle, and a product
+   * that requires its dedicated operator is remapped onto
+   * `CAPABILITY_UNAVAILABLE` with a `request_handoff` suggestion instead of
+   * the AI silently forcing a transfer. Anything else
+   * (`VOICE_QUALIFICATION_STALE`, `VOICE_SESSION_NOT_OWNER`,
+   * `VOICE_ABSOLUTE_TIME_REQUIRED`, `VOICE_RESERVATION_WINDOW_INVALID`,
+   * `BOOKING_REQUIREMENTS_UNSUPPORTED`, ...) is not in that contract and is
+   * returned as `null` so the caller rethrows it as a genuine failure
+   * instead of inventing a tool error code for it. */
+  private mapQualificationError(err: unknown):
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        suggestedNextActions?: VoiceAgentToolCall["name"][];
+      }
+    | null {
     if (!(err instanceof ApiRequestError)) return null;
     if (err.code === "VOICE_SERVICE_AREA_REVIEW_REQUIRED") {
       return {
         ok: false,
         errorCode: "PICKUP_NOT_SERVICEABLE",
         message: err.message,
+      };
+    }
+    if (err.code === "VOICE_PRODUCT_HANDOFF_REQUIRED") {
+      return {
+        ok: false,
+        errorCode: "CAPABILITY_UNAVAILABLE",
+        message: err.message,
+        suggestedNextActions: ["request_handoff"],
       };
     }
     const parsed = voiceToolErrorCodeSchema.safeParse(err.code);

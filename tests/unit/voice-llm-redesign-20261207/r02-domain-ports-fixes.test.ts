@@ -8,6 +8,7 @@ import type {
   VoiceCapabilityTokenClaims,
 } from "@drts/contracts";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
@@ -220,6 +221,10 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       async (input: Record<string, unknown>) => input,
     );
 
+    const caseProposalPayload = {
+      category: "general_inquiry",
+      description: "遺失物查詢",
+    };
     const proposal = {
       proposalId: "pid_case_1",
       proposalRef: "prop_case_1",
@@ -230,7 +235,8 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       effect: "create_customer_case",
       status: "consumed",
       policyVersion: "case-v1",
-      payload: { category: "general_inquiry", description: "遺失物查詢" },
+      payload: caseProposalPayload,
+      payloadHash: computePayloadHash(caseProposalPayload),
     };
 
     const repo = {
@@ -351,6 +357,13 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
     let confirmationState = "readback_playing";
     let playbackMeta = { playbackSequence: 0, playbackGeneration: 0 };
     let proposalStatus = "awaiting_confirmation";
+    const refundProposalPayload = {
+      bookingRef: ORDER_ID,
+      grantRef: "grant_1",
+      reason: "逾時",
+      policyAutoMaxMinor: 500,
+      refundableAmountMinor: 100,
+    };
     const txRepo = {
       withTransaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
         const snapState = confirmationState;
@@ -409,13 +422,8 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         confirmationPurpose: "execute_policy_refund",
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
         amountMinor: 100,
-        payload: {
-          bookingRef: ORDER_ID,
-          grantRef: "grant_1",
-          reason: "逾時",
-          policyAutoMaxMinor: 500,
-          refundableAmountMinor: 100,
-        },
+        payload: refundProposalPayload,
+        payloadHash: computePayloadHash(refundProposalPayload),
       })),
       findActiveSessionConfirmation: vi.fn(async () => ({
         confirmationId: "conf_tx",
