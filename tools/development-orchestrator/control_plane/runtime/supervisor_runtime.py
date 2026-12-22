@@ -136,6 +136,7 @@ from control_plane.infra.runtime_repo import (
 )
 from control_plane.infra.worker_failure_detector import (
     WorkerFailureSignal,
+    antigravity_group_quota_exhausted_group,
     detect_worker_failure,
     detect_worker_failure_signal,
 )
@@ -3104,6 +3105,16 @@ def resolve_terminal_worker_reason(worker: dict[str, Any], reason: str) -> str:
 
 
 def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> dict[str, Any]:
+    # The bare `Model quota exhausted for <group> group` line carries no
+    # "Error:"/"quota_exhausted" marker the shared text lexicon recognizes, so
+    # it would otherwise fall through to a generic/transient bucket and keep
+    # retrying the exhausted lane. It is still only ever this exact raw line
+    # (see its provenance in worker_failure_detector), and is routed to
+    # quota_terminal here -- the one place both callers (the terminal-failure
+    # pause and the live/dead failure-signal handler) already consult -- so
+    # the existing rotation and pause_provider machinery picks it up unchanged.
+    if antigravity_group_quota_exhausted_group(reason) is not None:
+        return {"kind": "quota_terminal", "transient": False, "label": "quota/terminal"}
     return classify_domain_failure(config, worker, reason).as_mapping()
 
 

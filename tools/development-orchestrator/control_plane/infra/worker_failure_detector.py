@@ -64,6 +64,18 @@ WORKER_FAILURE_PATTERNS = (
     re.compile(r"^An unexpected critical error occurred", re.IGNORECASE),
     re.compile(r"^fatal:", re.IGNORECASE),
 )
+# The antigravity CLI wrapper prints this bare, unenveloped line -- no
+# "Error:" prefix, no `--output-format stream-json` JSON -- and nothing else,
+# when the whole model group (not just this account's individual allotment)
+# backing the lane is out of quota. Unlike the generic patterns above this is
+# matched with `fullmatch`, not `search`, and only against a genuine raw
+# process line (see its one call site in `detect_failure_signal_in_lines`),
+# never against an extracted JSON string value: a report, commit message, or
+# assistant turn that merely quotes this exact sentence while discussing the
+# bug would otherwise read as its own authoritative quota failure.
+ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
+    r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
+)
 JSON_WORKER_FAILURE_PATTERN = re.compile(
     r"quota_exhausted|oauth quota exceeded|free daily quota has been reached|"
     r"you have no quota|no quota remaining|payment required|"
@@ -207,6 +219,17 @@ def _is_result_level_provider_blocker(candidate: str) -> bool:
         "restricted_dasher_user",
     )
     return any(marker in normalized for marker in markers)
+
+
+def antigravity_group_quota_exhausted_group(reason: str | None) -> str | None:
+    """The model group named by a bare `Model quota exhausted for <group> group`
+    line, or `None` if `reason` is not exactly that line.
+
+    Exposed so the runtime's shared failure classifier can route this one raw
+    provenance signal to `quota_terminal` without re-deriving the pattern.
+    """
+    match = ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN.fullmatch(str(reason or "").strip())
+    return match.group("group").strip().lower() if match else None
 
 
 def _is_antigravity_result_event(payload: dict[str, Any]) -> bool:
@@ -424,6 +447,8 @@ def detect_failure_signal_in_lines(lines: list[str], *, mode: str | None = None)
                 continue
         if '"ts":' in stripped and '"type":' in stripped:
             continue
+        if antigravity_group_quota_exhausted_group(stripped) is not None:
+            return WorkerFailureSignal(stripped, "antigravity_group_quota_exhausted", True)
         detected = _extract_failure_candidate(stripped)
         if detected:
             signal = WorkerFailureSignal(detected, "raw_process_line", True)

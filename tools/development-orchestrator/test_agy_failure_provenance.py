@@ -1,5 +1,7 @@
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from control_plane.infra.worker_failure_detector import detect_failure_signal_in_lines
@@ -125,3 +127,96 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
                     for agent in ("gemini", "gemini2"):
                         self.assertEqual(supervisor.is_agent_dispatch_paused(
                             config, state, agent, provider_report=report), authoritative)
+
+    # ORCH-AGY-BARE-TERMINAL-QUOTA-PROVENANCE-20261026-DEV: a genuine, de-identified
+    # terminal receipt (evidence gemini-20261221T234814Z-6e595509) consisted of this
+    # single bare line and nothing else -- no "Error:" prefix, no JSON envelope.
+    # `detect_worker_failure_signal` previously matched no pattern at all for it, so
+    # the worker fell to the unauthorized generic premature-exit path (see
+    # `supervisor.PREMATURE_EXIT_REASON`) instead of a quota pause, and the same
+    # lane/account was free to be redispatched within seconds.
+    REAL_BARE_GROUP_QUOTA_LINE = "Model quota exhausted for gemini group"
+
+    def test_bare_group_quota_line_reproduces_real_terminal_output_detection(self):
+        signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE])
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.reason, self.REAL_BARE_GROUP_QUOTA_LINE)
+        self.assertEqual(signal.source, "antigravity_group_quota_exhausted")
+        self.assertTrue(signal.provider_pause_authorized)
+
+    def test_resolve_terminal_worker_reason_recovers_real_bare_group_quota_log(self):
+        # Reproduces the exact gap: before this fix `detect_worker_failure`
+        # found nothing for this log, so the premature-exit reason stuck and
+        # the evidence recorded only "Worker exited before the task reached a
+        # terminal status." instead of the real native receipt.
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "worker.log"
+            log_path.write_text(self.REAL_BARE_GROUP_QUOTA_LINE + "\n", encoding="utf-8")
+            worker = {"log_path": str(log_path), "mode": "gemini"}
+            resolved = supervisor.resolve_terminal_worker_reason(
+                worker, supervisor.PREMATURE_EXIT_REASON
+            )
+        self.assertEqual(resolved, self.REAL_BARE_GROUP_QUOTA_LINE)
+
+    def test_group_quota_text_is_not_authoritative_as_a_quote_tool_output_or_conversation(self):
+        # A sentence that merely mentions the real line (a report, a commit
+        # message, an assistant turn discussing this very bug) must not gain
+        # quota authority -- only the bare, unenveloped line itself may.
+        quoting_sentence = f'The log only shows "{self.REAL_BARE_GROUP_QUOTA_LINE}" and nothing else.'
+        self.assertIsNone(detect_failure_signal_in_lines([quoting_sentence]))
+
+        # Embedded as another lane's tool stdout/assistant text inside a JSON
+        # transcript: not this reader's own provider failure.
+        tool_step = json.dumps({"event": "step_update", "step_update": {
+            "step_type": "tool", "state": "DONE", "tool_name": "run_command",
+            "tool_info": {"parameters": {"CommandLine": "cat worker.log"},
+                          "output": self.REAL_BARE_GROUP_QUOTA_LINE},
+        }})
+        self.assertIsNone(detect_failure_signal_in_lines([tool_step]))
+
+        assistant_text = json.dumps({"type": "assistant", "message": {
+            "content": [{"type": "text", "text": self.REAL_BARE_GROUP_QUOTA_LINE}]
+        }})
+        self.assertIsNone(detect_failure_signal_in_lines([assistant_text]))
+
+    def test_bare_group_quota_classifies_quota_terminal_and_scopes_to_its_own_account(self):
+        identity_a = {"quota_pool": "agy:account-a", "fingerprint": "account-a"}
+        identity_b = {"quota_pool": "agy:account-b", "fingerprint": "account-b"}
+        config = {"agents": {
+            "gemini": {"provider": "gemini"},
+            "gemini2": {"provider": "gemini2"},
+        }}
+        report = {"providers": {
+            "gemini": {"auth_ready": True, "identity": identity_a},
+            "gemini2": {"auth_ready": True, "identity": identity_b},
+        }}
+        worker = {"provider": "gemini", "agent_id": "gemini", "pid": 12345, "identity": identity_a}
+        signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE])
+        self.assertIsNotNone(signal)
+
+        self.assertEqual(
+            supervisor.classify_worker_failure(config, worker, signal.reason)["kind"],
+            "quota_terminal",
+        )
+
+        state: dict = {}
+        with (mock.patch.object(supervisor, "console_log"),
+              mock.patch.object(supervisor, "terminate_worker_pid"),
+              mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
+              mock.patch.object(supervisor, "finalize_terminal_worker_outcome")):
+            self.assertEqual(
+                supervisor.handle_worker_failure_signal(
+                    config, state, report, worker, signal, current_mode="execution", live=False
+                ),
+                (True, True),
+            )
+
+        # The affected account's own lane is paused and barred from immediate
+        # same-slot redispatch (what the incident's retry_count=0 restart
+        # within seconds skipped past)...
+        self.assertTrue(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report=report))
+        # ...but the unrelated account on a different lane is untouched.
+        self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "gemini2", provider_report=report))
+        pauses = state.get("provider_pauses", {})
+        self.assertIn("pool:agy:account-a", pauses)
+        self.assertNotIn("pool:agy:account-b", pauses)
