@@ -642,18 +642,91 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * `startAriLoopbackServer({ ariUsername, ariPassword, stasisAppName,
    * carrierEndpointName, dnis })` -- no `externalPlaybackPacing` key.
    *
-   * Conclusion (confirmed by the reads above, not inferred): full-booking
-   * holds NO playback queue of its own at PR #4054's pinned commit; it
-   * delegates its entire ExternalMedia/RTP path to pbx-sip-ari-bridge.mjs
-   * unchanged, which already fans out each worker message's RTP
-   * sub-packets synchronously in one tight loop with no inter-packet delay
-   * (see the paragraph above). There is therefore no "last packet release
-   * point", FLUSH-cancellation hookup or disconnect hookup to list for
-   * full-booking specifically -- any future self-paced RTP hand-off would
-   * have to be added to pbx-sip-ari-bridge.mjs's `handleWorkerMediaFrame`
-   * override (its `encodeRtpPacket`/`rtpSock.send` loop) or to
-   * full-booking's `runtime.mjs` call site, neither of which this task may
-   * touch (outside `write_scopes`).
+   * That pinned commit's `full-booking/media.mjs` DOES hold an independent
+   * playback-*progress* clock on the receiving end -- it is just not named
+   * after, or aware of, this core's `playbackQueue`. `capture()`
+   * (media.mjs:105-141) accumulates `playedAt = Math.max(performance.now(),
+   * playedAt) + rtp.payload.length / 8` on every RTP packet appended to it
+   * and exposes `drained` as `performance.now() >= playedAt`; `dial()`
+   * (media.mjs:162-166,201-204) constructs `rx = capture()` and feeds it
+   * every RTP packet the simulated caller UA's own socket actually
+   * receives. (media.mjs:209-224's `queue` is a *different*, outbound-from-
+   * caller array drained by the caller's own real 20ms RTP clock -- the
+   * caller's synthetic speech toward the bridge -- the opposite direction
+   * from `rx`, and not relevant here.) `runtime.mjs:378,465-481` builds the
+   * bridge and passes `dial()`'s `rx` straight into `conversation.mjs`'s
+   * `converse()`, whose turn loop (`conversation.mjs:71-78`) blocks on
+   * `queue.length || !rx.drained || rx.count !== bridge.getOutboundStats()
+   * .callRtpForwarded` before considering any turn, and (`:91-109,117`)
+   * additionally requires this core's own `buffering_markers_count` (read
+   * via `core.getMediaAudioSummary(live.connection)`) before accepting an
+   * `awaiting_answer` turn. So full-booking gates the simulated caller's
+   * ability to respond on BOTH this core's marker count AND its own
+   * independent `rx` virtual-playback clock -- never on
+   * `drainExternalPlaybackFrame()`, which (per the grep above) it does not
+   * call.
+   *
+   * Revised conclusion: the earlier paragraph's "no playback queue of its
+   * own" still holds literally -- pbx-sip-ari-bridge.mjs's RTP-forwarding
+   * loop has no pacing or queue, and no full-booking file holds anything
+   * named `playbackQueue` -- but it is incomplete: `rx` above IS the thing
+   * that actually decides when the simulated caller may answer, and it is
+   * driven purely by whichever RTP bytes pbx-sip-ari-bridge.mjs happens to
+   * forward, with no notion of `FLUSH_MEDIA` at all.
+   *
+   * Why the two clocks only agree when there is no FLUSH: pbx-sip-ari-
+   * bridge.mjs's `handleWorkerMediaFrame` override (inventoried above,
+   * lines 156-181) forwards every RTP sub-packet of a worker binary frame
+   * synchronously, in one tight loop, the instant this core's own
+   * `handleWorkerMediaFrame` call returns -- it does not pace delivery to
+   * real wall-clock time. full-booking's `rx` nonetheless models virtual
+   * real-time playback by accumulating nominal duration (`payload.length /
+   * 8` ms) onto `playedAt` regardless of how fast those bytes actually
+   * arrived. In the common case this tracks the same total nominal
+   * duration this core's own ptime-based queue (`#maybeStartDrain`/
+   * `#drainNextInternal`) uses to time `MEDIA_BUFFERING_COMPLETED`, so the
+   * two stay roughly aligned.
+   *
+   * Under a mid-stream `FLUSH_MEDIA` (the scenario this task's R1/R3 fixed)
+   * they diverge: say t=0 a worker message delivers 25s of audio, t=1s
+   * `FLUSH_MEDIA` arrives, then a new 2s segment plus
+   * `STOP_MEDIA_BUFFERING`. This core correctly cancels the flushed
+   * segment's queued-but-not-yet-acked audio and starts fresh for the new
+   * segment (measured: a new marker at ~3020ms, both built-in and
+   * external-pacing modes). But pbx-sip-ari-bridge.mjs has ALREADY
+   * forwarded every RTP sub-packet of the flushed 25s segment onto the
+   * caller's UDP socket before `FLUSH_MEDIA`'s text control frame is even
+   * processed (the RTP forward only runs, synchronously, inside the binary-
+   * frame call that preceded it). full-booking's `rx` has therefore already
+   * accumulated `playedAt` out to that flushed segment's full nominal
+   * duration, with no FLUSH concept to unwind it -- so
+   * `conversation.mjs`'s `!rx.drained` gate stays blocked for at least
+   * ~27s even though this core's marker count already advanced for the new
+   * segment around t=3s. The bridge side having already finished
+   * forwarding everything does NOT mean the caller side's wait has
+   * cleared.
+   *
+   * DEV-4 touch point, revised: this divergence lives entirely in pbx-sip-
+   * ari-bridge.mjs's RTP-forwarding loop and full-booking/media.mjs's `rx`,
+   * both outside this task's `write_scopes`; nothing in this file can fix
+   * it. The hook below (construct via `externalPlaybackPacing: true`, call
+   * `drainExternalPlaybackFrame(connectionId)` once per worker message,
+   * after that message's own RTP sub-packets have actually finished being
+   * paced out) is still the right interface if DEV-4 wants the two clocks
+   * to agree under FLUSH -- but using it meaningfully first requires pbx-
+   * sip-ari-bridge.mjs to stop forwarding each worker message's RTP sub-
+   * packets synchronously/instantly and instead pace them out over real
+   * time (e.g. one sub-packet per ptime tick), AND to cancel a message's
+   * own not-yet-sent sub-packets when a `FLUSH_MEDIA` (or close) arrives
+   * before pacing finishes -- symmetric to this core's own
+   * `#drainLeadingAcks`/`closeMediaConnection` cancellation of its own not-
+   * yet-acked queue entries, but implemented on pbx-sip-ari-bridge.mjs's
+   * side, since it owns the RTP socket and has no queue or timer of its
+   * own today to cancel (confirmed above). Calling
+   * `drainExternalPlaybackFrame()` before that pacing exists would be
+   * premature: the bridge has already forwarded everything synchronously,
+   * so the call would just drain this core's whole queue instantly, same
+   * as not calling it at all.
    *
    * DEV-4 touch point, if/when pbx-sip-ari-bridge.mjs (or a future
    * full-booking-owned replacement) adds real inter-packet RTP pacing:
