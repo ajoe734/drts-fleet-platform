@@ -1599,8 +1599,28 @@ function evaluateArgumentDispatchBinding(
 // a genuine `worker_started` already pins the gap to the media leg, without
 // inferring anything about a case whose worker never started at all. Never
 // changes `status` (still `not_run`) and never fabricates a passing check.
-function sessionMediaNotConnectedReason(hasEvent) {
-  return hasEvent("worker_started") && !hasEvent("session_opened")
+//
+// VCS-INTEGRATION-001-DEV round 2 (Codex F1): `worker_started` alone is NOT
+// proof a call was attempted -- job-runner.mjs's per-case loop calls
+// `bridge.beginCase(caseId)` (which emits `worker_started`) BEFORE it has
+// fetched/synthesized caller audio; a missing TTS token or synthesis
+// failure takes the `fixtureStatus[caseId] = "fixture_unavailable"` +
+// `bridge.endCase(caseId)` + `continue` path WITHOUT ever calling
+// `ariServer.core.triggerSyntheticInboundCall()` or `bridge.onSessionClosed`
+// -- so that case never reaches the media leg at all. Only a case that also
+// reached `bridge.onSessionClosed` (the `finally` block AFTER the real
+// `triggerSyntheticInboundCall`/`mediaConnected` attempt) has genuine
+// evidence the media leg was actually attempted and timed out; a caller-
+// supplied `fixtureUnavailable` flag (from `fixtureStatus[caseId]`) is
+// checked first and takes precedence, since it is the harness's own direct
+// record of why the call was never attempted.
+function sessionMediaNotConnectedReason(hasEvent, fixtureUnavailable = false) {
+  if (fixtureUnavailable) {
+    return "fixture_unavailable";
+  }
+  return hasEvent("worker_started") &&
+    hasEvent("session_closed") &&
+    !hasEvent("session_opened")
     ? "live_session_media_not_connected"
     : "no_hosted_evidence";
 }
@@ -1716,11 +1736,31 @@ export function evaluateAllCases({
     }
 
     if (caseId === "VA-R03") {
-      results[caseId] = evaluateSameTurnResults(
+      const sameTurnResult = evaluateSameTurnResults(
         caseEvents,
         apiObservations,
         expectedWireProviderFor(provider),
       );
+      // VCS-INTEGRATION-001-DEV round 2 (Codex F2): same-turn-results.mjs
+      // (out of this task's write scope) only ever returns the generic
+      // `no_hosted_evidence` `missing()` verdict when it has no same-turn
+      // evidence at all -- it has no visibility into whether the media leg
+      // itself connected. Refine ONLY that generic not_run verdict with the
+      // same precise worker_started/session_closed-without-session_opened
+      // attribution every other case gets; same-turn-results.mjs's own
+      // `pass`/`fail` (reverse-order/single-delivery) verdicts are never
+      // touched.
+      results[caseId] =
+        sameTurnResult.status === "not_run" &&
+        sameTurnResult.reason === "no_hosted_evidence"
+          ? {
+              ...sameTurnResult,
+              reason: sessionMediaNotConnectedReason(
+                hasEvent,
+                fixtureStatus[caseId] === "fixture_unavailable",
+              ),
+            }
+          : sameTurnResult;
       continue;
     }
 
@@ -1944,7 +1984,10 @@ export function evaluateAllCases({
       if (!bootObserved) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(hasEvent),
+          reason: sessionMediaNotConnectedReason(
+            hasEvent,
+            fixtureStatus[caseId] === "fixture_unavailable",
+          ),
           subchecks: [
             {
               name: "static_sole_entry_and_no_legacy_router",
@@ -1979,7 +2022,10 @@ export function evaluateAllCases({
       if (!setupAck) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(hasEvent),
+          reason: sessionMediaNotConnectedReason(
+            hasEvent,
+            fixtureStatus[caseId] === "fixture_unavailable",
+          ),
           subchecks: [
             {
               name: "nineteen_tool_schema_and_catalog_matrix",
@@ -2024,7 +2070,10 @@ export function evaluateAllCases({
       if (!workerStarted || !toolExecuted) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(hasEvent),
+          reason: sessionMediaNotConnectedReason(
+            hasEvent,
+            fixtureStatus[caseId] === "fixture_unavailable",
+          ),
           subchecks: [
             {
               name: "formal_main_started_without_test_factory",
@@ -2088,7 +2137,10 @@ export function evaluateAllCases({
       if (receipts.length === 0) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(hasEvent),
+          reason: sessionMediaNotConnectedReason(
+            hasEvent,
+            fixtureStatus[caseId] === "fixture_unavailable",
+          ),
           subchecks: [
             { name: "static_abcde_formal_caller_matrix", passed: staticOk },
             {

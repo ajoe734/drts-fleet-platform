@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { D2_CASE_IDS } from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
 import { reserveRunBudget } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
+import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
 import {
   buildCaseResultsReport,
   buildCohortReport,
@@ -209,10 +210,23 @@ test("case-results report attributes a precise reason when worker_started fires 
   };
   const negativeConfigCheck = { ok: true, ready_status_code: 503 };
 
-  // Same shape as timeline.json from the real runs: worker_started then
-  // session_closed ~15.2s later for every case that actually began, and
-  // nothing for VA-R03 (reserved for same-turn-results.mjs, out of scope).
+  // Exact shape of timeline.json from the real hosted run (50736618075,
+  // artifact 17409744682): the one-time negative-config check fired from
+  // bridge.onWorkerStarted (NOT a retry -- it fires once, immediately, from
+  // onWorkerStarted, before the per-case loop even starts), then
+  // worker_started -> session_closed ~15.2s later for every one of the 7
+  // non-R01 cases including VA-R03, which genuinely started and closed in
+  // the real run too (previously omitted here, which is what let the
+  // evaluator's generic same-turn "no_hosted_evidence" go unnoticed -- see
+  // the VA-R03 branch below).
   const hostedShapeEvents = [
+    {
+      case_id: "VA-A04",
+      event_type: "configuration_rejected",
+      elapsed_ms: 3289,
+    },
+    { case_id: "VA-R03", event_type: "worker_started", elapsed_ms: 3292 },
+    { case_id: "VA-R03", event_type: "session_closed", elapsed_ms: 18540 },
     { case_id: "VA-R05", event_type: "worker_started", elapsed_ms: 18541 },
     { case_id: "VA-R05", event_type: "session_closed", elapsed_ms: 33972 },
     { case_id: "VA-R06", event_type: "worker_started", elapsed_ms: 33972 },
@@ -254,9 +268,13 @@ test("case-results report attributes a precise reason when worker_started fires 
     caseResults.case_results.map((row) => [row.case_id, row]),
   );
 
-  // Every case that reached worker_started but never session_opened now
-  // carries the precise, provable reason -- still not_run, never pass.
+  // Every one of the 7 non-R01 cases -- including VA-R03, evaluated by
+  // same-turn-results.mjs (out of this task's write scope) but refined here
+  // in scenario-evaluator.mjs's own VA-R03 branch -- reached worker_started
+  // but never session_opened, and now carries the precise, provable reason;
+  // still not_run, never pass.
   for (const caseId of [
+    "VA-R03",
     "VA-R05",
     "VA-R06",
     "VA-A01",
@@ -274,10 +292,17 @@ test("case-results report attributes a precise reason when worker_started fires 
     byId["VA-R01"].reason,
     "provider_protocol_has_no_arguments_delta",
   );
-  // VA-R03 is evaluated by same-turn-results.mjs (out of this task's write
-  // scope); it genuinely never started here and keeps the generic reason.
-  assert.equal(byId["VA-R03"].status, "not_run");
-  assert.equal(byId["VA-R03"].reason, "no_hosted_evidence");
+
+  // The one-time VA-A04 configuration_rejected marker (bridge.onWorkerStarted's
+  // own negative-config check, fired exactly once -- never a retry) does not
+  // get in the way of attributing VA-A04's own later media-leg gap.
+  assert.equal(
+    hostedShapeEvents.filter(
+      (e) =>
+        e.case_id === "VA-A04" && e.event_type === "configuration_rejected",
+    ).length,
+    1,
+  );
 
   // Contrast: a case that never even reached worker_started keeps the
   // generic reason -- the new reason is never emitted without the specific
@@ -323,4 +348,77 @@ test("case-results report attributes a precise reason when worker_started fires 
     sessionOpenedButNoSetupAck["VA-A02"].reason,
     "no_hosted_evidence",
   );
+});
+
+// VCS-INTEGRATION-001-DEV round 2 (Codex F1): job-runner.mjs's per-case loop
+// calls `bridge.beginCase(caseId)` BEFORE fetching/synthesizing caller audio
+// -- a missing TTS token or synthesis failure takes the
+// `fixtureStatus[caseId] = "fixture_unavailable"` + `bridge.endCase(caseId)`
+// + `continue` path WITHOUT ever calling
+// `ariServer.core.triggerSyntheticInboundCall()` or `bridge.onSessionClosed`.
+// Before this fix, that produced the exact same `worker_started`-then-
+// nothing shape as a genuine media-connect timeout, so the previous
+// `sessionMediaNotConnectedReason(hasEvent)` (worker_started && !session_
+// opened) falsely reported "live_session_media_not_connected" for a call
+// that was never attempted at all. This reproduces that exact bridge
+// sequence (real `createLiveObservationBridge`, not a hand-built fixture)
+// and asserts the fix distinguishes it.
+test("case-results report attributes fixture_unavailable, never live_session_media_not_connected, for a call whose own caller-audio fixture was never ready", () => {
+  const staticInspection = {
+    va_a01: { ok: true },
+    va_a02: { ok: true },
+    va_a05: { ok: true, default_unverified_branches: [] },
+  };
+  const negativeConfigCheck = { ok: true, ready_status_code: 503 };
+  const FIXTURE_UNAVAILABLE_CASES = ["VA-A01", "VA-A02", "VA-A04", "VA-A05"];
+
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 0,
+    now: () => 1_000,
+  });
+  bridge.onWorkerStarted({ selectedCases: FIXTURE_UNAVAILABLE_CASES });
+  const fixtureStatus = {};
+  for (const caseId of FIXTURE_UNAVAILABLE_CASES) {
+    bridge.beginCase(caseId);
+    fixtureStatus[caseId] = "fixture_unavailable";
+    bridge.endCase(caseId);
+  }
+
+  // Confirms this reproduction matches the real code path: the bridge never
+  // reached onSessionClosed for any of these cases (only beginCase/endCase
+  // ran), so the only events it ever recorded are worker_started.
+  const events = bridge.getState().evaluationEvents;
+  assert.equal(events.length, FIXTURE_UNAVAILABLE_CASES.length);
+  assert.ok(events.every((e) => e.event_type === "worker_started"));
+
+  const evaluated = evaluateAllCases({
+    selectedCases: FIXTURE_UNAVAILABLE_CASES,
+    dryRun: false,
+    provider: "gemini_live",
+    events,
+    apiObservations: [],
+    mediaAudioSummaries: {},
+    staticInspection,
+    negativeConfigCheck,
+    fixtureStatus,
+  });
+
+  const caseResults = buildCaseResultsReport({
+    inputs: {
+      candidate_sha: SAMPLE_SHA,
+      cases: FIXTURE_UNAVAILABLE_CASES,
+      dry_run: false,
+    },
+    evaluatedCases: evaluated,
+    executed_at: "2026-12-22T00:00:00.000Z",
+  });
+  const byId = Object.fromEntries(
+    caseResults.case_results.map((row) => [row.case_id, row]),
+  );
+
+  for (const caseId of FIXTURE_UNAVAILABLE_CASES) {
+    assert.equal(byId[caseId].status, "not_run");
+    assert.equal(byId[caseId].reason, "fixture_unavailable");
+    assert.notEqual(byId[caseId].reason, "live_session_media_not_connected");
+  }
 });
