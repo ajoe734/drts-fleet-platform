@@ -67,7 +67,7 @@ function readbackToneFrame(sampleOffset: number): Uint8Array {
 
 const SUMMARY = "確認明天早上九點從甲地到乙地嗎？";
 const SUMMARY_FALLBACK = "明早九點從甲地到乙地，請確認。";
-const EXPIRES_AT = "2026-12-21T19:00:00Z";
+const EXPIRES_AT = new Date(Date.now() + 180_000).toISOString();
 const PROPOSAL_REF = "prop_gemini_preempt_1";
 
 interface ConfirmCallRecord {
@@ -218,6 +218,7 @@ function setupOpenAiConfirmationRoute(options: SetupRouteOptions = {}) {
           data: {
             proposal_ref: proposal.args.proposal_ref,
             confirmation_id: "conf_openai_preempt_1",
+            expires_at: EXPIRES_AT,
             authoritative_readback: "確認明天早上九點從甲地到乙地嗎？",
           },
           correlation_ref: callId,
@@ -666,6 +667,406 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     return Buffer.concat([seed, seed, seed, seed], 1246 * 160);
   }
 
+  const reask =
+    "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請立即用語音請來電者再明確回答一次。不要呼叫 respond_to_confirmation。";
+
+  function prompts(primary: Wire) {
+    return primary.sent.flatMap(({ clientContent }) => {
+      const content = clientContent as { turnComplete?: boolean } | undefined;
+      return content?.turnComplete ? [content] : [];
+    });
+  }
+
+  function prompt(text: string) {
+    return { turns: [{ role: "user", parts: [{ text }] }], turnComplete: true };
+  }
+
+  it("keeps discarded answers silent on OpenAI", async () => {
+    const { route, sockets, confirmCalls } = setupOpenAiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armOpenAiConfirmation(primary);
+      const before = primary.sent.length;
+      sendEcho(route);
+      await tick();
+      expect(
+        primary.sent
+          .slice(before)
+          .filter((frame) => frame.type === "conversation.item.create"),
+      ).toEqual([]);
+      expect(confirmCalls).toHaveLength(0);
+    } finally {
+      route.close();
+    }
+  });
+
+  it.each(["echo", "uncertain", "short"] as const)(
+    "reasks once after 300 ms for a discarded %s answer, even after a preemptive confirm",
+    async (source) => {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+        ...(source === "short"
+          ? { playConfirmationReadback: playPackets(longPrompt()) }
+          : {}),
+      });
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        expect(primary.sent.at(-1)).toMatchObject({
+          clientContent: { turnComplete: false },
+        });
+        await preempt(primary, "early");
+        assertNonPiiShortCircuitReply(primary, "early", [
+          "wait",
+          "delivered automatically",
+        ]);
+        primary.message({ serverContent: { turnComplete: true } });
+        const before = primary.sent.length;
+        for (let i = 0; i < (source === "short" ? 9 : 12); i++)
+          route.handleInboundAudio(
+            source === "short"
+              ? makeSpeechMuLawFrame(1501)
+              : source === "echo"
+                ? readbackToneFrame(0)
+                : new Uint8Array(160).fill(0x1e),
+          );
+        sendSilenceFrames(route, 14);
+        expect(prompts(primary)).toEqual([]);
+        sendSilenceFrames(route, 1);
+        await tick();
+        expect(sockets).toHaveLength(1);
+        expect(confirmCalls).toHaveLength(0);
+        expect(
+          primary.sent.slice(before).filter((frame) => !frame.realtimeInput),
+        ).toEqual([{ clientContent: prompt(reask) }]);
+        sendSilenceFrames(route, 30);
+        expect(prompts(primary)).toEqual([prompt(reask)]);
+      } finally {
+        route.close();
+      }
+    },
+  );
+
+  function sendEcho(route: NativeVoiceCallRoute, quiet = 15) {
+    for (let i = 0; i < 12; i++) route.handleInboundAudio(readbackToneFrame(0));
+    sendSilenceFrames(route, quiet);
+  }
+
+  async function preempt(primary: Wire, id: string) {
+    primary.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id,
+            name: "respond_to_confirmation",
+            args: { proposal_ref: PROPOSAL_REF, decision: "confirm" },
+          },
+        ],
+      },
+    });
+    await tick();
+  }
+
+  it("defers a reask when a late confirm arrives just before the gap", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      sendEcho(route, 14);
+      await preempt(primary, "during_gap");
+      assertNonPiiShortCircuitReply(primary, "during_gap", ["end of"]);
+      expect(prompts(primary)).toEqual([]);
+      sendSilenceFrames(route, 1);
+      expect(prompts(primary)).toEqual([prompt(reask)]);
+      expect(confirmCalls).toHaveLength(0);
+      expect(sockets).toHaveLength(1);
+    } finally {
+      route.close();
+    }
+  });
+
+  it.each([1, 3])(
+    "does not promise a result to a late confirm after discard %i",
+    async (count) => {
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        // B01-reject ordering: an uncertain 16th voiced packet retires the
+        // answer, then the main socket tries to confirm after the gap.
+        for (let i = 0; i < 15; i++)
+          route.handleInboundAudio(makeSpeechMuLawFrame());
+        route.handleInboundAudio(new Uint8Array(160).fill(0x1e));
+        sendSilenceFrames(route, 15);
+        for (let i = 1; i < count; i++) sendEcho(route);
+        expect(prompts(primary)).toHaveLength(count);
+        await preempt(primary, "late");
+        assertNonPiiShortCircuitReply(primary, "late", [
+          "no usable answer",
+          count === 1 ? "ask again" : "present_confirmation",
+        ]);
+        expect(JSON.stringify(primary.sent.at(-1))).not.toContain(
+          "delivered automatically",
+        );
+        expect(prompts(primary)).toHaveLength(count);
+        expect(sockets).toHaveLength(1);
+        expect(confirmCalls).toHaveLength(0);
+      } finally {
+        route.close();
+      }
+    },
+  );
+
+  it("preserves isolated judgment when reask audio overflows after a late confirm", async () => {
+    const sent: Uint8Array[] = [];
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      playConfirmationReadback: playPackets(longPrompt()),
+      pbx: {
+        sendAudio: (_id, chunk, transmit) => {
+          sent.push(chunk);
+          transmit?.();
+        },
+        flush: () => undefined,
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      for (let i = 0; i < 9; i++)
+        route.handleInboundAudio(makeSpeechMuLawFrame(1501));
+      sendSilenceFrames(route, 15);
+      expect(prompts(primary)).toEqual([prompt(reask)]);
+      await preempt(primary, "late");
+      const audio = Buffer.concat(Array(100).fill(makeSpeechMuLawFrame(827)));
+      sendGeminiAudio(primary, audio);
+      sendGeminiAudio(primary, Buffer.concat([audio, audio]));
+      primary.message({ serverContent: { turnComplete: true } });
+      expect(sent.map((chunk) => chunk.length)).toEqual([audio.length]);
+      for (let i = 0; i < 12; i++)
+        route.handleInboundAudio(makeSpeechMuLawFrame(1661));
+      sendSilenceFrames(route, 15);
+      await tick();
+      expect(sockets).toHaveLength(2);
+      expect(confirmCalls).toHaveLength(0);
+      await preempt(primary, "judging");
+      assertNonPiiShortCircuitReply(primary, "judging", [
+        "delivered automatically",
+      ]);
+      expect(sockets[1]!.closed).toBe(false);
+    } finally {
+      route.close();
+    }
+  });
+
+  it("limits discarded answers to two reasks and one alternative per readback", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      const limit = prompt(
+        "[CONFIRMATION_ANSWER_RETRY_LIMIT] 仍未取得可用的答覆，不代表同意、拒絕或更正。請呼叫 present_confirmation 由系統重新覆誦，或開口詢問來電者是否要轉真人。",
+      );
+      const expected = [prompt(reask), prompt(reask), limit];
+      for (let i = 0; i < 5; i++) {
+        sendEcho(route);
+        expect(prompts(primary)).toEqual(expected.slice(0, i + 1));
+      }
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "again",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      primary.message({ serverContent: { turnComplete: true } });
+      sendEcho(route);
+      expect(prompts(primary)).toEqual([...expected, prompt(reask)]);
+      expect(confirmCalls).toHaveLength(0);
+      expect(sockets).toHaveLength(1);
+    } finally {
+      route.close();
+    }
+  });
+
+  it.each([
+    "clear",
+    "barge-in",
+    "handoff",
+    "disconnect",
+    "reconnect",
+    "close",
+    "expiry",
+    "reject",
+    "replace",
+  ] as const)(
+    "drops a pending reask on %s before the silence boundary",
+    async (reason) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const { route, adapter, sockets, confirmCalls } =
+        setupGeminiConfirmationRoute({
+          pbx: {
+            sendAudio: (_id, _chunk, transmit) => transmit?.(),
+            flush: () => undefined,
+          },
+        });
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        sendEcho(route, 14);
+        switch (reason) {
+          case "clear":
+            route.fence.localClear();
+            break;
+          case "barge-in":
+            {
+              const cancel = vi.spyOn(adapter, "cancelResponse");
+              sendGeminiAudio(primary, makeSpeechMuLawFrame(1661));
+              route.handleInboundAudio(makeSpeechMuLawFrame());
+              await tick();
+              expect(cancel).toHaveBeenCalledTimes(1);
+            }
+            break;
+          case "handoff":
+            expect(
+              route.fence.transfer(
+                route.fence.issueAccess("native_voice_provider")!,
+                "human",
+                "agent",
+              ),
+            ).toBe(true);
+            break;
+          case "disconnect":
+            primary.close();
+            break;
+          case "reconnect": {
+            const ready = adapter.reconnect();
+            sockets[1]!.open();
+            sockets[1]!.message({
+              setupComplete: { sessionId: "replacement" },
+            });
+            await ready;
+            break;
+          }
+          case "close":
+            route.close();
+            break;
+          case "expiry":
+            vi.setSystemTime(Date.parse(EXPIRES_AT));
+            break;
+          case "reject":
+            primary.message({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: "reject",
+                    name: "respond_to_confirmation",
+                    args: { proposal_ref: PROPOSAL_REF, decision: "reject" },
+                  },
+                ],
+              },
+            });
+            await tick();
+            expect(confirmCalls).toHaveLength(1);
+            break;
+          case "replace":
+            primary.message({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: "replacement",
+                    name: "present_confirmation",
+                    args: { proposal_ref: PROPOSAL_REF },
+                  },
+                ],
+              },
+            });
+            await tick();
+            break;
+        }
+        sendSilenceFrames(route, 30);
+        await tick();
+        expect(sockets.flatMap(prompts)).toEqual([]);
+        expect(sockets).toHaveLength(reason === "reconnect" ? 2 : 1);
+      } finally {
+        route.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["confirm", "reject"] as const)(
+    "filters reask playback and still isolates the next %s",
+    async (decision) => {
+      const sent: Uint8Array[] = [];
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+        pbx: {
+          sendAudio: (_id, chunk, transmit) => {
+            sent.push(chunk);
+            transmit?.();
+          },
+          flush: () => undefined,
+        },
+      });
+      try {
+        const primary = sockets[0]!;
+        await armConfirmation(primary);
+        sendEcho(route);
+        expect(prompts(primary)).toEqual([prompt(reask)]);
+        for (let i = 0; i < 12; i++)
+          sendGeminiAudio(primary, makeSpeechMuLawFrame(1501));
+        primary.message({ serverContent: { turnComplete: true } });
+        expect(sent).toHaveLength(12);
+        for (const frame of sent) route.handleInboundAudio(frame);
+        sendSilenceFrames(route, 15);
+        expect(prompts(primary)).toEqual([prompt(reask), prompt(reask)]);
+        expect(sockets).toHaveLength(1);
+        for (let i = 0; i < 12; i++)
+          route.handleInboundAudio(makeSpeechMuLawFrame(1661));
+        sendSilenceFrames(route, 15);
+        await tick();
+        expect(sockets).toHaveLength(2);
+        expect(confirmCalls).toHaveLength(0);
+        const child = sockets[1]!;
+        child.open();
+        child.message({ setupComplete: { sessionId: "isolated" } });
+        await tick();
+        child.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "after_retry",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision },
+              },
+            ],
+          },
+        });
+        await tick();
+        expect(confirmCalls).toHaveLength(1);
+        expect(confirmCalls[0]).toMatchObject({
+          decision,
+          callId: expect.stringMatching(/^confirmation_/),
+        });
+        if (decision === "confirm")
+          expect(confirmCalls[0]!.meta?.confirmationUtterance).toMatchObject({
+            echoFiltered: true,
+            startedAfterPlaybackSeq: 1,
+          });
+        const results = prompts(primary);
+        expect(results).toHaveLength(3);
+        expect(JSON.stringify(results[2])).toContain("[CONFIRMATION_RESULT]");
+        sendEcho(route);
+        expect(prompts(primary)).toEqual(results);
+      } finally {
+        route.close();
+      }
+    },
+  );
+
   for (const decision of ["confirm", "reject"] as const) {
     it.each([0, 2, 5, 6, 12, 30])(
       `isolates ${decision} after %is of follow-up speech`,
@@ -771,7 +1172,14 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     15000,
   );
 
-  it.each(["unanswered", "question", "collecting", "judging"] as const)(
+  it.each([
+    "unanswered",
+    "question",
+    "collecting",
+    "judging",
+    "reask",
+    "limit",
+  ] as const)(
     "plays complete replies after overflow protection ends (%s)",
     async (phase) => {
       const sent: Uint8Array[] = [];
@@ -801,7 +1209,15 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
           for (let i = 0; i < 10; i++)
             route.handleInboundAudio(makeSpeechMuLawFrame(1501));
         }
-        if (phase !== "unanswered") {
+        if (phase === "reask" || phase === "limit") {
+          for (let i = 0; i < (phase === "limit" ? 3 : 1); i++) {
+            for (let j = 0; j < 9; j++)
+              route.handleInboundAudio(makeSpeechMuLawFrame(1501));
+            sendSilenceFrames(route, 15);
+          }
+          expect(prompts(primary)).toHaveLength(phase === "limit" ? 3 : 1);
+          if (phase === "reask") expect(reply()).toHaveLength(40000);
+        } else if (phase !== "unanswered") {
           // Fill before onset. Changing the echo reference mid-scan would
           // independently invalidate that segment's accumulated correlations.
           if (phase === "collecting") expect(reply(5)).toHaveLength(40000);
@@ -1085,6 +1501,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       route.handleInboundAudio(makeSpeechMuLawFrame());
       sendSilenceFrames(route, 16);
       await tick();
+      expect(prompts(primary)).toEqual([]);
       expect(sockets).toHaveLength(1);
     } finally {
       route.close();
@@ -1273,9 +1690,11 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         );
         route.handleInboundAudio(fadingPacket());
         sendSilenceFrames(route, 14);
+        expect(prompts(sockets[0]!)).toEqual([]);
         route.handleInboundAudio(makeSpeechMuLawFrame());
         sendSilenceFrames(route, 15);
         await tick();
+        expect(prompts(sockets[0]!)).toEqual([prompt(reask)]);
         expect(sockets).toHaveLength(1);
         expect(confirmCalls).toHaveLength(0);
         // The release margin is bounded even under sustained low noise.
@@ -2145,6 +2564,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       await tick();
       expect(sockets).toHaveLength(1);
 
+      expect(prompts(primary)).toEqual([]);
       // A main-session confirm must NOT be short-circuited and must be rejected
       // with empty evidence.
       primary.message({
