@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { VoiceAgentToolCall } from "@drts/contracts";
 import { DatabaseService } from "../../../apps/api/src/common/db";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { VoiceCallbackController } from "../../../apps/api/src/modules/voice-booking/voice-callback.controller";
 import { VoiceCallbackService } from "../../../apps/api/src/modules/voice-booking/voice-callback.service";
 import { VoiceContactService } from "../../../apps/api/src/modules/voice-booking/voice-contact.service";
@@ -493,14 +494,15 @@ describe.skipIf(!connectionString)(
     });
 
     it.each([
-      "contact revision",
-      "grant revocation",
-      "grant purpose",
-      "grant role",
-      "masked destination",
-    ])(
+      ["contact revision", "IDENTITY_REQUIRED"],
+      ["grant revocation", "IDENTITY_REQUIRED"],
+      ["grant purpose", "IDENTITY_REQUIRED"],
+      ["grant role", "IDENTITY_REQUIRED"],
+      ["masked destination", "IDENTITY_REQUIRED"],
+      ["payload without its sealed hash", "CAPABILITY_UNAVAILABLE"],
+    ] as const)(
       "refuses a post-readback change to %s without consuming consent",
-      async (change) => {
+      async (change, errorCode) => {
         const {
           voiceSessionId,
           confirmationId,
@@ -536,15 +538,25 @@ describe.skipIf(!connectionString)(
             [grantRef],
           );
         } else {
-          await h.pool.query(
+          const { rows } = await h.pool.query<{
+            payload: Record<string, unknown>;
+          }>(
             `UPDATE voice.proposal SET payload = jsonb_set(payload, '{maskedDestination}', '"0900***111"')
-           WHERE proposal_ref = $1`,
+           WHERE proposal_ref = $1 RETURNING payload`,
             [proposalRef],
           );
+          expect(rows).toHaveLength(1);
+          if (change === "masked destination") {
+            // Reseal so the destination check, not the hash gate, refuses it.
+            await h.pool.query(
+              "UPDATE voice.proposal SET payload_hash = $2 WHERE proposal_ref = $1",
+              [proposalRef, computePayloadHash(rows[0]!.payload)],
+            );
+          }
         }
         expect(await confirm()).toMatchObject({
           outcome: "rejected",
-          error_code: "IDENTITY_REQUIRED",
+          error_code: errorCode,
         });
         expect(
           (
