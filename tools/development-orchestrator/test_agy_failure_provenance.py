@@ -1,9 +1,11 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from common import load_rotation_cooldowns
 from control_plane.infra.worker_failure_detector import detect_failure_signal_in_lines
 from control_plane.runtime import supervisor_runtime as supervisor
 
@@ -138,11 +140,62 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
     REAL_BARE_GROUP_QUOTA_LINE = "Model quota exhausted for gemini group"
 
     def test_bare_group_quota_line_reproduces_real_terminal_output_detection(self):
-        signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE])
+        # adapters/antigravity.py:261 is the only adapter that stamps
+        # `mode="antigravity"`; that is the one CLI that emits this bare
+        # spelling, so the signal is only authoritative under that mode.
+        signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
         self.assertIsNotNone(signal)
         self.assertEqual(signal.reason, self.REAL_BARE_GROUP_QUOTA_LINE)
         self.assertEqual(signal.source, "antigravity_group_quota_exhausted")
         self.assertTrue(signal.provider_pause_authorized)
+
+    def test_bare_group_quota_line_requires_the_antigravity_mode(self):
+        # The same literal line under any other adapter's mode (or no mode at
+        # all) must not gain quota authority: only the antigravity CLI wrapper
+        # is known to emit this bare spelling for a real exhausted lane.
+        for mode in (None, "gemini", "copilot_local", "codex", "claude_cli", "pi", "file_inbox"):
+            with self.subTest(mode=mode):
+                self.assertIsNone(detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode=mode))
+
+    def test_bare_group_quota_line_requires_being_the_sole_log_content(self):
+        # Codex review ORCH-AGY-BARE-TERMINAL-QUOTA-PROVENANCE-20261026-DEV F1:
+        # a reviewer- or agent-authored excerpt that quotes another worker's
+        # bare terminal output verbatim (e.g. pasted into a task brief,
+        # review comment, or an unrelated worker's own transcript) must not
+        # read as this reader's own authoritative quota failure, even under
+        # the antigravity mode and even though the quoted line fullmatches.
+        quoted_excerpt = [
+            "Previous worker log:",
+            "~~~text",
+            self.REAL_BARE_GROUP_QUOTA_LINE,
+            "~~~",
+            "End of excerpt.",
+        ]
+        for mode in ("antigravity", "copilot_local", "codex", None):
+            with self.subTest(mode=mode):
+                self.assertIsNone(detect_failure_signal_in_lines(quoted_excerpt, mode=mode))
+
+    def test_bare_group_quota_line_live_negative_via_log_file(self):
+        # The exact reproduction from review: a worker log holding the quoted
+        # excerpt (not a genuine standalone antigravity exit) must never
+        # surface a failure signal for a live scan to act on, regardless of
+        # which adapter mode reads it.
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ("copilot_local", "antigravity"):
+                log_path = Path(tmp) / f"worker-{mode}.log"
+                log_path.write_text(
+                    "\n".join([
+                        "Previous worker log:",
+                        "~~~text",
+                        self.REAL_BARE_GROUP_QUOTA_LINE,
+                        "~~~",
+                        "End of excerpt.",
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                worker = {"log_path": str(log_path), "mode": mode}
+                with self.subTest(mode=mode):
+                    self.assertIsNone(supervisor.detect_worker_failure_signal(worker))
 
     def test_resolve_terminal_worker_reason_recovers_real_bare_group_quota_log(self):
         # Reproduces the exact gap: before this fix `detect_worker_failure`
@@ -152,7 +205,7 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "worker.log"
             log_path.write_text(self.REAL_BARE_GROUP_QUOTA_LINE + "\n", encoding="utf-8")
-            worker = {"log_path": str(log_path), "mode": "gemini"}
+            worker = {"log_path": str(log_path), "mode": "antigravity"}
             resolved = supervisor.resolve_terminal_worker_reason(
                 worker, supervisor.PREMATURE_EXIT_REASON
             )
@@ -190,8 +243,9 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
             "gemini": {"auth_ready": True, "identity": identity_a},
             "gemini2": {"auth_ready": True, "identity": identity_b},
         }}
-        worker = {"provider": "gemini", "agent_id": "gemini", "pid": 12345, "identity": identity_a}
-        signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE])
+        worker = {"provider": "gemini", "agent_id": "gemini", "pid": 12345, "identity": identity_a,
+                  "mode": "antigravity"}
+        signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
         self.assertIsNotNone(signal)
 
         self.assertEqual(
@@ -220,3 +274,135 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
         pauses = state.get("provider_pauses", {})
         self.assertIn("pool:agy:account-a", pauses)
         self.assertNotIn("pool:agy:account-b", pauses)
+
+    def test_unauthorized_extracted_response_text_is_not_upgraded_to_quota_terminal(self):
+        # Codex review F2 reverse test: the same literal bare-quota sentence,
+        # when it is only the *value* of an antigravity stream result's
+        # `response` field (not its native `error`), is unauthorized --
+        # worker_failure_detector already marks it so. classify_worker_failure
+        # must not re-derive quota_terminal from the string alone regardless:
+        # before this fix it did, which terminated the worker live from a
+        # live scan with no pause ever recorded to show for it.
+        event = json.dumps({"event": "result", "result": {
+            "status": "ERROR", "response": self.REAL_BARE_GROUP_QUOTA_LINE,
+        }})
+        signal = detect_failure_signal_in_lines([event], mode="antigravity")
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.reason, self.REAL_BARE_GROUP_QUOTA_LINE)
+        self.assertFalse(signal.provider_pause_authorized)
+
+        config = {"agents": {"gemini": {"provider": "gemini"}}}
+        worker = {"provider": "gemini", "agent_id": "gemini", "pid": 12345, "mode": "antigravity"}
+
+        self.assertEqual(
+            supervisor.classify_worker_failure(
+                config, worker, signal.reason, authorized=signal.provider_pause_authorized,
+            )["kind"],
+            "terminal",
+        )
+        # The implicit default stays True for callers that only ever see this
+        # text after it already passed the raw-line provenance check.
+        self.assertEqual(
+            supervisor.classify_worker_failure(config, worker, signal.reason)["kind"],
+            "quota_terminal",
+        )
+
+        for live in (True, False):
+            with self.subTest(live=live):
+                state: dict = {}
+                with (mock.patch.object(supervisor, "console_log"),
+                      mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
+                      mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
+                      mock.patch.object(supervisor, "finalize_terminal_worker_outcome")):
+                    handled, changed = supervisor.handle_worker_failure_signal(
+                        config, state, {}, worker, signal, current_mode="execution", live=live,
+                    )
+                terminate.assert_not_called()
+                if live:
+                    # Unauthorized, unclassified text is not even live-actionable.
+                    self.assertEqual((handled, changed), (False, False))
+                else:
+                    # Dead-scan reassignment still proceeds normally -- just
+                    # without any provider-level pause or termination.
+                    self.assertEqual((handled, changed), (True, True))
+                self.assertEqual(state.get("provider_pauses", {}), {})
+
+    def test_rotation_enabled_native_quota_signal_cools_gemini_slot_and_isolates_accounts(self):
+        # Acceptance #2 regression: the real, authorized bare-exit signal
+        # flowing through a rotation-enabled Antigravity lane must cool only
+        # the model slot it just used (not pause the whole lane), so the next
+        # dispatch on this same account picks the other model, while a
+        # separate account/lane's own rotation state is untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {
+                "paths": {"antigravity_rotation": str(Path(tmp) / "antigravity-rotation.json")},
+                "agents": {
+                    "gemini": {"provider": "gemini", "adapter": "antigravity"},
+                    "gemini2": {"provider": "gemini2", "adapter": "antigravity"},
+                },
+                "providers": {
+                    "gemini": {"antigravity": {"model_rotation": {
+                        "enabled": True, "primary": "", "fallback": "Claude Sonnet 4.6 (Thinking)",
+                        "cooldown_seconds": 900,
+                    }}},
+                    "gemini2": {"antigravity": {"model_rotation": {
+                        "enabled": True, "primary": "", "fallback": "Claude Sonnet 4.6 (Thinking)",
+                        "cooldown_seconds": 900,
+                    }}},
+                },
+            }
+            signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
+            self.assertIsNotNone(signal)
+            self.assertTrue(signal.provider_pause_authorized)
+
+            worker = {
+                "provider": "gemini", "agent_id": "gemini", "pid": 12345, "run_id": "run-1",
+                "queue_event_id": "evt-1", "mode": "antigravity",
+                "metadata": {"rotation_slot": "gemini"},
+                "request_snapshot": {
+                    "agent_id": "gemini", "provider": "gemini", "delivery_mode": "antigravity",
+                    "message": "do the task",
+                },
+            }
+            state: dict = {}
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid"),
+                  mock.patch.object(supervisor, "record_worker_evidence", return_value="evidence/ref.json"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(
+                      supervisor, "start_worker_for_request", return_value=(True, "run-2", None)
+                  ) as start_mock):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, {}, worker, signal, current_mode="execution", live=False,
+                )
+
+            self.assertEqual((handled, changed), (True, True))
+            start_mock.assert_called_once()
+            self.assertEqual(worker.get("rotation_redispatch_run_id"), "run-2")
+            self.assertEqual(worker.get("status"), "rotated")
+            # Handled by cooling one model slot, not a lane-wide pause.
+            self.assertEqual(state.get("provider_pauses", {}), {})
+
+            now = datetime.now(timezone.utc).timestamp()
+            gemini_cooldowns = load_rotation_cooldowns(config, "gemini")
+            self.assertGreater(gemini_cooldowns["gemini_until"], now)
+            self.assertEqual(gemini_cooldowns["claude_until"], 0.0)
+
+            gemini_rotation = supervisor.antigravity_rotation_config(
+                config["providers"]["gemini"]["antigravity"]
+            )
+            next_slot, _next_model, both_cooling = supervisor.select_rotation_model(
+                config, "gemini", gemini_rotation, now=now
+            )
+            self.assertEqual(next_slot, "claude")
+            self.assertFalse(both_cooling)
+
+            # The unrelated account/lane never shared this cooldown state.
+            gemini2_rotation = supervisor.antigravity_rotation_config(
+                config["providers"]["gemini2"]["antigravity"]
+            )
+            slot2, _model2, cooling2 = supervisor.select_rotation_model(
+                config, "gemini2", gemini2_rotation, now=now
+            )
+            self.assertEqual(slot2, "gemini")
+            self.assertFalse(cooling2)

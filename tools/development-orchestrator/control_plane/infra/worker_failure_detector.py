@@ -72,7 +72,15 @@ WORKER_FAILURE_PATTERNS = (
 # process line (see its one call site in `detect_failure_signal_in_lines`),
 # never against an extracted JSON string value: a report, commit message, or
 # assistant turn that merely quotes this exact sentence while discussing the
-# bug would otherwise read as its own authoritative quota failure.
+# bug would otherwise read as its own authoritative quota failure. That call
+# site further requires the worker's adapter `mode` to be `"antigravity"` --
+# the one CLI that emits this spelling -- and that the line is the whole
+# log's only non-blank content, matching the real incident evidence (a
+# worker whose entire terminal output was this one line). Without both
+# gates, a different lane's log merely quoting or citing the line (e.g. a
+# "Previous worker log: ~~~text ... ~~~" excerpt pasted by a reviewer, or
+# another mode's own unrelated output) would otherwise misattribute an
+# unrelated account's quota exhaustion.
 ANTIGRAVITY_GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
     r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
 )
@@ -406,6 +414,15 @@ def detect_failure_signal_in_lines(lines: list[str], *, mode: str | None = None)
         startup = _codex_startup_failure(lines)
         if startup:
             return startup
+    # Only the antigravity adapter's own bare terminal output may authorize
+    # the group-quota signal below, and only when it is that log's entire
+    # non-blank content -- not one line among other output, a citation, or
+    # another mode's transcript that happens to quote it verbatim.
+    bare_antigravity_quota_line: str | None = None
+    if mode == "antigravity":
+        non_blank_lines = [candidate.strip() for candidate in lines if candidate.strip()]
+        if len(non_blank_lines) == 1 and antigravity_group_quota_exhausted_group(non_blank_lines[0]) is not None:
+            bare_antigravity_quota_line = non_blank_lines[0]
     fallback: WorkerFailureSignal | None = None
     for index, line in reversed(list(enumerate(lines))):
         if index in ignored_indexes:
@@ -447,7 +464,7 @@ def detect_failure_signal_in_lines(lines: list[str], *, mode: str | None = None)
                 continue
         if '"ts":' in stripped and '"type":' in stripped:
             continue
-        if antigravity_group_quota_exhausted_group(stripped) is not None:
+        if stripped == bare_antigravity_quota_line:
             return WorkerFailureSignal(stripped, "antigravity_group_quota_exhausted", True)
         detected = _extract_failure_candidate(stripped)
         if detected:

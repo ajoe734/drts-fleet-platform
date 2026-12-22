@@ -3104,7 +3104,9 @@ def resolve_terminal_worker_reason(worker: dict[str, Any], reason: str) -> str:
     return detected or reason
 
 
-def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> dict[str, Any]:
+def classify_worker_failure(
+    config: dict[str, Any], worker: dict[str, Any], reason: str | None, *, authorized: bool = True
+) -> dict[str, Any]:
     # The bare `Model quota exhausted for <group> group` line carries no
     # "Error:"/"quota_exhausted" marker the shared text lexicon recognizes, so
     # it would otherwise fall through to a generic/transient bucket and keep
@@ -3113,7 +3115,18 @@ def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reas
     # quota_terminal here -- the one place both callers (the terminal-failure
     # pause and the live/dead failure-signal handler) already consult -- so
     # the existing rotation and pause_provider machinery picks it up unchanged.
-    if antigravity_group_quota_exhausted_group(reason) is not None:
+    #
+    # `authorized` defaults to True because most callers only ever see this
+    # literal text after it already passed worker_failure_detector's raw-line
+    # provenance check (log-reading paths discard the signal object and keep
+    # only its text). `handle_worker_failure_signal` is the one caller that
+    # still has the original `WorkerFailureSignal` and must pass its
+    # `provider_pause_authorized` explicitly: that same literal sentence can
+    # also arrive as an *unauthorized* extracted JSON field value (e.g. a
+    # stream result's `response`, not its native `error`), and that
+    # unauthenticated text must not be upgraded to quota_terminal merely for
+    # matching the same string.
+    if authorized and antigravity_group_quota_exhausted_group(reason) is not None:
         return {"kind": "quota_terminal", "transient": False, "label": "quota/terminal"}
     return classify_domain_failure(config, worker, reason).as_mapping()
 
@@ -5679,7 +5692,9 @@ def handle_worker_failure_signal(
                                     "task_id": worker.get("task_id"), "worker_run_id": worker.get("run_id"),
                                     "queue_event_id": event_id, "message": reason})
         return True, True
-    failure = classify_worker_failure(config, worker, failure_reason)
+    failure = classify_worker_failure(
+        config, worker, failure_reason, authorized=failure_signal.provider_pause_authorized
+    )
     if live and failure.get("kind") not in {"auth", "quota_terminal", "capacity"}:
         return False, False
 
