@@ -698,13 +698,50 @@ function parseCallbackWindowSchedule(rawWindow: unknown): {
   return { scheduledAt: null, dueAt: null };
 }
 
+interface UnderwayOrClosedRejection {
+  ok: false;
+  errorCode: VoiceToolErrorCode;
+  message: string;
+  suggestedNextActions?: VoiceAgentToolCall["name"][];
+}
+
+function isClosedOrder(order: OwnedOrderRecord) {
+  return order.status === "completed" || order.status === "cancelled";
+}
+
+/** The driver has departed, or the trip is under way, but it is not closed. */
+function isJourneyUnderway(order: OwnedOrderRecord) {
+  return !canPrepareVoiceChange(order) && !isClosedOrder(order);
+}
+
+// Workflow writes can move the status without raising aggregateVersion, so
+// the status is judged on its own. Only a journey under way has something
+// left for an agent to arrange.
+function rejectUnchangeableOrder(
+  order: OwnedOrderRecord,
+): UnderwayOrClosedRejection | null {
+  if (canPrepareVoiceChange(order)) return null;
+  return isJourneyUnderway(order)
+    ? {
+        ok: false,
+        errorCode: "ORDER_VERSION_CHANGED",
+        message: "司機已出發或行程進行中，原單保留，無法修改，請轉人工協助。",
+        suggestedNextActions: ["request_handoff"],
+      }
+    : {
+        ok: false,
+        errorCode: "ORDER_VERSION_CHANGED",
+        message: `訂單狀態為 ${order.status}，無法修改。`,
+      };
+}
+
 function isOrderCancelableWindow(order: OwnedOrderRecord): {
   cancelable: boolean;
   feeMinor: number | null;
   feeKnown: boolean;
   policyNote: string;
 } {
-  if (order.status === "cancelled" || order.status === "completed") {
+  if (isClosedOrder(order)) {
     return {
       cancelable: false,
       feeMinor: 0,
@@ -4106,12 +4143,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    if (!canPrepareVoiceChange(order)) {
+    const unchangeable = rejectUnchangeableOrder(order);
+    if (unchangeable) {
       return this.rejected(
         "prepare_booking_change",
-        "ORDER_VERSION_CHANGED",
-        `Order in '${order.status}' status cannot be changed.`,
+        unchangeable.errorCode,
+        unchangeable.message,
         corr,
+        {},
+        unchangeable.suggestedNextActions,
       );
     }
 
@@ -4549,6 +4589,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       feeMinor: evaluation.feeMinor,
       feeKnown: evaluation.feeKnown,
       expectedAggregateVersion: order.aggregateVersion ?? 1,
+      journeyUnderway: isJourneyUnderway(order),
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
 
@@ -6038,6 +6079,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "Order not found at change commit time.",
         };
       }
+      const unchangeable = rejectUnchangeableOrder(currentOrder);
+      if (unchangeable) return unchangeable;
       if ((currentOrder.aggregateVersion ?? 1) !== expectedVersion) {
         return {
           ok: false,
@@ -6093,15 +6136,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           : existingQualification.timingMode;
       const dispatched = isDispatched(currentOrder);
       const dispatchHash = proposal.payload.dispatchHash;
-      const invalidVehicle = {
+      // The driver may also depart between the read above and the dispatch
+      // lock below, which then finds no matching assignment.
+      const invalidVehicle: UnderwayOrClosedRejection = {
         ok: false,
         errorCode: "CAPABILITY_UNAVAILABLE",
         message: "原派車或資格已變更，原單保留，請重新核對或轉人工。",
-      } as const;
-      if (
-        !canPrepareVoiceChange(currentOrder) ||
-        dispatched !== (typeof dispatchHash === "string")
-      )
+        suggestedNextActions: ["request_handoff"],
+      };
+      if (dispatched !== (typeof dispatchHash === "string"))
         return invalidVehicle;
       const assigned =
         dispatched && tx
@@ -6181,14 +6224,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
       let updated: OwnedOrderRecord;
       let finalizeChange: (() => Promise<void>) | undefined;
+      const locked: { rejection?: UnderwayOrClosedRejection | null } = {};
       try {
         const result = await this.domain.ownedMobility.commitVoiceOrderMutation(
           bookingRef,
           "voice-domain-tool-ports:change_booking",
           (current, currentVersion) => {
+            locked.rejection = rejectUnchangeableOrder(current);
             if (
+              locked.rejection ||
               currentVersion !== expectedVersion ||
-              !canPrepareVoiceChange(current) ||
               isDispatched(current) !== dispatched ||
               (assigned &&
                 (!(Date.parse(proposal.expiresAt) > Date.now()) ||
@@ -6241,6 +6286,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         }
       } catch (err) {
         if (err instanceof ApiRequestError) {
+          if (locked.rejection) return locked.rejection;
           return {
             ok: false,
             errorCode:
@@ -6366,14 +6412,30 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "Order not found at cancellation commit time.",
         };
       }
-      const expectedVersion =
-        typeof proposal.payload.expectedAggregateVersion === "number"
-          ? proposal.payload.expectedAggregateVersion
+      // The caller agreed to cancel a trip the driver had not started. A
+      // replacement already pins the exact status in its original hash.
+      const departedSincePreview = (
+        order: OwnedOrderRecord,
+      ): UnderwayOrClosedRejection | null =>
+        !rebook &&
+        proposal.payload.journeyUnderway !== true &&
+        isJourneyUnderway(order)
+          ? {
+              ok: false,
+              errorCode: "ORDER_VERSION_CHANGED",
+              message:
+                "司機已出發或行程進行中，與確認內容不同，原單未取消，請重新核對或轉人工協助。",
+              suggestedNextActions: ["request_handoff"],
+            }
           : null;
-      if (
-        expectedVersion !== null &&
-        (currentOrder.aggregateVersion ?? 1) !== expectedVersion
-      ) {
+      const departed = departedSincePreview(currentOrder);
+      if (departed) return departed;
+      // Same default as change_booking: a proposal without a sealed version
+      // never matches an order that has moved on.
+      const expectedVersion = Number(
+        proposal.payload.expectedAggregateVersion ?? 1,
+      );
+      if ((currentOrder.aggregateVersion ?? 1) !== expectedVersion) {
         return {
           ok: false,
           errorCode: "ORDER_VERSION_CHANGED",
@@ -6446,7 +6508,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // the row `cancelOwnedOrder` just locked, inside the same transaction
       // as the voice.session lock, so a real concurrent change is always
       // caught even when the fast check above happened to pass.
+      const locked: { rejection?: UnderwayOrClosedRejection | null } = {};
       const verifyAggregatePrecondition = (lockedOrder: OwnedOrderRecord) => {
+        locked.rejection = departedSincePreview(lockedOrder);
+        if (locked.rejection) {
+          throw new ApiRequestError(
+            409,
+            "ORDER_VERSION_CHANGED",
+            locked.rejection.message,
+          );
+        }
         if (
           rebook &&
           (!replacementQualification ||
@@ -6472,10 +6543,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             "原單條件已變更或預查已過期。",
           );
         }
-        if (
-          expectedVersion !== null &&
-          (lockedOrder.aggregateVersion ?? 1) !== expectedVersion
-        ) {
+        if ((lockedOrder.aggregateVersion ?? 1) !== expectedVersion) {
           throw new ApiRequestError(
             409,
             "ORDER_VERSION_CHANGED",
@@ -6532,6 +6600,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         }
       } catch (err) {
         if (err instanceof ApiRequestError) {
+          if (locked.rejection) return locked.rejection;
           return {
             ok: false,
             errorCode:
