@@ -324,13 +324,19 @@ export type SameOrderCancelTrace = {
 
 // A response for this exact cancelPath can keep arriving from the real
 // backend after this attempt's own wait budget has already given up — the
-// browser does not stop listening just because our JS-side wait did. A
-// `requestfailed` is also a distinct, directly-observed outcome: it is not
-// the same as "never got a response" (the request never even reached the
-// backend) and must not be folded into that case. Starting this trace before
-// the attempt and keeping it alive across the attempt and the cleanup call
-// that follows it is the only way to tell these apart without inferring
-// anything from timing alone.
+// browser does not stop listening just because our JS-side wait did. The
+// three events below each prove only what the browser itself observed for
+// this exact request: `request` fires once the browser dispatches it — proof
+// only that the browser attempted to send it, never that the backend
+// received or processed it; `response` fires once the browser receives an
+// HTTP response — proof the backend did answer, with whatever status;
+// `requestfailed` fires on a client-observed failure (aborted, network
+// error, etc.) and must not be read as proof the backend explicitly rejected
+// the request, nor as proof it never reached the backend — it only means the
+// browser itself never got back a usable response. Starting this trace
+// before the attempt and keeping it alive across the attempt and the
+// cleanup call that follows it is the only way to observe these without
+// inferring anything from timing alone.
 export function traceSameOrderCancelTraffic(
   pax: Page,
   orderId: string,
@@ -393,23 +399,57 @@ export function traceSameOrderCancelTraffic(
   };
 }
 
+// Closed vocabulary only: this is attached verbatim, so it must never carry
+// the actual URL or the actual order id the page happened to show.
+type CancelTargetMatch = "matched" | "page-mismatch" | "ambiguous-buttons";
+
+// The 取消行程 button only ever appears on an order's own /rides/{orderId}
+// page (ReviewRideControls renders `review-order-id` from that exact route
+// param, apps/passenger-app-web/components/review-demo/ride-controls.tsx).
+// If the browser is actually showing some other existing order's page when
+// this journey means to cancel the order it just created, clicking the lone
+// button there would cancel that *other* order instead, then this attempt
+// would still time out waiting for its own orderId's response. This check
+// must run, and must pass, before any click or dialog accept below — a
+// mismatch (wrong page, or more than one matching button) must fail closed
+// without touching the button, the dialog, or any other order.
+async function confirmCancelTarget(
+  pax: Page,
+  orderId: string,
+  targetButtonCount: number,
+): Promise<CancelTargetMatch> {
+  if (targetButtonCount !== 1) return "ambiguous-buttons";
+  const expectedPath = `/rides/${encodeURIComponent(orderId)}`;
+  if (new URL(pax.url()).pathname !== expectedPath) return "page-mismatch";
+  const shown = await pax.getByTestId("review-order-id").textContent();
+  if (shown !== orderId) return "page-mismatch";
+  return "matched";
+}
+
 type CancelAttemptDiagnostic = {
   targetButtonCount: number;
+  targetMatch: CancelTargetMatch;
   dialogSeenAtMs: number | null;
 };
 
-// The current-ride detail page renders at most one 取消行程 button for the one
-// orderId its own URL embeds (never a per-order list), so `targetButtonCount`
-// only guards a future UI regression. What actually distinguishes "the click
-// never reached the backend", "it reached the backend but failed outright",
-// and "the backend accepted this exact order's POST but answered after this
-// attempt's own wait budget" is the recorded request/requestfailed/response
-// timing below; a bare TimeoutError here cannot tell them apart, and must not
-// be read as evidence for any one of them by itself. When the caller passes
-// its own `trace` (because it plans to keep observing through a subsequent
-// cleanup call), this function attaches but does not detach it — that stays
-// the caller's responsibility; without one, this function is fully
-// self-contained as before.
+// confirmCancelTarget above is the only guard against clicking or confirming
+// a cancel for whatever order the page actually shows instead of orderId; it
+// must run before any click or dialog wait. `targetButtonCount` alone only
+// guards a future UI regression (more than one matching button rendered) —
+// it does not by itself prove the browser is even on this order's page. The
+// recorded request/requestfailed/response timing below cannot prove what
+// happened at the backend: a `request` event only shows the browser itself
+// dispatched this exact POST, not that the backend received or processed
+// it; a `requestfailed` event only shows the browser observed a client-side
+// failure for that request, not that the backend explicitly rejected it —
+// the backend may never have seen it, or may already have accepted it
+// before the client-side failure was raised. A bare TimeoutError here
+// cannot tell any of these apart by itself, and none of these events may be
+// read as proof of anything beyond what the browser itself observed. When
+// the caller passes its own `trace` (because it plans to keep observing
+// through a subsequent cleanup call), this function attaches but does not
+// detach it — that stays the caller's responsibility; without one, this
+// function is fully self-contained as before.
 export async function cancelRecoveredOrder(
   pax: Page,
   orderId: string,
@@ -422,9 +462,19 @@ export async function cancelRecoveredOrder(
     targetButtonCount: await pax
       .getByRole("button", { name: "取消行程", exact: true })
       .count(),
+    targetMatch: "page-mismatch",
     dialogSeenAtMs: null,
   };
   try {
+    diagnostic.targetMatch = await confirmCancelTarget(
+      pax,
+      orderId,
+      diagnostic.targetButtonCount,
+    );
+    if (diagnostic.targetMatch !== "matched")
+      throw new Error(
+        `cancelRecoveredOrder refused to act: target check=${diagnostic.targetMatch}`,
+      );
     const dialog = pax.waitForEvent("dialog").then(async (value) => {
       expect(value.type()).toBe("confirm");
       expect(value.message()).toBe("確定要取消這趟行程嗎？");
@@ -449,6 +499,7 @@ export async function cancelRecoveredOrder(
       contentType: "application/json",
       body: JSON.stringify({
         targetButtonCount: diagnostic.targetButtonCount,
+        targetMatch: diagnostic.targetMatch,
         dialogSeenAtMs: diagnostic.dialogSeenAtMs,
         sameOrderRequestSeenAtMs: ownTrace.requestSeenAtMs,
         sameOrderRequestFailedAtMs: ownTrace.requestFailedAtMs,

@@ -524,10 +524,16 @@ type FakeCancelPaxOptions = {
   requestReachesBackend?: boolean;
   response?: { status: number } | { timeout: true };
   events?: FakeClickEvent[];
+  // Models what the real /rides/[id] page exposes: its own URL and the
+  // review-order-id testid rendered from that same route param. Both default
+  // to this order's own page so existing cases need not set them.
+  pageUrl?: string;
+  shownOrderId?: string | null;
 };
 
 const TARGET_CANCEL_URL =
   "https://passenger.invalid/api/passenger-app/rides/target-order/cancel";
+const TARGET_PAGE_URL = "https://passenger.invalid/rides/target-order";
 
 function defaultClickEvents(options: FakeCancelPaxOptions): FakeClickEvent[] {
   const events: FakeClickEvent[] = [];
@@ -550,19 +556,22 @@ type FakeResponse = {
   request: () => { method: () => string };
 };
 
-// Models exactly the Page surface cancelRecoveredOrder and
-// traceSameOrderCancelTraffic use: a single locator for the one 取消行程
-// control, generic request/requestfailed/response event registration (what
-// the trace listens on), and the dialog/response waits. `waitForResponse`
-// runs the real predicate it is given against each emitted "response" event
-// instead of returning a canned value regardless of which order it names, so
-// a concurrent different order's response can never be mistaken for this
-// order's own. Any unmatched waiter left pending once a click's events are
-// exhausted times out, modelling "this order's own response never arrives"
-// deterministically. `emitLate` fires a channel event outside of any click,
-// modelling traffic the real backend sends after this attempt's own wait
-// budget already gave up — exactly what a trace kept alive past that point
-// is meant to still observe.
+// Models exactly the Page surface cancelRecoveredOrder,
+// confirmCancelTarget, and traceSameOrderCancelTraffic use: `url()` and
+// `getByTestId("review-order-id")` for the target-page check, a single
+// locator for the one 取消行程 control, generic request/requestfailed/response
+// event registration (what the trace listens on), and the dialog/response
+// waits. `pageUrl`/`shownOrderId` default to this same order's own page, so
+// existing cases that never set them still model a correctly-matched page.
+// `waitForResponse` runs the real predicate it is given against each emitted
+// "response" event instead of returning a canned value regardless of which
+// order it names, so a concurrent different order's response can never be
+// mistaken for this order's own. Any unmatched waiter left pending once a
+// click's events are exhausted times out, modelling "this order's own
+// response never arrives" deterministically. `emitLate` fires a channel
+// event outside of any click, modelling traffic the real backend sends
+// after this attempt's own wait budget already gave up — exactly what a
+// trace kept alive past that point is meant to still observe.
 function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
   const listeners: Record<string, ((payload: unknown) => void)[]> = {};
   const responseWaiters: {
@@ -598,22 +607,25 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
       }
     }
   };
+  // Stable across the whole fake so a test can assert these specific mocks
+  // were never invoked when a target mismatch must fail closed before any
+  // click or dialog accept reaches them.
+  const firstClick = vi.fn(async () => {
+    for (const event of options.events ?? defaultClickEvents(options))
+      applyEvent(event);
+    for (const waiter of [...responseWaiters]) {
+      responseWaiters.splice(responseWaiters.indexOf(waiter), 1);
+      const error = new Error(
+        'page.waitForResponse: Timeout 15000ms exceeded while waiting for event "response"',
+      );
+      error.name = "TimeoutError";
+      waiter.reject(error);
+    }
+  });
+  const first = vi.fn(() => ({ click: firstClick }));
   const locator = {
     count: vi.fn(async () => options.buttonCount ?? 1),
-    first: () => ({
-      click: vi.fn(async () => {
-        for (const event of options.events ?? defaultClickEvents(options))
-          applyEvent(event);
-        for (const waiter of [...responseWaiters]) {
-          responseWaiters.splice(responseWaiters.indexOf(waiter), 1);
-          const error = new Error(
-            'page.waitForResponse: Timeout 15000ms exceeded while waiting for event "response"',
-          );
-          error.name = "TimeoutError";
-          waiter.reject(error);
-        }
-      }),
-    }),
+    first,
   };
   const dialogValue = {
     type: () => "confirm",
@@ -638,8 +650,14 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
         responseWaiters.push({ predicate, resolve, reject });
       }),
   );
+  const shownOrderId =
+    "shownOrderId" in options ? options.shownOrderId : "target-order";
   const raw = {
+    url: () => options.pageUrl ?? TARGET_PAGE_URL,
     getByRole: vi.fn(() => locator),
+    getByTestId: vi.fn(() => ({
+      textContent: async () => shownOrderId,
+    })),
     on,
     off,
     waitForEvent,
@@ -648,6 +666,8 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
   return {
     raw,
     locator,
+    firstClick,
+    dialogValue,
     pax: raw as unknown as Parameters<typeof cancelRecoveredOrder>[0],
     emitLate: (event: FakeClickEvent) => applyEvent(event),
   };
@@ -681,6 +701,7 @@ it("captures dialog, same-order request and response timing on a normal cancel",
   expect(response.status()).toBe(201);
   const diagnostic = diagnosticFrom(info);
   expect(diagnostic.targetButtonCount).toBe(1);
+  expect(diagnostic.targetMatch).toBe("matched");
   expect(diagnostic.dialogSeenAtMs).not.toBeNull();
   expect(diagnostic.sameOrderRequestSeenAtMs).not.toBeNull();
   expect(diagnostic.sameOrderResponseSeenAtMs).not.toBeNull();
@@ -688,16 +709,72 @@ it("captures dialog, same-order request and response timing on a normal cancel",
   expect(raw.off).toHaveBeenCalledWith("request", expect.any(Function));
 });
 
-it("flags more than one matching cancel button instead of silently trusting .first()", async () => {
-  const { pax } = fakeCancelPax({ buttonCount: 2, response: { status: 201 } });
+it("refuses to click or confirm when more than one matching cancel button is present, instead of silently trusting .first()", async () => {
+  const { pax, firstClick, dialogValue } = fakeCancelPax({
+    buttonCount: 2,
+    response: { status: 201 },
+  });
   const info = fakeCleanupInfo();
 
-  await cancelRecoveredOrder(pax, "target-order", info);
+  await expect(
+    cancelRecoveredOrder(pax, "target-order", info),
+  ).rejects.toThrow(/ambiguous-buttons/);
 
-  expect(diagnosticFrom(info).targetButtonCount).toBe(2);
+  const diagnostic = diagnosticFrom(info);
+  expect(diagnostic.targetButtonCount).toBe(2);
+  expect(diagnostic.targetMatch).toBe("ambiguous-buttons");
+  expect(diagnostic.dialogSeenAtMs).toBeNull();
+  expect(firstClick).not.toHaveBeenCalled();
+  expect(dialogValue.accept).not.toHaveBeenCalled();
 });
 
-it("distinguishes a same-order request that reached the backend before a timeout from one that never did", async () => {
+it("refuses to click or confirm when the page is actually showing a different, already-existing order", async () => {
+  // Reproduces the reopened finding: target is a newly-created order A, but
+  // the browser is actually still on an existing order B's /rides/B page
+  // (both its URL and its own review-order-id say B). Clicking the lone
+  // 取消行程 button there would cancel B, not A; this must fail closed before
+  // touching the button or the dialog, and must leave no same-order traffic
+  // for A either.
+  const { pax, firstClick, dialogValue } = fakeCancelPax({
+    pageUrl: "https://passenger.invalid/rides/order-b",
+    shownOrderId: "order-b",
+  });
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cancelRecoveredOrder(pax, "target-order", info),
+  ).rejects.toThrow(/page-mismatch/);
+
+  const diagnostic = diagnosticFrom(info);
+  expect(diagnostic.targetMatch).toBe("page-mismatch");
+  expect(diagnostic.dialogSeenAtMs).toBeNull();
+  expect(diagnostic.sameOrderRequestSeenAtMs).toBeNull();
+  expect(diagnostic.sameOrderResponseSeenAtMs).toBeNull();
+  expect(firstClick).not.toHaveBeenCalled();
+  expect(dialogValue.accept).not.toHaveBeenCalled();
+});
+
+it("refuses to click or confirm when the page URL matches but its own review-order-id does not", async () => {
+  // A stale or partially-updated SPA view could show this order's URL while
+  // still rendering a different order's testid value (or none at all); the
+  // URL alone must never be trusted without the testid agreeing.
+  for (const shownOrderId of ["order-b", null]) {
+    const { pax, firstClick, dialogValue } = fakeCancelPax({
+      shownOrderId,
+    });
+    const info = fakeCleanupInfo();
+
+    await expect(
+      cancelRecoveredOrder(pax, "target-order", info),
+    ).rejects.toThrow(/page-mismatch/);
+
+    expect(diagnosticFrom(info).targetMatch).toBe("page-mismatch");
+    expect(firstClick).not.toHaveBeenCalled();
+    expect(dialogValue.accept).not.toHaveBeenCalled();
+  }
+});
+
+it("distinguishes a same-order request the browser observed dispatching before a timeout from one it never observed at all", async () => {
   const reached = fakeCancelPax({ requestReachesBackend: true, response: { timeout: true } });
   const reachedInfo = fakeCleanupInfo();
   await expect(
@@ -766,10 +843,13 @@ it("never resolves from a concurrent different order's response when this order'
   expect(diagnostic.sameOrderResponseSeenAtMs).toBeNull();
 });
 
-it("distinguishes a same-order request the backend explicitly failed from one that simply never answered", async () => {
-  // `requestfailed` (a network-level failure the browser itself observed) is
-  // a different, more specific outcome than a hung request with no event at
-  // all; folding both into "no response" loses real diagnostic signal.
+it("distinguishes a same-order request the browser observed failing from one that simply never produced any event", async () => {
+  // `requestfailed` only proves the browser itself observed a client-side
+  // failure (aborted, network error, etc.) for this exact request — it does
+  // not prove the backend explicitly rejected it, nor that the backend never
+  // received it. It is still a different, more specific, directly-observed
+  // outcome than a hung request with no event at all; folding both into "no
+  // response" loses that real diagnostic signal.
   const failed = fakeCancelPax({
     events: [
       { channel: "request", url: TARGET_CANCEL_URL },
