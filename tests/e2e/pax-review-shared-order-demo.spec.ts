@@ -285,24 +285,54 @@ async function registerDriver(
 
 /** The rehearsal phone comes from the run id (0900000000–0900000099) and each
  * run binds two cards, so a phone's third run would hit the five-card cap.
- * Remove earlier runs' cards through the ordinary UI before binding. */
+ * Remove earlier runs' cards through the ordinary UI before binding.
+ *
+ * A card that an unsettled ride still uses cannot be removed (409
+ * pending_payment_block). An earlier run that failed mid-trip leaves such a
+ * ride, and `gh run rerun` keeps the run id, so it draws the same phone: run
+ * 51027807261 attempt 2 failed here after attempt 1 stopped on trip. Skip
+ * those cards and remove an earlier one; any other refusal still fails. */
 async function freeCardSlots(page: Page, needed: number) {
   await page.goto(`${PAX}/account/payment-methods`);
   const remove = page.getByRole("button", { name: "刪除", exact: true });
   await expect(
     remove.first().or(page.getByText("尚未設定付款卡片", { exact: true })),
   ).toBeVisible();
-  for (let count = await remove.count(); count > 5 - needed; count -= 1) {
-    await remove.last().click();
+  // Refused cards stay at the end of the list because removal goes from the
+  // last card backwards, so the next candidate is always `count - 1 - held`.
+  let held = 0;
+  let count = await remove.count();
+  while (count > 5 - needed && held < count) {
+    await remove.nth(count - 1 - held).click();
     const removed = page.waitForResponse(
       (r) =>
         /\/payment-methods\/[^/]+$/.test(new URL(r.url()).pathname) &&
         r.request().method() === "DELETE",
     );
     await page.getByRole("button", { name: "確定刪除", exact: true }).click();
-    expect((await removed).ok(), "Remove an earlier run's card").toBe(true);
-    await expect(remove).toHaveCount(count - 1);
+    const response = await removed;
+    if (response.ok()) {
+      count -= 1;
+      await expect(remove).toHaveCount(count);
+      continue;
+    }
+    const code = String(
+      camel(await response.json().catch(() => ({}))).error?.code ?? "",
+    );
+    expect(`${response.status()} ${code}`, "Remove an earlier run's card").toBe(
+      "409 pending_payment_block",
+    );
+    console.log(
+      `[shared-order] card ${count - held} of ${count} is held by an unsettled ride; trying an earlier one`,
+    );
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    await expect(remove).toHaveCount(count);
+    held += 1;
   }
+  expect(
+    count,
+    `Free ${needed} card slot(s): ${held} card(s) are held by unsettled rides`,
+  ).toBeLessThanOrEqual(5 - needed);
 }
 
 async function bind(page: Page, scenario: "success" | "retry_once") {
@@ -1222,25 +1252,54 @@ async function finish(
     await step(
       "Driver pause until real GPS freshness expires and resume",
       async () => {
+        const pausedAt = Date.now();
         await driver
           .getByRole("button", { name: "暫停模擬定位", exact: true })
           .click();
         await expect(
           driver.getByText(/已停止；等待真 freshness 過期/),
         ).toBeVisible();
-        await expect
-          .poll(
-            async () => {
-              const response = await opsRequest(
-                ops,
-                `/control-plane-proxy/driver/tracking-status?driverId=pax-review-driver-a`,
-              );
-              expect(response.status()).toBe(200);
-              return camel(await response.json()).data.locationFreshness;
-            },
-            { timeout: 105_000, intervals: [5000] },
-          )
-          .toBe("stale");
+        // The API calls a location stale 90s after the server last updated
+        // it. With 105s it took 94-95s for publishes v2026.12.20.0 and
+        // v2026.12.21.0, then still read "fresh" after 108s for v2026.12.22.0
+        // (run 51027807261). 150s leaves room for a late in-flight upload and
+        // slow polls. The log line records how long
+        // it took and, on failure, the server's timestamps (never
+        // coordinates: Actions logs are public), so a slow expiry can be told
+        // apart from one that never comes.
+        let last: Record<string, any> | undefined;
+        const elapsed = () => Math.round((Date.now() - pausedAt) / 1000);
+        try {
+          await expect
+            .poll(
+              async () => {
+                const response = await opsRequest(
+                  ops,
+                  `/control-plane-proxy/driver/tracking-status?driverId=pax-review-driver-a`,
+                );
+                expect(response.status()).toBe(200);
+                last = camel(await response.json()).data;
+                return last?.locationFreshness;
+              },
+              { timeout: 150_000, intervals: [5000] },
+            )
+            .toBe("stale");
+          console.log(`[shared-order] GPS stale ${elapsed()}s after pause`);
+        } catch (error) {
+          console.log(
+            `[shared-order] GPS still ${last?.locationFreshness} ${elapsed()}s after pause at ${new Date(pausedAt).toISOString()}: ${JSON.stringify(
+              {
+                locationRecordedAt: last?.currentLocation?.recordedAt ?? null,
+                locationUpdatedAt: last?.currentLocation?.updatedAt ?? null,
+                lastHeartbeatRecordedAt: last?.lastHeartbeatRecordedAt ?? null,
+                lastHeartbeatReceivedAt: last?.lastHeartbeatReceivedAt ?? null,
+                trackingState: last?.trackingState ?? null,
+                appState: last?.appState ?? null,
+              },
+            )}`,
+          );
+          throw error;
+        }
         await driver
           .getByRole("button", { name: "恢復模擬定位", exact: true })
           .click();
@@ -1455,7 +1514,9 @@ test.beforeEach(async ({}, info) => {
   // Hosted a75: A/B reached C at 674.9s, leaving only 45.1s of the 720s
   // total. C cancelled successfully but its post-reload assertion was cut off.
   // Reserve 150s for C plus 30s for history; retain all per-action deadlines.
-  if (info.title === threeRoleJourney) info.setTimeout(900_000);
+  // The two passing runs on 12-21 took 702s and 780s. The GPS-stale wait grew
+  // from 105s to 150s, so the total grows by the same 45s plus 15s of margin.
+  if (info.title === threeRoleJourney) info.setTimeout(960_000);
 });
 
 test(threeRoleJourney, async ({ browser }, info) => {
