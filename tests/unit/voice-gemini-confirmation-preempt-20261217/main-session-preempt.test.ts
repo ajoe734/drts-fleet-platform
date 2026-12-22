@@ -681,6 +681,51 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     return { turns: [{ role: "user", parts: [{ text }] }], turnComplete: true };
   }
 
+  const nudge =
+    "[EMPTY_TURN] 請依目前進度立即用語音回應來電者。這是系統提醒，不是來電者的答覆，不代表同意、拒絕或更正。不要呼叫 respond_to_confirmation。";
+
+  function emptyTurn(primary: Wire) {
+    primary.message({
+      serverContent: { turnComplete: true },
+      usageMetadata: {
+        promptTokenCount: 918,
+        candidatesTokenCount: 0,
+        totalTokenCount: 918,
+      },
+    });
+  }
+
+  it("nudges the main Gemini socket once after 3 s of silence following an empty turn", () => {
+    vi.useFakeTimers();
+    const sendAudio = vi.fn();
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      pbx: { sendAudio, flush: () => undefined },
+    });
+    try {
+      const primary = sockets[0]!;
+      primary.open();
+      primary.message({ setupComplete: {} });
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      sendSilenceFrames(route, 15);
+      const before = primary.sent.length;
+      emptyTurn(primary);
+      vi.advanceTimersByTime(2999);
+      expect(primary.sent).toHaveLength(before);
+      expect(sendAudio).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(primary.sent.slice(before)).toEqual([
+        { clientContent: prompt(nudge) },
+      ]);
+      vi.advanceTimersByTime(72_000);
+      expect(prompts(primary)).toEqual([prompt(nudge)]);
+      expect(sockets).toHaveLength(1);
+      expect(confirmCalls).toHaveLength(0);
+    } finally {
+      route.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps discarded answers silent on OpenAI", async () => {
     const { route, sockets, confirmCalls } = setupOpenAiConfirmationRoute();
     try {

@@ -23,6 +23,7 @@ import type {
   NativeVoiceDuplexEvent,
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
+import { GeminiLiveDuplexSession } from "../providers/native-voice/gemini-live-duplex-session";
 import { isStrictVoiceMediaEnvironment } from "./environment";
 import type { GetSessionResult, VoiceApiClient } from "./voice-api-client";
 import {
@@ -350,6 +351,7 @@ export class NativeVoiceCallRoute {
   private toolMutationTail: Promise<void> = Promise.resolve();
   private readonly activeReadPromises = new Set<Promise<void>>();
   private activeToolExecutions = 0;
+  private handoffPending = false;
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
   private readbackPlaybackSeq = 0;
@@ -464,6 +466,7 @@ export class NativeVoiceCallRoute {
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
       clear: () => {
+        this.cancelEmptyTurnNudge();
         let flushed = false;
         try {
           options.pbx.flush(options.sessionId);
@@ -504,6 +507,11 @@ export class NativeVoiceCallRoute {
     });
     this.outputEpoch = this.fence.getOutputEpoch();
     this.duplexSession = options.createDuplexSession(this.fence);
+    if (this.duplexSession instanceof GeminiLiveDuplexSession) {
+      this.handoffPending =
+        options.providerRecovery?.binding.conversationMode === "handoff_wait";
+      this.duplexSession.enableEmptyTurnRecovery(() => this.canNudge());
+    }
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
       isLikelyEcho: (samples) =>
@@ -667,6 +675,8 @@ export class NativeVoiceCallRoute {
       else this.retireConfirmationInput();
     }
     if (assessment.speechCandidate && !assessment.likelyEcho) {
+      // A continuing syllable need not cause another barge-in.
+      this.cancelEmptyTurnNudge();
       if (!this.inSpeech) {
         const silenceGapMs = this.silentSinceSpeechMs;
         this.silentSinceSpeechMs = 0;
@@ -815,6 +825,27 @@ export class NativeVoiceCallRoute {
       !this.closed &&
       !this.recovery?.pending &&
       this.duplexSession.isConnected()
+    );
+  }
+
+  private cancelEmptyTurnNudge(): void {
+    if (this.duplexSession instanceof GeminiLiveDuplexSession)
+      this.duplexSession.cancelEmptyTurnNudge();
+  }
+
+  private canNudge(): boolean {
+    const notice = this.completedReadback?.discardNotice;
+    return (
+      this.isConnected() &&
+      this.readyConnectionGeneration === this.providerGeneration() &&
+      this.options.providerRecovery?.isPbxAttached?.() !== false &&
+      this.fence.issueAccess(this.options.principalId)?.owner === "ai" &&
+      !this.handoffPending &&
+      !this.activeToolExecutions &&
+      !this.suppressProviderAudioForReadback &&
+      !this.callerSegment &&
+      !this.confirmationDecision &&
+      (!notice || notice.phase === "idle")
     );
   }
 
@@ -1743,6 +1774,7 @@ export class NativeVoiceCallRoute {
         checkSession: (session) => {
           this.recovery?.checkToolSession(session);
           waitingForHandoff = session.conversationMode === "handoff_wait";
+          if (isConnectionCurrent()) this.handoffPending = waitingForHandoff;
         },
         providerConnectionGeneration,
         isConnectionCurrent,
@@ -1848,6 +1880,15 @@ export class NativeVoiceCallRoute {
           this.close();
           return;
         }
+      }
+      if (result.outcome === "ok") {
+        if (event.proposal.name === "request_handoff")
+          this.handoffPending = true;
+        else if (
+          result.data.conversation_mode === "active" ||
+          result.data.replaced_handoff_ref
+        )
+          this.handoffPending = false;
       }
       try {
         this.duplexSession.submitToolResult?.(
