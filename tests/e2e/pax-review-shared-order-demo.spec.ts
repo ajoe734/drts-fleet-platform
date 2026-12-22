@@ -267,7 +267,9 @@ async function registerDriver(
           r.url().endsWith("/auth/driver/device/register") &&
           r.request().method() === "POST",
       ),
-      driver.goto(`${base}/driver-activate#token=${encodeURIComponent(activationToken)}`),
+      driver.goto(
+        `${base}/driver-activate#token=${encodeURIComponent(activationToken)}`,
+      ),
     ]);
     expect(registration.status()).toBeLessThan(300);
     await expect(driver).not.toHaveURL(/\/driver-activate/);
@@ -430,7 +432,10 @@ async function readCompletedByOps(ops: Page, orderId: string) {
   await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
     "completed",
   );
-  const response = await opsRequest(ops, `/control-plane-proxy/orders/${orderId}`);
+  const response = await opsRequest(
+    ops,
+    `/control-plane-proxy/orders/${orderId}`,
+  );
   expect(response.status()).toBe(200);
   expect(camel(await response.json()).data).toMatchObject({
     orderId,
@@ -480,7 +485,10 @@ async function submitLostItemForCompletedRide(
     body: await pax.screenshot({ fullPage: true }),
     contentType: "image/png",
   });
-  const readback = await opsRequest(ops, `/control-plane-proxy/complaints/${caseNo}`);
+  const readback = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}`,
+  );
   expect(readback.status()).toBe(200);
   const complaint = camel(await readback.json()).data;
   expect(complaint).toMatchObject({
@@ -723,7 +731,10 @@ async function completeInternalLostItemCase(
         .getByTestId("complaint-list-activity")
         .getByText(step.note, { exact: true }),
     ).toBeVisible();
-    const read = await opsRequest(ops, `/control-plane-proxy/complaints/${caseNo}`);
+    const read = await opsRequest(
+      ops,
+      `/control-plane-proxy/complaints/${caseNo}`,
+    );
     expect(read.status()).toBe(200);
     const record = camel(await read.json()).data;
     expect(record).toMatchObject({
@@ -2004,7 +2015,10 @@ test(threeRoleJourney, async ({ browser }, info) => {
         // This is a reservation outside its confirmation window. The real
         // no-supply branch queues it for redispatch rather than escalating a
         // realtime order. Verify that authority and the empty candidate list.
-        const queued = await opsRequest(ops, `/control-plane-proxy/orders/${cancelled}`);
+        const queued = await opsRequest(
+          ops,
+          `/control-plane-proxy/orders/${cancelled}`,
+        );
         expect(queued.status()).toBe(200);
         expect(camel(await queued.json()).data).toMatchObject({
           orderId: cancelled,
@@ -2390,14 +2404,20 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
           )
           .toEqual(enteredFare);
         expect(completed.payment.amount.amountMinor).toBe(minimum * 100);
-        const read = await opsRequest(ops, `/control-plane-proxy/orders/${orderId}`);
+        const read = await opsRequest(
+          ops,
+          `/control-plane-proxy/orders/${orderId}`,
+        );
         expect(read.status()).toBe(200);
         expect(camel(await read.json()).data).toMatchObject({
           orderId,
           status: "completed",
           serviceSelection: { accessible: true },
         });
-        const tasks = await opsRequest(ops, `/control-plane-proxy/driver/tasks`);
+        const tasks = await opsRequest(
+          ops,
+          `/control-plane-proxy/driver/tasks`,
+        );
         expect(tasks.status()).toBe(200);
         const ownTasks = camel(await tasks.json()).data.items.filter(
           (task: any) => task.orderId === orderId,

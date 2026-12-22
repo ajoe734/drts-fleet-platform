@@ -70,7 +70,10 @@ it("routes every Ops control-plane-proxy GET through opsRequest", () => {
   const calls = findRawOpsRequestGetCalls();
   if (calls.length > 0) {
     const locations = calls
-      .map((call) => ast.getLineAndCharacterOfPosition(call.getStart(ast)).line + 1)
+      .map(
+        (call) =>
+          ast.getLineAndCharacterOfPosition(call.getStart(ast)).line + 1,
+      )
       .join(", ");
     throw new Error(
       `Found ${calls.length} ops.request.get call(s) bypassing opsRequest at line(s) ${locations}; ` +
@@ -112,7 +115,14 @@ const orderId = "a407507d-ddc1-44fd-9609-05925d9aa70c";
 const OPS = "http://127.0.0.1:3202";
 const orderUrl = `${OPS}/control-plane-proxy/orders/${orderId}`;
 
-function workspace(get: (url: string, options?: unknown) => Promise<unknown>) {
+// Shared between the mock `get` fixtures below and realGet (which drives the
+// real Playwright keep-alive agent further down) so both sides of every
+// `workspace(...)` call agree on the GET options shape opsRequest sends.
+type OpsGetOptions = { headers?: Record<string, string>; maxRetries?: number };
+
+function workspace(
+  get: (url: string, options?: OpsGetOptions) => Promise<unknown>,
+) {
   const fills: unknown[] = [];
   const clicks: string[] = [];
   const ops = {
@@ -212,19 +222,46 @@ it("rejects a readback whose HTTP status is not 200 even with a completed body",
   await vitestExpect(readCompletedByOps(ops, orderId)).rejects.toThrow();
 });
 
+it("rejects a readback whose completed body names a different order than the one read back", async () => {
+  const otherOrderId = "b7a1c9f0-2e3d-4a5b-8c6d-1f2e3a4b5c6d";
+  const get = vi.fn(async () => ({
+    status: () => 200,
+    json: async () => ({
+      // Status matches "completed" -- only the mismatched order_id should
+      // make this reject, so a reviewer removing the orderId comparison in
+      // readCompletedByOps turns this red instead of it passing for an
+      // unrelated reason.
+      data: { order_id: otherOrderId, status: "completed" },
+    }),
+  }));
+  const { ops } = workspace(get);
+  const { readCompletedByOps } = runInNewContext(executable, {
+    expect: expectShim,
+    OPS,
+    console,
+  });
+  await vitestExpect(readCompletedByOps(ops, orderId)).rejects.toThrow();
+});
+
 // Everything below drives the real Node keep-alive agent that Playwright's
 // APIRequestContext uses internally (same singleton, resolved the same way
 // `playwright` itself resolves it -- no deep pnpm-store path is hardcoded),
-// against a real throwaway local HTTP server. This is the actual mechanism
-// behind the readCompletedByOps GET ECONNRESET failures (runs 50886658585,
-// 50914340974): the shared agent's free-socket pool is keyed by host:port,
-// and a `connection: close` header on a request only stops *that* request's
-// own socket from being pooled afterward -- it does nothing to stop the
-// *same* request from being handed an already-pooled socket left behind by
-// an earlier, unrelated same-origin GET. Only ensuring every same-origin GET
-// closes its own connection (never leaving one behind) removes the hazard.
+// against a real throwaway local HTTP server. This reproduces a socket-pool
+// reuse mechanism that explains the readCompletedByOps GET ECONNRESET
+// failures (runs 50886658585, 50914340974): the shared agent's free-socket
+// pool is keyed by host:port, and a `connection: close` header on a request
+// only stops *that* request's own socket from being pooled afterward -- it
+// does nothing to stop the *same* request from being handed an
+// already-pooled socket left behind by an earlier, unrelated same-origin
+// GET. The historical job logs captured the GET's own read ECONNRESET but
+// not the failing request's reusedSocket flag, so this demonstrates a
+// mechanism consistent with those failures rather than a confirmed replay
+// of them. Only ensuring every same-origin GET closes its own connection
+// (never leaving one behind) removes the hazard.
 const testPkgDir = dirname(require.resolve("@playwright/test/package.json"));
-const pwPkg = require.resolve("playwright/package.json", { paths: [testPkgDir] });
+const pwPkg = require.resolve("playwright/package.json", {
+  paths: [testPkgDir],
+});
 const pwDir = dirname(pwPkg);
 const happyEyeballsPath = join(
   pwDir,
@@ -243,7 +280,7 @@ const { httpHappyEyeballsAgent: sharedAgent } = createRequire(__filename)(
 
 function realGet(
   url: string,
-  options?: { headers?: Record<string, string> },
+  options?: OpsGetOptions,
 ): Promise<{ status: () => number; json: () => Promise<unknown> }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -255,7 +292,8 @@ function realGet(
         res.on("end", () => {
           resolve({
             status: () => res.statusCode ?? 0,
-            json: async () => JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            json: async () =>
+              JSON.parse(Buffer.concat(chunks).toString("utf8")),
           });
         });
       },
@@ -263,7 +301,9 @@ function realGet(
     req.on("error", (error: NodeJS.ErrnoException) => {
       reject(
         Object.assign(
-          new Error(`apiRequestContext.get: read ${error.code ?? error.message}`),
+          new Error(
+            `apiRequestContext.get: read ${error.code ?? error.message}`,
+          ),
           { code: error.code },
         ),
       );
@@ -278,7 +318,12 @@ async function startServer(
   const server = http.createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
-  return { server, port, origin: `http://127.0.0.1:${port}`, key: `127.0.0.1:${port}:` };
+  return {
+    server,
+    port,
+    origin: `http://127.0.0.1:${port}`,
+    key: `127.0.0.1:${port}:`,
+  };
 }
 
 it("releases the real connection after an Ops GET instead of leaving it pooled", async () => {
@@ -309,7 +354,9 @@ it("reads the completed order over a fresh connection after an earlier real same
       res.end(JSON.stringify({ data: { location_freshness: "fresh" } }));
       return;
     }
-    res.end(JSON.stringify({ data: { order_id: orderId, status: "completed" } }));
+    res.end(
+      JSON.stringify({ data: { order_id: orderId, status: "completed" } }),
+    );
   });
   try {
     const { ops } = workspace(realGet);
@@ -332,16 +379,24 @@ it("reads the completed order over a fresh connection after an earlier real same
 
 it("still fails fast, without retrying, if a prior read skipped opsRequest and left a now-stale socket pooled", async () => {
   const { server, origin, key } = await startServer((_req, res) => {
-    res.end(JSON.stringify({ data: { order_id: orderId, status: "completed" } }));
+    res.end(
+      JSON.stringify({ data: { order_id: orderId, status: "completed" } }),
+    );
   });
   // Stand in for a same-origin GET that -- unlike every real
   // pax-review-shared-order-demo.spec.ts call site -- does not go through
-  // opsRequest and so does not close its own connection. This is the exact
-  // precondition behind the ECONNRESET runs (50886658585, 50914340974).
+  // opsRequest and so does not close its own connection. This models a
+  // precondition consistent with the ECONNRESET runs (50886658585,
+  // 50914340974); those historical job logs record the GET's own read
+  // ECONNRESET but not the failing request's reusedSocket flag, so this is a
+  // reproduction of a mechanism that explains them, not a replay of the
+  // historical sockets themselves.
   await realGet(`${origin}/control-plane-proxy/driver/tracking-status`, {});
   await new Promise((resolve) => setImmediate(resolve));
-  vitestExpect(sharedAgent.freeSockets[key]?.length).toBe(1);
-  const staleSocket = sharedAgent.freeSockets[key][0];
+  const pooled = sharedAgent.freeSockets[key];
+  vitestExpect(pooled?.length).toBe(1);
+  const staleSocket = pooled?.[0];
+  if (!staleSocket) throw new Error("expected a pooled stale socket");
 
   // The Ops server's keep-alive window expiring during later UI work leaves
   // that pooled socket dead from the server side before the next read.
@@ -364,7 +419,9 @@ it("still fails fast, without retrying, if a prior read skipped opsRequest and l
       OPS: origin,
       console,
     });
-    await vitestExpect(readCompletedByOps(ops, orderId)).rejects.toThrow();
+    await vitestExpect(readCompletedByOps(ops, orderId)).rejects.toThrow(
+      "ECONNRESET",
+    );
   } finally {
     starts.unsubscribe(observe);
   }
