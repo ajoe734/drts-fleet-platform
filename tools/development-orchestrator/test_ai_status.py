@@ -599,6 +599,14 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
 
         state = self.state()
         task = state["tasks"][0]
+        # The historical fixture also exists in some full clones, with unrelated
+        # authors. Give the real independence check a stable single-author log.
+        from control_plane.infra import review_source
+        import subprocess
+        git = mock.patch.object(review_source, "subprocess", wraps=subprocess).start()
+        git.run.return_value = subprocess.CompletedProcess(
+            [], 0, stdout=f"{task['candidate_sha']} {'b' * 40}\x1fLLM-Agent: Claude\n\x00"
+        )
         with tempfile.TemporaryDirectory() as temp:
             executor = TaskBoardCommandExecutor(TaskBoardCommandRuntime(
                 status_file=Path(temp) / "ai-status.json", load_state=lambda: state,

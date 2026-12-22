@@ -25,6 +25,7 @@ export const VOICE_BASELINE_SYSTEM_INSTRUCTIONS: readonly string[] = [
   "乘客要求真人時用 request_handoff；你判斷需要人工裁量、協調或更有效協助時也能主動用。簡短說明並帶上處理進度，依真實狀態區分排隊、接通中及已接通。",
   "排隊期間可繼續允許的查詢、補充與轉接控制。乘客要 AI 恢復辦理交易時先撤回等候，收到成功結果再繼續。已受理的交易保留同一 operation，不能因重試、插話或轉人工而重複提交。",
   "完成一項工作後檢查其他待辦，保持對話連續。乘客要結束時自然收尾，對結果仍不明的工作說明已知狀態與追蹤方式，不虛構成功或時限。",
+  "身分或回撥驗證只能用工具已接通的方式；工具回報某驗證方式不可用時，不要重試同一方式，也不要用數字選項引導。對方用市話、總機轉接或當下收不到簡訊時，自然詢問有無其他能收簡訊的手機號碼重新驗證；沒有的話直接提供轉人工，不視同已完成驗證。回撥用聯絡窗口（callback_contact）絕不能當作訂單存取（booking_access）等其他授權使用。",
 ];
 
 export const voiceSessionConversationModeSchema = z.enum([
@@ -263,6 +264,16 @@ export const verificationMethodSchema = z.enum([
   "callback_otp",
   "agent_assisted",
 ]);
+export type VoiceVerificationMethod = z.infer<typeof verificationMethodSchema>;
+
+// Only sms_otp has a delivery adapter; the other methods are never connected,
+// so the LLM-facing schema advertises only this list. verificationMethodSchema
+// above stays permissive so a legacy method still reaches
+// handleBeginIdentityVerification's unsupported_method response instead of
+// failing args parsing.
+export const IMPLEMENTED_VERIFICATION_METHODS = [
+  "sms_otp",
+] as const satisfies readonly (typeof verificationMethodSchema.options)[number][];
 
 export const verificationTargetSchema = z.discriminatedUnion("kind", [
   z
@@ -788,7 +799,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
         },
         method: {
           type: "string",
-          enum: verificationMethodSchema.options,
+          enum: IMPLEMENTED_VERIFICATION_METHODS,
         },
         target: {
           type: "object",
@@ -1142,6 +1153,26 @@ export interface ProviderToolDefinition {
   readonly parameters: Readonly<Record<string, unknown>>;
 }
 
+/** Rewrites `begin_identity_verification`'s `method` parameter to the
+ * caller-supplied live enum, leaving every other field of the registry's
+ * schema untouched. Reads `properties`/`method` defensively (the registry
+ * field is only `Readonly<Record<string, unknown>>`) rather than assuming
+ * today's exact shape. */
+function withVerificationMethodEnum(
+  schema: Readonly<Record<string, unknown>>,
+  methodEnum: readonly VoiceVerificationMethod[],
+): Readonly<Record<string, unknown>> {
+  const properties = schema.properties as
+    | Record<string, unknown>
+    | undefined;
+  const method = properties?.method as Record<string, unknown> | undefined;
+  if (!properties || !method) return schema;
+  return {
+    ...schema,
+    properties: { ...properties, method: { ...method, enum: methodEnum } },
+  };
+}
+
 /**
  * Generates the single authoritative provider tool catalog from
  * `VOICE_AGENT_TOOL_REGISTRY`. OpenAI Realtime, Gemini Live, comparison
@@ -1150,19 +1181,52 @@ export interface ProviderToolDefinition {
  */
 export function buildProviderToolCatalog(options?: {
   readonly enabledTools?: ReadonlySet<VoiceAgentToolName>;
+  /** Projects `begin_identity_verification.method`'s advertised enum down
+   * to only the methods a live apps/api capability check (the caller's
+   * own `availableVoiceIdentityMethods`) currently reports deliverable --
+   * still intersected with `IMPLEMENTED_VERIFICATION_METHODS` so a caller
+   * can never advertise a method with no delivery adapter. Omitted (every
+   * pre-existing caller: the comparison collector, tests, every realtime
+   * session that does not pass this) keeps today's static
+   * `IMPLEMENTED_VERIFICATION_METHODS` enum, unchanged. An empty array
+   * removes `begin_identity_verification` from the catalog entirely --
+   * with zero deliverable methods the tool cannot succeed for any
+   * purpose, matching the already-capability-following
+   * `suggested_next_actions` projection ([request_handoff] only) instead
+   * of silently offering a tool call that can only ever fail. */
+  readonly availableVerificationMethods?: readonly VoiceVerificationMethod[];
 }): ProviderToolDefinition[] {
   const names = options?.enabledTools
     ? VOICE_AGENT_TOOL_NAMES.filter((name) => options.enabledTools!.has(name))
     : VOICE_AGENT_TOOL_NAMES;
-  return names.map((name) => {
-    const spec = VOICE_AGENT_TOOL_REGISTRY[name];
-    return {
-      type: "function" as const,
-      name: spec.name,
-      description: spec.description,
-      parameters: spec.parametersJsonSchema,
-    };
-  });
+  const liveMethods = options?.availableVerificationMethods;
+  const narrowedMethodEnum = liveMethods
+    ? IMPLEMENTED_VERIFICATION_METHODS.filter((method) =>
+        liveMethods.includes(method),
+      )
+    : undefined;
+  return names
+    .filter(
+      (name) =>
+        name !== "begin_identity_verification" ||
+        !narrowedMethodEnum ||
+        narrowedMethodEnum.length > 0,
+    )
+    .map((name) => {
+      const spec = VOICE_AGENT_TOOL_REGISTRY[name];
+      return {
+        type: "function" as const,
+        name: spec.name,
+        description: spec.description,
+        parameters:
+          name === "begin_identity_verification" && narrowedMethodEnum
+            ? withVerificationMethodEnum(
+                spec.parametersJsonSchema,
+                narrowedMethodEnum,
+              )
+            : spec.parametersJsonSchema,
+      };
+    });
 }
 
 // Guidance uses only registry text and allowlisted discriminators. A Zod issue

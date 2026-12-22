@@ -1588,7 +1588,7 @@ describe.skipIf(!connectionString)(
           name: "begin_identity_verification",
           args: {
             purpose: "callback_contact",
-            method: "callback_otp",
+            method: "sms_otp",
             target: { kind: "claimed_contact", phone: sharedCallerPhone },
           },
         },

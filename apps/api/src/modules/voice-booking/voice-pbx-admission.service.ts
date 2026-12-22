@@ -6,9 +6,12 @@ import * as jwt from "jsonwebtoken";
 import type {
   VoiceCapabilityTokenClaims,
   VoiceCapabilityTokenEnvelope,
+  VoiceVerificationMethod,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
+import { PassengerOtpService } from "../passenger-app/otp/passenger-otp.service";
+import { availableVoiceIdentityMethods } from "./voice-identity-otp-delivery";
 import type { BootstrapRequestIdentity } from "../../common/auth";
 import {
   VOICE_CAPABILITY_ISSUE_SCOPE,
@@ -218,6 +221,20 @@ export interface VoicePbxCallAdmissionResult {
    * worker's default-deny recording posture. */
   recordingEligible: boolean;
   recordingNotice?: VoicePbxRecordingNoticeAsset;
+  /** The real `availableVoiceIdentityMethods(this.passengerOtpService)`
+   * result -- the same injected `PassengerOtpService` instance
+   * `VoiceBookingController`/`VoiceDomainToolPorts` already use, so review
+   * demo mode (`ReviewSmsPort`, selected by `PassengerAppModule`'s
+   * `SMS_PORT` factory) and every other adapter-selection branch are
+   * reflected exactly as the LLM-facing `providers()` gate sees them --
+   * never a raw-env reconstruction that could drift from the actual DI'd
+   * adapter. Re-derived fresh on every `admitCall`, never cached or
+   * persisted. The media worker's realtime duplex session threads this into
+   * `getRealtimeVoiceTools`/`buildProviderToolCatalog`'s own
+   * `availableVerificationMethods` option so `begin_identity_verification`
+   * never advertises a method with no currently-reachable delivery
+   * channel. */
+  availableVerificationMethods: readonly VoiceVerificationMethod[];
 }
 
 /** UV-REC-002: the `voice.route_profile.recording_policy` shape a
@@ -559,6 +576,13 @@ export class VoicePbxAdmissionService {
     // direct constructors still enforce the mandatory transactional global flag.
     @Optional()
     private readonly policy: VoicePolicyService = new VoicePolicyService(),
+    /** `PassengerAppModule` is `@Global()` and already exports this to every
+     * module in the app (see `VoiceBookingController`'s identical optional
+     * injection); appended at the end, `@Optional()`, so existing direct
+     * `new VoicePbxAdmissionService(...)` test constructions are unaffected
+     * -- `availableVoiceIdentityMethods(undefined)` returns `[]`. */
+    @Optional()
+    private readonly passengerOtpService?: PassengerOtpService,
   ) {}
 
   private getIssuer(): string {
@@ -739,6 +763,9 @@ export class VoicePbxAdmissionService {
       lineCapability,
       recordingEligible: recordingEligibility.eligible,
       ...(recordingNotice ? { recordingNotice } : {}),
+      availableVerificationMethods: availableVoiceIdentityMethods(
+        this.passengerOtpService,
+      ),
     };
   }
 

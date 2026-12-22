@@ -4,6 +4,7 @@ import {
   type VoiceToolExecutionResult,
   type NativeConfirmationUtterance,
   type VoiceUtteranceEvidence,
+  type VoiceVerificationMethod,
 } from "@drts/contracts";
 import { type VerifiedNativeDialogueInput } from "../dialogue/call-turn-coordinator";
 import type { ControlledReadback } from "../dialogue/confirmation/confirmation-controller";
@@ -22,6 +23,7 @@ import type {
   NativeVoiceDuplexEvent,
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
+import { GeminiLiveDuplexSession } from "../providers/native-voice/gemini-live-duplex-session";
 import { isStrictVoiceMediaEnvironment } from "./environment";
 import type { GetSessionResult, VoiceApiClient } from "./voice-api-client";
 import {
@@ -259,7 +261,7 @@ function mainDialogueResult(
   if (result.outcome === "ok") {
     if (presenting) {
       data.readback_instruction =
-        "確認摘要由系統播放。請靜待來電者回答，不要重述摘要。";
+        "確認摘要由系統播放。請靜待來電者回答，不要重述摘要，也不要再呼叫 present_confirmation。";
     } else if (
       typeof data.proposal_ref === "string" &&
       (!result.suggested_next_actions?.length ||
@@ -273,6 +275,16 @@ function mainDialogueResult(
   return { ...result, data };
 }
 
+const PREEMPTED_CONFIRMATION_MESSAGES = {
+  idle: "Wait for the caller's spoken response; the confirmation result will be delivered automatically on an isolated channel. Do not call respond_to_confirmation again and do not replay the confirmation summary.",
+  pending:
+    "Wait for the end of the caller's speech and the next instruction. Do not call respond_to_confirmation.",
+  reask:
+    "No usable answer. Follow the previous instruction to ask again once. Do not call respond_to_confirmation.",
+  limit:
+    "No usable answer. Follow the previous instruction to use present_confirmation or offer a human agent. Do not call respond_to_confirmation.",
+};
+
 interface CompletedReadback {
   confirmationId: string;
   proposalRef: string;
@@ -282,7 +294,33 @@ interface CompletedReadback {
   generation: number;
   currentGeneration: number;
   stoppedForCapacity: boolean;
+  discardNotice?: {
+    expiresAt: number;
+    phase: keyof typeof PREEMPTED_CONFIRMATION_MESSAGES;
+    sent: number;
+  };
+  // Set once a genuinely claimed respond_to_confirmation decision (main or
+  // isolated channel, any outcome) has actually executed against this exact
+  // readback -- the signal that a subsequent present_confirmation for the
+  // same proposal is a legitimate re-presentation, not the model re-calling
+  // a tool that nothing has happened on yet.
+  answerAttempted: boolean;
 }
+
+// VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 (Gemini Live only, see
+// `presentConfirmationGate`'s call site): a repeat `present_confirmation`
+// for the readback that is still playing, or finished with nothing having
+// happened since, must never abort/clear/replay it or re-run
+// `executeToolCall`. A real replay is only legitimate once the existing
+// discard-notice flow has itself invited one (`discardNotice.phase ===
+// "limit"`, after two reasks of an unclear answer), and even then only up
+// to `MAX_CONFIRMATION_REPLAYS` times per proposal -- tracked outside
+// `CompletedReadback` because a replay discards and recreates that object.
+const MAX_CONFIRMATION_REPLAYS = 2;
+const CONFIRMATION_READBACK_BUSY_INSTRUCTION =
+  "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。";
+const CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION =
+  "已重播達上限。請直接詢問來電者是否確認，或詢問是否要轉真人客服，不要再呼叫 present_confirmation。";
 
 interface ConfirmationDecision {
   readonly requestId: string;
@@ -334,6 +372,8 @@ export class NativeVoiceCallRoute {
   private toolMutationTail: Promise<void> = Promise.resolve();
   private readonly activeReadPromises = new Set<Promise<void>>();
   private activeToolExecutions = 0;
+  private readonly gemini?: GeminiLiveDuplexSession;
+  private dialogueActive = true;
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
   private readbackPlaybackSeq = 0;
@@ -355,6 +395,14 @@ export class NativeVoiceCallRoute {
   private confirmationDecision: ConfirmationDecision | undefined;
   private readonly recentCallerUtteranceRefs: string[] = [];
   private activeReadbackCancel: AbortController | undefined;
+  // proposal_ref of the readback currently being armed/played by
+  // `activeReadbackCancel` -- cleared everywhere that cancel is cleared.
+  private armedConfirmationProposalRef: string | undefined;
+  // Survives a replay's own clear-and-recreate of `completedReadback`; reset
+  // only when a genuinely different proposal is presented.
+  private confirmationReplay:
+    | { proposalRef: string; count: number }
+    | undefined;
   /** FIFO end-frame markers for locally superseded utterances whose provider
    * `input_speech_started` event has not yet arrived over the network. Each
    * entry consumes one delayed `input_speech_started` so an older utterance's
@@ -448,6 +496,7 @@ export class NativeVoiceCallRoute {
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
       clear: () => {
+        this.gemini?.cancelEmptyTurnNudge();
         let flushed = false;
         try {
           options.pbx.flush(options.sessionId);
@@ -488,6 +537,12 @@ export class NativeVoiceCallRoute {
     });
     this.outputEpoch = this.fence.getOutputEpoch();
     this.duplexSession = options.createDuplexSession(this.fence);
+    if (this.duplexSession instanceof GeminiLiveDuplexSession) {
+      this.gemini = this.duplexSession;
+      const mode = options.providerRecovery?.binding.conversationMode;
+      this.dialogueActive = mode === undefined || mode === "active";
+      this.gemini.enableEmptyTurnRecovery(() => this.canNudge());
+    }
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
       isLikelyEcho: (samples) =>
@@ -528,6 +583,8 @@ export class NativeVoiceCallRoute {
           }
           this.toolConnection = new AbortController();
           this.readyConnectionGeneration = generation;
+          // Recovery verifies an active session before resuming.
+          this.dialogueActive = true;
         },
         this.revoke,
       );
@@ -640,11 +697,19 @@ export class NativeVoiceCallRoute {
         assessment.likelyEcho ||
         !assessment.echoChecked)
     ) {
-      // Cancel a dispatched decision before any new input callbacks. Never
-      // trim an uncertain or reflected syllable out of a collecting segment.
-      this.retireConfirmationInput();
+      // A failed first packet never creates a segment. Only an onset after
+      // this readback or a still-collecting answer can arm a notice. In
+      // particular, a suffix after interruption cannot re-arm one.
+      if (
+        (startsUtterance || this.callerSegment) &&
+        (assessment.likelyEcho || !assessment.echoChecked)
+      )
+        this.discardConfirmationAnswer(false);
+      else this.retireConfirmationInput();
     }
     if (assessment.speechCandidate && !assessment.likelyEcho) {
+      // A continuing syllable need not cause another barge-in.
+      this.gemini?.cancelEmptyTurnNudge();
       if (!this.inSpeech) {
         const silenceGapMs = this.silentSinceSpeechMs;
         this.silentSinceSpeechMs = 0;
@@ -652,7 +717,7 @@ export class NativeVoiceCallRoute {
         // A genuine onset itself clears the output fence. Validate ownership
         // before that clear, retaining the original generation for the API.
         const readback = this.completedReadback;
-        this.handleBargeIn();
+        this.handleBargeIn(startsUtterance);
         if (readback && readback === this.completedReadback) {
           readback.currentGeneration = this.fence.getGeneration();
         }
@@ -675,6 +740,7 @@ export class NativeVoiceCallRoute {
           ]);
           try {
             this.duplexSession.beginConfirmationInput?.(signal);
+            if (readback.discardNotice) readback.discardNotice.phase = "idle";
             this.callerSegment = {
               ref,
               cancel,
@@ -701,7 +767,11 @@ export class NativeVoiceCallRoute {
       }
     }
     const segment = this.callerSegment;
-    if (!segment) return;
+    const endOfAnswer = this.confirmationSilenceMs >= turnGapMs;
+    if (!segment) {
+      if (endOfAnswer) this.notifyDiscardedAnswer();
+      return;
+    }
     if (
       segment.signal.aborted ||
       !this.duplexSession.isConnected() ||
@@ -722,18 +792,19 @@ export class NativeVoiceCallRoute {
           Math.ceil((turnGapMs - this.confirmationSilenceMs) / frameDurationMs),
         ) !== false
       ) {
-        this.retireConfirmationInput();
+        this.discardConfirmationAnswer(endOfAnswer);
         return;
       }
       // Preserve the length of brief pauses without admitting unchecked audio.
       segment.audio.fill(0xff, segment.length, segment.length + chunk.length);
     }
     segment.length += chunk.length;
-    if (this.confirmationSilenceMs >= turnGapMs) {
+    if (endOfAnswer) {
       // This packet had the final budget. Retire any unfinished checks
       // with the segment, even if more quiet packets follow.
-      if (!this.echoReference?.canIsolateAnswer() || segment.signal.aborted)
-        this.retireConfirmationInput();
+      if (segment.signal.aborted) this.retireConfirmationInput();
+      else if (!this.echoReference?.canIsolateAnswer())
+        this.discardConfirmationAnswer(true);
       else this.requestConfirmationDecision();
     }
   }
@@ -790,6 +861,22 @@ export class NativeVoiceCallRoute {
     );
   }
 
+  private canNudge(): boolean {
+    const notice = this.completedReadback?.discardNotice;
+    return (
+      this.isConnected() &&
+      this.readyConnectionGeneration === this.providerGeneration() &&
+      this.options.providerRecovery?.isPbxAttached?.() !== false &&
+      this.fence.issueAccess(this.options.principalId)?.owner === "ai" &&
+      this.dialogueActive &&
+      !this.activeToolExecutions &&
+      !this.suppressProviderAudioForReadback &&
+      !this.callerSegment &&
+      !this.confirmationDecision &&
+      (!notice || notice.phase === "idle" || Date.now() >= notice.expiresAt)
+    );
+  }
+
   /**
    * The caller-audio-driven barge-in trigger itself (SD §5.3/§5.4):
    * 1. Local generation fence advance + synchronous PBX flush -- via
@@ -801,16 +888,18 @@ export class NativeVoiceCallRoute {
    * Safe to call repeatedly (each step is independently idempotent) and
    * safe with nothing active (both steps become no-ops).
    */
-  private handleBargeIn(): void {
+  private handleBargeIn(startsUtterance: boolean): void {
     // VAD also calls this on resumption after a brief pause. Only an
     // interruption of actual output invalidates a collecting answer.
-    if (
-      this.callerSegment &&
-      (this.activeItemId || this.pendingNativeOutput?.outboundStarted)
-    )
-      this.retireConfirmationInput();
+    if (this.activeItemId || this.pendingNativeOutput?.outboundStarted) {
+      if (this.callerSegment) this.retireConfirmationInput();
+      const notice = this.completedReadback?.discardNotice;
+      if (!startsUtterance && notice?.phase === "pending")
+        notice.phase = "idle";
+    }
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
+    this.armedConfirmationProposalRef = undefined;
     const alreadyCleared = this.abortPendingNativeOutput();
     const itemId = this.activeItemId;
     const responseId = this.activeResponseId;
@@ -1144,10 +1233,20 @@ export class NativeVoiceCallRoute {
           const answer = this.callerSegment ?? this.confirmationDecision;
           // Caller refs are reset on successful playback and populated only
           // at local non-echo onset. An expired answer cannot mute new turns.
-          const firstBeforeSpeech =
-            !readback.stoppedForCapacity &&
-            !this.recentCallerUtteranceRefs.length;
-          if ((answer && !answer.signal.aborted) || firstBeforeSpeech) {
+          const firstBeforeSpeech = !this.recentCallerUtteranceRefs.length;
+          // B01-reject: a discarded answer has caller refs but no segment
+          // left to protect. Keep the indexed prefix of the reask available
+          // for the next answer. The final alternative must remain audible.
+          const notice = readback.discardNotice;
+          const recovering =
+            notice &&
+            (notice.phase === "pending" || notice.phase === "reask") &&
+            Date.now() < notice.expiresAt;
+          if (
+            (answer && !answer.signal.aborted) ||
+            (!readback.stoppedForCapacity &&
+              ((firstBeforeSpeech && notice?.phase !== "limit") || recovering))
+          ) {
             // Queued deltas already have space. Preserve the generation and
             // cancel only this response before its overflowing delta is sent.
             readback.stoppedForCapacity = true;
@@ -1283,6 +1382,7 @@ export class NativeVoiceCallRoute {
   private clearConfirmationReadback(): void {
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
+    this.armedConfirmationProposalRef = undefined;
     this.echoReference?.dispose();
     this.echoReference = undefined;
     this.completedReadback = undefined;
@@ -1360,6 +1460,63 @@ export class NativeVoiceCallRoute {
     previous?.cancel.abort();
   }
 
+  private discardConfirmationAnswer(endOfAnswer: boolean): void {
+    const notice = this.completedReadback?.discardNotice;
+    if (notice) notice.phase = notice.sent < 3 ? "pending" : "limit";
+    this.retireConfirmationInput();
+    if (endOfAnswer) this.notifyDiscardedAnswer();
+  }
+
+  // Silence is measured by the same carrier packets as a successful turn.
+  // No timer or audio survives an invalidated readback. Consume before send
+  // because a transport failure can synchronously retire the connection.
+  private notifyDiscardedAnswer(): void {
+    const readback = this.completedReadback;
+    const notice = readback?.discardNotice;
+    if (!readback || notice?.phase !== "pending") return;
+    notice.phase = "idle";
+    this.expireStaleReadback();
+    if (
+      readback !== this.completedReadback ||
+      !this.isConnected() ||
+      this.confirmationDecision ||
+      !(Date.now() < notice.expiresAt)
+    )
+      return;
+    const eventRef = `evt_retry_${randomUUID().slice(0, 10)}`;
+    // Apply the same local proposal validity check as a new readback,
+    // including retired proposals and expired location bindings.
+    if (
+      this.recovery?.tasks.rejection(
+        {
+          name: "present_confirmation",
+          args: { proposal_ref: readback.proposalRef },
+        },
+        eventRef,
+      )
+    )
+      return;
+    const limitReached = ++notice.sent === 3;
+    notice.phase = limitReached ? "limit" : "reask";
+    // Protect one oversized response per reask. Subsequent dialogue must
+    // not stay muted if the caller never answers.
+    if (!limitReached) readback.stoppedForCapacity = false;
+    try {
+      this.duplexSession.appendApplicationEvent?.({
+        event_ref: eventRef,
+        session_ref: this.options.sessionId,
+        event_sequence: 0,
+        event_type: limitReached
+          ? "confirmation_answer_retry_limit"
+          : "confirmation_answer_discarded",
+        public_projection: {},
+        occurred_at: new Date().toISOString(),
+      });
+    } catch {
+      // Never replay a prompt on a replacement connection.
+    }
+  }
+
   private requestConfirmationDecision(): void {
     const readback = this.completedReadback;
     const segment = this.callerSegment;
@@ -1415,6 +1572,15 @@ export class NativeVoiceCallRoute {
       this.clearConfirmationReadback();
     }
     if (event.proposal.name !== "respond_to_confirmation") return;
+    // A real decision now owns the next response, including a main-session
+    // rejection/correction. The preemptive wait reply bypasses this method.
+    if (
+      this.completedReadback?.proposalRef ===
+        event.proposal.args.proposal_ref &&
+      (event.confirmationRequestId ||
+        event.proposal.args.decision !== "unclear")
+    )
+      delete this.completedReadback.discardNotice;
     const decision = this.confirmationDecision;
     if (
       !decision ||
@@ -1429,7 +1595,60 @@ export class NativeVoiceCallRoute {
       return;
     }
     decision.claimed = true;
+    decision.readback.answerAttempted = true;
     return decision;
+  }
+
+  // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: a `present_confirmation`
+  // for a proposal whose readback is still playing, or already finished with
+  // nothing having happened since, is almost always the model re-calling a
+  // tool it mistakenly thinks has not completed yet (DEV-4 probe: 20 calls
+  // ~0.8s apart, 19 of them aborting the in-flight playback before it could
+  // ever finish). Return a fixed, non-PII result instead of touching
+  // `executeToolCall` or the armed/completed readback. Every other
+  // in-progress or already-concluded answer attempt (a collecting caller
+  // segment, a pending/claimed isolated decision, or any claimed decision
+  // that already executed) is untouched by this gate -- those flows keep
+  // their existing unbounded clear-and-replay behavior. The one bounded
+  // exception is the discard-notice flow's own invite
+  // (`discardNotice.phase === "limit"`, reached only after two genuine
+  // caller turns were judged unclear), capped at `MAX_CONFIRMATION_REPLAYS`
+  // per proposal. Returns undefined to let the caller proceed with the
+  // normal present/clear/replay flow.
+  private presentConfirmationGate(proposalRef: string): string | undefined {
+    this.expireStaleReadback();
+    if (this.armedConfirmationProposalRef === proposalRef)
+      return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+    const readback = this.completedReadback;
+    if (readback?.proposalRef !== proposalRef) return undefined;
+    // A collecting caller segment, a pending/claimed isolated decision, or
+    // any already-claimed answer attempt (any outcome) means something is
+    // actively happening or already happened for this exact readback --
+    // every existing recovery/replace flow for those stays unbounded and
+    // unchanged (not this gate's concern).
+    if (
+      this.callerSegment ||
+      this.confirmationDecision ||
+      readback.answerAttempted
+    )
+      return undefined;
+    if (this.confirmationReplay?.proposalRef !== proposalRef)
+      this.confirmationReplay = undefined;
+    // Otherwise nothing has happened since this readback finished (or it is
+    // still playing, handled above) -- the DEV-4 spam pattern. The one
+    // exception is the retry-limit invite itself (`discardNotice.phase ===
+    // "limit"`, reached only via genuine caller turns judged unclear),
+    // which legitimately invites exactly this call, bounded per proposal.
+    const invited = readback.discardNotice?.phase === "limit";
+    if (invited) {
+      const replay = (this.confirmationReplay ??= { proposalRef, count: 0 });
+      if (replay.count < MAX_CONFIRMATION_REPLAYS) {
+        replay.count += 1;
+        return undefined;
+      }
+      return CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION;
+    }
+    return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
   }
 
   /**
@@ -1533,9 +1752,22 @@ export class NativeVoiceCallRoute {
         hasActiveReadback || hasActiveCallerSegment || hasActiveDecision;
     }
 
-    const decision = preemptsIsolatedConfirmation
-      ? undefined
-      : this.claimConfirmation(event);
+    // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: the DEV-4 spam pattern
+    // (main connection re-calling present_confirmation for the same
+    // proposal every ~0.8s) is specific to Gemini Live's isolated-decision
+    // wiring; scoping this gate to it keeps every other duplex provider
+    // (including OpenAI Realtime) byte-for-byte unchanged.
+    const duplicatePresentInstruction =
+      !preemptsIsolatedConfirmation &&
+      this.duplexSession.candidateId === "gemini_live" &&
+      event.proposal.name === "present_confirmation"
+        ? this.presentConfirmationGate(event.proposal.args.proposal_ref)
+        : undefined;
+    const preemptedReadback = this.completedReadback;
+    const decision =
+      preemptsIsolatedConfirmation || duplicatePresentInstruction
+        ? undefined
+        : this.claimConfirmation(event);
     const confirming =
       event.proposal.name === "respond_to_confirmation" &&
       event.proposal.args.decision === "confirm";
@@ -1574,14 +1806,39 @@ export class NativeVoiceCallRoute {
         // worker-verified isolated confirmation judgment; never retire the
         // armed readback, collecting callerSegment, or in-flight isolated
         // decision, and never call executeToolCall.
+        // Read at delivery time: the 300 ms boundary may have passed
+        // while this tool call was queued. Never promise an isolated
+        // result for a discarded answer or issue a second application event.
+        const notice =
+          preemptedReadback === this.completedReadback
+            ? preemptedReadback?.discardNotice
+            : undefined;
+        const phase =
+          notice && Date.now() < notice.expiresAt ? notice.phase : "idle";
         const result: VoiceToolExecutionResult = {
           tool: "respond_to_confirmation",
           outcome: "rejected",
           error_code: "CONFIRMATION_NOT_ARMED",
-          error_message:
-            "Wait for the caller's spoken response; the confirmation result will be delivered automatically on an isolated channel. Do not call respond_to_confirmation again and do not replay the confirmation summary.",
+          error_message: PREEMPTED_CONFIRMATION_MESSAGES[phase],
           retryable: false,
           data: {},
+          correlation_ref: callId,
+        };
+        try {
+          this.duplexSession.submitToolResult?.(callId, result);
+        } catch {
+          // Session may have closed while this short-circuit result was pending.
+        }
+        return;
+      }
+      if (duplicatePresentInstruction) {
+        // Fixed, non-PII reply: the armed/completed readback for this exact
+        // proposal is left untouched (no abort, no clear, no replay, no
+        // `executeToolCall`) -- see `presentConfirmationGate`.
+        const result: VoiceToolExecutionResult = {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: { readback_instruction: duplicatePresentInstruction },
           correlation_ref: callId,
         };
         try {
@@ -1629,6 +1886,10 @@ export class NativeVoiceCallRoute {
         checkSession: (session) => {
           this.recovery?.checkToolSession(session);
           waitingForHandoff = session.conversationMode === "handoff_wait";
+          if (this.gemini && isConnectionCurrent())
+            this.dialogueActive =
+              session.conversationMode === undefined ||
+              session.conversationMode === "active";
         },
         providerConnectionGeneration,
         isConnectionCurrent,
@@ -1696,6 +1957,19 @@ export class NativeVoiceCallRoute {
         result.outcome !== "pending"
       )
         return;
+      if (
+        this.completedReadback?.discardNotice &&
+        ((result.outcome === "ok" &&
+          event.proposal.name.startsWith("prepare_") &&
+          typeof result.data.proposal_ref === "string" &&
+          result.data.proposal_ref !== this.completedReadback.proposalRef) ||
+          (event.proposal.name === "respond_to_confirmation" &&
+            event.proposal.args.proposal_ref ===
+              this.completedReadback.proposalRef &&
+            (result.error_code === "PROPOSAL_EXPIRED" ||
+              result.error_code === "CONFIRMATION_NOT_ARMED")))
+      )
+        delete this.completedReadback.discardNotice;
       if (this.recovery) {
         try {
           const changed = this.recovery.recordToolResult(
@@ -1721,6 +1995,16 @@ export class NativeVoiceCallRoute {
           this.close();
           return;
         }
+      }
+      // The AI can still own the PBX fence while a human is being dialled.
+      // Only the API result (including a minimal request acknowledgement)
+      // can change the dialogue mode observed at tool admission.
+      if (this.gemini && result.outcome === "ok") {
+        const mode = result.data.conversation_mode;
+        if (typeof mode === "string") this.dialogueActive = mode === "active";
+        else if (event.proposal.name === "request_handoff")
+          this.dialogueActive = false;
+        else if (result.data.replaced_handoff_ref) this.dialogueActive = true;
       }
       try {
         this.duplexSession.submitToolResult?.(
@@ -1768,6 +2052,7 @@ export class NativeVoiceCallRoute {
         const readbackGeneration = this.fence.getGeneration();
         const readbackCancel = new AbortController();
         this.activeReadbackCancel = readbackCancel;
+        this.armedConfirmationProposalRef = event.proposal.args.proposal_ref;
         const readbackSignal = AbortSignal.any([signal, readbackCancel.signal]);
         let armedLease: number | undefined;
         const readbackMeta: NativeConfirmationReadbackMeta = {
@@ -1836,6 +2121,7 @@ export class NativeVoiceCallRoute {
         } finally {
           if (this.activeReadbackCancel === readbackCancel) {
             this.activeReadbackCancel = undefined;
+            this.armedConfirmationProposalRef = undefined;
           }
           if (!connection.aborted)
             this.suppressProviderAudioForReadback = false;
@@ -1870,7 +2156,19 @@ export class NativeVoiceCallRoute {
               generation: readbackGeneration,
               currentGeneration: readbackGeneration,
               stoppedForCapacity: false,
+              answerAttempted: false,
             };
+            if (
+              this.duplexSession.candidateId === "gemini_live" &&
+              typeof result.data.expires_at === "string" &&
+              result.data.proposal_ref === event.proposal.args.proposal_ref
+            ) {
+              this.completedReadback.discardNotice = {
+                expiresAt: Date.parse(result.data.expires_at),
+                phase: "idle",
+                sent: 0,
+              };
+            }
           }
         }
         if (!this.completedReadback && this.echoReference === reference) {
@@ -1916,11 +2214,13 @@ export class NativeVoiceCallRoute {
         }
       });
 
-    if (preemptsIsolatedConfirmation) {
+    if (preemptsIsolatedConfirmation || duplicatePresentInstruction) {
       // Pure non-mutating short-circuit: do not block behind an in-flight
       // isolated executeToolCall mutation (F2), so the main Gemini session
       // receives its toolResponse immediately before [CONFIRMATION_RESULT]
-      // is relayed.
+      // is relayed. Same reasoning applies to a duplicate present_confirmation
+      // (VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222): it must answer
+      // immediately without waiting behind any in-flight mutation.
       void settle(Promise.resolve().then(runOne));
     } else if (isMutation) {
       // Snapshot prior in-flight reads before advancing toolMutationTail so a
@@ -2193,6 +2493,15 @@ export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
   /** PbxGateway's live carrier index is cleared before it forwards call.ended. */
   readonly controller?: {
     getHandoffCarrierChannel(sessionId: string): string | undefined;
+    /** `StasisCallController.getAvailableVerificationMethods` --
+     * apps/api's live, re-derived identity-verification availability for
+     * this call, threaded into `createDuplexSession`'s own 3rd argument
+     * below so this bridge never offers the model a verification method
+     * that admission itself reported as unavailable right now
+     * (VOICE-AUTH-CHANNEL-PARITY-20261220). */
+    getAvailableVerificationMethods?(
+      sessionId: string,
+    ): readonly VoiceVerificationMethod[] | undefined;
   };
   on<K extends keyof NativeBridgeEvents>(
     event: K,
@@ -2239,6 +2548,7 @@ export interface NativeVoiceCallBridgeOptions {
   createDuplexSession?: (
     sessionId: string,
     fence: VoiceMediaOutputFence,
+    availableVerificationMethods?: readonly VoiceVerificationMethod[],
   ) => NativeAudioDuplexSession;
   principalId?: string;
   scopeId?: (sessionId: string) => string;
@@ -2877,7 +3187,12 @@ export function attachNativeVoiceCallBridge(
       ...(options.vadRmsThreshold !== undefined
         ? { vadRmsThreshold: options.vadRmsThreshold }
         : {}),
-      createDuplexSession: (fence) => createDuplexSession(sessionId, fence),
+      createDuplexSession: (fence) =>
+        createDuplexSession(
+          sessionId,
+          fence,
+          source.controller?.getAvailableVerificationMethods?.(sessionId),
+        ),
     });
     if (pending.get(sessionId) !== state) return route.close();
     pending.delete(sessionId);

@@ -752,9 +752,10 @@ describe("VCS-QUERY-001: VoiceDomainToolPorts list_bookings, get_booking, get_op
     expect(list.outcome).toBe("needs_identity");
     expect(list.error_code).toBe("IDENTITY_REQUIRED");
     expect(list.data.bookings).toEqual([]);
-    expect(list.suggested_next_actions).toContain(
-      "begin_identity_verification",
-    );
+    // No domain.otp is wired in this fixture, so available_methods is empty and
+    // the capability-following suggestion must not point at a tool call that
+    // would immediately fail with CAPABILITY_UNAVAILABLE.
+    expect(list.suggested_next_actions).toEqual(["request_handoff"]);
   });
 
   it("VA-R04/R08: list_bookings keeps an unreadable authorized order as status unknown, and get_booking fails closed with RESOURCE_NOT_ACCESSIBLE", async () => {
