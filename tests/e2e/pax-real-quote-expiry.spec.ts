@@ -170,9 +170,10 @@ const requireApi = createRequire(
 const { Pool } = requireApi("pg") as typeof import("pg");
 const TTL_MS = 15 * 60_000;
 const ACTION_TIMEOUT_MS = 15_000;
-// Same budget click() itself would otherwise spend waiting for the button to
-// become actionable; this does not add time beyond ACTION_TIMEOUT_MS, it just
-// lets the wait happen before the target check instead of inside click().
+// Poll interval while confirmCancelTarget waits for the cancel button to
+// mount; it is charged against the same ACTION_TIMEOUT_MS deadline the
+// subsequent click/dialog/response wait, not an additional budget of its
+// own — see confirmCancelTarget and cancelRecoveredOrder below.
 const CANCEL_TARGET_POLL_INTERVAL_MS = 200;
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const CONFIRMATION_SUBSTEP_TIMEOUT_MS = 30_000;
@@ -242,7 +243,9 @@ function isConfirmedCancelled(
   orderId: string,
   snapshot: { order: { orderId?: string; status: string } },
 ) {
-  return snapshot.order.orderId === orderId && snapshot.order.status === "cancelled";
+  return (
+    snapshot.order.orderId === orderId && snapshot.order.status === "cancelled"
+  );
 }
 
 // A readback that throws (non-200, unparseable body, network failure) proves
@@ -360,7 +363,10 @@ export function traceSameOrderCancelTraffic(
     responseStatus: null,
   };
   const onRequest = (request: Request) => {
-    if (state.requestSeenAtMs === null && matches(request.url(), request.method()))
+    if (
+      state.requestSeenAtMs === null &&
+      matches(request.url(), request.method())
+    )
       state.requestSeenAtMs = Date.now();
   };
   const onRequestFailed = (request: Request) => {
@@ -405,7 +411,11 @@ export function traceSameOrderCancelTraffic(
 
 // Closed vocabulary only: this is attached verbatim, so it must never carry
 // the actual URL or the actual order id the page happened to show.
-type CancelTargetMatch = "matched" | "page-mismatch" | "ambiguous-buttons";
+type CancelTargetMatch =
+  | "matched"
+  | "page-mismatch"
+  | "ambiguous-buttons"
+  | "budget-expired";
 
 // The 取消行程 button only ever appears on an order's own /rides/{orderId}
 // page (ReviewRideControls renders `review-order-id` from that exact route
@@ -428,21 +438,29 @@ type CancelTargetMatch = "matched" | "page-mismatch" | "ambiguous-buttons";
 // budget runs out. Once at least one button is observed, the result is
 // treated as final: a stable multi-button render or a confirmed wrong page
 // is a real mismatch, not something more waiting would resolve.
+//
+// `deadlineAtMs` is the single wall-clock deadline the caller already
+// started counting against before calling in here — not a fresh budget of
+// our own. Every wait below (the poll loop, and the readback of
+// review-order-id, which can itself block on its own element appearing) is
+// capped at whatever is left of that same deadline, computed from
+// `Date.now()` at the point each wait starts. If nothing is left by the time
+// we would otherwise wait, we stop and report "budget-expired" without
+// touching the button, the page, or any order — the caller must not click or
+// confirm anything once this happens.
 async function confirmCancelTarget(
   pax: Page,
   orderId: string,
+  deadlineAtMs: number,
 ): Promise<{ match: CancelTargetMatch; targetButtonCount: number }> {
   const button = pax.getByRole("button", { name: "取消行程", exact: true });
-  const maxAttempts = Math.ceil(
-    ACTION_TIMEOUT_MS / CANCEL_TARGET_POLL_INTERVAL_MS,
-  );
   let targetButtonCount = await button.count();
-  for (
-    let attempt = 0;
-    targetButtonCount === 0 && attempt < maxAttempts;
-    attempt++
-  ) {
-    await pax.waitForTimeout(CANCEL_TARGET_POLL_INTERVAL_MS);
+  while (targetButtonCount === 0) {
+    const remainingMs = deadlineAtMs - Date.now();
+    if (remainingMs <= 0) return { match: "budget-expired", targetButtonCount };
+    await pax.waitForTimeout(
+      Math.min(CANCEL_TARGET_POLL_INTERVAL_MS, remainingMs),
+    );
     targetButtonCount = await button.count();
   }
   if (targetButtonCount !== 1)
@@ -450,7 +468,12 @@ async function confirmCancelTarget(
   const expectedPath = `/rides/${encodeURIComponent(orderId)}`;
   if (new URL(pax.url()).pathname !== expectedPath)
     return { match: "page-mismatch", targetButtonCount };
-  const shown = await pax.getByTestId("review-order-id").textContent();
+  const remainingForReadback = deadlineAtMs - Date.now();
+  if (remainingForReadback <= 0)
+    return { match: "budget-expired", targetButtonCount };
+  const shown = await pax
+    .getByTestId("review-order-id")
+    .textContent({ timeout: remainingForReadback });
   if (shown !== orderId) return { match: "page-mismatch", targetButtonCount };
   return { match: "matched", targetButtonCount };
 }
@@ -479,6 +502,19 @@ type CancelAttemptDiagnostic = {
 // through a subsequent cleanup call), this function attaches but does not
 // detach it — that stays the caller's responsibility; without one, this
 // function is fully self-contained as before.
+//
+// `deadlineAtMs` is set once, here, at the top — the single wall-clock
+// budget for the whole attempt. confirmCancelTarget's own wait (the button
+// mounting) is charged against this same deadline, not a fresh one, and
+// whatever remains after it returns is what the dialog wait, the response
+// wait, and the click itself are each explicitly capped at via Playwright's
+// own `timeout` option — never left to fall back to the page's default
+// timeout, which would silently grant a second full ACTION_TIMEOUT_MS on
+// top of whatever confirmCancelTarget already spent. If the budget is
+// already gone by the time confirmCancelTarget returns a match, this throws
+// before touching the button or the dialog at all — a `timeout: 0` passed
+// to any of these Playwright calls would mean "wait forever", not "already
+// out of time", so a non-positive remainder must never reach them.
 export async function cancelRecoveredOrder(
   pax: Page,
   orderId: string,
@@ -487,36 +523,45 @@ export async function cancelRecoveredOrder(
 ) {
   const cancelPath = `/api/passenger-app/rides/${orderId}/cancel`;
   const ownTrace = trace ?? traceSameOrderCancelTraffic(pax, orderId);
+  const deadlineAtMs = Date.now() + ACTION_TIMEOUT_MS;
   const diagnostic: CancelAttemptDiagnostic = {
     targetButtonCount: 0,
     targetMatch: "page-mismatch",
     dialogSeenAtMs: null,
   };
   try {
-    const target = await confirmCancelTarget(pax, orderId);
+    const target = await confirmCancelTarget(pax, orderId, deadlineAtMs);
     diagnostic.targetButtonCount = target.targetButtonCount;
     diagnostic.targetMatch = target.match;
     if (diagnostic.targetMatch !== "matched")
       throw new Error(
         `cancelRecoveredOrder refused to act: target check=${diagnostic.targetMatch}`,
       );
-    const dialog = pax.waitForEvent("dialog").then(async (value) => {
-      expect(value.type()).toBe("confirm");
-      expect(value.message()).toBe("確定要取消這趟行程嗎？");
-      diagnostic.dialogSeenAtMs = Date.now();
-      await value.accept();
-    });
+    const remainingMs = deadlineAtMs - Date.now();
+    if (remainingMs <= 0)
+      throw new Error(
+        "cancelRecoveredOrder refused to act: target check=budget-expired",
+      );
+    const dialog = pax
+      .waitForEvent("dialog", { timeout: remainingMs })
+      .then(async (value) => {
+        expect(value.type()).toBe("confirm");
+        expect(value.message()).toBe("確定要取消這趟行程嗎？");
+        diagnostic.dialogSeenAtMs = Date.now();
+        await value.accept();
+      });
     const [response] = await Promise.all([
       pax.waitForResponse(
         (value) =>
           new URL(value.url()).pathname === cancelPath &&
           value.request().method() === "POST",
+        { timeout: remainingMs },
       ),
       dialog,
       pax
         .getByRole("button", { name: "取消行程", exact: true })
         .first()
-        .click(),
+        .click({ timeout: remainingMs }),
     ]);
     return response;
   } finally {

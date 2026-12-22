@@ -90,6 +90,10 @@ const {
   confirmSameOrderCancelled,
   traceSameOrderCancelTraffic,
 } = await import("../../e2e/pax-real-quote-expiry.spec");
+// Mirrors ACTION_TIMEOUT_MS in tests/e2e/pax-real-quote-expiry.spec.ts (not
+// exported from there — see the existing literal 15000ms in the
+// waitForResponse TimeoutError message faked below for the same reason).
+const ACTION_TIMEOUT_MS = 15_000;
 const mockedAuthority = vi.mocked(
   (await import("../../e2e/pax-review-shared-order/additional-journey"))
     .authority,
@@ -400,9 +404,9 @@ it("does not read a different order's cancelled status as a reason to skip this 
   >[0];
   const info = fakeCleanupInfo();
 
-  await expect(
-    cleanupUnfinishedCancel(pax, "order-a", info),
-  ).resolves.toBe("cancel-passed");
+  await expect(cleanupUnfinishedCancel(pax, "order-a", info)).resolves.toBe(
+    "cancel-passed",
+  );
 
   expect(post).toHaveBeenCalledOnce();
   expect(post).toHaveBeenCalledWith(
@@ -416,17 +420,21 @@ it("treats a cancel conflict as success once a same-order confirmed-cancelled re
   // and its re-post, so the backend's 409 here reflects a real, same-order
   // cancellation that already happened, not a cleanup failure.
   mockedAuthority
-    .mockResolvedValueOnce({ order: { orderId: "order-race", status: "reserved" } })
-    .mockResolvedValueOnce({ order: { orderId: "order-race", status: "cancelled" } });
+    .mockResolvedValueOnce({
+      order: { orderId: "order-race", status: "reserved" },
+    })
+    .mockResolvedValueOnce({
+      order: { orderId: "order-race", status: "cancelled" },
+    });
   const post = vi.fn(async () => ({ status: () => 409 }));
   const pax = { request: { post } } as unknown as Parameters<
     typeof cleanupUnfinishedCancel
   >[0];
   const info = fakeCleanupInfo();
 
-  await expect(
-    cleanupUnfinishedCancel(pax, "order-race", info),
-  ).resolves.toBe("already-cancelled");
+  await expect(cleanupUnfinishedCancel(pax, "order-race", info)).resolves.toBe(
+    "already-cancelled",
+  );
 
   expect(post).toHaveBeenCalledOnce();
   expect(mockedAuthority).toHaveBeenCalledTimes(2);
@@ -434,8 +442,12 @@ it("treats a cancel conflict as success once a same-order confirmed-cancelled re
 
 it("surfaces a non-201 cancel response as a thrown failure instead of a silent pass", async () => {
   mockedAuthority
-    .mockResolvedValueOnce({ order: { orderId: "order-conflict", status: "reserved" } })
-    .mockResolvedValueOnce({ order: { orderId: "order-conflict", status: "reserved" } });
+    .mockResolvedValueOnce({
+      order: { orderId: "order-conflict", status: "reserved" },
+    })
+    .mockResolvedValueOnce({
+      order: { orderId: "order-conflict", status: "reserved" },
+    });
   const post = vi.fn(async () => ({ status: () => 409 }));
   const pax = { request: { post } } as unknown as Parameters<
     typeof cleanupUnfinishedCancel
@@ -525,6 +537,17 @@ type FakeCancelPaxOptions = {
   // value, e.g. [0, 0, 1] for "still loading, then rendered". The last entry
   // sticks once exhausted. Takes precedence over `buttonCount` when set.
   buttonCountSequence?: number[];
+  // Models the button mounting only once this many simulated milliseconds
+  // have elapsed since this fake was constructed, instead of after a fixed
+  // number of polls. Requires the caller to have already called
+  // `vi.useFakeTimers({ toFake: ["Date"] })`: this option makes the fake's
+  // `waitForTimeout` actually advance the faked `Date.now()` by the real ms
+  // argument cancelRecoveredOrder/confirmCancelTarget pass it (instead of
+  // resolving instantly), so the shared ACTION_TIMEOUT_MS deadline those
+  // functions compute from `Date.now()` advances exactly as it would against
+  // a real clock — without the test ever waiting in real wall-clock time.
+  // Takes precedence over `buttonCountSequence`/`buttonCount` when set.
+  buttonMountsAfterMs?: number;
   requestReachesBackend?: boolean;
   response?: { status: number } | { timeout: true };
   events?: FakeClickEvent[];
@@ -614,7 +637,8 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
   // Stable across the whole fake so a test can assert these specific mocks
   // were never invoked when a target mismatch must fail closed before any
   // click or dialog accept reaches them.
-  const firstClick = vi.fn(async () => {
+  const firstClick = vi.fn(async (clickOptions?: { timeout?: number }) => {
+    void clickOptions;
     for (const event of options.events ?? defaultClickEvents(options))
       applyEvent(event);
     for (const waiter of [...responseWaiters]) {
@@ -627,9 +651,12 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
     }
   });
   const first = vi.fn(() => ({ click: firstClick }));
+  const startedAtMs = Date.now();
   let buttonCountPoll = 0;
   const locator = {
     count: vi.fn(async () => {
+      if (options.buttonMountsAfterMs !== undefined)
+        return Date.now() - startedAtMs >= options.buttonMountsAfterMs ? 1 : 0;
       if (options.buttonCountSequence) {
         const sequence = options.buttonCountSequence;
         const value = sequence[Math.min(buttonCountPoll, sequence.length - 1)];
@@ -653,21 +680,38 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
       (l) => l !== (listener as (payload: unknown) => void),
     );
   });
-  const waitForEvent = vi.fn(async (event: string) => {
-    if (event !== "dialog") throw new Error(`unit fake: unexpected event ${event}`);
-    return dialogValue;
-  });
+  const waitForEvent = vi.fn(
+    async (event: string, eventOptions?: { timeout?: number }) => {
+      void eventOptions;
+      if (event !== "dialog")
+        throw new Error(`unit fake: unexpected event ${event}`);
+      return dialogValue;
+    },
+  );
   const waitForResponse = vi.fn(
-    (predicate: (response: FakeResponse) => boolean) =>
-      new Promise<FakeResponse>((resolve, reject) => {
+    (
+      predicate: (response: FakeResponse) => boolean,
+      responseOptions?: { timeout?: number },
+    ) => {
+      void responseOptions;
+      return new Promise<FakeResponse>((resolve, reject) => {
         responseWaiters.push({ predicate, resolve, reject });
-      }),
+      });
+    },
   );
   const shownOrderId =
     "shownOrderId" in options ? options.shownOrderId : "target-order";
-  // Resolves immediately: the fake never needs to simulate real elapsed
-  // time, only the number of times confirmCancelTarget re-polls count().
-  const waitForTimeout = vi.fn(async () => {});
+  // Resolves immediately in real wall-clock time either way — the test never
+  // actually sleeps. When `buttonMountsAfterMs` is set (fake Date already
+  // active), it also advances the faked `Date.now()` by the exact ms
+  // confirmCancelTarget asked to wait, so the shared deadline it computes
+  // from `Date.now()` moves exactly as it would in production. Otherwise it
+  // stays a no-op: the fake never needs to simulate elapsed time, only the
+  // number of times confirmCancelTarget re-polls count().
+  const waitForTimeout = vi.fn(async (ms: number) => {
+    if (options.buttonMountsAfterMs !== undefined)
+      vi.setSystemTime(Date.now() + ms);
+  });
   const raw = {
     url: () => options.pageUrl ?? TARGET_PAGE_URL,
     getByRole: vi.fn(() => locator),
@@ -710,7 +754,10 @@ function lateObservationDiagnosticFrom(info: {
 }
 
 it("captures dialog, same-order request and response timing on a normal cancel", async () => {
-  const { raw, pax } = fakeCancelPax({ buttonCount: 1, response: { status: 201 } });
+  const { raw, pax } = fakeCancelPax({
+    buttonCount: 1,
+    response: { status: 201 },
+  });
   const info = fakeCleanupInfo();
 
   const response = await cancelRecoveredOrder(pax, "target-order", info);
@@ -733,9 +780,9 @@ it("refuses to click or confirm when more than one matching cancel button is pre
   });
   const info = fakeCleanupInfo();
 
-  await expect(
-    cancelRecoveredOrder(pax, "target-order", info),
-  ).rejects.toThrow(/ambiguous-buttons/);
+  await expect(cancelRecoveredOrder(pax, "target-order", info)).rejects.toThrow(
+    /ambiguous-buttons/,
+  );
 
   const diagnostic = diagnosticFrom(info);
   expect(diagnostic.targetButtonCount).toBe(2);
@@ -758,9 +805,9 @@ it("refuses to click or confirm when the page is actually showing a different, a
   });
   const info = fakeCleanupInfo();
 
-  await expect(
-    cancelRecoveredOrder(pax, "target-order", info),
-  ).rejects.toThrow(/page-mismatch/);
+  await expect(cancelRecoveredOrder(pax, "target-order", info)).rejects.toThrow(
+    /page-mismatch/,
+  );
 
   const diagnostic = diagnosticFrom(info);
   expect(diagnostic.targetMatch).toBe("page-mismatch");
@@ -815,21 +862,97 @@ it("waits for the cancel button to render instead of refusing on a momentarily-e
   expect(dialogValue.accept).toHaveBeenCalledOnce();
 });
 
-it("refuses to click or confirm when the cancel button never renders for the whole wait budget", async () => {
-  const { pax, firstClick, dialogValue } = fakeCancelPax({
-    buttonCountSequence: [0],
-  });
-  const info = fakeCleanupInfo();
+it("refuses to click or confirm when the cancel button never renders within the shared wait budget", async () => {
+  // The button is modelled as never mounting at all within ACTION_TIMEOUT_MS
+  // (fake Date so this never actually sleeps in real wall-clock time). This
+  // must be told apart from "ambiguous-buttons" (a stable, non-1 render) —
+  // it is the budget itself running out, not a UI-state mismatch.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const { pax, firstClick, dialogValue } = fakeCancelPax({
+      buttonMountsAfterMs: ACTION_TIMEOUT_MS + 1,
+    });
+    const info = fakeCleanupInfo();
 
-  await expect(
-    cancelRecoveredOrder(pax, "target-order", info),
-  ).rejects.toThrow(/ambiguous-buttons/);
+    await expect(
+      cancelRecoveredOrder(pax, "target-order", info),
+    ).rejects.toThrow(/budget-expired/);
 
-  const diagnostic = diagnosticFrom(info);
-  expect(diagnostic.targetMatch).toBe("ambiguous-buttons");
-  expect(diagnostic.targetButtonCount).toBe(0);
-  expect(firstClick).not.toHaveBeenCalled();
-  expect(dialogValue.accept).not.toHaveBeenCalled();
+    const diagnostic = diagnosticFrom(info);
+    expect(diagnostic.targetMatch).toBe("budget-expired");
+    expect(diagnostic.targetButtonCount).toBe(0);
+    expect(firstClick).not.toHaveBeenCalled();
+    expect(dialogValue.accept).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("still refuses to click or confirm when the button renders exactly as the shared wait budget runs out", async () => {
+  // The button mounts at precisely ACTION_TIMEOUT_MS elapsed: a fresh
+  // ACTION_TIMEOUT_MS budget for the click/dialog/response wait would have
+  // been plenty, but this attempt's own shared budget is already spent by
+  // the time the poll loop observes it. Must fail closed, not click.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const { pax, firstClick, dialogValue } = fakeCancelPax({
+      buttonMountsAfterMs: ACTION_TIMEOUT_MS,
+      response: { status: 201 },
+    });
+    const info = fakeCleanupInfo();
+
+    await expect(
+      cancelRecoveredOrder(pax, "target-order", info),
+    ).rejects.toThrow(/budget-expired/);
+
+    const diagnostic = diagnosticFrom(info);
+    expect(diagnostic.targetMatch).toBe("budget-expired");
+    expect(diagnostic.targetButtonCount).toBe(1);
+    expect(firstClick).not.toHaveBeenCalled();
+    expect(dialogValue.accept).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("charges the click/dialog/response wait against whatever the button-render poll already spent, instead of a fresh ACTION_TIMEOUT_MS", async () => {
+  // Reproduces the reopened P2: the button mounts with only a sliver of the
+  // shared budget left. The click/dialog/response wait below must be capped
+  // at that same sliver (an explicit Playwright `timeout` well under
+  // ACTION_TIMEOUT_MS) — never left to fall back to the page's own default
+  // timeout, which would silently grant a second full ACTION_TIMEOUT_MS on
+  // top of what the poll already spent and let a cancel succeed long after
+  // the attempt's real 15s budget should have run out.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const remainingBudgetMs = 1_000;
+    const mountsAfterMs = ACTION_TIMEOUT_MS - remainingBudgetMs;
+    const { pax, raw, firstClick, dialogValue } = fakeCancelPax({
+      buttonMountsAfterMs: mountsAfterMs,
+      response: { status: 201 },
+    });
+    const info = fakeCleanupInfo();
+
+    const response = await cancelRecoveredOrder(pax, "target-order", info);
+
+    expect(response.status()).toBe(201);
+    const diagnostic = diagnosticFrom(info);
+    expect(diagnostic.targetMatch).toBe("matched");
+    expect(firstClick).toHaveBeenCalledOnce();
+    expect(dialogValue.accept).toHaveBeenCalledOnce();
+    for (const mock of [raw.waitForEvent, raw.waitForResponse]) {
+      const [, calledOptions] = mock.mock.calls[0]!;
+      expect((calledOptions as { timeout: number }).timeout).toBeGreaterThan(0);
+      expect(
+        (calledOptions as { timeout: number }).timeout,
+      ).toBeLessThanOrEqual(remainingBudgetMs);
+    }
+    const [calledOptions] = firstClick.mock.calls[0] as [{ timeout: number }];
+    expect(calledOptions.timeout).toBeGreaterThan(0);
+    expect(calledOptions.timeout).toBeLessThanOrEqual(remainingBudgetMs);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("refuses to click or confirm when the button that eventually renders turns out to belong to a different order's page", async () => {
@@ -840,9 +963,9 @@ it("refuses to click or confirm when the button that eventually renders turns ou
   });
   const info = fakeCleanupInfo();
 
-  await expect(
-    cancelRecoveredOrder(pax, "target-order", info),
-  ).rejects.toThrow(/page-mismatch/);
+  await expect(cancelRecoveredOrder(pax, "target-order", info)).rejects.toThrow(
+    /page-mismatch/,
+  );
 
   const diagnostic = diagnosticFrom(info);
   expect(diagnostic.targetMatch).toBe("page-mismatch");
@@ -856,9 +979,9 @@ it("refuses to click or confirm when more than one matching button appears after
   });
   const info = fakeCleanupInfo();
 
-  await expect(
-    cancelRecoveredOrder(pax, "target-order", info),
-  ).rejects.toThrow(/ambiguous-buttons/);
+  await expect(cancelRecoveredOrder(pax, "target-order", info)).rejects.toThrow(
+    /ambiguous-buttons/,
+  );
 
   const diagnostic = diagnosticFrom(info);
   expect(diagnostic.targetMatch).toBe("ambiguous-buttons");
@@ -868,7 +991,10 @@ it("refuses to click or confirm when more than one matching button appears after
 });
 
 it("distinguishes a same-order request the browser observed dispatching before a timeout from one it never observed at all", async () => {
-  const reached = fakeCancelPax({ requestReachesBackend: true, response: { timeout: true } });
+  const reached = fakeCancelPax({
+    requestReachesBackend: true,
+    response: { timeout: true },
+  });
   const reachedInfo = fakeCleanupInfo();
   await expect(
     cancelRecoveredOrder(reached.pax, "target-order", reachedInfo),
@@ -877,7 +1003,10 @@ it("distinguishes a same-order request the browser observed dispatching before a
   expect(reachedDiagnostic.sameOrderRequestSeenAtMs).not.toBeNull();
   expect(reachedDiagnostic.sameOrderResponseSeenAtMs).toBeNull();
 
-  const missed = fakeCancelPax({ requestReachesBackend: false, response: { timeout: true } });
+  const missed = fakeCancelPax({
+    requestReachesBackend: false,
+    response: { timeout: true },
+  });
   const missedInfo = fakeCleanupInfo();
   await expect(
     cancelRecoveredOrder(missed.pax, "target-order", missedInfo),
@@ -927,9 +1056,9 @@ it("never resolves from a concurrent different order's response when this order'
   });
   const info = fakeCleanupInfo();
 
-  await expect(
-    cancelRecoveredOrder(pax, "target-order", info),
-  ).rejects.toThrow(/Timeout/);
+  await expect(cancelRecoveredOrder(pax, "target-order", info)).rejects.toThrow(
+    /Timeout/,
+  );
 
   const diagnostic = diagnosticFrom(info);
   expect(diagnostic.sameOrderRequestSeenAtMs).toBeNull();
