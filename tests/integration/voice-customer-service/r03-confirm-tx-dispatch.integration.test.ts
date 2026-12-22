@@ -1203,7 +1203,7 @@ describe.skipIf(!connectionString)(
             const preview = await readOrder(id);
             await pool.query(
               `UPDATE ops.phase1_owned_orders
-               SET status = $2,
+               SET status = $2::text,
                    record = record || jsonb_build_object('status', $2::text, 'aggregateVersion', $3::int)
                WHERE order_id = $1`,
               [id, status, version],
