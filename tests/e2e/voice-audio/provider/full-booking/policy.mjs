@@ -1,8 +1,11 @@
 import { PRICED_JOB_REGION, pricingSha256 } from "../preflight.mjs";
-import {
-  CONSERVATIVE_PRICING_SCHEDULE as rates,
-  MAX_DISPATCH_BUDGET_USD,
-} from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { CONSERVATIVE_PRICING_SCHEDULE as rates } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+
+// This task's own provider+Geo spend cap (user-approved 2026-12-22, raised
+// from US$5 to US$8). Deliberately independent of the shared
+// MAX_DISPATCH_BUDGET_USD in budget-and-privacy.mjs, which other harnesses
+// still rely on at US$5 — do not use that constant here.
+export const TASK_MAX_BUDGET_USD = 8.0;
 
 export const profile = Object.freeze({
   project: "drts-dev-devcc-20260825",
@@ -30,8 +33,7 @@ export function authorizeBudget(number, attempt, prior) {
     !/^(0|[1-9]\d*)$/.test(String(prior)) ||
     !Number.isSafeInteger(spent) ||
     profile.region !== PRICED_JOB_REGION ||
-    spent + cases.length * callLimitMicros >
-      MAX_DISPATCH_BUDGET_USD * 1e6 - 500_000
+    spent + cases.length * callLimitMicros > TASK_MAX_BUDGET_USD * 1e6 - 500_000
   )
     throw Error("budget_exhausted");
   return spent;

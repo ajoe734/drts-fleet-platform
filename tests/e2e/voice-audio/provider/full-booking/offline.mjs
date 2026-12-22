@@ -644,12 +644,26 @@ test("both calls fit the authorized duration and existing budget gate", () => {
   assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
 });
 
+test("the raised US$8 task cap authorizes run 22 at the exact approved cumulative spend and rejects beyond it", () => {
+  // 2,607,546 (through run 19) + 615,141 (run 21's single metered B01 call,
+  // stopped by the budget gate before VOICE-READBACK-REPRESENT-IDEMPOTENT-
+  // 20261222 fixed the present_confirmation retry storm) = 3,222,687, the
+  // user-approved 2026-12-22 cumulative spend. Both pending calls (2 *
+  // callLimitMicros = 1_500_000) must still fit under the new threshold
+  // (8_000_000 - 500_000 = 7_500_000), unchanged formula, raised cap.
+  assert.equal(authorizeBudget(22, 1, 3_222_687), 3_222_687);
+  assert.throws(() => authorizeBudget(22, 1, 6_000_001), /budget_exhausted/);
+});
+
 test("budget covers failures across runs, never retries or unpriced samples", () => {
   assert.equal(authorizeBudget("4", "1", "0"), 0);
-  assert.equal(authorizeBudget("5", "1", "3000000"), 3000000);
+  // US$8 task cap: threshold is 8e6 - 500_000 = 7_500_000; two calls at
+  // callLimitMicros=750_000 reserve 1_500_000, so the boundary prior is
+  // 6_000_000 (unchanged formula, raised cap per TASK_MAX_BUDGET_USD).
+  assert.equal(authorizeBudget("5", "1", "6000000"), 6000000);
   for (const n of [0, -1, NaN, undefined, "01"])
     assert.throws(() => authorizeBudget(n, "1", 0));
-  for (const cost of [3000001, 5000000, -1, "", undefined, "0.1"])
+  for (const cost of [6000001, 7000000, -1, "", undefined, "0.1"])
     assert.throws(() => authorizeBudget(4, 1, cost));
   assert.throws(() => authorizeBudget(1, 2, 0));
   assert.equal(
@@ -1003,7 +1017,18 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
   assert.equal(priorSpend(env, history, receiptFor, jobsFor), 595);
   // An expired artifact must not be replaced by generic zero spend
   // evidence or an unverified successor with prior_micros set to zero.
-  const through20 = history.concat(
+  // Run 21 (50956886303, bbc92cd8c6) is the real next entry: it metered one
+  // B01 call and hit this task's own US$8 budget gate before dialing
+  // B01-reject, so the pending run is 22, not 21.
+  const authorizedRun21 = {
+    ...base,
+    number: 21,
+    databaseId: 50956886303,
+    headSha: "bbc92cd8c61131c1abff88b9d84bca4b520407c3",
+    headBranch: claude2Branch,
+    conclusion: "failure",
+  };
+  const through21 = history.concat(
     Array.from({ length: 12 }, (_, i) => ({
       ...base,
       number: i + 9,
@@ -1012,8 +1037,9 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
       headBranch: claude2Branch,
       conclusion: "skipped",
     })),
+    [authorizedRun21],
   );
-  const current = { ...env, GITHUB_RUN_NUMBER: "21" };
+  const current = { ...env, GITHUB_RUN_NUMBER: "22" };
   const bootJob = {
     name: jobName,
     id: 152204651679,
@@ -1031,20 +1057,65 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
       : r.number === 3
         ? { ...receiptFor(r), prior_micros: 0 }
         : receiptFor(r);
+  // Run 21 has no receipt here (receiptFor only knows runs 2-6) and the
+  // default jobs() treats every run past 8 as whole-job-skipped, so run 21
+  // is wrongly priced as zero spend; the final cumulative check must still
+  // fail closed rather than silently accept the generic recomputation.
   const jobs = (r) => (r.number <= 8 ? jobsFor(r) : skipped);
   assert.throws(
-    () => priorSpend(current, through20, receiptFor, jobs),
+    () => priorSpend(current, through21, receiptFor, jobs),
     /budget_history_invalid/,
   );
   for (const proof of [skipped, [bootJob]]) {
     assert.throws(
       () =>
-        priorSpend(current, through20, missingBoot, (r) =>
+        priorSpend(current, through21, missingBoot, (r) =>
           r.number === 2 ? proof : jobs(r),
         ),
       /budget_receipt_invalid/,
     );
   }
+  // Run 21's pinned budget-stop receipt: every scalar field the gate checks
+  // matches the real receipt (run_id, candidate_sha, stage, prior/cumulative
+  // micros, the single B01 call with budget_stop=true), but it is not the
+  // byte-identical 69KB production receipt (33 usage samples), so the
+  // sha256 pin must still reject this lookalike rather than trust the
+  // scalar fields alone.
+  const lookalikeBudgetStop = {
+    sim_channel: "full_booking",
+    run_id: String(authorizedRun21.databaseId),
+    candidate_sha: authorizedRun21.headSha,
+    stage: "budget_stop",
+    prior_micros: 2_607_546,
+    cumulative_micros: 3_222_687,
+    run_micros: 615_141,
+    calls: [
+      {
+        ...profile,
+        scenario: "B01",
+        candidate_sha: authorizedRun21.headSha,
+        budget_stop: true,
+        connections: 1,
+        geo_micros: 0,
+        usage: [
+          {
+            socket: 1,
+            ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+          },
+        ],
+      },
+    ],
+  };
+  assert.throws(
+    () =>
+      priorSpend(
+        current,
+        through21,
+        (r) => (r.number === 21 ? lookalikeBudgetStop : receiptFor(r)),
+        jobs,
+      ),
+    /budget_receipt_invalid/,
+  );
   // Run 7's job data alone no longer shows the whole-job skip.
   assert.throws(() =>
     priorSpend(env, history, receiptFor, (run) =>

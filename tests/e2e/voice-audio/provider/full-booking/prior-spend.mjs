@@ -41,7 +41,7 @@ function hasNoSpendEvidence(jobs) {
 // The #2 artifact aged out on Dec 22. Its two API boot failures were
 // already repriced from the original receipt by #3 (b489f69a8). Require
 // that exact successor receipt as independent evidence of the prefix cost.
-// Restrict this recovery to the single authorized #21, with the exact total.
+// Restrict this recovery to the single authorized #22, with the exact total.
 const originalBranch = "codex/voice-e2e-live-provider-001-dev-4";
 function archivedBoot(run, jobs) {
   return (
@@ -79,6 +79,35 @@ function verifiedSuccessor(run, receipt) {
   );
 }
 
+// Run #21 (50956886303, bbc92cd8c6) metered one real B01 call before the
+// VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 present_confirmation retry
+// storm exhausted this task's own authorizeBudget gate; it never dialed
+// B01-reject. The generic per-call loop below always rejects a call with
+// budget_stop=true, so this pinned receipt is the only accepted evidence
+// for that one metered call rather than a bare recomputation.
+const authorizedRunId = 50956886303;
+const authorizedRunSha = "bbc92cd8c61131c1abff88b9d84bca4b520407c3";
+function verifiedBudgetStop(run, receipt) {
+  return (
+    run.databaseId === authorizedRunId &&
+    run.headSha === authorizedRunSha &&
+    run.headBranch === "claude2/voice-e2e-live-provider-001-dev-4" &&
+    run.conclusion === "failure" &&
+    receipt?.stage === "budget_stop" &&
+    receipt?.run_id === String(run.databaseId) &&
+    receipt?.candidate_sha === run.headSha &&
+    Array.isArray(receipt?.calls) &&
+    receipt.calls.length === 1 &&
+    receipt.calls[0]?.scenario === "B01" &&
+    receipt.calls[0]?.candidate_sha === run.headSha &&
+    receipt.calls[0]?.budget_stop === true &&
+    receipt?.prior_micros === 2_607_546 &&
+    receipt?.cumulative_micros === 3_222_687 &&
+    createHash("sha256").update(JSON.stringify(receipt)).digest("hex") ===
+      "4f6276c15ea28e3e8b4e63c83b203b1dbf5199fbf39d83bdb578646f096848c5"
+  );
+}
+
 export function priorSpend(env, runs, receiptFor, jobsFor) {
   const number = Number(env.GITHUB_RUN_NUMBER);
   // Accept any owner prefix for this task's branch suffix instead of a
@@ -95,7 +124,7 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
     .sort((a, b) => a.number - b.number);
   if (history.length !== number - 1) throw Error("budget_history_missing");
   const authorizedRun =
-    number === 21 &&
+    number === 22 &&
     env.GITHUB_HEAD_REF === "claude2/voice-e2e-live-provider-001-dev-4";
   let verifyBoot = false;
   let spent = 0;
@@ -136,6 +165,12 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
       receipt.candidate_sha !== run.headSha
     )
       throw Error("budget_receipt_invalid");
+    if (authorizedRun && run.number === 21) {
+      if (!verifiedBudgetStop(run, receipt))
+        throw Error("budget_receipt_invalid");
+      spent += callCost(receipt.calls[0]).cost_micros;
+      continue;
+    }
     // run.mjs only creates a call once corpus() (stage "synthesis", with the
     // caller's own "caller_check" sub-stage) finishes without throwing. A
     // receipt stuck at either stage, with no calls yet and the budget gate's
@@ -171,7 +206,7 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
       spent += callCost(call).cost_micros;
     }
   }
-  if (authorizedRun && spent !== 2_607_546)
+  if (authorizedRun && spent !== 3_222_687)
     throw Error("budget_history_invalid");
   return authorizeBudget(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT, spent);
 }
