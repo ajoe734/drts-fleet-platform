@@ -7,6 +7,7 @@ import {
   test,
   type Page,
   type Request,
+  type Response,
   type TestInfo,
 } from "@playwright/test";
 import {
@@ -240,77 +241,189 @@ function isConfirmedCancelled(
   return snapshot.order.orderId === orderId && snapshot.order.status === "cancelled";
 }
 
+// A readback that throws (non-200, unparseable body, network failure) proves
+// nothing about this order's status. It must never be treated as "already
+// cancelled" — that would skip the real cancel attempt below entirely. Only a
+// readback that actually resolves and names this exact orderId as cancelled
+// may short-circuit the cleanup.
+async function tryConfirmedCancelled(
+  pax: Page,
+  orderId: string,
+): Promise<boolean> {
+  try {
+    return isConfirmedCancelled(orderId, await authority(pax, orderId));
+  } catch {
+    return false;
+  }
+}
+
 export async function cleanupUnfinishedCancel(
   pax: Page,
   orderId: string,
   info: Pick<TestInfo, "attach">,
+  trace?: SameOrderCancelTrace,
 ): Promise<CancelCleanupOutcome> {
-  if (isConfirmedCancelled(orderId, await authority(pax, orderId)))
-    return "already-cancelled";
-  const response = await pax.request.post(
-    `${PAX}/api/passenger-app/rides/${orderId}/cancel`,
-    {
-      headers: { Origin: new URL(PAX).origin },
-      data: { reason: "quote_expiry_acceptance_own_order_cleanup" },
+  try {
+    if (await tryConfirmedCancelled(pax, orderId)) return "already-cancelled";
+    const response = await pax.request.post(
+      `${PAX}/api/passenger-app/rides/${orderId}/cancel`,
+      {
+        headers: { Origin: new URL(PAX).origin },
+        data: { reason: "quote_expiry_acceptance_own_order_cleanup" },
+      },
+    );
+    await info.attach("quote-expiry-own-created-order-cleanup", {
+      contentType: "application/json",
+      body: JSON.stringify({
+        orderId,
+        actualCancelHTTPStatus: response.status(),
+      }),
+    });
+    if (response.status() === 201) return "cancel-passed";
+    // The browser's own cancel attempt can still land between the read above
+    // and this re-post, so the backend correctly refuses a second cancel with
+    // a conflict. Only a confirmed same-order cancelled status may read that as
+    // success; a failed or inconclusive recheck must fall through to the
+    // genuine-failure assertion below, same as any other non-201 response.
+    if (await tryConfirmedCancelled(pax, orderId)) return "already-cancelled";
+    expect(response.status()).toBe(201);
+    return "cancel-passed";
+  } finally {
+    // A trace started before the original cancel attempt gave up stays alive
+    // through this cleanup call on purpose: the real backend can still answer
+    // that same POST after our own wait budget elapsed, and this is the last
+    // point in the journey where that late answer is still observable before
+    // the page/context closes. Recording it here must never feed back into
+    // which outcome this function returns above — it is evidence attached
+    // after the fact, not a basis for skipping or retrying the cancel.
+    if (trace) {
+      await info.attach(
+        "quote-expiry-recovered-cancel-late-observation-diagnostic",
+        {
+          contentType: "application/json",
+          body: JSON.stringify({
+            sameOrderRequestSeenAtMs: trace.requestSeenAtMs,
+            sameOrderRequestFailedAtMs: trace.requestFailedAtMs,
+            sameOrderResponseSeenAtMs: trace.responseSeenAtMs,
+            sameOrderResponseStatus: trace.responseStatus,
+          }),
+        },
+      );
+      trace.detach();
+    }
+  }
+}
+
+export type SameOrderCancelTrace = {
+  readonly requestSeenAtMs: number | null;
+  readonly requestFailedAtMs: number | null;
+  readonly responseSeenAtMs: number | null;
+  readonly responseStatus: number | null;
+  detach: () => void;
+};
+
+// A response for this exact cancelPath can keep arriving from the real
+// backend after this attempt's own wait budget has already given up — the
+// browser does not stop listening just because our JS-side wait did. A
+// `requestfailed` is also a distinct, directly-observed outcome: it is not
+// the same as "never got a response" (the request never even reached the
+// backend) and must not be folded into that case. Starting this trace before
+// the attempt and keeping it alive across the attempt and the cleanup call
+// that follows it is the only way to tell these apart without inferring
+// anything from timing alone.
+export function traceSameOrderCancelTraffic(
+  pax: Page,
+  orderId: string,
+): SameOrderCancelTrace {
+  const cancelPath = `/api/passenger-app/rides/${orderId}/cancel`;
+  const matches = (url: string, method: string) =>
+    new URL(url).pathname === cancelPath && method === "POST";
+  const state: {
+    requestSeenAtMs: number | null;
+    requestFailedAtMs: number | null;
+    responseSeenAtMs: number | null;
+    responseStatus: number | null;
+  } = {
+    requestSeenAtMs: null,
+    requestFailedAtMs: null,
+    responseSeenAtMs: null,
+    responseStatus: null,
+  };
+  const onRequest = (request: Request) => {
+    if (state.requestSeenAtMs === null && matches(request.url(), request.method()))
+      state.requestSeenAtMs = Date.now();
+  };
+  const onRequestFailed = (request: Request) => {
+    if (
+      state.requestFailedAtMs === null &&
+      matches(request.url(), request.method())
+    )
+      state.requestFailedAtMs = Date.now();
+  };
+  const onResponse = (response: Response) => {
+    if (
+      state.responseSeenAtMs === null &&
+      matches(response.url(), response.request().method())
+    ) {
+      state.responseSeenAtMs = Date.now();
+      state.responseStatus = response.status();
+    }
+  };
+  pax.on("request", onRequest);
+  pax.on("requestfailed", onRequestFailed);
+  pax.on("response", onResponse);
+  return {
+    get requestSeenAtMs() {
+      return state.requestSeenAtMs;
     },
-  );
-  await info.attach("quote-expiry-own-created-order-cleanup", {
-    contentType: "application/json",
-    body: JSON.stringify({
-      orderId,
-      actualCancelHTTPStatus: response.status(),
-    }),
-  });
-  if (response.status() === 201) return "cancel-passed";
-  // The browser's own cancel attempt can still land between the read above
-  // and this re-post, so the backend correctly refuses a second cancel with
-  // a conflict. Only a confirmed same-order cancelled status may read that as
-  // success; any other outcome is a genuine cleanup failure.
-  if (isConfirmedCancelled(orderId, await authority(pax, orderId)))
-    return "already-cancelled";
-  expect(response.status()).toBe(201);
-  return "cancel-passed";
+    get requestFailedAtMs() {
+      return state.requestFailedAtMs;
+    },
+    get responseSeenAtMs() {
+      return state.responseSeenAtMs;
+    },
+    get responseStatus() {
+      return state.responseStatus;
+    },
+    detach: () => {
+      pax.off("request", onRequest);
+      pax.off("requestfailed", onRequestFailed);
+      pax.off("response", onResponse);
+    },
+  };
 }
 
 type CancelAttemptDiagnostic = {
   targetButtonCount: number;
   dialogSeenAtMs: number | null;
-  sameOrderRequestSeenAtMs: number | null;
-  sameOrderResponseSeenAtMs: number | null;
-  sameOrderResponseStatus: number | null;
 };
 
 // The current-ride detail page renders at most one 取消行程 button for the one
 // orderId its own URL embeds (never a per-order list), so `targetButtonCount`
 // only guards a future UI regression. What actually distinguishes "the click
-// never reached the backend" from "the backend accepted this exact order's
-// POST but answered after this attempt's own wait budget" is the recorded
-// request/response timing below; a bare TimeoutError here cannot tell them
-// apart, and must not be read as evidence for either cause by itself.
+// never reached the backend", "it reached the backend but failed outright",
+// and "the backend accepted this exact order's POST but answered after this
+// attempt's own wait budget" is the recorded request/requestfailed/response
+// timing below; a bare TimeoutError here cannot tell them apart, and must not
+// be read as evidence for any one of them by itself. When the caller passes
+// its own `trace` (because it plans to keep observing through a subsequent
+// cleanup call), this function attaches but does not detach it — that stays
+// the caller's responsibility; without one, this function is fully
+// self-contained as before.
 export async function cancelRecoveredOrder(
   pax: Page,
   orderId: string,
   info: Pick<TestInfo, "attach">,
+  trace?: SameOrderCancelTrace,
 ) {
   const cancelPath = `/api/passenger-app/rides/${orderId}/cancel`;
+  const ownTrace = trace ?? traceSameOrderCancelTraffic(pax, orderId);
   const diagnostic: CancelAttemptDiagnostic = {
     targetButtonCount: await pax
       .getByRole("button", { name: "取消行程", exact: true })
       .count(),
     dialogSeenAtMs: null,
-    sameOrderRequestSeenAtMs: null,
-    sameOrderResponseSeenAtMs: null,
-    sameOrderResponseStatus: null,
   };
-  const onRequest = (request: Request) => {
-    if (
-      diagnostic.sameOrderRequestSeenAtMs === null &&
-      new URL(request.url()).pathname === cancelPath &&
-      request.method() === "POST"
-    )
-      diagnostic.sameOrderRequestSeenAtMs = Date.now();
-  };
-  pax.on("request", onRequest);
   try {
     const dialog = pax.waitForEvent("dialog").then(async (value) => {
       expect(value.type()).toBe("confirm");
@@ -330,16 +443,34 @@ export async function cancelRecoveredOrder(
         .first()
         .click(),
     ]);
-    diagnostic.sameOrderResponseSeenAtMs = Date.now();
-    diagnostic.sameOrderResponseStatus = response.status();
     return response;
   } finally {
-    pax.off("request", onRequest);
     await info.attach("quote-expiry-recovered-cancel-attempt-diagnostic", {
       contentType: "application/json",
-      body: JSON.stringify(diagnostic),
+      body: JSON.stringify({
+        targetButtonCount: diagnostic.targetButtonCount,
+        dialogSeenAtMs: diagnostic.dialogSeenAtMs,
+        sameOrderRequestSeenAtMs: ownTrace.requestSeenAtMs,
+        sameOrderRequestFailedAtMs: ownTrace.requestFailedAtMs,
+        sameOrderResponseSeenAtMs: ownTrace.responseSeenAtMs,
+        sameOrderResponseStatus: ownTrace.responseStatus,
+      }),
     });
+    if (!trace) ownTrace.detach();
   }
+}
+
+// A readback that happens to show *some* order cancelled proves nothing: it
+// must name this exact orderId before the journey trusts it as proof this
+// order was cancelled. A DB/proxy bug that returns a different, already-
+// cancelled order's row for this orderId must fail here, not read as success.
+export async function confirmSameOrderCancelled(pax: Page, orderId: string) {
+  const ride = await authority(pax, orderId);
+  expect(
+    ride.order.orderId,
+    "authority readback must report this same orderId before its cancelled status can be trusted",
+  ).toBe(orderId);
+  expect(ride.order.status).toBe("cancelled");
 }
 
 test("a real fifteen-minute quote expires without booking, then requotes and cancels one real order", async ({
@@ -399,6 +530,7 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
   let cleanupError: unknown;
   let orderId = "";
   let cancelled = false;
+  let sameOrderCancelTrace: SameOrderCancelTrace | undefined;
   let browserRidePOSTCount = 0;
   const publicPassenger = process.env.PAX_REVIEW_PUBLIC_PASSENGER === "true";
   const role = async (name: "pax" | "ops") => {
@@ -724,10 +856,18 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
     await step(
       "Passenger cancels the recovered order and Ops reads the same UUID",
       async () => {
-        const response = await cancelRecoveredOrder(pax, orderId, info);
+        sameOrderCancelTrace = traceSameOrderCancelTraffic(pax, orderId);
+        const response = await cancelRecoveredOrder(
+          pax,
+          orderId,
+          info,
+          sameOrderCancelTrace,
+        );
         expect(response.status()).toBe(201);
-        expect((await authority(pax, orderId)).order.status).toBe("cancelled");
+        await confirmSameOrderCancelled(pax, orderId);
         cancelled = true;
+        sameOrderCancelTrace.detach();
+        sameOrderCancelTrace = undefined;
         await opsRead(ops, orderId);
         await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
           "cancelled",
@@ -805,7 +945,12 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
     try {
       if (orderId && !cancelled) {
         confirmation.cleanup.push(
-          await cleanupUnfinishedCancel(pax, orderId, info),
+          await cleanupUnfinishedCancel(
+            pax,
+            orderId,
+            info,
+            sameOrderCancelTrace,
+          ),
         );
       }
     } catch (error) {

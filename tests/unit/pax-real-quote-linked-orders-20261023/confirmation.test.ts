@@ -84,9 +84,12 @@ vi.mock(
 );
 
 // The mocked registration captures the production test callback unchanged.
-const { cleanupUnfinishedCancel, cancelRecoveredOrder } = await import(
-  "../../e2e/pax-real-quote-expiry.spec"
-);
+const {
+  cleanupUnfinishedCancel,
+  cancelRecoveredOrder,
+  confirmSameOrderCancelled,
+  traceSameOrderCancelTraffic,
+} = await import("../../e2e/pax-real-quote-expiry.spec");
 const mockedAuthority = vi.mocked(
   (await import("../../e2e/pax-review-shared-order/additional-journey"))
     .authority,
@@ -446,31 +449,169 @@ it("surfaces a non-201 cancel response as a thrown failure instead of a silent p
   expect(mockedAuthority).toHaveBeenCalledTimes(2);
 });
 
+it("still attempts the real cancel once when the first authority readback itself fails", async () => {
+  // A non-200 GET or an unparseable body throws out of authority(); that
+  // failure must never be read as "already cancelled" and skip the POST.
+  mockedAuthority.mockRejectedValueOnce(new Error("unit GET 503"));
+  const post = vi.fn(async () => ({ status: () => 201 }));
+  const pax = { request: { post } } as unknown as Parameters<
+    typeof cleanupUnfinishedCancel
+  >[0];
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cleanupUnfinishedCancel(pax, "order-unreadable", info),
+  ).resolves.toBe("cancel-passed");
+
+  expect(mockedAuthority).toHaveBeenCalledWith(pax, "order-unreadable");
+  expect(post).toHaveBeenCalledOnce();
+  expect(info.attach).toHaveBeenCalledWith(
+    "quote-expiry-own-created-order-cleanup",
+    expect.anything(),
+  );
+});
+
+it("still fails when a non-201 cancel's recheck readback cannot confirm this order is cancelled", async () => {
+  // First read fails (so the real cancel is attempted); the post-cancel
+  // recheck also fails to confirm this orderId cancelled. Neither failure
+  // may be swallowed as a pass — this must surface as a genuine failure.
+  mockedAuthority
+    .mockRejectedValueOnce(new Error("unit GET 503"))
+    .mockRejectedValueOnce(new Error("unit recheck GET 503"));
+  const post = vi.fn(async () => ({ status: () => 500 }));
+  const pax = { request: { post } } as unknown as Parameters<
+    typeof cleanupUnfinishedCancel
+  >[0];
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cleanupUnfinishedCancel(pax, "order-unreadable-twice", info),
+  ).rejects.toThrow();
+  expect(post).toHaveBeenCalledOnce();
+  expect(mockedAuthority).toHaveBeenCalledTimes(2);
+});
+
+it("rejects an authority readback naming a different order as proof this order is cancelled", async () => {
+  // A DB/proxy bug could return order B's already-cancelled row while this
+  // journey asked about order A; that must fail, not pass as "A cancelled".
+  mockedAuthority.mockResolvedValueOnce({
+    order: { orderId: "order-b", status: "cancelled" },
+  });
+  const pax = {} as unknown as Parameters<typeof confirmSameOrderCancelled>[0];
+
+  await expect(confirmSameOrderCancelled(pax, "order-a")).rejects.toThrow();
+  expect(mockedAuthority).toHaveBeenCalledWith(pax, "order-a");
+});
+
+it("accepts an authority readback that confirms this same order is cancelled", async () => {
+  mockedAuthority.mockResolvedValueOnce({
+    order: { orderId: "order-a", status: "cancelled" },
+  });
+  const pax = {} as unknown as Parameters<typeof confirmSameOrderCancelled>[0];
+
+  await expect(
+    confirmSameOrderCancelled(pax, "order-a"),
+  ).resolves.toBeUndefined();
+});
+
+type FakeClickEvent =
+  | { channel: "request"; url: string }
+  | { channel: "requestfailed"; url: string }
+  | { channel: "response"; url: string; status: number };
+
 type FakeCancelPaxOptions = {
   buttonCount?: number;
   requestReachesBackend?: boolean;
   response?: { status: number } | { timeout: true };
+  events?: FakeClickEvent[];
 };
 
-// Models exactly the Page surface cancelRecoveredOrder uses: a single
-// locator for the one 取消行程 control, request/response event registration,
-// and the dialog/response waits. The click only fires the registered
-// "request" listeners when `requestReachesBackend` is true, so tests can
-// distinguish "the backend never saw this order's cancel POST" from "it saw
-// it but answered after the attempt's own wait budget".
+const TARGET_CANCEL_URL =
+  "https://passenger.invalid/api/passenger-app/rides/target-order/cancel";
+
+function defaultClickEvents(options: FakeCancelPaxOptions): FakeClickEvent[] {
+  const events: FakeClickEvent[] = [];
+  if (options.requestReachesBackend ?? true)
+    events.push({ channel: "request", url: TARGET_CANCEL_URL });
+  const response = options.response ?? { status: 201 };
+  if (!("timeout" in response))
+    events.push({
+      channel: "response",
+      url: TARGET_CANCEL_URL,
+      status: response.status,
+    });
+  return events;
+}
+
+type FakeRequest = { url: () => string; method: () => string };
+type FakeResponse = {
+  url: () => string;
+  status: () => number;
+  request: () => { method: () => string };
+};
+
+// Models exactly the Page surface cancelRecoveredOrder and
+// traceSameOrderCancelTraffic use: a single locator for the one 取消行程
+// control, generic request/requestfailed/response event registration (what
+// the trace listens on), and the dialog/response waits. `waitForResponse`
+// runs the real predicate it is given against each emitted "response" event
+// instead of returning a canned value regardless of which order it names, so
+// a concurrent different order's response can never be mistaken for this
+// order's own. Any unmatched waiter left pending once a click's events are
+// exhausted times out, modelling "this order's own response never arrives"
+// deterministically. `emitLate` fires a channel event outside of any click,
+// modelling traffic the real backend sends after this attempt's own wait
+// budget already gave up — exactly what a trace kept alive past that point
+// is meant to still observe.
 function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
-  const listeners: Record<string, ((...args: unknown[]) => void)[]> = {};
+  const listeners: Record<string, ((payload: unknown) => void)[]> = {};
+  const responseWaiters: {
+    predicate: (response: FakeResponse) => boolean;
+    resolve: (response: FakeResponse) => void;
+    reject: (error: Error) => void;
+  }[] = [];
+  const emit = (channel: string, payload: unknown) => {
+    for (const listener of [...(listeners[channel] ?? [])]) listener(payload);
+  };
+  const makeRequest = (url: string): FakeRequest => ({
+    url: () => url,
+    method: () => "POST",
+  });
+  const makeResponse = (url: string, status: number): FakeResponse => ({
+    url: () => url,
+    status: () => status,
+    request: () => ({ method: () => "POST" }),
+  });
+  const applyEvent = (event: FakeClickEvent) => {
+    if (event.channel === "request") {
+      emit("request", makeRequest(event.url));
+    } else if (event.channel === "requestfailed") {
+      emit("requestfailed", makeRequest(event.url));
+    } else {
+      const response = makeResponse(event.url, event.status);
+      emit("response", response);
+      for (const waiter of [...responseWaiters]) {
+        if (waiter.predicate(response)) {
+          responseWaiters.splice(responseWaiters.indexOf(waiter), 1);
+          waiter.resolve(response);
+        }
+      }
+    }
+  };
   const locator = {
     count: vi.fn(async () => options.buttonCount ?? 1),
     first: () => ({
       click: vi.fn(async () => {
-        if (options.requestReachesBackend ?? true)
-          for (const listener of listeners.request ?? [])
-            listener({
-              url: () =>
-                "https://passenger.invalid/api/passenger-app/rides/target-order/cancel",
-              method: () => "POST",
-            });
+        for (const event of options.events ?? defaultClickEvents(options))
+          applyEvent(event);
+        for (const waiter of [...responseWaiters]) {
+          responseWaiters.splice(responseWaiters.indexOf(waiter), 1);
+          const error = new Error(
+            'page.waitForResponse: Timeout 15000ms exceeded while waiting for event "response"',
+          );
+          error.name = "TimeoutError";
+          waiter.reject(error);
+        }
       }),
     }),
   };
@@ -480,26 +621,23 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
     accept: vi.fn(async () => {}),
   };
   const on = vi.fn((event: string, listener: (...args: unknown[]) => void) => {
-    (listeners[event] ??= []).push(listener);
+    (listeners[event] ??= []).push(listener as (payload: unknown) => void);
   });
   const off = vi.fn((event: string, listener: (...args: unknown[]) => void) => {
-    listeners[event] = (listeners[event] ?? []).filter((l) => l !== listener);
+    listeners[event] = (listeners[event] ?? []).filter(
+      (l) => l !== (listener as (payload: unknown) => void),
+    );
   });
   const waitForEvent = vi.fn(async (event: string) => {
     if (event !== "dialog") throw new Error(`unit fake: unexpected event ${event}`);
     return dialogValue;
   });
-  const waitForResponse = vi.fn(async () => {
-    const response = options.response ?? { status: 201 };
-    if ("timeout" in response) {
-      const error = new Error(
-        'page.waitForResponse: Timeout 15000ms exceeded while waiting for event "response"',
-      );
-      error.name = "TimeoutError";
-      throw error;
-    }
-    return { status: () => response.status };
-  });
+  const waitForResponse = vi.fn(
+    (predicate: (response: FakeResponse) => boolean) =>
+      new Promise<FakeResponse>((resolve, reject) => {
+        responseWaiters.push({ predicate, resolve, reject });
+      }),
+  );
   const raw = {
     getByRole: vi.fn(() => locator),
     on,
@@ -507,12 +645,28 @@ function fakeCancelPax(options: FakeCancelPaxOptions = {}) {
     waitForEvent,
     waitForResponse,
   };
-  return { raw, locator, pax: raw as unknown as Parameters<typeof cancelRecoveredOrder>[0] };
+  return {
+    raw,
+    locator,
+    pax: raw as unknown as Parameters<typeof cancelRecoveredOrder>[0],
+    emitLate: (event: FakeClickEvent) => applyEvent(event),
+  };
 }
 
 function diagnosticFrom(info: { attach: ReturnType<typeof vi.fn> }) {
   const call = info.attach.mock.calls.find(
     ([name]) => name === "quote-expiry-recovered-cancel-attempt-diagnostic",
+  );
+  expect(call).toBeDefined();
+  return JSON.parse(call![1].body);
+}
+
+function lateObservationDiagnosticFrom(info: {
+  attach: ReturnType<typeof vi.fn>;
+}) {
+  const call = info.attach.mock.calls.find(
+    ([name]) =>
+      name === "quote-expiry-recovered-cancel-late-observation-diagnostic",
   );
   expect(call).toBeDefined();
   return JSON.parse(call![1].body);
@@ -561,4 +715,133 @@ it("distinguishes a same-order request that reached the backend before a timeout
   const missedDiagnostic = diagnosticFrom(missedInfo);
   expect(missedDiagnostic.sameOrderRequestSeenAtMs).toBeNull();
   expect(missedDiagnostic.sameOrderResponseSeenAtMs).toBeNull();
+});
+
+const OTHER_ORDER_CANCEL_URL =
+  "https://passenger.invalid/api/passenger-app/rides/order-b/cancel";
+
+it("resolves with this order's own response even while a concurrent different order's cancel also completes", async () => {
+  // An already-created order B's cancel can complete around the same time as
+  // this journey's own order A cancel. waitForResponse's predicate must keep
+  // matching only A's own cancelPath; B's 201 must never be read as A's.
+  const { pax } = fakeCancelPax({
+    buttonCount: 1,
+    events: [
+      { channel: "request", url: OTHER_ORDER_CANCEL_URL },
+      { channel: "response", url: OTHER_ORDER_CANCEL_URL, status: 201 },
+      { channel: "request", url: TARGET_CANCEL_URL },
+      { channel: "response", url: TARGET_CANCEL_URL, status: 201 },
+    ],
+  });
+  const info = fakeCleanupInfo();
+
+  const response = await cancelRecoveredOrder(pax, "target-order", info);
+
+  expect(response.status()).toBe(201);
+  const diagnostic = diagnosticFrom(info);
+  expect(diagnostic.sameOrderRequestSeenAtMs).not.toBeNull();
+  expect(diagnostic.sameOrderResponseSeenAtMs).not.toBeNull();
+  expect(diagnostic.sameOrderResponseStatus).toBe(201);
+});
+
+it("never resolves from a concurrent different order's response when this order's own response never arrives", async () => {
+  // Before the predicate filtering fix, this fake ignored which order a
+  // response named and would have resolved cancelRecoveredOrder with B's
+  // 201 while A's own cancel never actually completed.
+  const { pax } = fakeCancelPax({
+    buttonCount: 1,
+    events: [
+      { channel: "request", url: OTHER_ORDER_CANCEL_URL },
+      { channel: "response", url: OTHER_ORDER_CANCEL_URL, status: 201 },
+    ],
+  });
+  const info = fakeCleanupInfo();
+
+  await expect(
+    cancelRecoveredOrder(pax, "target-order", info),
+  ).rejects.toThrow(/Timeout/);
+
+  const diagnostic = diagnosticFrom(info);
+  expect(diagnostic.sameOrderRequestSeenAtMs).toBeNull();
+  expect(diagnostic.sameOrderResponseSeenAtMs).toBeNull();
+});
+
+it("distinguishes a same-order request the backend explicitly failed from one that simply never answered", async () => {
+  // `requestfailed` (a network-level failure the browser itself observed) is
+  // a different, more specific outcome than a hung request with no event at
+  // all; folding both into "no response" loses real diagnostic signal.
+  const failed = fakeCancelPax({
+    events: [
+      { channel: "request", url: TARGET_CANCEL_URL },
+      { channel: "requestfailed", url: TARGET_CANCEL_URL },
+    ],
+  });
+  const failedInfo = fakeCleanupInfo();
+  await expect(
+    cancelRecoveredOrder(failed.pax, "target-order", failedInfo),
+  ).rejects.toThrow(/Timeout/);
+  const failedDiagnostic = diagnosticFrom(failedInfo);
+  expect(failedDiagnostic.sameOrderRequestSeenAtMs).not.toBeNull();
+  expect(failedDiagnostic.sameOrderRequestFailedAtMs).not.toBeNull();
+  expect(failedDiagnostic.sameOrderResponseSeenAtMs).toBeNull();
+
+  const hung = fakeCancelPax({
+    events: [{ channel: "request", url: TARGET_CANCEL_URL }],
+  });
+  const hungInfo = fakeCleanupInfo();
+  await expect(
+    cancelRecoveredOrder(hung.pax, "target-order", hungInfo),
+  ).rejects.toThrow(/Timeout/);
+  const hungDiagnostic = diagnosticFrom(hungInfo);
+  expect(hungDiagnostic.sameOrderRequestSeenAtMs).not.toBeNull();
+  expect(hungDiagnostic.sameOrderRequestFailedAtMs).toBeNull();
+  expect(hungDiagnostic.sameOrderResponseSeenAtMs).toBeNull();
+});
+
+it("observes a same-order response that only arrives after cancelRecoveredOrder's own attempt already gave up, during the cleanup call that follows", async () => {
+  // Mirrors deploy-dev job 156705684417: safe-progress.json recorded a 201
+  // for this same order's cancel while this attempt's own 15s waitForResponse
+  // had already thrown a TimeoutError, and report.json's cleanup separately
+  // saw a 409 re-POST conflict — evidence the two could not, by themselves,
+  // order against each other. A trace created before the attempt and kept
+  // alive into the cleanup call that follows is the only way to see that
+  // late answer directly; it must never be inferred from the TimeoutError
+  // alone, and observing it must never make cleanup re-POST a cancel the
+  // backend has already accepted.
+  const { raw: attemptRaw, emitLate } = fakeCancelPax({
+    events: [{ channel: "request", url: TARGET_CANCEL_URL }],
+  });
+  const post = vi.fn(async () => {
+    throw new Error(
+      "must not re-POST once authority confirms this order is already cancelled",
+    );
+  });
+  const pax = { ...attemptRaw, request: { post } } as unknown as Parameters<
+    typeof cancelRecoveredOrder
+  >[0] &
+    Parameters<typeof cleanupUnfinishedCancel>[0];
+  const info = fakeCleanupInfo();
+  const trace = traceSameOrderCancelTraffic(pax, "target-order");
+
+  await expect(
+    cancelRecoveredOrder(pax, "target-order", info, trace),
+  ).rejects.toThrow(/Timeout/);
+  expect(diagnosticFrom(info).sameOrderResponseSeenAtMs).toBeNull();
+
+  // The real backend answers 201 a moment later, after the attempt already
+  // gave up — modelled here as traffic the page still observes outside of
+  // any click, exactly as a late server response would arrive independently
+  // of this attempt's own wait.
+  emitLate({ channel: "response", url: TARGET_CANCEL_URL, status: 201 });
+  mockedAuthority.mockResolvedValueOnce({
+    order: { orderId: "target-order", status: "cancelled" },
+  });
+
+  await expect(
+    cleanupUnfinishedCancel(pax, "target-order", info, trace),
+  ).resolves.toBe("already-cancelled");
+  expect(post).not.toHaveBeenCalled();
+  const lateDiagnostic = lateObservationDiagnosticFrom(info);
+  expect(lateDiagnostic.sameOrderResponseSeenAtMs).not.toBeNull();
+  expect(lateDiagnostic.sameOrderResponseStatus).toBe(201);
 });
