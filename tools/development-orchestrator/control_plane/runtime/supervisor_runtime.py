@@ -3084,8 +3084,33 @@ def resolve_terminal_worker_reason(worker: dict[str, Any], reason: str) -> str:
     return detected or reason
 
 
-def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> dict[str, Any]:
-    return classify_domain_failure(config, worker, reason).as_mapping()
+def classify_worker_failure(
+    config: dict[str, Any], worker: dict[str, Any], reason: str | None, *, authorized: bool = True
+) -> dict[str, Any]:
+    # The bare `Model quota exhausted for <group> group` line (see its
+    # provenance in worker_failure_detector) is classified by the shared
+    # `classify_failure` itself now, gated on the same `authorized` flag this
+    # wrapper forwards, so every caller of either function agrees: a caller
+    # that recomputes a classification from `reason` text alone without
+    # threading the original signal's `provider_pause_authorized` must not
+    # silently upgrade an unauthorized citation of that text to quota_terminal.
+    return classify_domain_failure(config, worker, reason, authorized=authorized).as_mapping()
+
+
+def _worker_failure_label_and_summary(failure: dict[str, Any], reason: str) -> tuple[str, str]:
+    """Same formatting as `worker_evidence.summarize_worker_failure`, but from an
+    already-computed `failure` mapping instead of reclassifying `reason` with
+    `summarize_worker_failure`'s own unconditional `authorized=True` default.
+    Callers that already hold a signal's `authorized` value (threaded through
+    `classify_worker_failure`) must use this for `worker["last_error_kind"]`/
+    summary text, or an unauthorized citation of the bare group-quota line
+    would get mislabeled quota/terminal purely because it matched the same
+    string worker_evidence re-derives without that context."""
+    label = str(failure.get("label") or "worker failure").strip()
+    summary = brief_reason_text(reason, max_length=220)
+    if label and label.lower() not in summary.lower():
+        summary = f"{label}: {summary}"
+    return label or "worker failure", summary
 
 
 def infer_pause_resume_at(reason: str | None, *, paused_at: datetime | None = None) -> float | None:
@@ -3206,8 +3231,10 @@ def maybe_pause_provider_for_terminal_failure(
     state: dict[str, Any],
     worker: dict[str, Any],
     reason: str,
+    *,
+    authorized: bool = True,
 ) -> None:
-    failure = classify_worker_failure(config, worker, reason)
+    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if not agent_id:
         return
@@ -3294,6 +3321,9 @@ def maybe_rotate_antigravity_lane(
     other_until = float(cooldowns.get(f"{other}_until", 0) or 0)
 
     terminate_worker_pid(worker.get("pid"))
+    # `authorized` is guaranteed True this far (checked at the top of this
+    # function), so `summarize_worker_failure`'s own classify_failure default
+    # agrees with the already-computed `failure` here.
     _failure_kind, failure_summary = summarize_worker_failure(config, worker, reason)
 
     if other_until > now:
@@ -3768,6 +3798,8 @@ def maybe_autopause_unhealthy_lane(
     state: dict[str, Any],
     worker: dict[str, Any],
     reason: str,
+    *,
+    authorized: bool = True,
 ) -> None:
     """Lane-level safety net, independent of allow_provider_pause: if a lane racks
     up enough terminal (non-transient) failures, across distinct tasks or in
@@ -3784,7 +3816,7 @@ def maybe_autopause_unhealthy_lane(
     if lane_has_recorded_pause(state, normalized):
         clear_lane_failure(state, normalized)
         return
-    failure = classify_worker_failure(config, worker, reason)
+    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
     if failure.get("transient"):
         return  # transient (retryable) failures don't count toward lane health
     if record_lane_terminal_failure(config, state, normalized, worker.get("task_id")):
@@ -4027,6 +4059,7 @@ def register_worker_failure_streak(
     reason: str,
     *,
     terminal: bool,
+    authorized: bool = True,
 ) -> dict[str, Any] | None:
     task_id = str(worker.get("task_id") or "").strip()
     if not task_id:
@@ -4041,7 +4074,7 @@ def register_worker_failure_streak(
     agent_name = display_name_for(config, str(worker.get("agent_id") or worker.get("provider") or ""))
     if not agent_name:
         return None
-    failure = classify_worker_failure(config, worker, reason)
+    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
     kind = str(failure.get("kind") or "terminal")
     threshold = 1 if kind in {"auth", "quota_terminal"} else int(chair_review_settings(config).get("failure_streak_threshold", 2))
     registry = failure_streak_registry(state)
@@ -4711,6 +4744,7 @@ def maybe_reassign_task_after_worker_failure(
     terminal: bool = False,
     state: dict[str, Any] | None = None,
     provider_report: dict[str, Any] | None = None,
+    authorized: bool = True,
 ) -> str | None:
     settings = worker_reassignment_settings(config)
     if not settings.get("enabled", True):
@@ -4718,7 +4752,7 @@ def maybe_reassign_task_after_worker_failure(
 
     if chair_review_settings(config).get("enabled", True):
         if state is not None and terminal:
-            register_worker_failure_streak(config, state, worker, reason, terminal=True)
+            register_worker_failure_streak(config, state, worker, reason, terminal=True, authorized=authorized)
         return None
 
     attempt_number = int(worker.get("retry_count", 0)) + 1
@@ -4744,7 +4778,9 @@ def maybe_reassign_task_after_worker_failure(
     owned_statuses = {str(value).lower() for value in dispatch_settings.get("owned_statuses", ["in_progress", "todo", "backlog"])}
 
     failing_agent = display_name_for(config, str(worker.get("agent_id") or worker.get("provider") or ""))
-    failure_label, failure_summary = summarize_worker_failure(config, worker, reason)
+    failure_label, failure_summary = _worker_failure_label_and_summary(
+        classify_worker_failure(config, worker, reason, authorized=authorized), reason
+    )
     evidence_ref = str(worker.get("last_evidence_ref") or "").strip() or None
     owner = str(task.get("owner") or "")
     reviewer = str(task.get("reviewer") or "")
@@ -4851,12 +4887,14 @@ def maybe_reassign_task_after_worker_failure(
     return None
 
 
-def is_transient_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> bool:
+def is_transient_worker_failure(
+    config: dict[str, Any], worker: dict[str, Any], reason: str | None, *, authorized: bool = True
+) -> bool:
     if not reason:
         return False
     if not worker_retry_settings(config, worker.get("provider")).get("enabled", True):
         return False
-    return bool(classify_worker_failure(config, worker, reason).get("transient"))
+    return bool(classify_worker_failure(config, worker, reason, authorized=authorized).get("transient"))
 
 
 def retry_delay_seconds(config: dict[str, Any], worker: dict[str, Any]) -> float:
@@ -4919,10 +4957,11 @@ def maybe_trigger_retry_or_fallback(
     reason: str,
     *,
     allow_provider_pause: bool = True,
+    authorized: bool = True,
 ) -> tuple[bool, bool]:
     retry = worker_retry_settings(config, worker.get("provider"))
-    failure = classify_worker_failure(config, worker, reason)
-    failure_kind, failure_summary = summarize_worker_failure(config, worker, reason)
+    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
+    failure_kind, failure_summary = _worker_failure_label_and_summary(failure, reason)
     evidence_ref = record_worker_evidence(config, worker, reason)
     worker["last_error"] = failure_summary
     worker["last_error_kind"] = failure_kind
@@ -5073,17 +5112,24 @@ def finalize_terminal_worker_outcome(
     reason: str,
     *,
     allow_provider_pause: bool = False,
+    authorized: bool = True,
 ) -> bool:
     reason = resolve_terminal_worker_reason(worker, reason)
     if allow_provider_pause:
-        maybe_pause_provider_for_terminal_failure(config, state, worker, reason)
+        maybe_pause_provider_for_terminal_failure(config, state, worker, reason, authorized=authorized)
     # Lane-health safety net runs regardless of allow_provider_pause: an
     # unclassified/unauthorized terminal failure (e.g. codex's revoked-token 401
     # that surfaces only as a premature exit) still counts toward the lane's
     # distinct-task failure streak so a dead lane gets paused instead of staying a
     # zero-load magnet for re-dispatch.
-    maybe_autopause_unhealthy_lane(config, state, worker, reason)
-    failure_kind, failure_summary = summarize_worker_failure(config, worker, reason)
+    maybe_autopause_unhealthy_lane(config, state, worker, reason, authorized=authorized)
+    # Use the same `authorized` gate the caller already resolved, not
+    # `summarize_worker_failure`'s unconditional default -- otherwise the
+    # evidence/last_error_kind for an unauthorized citation of the bare
+    # group-quota line would disagree with the classification that actually
+    # governed whether this failure was pause/rotate-authorized.
+    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
+    failure_kind, failure_summary = _worker_failure_label_and_summary(failure, reason)
     evidence_ref = record_worker_evidence(config, worker, reason)
     worker["last_error"] = failure_summary
     worker["last_error_kind"] = failure_kind
@@ -5620,7 +5666,9 @@ def handle_worker_failure_signal(
                                     "task_id": worker.get("task_id"), "worker_run_id": worker.get("run_id"),
                                     "queue_event_id": event_id, "message": reason})
         return True, True
-    failure = classify_worker_failure(config, worker, failure_reason)
+    failure = classify_worker_failure(
+        config, worker, failure_reason, authorized=failure_signal.provider_pause_authorized
+    )
     if live and failure.get("kind") not in {"auth", "quota_terminal", "capacity"}:
         return False, False
 
@@ -5679,10 +5727,10 @@ def handle_worker_failure_signal(
                 kind="capacity",
                 reset_seconds=reset_seconds,
             )
-        finalize_terminal_worker_outcome(config, state, worker, failure_reason)
+        finalize_terminal_worker_outcome(config, state, worker, failure_reason, authorized=authorized)
         return True, True
 
-    if is_transient_worker_failure(config, worker, failure_reason):
+    if is_transient_worker_failure(config, worker, failure_reason, authorized=authorized):
         handled, changed = maybe_trigger_retry_or_fallback(
             config,
             state,
@@ -5690,6 +5738,7 @@ def handle_worker_failure_signal(
             worker,
             failure_reason,
             allow_provider_pause=authorized,
+            authorized=authorized,
         )
         if handled:
             return True, changed
@@ -5708,6 +5757,7 @@ def handle_worker_failure_signal(
         terminal=True,
         state=state,
         provider_report=provider_report,
+        authorized=authorized,
     )
     if reassigned_to:
         worker["status"] = "reassigned"
@@ -5717,7 +5767,7 @@ def handle_worker_failure_signal(
         finalize_queue_event_record(config, state, worker, "completed")
         return True, True
 
-    finalize_terminal_worker_outcome(config, state, worker, failure_reason)
+    finalize_terminal_worker_outcome(config, state, worker, failure_reason, authorized=authorized)
     return True, True
 
 

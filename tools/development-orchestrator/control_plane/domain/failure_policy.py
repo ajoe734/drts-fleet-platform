@@ -110,6 +110,14 @@ UNKNOWN_CRITICAL_MARKERS = frozenset(
 # `fullmatch`, not a substring marker, so ordinary program output that
 # merely mentions the word "quota" elsewhere in a longer message cannot
 # misclassify as this.
+#
+# The text alone cannot tell genuine provenance from a citation, though: the
+# exact sentence can also appear as an extracted JSON field value (e.g. a
+# stream result's `response`, not its native `error`) or quoted verbatim by
+# another worker's own output. `classify_failure` below only honors this
+# pattern when its caller's `authorized` is True; a caller holding the
+# original `WorkerFailureSignal` must pass its `provider_pause_authorized`
+# explicitly instead of relying on the default.
 GROUP_QUOTA_EXHAUSTED_PATTERN = re.compile(
     r"^Model quota exhausted for (?P<group>[\w.-]+) group\.?$", re.IGNORECASE
 )
@@ -271,15 +279,25 @@ def infer_rejected_rate_limit_resume_at(reason: str | None) -> float | None:
 
 
 def classify_failure(
-    config: Mapping[str, Any], worker: Mapping[str, Any], reason: str | None
+    config: Mapping[str, Any],
+    worker: Mapping[str, Any],
+    reason: str | None,
+    *,
+    authorized: bool = True,
 ) -> FailureDecision:
+    # `authorized` defaults to True because most callers only ever see this
+    # literal text after it already passed the detector's raw-line provenance
+    # check (log-reading paths discard the signal object and keep only its
+    # text). A caller that still holds the original `WorkerFailureSignal` must
+    # pass its `provider_pause_authorized` explicitly -- see the pattern's
+    # module docstring above for why the text alone cannot decide this. A
+    # fullmatch of the entire reason string is checked before any substring
+    # marker below: there is no other content in `reason` left for a
+    # transport, capacity, or auth marker to coexist with once this matches.
+    if authorized and group_quota_exhausted_model_group(reason) is not None:
+        return FailureDecision(FailureKind.QUOTA_TERMINAL, False, "quota/terminal")
     provider = str(worker.get("provider") or worker.get("agent_id") or "").strip().lower()
     normalized = str(reason or "").lower()
-    # A fullmatch of the entire reason string, checked before any substring
-    # marker: there is no other content in `reason` left for a transport,
-    # capacity, or auth marker to coexist with once this matches.
-    if group_quota_exhausted_model_group(reason) is not None:
-        return FailureDecision(FailureKind.QUOTA_TERMINAL, False, "quota/terminal")
     rate_info = _rejected_rate_limit_info(reason)
     if rate_info is not None:
         if str(rate_info.get("rateLimitType") or "") in {"five_hour", "seven_day"}:
