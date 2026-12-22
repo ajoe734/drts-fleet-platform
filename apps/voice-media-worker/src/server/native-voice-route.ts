@@ -246,6 +246,34 @@ const DEFAULT_INPUT_SILENCE_DURATION_MS = 300;
 const MAX_PENDING_INBOUND_AUDIO_FRAMES = 200;
 const MAX_CONFIRMATION_INPUT_BYTES = 8 * INBOUND_G711_SAMPLE_RATE_HZ;
 
+// Only the main dialogue receives this projection. Recovery, playback and
+// the isolated decision all need the original result, including the summary.
+function mainDialogueResult(
+  result: VoiceToolExecutionResult,
+): VoiceToolExecutionResult {
+  const presenting = result.tool === "present_confirmation";
+  if (!presenting && !result.tool.startsWith("prepare_")) return result;
+
+  const data = { ...result.data };
+  delete data.authoritative_readback;
+  delete data.readback_summary;
+  if (result.outcome === "ok") {
+    if (presenting) {
+      data.readback_instruction =
+        "確認摘要由系統播放。請靜待來電者回答，不要重述摘要。";
+    } else if (
+      typeof data.proposal_ref === "string" &&
+      (!result.suggested_next_actions?.length ||
+        result.suggested_next_actions.includes("present_confirmation"))
+    ) {
+      // Replacement prechecks may require another prepare step first.
+      data.readback_instruction =
+        "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。";
+    }
+  }
+  return { ...result, data };
+}
+
 interface CompletedReadback {
   confirmationId: string;
   proposalRef: string;
@@ -254,6 +282,7 @@ interface CompletedReadback {
   sequence: number;
   generation: number;
   currentGeneration: number;
+  stoppedForCapacity: boolean;
 }
 
 interface ConfirmationDecision {
@@ -288,6 +317,7 @@ export class NativeVoiceCallRoute {
   // needs a whole utterance. Only consecutive quiet frames reopen this gate,
   // even across playback, cancellation or loss of the captured segment.
   private confirmationSilenceMs = Infinity;
+  private previousSpeechCandidate = false;
   private inboundFrameSeq = 0;
   private evictedBeforeConnectSeq = 0;
   private nativeInput: NativeInputTurn | undefined;
@@ -310,6 +340,7 @@ export class NativeVoiceCallRoute {
   private readbackPlaybackSeq = 0;
   private recentOutput: RecentCarrierAudio | undefined;
   private outputEpoch: number;
+  private arrivedAt = 0;
   private echoReference: ConfirmationEchoReference | undefined;
   private completedReadback: CompletedReadback | undefined;
   private callerSegment:
@@ -377,12 +408,16 @@ export class NativeVoiceCallRoute {
       ) {
         this.clearConfirmationReadback();
       } else if (history) {
-        history.recordSent(responseId, chunk);
+        // Shared timeline: the estimated playout start computed here is the
+        // one both the call-wide history and this readback's own reference
+        // stamp this exact chunk with (VOICE-ECHO-PLAYOUT-CLOCK-20261221).
+        const sentAt = history.estimatePlayoutStart(chunk.length);
+        history.recordSent(responseId, chunk, sentAt);
         if (
           this.echoReference &&
           (!readback ||
             access.generation !== readback.currentGeneration ||
-            !this.echoReference.recordFollowUp(responseId, chunk))
+            !this.echoReference.recordFollowUp(responseId, chunk, sentAt))
         ) {
           this.clearConfirmationReadback();
         }
@@ -414,9 +449,23 @@ export class NativeVoiceCallRoute {
   constructor(private readonly options: NativeVoiceCallRouteOptions) {
     const sink: VoiceMediaOutputSink = {
       clear: () => {
+        let flushed = false;
         try {
           options.pbx.flush(options.sessionId);
+          flushed = true;
         } finally {
+          // A genuine PBX flush (barge-in, stop, or a generation/ownership
+          // change -- every path into `fence.localClear()`/`transfer()`)
+          // discards whatever was already handed to the leg. Whatever this
+          // route sends next genuinely starts from real time, not from the
+          // stale estimated completion of a turn the flush just discarded.
+          // A thrown flush leaves the physical result "unknown" (see
+          // `VoiceMediaOutputFence.localClear`'s own catch), never
+          // confirmed cleared -- resetting the clock on an unconfirmed
+          // flush could make a still-draining leg look emptied, which
+          // would underestimate (shrink) the next turn's playout instead
+          // of only ever widening it (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1).
+          if (flushed) this.recentOutput?.resetPlayoutClock();
           if (
             this.confirmationDecision &&
             this.completedReadback &&
@@ -442,7 +491,10 @@ export class NativeVoiceCallRoute {
     this.duplexSession = options.createDuplexSession(this.fence);
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
-      isLikelyEcho: (samples) => this.echoReference?.isLikelyEcho(samples),
+      isLikelyEcho: (samples) =>
+        this.completedReadback
+          ? this.echoReference?.checkAnswerPacket(samples, true, this.arrivedAt)
+          : this.echoReference?.isLikelyEcho(samples),
     });
     this.unsubscribe = this.duplexSession.onEvent((event) =>
       this.handleDuplexEvent(event),
@@ -525,6 +577,7 @@ export class NativeVoiceCallRoute {
    */
   handleInboundAudio(chunk: Uint8Array): void {
     if (this.closed || this.recovery?.pending) return;
+    const arrivedAt = performance.now();
     const frameSeq = ++this.inboundFrameSeq;
     const frameDurationMs =
       (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
@@ -561,17 +614,35 @@ export class NativeVoiceCallRoute {
     // route's own turn-taking signal, independent of the provider's
     // connection state.
     this.expireStaleReadback();
-    const assessment = this.vad.assessPcm16(muLawToPcm16(chunk));
+    const pcm = muLawToPcm16(chunk);
+    this.arrivedAt = arrivedAt;
+    if (this.completedReadback && !this.callerSegment)
+      this.echoReference?.resetAnswer();
+    const assessment = this.vad.assessPcm16(pcm);
     const turnGapMs = this.inputSilenceDurationMs();
     const startsUtterance = this.confirmationSilenceMs >= turnGapMs;
-    this.confirmationSilenceMs = assessment.speechCandidate
-      ? 0
-      : this.confirmationSilenceMs + frameDurationMs;
+    // A decaying syllable can fall just below VAD one packet before the
+    // actual pause. Give only that first packet a release margin (6 dB).
+    // It still contributes silence to the recording, never caller evidence.
+    // Keep the same boundary after a rejected frame so the suffix cannot
+    // start a new confirmation just because the prefix was retired.
+    const trailingPacket =
+      this.previousSpeechCandidate &&
+      assessment.rms >=
+        (this.options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD) / 2;
+    this.previousSpeechCandidate = assessment.speechCandidate;
+    this.confirmationSilenceMs =
+      assessment.speechCandidate || trailingPacket
+        ? 0
+        : this.confirmationSilenceMs + frameDurationMs;
     if (
       assessment.speechCandidate &&
-      (assessment.likelyEcho || !assessment.echoChecked)
+      (this.confirmationDecision ||
+        assessment.likelyEcho ||
+        !assessment.echoChecked)
     ) {
-      // Never trim an uncertain or reflected syllable out of a decision.
+      // Cancel a dispatched decision before any new input callbacks. Never
+      // trim an uncertain or reflected syllable out of a collecting segment.
       this.retireConfirmationInput();
     }
     if (assessment.speechCandidate && !assessment.likelyEcho) {
@@ -589,9 +660,6 @@ export class NativeVoiceCallRoute {
         this.startNativeInput(silenceGapMs, frameSeq);
         const ref = `utt_${this.options.sessionId}_${++this.callerUtteranceSeq}`;
         this.recordCallerUtteranceRef(ref);
-        // A short gap inside a segment has not dispatched a decision yet.
-        // Once dispatched, every new onset retires it before any queued tool.
-        if (this.confirmationDecision) this.retireConfirmationInput();
         if (
           startsUtterance &&
           assessment.echoChecked &&
@@ -647,12 +715,27 @@ export class NativeVoiceCallRoute {
       segment.audio.set(chunk, segment.length);
       segment.speechEnd = segment.length + chunk.length;
     } else {
+      if (
+        this.echoReference?.checkAnswerPacket(
+          pcm,
+          false,
+          arrivedAt,
+          Math.ceil((turnGapMs - this.confirmationSilenceMs) / frameDurationMs),
+        ) !== false
+      ) {
+        this.retireConfirmationInput();
+        return;
+      }
       // Preserve the length of brief pauses without admitting unchecked audio.
       segment.audio.fill(0xff, segment.length, segment.length + chunk.length);
     }
     segment.length += chunk.length;
     if (this.confirmationSilenceMs >= turnGapMs) {
-      this.requestConfirmationDecision();
+      // This packet had the final budget. Retire any unfinished checks
+      // with the segment, even if more quiet packets follow.
+      if (!this.echoReference?.canIsolateAnswer() || segment.signal.aborted)
+        this.retireConfirmationInput();
+      else this.requestConfirmationDecision();
     }
   }
 
@@ -720,6 +803,13 @@ export class NativeVoiceCallRoute {
    * safe with nothing active (both steps become no-ops).
    */
   private handleBargeIn(): void {
+    // VAD also calls this on resumption after a brief pause. Only an
+    // interruption of actual output invalidates a collecting answer.
+    if (
+      this.callerSegment &&
+      (this.activeItemId || this.pendingNativeOutput?.outboundStarted)
+    )
+      this.retireConfirmationInput();
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
     const alreadyCleared = this.abortPendingNativeOutput();
@@ -1041,22 +1131,53 @@ export class NativeVoiceCallRoute {
         // never saw start) must never reach the fence as if it were the
         // current playback.
         if (event.responseId !== this.activeResponseId) return;
-        this.activeItemId = event.itemId;
+        this.expireStaleReadback();
         const access = this.fence.issueAccess(this.options.principalId);
         if (!access) return; // owner changed away from "ai" (e.g. handoff).
+        const readback = this.completedReadback;
+        const reservation = readback
+          ? this.echoReference?.reserveFollowUp(
+              event.responseId,
+              event.audio.length,
+            )
+          : undefined;
+        if (readback && reservation === "full") {
+          const answer = this.callerSegment ?? this.confirmationDecision;
+          // Caller refs are reset on successful playback and populated only
+          // at local non-echo onset. An expired answer cannot mute new turns.
+          const firstBeforeSpeech =
+            !readback.stoppedForCapacity &&
+            !this.recentCallerUtteranceRefs.length;
+          if ((answer && !answer.signal.aborted) || firstBeforeSpeech) {
+            // Queued deltas already have space. Preserve the generation and
+            // cancel only this response before its overflowing delta is sent.
+            readback.stoppedForCapacity = true;
+            this.activeItemId = null;
+            this.cancelActiveResponse(event.responseId);
+            return;
+          }
+          // A question or a second reply must be audible in full. Retire
+          // confirmation evidence before sending even this first excess byte.
+          this.clearConfirmationReadback();
+        } else if (reservation === "invalid") this.clearConfirmationReadback();
+        const release =
+          typeof reservation === "function" ? reservation : undefined;
+        this.activeItemId = event.itemId;
         const durationMs =
           (event.audio.length / this.options.outputSampleRateHz) * 1_000;
-        this.fence.writeEncoded(
+        const admitted = this.fence.writeEncoded(
           access,
           event.responseId,
           event.audio,
           durationMs,
           (transmitted) => {
+            release?.();
             if (transmitted && this.activeResponseId === event.responseId) {
               this.confirmedSentAudioMs += durationMs;
             }
           },
         );
+        if (!admitted) release?.();
         return;
       }
       case "tool_proposal": {
@@ -1192,6 +1313,7 @@ export class NativeVoiceCallRoute {
     this.clearConfirmationReadback();
     this.suppressProviderAudioForReadback = false;
     this.confirmationSilenceMs = Infinity;
+    this.previousSpeechCandidate = false;
     this.recentCallerUtteranceRefs.length = 0;
     this.retireNativeInput();
     this.supersededUnboundEndSeqs.length = 0;
@@ -1230,6 +1352,7 @@ export class NativeVoiceCallRoute {
   }
 
   private retireConfirmationInput(): void {
+    if (this.callerSegment) this.echoReference?.resetAnswer();
     this.callerSegment?.cancel.abort();
     this.callerSegment?.audio.fill(0);
     this.callerSegment = undefined;
@@ -1248,6 +1371,7 @@ export class NativeVoiceCallRoute {
     )
       return;
     this.callerSegment = undefined;
+    this.echoReference?.resetAnswer();
     const { cancel, signal } = segment;
     const requestId = randomUUID();
     this.confirmationDecision = {
@@ -1600,7 +1724,10 @@ export class NativeVoiceCallRoute {
         }
       }
       try {
-        this.duplexSession.submitToolResult?.(callId, result);
+        this.duplexSession.submitToolResult?.(
+          callId,
+          mainDialogueResult(result),
+        );
       } catch {
         // Ignore if session closed while waiting for tool execution.
       }
@@ -1658,11 +1785,30 @@ export class NativeVoiceCallRoute {
               this.fence.getGeneration() === readbackGeneration &&
               this.readbackPlaybackSeq === readbackSequence
             ) {
-              reference.recordSent(frame);
-              history.recordSent(readbackSequence, frame);
+              // The real playback loop hands every frame of the readback
+              // to the PBX leg back to back, far faster than the leg
+              // actually plays them out. Stamp each frame with its
+              // estimated playout start -- not this hand-off instant --
+              // on the SAME timeline `history` uses for every other chunk
+              // (VOICE-ECHO-PLAYOUT-CLOCK-20261221), so the near-field (2s)
+              // echo window sees this readback's trailing frames as
+              // recently played, not as sent a whole readback ago.
+              const sentAt = history.estimatePlayoutStart(frame.length);
+              reference.recordSent(frame, sentAt);
+              history.recordSent(readbackSequence, frame, sentAt);
             }
           },
         };
+        // The estimated clock position right before this readback's first
+        // frame is handed off. `awaitPlaybackBoundary` (inside
+        // `playConfirmationReadback`) is the one authoritative signal that
+        // playout genuinely finished; if that real boundary lands later
+        // than every `estimatePlayoutStart` hand-off assumed (e.g. the PBX
+        // leg delayed the actual start of audible playout), everything
+        // stamped since this baseline was estimated too early, which would
+        // shrink the near-field window around it. Reconcile forward, never
+        // back (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1).
+        const readbackPlayoutBaseline = history.estimatePlayoutStart(0);
         let completed = false;
         try {
           completed = await this.options.playConfirmationReadback(
@@ -1670,6 +1816,14 @@ export class NativeVoiceCallRoute {
             readbackSignal,
             readbackMeta,
           );
+          if (completed) {
+            const delta = history.reconcilePlayoutBoundary(
+              readbackPlayoutBaseline,
+              performance.now(),
+            );
+            if (delta > 0)
+              reference.shiftSentAtFrom(readbackPlayoutBaseline, delta);
+          }
           if (
             readbackSignal.aborted ||
             this.echoReference !== reference ||
@@ -1716,6 +1870,7 @@ export class NativeVoiceCallRoute {
               sequence: readbackSequence,
               generation: readbackGeneration,
               currentGeneration: readbackGeneration,
+              stoppedForCapacity: false,
             };
           }
         }
