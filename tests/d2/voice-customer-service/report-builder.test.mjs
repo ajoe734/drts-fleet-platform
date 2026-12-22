@@ -179,19 +179,30 @@ test("writeVerifiedArtifactBundle writes clean bundle and blocks any artifact fa
   }
 });
 
-// VCS-INTEGRATION-001-DEV: reproduces the exact hosted D2 probe runs
-// (50736618075, 50703973620, 50650451487; candidate 06dfb32bc7bb8697c1198f-
-// 05a2c0b4bf26706f8d) where every selected non-R01 case reached
-// `worker_started` then `session_closed` roughly 15s later with zero
-// intervening events -- job-runner.mjs's bounded wait for
-// `media_ws_connected` (ari-loopback-leg.mjs) timed out every time, and the
-// failure was swallowed into the same generic `no_hosted_evidence` reason
-// regardless of case. This fixture de-identifies that real timeline shape
-// (same event types/ordering, no candidate- or caller-specific data) and
-// verifies the case-results report now attributes a precise, provable
-// reason distinguishing "the media leg never connected" from a genuine
-// evidence gap after a real session opened -- without ever marking any
-// case `pass` or widening a threshold.
+// VCS-INTEGRATION-001-DEV: reproduces the exact hosted D2 probe run
+// 50736618075 (artifact 17409744682; candidate
+// 06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d) -- the only one of the 3 cited
+// historical runs (50736618075, 50703973620, 50650451487) whose
+// `timeline.json` actually contains any events at all -- where every
+// selected non-R01 case reached `worker_started` then `session_closed`
+// roughly 15s later with zero intervening events, job-runner.mjs's bounded
+// wait for `media_ws_connected` (ari-loopback-leg.mjs) timed out every
+// time, and the failure was swallowed into the same generic
+// `no_hosted_evidence` reason regardless of case. The other two cited runs
+// (50703973620, 50650451487) recorded `timeline.json: {event_count:0,
+// events:[]}` -- literally zero events, including no one-time
+// `configuration_rejected` marker despite both selecting VA-A04 under the
+// same ready_status_code:503 negative-config condition -- so they never
+// even reached `bridge.onWorkerStarted`; this fixture does not claim to
+// reproduce them (see the contrast test below and
+// `.local/VCS-INTEGRATION-001-DEV/delivery-evidence.md` §1 for why those
+// two runs' failure boundary cannot be determined from this evidence).
+// This fixture de-identifies the third run's real timeline shape (same
+// event types/ordering, no candidate- or caller-specific data) and verifies
+// the case-results report now attributes a precise, provable reason
+// distinguishing "the media leg never connected" from a genuine evidence
+// gap after a real session opened -- without ever marking any case `pass`
+// or widening a threshold.
 test("case-results report attributes a precise reason when worker_started fires but the media leg never reaches session_opened (D2 hosted-run reproduction)", () => {
   const SELECTED = [
     "VA-R01",
@@ -293,6 +304,33 @@ test("case-results report attributes a precise reason when worker_started fires 
     "provider_protocol_has_no_arguments_delta",
   );
 
+  // Per-case observed_events_count regression (Codex round-3, F2): the real
+  // run 50736618075's case-results.json records exactly these counts (read
+  // directly from
+  // .local/vcs-integration-001-dev/evidence/artifact-17409744682/case-results.json),
+  // and the report built from this de-identified fixture must match them --
+  // VA-R01 saw no events of its own (0), VA-A04 saw its own worker_started +
+  // session_closed plus the one-time configuration_rejected marker (3), and
+  // every other non-R01 case saw exactly worker_started + session_closed (2).
+  assert.deepEqual(
+    Object.fromEntries(
+      caseResults.case_results.map((row) => [
+        row.case_id,
+        row.observed_events_count,
+      ]),
+    ),
+    {
+      "VA-R01": 0,
+      "VA-R03": 2,
+      "VA-R05": 2,
+      "VA-R06": 2,
+      "VA-A01": 2,
+      "VA-A02": 2,
+      "VA-A04": 3,
+      "VA-A05": 2,
+    },
+  );
+
   // The one-time VA-A04 configuration_rejected marker (bridge.onWorkerStarted's
   // own negative-config check, fired exactly once -- never a retry) does not
   // get in the way of attributing VA-A04's own later media-leg gap.
@@ -318,6 +356,76 @@ test("case-results report attributes a precise reason when worker_started fires 
     negativeConfigCheck,
   });
   assert.equal(neverStarted["VA-A02"].reason, "no_hosted_evidence");
+
+  // Contrast (Codex round-3, F2/F3): replays the real empty timelines of the
+  // other 2 cited hosted runs (50650451487, 50703973620) -- both
+  // `timeline.json: {event_count:0, events:[]}`, confirmed by reading each
+  // artifact directly -- across all 8 selected cases. Unlike the third run
+  // above, no case here ever saw a single event (not even VA-A04's one-time
+  // configuration_rejected marker, despite the same
+  // negativeConfigCheck.ready_status_code:503 condition being present in
+  // both of those runs' manifests), so every non-R01 case keeps the generic
+  // `no_hosted_evidence` reason with observed_events_count 0 -- the new
+  // `live_session_media_not_connected` reason must never be emitted without
+  // the third run's specific worker_started-then-no-session_opened evidence.
+  const emptyTimelineAllCases = evaluateAllCases({
+    selectedCases: SELECTED,
+    dryRun: false,
+    provider: "gemini_live",
+    events: [],
+    apiObservations: [],
+    mediaAudioSummaries: {},
+    staticInspection,
+    negativeConfigCheck,
+  });
+  const emptyTimelineCaseResults = buildCaseResultsReport({
+    inputs: { candidate_sha: SAMPLE_SHA, cases: SELECTED, dry_run: false },
+    evaluatedCases: emptyTimelineAllCases,
+    executed_at: "2026-12-20T00:00:00.000Z",
+  });
+  assert.deepEqual(emptyTimelineCaseResults.summary, {
+    total: 8,
+    pass: 0,
+    fail: 0,
+    not_run: 8,
+  });
+  const emptyByIdCount = Object.fromEntries(
+    emptyTimelineCaseResults.case_results.map((row) => [
+      row.case_id,
+      row.observed_events_count,
+    ]),
+  );
+  assert.deepEqual(emptyByIdCount, {
+    "VA-R01": 0,
+    "VA-R03": 0,
+    "VA-R05": 0,
+    "VA-R06": 0,
+    "VA-A01": 0,
+    "VA-A02": 0,
+    "VA-A04": 0,
+    "VA-A05": 0,
+  });
+  const emptyByIdReason = Object.fromEntries(
+    emptyTimelineCaseResults.case_results.map((row) => [
+      row.case_id,
+      row.reason,
+    ]),
+  );
+  assert.equal(
+    emptyByIdReason["VA-R01"],
+    "provider_protocol_has_no_arguments_delta",
+  );
+  for (const caseId of [
+    "VA-R03",
+    "VA-R05",
+    "VA-R06",
+    "VA-A01",
+    "VA-A02",
+    "VA-A04",
+    "VA-A05",
+  ]) {
+    assert.equal(emptyByIdReason[caseId], "no_hosted_evidence");
+  }
 
   // Contrast: a case whose media leg DID connect (session_opened present)
   // but still lacks the case-specific evidence keeps the generic
