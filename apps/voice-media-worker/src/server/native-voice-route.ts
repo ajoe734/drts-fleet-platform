@@ -261,7 +261,7 @@ function mainDialogueResult(
   if (result.outcome === "ok") {
     if (presenting) {
       data.readback_instruction =
-        "確認摘要由系統播放。請靜待來電者回答，不要重述摘要。";
+        "確認摘要由系統播放。請靜待來電者回答，不要重述摘要，也不要再呼叫 present_confirmation。";
     } else if (
       typeof data.proposal_ref === "string" &&
       (!result.suggested_next_actions?.length ||
@@ -299,7 +299,28 @@ interface CompletedReadback {
     phase: keyof typeof PREEMPTED_CONFIRMATION_MESSAGES;
     sent: number;
   };
+  // Set once a genuinely claimed respond_to_confirmation decision (main or
+  // isolated channel, any outcome) has actually executed against this exact
+  // readback -- the signal that a subsequent present_confirmation for the
+  // same proposal is a legitimate re-presentation, not the model re-calling
+  // a tool that nothing has happened on yet.
+  answerAttempted: boolean;
 }
+
+// VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 (Gemini Live only, see
+// `presentConfirmationGate`'s call site): a repeat `present_confirmation`
+// for the readback that is still playing, or finished with nothing having
+// happened since, must never abort/clear/replay it or re-run
+// `executeToolCall`. A real replay is only legitimate once the existing
+// discard-notice flow has itself invited one (`discardNotice.phase ===
+// "limit"`, after two reasks of an unclear answer), and even then only up
+// to `MAX_CONFIRMATION_REPLAYS` times per proposal -- tracked outside
+// `CompletedReadback` because a replay discards and recreates that object.
+const MAX_CONFIRMATION_REPLAYS = 2;
+const CONFIRMATION_READBACK_BUSY_INSTRUCTION =
+  "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。";
+const CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION =
+  "已重播達上限。請直接詢問來電者是否確認，或詢問是否要轉真人客服，不要再呼叫 present_confirmation。";
 
 interface ConfirmationDecision {
   readonly requestId: string;
@@ -374,6 +395,14 @@ export class NativeVoiceCallRoute {
   private confirmationDecision: ConfirmationDecision | undefined;
   private readonly recentCallerUtteranceRefs: string[] = [];
   private activeReadbackCancel: AbortController | undefined;
+  // proposal_ref of the readback currently being armed/played by
+  // `activeReadbackCancel` -- cleared everywhere that cancel is cleared.
+  private armedConfirmationProposalRef: string | undefined;
+  // Survives a replay's own clear-and-recreate of `completedReadback`; reset
+  // only when a genuinely different proposal is presented.
+  private confirmationReplay:
+    | { proposalRef: string; count: number }
+    | undefined;
   /** FIFO end-frame markers for locally superseded utterances whose provider
    * `input_speech_started` event has not yet arrived over the network. Each
    * entry consumes one delayed `input_speech_started` so an older utterance's
@@ -870,6 +899,7 @@ export class NativeVoiceCallRoute {
     }
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
+    this.armedConfirmationProposalRef = undefined;
     const alreadyCleared = this.abortPendingNativeOutput();
     const itemId = this.activeItemId;
     const responseId = this.activeResponseId;
@@ -1352,6 +1382,7 @@ export class NativeVoiceCallRoute {
   private clearConfirmationReadback(): void {
     this.activeReadbackCancel?.abort();
     this.activeReadbackCancel = undefined;
+    this.armedConfirmationProposalRef = undefined;
     this.echoReference?.dispose();
     this.echoReference = undefined;
     this.completedReadback = undefined;
@@ -1564,7 +1595,60 @@ export class NativeVoiceCallRoute {
       return;
     }
     decision.claimed = true;
+    decision.readback.answerAttempted = true;
     return decision;
+  }
+
+  // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: a `present_confirmation`
+  // for a proposal whose readback is still playing, or already finished with
+  // nothing having happened since, is almost always the model re-calling a
+  // tool it mistakenly thinks has not completed yet (DEV-4 probe: 20 calls
+  // ~0.8s apart, 19 of them aborting the in-flight playback before it could
+  // ever finish). Return a fixed, non-PII result instead of touching
+  // `executeToolCall` or the armed/completed readback. Every other
+  // in-progress or already-concluded answer attempt (a collecting caller
+  // segment, a pending/claimed isolated decision, or any claimed decision
+  // that already executed) is untouched by this gate -- those flows keep
+  // their existing unbounded clear-and-replay behavior. The one bounded
+  // exception is the discard-notice flow's own invite
+  // (`discardNotice.phase === "limit"`, reached only after two genuine
+  // caller turns were judged unclear), capped at `MAX_CONFIRMATION_REPLAYS`
+  // per proposal. Returns undefined to let the caller proceed with the
+  // normal present/clear/replay flow.
+  private presentConfirmationGate(proposalRef: string): string | undefined {
+    this.expireStaleReadback();
+    if (this.armedConfirmationProposalRef === proposalRef)
+      return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+    const readback = this.completedReadback;
+    if (readback?.proposalRef !== proposalRef) return undefined;
+    // A collecting caller segment, a pending/claimed isolated decision, or
+    // any already-claimed answer attempt (any outcome) means something is
+    // actively happening or already happened for this exact readback --
+    // every existing recovery/replace flow for those stays unbounded and
+    // unchanged (not this gate's concern).
+    if (
+      this.callerSegment ||
+      this.confirmationDecision ||
+      readback.answerAttempted
+    )
+      return undefined;
+    if (this.confirmationReplay?.proposalRef !== proposalRef)
+      this.confirmationReplay = undefined;
+    // Otherwise nothing has happened since this readback finished (or it is
+    // still playing, handled above) -- the DEV-4 spam pattern. The one
+    // exception is the retry-limit invite itself (`discardNotice.phase ===
+    // "limit"`, reached only via genuine caller turns judged unclear),
+    // which legitimately invites exactly this call, bounded per proposal.
+    const invited = readback.discardNotice?.phase === "limit";
+    if (invited) {
+      const replay = (this.confirmationReplay ??= { proposalRef, count: 0 });
+      if (replay.count < MAX_CONFIRMATION_REPLAYS) {
+        replay.count += 1;
+        return undefined;
+      }
+      return CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION;
+    }
+    return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
   }
 
   /**
@@ -1668,10 +1752,22 @@ export class NativeVoiceCallRoute {
         hasActiveReadback || hasActiveCallerSegment || hasActiveDecision;
     }
 
+    // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: the DEV-4 spam pattern
+    // (main connection re-calling present_confirmation for the same
+    // proposal every ~0.8s) is specific to Gemini Live's isolated-decision
+    // wiring; scoping this gate to it keeps every other duplex provider
+    // (including OpenAI Realtime) byte-for-byte unchanged.
+    const duplicatePresentInstruction =
+      !preemptsIsolatedConfirmation &&
+      this.duplexSession.candidateId === "gemini_live" &&
+      event.proposal.name === "present_confirmation"
+        ? this.presentConfirmationGate(event.proposal.args.proposal_ref)
+        : undefined;
     const preemptedReadback = this.completedReadback;
-    const decision = preemptsIsolatedConfirmation
-      ? undefined
-      : this.claimConfirmation(event);
+    const decision =
+      preemptsIsolatedConfirmation || duplicatePresentInstruction
+        ? undefined
+        : this.claimConfirmation(event);
     const confirming =
       event.proposal.name === "respond_to_confirmation" &&
       event.proposal.args.decision === "confirm";
@@ -1726,6 +1822,23 @@ export class NativeVoiceCallRoute {
           error_message: PREEMPTED_CONFIRMATION_MESSAGES[phase],
           retryable: false,
           data: {},
+          correlation_ref: callId,
+        };
+        try {
+          this.duplexSession.submitToolResult?.(callId, result);
+        } catch {
+          // Session may have closed while this short-circuit result was pending.
+        }
+        return;
+      }
+      if (duplicatePresentInstruction) {
+        // Fixed, non-PII reply: the armed/completed readback for this exact
+        // proposal is left untouched (no abort, no clear, no replay, no
+        // `executeToolCall`) -- see `presentConfirmationGate`.
+        const result: VoiceToolExecutionResult = {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: { readback_instruction: duplicatePresentInstruction },
           correlation_ref: callId,
         };
         try {
@@ -1939,6 +2052,7 @@ export class NativeVoiceCallRoute {
         const readbackGeneration = this.fence.getGeneration();
         const readbackCancel = new AbortController();
         this.activeReadbackCancel = readbackCancel;
+        this.armedConfirmationProposalRef = event.proposal.args.proposal_ref;
         const readbackSignal = AbortSignal.any([signal, readbackCancel.signal]);
         let armedLease: number | undefined;
         const readbackMeta: NativeConfirmationReadbackMeta = {
@@ -2007,6 +2121,7 @@ export class NativeVoiceCallRoute {
         } finally {
           if (this.activeReadbackCancel === readbackCancel) {
             this.activeReadbackCancel = undefined;
+            this.armedConfirmationProposalRef = undefined;
           }
           if (!connection.aborted)
             this.suppressProviderAudioForReadback = false;
@@ -2041,6 +2156,7 @@ export class NativeVoiceCallRoute {
               generation: readbackGeneration,
               currentGeneration: readbackGeneration,
               stoppedForCapacity: false,
+              answerAttempted: false,
             };
             if (
               this.duplexSession.candidateId === "gemini_live" &&
@@ -2098,11 +2214,13 @@ export class NativeVoiceCallRoute {
         }
       });
 
-    if (preemptsIsolatedConfirmation) {
+    if (preemptsIsolatedConfirmation || duplicatePresentInstruction) {
       // Pure non-mutating short-circuit: do not block behind an in-flight
       // isolated executeToolCall mutation (F2), so the main Gemini session
       // receives its toolResponse immediately before [CONFIRMATION_RESULT]
-      // is relayed.
+      // is relayed. Same reasoning applies to a duplicate present_confirmation
+      // (VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222): it must answer
+      // immediately without waiting behind any in-flight mutation.
       void settle(Promise.resolve().then(runOne));
     } else if (isMutation) {
       // Snapshot prior in-flight reads before advancing toolMutationTail so a

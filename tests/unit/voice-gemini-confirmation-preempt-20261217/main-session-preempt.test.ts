@@ -1224,6 +1224,82 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
+  it("VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: bounds retry-limit-invited present_confirmation replays to two per proposal, then asks the model to confirm directly or offer a human agent", async () => {
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute();
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      const limit = prompt(
+        "[CONFIRMATION_ANSWER_RETRY_LIMIT] 仍未取得可用的答覆，不代表同意、拒絕或更正。請呼叫 present_confirmation 由系統重新覆誦，或開口詢問來電者是否要轉真人。",
+      );
+      const completions = () =>
+        primary.sent.filter((frame) =>
+          JSON.stringify(frame).includes("confirmation_readback_completed"),
+        ).length;
+      const reachLimit = () => {
+        for (let i = 0; i < 3; i++) sendEcho(route);
+        expect(prompts(primary).at(-1)).toEqual(limit);
+      };
+      const replay = async (id: string) => {
+        primary.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id,
+                name: "present_confirmation",
+                args: { proposal_ref: PROPOSAL_REF },
+              },
+            ],
+          },
+        });
+        await tick();
+        primary.message({ serverContent: { turnComplete: true } });
+        await tick();
+      };
+      reachLimit();
+      // Replay 1/2: the retry-limit invite makes this a legitimate replay --
+      // a real executeToolCall + a brand-new readback instance play out.
+      await replay("replay1");
+      expect(completions()).toBe(2);
+      reachLimit();
+      // Replay 2/2: still within budget.
+      await replay("replay2");
+      expect(completions()).toBe(3);
+      reachLimit();
+      // Budget exhausted: a third invited present_confirmation gets the
+      // fixed ask-directly-or-handoff result instead of a third replay --
+      // no executeToolCall, no new readback.
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "replay3",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      const response = primary.sent.at(-1) as {
+        toolResponse?: {
+          functionResponses?: { response?: { data?: unknown } }[];
+        };
+      };
+      expect(
+        response.toolResponse?.functionResponses?.[0]?.response?.data,
+      ).toEqual({
+        readback_instruction:
+          "已重播達上限。請直接詢問來電者是否確認，或詢問是否要轉真人客服，不要再呼叫 present_confirmation。",
+      });
+      expect(completions()).toBe(3);
+      expect(confirmCalls).toHaveLength(0);
+      expect(sockets).toHaveLength(1);
+    } finally {
+      route.close();
+    }
+  });
+
   it.each([
     "clear",
     "barge-in",
@@ -1233,7 +1309,6 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     "close",
     "expiry",
     "reject",
-    "replace",
   ] as const)(
     "drops a pending reask on %s before the silence boundary",
     async (reason) => {
@@ -1304,20 +1379,6 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
             await tick();
             expect(confirmCalls).toHaveLength(1);
             break;
-          case "replace":
-            primary.message({
-              toolCall: {
-                functionCalls: [
-                  {
-                    id: "replacement",
-                    name: "present_confirmation",
-                    args: { proposal_ref: PROPOSAL_REF },
-                  },
-                ],
-              },
-            });
-            await tick();
-            break;
         }
         sendSilenceFrames(route, 30);
         await tick();
@@ -1326,6 +1387,166 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       } finally {
         route.close();
         vi.useRealTimers();
+      }
+    },
+  );
+
+  it("VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: a duplicate present_confirmation for the same proposal does not drop a pending reask before the silence boundary", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+      pbx: {
+        sendAudio: (_id, _chunk, transmit) => transmit?.(),
+        flush: () => undefined,
+      },
+    });
+    try {
+      const primary = sockets[0]!;
+      await armConfirmation(primary);
+      sendEcho(route, 14);
+      const completedBefore = primary.sent.filter((frame) =>
+        JSON.stringify(frame).includes("confirmation_readback_completed"),
+      ).length;
+      primary.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "replacement",
+              name: "present_confirmation",
+              args: { proposal_ref: PROPOSAL_REF },
+            },
+          ],
+        },
+      });
+      await tick();
+      // Fixed, non-PII result; the stale duplicate never re-runs
+      // executeToolCall or clears the readback that is still awaiting the
+      // caller's answer.
+      const response = primary.sent.at(-1) as {
+        toolResponse?: {
+          functionResponses?: { response?: { data?: unknown } }[];
+        };
+      };
+      expect(
+        response.toolResponse?.functionResponses?.[0]?.response?.data,
+      ).toEqual({
+        readback_instruction:
+          "確認摘要正在播放或已播放。請靜待來電者回答，不要再呼叫 present_confirmation。",
+      });
+      expect(confirmCalls).toHaveLength(0);
+      const completedAfterDuplicate = primary.sent.filter((frame) =>
+        JSON.stringify(frame).includes("confirmation_readback_completed"),
+      ).length;
+      expect(completedAfterDuplicate).toBe(completedBefore);
+      // The pending reask that was already building before the duplicate
+      // call survives untouched and still fires once the real silence
+      // boundary is reached -- unlike every genuine invalidation reason
+      // above, a stale duplicate present_confirmation must never discard it.
+      sendSilenceFrames(route, 30);
+      await tick();
+      expect(sockets.flatMap(prompts)).toEqual([prompt(reask)]);
+      expect(sockets).toHaveLength(1);
+    } finally {
+      route.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["confirm", "reject"] as const)(
+    // DEV-4 probe (.local/voice-e2e-live-provider-001-dev-4/7312aed6c/20261222T0258Z/probe.mjs):
+    // a live call had the main connection call present_confirmation 20
+    // times ~0.8s apart for the same proposal while the readback was still
+    // playing; the old code aborted and restarted playback on every one of
+    // them, so it never finished (19 aborts, 0 completions) and the caller
+    // was never actually asked for a decision.
+    "plays the readback exactly once across 20 duplicate present_confirmation calls, finishes it, and still isolates the caller's %s",
+    async (decision) => {
+      const starts: {
+        signal: AbortSignal;
+        release: (completed: boolean) => void;
+      }[] = [];
+      const { route, sockets, confirmCalls } = setupGeminiConfirmationRoute({
+        playConfirmationReadback: (_result, signal, meta) =>
+          new Promise((resolve) => {
+            let aborted = false;
+            signal.addEventListener(
+              "abort",
+              () => {
+                aborted = true;
+                resolve(false);
+              },
+              { once: true },
+            );
+            starts.push({
+              signal,
+              release: (completed) => {
+                if (aborted) return;
+                meta?.onReadbackFrameTransmitted?.(readbackToneFrame(0));
+                meta?.onReadbackFrameTransmitted?.(readbackToneFrame(160));
+                meta?.onArmed?.(1);
+                resolve(completed);
+              },
+            });
+          }),
+      });
+      try {
+        const primary = sockets[0]!;
+        primary.open();
+        primary.message({ setupComplete: { sessionId: "main" } });
+        await tick();
+        for (let i = 0; i < 20; i++) {
+          primary.message({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: `present${i + 1}`,
+                  name: "present_confirmation",
+                  args: { proposal_ref: PROPOSAL_REF },
+                },
+              ],
+            },
+          });
+          await tick();
+        }
+        // Exactly one playback ever started, and it was never aborted --
+        // the 19 repeats all got the fixed, non-PII busy result instead.
+        expect(starts).toHaveLength(1);
+        expect(starts[0]!.signal.aborted).toBe(false);
+        starts[0]!.release(true);
+        await waitFor(() => {
+          expect(
+            primary.sent.some((frame) =>
+              JSON.stringify(frame).includes("confirmation_readback_completed"),
+            ),
+          ).toBe(true);
+        });
+        primary.message({ serverContent: { turnComplete: true } });
+        await tick();
+        for (let i = 0; i < 12; i++)
+          route.handleInboundAudio(makeSpeechMuLawFrame(1661));
+        sendSilenceFrames(route, 15);
+        await tick();
+        expect(sockets).toHaveLength(2);
+        expect(confirmCalls).toHaveLength(0);
+        const child = sockets[1]!;
+        child.open();
+        child.message({ setupComplete: { sessionId: "isolated" } });
+        await tick();
+        child.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "after_spam",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: PROPOSAL_REF, decision },
+              },
+            ],
+          },
+        });
+        await tick();
+        expect(confirmCalls).toHaveLength(1);
+        expect(confirmCalls[0]).toMatchObject({ decision });
+      } finally {
+        route.close();
       }
     },
   );
