@@ -2241,7 +2241,7 @@ const wireCases = [
   ],
 ];
 
-function diagnostics(contract = contracts) {
+function diagnostics(contract = contracts, readback) {
   const messages = [];
   return {
     messages,
@@ -2249,6 +2249,7 @@ function diagnostics(contract = contracts) {
       observeVertex(Socket, {
         endpoint,
         contracts: contract,
+        readback,
         publish: (msg) => messages.push(JSON.parse(JSON.stringify(msg))),
         stop: () => messages.push({ stop: true }),
       }),
@@ -3332,6 +3333,107 @@ test("paced RTP cancels unsent packets and stale markers on FLUSH, even with an 
   assert.equal(playback.stats.cancelled_messages, 2);
   assert.equal(playback.stats.drained_messages, 1);
   assert.equal(replies.length, 1);
+});
+
+test("present_confirmation replies separate the busy gate from real presentations, timed against the readback start", async (t) => {
+  let ms = 10;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const trace = diagnostics(contracts, readback);
+  let finish, transmit;
+  const { normal } = localVertex(t, trace.wrap, {
+    async executeToolCall(proposal, id) {
+      return {
+        tool: proposal.name,
+        outcome: "ok",
+        data: {
+          proposal_ref: proposal.args.proposal_ref,
+          confirmation_id: "conf_unit",
+          authoritative_readback: privateMarker,
+        },
+        correlation_ref: id,
+      };
+    },
+    async playConfirmationReadback(_result, _signal, meta) {
+      transmit = () => meta.onReadbackFrameTransmitted(Buffer.alloc(160, 12));
+      await new Promise((resolve) => {
+        finish = resolve;
+      });
+      meta.onArmed(1);
+      return true;
+    },
+  });
+  const present = async (id) => {
+    normal.calls({
+      id,
+      name: "present_confirmation",
+      args: { proposal_ref: "prop_unit" },
+    });
+    await drain();
+  };
+  await present("first");
+  ms = 20;
+  await present("before-start");
+  ms = 30;
+  transmit();
+  ms = 40;
+  transmit();
+  await present("playing");
+  assert.equal(readback.active(), false);
+  ms = 50;
+  finish();
+  await drain();
+  assert.equal(readback.active(), true);
+  ms = 60;
+  await present("finished");
+  normal.calls(locationCall("elsewhere", complete));
+  await drain();
+  const rows = trace.rows();
+  assert.deepEqual(
+    rows.slice(0, 4).map(({ busy, at_ms }) => [busy, at_ms]),
+    [
+      [false, 10],
+      [true, 20],
+      [true, 40],
+      [true, 60],
+    ],
+  );
+  assert.equal(rows.length, 5);
+  assert(!Object.hasOwn(rows[4], "busy") && !Object.hasOwn(rows[4], "at_ms"));
+  const { stats } = readback;
+  assert.equal(stats.starts, 1);
+  assert.deepEqual(stats.start_ms, [30]);
+  assert.equal(stats.completed, 1);
+  assert.equal(stats.playback_ms, 50);
+  assert(validReadbackStats(stats));
+  assert(formatSafeStructuredLog(stats) === JSON.stringify(stats));
+});
+
+test("a present_confirmation reply without readback timing or an observed send is never reported as zero", async (t) => {
+  const trace = diagnostics();
+  const { normal } = localVertex(t, trace.wrap, {
+    executeToolCall: (proposal, id) =>
+      id.endsWith("unanswered")
+        ? new Promise(() => {})
+        : Promise.resolve({
+            tool: proposal.name,
+            outcome: "rejected",
+            data: {},
+            correlation_ref: id,
+          }),
+  });
+  for (const id of ["rejected", "unanswered"])
+    normal.calls({
+      id,
+      name: "present_confirmation",
+      args: { proposal_ref: "prop_" + id },
+    });
+  await drain();
+  const [rejected, unanswered] = trace.rows();
+  assert.equal(rejected.busy, false);
+  assert.equal(rejected.at_ms, null);
+  assert.equal(unanswered.response, "none");
+  assert(!Object.hasOwn(unanswered, "busy"));
 });
 
 test("receipt counts only successful main wire recovery sends, including before readback", async (t) => {

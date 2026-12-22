@@ -1,5 +1,38 @@
+import { readFileSync } from "node:fs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { stopMicros, usageSample } from "./policy.mjs";
+
+// VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222's fixed, non-PII busy-gate
+// reply is a private module constant in native-voice-route.ts, so it cannot
+// be imported without exporting it from product code (out of this harness's
+// write_scopes). Read the literal straight out of the TS source instead of
+// duplicating it here, so a future wording change fails this extraction
+// closed to `undefined` rather than silently drifting out of sync.
+const NATIVE_VOICE_ROUTE_URL = new URL(
+  "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts",
+  import.meta.url,
+);
+
+function readConfirmationBusyInstruction() {
+  let source;
+  try {
+    source = readFileSync(NATIVE_VOICE_ROUTE_URL, "utf8");
+  } catch {
+    return undefined;
+  }
+  const match = source.match(
+    /const CONFIRMATION_READBACK_BUSY_INSTRUCTION\s*=\s*"((?:[^"\\]|\\.)*)"/,
+  );
+  if (!match) return undefined;
+  try {
+    return JSON.parse(`"${match[1]}"`);
+  } catch {
+    return undefined;
+  }
+}
+
+// Read once: the literal cannot change within a single run.
+const confirmationBusyInstruction = readConfirmationBusyInstruction();
 
 const issueCodes = new Set([
   "invalid_type",
@@ -223,6 +256,9 @@ export function observeVertex(
         });
       });
       this.#sent = (data) => {
+        // Stamp before the queue can yield. active() only turns true once a
+        // readback has completed, but busy replies are sent while one plays.
+        const sentAt = readback ? readback.now() : null;
         // Empty-turn recovery can precede the first readback. Count only
         // successful primary socket sends, never a scheduled or cancelled
         // timer, tool response, transcript or isolated decision request.
@@ -275,17 +311,29 @@ export function observeVertex(
               (n) => n === item.name,
             );
             const wire = digest(item.id);
-            if (tool && wire)
-              trace(seq, {
-                sent: {
-                  wire,
-                  tool,
-                  invalid:
-                    item.response?.outcome === "invalid_input" &&
-                    item.response?.error_code === "INVALID_TOOL_ARGUMENTS" &&
-                    item.response?.retryable === true,
-                },
-              });
+            if (tool && wire) {
+              const sent = {
+                wire,
+                tool,
+                invalid:
+                  item.response?.outcome === "invalid_input" &&
+                  item.response?.error_code === "INVALID_TOOL_ARGUMENTS" &&
+                  item.response?.retryable === true,
+              };
+              // Only present_confirmation's busy-gate reply is in scope here
+              // (VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222). The separate
+              // replay-exhausted reply is a different fixed instruction and
+              // is deliberately not classified by this flag.
+              if (tool === "present_confirmation") {
+                sent.atMs = sentAt;
+                sent.busy =
+                  confirmationBusyInstruction === undefined
+                    ? "unknown"
+                    : item.response?.data?.readback_instruction ===
+                      confirmationBusyInstruction;
+              }
+              trace(seq, { sent });
+            }
           }
         });
       };
@@ -408,8 +456,15 @@ export function providerDiagnostics(events, api) {
         }
       }
       const row = state.accepted.get(sent.wire);
-      if (row?.tool === sent.tool && row.response === "none")
+      if (row?.tool === sent.tool && row.response === "none") {
         row.response = "other";
+        // Absent for any other tool and for a present_confirmation call
+        // whose reply was never observed -- never defaulted to false/0.
+        if (sent.tool === "present_confirmation") {
+          row.busy = sent.busy;
+          row.at_ms = sent.atMs;
+        }
+      }
     }
   }
   return rows;

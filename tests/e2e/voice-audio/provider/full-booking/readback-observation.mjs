@@ -8,6 +8,8 @@ function emptyStats() {
     empty_turn_nudges: 0,
     confirmation_reasks: 0,
     confirmation_retry_limits: 0,
+    starts: 0,
+    start_ms: [],
     completed: 0,
     created: 0,
     cleared: 0,
@@ -273,6 +275,20 @@ export function observeReadback({
       throw error;
     }
   });
+  // One echo reference per readback. Its first recorded frame is the hand-off
+  // to the PBX leg, not proof that the caller has already heard it.
+  if (typeof echo.recordSent === "function") {
+    const started = new WeakSet();
+    wrap(echo, "recordSent", function (original, args) {
+      if (!started.has(this)) {
+        started.add(this);
+        stats.starts++;
+        if (stats.start_ms.length < 10) stats.start_ms.push(now());
+        observation.onChange?.();
+      }
+      return original.apply(this, args);
+    });
+  }
   wrap(echo, "checkAnswerPacket", function (original, args) {
     if (!active()) return original.apply(this, args);
     const started = performance.now();

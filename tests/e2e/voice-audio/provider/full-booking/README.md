@@ -455,3 +455,13 @@ Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`
 未改動任何產品碼、提示詞、工具 schema 或 `apps/voice-media-worker`／`apps/api`；未放寬任何既有斷言；未注入工具呼叫；未啟動本 VM 上的任何服務。本次僅新增此 README 小節（README-only diff，不觸發新 CI 或新付費通話）。待 Supervisor／Codex／Claude 協調後續：B01 的模型靜默與 B01-reject 的「隔離確認連線從未建立、覆誦完成與掛斷原因不可由收據確認」兩項，是否已由既存依賴工單涵蓋、是否需要新開 Cloud Logging 可讀性或 worker 端追蹤的產品/harness 工單，均超出本卡 write_scopes 判斷範圍，一併附證據回報。
 
 待驗：本次推送已獲使用者同意、僅此一次，觸發第 21 次付費執行（GitHub 序號 22）；結果出來後讀收據，兩通各自結果、七項 DB 計數、費用與累計、`present_confirmation` 呼叫次數（含收到 `CONFIRMATION_READBACK_BUSY_INSTRUCTION` 忙碌回覆的次數與相對覆誦開始的時間分布）、覆誦是否播完及播放完成標記次數，皆以 blocker 回報 Supervisor，已證實與未證實分列。之後再推送任何非 README 變更需使用者重新同意。原卡、COMPOSE 與 86-RUN smoke 第 2、3 項仍未取得通過證據。
+
+### C04 忙碌回覆與覆誦時間的收據欄位（離線完成，尚無付費執行）
+
+上節兩個「未知」是收據沒有欄位所致。本次只改觀測，不改產品碼，也不回填第 22 次付費執行的結果。
+
+- `diagnostics.tool_calls[]` 的 `present_confirmation` 列新增 `busy` 和 `at_ms`。`busy` 比對候選原始碼中的 `CONFIRMATION_READBACK_BUSY_INSTRUCTION`，讀不到常數時記為 `"unknown"`。`at_ms` 是回覆送出時間。未觀察到回覆時兩欄都不存在。重播達上限是另一句固定回覆，`busy` 為 `false`。
+- `diagnostics.readback` 新增 `starts`（覆誦開始次數）和 `start_ms`（前 10 次的時間）。開始是指該次覆誦首個音框交給 PBX 端，不代表來電者已聽到。
+- `at_ms`、`start_ms` 與 `playback_ms`（首次覆誦播完）使用同一時鐘，相減即為相對覆誦開始的時間。`at_ms` 小於 `start_ms` 表示忙碌回覆早於首個音框，例如仍在合成語音。
+
+先前未提交的版本只在首次覆誦播完後才記 `at_ms`，播放中的忙碌回覆會全部變成 `null`。`offline.mjs` 以正式路由重現播放前、播放中、播完後三種忙碌回覆，還原該條件時測試失敗。
