@@ -412,8 +412,13 @@ async function readCompletedByOps(ops: Page, orderId: string) {
   await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
     "completed",
   );
+  // The payment/rating polls and receipt download preceding this readback
+  // can outlast the Ops server's keep-alive window; a pooled socket then
+  // resets on reuse (readCompletedByOps GET ECONNRESET, runs 50886658585,
+  // 50914340974). Force a fresh connection instead of reusing one.
   const response = await ops.request.get(
     `${OPS}/control-plane-proxy/orders/${orderId}`,
+    { headers: { connection: "close" }, maxRetries: 0 },
   );
   expect(response.status()).toBe(200);
   expect(camel(await response.json()).data).toMatchObject({
