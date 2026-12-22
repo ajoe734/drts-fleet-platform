@@ -1,5 +1,7 @@
 import unittest
 from unittest.mock import patch, MagicMock, mock_open
+import contextlib
+import io
 import json
 import sys
 import copy
@@ -14,9 +16,14 @@ import dependency_security
 class TestVerifiedDeepmergeMitigation(unittest.TestCase):
     def setUp(self):
         self.root = Path(__file__).resolve().parents[2]
-        self.exception = next(exc for exc in json.loads(
-            (self.root / 'tools/ci/dependency-security-exceptions.json').read_text()
-        ) if exc['advisory_id'] == '1243505')
+        # GHSA-gcqx-w48m-w2h4 was withdrawn on 2026-11-16, so the manifest no longer
+        # lists it. The gate still demands the verified patch if it ever returns.
+        self.exception = {
+            'advisory_id': '1243505', 'module_name': 'deepmerge',
+            'expires_at': '2099-01-01T00:00:00Z', 'versions': ['4.3.1'],
+            'paths': ['apps__driver-app>expo>@expo/config>deepmerge'],
+            'verified_patch': dependency_security.DEEPMERGE_MITIGATION,
+        }
         self.audit = {'advisories': {'1243505': {
             'module_name': 'deepmerge', 'severity': 'low', 'title': 'prototype poisoning',
             'findings': [{'version': '4.3.1', 'paths': self.exception['paths']}],
@@ -103,6 +110,65 @@ class TestVerifiedDeepmergeMitigation(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     dependency_security.verify_deepmerge_patch(root)
                 node.assert_not_called()
+
+class TestReviewedExceptionManifest(unittest.TestCase):
+    """Run the real gate matching against every entry of the real manifest."""
+
+    def setUp(self):
+        manifest = Path(__file__).resolve().parent / 'dependency-security-exceptions.json'
+        # Pin expiry so these matching checks do not start failing with the calendar.
+        self.exceptions = [dict(exc, expires_at='2099-01-01T00:00:00Z')
+                           for exc in json.loads(manifest.read_text())]
+        self.audit = {'advisories': {exc['advisory_id']: {
+            'module_name': exc['module_name'], 'severity': 'high', 'title': 'fixture',
+            'findings': [{'version': version, 'paths': list(exc['paths'])}
+                         for version in exc['versions']],
+        } for exc in self.exceptions}}
+
+    def run_main(self, exceptions=None, audit=None):
+        # Only the audit transport and the manifest file read are mocked.
+        output = io.StringIO()
+        with patch.object(dependency_security, 'run_audit', return_value=audit or self.audit), \
+                patch('builtins.open', mock_open(read_data=json.dumps(
+                    self.exceptions if exceptions is None else exceptions))), \
+                contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as result:
+                dependency_security.main()
+        return result.exception.code, output.getvalue()
+
+    def test_exact_matches_accepted(self):
+        self.assertEqual(self.run_main()[0], 0)
+
+    def test_unlisted_advisory_rejected(self):
+        for exc in self.exceptions:
+            with self.subTest(advisory=exc['advisory_id']):
+                code, output = self.run_main([e for e in self.exceptions if e is not exc])
+                self.assertEqual(code, 1)
+                self.assertIn(f"ID: {exc['advisory_id']} ({exc['module_name']})", output)
+                self.assertIn('No exception found', output)
+
+    def test_expired_exception_rejected(self):
+        for exc in self.exceptions:
+            with self.subTest(advisory=exc['advisory_id']):
+                code, output = self.run_main([
+                    dict(e, expires_at='2020-01-01T00:00:00Z') if e is exc else e
+                    for e in self.exceptions])
+                self.assertEqual(code, 1)
+                self.assertIn(f"Exception for advisory {exc['advisory_id']} has expired!", output)
+
+    def test_changed_version_or_path_rejected(self):
+        for exc in self.exceptions:
+            for field, value, message in [
+                    ('version', '0.0.0-unreviewed', 'Version 0.0.0-unreviewed is not excepted'),
+                    ('paths', exc['paths'] + ['apps__api>unreviewed'],
+                     'Path apps__api>unreviewed is not excepted')]:
+                with self.subTest(advisory=exc['advisory_id'], field=field):
+                    audit = copy.deepcopy(self.audit)
+                    audit['advisories'][exc['advisory_id']]['findings'][0][field] = value
+                    code, output = self.run_main(audit=audit)
+                    self.assertEqual(code, 1)
+                    self.assertIn(message, output)
+
 
 class TestDependencySecurity(unittest.TestCase):
     @patch('dependency_security.subprocess.run')
