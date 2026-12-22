@@ -81,6 +81,16 @@ const flush = async () => {
 };
 describe("mounted production forms and observers through local typed transport", () => {
   it("real notice composer carries schedule/expiry/high-risk reason and truthful history; second observer sees clock boundaries", async () => {
+    // Fake only Date (not setTimeout/setInterval, so the waitFor polling
+    // below keeps running on real timers). `scheduledStart` below is built
+    // from Date.now() + 60s but truncated to whole-minute datetime-local
+    // precision, so the real margin before the server reconciles this
+    // notice to "active" is `60s - (now mod 60s)`, not a full 60s -- as
+    // little as a few hundred ms when "now" lands near a minute boundary.
+    // Freezing Date for the whole test (instead of letting the POST+GET
+    // round trip run on the real clock) removes that race outright.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date());
     const h = wireHarness();
     const { Notices } = adminPages(h);
     const first = render(<Notices />);
