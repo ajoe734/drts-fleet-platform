@@ -4,6 +4,7 @@
 依據為[固定套件預檢](../../../../docs/04-uat/evidence/voice-sip-ua-preflight.md)和
 [#3850 的私有 staging 約定](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/README.md?plain=1#L74-L130)。
 本目錄獨立於原 spike。配置預檢只產生記憶體內的配置，離線檢查設定與解包後的檔案結構。
+DEV-9 的[寫入入口](#寫入入口的離線核對)在預檢通過後，才將配置寫入 runner 指定的私有 staging。
 通話後的產物核對見下方 [no-return 控制組](#no-return-控制組的離線核對)。
 
 ## 接回原卡
@@ -21,8 +22,16 @@ const checked = validateConfig(root, plan);
 1. runner 建立獨占的 `0700` 目錄，使用無符號連結的絕對路徑。路徑各段只用 ASCII 英數、點、底線及連字號，禁止空段、`.` 和 `..`。含 `/run/asterisk.ctl` 的全長須小於 108 bytes。將已核准的 #3866 套件解到其下，頂層只有 `opt`。原包、manifest、timerfd 與其餘 ELF 的來源及內容核對仍按固定套件預檢執行。
 2. `generateConfig(root)` 可重複產生可序列化的計畫。`requiredFiles` 為 daemon、manifest、3 個版本化函式庫與 41 個模組。`libraryLinks` 列出另外 3 個相對連結。模組沿用 [PBX catalog](../../../../infra/gcp/voice-pbx/lib/constants.ts) 的 38 個上游、2 個 DRTS 模組，加上 `res_timing_timerfd.so`。只允許這些模組在該次 staging 的目錄 autoload。
 3. `validateConfig(root, plan)` 在注入憑證前逐一比對完整計畫與模板文字，拒絕額外欄位、指令、重複段落或其他路徑。唯讀檢查目錄、檔案類型、非空、連結、daemon 執行位及實際模組集合。不讀檔案內容或環境變數，不驗 ELF 載入能力。失敗即拋錯並停止，檔案系統錯誤只對外記錄代碼。成功後只使用新回傳的 `checked`。
-4. runner 在獨占期間依序以 `directoryMode` 建立 `createDirectories`，以 `fileMode` 專用新檔寫入 `templates`（路徑都相對於 root）。不得覆寫或跟隨連結。七份模板為 `asterisk.conf`、`modules.conf`、`pjsip.conf`、`extensions.conf`、`rtp.conf`、`http.conf`、`ari.conf`，均位於 `etc`。主配置使用該次獨立的 run、log、spool、DB 等目錄。
-5. `runnerOnly` 只描述注入位置。ARI 模板缺少密碼，禁止直接啟用。僅授權 runner 可在執行時將專用短期密碼安全編碼到 `0600` 的 `etc/ari.conf` 內 `[media-spike]` 的 `password`，並透過 `VOICE_SPIKE_ARI_PASSWORD` 交給原 peer。缺值或不能安全寫入就停止。勿將值放入計畫、參數、日誌或證據，勿把注入後的檔案送回本模組。
+4. 解包及第 1 步的來源核對完成後，runner 在獨占期間、啟動 PBX 之前執行下列入口，不再手動建立目錄或寫入設定。[`apply-config.mjs`](./apply-config.mjs) 自行產生計畫並重跑第 2、3 步，通過後才依 `checked` 以 `directoryMode` 建立 `createDirectories`，以 `fileMode` 獨占建立七份 `templates`（路徑都相對於 root）。不覆寫、不跟隨連結。主配置使用該次獨立的 run、log、spool、DB 等目錄。
+
+   ```bash
+   timeout 15s node tests/e2e/voice-audio/sip-ua-preflight/apply-config.mjs "$root"
+   ```
+
+   也可匯入 `applyConfig(root)`。唯一參數是 staging 根目錄。成功時 stdout 輸出一行 JSON，列出建立的目錄與檔案，`hosted` 固定為 `not_run`，退出 0。失敗時 stdout 為空、退出 1，stderr 的錯誤只含固定文字或檔案系統代碼。
+
+5. 入口只從環境變數 `VOICE_SPIKE_ARI_PASSWORD` 讀取專用短期密碼，依 `runnerOnly` 最後寫入 `etc/ari.conf` 的 `[media-spike]`。runner 須以同一變數將同一密碼交給原 peer。密碼限 1 到 128 個 ASCII 英數或 `. _ ~ + / = -`，缺值、空值或含其他字元就在建立任何檔案前拒絕，不跳脫也不修剪。勿將值放入計畫、參數、日誌或證據，勿把注入後的檔案送回本模組。
+6. 出現 `Incomplete staging, discard it` 表示寫入中斷。入口會移除寫到一半的檔案，已建立的目錄及無密碼設定留在原處。丟棄整個 staging，從第 1 步的新目錄重來。同一 staging 重複執行一律拒絕。退出 0 只代表設定已寫入，PBX 啟動、baseline、no-return 與 UA 比較仍為 `not_run`。
 
 [#3850 caller](https://github.com/ajoe734/drts-fleet-platform/blob/087da476a1594412a99c144c5063897f8ea428ee/tests/e2e/voice-audio/sip-ua-spike/caller.py)
 自 `127.0.0.1:15061` 呼叫唯一 UDP 目標 `sip:media-spike@127.0.0.1:15060`。
@@ -81,6 +90,40 @@ timeout 25s pnpm exec prettier --check "$d"
 依[執行計畫 A0](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)，
 `VOICE-E2E-ASTERISK-001` 保留啟停、readiness、timing test、通道、橋接、ExternalMedia 與清場。
 原 SPIKE 卡保留隔離 runner 上三個 UA 的比較、baseline、no-return、受控 trace／WAV 及 driver 契約。這些皆為 `not_run`，沒有 hosted 或 live D2 通過紀錄。
+
+## 寫入入口的離線核對
+
+`VOICE-E2E-SIP-UA-SPIKE-001-DEV-9` 從 `dev` 的 `e16eee0b5` 開始，新增 [`apply-config.mjs`](./apply-config.mjs)。
+模板、路徑、模式與驗證規則全部取自 `config.mjs`，該檔沒有修改。
+接回位置是原卡 `VOICE-E2E-SIP-UA-SPIKE-001` 的[第 4、5 步](#接回原卡)，在固定套件預檢之後、啟動 PBX 之前。
+本卡沒有修改 `run-hosted.sh`、`caller.py`、`pbx_peer.py`、COMPOSE 接線或 workflow。合併 SHA 於合併後記回原卡。
+
+[`apply-config.node.test.ts`](./apply-config.node.test.ts) 沿用配置入口的作法，要求 [12 項 Node 測試](./apply-config.test.mjs)全部成功且零跳過。
+測試只用暫存目錄、合成套件檔與合成密碼，不啟動 Asterisk、UA、socket 或擷取。
+
+```bash
+set -eo pipefail
+d=tests/e2e/voice-audio/sip-ua-preflight
+timeout 30s node --test "$d/apply-config.test.mjs" "$d/config.test.mjs"
+timeout 90s pnpm run test:unit "$d/apply-config.node.test.ts" "$d/config.node.test.ts" --reporter=verbose
+timeout 300s python3 tools/ci/check_test_coverage.py
+timeout 60s pnpm exec eslint "$d" --max-warnings=0
+timeout 30s pnpm exec prettier --check "$d"
+```
+
+| 驗收項或觸發情境   | 驗證方式                                                                                                                 | 待驗範圍                                 |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------- |
+| 目錄、檔案與內容   | 比對整棵目錄樹、`0700`／`0600` 模式與七份內容。`ari.conf` 只在 `[media-spike]` 多一行 `password`。函式與命令列各驗一次。 | Asterisk 實際載入留給 hosted。           |
+| 密碼               | 缺值、空值、換行、控制字元、註解、跳脫、引號、非 ASCII、過長等 22 組在建立檔案前拒絕，錯誤物件與命令列輸出不含密碼。     | 未接觸真實憑證。                         |
+| 既有目標與路徑     | 既有或連結的 `etc`、根目錄別名、上層連結、`..`、重複執行皆拒絕，原內容不變。                                             | 無。                                     |
+| 驗證後才出現的變更 | 攔截檔案系統呼叫，在寫入前放入檔案、連結、懸空連結，或將上層目錄換成連結，皆拒絕且外部目標不變。                         | 檢查與建立間仍有空窗，須由 runner 獨占。 |
+| 中途寫入失敗       | 模擬寫入部分內容後 `ENOSPC`。拋錯、關閉檔案並移除該檔，磁碟不留密碼。                                                    | 錯誤為模擬，未填滿真實磁碟。             |
+| 測試有效性         | 逐一移除獨占建立、失敗清理、上層檢查、模式檢查、密碼檢查、錯誤遮蔽及最後寫入密碼等防護，測試皆失敗。                     | 無。                                     |
+
+本機以 Node 22.23.2、Vitest 4.1.4 執行。兩組 Node 測試 26/26、兩個 Vitest 入口 2/2，零跳過。
+實作前先跑測試，因缺少 `apply-config.mjs` 失敗。測試涵蓋、eslint 與 prettier 檢查皆退出 0。
+根層 `typecheck:root` 在本機 worktree 退出非 0，共 88 個錯誤，`tests/e2e/voice-audio` 為 0，且 `apply-config.node.test.ts` 在檢查清單內。
+錯誤都在未修改的檔案，完整型別檢查以候選的 hosted CI 為準。
 
 ## No-return 控制組的離線核對
 
