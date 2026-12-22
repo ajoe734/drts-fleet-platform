@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PassengerJwtService } from "../../../apps/api/src/common/auth/passenger-jwt.service";
 import { PassengerAccountService } from "../../../apps/api/src/modules/passenger-app/account/passenger-account.service";
 import { PassengerOtpService } from "../../../apps/api/src/modules/passenger-app/otp/passenger-otp.service";
@@ -26,16 +26,20 @@ import type {
   CreateExternalMediaChannelParams,
 } from "../../../apps/voice-media-worker/src/pbx/ari-client";
 import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
-import type {
-  PbxAdmissionPort,
-  PbxCallAdmission,
-} from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+import type { PbxAdmissionPort } from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+import { createPbxAdmissionPortFromEnv } from "../../../apps/voice-media-worker/src/pbx/pbx-admission-client";
+import { GoogleMetadataIdentityTokenSource } from "../../../apps/voice-media-worker/src/server/workload-identity-token-source";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
 import type {
   PbxWebSocketEvent,
   PbxWebSocketFactory,
   PbxWebSocketLike,
 } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 // Only the WebSocket boundary is simulated (same minimal double as
 // voice-agent-tool-schema-parity-20261215/providers.test.ts). Real setup,
@@ -401,14 +405,6 @@ class FixtureAriClient implements AriClient {
   }
 }
 
-function fixtureAdmissionPort(
-  impl: (dnis: string) => Promise<PbxCallAdmission> | PbxCallAdmission,
-): PbxAdmissionPort {
-  return {
-    admitCall: async ({ dnis }) => impl(dnis),
-  };
-}
-
 function fixtureInboundStasisStart(
   channelId: string,
   dnis: string,
@@ -495,19 +491,80 @@ const FIXTURE_GATEWAY_CONFIG = {
   ariPassword: "ari-pass",
 };
 
+/** The exact wire shape apps/api's `VoicePbxAdmissionService.admitCall`
+ * sends (snake_case, nested `line_capability.claims`) for
+ * `FIXTURE_LINE_CAPABILITY`. */
+function fixtureLineCapabilityWire(): Record<string, unknown> {
+  const { token, tokenType, expiresIn, claims } = FIXTURE_LINE_CAPABILITY;
+  return {
+    token,
+    token_type: tokenType,
+    expires_in: expiresIn,
+    claims: {
+      iss: claims.iss,
+      aud: claims.aud,
+      exp: claims.exp,
+      iat: claims.iat,
+      service_principal_id: claims.servicePrincipalId,
+      voice_session_id: claims.voiceSessionId,
+      resource_scope_id: claims.resourceScopeId,
+      route_profile_version: claims.routeProfileVersion,
+      lease_epoch: claims.leaseEpoch,
+      scopes: claims.scopes,
+    },
+  };
+}
+
+/** Builds a `PbxAdmissionPort` through the real network half
+ * (`createPbxAdmissionPortFromEnv` -> `VoiceApiClient.admitPbxCall`), with
+ * only the HTTP boundary doubled -- the same convention
+ * `voice-caller-number-admission-20261215/worker-compatibility.test.ts`
+ * already uses. `"omit"` reproduces the exact round12 regression this task
+ * fixes: an admission response whose `available_verification_methods`
+ * field is entirely absent (an old apps/api build), never merely an
+ * explicit empty array -- so this test exercises the real
+ * `pbx-admission-client.ts` projection the prior round's
+ * `fixtureAdmissionPort` double bypassed entirely. */
+function realAdmissionPortOverHttp(
+  availableVerificationMethods: readonly VoiceVerificationMethod[] | "omit",
+): PbxAdmissionPort {
+  vi.spyOn(
+    GoogleMetadataIdentityTokenSource.prototype,
+    "getToken",
+  ).mockResolvedValue("fixture");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        data: {
+          session_id: "call-sess-1",
+          call_authority_token: "token-1",
+          line_capability: fixtureLineCapabilityWire(),
+          recording_eligible: false,
+          ...(availableVerificationMethods === "omit"
+            ? {}
+            : { available_verification_methods: availableVerificationMethods }),
+        },
+      }),
+    ),
+  );
+  const port = createPbxAdmissionPortFromEnv({
+    VOICE_API_BASE_URL: "https://voice.invalid",
+  });
+  if (!port) throw new Error("Expected a PBX admission port");
+  return port;
+}
+
 /** Admits one call through a real `PbxGateway`'s own real ARI/Stasis entry
  * point, with admission reporting `availableVerificationMethods` exactly as
- * apps/api's `VoicePbxAdmissionService.admitCall` does. */
+ * apps/api's `VoicePbxAdmissionService.admitCall` does -- via the real
+ * `pbx-admission-client.ts` HTTP projection, not a synthetic double. */
 async function buildAdmittedGatewayWithAvailability(
-  availableVerificationMethods: readonly VoiceVerificationMethod[],
+  availableVerificationMethods: readonly VoiceVerificationMethod[] | "omit",
+  callerAni = "0912345678",
 ): Promise<{ gateway: PbxGateway; mediaSocket: FixturePbxWebSocket }> {
   const ari = new FixtureAriClient();
-  const admission = fixtureAdmissionPort(() => ({
-    sessionId: "call-sess-1",
-    callAuthorityToken: "token-1",
-    lineCapability: FIXTURE_LINE_CAPABILITY,
-    availableVerificationMethods,
-  }));
+  const admission = realAdmissionPortOverHttp(availableVerificationMethods);
   const mediaSockets: FixturePbxWebSocket[] = [];
   const ariSockets: FixturePbxWebSocket[] = [];
   const gateway = new PbxGateway(
@@ -518,7 +575,7 @@ async function buildAdmittedGatewayWithAvailability(
     fixturePbxWebSocketFactory(ariSockets),
   );
   await gateway.controller.handleEvent(
-    fixtureInboundStasisStart("chan-1", "0288001000", "0912345678"),
+    fixtureInboundStasisStart("chan-1", "0288001000", callerAni),
   );
   return { gateway, mediaSocket: mediaSockets[0]! };
 }
@@ -559,10 +616,12 @@ async function awaitFrame(
  * `composeNativeVoiceDuplexSessionFactoryForProvider` composition (the
  * exact factory `server.ts` wires into `attachNativeVoiceCallBridge`). */
 async function fullPathOpenAiCatalog(
-  availableVerificationMethods: readonly VoiceVerificationMethod[],
+  availableVerificationMethods: readonly VoiceVerificationMethod[] | "omit",
+  callerAni?: string,
 ) {
   const { gateway, mediaSocket } = await buildAdmittedGatewayWithAvailability(
     availableVerificationMethods,
+    callerAni,
   );
   const wire = new Wire();
   const factory = composeNativeVoiceDuplexSessionFactoryForProvider(
@@ -593,22 +652,40 @@ async function fullPathOpenAiCatalog(
 }
 
 describe("the real PBX admission path threads live identity-verification availability into attachNativeVoiceCallBridge's own duplex-session factory call", () => {
-  it.each([
-    ["SMS 未配置：apps/api's admission reports no reachable channel", false],
-    ["市話來電：the same unavailable-channel admission result an SMS-incapable line produces", false],
-  ])(
-    "excludes begin_identity_verification from the model's actual OpenAI tool catalog, via the full PBX admission -> StasisCallController -> native-voice-route path, when %s",
-    async (_label, smsAvailable) => {
-      const otp = otpFixture(smsAvailable as boolean);
-      const methods = availableVoiceIdentityMethods(otp);
-      expect(methods).toEqual([]);
+  it("excludes begin_identity_verification from the model's actual OpenAI tool catalog, via the full PBX admission -> StasisCallController -> native-voice-route path, when SMS is not configured at all", async () => {
+    const otp = otpFixture(false);
+    const methods = availableVoiceIdentityMethods(otp);
+    expect(methods).toEqual([]);
 
-      const tools = await fullPathOpenAiCatalog(methods);
-      expect(tools.map((tool) => tool.name).sort()).toEqual(
-        EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION,
-      );
-    },
-  );
+    const tools = await fullPathOpenAiCatalog(methods, "0912345678");
+    expect(tools.map((tool) => tool.name).sort()).toEqual(
+      EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION,
+    );
+  });
+
+  it("excludes begin_identity_verification when SMS is configured service-wide but this call's own admission projects no reachable channel (市話/callback-number leg)", async () => {
+    // SMS *is* configured for this deployment -- `availableVoiceIdentityMethods`
+    // alone would report `["sms_otp"]` -- but the per-call admission response
+    // (the actual signal the model's catalog must follow) still reports `[]`,
+    // e.g. because this leg's own caller number cannot receive SMS. A landline
+    // ANI stands in for that per-call distinction; the admission response's
+    // own `available_verification_methods: []` is what must drive the
+    // catalog, never the service-wide default.
+    const otp = otpFixture(true);
+    expect(availableVoiceIdentityMethods(otp)).toEqual(["sms_otp"]);
+
+    const tools = await fullPathOpenAiCatalog([], "0227001000");
+    expect(tools.map((tool) => tool.name).sort()).toEqual(
+      EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION,
+    );
+  });
+
+  it("excludes begin_identity_verification when apps/api's admission response omits available_verification_methods entirely (round12 regression: old API build, never silently promoted to the static sms_otp default)", async () => {
+    const tools = await fullPathOpenAiCatalog("omit", "0912345678");
+    expect(tools.map((tool) => tool.name).sort()).toEqual(
+      EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION,
+    );
+  });
 
   it("advertises begin_identity_verification with exactly the live sms_otp enum through the full PBX admission path when SMS is available", async () => {
     const otp = otpFixture(true);
@@ -620,5 +697,79 @@ describe("the real PBX admission path threads live identity-verification availab
       (tool) => tool.name === "begin_identity_verification",
     )!;
     expect(methodEnum(begin.parameters)).toEqual(["sms_otp"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// VOICE-AUTH-CHANNEL-PARITY-20261220 (C10-1): the recording-consent and
+// confirmation-readback slots (`native-voice-route.ts`'s
+// `createRecordingConsentConfirmationSlot`, `native-confirmation-
+// wiring.ts`'s `createNativeDuplexConfirmationReadbackAudioPlayer`) call
+// the same real `composeNativeVoiceDuplexSessionFactoryForProvider`
+// factory with only 2 args -- never threading `availableVerificationMethods`
+// at all. The fix lives in the composition itself (treating an unresolved
+// 3rd argument the same as an explicit `[]`), so this proves it from the
+// factory's own call shape, without needing either confirmation slot's own
+// orchestration code.
+// ---------------------------------------------------------------------------
+
+describe("the real composition factory excludes begin_identity_verification for 2-arg confirmation-slot call sites", () => {
+  it("OpenAI: a factory call omitting availableVerificationMethods entirely (the exact shape createRecordingConsentConfirmationSlot/createNativeDuplexConfirmationReadbackAudioPlayer use) never advertises sms_otp", async () => {
+    const wire = new Wire();
+    const factory = composeNativeVoiceDuplexSessionFactoryForProvider(
+      "openai_realtime",
+      {
+        env: { OPENAI_API_KEY: "sk-fixture" } as NodeJS.ProcessEnv,
+        transportFactory: () => wire,
+      },
+    );
+    if (!factory) throw new Error("Expected an OpenAI Realtime factory");
+    const session = factory("fixture-session", buildFence());
+    const ready = session.connect();
+    wire.open();
+    wire.message({ type: "session.created", session: { id: "session" } });
+    await ready;
+    try {
+      const update = wire.sent.find(
+        (frame) => frame.type === "session.update",
+      ) as { session: { tools: { name: string }[] } };
+      expect(update.session.tools.map((tool) => tool.name).sort()).toEqual(
+        EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION,
+      );
+    } finally {
+      session.terminate();
+    }
+  });
+
+  it("Gemini: a factory call omitting availableVerificationMethods entirely (the exact shape createRecordingConsentConfirmationSlot/createNativeDuplexConfirmationReadbackAudioPlayer use) never advertises sms_otp", async () => {
+    const wire = new Wire();
+    const factory = composeNativeVoiceDuplexSessionFactoryForProvider(
+      "gemini_live",
+      {
+        env: {
+          VOICE_NATIVE_GEMINI_PROJECT: "fixture-project",
+          VOICE_NATIVE_GEMINI_ACCESS_TOKEN: "fixture-tok",
+        } as NodeJS.ProcessEnv,
+        transportFactory: () => wire,
+      },
+    );
+    if (!factory) throw new Error("Expected a Gemini Live factory");
+    const session = factory("fixture-session", buildFence());
+    const ready = session.connect();
+    wire.open();
+    wire.message({ setupComplete: {} });
+    await ready;
+    try {
+      const setup = wire.sent.find((frame) => "setup" in frame) as {
+        setup: { tools: [{ functionDeclarations: { name: string }[] }] };
+      };
+      expect(
+        setup.setup.tools[0].functionDeclarations
+          .map((tool) => tool.name)
+          .sort(),
+      ).toEqual(EVERY_TOOL_NAME_EXCEPT_BEGIN_IDENTITY_VERIFICATION);
+    } finally {
+      session.terminate();
+    }
   });
 });

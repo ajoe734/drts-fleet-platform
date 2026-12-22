@@ -233,9 +233,17 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
        * option (see each session's own doc). The caller resolves this
        * per-call -- e.g. from `VoiceApiClient.admitPbxCall`'s own
        * `availableVerificationMethods` field -- before invoking this
-       * factory; omitted (every caller that does not yet thread it)
-       * keeps the catalog's static `IMPLEMENTED_VERIFICATION_METHODS`
-       * default, unchanged. */
+       * factory. VOICE-AUTH-CHANNEL-PARITY-20261220 (C10-1): this is the
+       * one production composition entry point every real call site uses
+       * (`native-voice-route.ts`'s `attachNativeVoiceCallBridge`, and the
+       * recording-consent/readback confirmation slots that call the
+       * resulting factory with only 2 args) -- so a caller that omits
+       * this, or whose own admission projection could not resolve it
+       * (old API response, unconfigured SMS, a landline leg with no
+       * reachable channel), is normalized to `[]` below, never silently
+       * promoted to today's static `IMPLEMENTED_VERIFICATION_METHODS`
+       * default. Pass the resolved live array through explicitly to
+       * advertise it. */
       availableVerificationMethods?: readonly VoiceVerificationMethod[],
     ) => NativeAudioDuplexSession)
   | undefined {
@@ -281,9 +289,7 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
           : {}),
         model: `projects/${project}/locations/${cfg.location}/publishers/google/models/${cfg.modelId}`,
         voice: cfg.voice,
-        ...(availableVerificationMethods
-          ? { availableVerificationMethods }
-          : {}),
+        availableVerificationMethods: availableVerificationMethods ?? [],
       });
   }
 
@@ -316,9 +322,7 @@ export function composeNativeVoiceDuplexSessionFactoryForProvider(
       NATIVE_VOICE_DUPLEX_PROFILE,
       {
         fence,
-        ...(availableVerificationMethods
-          ? { availableVerificationMethods }
-          : {}),
+        availableVerificationMethods: availableVerificationMethods ?? [],
       },
     );
     if (inputTranscriptionModel)
