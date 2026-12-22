@@ -6,12 +6,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from control_plane.domain.failure_policy import group_quota_exhausted_model_group
+
 
 @dataclass(frozen=True)
 class WorkerFailureSignal:
     reason: str
     source: str
     provider_pause_authorized: bool
+
+
+# Adapter `mode` values whose CLI is known to emit the bare "Model quota
+# exhausted for <group> group" line with no enclosing JSON or "Error:"
+# prefix: the Gemini CLI itself (adapters/gemini.py:274, the real incident
+# this reproduces -- gemini and gemini2 both dispatch through it) and the
+# Antigravity wrapper (adapters/antigravity.py:261), which shares the same
+# Google quota backend and phrasing. Any other mode's transcript quoting
+# this sentence verbatim (a citation, a report, another worker's own
+# unrelated output) must not gain quota authority from it.
+_GROUP_QUOTA_EXHAUSTED_MODES = frozenset({"gemini", "antigravity"})
 
 
 WORKER_FAILURE_PATTERNS = (
@@ -383,6 +396,17 @@ def detect_failure_signal_in_lines(lines: list[str], *, mode: str | None = None)
         startup = _codex_startup_failure(lines)
         if startup:
             return startup
+    # Only a genuine, standalone exit from one of the Gemini-family CLIs may
+    # authorize the bare group-quota signal below, and only when it is that
+    # log's entire non-blank content -- not one line among other output, a
+    # citation, or another mode's transcript quoting it verbatim (e.g. a
+    # "Previous worker log: ~~~text ... ~~~" excerpt pasted into a report
+    # discussing this very bug).
+    bare_group_quota_line: str | None = None
+    if mode in _GROUP_QUOTA_EXHAUSTED_MODES:
+        non_blank_lines = [candidate.strip() for candidate in lines if candidate.strip()]
+        if len(non_blank_lines) == 1 and group_quota_exhausted_model_group(non_blank_lines[0]) is not None:
+            bare_group_quota_line = non_blank_lines[0]
     fallback: WorkerFailureSignal | None = None
     for index, line in reversed(list(enumerate(lines))):
         if index in ignored_indexes:
@@ -424,6 +448,8 @@ def detect_failure_signal_in_lines(lines: list[str], *, mode: str | None = None)
                 continue
         if '"ts":' in stripped and '"type":' in stripped:
             continue
+        if stripped == bare_group_quota_line:
+            return WorkerFailureSignal(stripped, "group_quota_exhausted", True)
         detected = _extract_failure_candidate(stripped)
         if detected:
             signal = WorkerFailureSignal(detected, "raw_process_line", True)
