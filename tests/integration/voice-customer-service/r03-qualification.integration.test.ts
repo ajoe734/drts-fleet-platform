@@ -539,9 +539,10 @@ describe.skipIf(!connectionString)(
       );
       const { ports } = makePorts();
       const ref = await prepare(ports, session);
-      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-        code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
-      });
+      const result = await confirm(ports, session, ref);
+      expect(result.outcome).toBe("rejected");
+      expect(result.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(result.suggested_next_actions).toContain("request_handoff");
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it("scope version changed between prepare and confirm rejects stale qualification", async () => {
@@ -584,9 +585,10 @@ describe.skipIf(!connectionString)(
       const ref = await prepare(ports, session, {
         product_preference: "credit_card_airport_transfer",
       });
-      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-        code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
-      });
+      const result = await confirm(ports, session, ref);
+      expect(result.outcome).toBe("rejected");
+      expect(result.error_code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(result.suggested_next_actions).toContain("request_handoff");
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it.each([{ active: false }, { timing: "reservation" as const }])(
@@ -598,9 +600,10 @@ describe.skipIf(!connectionString)(
         const product =
           products.getRuntimeServiceProductByType("taxi_realtime")!;
         products.updateServiceProduct(product.serviceProductId, patch);
-        await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-          code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
-        });
+        const result = await confirm(ports, session, ref);
+        expect(result.outcome).toBe("rejected");
+        expect(result.error_code).toBe("CAPABILITY_UNAVAILABLE");
+        expect(result.suggested_next_actions).toContain("request_handoff");
         expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
       },
     );

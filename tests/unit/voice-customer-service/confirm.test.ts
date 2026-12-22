@@ -9,6 +9,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
@@ -132,7 +133,7 @@ function makeConfirmationSqlHarness(options: {
       effect: seed.effect,
       resource_refs: seed.resourceRefs ?? [],
       payload: seed.payload ?? {},
-      payload_hash: "a".repeat(64),
+      payload_hash: computePayloadHash(seed.payload ?? {}),
       resource_versions: {},
       policy_version: "v2026.12.07",
       identity_grant_ref: null,
