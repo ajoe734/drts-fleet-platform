@@ -1017,9 +1017,11 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
   assert.equal(priorSpend(env, history, receiptFor, jobsFor), 595);
   // An expired artifact must not be replaced by generic zero spend
   // evidence or an unverified successor with prior_micros set to zero.
-  // Run 21 (50956886303, bbc92cd8c6) is the real next entry: it metered one
-  // B01 call and hit this task's own US$8 budget gate before dialing
-  // B01-reject, so the pending run is 22, not 21.
+  // Run 21 (50956886303, bbc92cd8c6) metered one B01 call and hit this
+  // task's own US$8 budget gate before dialing B01-reject. Run 22
+  // (51012295807, 017f2ad4b) then failed closed at this very budget gate
+  // before job creation (its own create/execute steps are both skipped, so
+  // it is zero spend), which is why the pending run is 23, not 21 or 22.
   const authorizedRun21 = {
     ...base,
     number: 21,
@@ -1028,7 +1030,15 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
     headBranch: claude2Branch,
     conclusion: "failure",
   };
-  const through21 = history.concat(
+  const authorizedRun22 = {
+    ...base,
+    number: 22,
+    databaseId: 51012295807,
+    headSha: "017f2ad4b500960e8adcea369fbcb85dd9725cd4",
+    headBranch: claude2Branch,
+    conclusion: "failure",
+  };
+  const through22 = history.concat(
     Array.from({ length: 12 }, (_, i) => ({
       ...base,
       number: i + 9,
@@ -1037,9 +1047,9 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
       headBranch: claude2Branch,
       conclusion: "skipped",
     })),
-    [authorizedRun21],
+    [authorizedRun21, authorizedRun22],
   );
-  const current = { ...env, GITHUB_RUN_NUMBER: "22" };
+  const current = { ...env, GITHUB_RUN_NUMBER: "23" };
   const bootJob = {
     name: jobName,
     id: 152204651679,
@@ -1057,24 +1067,43 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
       : r.number === 3
         ? { ...receiptFor(r), prior_micros: 0 }
         : receiptFor(r);
-  // Run 21 has no receipt here (receiptFor only knows runs 2-6) and the
-  // default jobs() treats every run past 8 as whole-job-skipped, so run 21
-  // is wrongly priced as zero spend; the final cumulative check must still
+  // Runs 21 and 22 have no receipt here (receiptFor only knows runs 2-6) and
+  // the default jobs() treats every run past 8 as whole-job-skipped, so both
+  // are wrongly priced as zero spend; the final cumulative check must still
   // fail closed rather than silently accept the generic recomputation.
   const jobs = (r) => (r.number <= 8 ? jobsFor(r) : skipped);
   assert.throws(
-    () => priorSpend(current, through21, receiptFor, jobs),
+    () => priorSpend(current, through22, receiptFor, jobs),
     /budget_history_invalid/,
   );
   for (const proof of [skipped, [bootJob]]) {
     assert.throws(
       () =>
-        priorSpend(current, through21, missingBoot, (r) =>
+        priorSpend(current, through22, missingBoot, (r) =>
           r.number === 2 ? proof : jobs(r),
         ),
       /budget_receipt_invalid/,
     );
   }
+  // #3's own artifact also aged out, so receiptFor returns null for it too
+  // once #2's archivedBoot evidence is accepted. prior-spend.mjs must fall
+  // back to its own preserved copy of the exact byte-identical artifact
+  // rather than failing closed on the missing download, but that pinned
+  // copy still only matches the one real run (49450363819, b489f69a8):
+  // a lookalike run at the same number with any field changed must still
+  // be rejected, the same as a lookalike receipt would be.
+  const missingBootAndSuccessor = (r) =>
+    r.number === 2 || r.number === 3 ? null : receiptFor(r);
+  const wrongSuccessorRun = through22.map((r) =>
+    r.number === 3 ? { ...r, headSha: "d".repeat(40) } : r,
+  );
+  assert.throws(
+    () =>
+      priorSpend(current, wrongSuccessorRun, missingBootAndSuccessor, (r) =>
+        r.number === 2 ? [bootJob] : jobs(r),
+      ),
+    /budget_receipt_invalid/,
+  );
   // Run 21's pinned budget-stop receipt: every scalar field the gate checks
   // matches the real receipt (run_id, candidate_sha, stage, prior/cumulative
   // micros, the single B01 call with budget_stop=true), but it is not the
@@ -1110,7 +1139,7 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
     () =>
       priorSpend(
         current,
-        through21,
+        through22,
         (r) => (r.number === 21 ? lookalikeBudgetStop : receiptFor(r)),
         jobs,
       ),
