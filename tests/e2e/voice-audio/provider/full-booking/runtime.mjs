@@ -590,7 +590,8 @@ export async function exercise({ run, fixture, clips, report, principal }) {
         dnis: fixture.dnis,
         report,
         onClipSent,
-        dialogue: ({ rx, queue }) =>
+        now,
+        dialogue: ({ rx, queue, playback }) =>
           converse({
             run,
             fixture,
@@ -599,6 +600,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
             live,
             report,
             rx,
+            playback,
             queue,
             signal,
           }),

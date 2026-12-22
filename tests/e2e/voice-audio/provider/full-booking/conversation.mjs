@@ -42,6 +42,7 @@ export async function converse({
   live,
   report,
   rx,
+  playback,
   queue,
   signal,
 }) {
@@ -75,8 +76,7 @@ export async function converse({
         !live.ready ||
         s.voice_session_id !== live.mediaSession ||
         queue.length ||
-        !rx.drained ||
-        rx.count !== bridge.getOutboundStats().callRtpForwarded
+        !playback.drained
       )
         return;
       let question;
@@ -85,8 +85,9 @@ export async function converse({
         const count = rx.count;
         question = await recognize(rx.since(baseline), turn);
         if (
-          rx.count !== count ||
-          (await read())?.session_version !== s.session_version
+          (await read())?.session_version !== s.session_version ||
+          !playback.drained ||
+          rx.count !== count
         )
           return;
       }
@@ -116,7 +117,7 @@ export async function converse({
         ready: live.ready,
         question,
         armed: live.armed,
-        drained: rx.drained,
+        drained: playback.drained,
       });
       if (question != null && !next)
         throw Error(question.trim() ? "no_branch" : "asr_empty");
@@ -125,6 +126,7 @@ export async function converse({
         const pinned = await capturePresentation(run, s, armed);
         if (
           live.armed !== armed ||
+          !playback.drained ||
           rx.count !== report.playback.received_frames
         )
           return;
