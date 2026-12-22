@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import * as http from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import type { AddressInfo } from "node:net";
 import { channel } from "node:diagnostics_channel";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -258,6 +258,21 @@ it("rejects a readback whose completed body names a different order than the one
 // mechanism consistent with those failures rather than a confirmed replay
 // of them. Only ensuring every same-origin GET closes its own connection
 // (never leaving one behind) removes the hazard.
+//
+// The third test below used to kill the pooled socket with a real TCP RST
+// (server-side `resetAndDestroy()`) and race the very next synchronous call
+// against Node's own event loop, betting that no macrotask could run in
+// between so the agent would still see the (not-yet-locally-updated) free
+// socket as live. That bet held on every local run and on prior hosted CI
+// runs, then lost exactly once on hosted CI (the GET resolved 200 instead of
+// rejecting), which is what a genuine, environment-dependent race looks
+// like -- not a logic bug in the fix. It is rewritten to force the outcome
+// deterministically instead: let the agent genuinely reuse the still-live
+// pooled socket (no race -- nothing has touched it), and inject the
+// ECONNRESET synchronously, inside the `http.client.request.start`
+// diagnostics-channel callback, the instant the agent confirms the reuse.
+// That callback fires before any awaited step, so there is no scheduling
+// window left for an environment to land on either side of.
 const testPkgDir = dirname(require.resolve("@playwright/test/package.json"));
 const pwPkg = require.resolve("playwright/package.json", {
   paths: [testPkgDir],
@@ -378,13 +393,11 @@ it("reads the completed order over a fresh connection after an earlier real same
 });
 
 it("still fails fast, without retrying, if a prior read skipped opsRequest and left a now-stale socket pooled", async () => {
-  const serverSockets: Socket[] = [];
   const { server, origin, key } = await startServer((_req, res) => {
     res.end(
       JSON.stringify({ data: { order_id: orderId, status: "completed" } }),
     );
   });
-  server.on("connection", (socket) => serverSockets.push(socket));
   try {
     // Stand in for a same-origin GET that -- unlike every real
     // pax-review-shared-order-demo.spec.ts call site -- does not go through
@@ -400,32 +413,37 @@ it("still fails fast, without retrying, if a prior read skipped opsRequest and l
     vitestExpect(pooled?.length).toBe(1);
     const staleSocket = pooled?.[0];
     if (!staleSocket) throw new Error("expected a pooled stale socket");
-    vitestExpect(serverSockets.length).toBe(1);
 
+    // The pooled socket above is left untouched and genuinely alive, so
+    // Node's own Agent.addRequest logic (unmodified) is the one deciding to
+    // hand it back out for the readback GET below -- that reuse is real,
+    // not simulated. What is injected is only the *failure*: the instant
+    // the diagnostics channel confirms the agent actually reused this exact
+    // socket, the request is destroyed with the same ECONNRESET the
+    // historical runs saw. That happens synchronously inside the publish
+    // callback, before readCompletedByOps's GET has any chance to complete
+    // a round trip, so the fail-fast/no-retry behavior under test cannot be
+    // short-circuited by how quickly (or slowly) the environment schedules
+    // real I/O.
     const starts = channel("http.client.request.start");
     let reusedTheStaleSocket = false;
     const observe = (event: unknown) => {
       const { request } = event as { request: http.ClientRequest };
-      reusedTheStaleSocket =
+      if (
         request.reusedSocket === true &&
-        (request.socket as unknown) === staleSocket;
+        (request.socket as unknown) === staleSocket
+      ) {
+        reusedTheStaleSocket = true;
+        request.destroy(
+          Object.assign(new Error("socket hang up"), {
+            code: "ECONNRESET",
+          }),
+        );
+      }
     };
     starts.subscribe(observe);
     const get = vi.fn(realGet);
     try {
-      // Kill the server's side of that pooled connection with a TCP RST,
-      // then immediately (no awaited macrotask in between) run the readback
-      // through the same stale socket. The Playwright Agent only evicts a
-      // dead free socket once the event loop actually polls for the
-      // incoming RST notification; every step between here and the real
-      // `http.request()` call inside readCompletedByOps is a plain resolved
-      // -promise microtask (the fake UI fixture), so none of them give that
-      // notification a chance to arrive first. That keeps the reuse -- the
-      // actual bug precondition -- deterministic instead of racing an
-      // unbounded `server.close()` teardown against it, which could let the
-      // Agent notice and open a fresh connection instead (observed on CI as
-      // a spurious ECONNREFUSED rather than the real ECONNRESET).
-      serverSockets[0]!.resetAndDestroy();
       const { ops } = workspace(get);
       const { readCompletedByOps } = runInNewContext(executable, {
         expect: expectShim,
