@@ -4,6 +4,7 @@ import {
   VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
+  type VoiceVerificationMethod,
 } from "@drts/contracts";
 
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
@@ -43,6 +44,16 @@ export interface GeminiLiveSessionOptions {
   /** Optional async OAuth access-token resolver (e.g. Cloud Run metadata server)
    * invoked on every `connect()` / `reconnect()` to attach `Authorization`. */
   getAccessToken?: (signal?: AbortSignal) => Promise<string>;
+  /** Currently-deliverable identity-verification methods (apps/api's
+   * `availableVoiceIdentityMethods`, surfaced over the wire today via
+   * `VoiceApiClient.admitPbxCall`'s `availableVerificationMethods` field)
+   * this session's general (non-isolated) setup should advertise via
+   * `begin_identity_verification`'s `method` enum -- narrowed or, if
+   * empty, the tool removed entirely; see `buildProviderToolCatalog`'s own
+   * doc. Omitted (every composition caller today) keeps the static enum,
+   * unchanged. Never applied to an isolated confirmation-only setup,
+   * which already filters to `respond_to_confirmation` alone. */
+  availableVerificationMethods?: readonly VoiceVerificationMethod[];
 }
 
 /**
@@ -440,7 +451,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       const functionDeclarations = buildProviderToolCatalog(
         this.isolatedInstructions
           ? { enabledTools: new Set(["respond_to_confirmation"]) }
-          : undefined,
+          : this.options.availableVerificationMethods
+            ? {
+                availableVerificationMethods:
+                  this.options.availableVerificationMethods,
+              }
+            : undefined,
       ).map(({ name, description, parameters }) => ({
         name,
         description,

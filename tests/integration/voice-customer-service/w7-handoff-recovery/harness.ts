@@ -194,11 +194,12 @@ export interface AcceptedBookingHandle {
 
 export interface DeterministicOtpStub {
   issuedCodes: Map<string, { target: string; code: string }>;
+  providers: () => { providers: readonly ("phone" | "email")[] };
   request: (
     payload: { provider: string; purpose: string; target: string },
     actor: unknown,
     ip: string,
-  ) => Promise<{ challenge: string }>;
+  ) => Promise<{ success: true; challenge: string }>;
   verify: (
     payload: {
       provider: string;
@@ -737,10 +738,13 @@ function buildW7PgHarness(
   const issuedCodes = new Map<string, { target: string; code: string }>();
   const otpStub: DeterministicOtpStub = {
     issuedCodes,
+    providers() {
+      return { providers: ["phone"] };
+    },
     async request(payload) {
-      const challenge = `otp_chal_${randomUUID().slice(0, 10)}`;
+      const challenge = randomBytes(32).toString("base64url");
       issuedCodes.set(challenge, { target: payload.target, code: "246810" });
-      return { challenge };
+      return { success: true, challenge };
     },
     async verify(payload) {
       const stored = issuedCodes.get(payload.challenge);

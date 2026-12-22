@@ -4,6 +4,7 @@ import {
   type VoiceToolExecutionResult,
   type NativeConfirmationUtterance,
   type VoiceUtteranceEvidence,
+  type VoiceVerificationMethod,
 } from "@drts/contracts";
 import { type VerifiedNativeDialogueInput } from "../dialogue/call-turn-coordinator";
 import type { ControlledReadback } from "../dialogue/confirmation/confirmation-controller";
@@ -2330,6 +2331,15 @@ export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
   /** PbxGateway's live carrier index is cleared before it forwards call.ended. */
   readonly controller?: {
     getHandoffCarrierChannel(sessionId: string): string | undefined;
+    /** `StasisCallController.getAvailableVerificationMethods` --
+     * apps/api's live, re-derived identity-verification availability for
+     * this call, threaded into `createDuplexSession`'s own 3rd argument
+     * below so this bridge never offers the model a verification method
+     * that admission itself reported as unavailable right now
+     * (VOICE-AUTH-CHANNEL-PARITY-20261220). */
+    getAvailableVerificationMethods?(
+      sessionId: string,
+    ): readonly VoiceVerificationMethod[] | undefined;
   };
   on<K extends keyof NativeBridgeEvents>(
     event: K,
@@ -2376,6 +2386,7 @@ export interface NativeVoiceCallBridgeOptions {
   createDuplexSession?: (
     sessionId: string,
     fence: VoiceMediaOutputFence,
+    availableVerificationMethods?: readonly VoiceVerificationMethod[],
   ) => NativeAudioDuplexSession;
   principalId?: string;
   scopeId?: (sessionId: string) => string;
@@ -3014,7 +3025,12 @@ export function attachNativeVoiceCallBridge(
       ...(options.vadRmsThreshold !== undefined
         ? { vadRmsThreshold: options.vadRmsThreshold }
         : {}),
-      createDuplexSession: (fence) => createDuplexSession(sessionId, fence),
+      createDuplexSession: (fence) =>
+        createDuplexSession(
+          sessionId,
+          fence,
+          source.controller?.getAvailableVerificationMethods?.(sessionId),
+        ),
     });
     if (pending.get(sessionId) !== state) return route.close();
     pending.delete(sessionId);
