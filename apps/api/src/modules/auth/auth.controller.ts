@@ -53,6 +53,7 @@ import {
   AUTH_TENANT_ROLE_SCOPE_PRESETS,
 } from "../../common/auth/auth.constants";
 import { getIamFleetRoleScopes } from "@drts/contracts";
+import { dropIneligibleOpsJobRoles, isOpsJobRole } from "@drts/contracts";
 import {
   toPublicPartnerAuthError,
   toPublicTenantAuthError,
@@ -92,7 +93,10 @@ import {
 import { PASSWORD_MAX_LENGTH } from "../../common/auth/password-policy.service";
 import { AgencyDirectoryRepository } from "../agency-access/agency-directory.repository";
 import { DriverDeviceSessionService } from "./driver-device-session.service";
-import { IAPSubjectAdapter } from "./iap-subject.adapter";
+import {
+  earliestOpsJobRoleExpiry,
+  IAPSubjectAdapter,
+} from "./iap-subject.adapter";
 import { OidcPkceService } from "./oidc-pkce.service";
 import { SecurityEventsService } from "../security-events/security-events.service";
 import { TenantPartnerService } from "../tenant-partner/tenant-partner.service";
@@ -182,6 +186,20 @@ function resolveBootstrapTokenAssurance(identity: BootstrapRequestIdentity): {
     default:
       return {};
   }
+}
+
+/** Ends an Ops session no later than the first job role it carries. */
+function capOpsSessionExpiry(
+  expiresIn: "8h",
+  opsJobRolesValidTo: string | null,
+): JwtExpiresIn {
+  if (!opsJobRolesValidTo) return expiresIn;
+  const remainingSeconds = Math.floor(
+    (Date.parse(opsJobRolesValidTo) - Date.now()) / 1000,
+  );
+  return remainingSeconds < 8 * 3600
+    ? `${Math.max(1, remainingSeconds)}s`
+    : expiresIn;
 }
 
 function isStrictAuthEnvironment(): boolean {
@@ -2347,23 +2365,25 @@ export class AuthController {
         membership.membershipId,
       );
       const now = Date.now();
-      const roles = [
+      const activeBindings = bindings.filter(
+        (binding) =>
+          binding.membershipId === membership.membershipId &&
+          Date.parse(binding.validFrom) <= now &&
+          (binding.validTo === null || Date.parse(binding.validTo) > now),
+      );
+      const roles = dropIneligibleOpsJobRoles([
         ...new Set(
-          bindings
-            .filter(
-              (binding) =>
-                binding.membershipId === membership.membershipId &&
-                Date.parse(binding.validFrom) <= now &&
-                (binding.validTo === null ||
-                  Date.parse(binding.validTo) > now) &&
-                (proxy.realm === "platform"
-                  ? binding.roleCode === "platform_admin"
-                  : binding.roleCode === "ops_user" ||
-                    binding.roleCode === "ops_observer"),
+          activeBindings
+            .filter((binding) =>
+              proxy.realm === "platform"
+                ? binding.roleCode === "platform_admin"
+                : binding.roleCode === "ops_user" ||
+                  binding.roleCode === "ops_observer" ||
+                  isOpsJobRole(binding.roleCode),
             )
             .map((binding) => binding.roleCode),
         ),
-      ];
+      ]);
       // A read-only observer binding cannot acquire an ops_user session.
       if (!roles.includes(proxy.actorType)) continue;
       const scopes = [
@@ -2380,6 +2400,10 @@ export class AuthController {
       ];
       const tokenVersion = Math.max(...timestamps.map(Date.parse));
       if (!Number.isFinite(tokenVersion)) deny();
+      const expiresIn = capOpsSessionExpiry(
+        "8h",
+        earliestOpsJobRoleExpiry(activeBindings, roles),
+      );
       const issued = await this.issueJwtSession(
         {
           authMode: "jwt_bearer",
@@ -2396,7 +2420,7 @@ export class AuthController {
           requestId: (headers["x-request-id"] as string) ?? null,
         },
         {
-          expiresIn: "8h",
+          expiresIn,
           principalId: principal!.principalId,
           membershipId: membership.membershipId,
           subject: principal!.subject,
@@ -2409,7 +2433,7 @@ export class AuthController {
       );
       return {
         token: issued.token,
-        expiresIn: "8h",
+        expiresIn,
         sessionId: issued.sessionId,
         principalId: principal!.principalId,
         realm: proxy.realm,
@@ -2726,7 +2750,7 @@ export class AuthController {
           (request.headers["x-request-id"] as string | undefined) ?? null,
       };
 
-      const expiresIn: JwtExpiresIn = "8h";
+      const expiresIn = capOpsSessionExpiry("8h", resolved.opsJobRolesValidTo);
       const issued = await this.issueJwtSession(identity, {
         expiresIn,
         principalId: resolved.principal.principalId,
@@ -2805,6 +2829,7 @@ export class AuthController {
     // and signs the version of the existing durable rows.
     let workforceVersionTimestamps: string[] | undefined;
     let verifiedGoogleWorkforceVersion: number | undefined;
+    let opsJobRolesValidTo: string | null = null;
     if (
       (durableIdentity.realm === "ops" ||
         durableIdentity.realm === "platform") &&
@@ -2867,7 +2892,13 @@ export class AuthController {
         this.denyWorkloadSessionIdentity("role_binding_not_active");
       }
 
-      const allowedRoles = activeBindings.map((b) => b.roleCode);
+      const allowedRoles = dropIneligibleOpsJobRoles(
+        activeBindings.map((b) => b.roleCode),
+      );
+      opsJobRolesValidTo = earliestOpsJobRoleExpiry(
+        activeBindings,
+        allowedRoles,
+      );
       const allowedScopes = new Set<string>();
       for (const binding of activeBindings) {
         const presets =
@@ -2897,7 +2928,9 @@ export class AuthController {
     }
 
     const expiresIn: JwtExpiresIn =
-      durableIdentity.actorType === "system" ? "15m" : "8h";
+      durableIdentity.actorType === "system"
+        ? "15m"
+        : capOpsSessionExpiry("8h", opsJobRolesValidTo);
     const issuedAt = new Date().toISOString();
     const assurance = resolveBootstrapTokenAssurance(durableIdentity);
     const issued = await this.issueJwtSession(durableIdentity, {

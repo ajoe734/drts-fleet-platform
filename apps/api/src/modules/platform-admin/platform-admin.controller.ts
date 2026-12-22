@@ -193,6 +193,7 @@ export class PlatformAdminController {
         command,
         requestId,
         this.requireActorId(identity),
+        identity,
       ),
       requestId,
     );
