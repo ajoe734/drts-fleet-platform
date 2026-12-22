@@ -203,9 +203,9 @@ export class IncidentRepository {
     prepare: (current: IncidentRecord | null) => {
       changes: PersistIncidentChanges;
       options?: PersistIncidentOptions;
-      /** Runs after COMMIT. `inserted` is true only when this commit created
-       * the incident row, so a replayed or overwriting write reads as false. */
-      publish: (actual?: IncidentRecord, inserted?: boolean) => T;
+      /** Runs after COMMIT. `holdCreated` is true only when this commit
+       * inserted the driver hold row; replays, extensions and lifts are false. */
+      publish: (actual?: IncidentRecord, holdCreated?: boolean) => T;
     },
   ): Promise<T> {
     const client = await this.databaseService!.connect();
@@ -254,7 +254,7 @@ export class IncidentRepository {
       return plan.publish(
         actual,
         actual !== undefined &&
-          persisted?.inserted?.includes(actual.incidentId) === true,
+          persisted?.newHolds?.includes(actual.incidentId) === true,
       );
     } catch (error) {
       try {
@@ -273,7 +273,7 @@ export class IncidentRepository {
     options?: PersistIncidentOptions,
     executor: Pick<DatabaseService, "query"> = this.databaseService!,
   ): Promise<
-    | { incidents: IncidentRecord[]; newClaims: string[]; inserted?: string[] }
+    | { incidents: IncidentRecord[]; newClaims: string[]; newHolds?: string[] }
     | undefined
   > {
     if (!this.isEnabled()) {
@@ -285,7 +285,7 @@ export class IncidentRepository {
 
     const persistedIncidents: IncidentRecord[] = [];
     const newClaims: string[] = [];
-    const inserted: string[] = [];
+    const newHolds: string[] = [];
     const assignmentOnly = new Set(options?.assignmentOnlyIncidentIds ?? []);
     const writes: Promise<unknown>[] = [];
     const assignIntent = new Set(options?.assignIntentIncidentIds ?? []);
@@ -339,9 +339,7 @@ export class IncidentRepository {
           ? incident.updatedAt
           : null;
       const preserveAssignment = !assignIntent.has(incident.incidentId);
-      const result = await executor.query<
-        JsonRecordRow & { inserted?: boolean }
-      >(
+      const result = await executor.query<JsonRecordRow>(
         `
             INSERT INTO ops.phase1_incidents (
               incident_id, incident_no, status, severity, category,
@@ -379,7 +377,7 @@ export class IncidentRepository {
                   )
                 ELSE EXCLUDED.record
               END
-            RETURNING record, (xmax = 0) AS inserted
+            RETURNING record
           `,
         [
           incident.incidentId,
@@ -409,7 +407,6 @@ export class IncidentRepository {
       persistedIncidents.push(
         this.parseRecord<IncidentRecord>(row.record, "ops.phase1_incidents"),
       );
-      if (row.inserted === true) inserted.push(incident.incidentId);
     }
 
     for (const timeline of changes.timelines ?? []) {
@@ -440,8 +437,9 @@ export class IncidentRepository {
 
     for (const entry of changes.suppressions ?? []) {
       writes.push(
-        executor.query(
-          `
+        executor
+          .query<{ inserted: boolean }>(
+            `
             INSERT INTO ops.phase1_driver_matching_suppressions (
               source_incident_id, driver_id, active, reason_code,
               expires_at, lifted_at, updated_at, record
@@ -454,23 +452,28 @@ export class IncidentRepository {
               lifted_at = EXCLUDED.lifted_at,
               updated_at = EXCLUDED.updated_at,
               record = EXCLUDED.record
+            RETURNING (xmax = 0) AS inserted
           `,
-          [
-            entry.incidentId,
-            entry.driverId,
-            entry.suppression.active,
-            entry.suppression.reasonCode,
-            entry.suppression.expiresAt,
-            entry.suppression.liftedAt,
-            entry.updatedAt,
-            JSON.stringify(toPersistedSuppressionJsonb(entry.suppression)),
-          ],
-        ),
+            [
+              entry.incidentId,
+              entry.driverId,
+              entry.suppression.active,
+              entry.suppression.reasonCode,
+              entry.suppression.expiresAt,
+              entry.suppression.liftedAt,
+              entry.updatedAt,
+              JSON.stringify(toPersistedSuppressionJsonb(entry.suppression)),
+            ],
+          )
+          .then((result) => {
+            if (result?.rows[0]?.inserted === true)
+              newHolds.push(entry.incidentId);
+          }),
       );
     }
 
     await Promise.all(writes);
-    return { incidents: persistedIncidents, newClaims, inserted };
+    return { incidents: persistedIncidents, newClaims, newHolds };
   }
 
   /** A row lock arbitrates actual durable ownership. No full-record snapshot

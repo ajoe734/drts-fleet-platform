@@ -243,10 +243,10 @@ export class IncidentService implements OnModuleInit {
         const plan = this.planPreparedIncident(prepared, requestId, identity);
         return {
           ...plan,
-          publish: (actual?: IncidentRecord, inserted?: boolean) => {
+          publish: (actual?: IncidentRecord, holdCreated?: boolean) => {
             const created = plan.publish(actual);
-            // Only the commit that created the row pushes; replays do not.
-            if (inserted)
+            // Only the commit that established the hold pushes; replays do not.
+            if (holdCreated)
               this.driverUrgentPushDispatcher?.dispatchIncidentHold(
                 created,
                 requestId,

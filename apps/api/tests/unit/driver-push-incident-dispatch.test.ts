@@ -42,13 +42,13 @@ class FakeDatabase {
   run(tables: Tables, sql: string, values: readonly unknown[]) {
     if (sql.includes("INSERT INTO ops.phase1_incidents")) {
       const id = String(values[0]);
-      const inserted = !tables.incidents.has(id);
       const record = JSON.parse(String(values[14]));
       tables.incidents.set(id, record);
-      return [{ record, inserted }];
+      return [{ record }];
     }
     if (sql.includes("INSERT INTO ops.phase1_driver_matching_suppressions")) {
       if (this.failSuppressionWrite) throw new Error("suppression rejected");
+      const inserted = !tables.suppressions.has(String(values[0]));
       tables.suppressions.set(String(values[0]), {
         source_incident_id: values[0],
         driver_id: values[1],
@@ -60,7 +60,7 @@ class FakeDatabase {
         updated_at: new Date(String(values[6])),
         record: JSON.parse(String(values[7])),
       });
-      return [];
+      return [{ inserted }];
     }
     if (sql.includes("FROM ops.phase1_driver_matching_suppressions")) {
       if (!values.length) return [...tables.suppressions.values()];
@@ -310,7 +310,8 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-8 incident hold push", () =
 
   it("does not send for an incident without a driver", async () => {
     const { incidents, send } = await boot();
-    const { relatedDriverId: _driver, ...withoutDriver } = command;
+    const withoutDriver = { ...command };
+    delete withoutDriver.relatedDriverId;
     await incidents.createIncidentForCommit(withoutDriver);
     await settle(send);
     expect(send).not.toHaveBeenCalled();
@@ -479,7 +480,7 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-8 incident hold push", () =
 describe.skipIf(!REAL_DATABASE_URL)(
   "incident hold push authority against real PostgreSQL",
   () => {
-    it("marks only the first commit as inserted and pushes the round-tripped hold", async () => {
+    it("pushes only for the commit that inserted the hold and reads it back unchanged", async () => {
       const { Pool } = await vi.importActual<typeof import("pg")>("pg");
       const database = new DatabaseService(
         new Pool({ connectionString: REAL_DATABASE_URL }),
