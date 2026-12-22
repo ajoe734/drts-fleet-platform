@@ -608,6 +608,34 @@
         "getTaskForRead returned dueAt 1970-01-01T00:00:00.000Z for a natural-language window",
         "getTaskForRead returned dueAt 1970-01-01T00:00:00.000Z for an inverted window"
       ]
+    },
+    {
+      "by": "Claude re-check of this pull request",
+      "date": "2026-12-22",
+      "based_on_commit": "e19d7e03cee00a50149856738d2d09110241ccfc",
+      "note": "This pull request no longer deletes code: #4075 and #4229 merged the cleanup into dev, and every code and test conflict took dev's version.",
+      "changes": [
+        "Turned the two V02 cases into ordinary assertions; VOICE-QUERY-FILTER-SORT-20261220 (a1398458a) fixed the date window and ordering.",
+        "Turned the two V14 cases into ordinary assertions; DEV-FIX-B04A4C3038D68EFA (#4171) keeps an unknown callback deadline empty.",
+        "Split the typed change case after #3887: an ordinary edit still seals the diff and order version, and a vehicle-need change without capacity proof is not sealed as an ordinary edit."
+      ],
+      "file": {
+        "path": "tests/unit/voice-customer-service/formal-domain-regression.test.ts",
+        "before_blob_sha": "38517afc136f352acbce4551f73dd46c9bd225a8",
+        "after_blob_sha": "6a1c5d031f59bacb27e3a1e4b2ce354eac687faf",
+        "after_sha256": "7fe87a6f109026a6fd119cd2c17d248f03838727f39c5b802c333b3f93184754"
+      },
+      "command": "timeout 170s node_modules/.bin/vitest run tests/unit/voice-customer-service/formal-domain-regression.test.ts tests/unit/voice-customer-service/book.test.ts tests/unit/voice-customer-service/refund.test.ts --maxWorkers=1 --no-file-parallelism",
+      "result": {
+        "exit": 0,
+        "files": 3,
+        "passed": 80,
+        "expected_fail": 0,
+        "todo": 2,
+        "total": 82
+      },
+      "mutation_check": "With assessChange forced to return an ordinary edit, the vehicle-need case fails.",
+      "not_run": "PostgreSQL, the HTTP gateway and the media worker."
     }
   ]
 }

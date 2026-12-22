@@ -6,6 +6,8 @@
 - 本次未啟動 API、資料庫、Asterisk、Docker 或瀏覽器服務，未重新呼叫付費模型，未部署，未修改 active task board；依 repo AGENTS.md，這些 runtime 工作使用既有授權 hosted 環境。既有 hosted run 的結果會明列其候選及範圍。
 - 本文件隨程式與任務補充一起交付 review；**不表示 PR 已合併、已上線、全系統已驗收，亦不表示所有殘留程式已清完。**
 
+> **2026-12-22 更新（Claude 複核）：** 本文是 2026-12-15 的歷史稽核。文中「已刪除」的程式並未經本 PR 合併，而是由 [#4075](https://github.com/ajoe734/drts-fleet-platform/pull/4075)（2026-12-16）與 [#4229](https://github.com/ajoe734/drts-fleet-platform/pull/4229)（2026-12-21）合併進 `dev`；本 PR 現在只帶規格文件與 `formal-domain-regression.test.ts`。V02 的時間窗與排序、V14 的未知回撥期限已在 `dev` 修正，對應案例已改為正常斷言。最新進度以 [2026-12-20 驗證](project-progress-verification-20261220.md)為準。
+
 ## 1. 結論與本輪交付
 
 方向仍是使用者要求的「LLM 在持續對話中理解需求並選擇工具」，包含預約、修改、取消、查詢、客訴、退款、回撥及語意／自主轉人工。正式工具呼叫走同一 gateway/domain，而非數字意圖選單。這次清理的六個 factory 與文字 cue 語言 profile 並沒有正式產品 caller，卻有自己的綠色測試；真正的問題是這些影子實作遮住正式能力缺口，而不是它們已經在 production 承接來電。[正式 controller][controller]、[domain][domain]、[native route][native]可追查該路徑。

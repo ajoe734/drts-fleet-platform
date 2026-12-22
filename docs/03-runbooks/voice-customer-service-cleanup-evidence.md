@@ -1,7 +1,7 @@
 # VCS-CLEANUP-001：53 項盤點逐項處置確認與全 repo reference 證據
 
 > **2026-12-15 後續驗證：** 以下保留 12/08 的查核快照及任務歷史，不代表目前所有殘留已清除。
-> 六個 unit-only factory、孤兒型別與未用語言 heuristic 已在新的清理候選移除；embedded confirmation/state、舊 worker composition 與退休 app 尚有具體搬遷工作。
+> 六個 unit-only factory、孤兒型別與未用語言 heuristic 已由 #4075（2026-12-16）與 #4229（2026-12-21）移除；embedded confirmation/state、舊 worker composition 與退休 app 尚有具體搬遷工作。
 > 請讀[最新驗證](../04-uat/project-remediation-verification-20261215.md)、[逐組測試承接](../04-uat/voice-factory-cleanup-verification-20261215.md)與[V09後續收斂](project-remediation-work-items-20261215.md#v09)。本註記不改寫原卡已記錄的 done／候選歷史。
 
 - 日期：2026-12-08，Asia/Taipei。

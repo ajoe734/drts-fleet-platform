@@ -333,12 +333,9 @@ describe("formal domain queries after test-only factory removal", () => {
     ).not.toHaveBeenCalled();
   });
 
-  // Known formal gaps (work item V02). `it.fails` runs a real assertion that
-  // currently fails; Vitest reports it as "expected fail", separately from
-  // passed. It is NOT a functional pass. Once the fix lands, each case fails with
-  // "Expect test to fail": remove `.fails` in that same change so the
-  // assertion stays as a regression. The cases above run the same list flow
-  // and fail normally if the fixture breaks.
+  // Work item V02. These were expected-fail cases until
+  // VOICE-QUERY-FILTER-SORT-20261220 (a1398458a) made the formal caller apply
+  // the from window and sort by recency; they now guard that fix.
   const secondOrder = "order-formal-2";
   const listRefs = async (
     args: Extract<VoiceAgentToolCall, { name: "list_bookings" }>["args"],
@@ -357,21 +354,15 @@ describe("formal domain queries after test-only factory removal", () => {
     );
   };
 
-  it.fails(
-    "KNOWN GAP V02 (expected to fail): list_bookings applies the from window on the formal caller",
-    async () => {
-      expect(await listRefs({ from: "2026-12-05T00:00:00+08:00" })).toEqual([
-        secondOrder,
-      ]);
-    },
-  );
+  it("V02: list_bookings applies the from window on the formal caller", async () => {
+    expect(await listRefs({ from: "2026-12-05T00:00:00+08:00" })).toEqual([
+      secondOrder,
+    ]);
+  });
 
-  it.fails(
-    "KNOWN GAP V02 (expected to fail): list_bookings returns the most recent booking first, whatever the authorization order",
-    async () => {
-      expect(await listRefs({})).toEqual([secondOrder, ORDER]);
-    },
-  );
+  it("V02: list_bookings returns the most recent booking first, whatever the authorization order", async () => {
+    expect(await listRefs({})).toEqual([secondOrder, ORDER]);
+  });
 
   it.todo(
     "R03 query gap: define and enforce list_bookings status/hint semantics on the formal caller",
@@ -447,9 +438,8 @@ describe("formal preparation keeps changes behind confirmation", () => {
       VoiceAgentToolCall,
       { name: "prepare_booking_change" }
     >["args"]["changes"] = {
-      luggage_count: 2,
-      required_capabilities: ["wheelchair"],
       pickup_point_ref: "point-1",
+      passenger_instructions: "請在大門口等",
     };
     expect(
       await h.ports.executeToolCall(
@@ -471,6 +461,31 @@ describe("formal preparation keeps changes behind confirmation", () => {
       }),
       undefined,
     );
+    expect(h.orders.get(ORDER)).toEqual(before);
+    expect(h.ownedMobility.commitVoiceOrderMutation).not.toHaveBeenCalled();
+  });
+
+  // Since VOICE-W7-REBOOK-PREFLIGHT-20261212 (#3887) a change to vehicle
+  // needs is an ordinary edit only with proof of vehicle capacity. This
+  // fixture has no capacity source, so the change must not be sealed as an
+  // ordinary edit. The replacement flow is covered by that task's tests.
+  it("does not seal a vehicle-need change as an ordinary edit without capacity proof", async () => {
+    const h = fixture();
+    const before = structuredClone(h.orders.get(ORDER));
+    const result = await h.ports.executeToolCall(
+      {
+        name: "prepare_booking_change",
+        args: {
+          booking_ref: ORDER,
+          changes: { luggage_count: 2, required_capabilities: ["wheelchair"] },
+        },
+      },
+      h.context(),
+    );
+    expect(result.outcome).not.toBe("ok");
+    expect(
+      h.repository.createProposal.mock.calls.map(([input]) => input.effect),
+    ).not.toContain("change_booking");
     expect(h.orders.get(ORDER)).toEqual(before);
     expect(h.ownedMobility.commitVoiceOrderMutation).not.toHaveBeenCalled();
   });
@@ -779,9 +794,8 @@ describe("formal identity and callback path", () => {
         String(result.data.callback_ref),
       );
       // Assert the production INSERT parameters captured by the shared SQL
-      // transport. The public task projection has a separate known defect:
-      // mapDbTaskRow turns a null due_at into 1970-01-01 (known-defect cases below).
-      // Do not call that sentinel a caller-confirmed time or a passing readback.
+      // transport. The public projection of a null due_at is covered by the
+      // V14 cases below.
       expect(h.tasks[0]).toMatchObject({
         scheduled_at: scheduledAt,
         due_at: dueAt,
@@ -806,16 +820,12 @@ describe("formal identity and callback path", () => {
     "R03 identity gap: enforce supported OTP methods and offer a working landline flow in the formal caller",
   );
 
-  // Known formal defect (work item V14), same `it.fails` convention as the
-  // V02 cases above. The assertion does not choose the fix: an unknown
-  // deadline may stay null or come from a documented SLA, but it must not be
-  // read back as the 1970 epoch. The schedule cases above run the same flow
-  // and fail normally if the fixture breaks.
-  it.fails.each([
-    "今天下午三點後",
-    "2030-01-01T03:00:00Z..2030-01-01T02:00:00Z",
-  ])(
-    "KNOWN DEFECT V14 (expected to fail): callback readback for %s does not project the 1970 epoch as dueAt",
+  // Work item V14. Expected-fail until DEV-FIX-B04A4C3038D68EFA (#4171) kept
+  // an unknown callback deadline empty. The assertion does not choose the
+  // fix: an unknown deadline may stay null or come from a documented SLA, but
+  // it must not be read back as the 1970 epoch.
+  it.each(["今天下午三點後", "2030-01-01T03:00:00Z..2030-01-01T02:00:00Z"])(
+    "V14: callback readback for %s does not project the 1970 epoch as dueAt",
     async (window) => {
       const h = await callbackFixture();
       const prepared = await h.execute({

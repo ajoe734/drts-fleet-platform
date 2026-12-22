@@ -8,6 +8,8 @@
 
 > **2026-12-15 後續提交（Claude 複核）：** 本文的測試數字與「三個 `it.todo`」均為原提交 `1680265c014b5651bd35f0ac5b3adbb13415457f` 的實跑結果，保留不改。後續提交把其中可寫出不預設修法之斷言的兩項改為 `it.fails`：工作 A 的 from 時間窗與由新到舊排序各一案，工作 C 的兩個未知時間案例；工作 A 的 status/hint 語意與工作 B 仍為 `it.todo`。`it.fails` 會實際執行斷言，缺口存在時 Vitest 另列為 expected fail，**不計入 passed，也不代表功能通過**；修好後該案例會轉為失敗，須在同一修復中移除 `.fails`。修改後同一命令的結果為 3 files / 55 passed / 4 expected fail / 2 todo。已刪檔案在下表改以檔名表示，以通過 Canonical consistency 的路徑引用檢查。
 
+> **2026-12-22 更新（Claude 複核）：** 本文列的刪除與測試遷移是本 PR 原本的版本。實際合併進 `dev` 的是 [#4075](https://github.com/ajoe734/drts-fleet-platform/pull/4075) 與 [#4229](https://github.com/ajoe734/drts-fleet-platform/pull/4229)，兩者的遷移方式不完全相同，例如 `auth`、`callback`、`change`、`query` 四支舊測試在 `dev` 上是改寫而非刪除；以 `dev` 的實際檔案為準。`formal-domain-regression.test.ts` 的 V02、V14 預期失敗案例已改為正常斷言；原本驗加輪椅與行李的改單案例，在 #3887 之後拆成一般改單與「沒有車輛容量證據時不得當成一般改單」兩案。
+
 ## 一、呼叫關係及刪除判斷
 
 正式 HTTP 入口仍為 `VoiceBookingController.executeToolCall`（2793），在同方法 2846 建立 `VoiceDomainToolPorts`，2907 執行 `gateway.executeToolCall(body)`。`VoiceDomainToolPorts.executeToolCall`（379）派送 canonical tools。六 factory 並非六個實際對外 HTTP 入口；問題是維護中存在六套未接線的工具實作與各自的「通過」測試，容易把孤立測試誤當正式能力完成。
