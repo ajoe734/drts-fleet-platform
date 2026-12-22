@@ -17,7 +17,7 @@
 
 ## 本卡費用
 
-- 2026-12-15 授權上限為所有 run 的 provider 加 Geo 合計 US$5。每通的 `usage_upper_micros` 依 Vertex 實際回報的 token 數和既有音訊費率上界估算，含重複輸入，未歸類 token 用輸出價。加上 `geo_micros` 得 `cost_micros`。單位為百萬分之一美元，與供應商帳單可能有差異。零連線且用量空白時 provider 費用為 0。有連線卻缺該連線的用量就停止，金額記為 null。
+- 2026-12-15 授權上限為所有 run 的 provider 加 Geo 合計 US$5；2026-12-22 使用者核准提高為 US$8（僅本卡，見下方「C04 第 20 次收據與第 21 次準備」）。`policy.mjs` 的 `TASK_MAX_BUDGET_USD` 為本卡專屬常數，不改動 `tools/voice-d2-live-provider/budget-and-privacy.mjs` 的共用 `MAX_DISPATCH_BUDGET_USD`（其他 harness 仍沿用 US$5）。門檻公式（已用 + 通數 × `callLimitMicros` ≤ 上限 − 500,000）不變。每通的 `usage_upper_micros` 依 Vertex 實際回報的 token 數和既有音訊費率上界估算，含重複輸入，未歸類 token 用輸出價。加上 `geo_micros` 得 `cost_micros`。單位為百萬分之一美元，與供應商帳單可能有差異。零連線且用量空白時 provider 費用為 0。有連線卻缺該連線的用量就停止，金額記為 null。
 - `prior-spend.mjs` 在雲端認證前以唯讀 Actions 權限核對前次執行紀錄。除已證實未建立 Job 的首輪外，逐筆核對 run ID、候選 SHA、通話、模型及費率，再按用量重算，失敗通話照計。序號只用於發現缺漏。缺收據、缺用量、嘗試重跑或先前已觸發停損時，停止並交 Supervisor 核對。
 - `prior_micros` 加 `run_micros` 得 `cumulative_micros`。啟動前需容納兩通各 US$0.75 並保留 US$0.50 安全餘額。每通達 US$0.60 即停止，剩餘 US$0.15 供延遲用量。這些餘額不列入支出。沿用原卡費率，未挪用其他案例的授權。
 
@@ -415,3 +415,19 @@ Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`
 | GitHub 第 2 次原件已無法下載       | 原件 SHA256 `bd92d74cc6628dee9092fe88ba84c4abd02099dc592c3cb398512a7a0468eace`。兩案停在 api_boot，零連線、零 Geo。[第 3 次](https://github.com/ajoe734/drts-fleet-platform/actions/runs/49450363819) 的 `b489f69a8` 已按原件計入前期費用。`fdb182afc` 僅在原 PR 分支、GitHub 序號 21 缺第 2 次時，核對原 run、SHA、job、失敗與上傳步驟，要求第 3 次收據符合固定 SHA256 與前期零費用。其餘照常逐筆計價，累計必須精確等於 2,607,546，再加 1,500,000 仍須不超過 4,500,000。見 `history-before.log`、`history.mjs`、`history.log`。 |
 
 完整檢查以 `checks.cmd final` 和 `final-checks.txt` 對照受測 SHA。每通仍限 235 秒，兩通各自驗收。只計 `ari_loopback`，待同版 hosted 收據、CI 與獨立審查。原卡、COMPOSE 與 86-RUN smoke 第 2、3 項尚未取得通過證據。
+
+### C04 第 20 次收據與第 21 次準備（US$8 上限）
+
+[第 20 次付費執行](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50956886303)（GitHub 序號 21）受測 `bbc92cd8c61131c1abff88b9d84bca4b520407c3`。B01 選點、`prepare_booking` 均成功後，主連線在 57.6 到 73.3 秒間連續 20 次呼叫 `present_confirmation`；worker 每次都中止正在播的覆誦並重播，覆誦從未播完，終場 `readback_playing`，無決策、七項 DB 全零。同一提案重呼不斷重播並持續累積 token，單通花費 US$0.615141，觸發本卡 `authorizeBudget` 停損，拒絕案未跑。收據：`run_id=50956886303`、`candidate_sha=bbc92cd8c6...`、`stage=budget_stop`、`prior_micros=2,607,546`、`run_micros=615,141`、`cumulative_micros=3,222,687`。原件與雜湊見主工作區 `.local/voice-e2e-live-provider-001-dev-4/7312aed6c/20261222T0258Z/`（`receipt.json`、`17505580854.zip`、`SHA256SUMS`）。
+
+產品定位另開 `VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222`（覆誦播放中同提案重呼 `present_confirmation` 不應中止重播）與 `VOICE-CONFIRM-MODEL-MISBEHAVIOUR-SWEEP-20261222`（離線一次測完確認流程已知的 AI 異常行為），兩者皆已合入 `origin/dev`（`#4311`、`#4312`）並經本卡合併（`2696cdc5c`）。
+
+使用者 2026-12-22 決定：第 21 次兩通（B01 與 B01-reject）都跑，本卡總上限由 US$5 提高到 US$8（累計已用 US$3.222687，兩通授權後上限尚餘約 US$2.78）。依指示完成以下離線修改：
+
+- `policy.mjs` 新增本卡專屬 `TASK_MAX_BUDGET_USD=8.0`，取代原本 import 共用 `MAX_DISPATCH_BUDGET_USD`（`tools/voice-d2-live-provider/budget-and-privacy.mjs` 維持 US$5 不變，供其他 harness 使用）。門檻公式（已用 + 通數 × `callLimitMicros` ≤ 上限 − 500,000）未改。
+- `prior-spend.mjs` 的 `authorizedRun` 判準由 `number===21` 改為 `number===22`（第 21 次收據已確認，下一次待執行是 GitHub 序號 22、本卡第 21 次付費執行）。新增 `verifiedBudgetStop()`，以 sha256 釘住第 21 次(序號21)收據的逐位元組內容（連同 `run_id`、`candidate_sha`、`stage=budget_stop`、單通 B01 `budget_stop=true`、`prior_micros`/`cumulative_micros`），作為該筆歷史唯一可信證據，因為既有逐通迴圈一律拒絕 `budget_stop=true` 的通話。累計上限斷言由 2,607,546 改為 3,222,687。
+- `offline.mjs` 新增「the raised US$8 task cap authorizes run 22...」直接核對 US$3.222687 已用時兩通可放行、超過時（6,000,001）拒絕；既有「budget covers failures across runs...」邊界值隨新上限由 3,000,000/3,000,001 改為 6,000,000/6,000,001；「the real voice-full-booking-sim history...」延伸納入第 21 次真實身分，另新增一項「外觀欄位相符但非逐位元組相同」的 lookalike 收據驗證 sha256 釘選確實拒絕。
+
+本機於 Node 22.23.2 執行：`offline.mjs`＋`guard-probe.mjs` 70 過、`handoff-probe.mjs` 2 過、`preflight`/`budget-and-privacy` 19 過、vitest 4 檔 381 過，皆 0 fail；`eslint`、`prettier --check`、`git diff --check`、workflow YAML 解析均退出 0。未改動 `.github/workflows/voice-full-booking-sim.yml`（既有分支守門與 README-only 排除無需變動）。未在 VM 啟動任何服務、容器或 workflow_dispatch。機器證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/9b121cfa6/20261222T0832Z/`，見 `result.txt`、`offline-guard.log`、`handoff-probe.log`、`preflight-budget.log`、`vitest.log`、`eslint.log`、`prettier.log`、`diffcheck.log`、`yaml.log`、`checks.cmd` 與 `SHA256SUMS`。
+
+待驗：本次推送已獲使用者同意、僅此一次，觸發第 21 次付費執行（GitHub 序號 22）；結果出來後讀收據，兩通各自結果、七項 DB 計數、費用與累計、`present_confirmation` 呼叫次數（含收到 `CONFIRMATION_READBACK_BUSY_INSTRUCTION` 忙碌回覆的次數與相對覆誦開始的時間分布）、覆誦是否播完及播放完成標記次數，皆以 blocker 回報 Supervisor，已證實與未證實分列。之後再推送任何非 README 變更需使用者重新同意。原卡、COMPOSE 與 86-RUN smoke 第 2、3 項仍未取得通過證據。
