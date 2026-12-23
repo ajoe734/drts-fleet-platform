@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -141,7 +141,12 @@ from control_plane.infra.worker_failure_detector import (
     detect_worker_failure_signal,
 )
 from control_plane.infra.worker_evidence import (
+    UNKNOWN_PROVENANCE,
     brief_reason_text,
+    format_worker_failure_summary,
+    normalize_signal_provenance,
+    read_record_provenance,
+    read_worker_evidence,
     record_worker_evidence,
     summarize_worker_failure,
 )
@@ -203,6 +208,7 @@ from common import (
     ROTATION_PRIMARY_SLOT,
     agent_config_for,
     antigravity_rotation_config,
+    antigravity_rotation_path,
     apply_worker_unit_env,
     background_process_pid,
     canonical_relpath,
@@ -227,6 +233,7 @@ from common import (
     task_board_cli_path,
     utc_now,
     write_activity_log,
+    write_json,
 )
 from github_bus import (
     GitHubBusError,
@@ -3104,17 +3111,8 @@ def classify_worker_failure(
 def _worker_failure_label_and_summary(failure: dict[str, Any], reason: str) -> tuple[str, str]:
     """Same formatting as `worker_evidence.summarize_worker_failure`, but from an
     already-computed `failure` mapping instead of reclassifying `reason` with
-    `summarize_worker_failure`'s own unconditional `authorized=True` default.
-    Callers that already hold a signal's `authorized` value (threaded through
-    `classify_worker_failure`) must use this for `worker["last_error_kind"]`/
-    summary text, or an unauthorized citation of the bare group-quota line
-    would get mislabeled quota/terminal purely because it matched the same
-    string worker_evidence re-derives without that context."""
-    label = str(failure.get("label") or "worker failure").strip()
-    summary = brief_reason_text(reason, max_length=220)
-    if label and label.lower() not in summary.lower():
-        summary = f"{label}: {summary}"
-    return label or "worker failure", summary
+    `summarize_worker_failure`'s classification path."""
+    return format_worker_failure_summary(failure, reason)
 
 
 def infer_pause_resume_at(reason: str | None, *, paused_at: datetime | None = None) -> float | None:
@@ -3177,6 +3175,20 @@ def _hydrate_reason_hint_resume_at(state: dict[str, Any], agent_id: str, entry: 
     return hinted
 
 
+def _attach_run_evidence_ref_to_pauses(
+    state: dict[str, Any],
+    worker_run_id: str | None,
+    evidence_ref: str | None,
+) -> None:
+    run_id = str(worker_run_id or "").strip()
+    ref = str(evidence_ref or "").strip()
+    if not run_id or not ref:
+        return
+    for entry in (state.get("provider_pauses") or {}).values():
+        if isinstance(entry, dict) and entry.get("worker_run_id") == run_id and not entry.get("evidence_ref"):
+            entry["evidence_ref"] = ref
+
+
 def pause_provider(
     state: dict[str, Any],
     agent_id: str,
@@ -3185,7 +3197,11 @@ def pause_provider(
     kind: str,
     reset_seconds: int | None = None,
     identity: dict[str, Any] | None = None,
-) -> None:
+    worker_run_id: str | None = None,
+    evidence_ref: str | None = None,
+    signal_source: str | None = None,
+    provider_pause_authorized: bool | None = None,
+) -> str:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     resume_at = (
         datetime.now(timezone.utc).timestamp() + reset_seconds
@@ -3223,11 +3239,22 @@ def pause_provider(
         registry_key = normalized
     if resume_source:
         entry["resume_at_source"] = resume_source
+    run_id = str(worker_run_id or "").strip()
+    if run_id:
+        entry["worker_run_id"] = run_id
+    ev_ref = str(evidence_ref or "").strip()
+    if ev_ref:
+        entry["evidence_ref"] = ev_ref
+    if signal_source is not None or provider_pause_authorized is not None:
+        norm_source, norm_auth = normalize_signal_provenance(signal_source, provider_pause_authorized)
+        entry["signal_source"] = norm_source
+        entry["provider_pause_authorized"] = norm_auth
     provider_pause_registry(state)[registry_key] = entry
     console_log(
         f"{kind} pause: agent={normalized} reset_in={reset_seconds or 0}s reason={reason}",
         quiet=SUPERVISOR_LOG_QUIET,
     )
+    return registry_key
 
 
 def maybe_pause_provider_for_terminal_failure(
@@ -3237,19 +3264,29 @@ def maybe_pause_provider_for_terminal_failure(
     reason: str,
     *,
     authorized: bool = True,
+    signal_source: str | None = None,
 ) -> None:
     failure = classify_worker_failure(config, worker, reason, authorized=authorized)
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if not agent_id:
         return
+    provenance_kwargs: dict[str, Any] = {"worker_run_id": worker.get("run_id")}
+    if signal_source is not None:
+        norm_source, norm_auth = normalize_signal_provenance(signal_source, authorized)
+        provenance_kwargs["signal_source"] = norm_source
+        provenance_kwargs["provider_pause_authorized"] = norm_auth
     if failure.get("kind") == "quota_terminal":
         pause_provider(
             state, agent_id, reason, kind="quota",
             reset_seconds=None if infer_rejected_rate_limit_resume_at(reason) is not None else 14400,
             identity=worker.get("identity"),
+            **provenance_kwargs,
         )
     elif failure.get("kind") == "auth":
-        pause_provider(state, agent_id, reason, kind="auth", reset_seconds=None, identity=worker.get("identity"))
+        pause_provider(
+            state, agent_id, reason, kind="auth", reset_seconds=None, identity=worker.get("identity"),
+            **provenance_kwargs,
+        )
 
 
 def _antigravity_rotation_for_worker(config: dict[str, Any], worker: dict[str, Any]) -> dict[str, Any]:
@@ -3264,6 +3301,64 @@ def _antigravity_rotation_for_worker(config: dict[str, Any], worker: dict[str, A
     return antigravity_rotation_config(settings)
 
 
+def _record_rotation_cooldown_provenance(
+    config: dict[str, Any],
+    provider_key: str,
+    slot: str,
+    *,
+    worker: Mapping[str, Any],
+    evidence_ref: str | None,
+    signal_source: str | None,
+    provider_pause_authorized: bool | None,
+) -> None:
+    path = antigravity_rotation_path(config)
+    data = load_json(path, default={}) or {}
+    if not isinstance(data, dict):
+        data = {}
+    entry = data.get(str(provider_key))
+    if not isinstance(entry, dict):
+        entry = {}
+    norm_source, norm_auth = normalize_signal_provenance(signal_source, provider_pause_authorized)
+    prov: dict[str, Any] = {
+        "worker_run_id": str(worker.get("run_id") or "").strip() or UNKNOWN_PROVENANCE,
+        "queue_event_id": worker.get("queue_event_id"),
+        "task_id": worker.get("task_id"),
+        "signal_source": norm_source,
+        "provider_pause_authorized": norm_auth,
+        "recorded_at": utc_now(),
+    }
+    if evidence_ref:
+        prov["evidence_ref"] = str(evidence_ref).strip()
+    entry[f"{slot}_provenance"] = prov
+    data[str(provider_key)] = entry
+    write_json(path, data)
+
+
+def read_rotation_cooldown_provenance(
+    config: dict[str, Any],
+    provider_key: str,
+    slot: str,
+) -> dict[str, Any]:
+    """Read cooldown provenance without mutating or backfilling legacy entries."""
+    data = load_json(antigravity_rotation_path(config), default={}) or {}
+    entry = data.get(str(provider_key)) if isinstance(data, dict) else None
+    entry = entry if isinstance(entry, dict) else {}
+    try:
+        until = float(entry.get(f"{slot}_until") or 0)
+    except (TypeError, ValueError):
+        until = 0.0
+    provenance = read_record_provenance(entry.get(f"{slot}_provenance"))
+    return {
+        "provider": str(provider_key),
+        "slot": slot,
+        "until": until,
+        "worker_run_id": provenance["worker_run_id"],
+        "evidence_ref": provenance["evidence_ref"],
+        "signal_source": provenance["signal_source"],
+        "provider_pause_authorized": provenance["provider_pause_authorized"],
+    }
+
+
 def maybe_rotate_antigravity_lane(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -3273,6 +3368,7 @@ def maybe_rotate_antigravity_lane(
     reason: str,
     *,
     authorized: bool,
+    signal_source: str | None = None,
 ) -> bool:
     """Handle a quota/capacity failure on a rotation-enabled Antigravity lane by
     cooling the model the worker just used and re-dispatching on the SAME lane so
@@ -3325,10 +3421,13 @@ def maybe_rotate_antigravity_lane(
     other_until = float(cooldowns.get(f"{other}_until", 0) or 0)
 
     terminate_worker_pid(worker.get("pid"))
-    # `authorized` is guaranteed True this far (checked at the top of this
-    # function), so `summarize_worker_failure`'s own classify_failure default
-    # agrees with the already-computed `failure` here.
-    _failure_kind, failure_summary = summarize_worker_failure(config, worker, reason)
+    effective_failure = (
+        failure
+        if failure.get("label")
+        else {**classify_worker_failure(config, worker, reason, authorized=authorized), **failure}
+    )
+    failure_kind, failure_summary = _worker_failure_label_and_summary(effective_failure, reason)
+    norm_source, norm_auth = normalize_signal_provenance(signal_source, authorized)
 
     if other_until > now:
         # Both pools cooling — really pause the lane until the sooner pool frees
@@ -3337,7 +3436,36 @@ def maybe_rotate_antigravity_lane(
         # lane instead of stranding on the paused one.
         resume_at = min(slot_until, other_until)
         reset_seconds = max(1, int(resume_at - now))
-        pause_provider(state, agent_id, failure_summary, kind="quota", reset_seconds=reset_seconds)
+        pause_key = pause_provider(
+            state,
+            agent_id,
+            failure_summary,
+            kind="quota",
+            reset_seconds=reset_seconds,
+            worker_run_id=worker.get("run_id"),
+            signal_source=norm_source,
+            provider_pause_authorized=norm_auth,
+        )
+        finalize_terminal_worker_outcome(
+            config,
+            state,
+            worker,
+            reason,
+            authorized=norm_auth,
+            signal_source=norm_source,
+            failure=effective_failure,
+        )
+        evidence_ref = worker.get("last_evidence_ref")
+        _attach_run_evidence_ref_to_pauses(state, worker.get("run_id"), evidence_ref)
+        _record_rotation_cooldown_provenance(
+            config,
+            agent_id,
+            slot,
+            worker=worker,
+            evidence_ref=evidence_ref,
+            signal_source=norm_source,
+            provider_pause_authorized=norm_auth,
+        )
         write_activity_log(
             config,
             {
@@ -3349,21 +3477,43 @@ def maybe_rotate_antigravity_lane(
                     f"{reset_seconds}s ({failure_summary})."
                 ),
                 "worker_run_id": worker.get("run_id"),
+                "queue_event_id": worker.get("queue_event_id"),
+                "evidence_ref": evidence_ref,
+                "rotation_slot": slot,
+                "pause_scope": pause_key,
+                "signal_source": norm_source,
+                "provider_pause_authorized": norm_auth,
             },
         )
         console_log(
             f"antigravity rotation: {agent_id} both pools cooling; lane paused {reset_seconds}s",
             quiet=SUPERVISOR_LOG_QUIET,
         )
-        finalize_terminal_worker_outcome(config, state, worker, failure_summary)
         return True
 
     # The other pool is warm: retire this worker cleanly (no lane pause, no
     # failure-streak penalty, no reassignment away) and re-dispatch on the SAME
     # lane so the adapter selects the other model.
-    evidence_ref = record_worker_evidence(config, worker, reason)
+    evidence_ref = record_worker_evidence(
+        config,
+        worker,
+        reason,
+        failure_kind=failure_kind,
+        failure_summary=failure_summary,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
+    _record_rotation_cooldown_provenance(
+        config,
+        agent_id,
+        slot,
+        worker=worker,
+        evidence_ref=evidence_ref,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
     worker["last_error"] = failure_summary
-    worker["last_error_kind"] = _failure_kind
+    worker["last_error_kind"] = failure_kind
     worker["last_error_summary"] = failure_summary
     worker["last_evidence_ref"] = evidence_ref
     worker["status"] = "rotated"
@@ -3395,7 +3545,17 @@ def maybe_rotate_antigravity_lane(
     # Re-dispatch itself failed — fall back to a bounded capacity pause so the
     # lane does not spin on an immediate retry.
     reset_seconds = max(1, cooldown_seconds)
-    pause_provider(state, agent_id, failure_summary, kind="capacity", reset_seconds=reset_seconds)
+    pause_provider(
+        state,
+        agent_id,
+        failure_summary,
+        kind="capacity",
+        reset_seconds=reset_seconds,
+        worker_run_id=worker.get("run_id"),
+        evidence_ref=evidence_ref,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
     worker["status"] = "failed"
     worker["last_event_at"] = utc_now()
     finalize_queue_event_record(config, state, worker, "failed", failure_summary)
@@ -3837,6 +3997,7 @@ def maybe_autopause_unhealthy_lane(
             ),
             kind="capacity",
             reset_seconds=int(settings.get("reset_seconds", 1800)),
+            worker_run_id=worker.get("run_id"),
         )
         clear_lane_failure(state, normalized)
 
@@ -3932,6 +4093,7 @@ def active_provider_pause_records(state: dict[str, Any]) -> list[dict[str, Any]]
         resume_at = entry.get("resume_at")
         if resume_at is not None and float(resume_at or 0) <= now_ts:
             continue
+        provenance = read_record_provenance(entry)
         records.append(
             {
                 "agent_id": entry.get("lane_id") or pause_key,
@@ -3940,6 +4102,10 @@ def active_provider_pause_records(state: dict[str, Any]) -> list[dict[str, Any]]
                 "reason": entry.get("reason") or "",
                 "paused_at": entry.get("paused_at"),
                 "resume_at": resume_at,
+                "worker_run_id": provenance["worker_run_id"],
+                "evidence_ref": provenance["evidence_ref"],
+                "signal_source": provenance["signal_source"],
+                "provider_pause_authorized": provenance["provider_pause_authorized"],
             }
         )
     return sorted(records, key=lambda item: str(item.get("paused_at") or ""), reverse=True)
@@ -4961,12 +5127,27 @@ def maybe_trigger_retry_or_fallback(
     reason: str,
     *,
     allow_provider_pause: bool = True,
-    authorized: bool = True,
+    authorized: bool = False,
+    signal_source: str | None = None,
+    failure: dict[str, Any] | None = None,
 ) -> tuple[bool, bool]:
     retry = worker_retry_settings(config, worker.get("provider"))
-    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
-    failure_kind, failure_summary = _worker_failure_label_and_summary(failure, reason)
-    evidence_ref = record_worker_evidence(config, worker, reason)
+    norm_source, norm_auth = normalize_signal_provenance(signal_source, authorized)
+    effective_failure = (
+        failure
+        if (failure is not None and norm_source != UNKNOWN_PROVENANCE)
+        else classify_worker_failure(config, worker, reason, authorized=norm_auth)
+    )
+    failure_kind, failure_summary = _worker_failure_label_and_summary(effective_failure, reason)
+    evidence_ref = record_worker_evidence(
+        config,
+        worker,
+        reason,
+        failure_kind=failure_kind,
+        failure_summary=failure_summary,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
     worker["last_error"] = failure_summary
     worker["last_error_kind"] = failure_kind
     worker["last_error_summary"] = failure_summary
@@ -4986,7 +5167,7 @@ def maybe_trigger_retry_or_fallback(
         return True, True
     if retry_count < max_attempts:
         schedule_worker_retry(config, worker, failure_summary)
-        if failure.get("kind") == "capacity":
+        if effective_failure.get("kind") == "capacity":
             hinted = infer_pause_resume_at(reason)
             current_retry_ts = datetime.fromisoformat(worker["next_retry_at"].replace("Z", "+00:00")).timestamp()
             target_ts = current_retry_ts
@@ -5028,14 +5209,24 @@ def maybe_trigger_retry_or_fallback(
         )
         return True, True
 
-    if failure.get("kind") == "capacity" and allow_provider_pause:
+    if effective_failure.get("kind") == "capacity" and allow_provider_pause and norm_auth:
         agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
         if agent_id:
             reset_seconds = int(
                 worker_retry_settings(config, worker.get("provider")).get("capacity_pause_seconds", 300)
             )
             if reset_seconds > 0:
-                pause_provider(state, agent_id, failure_summary, kind="capacity", reset_seconds=reset_seconds)
+                pause_provider(
+                    state,
+                    agent_id,
+                    failure_summary,
+                    kind="capacity",
+                    reset_seconds=reset_seconds,
+                    worker_run_id=worker.get("run_id"),
+                    evidence_ref=evidence_ref,
+                    signal_source=norm_source,
+                    provider_pause_authorized=norm_auth,
+                )
 
     if retry.get("fallback_mode") == "file_inbox":
         existing_fallback = existing_file_inbox_fallback_run_id(
@@ -5116,25 +5307,49 @@ def finalize_terminal_worker_outcome(
     reason: str,
     *,
     allow_provider_pause: bool = False,
-    authorized: bool = True,
+    authorized: bool = False,
+    signal_source: str | None = None,
+    failure: dict[str, Any] | None = None,
 ) -> bool:
-    reason = resolve_terminal_worker_reason(worker, reason)
-    if allow_provider_pause:
-        maybe_pause_provider_for_terminal_failure(config, state, worker, reason, authorized=authorized)
+    if reason == PREMATURE_EXIT_REASON:
+        detected_signal = detect_worker_failure_signal(worker)
+        if detected_signal is not None:
+            reason = detected_signal.reason
+            signal_source = detected_signal.source
+            authorized = detected_signal.provider_pause_authorized
+            failure = None
+    norm_source, norm_auth = normalize_signal_provenance(signal_source, authorized)
+    if allow_provider_pause and norm_auth:
+        maybe_pause_provider_for_terminal_failure(
+            config,
+            state,
+            worker,
+            reason,
+            authorized=norm_auth,
+            signal_source=norm_source,
+        )
     # Lane-health safety net runs regardless of allow_provider_pause: an
     # unclassified/unauthorized terminal failure (e.g. codex's revoked-token 401
     # that surfaces only as a premature exit) still counts toward the lane's
     # distinct-task failure streak so a dead lane gets paused instead of staying a
     # zero-load magnet for re-dispatch.
-    maybe_autopause_unhealthy_lane(config, state, worker, reason, authorized=authorized)
-    # Use the same `authorized` gate the caller already resolved, not
-    # `summarize_worker_failure`'s unconditional default -- otherwise the
-    # evidence/last_error_kind for an unauthorized citation of the bare
-    # group-quota line would disagree with the classification that actually
-    # governed whether this failure was pause/rotate-authorized.
-    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
-    failure_kind, failure_summary = _worker_failure_label_and_summary(failure, reason)
-    evidence_ref = record_worker_evidence(config, worker, reason)
+    maybe_autopause_unhealthy_lane(config, state, worker, reason, authorized=norm_auth)
+    effective_failure = (
+        failure
+        if (failure is not None and norm_source != UNKNOWN_PROVENANCE)
+        else classify_worker_failure(config, worker, reason, authorized=norm_auth)
+    )
+    failure_kind, failure_summary = _worker_failure_label_and_summary(effective_failure, reason)
+    evidence_ref = record_worker_evidence(
+        config,
+        worker,
+        reason,
+        failure_kind=failure_kind,
+        failure_summary=failure_summary,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
+    _attach_run_evidence_ref_to_pauses(state, worker.get("run_id"), evidence_ref)
     worker["last_error"] = failure_summary
     worker["last_error_kind"] = failure_kind
     worker["last_error_summary"] = failure_summary
@@ -5662,16 +5877,33 @@ def handle_worker_failure_signal(
             note_startup_failure(metadata, failure_reason)
         reason = (f"{PREFLIGHT_PREFIX} CLI {metadata.get('codex_version', 'unknown')} "
                   f"{failure_reason} (model {metadata.get('codex_model') or 'default'})")
-        worker.update(status="interrupted", last_error_kind="codex_startup", last_error=reason,
-                      last_event_at=utc_now(), last_evidence_ref=record_worker_evidence(config, worker, reason))
+        worker.update(
+            status="interrupted",
+            last_error_kind="codex_startup",
+            last_error=reason,
+            last_event_at=utc_now(),
+            last_evidence_ref=record_worker_evidence(
+                config,
+                worker,
+                reason,
+                failure_kind="codex_startup",
+                failure_summary=reason,
+                signal_source=failure_signal.source,
+                provider_pause_authorized=failure_signal.provider_pause_authorized,
+            ),
+        )
         event_id = worker.get("queue_event_id")
         _return_codex_event_to_queue(config, state, event_id, reason)
         write_activity_log(config, {"type": "worker_dispatch_deferred", "provider": worker.get("provider"),
                                     "task_id": worker.get("task_id"), "worker_run_id": worker.get("run_id"),
                                     "queue_event_id": event_id, "message": reason})
         return True, True
+    signal_source, authorized = normalize_signal_provenance(
+        failure_signal.source,
+        failure_signal.provider_pause_authorized,
+    )
     failure = classify_worker_failure(
-        config, worker, failure_reason, authorized=failure_signal.provider_pause_authorized
+        config, worker, failure_reason, authorized=authorized
     )
     if live and failure.get("kind") not in {"auth", "quota_terminal", "capacity"}:
         return False, False
@@ -5680,7 +5912,7 @@ def handle_worker_failure_signal(
     transient = "" if live else f" transient={'yes' if failure.get('transient') else 'no'}"
     console_log(
         f"{prefix}: provider={worker.get('provider')} task={worker.get('task_id')} "
-        f"kind={failure.get('label')}{transient} source={failure_signal.source} reason={failure_reason}",
+        f"kind={failure.get('label')}{transient} source={signal_source} reason={failure_reason}",
         quiet=SUPERVISOR_LOG_QUIET,
     )
     if maybe_rotate_antigravity_lane(
@@ -5690,14 +5922,14 @@ def handle_worker_failure_signal(
         worker,
         failure,
         failure_reason,
-        authorized=failure_signal.provider_pause_authorized,
+        authorized=authorized,
+        signal_source=signal_source,
     ):
         return True, True
 
     if live:
         terminate_worker_pid(worker.get("pid"))
 
-    authorized = failure_signal.provider_pause_authorized
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if failure.get("kind") == "quota_terminal" and authorized and agent_id:
         pause_provider(
@@ -5709,6 +5941,9 @@ def handle_worker_failure_signal(
             # textual hints retain the existing four-hour minimum.
             reset_seconds=None if infer_rejected_rate_limit_resume_at(failure_reason) is not None else 14400,
             identity=worker.get("identity"),
+            worker_run_id=worker.get("run_id"),
+            signal_source=signal_source,
+            provider_pause_authorized=authorized,
         )
     if failure.get("kind") == "auth" and authorized and agent_id:
         pause_provider(
@@ -5718,6 +5953,9 @@ def handle_worker_failure_signal(
             kind="auth",
             reset_seconds=None,
             identity=worker.get("identity"),
+            worker_run_id=worker.get("run_id"),
+            signal_source=signal_source,
+            provider_pause_authorized=authorized,
         )
     if failure.get("kind") == "capacity" and current_mode == "coordination":
         reset_seconds = int(
@@ -5730,8 +5968,19 @@ def handle_worker_failure_signal(
                 failure_reason,
                 kind="capacity",
                 reset_seconds=reset_seconds,
+                worker_run_id=worker.get("run_id"),
+                signal_source=signal_source,
+                provider_pause_authorized=authorized,
             )
-        finalize_terminal_worker_outcome(config, state, worker, failure_reason, authorized=authorized)
+        finalize_terminal_worker_outcome(
+            config,
+            state,
+            worker,
+            failure_reason,
+            authorized=authorized,
+            signal_source=signal_source,
+            failure=failure,
+        )
         return True, True
 
     if is_transient_worker_failure(config, worker, failure_reason, authorized=authorized):
@@ -5743,6 +5992,8 @@ def handle_worker_failure_signal(
             failure_reason,
             allow_provider_pause=authorized,
             authorized=authorized,
+            signal_source=signal_source,
+            failure=failure,
         )
         if handled:
             return True, changed
@@ -5752,7 +6003,16 @@ def handle_worker_failure_signal(
             worker_retry_settings(config, worker.get("provider")).get("capacity_pause_seconds", 300)
         )
         if reset_seconds > 0:
-            pause_provider(state, agent_id, failure_reason, kind="capacity", reset_seconds=reset_seconds)
+            pause_provider(
+                state,
+                agent_id,
+                failure_reason,
+                kind="capacity",
+                reset_seconds=reset_seconds,
+                worker_run_id=worker.get("run_id"),
+                signal_source=signal_source,
+                provider_pause_authorized=authorized,
+            )
 
     reassigned_to = maybe_reassign_task_after_worker_failure(
         config,
@@ -5771,7 +6031,15 @@ def handle_worker_failure_signal(
         finalize_queue_event_record(config, state, worker, "completed")
         return True, True
 
-    finalize_terminal_worker_outcome(config, state, worker, failure_reason, authorized=authorized)
+    finalize_terminal_worker_outcome(
+        config,
+        state,
+        worker,
+        failure_reason,
+        authorized=authorized,
+        signal_source=signal_source,
+        failure=failure,
+    )
     return True, True
 
 
@@ -7397,7 +7665,7 @@ def _chair_review_summary_lines(
         covered = lanes_covered_by_pause(config, report, entry) if isinstance(entry, dict) else []
         affects_text = f" affects={','.join(covered)}" if covered else ""
         provider_lines.append(
-            f"- {item.get('agent_id')}: kind={item.get('kind')} paused_at={item.get('paused_at') or '-'}{resume_text}{affects_text} reason={brief_reason_text(item.get('reason'), max_length=180)}"
+            f"- {item.get('agent_id')}: kind={item.get('kind')} paused_at={item.get('paused_at') or '-'}{resume_text}{affects_text} run={item.get('worker_run_id')} source={item.get('signal_source')} reason={brief_reason_text(item.get('reason'), max_length=180)}"
         )
     if not provider_lines:
         provider_lines.append("- none")
