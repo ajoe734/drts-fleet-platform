@@ -100,7 +100,8 @@ function parseBody(body) {
 }
 
 /**
- * @param ua `dial(callId)`, `play(media)` and `hangup()` of the selected UA.
+ * @param ua `dial(callId, { snapshots })`, `play(media)` and `hangup()` of the
+ * selected UA. With `snapshots` it also reports speech that is still going on.
  * @param selectTurn Judges which case turn the assistant audio asked for.
  * Without it only a readback bound by the formal API can release a reply.
  * @param readReceipt Reads the durable receipt of one operation and returns
@@ -130,6 +131,7 @@ export function createCallSource({
   const lateBargeIns = [];
   const played = [];
   const foreign = { ari: 0, voiceApi: 0 };
+  const unmatchedTools = [];
   const rtp = {};
 
   let observer;
@@ -191,8 +193,9 @@ export function createCallSource({
   // ---- identity: SIP Call-ID -> caller channel -> admitted session --------
 
   let callerChannelId;
+  let provider;
   let providerSessionIdHash;
-  const wireCalls = new Set();
+  const wireCalls = new Map();
   const admissions = new Map();
   const sessionId = () => admissions.get(callerChannelId);
   const sessionIdHash = () => hashId("session", sessionId());
@@ -212,6 +215,9 @@ export function createCallSource({
   let confirmation = null;
   let presentations = 0;
   let cancelBargeIn;
+  // An interruption without a fixed offset depends on what is being said, so
+  // the assistant must be recognised while it is still speaking.
+  const judgesWhilePlaying = [...refs.offsets.values()].includes(null);
 
   function publish(atMs = clock.now()) {
     const { bound, phase, startedAtMs, turnId } = live;
@@ -277,9 +283,11 @@ export function createCallSource({
     }
     const heard = live;
     const { phase } = heard;
+    heard.judging = true;
     Promise.resolve()
-      .then(() => selectTurn({ phase, audio: frame.audio ?? null }))
+      .then(() => selectTurn({ phase, audio: frame.audio }))
       .then((choice) => {
+        heard.judging = false;
         if (live !== heard || heard.phase !== phase || heard.bound) return;
         choose(choice?.turnId ?? null, choice?.reason ?? null, frame.audio);
         if (heard.turnId) publish();
@@ -295,10 +303,17 @@ export function createCallSource({
       playbackIdHash: hashId("playback", `${callId}/${frame.id}`),
       turnId: null,
       bound: null,
+      judging: false,
       interrupted: false,
     };
     bindReadback();
-    if (!live.bound) judge(frame);
+  }
+
+  /** All that was heard so far of speech that is still going on. */
+  function speechHeard(frame) {
+    if (!judgesWhilePlaying || live?.phase !== "playing") return;
+    // While one snapshot is judged, the next ones repeat it and add to it.
+    if (!live.bound && !live.turnId && !live.judging) judge(frame);
   }
 
   function speechEnded(frame) {
@@ -331,6 +346,8 @@ export function createCallSource({
       }
       case "speech_started":
         return speechStarted(frame);
+      case "speech_heard":
+        return speechHeard(frame);
       case "speech_ended":
         return speechEnded(frame);
       case "played":
@@ -377,15 +394,32 @@ export function createCallSource({
 
   /** One NativeProviderObservation. It names no call, so run one per Worker. */
   function observeProvider({ event_type: type, ...observation }) {
+    provider = observation.provider;
     if (type === "provider_connected") {
       providerSessionIdHash = observation.connection_sha256;
       readyWhenBound();
     } else if (type === "arguments_complete") {
-      wireCalls.add(observation.call_id_sha256);
+      wireCalls.set(observation.call_id_sha256, observation);
     }
   }
 
+  // Gemini's adapter sends `<connection generation>:<wire ID>`. The provider
+  // observation hashes the wire ID alone.
+  function wireCallOf(name, { providerCallId, providerConnectionGeneration }) {
+    const prefix =
+      provider === "gemini_vertex" ? `${providerConnectionGeneration}:` : "";
+    if (!providerCallId.startsWith(prefix)) return undefined;
+    const wireId = providerCallId.slice(prefix.length);
+    const call = wireCalls.get(
+      createHash("sha256").update(wireId).digest("hex"),
+    );
+    return call?.tool_name === name ? call : undefined;
+  }
+
   // ---- formal Voice API ---------------------------------------------------
+
+  // The Worker sends camelCase bodies. Replies are read here before the Worker
+  // converts them, so their keys are the snake_case names the API puts on the wire.
 
   const confirmations = new Map();
   const confirmedOperations = new Map();
@@ -417,23 +451,23 @@ export function createCallSource({
       return fail("voice_api_malformed_tool_request");
     const decision =
       name === "respond_to_confirmation" ? args.decision : undefined;
+    const toolCallIdHash = hashId("tool_call", providerCallId);
+    const wireCall = wireCallOf(name, trustedContext);
+    if (!wireCall) unmatchedTools.push({ name, toolCallIdHash });
     exchange.tool = {
       name,
       decision,
       proposalRef: args.proposal_ref,
       identity: {
-        toolCallIdHash: hashId("tool_call", providerCallId),
+        toolCallIdHash,
         requestIdHash: exchange.requestId
           ? hashId("request", exchange.requestId)
           : undefined,
         workerSessionIdHash: sessionIdHash(),
-        providerSessionIdHash,
+        // The connection that asked, which need not be the newest one.
+        providerSessionIdHash: wireCall?.connection_sha256,
         source: "formal_api",
-        origin: wireCalls.has(
-          createHash("sha256").update(providerCallId).digest("hex"),
-        )
-          ? "provider_wire"
-          : undefined,
+        origin: wireCall && "provider_wire",
       },
     };
     during("tool_call_started", {
@@ -576,7 +610,7 @@ export function createCallSource({
     const item = confirmations.get(confirmationId);
     if (!item || body?.armed !== true || item.armed) return;
     item.armed = true;
-    item.playbackGeneration = generation = body.playbackGeneration;
+    item.playbackGeneration = generation = body.playback_generation;
     during("proposal_presented", {
       ...proposalFields(item),
       expiresMs: item.expiresMs,
@@ -588,10 +622,14 @@ export function createCallSource({
   // The API responses carry neither the queue nor the ring limit. Both must
   // come from the pinned setup. They are never guessed.
   function handoffReserved({ reservation } = {}) {
-    if (!reservation || reservation.handoffId !== requestedHandoffId) return;
-    const { handoffId, agentId, expectedBridgeAttempt, leaseEpoch } =
-      reservation;
-    const key = `${handoffId}/${expectedBridgeAttempt}`;
+    if (!reservation || reservation.handoff_id !== requestedHandoffId) return;
+    const {
+      handoff_id: handoffId,
+      agent_id: agentId,
+      expected_bridge_attempt: bridgeAttempt,
+      lease_epoch: leaseEpoch,
+    } = reservation;
+    const key = `${handoffId}/${bridgeAttempt}`;
     if (attempt?.key === key) return;
     const queueId = handoff?.queueId;
     const ringTimeoutMs = handoff?.ringTimeoutMs;
@@ -602,7 +640,7 @@ export function createCallSource({
       key,
       handoffId,
       agentId,
-      bridgeAttempt: expectedBridgeAttempt,
+      bridgeAttempt,
       leaseEpoch,
       reservedLeaseEpoch: leaseEpoch,
       attemptIdHash: hashId("handoff_attempt", key),
@@ -626,31 +664,31 @@ export function createCallSource({
     if (known && action === "pbx-dial-origin")
       attempt.agentChannelId ??= request?.proof?.agentChannelId;
     if (known && action === "pbx-takeover")
-      attempt.leaseEpoch = body?.reboundLeaseEpoch ?? body?.session?.leaseEpoch;
+      attempt.leaseEpoch = body?.rebound_lease_epoch;
     if (known && action === "pbx-completion")
-      attempt.leaseEpoch = body?.leaseEpoch;
+      attempt.leaseEpoch = body?.lease_epoch;
     if (action !== "pbx-media-ack") return;
     const { session, handoff: item } = body ?? {};
-    if (item?.handoffStatus !== "connected") return;
+    if (item?.handoff_status !== "connected") return;
     if (!known)
       return during("handoff_media_ack", {
         attemptIdHash: hashId(
           "handoff_attempt",
-          `${handoffId}/${item.bridgeAttempts}`,
+          `${handoffId}/${item.bridge_attempts}`,
         ),
       });
     const bound =
-      item.handoffId === handoffId &&
-      item.bridgeAttempts === attempt.bridgeAttempt &&
+      item.handoff_id === handoffId &&
+      item.bridge_attempts === attempt.bridgeAttempt &&
       attempt.leaseEpoch > attempt.reservedLeaseEpoch &&
-      session?.leaseEpoch === attempt.leaseEpoch;
+      session?.lease_epoch === attempt.leaseEpoch;
     during(
       "handoff_media_ack",
       attemptFields(
         bound
           ? attempt.leaseIdHash
-          : hashId("lease", `${attempt.key}/unbound/${session?.leaseEpoch}`),
-        String(item.assignedAgentId),
+          : hashId("lease", `${attempt.key}/unbound/${session?.lease_epoch}`),
+        String(item.assigned_agent_id),
       ),
     );
   }
@@ -680,8 +718,8 @@ export function createCallSource({
     const { scope, id, rest, body, ours } = exchange;
     const result = envelope?.data;
     if (scope === "pbx" && id === "admissions") {
-      if (!accepted(status) || !present(result?.sessionId)) return;
-      admissions.set(body?.providerCallId, result.sessionId);
+      if (!accepted(status) || !present(result?.session_id)) return;
+      admissions.set(body?.providerCallId, result.session_id);
       return readyWhenBound();
     }
     if (!ours) return;
@@ -736,7 +774,7 @@ export function createCallSource({
     source: {
       subscribe(callbacks) {
         observer = callbacks;
-        ua.dial(callId);
+        ua.dial(callId, { snapshots: judgesWhilePlaying });
         return () => {
           observer = undefined;
           cancelBargeIn?.();
@@ -767,6 +805,7 @@ export function createCallSource({
         lateBargeIns,
         dialFailures,
         foreign,
+        unmatchedTools,
       }),
   };
 }

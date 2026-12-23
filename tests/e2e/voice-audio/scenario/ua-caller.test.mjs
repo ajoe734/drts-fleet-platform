@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -193,6 +194,35 @@ test("the caller reports what it heard and sends the clip mixed with its noise",
     Math.max(-32768, Math.min(32767, value + hiss[i % hiss.length])),
   );
   assert.deepEqual(find(sentSamples(directory), mixed), mixed);
+});
+
+test("with snapshots the caller also reports speech that is still going on", async (t) => {
+  const { ua, frames, arrival } = start(t);
+  const spoke = arrival("speech_ended");
+  ua.dial("call@test", { snapshots: true });
+  const { id, atMs, audio } = await spoke;
+  ua.hangup();
+  assert.equal((await ua.exited).code, 0);
+  const pcm = ({ path }) => readFileSync(path).subarray(44);
+  const started = frames.findIndex(({ type }) => type === "speech_started");
+  const heard = frames.slice(started + 1, -3);
+  assert.deepEqual(
+    heard.map((frame) => [frame.type, frame.id, frame.audio.duration_ms]),
+    [
+      ["speech_heard", id, 500],
+      ["speech_heard", id, 1000],
+    ],
+  );
+  for (const frame of heard) {
+    assert.ok(frame.atMs <= atMs);
+    const part = pcm(frame.audio);
+    assert.equal(part.length, frame.audio.duration_ms * 16);
+    assert.deepEqual(part, pcm(audio).subarray(0, part.length));
+    assert.equal(
+      createHash("sha256").update(readFileSync(frame.audio.path)).digest("hex"),
+      frame.audio.sha256,
+    );
+  }
 });
 
 test("a changed clip, an unknown clip and a failed call cannot be spoken", async (t) => {

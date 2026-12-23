@@ -27,6 +27,7 @@ ULAW_SILENCE = b"\xff"
 LOUD_RMS = 300
 ONSET_FRAMES = 3
 QUIET_FRAMES = 35
+SNAPSHOT_FRAMES = 25
 
 
 def now_us():
@@ -57,14 +58,19 @@ def rms(pcm):
 
 
 class SpeechDetector:
-    """Split what the caller hears into stretches of speech."""
+    """Split what the caller hears into stretches of speech.
 
-    def __init__(self, report):
+    With snapshots, also report all that was heard so far every 500 ms while it is audible.
+    """
+
+    def __init__(self, report, snapshots):
         self.report = report
+        self.snapshots = snapshots
         self.count = 0
         self.speech = None
         self.loud = []
         self.quiet = 0
+        self.unreported = 0
 
     def frame(self, pcm, at_us):
         loud = rms(pcm) >= LOUD_RMS
@@ -74,12 +80,16 @@ class SpeechDetector:
                 self.count += 1
                 self.speech = [heard for heard, _ in self.loud]
                 self.report("speech_started", self.loud[0][1], id=self.count)
-                self.loud, self.quiet = [], 0
+                self.loud, self.quiet, self.unreported = [], 0, ONSET_FRAMES
             return
         self.speech.append(pcm)
         self.quiet = 0 if loud else self.quiet + 1
+        self.unreported += 1
         if self.quiet == QUIET_FRAMES:
             self.finish(at_us)
+        elif self.snapshots and loud and self.unreported >= SNAPSHOT_FRAMES:
+            self.unreported = 0
+            self.report("speech_heard", at_us, id=self.count, pcm=b"".join(self.speech))
 
     def finish(self, at_us):
         if self.speech is None:
@@ -90,12 +100,12 @@ class SpeechDetector:
 
 
 class CallerPort(pj.AudioMediaPort):
-    def __init__(self, report):
+    def __init__(self, report, snapshots):
         super().__init__()
         self.report = report
         self.clips = deque()
         self.playing = None
-        self.detector = SpeechDetector(report)
+        self.detector = SpeechDetector(report, snapshots)
         self.invalid_frame = False
         profile = pj.MediaFormatAudio()
         profile.init(pj.PJMEDIA_FORMAT_L16, 8000, 1, 20000, 16)
@@ -130,7 +140,7 @@ class CallerPort(pj.AudioMediaPort):
         self.detector.frame(bytes(pcm), now_us())
 
 
-def run(directory, call_id, output):
+def run(directory, call_id, output, snapshots):
     reports = queue.SimpleQueue()
     commands = queue.SimpleQueue()
 
@@ -142,10 +152,12 @@ def run(directory, call_id, output):
             item = reports.get()
             pcm = item.pop("pcm", None)
             if pcm is not None:
-                path = directory / f"heard-{item['id']}.wav"
+                duration_ms = len(pcm) // 16
+                part = f"-{duration_ms}ms" if item["type"] == "speech_heard" else ""
+                path = directory / f"heard-{item['id']}{part}.wav"
                 write_wav(path, pcm)
                 item["audio"] = {
-                    "path": str(path), "sha256": sha256(path.read_bytes()), "duration_ms": len(pcm) // 16,
+                    "path": str(path), "sha256": sha256(path.read_bytes()), "duration_ms": duration_ms,
                 }
             print(json.dumps(item), file=output, flush=True)
 
@@ -183,7 +195,7 @@ def run(directory, call_id, output):
         account = pj.Account()
         account.create(config)
         call = Call(account)
-        port = CallerPort(report)
+        port = CallerPort(report, snapshots)
         options = pj.CallOpParam(True)
         options.opt.audioCount = 1
         options.opt.videoCount = 0
@@ -242,7 +254,7 @@ if __name__ == "__main__":
     observations = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
     try:
-        run(Path(sys.argv[1]), sys.argv[2], observations)
+        run(Path(sys.argv[1]), sys.argv[2], observations, "--snapshots" in sys.argv[3:])
     except ValueError as error:
         sys.exit(str(error))
     except pj.Error:

@@ -45,8 +45,9 @@ export function createUaCaller({
   }
 
   return {
-    dial(callId) {
-      child = spawn(python, ["-B", SCRIPT, directory, callId], {
+    dial(callId, { snapshots = false } = {}) {
+      const options = snapshots ? ["--snapshots"] : [];
+      child = spawn(python, ["-B", SCRIPT, directory, callId, ...options], {
         stdio: ["pipe", "pipe", "pipe"],
       });
       child.stdin.on("error", () => {}); // The exit below reports a lost UA.

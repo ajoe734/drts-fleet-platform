@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createApiObserverCore } from "../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { createCallSource } from "./call-source.mjs";
 import { executeCase } from "./execution.mjs";
+import { formalReply } from "./formal-wire.mjs";
 import { compileCase, indexPlaybackAssets } from "./timeline.mjs";
 import {
   VERIFICATION_REASONS,
@@ -12,8 +14,9 @@ import {
   verifyScenarioRun,
 } from "./verification.mjs";
 
-// Offline only. The clock, UA, PBX, provider and API replies are stand-ins in
-// the wire format of the real ones. Nothing below proves a hosted call.
+// Offline only. The clock, UA, PBX, provider and API replies are stand-ins.
+// Replies are what the controllers return, sent through the API's own response
+// serializer. Nothing below proves a hosted call.
 
 const CALL = "scenario-call@127.0.0.1";
 const CARRIER = "1766480000.1";
@@ -85,12 +88,18 @@ function harness(caseId, options = {}) {
     clock,
     wallNow: () => Date.parse("2026-12-23T00:00:00Z") + clock.now(),
     ua: {
-      dial: (callId) => ua.dialed.push(callId),
+      dial: (callId, { snapshots }) => {
+        ua.dialed.push(callId);
+        ua.snapshots = snapshots;
+      },
       play: (media) => ua.played.push({ atMs: clock.now(), ...media }),
       hangup: () => ua.hangups++,
     },
-    selectTurn: ({ audio }) =>
-      audio && { turnId: audio.prompts, reason: "test transcript" },
+    // Without audio this throws, and a failed judgement stops the case.
+    selectTurn: ({ audio }) => ({
+      turnId: audio.prompts,
+      reason: "test transcript",
+    }),
     readReceipt: async (request) => {
       reads.push(request);
       const { operationRef } = request;
@@ -141,34 +150,45 @@ function harness(caseId, options = {}) {
     provider: (event_type, fields = {}) =>
       line.observeProvider({
         event_type,
+        provider: "openai",
         connection_sha256: "provider-connection",
         ...fields,
       }),
     async api(path, body, data, status = 201) {
-      reply = Response.json({ data }, { status });
+      reply = formalReply(data, status);
+      const sent = await reply.clone().text();
       const response = await voiceApi(`${LINE}/${path}`, {
         method: "POST",
-        headers: { "x-request-id": `request-${++requests}` },
+        headers: { "content-type": "application/json" },
         body: Buffer.from(JSON.stringify(body)),
       });
       // The Worker still gets the untouched reply.
       assert.equal(response.status, status);
-      assert.deepEqual(await response.json(), { data });
+      assert.equal(await response.text(), sent);
       await settle();
     },
-    /** One formal tool round trip that the provider wire asked for. */
+    /**
+     * One formal tool round trip that the provider wire asked for. `wire`
+     * changes what the provider observer saw, `call` what the Worker sent.
+     */
     async tool(name, args, data, extra = {}) {
-      const providerCallId = `wire-${++requests}`;
+      const wireId = extra.wireId ?? `wire-${++requests}`;
       h.provider("arguments_complete", {
-        call_id_sha256: sha256(providerCallId),
+        call_id_sha256: sha256(wireId),
         tool_name: name,
+        ...extra.wire,
       });
       h.step();
       await h.api(
         `sessions/${extra.session ?? SESSION}/tool-executions`,
         {
           toolCall: { name, args },
-          trustedContext: { voiceSessionId: SESSION, providerCallId },
+          trustedContext: {
+            voiceSessionId: SESSION,
+            providerCallId: wireId,
+            providerConnectionGeneration: 1,
+            ...extra.call,
+          },
         },
         { tool: name, outcome: "ok", data, ...extra.result },
         extra.status,
@@ -186,7 +206,7 @@ function harness(caseId, options = {}) {
       });
       await settle();
     },
-    async session({ provider = true } = {}) {
+    async session({ provider = true, admitted = true } = {}) {
       h.uaFrame("calling", { callId: CALL });
       h.step();
       const channel = { id: CARRIER, name: "PJSIP/trunk-00000001" };
@@ -198,11 +218,12 @@ function harness(caseId, options = {}) {
       h.step();
       h.uaFrame("rtp", { direction: "ua_to_pbx_rtp" });
       h.step();
-      await h.api(
-        "pbx/admissions",
-        { providerAccountId: "account", dnis: "0", providerCallId: CARRIER },
-        { sessionId: SESSION, epoch: 1 },
-      );
+      if (admitted)
+        await h.api(
+          "pbx/admissions",
+          { providerAccountId: "account", dnis: "0", providerCallId: CARRIER },
+          { sessionId: SESSION, epoch: 1, expiresIn: 60 },
+        );
       h.step();
       if (provider) h.provider("provider_connected");
       await settle();
@@ -226,7 +247,12 @@ function harness(caseId, options = {}) {
       h.api(
         `sessions/${SESSION}/confirmations/confirmation-${ref}-${version}/readback-completed`,
         { playbackSequence: 9, playbackGeneration },
-        { armed, playbackSequence: 9, playbackGeneration },
+        {
+          armed,
+          confirmationId: `confirmation-${ref}-${version}`,
+          playbackSequence: 9,
+          playbackGeneration,
+        },
       ),
     async readback(ref, version = 1) {
       await h.presented(ref, version);
@@ -290,9 +316,23 @@ function harness(caseId, options = {}) {
     },
     async takeover() {
       h.step();
-      await h.handoff("pbx-takeover", {}, { session: { leaseEpoch: 2 } });
+      await h.handoff(
+        "pbx-takeover",
+        { agentId: AGENT },
+        {
+          session: { voiceSessionId: SESSION, leaseEpoch: 2 },
+          handoff: { handoffId: "handoff-1", handoffStatus: "connecting" },
+          reboundLeaseEpoch: 2,
+          expectedBridgeAttempt: 1,
+          expectedSessionVersion: 5,
+        },
+      );
       h.step();
-      await h.handoff("pbx-completion", {}, { leaseEpoch: 3 });
+      await h.handoff(
+        "pbx-completion",
+        {},
+        { sessionVersion: 6, leaseEpoch: 3 },
+      );
       h.step();
     },
     ack: (overrides = {}, target) =>
@@ -332,6 +372,42 @@ async function reserved(options) {
   await h.reserve();
   return h;
 }
+
+test("stand-in replies carry the key names that apps/api really sends", async () => {
+  // Bound to the running API: this is the interceptor AppModule registers.
+  const appModule = readFileSync(
+    new URL("../../../../apps/api/src/app.module.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    appModule,
+    /provide: APP_INTERCEPTOR,\s*useClass: SnakeCaseInterceptor/u,
+  );
+  const admission = { sessionId: SESSION, epoch: 1, expiresIn: 60 };
+  const envelope = await formalReply(admission).json();
+  assert.deepEqual(envelope.data, {
+    session_id: SESSION,
+    epoch: 1,
+    expires_in: 60,
+  });
+  assert.ok(envelope.meta.request_id);
+
+  // A reply that skipped the serializer is not one the API can send.
+  for (const [reply, waitingFor] of [
+    [formalReply(admission), null],
+    [Response.json({ data: admission }), "session_ready"],
+  ]) {
+    const h = harness("VA-B01");
+    await h.session({ admitted: false });
+    await h.line.observeFetch(async () => reply)(`${LINE}/pbx/admissions`, {
+      method: "POST",
+      body: JSON.stringify({ providerCallId: CARRIER }),
+    });
+    assert.equal(h.line.diagnostics().waitingFor, waitingFor);
+    h.controller.abort();
+    await h.done;
+  }
+});
 
 test("VA-H08 stops at the two-way step: caller-leg RTP and a valid ACK are not two-way speech", async () => {
   const h = await reserved({
@@ -757,12 +833,10 @@ test("VA-R09 really hangs up, then names the audit it cannot observe", async () 
   assert.equal(result.gaps[0].target.type, "sip_bye");
 });
 
-test("VA-R05 interrupts the progress speech and waits for the durable receipt", async () => {
-  const h = harness("VA-R05", {
-    source: {
-      selectTurn: () => ({ turnId: "utt_r05_01", reason: "progress" }),
-    },
-  });
+/** VA-R05 until the assistant can report its progress. */
+async function accepted(options) {
+  const h = harness("VA-R05", options);
+  assert.equal(h.ua.snapshots, true);
   await h.session();
   await h.decide(
     "p1",
@@ -772,9 +846,35 @@ test("VA-R05 interrupts the progress speech and waits for the durable receipt", 
   );
   h.step();
   h.uaFrame("speech_started", { id: 1 });
-  h.step(60);
   await settle();
+  return h;
+}
+/** Another 500 ms of the same speech, and what it sounds like by now. */
+async function heardSoFar(h, prompts) {
+  h.step(500);
+  const sha = `heard-1-${h.clock.now()}`;
+  h.uaFrame("speech_heard", { id: 1, audio: { sha256: sha, prompts } });
+  await settle();
+  return sha;
+}
+
+test("VA-R05 interrupts the progress speech it recognised and waits for the durable receipt", async () => {
+  const h = await accepted();
+  await heardSoFar(h); // Not enough of the sentence yet.
+  assert.deepEqual(h.ua.played, []);
+  const decisive = await heardSoFar(h, "utt_r05_01");
   assert.equal(h.ua.played.length, 1);
+  await heardSoFar(h, "utt_r05_01");
+  assert.equal(h.ua.played.length, 1);
+  assert.deepEqual(
+    h.line
+      .diagnostics()
+      .turnChoices.map((item) => [item.phase, item.audioSha256, item.turnId]),
+    [
+      ["playing", "heard-1-" + (h.ua.played[0].atMs - 500), null],
+      ["playing", decisive, "utt_r05_01"],
+    ],
+  );
   await h.tool(
     "get_operation_status",
     {},
@@ -791,6 +891,158 @@ test("VA-R05 interrupts the progress speech and waits for the durable receipt", 
   const [receipt] = h.seen("receipt_committed");
   assert.equal(receipt.eventRef, "evt_r05_final");
   assert.equal(receipt.operationIdHash, "operation#operation-p1");
+});
+
+test("VA-R05 stays silent unless the assistant was recognised while speaking", async () => {
+  const ended = (h, prompts) => {
+    h.step(200);
+    h.uaFrame("speech_ended", { id: 1, audio: { sha256: "all", prompts } });
+    return settle();
+  };
+  const verdict = Promise.withResolvers();
+  const cases = {
+    unrecognised: async (h) => {
+      await heardSoFar(h);
+      await heardSoFar(h);
+      await ended(h);
+    },
+    "recognised only afterwards": async (h) => {
+      await heardSoFar(h);
+      await ended(h, "utt_r05_01");
+    },
+    "judged too late": async (h) => {
+      await heardSoFar(h, "utt_r05_01");
+      await heardSoFar(h, "utt_r05_01"); // One judgement at a time.
+      await ended(h);
+      verdict.resolve({ turnId: "utt_r05_01" });
+      await settle();
+    },
+    // A UA that sends no snapshot leaves nothing to judge while it plays.
+    "never heard in part": async (h) => {
+      h.step(1500);
+      await ended(h, "utt_r05_01");
+    },
+  };
+  for (const [name, play] of Object.entries(cases)) {
+    const judged = [];
+    const h = await accepted({
+      source: {
+        selectTurn({ phase, audio }) {
+          judged.push(phase);
+          if (name === "judged too late" && phase === "playing")
+            return verdict.promise;
+          return { turnId: audio.prompts };
+        },
+      },
+    });
+    await play(h);
+    h.step(5000);
+    const result = await h.done;
+    assert.equal(result.reason, "event_timeout", name);
+    assert.deepEqual(h.ua.played, [], name);
+    if (name === "judged too late") {
+      assert.deepEqual(judged, ["playing", "completed"]);
+      // The late verdict is not taken for what the whole speech said.
+      const { turnChoices } = h.line.diagnostics();
+      assert.deepEqual(
+        turnChoices.map(({ turnId }) => turnId),
+        [null],
+      );
+    }
+    if (name === "never heard in part") assert.deepEqual(judged, ["completed"]);
+  }
+
+  const elsewhere = await accepted();
+  await heardSoFar(elsewhere, "utt_b01_01");
+  assert.equal((await elsewhere.done).reason, "unavailable_branch");
+  assert.deepEqual(elsewhere.ua.played, []);
+
+  // Other cases neither ask for snapshots nor act on one.
+  const b01 = harness("VA-B01");
+  assert.equal(b01.ua.snapshots, false);
+  await b01.session();
+  b01.uaFrame("speech_started", { id: 1 });
+  await heardSoFar(b01, "utt_b01_01");
+  assert.deepEqual(b01.line.diagnostics().turnChoices, []);
+  b01.controller.abort();
+  await b01.done;
+});
+
+test("a tool is matched to the provider call that asked for it, or is listed", async () => {
+  const run = async (provider, name, wireId, call, wire) => {
+    const h = harness("VA-B01");
+    await h.session({ provider: false });
+    h.provider("provider_connected", { provider });
+    await settle();
+    await h.tool(name, {}, {}, { wireId, call, wire: { provider, ...wire } });
+    // A second socket that opens later is not the one that asked.
+    h.provider("provider_connected", { provider, connection_sha256: "later" });
+    await h.tool(name, {}, {}, { wireId, call, wire: { provider, ...wire } });
+    const tools = h.seen("tool_call_completed");
+    const { unmatchedTools } = h.line.diagnostics();
+    h.controller.abort();
+    await h.done;
+    assert.equal(tools.length, 2);
+    assert.equal(tools[0].origin, tools[1].origin);
+    assert.equal(
+      tools[1].providerSessionIdHash,
+      tools[0].providerSessionIdHash,
+    );
+    assert.deepEqual(
+      unmatchedTools,
+      tools[0].origin
+        ? []
+        : Array(2).fill({
+            name,
+            toolCallIdHash: `tool_call#${call.providerCallId}`,
+          }),
+    );
+    return [tools[0].origin, tools[0].providerSessionIdHash];
+  };
+  const matched = ["provider_wire", "provider-connection"];
+  const unmatched = [undefined, undefined];
+  const gemini = "gemini_vertex";
+  const search = "search_service_knowledge";
+  const sent = (providerCallId, providerConnectionGeneration = 1) => ({
+    providerCallId,
+    providerConnectionGeneration,
+  });
+  for (const [expected, ...args] of [
+    [matched, "openai", search, "call_1", sent("call_1")],
+    [matched, gemini, search, "function-1", sent("1:function-1")],
+    [matched, gemini, search, "a:b", sent("12:a:b", 12)],
+    // The prefix names another connection, or is not there at all.
+    [unmatched, gemini, search, "function-1", sent("1:function-1", 2)],
+    [unmatched, gemini, search, "function-1", sent("function-1")],
+    // An OpenAI ID is never shortened, whatever it looks like.
+    [unmatched, "openai", search, "function-1", sent("1:function-1")],
+    // The provider asked for something else under this ID.
+    [
+      unmatched,
+      gemini,
+      search,
+      "function-1",
+      sent("1:function-1"),
+      { tool_name: "get_booking" },
+    ],
+    // Gemini's separate confirmation judgement reaches the API under the
+    // Worker's request ID, and the Worker also asks for a status by itself.
+    [
+      unmatched,
+      gemini,
+      "respond_to_confirmation",
+      "function-2",
+      sent("confirmation_request-1"),
+    ],
+    [
+      unmatched,
+      gemini,
+      "get_operation_status",
+      "function-3",
+      sent("status_0123456789"),
+    ],
+  ])
+    assert.deepEqual(await run(...args), expected, args[3].providerCallId);
 });
 
 test("nobody answers: the ring limit ends the wait", async () => {
@@ -1026,9 +1278,10 @@ test("the merged API observer carries the exchanges and keeps its own record", a
     requireExactShaMatch: false,
     onObservation: (observation) => observed.push(observation),
     fetchImpl: h.line.observeFetch(async () =>
-      Response.json({
-        data: { tool: "resolve_location", outcome: "needs_input", data: {} },
-      }),
+      formalReply(
+        { tool: "resolve_location", outcome: "needs_input", data: {} },
+        200,
+      ),
     ),
   });
   const reply = await core.handleRequest({

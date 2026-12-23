@@ -39,7 +39,7 @@ if [[ ${1-} != --inside ]]; then
       git init -q /work/src
       cd /work/src
       git sparse-checkout set tests/e2e/voice-audio tests/fixtures infra/gcp/voice-pbx/lib \
-        tools/voice-d2-live-provider
+        tools/voice-d2-live-provider apps/api/src/common
       git fetch -q --depth 1 file:///git "$VOICE_SPIKE_CANDIDATE_SHA"
       git -c advice.detachedHead=false checkout -q FETCH_HEAD
       exec "$1/run-isolated.sh" --inside

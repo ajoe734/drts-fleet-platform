@@ -6,6 +6,7 @@ import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
 import { createCallSource, createRunClock } from "./call-source.mjs";
 import { executeCase } from "./execution.mjs";
+import { formalReply } from "./formal-wire.mjs";
 import { indexPlaybackAssets } from "./timeline.mjs";
 import { createUaCaller } from "./ua-caller.mjs";
 
@@ -18,6 +19,7 @@ const PBX = "127.0.0.1:18088";
 const APP = "media-spike";
 const LINE = "http://voice-api.stand-in/api/callcenter/voice";
 const CALLER_RTP = 16000;
+const PROGRESS_MS = 3000;
 const assert = (condition, message) => {
   if (!condition) throw new Error(message);
 };
@@ -253,7 +255,6 @@ async function call(name, caseId, script) {
     ua,
     // The prompt tone decides, not the position in the case.
     selectTurn({ audio }) {
-      if (!audio) return null;
       const hz = pitch(audio.path);
       const [turnId] =
         Object.entries(script.prompts ?? {}).find(
@@ -262,11 +263,11 @@ async function call(name, caseId, script) {
       return { turnId, reason: `heard ${Math.round(hz)} Hz` };
     },
   });
-  // Stand-in replies in the formal wire format. No API or provider runs here.
+  // Stand-in replies through the API's own serializer. No API or provider runs.
   let reply;
   const voiceApi = line.observeFetch(async () => reply);
   const api = (path, body, data) => {
-    reply = Response.json({ data }, { status: 201 });
+    reply = formalReply(data);
     return voiceApi(`${LINE}/${path}`, {
       method: "POST",
       body: JSON.stringify(body),
@@ -291,10 +292,11 @@ async function call(name, caseId, script) {
     await api(
       "pbx/admissions",
       { providerCallId: carrierId },
-      { sessionId: "stand-in" },
+      { sessionId: "stand-in", epoch: 1, expiresIn: 60 },
     );
     line.observeProvider({
       event_type: "provider_connected",
+      provider: "openai",
       connection_sha256: "0".repeat(64),
     });
     await script.ready(peer, api);
@@ -339,6 +341,15 @@ async function call(name, caseId, script) {
   }
 }
 
+const tool = (api, name, args, result) =>
+  api(
+    "sessions/stand-in/tool-executions",
+    {
+      toolCall: { name, args },
+      trustedContext: { providerCallId: `stand-in-${name}` },
+    },
+    result,
+  );
 const prompts = { utt_g01_01: 450, utt_g01_02: 700 };
 const calls = [
   await call("two-turns", "VA-G01", {
@@ -348,12 +359,10 @@ const calls = [
   }),
   await call("barge-in", "VA-C04", {
     async ready(peer, api) {
-      await api(
-        "sessions/stand-in/tool-executions",
-        {
-          toolCall: { name: "present_confirmation", args: {} },
-          trustedContext: { providerCallId: "stand-in-present" },
-        },
+      await tool(
+        api,
+        "present_confirmation",
+        {},
         {
           outcome: "ok",
           data: {
@@ -366,6 +375,26 @@ const calls = [
         },
       );
       peer.say(450, 3200);
+    },
+  }),
+  // The caller must recognise the 450 Hz report before it ends. No receipt is
+  // made up for the last step, so this case has to stop there.
+  await call("progress-interruption", "VA-R05", {
+    prompts: { utt_r05_01: 450 },
+    async ready(peer, api) {
+      await tool(
+        api,
+        "respond_to_confirmation",
+        { proposal_ref: "stand-in-proposal", decision: "confirm" },
+        {
+          outcome: "pending",
+          data: {
+            operation_ref: "stand-in-operation",
+            receipt_status: "unknown",
+          },
+        },
+      );
+      peer.say(450, PROGRESS_MS);
     },
   }),
   await call("far-end-drop", "VA-G01", {
@@ -402,10 +431,16 @@ function expectCall(item, reason, clips) {
   const stages = item.events.slice(0, 5).map(({ type }) => type);
   assert(stages.join() === STAGES, `${item.name}: ${stages}`);
 }
-const [turns, bargeIn, dropped] = calls;
+const [turns, bargeIn, progress, dropped] = calls;
 expectCall(turns, "steps_complete", 2);
 expectCall(bargeIn, "steps_complete", 1);
+expectCall(progress, "event_timeout", 1);
 expectCall(dropped, "call_ended", 1);
+assert(
+  progress.gaps[0].target?.type === "receipt_committed" &&
+    progress.diagnostics.turnChoices.at(-1).turnId === "utt_r05_01",
+  `${progress.name}: ${JSON.stringify(progress)}`,
+);
 for (const { name, commands, diagnostics } of calls)
   assert(
     !diagnostics.failure &&
@@ -417,4 +452,7 @@ for (const { name, commands, diagnostics } of calls)
 // wire shows the case's 1150 ms plus their delay, never less.
 const wireMs = bargeIn.caller_after_assistant_ms;
 assert(wireMs >= 1150 && wireMs <= 1350, `barge-in on the wire: ${wireMs} ms`);
-console.log(`Barge-in on the wire after ${wireMs} ms`);
+// The first snapshot holds 500 ms, and the report is still audible after it.
+const overMs = progress.caller_after_assistant_ms;
+assert(overMs >= 500 && overMs < PROGRESS_MS, `R05 on the wire: ${overMs} ms`);
+console.log(`Barge-in on the wire after ${wireMs} ms, R05 after ${overMs} ms`);
