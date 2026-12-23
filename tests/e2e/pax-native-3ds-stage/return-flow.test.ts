@@ -160,6 +160,7 @@ const router = {
   forward: vi.fn(),
   refresh: vi.fn(),
   prefetch: vi.fn(),
+  bfcacheId: "synthetic-3ds-return",
 };
 const { AppRouterContext } = createRequire(
   path.resolve("apps/passenger-app-web/package.json"),

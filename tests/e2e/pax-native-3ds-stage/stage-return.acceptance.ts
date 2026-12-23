@@ -99,7 +99,13 @@ async function startWebApi(ctx: StageContext) {
   app.useGlobalGuards(
     new BootstrapAuthGuard(
       new Reflector(),
-      ...(Array(7).fill(undefined) as []),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
       ctx.pg.accounts,
     ),
   );
