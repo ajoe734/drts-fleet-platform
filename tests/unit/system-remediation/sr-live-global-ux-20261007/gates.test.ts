@@ -375,13 +375,25 @@ describe("origin token and role boundaries", () => {
     ).toThrow();
   });
   it("requires real authorized role catalog with origin-scoped cookies", () => {
-    validateSessions([session], deployment, inventory);
-    expect(() => validateSessions([], deployment, inventory)).toThrow();
-    const copy = structuredClone(session);
-    copy.storageState.cookies[0]!.domain = ".run.app";
-    expect(() => validateSessions([copy], deployment, inventory)).toThrow();
-    (copy as unknown as Record<string, unknown>).kind = "demo";
-    expect(() => validateSessions([copy], deployment, inventory)).toThrow();
+    expect(validateSessions([session], deployment, inventory)).toEqual([]);
+    expect(() => validateSessions([], deployment, inventory)).toThrow(
+      "at least one authorized session required",
+    );
+    const crossOrigin = structuredClone(session);
+    crossOrigin.storageState.cookies[0]!.domain = ".run.app";
+    expect(() =>
+      validateSessions([crossOrigin], deployment, inventory),
+    ).toThrow("session cookie escaped origin");
+    const demo = structuredClone(session);
+    (demo as unknown as Record<string, unknown>).kind = "demo";
+    expect(() => validateSessions([demo], deployment, inventory)).toThrow(
+      "demo is not human/IAP identity",
+    );
+    const expired = structuredClone(session);
+    expired.storageState.cookies[0]!.expires = 1;
+    expect(() => validateSessions([expired], deployment, inventory)).toThrow(
+      "expired baseline session",
+    );
   });
 });
 

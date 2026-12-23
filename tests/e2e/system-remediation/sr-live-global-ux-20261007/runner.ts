@@ -15,6 +15,7 @@ import {
   cases,
   manualChecks,
   recipeKey,
+  type CaseEvidence,
   type Deployment,
   type Inventory,
   type ManualEvidence,
@@ -35,6 +36,8 @@ import {
   validateSessions,
   validateApplicability,
   isolatedHeaders,
+  type MissingSessionRole,
+  type MissingSessionSummary,
 } from "./guards";
 
 export const output =
@@ -358,6 +361,83 @@ export function scaffoldPlan(inventory: Inventory): Plan {
     recipes,
   };
 }
+export function buildReadiness(
+  inventory: Inventory,
+  plan: Pick<Plan, "recipes">,
+  applicability: readonly Applicability[],
+  missingRoleSessions: readonly MissingSessionRole[],
+) {
+  const all = cases(inventory);
+  const naKeys = new Set(applicability.map((rule) => rule.key));
+  const applicable = all.filter((c) => !naKeys.has(recipeKey(c)));
+  const missingRecipes = [
+    ...new Set(
+      applicable.filter((c) => !plan.recipes[recipeKey(c)]).map(recipeKey),
+    ),
+  ];
+  const sortedMissing = [...missingRoleSessions].sort((a, b) =>
+    a.app !== b.app
+      ? a.app < b.app
+        ? -1
+        : 1
+      : a.role < b.role
+        ? -1
+        : a.role > b.role
+          ? 1
+          : 0,
+  );
+  const missingSessions: MissingSessionSummary[] = sortedMissing.map(
+    ({ app, role }) => ({
+      app,
+      role,
+      affectedCases: applicable.filter(
+        (c) => c.screen.app === app && c.role === role,
+      ).length,
+    }),
+  );
+  return {
+    status: "prepared" as const,
+    totalCases: all.length,
+    missingRecipes,
+    missingSessions,
+    missingSessionAffectedCases: missingSessions.reduce(
+      (sum, entry) => sum + entry.affectedCases,
+      0,
+    ),
+    manual: "pending" as const,
+    design: "unverified" as const,
+  };
+}
+
+export function buildCaseSummary(
+  inventory: Inventory,
+  rows: readonly CaseEvidence[],
+) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.status !== "blocked") continue;
+    const reason = row.reason?.trim() || "unknown";
+    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+  const blockedByReason = Object.fromEntries(
+    [...counts.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
+  return {
+    expected: cases(inventory).length,
+    received: rows.length,
+    statuses: Object.fromEntries(
+      ["passed", "failed", "blocked", "skipped", "not_applicable"].map(
+        (status) => [
+          status,
+          rows.filter((row) => row.status === status).length,
+        ],
+      ),
+    ),
+    blockedByReason,
+    liveAcceptance: "pending-gate" as const,
+  };
+}
+
 async function prepare() {
   assert(
     process.env.GITHUB_ACTIONS === "true" &&
@@ -390,7 +470,7 @@ async function prepare() {
   const deployment = collectDeployment(inventory);
   writeJson(`${output}/deployment-before.json`, deployment);
   const sessions = readJson<Session[]>(required("GLOBAL_UX_SESSIONS"));
-  validateSessions(sessions, deployment, inventory);
+  const missingSessions = validateSessions(sessions, deployment, inventory);
   // Invoker credentials are origin-bound transport credentials, never application identities.
   const tokens: Record<string, string> = {};
   for (const service of deployment.services) {
@@ -427,29 +507,15 @@ async function prepare() {
     runtimeSha,
     origin: api,
   });
-  const all = cases(inventory);
   writeJson(`${output}/binding.json`, {
     harnessSha,
     runId: required("GITHUB_RUN_ID") + "/" + required("GITHUB_RUN_ATTEMPT"),
     planHash,
   });
-  writeJson(`${output}/readiness.json`, {
-    status: "prepared",
-    totalCases: all.length,
-    missingRecipes: [
-      ...new Set(
-        all
-          .filter(
-            (c) =>
-              !plan.recipes[recipeKey(c)] &&
-              !applicability.some((rule) => rule.key === recipeKey(c)),
-          )
-          .map(recipeKey),
-      ),
-    ],
-    manual: "pending",
-    design: "unverified",
-  });
+  writeJson(
+    `${output}/readiness.json`,
+    buildReadiness(inventory, plan, applicability, missingSessions),
+  );
 }
 
 function finish() {
@@ -472,19 +538,7 @@ function finish() {
     .map((f) =>
       readJson<Parameters<typeof gate>[1][number]>(`${output}/cases/${f}`),
     );
-  writeJson(`${output}/case-summary.json`, {
-    expected: cases(inventory).length,
-    received: rows.length,
-    statuses: Object.fromEntries(
-      ["passed", "failed", "blocked", "skipped", "not_applicable"].map(
-        (status) => [
-          status,
-          rows.filter((row) => row.status === status).length,
-        ],
-      ),
-    ),
-    liveAcceptance: "pending-gate",
-  });
+  writeJson(`${output}/case-summary.json`, buildCaseSummary(inventory, rows));
   const planFile = required("GLOBAL_UX_PLAN");
   assert.equal(
     hash(readFileSync(planFile)),
