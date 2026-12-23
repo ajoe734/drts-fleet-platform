@@ -1282,6 +1282,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     };
   }
 
+  /** A new search result or selection clears or replaces the row's
+   * location_ref. An expired selection keeps it. */
+  private async isReplacedStop(sid: string, locationRef: string) {
+    if (await this.findLocationByLocationRef(sid, locationRef)) return false;
+    return this.booking!.repository.withTransaction(async (tx) => {
+      const { rows } = await tx.query<{ location_task_ref: string }>(
+        `SELECT location_task_ref FROM voice.location_task
+         WHERE voice_session_id = $1 AND location_ref = $2`,
+        [sid, locationRef],
+      );
+      return rows.length === 0;
+    });
+  }
+
   private async isProposedStop(sid: string, locationRef: string) {
     const repo = this.booking!.repository;
     return repo.withTransaction(async (tx) => {
@@ -5518,23 +5532,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
-    // The media worker retires a proposal once a stop it saw selected changes
-    // or expires. It cannot see a selection prepare_booking made, so never read
-    // back a stop that is no longer the current one. Commit checks it again.
-    const { repository: repo } = this.booking;
+    // The media worker retires a proposal once a stop it saw selected is
+    // replaced. It cannot see a selection prepare_booking made, so never read
+    // back a stop the caller has replaced. Commit still checks expiry.
     const sid = context.claims.voiceSessionId;
-    const booking = await repo.findProposalByRef?.(proposalRef);
+    const booking =
+      await this.booking.repository.findProposalByRef?.(proposalRef);
     if (
       booking?.voiceSessionId === sid &&
       booking.effect === "create_booking" &&
       !isRebook(booking)
     )
       for (const ref of booking.locationEvidenceRefs)
-        if (!(await this.findLocationByLocationRef(sid, ref)))
+        if (await this.isReplacedStop(sid, ref))
           return this.rejected(
             "present_confirmation",
             "PROPOSAL_EXPIRED",
-            "The pickup or dropoff of this proposal changed or expired. Call prepare_booking again with this task_ref and the current locations.",
+            "The pickup or dropoff of this proposal has changed. Call prepare_booking again with this task_ref and the current locations.",
             corr,
             { revalidation_required: true, task_ref: booking.taskRef },
             ["prepare_booking"],
