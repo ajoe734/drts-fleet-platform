@@ -189,7 +189,7 @@ for (const run of [executeCase, executeAndVerifyCase]) {
     { timeout: 2000 },
     async () => {
       assert.equal(plans.length, 86);
-      assert.equal(subscribable.length, 26);
+      assert.equal(subscribable.length, 33);
       for (const { case_id: id } of subscribable) {
         const d = driver(run, {}, { caseId: id, playbackIndex: realIndex });
         const failure = new Error(`${id} invite clock failed`);
