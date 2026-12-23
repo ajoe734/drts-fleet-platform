@@ -222,35 +222,39 @@ export async function collectOfflineTests({
     return undefined;
   }
 
-  const node = await mapLimited(nodeFiles, NODE_COLLECTORS, (file, index) =>
-    collect(`node-${index}`, file, (out) => {
-      const recorder = pathToFileURL(self);
-      recorder.searchParams.set("record", out);
-      const preload = ["--import", recorder.href];
-      return [
-        process.execPath,
-        TRANSFORM_TYPES,
-        ...preload,
-        resolve(repo, file),
-      ];
-    }),
-  );
-  const vitest = await collect("vitest", vitestFiles, (out) => [
-    process.execPath,
-    self,
-    JSON.stringify(vitestFiles),
-    out,
-  ]);
-  const python = await mapLimited(pythonFiles, 1, (file, index) =>
-    collect(`python-${index}`, file, (out) => [
-      "python3",
-      "-B",
-      "-c",
-      PYTHON_COLLECTOR,
-      file,
+  // All three start together. In sequence, one file that hangs would use up the
+  // deadline and be reported along with files that never had a chance to load.
+  const [node, vitest, python] = await Promise.all([
+    mapLimited(nodeFiles, NODE_COLLECTORS, (file, index) =>
+      collect(`node-${index}`, file, (out) => {
+        const recorder = pathToFileURL(self);
+        recorder.searchParams.set("record", out);
+        return [
+          process.execPath,
+          TRANSFORM_TYPES,
+          "--import",
+          recorder.href,
+          resolve(repo, file),
+        ];
+      }),
+    ),
+    collect("vitest", vitestFiles, (out) => [
+      process.execPath,
+      self,
+      JSON.stringify(vitestFiles),
       out,
     ]),
-  );
+    mapLimited(pythonFiles, 1, (file, index) =>
+      collect(`python-${index}`, file, (out) => [
+        "python3",
+        "-B",
+        "-c",
+        PYTHON_COLLECTOR,
+        file,
+        out,
+      ]),
+    ),
+  ]);
 
   if (failures.length) {
     const stopped = failures.find((run) => run.stopped)?.stopped;

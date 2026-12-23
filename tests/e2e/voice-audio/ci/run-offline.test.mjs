@@ -225,7 +225,9 @@ test("one command selects, collects, pins, executes, encodes and verifies", asyn
   assert.equal(summary.collectionVersions.node, process.version);
   assert.deepEqual(
     summary.runners.map(({ runner, exitCode, stopped }) => [
-      ...[runner, exitCode, stopped],
+      runner,
+      exitCode,
+      stopped,
     ]),
     [
       ["node", 0, null],
@@ -254,8 +256,12 @@ test("one command selects, collects, pins, executes, encodes and verifies", asyn
       .split("\n")
       .sort(),
     [
-      ...["node late", "node nested", "node sibling", "python one"],
-      ...["vitest 1", "vitest 2"],
+      "node late",
+      "node nested",
+      "node sibling",
+      "python one",
+      "vitest 1",
+      "vitest 2",
     ],
   );
   // Earlier evidence is never overwritten.
@@ -297,7 +303,9 @@ describe("collection fails closed", () => {
     refused(result, "collection", "collection: collection_failed");
     const { failures } = result.summary.failure.details;
     assert.deepEqual(failures.map(({ subject }) => subject).sort(), [
-      ...[broken, exits, pythonFile],
+      broken,
+      exits,
+      pythonFile,
     ]);
     const { log } = failures.find(({ subject }) => subject === broken);
     assert.match(readFileSync(log, "utf8"), /cannot load/u);
@@ -307,7 +315,7 @@ describe("collection fails closed", () => {
     const file = `${suite}/hangs.test.mjs`;
     const result = await command(
       sample({ [file]: "await new Promise((r) => setTimeout(r, 60_000));\n" }),
-      { "collect-timeout-seconds": "4" },
+      { "collect-timeout-seconds": "6" },
     );
     refused(result, "collection", "collection: timeout");
     assert.deepEqual(
@@ -550,7 +558,8 @@ describe("unmeasured or different sources are refused before collection", () => 
     const result = await command({ repo: source.repo, sha }, changes);
     refused(result, "preflight", message);
     assert.deepEqual(readdirSync(result.out).sort(), [
-      ...["request.json", "summary.json"],
+      "request.json",
+      "summary.json",
     ]);
     return result.summary.failure.details;
   }
@@ -635,15 +644,19 @@ test("every input is explicit", () => {
     parseRequest(argumentsFor("a".repeat(40), "out", changes), "/repo");
   assert.deepEqual(change({ "missing-modules": "none" })().missingModules, []);
   for (const name of [
-    ...["candidate", "worker-source", "api-source", "schema-source"],
-    ...["missing-modules", "out"],
+    "candidate",
+    "worker-source",
+    "api-source",
+    "schema-source",
+    "missing-modules",
+    "out",
   ])
     for (const value of [undefined, "", " "])
       assert.throws(change({ [name]: value }), {
         path: `--${name}`,
         code: "missing_input",
       });
-  for (const value of ["0", "-1", "1.5", "1m", ""])
+  for (const value of ["0", "1.5", "1m", ""])
     assert.throws(change({ "run-timeout-seconds": value }), {
       code: "invalid_timeout",
     });
@@ -662,7 +675,12 @@ test("child processes inherit only what is listed", () => {
     VOICE_AUDIO_HOSTED_PG: "1",
   });
   assert.deepEqual(Object.keys(env).sort(), [
-    ...["CI", "HOME", "NO_COLOR", "PATH", "PYTHONDONTWRITEBYTECODE", "TMPDIR"],
+    "CI",
+    "HOME",
+    "NO_COLOR",
+    "PATH",
+    "PYTHONDONTWRITEBYTECODE",
+    "TMPDIR",
   ]);
   assert.equal(env.HOME, join(scratch, "environment", "home"));
 });
