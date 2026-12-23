@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { AriHttpClient } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
@@ -405,6 +408,33 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(ASTERISK_REQUIRED_MODULES).toContain("res_ari_asterisk.so");
     expect(result.files["asterisk-build-manifest.yaml"]).toContain(
       '"res_ari_asterisk.so"',
+    );
+  });
+
+  it("keeps the release build lock in step with every reviewed source file", () => {
+    const root = new URL("../../../", import.meta.url);
+    const lock = JSON.parse(
+      readFileSync(
+        new URL(
+          "operations/verification/voice-pbx-release-build/inputs.lock.json",
+          root,
+        ),
+        "utf8",
+      ),
+    ) as { sourceBytes: number; sourceFileSha256: Record<string, string> };
+    const files = Object.keys(lock.sourceFileSha256).map(
+      (path) => [path, readFileSync(new URL(path, root))] as const,
+    );
+    expect(
+      Object.fromEntries(
+        files.map(([path, bytes]) => [
+          path,
+          createHash("sha256").update(bytes).digest("hex"),
+        ]),
+      ),
+    ).toEqual(lock.sourceFileSha256);
+    expect(files.reduce((total, [, bytes]) => total + bytes.length, 0)).toBe(
+      lock.sourceBytes,
     );
   });
 
