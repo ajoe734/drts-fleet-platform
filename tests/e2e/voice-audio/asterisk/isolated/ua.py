@@ -51,8 +51,10 @@ def run(directory):
     endpoint = pj.Endpoint()
     account = call = port = media = None
     try:
+        # AccountConfig copies its defaults, session timers included, from an initialized endpoint.
+        transport_id = configure(endpoint)
         config = pj.AccountConfig()
-        config.sipConfig.transportId = configure(endpoint)
+        config.sipConfig.transportId = transport_id
         config.idUri = "sip:synthetic-caller@127.0.0.1:15061"
         config.regConfig.registerOnAdd = False
         config.mediaConfig.transportConfig.port = 16000
