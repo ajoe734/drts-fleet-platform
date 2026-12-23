@@ -111,6 +111,7 @@ type EvidenceRecord = Record<string, unknown> & {
 
 interface PassedEvidence {
   status: "passed";
+  executed_at: string;
   scope: {
     product_ref: string;
     line_ref: string | null;
@@ -135,8 +136,32 @@ interface PassedEvidence {
     negative_assertions_checked: string[];
     discrepancies: string[];
   };
-  reviewer: { reviewer_id: string; review_role: string };
+  reviewer: { reviewer_id: string; review_role: string; reviewed_at: string };
   full_service_still_unverified: boolean;
+}
+
+function negativeAssertionKeys(spec: Journey) {
+  return spec.negative_cases.map((_, index) => `negative_${index + 1}`);
+}
+
+function checkNegativeAssertions(
+  entries: readonly string[],
+  expectedKeys: readonly string[],
+) {
+  const expected = new Set(expectedKeys);
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry !== "string") return false;
+    const trimmed = entry.trim();
+    if (!trimmed) return false;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) return false;
+    const key = trimmed.slice(0, eq);
+    const value = trimmed.slice(eq + 1).trim();
+    if (!expected.has(key) || seen.has(key) || value !== "pass") return false;
+    seen.add(key);
+  }
+  return seen.size === expected.size;
 }
 
 function passedGaps(
@@ -151,9 +176,18 @@ function passedGaps(
   const db = levels.includes("D1_real_db");
   const gaps: string[] = [];
   if (record.full_service_still_unverified) gaps.push("still_unverified");
+  const executedAt =
+    typeof record.executed_at === "string"
+      ? Date.parse(record.executed_at)
+      : Number.NaN;
+  const reviewedAt =
+    typeof reviewer.reviewed_at === "string"
+      ? Date.parse(reviewer.reviewed_at)
+      : Number.NaN;
   if (
     !nonblank(reviewer.reviewer_id) ||
-    reviewer.review_role === "release_operator"
+    reviewer.review_role === "release_operator" ||
+    !(reviewedAt >= executedAt)
   )
     gaps.push("reviewer");
   if (
@@ -178,7 +212,10 @@ function passedGaps(
   if (
     !nonblank(effects.dialogue_summary) ||
     !effects.tool_calls_observed.some(nonblank) ||
-    !effects.negative_assertions_checked.every(nonblank) ||
+    !checkNegativeAssertions(
+      effects.negative_assertions_checked,
+      negativeAssertionKeys(spec),
+    ) ||
     effects.discrepancies.length ||
     (db && !effects.domain_receipts_verified.some(nonblank)) ||
     (telephony && !nonblank(effects.media_and_handoff_verified))

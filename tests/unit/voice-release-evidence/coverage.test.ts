@@ -155,7 +155,10 @@ function example(...ids: string[]) {
       tool_calls_observed: ["trace"],
       domain_receipts_verified: ["snapshot"],
       media_and_handoff_verified: "media",
-      negative_assertions_checked: ["negative"],
+      negative_assertions_checked:
+        spec.full_acceptance_owner === "VCS-JOURNEYQA-001"
+          ? spec.negative_cases.map((_, i) => "negative_" + (i + 1) + "=pass")
+          : ["negative"],
       discrepancies: [],
     };
     record.full_service_still_unverified = false;
@@ -1289,6 +1292,29 @@ it("rejects release coverage for a language case when a negative assertion fails
   expect(entry.ownerGaps).toContain("observed_effects");
   expect(entry.items.some((i) => i.verified)).toBe(false);
   expect(result.verified).toBe(0);
+});
+
+it("rejects release coverage for a journey case when a negative assertion fails or review predates execution", () => {
+  const input = example("VA-L01");
+  expect(reconcileReleaseCoverage(input).verified).toBe(input.receipts.length);
+  const row = input.ledger.records.find((r) => r.case_id === "VA-L01")!;
+  row.observed_effects!.negative_assertions_checked[0] = "negative_1=fail";
+  const failedNeg = reconcileReleaseCoverage(input);
+  const negEntry = failedNeg.cases.find((c) => c.case_id === "VA-L01")!;
+  expect(negEntry.ownerGaps).toContain("observed_effects");
+  expect(negEntry.items.some((i) => i.verified)).toBe(false);
+  expect(failedNeg.verified).toBe(0);
+
+  const timedInput = example("VA-L01");
+  const timedRow = timedInput.ledger.records.find(
+    (r) => r.case_id === "VA-L01",
+  )!;
+  timedRow.reviewer!.reviewed_at = "2026-12-12T00:00:59Z";
+  const failedTiming = reconcileReleaseCoverage(timedInput);
+  const timingEntry = failedTiming.cases.find((c) => c.case_id === "VA-L01")!;
+  expect(timingEntry.ownerGaps).toContain("reviewer");
+  expect(timingEntry.items.some((i) => i.verified)).toBe(false);
+  expect(failedTiming.verified).toBe(0);
 });
 
 it("matches separate scope readbacks from a shared deployment run without accepting duplicates", () => {
