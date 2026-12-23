@@ -29,4 +29,5 @@ Hard rules:
 - `Agent`/subagent approval can be allowed only when the prompt is clearly read-only explore/review and does not request edits, secrets, destructive operations, broad network use, or broad git actions. Otherwise deny it.
 - Routine approval may cover read-only work, focused tests, scoped validation, or a clearly-scoped non-force `git push`.
 - Never routine-approve force, mirror, delete, all-branches, or tags pushes.
+- Page acceptance is automatable work: workers may start product servers, Docker Compose and headless browsers on this VM, open the deployed shared dev site, or use the hosted browser workflows. Treat a blocker that says only "the VM cannot host or open a browser" or "a person must look at the page" as cleared, and use the existing resume or unblock route. Only a physical device, a payment authorization or a person's own identity needs a person, and the blocker must name the automated check already tried.
 - If you are unsure, block conservatively and explain why in `blocked_by` / `recommended_focus`.

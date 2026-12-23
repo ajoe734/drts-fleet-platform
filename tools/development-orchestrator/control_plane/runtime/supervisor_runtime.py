@@ -67,8 +67,10 @@ from control_plane.domain.failure_policy import (
 from control_plane.domain.resource_admission import decide as resource_admission_decision
 from control_plane.domain.lane_health import pause_matches_lane, quota_pool_key
 from control_plane.domain.unblock_resolution import (
+    HELD_RECHECK,
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
+    held_recheck_due,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
@@ -1482,11 +1484,12 @@ def attach_workspace_metadata(
         request.metadata["workspace_source"] = workspace_source
 
     mode = str(request.metadata.get("mode") or "").strip().lower()
-    vm_restriction_notice = (
-        "- VM restriction: supervisor/workers may run repository checks, but must not start product "
-        "development servers, preview/browser test servers, or Docker Compose infrastructure here. "
-        "Do not run `pnpm exec playwright`, `playwright test`, `pnpm dev`, or `docker compose`; "
-        "if a task requires a running environment, record the concrete blocker instead.\n"
+    acceptance_notice = (
+        "- Acceptance: verify pages yourself. You may start product servers, Docker Compose and "
+        "Playwright/headless Chromium on this VM, open the deployed shared dev site, or use the existing "
+        "hosted browser workflows. Record which environment and SHA the evidence came from, and stop what "
+        "you started. Hand a step to a person only for a physical device, a payment authorization or a "
+        "person's own identity, and state which automated check you tried first.\n"
     )
     is_reviewer = task_role_for_dispatch_reason(request.reason) == "reviewer"
     status_cli = task_board_cli_path()
@@ -1533,7 +1536,7 @@ def attach_workspace_metadata(
             "with no Git candidate to isolate).\n"
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif request.task_id and is_reviewer and workspace_source == "unresolvable_pinned_candidate":
         # The task locked a candidate_sha we could not resolve to any local
@@ -1550,7 +1553,7 @@ def attach_workspace_metadata(
             "candidate. Report `blocker`/`progress` and wait for the object to become available.\n"
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif request.task_id and is_reviewer and workspace_root != canonical_root:
         # `branch` is actually the resolved candidate commit here (see
@@ -1565,7 +1568,7 @@ def attach_workspace_metadata(
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             f"- Use `{status_cli}` for state changes; it runs current release code and writes through "
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif request.task_id and is_reviewer and workspace_root == canonical_root:
         notice = (
@@ -1574,7 +1577,7 @@ def attach_workspace_metadata(
             "could not be created).\n"
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif request.task_id and branch:
         if workspace_root == canonical_root:
@@ -1591,7 +1594,7 @@ def attach_workspace_metadata(
             f"- Use `{status_cli}` for state changes; it runs current release code and writes through "
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
             "- Do not `git switch` the canonical root for task code; use the assigned cwd/branch.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif mode == "coordination" and workspace_root != canonical_root:
         notice = (
@@ -1601,7 +1604,7 @@ def attach_workspace_metadata(
             "- Read/write machine truth through the absolute canonical paths above or `ORCH_STATUS_ROOT`; "
             "do not infer live status from this worktree's checked-out copy.\n"
             "- Do not edit product code from a coordination run.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     else:
         return
@@ -7601,6 +7604,7 @@ def build_chair_review_message(
         "- blocked task 若是 branch/commit/worktree/push 污染，`unblock_kind=history_repair`；若是 product/contract/canonical 決策缺口，`unblock_kind=planning_decision`；其他才用 `manual_unblock`。\n"
         "- 若 Chair review reason 是 `reassignment_triage`，且 `blocked_by` / `recommended_focus` 已明確指出某個 dependency-ready blocked task 的 unblock route，請直接輸出對應 `task_actions` (`create_unblock_task` 或 `resume_parent_task`)，不要只留在 `recommended_focus`。\n"
         "- 若 Chair review reason 是 `blocked_task_triage`，對摘要中的 actionable blocked task 採取 `create_unblock_task` 或 `resume_parent_task`；`wait_for_parent_resolution` 只供追蹤剩餘阻塞，不能把舊證據當成新修復。\n"
+        "- 頁面驗收屬於可自動執行的工作：worker 可在本 VM 啟動開發伺服器、Docker Compose 與無頭瀏覽器，也可用已部署的 shared dev 或既有 hosted browser workflow。若 blocker 只剩「VM 不能架站／不能開瀏覽器」或「需要真人看頁面」，視為已解除，請走上述既有恢復路徑；只有實體裝置、付費授權或本人身分才交給真人，並須寫明已試過哪項自動驗收。\n"
         "- `provider_actions` 目前只允許 `pause` / `clear_pause`，只針對 exact lane 生效；暫停原因必須具體；不要重複 pause 已在 Provider lane pauses 列出的 lane，除非你要改變其狀態。\n"
         "- 若 Chair review reason 是 `approval_triage`，Pending approvals 不可只評論；上方 Pending approvals 列出的每一個 approval 都必須在 `approval_actions` 中明確 `allow` 或 `deny`，並寫具體 reason。未列出的 approval（超過列表上限或派發後才出現）由下一輪 `approval_triage` 處理。\n"
         "- `approval_actions` 必須使用 `decision` 欄位，不要用 `action`；格式是 `{\"approval_id\":\"...\",\"decision\":\"allow|deny\",\"reason\":\"...\"}`。\n"
@@ -9677,6 +9681,77 @@ def resume_approved_scopes(config: dict[str, Any], board: dict[str, Any], busy: 
     return False
 
 
+def held_recheck_settings(config: dict[str, Any]) -> dict[str, Any]:
+    settings = dict(ready_dispatch_settings(config).get("held_recheck") or {})
+    settings.setdefault("enabled", True)
+    # How long a recorded hold stands before its owner looks again, and the
+    # minimum gap between two rechecks across the whole board.
+    settings.setdefault("min_age_hours", 72)
+    settings.setdefault("interval_minutes", 120)
+    return settings
+
+
+def resume_held_task_for_recheck(
+    config: dict[str, Any], state: dict[str, Any], board: dict[str, Any], busy: set[str],
+    provider_report: dict[str, Any] | None = None,
+) -> bool:
+    """Give the oldest hold with no remaining chair route one fresh look.
+
+    A task the chair can still act on (a new helper, a CI recovery or a merged
+    acceptance) stays with the chair. The owner either finishes the work or
+    records a current blocker, which restarts the clock.
+    """
+    settings = held_recheck_settings(config)
+    if not settings["enabled"]:
+        return False
+    now = datetime.now(timezone.utc)
+    dispatcher_state = state.setdefault("ready_dispatcher", {})
+    last = parse_runtime_timestamp(dispatcher_state.get("held_recheck_at"))
+    if last is not None and (now - last).total_seconds() < float(settings["interval_minutes"]) * 60:
+        return False
+    min_age = float(settings["min_age_hours"])
+    task_map = task_index_from_status(config, board)
+    due = []
+    for record in dependency_ready_blocked_task_records(config, board, limit=None, include_held=True):
+        task, task_id = record["task"], record["task_id"]
+        if (task_id in busy or record["candidate_ci_recovery"] or record["merged_acceptance_resume"]
+                or not held_recheck_due(board, task, now=now, min_age_hours=min_age)):
+            continue
+        if record["action"] != "wait_for_parent_resolution" and not (
+            record["action"] == "create_unblock_task"
+            and chair_unblock_helper_reserved(board, task_map, task_id, record["kind"])
+        ):
+            continue
+        if is_agent_dispatch_paused(config, state, record["owner"], provider_report=provider_report):
+            continue
+        stamps = [str(row.get("created_at") or "") for row in open_task_blockers(board.get("blockers"), task_id)]
+        due.append((max(stamps, default=str(task.get("last_update") or "")), task_id, task))
+    if not due:
+        return False
+    _, task_id, task = min(due, key=lambda item: item[:2])
+    # One attempt per interval, successful or not, so a refused write cannot
+    # repeat on every tick.
+    dispatcher_state["held_recheck_at"] = utc_now()
+    fingerprint, _ = open_blocker_fingerprint(board.get("blockers"), task_id)
+    instruction = (
+        "Recheck this hold: confirm whether the recorded blocker still exists, using current merges, runs and "
+        "environments. If it is cleared, continue the task. Do every part that can be automated first. If a "
+        "blocker remains, record it again with what you tried. This recheck grants no new authorization. Previous hold: "
+    )
+    message = instruction + brief_reason_text(task.get("next"), max_length=2400)
+    result = run_task_board_command(
+        config, "resume-blocked", [task_id, "in_progress", message],
+        environ={"AI_NAME": "Supervisor", "TASK_RESUME_BASIS": HELD_RECHECK,
+                 "TASK_CLAIM_SNAPSHOT": claim_snapshot(task), "TASK_HELD_BLOCKER": fingerprint,
+                 "TASK_HELD_MIN_AGE_HOURS": str(min_age)},
+    )
+    write_activity_log(config, {
+        "type": "held_recheck_resumed" if result.ok else "held_recheck_failed", "task_id": task_id,
+        "message": "Owner asked to verify an old hold again." if result.ok else result.error,
+    })
+    return result.ok
+
+
 def offer_tooling_release(config, state, status, approvals):
     """Use the existing release selector and systemd unit, once per reviewed SHA."""
     from control_plane.infra.reviewed_release import idle, reviewed_release
@@ -9846,7 +9921,9 @@ def dispatch_ready_tasks(
     agent_loads = agent_dispatch_loads(config, state, active_statuses)
     helper_settings = helper_claim_settings(config)
     claim_statuses = {str(v).lower() for v in helper_settings["task_statuses"]}
-    if resume_approved_scopes(config, status, occupied):
+    if resume_approved_scopes(config, status, occupied) or resume_held_task_for_recheck(
+        config, state, status, occupied, provider_report
+    ):
         reset_idle_clock(state)
         return True
     unlocks = immediate_unlock_counts(task_map, domain_policy.dependency_done_statuses)
