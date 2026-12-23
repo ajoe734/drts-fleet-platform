@@ -70,6 +70,7 @@ from control_plane.domain.unblock_resolution import (
     HELD_RECHECK,
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
+    has_unfinished_unblock_helper,
     held_recheck_due,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
@@ -8979,11 +8980,7 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     if acceptance_review_request_blocks_resume(task.get("acceptance_review_request"), identity):
         return None
     task_id = str(task.get("id") or "")
-    if any(
-        isinstance(row, dict) and row.get("task_class") == "unblock"
-        and row.get("helper_parent") == task_id and row.get("status") != "done"
-        for row in status.get("tasks", []) or []
-    ):
+    if has_unfinished_unblock_helper(status.get("tasks"), task_id):
         return None
     # Zero or one open blocker: a merged candidate whose runtime evidence has
     # landed may carry no open blocker at all. The exact fingerprint (the
@@ -9705,8 +9702,9 @@ def resume_held_task_for_recheck(
     if not settings["enabled"]:
         return False
     now = datetime.now(timezone.utc)
-    dispatcher_state = state.setdefault("ready_dispatcher", {})
-    last = parse_runtime_timestamp(dispatcher_state.get("held_recheck_at"))
+    # Kept in a section the saved runtime state retains; ready_dispatcher is not.
+    recovery = state.setdefault("deadlock_recovery", {})
+    last = parse_runtime_timestamp(recovery.get("held_recheck_at"))
     if last is not None and (now - last).total_seconds() < float(settings["interval_minutes"]) * 60:
         return False
     min_age = float(settings["min_age_hours"])
@@ -9731,7 +9729,7 @@ def resume_held_task_for_recheck(
     _, task_id, task = min(due, key=lambda item: item[:2])
     # One attempt per interval, successful or not, so a refused write cannot
     # repeat on every tick.
-    dispatcher_state["held_recheck_at"] = utc_now()
+    recovery["held_recheck_at"] = utc_now()
     fingerprint, _ = open_blocker_fingerprint(board.get("blockers"), task_id)
     instruction = (
         "Recheck this hold: confirm whether the recorded blocker still exists, using current merges, runs and "

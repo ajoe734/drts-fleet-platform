@@ -2263,6 +2263,16 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
             "ACCEPTANCE_EVIDENCE_JSON": json.dumps({key: f"audit.json#{index}" for index, key in enumerate(keys)})})
         self.assertEqual(json.loads(self.path.read_text())["tasks"][0]["status"], "done")
 
+    def test_superseded_helper_does_not_hold_a_merged_parent(self) -> None:
+        state = self.zero_open_state()
+        state["tasks"].append({**self.helpers[2], "id": "CLOSED-HELPER", "status": "superseded"})
+        self.path.write_text(json.dumps(state))
+        env = {**self.env, "TASK_RESUME_BLOCKER_FINGERPRINT": EMPTY_OPEN_BLOCKER_FINGERPRINT}
+        self.execute("resume-blocked", "acceptance", "The helper was closed as no longer needed", env=env)
+        task = json.loads(self.path.read_text())["tasks"][0]
+        self.assertEqual(task["status"], "acceptance")
+        self.assertNotIn("acceptance_evidence", task)
+
     def test_multi_open_merged_resume_needs_the_exact_declared_count_and_fingerprint(self) -> None:
         state = self.multi_open_state(2)
         fingerprint, count = self.fingerprint_of(state["blockers"], self.task["id"])
