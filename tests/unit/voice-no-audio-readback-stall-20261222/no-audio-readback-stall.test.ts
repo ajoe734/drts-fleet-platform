@@ -338,7 +338,10 @@ async function confirmInIsolation({ api, caller, providers }: Call) {
     proposal_ref: PROPOSAL_REF,
     decision: "confirm",
   });
-  await vi.advanceTimersByTimeAsync(200);
+  isolated.message({
+    serverContent: { inputTranscription: { text: "好", finished: true } },
+  });
+  await vi.advanceTimersByTimeAsync(300);
   expect(api.decisions).toEqual([{ decision: "confirm", isolated: true }]);
 }
 

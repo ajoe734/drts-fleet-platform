@@ -290,7 +290,7 @@ describe("R03 provider confirmation correlation", () => {
   );
 
   it.each([
-    "turnComplete",
+    "repeated turnComplete",
     "interrupted",
     "toolCallCancellation",
     "replayed tool",
@@ -365,7 +365,13 @@ describe("R03 provider confirmation correlation", () => {
         });
         expect(call.isConfirmationCurrent?.()).toBe(true);
         switch (scenario) {
-          case "turnComplete":
+          case "repeated turnComplete":
+            // The first one only ends the turn which made the call. The API
+            // is still deciding, and its answer needs this evidence.
+            wire.message(complete);
+            expect(wire.closed).toBe(false);
+            expect(call.isConfirmationCurrent?.()).toBe(true);
+            expect(call.confirmationSignal?.aborted).toBe(false);
             wire.message(complete);
             break;
           case "interrupted":
