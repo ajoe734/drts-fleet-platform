@@ -649,6 +649,8 @@ export function createCallSource({
     during("handoff_requested", {
       ...attemptFields(),
       queueIdHash: hashId("queue", queueId),
+      // Lets the verifier tell the seat's channel from the caller's own.
+      callerChannelIdHash: hashId("channel", callerChannelId),
       deadlineMs: clock.now() + ringTimeoutMs,
     });
   }
