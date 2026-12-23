@@ -81,7 +81,7 @@ export class SyntheticGeo {
   /** Set to make the next resolve calls fail like the provider would. */
   resolveFailure: Error | undefined;
   /** Runs while a select waits for the provider, before it writes. */
-  duringResolve: (() => Promise<void>) | undefined;
+  duringResolve: ((placeId: string) => Promise<void>) | undefined;
   private readonly known = new Map<string, GeocodeCandidate>();
 
   readonly service = {
@@ -98,9 +98,7 @@ export class SyntheticGeo {
     },
     resolve: async ({ placeId }: { placeId?: string | null }) => {
       if (this.resolveFailure) throw this.resolveFailure;
-      const hook = this.duringResolve;
-      this.duringResolve = undefined;
-      await hook?.();
+      await this.duringResolve?.(String(placeId));
       this.resolved.push(String(placeId));
       const found = this.known.get(String(placeId))!;
       return {
@@ -190,6 +188,9 @@ export function createCallHarness() {
       return row;
     }
 
+    /** How long the gateway gives one tool call. */
+    const turn = { ms: 15_000 };
+
     async function execute(
       call: VoiceAgentToolCall,
       callId: string,
@@ -220,7 +221,7 @@ export function createCallHarness() {
         ports,
         {
           headers: {},
-          deadline: Date.now() + 15_000,
+          deadline: Date.now() + turn.ms,
           signal: new AbortController().signal,
         },
       );
@@ -455,6 +456,7 @@ export function createCallHarness() {
     return {
       ...seeded,
       geo,
+      turn,
       tool,
       direct,
       resolve,

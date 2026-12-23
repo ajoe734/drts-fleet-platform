@@ -8,7 +8,7 @@
  * the media worker and order creation are covered by
  * missed-select.postgres.test.ts.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   voiceAgentToolCallSchema,
   type GeocodeCandidate,
@@ -77,7 +77,12 @@ function startCall() {
     pickup: [P1],
     dropoff: [D1],
   };
-  const geo = { resolved: 0, failure: undefined as Error | undefined };
+  const geo = {
+    resolved: 0,
+    failure: undefined as Error | undefined,
+    /** How long the provider takes to answer a resolve. */
+    delayMs: 0,
+  };
   const provider = {
     health: () => ({ status: "healthy", failClosed: false, mode: "external" }),
     search: async ({ q }: { q: string }) => ({
@@ -86,6 +91,8 @@ function startCall() {
     }),
     resolve: async ({ placeId }: { placeId: string }) => {
       if (geo.failure) throw geo.failure;
+      if (geo.delayMs)
+        await new Promise((resolve) => setTimeout(resolve, geo.delayMs));
       geo.resolved++;
       const found = Object.values(answers)
         .flat()
@@ -126,6 +133,12 @@ function startCall() {
   const tx = {
     query: async (sql: string, [sid, value]: string[]) => {
       const mine = [...rows.values()].filter((r) => r.voiceSessionId === sid);
+      if (sql.includes("SELECT rejected_candidate_refs"))
+        return {
+          rows: mine
+            .filter((r) => r.field === value)
+            .map((r) => ({ rejected_candidate_refs: r.rejectedCandidateRefs })),
+        };
       if (sql.includes("location_ref = $2"))
         return {
           rows: mine
@@ -157,7 +170,16 @@ function startCall() {
       expectedVersion,
       ...input
     }: Row & { expectedVersion?: number }) => {
-      const current = rows.get(input.locationTaskRef);
+      // Like uq_voice_location_task_field, a search reuses its task's row.
+      const current =
+        expectedVersion === undefined
+          ? [...rows.values()].find(
+              (r) =>
+                r.voiceSessionId === input.voiceSessionId &&
+                r.taskRef === input.taskRef &&
+                r.field === input.field,
+            )
+          : rows.get(input.locationTaskRef);
       if (
         expectedVersion !== undefined &&
         current?.resolutionVersion !== expectedVersion
@@ -165,6 +187,7 @@ function startCall() {
         return null;
       const next = {
         ...input,
+        locationTaskRef: current?.locationTaskRef ?? input.locationTaskRef,
         resolutionVersion: (current?.resolutionVersion ?? 0) + 1,
       } as Row;
       rows.delete(next.locationTaskRef);
@@ -254,7 +277,7 @@ function startCall() {
       signal: new AbortController().signal,
     });
   };
-  const search = async (field: Field) =>
+  const search = async (field: Field, taskRef?: string) =>
     (
       await tool({
         name: "resolve_location",
@@ -262,6 +285,22 @@ function startCall() {
           mode: "search",
           field,
           description: field === "pickup" ? "上車地點" : "下車地點",
+          ...(taskRef ? { task_ref: taskRef } : {}),
+        },
+      })
+    ).data as Search;
+  const reject = async (field: Field, found: Search) =>
+    (
+      await tool({
+        name: "resolve_location",
+        args: {
+          mode: "refine",
+          field,
+          location_task_ref: found.location_task_ref,
+          expected_resolution_version: found.resolution_version,
+          description: field === "pickup" ? "上車不是那裡" : "下車不是那裡",
+          clue_updates: [],
+          reject_candidate_refs: [candidateOf(found)],
         },
       })
     ).data as Search;
@@ -287,7 +326,7 @@ function startCall() {
         passenger_count: 1,
       },
     });
-  return { answers, geo, rows, proposals, tool, search, select, book };
+  return { answers, geo, rows, proposals, tool, search, reject, select, book };
 }
 
 const candidateOf = (found: Search) => found.candidates[0]!.candidate_ref;
@@ -349,7 +388,7 @@ describe("prepare_booking after the model skipped mode=select", () => {
           candidateOf(pickup),
         ];
       },
-      "search_required",
+      "details_required",
     ],
     [
       "an expired search",
@@ -400,6 +439,106 @@ describe("prepare_booking after the model skipped mode=select", () => {
     expect([...c.rows]).toEqual(before);
     expect(c.geo.resolved).toBe(0);
     expect(c.proposals).toHaveLength(0);
+  });
+
+  it.each([
+    ["a new search", false],
+    ["a new search on the same task", true],
+  ])(
+    "asks the caller about a turned-down place that %s finds again",
+    async (_label, sameTask) => {
+      const c = startCall();
+      const pickup = await c.search("pickup");
+      const dropoff = await c.search("dropoff");
+      expect((await c.reject("pickup", pickup)).candidates).toEqual([]);
+      const again = await c.search(
+        "pickup",
+        sameTask ? pickup.task_ref : undefined,
+      );
+      const before = structuredClone([...c.rows]);
+      const result = await c.book(candidateOf(again), candidateOf(dropoff));
+      expect(result.outcome).toBe("rejected");
+      expect(stepOf(result, "pickup")).toMatchObject({
+        status: "caller_confirmation_required",
+        fill: ["candidate_ref"],
+      });
+      expect(stepOf(result, "pickup").next_call.args).not.toHaveProperty(
+        "candidate_ref",
+      );
+      expect([...c.rows]).toEqual(before);
+      expect(c.geo.resolved).toBe(0);
+      expect(c.proposals).toHaveLength(0);
+
+      // The caller says it was right after all: an explicit select works.
+      const chosen = await c.select("pickup", again);
+      expect(chosen.outcome, JSON.stringify(chosen)).toBe("ok");
+      const booked = await c.book(
+        String(chosen.data.location_ref),
+        candidateOf(dropoff),
+      );
+      expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
+    },
+  );
+
+  it("still completes a dropoff at the place turned down as pickup", async () => {
+    const c = startCall();
+    c.answers.dropoff = [P1];
+    const pickup = await c.search("pickup");
+    const dropoff = await c.search("dropoff");
+    c.answers.pickup = [P1, P2];
+    const left = await c.reject("pickup", pickup);
+    expect(left.candidates).toHaveLength(1);
+    const booked = await c.book(candidateOf(left), candidateOf(dropoff));
+    expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
+    expect(booked.data.authoritative_readback).toContain(
+      "上車地點 測試市測試路P2號，下車地點 測試市測試路P1號",
+    );
+  });
+
+  describe("with a slow provider", () => {
+    afterEach(() => vi.useRealTimers());
+
+    /** Books, and reports how long the caller would have waited. */
+    async function timed(delayMs: number) {
+      const c = startCall();
+      const pickup = await c.search("pickup");
+      const dropoff = await c.search("dropoff");
+      vi.useFakeTimers();
+      c.geo.delayMs = delayMs;
+      const start = Date.now();
+      const booking = c
+        .book(candidateOf(pickup), candidateOf(dropoff))
+        .then((result) => ({ result, ms: Date.now() - start }));
+      await vi.advanceTimersByTimeAsync(20_000);
+      return { c, ...(await booking) };
+    }
+
+    it("asks about both stops at once, so two slow answers fit in the 8 s turn", async () => {
+      const { result, ms } = await timed(5_000);
+      expect(result.outcome, JSON.stringify(result)).toBe("ok");
+      expect(ms).toBeLessThan(6_000);
+    });
+
+    it("gives the next step before the turn ends, and drops the late answer", async () => {
+      const { c, result, ms } = await timed(9_000);
+      expect(result).toMatchObject({
+        outcome: "rejected",
+        error_code: "LOCATION_AMBIGUOUS",
+      });
+      expect(ms).toBeLessThan(7_000);
+      for (const field of ["pickup", "dropoff"] as const)
+        expect(stepOf(result, field)).toMatchObject({
+          status: "select_required",
+          next_call: { args: { expected_resolution_version: 1 } },
+        });
+      // Both answers have arrived by now.
+      expect(c.geo.resolved).toBe(2);
+      expect([...c.rows.values()].map((r) => r.locationRef)).toEqual([
+        null,
+        null,
+      ]);
+      expect(c.proposals).toHaveLength(0);
+    });
   });
 
   it("keeps the stopping prohibition of an explicit select", async () => {

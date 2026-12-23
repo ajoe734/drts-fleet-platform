@@ -8,6 +8,7 @@
  *
  * Skipped without UV_BOOKING_TEST_DATABASE_URL. A skip is not evidence.
  */
+import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   voiceAgentToolCallSchema,
@@ -196,6 +197,93 @@ describe.skipIf(!connectionString)(
         expect(c.geo.resolved).toHaveLength(2);
       });
 
+      it("still completes a dropoff at the place turned down as pickup", async () => {
+        const c = await h.startCall();
+        c.geo.answers.dropoff = [place("P1")];
+        const { pickup, dropoff } = await searchBoth(c);
+        c.geo.answers.pickup = [
+          place("P1"),
+          place("P2", { lat: 25.061, lng: 121.521 }),
+        ];
+        const refined = await c.resolve({
+          mode: "refine",
+          field: "pickup",
+          location_task_ref: pickup.locationTaskRef,
+          expected_resolution_version: 1,
+          description: "上車不是那裡",
+          clue_updates: [],
+          reject_candidate_refs: [pickup.candidateRefs[0]!],
+        });
+        const [left, ...others] = refined.data.candidates as {
+          candidate_ref: string;
+        }[];
+        expect(others).toEqual([]);
+        const booked = await c.book(
+          left!.candidate_ref,
+          dropoff.candidateRefs[0]!,
+        );
+        expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
+        expect(booked.data.selected_locations).toHaveLength(2);
+        expect(booked.data.authoritative_readback).toContain(
+          "上車地點 測試市測試路P2號，下車地點 測試市測試路P1號",
+        );
+      });
+
+      it("books within the 8 s turn when the provider takes 4.5 s for each stop", async () => {
+        const c = await h.startCall();
+        const { pickup, dropoff } = await searchBoth(c);
+        c.turn.ms = 8_000;
+        c.geo.duringResolve = () => delay(4_500);
+        const booked = await c.book(
+          pickup.candidateRefs[0]!,
+          dropoff.candidateRefs[0]!,
+        );
+        expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
+        expect(booked.data.selected_locations).toHaveLength(2);
+        expect(await c.counts()).toEqual({ orders: 0, proposals: 1 });
+      }, 20_000);
+
+      it("answers with the next step when the provider would outlast the turn", async () => {
+        const c = await h.startCall();
+        const { pickup, dropoff } = await searchBoth(c);
+        c.turn.ms = 8_000;
+        const late = delay(7_500);
+        c.geo.duringResolve = (placeId) =>
+          placeId === "stable-D1" ? late : Promise.resolve();
+        const result = await c.book(
+          pickup.candidateRefs[0]!,
+          dropoff.candidateRefs[0]!,
+        );
+        expect(result).toMatchObject({
+          outcome: "rejected",
+          error_code: "LOCATION_AMBIGUOUS",
+        });
+        const rows = await c.locationRows();
+        expect(rows).toMatchObject([
+          { resolution_version: 2, operational_status: "eligible" },
+          { resolution_version: 1, location_ref: null },
+        ]);
+        expect(stepFor(result, "pickup")).toMatchObject({
+          status: "already_selected",
+          location_ref: rows[0]!.location_ref,
+        });
+        expect(stepFor(result, "dropoff").status).toBe("select_required");
+        expect(await c.counts()).toEqual({ orders: 0, proposals: 0 });
+
+        // The late answer changes nothing, so the next step still applies.
+        await late;
+        await delay(300);
+        expect(await c.locationRows()).toEqual(rows);
+        c.geo.duringResolve = undefined;
+        const chosen = await c.tool(stepFor(result, "dropoff").next_call);
+        expect(chosen.outcome, JSON.stringify(chosen)).toBe("ok");
+        const booked = await c.book(
+          String(rows[0]!.location_ref),
+          String(chosen.data.location_ref),
+        );
+        expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
+      }, 20_000);
+
       it("keeps a correction before confirmation on the same booking", async () => {
         const c = await h.startCall();
         const { pickup, dropoff } = await searchBoth(c);
@@ -315,7 +403,190 @@ describe.skipIf(!connectionString)(
         const result = await refused(c, () =>
           c.book(pickup.candidateRefs[0]!, dropoff.candidateRefs[0]!),
         );
-        expect(stepFor(result, "pickup").status).toBe("search_required");
+        // A new search could find the same place. This list leaves it out.
+        expect(stepFor(result, "pickup")).toMatchObject({
+          status: "details_required",
+          next_call: {
+            args: {
+              mode: "refine",
+              location_task_ref: pickup.locationTaskRef,
+              expected_resolution_version: 2,
+            },
+          },
+        });
+      });
+
+      /** The caller turns down the only pickup found, and the provider still
+       * knows no other. */
+      async function turnedDown(c: Call) {
+        const { pickup, dropoff } = await searchBoth(c);
+        const refined = await c.resolve({
+          mode: "refine",
+          field: "pickup",
+          location_task_ref: pickup.locationTaskRef,
+          expected_resolution_version: 1,
+          description: "上車不是那裡",
+          clue_updates: [],
+          reject_candidate_refs: [pickup.candidateRefs[0]!],
+        });
+        expect(refined.data.candidates).toEqual([]);
+        return { pickup, dropoff };
+      }
+
+      const refine = async (
+        c: Call,
+        found: { locationTaskRef: string },
+        version: number,
+      ) => {
+        const { data } = await c.resolve({
+          mode: "refine",
+          field: "pickup",
+          location_task_ref: found.locationTaskRef,
+          expected_resolution_version: version,
+          description: "上車地點靠近診所",
+          clue_updates: [{ op: "set", field: "landmark", value: "診所" }],
+        });
+        return {
+          field: "pickup" as const,
+          taskRef: String(data.task_ref),
+          locationTaskRef: String(data.location_task_ref),
+          version: Number(data.resolution_version),
+          candidateRefs: (data.candidates as { candidate_ref: string }[]).map(
+            (candidate) => candidate.candidate_ref,
+          ),
+        };
+      };
+
+      it.each([
+        [
+          "a new search",
+          async (c) => {
+            const { dropoff } = await turnedDown(c);
+            return { again: await c.search("pickup"), dropoff };
+          },
+        ],
+        [
+          "a new search on the same task",
+          async (c) => {
+            const { pickup, dropoff } = await turnedDown(c);
+            return { again: await c.search("pickup", pickup.taskRef), dropoff };
+          },
+        ],
+        [
+          "a second new search on the same task",
+          async (c) => {
+            const { pickup, dropoff } = await turnedDown(c);
+            await c.search("pickup", pickup.taskRef);
+            return { again: await c.search("pickup", pickup.taskRef), dropoff };
+          },
+        ],
+        [
+          "a refine of the new search",
+          async (c) => {
+            const { dropoff } = await turnedDown(c);
+            const found = await c.search("pickup");
+            return { again: await refine(c, found, 1), dropoff };
+          },
+        ],
+        [
+          "a refine of an older search",
+          async (c) => {
+            const older = await c.search("pickup");
+            const { dropoff } = await turnedDown(c);
+            return { again: await refine(c, older, 1), dropoff };
+          },
+        ],
+      ] as [
+        string,
+        (c: Call) => Promise<{
+          again: Awaited<ReturnType<Call["search"]>>;
+          dropoff: Awaited<ReturnType<Call["search"]>>;
+        }>,
+      ][])(
+        "a place the caller turned down that %s finds again, until the caller wants it",
+        async (_label, findAgain) => {
+          const c = await h.startCall();
+          const { again, dropoff } = await findAgain(c);
+          expect(again.candidateRefs).toHaveLength(1);
+          for (const ref of [
+            again.candidateRefs[0]!,
+            again.locationTaskRef,
+            again.taskRef,
+          ]) {
+            const result = await refused(c, () =>
+              c.book(ref, dropoff.candidateRefs[0]!),
+            );
+            // Not a call to send as given: the caller has to be asked first.
+            expect(stepFor(result, "pickup")).toEqual({
+              status: "caller_confirmation_required",
+              candidates: [
+                expect.objectContaining({
+                  candidate_ref: again.candidateRefs[0],
+                  label: "測試地點P1",
+                  turned_down_earlier: true,
+                }),
+              ],
+              next_call: {
+                name: "resolve_location",
+                args: {
+                  field: "pickup",
+                  mode: "select",
+                  location_task_ref: again.locationTaskRef,
+                  expected_resolution_version: again.version,
+                },
+              },
+              fill: ["candidate_ref"],
+            });
+            expect(result.error_message).toContain(
+              "caller_confirmation_required",
+            );
+            expect(result.error_message!.length).toBeLessThanOrEqual(1000);
+          }
+          // The caller says it was right after all.
+          const chosen = await c.select(again);
+          expect(chosen.outcome, JSON.stringify(chosen)).toBe("ok");
+          const booked = await c.book(
+            String(chosen.data.location_ref),
+            dropoff.candidateRefs[0]!,
+          );
+          expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
+          expect(booked.data.authoritative_readback).toContain(
+            "上車地點 測試市測試路P1號",
+          );
+          // Their choice stands when it has to be renewed.
+          await c.expire(again.locationTaskRef);
+          const expired = await c.book(
+            String(chosen.data.location_ref),
+            dropoff.candidateRefs[0]!,
+            { task_ref: String(booked.data.task_ref) },
+          );
+          expect(expired.outcome, JSON.stringify(expired)).toBe("rejected");
+          expect(stepFor(expired, "pickup").status).toBe("select_required");
+        },
+      );
+
+      it("a turned-down place among several, and marks it in the choice", async () => {
+        const c = await h.startCall();
+        const { dropoff } = await turnedDown(c);
+        c.geo.answers.pickup = [place("P1"), place("P2")];
+        const again = await c.search("pickup");
+        const result = await refused(c, () =>
+          c.book(again.taskRef, dropoff.candidateRefs[0]!),
+        );
+        const step = stepFor(result, "pickup");
+        expect(step).toMatchObject({
+          status: "candidate_choice_required",
+          candidates: [
+            {
+              candidate_ref: again.candidateRefs[0],
+              turned_down_earlier: true,
+            },
+            { candidate_ref: again.candidateRefs[1] },
+          ],
+        });
+        expect((step.candidates as object[])[1]).not.toHaveProperty(
+          "turned_down_earlier",
+        );
       });
 
       it("a turned-down candidate that is still listed on the row", async () => {
@@ -333,7 +604,7 @@ describe.skipIf(!connectionString)(
         const result = await refused(c, () =>
           c.book(pickup.candidateRefs[0]!, dropoff.candidateRefs[0]!),
         );
-        expect(stepFor(result, "pickup").status).toBe("search_required");
+        expect(stepFor(result, "pickup").status).toBe("details_required");
       });
 
       it("an expired search, but returns the select that renews it", async () => {
@@ -382,7 +653,8 @@ describe.skipIf(!connectionString)(
       it("when the search changes while the provider is being asked", async () => {
         const c = await h.startCall();
         const { pickup, dropoff } = await searchBoth(c);
-        c.geo.duringResolve = async () => {
+        c.geo.duringResolve = async (placeId) => {
+          if (placeId !== "stable-P1") return;
           await h
             .read()
             .query(
