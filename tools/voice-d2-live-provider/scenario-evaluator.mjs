@@ -3,6 +3,7 @@ import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
 import { D2_CASE_IDS } from "./offline-contract.mjs";
 import { MEDIA_ATTACH_STAGES } from "./live-observation-bridge.mjs";
+import { isSafeErrorCode } from "./api-observer-proxy.mjs";
 
 // Every call/connection/turn identity on both sides (native-provider-
 // observation.ts's `digest()` and api-observer-proxy.mjs's `hashOpaqueId`)
@@ -1615,25 +1616,45 @@ function evaluateArgumentDispatchBinding(
 // supplied `fixtureUnavailable` flag (from `fixtureStatus[caseId]`) is
 // checked first and takes precedence, since it is the harness's own direct
 // record of why the call was never attempted.
-function sessionMediaNotConnectedReason(hasEvent, fixtureUnavailable = false) {
+//
+// Which media-not-connected reason applies is decided by the admission this
+// same call got (`attach`, live-observation-bridge.mjs's per-call record).
+function sessionMediaNotConnectedReason(hasEvent, fixtureUnavailable, attach) {
   if (fixtureUnavailable) {
     return "fixture_unavailable";
   }
-  return hasEvent("worker_started") &&
-    hasEvent("session_closed") &&
-    !hasEvent("session_opened")
-    ? "live_session_media_not_connected"
-    : "no_hosted_evidence";
+  if (
+    !hasEvent("worker_started") ||
+    !hasEvent("session_closed") ||
+    hasEvent("session_opened")
+  ) {
+    return "no_hosted_evidence";
+  }
+  if (attach?.stages?.admission?.observation === "not_observed") {
+    return ADMISSION_NOT_SENT;
+  }
+  return (
+    ADMISSION_OUTCOME_REASONS.get(attach?.admission_outcome) ??
+    ADMISSION_UNKNOWN
+  );
 }
 
 const OBSERVATIONS = new Set(["observed", "not_observed", "unknown"]);
-const ADMISSION_OUTCOMES = new Set([
-  "accepted",
-  "http_error",
-  "upstream_unreachable",
-  "candidate_version_mismatch",
-  "candidate_version_absent",
-  "no_response_observed",
+const ADMISSION_NOT_SENT = "admission_not_sent";
+// An admission was seen that names no known call, or no record was kept.
+const ADMISSION_UNKNOWN = "media_not_connected_admission_unknown";
+const ADMISSION_OUTCOME_REASONS = new Map([
+  ["accepted", "admitted_media_not_connected"],
+  ["http_error", "admission_http_error"],
+  ["upstream_unreachable", "admission_upstream_unreachable"],
+  ["candidate_version_mismatch", "admission_candidate_version_mismatch"],
+  ["candidate_version_absent", "admission_candidate_version_absent"],
+  ["no_response_observed", "admission_no_response_observed"],
+]);
+const MEDIA_NOT_CONNECTED_REASONS = new Set([
+  ADMISSION_NOT_SENT,
+  ADMISSION_UNKNOWN,
+  ...ADMISSION_OUTCOME_REASONS.values(),
 ]);
 const CASE_FAILURE_CODES = new Set([
   "media_ws_timeout",
@@ -1642,10 +1663,10 @@ const CASE_FAILURE_CODES = new Set([
 
 /**
  * Report rows saying how far a call got when its media never connected. They
- * explain `live_session_media_not_connected` and decide nothing: status,
- * reason and the case's own subchecks are settled before these are added.
- * Every value is re-checked against a fixed set here, so nothing but
- * enumerations, booleans and an HTTP status can reach the report.
+ * explain the MEDIA_NOT_CONNECTED_REASONS and decide nothing: status, reason
+ * and the case's own subchecks are settled before these are added. Every value
+ * is re-checked here, so nothing but enumerations, booleans, an HTTP status and
+ * an API error code of the safe form can reach the report.
  */
 function mediaAttachSubchecks(attach) {
   const known = (value) => (OBSERVATIONS.has(value) ? value : "unknown");
@@ -1663,13 +1684,19 @@ function mediaAttachSubchecks(attach) {
       const outcome = attach?.admission_outcome;
       const statusCode = attach?.admission_status_code;
       row.passed &&= outcome === "accepted";
-      if (ADMISSION_OUTCOMES.has(outcome)) row.outcome = outcome;
+      if (ADMISSION_OUTCOME_REASONS.has(outcome)) row.outcome = outcome;
       if (
         Number.isInteger(statusCode) &&
         statusCode >= 100 &&
         statusCode <= 599
       ) {
         row.status_code = statusCode;
+      }
+      if (
+        outcome === "http_error" &&
+        isSafeErrorCode(attach.admission_error_code)
+      ) {
+        row.error_code = attach.admission_error_code;
       }
     }
     if (
@@ -1768,6 +1795,12 @@ export function evaluateAllCases({
 
     const caseEvents = events.filter((e) => e.case_id === caseId);
     const hasEvent = (type) => caseEvents.some((e) => e.event_type === type);
+    const mediaNotConnectedReason = () =>
+      sessionMediaNotConnectedReason(
+        hasEvent,
+        fixtureStatus[caseId] === "fixture_unavailable",
+        mediaAttachStages[caseId],
+      );
 
     if (PREPARED_CASE_IDS.includes(caseId)) {
       results[caseId] = evaluatePreparedCase(
@@ -1825,10 +1858,7 @@ export function evaluateAllCases({
         sameTurnResult.reason === "no_hosted_evidence"
           ? {
               ...sameTurnResult,
-              reason: sessionMediaNotConnectedReason(
-                hasEvent,
-                fixtureStatus[caseId] === "fixture_unavailable",
-              ),
+              reason: mediaNotConnectedReason(),
             }
           : sameTurnResult;
       continue;
@@ -1852,7 +1882,7 @@ export function evaluateAllCases({
       if (!accepted) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(hasEvent),
+          reason: mediaNotConnectedReason(),
           subchecks: [{ name: "genuine_operation_accepted", passed: false }],
           evidence_refs: ["timeline.json#VA-R05"],
           observed_events_count: caseEvents.length,
@@ -1892,7 +1922,7 @@ export function evaluateAllCases({
       if (!disconnected) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(hasEvent),
+          reason: mediaNotConnectedReason(),
           subchecks: [{ name: "provider_disconnect_observed", passed: false }],
           evidence_refs: ["timeline.json#VA-R06"],
           observed_events_count: caseEvents.length,
@@ -2054,10 +2084,7 @@ export function evaluateAllCases({
       if (!bootObserved) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(
-            hasEvent,
-            fixtureStatus[caseId] === "fixture_unavailable",
-          ),
+          reason: mediaNotConnectedReason(),
           subchecks: [
             {
               name: "static_sole_entry_and_no_legacy_router",
@@ -2092,10 +2119,7 @@ export function evaluateAllCases({
       if (!setupAck) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(
-            hasEvent,
-            fixtureStatus[caseId] === "fixture_unavailable",
-          ),
+          reason: mediaNotConnectedReason(),
           subchecks: [
             {
               name: "nineteen_tool_schema_and_catalog_matrix",
@@ -2140,10 +2164,7 @@ export function evaluateAllCases({
       if (!workerStarted || !toolExecuted) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(
-            hasEvent,
-            fixtureStatus[caseId] === "fixture_unavailable",
-          ),
+          reason: mediaNotConnectedReason(),
           subchecks: [
             {
               name: "formal_main_started_without_test_factory",
@@ -2207,10 +2228,7 @@ export function evaluateAllCases({
       if (receipts.length === 0) {
         results[caseId] = {
           status: "not_run",
-          reason: sessionMediaNotConnectedReason(
-            hasEvent,
-            fixtureStatus[caseId] === "fixture_unavailable",
-          ),
+          reason: mediaNotConnectedReason(),
           subchecks: [
             { name: "static_abcde_formal_caller_matrix", passed: staticOk },
             {
@@ -2245,7 +2263,7 @@ export function evaluateAllCases({
   }
 
   for (const [caseId, result] of Object.entries(results)) {
-    if (result.reason !== "live_session_media_not_connected") continue;
+    if (!MEDIA_NOT_CONNECTED_REASONS.has(result.reason)) continue;
     result.subchecks = [
       ...result.subchecks,
       ...mediaAttachSubchecks(mediaAttachStages[caseId]),

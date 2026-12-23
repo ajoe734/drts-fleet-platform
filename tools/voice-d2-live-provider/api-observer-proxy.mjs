@@ -37,12 +37,28 @@ const ALLOWED_OUTCOMES = new Set([
   "error",
   "unknown",
 ]);
-const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{2,64}$/;
+// Starts with a letter, so a bare number (a phone, a PIN) is never a code.
+const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+/** The only form in which an API error code may reach an observation. */
+export function isSafeErrorCode(value) {
+  return typeof value === "string" && SAFE_ERROR_CODE_RE.test(value);
+}
 
 /** Hash of one id inside a JSON body; undefined when it is absent. */
 function hashIdFromBody(bodyText, readId) {
   try {
     return hashOpaqueId(readId(JSON.parse(bodyText)));
+  } catch {
+    return undefined;
+  }
+}
+
+/** `error.code` of apps/api's error envelope; undefined unless it is safe. */
+function errorCodeFromBody(bodyText) {
+  try {
+    const code = JSON.parse(bodyText).error.code;
+    return isSafeErrorCode(code) ? code : undefined;
   } catch {
     return undefined;
   }
@@ -285,10 +301,7 @@ export function projectToolExecutionObservation({
 
     const rawErrorCode =
       payload?.error_code ?? payload?.errorCode ?? resJson?.error?.code ?? null;
-    if (
-      typeof rawErrorCode === "string" &&
-      SAFE_ERROR_CODE_RE.test(rawErrorCode)
-    ) {
+    if (isSafeErrorCode(rawErrorCode)) {
       errorCode = rawErrorCode;
     }
 
@@ -563,15 +576,19 @@ export function createApiObserverCore({
         };
       }
 
-      const admittedSessionHash =
-        classification.kind === "pbx_admission" &&
-        upstreamRes.status >= 200 &&
-        upstreamRes.status < 300
-          ? hashIdFromBody(
-              resBytes.toString("utf8"),
-              (body) => body.data.sessionId ?? body.data.session_id,
-            )
-          : undefined;
+      let admittedSessionHash;
+      let admissionErrorCode;
+      if (classification.kind === "pbx_admission") {
+        const resBodyText = resBytes.toString("utf8");
+        if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
+          admittedSessionHash = hashIdFromBody(
+            resBodyText,
+            (body) => body.data.sessionId ?? body.data.session_id,
+          );
+        } else {
+          admissionErrorCode = errorCodeFromBody(resBodyText);
+        }
+      }
 
       const obs =
         classification.kind === "tool_execution"
@@ -603,6 +620,7 @@ export function createApiObserverCore({
               ...(admittedSessionHash
                 ? { admitted_session_sha256: admittedSessionHash }
                 : {}),
+              ...(admissionErrorCode ? { error_code: admissionErrorCode } : {}),
             };
 
       const fixture =

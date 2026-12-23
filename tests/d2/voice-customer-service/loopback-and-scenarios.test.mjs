@@ -11,6 +11,7 @@ import { AriLoopbackProtocolCore } from "../../../tools/voice-d2-live-provider/a
 import {
   classifyVoiceApiEndpoint,
   computeBoundaryDelayMs,
+  createApiObserverCore,
   evaluateUpstreamShaMatch,
   projectToolExecutionObservation,
 } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
@@ -160,7 +161,9 @@ test("AriLoopbackProtocolCore implements Asterisk 22.6.0 ARI + chan_websocket pr
   const marker = "11111111-2222-4333-8444-555555555555";
   const toneUlaw = new Uint8Array(160).fill(linear16SampleToUlaw(8000));
   const completedMarkers = [];
-  core.on("media_buffering_completed", (e) => completedMarkers.push(e.markerId));
+  core.on("media_buffering_completed", (e) =>
+    completedMarkers.push(e.markerId),
+  );
 
   assert.equal(core.handleWorkerMediaFrame(connId, toneUlaw), null);
   assert.equal(
@@ -762,6 +765,106 @@ test("API observer proxy classifies a path the same with and without the /api pr
       assert.equal(classifyVoiceApiEndpoint(method, other).kind, "other");
     }
   }
+});
+
+test("API observer proxy records a refused admission's error code and nothing else of the answer", async () => {
+  const sha = "a".repeat(40);
+  const phone = "0912345678";
+  const token = "synthetic-call-authority-token";
+  const callId = "synthetic-provider-call";
+  async function admit(status, bodyText) {
+    const observed = [];
+    const core = createApiObserverCore({
+      upstreamBaseUrl: "https://upstream.example.invalid",
+      expectedCandidateSha: sha,
+      onObservation: (row) => observed.push(row),
+      fetchImpl: async () =>
+        new Response(bodyText, {
+          status,
+          headers: { "x-drts-candidate-sha": sha },
+        }),
+    });
+    const response = await core.handleRequest({
+      method: "POST",
+      url: "/api/callcenter/voice/pbx/admissions",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ providerCallId: callId, dnis: phone }),
+    });
+    // The worker gets the API's own bytes, whatever was observed of them.
+    assert.equal(response.statusCode, status);
+    assert.deepEqual(response.body, Buffer.from(bodyText));
+    assert.equal(observed.length, 1);
+    const { elapsed_ms, provider_call_sha256, ...rest } = observed[0];
+    assert.equal(typeof elapsed_ms, "number");
+    assert.match(provider_call_sha256, /^[a-f0-9]{64}$/);
+    return rest;
+  }
+  const refusedWith = (code) =>
+    JSON.stringify(
+      { error: { code, message: `拒絕 ${phone}`, details: { token, callId } } },
+      null,
+      2,
+    );
+
+  for (const [status, code] of [
+    [403, "VOICE_PBX_INVALID_ACTOR"],
+    [403, "VOICE_LINE_NOT_BOUND"],
+    [403, "VOICE_SCOPE_DENIED"],
+    [409, "VOICE_PBX_IDEMPOTENCY_KEY_MISMATCH"],
+    [409, "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED"],
+  ]) {
+    assert.deepEqual(await admit(status, refusedWith(code)), {
+      kind: "pbx_admission",
+      status_code: status,
+      error_code: code,
+    });
+  }
+
+  for (const unsafe of [
+    phone,
+    `+886${phone.slice(1)}`,
+    token,
+    `VOICE_LINE_NOT_BOUND ${phone}`,
+    "voice_line_not_bound",
+    "A".repeat(65),
+    "A",
+    "",
+    403,
+    null,
+    ["VOICE_LINE_NOT_BOUND"],
+    undefined,
+  ]) {
+    assert.deepEqual(await admit(403, refusedWith(unsafe)), {
+      kind: "pbx_admission",
+      status_code: 403,
+    });
+  }
+  for (const body of [
+    "",
+    "not json",
+    "null",
+    JSON.stringify({ error: "VOICE_LINE_NOT_BOUND" }),
+    JSON.stringify({ error: null, message: "VOICE_LINE_NOT_BOUND" }),
+  ]) {
+    assert.deepEqual(await admit(403, body), {
+      kind: "pbx_admission",
+      status_code: 403,
+    });
+  }
+
+  // An admitted call has no error to report.
+  assert.deepEqual(
+    Object.keys(
+      await admit(
+        201,
+        JSON.stringify({
+          data: { session_id: "synthetic-session" },
+          error: { code: "VOICE_SCOPE_DENIED" },
+        }),
+      ),
+    ),
+    ["kind", "status_code", "admitted_session_sha256"],
+  );
 });
 
 test("synthetic audio codec round-trips PCM16/u-law, detects silence vs tone, and enforces 20s cap", () => {
