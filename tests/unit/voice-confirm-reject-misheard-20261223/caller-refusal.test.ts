@@ -11,6 +11,7 @@ import {
   startCall,
   turnComplete,
   useVoiceTimers,
+  withLatency,
   type ApiCall,
   type Call,
 } from "./harness";
@@ -138,18 +139,18 @@ describe("a model that hears a refusal as consent", () => {
   });
 
   it.each([
-    ["a later correction", [heard("好"), heard("，不要")]],
-    ["text after the end marker", [heard("好", true), heard("，不要", true)]],
-  ])("waits for %s", async (_name, parts) => {
+    ["a later correction", heard("好"), heard("，不要")],
+    ["text after the end marker", heard("好", true), heard("，不要", true)],
+  ])("waits for %s", async (_name, first, second) => {
     const calls = await start();
     say();
     const wire = await call.judge();
     wire.message(judged("confirm"));
     wire.message(turnComplete);
-    wire.message(parts[0]);
+    wire.message(first);
     await pass(150);
     expect(decisions(calls)).toEqual([]);
-    wire.message(parts[1]);
+    wire.message(second);
     await pass(3_000);
     expect(decisions(calls)).toEqual(["unclear"]);
   });
@@ -185,21 +186,119 @@ describe("a model that hears a refusal as consent", () => {
   });
 });
 
-describe("a decision that cannot be used", () => {
-  const refused =
-    (error_code: string): Parameters<typeof fakeApi>[0] =>
-    ({ toolCall }, result) =>
-      toolCall.name === "respond_to_confirmation"
-        ? Promise.resolve({
-            tool: toolCall.name,
-            outcome: "rejected",
-            error_code,
-            error_message: "refused",
-            correlation_ref: result.correlation_ref,
-            data: {},
-          })
-        : undefined;
+const refused =
+  (error_code: string): Parameters<typeof fakeApi>[0] =>
+  ({ toolCall }, result) =>
+    toolCall.name === "respond_to_confirmation"
+      ? Promise.resolve({
+          tool: toolCall.name,
+          outcome: "rejected",
+          error_code,
+          error_message: "refused",
+          correlation_ref: result.correlation_ref,
+          data: {},
+        })
+      : undefined;
 
+// The offline reproduction of paid run 51408490862: the API needs three
+// requests of 8 ms, and the judgment ends its turn before the last one.
+describe.each([3, 5, 10, 15])(
+  "a judgment that ends its turn %i ms after the decision",
+  (gap) => {
+    async function slowCall(respond?: Parameters<typeof fakeApi>[0]) {
+      const { api, calls } = fakeApi(respond);
+      const delayed = withLatency(api, 8);
+      call = startCall(delayed.api);
+      await call.present();
+      delayed.latency.slow = true;
+      return calls;
+    }
+    async function judgeWithGap(
+      decision: "confirm" | "reject" | "correct" | "unclear",
+      text: string,
+      order: "before" | "after" = "before",
+    ) {
+      say();
+      const wire = await call.judge();
+      if (order === "before") {
+        // Let the transcript settle, so the turn ends while the API is asked.
+        wire.message(heard(text, true));
+        await pass(300);
+      }
+      wire.message(judged(decision));
+      await pass(gap);
+      expect(wire.closed).toBe(false);
+      wire.message(turnComplete);
+      if (order === "after") wire.message(heard(text, true));
+      await pass(3_000);
+      return wire;
+    }
+
+    it.each(["before", "after"] as const)(
+      "confirms a genuine consent once, transcribed %s the decision",
+      async (order) => {
+        const calls = await slowCall();
+        const wire = await judgeWithGap("confirm", "好，照這樣", order);
+        expect(decisions(calls)).toEqual(["confirm"]);
+        expect(attested(calls)).toHaveLength(1);
+        expect(attested(calls)[0]!.context.sourceUtteranceRefs).toHaveLength(1);
+        expect(wire.sent.at(-1)?.toolResponse.functionResponses).toHaveLength(
+          1,
+        );
+        expect(call.spoken()).toEqual(["CONFIRMATION_RESULT"]);
+        await pass(120_000);
+        expect(decisions(calls)).toEqual(["confirm"]);
+        expect(call.spoken()).toEqual(["CONFIRMATION_RESULT"]);
+      },
+    );
+
+    it.each([
+      ["a refusal", "reject", "不要，先不用", "CONFIRMATION_RESULT"],
+      ["a correction", "correct", "改成下午三點", "CONFIRMATION_RESULT"],
+      ["an unclear answer", "unclear", "我想一下", REASK],
+    ] as const)(
+      "never confirms %s, and tells the main dialogue",
+      async (_name, decision, text, told) => {
+        const calls = await slowCall();
+        await judgeWithGap(decision, text);
+        expect(decisions(calls)).toEqual([decision]);
+        expect(attested(calls)).toEqual([]);
+        expect(call.spoken()).toEqual([told]);
+      },
+    );
+
+    it.each(["before", "after"] as const)(
+      "never confirms a refusal misjudged as consent, transcribed %s it",
+      async (order) => {
+        const calls = await slowCall();
+        await judgeWithGap("confirm", "不要，先不用", order);
+        expect(decisions(calls)).toEqual(["unclear"]);
+        expect(attested(calls)).toEqual([]);
+        expect(call.spoken()).toEqual([REASK]);
+      },
+    );
+
+    it("tells the main dialogue to ask again if the API refuses it", async () => {
+      const calls = await slowCall(refused("CONFIRMATION_SOURCE_AMBIGUOUS"));
+      for (let i = 0; i < 3; i++) await judgeWithGap("confirm", "好");
+      expect(call.spoken()).toEqual([REASK, REASK, LIMIT]);
+      await judgeWithGap("confirm", "好");
+      expect(names(calls).at(-1)).toBe("request_handoff");
+      expect(call.spoken().slice(3)).toEqual([
+        "CONFIRMATION_HANDOFF_REQUESTED",
+      ]);
+    });
+
+    it("relays an API refusal that asking again cannot resolve", async () => {
+      await slowCall(refused("PROPOSAL_EXPIRED"));
+      await judgeWithGap("confirm", "好");
+      expect(call.spoken()).toEqual(["CONFIRMATION_RESULT"]);
+      expect(call.texts().at(-1)).toContain("PROPOSAL_EXPIRED");
+    });
+  },
+);
+
+describe("a decision that cannot be used", () => {
   it.each(["CONFIRMATION_SOURCE_AMBIGUOUS", "NEWER_INPUT_PENDING"])(
     "asks again a bounded number of times after %s, then transfers",
     async (code) => {

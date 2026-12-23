@@ -443,7 +443,15 @@ describe("a readback that played to its end is reported as completed", () => {
           ],
         },
       });
-      await vi.advanceTimersByTimeAsync(200);
+      isolated.message({
+        serverContent: {
+          inputTranscription: {
+            text: decision === "confirm" ? "好" : "不要",
+            finished: true,
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(300);
       expect(api.decisions).toEqual([decision]);
     },
   );

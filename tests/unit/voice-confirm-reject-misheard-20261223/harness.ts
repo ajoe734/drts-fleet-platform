@@ -124,7 +124,7 @@ export function fakeApi(
   respond?: (
     call: ApiCall,
     result: VoiceToolExecutionResult,
-  ) => VoiceToolExecutionResult | Promise<VoiceToolExecutionResult>,
+  ) => Promise<VoiceToolExecutionResult> | undefined,
 ) {
   const calls: ApiCall[] = [];
   const api: Api = {
@@ -158,6 +158,26 @@ export function fakeApi(
     },
   };
   return { api, calls };
+}
+
+/** The same API, but every request takes `ms` once `slow` is set. */
+export function withLatency(api: Api, ms: number) {
+  const latency = { slow: false };
+  const delayed = <A extends unknown[], R>(
+    request: (...args: A) => Promise<R>,
+  ) => {
+    return async (...args: A): Promise<R> => {
+      if (latency.slow) await new Promise((done) => setTimeout(done, ms));
+      return request(...args);
+    };
+  };
+  const slowApi: Api = {
+    getSession: delayed(api.getSession),
+    issueCapability: delayed(api.issueCapability),
+    executeToolCall: delayed(api.executeToolCall),
+    markConfirmationReadbackCompleted: api.markConfirmationReadbackCompleted,
+  };
+  return { api: slowApi, latency };
 }
 
 function defaultResult({
@@ -227,10 +247,10 @@ export interface CallOptions {
   sessionId?: string;
   proposalRef?: string;
   prompt?: Uint8Array[];
-  /** What the caller leg returns while the summary plays, one packet per
-   * prompt packet. Null delivers no inbound packets at all. */
   /** Runs after the summary has played, before the API arms it. */
   beforeArm?: (call: Call) => void | Promise<void>;
+  /** What the caller leg returns while the summary plays, one packet per
+   * prompt packet. Null delivers no inbound packets at all. */
   line?: ((index: number, prompt: Uint8Array) => Uint8Array) | null;
   playAudio?: NativeConfirmationReadbackAudioPlayer;
 }
