@@ -11,7 +11,7 @@ export default async function ForgotPasswordPage() {
   const locale = await getServerLocale();
 
   return (
-    <main
+    <div
       style={{
         minHeight: "100dvh",
         display: "grid",
@@ -24,7 +24,15 @@ export default async function ForgotPasswordPage() {
       }}
     >
       <div style={{ width: "min(480px, 100%)" }}>
-        <ECard t={th} title={t("forgotPassword.title", undefined, locale)} sub={t("forgotPassword.description", undefined, locale)}>
+        <ECard
+          t={th}
+          title={
+            <h1 style={{ margin: 0, fontSize: "inherit", fontWeight: "inherit" }}>
+              {t("forgotPassword.title", undefined, locale)}
+            </h1>
+          }
+          sub={t("forgotPassword.description", undefined, locale)}
+        >
           <PortalForgotPasswordForm
             messages={buildPortalAuthMessages(locale)}
             endpoint="/api/auth/tenant/password-reset/request"
@@ -36,6 +44,6 @@ export default async function ForgotPasswordPage() {
           </div>
         </ECard>
       </div>
-    </main>
+    </div>
   );
 }

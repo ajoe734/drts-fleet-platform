@@ -252,6 +252,7 @@ import {
   withinOwnedDispatchRadius,
 } from "../driver-settings/owned-dispatch-radius";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
+import { DriverProofPushDispatcher } from "./driver-proof-push.dispatcher";
 import {
   OWNED_MOBILITY_MULTI_TAXI_TRIP_COMPLETED_EVENT,
   OWNED_MOBILITY_TRIP_COMPLETED_EVENT,
@@ -377,6 +378,7 @@ type DriverTaskCompletionCommitResult = {
   quotaConsumption: TenantQuotaConsumptionCommitResult | null;
   outcome: "completed" | "proof_pending";
   errorToThrow: ApiRequestError | null;
+  proofPendingTransitionOccurredAt?: string | null;
   certificateEvent?: OwnedMobilityMultiTaxiTripCompletedEvent | null;
 };
 
@@ -741,6 +743,9 @@ export class OwnedMobilityService
     private readonly shifts?: ShiftAttendanceService,
     @Inject(forwardRef(() => ForwarderService))
     private readonly forwarder?: ForwarderService,
+    // Appended LAST: preserve all existing positional constructor consumers.
+    @Optional()
+    private readonly driverProofPushDispatcher?: DriverProofPushDispatcher,
   ) {
     this.forwarder?.registerOwnedTripReader(this);
   }
@@ -11895,6 +11900,13 @@ export class OwnedMobilityService
     const committed = result.committed;
     await this.applyCommittedDriverTaskCompletion(committed, requestId);
     this.triggerDriverCompletionOutboxDispatch();
+    if (committed.proofPendingTransitionOccurredAt) {
+      this.driverProofPushDispatcher?.dispatchProofRequired(
+        committed.task,
+        committed.proofPendingTransitionOccurredAt,
+        requestId,
+      );
+    }
     if (committed.errorToThrow) {
       throw committed.errorToThrow;
     }
@@ -11919,6 +11931,7 @@ export class OwnedMobilityService
     const dispatchJob = { ...params.bundle.dispatchJob };
     const assignment = { ...params.bundle.assignment };
     const task = this.cloneTask(params.bundle.task);
+    const previousTaskStatus = task.status;
     this.assertOwnedDriverTaskActionAllowed(task, "complete");
 
     // A terminal replay may return its prior result, but every new completion
@@ -12047,6 +12060,8 @@ export class OwnedMobilityService
           quotaConsumption: null,
           outcome: "proof_pending",
           errorToThrow: proofPendingError,
+          proofPendingTransitionOccurredAt:
+            previousTaskStatus === "on_trip" ? now : null,
         },
       };
     }

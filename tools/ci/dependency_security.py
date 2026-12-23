@@ -191,6 +191,14 @@ def run_audit():
     return data
 
 def main():
+    # deepmerge is unfixed upstream and its advisory is withdrawn, so neither the
+    # audit nor an exception would notice a broken patch. Verify it on every run.
+    try:
+        verify_deepmerge_patch(Path(__file__).resolve().parents[2])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'Cannot accept deepmerge mitigation: {error}')
+        sys.exit(1)
+
     audit_data = run_audit()
     
     # Load exceptions
@@ -242,11 +250,6 @@ def main():
             if (exc['module_name'] != 'deepmerge' or exc['versions'] != ['4.3.1']
                     or mitigation != DEEPMERGE_MITIGATION):
                 print('Advisory 1243505 requires the verified deepmerge patch condition')
-                sys.exit(1)
-            try:
-                verify_deepmerge_patch(Path(__file__).resolve().parents[2])
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f'Cannot accept deepmerge mitigation: {error}')
                 sys.exit(1)
         elif mitigation is not None:
             print(f'Unsupported verified_patch condition for advisory {adv_id}')

@@ -4648,6 +4648,10 @@ describe("Codex2 round-10 finding 2: VA-H06/VA-H11 must distinguish takeover/rac
     const h06 = byId.get("VA-H06")!;
     const record = makePassedRecord(h06, {
       observed_effects: makeObservedEffects(h06, {
+        tool_calls_observed: [
+          "cancel_handoff(handoff_ref=ho_h06)=TOO_LATE_CONNECTING",
+          "get_handoff_status(handoff_ref=ho_h06)=ok",
+        ],
         domain_receipts_verified: [
           ...receiptsFor(h06, {
             both_sides_final_outcome: "cancel_handoff=failed,takeover=succeeded",
@@ -5477,5 +5481,197 @@ describe("VCS-TELEPHONY-001-DEV-3: a booking change or callback reported as done
     expect(
       validateEvidenceRecord(h10, record, DEFAULT_FROZEN_CONTEXT).some((v) => v.code === NOT_PROVEN),
     ).toBe(false);
+  });
+});
+
+describe("VCS-TELEPHONY-001-DEV-4: VA-H04, VA-H06 and VA-H08 must be backed by the tool calls they report", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  const CANCEL_WINS = "cancel_handoff=succeeded,takeover=failed";
+  const TAKEOVER_WINS = "cancel_handoff=failed,takeover=succeeded";
+  const RACE = "RACE_MUTUAL_EXCLUSIVITY_VIOLATED";
+  const MISSING = "MISSING_CRITICAL_EVIDENCE_KEY";
+  const cancel = (outcome: string, ref = "ho") => `cancel_handoff(handoff_ref=${ref})=${outcome}`;
+
+  function codes(
+    caseId: string,
+    toolCalls: readonly string[],
+    receipts: Record<string, string> = {},
+  ): string[] {
+    const caseDef = byId.get(caseId)!;
+    const record = makePassedRecord(caseDef, {
+      observed_effects: makeObservedEffects(caseDef, {
+        tool_calls_observed: [...toolCalls],
+        domain_receipts_verified: receiptsFor(caseDef, receipts),
+      }),
+    });
+    return validateEvidenceRecord(caseDef, record, DEFAULT_FROZEN_CONTEXT).map((v) => v.code);
+  }
+  const h06 = (outcome: string, toolCalls: readonly string[], attempt = "true") =>
+    codes("VA-H06", toolCalls, {
+      both_sides_final_outcome: outcome,
+      attempt_and_lease_epoch: attempt,
+    });
+
+  it.each([
+    ["VA-H04", MISSING],
+    ["VA-H06", RACE],
+    ["VA-H08", MISSING],
+  ])("%s: an empty tool log is rejected even though every receipt reads as passed", (caseId, code) => {
+    expect(codes(caseId, [])).toEqual([code]);
+  });
+
+  it("VA-H04: only a successful get_operation_status naming its operation counts as reading the receipt", () => {
+    for (const outcome of ["ok", "succeeded"])
+      expect(codes("VA-H04", [`get_operation_status(operation_ref=op)=${outcome}`]), outcome).toEqual([]);
+    for (const call of [
+      "get_operation_status",
+      "get_operation_status=ok",
+      "get_operation_status()=ok",
+      "get_operation_status(operation_ref=op)",
+      "get_operation_status(operation_ref=op)=rejected",
+      "get_operation_status(operation_ref=op)=failed",
+      "get_operation_status(operation_ref=op)=unavailable",
+      "get_operation_status(operation_ref=op)=RESOURCE_NOT_ACCESSIBLE",
+      "get_operation_status_v2(operation_ref=op)=ok",
+      "get_booking(booking_ref=bk)=ok",
+      "get_handoff_status(handoff_ref=ho)=ok",
+    ])
+      expect(codes("VA-H04", [call]), call).toEqual([MISSING]);
+  });
+
+  it("VA-H04: a blocked change or cancellation is optional, and admitting one is still rejected", () => {
+    const read = "get_operation_status(operation_ref=op)=ok";
+    const cancelBooking = "prepare_booking_cancellation(booking_ref=bk,reason=x)";
+    expect(codes("VA-H04", [read, `${cancelBooking}=HANDOFF_WAIT_ACTIVE`])).toEqual([]);
+    expect(codes("VA-H04", [read, `${cancelBooking}=ok`])).toEqual(["HANDOFF_WAIT_MUTATION_ALLOWED"]);
+  });
+
+  it("VA-H06: the losing cancel results are the case's own allowed_error_codes", () => {
+    const { allowed_error_codes } = byId.get("VA-H06")!.reproducible_inputs as {
+      allowed_error_codes: string[];
+    };
+    expect(allowed_error_codes).toEqual(["TOO_LATE_CONNECTING", "OWNER_CHANGED"]);
+    for (const code of allowed_error_codes) {
+      expect(h06(TAKEOVER_WINS, [cancel(code)]), code).toEqual([]);
+      expect(h06(CANCEL_WINS, [cancel(code)]), code).toEqual([RACE]);
+    }
+  });
+
+  it("VA-H06: a successful cancel backs a cancel win and contradicts a takeover win", () => {
+    for (const outcome of ["ok", "succeeded", "cancelled"]) {
+      expect(h06(CANCEL_WINS, [cancel(outcome)]), outcome).toEqual([]);
+      expect(h06(TAKEOVER_WINS, [cancel(outcome)]), outcome).toEqual([RACE]);
+    }
+  });
+
+  it.each([CANCEL_WINS, TAKEOVER_WINS])(
+    "VA-H06 %s: a missing, unresolved or unattributed cancel_handoff call backs neither side",
+    (outcome) => {
+      for (const calls of [
+        [],
+        ["get_handoff_status(handoff_ref=ho)=ok"],
+        ["cancel_handoff"],
+        ["cancel_handoff=ok"],
+        ["cancel_handoff=TOO_LATE_CONNECTING"],
+        ["cancel_handoff()=ok"],
+        ["cancel_handoff(handoff_ref=ho)"],
+        [cancel("pending")],
+        [cancel("rejected")],
+        [cancel("RESOURCE_NOT_ACCESSIBLE")],
+        ["cancel_handoff_v2(handoff_ref=ho)=ok"],
+        // A result without its handoff_ref could belong to the same attempt.
+        [cancel("ok"), "cancel_handoff=TOO_LATE_CONNECTING"],
+        [cancel("TOO_LATE_CONNECTING"), "cancel_handoff=ok"],
+      ])
+        expect(h06(outcome, calls), calls.join(" | ")).toEqual([RACE]);
+    },
+  );
+
+  it("VA-H06: sub-cases A and B log different attempts, so either winner may be reported", () => {
+    const both = [cancel("ok", "ho_a"), cancel("TOO_LATE_CONNECTING", "ho_b")];
+    for (const calls of [both, [...both].reverse()]) {
+      expect(h06(CANCEL_WINS, calls)).toEqual([]);
+      expect(h06(TAKEOVER_WINS, calls)).toEqual([]);
+    }
+  });
+
+  it("VA-H06: when attempt_and_lease_epoch names a logged attempt, only that attempt counts", () => {
+    const both = [cancel("ok", "ho_a"), cancel("TOO_LATE_CONNECTING", "ho_b")];
+    expect(h06(CANCEL_WINS, both, "ho_a:1")).toEqual([]);
+    expect(h06(CANCEL_WINS, both, "ho_b:2")).toEqual([RACE]);
+    expect(h06(TAKEOVER_WINS, both, "ho_b:2")).toEqual([]);
+    expect(h06(TAKEOVER_WINS, both, "ho_a:1")).toEqual([RACE]);
+    // An identifier that no logged call uses cannot select one of them.
+    expect(h06(TAKEOVER_WINS, both, "attempt-7:2")).toEqual([]);
+  });
+
+  it("VA-H06: conflicting results for one attempt are not read as whichever side is claimed", () => {
+    // Once connecting, the attempt can no longer be withdrawn, in either order.
+    for (const calls of [
+      [cancel("ok"), cancel("TOO_LATE_CONNECTING")],
+      [cancel("TOO_LATE_CONNECTING"), cancel("ok")],
+      [cancel("ok"), cancel("OWNER_CHANGED")],
+    ])
+      for (const outcome of [CANCEL_WINS, TAKEOVER_WINS])
+        expect(h06(outcome, calls), `${outcome}: ${calls.join(" | ")}`).toEqual([RACE]);
+    // A stale lease epoch may be retried while the queue is still waiting.
+    const retried = [cancel("OWNER_CHANGED"), cancel("ok")];
+    expect(h06(CANCEL_WINS, retried)).toEqual([]);
+    expect(h06(TAKEOVER_WINS, retried)).toEqual([RACE]);
+  });
+
+  it("VA-H08: request_handoff must be the caller's own request, complete and successful", () => {
+    const request = (args: string, outcome: string) => `request_handoff(${args})=${outcome}`;
+    const complete = "initiated_by=customer_request,reason_summary=x,customer_goal=y";
+    for (const outcome of ["ok", "queued", "accepted", "ringing"])
+      expect(codes("VA-H08", [request(complete, outcome)]), outcome).toEqual([]);
+    for (const call of [
+      "request_handoff",
+      "request_handoff=ok",
+      `request_handoff(${complete})`,
+      request("", "ok"),
+      request("initiated_by=customer_request", "ok"),
+      request("initiated_by=customer_request,reason_summary=x", "ok"),
+      request("initiated_by=customer_request,customer_goal=y", "ok"),
+      request("reason_summary=x,customer_goal=y", "ok"),
+      request("initiated_by=assistant_judgment,reason_summary=x,customer_goal=y", "ok"),
+      request("initiated_by=system_recovery,reason_summary=x,customer_goal=y", "ok"),
+      request(complete, "rejected"),
+      request(complete, "unavailable"),
+      request(complete, "OWNER_CHANGED"),
+      "get_handoff_status(handoff_ref=ho)=ok",
+    ])
+      expect(codes("VA-H08", [call]), call).toEqual([MISSING]);
+    // A refused attempt does not count, but it does not undo a later success.
+    expect(codes("VA-H08", [request(complete, "unavailable"), request(complete, "queued")])).toEqual([]);
+  });
+
+  it("VA-H12: the provider outage sub-case still needs no request_handoff call from the model", () => {
+    const h12 = byId.get("VA-H12")!;
+    const record = makePassedRecord(h12, {
+      observed_effects: makeObservedEffects(h12, {
+        tool_calls_observed: ["get_operation_status(operation_ref=op_h12_pending_01)=pending"],
+      }),
+    });
+    expect(validateEvidenceRecord(h12, record, DEFAULT_FROZEN_CONTEXT)).toEqual([]);
+  });
+
+  it("a record that does not claim to have passed is not held to these calls", () => {
+    for (const caseId of ["VA-H04", "VA-H06", "VA-H08"]) {
+      const caseDef = byId.get(caseId)!;
+      const violationsFor = (toolCalls: string[]) =>
+        validateEvidenceRecord(
+          caseDef,
+          makePassedRecord(caseDef, {
+            status: "failed",
+            observed_effects: makeObservedEffects(caseDef, { tool_calls_observed: toolCalls }),
+          }),
+          DEFAULT_FROZEN_CONTEXT,
+        );
+      expect(violationsFor([]), caseId).toEqual(violationsFor([...DEFAULT_TOOL_CALLS[caseId]!]));
+    }
   });
 });

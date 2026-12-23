@@ -156,12 +156,14 @@ function checkCapture(packets, callIdHash, channelIdHash, withInterrupt) {
       ssrc: packet.ssrc,
       sequenceNumber: packet.sequenceNumber,
       timestamp: packet.timestamp,
+      marker: packet.marker,
     };
     if (withInterrupt) {
       frame.attribution = snapshotFields(packet.attribution, [
         "callIdHash",
         "playbackIdHash",
         "playbackGeneration",
+        "bridgeSilence",
       ]);
       if (direction === "caller") {
         frame.speech = snapshotFields(packet.speech, [
@@ -348,6 +350,13 @@ function projectTrack(context, role, direction, counters) {
   const path = `media.${role}`;
   const { packets, indices } = receipts[direction];
   const firstArrival = packets[0];
+  // The evidence format derives a track's last timestamp and duration from its
+  // packet counts alone, so it cannot represent a sender pause.
+  check(
+    analysis.senderPauses.length === 0,
+    path,
+    "sender_pause_outside_evidence_contract",
+  );
   verifyArtifactBytes(refs.wav, wavBytes);
   const ssrcHash = id("ssrc", String(analysis.ssrc));
   const measured = {

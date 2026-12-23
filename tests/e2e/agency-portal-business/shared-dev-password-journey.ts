@@ -4,18 +4,22 @@
  *
  * The step order follows four-portal-password-journey.spec.ts, which stays the
  * CI rehearsal on local servers. This module holds no credentials and opens no
- * connection by itself: PWD-LOGIN-012 injects the browser, the mailbox reader,
- * the authenticated API sender and the deployment reader.
+ * connection by itself. shared-dev-password-journey-live.ts injects the
+ * browser, the mailbox reader, the authenticated API sender and the deployment
+ * reader; .github/workflows/shared-dev-password-journey.yml runs it.
  *
  * What the injected parts must do:
- * - api.send: add the platform-admin and Cloud Run invoker credentials.
+ * - api.send: add the platform-admin and Cloud Run invoker credentials, except
+ *   the platform-admin one on an `anonymous` request.
  * - deployment.read: read the serving revision and its DRTS_CANDIDATE_SHA, as
  *   tests/e2e/fleet-human-role-hosted/runtime-check.py does.
  * - mailbox: return only mail for the exact recipient and subject with an IMAP
- *   UID above `afterUid`. mailbox-invite.py has that rule but is fixed to the
- *   Fleet invitation subject; sr-live-mail-001/mailbox_observer.py looks up a
- *   delivery id, which a password-reset request never returns. Neither can
- *   read all the mail needed here without a change.
+ *   UID above `afterUid`.
+ *
+ * Password and TOTP belong to one identity, so an address that finished the
+ * journey cannot be invited again as it is. After the portals, each account
+ * signs in once with a recovery code, which removes its TOTP, and is then
+ * disabled. The receipt's `cleanup` says which addresses can be used again.
  */
 import { randomBytes } from "node:crypto";
 
@@ -263,10 +267,13 @@ export type Provenance = "live" | "test_double";
 export interface JourneyApi {
   provenance: Provenance;
   send(request: {
-    method: "POST";
+    method: "GET" | "POST";
     path: string;
     headers: Record<string, string>;
+    /** Undefined on GET. */
     body: unknown;
+    /** A member's own request: must go out without the platform admin. */
+    anonymous?: true;
   }): Promise<{
     status: number;
     body: unknown;
@@ -347,7 +354,7 @@ export interface PortalSession {
   }>;
   requestPasswordReset(email: string): Promise<number>;
   confirmPasswordReset(url: string, newPassword: string): Promise<number>;
-  /** Must hide inputs, images and addresses. */
+  /** Must hide inputs, images, addresses and the records of a signed-in page. */
   saveRedactedScreenshot(path: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -460,6 +467,22 @@ export interface PortalReceipt extends JourneyDeployment {
   steps: JourneyStepReceipt[];
 }
 
+export interface CleanupReceipt {
+  account: string;
+  /**
+   * `not_created`: this run made no member. `unknown`: the invitation request
+   * had no usable answer, or the address already had a member.
+   */
+  member: "not_created" | "disabled" | "still_active" | "unknown";
+  /**
+   * `not_attempted`: a sign-in had failed or had no answer, and another try
+   * could lock the account.
+   */
+  totp: "not_enrolled" | "removed" | "still_enrolled" | "not_attempted";
+  /** False means the next run needs a new alias for this account. */
+  reusable: boolean;
+}
+
 export interface JourneyReceipt {
   schema: "shared-dev-password-journey/v1";
   sourceTaskId: "PWD-LOGIN-012";
@@ -480,6 +503,9 @@ export interface JourneyReceipt {
     failure: JourneyFailureCode | null;
   };
   portals: PortalReceipt[];
+  /** Services read once more at the end; null after an earlier mismatch. */
+  runtimeUnchanged: boolean | null;
+  cleanup: CleanupReceipt[];
 }
 
 class JourneyStop extends Error {
@@ -523,6 +549,11 @@ function describeTotpSource(source: TotpSource): JourneyReceipt["totpSource"] {
 // Journey
 // ---------------------------------------------------------------------------
 
+const INVITATION_SUBJECTS: Record<AccountOwner, string> = {
+  tenant: "You're invited to join your DRTS tenant workspace",
+  agency: "DRTS regulatory portal invitation",
+  fleet: "DRTS Fleet partner portal invitation",
+};
 const RESET_SUBJECT = "Reset your DRTS password";
 const DEFAULT_MAIL_TIMEOUT_MS = 90_000;
 const DEFAULT_SCREENSHOT_DIR =
@@ -542,44 +573,46 @@ function field(value: unknown, ...keys: string[]): unknown {
   );
 }
 
+/** Test accounts get no real end date; the product's own rules are unchanged. */
+const AGENCY_TEST_ACCESS_VALID_TO = "2099-12-31T15:59:59Z";
+const TENANT_MEMBER_NAME = "Password journey tenant member";
+/**
+ * Read-only. The product refuses to disable a tenant's last administrator, so
+ * an administrator could stay behind in a tenant that has no other one.
+ */
+const TENANT_MEMBER_ROLE = "tenant_viewer";
+
 function invitationRequest(
   owner: AccountOwner,
   email: string,
   config: SharedDevJourneyConfig,
-  currentNowMs: number,
 ): {
   path: string;
-  subject: string;
   headers: Record<string, string>;
   body: Record<string, unknown>;
 } {
   if (owner === "tenant")
     return {
       path: "/api/tenant/users",
-      subject: "You're invited to join your DRTS tenant workspace",
       headers: { "x-tenant-id": config.tenantId },
       body: {
         email,
-        displayName: "Password journey tenant member",
-        roleCode: "tenant_admin",
+        displayName: TENANT_MEMBER_NAME,
+        roleCode: TENANT_MEMBER_ROLE,
       },
     };
   if (owner === "agency")
     return {
       path: `/api/platform-admin/agencies/${config.agencyId}/invitations`,
-      subject: "DRTS regulatory portal invitation",
       headers: {},
       body: {
         email,
         roleCode: "agency_exporter",
-        accessValidTo: new Date(
-          currentNowMs + 30 * 24 * 3600 * 1000,
-        ).toISOString(),
+        accessValidTo: AGENCY_TEST_ACCESS_VALID_TO,
       },
     };
   return {
     path: `/api/admin/fleet-partners/${config.fleetPartnerId}/invitations`,
-    subject: "DRTS Fleet partner portal invitation",
     headers: {},
     body: {
       entrySlug: config.fleetEntrySlug,
@@ -593,7 +626,18 @@ interface JourneyAccount {
   email: string;
   password: string;
   totpSecret: string;
+  recoveryCodes: string[];
+  member: "not_created" | "created" | "unknown";
+  memberId: string;
+  totp: "not_enrolled" | "enrolled" | "unknown";
+  /**
+   * False while a sign-in or a password change has no expected answer yet, so
+   * it stays false after one that failed. Cleanup then signs in no more.
+   */
+  signInKnown: boolean;
 }
+
+const isSuccess = (status: number) => status >= 200 && status < 300;
 
 /**
  * Runs the four portals in order. Missing or rejected input throws
@@ -662,6 +706,8 @@ export async function runSharedDevPasswordJourney(
       notRunReason: null,
       steps: [],
     })),
+    runtimeUnchanged: null,
+    cleanup: [],
   };
 
   async function publish(): Promise<JourneyReceipt> {
@@ -701,18 +747,52 @@ export async function runSharedDevPasswordJourney(
     }
   }
 
-  async function sendApi(
-    path: string,
-    body: unknown,
-    headers: Record<string, string> = {},
-  ) {
-    const response = await api.send({ method: "POST", path, headers, body });
+  type ApiResponse = Awaited<ReturnType<JourneyApi["send"]>>;
+
+  function requireApiVersion(response: ApiResponse) {
     requireStep(
       response.candidateSha === config.services.api.sha,
       "deployment_mismatch",
       response.status,
     );
-    return response;
+  }
+
+  /** Gets the proof for one action, then sends that action. */
+  async function sendPrivileged(
+    path: string,
+    body: unknown,
+    options: {
+      headers?: Record<string, string>;
+      query?: string;
+      checkVersion?: false;
+      beforeSend?: () => Promise<void> | void;
+    } = {},
+  ): Promise<ApiResponse> {
+    const stepUp = await api.send({
+      method: "POST",
+      path: "/api/identity/step-up-proofs",
+      headers: {},
+      body: {
+        method: "POST",
+        path,
+        reason: "PWD-LOGIN-012 shared-dev password journey",
+      },
+    });
+    if (options.checkVersion !== false) requireApiVersion(stepUp);
+    const reference = field(stepUp.body, "data", "step_up_reference");
+    requireStep(
+      stepUp.status === 201 && typeof reference === "string",
+      "step_up_failed",
+      stepUp.status,
+    );
+    forbidden.push(reference);
+    await options.beforeSend?.();
+    return api.send({
+      method: "POST",
+      path: `${path}${options.query ?? ""}`,
+      headers: { ...options.headers, "x-drts-step-up-reference": reference },
+      body,
+    });
   }
 
   async function readMail(
@@ -774,33 +854,115 @@ export async function runSharedDevPasswordJourney(
     }
   }
 
-  async function invite(owner: AccountOwner, email: string) {
-    authorizeRecipient(email);
-    const request = invitationRequest(owner, email, config, nowMs());
-    const stepUp = await sendApi("/api/identity/step-up-proofs", {
-      method: "POST",
-      path: request.path,
-      reason: "PWD-LOGIN-012 shared-dev password journey invitation",
+  /**
+   * A tenant user record outlives the run that made it, and the invitation
+   * route refuses an email it already has. Puts the runner's own member back
+   * to `invited` and sends a new invitation. Any other person's record, or one
+   * that is still active, stops the run.
+   */
+  async function reinviteTenantMember(account: JourneyAccount) {
+    const headers = { "x-tenant-id": config.tenantId };
+    const list = await api.send({
+      method: "GET",
+      path: "/api/tenant/users",
+      headers,
+      body: undefined,
     });
-    const reference = field(stepUp.body, "data", "step_up_reference");
-    requireStep(
-      stepUp.status === 201 && typeof reference === "string",
-      "step_up_failed",
-      stepUp.status,
+    requireApiVersion(list);
+    const items = field(list.body, "data", "items");
+    const user = (Array.isArray(items) ? items : []).find(
+      (item) => field(item, "email") === account.email,
     );
-    forbidden.push(reference);
+    const userId = field(user, "user_id");
+    const status = field(user, "status");
+    requireStep(
+      typeof userId === "string" &&
+        /^[A-Za-z0-9_-]+$/.test(userId) &&
+        field(user, "display_name") === TENANT_MEMBER_NAME &&
+        field(user, "role_code") === TENANT_MEMBER_ROLE &&
+        (status === "invited" || status === "suspended"),
+      "invitation_request_failed",
+      409,
+    );
+    if (status === "suspended") {
+      const reopened = await sendPrivileged(
+        `/api/tenant/users/${userId}/role`,
+        { roleCode: TENANT_MEMBER_ROLE, status: "invited" },
+        { headers },
+      );
+      requireApiVersion(reopened);
+      requireStep(
+        isSuccess(reopened.status),
+        "invitation_request_failed",
+        reopened.status,
+      );
+    }
+    account.member = "created";
+    account.memberId = userId;
+    const resent = await api.send({
+      method: "POST",
+      path: `/api/tenant/users/${userId}/invitation/resend`,
+      headers,
+      body: {},
+    });
+    requireApiVersion(resent);
+    return { status: resent.status, invitation: field(resent.body, "data") };
+  }
 
-    const afterUid = await mailBaseline();
-    const issued = await sendApi(request.path, request.body, {
-      ...request.headers,
-      "x-drts-step-up-reference": reference,
+  async function issueInvitation(
+    owner: AccountOwner,
+    account: JourneyAccount,
+    beforeSend: () => Promise<void>,
+  ) {
+    const request = invitationRequest(owner, account.email, config);
+    const issued = await sendPrivileged(request.path, request.body, {
+      headers: request.headers,
+      async beforeSend() {
+        await beforeSend();
+        account.member = "unknown";
+      },
+    });
+    const memberId =
+      owner === "tenant"
+        ? field(issued.body, "data", "user_id")
+        : field(issued.body, "data", "member", "membership_id");
+    if (issued.status === 201 && typeof memberId === "string") {
+      account.member = "created";
+      account.memberId = memberId;
+    } else if (
+      issued.status >= 400 &&
+      issued.status < 500 &&
+      // The address already has a member, which this run knows nothing about.
+      issued.status !== 409
+    ) {
+      account.member = "not_created";
+    }
+    requireApiVersion(issued);
+    if (
+      owner === "tenant" &&
+      issued.status === 409 &&
+      field(issued.body, "error", "code") === "TENANT_USER_EXISTS"
+    )
+      return reinviteTenantMember(account);
+    return {
+      status: issued.status,
+      invitation: field(issued.body, "data", "invitation"),
+    };
+  }
+
+  async function invite(owner: AccountOwner, account: JourneyAccount) {
+    const { email } = account;
+    authorizeRecipient(email);
+    let afterUid = 0;
+    const issued = await issueInvitation(owner, account, async () => {
+      afterUid = await mailBaseline();
     });
     requireStep(
-      issued.status === 201,
+      isSuccess(issued.status),
       "invitation_request_failed",
       issued.status,
     );
-    const invitation = field(issued.body, "data", "invitation");
+    const { invitation } = issued;
     requireStep(
       field(invitation, "delivery_status") === "delivered",
       "invitation_not_delivered",
@@ -811,7 +973,7 @@ export async function runSharedDevPasswordJourney(
       typeof expectedExpiresAt === "string" ? expectedExpiresAt : undefined;
     const mail = await readMail(
       email,
-      request.subject,
+      INVITATION_SUBJECTS[owner],
       afterUid,
       expectedExpiresAtStr,
     );
@@ -893,6 +1055,7 @@ export async function runSharedDevPasswordJourney(
       expected: 200 | 401,
       acceptedAnyway: JourneyFailureCode = "login_failed",
     ) {
+      account.signInKnown = false;
       const status = await session.login({
         email: account.email,
         password,
@@ -903,6 +1066,7 @@ export async function runSharedDevPasswordJourney(
         status === 200 ? acceptedAnyway : "login_failed",
         status,
       );
+      account.signInKnown = true;
     }
 
     async function signOut(letter: string, secondFactor: boolean) {
@@ -949,6 +1113,7 @@ export async function runSharedDevPasswordJourney(
         extractPasswordResetTarget(mail.body, resetOrigin),
       );
       forbidden.push(target.resetUrl, target.rawTokenForNavigationOnly);
+      account.signInKnown = false;
       const confirmStatus = await session.confirmPasswordReset(
         target.resetUrl,
         next,
@@ -959,6 +1124,7 @@ export async function runSharedDevPasswordJourney(
         confirmStatus,
       );
       account.password = next;
+      account.signInKnown = true;
       await record(
         resetLetter,
         "/reset-password?token=[REDACTED_TOKEN]",
@@ -1015,7 +1181,7 @@ export async function runSharedDevPasswordJourney(
         return;
       }
 
-      const invitation = await invite(portal, account.email);
+      const invitation = await invite(portal, account);
       await record(
         "_invite",
         "/invite?token=[REDACTED_TOKEN]",
@@ -1045,8 +1211,10 @@ export async function runSharedDevPasswordJourney(
         "login_failed",
         accepted.loginStatus,
       );
+      account.signInKnown = true;
       await record("b", "/login", 200, "initial_password_login");
 
+      account.totp = "unknown";
       const enrollment = await session.beginTotpEnrollment();
       forbidden.push(enrollment.secret, enrollment.otpauthUri);
       requireStep(
@@ -1066,6 +1234,8 @@ export async function runSharedDevPasswordJourney(
         "totp_enrollment_failed",
         confirmed.status,
       );
+      account.recoveryCodes = confirmed.recoveryCodes;
+      account.totp = "enrolled";
       await record(
         "c",
         "/account/security/totp",
@@ -1093,6 +1263,109 @@ export async function runSharedDevPasswordJourney(
     }
   }
 
+  /** Signs in once with a recovery code: the product then drops the TOTP. */
+  async function removeTotp(
+    owner: AccountOwner,
+    account: JourneyAccount,
+  ): Promise<CleanupReceipt["totp"]> {
+    if (account.totp === "not_enrolled") return "not_enrolled";
+    const [recoveryCode] = account.recoveryCodes;
+    if (account.totp !== "enrolled" || !account.signInKnown || !recoveryCode)
+      return "not_attempted";
+    const scope = {
+      tenant: { tenantId: config.tenantId },
+      agency: { agencyId: config.agencyId },
+      fleet: { partnerId: config.fleetPartnerId },
+    }[owner];
+    const response = await api
+      .send({
+        method: "POST",
+        path: `/api/auth/${REALMS[owner]}/password-login`,
+        headers: {},
+        body: {
+          email: account.email,
+          password: account.password,
+          ...scope,
+          recoveryCode,
+        },
+        anonymous: true,
+      })
+      .catch(() => null);
+    return response && isSuccess(response.status)
+      ? "removed"
+      : "still_enrolled";
+  }
+
+  async function disableMember(
+    owner: AccountOwner,
+    account: JourneyAccount,
+  ): Promise<CleanupReceipt["member"]> {
+    if (account.member !== "created") return account.member;
+    const [path, body, headers, query, disabledStatus] = {
+      tenant: [
+        `/api/tenant/users/${account.memberId}/role`,
+        { roleCode: TENANT_MEMBER_ROLE, status: "suspended" },
+        { "x-tenant-id": config.tenantId },
+        "",
+        "suspended",
+      ] as const,
+      agency: [
+        `/api/platform-admin/agencies/${config.agencyId}/members/${account.memberId}/deactivate`,
+        {},
+        {},
+        "",
+        "disabled",
+      ] as const,
+      fleet: [
+        `/api/admin/fleet-partners/${config.fleetPartnerId}/members/${account.memberId}/deactivate`,
+        {},
+        {},
+        `?entrySlug=${config.fleetEntrySlug}`,
+        "disabled",
+      ] as const,
+    }[owner];
+    // Still needed when the deployment changed during the run.
+    const response = await sendPrivileged(path, body, {
+      headers,
+      query,
+      checkVersion: false,
+    }).catch(() => null);
+    return response &&
+      isSuccess(response.status) &&
+      field(response.body, "data", "status") === disabledStatus
+      ? "disabled"
+      : "still_active";
+  }
+
+  async function cleanUp(owner: AccountOwner) {
+    const account = accounts[owner];
+    const totpState = await removeTotp(owner, account);
+    const member = await disableMember(owner, account);
+    receipt.cleanup.push({
+      account: owner,
+      member,
+      totp: totpState,
+      reusable:
+        (member === "disabled" || member === "not_created") &&
+        (totpState === "removed" || totpState === "not_enrolled"),
+    });
+  }
+
+  async function readRuntimeAgain() {
+    for (const service of SERVICES) {
+      const expected = config.services[service];
+      const observed = await deployment
+        .read(service, expected.origin)
+        .catch(() => null);
+      if (
+        observed?.sha !== expected.sha ||
+        observed.revision !== expected.revision
+      )
+        return false;
+    }
+    return true;
+  }
+
   // Check every deployment before the browser opens or a mail is sent.
   let deploymentsMatch = await apiIsExpected();
   for (const [index, portal] of PORTALS.entries()) {
@@ -1112,6 +1385,11 @@ export async function runSharedDevPasswordJourney(
       email: config.recipients[owner],
       password: newPassword(),
       totpSecret: "",
+      recoveryCodes: [],
+      member: "not_created",
+      memberId: "",
+      totp: "not_enrolled",
+      signInKnown: false,
     };
     forbidden.push(accounts[owner].password);
   }
@@ -1161,6 +1439,14 @@ export async function runSharedDevPasswordJourney(
         deploymentsMatch = false;
     }
     await publish();
+  }
+
+  for (const owner of ACCOUNT_OWNERS) await cleanUp(owner);
+  // A portal is read again only after its own steps; one tested early could
+  // have changed since.
+  if (deploymentsMatch) {
+    receipt.runtimeUnchanged = await readRuntimeAgain();
+    deploymentsMatch = receipt.runtimeUnchanged;
   }
 
   receipt.phase = "completed";
@@ -1214,6 +1500,12 @@ export function createPlaywrightPortalBrowser(options: {
 }
 
 const PAGE_TIMEOUT_MS = 60_000;
+const SIGNED_OUT_PAGES = [
+  "/login",
+  "/invite",
+  "/forgot-password",
+  "/reset-password",
+];
 
 /** A click before React owns the control is lost (see the CI spec). */
 async function waitForHydrated(control: Locator) {
@@ -1461,10 +1753,16 @@ function playwrightSession(
     },
 
     async saveRedactedScreenshot(path) {
+      // The page after a sign-in shows shared-dev orders, trips and drivers.
+      // Keep its frame, which is what proves the sign-in, and hide the rest.
+      const records = page.locator("main");
+      const signedIn = !SIGNED_OUT_PAGES.includes(new URL(page.url()).pathname);
+      if (signedIn) await records.first().waitFor({ timeout: PAGE_TIMEOUT_MS });
       await page.screenshot({
         path,
         mask: [
           page.locator("input, textarea, img, svg, canvas, code, pre"),
+          ...(signedIn ? [records] : []),
           page.getByText(/[^\s@]+@[^\s@]+/),
         ],
       });

@@ -97,6 +97,7 @@ test("a late first frame can lower a short track's minimum below zero", () => {
     duplicatePacketCount: 0,
     reorderedPacketCount: 1,
     jitterMs: 2.5,
+    senderPauses: [],
   });
   const track = reconstructTrackPcm(packets);
   assert.equal(track.minSequence, -1);

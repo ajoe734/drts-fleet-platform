@@ -200,6 +200,7 @@ test("default and explicit 20ms/160-sample profiles produce identical bidirectio
       lostPacketCount: 0,
       packetLossRate: 0,
       jitterMs: 0,
+      senderPauses: [],
     });
     assert.deepEqual(baseline.tracks[role].reconstruction, {
       minSequence: 1,
@@ -207,6 +208,7 @@ test("default and explicit 20ms/160-sample profiles produce identical bidirectio
       totalFrameCount: 1,
       receivedFrameCount: 1,
       filledFrameCount: 0,
+      pausedSampleCount: 0,
     });
   }
 });

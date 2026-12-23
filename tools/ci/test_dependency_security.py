@@ -17,7 +17,8 @@ class TestVerifiedDeepmergeMitigation(unittest.TestCase):
     def setUp(self):
         self.root = Path(__file__).resolve().parents[2]
         # GHSA-gcqx-w48m-w2h4 was withdrawn on 2026-11-16, so the manifest no longer
-        # lists it. The gate still demands the verified patch if it ever returns.
+        # lists it. The gate verifies the patch on every run regardless, and still
+        # demands the verified_patch condition if the advisory ever returns.
         self.exception = {
             'advisory_id': '1243505', 'module_name': 'deepmerge',
             'expires_at': '2099-01-01T00:00:00Z', 'versions': ['4.3.1'],
@@ -29,32 +30,62 @@ class TestVerifiedDeepmergeMitigation(unittest.TestCase):
             'findings': [{'version': '4.3.1', 'paths': self.exception['paths']}],
         }}}
 
-    def run_main(self, exception=None, audit=None, verification_error=None):
+    def run_main(self, exception=None, audit=None, verification_error=None, manifest=None):
         # Only the audit transport and Node verification boundary are mocked.
         # Real installed Node verification has separate dependency-security TS tests.
+        if manifest is None:
+            manifest = [self.exception if exception is None else exception]
         with patch.object(dependency_security, 'run_audit', return_value=audit or self.audit), \
-                patch('builtins.open', mock_open(read_data=json.dumps([
-                    self.exception if exception is None else exception]))), \
+                patch('builtins.open', mock_open(read_data=json.dumps(manifest))), \
                 patch.object(dependency_security, 'verify_deepmerge_patch',
                              side_effect=verification_error) as verify:
             with self.assertRaises(SystemExit) as result:
                 dependency_security.main()
+            for call in verify.call_args_list:
+                self.assertEqual(call.args, (self.root,))
             return result.exception.code, verify.call_count
 
     def test_verified_patch_required_and_invoked(self):
         self.assertEqual(self.run_main(), (0, 1))
         for value in [None, 'unknown-patch']:
             exc = dict(self.exception, verified_patch=value)
-            self.assertEqual(self.run_main(exc), (1, 0))
+            self.assertEqual(self.run_main(exc), (1, 1))
         exc = dict(self.exception)
         del exc['verified_patch']
-        self.assertEqual(self.run_main(exc), (1, 0))
+        self.assertEqual(self.run_main(exc), (1, 1))
+        # A clean audit leaves only the condition itself to reject these.
+        for changes in [{'module_name': 'another-module'}, {'versions': ['4.3.2']},
+                        {'versions': ['4.3.1', '4.3.2']}, {'verified_patch': None}]:
+            with self.subTest(changes=changes):
+                self.assertEqual(self.run_main(
+                    dict(self.exception, **changes), audit={'advisories': {}}), (1, 1))
 
     def test_verification_errors_fail_closed(self):
         for error in [ValueError('tampered'), FileNotFoundError('missing'),
                       dependency_security.subprocess.TimeoutExpired('node', 30)]:
             with self.subTest(error=error):
                 self.assertEqual(self.run_main(verification_error=error), (1, 1))
+
+    def test_empty_manifest_still_verifies_patch_once(self):
+        clean = {'advisories': {}}
+        self.assertEqual(self.run_main(audit=clean, manifest=[]), (0, 1))
+        for error in [ValueError('tampered'), FileNotFoundError('missing'),
+                      dependency_security.subprocess.TimeoutExpired('node', 30)]:
+            with self.subTest(error=error):
+                self.assertEqual(self.run_main(
+                    audit=clean, manifest=[], verification_error=error), (1, 1))
+
+    def test_empty_manifest_rejects_patch_that_differs_from_the_reviewed_hash(self):
+        # The real verifier runs here. It stops at the hash, before it needs Node.
+        output = io.StringIO()
+        with patch.object(dependency_security, 'run_audit', return_value={'advisories': {}}), \
+                patch('builtins.open', mock_open(read_data='[]')), \
+                patch.object(dependency_security, 'DEEPMERGE_PATCH_SHA256', '0' * 64), \
+                contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as result:
+                dependency_security.main()
+        self.assertEqual(result.exception.code, 1)
+        self.assertIn('deepmerge patch integrity mismatch', output.getvalue())
 
     def test_changed_audit_version_path_and_module_rejected(self):
         for field, value in [('version', '4.3.2'), ('paths', ['new>deepmerge'])]:
@@ -66,8 +97,8 @@ class TestVerifiedDeepmergeMitigation(unittest.TestCase):
         self.assertEqual(self.run_main(audit=report), (1, 1))
 
     def test_expiry_and_unsupported_patch_condition_rejected(self):
-        self.assertEqual(self.run_main(dict(self.exception, expires_at='2020-01-01T00:00:00Z')), (1, 0))
-        self.assertEqual(self.run_main(dict(self.exception, advisory_id='other')), (1, 0))
+        self.assertEqual(self.run_main(dict(self.exception, expires_at='2020-01-01T00:00:00Z')), (1, 1))
+        self.assertEqual(self.run_main(dict(self.exception, advisory_id='other')), (1, 1))
 
     def test_reviewed_manifest_and_lock_binding(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -133,9 +164,11 @@ class TestReviewedExceptionManifest(unittest.TestCase):
         } for exc in self.exceptions}}
 
     def run_main(self, exceptions=None, audit=None):
-        # Only the audit transport and the manifest file read are mocked.
+        # Only the audit transport, the manifest file read and the installed patch
+        # verification are mocked. The CI job running this file installs nothing.
         output = io.StringIO()
-        with patch.object(dependency_security, 'run_audit', return_value=audit or self.audit), \
+        with patch.object(dependency_security, 'verify_deepmerge_patch'), \
+                patch.object(dependency_security, 'run_audit', return_value=audit or self.audit), \
                 patch('builtins.open', mock_open(read_data=json.dumps(
                     self.exceptions if exceptions is None else exceptions))), \
                 contextlib.redirect_stdout(output):
@@ -213,9 +246,11 @@ class TestFailClosed(unittest.TestCase):
         return dict({'advisories': advisories, 'metadata': {'vulnerabilities': counts}}, **changes)
 
     def run_main(self, stdout, returncode=1, exceptions=None):
-        # Only the pnpm subprocess and the manifest file read are mocked.
+        # Only the pnpm subprocess, the manifest file read and the installed patch
+        # verification are mocked, so the last one cannot cause a rejection here.
         output = io.StringIO()
-        with patch.object(dependency_security.subprocess, 'run', return_value=MagicMock(
+        with patch.object(dependency_security, 'verify_deepmerge_patch'), \
+                patch.object(dependency_security.subprocess, 'run', return_value=MagicMock(
                 stdout=stdout if isinstance(stdout, str) else json.dumps(stdout),
                 stderr='', returncode=returncode)), \
                 patch('builtins.open', mock_open(read_data=json.dumps(
@@ -272,6 +307,12 @@ class TestFailClosed(unittest.TestCase):
 
 
 class TestDependencySecurity(unittest.TestCase):
+    def setUp(self):
+        # These cases replace subprocess.run and Path, which verification also uses.
+        verification = patch.object(dependency_security, 'verify_deepmerge_patch')
+        verification.start()
+        self.addCleanup(verification.stop)
+
     @patch('dependency_security.subprocess.run')
     @patch('dependency_security.Path')
     def test_no_vulnerabilities(self, mock_path, mock_run):

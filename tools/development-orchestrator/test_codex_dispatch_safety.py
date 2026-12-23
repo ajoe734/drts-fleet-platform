@@ -435,7 +435,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual([(item["approval_id"], item["decision"]) for item in approvals["history"]], [("A", "deny")])
 
     def _check_resolved_after_deferral(self, guard):
-        self.config["supervisor"]["disk_guard"] = {"enabled": True}
+        self._enable_disk_guard()
         self._chair_setup(secondary="old")
         state = self._chair_tick(0, approval=True)
         event_id = state["chair_review"]["active_review"]["queue_event_id"]

@@ -3,6 +3,21 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+function isLoopbackHttpOrigin(audience: string): boolean {
+  try {
+    const parsed = new URL(audience);
+    return (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "[::1]")
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function getGoogleIdToken(
   audience: string,
 ): Promise<string | null> {
@@ -40,6 +55,14 @@ export async function getGoogleIdToken(
     throw new Error(
       `Missing injected WIF ID token for audience ${audience}. The workflow must mint it via auth@v2 and pass it via environment variables.`,
     );
+  }
+
+  // Explicit opt-in for local VM loopback acceptance only (never set in CI/live).
+  if (
+    process.env.SR_LIVE_DOC_ALLOW_LOCAL_LOOPBACK_NO_WIF === "true" &&
+    isLoopbackHttpOrigin(audience)
+  ) {
+    return null;
   }
 
   throw new Error(`Missing injected WIF ID token for audience ${audience}.`);
@@ -360,5 +383,125 @@ export function resolveRuntimeShaBinding(
   return {
     runtimeSha: env.CANDIDATE_SHA || env.GITHUB_SHA || "unknown",
     workflowSha: env.WORKFLOW_SHA || env.GITHUB_SHA || "unknown",
+  };
+}
+
+/**
+ * Mirrors `snakeToCamelCase` / `deepToCamelCase` in `packages/api-client/src/index.ts`.
+ * `apps/api`'s global `SnakeCaseInterceptor` converts JSON wire keys to snake_case
+ * while report renderers (CSV/PDF/XLSX) emit the canonical camelCase field names.
+ * Decoding keys (without touching values or key insertion order) restores the
+ * internal record shape before full header/order/row-count/value verification.
+ */
+export function snakeToCamelCase(key: string): string {
+  return key.replace(/_([a-z])/g, (_match, letter: string) =>
+    letter.toUpperCase(),
+  );
+}
+
+export function deepToCamelCase(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => deepToCamelCase(item));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+        snakeToCamelCase(k),
+        deepToCamelCase(v),
+      ]),
+    );
+  }
+  return value;
+}
+
+export function decodeReportJobDetailWire(
+  rawJobDetail: unknown,
+): Record<string, unknown> {
+  if (
+    !rawJobDetail ||
+    typeof rawJobDetail !== "object" ||
+    Array.isArray(rawJobDetail)
+  ) {
+    throw new Error("Invalid report job detail payload");
+  }
+  return deepToCamelCase(rawJobDetail) as Record<string, unknown>;
+}
+
+export interface DecodedReportFetchOptions {
+  requireNonEmpty?: boolean;
+}
+
+export function createDecodedReportFetch(
+  fetchImpl: FetchLike = fetch,
+  options: DecodedReportFetchOptions = {},
+): FetchLike {
+  const requireNonEmpty = options.requireNonEmpty !== false;
+  return async (input, init) => {
+    const response = await fetchImpl(input, init);
+    const urlStr =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+    if (
+      response.status === 200 &&
+      !urlStr.includes("/artifact") &&
+      response.headers
+        .get("content-type")
+        ?.toLowerCase()
+        .includes("application/json")
+    ) {
+      const payload = (await response.json()) as Record<string, unknown> | null;
+      if (
+        payload &&
+        typeof payload === "object" &&
+        payload.data &&
+        typeof payload.data === "object"
+      ) {
+        const decoded = decodeReportJobDetailWire(payload.data);
+        if (
+          requireNonEmpty &&
+          (!Array.isArray(decoded.rows) || decoded.rows.length === 0)
+        ) {
+          throw new Error(
+            "Report job detail contains empty rows (rows.length === 0); empty report cannot pass live acceptance.",
+          );
+        }
+        payload.data = decoded;
+      }
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      headers.delete("content-encoding");
+      return new Response(JSON.stringify(payload), {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+
+    if (
+      response.status === 200 &&
+      urlStr.includes("/artifact") &&
+      requireNonEmpty
+    ) {
+      const rawBytes = await response.arrayBuffer();
+      if (rawBytes.byteLength === 0) {
+        throw new Error(
+          "Report artifact download returned 0 bytes; empty artifact cannot pass live acceptance.",
+        );
+      }
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      headers.delete("content-encoding");
+      return new Response(rawBytes, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+
+    return response;
   };
 }

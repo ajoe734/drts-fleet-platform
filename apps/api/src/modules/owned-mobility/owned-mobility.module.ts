@@ -6,6 +6,7 @@ import {
 } from "../multi-taxi/masked-call.port";
 import { Module, OnModuleInit, forwardRef } from "@nestjs/common";
 
+import { DriverProfileModule } from "../driver-profile/driver-profile.module";
 import { DriverSettingsModule } from "../driver-settings/driver-settings.module";
 import { GeoModule } from "../geo/geo.module";
 import { DatabaseModule } from "../../common/db";
@@ -28,6 +29,7 @@ import { TenantPartnerModule } from "../tenant-partner/tenant-partner.module";
 import { TenantPartnerService } from "../tenant-partner/tenant-partner.service";
 import { VehicleEligibilityModule } from "../vehicle-eligibility/vehicle-eligibility.module";
 import { VoiceBookingModule } from "../voice-booking/voice-booking.module";
+import { DriverProofPushDispatcher } from "./driver-proof-push.dispatcher";
 import { OwnedMobilityController } from "./owned-mobility.controller";
 import { OwnedMobilityRepository } from "./owned-mobility.repository";
 import { OwnedMobilityTaskEventsService } from "./owned-mobility-task-events.service";
@@ -38,6 +40,7 @@ import { ReferralDemoTripService } from "./referral-demo-trip.service";
 
 @Module({
   imports: [
+    DriverProfileModule,
     DriverSettingsModule,
     forwardRef(() => ShiftAttendanceModule),
     forwardRef(() => ForwarderModule),
@@ -67,6 +70,7 @@ import { ReferralDemoTripService } from "./referral-demo-trip.service";
     RegulatoryRegistryRepository,
     OwnedMobilityRepository,
     PassengerFareRepository,
+    DriverProofPushDispatcher,
     OwnedMobilityService,
     OwnedMobilityTaskEventsService,
     OwnedAutonomousDispatchExecutorService,

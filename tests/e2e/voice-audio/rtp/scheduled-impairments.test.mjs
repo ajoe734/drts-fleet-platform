@@ -314,6 +314,7 @@ function computeIndependentExpectedStats(
       reorderedPacketCount,
       lostPacketCount,
       jitterMs: expectedRfc3550JitterMs(trackPackets),
+      senderPauses: [],
     },
     reconstruction: {
       minSequence,
@@ -321,6 +322,7 @@ function computeIndependentExpectedStats(
       totalFrameCount: expectedPacketCount,
       receivedFrameCount: receivedPacketCount,
       filledFrameCount: lostPacketCount,
+      pausedSampleCount: 0,
     },
     silentFrameCount,
     sha256: expectedPcmSha256(expectedPacketCount, byteAtRelativeFrame),
@@ -355,6 +357,10 @@ function assertMeasuredTrackMatchesIndependent(actualTrack, expected) {
     Math.abs(actualTrack.analysis.jitterMs - expected.analysis.jitterMs) <=
       1e-12,
     `jitterMs mismatch: actual=${actualTrack.analysis.jitterMs}, expected=${expected.analysis.jitterMs}`,
+  );
+  assert.deepEqual(
+    actualTrack.analysis.senderPauses,
+    expected.analysis.senderPauses,
   );
   assert.deepEqual(actualTrack.reconstruction, expected.reconstruction);
   assert.equal(

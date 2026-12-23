@@ -43,6 +43,7 @@ test("default and explicit PT 0 preserve both tracks and complete WAVs", () => {
       lostPacketCount: 0,
       packetLossRate: 0,
       jitterMs: 0,
+      senderPauses: [],
     });
     assert.equal(reconstruction.receivedFrameCount, 1);
     assert.equal(reconstruction.filledFrameCount, 0);

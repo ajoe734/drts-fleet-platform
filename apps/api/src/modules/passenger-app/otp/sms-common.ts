@@ -4,9 +4,7 @@ export interface SmsPort {
     target: string,
     code: string,
     expiresAt: string,
-  ): Promise<{
-    status: "sent" | "not_configured" | "failed";
-  }>;
+  ): Promise<SmsSendResult>;
 }
 
 export type SmsFailureCategory =
