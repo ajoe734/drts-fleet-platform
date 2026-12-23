@@ -1,3 +1,4 @@
+import type { Browser } from "@playwright/test";
 import { generate } from "otplib";
 import { describe, expect, it } from "vitest";
 
@@ -5,6 +6,7 @@ import {
   JourneyInputError,
   REQUIRED_JOURNEY_FIELDS,
   SHARED_DEV_SERVICES,
+  createPlaywrightPortalBrowser,
   isAuthorizedRecipient,
   loadSharedDevJourneyConfig,
   runSharedDevPasswordJourney,
@@ -1424,5 +1426,39 @@ describe("PWD-LOGIN-012-DEV-2: test accounts", () => {
     expect(receipt.portals.every((row) => row.status === "passed")).toBe(true);
     expect(receipt.runtimeUnchanged).toBe(false);
     expect(receipt.outcome).toBe("failed");
+  });
+});
+
+describe("PWD-LOGIN-012-DEV-2: screenshots", () => {
+  it.each([
+    ["/login", false],
+    ["/reset-password?token=x", false],
+    ["/", true],
+    ["/account/security", true],
+  ])("on %s hides the page's records: %s", async (path, hidden) => {
+    const masks: unknown[] = [];
+    const locator = (selector: string) => ({
+      selector,
+      first: () => ({ waitFor: async () => undefined }),
+    });
+    const page = {
+      url: () => `${originOf("tenant")}${path}`,
+      locator,
+      getByText: (pattern: RegExp) => ({ selector: String(pattern) }),
+      screenshot: async ({ mask }: { mask: { selector: string }[] }) => {
+        masks.push(...mask.map((entry) => entry.selector));
+      },
+    };
+    const browser = {
+      newContext: async () => ({ newPage: async () => page }),
+    } as unknown as Browser;
+    const session = await createPlaywrightPortalBrowser({
+      browser,
+      provenance: "test_double",
+    }).open({ portal: "tenant", origin: originOf("tenant") });
+    await session.saveRedactedScreenshot("unused.png");
+    expect(masks).toContain("input, textarea, img, svg, canvas, code, pre");
+    expect(masks.some((mask) => String(mask).includes("@"))).toBe(true);
+    expect(masks.includes("main")).toBe(hidden);
   });
 });
