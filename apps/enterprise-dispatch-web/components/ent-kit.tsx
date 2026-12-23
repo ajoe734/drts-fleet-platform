@@ -373,7 +373,7 @@ export function ERow({
         borderBottom: last ? "none" : "1px solid " + t.lineSoft,
       }}
     >
-      <span style={{ fontSize: 12.5, color: t.muted, flexShrink: 0 }}>{k}</span>
+      <span style={{ fontSize: 12.5, color: t.ink2, flexShrink: 0 }}>{k}</span>
       <span
         style={{
           fontSize: 13.5,
