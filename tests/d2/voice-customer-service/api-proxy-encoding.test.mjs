@@ -104,7 +104,7 @@ for (const encoding of ["gzip", "br", "uncompressed"]) {
         provider_call_sha256: hashOpaqueId("synthetic-call"),
         ...(status === 201
           ? { admitted_session_sha256: hashOpaqueId("synthetic-session") }
-          : {}),
+          : { error_code: "NOT_FOUND" }),
       });
     });
   }
