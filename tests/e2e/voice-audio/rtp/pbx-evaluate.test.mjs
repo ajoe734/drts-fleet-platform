@@ -404,16 +404,21 @@ test("records that contradict each other on the return audio are inconsistent", 
 const bySequence = (low) => (packet) => (packet.sequence & 15) === low;
 const scenario = (name) => SCENARIOS.find((entry) => entry.name === name);
 
-test("planned loss is counted on both legs and blocks the cutoff", () => {
-  const run = synthesize();
+/** Loses every packet that the rule of the loss scenario matches. */
+function judgeLoss(run) {
   const total = run.rtp.length;
   run.rtp = run.rtp.filter((packet) => !bySequence(5)(packet));
-  run.peer.statistics[0].rxcount = run.rtp.filter(
-    ({ from }) => from === 16000,
-  ).length;
-  run.caller.counters.received.packets =
-    run.rtp.length - run.peer.statistics[0].rxcount;
-  const report = { impairedPackets: total - run.rtp.length, ...judge(run) };
+  const received = (port, untilUs) =>
+    run.rtp.filter(({ from, atUs }) => from === port && atUs <= untilUs).length;
+  const { statistics } = run.peer;
+  statistics[0].rxcount = received(16000, statistics[0].beforeUs);
+  const { counters } = run.caller;
+  counters.received.packets = received(16010, counters.before_us);
+  return { impairedPackets: total - run.rtp.length, ...judge(run) };
+}
+
+test("planned loss is counted on both legs and blocks the cutoff", () => {
+  const report = judgeLoss(synthesize());
   assert.equal(report.verdicts.cutoff, "blocked");
   const { caller, callee } = report.tracks;
   assert.deepEqual(
@@ -437,6 +442,36 @@ test("planned loss is counted on both legs and blocks the cutoff", () => {
       checkImpairment({ ...scenario("loss"), lostSequence: undefined }, report),
     /unplanned_loss/u,
   );
+});
+
+test("a packet lost after the PBX counters were read is not held against them", () => {
+  const run = synthesize();
+  // The PBX sends 84, 85 and 86 before the hangup, and 85 is lost.
+  const last = run.rtp.findLast(({ from }) => from === 16010);
+  for (let i = 1; i <= 3; i += 1) {
+    run.rtp.push({
+      ...last,
+      atUs: last.atUs + i * FRAME_US,
+      sequence: last.sequence + i,
+      timestamp: last.timestamp + i * 160,
+      payload: SILENCE,
+    });
+  }
+  const report = judgeLoss(run);
+  assert.equal(report.tracks.callee.lostPacketCount, 6);
+  assert.equal(report.counters.sentButNotCaptured.callee, 5);
+  checkImpairment(scenario("loss"), report);
+  // One packet more or less than the gaps before that reading is a mismatch.
+  for (const callee of [4, 8]) {
+    const counters = {
+      ...report.counters,
+      sentButNotCaptured: { caller: 6, callee },
+    };
+    assert.throws(
+      () => checkImpairment(scenario("loss"), { ...report, counters }),
+      /unplanned_loss:callee/u,
+    );
+  }
 });
 
 test("planned reordering is counted on both legs and blocks the cutoff", () => {

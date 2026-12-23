@@ -172,8 +172,14 @@ export function checkImpairment(
     // The PBX goes on sending while its counters are read, so one of its
     // packets can still be held back at that moment.
     const held = lateSequence !== undefined && direction === "callee" ? 1 : 0;
+    // The first and the last packet of a leg may be lost ones too. The
+    // capture cannot show those as a gap.
+    const [least, most] =
+      lostSequence === undefined
+        ? [0, held]
+        : [0, 2].map((ends) => counters.gapsInCaptured[direction] + ends);
     requireValue(
-      lostSequence !== undefined || (dropped >= 0 && dropped <= held),
+      dropped >= least && dropped <= most,
       `unplanned_loss:${direction}`,
     );
     if (!tracks) continue;
@@ -187,14 +193,7 @@ export function checkImpairment(
       return count;
     };
     const lost = lostSequence === undefined ? 0 : matching(lostSequence);
-    // The first and the last packet of a leg may be lost ones too. The
-    // capture cannot show those as a gap.
-    requireValue(
-      lostPacketCount === lost &&
-        (lostSequence === undefined ||
-          (dropped >= lost && dropped <= lost + 2)),
-      `unexpected_loss:${direction}`,
-    );
+    requireValue(lostPacketCount === lost, `unexpected_loss:${direction}`);
     const late = lateSequence === undefined ? 0 : matching(lateSequence);
     // One held back at the end of a leg has nothing left to pass it.
     requireValue(

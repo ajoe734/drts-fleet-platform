@@ -85,6 +85,18 @@ function bindCall(call, caller, peer) {
   return { tracks, read };
 }
 
+/** How many sequence numbers are missing between the first and last packet. */
+function countGaps(packets) {
+  if (packets.length === 0) return 0;
+  const first = packets[0].sequenceNumber;
+  const offsets = packets.map(
+    // Signed, so that a wrap and a late packet both keep their place.
+    ({ sequenceNumber }) => ((sequenceNumber - first) << 16) >> 16,
+  );
+  const span = Math.max(...offsets) - Math.min(...offsets) + 1;
+  return span - new Set(offsets).size;
+}
+
 /** Compares each side's own counters with the capture. */
 function compareCounters({ tracks, read }, caller) {
   const {
@@ -93,11 +105,13 @@ function compareCounters({ tracks, read }, caller) {
     sent,
     received,
   } = caller.counters;
-  const count = (direction, untilUs) =>
-    tracks[direction].filter(({ atUs }) => atUs <= untilUs).length;
+  const returned = (untilUs) =>
+    tracks.callee.filter(({ atUs }) => atUs <= untilUs);
+  // The PBX goes on sending after its counters are read.
+  const calleeAtRead = returned(read.beforeUs);
   const captured = {
     caller: tracks.caller.length,
-    callee: count("callee", read.beforeUs),
+    callee: calleeAtRead.length,
   };
   requireValue(
     read.rxcount === captured.caller,
@@ -109,11 +123,15 @@ function compareCounters({ tracks, read }, caller) {
       caller: sent.packets - captured.caller,
       callee: read.txcount - captured.callee,
     },
+    gapsInCaptured: {
+      caller: countGaps(tracks.caller),
+      callee: countGaps(calleeAtRead),
+    },
     pbx: read,
     ua: { sent, received },
     uaReceivedEveryCapturedPacket:
-      received.packets >= count("callee", beforeUs - READ_GUARD_US) &&
-      received.packets <= count("callee", afterUs + READ_GUARD_US),
+      received.packets >= returned(beforeUs - READ_GUARD_US).length &&
+      received.packets <= returned(afterUs + READ_GUARD_US).length,
   };
 }
 
