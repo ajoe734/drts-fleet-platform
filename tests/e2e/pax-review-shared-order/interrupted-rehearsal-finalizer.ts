@@ -314,9 +314,10 @@ export async function finishNamedInterruptedTrip(
       throw new UnresolvedTripError(
         "Name one rehearsal order, driver and phone",
       );
-    const order = await step("Interrupted trip read by Ops", () =>
-      opsGet(ops, `orders/${target.orderId}`),
-    );
+    const order = await step("Interrupted trip read by Ops", async () => {
+      await ops.goto(`${OPS}/review`);
+      return opsGet(ops, `orders/${target.orderId}`);
+    });
     if (order.orderId !== target.orderId)
       throw new UnresolvedTripError("Ops read back a different order");
     if (["completed", "cancelled"].includes(order.status)) {
@@ -348,7 +349,6 @@ export async function finishNamedInterruptedTrip(
     result.taskId = task.taskId;
 
     const driver = await newPage("driver");
-    await ops.goto(`${OPS}/review`);
     await registerDriver(ops, driver, driverBase, step, target.driverId);
     await completeOnDriverScreen(
       task,

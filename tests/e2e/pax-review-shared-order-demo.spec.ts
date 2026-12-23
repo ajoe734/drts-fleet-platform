@@ -1528,8 +1528,8 @@ test.beforeEach(async ({}, info) => {
 
 // Shared dev only, and first: until this trip ends, driver A cannot take the
 // orders below (409 DISPATCH_RESOURCE_RESERVATION_CONFLICT, run 51300672200).
-// Once shared dev has read it back as completed, delete this case and its
-// constant; until then a finished trip costs one Ops read.
+// Once the trip is over this case is a single Ops read; delete it and its
+// constant after shared dev has recorded the completed readback.
 if (sharedDev)
   test("the named interrupted rehearsal trip is completed on its original Driver screen before any new order", async ({
     browser,
