@@ -86,7 +86,7 @@ def _signature_stands(task: dict[str, Any], reviewer: str, root: Path) -> bool:
         return False
     # Evidence collection can move to another owner after the merge.
     target = identity(reviewer)
-    owners = [identity(name) for name in (task.get("owner"), task["candidate_review_handoff"]["owner"])]
+    owners = [identity(name) for name in (task.get("owner"), task["candidate_review_handoff"].get("owner"))]
     if not target or None in owners or target in owners:
         return False
     # origin/dev may already contain the candidate, so count from the trunk it

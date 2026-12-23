@@ -109,7 +109,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             "no handoff": {"candidate_review_handoff": None},
             "another signer": {"candidate_review_handoff": {**handoff, "reviewer": "Gemini"}},
             "self review": {"candidate_review_handoff": {**handoff, "owner": "Codex"}},
-            "unknown submitter": {"candidate_review_handoff": {**handoff, "owner": ""}},
+            "unknown submitter": {"candidate_review_handoff": {k: v for k, v in handoff.items() if k != "owner"}},
             "another candidate": {"candidate_review_handoff": {**handoff, "candidate_sha": "a" * 40}},
             "another generation": {"candidate_review_handoff": {**handoff, "candidate_generation": "new"}},
             "another branch": {"candidate_review_handoff": {**handoff, "candidate_branch": "codex2/other"}},

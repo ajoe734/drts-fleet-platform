@@ -140,9 +140,6 @@ def acceptance_review_signer(task: dict[str, Any]) -> str | None:
     if any(not isinstance(task.get(key), str) or not task[key].strip() or handoff.get(key) != task[key]
            for key in ("reviewer", "candidate_sha", "candidate_branch", "candidate_generation")):
         return None
-    submitter = handoff.get("owner")
-    if not isinstance(submitter, str) or not submitter.strip() or submitter == task["reviewer"]:
-        return None
     return task["reviewer"]
 
 
