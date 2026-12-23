@@ -6403,6 +6403,208 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.view_scripts, {3894: [], 3895: [], 3896: []})
         self.assertEqual(self.actions_scripts, {self.SHA1: [], self.SHA2: [], self.SHA3: []})
 
+    def _pr3894_mixed_payload(
+        self,
+        *,
+        head: str,
+        same_ci_status: str = "completed",
+        same_ci_conclusion: str | None = "success",
+        foreign_created_at: str = "2026-12-14T22:38:05Z",
+        foreign_started_at: str = "2026-12-14T23:37:08Z",
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        branch = "gemini/sr-live-driver-001-dev"
+        foreign_branch = "pi/sr-live-driver-001-dev"
+        pr_url = f"https://github.com/{self.REPO}/pull/3894"
+        check_conclusion = same_ci_conclusion.upper() if same_ci_conclusion is not None else None
+        view = {
+            "url": pr_url, "state": "OPEN", "isDraft": False,
+            "headRefName": branch, "headRefOid": head,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": foreign_started_at,
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410743107/job/152121497643"},
+                {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:41:10Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410743258/job/152085018949"},
+                {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": same_ci_status.upper(),
+                 "conclusion": check_conclusion, "startedAt": "2026-12-14T23:53:57Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748333/job/152131026518"},
+                {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036230"},
+            ],
+        }
+        runs = [{"workflow_runs": [
+            {"id": 49410748333, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": branch, "head_sha": head,
+             "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
+             "status": same_ci_status, "conclusion": same_ci_conclusion,
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/49410748333"},
+            {"id": 49410748352, "workflow_id": 259608992, "event": "pull_request",
+             "head_branch": branch, "head_sha": head,
+             "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/49410748352"},
+            {"id": 49410743107, "workflow_id": 278133575, "event": "pull_request",
+             "head_branch": foreign_branch, "head_sha": head,
+             "pull_requests": [{"number": 3971}], "created_at": foreign_created_at,
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/49410743107"},
+            {"id": 49410743258, "workflow_id": 259608992, "event": "pull_request",
+             "head_branch": foreign_branch, "head_sha": head,
+             "pull_requests": [{"number": 3971}], "created_at": foreign_created_at,
+             "status": "completed", "conclusion": "success",
+             "html_url": f"https://github.com/{self.REPO}/actions/runs/49410743258"},
+        ]}]
+        return view, runs
+
+    def test_multi_round_sync_mixed_in_progress_then_success_requests_single_merge(self) -> None:
+        """DEV-FIX-036F3F720DAF789A multi-round native sync regression: two rounds
+        with same-branch ci-integ in_progress alongside newer foreign-branch
+        completed/success runs must stay running without merging; the third round
+        with same-branch success must record same-branch ci_run_url and request
+        auto-merge exactly once."""
+        head = "aa12030d1082a24f15d71490deb70dc94fb19350"
+        branch = "gemini/sr-live-driver-001-dev"
+        pr_url = f"https://github.com/{self.REPO}/pull/3894"
+        same_ci_integ_url = f"https://github.com/{self.REPO}/actions/runs/49410748333/job/152131026518"
+
+        self.write_tasks([{
+            "id": "MIXED-3894-MULTI-ROUND", "title": "MIXED-3894-MULTI-ROUND",
+            "phase": "test", "summary_zh": "MIXED-3894-MULTI-ROUND",
+            "owner": "Gemini2", "reviewer": "Claude", "status": "integrating",
+            "depends_on": [], "artifacts": [], "acceptance": [],
+            "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+            "candidate_generation": "gen-1",
+            "candidate_sha": head, "candidate_branch": branch,
+            "pr_url": pr_url, "reviewed_sha": head,
+        }])
+
+        in_progress_view, in_progress_runs = self._pr3894_mixed_payload(
+            head=head,
+            same_ci_status="in_progress",
+            same_ci_conclusion=None,
+            foreign_created_at="2026-12-15T00:00:00Z",
+            foreign_started_at="2026-12-15T00:01:00Z",
+        )
+        green_view, green_runs = self._pr3894_mixed_payload(head=head)
+
+        # Round 1: same-branch in_progress + newer foreign-branch success
+        self.queue_view(3894, in_progress_view, in_progress_view)
+        self.queue_actions_runs(head, in_progress_runs, in_progress_runs)
+        self.assertTrue(self.sync())
+        after_r1 = self.read_task("MIXED-3894-MULTI-ROUND")
+        self.assertEqual(after_r1["status"], "integrating")
+        self.assertEqual(after_r1["ci_status"], "running")
+        self.assertNotEqual(after_r1["ci_status"], "success")
+        self.assertEqual(after_r1["ci_sha"], head)
+        self.assertEqual(after_r1["ci_run_url"], same_ci_integ_url)
+        self.assertEqual(self.merge_calls, [])
+
+        # Round 2: same-branch remains in_progress + newer foreign-branch success
+        self.queue_view(3894, in_progress_view, in_progress_view)
+        self.queue_actions_runs(head, in_progress_runs, in_progress_runs)
+        self.assertFalse(self.sync())
+        after_r2 = self.read_task("MIXED-3894-MULTI-ROUND")
+        self.assertEqual(after_r2["status"], "integrating")
+        self.assertEqual(after_r2["ci_status"], "running")
+        self.assertNotEqual(after_r2["ci_status"], "success")
+        self.assertEqual(after_r2["ci_sha"], head)
+        self.assertEqual(after_r2["ci_run_url"], same_ci_integ_url)
+        self.assertEqual(self.merge_calls, [])
+
+        # Round 3: same-branch turns completed/success (exact #3894 mixed sample)
+        self.queue_view(3894, green_view, green_view, green_view)
+        self.queue_actions_runs(head, green_runs, green_runs, green_runs)
+        self.assertTrue(self.sync())
+        after_r3 = self.read_task("MIXED-3894-MULTI-ROUND")
+        self.assertEqual(after_r3["status"], "integrating")
+        self.assertEqual(after_r3["ci_status"], "success")
+        self.assertEqual(after_r3["ci_sha"], head)
+        self.assertEqual(after_r3["ci_run_url"], same_ci_integ_url)
+        self.assertEqual(
+            self.merge_calls,
+            [["pr", "merge", "3894", "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+        bus_state = json.loads(self.bus_state_path.read_text(encoding="utf-8"))
+        self.assertIsNone(bus_state.get("last_error"))
+        self.assertIsNone(bus_state.get("offline_until"))
+        lookup_failed = [
+            row for row in self.read_logs()
+            if row["type"] == "github_candidate_workflow_run_lookup_failed"
+        ]
+        self.assertEqual(lookup_failed, [])
+        self.assertEqual(self.view_scripts, {3894: []})
+        self.assertEqual(self.actions_scripts, {head: []})
+
+    def test_multi_round_sync_same_branch_failure_not_masked_by_foreign_success(self) -> None:
+        """DEV-FIX-036F3F720DAF789A multi-round native sync regression: a
+        same-branch failure following an in_progress round must never be masked
+        by newer foreign-branch completed/success runs on the same SHA."""
+        head = "aa12030d1082a24f15d71490deb70dc94fb19350"
+        branch = "gemini/sr-live-driver-001-dev"
+        pr_url = f"https://github.com/{self.REPO}/pull/3894"
+        same_ci_integ_url = f"https://github.com/{self.REPO}/actions/runs/49410748333/job/152131026518"
+
+        self.write_tasks([{
+            "id": "MIXED-3894-FAIL-PRESERVED", "title": "MIXED-3894-FAIL-PRESERVED",
+            "phase": "test", "summary_zh": "MIXED-3894-FAIL-PRESERVED",
+            "owner": "Gemini2", "reviewer": "Claude", "status": "integrating",
+            "depends_on": [], "artifacts": [], "acceptance": [],
+            "next": "candidate under review", "last_update": "2026-12-15T00:00:00Z",
+            "candidate_generation": "gen-1",
+            "candidate_sha": head, "candidate_branch": branch,
+            "pr_url": pr_url, "reviewed_sha": head,
+        }])
+
+        in_progress_view, in_progress_runs = self._pr3894_mixed_payload(
+            head=head,
+            same_ci_status="in_progress",
+            same_ci_conclusion=None,
+            foreign_created_at="2026-12-15T00:00:00Z",
+            foreign_started_at="2026-12-15T00:01:00Z",
+        )
+        failure_view, failure_runs = self._pr3894_mixed_payload(
+            head=head,
+            same_ci_status="completed",
+            same_ci_conclusion="failure",
+            foreign_created_at="2026-12-15T00:00:00Z",
+            foreign_started_at="2026-12-15T00:01:00Z",
+        )
+
+        # Round 1: same-branch in_progress + newer foreign-branch success
+        self.queue_view(3894, in_progress_view, in_progress_view)
+        self.queue_actions_runs(head, in_progress_runs, in_progress_runs)
+        self.assertTrue(self.sync())
+        after_r1 = self.read_task("MIXED-3894-FAIL-PRESERVED")
+        self.assertEqual(after_r1["status"], "integrating")
+        self.assertEqual(after_r1["ci_status"], "running")
+        self.assertEqual(self.merge_calls, [])
+
+        # Round 2: same-branch fails while foreign-branch remains newer success;
+        # pass 1 reverts task to in_progress so pass 2 skips it.
+        self.queue_view(3894, failure_view)
+        self.queue_actions_runs(head, failure_runs)
+        self.assertTrue(self.sync())
+        after_r2 = self.read_task("MIXED-3894-FAIL-PRESERVED")
+        self.assertEqual(after_r2["status"], "in_progress")
+        self.assertEqual(after_r2["ci_status"], "failure")
+        self.assertEqual(after_r2["ci_sha"], head)
+        self.assertEqual(after_r2["ci_run_url"], same_ci_integ_url)
+        self.assertEqual(self.merge_calls, [])
+
+        bus_state = json.loads(self.bus_state_path.read_text(encoding="utf-8"))
+        self.assertIsNone(bus_state.get("last_error"))
+        lookup_failed = [
+            row for row in self.read_logs()
+            if row["type"] == "github_candidate_workflow_run_lookup_failed"
+        ]
+        self.assertEqual(lookup_failed, [])
+        self.assertEqual(self.view_scripts, {3894: []})
+        self.assertEqual(self.actions_scripts, {head: []})
+
 
 class GitHubBusProcessTests(unittest.TestCase):
     def test_run_gh_process_kills_process_group_on_timeout(self) -> None:

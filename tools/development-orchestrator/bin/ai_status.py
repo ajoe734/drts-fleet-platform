@@ -49,6 +49,7 @@ from control_plane.domain.unblock_resolution import (  # noqa: E402
     HELD_RECHECK,
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
+    has_unfinished_unblock_helper,
     held_recheck_due,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
@@ -2192,11 +2193,7 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
         or not dependencies_satisfied(task, {str(row.get("id")): row for row in state.get("tasks", [])}, done_statuses)
     ):
         raise SystemExit("Dependencies changed or are no longer complete")
-    if any(
-        isinstance(row, dict) and row.get("task_class") == "unblock"
-        and row.get("helper_parent") == task_id and row.get("status") != "done"
-        for row in state.get("tasks", [])
-    ):
+    if has_unfinished_unblock_helper(state.get("tasks"), task_id):
         raise SystemExit("Merged acceptance resume cannot bypass an unfinished unblock helper")
     fingerprint, open_count = open_blocker_fingerprint(state.get("blockers"), task_id)
     # Zero or one: with zero nothing is resolved and historical blockers stay

@@ -15,6 +15,8 @@ This directory implements the offline-verifiable Asterisk control and verificati
 - **`VOICE-E2E-ASTERISK-001-DEV-10`** checks the [hangup event time](#call-timeline) against the ARI channel lifetime. See the [boundary tests](#dev-10-hangup-timeline).
 - **`VOICE-E2E-ASTERISK-001-DEV-11`** stops `runAsteriskLifecycle`'s `completed`/`interrupted` return path from reporting zero orphans off an unconfirmed `stopRuntime`. See the [stop-timeout tests](#dev-11-runtime-stop-evidence).
 - **`VOICE-E2E-ASTERISK-001-DEV-12`** reads the channel end [after teardown](#in-call-observation-and-channel-end) instead of asking for it during the call. See the [time-ordered tests](#dev-12-channel-end-after-teardown) and the [hosted probe sources](#hosted-probe-sources).
+- **`VOICE-E2E-ASTERISK-001-DEV-13` ([`ari-probes.mjs`](./ari-probes.mjs))**: Turns raw ARI events and HTTP readbacks into the records the coordinator's probes return. See the [adapter contract](#4-ari-probesmjs-voice-e2e-asterisk-001-dev-13) and the [offline verification](#dev-13-ari-probe-adapter).
+- **`VOICE-E2E-ASTERISK-001-DEV-14` ([`asterisk-driver.mjs`](./asterisk-driver.mjs))**: Controlled isolated Asterisk driver implementing `runtime.md`'s `spawn(authorizedIdentity)` and `probePreStart(child)` contract via injected process, command and clock adapters, reusing `sip-ua-preflight/config.mjs` (`generateConfig`) and parsing CLI output against Asterisk 22.12.0 sources. See the [driver contract](#5-asterisk-drivermjs-voice-e2e-asterisk-001-dev-14) and the [offline verification](#dev-14-asterisk-driver).
 
 > **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
 > Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. All `*.test.mjs` files in this directory run offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
@@ -73,6 +75,8 @@ Both in-call checks require `bridgeJoinedMs <= externalMediaStartedMs`, where `b
 | Production Worker, [`stasis-call-controller.ts`](../../../../apps/voice-media-worker/src/pbx/stasis-call-controller.ts) | `addChannelToBridge` for the caller, then `createExternalMediaChannel`         | Accepted                      |
 | SIP UA spike, `bridge_call` in [`pbx_peer.py`](../sip-ua-spike/pbx_peer.py)                                             | ExternalMedia is created and enters Stasis, then both channels join the bridge | Rejected unless the times tie |
 | Bundle validator, `validateTransport` in [`evidence/validate.mjs`](../evidence/validate.mjs)                            | Either order after channel start and before SIP end                            | Broader than this module      |
+
+`externalMediaStartedMs` is the `StasisStart` of the ExternalMedia channel, the event on which the Worker pairs the channel with its call (`handleExternalMediaStasisStart`). The Worker awaits `addChannelToBridge` for the caller before it requests ExternalMedia. In 22.6.0 [`ast_bridge_impart`](https://github.com/asterisk/asterisk/blob/22.6.0/main/bridge.c#L1947) waits for the channel to be imparted, so the caller's `ChannelEnteredBridge` comes first and the rule fits a real call. The adapter reports the spike order unchanged, and the lifecycle then rejects it with `in_call_rejected`.
 
 This directory judges calls handled by the production Worker, so the stricter rule stays. A capture from the spike peer is outside its scope. Judge that capture with [`verify_capture.py`](../sip-ua-spike/verify_capture.py), and do not adjust its timestamps to fit here.
 
@@ -226,6 +230,99 @@ An explicit `probePostCancel({ runNamespaceHash, candidateSha, phase })` can sup
 
 Once the UA has started, normal and interrupted calls use `probePostHangup`, [`probeChannelEnd`](#in-call-observation-and-channel-end) and [UA session correlation](#ua-session-identity).
 
+### 4. `ari-probes.mjs` (`VOICE-E2E-ASTERISK-001-DEV-13`)
+
+`createAriProbes(config)` returns `{ probes }` with `probeInCall`, `probeHangup`, `probePostHangup`, `probeChannelEnd`, `teardownCall` and `probePostCancel`. Create one adapter per run, before `ua.startCall`, and add your own `probeRtpCounters`.
+
+```js
+import { setTimeout as sleep } from "node:timers/promises";
+
+const { probes } = createAriProbes({
+  runNamespaceHash,
+  startedAt,          // execution.startedAt, UTC with milliseconds
+  application,        // the Stasis application that owns the call
+  callerEndpoint,     // PJSIP endpoint of the inbound leg, such as "carrier-trunk"
+  request,            // ({ method, path, signal }) => Promise<{ status, body? }>, path below /ari
+  subscribe,          // (onMessage, onInterrupted) => void, onMessage takes the raw text frame
+  clock: { now: () => performance.now(), sleep: (ms, options) => sleep(ms, undefined, options) },
+  hashId,             // createCorrelationHasher(runKey)
+  storeArtifact,      // (bytes, { signal }) => Promise, writes to controlled storage
+  counters: { openProviderSessions, orphanedFixtures, orphanedOffers, orphanedRecordings },
+  requestTimeoutMs?,  // 2000, for each injected call
+  waitTimeoutMs?,     // 5000, for each bounded wait
+  pollIntervalMs?,    // 50
+});
+await runAsteriskLifecycle({ ...request, probes: { ...probes, probeRtpCounters } });
+```
+
+Importing the module opens no connection and reads no environment variable. Every member without `?` is required, including all four counter readers. A reader that fails or returns anything but a nonnegative integer fails the probe. It is never read as zero.
+
+| Record field                                       | ARI source                                                                                                     |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `callIdHash`                                       | `channel.protocol_id` in the caller's `StasisStart`, which must equal `GET /channels/{id}`                     |
+| `channelStartedMs`                                 | `StasisStart` of the one channel named `PJSIP/<callerEndpoint>-<8 hex digits>`                                 |
+| `bridgeJoinedMs`                                   | The caller's `ChannelEnteredBridge`                                                                            |
+| `externalMediaStartedMs`                           | `StasisStart` of the one `WebSocket/` channel that joined the same bridge                                      |
+| `hangup.endedMs`                                   | The caller's earliest `ChannelHangupRequest`                                                                   |
+| `hangup.cause`, `causeText`                        | `cause` and `cause_txt` of the caller's `ChannelDestroyed`                                                     |
+| `hangup.initiatedBy`                               | `pbx` if that request has `soft: true`, otherwise `abort` for an interrupted call and `ua` for a completed one |
+| `channelEndedMs`                                   | The caller's `ChannelDestroyed`                                                                                |
+| `timeline`                                         | Every event of the application, sorted by event time. Holds type, time, cause and hashed IDs                   |
+| `openChannels`, `openBridges`, `openExternalMedia` | `GET /channels` and `GET /bridges` for the whole isolated PBX, plus each resource by ID                        |
+
+- **Time.** Every time is the event's own `timestamp` minus `startedAt`. Arrival time is not stored. A needed event with a missing or unreadable timestamp fails with `invalid_timestamp`, and one from before `startedAt` with `event_before_execution`. Repeated and reordered events give the same result.
+- **Missing or contradictory.** `probeInCall` waits for the start events and then fails with the name of the missing one. `probeHangup` and `probeChannelEnd` return `undefined` when an end event never arrived. `probeChannelEnd` needs the end of both channels and the bridge, so its timeline is closed. Two callers, two bridges, or two different ends for one channel fail.
+- **Interrupted stream.** After a gap, an unreadable frame or `ApplicationReplaced`, no event counts as evidence. Teardown and the resource counts still run, because they use HTTP.
+- **Teardown.** The adapter first waits for a hangup under way to finish. It then sends `DELETE` for the caller, ExternalMedia and the bridge in turn, reading each back until it answers 404. A failure does not skip the rest. After a failed teardown, `probePostHangup` returns residual counts or fails with `teardown_unverified`, never seven zeroes. It deletes only resources tied to this call and counts any other as a residual.
+- **Bounded waits.** One clock reading decides whether the wait held and gives `waitedMs`, rounded up. A settled wait therefore never exceeds `waitTimeoutMs`. Zero counts read after the limit are a timeout.
+- **`releasedResourceIds`** names the three resources that were checked. The counters and `wait` say whether they are gone.
+- **Cancellation.** The coordinator runs `probePostCancel` once the PBX has exited, when ARI is gone too. If [`inspectRuntime`](./runtime.mjs) shows a confirmed exit, or the run never started, no channel, bridge or ExternalMedia can exist. In any other state the adapter asks ARI and fails if it does not answer. The other four counters are always read.
+- **Privacy.** Caller numbers, channel variables and Stasis arguments are dropped on arrival. Errors carry only fixed codes, since an injected function's message may quote a URL or credential.
+
+### 5. `asterisk-driver.mjs` (`VOICE-E2E-ASTERISK-001-DEV-14`)
+
+`createAsteriskDriver(config)` returns a plain, unfrozen `driver` object matching [`runtime.md`](./runtime.md)'s Request contract (`spawn`, `probePreStart`, `now`, `sleep`, and optional `pollIntervalMs`, `stopGraceMs`). It plugs directly into `startRuntime` and `runAsteriskLifecycle` with no second start/stop or readiness entry point. Importing the module spawns nothing and does not import `node:child_process`, `readiness.mjs`, or `PINS`.
+
+```js
+const driver = createAsteriskDriver({
+  stagingRoot,          // validated solely via sip-ua-preflight/config.mjs generateConfig()
+  spawnProcess,         // (binary, args, { cwd, env }) => rawChild (EventEmitter + kill + pid)
+  runCommand,           // (binary, args, { cwd, env, timeoutMs, signal }) => Promise<{ exitCode, signal?, stdout, stderr, timedOut?, truncated? }>
+  clock: { now, sleep },
+  commandTimeoutMs?,    // default 2000 (fast CLI probes)
+  timingTestTimeoutMs?, // default 5000 (`timing test`)
+  pollIntervalMs?,      // forwarded to runtime.mjs when supplied
+  stopGraceMs?,         // forwarded to runtime.mjs when supplied
+});
+await runAsteriskLifecycle({ ...request, driver });
+```
+
+- **Single private staging reuse.** All paths and expected identifiers come directly from `generateConfig(stagingRoot)` in [`sip-ua-preflight/config.mjs`](../sip-ua-preflight/config.mjs): daemon `${root}/opt/drts-pbx/sbin/asterisk`, library directory `${root}/opt/drts-pbx/lib` (`LD_LIBRARY_PATH`), config `${root}/etc/asterisk.conf`, control socket `${astrundir}/asterisk.ctl` (inside `stagingRoot`), PJSIP transport (`spike-transport`, `udp`, `127.0.0.1:15060`), endpoint (`spike-endpoint`, `transport=spike-transport`, `context=sip-ua-spike`), and dialplan (`sip-ua-spike`, `media-spike`).
+- **Controlled `spawn(authorizedIdentity)`.** Rejects non-`isolated_hosted` or malformed identities before calling `spawnProcess`. Launches `[daemonPath, "-f", "-C", asteriskConfPath]` with `cwd: stagingRoot` and `env: { LD_LIBRARY_PATH }`. Wraps `rawChild` once (a **module-level** `WeakSet` rejects reuse across both the same driver and distinct driver instances, even after `SIGTERM` exit) into a frozen handle carrying immutable `environment`, `runNamespaceHash`, and `candidateSha` alongside `pid`, `once`, `on`, `removeListener`, and `kill`.
+- **Bounded CLI execution.** `probePreStart(child)` rejects unknown handles with `EvidenceError("asteriskDriver.child", "unknown_process_handle")`. Each command runs `[daemonPath, "-C", asteriskConfPath, "-r", "-s", controlSocketPath, "-x", cliCommand]` (`-r` precedes `-s` per Asterisk 22.12.0 `main/asterisk.c:3782-3789`) and receives `{ cwd, env, timeoutMs, signal }`. On timeout the driver aborts `signal` (and never aborts it when the command settles before timeout); the injected `runCommand` adapter **must terminate the spawned CLI client process on abort** because Asterisk 22.12.0 `-x` remote clients (`main/asterisk.c`) otherwise wait up to 60 seconds without output and accumulate across readiness polls. Timeouts (sleep expiry, `timedOut: true`, or late return with `Math.ceil(ended - began) > timeoutMs`), non-zero `exitCode`, signal termination, `truncated: true`, rejected calls, missing trailing newlines, count mismatches, or unknown formats all return `undefined` (never ready).
+- **No duplicate pin checks.** `coreVersion`, `moduleShow` (sorted, `Not Running` rows excluded), and `timingTest.module` (mapped from CLI output, never from `PINS`) are passed through to `checkPreStart` in [`readiness.mjs`](./readiness.mjs). Version mismatch, missing/extra/not-running modules, or wrong timing module are rejected by `checkPreStart`, not by the driver.
+
+#### Asterisk 22.12.0 CLI output sources
+
+Pinned tag: [`asterisk/asterisk@22.12.0`](https://github.com/asterisk/asterisk/tree/22.12.0). No live PBX was started on this VM; all fixtures in [`asterisk-driver.test.mjs`](./asterisk-driver.test.mjs) are **synthetic data** modeled after the sources below and do not count as `pinned_runtime_and_ari` or `hosted_pbx_lifecycle` evidence.
+
+| CLI command / flag                                   | Exact source (tag `22.12.0`)                                                                                                                                                                                                                                         | Parser rule & `preStart` mapping                                                                                                                                              |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-f`, `-C`, `-r`, `-s`, `-x`                         | [`main/asterisk.c`](https://github.com/asterisk/asterisk/blob/22.12.0/main/asterisk.c#L3716-L3865), [`L4078-L4106`](https://github.com/asterisk/asterisk/blob/22.12.0/main/asterisk.c#L4078-L4106)                                                                   | Daemon uses `-f -C <conf>`; remote CLI requires `-r` before `-s <ctl>` because `case 's'` only applies when `ast_opt_remote` is already set.                                  |
+| `core show version`                                  | [`main/asterisk.c`](https://github.com/asterisk/asterisk/blob/22.12.0/main/asterisk.c#L2361-L2380) (`handle_version`)                                                                                                                                                | Single line `Asterisk <ver> built by ... @ ... on a ... running ... on ...` ending in `\n` -> `coreVersion`.                                                                  |
+| `module show`                                        | [`main/cli.c`](https://github.com/asterisk/asterisk/blob/22.12.0/main/cli.c#L897-L914), [`L1011-L1049`](https://github.com/asterisk/asterisk/blob/22.12.0/main/cli.c#L1011-L1049); [`main/loader.c`](https://github.com/asterisk/asterisk/blob/22.12.0/main/loader.c#L2801-L2829), [`L2927-L2937`](https://github.com/asterisk/asterisk/blob/22.12.0/main/loader.c#L2927-L2937) | Requires exact header, footer count matching rows, unique names, valid status/support level. Excludes `Not Running`; returns sorted `Running` names -> `moduleShow`.          |
+| `pjsip show transports`                              | [`res/res_pjsip/config_transport.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/config_transport.c#L668-L1026), [`L1172-L1229`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/config_transport.c#L1172-L1229), [`L1714-L1757`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/config_transport.c#L1714-L1757); [`pjsip_cli.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/pjsip_cli.c#L188-L216) | Requires header, separator, matching `Objects found: N` (`N > 0`), bindable protocol (`udp`/`tcp`/`tls`, never `ws`/`wss`/`Unknown`), and exact non-zero configured `bind`. `cli_print_body` returns `-1` if `find_state_by_transport` is `NULL`, which `transport_apply` only links after `PJ_SUCCESS`. Otherwise returns `undefined` (never `transportBound: true`). |
+| `pjsip show endpoint <name>`                         | [`res/res_pjsip/pjsip_cli.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/pjsip_cli.c#L36-L83), [`L152`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/pjsip_cli.c#L152) (`context.recurse = 1`), [`L188-L236`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/pjsip_cli.c#L188-L236); [`pjsip_configuration.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/pjsip_configuration.c#L2106-L2214) (`cli_endpoint_print_header`); child headers: [`config_auth.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/config_auth.c#L660-L673) (`I/OAuth`), [`location.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/location.c#L1095-L1108), [`L1165-L1189`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/location.c#L1165-L1189) (`Contact`, `Aor`), [`config_transport.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip/config_transport.c#L1714-L1727) (`Transport`), [`res_pjsip_endpoint_identifier_ip.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_pjsip_endpoint_identifier_ip.c#L854-L879) (`Identify`, `Match`), [`channels/pjsip/cli_commands.c`](https://github.com/asterisk/asterisk/blob/22.12.0/channels/pjsip/cli_commands.c#L247-L269) (`Channel`, `Exten`) | Requires trailing `\n\n`, `Endpoint:` header followed by 0–8 known recursive child headers in emission order and a non-indented `===` separator (rejects missing `===`, unknown header lines, duplicates, or out-of-order headers), endpoint row with non-`Invalid` state, and `ParameterName : ParameterValue` table matching configured `context` and `transport` -> `pjsip.endpointLoaded`. |
+| `dialplan show <context>`                            | [`main/pbx.c`](https://github.com/asterisk/asterisk/blob/22.12.0/main/pbx.c#L3833-L4142) (`print_ext`, `show_dialplan_helper`, `handle_show_dialplan`)                                                                                                               | Requires `[ Context '<ctx>' created by ... ]`, footer `-= E extension(s) (P priority/priorities) in C context(s). =-` matching parsed counts, and `<exten>` with priority `1` -> `dialplan.loaded`. |
+| `timing test`                                        | [`main/timing.c`](https://github.com/asterisk/asterisk/blob/22.12.0/main/timing.c#L201-L275); [`res_timing_timerfd.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_timing_timerfd.c#L54-L56), [`res_timing_pthread.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_timing_pthread.c#L56-L58), [`res_timing_dahdi.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_timing_dahdi.c#L56-L58), [`res_timing_kqueue.c`](https://github.com/asterisk/asterisk/blob/22.12.0/res/res_timing_kqueue.c#L61-L63) | Exactly 3 lines (`Attempting...`, `Using the '<iface>'...`, `It has been <ms> milliseconds, and we got <ticks> timer ticks`), `rate > 0`, `elapsedMs > 0`, `ticks > 0`. Explicit map: `timerfd -> res_timing_timerfd.so`, `pthread -> res_timing_pthread.so`, `DAHDI -> res_timing_dahdi.so`, `kqueue -> res_timing_kqueue.so`; unknown names return `undefined`. |
+
+#### Hosted gaps (must be confirmed on authorized isolated runner)
+
+1. **OS-level socket bind proof.** `pjsip show transports` prints `state->host` stored by `transport_apply` (`config_transport.c:1023, 1742`), not a live kernel socket query (`ss`/`getsockname()`). Until an isolated hosted run independently confirms the bound UDP socket on `127.0.0.1:15060`, config text alone never proves binding and driver output alone is not a substitute for kernel socket evidence.
+2. **Real Asterisk 22.12.0 CLI transcripts.** All parser tests use synthetic outputs derived from tag `22.12.0` source code. Capture verbatim output from the `#3866` binary on the first hosted run to confirm no banner/ANSI/truncation or formatting divergence.
+3. **Live `res_timing_timerfd.so` `timing test`.** Real kernel timerfd ticks and latency remain unmeasured until the hosted run.
+4. **Parent-card live wiring.** `VOICE-E2E-ASTERISK-001` retains live call wiring (`spawnProcess`, `runCommand`, real clock, selected SIP UA after `VOICE-E2E-SIP-UA-SPIKE-001`, and `ari-probes.mjs`).
+
 ---
 
 ## Reuse Boundary
@@ -254,6 +351,8 @@ Once the UA has started, normal and interrupted calls use `probePostHangup`, [`p
 | Stop failure & exception safety                                  | `stop_timeout` (`exitOn: []`), `ua.startCall` throws, `ua.hangupCall` throws, `probeInCall` throws                                                                                                       | `runtime_stop_failed` (`fail`) or error code with `teardownCall` + `stopRuntime` still executed                                                                                           | `lifecycle.test.mjs` §8    |
 | Stop timeout cannot report zero orphans (`completed`/`interrupted`, `DEV-11`) | `exitOn: []`, `stopTimeoutMs: 20`, `stopGraceMs: 5`, all seven measured counters zero | `status: "fail"`, `reason: "runtime_stop_failed"` ahead of any earlier probe error, `zeroOrphans: false` and `orphanCheck.zeroOrphans: false` (never `pass`), counts preserved, `teardownCall`/`stopRuntime` each run once; confirmed stops and genuine residual orphans unaffected | `runtime-stop-evidence.test.mjs` |
 | Channel end after teardown (`completed`/`interrupted`, `DEV-12`) | ARI events on a virtual clock. End or timeline sent during the call. Absent, throwing, foreign, malformed, early or tied channel end. Seven residual counters, contradictory SIP/RTP/hangup and stop timeout with the end missing | Time-ordered probes pass and yield the final `ari`. The other cases follow the [channel end table](#in-call-observation-and-channel-end), with zero orphans confirmed only for the tied end | `in-call-observation.test.mjs` |
+| ARI probe adapter (`completed`/`interrupted`, `DEV-13`) | Simulated PBX on a virtual clock behind the real runtime, readiness and lifecycle modules. Late, repeated, reversed, missing, foreign and unreadable events, stream gaps, faults on every DELETE and readback, counter readers, foreign Call-ID, cross-run mixing and three cancellation phases | Pass for the production order whatever the delivery. Fixed failure codes otherwise, no zero orphans from an unverified cleanup and no raw identifier in any output | `ari-probes.test.mjs` |
+| Asterisk driver (`spawn` & `probePreStart`, `DEV-14`) | Synthetic Asterisk 22.12.0 CLI outputs behind real `startRuntime` and `runAsteriskLifecycle`. Config/staging validation, handle identity & same-/cross-instance reuse rejection, `-r` before `-s`, retry polling, completed & interrupted lifecycles, pre-ready cancel, version/module/`Not Running`/timing-module mismatches, full 9-line recursive endpoint header + subset/1-line positive controls + missing `===`/unknown/duplicate header negatives, timeouts (including fractional sub-ms clock and `timeoutMs`/`AbortSignal` abort-on-timeout without aborting normal completions), non-zero exit, signal, truncation, malformed output, and 13 `transportBound` negative controls | Passes `startRuntime` & both lifecycle outcomes for valid synthetic output; `checkPreStart` rejects version/module/timing mismatches; cross-instance raw-child reuse fails with `process_handle_reused`; timeouts abort `signal` and return `undefined`; failures/unobserved transport never report `ready` or inferred `transportBound: true` | `asterisk-driver.test.mjs`, `asterisk-driver.node.test.ts` |
 | Security & concurrent namespace isolation                        | `environment: "production"` (even pre-aborted), malformed `ua`, concurrent `nsA` pass + `nsB` fail                                                                                                       | `EvidenceError` thrown without spawn; concurrent runs isolated with independent `stopRuntime`                                                                                             | `lifecycle.test.mjs` §9    |
 | Pure `verifyLifecycleEvidence` aggregation                       | Full `completed` & `interrupted`, missing `rtp` (`blocked`), missing `build` + residual bridge (`fail` beats `blocked`), malformed envelope                                                              | Exact `pass` / `blocked` / `fail` verdicts and `EvidenceError` throws                                                                                                                     | `lifecycle.test.mjs` §10   |
 
@@ -270,21 +369,39 @@ Once the UA has started, normal and interrupted calls use `probePostHangup`, [`p
 
 ### Hosted probe sources
 
-This directory has no real `driver` or `probes`, only test doubles. The parent card supplies them. The ARI names below match the [Asterisk 22.6.0 API definitions](https://github.com/asterisk/asterisk/tree/22.6.0/rest-api/api-docs), the pinned version. This card has not read any of them from a running PBX, so confirm each one on the first hosted run.
+[`ari-probes.mjs`](#4-ari-probesmjs-voice-e2e-asterisk-001-dev-13) implements the ARI probes. The parent card supplies the `driver`, `ua`, `probeRtpCounters` and the functions injected into the adapter. The sources below are from [Asterisk 22.6.0](https://github.com/asterisk/asterisk/tree/22.6.0), the pinned version. Nothing here has been read from a running PBX.
 
-Open one `/ari/events` WebSocket before `ua.startCall`, keep it until `probeChannelEnd` returns, and store every message. Subscribe the application to the caller channel, the bridge and the ExternalMedia channel with `POST /ari/applications/{app}/subscription`, so their final events do not depend on Stasis membership. Convert each event's own `timestamp` to milliseconds from `execution.startedAt`. Hash identifiers with the run's [`createCorrelationHasher`](../evidence/README.md#collector-interface), using the same domain for the SIP and ARI copies of the Call-ID.
+#### Event stream
 
-- **`driver.probePreStart`** reads the CLI: `core show version`, `module show`, `timing test`, `pjsip show transports`, `pjsip show endpoint <name>` and `dialplan show <context>`.
-- **`probes.probeInCall`** reads the stored events.
-  - Caller `StasisStart` gives `channel.id`, the SIP Call-ID in `channel.protocol_id`, and `channelStartedMs`.
-  - Caller `ChannelEnteredBridge` gives `bridge.id` and `bridgeJoinedMs`.
-  - ExternalMedia `StasisStart` gives its `channel.id` and `externalMediaStartedMs`.
-  - `GET /ari/channels/{id}` and `GET /ari/bridges/{id}` confirm that all three are still up.
-- **`probes.teardownCall`** sends `DELETE /ari/channels/{id}` for the caller and ExternalMedia channels and `DELETE /ari/bridges/{id}`. A 404 means already released.
+Open the stream before `ua.startCall` and keep it until `probeChannelEnd` returns. Two facts limit where it can come from.
+
+- `StasisStart` is [published only to the application the channel entered](https://github.com/asterisk/asterisk/blob/22.6.0/res/res_stasis.c#L1097). A separate observer application never sees it, even with `subscribeAll=true`.
+- An application has [one WebSocket at a time](https://github.com/asterisk/asterisk/blob/22.6.0/rest-api/api-docs/events.json#L382). A second connection to the Worker's application takes its events away and stops it from handling calls.
+
+Feed the adapter a copy of the stream the Worker itself receives, for example from a relay between the Worker and ARI. The stream must use `subscribeAll=true`, as [`ari-event-stream.ts`](../../../../apps/voice-media-worker/src/pbx/ari-event-stream.ts) does. Without it, Asterisk [drops the channel subscription](https://github.com/asterisk/asterisk/blob/22.6.0/res/res_stasis.c#L1149) at `StasisEnd`, and `ChannelDestroyed` may never arrive.
+
+#### Confirmed in the 22.6.0 source
+
+| Fact                                                                                                                                        | Source                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `channel.protocol_id` is the Call-ID of the PJSIP dialog, copied into a 256-byte buffer                                                     | [`stasis_channels.c`](https://github.com/asterisk/asterisk/blob/22.6.0/main/stasis_channels.c#L314), [`chan_pjsip.c`](https://github.com/asterisk/asterisk/blob/22.6.0/channels/chan_pjsip.c#L1291)   |
+| The channel variable for the same value is `CHANNEL(pjsip,call-id)`. The adapter does not need it                                           | [`dialplan_functions.c`](https://github.com/asterisk/asterisk/blob/22.6.0/channels/pjsip/dialplan_functions.c#L304)                                                                                   |
+| Event times look like `2026-12-23T09:00:00.090+0800`, in the PBX's own zone and without a colon                                             | [`localtime.h`](https://github.com/asterisk/asterisk/blob/22.6.0/include/asterisk/localtime.h#L103)                                                                                                   |
+| `ChannelDestroyed` carries `cause` and `cause_txt`                                                                                          | [`app.c`](https://github.com/asterisk/asterisk/blob/22.6.0/res/stasis/app.c#L411)                                                                                                                     |
+| ARI `DELETE` on a live channel sets its cause to 16 and publishes a request with `soft: true`, whose `cause` is a flag and not a Q.850 code | [`resource_channels.c`](https://github.com/asterisk/asterisk/blob/22.6.0/res/ari/resource_channels.c#L968-L972), [`channel.c`](https://github.com/asterisk/asterisk/blob/22.6.0/main/channel.c#L2439) |
+| The end of a SIP session publishes a request without `soft`                                                                                 | [`chan_pjsip.c`](https://github.com/asterisk/asterisk/blob/22.6.0/channels/chan_pjsip.c#L2941), [`channel.c`](https://github.com/asterisk/asterisk/blob/22.6.0/main/channel.c#L1205)                  |
+
+#### To confirm on the first hosted run
+
+- `protocol_id` equals the Call-ID of the UA's INVITE byte for byte.
+- `cause` after an interrupted call. A session that ends with SIP status 200 [maps to 16](https://github.com/asterisk/asterisk/blob/22.6.0/res/res_pjsip.c#L3604-L3615), and the offline doubles use 31 on both sides. The lifecycle requires the UA to report the same number. The Worker also sends its own `DELETE` for the caller, which can replace the cause if the channel is still up.
+- The relay delivers `ChannelDestroyed` for both channels and `BridgeDestroyed` before the waits end.
+
+#### Other sources
+
+- **`driver.probePreStart`** is implemented by [`asterisk-driver.mjs`](#5-asterisk-drivermjs-voice-e2e-asterisk-001-dev-14), which reads the CLI commands (`core show version`, `module show`, `pjsip show transports`, `pjsip show endpoint <name>`, `dialplan show <context>`, and `timing test`) over the staging control socket with injected process, command and clock adapters. See [hosted gaps](#hosted-gaps-must-be-confirmed-on-authorized-isolated-runner) for what still requires the first real hosted run.
 - **`probes.probeRtpCounters`** reads the packet capture of both directions, as [`rtp/track-evidence.mjs`](../rtp/track-evidence.mjs) does. `GET /ari/channels/{id}/rtp_statistics` needs a live channel, so store any cross-check from it before hangup.
-- **`probes.probeHangup`** takes `endedMs` from the caller's `ChannelHangupRequest` time, and `cause` and `causeText` from `cause` and `cause_txt` in its `ChannelDestroyed`.
-- **`probes.probePostHangup`** polls `GET /ari/channels` and `GET /ari/bridges` within its bounded wait. A 404 on each in-call ID supports `releasedResourceIds`. The remaining counters come from the Worker, the isolated database and `GET /ari/recordings/stored`.
-- **`probes.probeChannelEnd`** takes `channelEndedMs` from the caller's `ChannelDestroyed` time. `StasisEnd` only shows that the channel left the application and is no substitute. `timeline` references the stored event log, closed after `ChannelDestroyed` for both channels and `BridgeDestroyed`. Return `undefined` if the caller's `ChannelDestroyed` never arrived.
+- **`counters`** come from the Worker, the isolated database and `GET /ari/recordings/stored`.
 - **`ua.*`** reads the SIP UA's own signalling trace. Record the BYE time as `sip.endedMs`. The channel end may not precede it, so a later value such as the time of the BYE response could fail a sound call.
 
 The parent card retains the hosted call, both WAV tracks, the no-return control and the measured zero-orphan cleanup. Offline results from this directory must not be filed as `hosted_pbx_lifecycle` or `pinned_runtime_and_ari`.
@@ -292,6 +409,87 @@ The parent card retains the hosted call, both WAV tracks, the no-return control 
 ---
 
 ## Offline Verification & Results
+
+### DEV-14 Asterisk driver
+
+Parent card `VOICE-E2E-ASTERISK-001` keeps its delivery, candidate and external acceptance. Once merged to `dev`, the parent card reconnects at the `driver` argument of `runAsteriskLifecycle` (or `startRuntime`) in its hosted Asterisk stage, injecting real `spawnProcess`, `runCommand`, and clock adapters alongside the selected SIP UA after `VOICE-E2E-SIP-UA-SPIKE-001`. `readiness.mjs`, `runtime.mjs`, `lifecycle.mjs`, `ari-probes.mjs`, `sip-ua-preflight/`, `sip-ua-spike/`, `compose/`, `ci/`, and production PBX files are unchanged.
+
+Base `badc2f48f8487a73940225b2aa4cb8be4edbbe89`, Node `v22.23.2`, Vitest `4.1.4`, run on the development VM. No Asterisk, SIP UA, Docker, or network service was started. **All CLI outputs are synthetic Asterisk 22.12.0 data** and do not count as `pinned_runtime_and_ari` or `hosted_pbx_lifecycle` evidence.
+
+TDD red-to-green verification: before creating `asterisk-driver.mjs`, `timeout 30s node --test tests/e2e/voice-audio/asterisk/asterisk-driver.test.mjs` exited `1` with `ERR_MODULE_NOT_FOUND` for `asterisk-driver.mjs`. After implementing `asterisk-driver.mjs` and fixing the test double `virtualClock` to advance only when an unaborted sleep completes, all 67 cases pass.
+
+```sh
+timeout 60s node --test tests/e2e/voice-audio/asterisk/asterisk-driver.test.mjs
+timeout 120s node_modules/.bin/vitest run tests/e2e/voice-audio/asterisk/asterisk-driver.node.test.ts --maxWorkers=1
+timeout 180s node --expose-gc --test tests/e2e/voice-audio/asterisk/*.test.mjs
+timeout 60s node --test tests/e2e/voice-audio/compose/lifecycle.test.mjs
+timeout 120s node_modules/.bin/eslint --max-warnings=0 tests/e2e/voice-audio/asterisk/asterisk-driver.mjs tests/e2e/voice-audio/asterisk/asterisk-driver.test.mjs tests/e2e/voice-audio/asterisk/asterisk-driver.node.test.ts
+timeout 60s node_modules/.bin/prettier --check tests/e2e/voice-audio/asterisk/asterisk-driver.mjs tests/e2e/voice-audio/asterisk/asterisk-driver.test.mjs tests/e2e/voice-audio/asterisk/asterisk-driver.node.test.ts tests/e2e/voice-audio/asterisk/README.md
+timeout 120s python3 tools/ci/check_test_coverage.py
+```
+
+| Check / Acceptance                                                    | Result                                                                                                                                        | Exit | Still open                                      |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ----------------------------------------------- |
+| `asterisk-driver.test.mjs` (positive + negative synthetic CLI matrix) | `73/73` pass, `0` fail, `0` cancelled, `0` skipped, `0` todo                                                                                  | `0`  | Real Asterisk 22.12.0 CLI transcripts           |
+| `asterisk-driver.node.test.ts` (Vitest TAP wrapper)                   | `1/1` pass (verifies `1..73`, `# tests 73`, `# pass 73`, `# fail 0`, `# skipped 0`, `# todo 0`)                                               | `0`  | CI execution on candidate SHA                   |
+| Full `tests/e2e/voice-audio/asterisk/*.test.mjs` (`--expose-gc`)      | `771/771` pass (`698` pre-existing + `73` new), `0` fail, `0` cancelled, `0` skipped, `0` todo                                                | `0`  | Live hosted call wiring on parent card          |
+| `tests/e2e/voice-audio/compose/lifecycle.test.mjs`                    | `18/18` pass, `0` fail, `0` skipped, `0` todo                                                                                                 | `0`  | None offline                                    |
+| `eslint --max-warnings=0` (new `.mjs` / `.node.test.ts`)              | `0` errors, `0` warnings                                                                                                                      | `0`  | None                                            |
+| `prettier --check` (new `.mjs` / `.node.test.ts` files)               | `3/3` formatted cleanly (skipped whole-file README rewrite to avoid churning unrelated historical sections)                                   | `0`  | None                                            |
+| `python3 tools/ci/check_test_coverage.py`                             | `all 130 test files yield tests CI runs`                                                                                                      | `0`  | None                                            |
+| `transportBound` & OS socket proof                                    | 13 negative controls return `undefined` (never `transportBound: true`); live kernel socket bind check listed under [hosted gaps](#hosted-gaps-must-be-confirmed-on-authorized-isolated-runner) | `pass` | Kernel socket proof + `Claude2` review & CI |
+
+#### Rework of `bec20c767`
+
+Claude2 reopened `bec20c7678f608cebf4eb868e6c46f349c11c1e8` (PR `#4363`) with three findings (evidence: `.local/review-voice-e2e-asterisk-001-dev-14-bec20c767/`). `endpoint.txt` is source-derived from Asterisk `22.12.0`, not a live PBX transcript.
+
+| Finding／驗收項                                                                   | 原始碼依據與修改位置                                                                                                                                                                                                 | 舊版重現 → 修正版結果                                                                                                                                                                                                                                | 命令、退出碼、執行版本與證據位置                                                                                                                    | 未驗項與具體限制                                                    |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| F1 (blocker): `pjsip show endpoint` rejected Asterisk 22.12.0 9-line header       | `asterisk-driver.mjs` (`PJSIP_ENDPOINT_CHILD_HEADER_PATTERNS`, `parsePjsipEndpoint`); `pjsip_cli.c:152`, `pjsip_configuration.c:2106-2124` + 5 child formatters cited above; `asterisk-driver.test.mjs` 9-line fixture + `Match:` row | `bec20c767`: `probe.mjs` A `ready_timeout` stuck on `pjsip show endpoint spike-endpoint` (`polls: 8`, `signals: 1`) → Fixed: A `ok: true, status: "ready"` (`polls: 1`, `signals: 0`); missing `===`, unknown & duplicate header lines return `undefined` | `node .local/review-voice-e2e-asterisk-001-dev-14-bec20c767/probe.mjs <wt>` exit `0`; `asterisk-driver.test.mjs` `73/73` exit `0` (Node `v22.23.2`) | Live Asterisk `22.12.0` CLI transcript still pending hosted run     |
+| F2: Same raw child accepted by a second driver instance after `SIGTERM` exit      | `asterisk-driver.mjs` moved `usedRawProcesses` `WeakSet` to module scope (`spawnedHandles` stays per-driver); added cross-instance reuse test in `asterisk-driver.test.mjs`                                           | `bec20c767`: `probe.mjs` C2 `ok: true, status: "ready"` (`signals: 1`) → Fixed: C2 `ok: false, status: "failed", reason: "spawn_failed"` (`polls: 0`, `signals: 1`); direct `driver2.spawn()` throws `process_handle_reused`                         | `node .local/review-voice-e2e-asterisk-001-dev-14-bec20c767/probe.mjs <wt>` exit `0`; `asterisk-driver.test.mjs` `73/73` exit `0` (Node `v22.23.2`) | OS-level process identity across separate Node processes is hosted  |
+| F3: Timed-out CLI command never signaled adapter to terminate `-x` client process | `asterisk-driver.mjs` `runCli` passes `{ cwd, env, timeoutMs, signal }` and aborts `commandAbort` in `finally` iff `!commandSettled`; README documents adapter abort responsibility; test added in `asterisk-driver.test.mjs` | `bec20c767`: `probe-timeout.mjs` passed only `["cwd","env"]` (5 timed-out probes left 5 open calls) → Fixed: passes `["cwd","env","timeoutMs","signal"]`; test confirms 5 timeouts abort 5 signals (`openClients: 0`) and normal calls never abort    | `node .local/review-voice-e2e-asterisk-001-dev-14-bec20c767/probe-timeout.mjs <wt>` exit `0` (adapter-less probe keeps its own count `5`); `asterisk-driver.test.mjs` `73/73` exit `0` | Real `runCommand` child termination on `AbortSignal` is parent-card |
+
+### DEV-13 ARI probe adapter
+
+Parent card `VOICE-E2E-ASTERISK-001` keeps its delivery, candidate and external acceptance. It connects this work at the `probes` argument of `runAsteriskLifecycle` in its hosted Asterisk stage, with the inputs listed under [hosted probe sources](#hosted-probe-sources). `lifecycle.mjs`, `readiness.mjs` and `runtime.mjs` are unchanged, and no defect was found in them.
+
+Base `23d654b26d6874b702334b652067f4fc8e6525a5`, Node 22.23.2, Vitest 4.1.4, run on the development VM. No SIP UA, PBX or container was started. The PBX is simulated. The runtime, readiness and lifecycle modules are the real ones.
+
+```sh
+v=tests/e2e/voice-audio
+d="$v/asterisk"
+timeout 60s node --test "$d/ari-probes.test.mjs"
+timeout 180s node --expose-gc --test "$d"/*.test.mjs
+timeout 180s node --test "$v"/compose/*.test.mjs "$v"/evidence/*.test.mjs "$v"/rtp/*.test.mjs
+timeout 120s node_modules/.bin/vitest run "$d/ari-probes.node.test.ts" --maxWorkers=1
+```
+
+| Acceptance                                            | Coverage in [`ari-probes.test.mjs`](./ari-probes.test.mjs)                                                                                                 | Result | Still open                         |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ---------------------------------- |
+| Records go straight into the lifecycle, both outcomes | Unedited adapter output through `runAsteriskLifecycle`, and cancellation in all three phases                                                               | pass   | Real UA and PBX                    |
+| Event time only                                       | 400 ms delay, reversed and repeated delivery, two time zones, late read, 30 unreadable timestamps per outcome                                              | pass   | Real event stream                  |
+| In-call record and channel end                        | Missing start events, foreign channels, `StasisEnd` alone, conflicting ends, spike order                                                                   | pass   | Real event order                   |
+| Call-ID read from the PBX                             | Different UA Call-ID fails with `sip_ari_call_id_mismatch`. Absent or changed readback fails                                                               | pass   | Byte equality with a real INVITE   |
+| Delete and read back                                  | Seven faults on each of the three resources, late release, foreign residual                                                                                | pass   | Real release times                 |
+| Post-hangup wait                                      | A clock that moves 0.6 ms per reading, with the last read at 999 and 1000 of 1000 ms                                                                       | pass   | Real release times                 |
+| Injected counters                                     | Missing, failing, hanging, invalid and residual reader for each of the four                                                                                | pass   | Real readers                       |
+| Stream gaps, run mixing, privacy                      | Four kinds of gap before and during the call, cross-run cases. Every lifecycle case scans the result, the records and the stored bytes for raw identifiers | pass   | Real relay                         |
+| Full suites                                           | New 275/275. Asterisk 698/698, of which 423 existed before. COMPOSE, evidence and RTP 1602/1602. All exit 0, 0 skipped                                     | pass   | Gemini2 review, CI and `dev` merge |
+
+To check that the tests detect faults, 32 small faults were loaded in place of the adapter one at a time, among them arrival time as a fallback, an ignored `DELETE` status and zero for a failed reader. The first run missed three: event order, a release after the wait had ended, and timeline order. After those cases were strengthened, every fault failed at least one test.
+
+#### Rework of `172b49543`
+
+Gemini2 found one blocking defect (F1) and one minor point.
+
+| Finding                                                                                                                                                                                       | Change in [`ari-probes.mjs`](./ari-probes.mjs)                                                                 | `172b49543`                                                                  | Fixed      |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
+| F1. `probePostHangup` read the clock again after `until` had judged the limit, so a settled wait could report 1001 of 1000 ms and `checkPostHangup` rejected it with `waited_exceeds_timeout` | `until` returns `{ settled, waitedMs }` from a single reading, and `probePostHangup` no longer reads the clock | The new suite fails 2 of 275, the 999 ms case of each outcome                | 275/275    |
+| The timeline comparator returned 1 for equal events                                                                                                                                           | It returns 0                                                                                                   | Same bytes, since equal events are identical. No test can tell the two apart | Same bytes |
+
+Five faults in the new wait logic, including a second clock reading after the limit was judged, each failed at least two tests.
+
+These results do not show that `pinned_runtime_and_ari` or `hosted_pbx_lifecycle` has passed.
 
 ### DEV-12 channel end after teardown
 

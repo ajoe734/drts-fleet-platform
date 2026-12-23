@@ -5,8 +5,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from common import load_rotation_cooldowns
-from control_plane.infra.worker_failure_detector import detect_failure_signal_in_lines
+from common import load_rotation_cooldowns, record_rotation_cooldown
+from control_plane.infra.worker_evidence import (
+    UNKNOWN_PROVENANCE,
+    read_record_provenance,
+    read_worker_evidence,
+    record_worker_evidence,
+)
+from control_plane.infra.worker_failure_detector import (
+    WorkerFailureSignal,
+    detect_failure_signal_in_lines,
+)
 from control_plane.runtime import supervisor_runtime as supervisor
 
 
@@ -438,6 +447,8 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
                 handled, changed = supervisor.handle_worker_failure_signal(
                     config, state, {}, worker, signal, current_mode="execution", live=False,
                 )
+            evidence_file = Path(tmp) / "run-authorized.json"
+            evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
         self.assertEqual((handled, changed), (True, True))
         self.assertIn("gemini", state.get("provider_pauses", {}))
         self.assertTrue(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
@@ -446,6 +457,21 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
         # naive, authorization-blind classify_failure fix would still produce
         # for this call path.
         self.assertEqual(worker["last_error_kind"], "quota/terminal")
+        self.assertEqual(evidence["kind"], "quota/terminal")
+        self.assertEqual(evidence["worker_run_id"], "run-authorized")
+        self.assertEqual(evidence["signal_source"], "group_quota_exhausted")
+        self.assertIs(evidence["provider_pause_authorized"], True)
+        pause = state["provider_pauses"]["gemini"]
+        self.assertEqual(pause["worker_run_id"], "run-authorized")
+        self.assertEqual(pause["evidence_ref"], worker["last_evidence_ref"])
+        self.assertEqual(pause["signal_source"], "group_quota_exhausted")
+        self.assertIs(pause["provider_pause_authorized"], True)
+        active_pauses = supervisor.active_provider_pause_records(state)
+        self.assertEqual(len(active_pauses), 1)
+        self.assertEqual(active_pauses[0]["worker_run_id"], "run-authorized")
+        self.assertEqual(active_pauses[0]["evidence_ref"], worker["last_evidence_ref"])
+        self.assertEqual(active_pauses[0]["signal_source"], "group_quota_exhausted")
+        self.assertIs(active_pauses[0]["provider_pause_authorized"], True)
 
     def test_unauthorized_bare_quota_citation_evidence_is_not_upgraded_via_the_terminal_path(self):
         # The counterpart to the test above, and the exact regression an
@@ -477,8 +503,738 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
                 handled, changed = supervisor.handle_worker_failure_signal(
                     config, state, {}, worker, signal, current_mode="execution", live=False,
                 )
+            evidence_path = Path(tmp) / "run-unauthorized.json"
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
         self.assertEqual((handled, changed), (True, True))
         terminate.assert_not_called()
         self.assertEqual(state.get("provider_pauses", {}), {})
         self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
         self.assertEqual(worker["last_error_kind"], "terminal")
+        self.assertEqual(evidence["kind"], "terminal")
+        self.assertTrue(evidence["summary"].startswith("terminal:"))
+        self.assertEqual(evidence["worker_run_id"], "run-unauthorized")
+        self.assertEqual(evidence["signal_source"], "antigravity_stream_result_error")
+        self.assertIs(evidence["provider_pause_authorized"], False)
+
+    def _rotation_config(self, tmp: str) -> dict:
+        return {
+            "paths": {
+                "antigravity_rotation": str(Path(tmp) / "antigravity-rotation.json"),
+                "evidence_dir": str(Path(tmp) / "evidence"),
+            },
+            "agents": {
+                "gemini": {"provider": "gemini", "adapter": "antigravity"},
+                "gemini2": {"provider": "gemini2", "adapter": "antigravity"},
+            },
+            "providers": {
+                "gemini": {"antigravity": {"model_rotation": {
+                    "enabled": True, "primary": "", "fallback": "Claude Sonnet 4.6 (Thinking)",
+                    "cooldown_seconds": 900,
+                }}},
+                "gemini2": {"antigravity": {"model_rotation": {
+                    "enabled": True, "primary": "", "fallback": "Claude Sonnet 4.6 (Thinking)",
+                    "cooldown_seconds": 900,
+                }}},
+            },
+        }
+
+    def test_authorized_single_pool_cooldown_correlates_evidence_and_rotation_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._rotation_config(tmp)
+            signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
+            self.assertIsNotNone(signal)
+            self.assertTrue(signal.provider_pause_authorized)
+            worker = {
+                "provider": "gemini", "agent_id": "gemini", "pid": 12345, "run_id": "run-single-cool",
+                "task_id": "TASK-SINGLE", "queue_event_id": "evt-single", "mode": "antigravity",
+                "metadata": {"rotation_slot": "gemini"},
+                "request_snapshot": {
+                    "agent_id": "gemini", "provider": "gemini", "delivery_mode": "antigravity",
+                    "message": "do the task",
+                },
+            }
+            state: dict = {}
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid"),
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(
+                      supervisor, "start_worker_for_request", return_value=(True, "run-single-next", None)
+                  ) as start_mock):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, {}, worker, signal, current_mode="execution", live=False,
+                )
+
+            evidence_file = Path(tmp) / "evidence" / "run-single-cool.json"
+            evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
+            self.assertEqual((handled, changed), (True, True))
+            start_mock.assert_called_once()
+            self.assertEqual(state.get("provider_pauses", {}), {})
+            self.assertEqual(worker["status"], "rotated")
+            self.assertEqual(worker["last_error_kind"], "quota/terminal")
+            self.assertEqual(evidence["kind"], "quota/terminal")
+            self.assertEqual(evidence["worker_run_id"], "run-single-cool")
+            self.assertEqual(evidence["signal_source"], "group_quota_exhausted")
+            self.assertIs(evidence["provider_pause_authorized"], True)
+
+            now = datetime.now(timezone.utc).timestamp()
+            cooldowns = load_rotation_cooldowns(config, "gemini")
+            self.assertGreater(cooldowns["gemini_until"], now)
+            self.assertEqual(cooldowns["claude_until"], 0.0)
+
+            prov = supervisor.read_rotation_cooldown_provenance(config, "gemini", "gemini")
+            self.assertEqual(prov["worker_run_id"], "run-single-cool")
+            self.assertEqual(prov["evidence_ref"], worker["last_evidence_ref"])
+            self.assertEqual(prov["signal_source"], "group_quota_exhausted")
+            self.assertIs(prov["provider_pause_authorized"], True)
+
+            gemini_rotation = supervisor.antigravity_rotation_config(
+                config["providers"]["gemini"]["antigravity"]
+            )
+            gemini2_rotation = supervisor.antigravity_rotation_config(
+                config["providers"]["gemini2"]["antigravity"]
+            )
+            self.assertEqual(supervisor.select_rotation_model(config, "gemini", gemini_rotation, now=now)[:3],
+                             ("claude", "Claude Sonnet 4.6 (Thinking)", False))
+            self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
+            self.assertEqual(supervisor.select_rotation_model(config, "gemini2", gemini2_rotation, now=now)[0],
+                             "gemini")
+            self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "gemini2", provider_report={}))
+
+    def test_authorized_dual_pool_cooldown_correlates_evidence_pause_cooldown_and_activity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._rotation_config(tmp)
+            now = datetime.now(timezone.utc).timestamp()
+            record_rotation_cooldown(config, "gemini", "claude", now + 600)
+            signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
+            self.assertIsNotNone(signal)
+            self.assertTrue(signal.provider_pause_authorized)
+
+            worker = {
+                "provider": "gemini", "agent_id": "gemini", "pid": 12345, "run_id": "run-dual-cool",
+                "task_id": "TASK-DUAL", "queue_event_id": "evt-dual", "mode": "antigravity",
+                "metadata": {"rotation_slot": "gemini"},
+                "request_snapshot": {
+                    "agent_id": "gemini", "provider": "gemini", "delivery_mode": "antigravity",
+                    "message": "do the task",
+                },
+            }
+            state: dict = {}
+            activities: list[dict] = []
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
+                  mock.patch.object(
+                      supervisor,
+                      "write_activity_log",
+                      side_effect=lambda _cfg, event: activities.append(dict(event)),
+                  ),
+                  mock.patch.object(supervisor, "start_worker_for_request") as start_mock):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, {}, worker, signal, current_mode="execution", live=False,
+                )
+
+            evidence_file = Path(tmp) / "evidence" / "run-dual-cool.json"
+            evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
+            self.assertEqual((handled, changed), (True, True))
+            start_mock.assert_not_called()
+            self.assertEqual(worker["last_error_kind"], "quota/terminal")
+            self.assertEqual(evidence["kind"], "quota/terminal")
+            self.assertEqual(evidence["raw_message"], self.REAL_BARE_GROUP_QUOTA_LINE)
+            self.assertEqual(evidence["worker_run_id"], "run-dual-cool")
+            self.assertEqual(evidence["signal_source"], "group_quota_exhausted")
+            self.assertIs(evidence["provider_pause_authorized"], True)
+
+            prov = supervisor.read_rotation_cooldown_provenance(config, "gemini", "gemini")
+            self.assertEqual(prov["worker_run_id"], "run-dual-cool")
+            self.assertEqual(prov["evidence_ref"], worker["last_evidence_ref"])
+            self.assertEqual(prov["signal_source"], "group_quota_exhausted")
+            self.assertIs(prov["provider_pause_authorized"], True)
+
+            pause = state["provider_pauses"]["gemini"]
+            self.assertEqual(pause["kind"], "quota")
+            self.assertEqual(pause["worker_run_id"], "run-dual-cool")
+            self.assertEqual(pause["evidence_ref"], worker["last_evidence_ref"])
+            self.assertEqual(pause["signal_source"], "group_quota_exhausted")
+            self.assertIs(pause["provider_pause_authorized"], True)
+
+            active_pauses = supervisor.active_provider_pause_records(state)
+            self.assertEqual(len(active_pauses), 1)
+            self.assertEqual(active_pauses[0]["worker_run_id"], "run-dual-cool")
+            self.assertEqual(active_pauses[0]["evidence_ref"], worker["last_evidence_ref"])
+
+            paused_events = [e for e in activities if e.get("type") == "antigravity_rotation_paused"]
+            self.assertEqual(len(paused_events), 1)
+            event = paused_events[0]
+            self.assertEqual(event["worker_run_id"], "run-dual-cool")
+            self.assertEqual(event["queue_event_id"], "evt-dual")
+            self.assertEqual(event["evidence_ref"], worker["last_evidence_ref"])
+            self.assertEqual(event["rotation_slot"], "gemini")
+            self.assertEqual(event["pause_scope"], "gemini")
+            self.assertEqual(event["signal_source"], "group_quota_exhausted")
+            self.assertIs(event["provider_pause_authorized"], True)
+
+            gemini_rotation = supervisor.antigravity_rotation_config(
+                config["providers"]["gemini"]["antigravity"]
+            )
+            gemini2_rotation = supervisor.antigravity_rotation_config(
+                config["providers"]["gemini2"]["antigravity"]
+            )
+            self.assertTrue(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
+            self.assertEqual(supervisor.select_rotation_model(config, "gemini", gemini_rotation, now=now),
+                             (None, None, True))
+            self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "gemini2", provider_report={}))
+            self.assertEqual(supervisor.select_rotation_model(config, "gemini2", gemini2_rotation, now=now)[0],
+                             "gemini")
+
+    def test_normal_quota_pause_and_premature_exit_recovery_correlate_run_provenance(self):
+        identity_a = {"quota_pool": "agy:account-a", "fingerprint": "account-a"}
+        identity_b = {"quota_pool": "agy:account-b", "fingerprint": "account-b"}
+        report = {"providers": {
+            "gemini": {"auth_ready": True, "identity": identity_a},
+            "gemini2": {"auth_ready": True, "identity": identity_b},
+        }}
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {
+                "paths": {"evidence_dir": str(Path(tmp) / "evidence")},
+                "agents": {
+                    "gemini": {"provider": "gemini"},
+                    "gemini2": {"provider": "gemini2"},
+                },
+            }
+            signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
+            worker = {
+                "provider": "gemini", "agent_id": "gemini", "pid": 12345,
+                "run_id": "run-normal-quota", "mode": "antigravity", "identity": identity_a,
+            }
+            state: dict = {}
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid"),
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None)):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, report, worker, signal, current_mode="execution", live=False,
+                )
+            evidence = json.loads((Path(tmp) / "evidence" / "run-normal-quota.json").read_text(encoding="utf-8"))
+            self.assertEqual((handled, changed), (True, True))
+            self.assertEqual(evidence["kind"], "quota/terminal")
+            self.assertEqual(evidence["worker_run_id"], "run-normal-quota")
+            self.assertEqual(evidence["signal_source"], "group_quota_exhausted")
+            self.assertIs(evidence["provider_pause_authorized"], True)
+            pause = state["provider_pauses"]["pool:agy:account-a"]
+            self.assertEqual(pause["worker_run_id"], "run-normal-quota")
+            self.assertEqual(pause["evidence_ref"], worker["last_evidence_ref"])
+            self.assertEqual(pause["signal_source"], "group_quota_exhausted")
+            self.assertIs(pause["provider_pause_authorized"], True)
+            active = supervisor.active_provider_pause_records(state)
+            self.assertEqual(active[0]["worker_run_id"], "run-normal-quota")
+            self.assertEqual(active[0]["evidence_ref"], worker["last_evidence_ref"])
+            self.assertTrue(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report=report))
+            self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "gemini2", provider_report=report))
+
+            # Premature-exit recovery via finalize_terminal_worker_outcome also
+            # preserves the detector's provenance.
+            log_path = Path(tmp) / "premature.log"
+            log_path.write_text(self.REAL_BARE_GROUP_QUOTA_LINE + "\n", encoding="utf-8")
+            premature_worker = {
+                "provider": "gemini", "agent_id": "gemini", "run_id": "run-premature-quota",
+                "mode": "antigravity", "identity": identity_a, "log_path": str(log_path),
+            }
+            premature_state: dict = {}
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None)):
+                supervisor.finalize_terminal_worker_outcome(
+                    config,
+                    premature_state,
+                    premature_worker,
+                    supervisor.PREMATURE_EXIT_REASON,
+                    allow_provider_pause=True,
+                )
+            premature_ev = json.loads(
+                (Path(tmp) / "evidence" / "run-premature-quota.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(premature_ev["kind"], "quota/terminal")
+            self.assertEqual(premature_ev["signal_source"], "group_quota_exhausted")
+            self.assertIs(premature_ev["provider_pause_authorized"], True)
+            premature_pause = premature_state["provider_pauses"]["pool:agy:account-a"]
+            self.assertEqual(premature_pause["worker_run_id"], "run-premature-quota")
+            self.assertEqual(premature_pause["evidence_ref"], premature_worker["last_evidence_ref"])
+            self.assertEqual(premature_pause["signal_source"], "group_quota_exhausted")
+            self.assertIs(premature_pause["provider_pause_authorized"], True)
+
+    def test_unauthorized_citation_on_rotation_lane_neither_cools_nor_pauses(self):
+        event = json.dumps({"event": "result", "result": {
+            "status": "ERROR", "response": self.REAL_BARE_GROUP_QUOTA_LINE,
+        }})
+        signal = detect_failure_signal_in_lines([event], mode="antigravity")
+        self.assertIsNotNone(signal)
+        self.assertFalse(signal.provider_pause_authorized)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._rotation_config(tmp)
+            worker = {
+                "provider": "gemini", "agent_id": "gemini", "pid": 12345,
+                "run_id": "run-rot-unauth", "mode": "antigravity",
+                "metadata": {"rotation_slot": "gemini"},
+                "request_snapshot": {
+                    "agent_id": "gemini", "provider": "gemini", "delivery_mode": "antigravity",
+                    "message": "do the task",
+                },
+            }
+            state: dict = {}
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None)):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, {}, worker, signal, current_mode="execution", live=False,
+                )
+            evidence = json.loads((Path(tmp) / "evidence" / "run-rot-unauth.json").read_text(encoding="utf-8"))
+            self.assertEqual((handled, changed), (True, True))
+            terminate.assert_not_called()
+            self.assertEqual(state.get("provider_pauses", {}), {})
+            cooldowns = load_rotation_cooldowns(config, "gemini")
+            self.assertEqual(cooldowns["gemini_until"], 0.0)
+            self.assertEqual(cooldowns["claude_until"], 0.0)
+            self.assertEqual(worker["last_error_kind"], "terminal")
+            self.assertEqual(evidence["kind"], "terminal")
+            self.assertEqual(evidence["signal_source"], "antigravity_stream_result_error")
+            self.assertIs(evidence["provider_pause_authorized"], False)
+            rotation = supervisor.antigravity_rotation_config(config["providers"]["gemini"]["antigravity"])
+            self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
+            self.assertEqual(supervisor.select_rotation_model(config, "gemini", rotation)[0], "gemini")
+
+    def test_missing_signal_source_is_unknown_and_never_authorized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._rotation_config(tmp)
+            worker = {"provider": "gemini", "agent_id": "gemini", "run_id": "run-missing-src"}
+
+            # Legacy positional call without explicit classification/provenance fails closed.
+            with self.assertRaises(TypeError):
+                record_worker_evidence(config, worker, self.REAL_BARE_GROUP_QUOTA_LINE)
+
+            for blank_source in (None, ""):
+                with self.subTest(blank_source=blank_source):
+                    record_worker_evidence(
+                        config,
+                        worker,
+                        self.REAL_BARE_GROUP_QUOTA_LINE,
+                        failure_kind="terminal",
+                        signal_source=blank_source,
+                        provider_pause_authorized=True,
+                    )
+                    ev = json.loads((Path(tmp) / "evidence" / "run-missing-src.json").read_text(encoding="utf-8"))
+                    self.assertEqual(ev["signal_source"], UNKNOWN_PROVENANCE)
+                    self.assertIs(ev["provider_pause_authorized"], False)
+
+            for live in (True, False):
+                for use_rotation in (False, True):
+                    with self.subTest(live=live, use_rotation=use_rotation):
+                        case_config = config if use_rotation else {
+                            "paths": {"evidence_dir": str(Path(tmp) / "evidence")},
+                            "agents": {"gemini": {"provider": "gemini"}},
+                        }
+                        run_id = f"run-src-missing-{int(live)}-{int(use_rotation)}"
+                        case_worker = {
+                            "provider": "gemini", "agent_id": "gemini", "pid": 12345,
+                            "run_id": run_id, "mode": "antigravity",
+                            "metadata": {"rotation_slot": "gemini"},
+                        }
+                        state: dict = {}
+                        blank_signal = WorkerFailureSignal(self.REAL_BARE_GROUP_QUOTA_LINE, "", True)
+                        with (mock.patch.object(supervisor, "console_log"),
+                              mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
+                              mock.patch.object(supervisor, "write_activity_log"),
+                              mock.patch.object(supervisor, "finalize_queue_event_record"),
+                              mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None)):
+                            handled, changed = supervisor.handle_worker_failure_signal(
+                                case_config, state, {}, case_worker, blank_signal,
+                                current_mode="execution", live=live,
+                            )
+                        terminate.assert_not_called()
+                        self.assertEqual(state.get("provider_pauses", {}), {})
+                        self.assertFalse(supervisor.is_agent_dispatch_paused(
+                            case_config, state, "gemini", provider_report={}
+                        ))
+                        if live:
+                            self.assertEqual((handled, changed), (False, False))
+                        else:
+                            self.assertEqual((handled, changed), (True, True))
+                            ev = json.loads((Path(tmp) / "evidence" / f"{run_id}.json").read_text(encoding="utf-8"))
+                            self.assertEqual(case_worker["last_error_kind"], "terminal")
+                            self.assertEqual(ev["kind"], "terminal")
+                            self.assertEqual(ev["signal_source"], UNKNOWN_PROVENANCE)
+                            self.assertIs(ev["provider_pause_authorized"], False)
+                        if use_rotation:
+                            cooldowns = load_rotation_cooldowns(case_config, "gemini")
+                            self.assertEqual(cooldowns["gemini_until"], 0.0)
+                            self.assertEqual(cooldowns["claude_until"], 0.0)
+
+            # Direct finalize_terminal_worker_outcome without signal_source fails closed.
+            fin_worker = {"provider": "gemini", "agent_id": "gemini", "run_id": "run-fin-missing-src"}
+            fin_state: dict = {}
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None)):
+                supervisor.finalize_terminal_worker_outcome(
+                    config, fin_state, fin_worker, self.REAL_BARE_GROUP_QUOTA_LINE,
+                    allow_provider_pause=True, authorized=True, signal_source=None,
+                )
+            fin_ev = json.loads((Path(tmp) / "evidence" / "run-fin-missing-src.json").read_text(encoding="utf-8"))
+            self.assertEqual(fin_state.get("provider_pauses", {}), {})
+            self.assertEqual(fin_ev["kind"], "terminal")
+            self.assertEqual(fin_ev["signal_source"], UNKNOWN_PROVENANCE)
+            self.assertIs(fin_ev["provider_pause_authorized"], False)
+
+    def test_legacy_records_read_as_unknown_without_mutation_or_backfill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Legacy evidence file on disk
+            ev_path = Path(tmp) / "legacy-run.json"
+            legacy_ev_raw = json.dumps({
+                "worker_run_id": "legacy-run",
+                "kind": "terminal",
+                "raw_message": "old failure",
+            }, indent=2) + "\n"
+            ev_path.write_text(legacy_ev_raw, encoding="utf-8")
+            parsed_ev = read_worker_evidence(ev_path)
+            self.assertEqual(parsed_ev["worker_run_id"], "legacy-run")
+            self.assertEqual(parsed_ev["signal_source"], UNKNOWN_PROVENANCE)
+            self.assertEqual(parsed_ev["provider_pause_authorized"], UNKNOWN_PROVENANCE)
+            self.assertEqual(ev_path.read_text(encoding="utf-8"), legacy_ev_raw)
+
+            # 2) Legacy provider_pauses entry in state
+            legacy_entry = {
+                "kind": "quota",
+                "reason": "legacy pause",
+                "paused_at": "2026-10-01T00:00:00Z",
+                "resume_at": None,
+                "schema": 3,
+                "lane_id": "gemini",
+            }
+            snapshot = dict(legacy_entry)
+            state = {"provider_pauses": {"gemini": legacy_entry}}
+            records = supervisor.active_provider_pause_records(state)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["worker_run_id"], UNKNOWN_PROVENANCE)
+            self.assertEqual(records[0]["evidence_ref"], UNKNOWN_PROVENANCE)
+            self.assertEqual(records[0]["signal_source"], UNKNOWN_PROVENANCE)
+            self.assertEqual(records[0]["provider_pause_authorized"], UNKNOWN_PROVENANCE)
+            self.assertEqual(state["provider_pauses"]["gemini"], snapshot)
+
+            # 3) Legacy antigravity-rotation.json on disk
+            rot_path = Path(tmp) / "antigravity-rotation.json"
+            legacy_rot_raw = json.dumps({"gemini": {"gemini_until": 1899999999.0}}) + "\n"
+            rot_path.write_text(legacy_rot_raw, encoding="utf-8")
+            rot_config = {"paths": {"antigravity_rotation": str(rot_path)}}
+            rot_prov = supervisor.read_rotation_cooldown_provenance(rot_config, "gemini", "gemini")
+            self.assertEqual(rot_prov["until"], 1899999999.0)
+            self.assertEqual(rot_prov["worker_run_id"], UNKNOWN_PROVENANCE)
+            self.assertEqual(rot_prov["evidence_ref"], UNKNOWN_PROVENANCE)
+            self.assertEqual(rot_prov["signal_source"], UNKNOWN_PROVENANCE)
+            self.assertEqual(rot_prov["provider_pause_authorized"], UNKNOWN_PROVENANCE)
+            self.assertEqual(rot_path.read_text(encoding="utf-8"), legacy_rot_raw)
+
+            # 4) Legacy antigravity_rotation_paused activity record
+            legacy_activity = {
+                "type": "antigravity_rotation_paused",
+                "provider": "gemini",
+                "message": "old dual pool pause",
+            }
+            activity_snapshot = dict(legacy_activity)
+            activity_prov = read_record_provenance(legacy_activity)
+            self.assertEqual(activity_prov["worker_run_id"], UNKNOWN_PROVENANCE)
+            self.assertEqual(activity_prov["evidence_ref"], UNKNOWN_PROVENANCE)
+            self.assertEqual(activity_prov["signal_source"], UNKNOWN_PROVENANCE)
+            self.assertEqual(activity_prov["provider_pause_authorized"], UNKNOWN_PROVENANCE)
+            self.assertEqual(legacy_activity, activity_snapshot)
+
+    def test_codex_startup_and_retry_callers_persist_explicit_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {
+                "paths": {"evidence_dir": str(Path(tmp) / "evidence")},
+                "agents": {
+                    "codex": {"provider": "codex"},
+                    "gemini": {"provider": "gemini"},
+                },
+                "worker_retry": {
+                    "max_attempts": 1,
+                    "backoff_schedule_seconds": [60],
+                    "jitter_seconds": 0,
+                    "fallback_mode": "none",
+                    "transient_error_patterns": ["429", "resource_exhausted"],
+                },
+            }
+            # codex_startup path
+            codex_worker = {
+                "provider": "codex", "agent_id": "codex", "run_id": "run-codex-startup",
+                "queue_event_id": "evt-codex", "mode": "codex",
+                "metadata": {"codex_version": "0.177.4", "codex_model": "gpt-test"},
+            }
+            codex_signal = WorkerFailureSignal("rejected a CLI option or configuration field", "codex_startup", False)
+            with (mock.patch.object(supervisor, "note_startup_failure"),
+                  mock.patch.object(supervisor, "_return_codex_event_to_queue"),
+                  mock.patch.object(supervisor, "write_activity_log")):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, {}, {}, codex_worker, codex_signal, current_mode="execution", live=False,
+                )
+            self.assertEqual((handled, changed), (True, True))
+            codex_ev = json.loads((Path(tmp) / "evidence" / "run-codex-startup.json").read_text(encoding="utf-8"))
+            self.assertEqual(codex_ev["kind"], "codex_startup")
+            self.assertEqual(codex_ev["signal_source"], "codex_startup")
+            self.assertIs(codex_ev["provider_pause_authorized"], False)
+
+            # maybe_trigger_retry_or_fallback with explicit source
+            retry_worker = {
+                "provider": "gemini", "agent_id": "gemini", "run_id": "run-retry-explicit",
+                "task_id": "T-RETRY", "retry_count": 0, "queue_event_id": "evt-retry",
+            }
+            with (mock.patch.object(supervisor, "request_for_worker", return_value={"task_id": "T-RETRY"}),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
+                  mock.patch.object(supervisor, "write_activity_log")):
+                supervisor.maybe_trigger_retry_or_fallback(
+                    config, {}, {}, retry_worker, "status: 429 RESOURCE_EXHAUSTED",
+                    authorized=True, signal_source="raw_process_line",
+                )
+            retry_ev = json.loads((Path(tmp) / "evidence" / "run-retry-explicit.json").read_text(encoding="utf-8"))
+            self.assertEqual(retry_ev["kind"], "capacity/429")
+            self.assertEqual(retry_ev["signal_source"], "raw_process_line")
+            self.assertIs(retry_ev["provider_pause_authorized"], True)
+
+            # maybe_trigger_retry_or_fallback with omitted source fails closed to unknown/False
+            retry_unknown_worker = {
+                "provider": "gemini", "agent_id": "gemini", "run_id": "run-retry-unknown",
+                "task_id": "T-RETRY-U", "retry_count": 0, "queue_event_id": "evt-retry-u",
+            }
+            with (mock.patch.object(supervisor, "request_for_worker", return_value={"task_id": "T-RETRY-U"}),
+                  mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
+                  mock.patch.object(supervisor, "write_activity_log")):
+                supervisor.maybe_trigger_retry_or_fallback(
+                    config, {}, {}, retry_unknown_worker, self.REAL_BARE_GROUP_QUOTA_LINE,
+                )
+            retry_unknown_ev = json.loads(
+                (Path(tmp) / "evidence" / "run-retry-unknown.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(retry_unknown_ev["kind"], "terminal")
+            self.assertEqual(retry_unknown_ev["signal_source"], UNKNOWN_PROVENANCE)
+            self.assertIs(retry_unknown_ev["provider_pause_authorized"], False)
+
+    def _reassignment_config(self, tmp: str, *, extra: dict | None = None) -> dict:
+        config = {
+            "paths": {"evidence_dir": str(Path(tmp) / "evidence")},
+            "agents": {
+                "gemini": {"provider": "gemini", "display_name": "Gemini"},
+                "codex": {"provider": "codex", "display_name": "Codex"},
+                "claude": {"provider": "claude", "display_name": "Claude"},
+            },
+            "chair_review": {"enabled": False},
+            "worker_reassignment": {
+                "enabled": True,
+                "reassign_on_terminal_failure": True,
+                "eligible_statuses": ["todo", "in_progress", "review"],
+                "owner_fallbacks": {"Gemini": ["Codex"]},
+                "reviewer_fallbacks": {"Gemini": ["Codex"]},
+            },
+        }
+        if extra:
+            config.update(extra)
+        return config
+
+    def test_normal_quota_pause_reassignment_persists_evidence_and_pause_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._reassignment_config(tmp)
+            task = {"id": "T1", "status": "in_progress", "owner": "Gemini", "reviewer": "Claude"}
+            worker = {
+                "provider": "gemini",
+                "agent_id": "gemini",
+                "pid": 1,
+                "run_id": "run-reassigned-quota",
+                "task_id": "T1",
+                "mode": "antigravity",
+                "queue_event_id": "evt-rq",
+                "request_snapshot": {
+                    "reason": "owned_in_progress_dispatch",
+                    "metadata": {"dispatch_role": "owner"},
+                },
+            }
+            signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
+            self.assertIsNotNone(signal)
+            state: dict = {}
+            before = datetime.now(timezone.utc).timestamp()
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid"),
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
+                  mock.patch.object(
+                      supervisor,
+                      "first_viable_agent",
+                      side_effect=lambda _c, cand, **k: next(
+                          (x for x in cand if x not in k.get("exclude", set())), None
+                      ),
+                  ),
+                  mock.patch.object(
+                      supervisor, "persist_task_reassignment", return_value=True
+                  ) as persist_mock):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, {}, worker, signal, current_mode="execution", live=False,
+                )
+
+            self.assertEqual((handled, changed), (True, True))
+            self.assertEqual(worker["status"], "reassigned")
+            self.assertEqual(worker["reassigned_to"], "Codex")
+            persist_mock.assert_called_once()
+            self.assertEqual(persist_mock.call_args.kwargs["task_id"], "T1")
+            self.assertEqual(persist_mock.call_args.kwargs["new_owner"], "Codex")
+            self.assertEqual(persist_mock.call_args.kwargs["new_reviewer"], "Claude")
+
+            evidence_file = Path(tmp) / "evidence" / "run-reassigned-quota.json"
+            self.assertTrue(evidence_file.exists(), "reassigned quota pause must write evidence file")
+            evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["worker_run_id"], "run-reassigned-quota")
+            self.assertEqual(evidence["kind"], "quota/terminal")
+            self.assertEqual(evidence["signal_source"], "group_quota_exhausted")
+            self.assertIs(evidence["provider_pause_authorized"], True)
+
+            self.assertEqual(worker["last_error_kind"], "quota/terminal")
+            self.assertEqual(worker["last_error_summary"], evidence["summary"])
+            self.assertTrue(worker["last_evidence_ref"])
+            self.assertTrue(worker["last_evidence_ref"].endswith("run-reassigned-quota.json"))
+
+            pause = state["provider_pauses"]["gemini"]
+            self.assertEqual(pause["kind"], "quota")
+            self.assertEqual(pause["resume_at_source"], "reset_seconds")
+            self.assertGreaterEqual(pause["resume_at"], before + 14400 - 2)
+            self.assertEqual(pause["worker_run_id"], "run-reassigned-quota")
+            self.assertEqual(pause["evidence_ref"], worker["last_evidence_ref"])
+            self.assertEqual(pause["signal_source"], "group_quota_exhausted")
+            self.assertIs(pause["provider_pause_authorized"], True)
+
+            active = supervisor.active_provider_pause_records(state)
+            self.assertEqual(len(active), 1)
+            self.assertEqual(active[0]["worker_run_id"], "run-reassigned-quota")
+            self.assertEqual(active[0]["evidence_ref"], worker["last_evidence_ref"])
+
+            self.assertTrue(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
+            self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "codex", provider_report={}))
+
+    def test_reassigned_auth_capacity_and_unauthorized_paths_correlate_evidence_and_pauses(self):
+        cases = [
+            (
+                "auth",
+                json.dumps({"event": "result", "result": {
+                    "status": "ERROR",
+                    "error": "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+                }}),
+                None,
+                "auth",
+                "antigravity_stream_result_error",
+                True,
+                "auth",
+            ),
+            (
+                "capacity",
+                json.dumps({"event": "result", "result": {
+                    "status": "ERROR",
+                    "error": "status: 429 RESOURCE_EXHAUSTED No capacity available",
+                }}),
+                {"worker_retry": {"enabled": False, "capacity_pause_seconds": 300}},
+                "capacity/429",
+                "antigravity_stream_result_error",
+                True,
+                "capacity",
+            ),
+            (
+                "unauthorized_citation",
+                json.dumps({"event": "result", "result": {
+                    "status": "ERROR",
+                    "response": self.REAL_BARE_GROUP_QUOTA_LINE,
+                }}),
+                None,
+                "terminal",
+                "antigravity_stream_result_error",
+                False,
+                None,
+            ),
+        ]
+        for (
+            name,
+            line,
+            extra_config,
+            expected_kind,
+            expected_source,
+            expected_auth,
+            expected_pause_kind,
+        ) in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                config = self._reassignment_config(tmp, extra=extra_config)
+                task = {"id": "T1", "status": "in_progress", "owner": "Gemini", "reviewer": "Claude"}
+                run_id = f"run-reassigned-{name}"
+                worker = {
+                    "provider": "gemini",
+                    "agent_id": "gemini",
+                    "pid": 1,
+                    "run_id": run_id,
+                    "task_id": "T1",
+                    "mode": "antigravity",
+                    "queue_event_id": f"evt-{name}",
+                    "request_snapshot": {
+                        "reason": "owned_in_progress_dispatch",
+                        "metadata": {"dispatch_role": "owner"},
+                    },
+                }
+                signal = detect_failure_signal_in_lines([line], mode="antigravity")
+                self.assertIsNotNone(signal)
+                state: dict = {}
+                before = datetime.now(timezone.utc).timestamp()
+                with (mock.patch.object(supervisor, "console_log"),
+                      mock.patch.object(supervisor, "terminate_worker_pid"),
+                      mock.patch.object(supervisor, "write_activity_log"),
+                      mock.patch.object(supervisor, "finalize_queue_event_record"),
+                      mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
+                      mock.patch.object(
+                          supervisor,
+                          "first_viable_agent",
+                          side_effect=lambda _c, cand, **k: next(
+                              (x for x in cand if x not in k.get("exclude", set())), None
+                          ),
+                      ),
+                      mock.patch.object(supervisor, "persist_task_reassignment", return_value=True)):
+                    handled, changed = supervisor.handle_worker_failure_signal(
+                        config, state, {}, worker, signal, current_mode="execution", live=False,
+                    )
+
+                self.assertEqual((handled, changed), (True, True))
+                self.assertEqual(worker["status"], "reassigned")
+                self.assertEqual(worker["reassigned_to"], "Codex")
+                self.assertEqual(worker["last_error_kind"], expected_kind)
+
+                evidence_file = Path(tmp) / "evidence" / f"{run_id}.json"
+                self.assertTrue(evidence_file.exists(), f"{name} reassignment must write evidence file")
+                evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
+                self.assertEqual(evidence["kind"], expected_kind)
+                self.assertEqual(evidence["worker_run_id"], run_id)
+                self.assertEqual(evidence["signal_source"], expected_source)
+                self.assertIs(evidence["provider_pause_authorized"], expected_auth)
+                self.assertEqual(worker["last_error_summary"], evidence["summary"])
+                self.assertTrue(worker["last_evidence_ref"])
+
+                if expected_pause_kind is None:
+                    self.assertEqual(state.get("provider_pauses", {}), {})
+                else:
+                    pause = state["provider_pauses"]["gemini"]
+                    self.assertEqual(pause["kind"], expected_pause_kind)
+                    if expected_pause_kind == "auth":
+                        self.assertIsNone(pause["resume_at"])
+                    else:
+                        self.assertEqual(pause["resume_at_source"], "reset_seconds")
+                        self.assertGreaterEqual(pause["resume_at"], before + 300 - 2)
+                    self.assertEqual(pause["worker_run_id"], run_id)
+                    self.assertEqual(pause["evidence_ref"], worker["last_evidence_ref"])
+                    self.assertEqual(pause["signal_source"], expected_source)
+                    self.assertIs(pause["provider_pause_authorized"], expected_auth)

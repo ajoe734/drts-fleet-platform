@@ -739,6 +739,31 @@ test("API observer proxy classifies endpoints, hashes IDs, enforces SHA match, a
   );
 });
 
+test("API observer proxy classifies a path the same with and without the /api prefix", () => {
+  const session = "/callcenter/voice/sessions/s1";
+  for (const [method, path, kind] of [
+    ["POST", "/callcenter/voice/pbx/admissions", "pbx_admission"],
+    ["POST", `${session}/tool-executions`, "tool_execution"],
+    ["POST", `${session}/capabilities`, "capability_issue"],
+    ["GET", session, "session_read"],
+    [
+      "POST",
+      `${session}/confirmations/c1/readback-completed`,
+      "confirmation_readback",
+    ],
+    ["GET", `${session}/dialogue-snapshot`, "dialogue_snapshot"],
+    ["POST", `${session}/handoffs`, "handoff"],
+    ["GET", "/health", "health"],
+  ]) {
+    const plain = classifyVoiceApiEndpoint(method, path);
+    assert.equal(plain.kind, kind);
+    assert.deepEqual(classifyVoiceApiEndpoint(method, `/api${path}`), plain);
+    for (const other of [`/apix${path}`, `/api/api${path}`, `/v1${path}`]) {
+      assert.equal(classifyVoiceApiEndpoint(method, other).kind, "other");
+    }
+  }
+});
+
 test("synthetic audio codec round-trips PCM16/u-law, detects silence vs tone, and enforces 20s cap", () => {
   const silence = new Uint8Array(160).fill(0xff);
   assert.ok(computeUlawRms(silence) < 0.005);

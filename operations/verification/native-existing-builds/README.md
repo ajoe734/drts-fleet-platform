@@ -9,8 +9,9 @@ Required Acceptance Key: `existing_driver_eas_hosted_readback_and_signed_artifac
 **Controlled evidence.** The historical workflow and findings below predate
 [PD-01](../../../support/unblock/NATIVE-SIGNED-BUILD-READBACK-20261123/NATIVE-SIGNED-BUILD-READBACK-20261123-UNBLOCK-PLANNING-DECISION.md).
 Keep new build IDs, lookup inputs, logs and original receipts private. See
-[the offline public index](#5-offline-public-index) for the selected Driver pair
-and [the CLI output contract](#7-cli-output-contract) for the limits of log protection.
+[the offline public index](#5-offline-public-index) for the selected Driver pair,
+[the CLI output contract](#7-cli-output-contract) for the limits of log protection
+and [the private hosted route](#10-private-hosted-route) to configure and run a lookup.
 
 ## 1. Purpose and Scope
 
@@ -28,13 +29,13 @@ Because the canonical GitHub repository `ajoe734/drts-fleet-platform` already co
    - `mode: lookup-existing`:
      - Rejects `submit: true` before execution and gates all build, configuration mutation, API health check, and TestFlight submission steps behind `(inputs.mode || 'build') == 'build'`.
      - Executes `node operations/verification/native-existing-builds/lookup.cjs guard` and `node operations/verification/native-existing-builds/lookup.cjs lookup`.
-     - Uploads only `.artifacts/native-existing-builds/driver-existing-builds-receipt.json` when the [current lookup step](#9-original-receipt-preservation) confirms a complete write, including a failure receipt.
+     - Uploads only the encrypted `.artifacts/native-existing-builds/driver-existing-builds-receipt.cms` when the [current lookup step](#9-original-receipt-preservation) confirms a complete write, including a failure receipt. The [private hosted route](#10-private-hosted-route) supplies the build IDs and the recipient.
 2. **Controlled EAS CLI `build:view` Lookup (`operations/verification/native-existing-builds/lookup.cjs`)**:
-   - Enforces strict UUID validation on `DRIVER_APP_EAS_PROJECT_ID`, `LOOKUP_ANDROID_BUILD_ID`, and `LOOKUP_IOS_BUILD_ID`, and 40-char SHA validation on `LOOKUP_EXPECTED_SOURCE_SHA`.
+   - Enforces strict UUID validation on `DRIVER_APP_EAS_PROJECT_ID`, `LOOKUP_ANDROID_BUILD_ID`, and `LOOKUP_IOS_BUILD_ID`, and 40-char SHA validation on `LOOKUP_EXPECTED_SOURCE_SHA`. None of them has a default.
    - Prepares an ephemeral, read-only EAS project directory in `os.tmpdir()` with `EAS_NO_VCS=1` and `EAS_PROJECT_ROOT=<projectDir>` so `NoVcsClient.getRootPathAsync()` resolves the project root directly without invoking `git rev-parse --show-toplevel` in `/tmp` or dirtying the checked-out git working tree, and strips any pre-`enableJsonOutput()` stdout warning lines in `parseEasBuildViewJsonStdout()` before `JSON.parse`.
    - Invokes `npx --yes eas-cli@21.4.0 build:view <BUILD_ID> --json` and reconciles:
      - EAS project ID (`7f8583f8-a32d-49b8-973d-ddd34ac9b71c`), slug (`drts-driver-app`), owner (`ajoe734`), and app identifier (`com.cctechsupport.drts.driver`)
-     - Source commit (`gitCommitHash`) vs expected source SHA (`0e722795dec202e960e504a8fa67526fc567ed0f`) and git ancestry against checked-out `HEAD`
+     - Source commit (`gitCommitHash`) vs `LOOKUP_EXPECTED_SOURCE_SHA` and git ancestry against checked-out `HEAD`
      - Profile (`buildProfile`), distribution (`distribution`), marketing version (`appVersion`), build version (`appBuildVersion`), and terminal status (`FINISHED` / `ERRORED`)
    - If the existing GitHub `EXPO_TOKEN` identity is denied `READ` access (`Entity Not Authorized` / `UNAUTHORIZED_ERROR` / `AUTHENTICATION_REJECTED`) on either `stderr` or early pre-`enableJsonOutput()` `stdout`, `lookup.cjs` inspects both streams in memory (while retaining `stderrSha256` and emitting zero raw error text), records `status: "blocked_unauthorized_awaiting_operator"`, sets `awaitingOperatorAction: true`, performs **zero retries**, does not call `build:view` on remaining IDs (`skipped_after_authorization_denial`), and uses **no alternate identity**.
 3. **Self-Contained Cryptographic & Manifest Inspection (`operations/verification/native-existing-builds/inspect-artifacts.py`)**:
@@ -115,7 +116,8 @@ paths in controlled directories outside the checkout. Use neutral filenames,
 disable shell tracing and keep all data out of arguments, logs and shell history.
 
 - `PD01_RECEIPT_FILE` points to the original UTF-8 JSON from
-  [`lookup.cjs`](lookup.cjs) `writeReceipt`, including its trailing newline.
+  [`lookup.cjs`](lookup.cjs), including its trailing newline. For a hosted
+  lookup, [decrypt the artifact](#decrypt-and-continue) to this path first.
 - `PD01_INDEX_FILE` names a **new** file for the index. Its parent must exist.
 
 ```sh
@@ -168,7 +170,7 @@ provides no bytes to index.
 After merge, the release operator for `NATIVE-SIGNED-BUILD-READBACK-20261123`
 must still verify private input, transport, logs, retention and access controls
 before any official exact-ID readback. The [guard output](#7-cli-output-contract)
-omits IDs. The workflow still receives the inputs and uploads each new complete original.
+omits IDs, and [§10](#10-private-hosted-route) keeps them out of the inputs and artifact.
 Keep the exact-ID mapping, originals and failures under those controls. Only
 the index may be referenced publicly after that review.
 
@@ -304,9 +306,9 @@ is the pinned EAS CLI version. The guard never runs EAS.
 
 On rejection or an unexpected exception the CLI exits 1 with empty stdout
 and one fixed `LOOKUP_FAILED` diagnostic on stderr. The separate `lookup`
-step validates the environment again. A blocked or incomplete lookup writes
-its controlled receipt, reports only the status and a fixed message on stderr,
-then exits 1. The receipt retains both build IDs, project identity, source and
+step validates the environment again. Both also require a usable recipient
+certificate. A blocked or incomplete lookup writes its sealed receipt, reports
+only the status and a fixed message on stderr, then exits 1. The receipt retains both build IDs, project identity, source and
 checkout SHAs, and downstream bindings for §§5–6.
 
 ### Offline verification and handoff (§0.7)
@@ -379,34 +381,36 @@ After merge, cite the **merge SHA**, §§5–6 commands and scoped results in
 the next `NATIVE-SIGNED-BUILD-READBACK-20261123` report at PD-01 step 6.
 Before any official readback, release control must still check public
 dispatch input visibility, runner logs and who can access the **full
-receipt artifact** throughout retention (step 5). The workflow still uploads
-the controlled original. This offline work grants no external acceptance
+receipt artifact** throughout retention (step 5). At that revision the workflow
+uploaded the plaintext original, which [§10](#10-private-hosted-route) replaced.
+This offline work grants no external acceptance
 and leaves the original candidate and historical evidence in place.
 
 ## 9. Original receipt preservation
 
 Use a fresh, controlled workspace for each lookup. Keep earlier originals
-intact, including failed lookups. [writeReceipt](lookup.cjs) checks redaction,
-writes the original UTF-8 bytes with the trailing newline to a private staging
-directory beside the destination, flushes and closes the file, then compares
-the bytes. It creates the final name with a hard link and removes the staging
-directory. The original has mode `0600`. A collision or lack of hard-link
-support stops publication. A forced stop may leave private staging files.
-Keep them under the same access controls and exclude them from evidence.
+intact, including failed lookups. The CLI checks redaction, serializes the
+original UTF-8 bytes with the trailing newline exactly as `writeReceipt` does,
+and [encrypts them in memory](#10-private-hosted-route). It writes only the
+ciphertext to a staging directory beside the destination, flushes and closes
+the file, then compares the bytes. [publishFile](lookup.cjs) creates the final
+name with a hard link and removes the staging directory. The file has mode
+`0600`. A collision or lack of hard-link support stops publication. A forced
+stop may leave staging files, which are ciphertext. Exclude them from evidence.
 
 The [workflow](../../../.github/workflows/build-driver-ios.yml) uses
 `steps.existing_build_lookup.outputs.receipt_written` to decide whether to
 upload. Only the CLI writes `receipt_written=true` to the step output after
-`writeReceipt` returns. The EAS child receives no `GITHUB_OUTPUT` path.
+the encrypted file is complete. The EAS child receives no `GITHUB_OUTPUT` path.
 The upload targets one exact file under the hidden `.artifacts` directory.
 
-| Lookup outcome                                                                                | Exit         | Upload                    |
-| --------------------------------------------------------------------------------------------- | ------------ | ------------------------- |
-| Verified signed pair or observed terminal build error                                         | 0            | Complete original         |
-| Authorization denied or incomplete lookup with a complete receipt                             | 1            | Complete failure original |
-| Guard rejection, skipped lookup, existing destination or interrupted write before publication | 1 or skipped | None                      |
+| Lookup outcome                                                                                | Exit         | Upload                  |
+| --------------------------------------------------------------------------------------------- | ------------ | ----------------------- |
+| Verified signed pair or observed terminal build error                                         | 0            | Sealed original         |
+| Authorization denied or incomplete lookup with a complete receipt                             | 1            | Sealed failure original |
+| Guard rejection, skipped lookup, failed encryption, existing destination or interrupted write | 1 or skipped | None                    |
 
-If the step output cannot be written, preserve the original privately.
+If the step output cannot be written, nothing is uploaded. Repeat the read-only lookup.
 A file at the expected path alone cannot authorize upload.
 
 ### Offline verification and handoff (§0.7)
@@ -445,3 +449,127 @@ Gemini review and required CI must match the handoff SHA before merge to
 Release control must still verify private inputs, transport, logs and
 access throughout artifact retention before any official readback.
 This change leaves the original candidate and external acceptance untouched.
+
+## 10. Private hosted route
+
+The repository's logs and artifacts are public, and an internal build's ID is
+enough to reach its page. The [workflow](../../../.github/workflows/build-driver-ios.yml)
+therefore takes the two IDs from Actions secrets, gives them only to the
+`lookup.cjs guard` and `lookup.cjs lookup` steps, and uploads only ciphertext.
+There are no ID inputs and no built-in values. The 11/22 IDs that remain in
+`KNOWN_DRIVER_BUILDS` label historical builds and are never used as a default.
+
+### Settings for release control
+
+Nobody has set these values as part of this change. First confirm who can read
+them. Anyone who can push a branch to this repository can run a workflow that
+reads its Actions secrets.
+
+| Name                                  | Kind             | Value                                                                              |
+| ------------------------------------- | ---------------- | ---------------------------------------------------------------------------------- |
+| `DRIVER_LOOKUP_ANDROID_BUILD_ID`      | Actions secret   | Lowercase UUID of the Android build, from the controlled mapping                   |
+| `DRIVER_LOOKUP_IOS_BUILD_ID`          | Actions secret   | Lowercase UUID of the iOS build, different from the Android one                    |
+| `DRIVER_LOOKUP_RECIPIENT_CERTIFICATE` | Actions variable | One PEM certificate as described below. It is public and appears in the log        |
+| `expected_source_sha`                 | Workflow input   | The PD-01 build source, `fe90a5812bbf9ee3f2c31f1f0c35b674d5fcf2b2`. Has no default |
+
+`EXPO_TOKEN` and `DRIVER_APP_EAS_PROJECT_ID` are unchanged. Enter the secrets
+at the `gh secret set <name>` prompt or in the repository settings, never as an
+argument. If any value is missing or malformed, both steps fail before EAS is
+called and print only `LOOKUP_FAILED`. Remove the two secrets after the readback.
+
+The certificate must be the only content of the variable, currently valid, and
+hold an RSA key of at least 3072 bits. It can be self-signed. Use a neutral
+subject, because it is public. Create it in a controlled directory outside the
+checkout. The command asks for a passphrase to protect the private key.
+
+```sh
+umask 077
+openssl req -x509 -newkey rsa:3072 -days 90 -subj /CN=receipt-recipient \
+  -keyout recipient.key -out recipient.crt
+```
+
+Only `recipient.crt` goes to GitHub. The private key must never reach GitHub,
+this repository or a runner. Keep it as long as the sealed receipts are needed.
+Without it they cannot be read, and anyone who obtains it can read every
+receipt sealed to it, including copies downloaded while the artifact was public.
+
+### Decrypt and continue
+
+The artifact contains one file, `driver-existing-builds-receipt.cms`. It is
+DER CMS with AES-256-GCM content and an RSA-OAEP (SHA-256) wrapped key. In a
+controlled directory outside the checkout, export `PD01_SEALED_FILE` (that
+file), `PD01_RECIPIENT_KEY_FILE` (the private key) and `PD01_RECEIPT_FILE` (a
+**new** path for the original), then run this command with OpenSSL 3.0 or later.
+LibreSSL, the macOS default, does not read this format.
+
+```sh
+umask 077
+openssl cms -decrypt -binary -inform DER -in "$PD01_SEALED_FILE" \
+  -inkey "$PD01_RECIPIENT_KEY_FILE" -out "$PD01_RECEIPT_FILE.unverified" &&
+  ln "$PD01_RECEIPT_FILE.unverified" "$PD01_RECEIPT_FILE"
+result=$?
+rm -f "$PD01_RECEIPT_FILE.unverified"
+(exit $result)
+```
+
+OpenSSL writes its output **before** it checks the authentication tag, so the
+`.unverified` file must never be used. The command creates `PD01_RECEIPT_FILE`
+only when the check passes and exits nonzero for a wrong key, an altered or
+truncated file, or an existing destination. The result is byte for byte the
+original receipt.
+
+Continue with that same `PD01_RECEIPT_FILE`:
+
+1. Run [`receipt-cli.cjs export`](#5-offline-public-index) to create the public
+   index. Its `controlledReceiptSha256` is the SHA-256 of the decrypted file.
+   Retain the index. A failure receipt cannot be exported. Keep it private and
+   record the blocker.
+2. In a separate review, run [`receipt-cli.cjs verify`](#6-controlled-pd-01-binding-check)
+   with that index and the independent expectations.
+
+Encryption proves nothing about who produced a file, because the certificate is
+public. Take the artifact from the reviewed run itself and let `verify` check
+the checkout SHA.
+
+### Offline verification and handoff (§0.7)
+
+`NATIVE-SIGNED-BUILD-READBACK-20261123-DEV-6` started at `23d654b26` for the
+original task `NATIVE-SIGNED-BUILD-READBACK-20261123`. The
+[route tests](../../../tests/unit/native-existing-builds/private-route.test.ts)
+read the real workflow, resolve its expressions with synthetic values and run its
+guard and lookup commands. EAS, the download and the inspector are fixtures.
+OpenSSL is real, with keys created for each run. No secret, variable, EAS data or
+permission was read or changed, and the workflow was not run.
+
+| Check                          | Base `23d654b26` → code at `c67f0f62b`                                                                                                                                                        | Evidence and limits                                                                                                                                                                      |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Build IDs reach two steps only | The inputs and job environment carried both IDs, with built-in fallbacks. Now only the guard and lookup steps name the secrets, and the workflow contains no UUID.                            | A structural YAML comparison shows changes only in three inputs, three job variables and the three lookup steps. Permissions, build, submission and `apple-signing-check` are identical. |
+| Missing or malformed value     | A missing ID, SHA or certificate still made two EAS calls. Each of the four values, when unset, blank or malformed, now stops both commands with 0 EAS calls.                                 | Short RSA, EC, expired, future, damaged, repeated and private-key input is also rejected.                                                                                                |
+| Artifact                       | The uploaded file was plaintext with both IDs. Signed, build-error, incomplete and denied lookups now upload only ciphertext, and no plaintext stays in the workspace or temporary directory. | The public index is not uploaded. Release control creates it after decryption.                                                                                                           |
+| Original bytes                 | There was no encrypted form. The decryption command above, run from this README by the test, returns the exact bytes, and `export` and `verify` accept them with the same SHA-256.            | A wrong key, changes across the file including the tag, truncation and an existing destination all fail without leaving a file.                                                          |
+| Streams and names              | Stdout, stderr, the step output and the artifact name hold no synthetic ID, also when EAS answers with an ID in an error.                                                                     | GitHub's own secret masking can be confirmed only in a hosted run.                                                                                                                       |
+
+Of the 13 route tests written first (`d14c71896`), 12 failed at the base. At
+`c67f0f62b` all 123 tests in this directory passed, as did 36 driver-native-build
+tests, 4 production order API tests and 2 downstream receipt cases (934 unrelated
+cases filtered out). Strict scoped typechecking, lint, formatting, `actionlint`
+and the workflow timeout tests exited 0. The canonical workspace keeps the logs
+under `.local/native-signed-build-readback-20261123-dev-6/`.
+
+```bash
+dir=operations/verification/native-existing-builds
+tests=tests/unit/native-existing-builds
+timeout 110s pnpm exec vitest run "$tests/private-route.test.ts" "$tests/receipt-origin.test.ts"
+timeout 180s pnpm exec vitest run "$tests/" tests/unit/driver-native-build/ tests/unit/driver-native-production-order-api/ --maxWorkers=3
+timeout 90s pnpm exec tsc --noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --target ES2022 --module preserve --moduleResolution bundler --types node --allowJs --checkJs "$dir/receipt-seal.cjs" "$tests"/*.test.ts
+timeout 60s pnpm exec eslint "$dir/receipt-seal.cjs" "$dir/lookup.cjs" "$tests"/*.test.ts --max-warnings=0
+```
+
+After Claude review, CI and merge, resume the original task at PD-01 step 5.
+Release control checks access, sets the values above and runs the readback of
+the 12/01 pair, then continues at step 6 with the decrypted original. Its
+blocker, dependencies, report and acceptance keys are unchanged, and this work
+claims no official readback or signature acceptance. The
+[driver runbook](../../../docs/03-runbooks/driver-app-native-dev-runbook.md) still
+says the build ID is a workflow input. Correct that sentence once access is
+confirmed. Its advice to keep unauthenticated access to internal builds off stands.

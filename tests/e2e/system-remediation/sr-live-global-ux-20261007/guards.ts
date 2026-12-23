@@ -4,6 +4,7 @@ import {
   cases,
   manualChecks,
   recipeKey,
+  type Case,
   type CaseEvidence,
   type Deployment,
   type IdentityReadbackClassification,
@@ -11,9 +12,25 @@ import {
   type Inventory,
   type ManualEvidence,
   type Plan,
+  type Recipe,
   type Session,
   type Applicability,
 } from "./model";
+
+export type MissingSessionRole = {
+  app: string;
+  role: string;
+};
+
+export type MissingSessionSummary = {
+  app: string;
+  role: string;
+  affectedCases: number;
+};
+
+export type CasePreflightDecision =
+  | { kind: "ready"; recipe: Recipe; session: Session }
+  | { kind: "blocked"; reason: "recipe-missing" | "session-missing" };
 import { fullSha, hash } from "./inventory";
 
 const BANK_TENANT_ROLE_TO_DISPLAY_ROLE: Record<
@@ -894,35 +911,19 @@ export function validateSessions(
   sessions: Session[],
   d: Deployment,
   inventory: Inventory,
-) {
-  // A normal server-ingress fixture is still required. Generic JSON, a locale
-  // cookie and an invoker token do not provision the Partner principal.
-  assert(
-    !inventory.surfaces.some(
-      (surface) => surface.app === "partner-booking-web",
-    ) ||
-      sessions.some(
-        (session) =>
-          session.app === "partner-booking-web" &&
-          session.identity.readerFamily === "partner_normal_ingress_ssr",
-      ),
-    "partner-normal-ingress-identity-readback-adapter-missing",
-  );
+): MissingSessionRole[] {
   const needed = inventory.surfaces.flatMap((s) =>
-    s.roles.map((role) => `${s.app}|${role}`),
+    s.roles.map((role) => ({ app: s.app, role, key: `${s.app}|${role}` })),
   );
-  assert.equal(
-    sessions.length,
-    needed.length,
-    "authorized role catalog incomplete",
+  const neededKeys = new Set(needed.map((entry) => entry.key));
+  assert(
+    Array.isArray(sessions) && sessions.length > 0,
+    "at least one authorized session required",
   );
-  assert.equal(
-    new Set(sessions.map((s) => `${s.app}|${s.role}`)).size,
-    needed.length,
-    "duplicate sessions",
-  );
+  const providedKeys = new Set(sessions.map((s) => `${s.app}|${s.role}`));
+  assert.equal(providedKeys.size, sessions.length, "duplicate sessions");
   for (const session of sessions) {
-    assert(needed.includes(`${session.app}|${session.role}`), "unknown role");
+    assert(neededKeys.has(`${session.app}|${session.role}`), "unknown role");
     assert(
       ["named-human", "authorized-isolation"].includes(session.kind),
       "demo is not human/IAP identity",
@@ -933,7 +934,9 @@ export function validateSessions(
         session.subjectAlias?.trim(),
       "sandbox authorization missing",
     );
-    const url = new URL(d.services.find((s) => s.app === session.app)!.origin);
+    const service = d.services.find((s) => s.app === session.app);
+    assert(service, `missing deployment surface: ${session.app}`);
+    const url = new URL(service.origin);
     localRoute(session.identity.path);
     assert(
       session.identity.subjectPath &&
@@ -981,6 +984,37 @@ export function validateSessions(
         );
     }
   }
+  return needed
+    .filter((entry) => !providedKeys.has(entry.key))
+    .map(({ app, role }) => ({ app, role }))
+    .sort((a, b) =>
+      a.app !== b.app
+        ? a.app < b.app
+          ? -1
+          : 1
+        : a.role < b.role
+          ? -1
+          : a.role > b.role
+            ? 1
+            : 0,
+    );
+}
+export function resolveCasePreflight(
+  c: Pick<Case, "screen" | "role" | "state">,
+  plan: Pick<Plan, "recipes">,
+  sessions: readonly Session[],
+): CasePreflightDecision {
+  const recipe = plan.recipes[recipeKey(c)];
+  if (!recipe) {
+    return { kind: "blocked", reason: "recipe-missing" };
+  }
+  const session = sessions.find(
+    (s) => s.app === c.screen.app && s.role === c.role,
+  );
+  if (!session) {
+    return { kind: "blocked", reason: "session-missing" };
+  }
+  return { kind: "ready", recipe, session };
 }
 export function validatePlan(plan: Plan, inventory: Inventory) {
   assert.equal(

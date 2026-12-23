@@ -2,10 +2,12 @@ import { Module, forwardRef } from "@nestjs/common";
 
 import { DatabaseModule } from "../../common/db";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
+import { DriverProfileModule } from "../driver-profile/driver-profile.module";
 import { OwnedMobilityModule } from "../owned-mobility/owned-mobility.module";
 import { RegulatoryRegistryModule } from "../regulatory-registry/regulatory-registry.module";
 import { VehicleEligibilityModule } from "../vehicle-eligibility/vehicle-eligibility.module";
 import { FORWARDER_ADAPTERS } from "./forwarder-adapter.interface";
+import { ForwarderUrgentPushDispatcher } from "./forwarder-urgent-push.dispatcher";
 import { ForwarderController } from "./forwarder.controller";
 import { ForwarderRepository } from "./forwarder.repository";
 import { ForwarderService } from "./forwarder.service";
@@ -18,12 +20,14 @@ import { SandboxAdapter } from "./sandbox.adapter";
     RegulatoryRegistryModule,
     VehicleEligibilityModule,
     AuditNotificationModule,
+    DriverProfileModule,
     forwardRef(() => OwnedMobilityModule),
   ],
   controllers: [ForwarderController],
   providers: [
     ForwarderService,
     ForwarderRepository,
+    ForwarderUrgentPushDispatcher,
     GrabTaiwanAdapter,
     SandboxAdapter,
     {

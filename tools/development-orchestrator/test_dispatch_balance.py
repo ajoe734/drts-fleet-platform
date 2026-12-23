@@ -303,7 +303,15 @@ class BalanceTests(unittest.TestCase):
         self.dispatch()
         status = {row["id"]: row["status"] for row in self.board["tasks"]}
         self.assertEqual((status["OLDER"], status["NEWER"]), ("in_progress", "blocked"))
-        self.state["ready_dispatcher"]["held_recheck_at"] = "2026-12-01T00:00:00Z"
+        # The interval must survive the state being saved and read back.
+        from control_plane.infra.runtime_repo import migrate_state
+        saved = migrate_state(copy.deepcopy(self.state))
+        self.assertTrue(saved["deadlock_recovery"]["held_recheck_at"])
+        self.state["deadlock_recovery"] = saved["deadlock_recovery"]
+        self.state.pop("ready_dispatcher", None)
+        self.dispatch()
+        self.assertEqual({row["id"]: row["status"] for row in self.board["tasks"]}["NEWER"], "blocked")
+        self.state["deadlock_recovery"]["held_recheck_at"] = "2026-12-01T00:00:00Z"
         self.dispatch()
         self.assertEqual({row["id"]: row["status"] for row in self.board["tasks"]}["NEWER"], "in_progress")
 
@@ -313,6 +321,7 @@ class BalanceTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.board["blockers"], self.state["workers"] = [], {}
                 self.state.pop("ready_dispatcher", None)
+                self.state.pop("deadlock_recovery", None)
                 self.state["provider_pauses"].pop("codex", None)
                 self.config["ready_dispatcher"].pop("held_recheck", None)
                 parent, helper = self.held(age_hours=10 if case == "recent" else 100)
