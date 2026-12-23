@@ -482,12 +482,12 @@ describe("prepare_booking after the model skipped mode=select", () => {
 
   it("still completes a dropoff at the place turned down as pickup", async () => {
     const c = startCall();
-    c.answers.dropoff = [P1];
     const pickup = await c.search("pickup");
-    const dropoff = await c.search("dropoff");
     c.answers.pickup = [P1, P2];
     const left = await c.reject("pickup", pickup);
     expect(left.candidates).toHaveLength(1);
+    c.answers.dropoff = [P1];
+    const dropoff = await c.search("dropoff");
     const booked = await c.book(candidateOf(left), candidateOf(dropoff));
     expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
     expect(booked.data.authoritative_readback).toContain(

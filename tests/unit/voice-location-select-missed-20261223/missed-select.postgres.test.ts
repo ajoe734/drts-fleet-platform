@@ -197,10 +197,9 @@ describe.skipIf(!connectionString)(
         expect(c.geo.resolved).toHaveLength(2);
       });
 
-      it("still completes a dropoff at the place turned down as pickup", async () => {
+      it("counts a turned-down place only for the same call and the same stop", async () => {
         const c = await h.startCall();
-        c.geo.answers.dropoff = [place("P1")];
-        const { pickup, dropoff } = await searchBoth(c);
+        const pickup = await c.search("pickup");
         c.geo.answers.pickup = [
           place("P1"),
           place("P2", { lat: 25.061, lng: 121.521 }),
@@ -218,6 +217,8 @@ describe.skipIf(!connectionString)(
           candidate_ref: string;
         }[];
         expect(others).toEqual([]);
+        c.geo.answers.dropoff = [place("P1")];
+        const dropoff = await c.search("dropoff");
         const booked = await c.book(
           left!.candidate_ref,
           dropoff.candidateRefs[0]!,
@@ -226,6 +227,17 @@ describe.skipIf(!connectionString)(
         expect(booked.data.selected_locations).toHaveLength(2);
         expect(booked.data.authoritative_readback).toContain(
           "上車地點 測試市測試路P2號，下車地點 測試市測試路P1號",
+        );
+
+        const other = await h.startCall();
+        const stops = await searchBoth(other);
+        const theirs = await other.book(
+          stops.pickup.candidateRefs[0]!,
+          stops.dropoff.candidateRefs[0]!,
+        );
+        expect(theirs.outcome, JSON.stringify(theirs)).toBe("ok");
+        expect(theirs.data.authoritative_readback).toContain(
+          "上車地點 測試市測試路P1號",
         );
       });
 
