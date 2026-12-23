@@ -44,6 +44,15 @@ def held_recheck_due(
     return (now - max(stamps)).total_seconds() >= min_age_hours * 3600
 
 
+def has_unfinished_unblock_helper(tasks: Any, parent_id: str) -> bool:
+    """A done or superseded helper has no work left that a parent must wait for."""
+    return any(
+        isinstance(row, dict) and row.get("task_class") == "unblock"
+        and row.get("helper_parent") == parent_id and row.get("status") not in ("done", "superseded")
+        for row in tasks or []
+    )
+
+
 def approved_scope_path(board: dict[str, Any], task: dict[str, Any], root: Path) -> str | None:
     """A single pre-authorized file, never a path extracted from worker prose."""
     from .chair_policy import open_task_blockers
