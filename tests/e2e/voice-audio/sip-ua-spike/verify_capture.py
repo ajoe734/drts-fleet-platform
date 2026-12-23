@@ -31,6 +31,8 @@ REQUIRED_TIMING_MODULE = "res_timing_timerfd.so"
 TIMING_MODULE_MEMBER = f"{PBX_PREFIX}/lib/asterisk/modules/{REQUIRED_TIMING_MODULE}"
 ELF_MAGIC = b"\x7fELF"
 RECONSTRUCTED_TRACK_NAMES = ("caller-rtp.wav", "return-rtp.wav")
+FRAME_MS = SAMPLES * 1000 // RATE
+MAX_SEND_PAUSE_MS = 100
 
 
 @dataclass(frozen=True)
@@ -293,45 +295,70 @@ def dialog(rows, expected_call_id):
     return (caller_port, pbx_port), float(ack["frame.time_relative"]), float(bye["frame.time_relative"])
 
 
-def rtp_stream(packets, *, pause_at=None):
-    """Decode one gapless RTP stream.
+def may_pause(ua, switch, count):
+    """Return the caller packets, by index, that may follow a send pause.
 
-    Only the packet at index ``pause_at`` may follow a send pause. Its sequence number must still
-    be the next one, and the skipped timestamps must match the time that really passed. The
-    decoded track then gets the same length of silence.
+    ``switch`` is the first interruption packet and ``count`` is the number of caller packets.
+
+    - baresip 4.14.0 skips one timestamp step whenever its file thread has not delivered the next
+      frame in time (``tx_thread`` in ``src/audio.c``). That can happen before any packet.
+    - SIPp 3.8.0 aligns its timestamp with the clock only when it starts a file
+      (``rtpstream_grid_timestamp`` in ``src/rtpstream.cpp``), so only the clip switch can follow one.
+    - PJSUA2 2.17 sends silence while it has no audio, so its stream has no pause.
     """
+    return {"pjsua2": (), "sipp": (switch,), "baresip": range(1, count)}[ua]
+
+
+def send_pauses(packets, allowed=()):
+    """List every point where the sender of one RTP direction skipped timestamps without sending.
+
+    Lost packets are not a pause: their sequence numbers are missing too. A pause must be at an
+    ``allowed`` packet index, last whole frames and match the time that really passed. All pauses of
+    the direction together must stay within ``MAX_SEND_PAUSE_MS``.
+    """
+    pauses = []
+    for index, (last, row) in enumerate(zip(packets, packets[1:]), 1):
+        sent = (int(row["rtp.seq"]) - int(last["rtp.seq"])) % 65536 * SAMPLES
+        step = (int(row["rtp.timestamp"]) - int(last["rtp.timestamp"])) % 2**32
+        if step == sent:
+            continue
+        require(index in allowed, "RTP timestamp step differs from 20 ms")
+        elapsed = (float(row["frame.time_relative"]) - float(last["frame.time_relative"])) * RATE
+        require(step > sent and step % SAMPLES == 0 and abs(elapsed - step) < SAMPLES / 2,
+                "RTP send pause does not match its packet times")
+        pauses.append({"packet": index, "ms": (step - sent) * 1000 // RATE})
+    require(sum(pause["ms"] for pause in pauses) <= MAX_SEND_PAUSE_MS,
+            f"RTP send pauses exceed {MAX_SEND_PAUSE_MS} ms in total")
+    return pauses
+
+
+def rtp_stream(packets, *, allowed_pauses=()):
+    """Decode one RTP stream that lost no packet, with silence in place of each send pause."""
     require(bool(packets), "missing directional RTP stream")
     require(len({row["rtp.ssrc"] for row in packets}) == 1, "unexpected RTP SSRC change")
+    for last, row in zip(packets, packets[1:]):
+        require((int(row["rtp.seq"]) - int(last["rtp.seq"])) % 65536 == 1, "RTP loss, reorder or duplicate")
+    pauses = send_pauses(packets, allowed_pauses)
+    paused_frames = {pause["packet"]: pause["ms"] // FRAME_MS for pause in pauses}
     last = None
     pcm = bytearray()
     jitter = 0.0
-    paused_frames = 0
     for index, row in enumerate(packets):
-        sequence = int(row["rtp.seq"])
         timestamp = int(row["rtp.timestamp"])
         arrival = float(row["frame.time_relative"])
         payload = bytes.fromhex(row["rtp.payload"].replace(":", ""))
         require(row["rtp.p_type"] == "0" and len(payload) == SAMPLES, "expected 160-byte PCMU RTP")
         if last is not None:
-            last_seq, last_ts, last_arrival = last
-            require((sequence - last_seq) % 65536 == 1, "RTP loss, reorder or duplicate")
-            step = (timestamp - last_ts) % 2**32
-            elapsed = (arrival - last_arrival) * RATE
-            if index == pause_at and step != SAMPLES:
-                require(step > SAMPLES and step % SAMPLES == 0 and abs(elapsed - step) < SAMPLES / 2,
-                        "RTP send pause does not match its packet times")
-                paused_frames = step // SAMPLES - 1
-                pcm += SILENCE * paused_frames
-            else:
-                require(step == SAMPLES, "RTP timestamp step differs from 20 ms")
-            difference = abs(elapsed - step)
+            last_ts, last_arrival = last
+            difference = abs((arrival - last_arrival) * RATE - (timestamp - last_ts) % 2**32)
             jitter += (difference - jitter) / 16
-        pcm += ulaw_to_pcm(payload)
-        last = sequence, timestamp, arrival
-    summary = {"packets": len(packets), "arrival_jitter_ms": round(jitter * 1000 / RATE, 3)}
-    if pause_at is not None:
-        summary["switch_pause_ms"] = paused_frames * SAMPLES * 1000 // RATE
-    return bytes(pcm), summary
+        pcm += SILENCE * paused_frames.get(index, 0) + ulaw_to_pcm(payload)
+        last = timestamp, arrival
+    return bytes(pcm), {
+        "packets": len(packets),
+        "arrival_jitter_ms": round(jitter * 1000 / RATE, 3),
+        "send_pauses": pauses,
+    }
 
 
 def _tone_mask(packets, hz):
@@ -351,7 +378,7 @@ def marker_times(packets, hz):
 FRAME_SECONDS = SAMPLES / RATE
 
 
-def _tone_segments(packets, hz):
+def _tone_segments(packets, hz, pauses=()):
     """Group one direction's packets into maximal runs of consecutive frames carrying ``hz``.
 
     Adjacency is taken from each packet's position in ``packets`` (already proven gapless and
@@ -359,10 +386,15 @@ def _tone_segments(packets, hz):
     capture jitter on a frame's arrival must not merge a run across an intervening silent RTP
     packet, nor split a genuinely back-to-back run. A segment's end covers its last frame's
     full 20 ms window, so a return packet arriving anywhere during that frame still counts.
+    The sender is silent during each of its ``pauses``, so a run also ends there.
     """
+    paused = {pause["packet"] for pause in pauses}
     segments = []
     start = end = None
-    for row, is_tone in zip(packets, _tone_mask(packets, hz)):
+    for index, (row, is_tone) in enumerate(zip(packets, _tone_mask(packets, hz))):
+        if start is not None and index in paused:
+            segments.append((start, end + FRAME_SECONDS))
+            start = end = None
         if is_tone:
             arrival = float(row["frame.time_relative"])
             start = arrival if start is None else start
@@ -375,20 +407,23 @@ def _tone_segments(packets, hz):
     return segments
 
 
-def validate_trace(rows, call_id, *, require_return_triggered=True):
+def first_packet(packets, hz):
+    """Return the index of the first packet that carries ``hz``, or 0 if none does."""
+    return next((index for index, is_tone in enumerate(_tone_mask(packets, hz)) if is_tone), 0)
+
+
+def validate_trace(rows, call_id, *, ua="pjsua2"):
     """Validate one UA's SIP dialog and duplex RTP.
 
-    ``require_return_triggered`` gates the PJSUA2-only check that the return leg must start
-    before the caller's interruption segment (i.e. the interruption was triggered by the
-    return audio). SIPp's ``<pause>`` scheduling and baresip's fixed-delay ``/ausrc`` switch
-    their caller segment on a timer, independent of when the return leg happens to start, so
-    callers comparing scheduled playback must pass ``require_return_triggered=False``; the
+    Only PJSUA2 must start its interruption segment after the return leg starts, because only its
+    interruption is triggered by the return audio. SIPp's ``<pause>`` scheduling and baresip's
+    fixed-delay ``/ausrc`` switch run on a timer, independent of when the return leg starts. The
     two-segment caller ordering, the return leg starting no earlier than the caller's first
-    segment, and the sustained duplex-overlap requirement always apply regardless of this flag.
+    segment, and the sustained duplex-overlap requirement apply to every UA.
 
-    A scheduled second file may also start a little late. Both UAs then skip the timestamps of the
-    frames that they did not send, so the first interruption packet may follow a pause. The pause
-    length is reported. PJSUA2 sends silence instead, so its stream must have no pause.
+    The caller of a scheduled UA may also skip timestamps without sending. ``may_pause`` says where
+    for each UA. ``send_pauses`` in the receipt lists every pause with its packet index and length,
+    and ``interrupt_packet`` is the index of the clip switch. The return leg must have no pause.
     """
     require(all(row["ip.src"] == row["ip.dst"] == "127.0.0.1" for row in rows),
             "trace escaped the loopback profile")
@@ -402,10 +437,8 @@ def validate_trace(rows, call_id, *, require_return_triggered=True):
                 incoming.append(row)
             else:
                 raise EvidenceError("unexpected RTP flow in call window")
-    switch = None
-    if not require_return_triggered:
-        switch = next((index for index, is_tone in enumerate(_tone_mask(outgoing, INTERRUPT_HZ)) if is_tone), 0)
-    sent, sent_summary = rtp_stream(outgoing, pause_at=switch)
+    switch = first_packet(outgoing, INTERRUPT_HZ)
+    sent, sent_summary = rtp_stream(outgoing, allowed_pauses=may_pause(ua, switch, len(outgoing)))
     received, received_summary = rtp_stream(incoming)
     first = marker_times(outgoing, FIRST_HZ)
     interrupt = marker_times(outgoing, INTERRUPT_HZ)
@@ -416,13 +449,13 @@ def validate_trace(rows, call_id, *, require_return_triggered=True):
     # collect_media only replies after receiving the caller's first segment), regardless of
     # whether this UA's interruption is return-triggered or scheduled on a timer.
     require(first[0] < returned[0], "return audio observed before any caller audio was sent")
-    if require_return_triggered:
+    if ua == "pjsua2":
         require(returned[0] < interrupt[0], "return-driven interruption out of order")
     # Count overlap against the interruption tone's actual audible segments (maximal runs of
     # consecutive 20 ms frames), not just the span between its first and last marker: a
     # caller interruption segment that falls silent partway through and resumes later must
     # not let return packets arriving during that silent gap count as real duplex overlap.
-    interrupt_segments = _tone_segments(outgoing, INTERRUPT_HZ)
+    interrupt_segments = _tone_segments(outgoing, INTERRUPT_HZ, sent_summary["send_pauses"])
     # Each segment's end is the instant the next (non-tone) frame starts, so the upper bound
     # is exclusive: a return packet landing exactly there belongs to that next frame, not to
     # the tone frame that just ended.
@@ -434,6 +467,7 @@ def validate_trace(rows, call_id, *, require_return_triggered=True):
     return sent, received, {
         "call_id_sha256": call_id,
         "dialog": ["INVITE", "200", "ACK", "BYE", "200"],
+        "interrupt_packet": switch,
         "caller_to_pbx": sent_summary,
         "pbx_to_caller": received_summary,
         "overlapping_return_packets": overlap,

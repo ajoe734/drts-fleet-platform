@@ -968,37 +968,85 @@ class TraceTests(unittest.TestCase):
                 next(row for row in rows if row["rtp.seq"] == "65531")[field] = value
                 validate_trace(rows, CALL_ID)
 
-    def _scheduled_trace(self, rows):
-        return validate_trace(rows, CALL_ID, require_return_triggered=False)
+    def _scheduled_trace(self, rows, ua="sipp"):
+        return validate_trace(rows, CALL_ID, ua=ua)
 
-    def test_send_pause_at_the_clip_switch_is_reported_and_decoded_as_silence(self):
-        clean, _returned, report = self._scheduled_trace(trace())
-        self.assertEqual(report["caller_to_pbx"]["switch_pause_ms"], 0)
-        self.assertNotIn("switch_pause_ms", report["pbx_to_caller"])
-        at = 35 * len(SILENCE)
-        for frames in (1, 3):
-            with self.subTest(frames=frames):
-                sent, _returned, report = self._scheduled_trace(with_send_pause(trace(), frames))
-                self.assertEqual(report["caller_to_pbx"]["switch_pause_ms"], 20 * frames)
-                self.assertEqual(report["caller_to_pbx"]["packets"], 55)
-                self.assertEqual(sent, clean[:at] + SILENCE * frames + clean[at:])
+    def test_each_allowed_send_pause_is_listed_and_decoded_as_silence(self):
+        frame = len(SILENCE)
+        for ua in ("sipp", "baresip"):
+            clean, _returned, report = self._scheduled_trace(trace(), ua)
+            self.assertEqual(report["interrupt_packet"], 35)
+            for direction in ("caller_to_pbx", "pbx_to_caller"):
+                self.assertEqual(report[direction]["send_pauses"], [])
+            # Each case lists (packet, frames). Packet 35 is the clip switch.
+            for pauses in ([(35, 1)], [(35, 3)], *([] if ua == "sipp" else (
+                [(1, 1)], [(20, 1)], [(54, 2)], [(20, 1), (35, 2), (36, 1)],
+            ))):
+                with self.subTest(ua=ua, pauses=pauses):
+                    rows, expected = trace(), b""
+                    for packet, frames in pauses:
+                        rows = with_send_pause(rows, frames, before=packet)
+                    for (packet, frames), end in zip([(0, 0), *pauses], [packet for packet, _ in pauses] + [55]):
+                        expected += SILENCE * frames + clean[packet * frame : end * frame]
+                    sent, _returned, report = self._scheduled_trace(rows, ua)
+                    self.assertEqual(report["caller_to_pbx"]["send_pauses"],
+                                     [{"packet": packet, "ms": 20 * frames} for packet, frames in pauses])
+                    self.assertEqual(report["pbx_to_caller"]["send_pauses"], [])
+                    self.assertEqual(report["caller_to_pbx"]["packets"], 55)
+                    self.assertEqual(sent, expected)
+
+    def test_send_pause_away_from_the_clip_switch_is_accepted_only_for_baresip(self):
+        for before in (20, 34, 36):
+            rows = with_send_pause(trace(), 1, before=before)
+            with self.subTest(before=before):
+                self._scheduled_trace(rows, "baresip")
+                for ua in ("sipp", "pjsua2"):
+                    with self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
+                        self._scheduled_trace(rows, ua)
+        with self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
+            self._scheduled_trace(with_send_pause(trace(), 1), "pjsua2")
 
     def test_any_other_timestamp_gap_is_rejected(self):
-        lost = [record for record in with_send_pause(trace(), 1)
-                if (record["udp.srcport"], record["rtp.seq"]) != ("16000", str((65530 + 35) % 65536))]
+        def lost(packet):
+            return [record for record in with_send_pause(trace(), 1, before=packet)
+                    if (record["udp.srcport"], record["rtp.seq"]) != ("16000", str((65530 + packet) % 65536))]
+
+        # Six pauses of 20 ms each stay under any limit on one pause, but not under the total.
+        many = trace()
+        for packet in range(12, 18):
+            many = with_send_pause(many, 1, before=packet)
+        broken_frame = with_send_pause(trace(), 1)
+        for record in broken_frame:
+            if record["udp.srcport"] == "16000" and int(record["rtp.seq"]) in range(29, 100):
+                record["rtp.timestamp"] = str(int(record["rtp.timestamp"]) + 8)
+        for ua, packet in (("sipp", 35), ("baresip", 35), ("baresip", 20)):
+            for case, rows, message in (
+                ("return direction", with_send_pause(trace(), 1, before=packet, src="16012"), "RTP timestamp step"),
+                ("no time passed", with_send_pause(trace(), 1, before=packet, seconds=0), "does not match its packet"),
+                ("too much time", with_send_pause(trace(), 1, before=packet, seconds=0.06), "does not match its packet"),
+                ("timestamp repeated", with_send_pause(trace(), -1, before=packet), "does not match its packet"),
+                ("too long", with_send_pause(trace(), 6, before=packet), "exceed 100 ms in total"),
+                ("packet lost", lost(packet), "RTP loss, reorder or duplicate"),
+            ):
+                with self.subTest(ua=ua, packet=packet, case=case), self.assertRaisesRegex(EvidenceError, message):
+                    self._scheduled_trace(rows, ua)
+            self._scheduled_trace(with_send_pause(trace(), 5, before=packet), ua)
         for case, rows, message in (
-            ("one packet early", with_send_pause(trace(), 1, before=34), "RTP timestamp step"),
-            ("one packet late", with_send_pause(trace(), 1, before=36), "RTP timestamp step"),
-            ("return direction", with_send_pause(trace(), 1, src="16012"), "RTP timestamp step"),
-            ("no time passed", with_send_pause(trace(), 1, seconds=0), "send pause does not match"),
-            ("too much time passed", with_send_pause(trace(), 1, seconds=0.06), "send pause does not match"),
-            ("timestamp repeated", with_send_pause(trace(), -1), "send pause does not match"),
-            ("packet lost", lost, "RTP loss, reorder or duplicate"),
+            ("too long in total", many, "exceed 100 ms in total"),
+            ("not whole frames", broken_frame, "does not match its packet"),
         ):
             with self.subTest(case=case), self.assertRaisesRegex(EvidenceError, message):
-                self._scheduled_trace(rows)
-        with self.subTest(case="PJSUA2"), self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
-            validate_trace(with_send_pause(trace(), 1), CALL_ID)
+                self._scheduled_trace(rows, "baresip")
+
+    def test_return_audio_during_a_send_pause_is_not_duplex_overlap(self):
+        # The interruption is audible in .70-.74 s and from .84 s on. Of the six return packets,
+        # five (.75-.83 s) arrive while baresip sends nothing and one (.85 s) overlaps.
+        rows = [record for record in self._late_return_trace(0.74) if record["sip.Call-ID"]]
+        rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 25)
+        rows += stream(0.75, 16012, 16000, [RETURN_HZ] * 6)
+        self._scheduled_trace(by_time(rows), "baresip")
+        with self.assertRaisesRegex(EvidenceError, "no sustained duplex"):
+            self._scheduled_trace(with_send_pause(rows, 5, before=32), "baresip")
 
     def test_missing_or_silent_return_is_rejected(self):
         rows = [row for row in trace() if row["udp.srcport"] != "16012"]
@@ -1034,7 +1082,7 @@ class TraceTests(unittest.TestCase):
 
     def test_scheduled_mode_allows_late_return_with_sustained_overlap(self):
         rows = self._late_return_trace(0.74)
-        sent, returned, report = validate_trace(rows, CALL_ID, require_return_triggered=False)
+        sent, returned, report = validate_trace(rows, CALL_ID, ua="sipp")
         self.assertEqual(report["caller_to_pbx"]["packets"], 60)
         self.assertEqual(report["pbx_to_caller"]["packets"], 32)
         self.assertGreaterEqual(report["overlapping_return_packets"], 6)
@@ -1044,7 +1092,7 @@ class TraceTests(unittest.TestCase):
         # (0.70s): a timed playback is still required to show real bidirectional overlap.
         rows = self._late_return_trace(0.12, return_frames=20)
         with self.assertRaisesRegex(ValueError, "no sustained duplex"):
-            validate_trace(rows, CALL_ID, require_return_triggered=False)
+            validate_trace(rows, CALL_ID, ua="sipp")
 
     def test_caller_segment_order_violation_is_rejected_regardless_of_mode(self):
         rows = [
@@ -1054,10 +1102,10 @@ class TraceTests(unittest.TestCase):
         rows += stream(0.10, 16000, 16012, [INTERRUPT_HZ] * 25 + [0] * 10 + [FIRST_HZ] * 20)
         rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 55)
         rows = sorted(rows, key=lambda record: float(record["frame.time_relative"]))
-        for require_return_triggered in (True, False):
-            with self.subTest(require_return_triggered=require_return_triggered):
+        for ua in loss_report.UAS:
+            with self.subTest(ua=ua):
                 with self.assertRaisesRegex(ValueError, "caller segments out of order"):
-                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+                    validate_trace(rows, CALL_ID, ua=ua)
 
     def test_return_audio_before_any_caller_audio_is_rejected_regardless_of_mode(self):
         # The return leg's first marker (.06s) arrives before the caller's first segment
@@ -1065,10 +1113,10 @@ class TraceTests(unittest.TestCase):
         # receiving the caller's first segment, so this is physically impossible for either
         # a return-triggered (PJSUA2) or a scheduled-playback (SIPp/baresip) caller.
         rows = self._late_return_trace(0.06, 55)
-        for require_return_triggered in (True, False):
-            with self.subTest(require_return_triggered=require_return_triggered):
+        for ua in loss_report.UAS:
+            with self.subTest(ua=ua):
                 with self.assertRaisesRegex(ValueError, "before any caller audio"):
-                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+                    validate_trace(rows, CALL_ID, ua=ua)
 
     def test_timed_mode_rejects_overlap_counted_through_an_actual_silence_gap(self):
         # The caller's interruption tone plays .70-.80s, falls silent, then resumes
@@ -1080,7 +1128,7 @@ class TraceTests(unittest.TestCase):
         rows += stream(0.90, 16012, 16000, [RETURN_HZ] * 10)
         rows = sorted(rows, key=lambda record: float(record["frame.time_relative"]))
         with self.assertRaisesRegex(ValueError, "no sustained duplex"):
-            validate_trace(rows, CALL_ID, require_return_triggered=False)
+            validate_trace(rows, CALL_ID, ua="sipp")
 
     def test_strict_mode_also_rejects_overlap_counted_through_an_actual_silence_gap(self):
         # Same silent interruption gap (.80-1.18s) as above, but the return leg now spans
@@ -1093,10 +1141,10 @@ class TraceTests(unittest.TestCase):
         rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 30 + [INTERRUPT_HZ] * 6 + [0] * 18 + [INTERRUPT_HZ] * 6)
         rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 10 + [0] * 24 + [RETURN_HZ] * 10)
         rows = sorted(rows, key=lambda record: float(record["frame.time_relative"]))
-        for require_return_triggered in (True, False):
-            with self.subTest(require_return_triggered=require_return_triggered):
+        for ua in loss_report.UAS:
+            with self.subTest(ua=ua):
                 with self.assertRaisesRegex(ValueError, "no sustained duplex"):
-                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+                    validate_trace(rows, CALL_ID, ua=ua)
 
     def test_arrival_jitter_across_an_isolated_tone_frame_does_not_create_overlap(self):
         # Ten isolated single-frame interruption pulses (.70, .76, .82, ... each followed by
@@ -1111,10 +1159,10 @@ class TraceTests(unittest.TestCase):
         for index in range(32, 60, 3):
             tx[index]["frame.time_relative"] = "%.6f" % (float(tx[index]["frame.time_relative"]) - 0.011)
         rows = sorted(sig + tx + rx, key=lambda record: float(record["frame.time_relative"]))
-        for require_return_triggered in (True, False):
-            with self.subTest(require_return_triggered=require_return_triggered):
+        for ua in loss_report.UAS:
+            with self.subTest(ua=ua):
                 with self.assertRaisesRegex(ValueError, "no sustained duplex"):
-                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+                    validate_trace(rows, CALL_ID, ua=ua)
 
     def test_jitter_shifted_tone_frame_next_to_a_real_silent_frame_is_not_counted(self):
         # A single interruption frame (tx[36]) captured 11 ms early, landing between a real
@@ -1127,10 +1175,10 @@ class TraceTests(unittest.TestCase):
         rx = stream(0.225, 16012, 16000, [RETURN_HZ] * 30)
         tx[36]["frame.time_relative"] = ".809"
         rows = sorted(sig + tx + rx, key=lambda record: float(record["frame.time_relative"]))
-        for require_return_triggered in (True, False):
-            with self.subTest(require_return_triggered=require_return_triggered):
+        for ua in loss_report.UAS:
+            with self.subTest(ua=ua):
                 with self.assertRaisesRegex(ValueError, "no sustained duplex"):
-                    validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+                    validate_trace(rows, CALL_ID, ua=ua)
 
     def test_jitter_shifted_tone_frame_within_a_continuous_run_still_overlaps(self):
         # A continuous 30-frame interruption run (.70-1.28s, no real silent packet inside it)
@@ -1143,9 +1191,9 @@ class TraceTests(unittest.TestCase):
         rx = stream(0.225, 16012, 16000, [RETURN_HZ] * 30)
         tx[36]["frame.time_relative"] = ".832"
         rows = sorted(sig + tx + rx, key=lambda record: float(record["frame.time_relative"]))
-        for require_return_triggered in (True, False):
-            with self.subTest(require_return_triggered=require_return_triggered):
-                _, _, report = validate_trace(rows, CALL_ID, require_return_triggered=require_return_triggered)
+        for ua in loss_report.UAS:
+            with self.subTest(ua=ua):
+                _, _, report = validate_trace(rows, CALL_ID, ua=ua)
                 self.assertGreaterEqual(report["overlapping_return_packets"], 6)
 
     def test_last_tone_frames_full_20ms_window_counts_toward_overlap(self):
@@ -1155,7 +1203,7 @@ class TraceTests(unittest.TestCase):
         # 1.28s with no +20 ms) dropped this packet and undercounted 6 genuine overlapping
         # packets as 5.
         rows = self._late_return_trace(1.185, 12)
-        _, _, report = validate_trace(rows, CALL_ID, require_return_triggered=False)
+        _, _, report = validate_trace(rows, CALL_ID, ua="sipp")
         self.assertGreaterEqual(report["overlapping_return_packets"], 6)
 
     def test_duplicate_ua_and_peer_fields_rejected_before_writing_tracks(self):
@@ -3474,15 +3522,22 @@ class ComparisonResultsTests(ComparisonFixtures, unittest.TestCase):
             self.assertEqual(result["evidence_class"], "sip_ua_comparison_result")
 
 
-    def test_receipt_reports_each_scheduled_pause_at_the_clip_switch(self):
+    def test_receipt_lists_each_scheduled_pause(self):
         with self._short_tmpdir() as directory:
             out, manifest = self._bundle_and_manifest(directory)
             result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=self._captures(
                 directory, manifest, sipp_rows=with_send_pause(trace(), 1),
-                baresip_rows=with_send_pause(trace(BARESIP_DIALOG_ID), 2),
+                baresip_rows=with_send_pause(with_send_pause(trace(BARESIP_DIALOG_ID), 1, before=20), 2),
             ))
-            for ua_key, pause in (("sipp", 20), ("baresip", 40)):
-                self.assertEqual(result[ua_key]["trace"]["caller_to_pbx"]["switch_pause_ms"], pause)
+            for ua_key, pauses in (
+                ("sipp", [{"packet": 35, "ms": 20}]),
+                ("baresip", [{"packet": 20, "ms": 20}, {"packet": 35, "ms": 40}]),
+            ):
+                captured = result[ua_key]["trace"]
+                self.assertEqual((captured["interrupt_packet"], captured["caller_to_pbx"]["send_pauses"]), (35, pauses))
+            captures = self._captures(directory, manifest, sipp_rows=with_send_pause(trace(), 1, before=20))
+            with self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=captures)
 
 
 class LossReportTests(unittest.TestCase):
@@ -3532,7 +3587,7 @@ class LossReportTests(unittest.TestCase):
             with self.subTest(ua=ua):
                 # Sequence numbers 65530 to 65584 wrap, and 65541, 65557 and 65573 match the rule.
                 for direction in ("caller_to_pbx", "pbx_to_caller"):
-                    self.assertEqual(result[direction], {"packets": 52, "lost": 3})
+                    self.assertEqual(result[direction], {"packets": 52, "lost": 3, "send_pauses": []})
                 self.assertIs(result["return_triggered_interruption"], ua == "pjsua2")
                 self.assertEqual(result["pcap_sha256"], sha256(ua.encode()))
 
@@ -3554,6 +3609,31 @@ class LossReportTests(unittest.TestCase):
         ):
             with self.subTest(case=case):
                 self._assert_rejected(message, sipp=rows)
+
+    def test_send_pauses_are_listed_apart_from_the_lost_packets(self):
+        def paused(ua, *pauses, src="16000"):
+            rows = trace(f"loss-{ua}")
+            for before, frames in pauses:
+                rows = with_send_pause(rows, frames, before=before, src=src)
+            return without_rtp(rows, loss_report.dropped)
+
+        # Packets 11, 27 and 43 of the 55 are lost, so packet 20 is captured as 19 and 35 as 33.
+        code, stdout, stderr = self._report(sipp=paused("sipp", (35, 1)), baresip=paused("baresip", (11, 1), (20, 2)))
+        self.assertEqual((code, stderr), (0, ""))
+        uas = json.loads(stdout)["uas"]
+        for ua, pauses in (("pjsua2", []), ("sipp", [{"packet": 33, "ms": 20}]),
+                           ("baresip", [{"packet": 11, "ms": 20}, {"packet": 19, "ms": 40}])):
+            with self.subTest(ua=ua):
+                self.assertEqual(uas[ua]["interrupt_packet"], 33)
+                self.assertEqual(uas[ua]["caller_to_pbx"], {"packets": 52, "lost": 3, "send_pauses": pauses})
+        for ua, rows, message in (
+            ("sipp", paused("sipp", (20, 1)), "sipp: caller_to_pbx: RTP timestamp step"),
+            ("pjsua2", paused("pjsua2", (35, 1)), "pjsua2: caller_to_pbx: RTP timestamp step"),
+            ("baresip", paused("baresip", (20, 1), src="16012"), "baresip: pbx_to_caller: RTP timestamp step"),
+            ("baresip", paused("baresip", (20, 6)), "baresip: caller_to_pbx: RTP send pauses exceed 100 ms"),
+        ):
+            with self.subTest(rejected=ua, message=message):
+                self._assert_rejected(message, **{ua: rows})
 
     def test_only_pjsua2_must_wait_for_the_return_audio(self):
         def late(ua):
@@ -3709,20 +3789,39 @@ class ReconcileUAEvidenceTests(ComparisonFixtures, unittest.TestCase):
             with self.subTest(missing=path), self.assertRaises(EvidenceError):
                 reconcile_ua_evidence(pair.get("summary"), pair.get("comparison"), candidate_sha=self.candidate)
 
-    def test_switch_pause_is_a_scheduled_caller_field_in_whole_frames(self):
-        for name in comparison_results.UA_KEYS:
-            stream = self.comparison[name]["trace"]["caller_to_pbx"]
-            stream["switch_pause_ms"] = 40
-            reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
-            for bad in (-20, 30, 20.0, True, None, "20"):
-                with self.subTest(ua=name, bad=bad):
-                    stream["switch_pause_ms"] = bad
-                    with self.assertRaisesRegex(EvidenceError, f"{name} invalid switch_pause_ms"):
-                        reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
-            stream["switch_pause_ms"] = 0
-        self.summary["trace"]["caller_to_pbx"]["switch_pause_ms"] = 0
-        with self.assertRaisesRegex(EvidenceError, "pjsua2.caller_to_pbx fields mismatch"):
-            reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
+    def test_send_pauses_follow_each_uas_rule(self):
+        def check(name, direction, pauses, switch=35):
+            pair = copy.deepcopy({"summary": self.summary, "comparison": self.comparison})
+            captured = (pair["summary"] if name == "pjsua2" else pair["comparison"][name])["trace"]
+            self.assertEqual((captured["interrupt_packet"], captured[direction]["packets"]), (35, 55))
+            captured["interrupt_packet"] = switch
+            captured[direction]["send_pauses"] = pauses
+            reconcile_ua_evidence(**pair, candidate_sha=self.candidate)
+
+        def pause(packet, length=20):
+            return {"packet": packet, "ms": length}
+
+        check("sipp", "caller_to_pbx", [pause(35, 100)])
+        check("baresip", "caller_to_pbx", [pause(1), pause(35, 40), pause(54)])
+        for name, direction, pauses in (
+            ("pjsua2", "caller_to_pbx", [pause(35)]), ("pjsua2", "pbx_to_caller", [pause(20)]),
+            ("sipp", "caller_to_pbx", [pause(20)]), ("sipp", "pbx_to_caller", [pause(35)]),
+            ("baresip", "pbx_to_caller", [pause(20)]),
+            *(("baresip", "caller_to_pbx", bad) for bad in (
+                [pause(0)], [pause(55)], [pause(20), pause(20)], [pause(35), pause(20)], [pause(True)], [pause(20.0)],
+                [pause(20, 0)], [pause(20, -20)], [pause(20, 30)], [pause(20, 20.0)], [pause(20, True)],
+                [pause(20, 120)], [pause(packet) for packet in range(1, 7)],
+                [{"packet": 20}], [pause(20) | {"extra": 1}], [20], None, {}, 0,
+            )),
+        ):
+            with self.subTest(ua=name, direction=direction, pauses=pauses):
+                with self.assertRaisesRegex(EvidenceError, f"{name}.{direction}.send_pauses"):
+                    check(name, direction, pauses)
+        for name in ("pjsua2", "sipp", "baresip"):
+            for switch in (5, 50, 35.0, True, None):
+                with self.subTest(ua=name, switch=switch):
+                    with self.assertRaisesRegex(EvidenceError, f"{name} invalid interrupt_packet"):
+                        check(name, "caller_to_pbx", [], switch=switch)
 
     def test_invalid_media_and_cleanup_cannot_stand_in_for_completed_evidence(self):
         for path, field, value in (
@@ -4271,11 +4370,13 @@ class RunReportTests(unittest.TestCase):
             with self.subTest(ua=ua, message=message):
                 self._assert_rejected(message, ua=ua, version=output)
 
-    def test_a_scheduled_pause_is_accepted_only_at_the_clip_switch(self):
-        for ua in run_report.UA_KEYS:
+    def test_a_send_pause_inside_a_clip_is_accepted_only_for_baresip(self):
+        inside = with_send_pause(trace(), 1, before=20)
+        self._assert_rejected("RTP timestamp step", ua="sipp", rows=inside)
+        for ua, rows in (("sipp", with_send_pause(trace(), 1)), ("baresip", with_send_pause(trace(), 1)),
+                         ("baresip", inside)):
             with self.subTest(ua=ua):
-                self._assert_rejected("RTP timestamp step", ua=ua, rows=with_send_pause(trace(), 1, before=20))
-                code, output = self._report(ua, rows=with_send_pause(trace(), 1))
+                code, output = self._report(ua, rows=rows)
                 self.assertEqual(code, 0, output)
                 for name in ("call-id", "run-report.json"):
                     (self.run_dir / name).unlink()

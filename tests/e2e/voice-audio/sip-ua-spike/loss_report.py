@@ -2,7 +2,8 @@
 
 The runner's nftables rule drops each RTP packet whose sequence number has 5 in its low four
 bits, in both directions, before the capture sees it. SIP is not touched. The capture must miss
-exactly those packets. Delay, jitter and reordering are not part of this run.
+exactly those packets. The strict verifier's send pause rules still apply, and the report lists each
+pause. Delay, jitter and reordering are not part of this run.
 """
 
 import argparse
@@ -13,7 +14,9 @@ from pathlib import Path
 from audio import FIRST_HZ, INTERRUPT_HZ, MIN_MARKERS, RETURN_HZ, sha256
 from comparison_results import CANDIDATE_SHA_RE
 from evidence_json import load_evidence
-from verify_capture import EvidenceError, dialog, file_sha256, marker_times, ports, require, trace_rows
+from verify_capture import (
+    EvidenceError, dialog, file_sha256, first_packet, marker_times, may_pause, ports, require, send_pauses, trace_rows,
+)
 
 UAS = {"pjsua2": "baseline", "sipp": "sipp", "baresip": "baresip"}
 EXIT_STATUS = "caller_status=0\npeer_status=0\ncapture_status=0\n"
@@ -23,8 +26,8 @@ def dropped(sequence):
     return sequence % 16 == 5
 
 
-def check_direction(packets, name):
-    """Return the packet and loss counts of one direction, or raise on any other gap."""
+def check_direction(packets, name, allowed_pauses=()):
+    """Return one direction's packet and loss counts and send pauses, or raise on any other gap."""
     require(bool(packets), f"{name}: missing RTP stream")
     require(len({row["rtp.ssrc"] for row in packets}) == 1, f"{name}: unexpected RTP SSRC change")
     sequences = [int(row["rtp.seq"]) for row in packets]
@@ -36,7 +39,11 @@ def check_direction(packets, name):
                 f"{name}: loss, reorder or duplicate outside the rule")
         lost += len(gap)
     require(lost > 0, f"{name}: the loss rule dropped nothing")
-    return {"packets": len(packets), "lost": lost}
+    try:
+        pauses = send_pauses(packets, allowed_pauses)
+    except EvidenceError as error:
+        raise EvidenceError(f"{name}: {error}") from error
+    return {"packets": len(packets), "lost": lost, "send_pauses": pauses}
 
 
 def check_ua(rows, ua):
@@ -48,9 +55,11 @@ def check_ua(rows, ua):
     require({ports(row) for row in media} <= {direction, direction[::-1]}, "unexpected RTP flow in call window")
     outgoing = [row for row in media if ports(row) == direction]
     incoming = [row for row in media if ports(row) == direction[::-1]]
+    switch = first_packet(outgoing, INTERRUPT_HZ)
     result = {
         "call_id_sha256": call_id_sha256,
-        "caller_to_pbx": check_direction(outgoing, "caller_to_pbx"),
+        "interrupt_packet": switch,
+        "caller_to_pbx": check_direction(outgoing, "caller_to_pbx", may_pause(ua, switch, len(outgoing))),
         "pbx_to_caller": check_direction(incoming, "pbx_to_caller"),
     }
     first, interrupt = (marker_times(outgoing, hz) for hz in (FIRST_HZ, INTERRUPT_HZ))
