@@ -208,7 +208,7 @@ function createPbx(clock, options) {
         return { status: 204 };
       };
       return options.onRequest
-        ? options.onRequest({ method, path }, answer)
+        ? options.onRequest({ method, path }, answer, clock)
         : answer();
     },
   };
@@ -495,8 +495,9 @@ for (const outcome of OUTCOMES) {
     ["the PBX clock is in +0800", { zone: "+0800" }],
     ["the PBX clock is in -0330", { zone: "-0330" }],
     [
-      "events arrive out of order",
-      { delayMs: (event) => 300 - (Date.parse(event.timestamp) % 300) },
+      // Within each 300 ms, a later event arrives earlier.
+      "events arrive in reverse",
+      { delayMs: (event) => 2 * (300 - (Date.parse(event.timestamp) % 300)) },
     ],
     [
       "every event arrives twice, the copy later",
@@ -519,7 +520,8 @@ for (const outcome of OUTCOMES) {
       const { sha256 } = call.result.inCall.ari.timeline;
       return JSON.parse(call.artifacts.get(sha256)).events;
     };
-    assert.deepEqual(await events({ delayMs: () => 90 }), await events());
+    const startsLate = (event) => (event.type === "StasisStart" ? 60 : 0);
+    assert.deepEqual(await events({ delayMs: startsLate }), await events());
   });
 
   t("a late read returns the same in-call record", async () => {
@@ -741,23 +743,30 @@ for (const outcome of OUTCOMES) {
     },
   );
 
-  t("the first hangup request counts when the PBX repeats it", async () => {
-    const call = await run(outcome, {
-      hangup(pbx, clock, cause) {
-        pbx.requestHangup(CALLER, cause);
-        clock.after(4, () => {
-          pbx.requestHangup(CALLER, cause, true);
-          clock.after(16, () => pbx.destroy(CALLER));
+  for (const [label, delayMs] of [
+    ["in order", undefined],
+    ["the later one first", (event) => (event.cause === 32 ? 0 : 8)],
+  ]) {
+    t(
+      `the first of two hangup requests counts, arriving ${label}`,
+      async () => {
+        const call = await run(outcome, {
+          delayMs,
+          hangup(pbx, clock, cause) {
+            pbx.requestHangup(CALLER, cause);
+            clock.after(4, () => {
+              pbx.requestHangup(CALLER, cause, true);
+              clock.after(16, () => pbx.destroy(CALLER));
+            });
+          },
         });
+        assertPass(call);
+        const { endedMs, initiatedBy } = call.outputs.probeHangup;
+        assert.equal(endedMs, 2510);
+        assert.equal(initiatedBy, interrupted ? "abort" : "ua");
       },
-    });
-    assertPass(call);
-    assert.equal(call.outputs.probeHangup.endedMs, 2510);
-    assert.equal(
-      call.outputs.probeHangup.initiatedBy,
-      interrupted ? "abort" : "ua",
     );
-  });
+  }
 
   // --- Bridge and ExternalMedia order ---
 
@@ -940,6 +949,24 @@ for (const outcome of OUTCOMES) {
       waitedMs: 5000,
       timedOut: true,
       lastObserved: "openChannels=0 openBridges=1 openExternalMedia=1",
+    });
+  });
+
+  t("zero counts read after the wait has ended are a timeout", async () => {
+    const call = await run(outcome, {
+      config: { waitTimeoutMs: 1000 },
+      async onRequest({ path }, answer, clock) {
+        if (path === "/channels") await clock.sleep(1500);
+        return answer();
+      },
+    });
+    assertFail(call, "orphan_resources_remaining");
+    assert.deepEqual(call.result.orphanCheck.counts, zeroCounts);
+    assert.deepEqual(call.outputs.probePostHangup.wait, {
+      timeoutMs: 1000,
+      waitedMs: 1000,
+      timedOut: true,
+      lastObserved: "openChannels=0 openBridges=0 openExternalMedia=0",
     });
   });
 
