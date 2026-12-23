@@ -303,11 +303,11 @@ function harness(caseId, options = {}) {
       data,
       { session = SESSION, id = "handoff-1" } = {},
     ) => h.api(`sessions/${session}/handoffs/${id}/${action}`, body, data),
-    async seatAnswers(channelId = "seat-channel") {
+    async seatAnswers(channelId = "seat-channel", recorded = "seat-channel") {
       h.step();
       await h.handoff(
         "pbx-dial-origin",
-        { proof: { agentChannelId: "seat-channel" } },
+        { proof: { agentChannelId: recorded } },
         { recorded: true },
       );
       h.step(3000);
@@ -361,6 +361,26 @@ const committed = (ref) => ({
   receipt_status: "succeeded",
 });
 const lastWait = (result) => result.state.waits.at(-1);
+
+/** The handoff verdict on its own. A missing tool also fails the whole case. */
+const handoffOf = ({ handoff }) => ({
+  passed: handoff.passed,
+  state: handoff.observedState,
+  reasons: handoff.reasons,
+  human: handoff.humanServiceCredit.countsAsHumanService,
+});
+const handoffAs = (h, expectedOutcome, evidence) =>
+  handoffOf(
+    verifyScenarioRun({
+      caseId: "VA-H08",
+      callIdHash: h.line.callIdHash,
+      handoff: { expectedOutcome },
+      ...evidence,
+    }),
+  );
+// The wiring contract in call-source.md. Neither half is enough on its own.
+const walkedThrough = ({ execution, verification }) =>
+  execution.reason === "steps_complete" && verification.passed;
 
 /** VA-H08 until the seat is being called. */
 async function reserved(options) {
@@ -427,13 +447,63 @@ test("VA-H08 stops at the two-way step: caller-leg RTP and a valid ACK are not t
   assert.equal(lastWait(execution).target.eventRef, "evt_h08_takeover");
   assert.equal(lastWait(execution).status, "observed");
   assert.deepEqual(execution.rejections, []);
-  assert.equal(verification.passed, false);
+  assert.deepEqual(handoffOf(verification), {
+    passed: true,
+    state: "connected",
+    reasons: [],
+    human: false,
+  });
   assert.deepEqual(Object.keys(h.line.diagnostics().rtp).sort(), [
     "pbx_to_ua_rtp",
     "ua_to_pbx_rtp",
   ]);
   for (const event of h.line.recording())
     assert.notEqual(event.eventRef, "evt_h08_two_way");
+});
+
+test("VA-H08 with every check passed has still not walked through its steps", async () => {
+  const h = await reserved({
+    verify: { handoff: { expectedOutcome: "connected" } },
+  });
+  await h.tool(
+    "get_handoff_status",
+    { handoff_ref: "handoff-1" },
+    { handoff_ref: "handoff-1", status: "pending" },
+  );
+  await h.seatAnswers();
+  await h.takeover();
+  await h.ack();
+  const result = await h.done;
+  // The verifier judges the checks it was given. The missing step is only in
+  // the execution, so a runner that reads `passed` alone would be wrong.
+  assert.equal(result.verification.passed, true);
+  assert.deepEqual(result.verification.reasons, []);
+  assert.equal(result.execution.reason, "unsupported_event_ref");
+  assert.deepEqual(result.execution.gaps, [
+    { reason: "unsupported_event_ref", step: 3, event_ref: "evt_h08_two_way" },
+  ]);
+  assert.equal(walkedThrough(result), false);
+  assert.deepEqual(result.verification.evidenceScope, {
+    level: "D1_offline_contract",
+    countsAsHostedPass: false,
+    countsAsHumanService: false,
+  });
+});
+
+test("a seat on the caller's own channel is not an isolated seat", async () => {
+  const h = await reserved({
+    verify: { handoff: { expectedOutcome: "connected" } },
+  });
+  await h.seatAnswers(CARRIER, CARRIER);
+  await h.takeover();
+  await h.ack();
+  const { verification } = await h.done;
+  assert.deepEqual(handoffOf(verification), {
+    passed: false,
+    state: "connected",
+    reasons: ["non_isolated_agent_channel"],
+    human: false,
+  });
 });
 
 test("no feed accepts a claimed two-way observation", async () => {
@@ -1050,7 +1120,10 @@ test("a tool is matched to the provider call that asked for it, or is listed", a
 });
 
 test("nobody answers: the ring limit ends the wait", async () => {
-  const h = await reserved({ timeoutMs: 60_000 });
+  const h = await reserved({
+    timeoutMs: 60_000,
+    verify: { handoff: { expectedOutcome: "no_answer" } },
+  });
   h.step(19_999);
   await h.handoff(
     "pbx-dial-failure",
@@ -1058,45 +1131,85 @@ test("nobody answers: the ring limit ends the wait", async () => {
     { status: "unanswered" },
   );
   h.step(1);
-  const result = await h.done;
-  assert.equal(result.reason, "no_answer");
-  const [attempt] = Object.values(result.state.handoffs);
-  assert.equal(attempt.state, "expired");
-  assert.equal(attempt.answeredAtMs, null);
+  const { execution, verification } = await h.done;
+  assert.equal(execution.reason, "no_answer");
+  assert.deepEqual(handoffOf(verification), {
+    passed: true,
+    state: "expired",
+    reasons: [],
+    human: false,
+  });
+  assert.equal(verification.handoff.attempt.answeredAtMs, null);
+  assert.deepEqual(handoffAs(h, "connected", { executionResult: execution }), {
+    passed: false,
+    state: "expired",
+    reasons: [
+      "missing_bridge_media_ack",
+      "handoff_state_mismatch",
+      "missing_agent_answer",
+    ],
+    human: false,
+  });
   assert.equal(h.line.diagnostics().dialFailures[0].reason, "no_answer");
 });
 
 test("a withdrawn handoff cannot be connected afterwards", async () => {
-  const h = await reserved();
+  const h = await reserved({
+    verify: { handoff: { expectedOutcome: "withdrawn" } },
+  });
   await h.seatAnswers();
   await h.tool(
     "cancel_handoff",
     {},
     { handoff_ref: "handoff-1", status: "cancelled" },
   );
-  assert.equal((await h.done).reason, "handoff_withdrawn");
+  const { execution, verification } = await h.done;
+  assert.equal(execution.reason, "handoff_withdrawn");
+  const withdrawn = {
+    passed: true,
+    state: "cancelled",
+    reasons: [],
+    human: false,
+  };
+  assert.deepEqual(handoffOf(verification), withdrawn);
   await h.takeover();
   await h.ack();
-  const verdict = verifyScenarioRun({
-    caseId: "VA-H08",
-    callIdHash: h.line.callIdHash,
-    events: h.line.recording(),
-    handoff: { expectedOutcome: "connected" },
+  assert.equal(h.seen("handoff_media_ack").length, 1);
+  // The full recording includes the late takeover and ACK.
+  const events = h.line.recording();
+  assert.deepEqual(handoffAs(h, "withdrawn", { events }), withdrawn);
+  assert.deepEqual(handoffAs(h, "connected", { events }), {
+    passed: false,
+    state: "cancelled",
+    reasons: ["handoff_state_mismatch", "missing_bridge_media_ack"],
+    human: false,
   });
-  assert.equal(verdict.passed, false);
 });
 
 test("an ACK after the lease ran out does not connect the seat", async () => {
-  const h = await reserved({ timeoutMs: 60_000 });
+  const h = await reserved({
+    timeoutMs: 60_000,
+    verify: { handoff: { expectedOutcome: "lease_expired" } },
+  });
   await h.seatAnswers();
   await h.takeover();
   h.step(20_000);
   await h.ack();
-  const result = await h.done;
-  assert.equal(result.reason, "event_timeout");
-  const [attempt] = Object.values(result.state.handoffs);
-  assert.equal(attempt.state, "expired");
-  assert.equal(attempt.mediaAckAtMs, null);
+  const { execution, verification } = await h.done;
+  assert.equal(execution.reason, "event_timeout");
+  assert.deepEqual(handoffOf(verification), {
+    passed: true,
+    state: "expired",
+    reasons: [],
+    human: false,
+  });
+  assert.equal(verification.handoff.attempt.mediaAckAtMs, null);
+  assert.deepEqual(handoffAs(h, "connected", { executionResult: execution }), {
+    passed: false,
+    state: "expired",
+    reasons: ["missing_bridge_media_ack", "handoff_state_mismatch"],
+    human: false,
+  });
 });
 
 test("only the ACK of this call, attempt, lease chain and owner connects the seat", async () => {

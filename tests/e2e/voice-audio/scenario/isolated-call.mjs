@@ -5,20 +5,27 @@ import { join } from "node:path";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
 import { createCallSource, createRunClock } from "./call-source.mjs";
-import { executeCase } from "./execution.mjs";
 import { formalReply } from "./formal-wire.mjs";
+import { formalHandoff, seatCall } from "./isolated-seat.mjs";
 import { indexPlaybackAssets } from "./timeline.mjs";
 import { createUaCaller } from "./ua-caller.mjs";
+import { executeAndVerifyCase } from "./verification.mjs";
 
 // Drives executeCase with the real PJSUA2 caller and the pinned Asterisk inside
 // run-isolated.sh. The assistant is a tone, and the Voice API and provider
 // replies are stand-ins written below. This proves the SIP, bridge, RTP,
 // playback and hangup wiring. It is not a provider call and not a case pass.
+//
+// Exit 0: every call did what is expected and the formal handoff reached its
+// media ACK. Exit 3: the calls are fine and the formal handoff did not. Any
+// other status: a call failed.
 
 const PBX = "127.0.0.1:18088";
 const APP = "media-spike";
 const LINE = "http://voice-api.stand-in/api/callcenter/voice";
+const SESSION = "stand-in";
 const CALLER_RTP = 16000;
+const SEAT_SIP = 15071;
 const PROGRESS_MS = 3000;
 const assert = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -204,14 +211,12 @@ async function startCapture(file) {
   };
 }
 
-/** When each side began to be loud again after at least 300 ms of quiet. */
-function speechOnTheWire(file) {
-  const fields = ["frame.time_epoch", "udp.dstport", "rtp.payload"];
+/** The chosen fields of each captured packet that matches the filter. */
+function captured(file, decodeAs, filter, fields) {
   const rows = execFileSync(
     "tshark",
     [
-      ...["-r", file, "-d", "udp.port==16000-16019,rtp"],
-      ...["-Y", "rtp.p_type==0", "-T", "fields"],
+      ...["-r", file, "-d", decodeAs, "-Y", filter, "-T", "fields"],
       ...fields.flatMap((field) => ["-e", field]),
     ],
     {
@@ -220,11 +225,31 @@ function speechOnTheWire(file) {
       stdio: ["ignore", "pipe", "ignore"],
     },
   );
+  return rows
+    .split("\n")
+    .filter(Boolean)
+    .map((row) => row.split("\t"));
+}
+
+/** SIP between the PBX and the seat, for example ["INVITE", "180", "200"]. */
+const seatSip = (file) =>
+  captured(file, `udp.port==${SEAT_SIP},sip`, `sip && udp.port==${SEAT_SIP}`, [
+    "sip.Method",
+    "sip.Status-Code",
+  ]).map(([method, status]) => method || status);
+
+/** When each side began to be loud again after at least 300 ms of quiet. */
+function speechOnTheWire(file) {
+  const rows = captured(
+    file,
+    "udp.port==16000-16019,rtp",
+    `rtp.p_type==0 && udp.port==${CALLER_RTP}`,
+    ["frame.time_epoch", "udp.dstport", "rtp.payload"],
+  );
   const packets = { caller: 0, assistant: 0 };
   const starts = { caller: [], assistant: [] };
   const last = {};
-  for (const row of rows.trim().split("\n")) {
-    const [at, port, payload = ""] = row.split("\t");
+  for (const [at, port, payload = ""] of rows) {
     const from = Number(port) === CALLER_RTP ? "assistant" : "caller";
     packets[from]++;
     if (!isLoud(Buffer.from(payload.replaceAll(":", ""), "hex"))) continue;
@@ -261,6 +286,7 @@ async function call(name, caseId, script) {
     hashId,
     clock,
     ua,
+    handoff: script.handoff,
     // The prompt tone decides, not the position in the case.
     selectTurn({ audio }) {
       const hz = pitch(audio.path);
@@ -272,50 +298,71 @@ async function call(name, caseId, script) {
     },
   });
   // Stand-in replies through the API's own serializer. No API or provider runs.
-  let reply;
-  const voiceApi = line.observeFetch(async () => reply);
-  const api = (path, body, data) => {
-    reply = formalReply(data);
-    return voiceApi(`${LINE}/${path}`, {
+  const voiceApi = line.observeFetch(async (_url, { reply }) =>
+    formalReply(reply),
+  );
+  const api = (path, body, reply) =>
+    voiceApi(`${LINE}/${path}`, {
       method: "POST",
       body: JSON.stringify(body),
+      reply,
     });
-  };
   peer = await createPeer(
-    (message) => line.observeAri(message),
+    (message) => {
+      line.observeAri(message);
+      script.observe?.(JSON.parse(message));
+    },
     () => script.callerSpoke?.(peer),
   );
   try {
-    const done = executeCase({
-      caseId,
-      playbackIndex,
-      callIdHash: line.callIdHash,
-      source: line.source,
-      send: line.send,
-      clock,
-      timeoutMs: 15_000,
-      signal: AbortSignal.timeout(60_000),
-    });
+    const done = executeAndVerifyCase(
+      {
+        caseId,
+        playbackIndex,
+        callIdHash: line.callIdHash,
+        source: line.source,
+        send: line.send,
+        clock,
+        timeoutMs: 15_000,
+        signal: AbortSignal.timeout(60_000),
+      },
+      script.verify,
+    );
     const { carrierId, left } = await peer.answer();
     await api(
       "pbx/admissions",
       { providerCallId: carrierId },
-      { sessionId: "stand-in", epoch: 1, expiresIn: 60 },
+      { sessionId: SESSION, epoch: 1, expiresIn: 60 },
     );
     line.observeProvider({
       event_type: "provider_connected",
       provider: "openai",
       connection_sha256: "0".repeat(64),
     });
-    await script.ready(peer, api);
-    const result = await done;
+    await script.ready(peer, api, {
+      app: APP,
+      ariConfig: {
+        baseUrl: `http://${PBX}`,
+        ariUsername: APP,
+        ariPassword: VOICE_SPIKE_ARI_PASSWORD,
+      },
+      carrierId,
+      clock,
+      seen: (type) => line.recording().some((event) => event.type === type),
+      sessionId: SESSION,
+      tool: (name, data) => tool(api, name, {}, { outcome: "ok", data }),
+      voiceApi,
+    });
+    const { execution: result, verification } = await done;
     await ua.spoken();
+    const seat = await script.finish?.();
     ua.hangup();
     const exit = await ua.exited;
     assert(exit.code === 0, `${name}: the UA failed: ${exit.stderr}`);
     await left;
     await stopCapture();
-    const { packets, starts } = speechOnTheWire(join(directory, "call.pcap"));
+    const pcap = join(directory, "call.pcap");
+    const { packets, starts } = speechOnTheWire(pcap);
     const [answeredAt] = starts.caller;
     const askedAt = starts.assistant.findLast((at) => at < answeredAt);
     const summary = {
@@ -336,6 +383,24 @@ async function call(name, caseId, script) {
       diagnostics: line.diagnostics(),
       rtp_packets: packets,
       caller_after_assistant_ms: Math.round((answeredAt - askedAt) * 10) / 10,
+      ...(seat && {
+        seat: { ...seat, sip: seatSip(pcap) },
+        handoff: {
+          passed: verification.handoff.passed,
+          observed_state: verification.handoff.observedState,
+          reasons: verification.handoff.reasons,
+          counts_as_human_service:
+            verification.handoff.humanServiceCredit.countsAsHumanService,
+          // The seat really was called on a channel of its own.
+          connected_on_seat_channel: line
+            .recording()
+            .filter(({ type }) => type === "handoff_connected")
+            .map(
+              ({ agentChannelIdHash }) =>
+                agentChannelIdHash === hashId("channel", seat.agent_channel_id),
+            ),
+        },
+      }),
     };
     writeFileSync(
       join(directory, "result.json"),
@@ -425,7 +490,15 @@ const calls = [
     ready: (peer) => peer.say(450, 900),
     callerSpoke: (peer) => peer.drop(),
   }),
+  // One originate request each. These show the seat UA and the observation.
+  await call("seat-answers", "VA-H08", seatCall("connected")),
+  await call("seat-does-not-answer", "VA-H08", seatCall("no_answer")),
+  await call("handoff-withdrawn", "VA-H08", seatCall("withdrawn")),
+  // The way the Worker really dials. This one decides the exit status.
+  await call("formal-handoff", "VA-H08", formalHandoff()),
 ];
+const formal = calls.at(-1);
+const formalReached = formal.seat.missing === null && formal.handoff.passed;
 
 writeFileSync(
   join(evidence, "summary.json"),
@@ -434,6 +507,14 @@ writeFileSync(
       candidate_sha: VOICE_SPIKE_CANDIDATE_SHA,
       evidence: "isolated_media_with_stand_in_api_and_provider",
       live_provider_calls: 0,
+      human_agents: 0,
+      formal_handoff: {
+        status: formalReached ? "media_ack_observed" : "blocked",
+        reached: formal.seat.reached,
+        missing: formal.seat.missing,
+        dial_status: formal.seat.dial_status,
+        seat_sip: formal.seat.sip,
+      },
       calls,
     },
     null,
@@ -454,11 +535,14 @@ function expectCall(item, reason, clips) {
   const stages = item.events.slice(0, 5).map(({ type }) => type);
   assert(stages.join() === STAGES, `${item.name}: ${stages}`);
 }
-const [turns, bargeIn, progress, dropped] = calls;
+const [turns, bargeIn, progress, dropped, answers, silent, withdrawn] = calls;
 expectCall(turns, "steps_complete", 2);
 expectCall(bargeIn, "steps_complete", 1);
 expectCall(progress, "event_timeout", 1);
 expectCall(dropped, "call_ended", 1);
+expectCall(answers, "event_timeout", 1);
+expectCall(silent, "no_answer", 1);
+expectCall(withdrawn, "handoff_withdrawn", 1);
 assert(
   progress.gaps[0].target?.type === "receipt_committed" &&
     progress.diagnostics.turnChoices.at(-1).turnId === "utt_r05_01",
@@ -479,3 +563,37 @@ assert(wireMs >= 1150 && wireMs <= 1350, `barge-in on the wire: ${wireMs} ms`);
 const overMs = progress.caller_after_assistant_ms;
 assert(overMs >= 500 && overMs < PROGRESS_MS, `R05 on the wire: ${overMs} ms`);
 console.log(`Barge-in on the wire after ${wireMs} ms, R05 after ${overMs} ms`);
+
+// A seat that answered is not connected: nobody reported the media ACK.
+for (const [{ name, seat, handoff }, state, reasons, sip, connected] of [
+  [
+    answers,
+    "expired",
+    ["missing_bridge_media_ack", "handoff_state_mismatch"],
+    ["INVITE", "180", "200"],
+    [true],
+  ],
+  [silent, "expired", [], ["INVITE", "180", "CANCEL", "487"], []],
+  [withdrawn, "cancelled", [], ["INVITE", "180", "CANCEL", "487"], []],
+])
+  assert(
+    handoff.observed_state === state &&
+      handoff.reasons.join() === reasons.join() &&
+      handoff.connected_on_seat_channel.join() === connected.join() &&
+      sip.every((message) => seat.sip.includes(message)) &&
+      seat.exit.code === 0,
+    `${name}: ${JSON.stringify({ seat, handoff })}`,
+  );
+assert(
+  calls.every(({ handoff }) => !handoff?.counts_as_human_service),
+  "A seat UA was counted as a human agent",
+);
+console.log(
+  "Seat UA by single originate (UA and observation only): answered, unanswered and withdrawn as expected",
+);
+if (!formalReached) {
+  console.log(
+    `Formal handoff BLOCKED before ${formal.seat.missing}. Reached: ${formal.seat.reached.join(", ") || "nothing"}`,
+  );
+  process.exitCode = 3;
+}

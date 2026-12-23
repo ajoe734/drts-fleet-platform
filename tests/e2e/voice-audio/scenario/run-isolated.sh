@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run isolated-call.mjs against the pinned PBX in one container that has only loopback.
 # It reuses the tool image and PBX configuration of the UA selection spike.
+# Exit 3 means that the calls did what is expected but the formal handoff did not get through.
 set -Eeuo pipefail
 export LC_ALL=C
 umask 077
@@ -20,6 +21,7 @@ if [[ ${1-} != --inside ]]; then
     echo "Commit the candidate before running it." >&2
     exit 2
   fi
+  zod=$(realpath -e -- "$script_dir/../../../../packages/contracts/node_modules/zod")
   git_dir=$(git -C "$script_dir" rev-parse --path-format=absolute --git-common-dir)
   mkdir -m 700 -- "$evidence"
   evidence=$(realpath -- "$evidence")
@@ -34,12 +36,14 @@ if [[ ${1-} != --inside ]]; then
     --env HOME=/work --env "VOICE_SPIKE_CANDIDATE_SHA=$head" \
     --volume "$git_dir:/git:ro" --volume "$package:/drts-pbx.tar.gz:ro" \
     --volume "$(realpath -- "$(command -v node)"):/usr/local/bin/node:ro" \
+    --volume "$zod:/node_modules/zod:ro" \
     --volume "$evidence:/evidence" \
-    "$image" timeout -k 5s 180s bash -euo pipefail -c '
+    "$image" timeout -k 5s 270s bash -euo pipefail -c '
       git init -q /work/src
       cd /work/src
       git sparse-checkout set tests/e2e/voice-audio tests/fixtures infra/gcp/voice-pbx/lib \
-        tools/voice-d2-live-provider apps/api/src/common
+        tools/voice-d2-live-provider apps/api/src/common \
+        apps/voice-media-worker/src packages/contracts/src
       git fetch -q --depth 1 file:///git "$VOICE_SPIKE_CANDIDATE_SHA"
       git -c advice.detachedHead=false checkout -q FETCH_HEAD
       exec "$1/run-isolated.sh" --inside
@@ -67,7 +71,26 @@ asterisk() {
 mkdir -m 700 "$stage"
 tar -xzf /drts-pbx.tar.gz -C "$stage"
 node tests/e2e/voice-audio/sip-ua-preflight/apply-config.mjs "$stage" >"$evidence/pbx-config.json"
-asterisk 170s -f </dev/null >"$evidence/pbx-console.log" 2>&1 &
+# The only addition to that configuration: where the seat UA can be called.
+cat >>"$stage/etc/pjsip.conf" <<'SEAT'
+
+[seat]
+type=aor
+contact=sip:seat@127.0.0.1:15071
+
+[seat]
+type=endpoint
+transport=spike-transport
+context=sip-ua-spike
+aors=seat
+disallow=all
+allow=ulaw
+direct_media=no
+media_encryption=no
+media_address=127.0.0.1
+bind_rtp_to_media_address=yes
+SEAT
+asterisk 260s -f </dev/null >"$evidence/pbx-console.log" 2>&1 &
 pbx_pid=$!
 deadline=$((SECONDS + 20))
 until asterisk 5s -rx "core waitfullybooted" >"$evidence/pbx-boot.txt" 2>&1; do
@@ -80,7 +103,11 @@ done
 asterisk 5s -rx "core show version" >"$evidence/pbx-version.txt"
 grep -q '^Asterisk 22\.12\.0 ' "$evidence/pbx-version.txt"
 
-timeout -k 5s 120s node "$scenario/isolated-call.mjs" "$evidence"
+status=0
+timeout -k 5s 210s node "$scenario/isolated-call.mjs" "$evidence" || status=$?
+if (( status != 0 && status != 3 )); then
+  exit "$status"
+fi
 
 asterisk 5s -rx "core show channels count" >"$evidence/pbx-after.txt"
 asterisk 5s -rx "bridge show all" >>"$evidence/pbx-after.txt"
@@ -96,4 +123,8 @@ if grep -rqF -- "$VOICE_SPIKE_ARI_PASSWORD" "$evidence"; then
   exit 1
 fi
 (cd "$evidence" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
+if (( status == 3 )); then
+  echo "The formal handoff is blocked for $VOICE_SPIKE_CANDIDATE_SHA. The other isolated calls passed." >&2
+  exit 3
+fi
 echo "All isolated scenario calls passed for $VOICE_SPIKE_CANDIDATE_SHA"
