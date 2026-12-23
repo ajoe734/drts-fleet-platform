@@ -109,6 +109,54 @@ export const callerFrames = (levels: readonly number[], frequency?: number) =>
 export const scaled = (frame: Uint8Array, gain: number) =>
   pcm16ToMuLaw(muLawToPcm16(frame).map((s) => Math.round(s * gain)));
 
+const levelOf = (frame: Uint8Array) => {
+  const pcm = muLawToPcm16(frame);
+  return Math.sqrt(
+    pcm.reduce((sum, sample) => sum + sample * sample, 0) / FRAME,
+  );
+};
+/** A recording by name, from the committed synthetic corpus, or by path. */
+function recording(name: string): Uint8Array[] {
+  const file = name.includes("/")
+    ? name
+    : `tests/fixtures/voice-audio-e2e/seeds/${name}.ulaw`;
+  const bytes = readFileSync(file);
+  return Array.from(
+    { length: Math.floor(bytes.length / FRAME) },
+    (_, i) => new Uint8Array(bytes.subarray(i * FRAME, (i + 1) * FRAME)),
+  );
+}
+/** Its first packets as the summary, ending on speech. */
+export function spokenPrompt(name: string, max: number): Uint8Array[] {
+  const frames = recording(name).slice(0, max);
+  while (levelOf(frames.at(-1)!) < 300) frames.pop();
+  return frames;
+}
+/** Part of it as the caller, turned down until its loudest packet has `peak`
+ * RMS. `from` counts from the first audible packet. */
+export function spokenFrames(
+  name: string,
+  from: number,
+  count: number,
+  peak: number,
+): Uint8Array[] {
+  const all = recording(name);
+  const start = all.findIndex((frame) => levelOf(frame) >= 100) + from;
+  const frames = all.slice(start, start + count);
+  const gain = peak / Math.max(...frames.map(levelOf));
+  return frames.map((frame) => scaled(frame, gain));
+}
+
+/** Two sounds on the same line. */
+export function mixed(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const other = muLawToPcm16(b);
+  return pcm16ToMuLaw(
+    muLawToPcm16(a).map((sample, i) =>
+      Math.max(-32_768, Math.min(32_767, sample + other[i]!)),
+    ),
+  );
+}
+
 /** A line that returns part of what it plays, two packets late. The last two
  * packets of the echo arrive after the summary: see `echoTail`. */
 export const echoLine =

@@ -374,7 +374,7 @@ interface AnswerLead {
   quietMs: number;
   /** Something audible could not be kept or told apart from our readback. */
   lost: boolean;
-  /** Audible packets since the last definite copy of our own output. */
+  /** Audible packets after the summary, whoever made them. */
   heard: number;
 }
 
@@ -502,7 +502,7 @@ export class NativeVoiceCallRoute {
   // caller's next 好 must not stand alone then. From this moment no answer
   // confirms until the question has been repeated and heard in full.
   private unjudgedSpeechAt: number | undefined;
-  /** Caller packets at VAD level that no answer is collecting. */
+  /** Packets at VAD level after the summary that no answer is collecting. */
   private strayPackets = 0;
   private repeatedQuestion: RepeatedQuestion | undefined;
   // Packet levels this carrier leg returned while only our readback was
@@ -955,8 +955,7 @@ export class NativeVoiceCallRoute {
         );
       else if (this.summaryPlayed(arrivedAt)) {
         // Speech without a pause before it opens no judgment of its own.
-        this.strayPackets +=
-          (lead?.heard ?? 0) + (assessment.likelyEcho ? 0 : 1);
+        this.strayPackets += (lead?.heard ?? 0) + 1;
         if (this.strayPackets >= MIN_WORD_PACKETS)
           this.unjudgedSpeechAt = arrivedAt;
       }
@@ -1111,19 +1110,22 @@ export class NativeVoiceCallRoute {
     }
     this.answerLead = lead;
     // Level and time already exclude the echo this line has shown. Also drop
-    // a definite copy of our own speech. Never spend a strict scan. What is
-    // left was said by the caller, or cannot be told apart from it. While we
-    // speak ourselves, only the level can tell.
-    const counts =
-      arrivedAt >= this.outputEnd ||
-      (callerAudible !== undefined && !!this.completedReadback);
-    if (!lead.lost || (counts && lead.heard < MIN_WORD_PACKETS)) {
-      const audible = callerAudible !== false;
-      if (echo.checkAnswerPacket(pcm, audible, arrivedAt, Infinity) === true) {
-        lead.lost = true;
-        if (lead.heard < MIN_WORD_PACKETS) lead.heard = 0;
-      } else if (audible && counts) lead.heard++;
-    }
+    // a definite copy of our own speech. Never spend a strict scan.
+    const audible = callerAudible !== false;
+    if (
+      !lead.lost &&
+      echo.checkAnswerPacket(pcm, audible, arrivedAt, Infinity) === true
+    )
+      lead.lost = true;
+    // Being dropped does not make it silence. A quiet 不要 can resemble our
+    // own waveform by chance, so a copy still counts as unjudged sound. While
+    // we speak ourselves, only the level can tell.
+    if (
+      audible &&
+      (arrivedAt >= this.outputEnd ||
+        (callerAudible && !!this.completedReadback))
+    )
+      lead.heard++;
     // 好 is still being judged, and this may be its 不要.
     if (lead.heard >= MIN_WORD_PACKETS && this.confirmationDecision)
       this.confirmationDecision.uncertain = true;
@@ -2642,10 +2644,6 @@ export class NativeVoiceCallRoute {
         // later, still-live proposal would need.
         this.recentCallerUtteranceRefs.length = 0;
         this.clearConfirmationReadback();
-        // The summary asks anew. Only what follows it can answer it.
-        this.unjudgedSpeechAt = undefined;
-        this.repeatedQuestion = undefined;
-        this.strayPackets = 0;
         this.checkOutputEpoch();
         const history = (this.recentOutput ??= new RecentCarrierAudio());
         const reference = history.beginReadback();
@@ -2662,6 +2660,7 @@ export class NativeVoiceCallRoute {
           AbortSignal.timeout(NATIVE_READBACK_DEADLINE_MS),
         ]);
         let armedLease: number | undefined;
+        let started = false;
         const readbackMeta: NativeConfirmationReadbackMeta = {
           onArmed: (leaseEpoch) => {
             armedLease = leaseEpoch;
@@ -2685,6 +2684,15 @@ export class NativeVoiceCallRoute {
               // echo window sees this readback's trailing frames as
               // recently played, not as sent a whole readback ago.
               const sentAt = history.estimatePlayoutStart(frame.length);
+              if (!started) {
+                // The summary asks anew. Nothing heard while it was still
+                // being synthesized can answer it, least of all line noise.
+                started = true;
+                this.answerLead = undefined;
+                this.unjudgedSpeechAt = undefined;
+                this.repeatedQuestion = undefined;
+                this.strayPackets = 0;
+              }
               this.outputEnd = sentAt + frame.length / 8;
               reference.recordSent(frame, sentAt);
               history.recordSent(readbackSequence, frame, sentAt);
