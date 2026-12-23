@@ -1439,7 +1439,7 @@ function postHangup() {
     ],
     [
       "respond_to_confirmation",
-      "get_operation_status(operation_ref=op_r09_01)=succeeded",
+      "get_operation_status(operation_ref=op_r09_01)=failed",
     ],
   );
 }
@@ -1740,8 +1740,11 @@ it.each(["pending", "unknown", "failed"])(
   "preserves a measured operation lookup returning %s before the terminal receipt",
   (state) => {
     const { input, row } = postHangup();
-    row.observed_effects!.tool_calls_observed[1] =
-      "get_operation_status(operation_ref=op_r09_01)=" + state;
+    row.observed_effects!.tool_calls_observed.splice(
+      1,
+      0,
+      "get_operation_status(operation_ref=op_r09_01)=" + state,
+    );
     expect(item(input, row.case_id, d2).gaps).toEqual([]);
   },
 );
@@ -1787,12 +1790,17 @@ it("allows a missing line without PSTN obligations", () => {
 });
 
 function activationFailure() {
-  return phoneCase("VA-H07", "unavailable", [
-    "bridge_proof=true",
-    "missing_activation_ack_log=true",
-    "leg_cleanup_and_recovery_events=completed",
-    "zero_dual_audio_proof=confirmed",
-  ]);
+  return phoneCase(
+    "VA-H07",
+    "unavailable",
+    [
+      "bridge_proof=true",
+      "missing_activation_ack_log=true",
+      "leg_cleanup_and_recovery_events=completed",
+      "zero_dual_audio_proof=confirmed",
+    ],
+    ["get_handoff_status(handoff_ref=ho_h07)=ok"],
+  );
 }
 
 it("allows the explicitly absent activation ack only for the expected failure", () => {
@@ -2622,12 +2630,18 @@ it.each([
       id,
       "cancelled",
       [...domain],
-      id === "VA-H06"
-        ? [
-            "cancel_handoff(handoff_ref=ho_h06)=ok",
-            "get_handoff_status(handoff_ref=ho_h06)=ok",
-          ]
-        : undefined,
+      {
+        "VA-H05": undefined,
+        "VA-H06": [
+          "cancel_handoff(handoff_ref=ho_h06)=ok",
+          "get_handoff_status(handoff_ref=ho_h06)=ok",
+        ],
+        "VA-H11": [
+          "prepare_callback",
+          "respond_to_confirmation",
+          "get_handoff_status(handoff_ref=ho_h11)=cancelled",
+        ],
+      }[id],
     );
     const effects = row.observed_effects!;
     effects.dialogue_summary = "handoff cancelled after CAS";

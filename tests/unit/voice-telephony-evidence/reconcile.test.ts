@@ -7,6 +7,12 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  handoffPublicStatusSchema,
+  voiceOperationReceiptViewSchema,
+  voiceToolErrorCodeSchema,
+  voiceToolOutcomeSchema,
+} from "@drts/contracts";
+import {
   EXPECTED_TELEPHONY_CASE_IDS,
   H03_EXPECTED_THREE_TIER,
   ReconcileError,
@@ -376,6 +382,14 @@ const DEFAULT_TOOL_CALLS: Partial<Record<string, readonly string[]>> = {
     "get_operation_status(operation_ref=op_r09_01)=succeeded",
   ],
 };
+
+/** VA-H11 when the takeover wins instead: the lease has moved, so the gateway
+ * refuses the caller's confirmation and every later lookup. */
+const H11_TAKEOVER_WINS_CALLS: readonly string[] = [
+  "prepare_callback(contact_ref=ct_h11,callback_window=14:00-16:00,pending_goal=x,replace_handoff_ref=ho_h11)=ok",
+  "respond_to_confirmation(proposal_ref=pr_h11,decision=confirm)=OWNER_CHANGED",
+  "get_handoff_status(handoff_ref=ho_h11)=OWNER_CHANGED",
+];
 
 function makeObservedEffects(
   caseDef: Cases86Case,
@@ -1247,7 +1261,10 @@ describe("case-specific positive/negative evidence patterns", () => {
     const negative = makePassedRecord(h12, {
       observed_effects: makeObservedEffects(h12, {
         domain_receipts_verified: receiptsFor(h12, { handoff_queue_and_agent_receipt: "missing" }),
-        tool_calls_observed: ["request_handoff(assistant_judgment)"],
+        tool_calls_observed: [
+          "request_handoff(assistant_judgment)",
+          "get_operation_status(operation_ref=op_h12_pending_01)=pending",
+        ],
       }),
     });
     const violations = validateEvidenceRecord(h12, negative);
@@ -1317,6 +1334,7 @@ describe("case-specific positive/negative evidence patterns", () => {
     // real ACK/bidirectional-audio evidence as VA-H08.
     const handoffWins = makePassedRecord(h11, {
       observed_effects: makeObservedEffects(h11, {
+        tool_calls_observed: [...H11_TAKEOVER_WINS_CALLS],
         domain_receipts_verified: [
           ...receiptsFor(h11, {
             callback_receipt_or_rejection: "rejected",
@@ -2822,6 +2840,7 @@ describe("Codex2 round-4 finding 4: VA-H05/H06/H09/H10/H11/R09 allowlist-vs-bare
     // supplying it anyway (as here) remains legitimate and still passes.
     const rejectedConnecting = makePassedRecord(h11, {
       observed_effects: makeObservedEffects(h11, {
+        tool_calls_observed: [...H11_TAKEOVER_WINS_CALLS],
         domain_receipts_verified: [
           ...receiptsFor(h11, {
             callback_receipt_or_rejection: "rejected",
@@ -4535,6 +4554,7 @@ describe("Codex2 round-9 finding 2: VA-H11/VA-H06 active-or-connected status mus
 
     const withAck = makePassedRecord(h11, {
       observed_effects: makeObservedEffects(h11, {
+        tool_calls_observed: [...H11_TAKEOVER_WINS_CALLS],
         domain_receipts_verified: [
           ...receiptsFor(h11, {
             callback_receipt_or_rejection: "rejected",
@@ -4631,6 +4651,7 @@ describe("Codex2 round-10 finding 2: VA-H06/VA-H11 must distinguish takeover/rac
     const h11 = byId.get("VA-H11")!;
     const record = makePassedRecord(h11, {
       observed_effects: makeObservedEffects(h11, {
+        tool_calls_observed: [...H11_TAKEOVER_WINS_CALLS],
         domain_receipts_verified: [
           ...receiptsFor(h11, {
             callback_receipt_or_rejection: "rejected",
@@ -5305,9 +5326,12 @@ describe("VCS-TELEPHONY-001-DEV-3: a booking change or callback reported as done
     receipts: Record<string, string> = {},
   ): string[] {
     const caseDef = byId.get(caseId)!;
+    // VA-H11 also needs a lookup of the replaced handoff (see the DEV-5 block
+    // below). Supply it here so that these tests only exercise the sequence.
+    const lookup = caseId === "VA-H11" ? ["get_handoff_status(handoff_ref=ho)=ok"] : [];
     const record = makePassedRecord(caseDef, {
       observed_effects: makeObservedEffects(caseDef, {
-        tool_calls_observed: [...toolCalls],
+        tool_calls_observed: [...toolCalls, ...lookup],
         domain_receipts_verified: receiptsFor(caseDef, receipts),
       }),
     });
@@ -5468,8 +5492,12 @@ describe("VCS-TELEPHONY-001-DEV-3: a booking change or callback reported as done
     for (const won of ["received", "scheduled", "succeeded"])
       expect(codes("VA-H11", [], { callback_receipt_or_rejection: won })).toEqual([NOT_PROVEN]);
     const handoffWins = { callback_receipt_or_rejection: "rejected", handoff_attempt_final_state: "connecting" };
-    for (const calls of [[], [CALLBACK], [CALLBACK, respond("p1", "confirm", "OWNER_CHANGED")]])
+    const lost = respond("p1", "confirm", "OWNER_CHANGED");
+    for (const calls of [[lost], [CALLBACK, lost]])
       expect(codes("VA-H11", calls, handoffWins)).toEqual([]);
+    // Without the lost confirmation the record fails for that reason only.
+    for (const calls of [[], [CALLBACK]])
+      expect(codes("VA-H11", calls, handoffWins)).toEqual(["CALLBACK_RACE_AMBIGUOUS"]);
   });
 
   it("a record that does not claim to have passed is not held to the sequence", () => {
@@ -5661,6 +5689,315 @@ describe("VCS-TELEPHONY-001-DEV-4: VA-H04, VA-H06 and VA-H08 must be backed by t
 
   it("a record that does not claim to have passed is not held to these calls", () => {
     for (const caseId of ["VA-H04", "VA-H06", "VA-H08"]) {
+      const caseDef = byId.get(caseId)!;
+      const violationsFor = (toolCalls: string[]) =>
+        validateEvidenceRecord(
+          caseDef,
+          makePassedRecord(caseDef, {
+            status: "failed",
+            observed_effects: makeObservedEffects(caseDef, { tool_calls_observed: toolCalls }),
+          }),
+          DEFAULT_FROZEN_CONTEXT,
+        );
+      expect(violationsFor([]), caseId).toEqual(violationsFor([...DEFAULT_TOOL_CALLS[caseId]!]));
+    }
+  });
+});
+
+describe("VCS-TELEPHONY-001-DEV-5: VA-H07, VA-H11, VA-H12 and VA-R09 must be backed by the tool calls they report", () => {
+  const cases86 = loadCases86();
+  const telephonyCases = selectTelephonyCases(cases86);
+  const byId = new Map(telephonyCases.map((c) => [c.case_id, c]));
+
+  const FAKE = "FAKE_CONNECTED_EVIDENCE";
+  const MISSING = "MISSING_CRITICAL_EVIDENCE_KEY";
+  const NOT_PROVEN = "CONFIRMATION_SEQUENCE_NOT_PROVEN";
+  const RACE = "CALLBACK_RACE_AMBIGUOUS";
+  const NOT_CONVERGED = "POST_HANGUP_NOT_CONVERGED";
+  const WRONG_KEY = "H12_ACTION_KEY_MISMATCH";
+
+  const handoff = (result: string, ref = "ho") => `get_handoff_status(handoff_ref=${ref})=${result}`;
+  const operation = (result: string, ref: string) => `get_operation_status(operation_ref=${ref})=${result}`;
+  const respond = (result = "ok", decision = "confirm", ref = "p1") =>
+    `respond_to_confirmation(proposal_ref=${ref},decision=${decision})=${result}`;
+  /** Every way the contract can say that a call was not carried out. */
+  const REFUSALS = [
+    ...voiceToolOutcomeSchema.options.filter((o) => o !== "ok" && o !== "pending"),
+    ...voiceToolErrorCodeSchema.options.filter((c) => c !== "OPERATION_PENDING"),
+    "VOICE_SESSION_NOT_OWNER",
+  ];
+
+  function codes(
+    caseId: string,
+    toolCalls: readonly string[],
+    receipts: Record<string, string> = {},
+  ): string[] {
+    const caseDef = byId.get(caseId)!;
+    const record = makePassedRecord(caseDef, {
+      observed_effects: makeObservedEffects(caseDef, {
+        tool_calls_observed: [...toolCalls],
+        domain_receipts_verified: [
+          ...receiptsFor(caseDef, receipts),
+          ...(DEFAULT_EXTRA_RECEIPTS[caseId] ?? []),
+        ],
+      }),
+    });
+    return validateEvidenceRecord(caseDef, record, DEFAULT_FROZEN_CONTEXT).map((v) => v.code);
+  }
+
+  it.each([
+    ["VA-H05", [NOT_PROVEN]],
+    ["VA-H07", [MISSING]],
+    ["VA-H10", [NOT_PROVEN]],
+    ["VA-H11", [NOT_PROVEN, MISSING]],
+    ["VA-H12", [MISSING]],
+    ["VA-R09", [NOT_PROVEN, MISSING]],
+  ])("%s: an empty tool log is rejected even though every receipt reads as passed", (caseId, expected) => {
+    expect(codes(caseId, [])).toEqual(expected);
+    expect(codes(caseId, DEFAULT_TOOL_CALLS[caseId]!)).toEqual([]);
+  });
+
+  describe("VA-H07", () => {
+    const h07 = (...calls: string[]) => codes("VA-H07", calls);
+
+    it("accepts only a successful lookup that leaves the handoff unconnected", () => {
+      expect(h07(handoff("ok"))).toEqual([]);
+      for (const status of handoffPublicStatusSchema.options) {
+        const expected = status === "recovering" ? [] : [status === "connected" ? FAKE : MISSING];
+        expect(h07(handoff(status)), status).toEqual(expected);
+      }
+      for (const refusal of REFUSALS) expect(h07(handoff(refusal)), refusal).toEqual([MISSING]);
+      for (const call of [
+        "get_handoff_status",
+        "get_handoff_status=ok",
+        "get_handoff_status()=ok",
+        "get_handoff_status(handoff_ref=ho)",
+        "get_handoff_status_v2(handoff_ref=ho)=ok",
+        "get_operation_status(operation_ref=op)=ok",
+      ])
+        expect(h07(call), call).toEqual([MISSING]);
+    });
+
+    it("rejects a connected report wherever it appears in the log", () => {
+      for (const connected of [
+        handoff("connected"),
+        "get_handoff_status=connected",
+        `\`${handoff("connected")}\``,
+        'get_handoff_status({"handoff_ref":"ho"})=connected',
+      ]) {
+        expect(h07(connected, handoff("ok")), connected).toEqual([FAKE]);
+        expect(h07(handoff("ok"), connected), connected).toEqual([FAKE]);
+      }
+    });
+
+    it("the last answered lookup decides; refusals while the bridge is connecting do not count", () => {
+      expect(h07(handoff("connecting"), handoff("OWNER_CHANGED"), handoff("recovering"))).toEqual([]);
+      expect(h07(handoff("ok"), handoff("OWNER_CHANGED"))).toEqual([]);
+      expect(h07(handoff("recovering"), handoff("connecting"))).toEqual([MISSING]);
+    });
+  });
+
+  describe("VA-H11", () => {
+    const callback = (ref = "ho") =>
+      `prepare_callback(contact_ref=ct,callback_window=w,pending_goal=x,replace_handoff_ref=${ref})=ok`;
+    const won = (...calls: string[]) => codes("VA-H11", calls);
+    const lost = (calls: string[]) =>
+      codes("VA-H11", calls, {
+        callback_receipt_or_rejection: "rejected",
+        handoff_attempt_final_state: "connecting",
+      });
+
+    it("a winning callback needs a lookup of the replaced handoff after the confirmation", () => {
+      for (const result of ["ok", "cancelled"])
+        expect(won(callback(), respond(), handoff(result)), result).toEqual([]);
+      expect(won(callback(), respond())).toEqual([MISSING]);
+      expect(won(callback(), handoff("ok"), respond())).toEqual([MISSING]);
+      expect(won(callback(), respond(), handoff("ok", "ho_other"))).toEqual([MISSING]);
+      expect(won(callback(), respond(), "get_handoff_status")).toEqual([MISSING]);
+      expect(won(callback(), respond(), "get_handoff_status=ok")).toEqual([MISSING]);
+      for (const refusal of REFUSALS)
+        expect(won(callback(), respond(), handoff(refusal)), refusal).toEqual([MISSING]);
+    });
+
+    it("a winning callback is contradicted by any other handoff status", () => {
+      for (const status of handoffPublicStatusSchema.options) {
+        if (status === "cancelled" || status === "unavailable") continue;
+        expect(won(callback(), respond(), handoff(status)), status).toEqual([RACE]);
+        expect(won(callback(), respond(), handoff(status), handoff("cancelled")), status).toEqual([RACE]);
+      }
+      // Waiting before the confirmation is normal; connecting is already too late.
+      for (const status of ["requested", "queued", "ringing"])
+        expect(won(callback(), handoff(status), respond(), handoff("cancelled")), status).toEqual([]);
+      for (const status of ["connecting", "connected"])
+        expect(won(callback(), handoff(status), respond(), handoff("cancelled")), status).toEqual([RACE]);
+    });
+
+    it("a winning callback with a refused proposal or confirmation is still rejected", () => {
+      for (const refusal of REFUSALS) {
+        expect(won(callback().replace(/=ok$/, `=${refusal}`), respond(), handoff("ok")), refusal).toEqual([
+          NOT_PROVEN,
+        ]);
+        expect(won(callback(), respond(refusal), handoff("ok")), refusal).toEqual([NOT_PROVEN]);
+      }
+    });
+
+    it("a winning takeover needs the confirmation that lost to it", () => {
+      const { allowed_error_codes } = byId.get("VA-H11")!.reproducible_inputs as {
+        allowed_error_codes: string[];
+      };
+      expect(allowed_error_codes).toEqual(["TOO_LATE_CONNECTING", "OWNER_CHANGED"]);
+      for (const code of [...allowed_error_codes, "VOICE_SESSION_NOT_OWNER"])
+        expect(lost([callback(), respond(code)]), code).toEqual([]);
+      for (const calls of [
+        [],
+        [callback()],
+        [handoff("ok")],
+        [callback(), "respond_to_confirmation"],
+        [callback(), respond("rejected")],
+        [callback(), respond("IDENTITY_REQUIRED")],
+        [callback(), respond("OWNER_CHANGED", "unclear")],
+        [callback(), respond("ok")],
+        [callback(), respond("ok"), respond("OWNER_CHANGED")],
+      ])
+        expect(lost(calls), calls.join(" | ")).toEqual([RACE]);
+      // An unclear answer returns ok without submitting the callback.
+      for (const unclear of [respond("ok", "unclear"), "respond_to_confirmation(unclear)=ok"])
+        expect(lost([callback(), unclear, respond("OWNER_CHANGED")]), unclear).toEqual([]);
+    });
+
+    it("a winning takeover may be looked up, but not as cancelled or still waiting", () => {
+      const calls = [callback(), handoff("queued"), respond("OWNER_CHANGED")];
+      for (const result of ["OWNER_CHANGED", "VOICE_SESSION_NOT_OWNER", "ok", "connecting"])
+        expect(lost([...calls, handoff(result)]), result).toEqual([]);
+      for (const result of ["cancelled", "queued", "ringing", "recovering", "connected"])
+        expect(lost([...calls, handoff(result)]), result).toEqual([RACE]);
+      // Another handoff's status says nothing about this race.
+      expect(lost([...calls, handoff("cancelled", "ho_other")])).toEqual([]);
+    });
+  });
+
+  describe("VA-H12", () => {
+    const REF = "op_h12_pending_01";
+    const h12 = (...calls: string[]) => codes("VA-H12", calls);
+    const request = (result: string, initiator = "customer_request") =>
+      `request_handoff(initiated_by=${initiator},reason_summary=x,customer_goal=y)=${result}`;
+
+    it("needs a successful lookup that shows the original operation still pending", () => {
+      for (const result of ["ok", "accepted", "pending", "OPERATION_PENDING"])
+        expect(h12(request("ok"), operation(result, REF)), result).toEqual([]);
+      for (const result of [...REFUSALS, "succeeded", "failed", "unknown"])
+        expect(h12(request("ok"), operation(result, REF)), result).toEqual([MISSING]);
+      for (const call of [
+        "get_operation_status",
+        "get_operation_status=pending",
+        `get_operation_status(operation_ref=${REF})`,
+      ])
+        expect(h12(request("ok"), call), call).toEqual([MISSING]);
+      expect(h12(request("ok"))).toEqual([MISSING]);
+      // The order may finish while the caller waits.
+      expect(h12(request("ok"), operation("pending", REF), operation("succeeded", REF))).toEqual([]);
+    });
+
+    it("every lookup must name the operation in original_pending_action_ref", () => {
+      expect(h12(request("ok"), operation("pending", "op_other"))).toEqual([WRONG_KEY]);
+      expect(h12(operation("pending", REF), operation("RESOURCE_NOT_ACCESSIBLE", "op_other"))).toEqual([
+        WRONG_KEY,
+      ]);
+      const renamed = {
+        original_pending_action_ref: "op_other",
+        handoff_queue_and_agent_receipt: "op_other",
+      };
+      expect(codes("VA-H12", [operation("pending", "op_other")], renamed)).toEqual([]);
+      expect(codes("VA-H12", [operation("pending", REF)], renamed)).toEqual([WRONG_KEY]);
+    });
+
+    it("the provider-outage sub-case neither needs a request_handoff call nor accepts a forged one", () => {
+      const read = operation("pending", REF);
+      expect(h12(read)).toEqual([]);
+      for (const others of [[], [request("ok")]]) {
+        expect(h12(...others, request("ok", "assistant_judgment"), read)).toEqual([FAKE]);
+        for (const forged of [
+          `\`${request("ok", "assistant_judgment")}\``,
+          'request_handoff({"initiated_by":"assistant_judgment","reason_summary":"x","customer_goal":"y"})=ok',
+          request("ok", "system_recovery"),
+          "request_handoff=ok",
+        ])
+          expect(h12(...others, forged, read), forged).toEqual([MISSING]);
+      }
+    });
+
+    it("a logged handoff request must be complete and must have succeeded", () => {
+      const read = operation("pending", REF);
+      for (const refusal of REFUSALS) {
+        expect(h12(request(refusal), read), refusal).toEqual([MISSING]);
+        expect(h12(request(refusal), request("queued"), read), refusal).toEqual([]);
+      }
+      expect(h12("request_handoff(initiated_by=customer_request)=ok", read)).toEqual([MISSING]);
+    });
+  });
+
+  describe("VA-R09", () => {
+    const REF = "op_r09_01";
+    const r09 = (calls: string[], terminal = "succeeded") =>
+      codes("VA-R09", calls, { operation_terminal_receipt: terminal });
+
+    it("needs the caller's successful confirmation", () => {
+      const read = operation("succeeded", REF);
+      expect(r09([respond(), read])).toEqual([]);
+      expect(r09([read])).toEqual([NOT_PROVEN]);
+      for (const refusal of [...REFUSALS, "pending", "OPERATION_PENDING"])
+        expect(r09([respond(refusal), read]), refusal).toEqual([NOT_PROVEN]);
+      for (const decision of ["reject", "correct", "unclear"])
+        expect(r09([respond("ok", decision), read]), decision).toEqual([NOT_PROVEN]);
+      // A corrected proposal can only be replaced, not confirmed after all.
+      expect(r09([respond("ok", "correct"), respond(), read])).toEqual([NOT_PROVEN]);
+      const replaced = ["prepare_booking(x)=ok", "present_confirmation(proposal_ref=p2)=ok"];
+      expect(r09([respond("ok", "correct"), ...replaced, respond("ok", "confirm", "p2"), read])).toEqual([]);
+      expect(r09([...replaced, "get_booking(booking_ref=bk)=ok", respond(), read])).toEqual([NOT_PROVEN]);
+    });
+
+    it("needs a successful lookup of op_r09_01 after the confirmation", () => {
+      expect(r09([respond()])).toEqual([MISSING]);
+      expect(r09([operation("succeeded", REF), respond()])).toEqual([MISSING]);
+      for (const refusal of REFUSALS)
+        expect(r09([respond(), operation(refusal, REF)]), refusal).toEqual([MISSING]);
+      for (const call of [
+        "get_operation_status",
+        "get_operation_status=succeeded",
+        `get_operation_status(operation_ref=${REF})`,
+      ])
+        expect(r09([respond(), call]), call).toEqual([MISSING]);
+      expect(r09([respond(), operation("succeeded", "op_other")])).toEqual([NOT_CONVERGED, MISSING]);
+    });
+
+    it("the last lookup must agree with the terminal receipt", () => {
+      for (const terminal of ["succeeded", "failed", "rejected"]) {
+        expect(r09([respond(), operation("ok", REF)], terminal), terminal).toEqual([]);
+        for (const state of voiceOperationReceiptViewSchema.shape.state.options) {
+          // "rejected" is also how the contract reports a refused lookup.
+          const expected = state === "rejected" ? [MISSING] : state === terminal ? [] : [NOT_CONVERGED];
+          expect(r09([respond(), operation(state, REF)], terminal), `${terminal} ${state}`).toEqual(expected);
+        }
+      }
+    });
+
+    it("an operation may be seen in progress first, but its terminal state cannot change", () => {
+      for (const state of ["accepted", "pending", "OPERATION_PENDING", "unknown"]) {
+        expect(r09([respond(), operation(state, REF), operation("succeeded", REF)]), state).toEqual([]);
+        expect(r09([respond(), operation("succeeded", REF), operation(state, REF)]), state).toEqual([
+          NOT_CONVERGED,
+        ]);
+      }
+      expect(r09([respond(), operation("failed", REF), operation("succeeded", REF)])).toEqual([NOT_CONVERGED]);
+      // The gateway refuses a session that the hangup has already closed.
+      expect(
+        r09([respond(), operation("succeeded", REF), operation("VOICE_SESSION_NOT_OWNER", REF)]),
+      ).toEqual([]);
+    });
+  });
+
+  it("a record that does not claim to have passed is not held to these calls", () => {
+    for (const caseId of ["VA-H07", "VA-H11", "VA-H12", "VA-R09"]) {
       const caseDef = byId.get(caseId)!;
       const violationsFor = (toolCalls: string[]) =>
         validateEvidenceRecord(
