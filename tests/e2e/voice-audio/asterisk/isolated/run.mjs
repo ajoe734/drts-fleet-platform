@@ -1,0 +1,880 @@
+// Runs real calls through the pinned PBX inside run-isolated.sh's container:
+// PJSUA2 -> Asterisk -> formal Worker -> formal API and PostgreSQL. Only the
+// provider socket and Google's two identity URLs are stand-ins. Each call gets a
+// fresh PBX and Worker. Run with tsx (the database helpers are TypeScript).
+
+import { execFile, spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import {
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { VoicePolicyService } from "../../../../../apps/api/src/modules/voice-booking/voice-policy.service.ts";
+import { withVoiceAudioDatabase } from "../../api-db/postgres-run.ts";
+import { bindVoiceAudioReadback } from "../../api-db/readback.ts";
+import { seedVoiceAudioRun } from "../../api-db/run-fixture.ts";
+import { artifactRef, digestBytes } from "../../evidence/format.mjs";
+import { createCorrelationHasher } from "../../evidence/validate.mjs";
+import { createAriProbes } from "../ari-probes.mjs";
+import { createAsteriskDriver } from "../asterisk-driver.mjs";
+import { runAsteriskLifecycle } from "../lifecycle.mjs";
+import { PINS } from "../readiness.mjs";
+import { startRuntime } from "../runtime.mjs";
+import { startAriRelay } from "./ari-relay.mjs";
+import { startIdentityServer } from "./google-identity.mjs";
+import { ENTITY_ID, prepareStaging } from "./staging.mjs";
+
+const run = promisify(execFile);
+const here = import.meta.dirname;
+const repo = `${here}/../../../../..`;
+const ALL = ["refusal", "completed", "interrupted", "no-return"];
+const [evidence, work, pbxPackage, ...chosen] = process.argv.slice(2);
+const selected = chosen.length ? chosen : ALL;
+const candidateSha = process.env.VOICE_ISOLATED_CANDIDATE_SHA;
+const ENDPOINT = "spike-endpoint";
+const APP = "media-spike";
+const PORTS = {
+  api: 18080,
+  ari: 18088,
+  relay: 18089,
+  identity: 18090,
+  worker: 18091,
+};
+const EMAIL = "voice-media-worker@isolated.invalid";
+const api = `http://127.0.0.1:${PORTS.api}`;
+const CALLER_TONE_FRAMES = 6;
+// Return frames the UA must hear before the call ends. A reply has 100.
+const REPLY_FRAMES = { completed: 80, interrupted: 20 };
+const NO_RETURN_WAIT_MS = 5000;
+
+const secrets = [];
+const secret = () => {
+  const value = randomBytes(24).toString("hex");
+  secrets.push(value);
+  return value;
+};
+const save = (path, value) =>
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, {
+    mode: 0o600,
+    flag: "wx",
+  });
+const log = (path) => openSync(path, "ax", 0o600);
+const text = async (command, args) =>
+  (await run(command, args, { timeout: 10_000 })).stdout;
+
+/** Every listening socket and process, so that a leftover of any kind shows. */
+async function inventory() {
+  const sockets = (await text("ss", ["-Hnlut"]))
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => line.split(/\s+/u))
+    .map((columns) => `${columns[0]} ${columns[4]}`);
+  const processes = readdirSync("/proc")
+    .filter((name) => /^\d+$/u.test(name))
+    .flatMap((pid) => {
+      try {
+        return [`${pid} ${readFileSync(`/proc/${pid}/comm`, "utf8").trim()}`];
+      } catch {
+        return []; // It ended while being listed.
+      }
+    })
+    // PostgreSQL starts and ends its own helpers.
+    .filter((entry) => !entry.endsWith(" postgres"));
+  return [...sockets, ...processes];
+}
+
+async function until(what, test, timeoutMs, everyMs = 50) {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    const value = await test();
+    if (value) return value;
+    if (performance.now() >= deadline) throw new Error(`Timed out: ${what}`);
+    await delay(everyMs);
+  }
+}
+
+const exited = (child) => child.exitCode !== null || child.signalCode !== null;
+async function stop(child, signal = "SIGTERM", graceMs = 10_000) {
+  if (exited(child)) return;
+  const exit = once(child, "exit");
+  child.kill(signal);
+  const timer = new AbortController();
+  const late = delay(graceMs, "late", { signal: timer.signal }).catch(() => {});
+  if ((await Promise.race([exit, late])) === "late") {
+    child.kill("SIGKILL");
+    await exit;
+  }
+  timer.abort();
+}
+
+const clock = {
+  now: () => performance.now(),
+  sleep: (ms, options) => delay(ms, undefined, options),
+};
+async function runCommand(binary, args, { cwd, env, timeoutMs, signal }) {
+  try {
+    const { stdout, stderr } = await run(binary, args, {
+      cwd,
+      env,
+      signal,
+      timeout: timeoutMs,
+    });
+    return { exitCode: 0, signal: null, stdout, stderr };
+  } catch (error) {
+    return {
+      exitCode: typeof error.code === "number" ? error.code : null,
+      signal: error.signal ?? null,
+      stdout: error.stdout ?? "",
+      stderr: error.stderr ?? "",
+      timedOut: error.killed === true,
+      truncated: error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+    };
+  }
+}
+
+async function stagePbx(name, options) {
+  const stage = `${work}/${name}`;
+  mkdirSync(stage, { mode: 0o700 });
+  await run("tar", ["-xzf", pbxPackage, "-C", stage], { timeout: 30_000 });
+  const password = secret();
+  process.env.VOICE_SPIKE_ARI_PASSWORD = password;
+  prepareStaging(stage, options);
+  delete process.env.VOICE_SPIKE_ARI_PASSWORD;
+  return { stage, password };
+}
+
+function pbxDriver(stage, consolePath) {
+  const commands = [];
+  const pbx = { transcripts: () => Object.fromEntries(commands) };
+  pbx.driver = createAsteriskDriver({
+    stagingRoot: stage,
+    clock,
+    runCommand: async (binary, args, options) => {
+      const result = await runCommand(binary, args, options);
+      commands.push([args.at(-1), result.stdout]);
+      return result;
+    },
+    spawnProcess: (binary, args, options) => {
+      const output = log(consolePath);
+      pbx.process = spawn(binary, args, {
+        ...options,
+        stdio: ["ignore", output, output],
+      });
+      return pbx.process;
+    },
+    stopGraceMs: 5000,
+  });
+  return pbx;
+}
+
+// verify_capture.py checks the archive, manifest, source lock and timing module.
+// A failure ends the run, so every build record below follows a passed check.
+const attestPackage = () =>
+  run(
+    "python3",
+    [
+      "-B",
+      `${here}/../../sip-ua-spike/verify_capture.py`,
+      evidence,
+      "--candidate-sha",
+      candidateSha,
+      "--pbx-package",
+      pbxPackage,
+      "--preflight-package-only",
+    ],
+    { timeout: 60_000 },
+  );
+const buildOf = (runNamespaceHash) => ({
+  runNamespaceHash,
+  sourceCommit: PINS.sourceCommit,
+  asteriskVersion: PINS.asteriskVersion,
+  pjprojectVersion: PINS.pjprojectVersion,
+  srtpVersion: PINS.srtpVersion,
+  requiredTimingModule: PINS.requiredTimingModule,
+  preflightExitCode: 0,
+});
+
+async function startApi(connectionString, fixture, identityOrigin) {
+  const output = log(`${evidence}/api.log`);
+  const child = spawn(
+    process.execPath,
+    ["--import", `${here}/google-identity.mjs`, "dist/main.js"],
+    {
+      cwd: `${repo}/apps/api`,
+      stdio: ["ignore", output, output],
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        NODE_ENV: "test",
+        API_HOST: "127.0.0.1",
+        API_PORT: String(PORTS.api),
+        DATABASE_URL: connectionString,
+        JWT_KEY_RING_JSON: JSON.stringify([
+          {
+            kid: "isolated-voice",
+            status: "active",
+            algorithm: "HS256",
+            privateKey: secret(),
+          },
+        ]),
+        CONTROLLED_DOWNLOAD_SIGNING_SECRET: secret(),
+        REPORTING_SNAPSHOT_SCHEDULER_ENABLED: "false",
+        VOICE_ISOLATED_IDENTITY_ORIGIN: identityOrigin,
+        VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
+        VOICE_PBX_ROUTE_PROFILE_VERSION: String(fixture.routeProfileVersion),
+        VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS: JSON.stringify([
+          {
+            brandId: fixture.brandId,
+            operatorId: fixture.agentId,
+            endpointName: fixture.agentEndpoint,
+          },
+        ]),
+        WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS: JSON.stringify([
+          {
+            principalId: "isolated-voice-media-worker",
+            serviceAccountEmail: EMAIL,
+            scopes: ["voice:capability:issue"],
+            allowedTokenAudiences: [api],
+            routeScopes: ["* /api/callcenter/*"],
+          },
+        ]),
+      },
+    },
+  );
+  try {
+    await until(
+      "the API is healthy",
+      async () => {
+        if (exited(child)) throw new Error("The API exited during startup");
+        return (await fetch(`${api}/api/health`).catch(() => undefined))?.ok;
+      },
+      60_000,
+      200,
+    );
+  } catch (error) {
+    await stop(child);
+    throw error;
+  }
+  return child;
+}
+
+function startWorker(directory, password, identityOrigin, reply) {
+  const output = log(`${directory}/worker.log`);
+  return spawn(
+    process.execPath,
+    ["--import", `${here}/google-identity.mjs`, `${here}/worker-entry.cjs`],
+    {
+      cwd: `${repo}/apps/voice-media-worker`,
+      stdio: ["ignore", output, output, "ipc"],
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        NODE_ENV: "test",
+        VOICE_MEDIA_PORT: String(PORTS.worker),
+        VOICE_MEDIA_INTERNAL_KEY: secret(),
+        VOICE_API_BASE_URL: api,
+        VOICE_API_WORKLOAD_AUDIENCE: api,
+        VOICE_NATIVE_ROUTE_ENABLED: "true",
+        VOICE_NATIVE_PROVIDER: "openai_realtime",
+        VOICE_NATIVE_REALTIME_API_KEY: "deterministic-double-no-provider",
+        VOICE_PBX_ARI_HTTP_BASE_URL: `http://127.0.0.1:${PORTS.ari}`,
+        VOICE_PBX_ARI_WS_BASE_URL: `ws://127.0.0.1:${PORTS.relay}`,
+        VOICE_PBX_ARI_USERNAME: APP,
+        VOICE_PBX_ARI_PASSWORD: password,
+        VOICE_PBX_STASIS_APP_NAME: APP,
+        VOICE_PBX_CARRIER_ENDPOINT_NAME: ENDPOINT,
+        VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+        VOICE_ISOLATED_IDENTITY_ORIGIN: identityOrigin,
+        VOICE_ISOLATED_PROVIDER_REPLY: String(reply),
+      },
+    },
+  );
+}
+
+/** One call. `mode` is completed, interrupted or no-return. */
+async function runCall(
+  mode,
+  { database, fixture, readback, identityOrigin, runKey },
+) {
+  const directory = `${evidence}/${mode}`;
+  mkdirSync(directory, { mode: 0o700 });
+  mkdirSync(`${directory}/artifacts`, { mode: 0o700 });
+  const hashId = createCorrelationHasher(runKey);
+  const runNamespaceHash = hashId("run", randomUUID());
+  const startedAt = new Date().toISOString();
+  const startedAtMs = Date.parse(startedAt);
+  const { stage, password } = await stagePbx(mode, { dnis: fixture.dnis });
+  const pbx = pbxDriver(stage, `${directory}/pbx-console.log`);
+  const store = (bytes) => {
+    const digest = digestBytes(bytes);
+    writeFileSync(`${directory}/artifacts/${digest}`, bytes, { mode: 0o600 });
+    return artifactRef(digest);
+  };
+  const authorization = `Basic ${Buffer.from(`${APP}:${password}`).toString("base64")}`;
+  const ari = async ({ method, path, signal }) => {
+    const response = await fetch(`http://127.0.0.1:${PORTS.ari}/ari${path}`, {
+      method,
+      headers: { authorization },
+      signal,
+    });
+    const body = await response.text();
+    return {
+      status: response.status,
+      body: body ? JSON.parse(body) : undefined,
+    };
+  };
+
+  const events = [];
+  const gaps = [];
+  let toProbes = () => {};
+  let interruptProbes = () => {};
+  const relay = await startAriRelay({
+    port: PORTS.relay,
+    target: PORTS.ari,
+    onEvent: (event) => {
+      events.push(JSON.parse(event));
+      toProbes(event);
+    },
+    onGap: (reason) => {
+      gaps.push(reason);
+      interruptProbes();
+    },
+  });
+  const abort = new AbortController();
+  const ua = { frames: 0 };
+  const children = {};
+  const facts = {};
+
+  function resources() {
+    const starts = events
+      .filter(({ type }) => type === "StasisStart")
+      .map(({ channel }) => channel);
+    const ids = (prefix) =>
+      starts.filter(({ name }) => name.startsWith(prefix)).map(({ id }) => id);
+    return { callers: ids(`PJSIP/${ENDPOINT}-`), media: ids("WebSocket/") };
+  }
+
+  const uaDone = async (order) => {
+    children.ua.stdin.write(`${order}\n`);
+    if (!exited(children.ua)) await once(children.ua, "exit");
+    if (children.ua.exitCode !== 0) {
+      throw new Error("The UA failed. See ua.log");
+    }
+    await delay(300); // tcpdump reads the last packets before it is stopped.
+    await stop(children.capture);
+    const captured = JSON.parse(
+      await text("python3", ["-B", `${here}/capture.py`, directory]),
+    );
+    if (captured.call_id !== ua.callId) {
+      throw new Error("UA and capture disagree on the Call-ID");
+    }
+    const { call_id: callId, ...safe } = captured;
+    const withHashedSsrc = ({ ssrc, ...counters }) => ({
+      ...counters,
+      ssrc_hash: hashId("ssrc", ssrc ?? "none"),
+    });
+    facts.capture = {
+      ...safe,
+      ua_to_pbx: withHashedSsrc(safe.ua_to_pbx),
+      pbx_to_ua: withHashedSsrc(safe.pbx_to_ua),
+    };
+    facts.trace = store(Buffer.from(JSON.stringify(facts.capture)));
+    return {
+      sip: {
+        callIdHash: hashId("call", callId),
+        source: "sip_ua",
+        inviteMs: captured.invite_epoch_ms - startedAtMs,
+        answeredMs: captured.answer_epoch_ms - startedAtMs,
+        answerStatus: captured.answer_status,
+        endedMs: captured.bye_epoch_ms - startedAtMs,
+        hangupCause: captured.hangup_cause,
+        trace: facts.trace,
+      },
+    };
+  };
+
+  const openHandoffs = async () => {
+    const { rows } = await database.query(
+      `SELECT count(*)::int AS open
+         FROM voice.handoff h JOIN voice.session s USING (voice_session_id)
+        WHERE s.provider_account_id = $1
+          AND h.state IN ('queued', 'claimed', 'active')`,
+      [ENDPOINT],
+    );
+    return rows[0].open;
+  };
+  // The Worker reports the hangup to the API on its own time.
+  const settle = async (count, timeoutMs = 8000) => {
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      const value = await count();
+      if (value === 0 || performance.now() >= deadline) return value;
+      await delay(100);
+    }
+  };
+  const providerStats = async () => {
+    const answer = once(children.worker, "message", {
+      signal: AbortSignal.timeout(2000),
+    });
+    children.worker.send("provider-stats");
+    return (facts.provider = (await answer)[0]);
+  };
+
+  // The handoff the provider's tool call created through the formal API, tied to
+  // this call by the caller channel the Worker admitted.
+  async function receipt() {
+    const [channelId] = resources().callers;
+    const started = events.find(
+      ({ type, channel }) => type === "StasisStart" && channel.id === channelId,
+    );
+    const row = await until(
+      "the handoff receipt",
+      async () => {
+        const { rows } = await database.query(
+          `SELECT s.voice_session_id AS "sessionId", s.lease_epoch AS lease,
+                  h.handoff_id AS "handoffId"
+             FROM voice.session s JOIN voice.handoff h USING (voice_session_id)
+            WHERE s.provider_account_id = $1 AND s.provider_call_id = $2`,
+          [ENDPOINT, channelId],
+        );
+        return rows[0];
+      },
+      15_000,
+    );
+    const queued = await readback.handoff({
+      sessionId: row.sessionId,
+      handoffId: row.handoffId,
+      phase: "queued",
+      initialLease: row.lease,
+      lease: row.lease,
+    });
+    ua.handoffId = row.handoffId;
+    return {
+      callIdHash: hashId("call", ua.callId),
+      sameSipCall: started.channel.protocol_id === ua.callId,
+      providerCallIdHash: hashId("channel", channelId),
+      sessionIdHash: hashId("session", row.sessionId),
+      handoffIdHash: hashId("handoff", row.handoffId),
+      queued: {
+        queueStatus: queued.queueStatus,
+        publicStatus: queued.publicStatus,
+        owner: queued.owner,
+      },
+    };
+  }
+
+  try {
+    const { probes } = createAriProbes({
+      runNamespaceHash,
+      startedAt,
+      application: APP,
+      callerEndpoint: ENDPOINT,
+      request: ari,
+      subscribe: (onMessage, onInterrupted) => {
+        toProbes = onMessage;
+        interruptProbes = onInterrupted;
+      },
+      clock,
+      hashId,
+      storeArtifact: async (bytes) => void store(bytes),
+      requestTimeoutMs: 10_000,
+      counters: {
+        openProviderSessions: () =>
+          settle(async () => (await providerStats()).open),
+        orphanedFixtures: async () => {
+          const running = Object.entries(children).filter(
+            ([name, child]) => name !== "worker" && !exited(child),
+          );
+          const sockets = await text("ss", [
+            "-Hnua",
+            "sport = :15061 or sport = :16000 or sport = :16001",
+          ]);
+          return running.length + sockets.split("\n").filter(Boolean).length;
+        },
+        orphanedOffers: () => settle(openHandoffs),
+        orphanedRecordings: async ({ signal }) => {
+          const stored = await ari({
+            method: "GET",
+            path: "/recordings/stored",
+            signal,
+          });
+          if (stored.status !== 200) throw new Error("Unreadable recordings");
+          const files = readdirSync(`${stage}/spool`, {
+            recursive: true,
+            withFileTypes: true,
+          });
+          return (
+            stored.body.length + files.filter((entry) => entry.isFile()).length
+          );
+        },
+      },
+    });
+
+    const result = await runAsteriskLifecycle({
+      isolation: {
+        environment: "isolated_hosted",
+        runNamespaceHash,
+        candidateSha,
+      },
+      build: buildOf(runNamespaceHash),
+      driver: pbx.driver,
+      readyTimeoutMs: 40_000,
+      stopTimeoutMs: 15_000,
+      signal: abort.signal,
+      probes: {
+        ...probes,
+        probeRtpCounters: async ({ callIdHash }) => {
+          const { callers, media } = resources();
+          const side = (counters) => ({
+            packets: counters.packets,
+            payloadBytes: counters.payload_bytes,
+            lostPackets: counters.lost,
+            jitterUs: counters.jitter_us,
+            ssrcHash: counters.ssrc_hash,
+          });
+          return {
+            runNamespaceHash,
+            callIdHash,
+            channelIdHash: hashId("channel", callers[0]),
+            externalMediaIdHash: hashId("channel", media[0]),
+            uaToPbx: side(facts.capture.ua_to_pbx),
+            pbxToUa: side(facts.capture.pbx_to_ua),
+            trace: facts.trace,
+          };
+        },
+      },
+      ua: {
+        async startCall() {
+          // The kernel's own record that this PBX process holds the SIP port.
+          facts.sipSocket = (
+            await text("ss", ["-Hnlup", "sport = :15060"])
+          ).trim();
+          if (!facts.sipSocket.includes(`pid=${pbx.process.pid},`)) {
+            throw new Error("Another process holds the SIP port");
+          }
+          children.worker = startWorker(
+            directory,
+            password,
+            identityOrigin,
+            mode !== "no-return",
+          );
+          await Promise.race([
+            relay.connected,
+            once(children.worker, "exit").then(() => {
+              throw new Error("The Worker exited during startup");
+            }),
+            delay(20_000).then(() => {
+              throw new Error("The Worker did not subscribe to ARI");
+            }),
+          ]);
+          facts.application = await until(
+            "the Stasis application",
+            async () => {
+              const { status, body } = await ari({
+                method: "GET",
+                path: `/applications/${APP}`,
+              });
+              return status === 200 && body.name;
+            },
+            5000,
+          );
+          const { system } = (
+            await ari({ method: "GET", path: "/asterisk/info" })
+          ).body;
+          facts.asterisk = {
+            version: system.version,
+            entityId: system.entity_id,
+          };
+          if (system.entity_id !== ENTITY_ID) {
+            throw new Error("Unexpected PBX entity ID");
+          }
+
+          const captureLog = `${directory}/capture.log`;
+          const captureOutput = log(captureLog);
+          children.capture = spawn(
+            "tcpdump",
+            [
+              ..."-n -U --immediate-mode -B 32768 -s 0 -i lo -w".split(" "),
+              `${directory}/sip-rtp.pcap`,
+              "ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)",
+            ],
+            { stdio: ["ignore", captureOutput, captureOutput] },
+          );
+          await until(
+            "the packet capture",
+            () => readFileSync(captureLog, "utf8").includes("listening on lo"),
+            5000,
+          );
+
+          children.ua = spawn("python3", ["-B", `${here}/ua.py`, directory], {
+            stdio: ["pipe", "pipe", log(`${directory}/ua.log`)],
+          });
+          // An ended UA is reported by its exit code, not by a broken pipe.
+          children.ua.stdin.on("error", () => {});
+          createInterface({ input: children.ua.stdout }).on("line", (line) => {
+            const event = JSON.parse(line);
+            if (event.event === "answered") {
+              ua.callId = event.call_id;
+              ua.version = event.ua_version;
+            }
+            if (event.frames !== undefined) ua.frames = event.frames;
+          });
+          await until(
+            "the call is answered",
+            () => {
+              if (exited(children.ua)) {
+                throw new Error("The UA exited before the answer. See ua.log");
+              }
+              return ua.callId;
+            },
+            20_000,
+          );
+          return { callIdHash: hashId("call", ua.callId), handle: { mode } };
+        },
+        hangupCall: () => uaDone("hangup"),
+        abortCall: () => uaDone("abort"),
+      },
+      async onCallActive() {
+        facts.receipt = await receipt();
+        if (mode === "no-return") {
+          await until(
+            "the provider was asked to reply",
+            async () => (await providerStats()).replies > 0,
+            10_000,
+          );
+          await delay(NO_RETURN_WAIT_MS);
+          return;
+        }
+        await until(
+          "the reply is heard",
+          () => ua.frames >= REPLY_FRAMES[mode],
+          10_000,
+          5,
+        );
+        if (mode === "interrupted") {
+          abort.abort(new Error("synthetic interruption"));
+        }
+      },
+    });
+    if (ua.handoffId) {
+      const { rows } = await database.query(
+        `SELECT state, queue_status AS "queueStatus"
+           FROM voice.handoff WHERE handoff_id = $1`,
+        [ua.handoffId],
+      );
+      facts.receipt.afterHangup = rows[0];
+    }
+    return { result, facts };
+  } finally {
+    for (const child of Object.values(children)) await stop(child);
+    await relay.close();
+    save(`${directory}/cli-output.json`, pbx.transcripts());
+    save(`${directory}/facts.json`, {
+      candidateSha,
+      mode,
+      startedAt,
+      uaVersion: ua.version,
+      uaReturnFrames: ua.frames,
+      eventTypes: events.map(({ type }) => type),
+      eventGaps: gaps,
+      ...facts,
+    });
+  }
+}
+
+/** The real binary with one required module left out must never reach a call. */
+async function runRefusal(fixture) {
+  const directory = `${evidence}/refusal`;
+  mkdirSync(directory, { mode: 0o700 });
+  const { stage } = await stagePbx("refusal", {
+    dnis: fixture.dnis,
+    noload: ["res_srtp.so"],
+  });
+  const pbx = pbxDriver(stage, `${directory}/pbx-console.log`);
+  const attempt = async (overrides) => {
+    const runNamespaceHash = digestBytes(randomBytes(32));
+    return startRuntime({
+      isolation: {
+        environment: "isolated_hosted",
+        runNamespaceHash,
+        candidateSha,
+      },
+      build: { ...buildOf(runNamespaceHash), ...overrides },
+      driver: pbx.driver,
+      readyTimeoutMs: 40_000,
+      stopTimeoutMs: 15_000,
+    });
+  };
+  // The version check comes first and must not start the binary.
+  const wrongVersion = await attempt({ asteriskVersion: "22.6.0" });
+  const startedForWrongVersion = pbx.process !== undefined;
+  const missingModule = await attempt({});
+  save(`${directory}/result.json`, {
+    wrongVersion,
+    startedForWrongVersion,
+    missingModule,
+    missingModuleExited: exited(pbx.process),
+  });
+  save(`${directory}/cli-output.json`, pbx.transcripts());
+  expect(
+    !wrongVersion.ok && !startedForWrongVersion,
+    "refusal: a wrong build version was started",
+  );
+  expect(
+    missingModule.reason === "pre_start_rejected" && exited(pbx.process),
+    `refusal: a missing module gave ${missingModule.reason ?? "ready"}`,
+  );
+  return {
+    wrongVersion: wrongVersion.reason,
+    missingModule: missingModule.reason,
+    missingModuleReasons: missingModule.preStart?.reasons,
+  };
+}
+
+const failures = [];
+function expect(condition, problem) {
+  if (!condition) failures.push(problem);
+}
+
+function judgeCall(mode, { result, facts }) {
+  const { capture, provider, receipt } = facts;
+  const check = (condition, problem) =>
+    expect(condition, `${mode}: ${problem}`);
+  check(
+    capture?.ua_to_pbx.caller_tone_frames >= CALLER_TONE_FRAMES,
+    "the caller's tone did not reach the PBX",
+  );
+  check(
+    provider?.inputBytes > 0 && provider.toolResults.length === 1,
+    "the caller's audio did not lead to one tool call",
+  );
+  check(
+    receipt?.sameSipCall && receipt.afterHangup,
+    "no handoff belongs to this SIP call",
+  );
+  check(result.zeroOrphans, "resources were left behind");
+  if (mode === "no-return") {
+    check(
+      result.reason === "rtp_correlation_failed" &&
+        result.correlation.rtp.reasons.join() === "rtp_pbx_to_ua_empty",
+      `a silent return leg gave ${result.reason ?? "a pass"}`,
+    );
+    return;
+  }
+  check(
+    result.ok && result.callOutcome === mode,
+    `lifecycle ${result.status}: ${result.reason}`,
+  );
+  check(
+    capture?.pbx_to_ua.reply_tone_frames >= REPLY_FRAMES[mode],
+    "the reply did not reach the caller",
+  );
+}
+
+if (!selected.every((name) => ALL.includes(name))) {
+  throw new Error(`Expected any of: ${ALL.join(" ")}`);
+}
+await attestPackage();
+const before = new Set(await inventory());
+const identity = await startIdentityServer({
+  port: PORTS.identity,
+  email: EMAIL,
+});
+const summary = {
+  candidateSha,
+  selected,
+  complete: selected.length === ALL.length,
+  node: process.version,
+  calls: {},
+};
+try {
+  await withVoiceAudioDatabase(process.env, async (databaseRun) => {
+    const { database, connectionString } = databaseRun;
+    summary.schema = databaseRun.schema;
+    const seeded = await seedVoiceAudioRun(databaseRun);
+    // The Worker reports its PJSIP endpoint as the provider account.
+    const line = await database.withTransaction((tx) =>
+      new VoicePolicyService(undefined, database).upsertLineBindingDurable(tx, {
+        providerAccountId: ENDPOINT,
+        dnis: seeded.dnis,
+        brandId: seeded.brandId,
+        operatingProfileId: "ordinary_taxi",
+        queueId: seeded.queueId,
+      }),
+    );
+    const fixture = {
+      ...seeded,
+      providerAccountId: ENDPOINT,
+      lineBindingId: line.lineBindingId,
+    };
+    if (selected.includes("refusal")) {
+      summary.refusal = await runRefusal(fixture);
+    }
+    const modes = selected.filter((name) => name !== "refusal");
+    if (!modes.length) return;
+
+    const server = await startApi(connectionString, fixture, identity.origin);
+    try {
+      const context = {
+        database,
+        fixture,
+        readback: bindVoiceAudioReadback(databaseRun, fixture),
+        identityOrigin: identity.origin,
+        runKey: randomBytes(32),
+      };
+      for (const mode of modes) {
+        const call = await runCall(mode, context);
+        const { result, facts } = call;
+        save(`${evidence}/${mode}/lifecycle.json`, result);
+        summary.calls[mode] = {
+          status: result.status,
+          reason: result.reason,
+          errors: result.errors,
+          callOutcome: result.callOutcome,
+          zeroOrphans: result.zeroOrphans,
+          counts: result.orphanCheck?.counts,
+          correlation: result.correlation,
+          capture: facts.capture,
+          provider: facts.provider,
+          receipt: facts.receipt,
+        };
+        judgeCall(mode, call);
+      }
+    } finally {
+      await stop(server, "SIGTERM", 20_000);
+      summary.apiExit = server.exitCode ?? server.signalCode;
+    }
+  });
+} catch (error) {
+  failures.push(error.message);
+} finally {
+  await identity.close();
+  summary.leftovers = (await inventory()).filter((entry) => !before.has(entry));
+  expect(!summary.leftovers.length, "processes or sockets were left behind");
+  summary.failures = failures;
+  save(`${evidence}/summary.json`, summary);
+}
+// Nothing generated for this run may reach the evidence.
+for (const entry of readdirSync(evidence, {
+  recursive: true,
+  withFileTypes: true,
+})) {
+  if (!entry.isFile()) continue;
+  const bytes = readFileSync(`${entry.parentPath}/${entry.name}`);
+  if (secrets.some((value) => bytes.includes(value))) {
+    throw new Error(`A run credential reached ${entry.name}`);
+  }
+}
+if (failures.length) {
+  console.error(failures.join("\n"));
+  process.exitCode = 1;
+} else {
+  console.log(`Isolated PBX runs passed for ${candidateSha}: ${selected}`);
+}
