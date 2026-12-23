@@ -214,7 +214,8 @@ test("one command selects, collects, pins, executes, encodes and verifies", asyn
   assert.equal(result.code, 0, result.output);
   const { summary, out } = result;
   assert.equal(summary.offlinePassed, true);
-  const { notFound, missing, issues, notPassed, ...totals } = summary.result;
+  const { notFound, missing, issues, notPassed, unexpected, ...totals } =
+    summary.result;
   assert.deepEqual(totals, {
     offlinePassed: true,
     expected: cases,
@@ -231,7 +232,7 @@ test("one command selects, collects, pins, executes, encodes and verifies", asyn
     files: [],
     tests: [],
   });
-  assert.deepEqual([issues, notPassed], [[], []]);
+  assert.deepEqual([issues, notPassed, unexpected], [[], [], []]);
   assert.deepEqual(summary.sources, {
     checkoutSha: source.sha,
     workerSha: source.sha,
@@ -372,6 +373,10 @@ test(again ? "renamed" : "original", () => {});
     assert.deepEqual(
       result.summary.result.missing.tests.map(({ namePath }) => namePath),
       [["dropped"], ["original"]],
+    );
+    assert.deepEqual(
+      result.summary.result.unexpected.map(({ namePath }) => namePath),
+      [["renamed"]],
     );
   });
 

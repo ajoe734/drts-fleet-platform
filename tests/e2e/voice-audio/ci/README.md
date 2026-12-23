@@ -4,30 +4,55 @@
 
 ## COMPOSE 接線
 
-由 COMPOSE 在同一候選的乾淨 checkout 取得完整檔案樹和**執行前**的收集結果，將快照保存在執行報告之外。下例的 `trackedFiles` 取自 `git ls-tree -r --name-only -z "$CANDIDATE_SHA" -- tests/e2e/voice-audio tests/fixtures/voice-audio-e2e`，以 NUL 分隔並移除末尾空項。`candidateSha` 須是完整的 PR head SHA（40 位小寫十六進位，不能全為零）。
+離線階段只有一個入口 [run-offline.mjs](run-offline.mjs)。COMPOSE 在候選的乾淨 checkout 執行它，以退出碼擋關，不再自行拼接收集、建計畫或核對步驟。[工作流提案](hosted-workflow.yml.example)的 `offline` 工作就是這樣呼叫，正式接線仍歸 COMPOSE。
 
-```js
-import {
-  discoverOfflineFiles,
-  buildOfflinePlan,
-  verifyOfflineReport,
-} from "./ci/discovery.mjs";
+```sh
+pnpm install --frozen-lockfile
+pnpm --filter '@drts/api^...' run build   # faults/ 會載入 API 相依套件的 dist
 
-const files = discoverOfflineFiles(trackedFiles);
-const snapshot = buildOfflinePlan({
-  candidateSha,
-  files,
-  tests: collectedTests,
-  missingModules,
-});
-
-// 執行後才提供另一份獨立的 report。任何例外或 offlinePassed !== true 都要擋下。
-const result = verifyOfflineReport(snapshot, report);
+node tests/e2e/voice-audio/ci/run-offline.mjs \
+  --candidate "$CANDIDATE_SHA" \
+  --worker-source apps/voice-media-worker \
+  --api-source apps/api \
+  --schema-source infra/migrations \
+  --missing-modules ASTERISK,COMPOSE,FAULT,RTP,SCENARIO \
+  --out "$RUNNER_TEMP/voice-audio-offline"
 ```
+
+| 參數                                                 | 用途                                                                                                     |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `--candidate`                                        | 完整的 PR head SHA，40 位小寫十六進位，不能全為零                                                        |
+| `--worker-source`、`--api-source`、`--schema-source` | 各元件的原始碼目錄，可以在不同 checkout。入口各自量測 HEAD，缺一個就停止，不以候選值代填                 |
+| `--missing-modules`                                  | 尚未交付的模組，以逗號分隔。沒有缺件時明寫 `none`，空值會被拒絕，避免未設定的變數被當成沒有缺件          |
+| `--out`                                              | 空目錄或尚未建立的目錄，須在 checkout 之外或已被 Git 忽略                                                |
+| `--repo`                                             | 候選 checkout，預設為目前目錄                                                                            |
+| `--collect-timeout-seconds`、`--run-timeout-seconds` | 收集與實跑兩個階段各自的總時限，預設 300 與 600 秒。兩者相加須小於工作本身的時限，逾時後才來得及寫出摘要 |
+
+入口依序執行以下步驟，任一步失敗即以非零退出：
+
+1. **核對來源**：checkout 的 HEAD 須等於候選，工作樹須乾淨，三個元件版本須與候選一致。被標為 `skip-worktree` 或 `assume-unchanged` 的檔案 `git status` 不會回報，也一併拒絕，稀疏 checkout 因此不能使用。
+2. **選案**：以 `git ls-tree` 讀取候選的完整檔案清單，交給 `discoverOfflineFiles`。
+3. **收集**：[offline-collector.mjs](offline-collector.mjs) 為每份 Node 檔、每份 Python 檔及 Vitest 各開一個程序，只登錄案例，不執行案例本體。Node 檔仍是該程序的主程式，與 `node --test` 相同。
+4. **固定計畫**：`buildOfflinePlan` 的摘要先寫入 `plan.json` 與 `pins.json` 並印出，之後才開始實跑。
+5. **實跑**：另開新程序，依序執行 Python、Vitest、Node。子程序只繼承 `PATH`、`TMPDIR`、語系與時區，`HOME` 換成空目錄，因此拿不到供應商憑證。入口本身不封鎖對外連線，隔離網路仍由執行環境負責。
+6. **收據**：重新量測來源後，由 `encodeOfflineReceipt` 產生收據，再以 `verifyOfflineReceipt` 對照固定的計畫核對。
+
+只有 `offlinePassed` 為 true 時退出碼才是 0。輸出目錄保留以下內容，失敗時也會寫出 `summary.json`：
+
+| 檔案                        | 內容                                                                                                                   |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `summary.json`              | 應跑、實跑、通過、失敗、略過、todo、取消與未發現，各執行器的命令、退出碼、版本，收據摘要。未完成時另列失敗的階段與原因 |
+| `plan.json`、`pins.json`    | 實跑前固定的計畫、完整檔案清單、逐案識別與來源版本                                                                     |
+| `receipt.json`              | 收據原件                                                                                                               |
+| `collection/`、`execution/` | 各程序的原始輸出與日誌                                                                                                 |
+
+檔案若在案例本體內用 `t.test()` 動態新增子測試，收集階段看不到，實跑時會以 `unexpected_test` 擋下，請改用 `describe` 與 `it`。整個 `describe` 被略過時，Node 不會回報其中的案例，它們會列為未發現。入口要求三種執行器各至少有一份檔案，因為收據契約不接受缺少的執行器。
+
+以下是入口所用函式的契約：
 
 1. `discoverOfflineFiles` 取兩個根目錄下的 `*.test.mjs`、`*.test.ts` 與 `test_*.py`。排除專供 hosted 的 `*.hosted.test.*`。現有 `*.node.test.ts` 只包裝同名 `*.test.mjs`，計原始測試一次，缺原檔即拒絕。保留 [ci.yml](../../../../.github/workflows/ci.yml) 的 Python spike 專項與 isolated PostGIS D1 gate。後者的 `fixture.hosted.test.ts` 不能充當離線結果。
 2. `collectedTests` 每列為 `{ file, namePath }`，`file` 是 repo 相對路徑，`namePath` 至少含一個非空字串。Node 和 Vitest 逐層保留 suite 至測試葉名。[Python](offline-results.md#python-unittest) 在計畫及報告中只接受單元素 `[TestCase.id()]`，完整保留空白和句點，例如 `["pkg.Sample.test_rate 1..5"]`。Vitest 還須附 `testId: TestCase.id`，完整展開 `it.each` 並保留原生 ID。不可串接標題、依實跑順序重新編號、只取通過項或從報告回填計畫。每個選定檔案至少一案。空集合、重複、兩邊檔案集合不符、夾帶狀態的預期列都會拋錯。
-3. `missingModules` 是 COMPOSE 依交付狀態提供的缺件名稱陣列，沒有缺件才給空陣列。本基線保留 ASTERISK、COMPOSE、FAULT、RTP、SCENARIO。未接入的模組不假造測試、不計為略過，也不豁免已選檔案。計畫排序後以 `manifestSha256` 固定候選、檔案、逐案識別、缺件、`loadCaseMap()` 的完整摘要及其 fixture 雜湊。回傳 `{ plan, planSha256 }`。控制端須獨立保存原始 pin，避免受測端同時替換計畫與報告。
+3. `missingModules` 是呼叫端依交付狀態提供的缺件名稱陣列，沒有缺件才給空陣列。本基線保留 ASTERISK、COMPOSE、FAULT、RTP、SCENARIO。未接入的模組不假造測試、不計為略過，也不豁免已選檔案。計畫排序後以 `manifestSha256` 固定候選、檔案、逐案識別、缺件、`loadCaseMap()` 的完整摘要及其 fixture 雜湊。回傳 `{ plan, planSha256 }`。控制端須獨立保存原始 pin，避免受測端同時替換計畫與報告。
 4. `report` 必須含 `candidateSha`、`planSha256`、`status`、`files: [{ file, status }]`、`tests: [{ ...identity, status }]`。逐檔狀態取自實際套件或程序結束結果，保留所有回報列與重複項，缺席項不補值，不從逐案列推算檔案成功。執行器需先將 skip、todo、取消、程序失敗等分別映射為 `skipped`、`todo`、`cancelled`、`failed`，特別注意 Node 的 TAP `ok ... # SKIP`。只有執行、每個檔案及每案全為 `passed` 且一一對應才有 `offlinePassed: true`。未知欄位、格式錯誤、受損快照均拋錯。
 5. `expected` 固定取計畫長度。`executed` 只計唯一匹配的 `passed` 與 `failed`，另列 `passed`、`failed`、`skipped`、`todo`、`cancelled`。`missing` 分列 modules、files、tests，`issues` 回傳拒絕原因。重複項不給分，錯版本或錯雜湊整份不給分。即使逐案全過，漏檔或程序失敗仍拒絕。
 

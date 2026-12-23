@@ -160,6 +160,8 @@ function measureSources({ candidateSha, repo, sources }) {
   return measured;
 }
 
+const identity = ({ file, namePath, testId }) =>
+  JSON.stringify([file, namePath, testId]);
 const saveJson = (path, value) =>
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, {
     flag: "wx",
@@ -410,7 +412,8 @@ function printSummary({ planSha256, runners, receipt, result, failure }) {
     );
   if (receipt) say("receipt", receipt.sha256);
   if (result) {
-    const { missing, issues, notPassed, offlinePassed, ...totals } = result;
+    const { missing, issues, notPassed, unexpected, offlinePassed, ...totals } =
+      result;
     say(
       "cases",
       Object.entries(totals)
@@ -422,6 +425,8 @@ function printSummary({ planSha256, runners, receipt, result, failure }) {
       say(row.status, `${row.file} ${JSON.stringify(row.namePath)}`);
     for (const row of missing.tests)
       say("not found", `${row.file} ${JSON.stringify(row.namePath)}`);
+    for (const row of unexpected)
+      say("unexpected", `${row.file} ${JSON.stringify(row.namePath)}`);
     if (issues.length) say("issues", issues.join(","));
     say("passed", offlinePassed);
   }
@@ -542,10 +547,13 @@ export async function runOffline(request, { signal, argv = [] } = {}) {
       { ...pins, executionVersions: executed.versions, artifact },
       readFileSync(receipt),
     );
+    // Name the rows behind a refusal. The verdict above is not derived here.
+    const planned = new Set(collected.tests.map(identity));
     summary.offlinePassed = result.offlinePassed;
     summary.result = {
       ...result,
       notPassed: observed.tests.filter(({ status }) => status !== "passed"),
+      unexpected: observed.tests.filter((row) => !planned.has(identity(row))),
     };
   } catch (error) {
     const { message, path, code, details } = error;
