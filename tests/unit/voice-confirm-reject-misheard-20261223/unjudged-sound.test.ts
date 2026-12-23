@@ -302,10 +302,8 @@ describe("steady background noise", () => {
           call.inbound([frame]);
           await vi.advanceTimersByTimeAsync(20);
         }
-        for (const frame of call.prompt) {
-          onTransmitted?.(frame);
-        }
-        for (const _frame of call.prompt) {
+        for (const frame of call.prompt) onTransmitted?.(frame);
+        for (let i = 0; i < call.prompt.length; i++) {
           call.inbound([SILENT_FRAME()]);
           await vi.advanceTimersByTimeAsync(20);
         }
