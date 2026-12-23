@@ -32,6 +32,8 @@ TIMING_MODULE_MEMBER = f"{PBX_PREFIX}/lib/asterisk/modules/{REQUIRED_TIMING_MODU
 ELF_MAGIC = b"\x7fELF"
 RECONSTRUCTED_TRACK_NAMES = ("caller-rtp.wav", "return-rtp.wav")
 FRAME_MS = SAMPLES * 1000 // RATE
+# The comparison schedule leaves 200 ms between the end of the second clip and BYE, and every pause
+# delays that end. Using up more than half of it means the host was too slow for a fair comparison.
 MAX_SEND_PAUSE_MS = 100
 
 
