@@ -317,6 +317,7 @@ test("audio that did not come in on the UA's RTP cannot stand in for the caller"
   const report = judge(run);
   assert.equal(report.verdicts.callerSource, "not_ua_rtp");
   assert.equal(report.callerSource.foreignFrames, 24);
+  assert.equal(report.injection.pathDelayUs, null);
   assert.equal(report.verdicts.cutoff, null);
 });
 
@@ -379,6 +380,16 @@ for (const [name, mutate, message] of [
     assert.throws(() => judge(run), message);
   });
 }
+
+test("noise that passes for the interruption is refused", () => {
+  const run = synthesize();
+  run.wavs = { first: run.wavs.first, noise: run.wavs.interrupt };
+  run.caller.sent = run.caller.sent.map(([atUs, label]) => [
+    atUs,
+    label === "interrupt" ? "noise" : label,
+  ]);
+  assert.throws(() => judge(run), /onset_outside_interruption/u);
+});
 
 test("records that contradict each other on the return audio are inconsistent", () => {
   const run = synthesize({ reachesUa: false });

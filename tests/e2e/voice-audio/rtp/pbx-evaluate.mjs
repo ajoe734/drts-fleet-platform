@@ -235,7 +235,10 @@ function judgeCallerSource(ingress, callerPackets) {
   };
 }
 
-/** Compares the UA's encoded RTP with the PCM it was given, frame by frame. */
+/**
+ * Compares the UA's encoded RTP with the PCM it was given, frame by frame, and
+ * labels every packet with its step in the script.
+ */
 function compareInjection(packets, caller, wavs) {
   const queues = new Map(
     Object.entries(wavs).map(([label, wav]) => [label, wavKeys(wav)]),
@@ -268,12 +271,20 @@ function compareInjection(packets, caller, wavs) {
     );
   requireValue(pairs, "injected_audio_mismatch");
   const matched = pairs.filter(({ frame }) => frame);
+  const spoken = matched.filter(({ frame }) => queues.has(frame.label));
   return {
-    comparedFrames: matched.length,
-    speechFrames: matched.filter(({ frame }) => queues.has(frame.label)).length,
-    pathDelayUs: median(
-      matched.map(({ packet, frame }) => packet.atUs - frame.atUs),
-    ),
+    packets: pairs.map(({ packet, frame }) => ({
+      ...packet,
+      label: frame?.label,
+    })),
+    injection: {
+      comparedFrames: matched.length,
+      speechFrames: spoken.length,
+      // Silence alone cannot show which packet carries which frame.
+      pathDelayUs: median(
+        spoken.map(({ packet, frame }) => packet.atUs - frame.atUs),
+      ),
+    },
   };
 }
 
@@ -324,6 +335,8 @@ function judgeCutoff(packets, selector) {
       speech.speechCandidate &&
       !speech.likelyEcho,
   );
+  // The noise before it must not have passed for the interruption.
+  requireValue(onset.label === "interrupt", "onset_outside_interruption");
   const lastOld = packets.findLast(
     ({ attribution }) =>
       attribution?.playbackIdHash === selector.oldPlaybackIdHash,
@@ -545,7 +558,11 @@ export function evaluateRun({
   const callIdHash = id("call", call.callId);
   const bound = bindCall(call, caller, peer);
   const counters = compareCounters(bound, caller);
-  const injection = compareInjection(bound.tracks.caller, caller, wavs);
+  const { packets: labelled, injection } = compareInjection(
+    bound.tracks.caller,
+    caller,
+    wavs,
+  );
   const callee = attributeReturn(bound.tracks.callee, peer, callIdHash, id);
   const returnAudio = judgeReturn(callee, peer, caller, uaReceivedWav);
   requireValue(
@@ -555,11 +572,12 @@ export function evaluateRun({
   const callerSource = judgeCallerSource(peer.ingress, bound.tracks.caller);
 
   const originMs = Math.floor(call.answeredUs / 1000);
-  const attributed = new Map(
-    bound.tracks.callee.map((packet, index) => [packet, callee[index]]),
-  );
+  const annotated = new Map([
+    ...bound.tracks.caller.map((packet, index) => [packet, labelled[index]]),
+    ...bound.tracks.callee.map((packet, index) => [packet, callee[index]]),
+  ]);
   const merged = call.packets.map((packet) => ({
-    ...(attributed.get(packet) ?? packet),
+    ...annotated.get(packet),
     callIdHash,
   }));
   let tracks = null;
