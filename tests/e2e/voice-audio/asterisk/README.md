@@ -316,8 +316,11 @@ d="$v/asterisk"
 timeout 30s node --test "$d/in-call-observation.test.mjs"
 timeout 100s node --expose-gc --test "$d"/*.test.mjs
 timeout 110s node --test "$v"/{compose,evidence,rtp}/*.test.mjs
-npx eslint --max-warnings=0 "$d"/*.mjs
+timeout 60s node_modules/.bin/vitest run "$d/in-call-observation.node.test.ts" --maxWorkers=1
+npx eslint --max-warnings=0 "$d"/*.mjs "$d"/*.ts
 ```
+
+CI's root Vitest run collects only `*.test.ts` files under `tests/e2e`. [`in-call-observation.node.test.ts`](./in-call-observation.node.test.ts) therefore runs the suite in one child process with a 15 s limit and requires 54 passing results with none skipped, todo or cancelled. Update its count when a case is added or removed. The other `.test.mjs` suites here have no CI entry and run only through the commands above.
 
 | Finding or check                         | Source and coverage                                                                                                                                            | Node 22.23.2 offline evidence at `d94260041`                                                        |
 | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -326,7 +329,9 @@ npx eslint --max-warnings=0 "$d"/*.mjs
 | Complete records judged as before        | `verifyLifecycleEvidence` and `judgeReadiness` against the base versions                                                                                       | Identical verdicts for 60,000 generated valid, edited and malformed records                         |
 | Full Asterisk suite                      | Failure order, seven cleanup counters, stop timeouts, UA identity, RTP and cancellation                                                                        | 423/423 passed, 0 skipped (exit 0). Base 368/368                                                    |
 | Adjacent contracts                       | COMPOSE, evidence and RTP suites, not modified                                                                                                                 | 1602/1602 passed, 0 skipped (exit 0)                                                                |
-| Lint                                     | All `.mjs` files in this directory                                                                                                                             | Exit 0, no findings                                                                                 |
+| CI entry                                 | [`in-call-observation.node.test.ts`](./in-call-observation.node.test.ts), added after `d94260041` with the other code unchanged                                | `vitest list` 1394 → 1395 files, the new entry being the only difference. 1/1 passed (exit 0)       |
+| CI entry rejects a bad suite             | Isolated copy with one failing, skipped, todo or uncounted case, or a hang                                                                                     | Each exits 1 for the injected reason. The unmodified and restored copies exit 0                     |
+| Lint                                     | All `.mjs` and `.ts` files in this directory                                                                                                                   | Exit 0, no findings                                                                                 |
 
 These results are offline evidence only. After merge, `VOICE-E2E-ASTERISK-001` wires its real adapters to `probeInCall` and `probeChannelEnd` from the [hosted probe sources](#hosted-probe-sources).
 
