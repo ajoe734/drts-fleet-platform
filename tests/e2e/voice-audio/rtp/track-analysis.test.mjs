@@ -60,6 +60,7 @@ test("baseline: clean 10-packet track has zero loss/duplicate/reorder/jitter and
     lostPacketCount: 0,
     packetLossRate: 0,
     jitterMs: 0,
+    senderPauses: [],
   });
 
   const reconstruction = reconstructTrackPcm(packets);
