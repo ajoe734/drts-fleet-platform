@@ -269,11 +269,11 @@ const ECHO_RETURN_MS = 1_000;
  * the loudest packet of a prompt stays within twice its own 95th percentile. */
 const CALLER_OVER_ECHO = 2;
 const LOUD_PERCENTILE = 0.95;
-/** Steady noise fills the pauses of the prompt as well, an echo does not. It
- * stays within both of these margins. The second one bounds it on a line that
- * also returns an echo. */
+/** Steady noise fills the pauses of the prompt as well, an echo does not. In
+ * the telephone band its packets stay within both of these margins. The second
+ * one bounds it on a line that also returns an echo. */
 const NOISE_OVER_LOUD = 1.25;
-const NOISE_OVER_QUIET = 2;
+const NOISE_OVER_QUIET = 1.5;
 const QUIET_PERCENTILE = 0.05;
 /** Half a second of carrier packets during playback makes a measurement. */
 const MIN_LINE_PACKETS = 25;

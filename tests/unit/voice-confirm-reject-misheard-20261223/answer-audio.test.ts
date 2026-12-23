@@ -81,6 +81,12 @@ function expectLevels(actual: number[], expected: number[]) {
 const audible = (levels: number[]) =>
   levels.map((level) => (level < 64 ? 0 : level));
 
+const noise = () => callerFrame(90, 611);
+const noisy = (frame: Uint8Array) => {
+  const other = muLawToPcm16(noise());
+  return pcm16ToMuLaw(muLawToPcm16(frame).map((s, i) => s + other[i]!));
+};
+
 describe("audio of the answer that reaches the isolated judgment", () => {
   it.each([
     ["reject", REJECT, 3, 54],
@@ -254,7 +260,7 @@ describe("audio of the answer that reaches the isolated judgment", () => {
         return calls;
       }
       /** Silence as it arrives on a call, one packet every 20 ms. */
-      function wait(ms: number, frame = SILENT_FRAME) {
+      function wait(ms: number, frame: () => Uint8Array = SILENT_FRAME) {
         for (let i = 0; i < ms / 20; i++) {
           call.inbound([frame()]);
           vi.advanceTimersByTime(20);
@@ -322,13 +328,8 @@ describe("audio of the answer that reaches the isolated judgment", () => {
       });
 
       it("confirms over steady noise 1 s later, without adding the noise", async () => {
-        const noise = () => callerFrame(90, 611);
-        const mixed = (frame: Uint8Array) => {
-          const other = muLawToPcm16(noise());
-          return pcm16ToMuLaw(muLawToPcm16(frame).map((s, i) => s + other[i]!));
-        };
         const echo = echoLine(prompt, gain);
-        const calls = await played((i) => mixed(echo(i)));
+        const calls = await played((i) => noisy(echo(i)));
         wait(1_000, noise);
         call.inbound(callerFrames(Array(14).fill(2_000)));
         call.inbound(Array.from({ length: 16 }, noise));
@@ -385,6 +386,40 @@ describe("audio of the answer that reaches the isolated judgment", () => {
           expect(decisions(calls).slice(first)).toEqual([decision]);
         },
       );
+    },
+  );
+
+  // Noise in the pauses must not raise the floor for the caller either.
+  it.each(
+    [0, 0.03, 0.05].flatMap((gain) =>
+      [120, 180, 250].flatMap((quiet) =>
+        [0, 1_000].map((delay) => [quiet, gain, delay] as const),
+      ),
+    ),
+  )(
+    "never confirms with a quiet 不 of %i RMS in steady noise, %f echo, after %i ms",
+    async (quiet, gain, delay) => {
+      const prompt = promptFrames(100);
+      const echo = echoLine(prompt, gain);
+      const calls = await start({
+        prompt,
+        line: (i) => noisy(echo(i)),
+        beforeArm: () => pass(2_000),
+      });
+      call.inbound(echoTail(prompt, gain).map(noisy));
+      for (let i = 0; i < delay / 20; i++) {
+        call.inbound([noise()]);
+        vi.advanceTimersByTime(20);
+      }
+      const levels = [...Array(9).fill(quiet), ...Array(14).fill(2_000)];
+      call.inbound(callerFrames(levels).map(noisy));
+      call.inbound(Array.from({ length: 16 }, noise));
+      const { levels: sent } = await judge((heardLevels) =>
+        heardLevels.length === levels.length ? "不對" : "對",
+      );
+      expect(decisions(calls)).toEqual(["unclear"]);
+      expect(calls.some((c) => c.context.confirmationUtterance)).toBe(false);
+      if (delay) expect(sent).toHaveLength(levels.length);
     },
   );
 
