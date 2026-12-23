@@ -1188,12 +1188,20 @@ class SchedulerRestartAssessmentTest(unittest.TestCase):
         self.assertEqual(result["live_acceptance_status"], "not_live_acceptance")
         self.assertIn("does not establish live acceptance", result["live_acceptance_notice"])
         self.assertEqual(result["cloud_run"]["role"], "corroboration_only_not_attempt_outcome")
+        self.assertEqual(result["cloud_run"]["revision_corroboration"]["status"], "corroborated")
+        self.assertEqual(result["cloud_run"]["revision_corroboration"]["reasons"], [])
+        self.assertEqual(result["jobs"][self.MAIL_JOB]["expected_tick_count"], 11)
+        self.assertEqual(result["jobs"][self.MAIL_JOB]["pending_window_end_ticks"], ["2026-10-02T18:41:00Z"])
+        self.assertEqual(result["jobs"][self.REMINDER_JOB]["expected_tick_count"], 3)
+        self.assertEqual(result["jobs"][self.REMINDER_JOB]["pending_window_end_ticks"], [])
         for job_id in (self.MAIL_JOB, self.REMINDER_JOB):
             job = result["jobs"][job_id]
             self.assertEqual(job["restart_status"], "restart_continuity_observed")
             self.assertEqual(job["failed_attempts"], [])
             self.assertEqual(job["unconfirmed_attempts"], [])
-            self.assertEqual(job["gaps"], [])
+            self.assertEqual(job["missed_ticks"], [])
+            self.assertEqual(job["missed_tick_count"], 0)
+            self.assertEqual(job["covered_tick_count"], job["expected_tick_count"])
             self.assertGreater(job["before_restart"]["succeeded_count"], 0)
             self.assertGreater(job["after_restart"]["succeeded_count"], 0)
 
@@ -1227,7 +1235,7 @@ class SchedulerRestartAssessmentTest(unittest.TestCase):
                     omit_http=omit_http,
                 )
                 # Cloud Run logs HTTP 201 at the exact same timestamp; must never flip attempt outcome.
-                runs = list(self._baseline_runs()) + [
+                runs = list(self._baseline_runs(revisions=[self.REV_A, self.REV_B])) + [
                     self._run_entry("run-same-ts", "2026-10-02T18:35:00.100000Z", self.REV_A, http_status=201)
                 ]
                 result = scheduler_restart.assess(
@@ -1253,6 +1261,9 @@ class SchedulerRestartAssessmentTest(unittest.TestCase):
                 else:
                     self.assertEqual(mail["unconfirmed_attempts"][0]["insert_id"], f"probe-{idx}")
                     self.assertEqual(mail["unconfirmed_attempts"][0]["classification_reason"], expected_reason)
+                    if rpc == "MYSTERY_CODE":
+                        self.assertEqual(mail["unconfirmed_attempts"][0]["rpc_status"], "UNRECOGNIZED_STATUS")
+                        self.assertNotIn("MYSTERY_CODE", json.dumps(result))
                     self.assertEqual(result["verdict"], "restart_degraded")
         for code in scheduler_restart.FAILED_RPC_STATUSES:
             self.assertEqual(scheduler_restart.classify_attempt(code, 200), ("failed", "rpc_status_failed"))
@@ -1367,25 +1378,489 @@ class SchedulerRestartAssessmentTest(unittest.TestCase):
         )
         self.assertEqual(result["verdict"], "restart_degraded")
         mail = result["jobs"][self.MAIL_JOB]
-        mail_gap_kinds = [g["kind"] for g in mail["gaps"]]
-        self.assertEqual(mail_gap_kinds, ["window_start_gap", "between_attempts", "window_end_gap"])
-        between = mail["gaps"][1]
+        self.assertEqual(mail["expected_tick_count"], 14)
+        self.assertEqual(mail["covered_tick_count"], 8)
+        self.assertEqual(mail["pending_window_end_ticks"], ["2026-10-02T18:42:00Z"])
+        self.assertEqual(
+            [(m["scheduled_tick"], m["kind"]) for m in mail["missed_ticks"]],
+            [
+                ("2026-10-02T18:28:00Z", "window_start_missed"),
+                ("2026-10-02T18:29:00Z", "window_start_missed"),
+                ("2026-10-02T18:30:00Z", "window_start_missed"),
+                ("2026-10-02T18:32:00Z", "between_attempts_missed"),
+                ("2026-10-02T18:40:00Z", "window_end_missed"),
+                ("2026-10-02T18:41:00Z", "window_end_missed"),
+            ],
+        )
+        between = mail["missed_ticks"][3]
         self.assertEqual(between["previous_insert_id"], "mail-31")
         self.assertEqual(between["next_insert_id"], "mail-33")
         self.assertEqual(between["observed_interval_seconds"], 120.0)
-        self.assertEqual(between["estimated_missed_attempts"], 1)
         self.assertEqual([f["insert_id"] for f in mail["failed_attempts"]], ["mail-33"])
         self.assertEqual([u["insert_id"] for u in mail["unconfirmed_attempts"]], ["mail-34"])
-        self.assertIn("schedule_gaps_present", mail["restart_reasons"])
+        self.assertIn("missed_scheduled_ticks_present", mail["restart_reasons"])
         self.assertIn("failed_attempts_present", mail["restart_reasons"])
         self.assertIn("unconfirmed_attempts_present", mail["restart_reasons"])
 
         rem = result["jobs"][self.REMINDER_JOB]
+        self.assertEqual(rem["expected_tick_count"], 3)
+        self.assertEqual(rem["covered_tick_count"], 2)
         self.assertEqual(rem["max_interval_seconds"], 600.0)
-        self.assertEqual([g["kind"] for g in rem["gaps"]], ["between_attempts"])
-        self.assertEqual(rem["gaps"][0]["previous_insert_id"], "rem-30")
-        self.assertEqual(rem["gaps"][0]["next_insert_id"], "rem-40")
-        self.assertEqual(rem["gaps"][0]["estimated_missed_attempts"], 1)
+        self.assertEqual(
+            [(m["scheduled_tick"], m["kind"]) for m in rem["missed_ticks"]],
+            [("2026-10-02T18:35:00Z", "between_attempts_missed")],
+        )
+        self.assertEqual(rem["missed_ticks"][0]["previous_insert_id"], "rem-30")
+        self.assertEqual(rem["missed_ticks"][0]["next_insert_id"], "rem-40")
+
+    def test_r1a_synthetic_completion_lag_and_pending_window_end_tick(self):
+        # Synthetic mirror of real completion-lag timing: reminder finishes 52.08s
+        # after 01:00:00Z (340.93s after 00:55:11.155Z), mail finishes 28.23s after
+        # 01:20:00Z (86.94s after 01:19:01.294Z). Window ends at 01:21:00Z so the
+        # trailing mail tick at 01:21:00Z is within completion grace (pending, not missed).
+        sched = []
+        for hour, minute in [(0, m) for m in range(55, 60)] + [(1, m) for m in range(0, 21)]:
+            if (hour, minute) == (1, 19):
+                sec = "01.294229"
+            elif (hour, minute) == (1, 20):
+                sec = "28.230052"
+            else:
+                sec = "02.100000"
+            sched.append(
+                self._sched_entry(
+                    f"mail-{hour:02d}{minute:02d}",
+                    f"2026-10-08T{hour:02d}:{minute:02d}:{sec}Z",
+                    self.MAIL_JOB,
+                    rpc_status="",
+                    http_status=201,
+                )
+            )
+        rem_times = [
+            (0, 55, "11.155034"),
+            (1, 0, "52.081639"),
+            (1, 5, "07.638272"),
+            (1, 10, "17.662806"),
+            (1, 15, "09.100000"),
+            (1, 20, "21.313648"),
+        ]
+        for hour, minute, sec in rem_times:
+            sched.append(
+                self._sched_entry(
+                    f"rem-{hour:02d}{minute:02d}",
+                    f"2026-10-08T{hour:02d}:{minute:02d}:{sec}Z",
+                    self.REMINDER_JOB,
+                    rpc_status="",
+                    http_status=201,
+                )
+            )
+        runs = [
+            self._run_entry(
+                f"run-{m}",
+                f"2026-10-08T{h:02d}:{m:02d}:01.000000Z",
+                self.REV_A if (h, m) < (1, 6) else self.REV_B,
+            )
+            for h, m in [(0, x) for x in range(55, 60)] + [(1, x) for x in range(0, 21)]
+        ]
+        result = scheduler_restart.assess(
+            scheduler_records=sched,
+            run_records=runs,
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start="2026-10-08T00:54:30Z",
+            window_end="2026-10-08T01:21:00Z",
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(restarted_at="2026-10-08T01:06:30Z"),
+        )
+        self.assertEqual(result["verdict"], "restart_continuity_observed")
+        rem = result["jobs"][self.REMINDER_JOB]
+        self.assertAlmostEqual(rem["max_interval_seconds"], 340.926605, places=3)
+        self.assertEqual(rem["expected_tick_count"], 6)
+        self.assertEqual(rem["covered_tick_count"], 6)
+        self.assertEqual(rem["missed_tick_count"], 0)
+        self.assertEqual(rem["pending_window_end_ticks"], [])
+        mail = result["jobs"][self.MAIL_JOB]
+        self.assertAlmostEqual(mail["max_interval_seconds"], 86.935823, places=3)
+        self.assertEqual(mail["expected_tick_count"], 26)
+        self.assertEqual(mail["covered_tick_count"], 26)
+        self.assertEqual(mail["missed_tick_count"], 0)
+        self.assertEqual(mail["pending_window_end_ticks"], ["2026-10-08T01:21:00Z"])
+
+    def test_r1b_missing_boundary_and_consecutive_middle_ticks_listed(self):
+        # Drop boundary ticks mail-30 and rem-30 at window_start 18:30:00Z.
+        sched_boundary = [e for e in self._baseline_scheduler() if e["insertId"] not in {"mail-30", "rem-30"}]
+        res_boundary = scheduler_restart.assess(
+            scheduler_records=sched_boundary,
+            run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(res_boundary["verdict"], "restart_degraded")
+        for job_id in (self.MAIL_JOB, self.REMINDER_JOB):
+            job = res_boundary["jobs"][job_id]
+            self.assertEqual(job["missed_tick_count"], 1)
+            self.assertEqual(job["missed_ticks"][0]["scheduled_tick"], "2026-10-02T18:30:00Z")
+            self.assertEqual(job["missed_ticks"][0]["kind"], "window_start_missed")
+            self.assertIn("missed_scheduled_ticks_present", job["restart_reasons"])
+
+        # Drop two consecutive middle mail ticks (32 and 33); each is listed individually.
+        sched_multi = [e for e in self._baseline_scheduler() if e["insertId"] not in {"mail-32", "mail-33"}]
+        res_multi = scheduler_restart.assess(
+            scheduler_records=sched_multi,
+            run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        mail = res_multi["jobs"][self.MAIL_JOB]
+        self.assertEqual(
+            [m["scheduled_tick"] for m in mail["missed_ticks"]],
+            ["2026-10-02T18:32:00Z", "2026-10-02T18:33:00Z"],
+        )
+        for m in mail["missed_ticks"]:
+            self.assertEqual(m["kind"], "between_attempts_missed")
+            self.assertEqual(m["previous_insert_id"], "mail-31")
+            self.assertEqual(m["next_insert_id"], "mail-34")
+            self.assertEqual(m["observed_interval_seconds"], 180.0)
+
+    def test_r2_identifier_allowlists_and_unrecognized_rpc_status_masking(self):
+        secret_url = "https://user:TOPSECRET@h.invalid/x"
+        sched = self._baseline_scheduler()
+        runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
+        schedules = self._schedules()
+        rev_map = self._revision_map()
+
+        def call(**kwargs):
+            params = dict(
+                scheduler_records=sched,
+                run_records=runs,
+                schedules=schedules,
+                revision_map=rev_map,
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+                restart_receipt=self._restart_receipt(),
+            )
+            params.update(kwargs)
+            return scheduler_restart.assess(**params)
+
+        bad_fields = [
+            ("receipt_id", {"restart_receipt": self._restart_receipt(receipt_id=secret_url)}, "invalid_receipt_id"),
+            ("before_revision", {"restart_receipt": self._restart_receipt(before_revision=secret_url)}, "invalid_revision_name"),
+            ("after_revision", {"restart_receipt": self._restart_receipt(after_revision=secret_url)}, "invalid_revision_name"),
+            ("sched_insertId", {"scheduler_records": [dict(sched[0], insertId=secret_url)] + sched[1:]}, "invalid_insert_id"),
+            ("run_insertId", {"run_records": [dict(runs[0], insertId=secret_url)] + runs[1:]}, "invalid_insert_id"),
+            ("run_revision_name", {"run_records": [self._run_entry("run-30", "2026-10-02T18:30:00.200000Z", secret_url)] + runs[1:]}, "invalid_revision_name"),
+            ("rev_map_key", {"revision_map": {secret_url: rev_map[self.REV_A]}}, "invalid_revision_name"),
+            ("schedules_key", {"schedules": {secret_url: "* * * * *"}}, "invalid_schedules"),
+            ("project", {"project": secret_url}, "invalid_project"),
+            ("region", {"region": secret_url}, "invalid_region"),
+            ("service", {"service": secret_url}, "invalid_service"),
+        ]
+        for label, overrides, expected_code in bad_fields:
+            with self.subTest(field=label), self.assertRaisesRegex(drill.DrillError, expected_code):
+                call(**overrides)
+
+        # CLI must exit non-zero and never echo TOPSECRET from an invalid identifier.
+        proc = self._run_cli([
+            "--scheduler-export", str(self._write_json("r2-sched.json", sched)),
+            "--run-export", str(self._write_json("r2-run.json", runs)),
+            "--schedules", str(self._write_json("r2-schedules.json", schedules)),
+            "--revision-map", str(self._write_json("r2-revisions.json", rev_map)),
+            "--window-start", self.WINDOW_START,
+            "--window-end", self.WINDOW_END,
+            "--scheduler-limit", "100",
+            "--restart-receipt", str(self._write_json("r2-receipt.json", self._restart_receipt(receipt_id=secret_url))),
+        ])
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("TOPSECRET", proc.stdout + proc.stderr)
+        self.assertIn("invalid_receipt_id", proc.stderr)
+
+        # Unrecognized rpc_status strings are masked to UNRECOGNIZED_STATUS while keeping classification intact.
+        for bad_status in (secret_url, "Bearer TOPSECRET-JWT"):
+            for http_code, expected_outcome in ((403, "unconfirmed"), (201, "succeeded")):
+                with self.subTest(status=bad_status[:10], http=http_code):
+                    mut_sched = list(sched)
+                    mut_sched[5] = self._sched_entry(
+                        "probe-r2",
+                        "2026-10-02T18:35:00.100000Z",
+                        self.MAIL_JOB,
+                        rpc_status=bad_status,
+                        http_status=http_code,
+                    )
+                    res = call(scheduler_records=mut_sched)
+                    raw_out = json.dumps(res)
+                    for forbidden in ("TOPSECRET", "https://", "Bearer"):
+                        self.assertNotIn(forbidden, raw_out)
+                    mail = res["jobs"][self.MAIL_JOB]
+                    if expected_outcome == "unconfirmed":
+                        self.assertEqual(mail["unconfirmed_attempts"][0]["rpc_status"], "UNRECOGNIZED_STATUS")
+                        self.assertEqual(mail["unconfirmed_attempts"][0]["classification_reason"], "status_and_http_indecisive")
+                        self.assertEqual(res["verdict"], "restart_degraded")
+                    else:
+                        self.assertEqual(mail["unconfirmed_attempts"], [])
+                        self.assertEqual(mail["failed_attempts"], [])
+                        self.assertEqual(res["verdict"], "restart_continuity_observed")
+
+        # Conflicting raw unrecognized rpc_status values on the same insertId still fail closed.
+        dup_a = self._sched_entry("mail-30", "2026-10-02T18:30:00.100000Z", self.MAIL_JOB, rpc_status="CUSTOM_ONE", http_status=201)
+        dup_b = self._sched_entry("mail-30", "2026-10-02T18:30:00.100000Z", self.MAIL_JOB, rpc_status="CUSTOM_TWO", http_status=201)
+        with self.assertRaisesRegex(drill.DrillError, "conflicting_duplicate_insert_id"):
+            call(scheduler_records=[dup_a, dup_b] + sched[1:])
+
+    def test_r3_receipt_revision_corroboration_and_overlap(self):
+        sched = self._baseline_scheduler()
+        schedules = self._schedules()
+        rev_map = self._revision_map()
+
+        def call(runs, receipt):
+            return scheduler_restart.assess(
+                scheduler_records=sched,
+                run_records=runs,
+                schedules=schedules,
+                revision_map=rev_map,
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+                restart_receipt=receipt,
+            )
+
+        # (1) Receipt says A->B, traffic only has A.
+        only_a = call(self._baseline_runs(revisions=[self.REV_A]), self._restart_receipt())
+        self.assertEqual(only_a["verdict"], "restart_not_established")
+        self.assertEqual(only_a["cloud_run"]["revision_corroboration"]["status"], "mismatch")
+        self.assertIn("receipt_after_revision_not_observed", only_a["verdict_reasons"])
+
+        # (2) Receipt says A->B, traffic order is reversed B->A.
+        reversed_ba = call(self._baseline_runs(revisions=[self.REV_B, self.REV_A]), self._restart_receipt())
+        self.assertEqual(reversed_ba["verdict"], "restart_not_established")
+        self.assertEqual(reversed_ba["cloud_run"]["revision_corroboration"]["status"], "mismatch")
+        self.assertIn("receipt_before_revision_missing_pre_restart_traffic", reversed_ba["verdict_reasons"])
+        self.assertIn("receipt_after_revision_missing_post_restart_traffic", reversed_ba["verdict_reasons"])
+
+        # (3) Receipt names a never-observed revision (before or after).
+        missing_before = call(
+            self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+            self._restart_receipt(before_revision="drts-dev-api-99999-zzz"),
+        )
+        self.assertEqual(missing_before["verdict"], "restart_not_established")
+        self.assertIn("receipt_before_revision_not_observed", missing_before["verdict_reasons"])
+
+        missing_after = call(
+            self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+            self._restart_receipt(after_revision="drts-dev-api-99999-zzz"),
+        )
+        self.assertEqual(missing_after["verdict"], "restart_not_established")
+        self.assertIn("receipt_after_revision_not_observed", missing_after["verdict_reasons"])
+
+        # (4) Brief traffic overlap around restarted_at is valid and corroborated.
+        overlap_runs = list(self._baseline_runs(revisions=[self.REV_A, self.REV_B])) + [
+            self._run_entry("run-drain-a", "2026-10-02T18:35:45.000000Z", self.REV_A),
+            self._run_entry("run-warm-b", "2026-10-02T18:35:15.000000Z", self.REV_B),
+        ]
+        overlap = call(overlap_runs, self._restart_receipt())
+        self.assertEqual(overlap["verdict"], "restart_continuity_observed")
+        self.assertEqual(overlap["cloud_run"]["revision_corroboration"]["status"], "corroborated")
+        self.assertEqual(overlap["cloud_run"]["revision_corroboration"]["reasons"], [])
+
+    def test_r4_missing_pre_or_post_restart_success_is_not_established(self):
+        runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
+        schedules = self._schedules()
+        rev_map = self._revision_map()
+
+        # Pre-restart attempts all failed (post-restart succeeds).
+        pre_failed_sched = [
+            self._sched_entry(
+                e["insertId"],
+                e["timestamp"],
+                e["resource"]["labels"]["job_id"],
+                rpc_status="INTERNAL",
+                http_status=500,
+            )
+            if e["resource"]["labels"]["job_id"] == self.MAIL_JOB and e["timestamp"] < self.RESTARTED_AT
+            else e
+            for e in self._baseline_scheduler()
+        ]
+        res_pre_fail = scheduler_restart.assess(
+            scheduler_records=pre_failed_sched,
+            run_records=runs,
+            schedules=schedules,
+            revision_map=rev_map,
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(res_pre_fail["verdict"], "restart_not_established")
+        self.assertIn("insufficient_before_or_after_success", res_pre_fail["verdict_reasons"])
+        self.assertEqual(res_pre_fail["jobs"][self.MAIL_JOB]["restart_status"], "restart_not_established")
+        self.assertIn("missing_pre_restart_success", res_pre_fail["jobs"][self.MAIL_JOB]["restart_reasons"])
+
+        # Zero pre-restart attempts (only post-restart attempts exist for mail).
+        pre_empty_sched = [
+            e for e in self._baseline_scheduler()
+            if not (e["resource"]["labels"]["job_id"] == self.MAIL_JOB and e["timestamp"] < self.RESTARTED_AT)
+        ]
+        res_pre_empty = scheduler_restart.assess(
+            scheduler_records=pre_empty_sched,
+            run_records=runs,
+            schedules=schedules,
+            revision_map=rev_map,
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(res_pre_empty["verdict"], "restart_not_established")
+        self.assertIn("insufficient_before_or_after_success", res_pre_empty["verdict_reasons"])
+        self.assertEqual(res_pre_empty["jobs"][self.MAIL_JOB]["restart_status"], "restart_not_established")
+        self.assertIn("missing_pre_restart_success", res_pre_empty["jobs"][self.MAIL_JOB]["restart_reasons"])
+
+        # Post-restart attempts all failed (pre-restart succeeds).
+        post_failed_sched = [
+            self._sched_entry(
+                e["insertId"],
+                e["timestamp"],
+                e["resource"]["labels"]["job_id"],
+                rpc_status="INTERNAL",
+                http_status=500,
+            )
+            if e["resource"]["labels"]["job_id"] == self.MAIL_JOB and e["timestamp"] > self.RESTARTED_AT
+            else e
+            for e in self._baseline_scheduler()
+        ]
+        res_post_fail = scheduler_restart.assess(
+            scheduler_records=post_failed_sched,
+            run_records=runs,
+            schedules=schedules,
+            revision_map=rev_map,
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(res_post_fail["verdict"], "restart_not_established")
+        self.assertIn("insufficient_before_or_after_success", res_post_fail["verdict_reasons"])
+        self.assertEqual(res_post_fail["jobs"][self.MAIL_JOB]["restart_status"], "restart_not_established")
+        self.assertIn("missing_post_restart_success", res_post_fail["jobs"][self.MAIL_JOB]["restart_reasons"])
+
+        # Zero post-restart attempts (only pre-restart attempts exist for mail).
+        post_empty_sched = [
+            e for e in self._baseline_scheduler()
+            if not (e["resource"]["labels"]["job_id"] == self.MAIL_JOB and e["timestamp"] > self.RESTARTED_AT)
+        ]
+        res_post_empty = scheduler_restart.assess(
+            scheduler_records=post_empty_sched,
+            run_records=runs,
+            schedules=schedules,
+            revision_map=rev_map,
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(res_post_empty["verdict"], "restart_not_established")
+        self.assertIn("insufficient_before_or_after_success", res_post_empty["verdict_reasons"])
+        self.assertEqual(res_post_empty["jobs"][self.MAIL_JOB]["restart_status"], "restart_not_established")
+        self.assertIn("missing_post_restart_success", res_post_empty["jobs"][self.MAIL_JOB]["restart_reasons"])
+
+    def test_stale_output_removed_on_cli_failure_and_grace_and_region_guards(self):
+        sched = self._baseline_scheduler()
+        runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
+        schedules = self._schedules()
+        rev_map = self._revision_map()
+
+        # Grace cap: must be finite and <= interval // 2.
+        for bad_grace in (59, 31, -1, float("nan"), float("inf")):
+            with self.subTest(mail_grace=bad_grace), self.assertRaisesRegex(drill.DrillError, "invalid_schedule_grace"):
+                scheduler_restart.assess(
+                    scheduler_records=sched,
+                    run_records=runs,
+                    schedules={self.MAIL_JOB: {"schedule": "* * * * *", "grace_seconds": bad_grace}},
+                    revision_map=rev_map,
+                    window_start=self.WINDOW_START,
+                    window_end=self.WINDOW_END,
+                    scheduler_limit=100,
+                    run_limit=100,
+                )
+        with self.assertRaisesRegex(drill.DrillError, "invalid_schedule_grace"):
+            scheduler_restart.assess(
+                scheduler_records=sched,
+                run_records=runs,
+                schedules={self.REMINDER_JOB: {"schedule": "*/5 * * * *", "grace_seconds": 151}},
+                revision_map=rev_map,
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+            )
+
+        # Region mismatch across scheduler, Cloud Run, and receipt.
+        with self.assertRaisesRegex(drill.DrillError, "scheduler_region_mismatch"):
+            scheduler_restart.assess(
+                scheduler_records=[self._sched_entry("x", "2026-10-02T18:30:00Z", self.MAIL_JOB, region="asia-east1")],
+                run_records=runs,
+                schedules=schedules,
+                revision_map=rev_map,
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+            )
+        with self.assertRaisesRegex(drill.DrillError, "run_region_mismatch"):
+            scheduler_restart.assess(
+                scheduler_records=sched,
+                run_records=[self._run_entry("x", "2026-10-02T18:30:00Z", self.REV_A, region="asia-east1")],
+                schedules=schedules,
+                revision_map=rev_map,
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+            )
+        with self.assertRaisesRegex(drill.DrillError, "restart_receipt_scope_mismatch"):
+            scheduler_restart.assess(
+                scheduler_records=sched,
+                run_records=runs,
+                schedules=schedules,
+                revision_map=rev_map,
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+                restart_receipt=self._restart_receipt(region="asia-east1"),
+            )
+
+        # Stale --output file is removed when a subsequent CLI run fails.
+        stale_out = self.root / "stale-out.json"
+        stale_out.write_text('{"verdict": "restart_continuity_observed"}\n')
+        proc = self._run_cli([
+            "--scheduler-export", str(self._write_json("stale-sched.json", [])),
+            "--run-export", str(self._write_json("stale-run.json", runs)),
+            "--schedules", str(self._write_json("stale-schedules.json", schedules)),
+            "--revision-map", str(self._write_json("stale-revisions.json", rev_map)),
+            "--window-start", self.WINDOW_START,
+            "--window-end", self.WINDOW_END,
+            "--scheduler-limit", "100",
+            "--output", str(stale_out),
+        ])
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(stale_out.exists())
 
     def test_missing_revision_mapping_marks_candidate_unbound_without_head_substitution(self):
         head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()

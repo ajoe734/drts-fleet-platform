@@ -9,6 +9,7 @@ Output is sanitized and never establishes live acceptance.
 import argparse
 import datetime as dt
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -45,6 +46,11 @@ ALLOWED_RESTART_TYPES = frozenset({
     "controlled_instance_restart",
 })
 
+EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+GCP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+UNRECOGNIZED_RPC_STATUS = "UNRECOGNIZED_STATUS"
+
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^(?:[^\s@]+@)?(sha256:[0-9a-f]{64})$")
 FRAC_RE = re.compile(r"\.(\d+)(?=(?:Z|[+-]\d{2}:?\d{2})$)")
@@ -70,30 +76,61 @@ def format_utc_timestamp(ts_utc, extra_nanos=""):
     return ts_utc.strftime("%Y-%m-%dT%H:%M:%S.%f") + extra_nanos + "Z"
 
 
-def parse_cron_interval_seconds(expr):
+def _utc_epoch_seconds(ts_utc):
+    delta = ts_utc - EPOCH_UTC
+    return delta.days * 86400 + delta.seconds
+
+
+def generate_window_ticks(win_start_utc, win_start_nanos, win_end_utc, *, interval_seconds, phase_seconds):
+    """Return every scheduled UTC tick T with win_start <= T <= win_end."""
+    start_sec = _utc_epoch_seconds(win_start_utc)
+    if win_start_utc.microsecond > 0 or bool(win_start_nanos):
+        start_sec += 1
+    end_sec = _utc_epoch_seconds(win_end_utc)
+    remainder = (start_sec - phase_seconds) % interval_seconds
+    first_sec = start_sec if remainder == 0 else start_sec + (interval_seconds - remainder)
+    ticks = []
+    tick_sec = first_sec
+    while tick_sec <= end_sec:
+        ticks.append(EPOCH_UTC + dt.timedelta(seconds=tick_sec))
+        tick_sec += interval_seconds
+    return ticks
+
+
+def sanitize_rpc_status(rpc_status):
+    if rpc_status is None or rpc_status == "" or rpc_status == "OK" or rpc_status in FAILED_RPC_STATUSES:
+        return rpc_status
+    return UNRECOGNIZED_RPC_STATUS
+
+
+def parse_cron_schedule(expr):
     require(isinstance(expr, str) and bool(expr.strip()), "unsupported_or_invalid_schedule")
     parts = expr.strip().split()
     require(len(parts) == 5, "unsupported_or_invalid_schedule")
     minute, hour, dom, month, dow = parts
     require(dom == "*" and month == "*" and dow == "*", "unsupported_or_invalid_schedule")
     if minute == "*" and hour == "*":
-        return 60
+        return {"interval_seconds": 60, "phase_seconds": 0}
     minute_step = STEP_RE.fullmatch(minute)
     if minute_step and hour == "*":
         step = int(minute_step.group(1))
         require(1 <= step <= 59 and 60 % step == 0, "unsupported_or_invalid_schedule")
-        return step * 60
+        return {"interval_seconds": step * 60, "phase_seconds": 0}
     if INT_RE.fullmatch(minute):
         minute_val = int(minute)
         require(0 <= minute_val <= 59, "unsupported_or_invalid_schedule")
         if hour == "*":
-            return 3600
+            return {"interval_seconds": 3600, "phase_seconds": minute_val * 60}
         hour_step = STEP_RE.fullmatch(hour)
         if hour_step:
             step = int(hour_step.group(1))
             require(1 <= step <= 23 and 24 % step == 0, "unsupported_or_invalid_schedule")
-            return step * 3600
+            return {"interval_seconds": step * 3600, "phase_seconds": minute_val * 60}
     raise DrillError("unsupported_or_invalid_schedule")
+
+
+def parse_cron_interval_seconds(expr):
+    return parse_cron_schedule(expr)["interval_seconds"]
 
 
 def parse_schedules(raw):
@@ -102,7 +139,7 @@ def parse_schedules(raw):
     normalized = {}
     for job_id in sorted(raw.keys()):
         spec = raw[job_id]
-        require(isinstance(job_id, str) and bool(job_id.strip()), "invalid_schedules")
+        require(isinstance(job_id, str) and bool(IDENTIFIER_RE.fullmatch(job_id)), "invalid_schedules")
         if isinstance(spec, str):
             schedule_expr = spec
             grace = None
@@ -112,15 +149,21 @@ def parse_schedules(raw):
             grace = spec.get("grace_seconds")
         else:
             raise DrillError("invalid_schedules")
-        interval_seconds = parse_cron_interval_seconds(schedule_expr)
+        parsed_cron = parse_cron_schedule(schedule_expr)
+        interval_seconds = parsed_cron["interval_seconds"]
+        max_grace = interval_seconds // 2
         if grace is None:
-            grace_seconds = min(30, interval_seconds // 2)
+            grace_seconds = min(60, max_grace)
         else:
-            require(type(grace) in (int, float) and 0 <= grace < interval_seconds, "invalid_schedule_grace")
+            require(
+                type(grace) in (int, float) and math.isfinite(grace) and 0 <= grace <= max_grace,
+                "invalid_schedule_grace",
+            )
             grace_seconds = grace
         normalized[job_id] = {
             "schedule": schedule_expr.strip(),
             "interval_seconds": interval_seconds,
+            "phase_seconds": parsed_cron["phase_seconds"],
             "grace_seconds": grace_seconds,
         }
     return normalized
@@ -157,6 +200,7 @@ def normalize_scheduler_records(raw_records, *, schedules, project, region, wind
         require(isinstance(record, dict), "record_not_object")
         insert_id = record.get("insertId")
         require(isinstance(insert_id, str) and bool(insert_id.strip()), "missing_insert_id")
+        require(bool(IDENTIFIER_RE.fullmatch(insert_id)), "invalid_insert_id")
         ts_utc, extra_nanos = parse_utc_timestamp(record.get("timestamp"))
         require(window_start <= ts_utc <= window_end, "record_outside_time_window")
 
@@ -201,7 +245,7 @@ def normalize_scheduler_records(raw_records, *, schedules, project, region, wind
             "extra_nanos": extra_nanos,
             "timestamp": format_utc_timestamp(ts_utc, extra_nanos),
             "job_id": job_id,
-            "rpc_status": rpc_status,
+            "rpc_status": sanitize_rpc_status(rpc_status),
             "http_status": http_status,
             "outcome": outcome,
             "classification_reason": reason,
@@ -224,6 +268,7 @@ def normalize_run_records(raw_records, *, project, region, service, window_start
         require(isinstance(record, dict), "record_not_object")
         insert_id = record.get("insertId")
         require(isinstance(insert_id, str) and bool(insert_id.strip()), "missing_insert_id")
+        require(bool(IDENTIFIER_RE.fullmatch(insert_id)), "invalid_insert_id")
         ts_utc, extra_nanos = parse_utc_timestamp(record.get("timestamp"))
         require(window_start <= ts_utc <= window_end, "record_outside_time_window")
 
@@ -238,6 +283,7 @@ def normalize_run_records(raw_records, *, project, region, service, window_start
         require(labels.get("service_name") == service, "run_service_mismatch")
         revision = labels.get("revision_name")
         require(isinstance(revision, str) and bool(revision.strip()), "missing_revision_name")
+        require(bool(GCP_NAME_RE.fullmatch(revision)), "invalid_revision_name")
 
         http_req = record.get("httpRequest")
         require(isinstance(http_req, dict), "invalid_run_http_request")
@@ -275,6 +321,7 @@ def parse_revision_map(raw):
     parsed = {}
     for rev_name, entry in raw.items():
         require(isinstance(rev_name, str) and bool(rev_name.strip()), "invalid_revision_map")
+        require(bool(GCP_NAME_RE.fullmatch(rev_name)), "invalid_revision_name")
         require(isinstance(entry, dict), "invalid_revision_map")
 
         raw_digest = entry.get("image_digest")
@@ -310,6 +357,7 @@ def parse_restart_receipt(raw, *, project, region, service, schedules, window_st
     )
     receipt_id = raw.get("receipt_id")
     require(isinstance(receipt_id, str) and bool(receipt_id.strip()), "invalid_restart_receipt")
+    require(bool(IDENTIFIER_RE.fullmatch(receipt_id)), "invalid_receipt_id")
     restart_type = raw.get("restart_type")
     require(restart_type in ALLOWED_RESTART_TYPES, "invalid_restart_type")
     restarted_utc, restarted_nanos = parse_utc_timestamp(raw.get("restarted_at"))
@@ -318,9 +366,11 @@ def parse_restart_receipt(raw, *, project, region, service, schedules, window_st
     before_revision = raw.get("before_revision")
     if before_revision is not None:
         require(isinstance(before_revision, str) and bool(before_revision.strip()), "invalid_restart_receipt")
+        require(bool(GCP_NAME_RE.fullmatch(before_revision)), "invalid_revision_name")
     after_revision = raw.get("after_revision")
     if after_revision is not None:
         require(isinstance(after_revision, str) and bool(after_revision.strip()), "invalid_restart_receipt")
+        require(bool(GCP_NAME_RE.fullmatch(after_revision)), "invalid_revision_name")
 
     jobs = raw.get("jobs")
     if jobs is None:
@@ -397,9 +447,9 @@ def assess(
     region=REGION,
     service=SERVICE,
 ):
-    require(isinstance(project, str) and bool(project.strip()), "invalid_project")
-    require(isinstance(region, str) and bool(region.strip()), "invalid_region")
-    require(isinstance(service, str) and bool(service.strip()), "invalid_service")
+    require(isinstance(project, str) and bool(GCP_NAME_RE.fullmatch(project)), "invalid_project")
+    require(isinstance(region, str) and bool(GCP_NAME_RE.fullmatch(region)), "invalid_region")
+    require(isinstance(service, str) and bool(GCP_NAME_RE.fullmatch(service)), "invalid_service")
 
     win_start_utc, win_start_nanos = parse_utc_timestamp(window_start)
     win_end_utc, win_end_nanos = parse_utc_timestamp(window_end)
@@ -479,6 +529,42 @@ def assess(
         required_revisions, parsed_rev_map
     )
 
+    receipt_revision_reasons = []
+    before_rev_name = parsed_receipt["before_revision"] if parsed_receipt is not None else None
+    after_rev_name = parsed_receipt["after_revision"] if parsed_receipt is not None else None
+    before_rev_pre_count = None
+    after_rev_post_count = None
+    if parsed_receipt is not None and (before_rev_name or after_rev_name):
+        restarted_utc = parsed_receipt["restarted_utc"]
+        if before_rev_name:
+            before_rev_pre_count = sum(
+                1 for item in runs if item["revision_name"] == before_rev_name and item["ts_utc"] < restarted_utc
+            )
+            if before_rev_name not in by_rev:
+                receipt_revision_reasons.append("receipt_before_revision_not_observed")
+            elif before_rev_pre_count == 0:
+                receipt_revision_reasons.append("receipt_before_revision_missing_pre_restart_traffic")
+        if after_rev_name:
+            after_rev_post_count = sum(
+                1 for item in runs if item["revision_name"] == after_rev_name and item["ts_utc"] > restarted_utc
+            )
+            if after_rev_name not in by_rev:
+                receipt_revision_reasons.append("receipt_after_revision_not_observed")
+            elif after_rev_post_count == 0:
+                receipt_revision_reasons.append("receipt_after_revision_missing_post_restart_traffic")
+        corroboration_status = "mismatch" if receipt_revision_reasons else "corroborated"
+    else:
+        corroboration_status = "not_applicable"
+
+    revision_corroboration = {
+        "status": corroboration_status,
+        "before_revision": before_rev_name,
+        "before_revision_pre_restart_count": before_rev_pre_count,
+        "after_revision": after_rev_name,
+        "after_revision_post_restart_count": after_rev_post_count,
+        "reasons": receipt_revision_reasons,
+    }
+
     jobs_out = {}
     target_job_statuses = []
     for job_id in sorted(parsed_schedules.keys()):
@@ -487,23 +573,29 @@ def assess(
         require(len(job_attempts) > 0, "missing_job_attempts")
 
         interval = cfg["interval_seconds"]
+        phase = cfg["phase_seconds"]
         grace = cfg["grace_seconds"]
-        max_allowed = interval + grace
 
-        gaps = []
-        leading_delta = (job_attempts[0]["ts_utc"] - win_start_utc).total_seconds()
-        if leading_delta > max_allowed:
-            gaps.append({
-                "kind": "window_start_gap",
-                "previous_insert_id": None,
-                "previous_timestamp": format_utc_timestamp(win_start_utc, win_start_nanos),
-                "next_insert_id": job_attempts[0]["insert_id"],
-                "next_timestamp": job_attempts[0]["timestamp"],
-                "observed_interval_seconds": leading_delta,
-                "expected_interval_seconds": interval,
-                "max_allowed_interval_seconds": max_allowed,
-                "estimated_missed_attempts": max(1, round(leading_delta / interval) - 1),
-            })
+        all_ticks = generate_window_ticks(
+            win_start_utc,
+            win_start_nanos,
+            win_end_utc,
+            interval_seconds=interval,
+            phase_seconds=phase,
+        )
+        expected_ticks = [t for t in all_ticks if t + dt.timedelta(seconds=grace) <= win_end_utc]
+        tail_ticks = [t for t in all_ticks if t + dt.timedelta(seconds=grace) > win_end_utc]
+        require(len(expected_ticks) > 0, "incomplete_time_window")
+
+        attempts_by_tick = {}
+        for attempt in job_attempts:
+            ts_sec = _utc_epoch_seconds(attempt["ts_utc"])
+            tick_sec = ts_sec - ((ts_sec - phase) % interval)
+            tick_dt = EPOCH_UTC + dt.timedelta(seconds=tick_sec)
+            attempts_by_tick.setdefault(tick_dt, []).append(attempt)
+
+        pending_window_end_ticks = [iso(t) for t in tail_ticks if t not in attempts_by_tick]
+        covered_tick_count = sum(1 for t in expected_ticks if t in attempts_by_tick)
 
         min_interval = None
         max_interval = None
@@ -511,31 +603,43 @@ def assess(
             delta = (curr["ts_utc"] - prev["ts_utc"]).total_seconds()
             min_interval = delta if min_interval is None else min(min_interval, delta)
             max_interval = delta if max_interval is None else max(max_interval, delta)
-            if delta > max_allowed:
-                gaps.append({
-                    "kind": "between_attempts",
-                    "previous_insert_id": prev["insert_id"],
-                    "previous_timestamp": prev["timestamp"],
-                    "next_insert_id": curr["insert_id"],
-                    "next_timestamp": curr["timestamp"],
-                    "observed_interval_seconds": delta,
-                    "expected_interval_seconds": interval,
-                    "max_allowed_interval_seconds": max_allowed,
-                    "estimated_missed_attempts": max(1, round(delta / interval) - 1),
-                })
 
-        trailing_delta = (win_end_utc - job_attempts[-1]["ts_utc"]).total_seconds()
-        if trailing_delta > max_allowed:
-            gaps.append({
-                "kind": "window_end_gap",
-                "previous_insert_id": job_attempts[-1]["insert_id"],
-                "previous_timestamp": job_attempts[-1]["timestamp"],
-                "next_insert_id": None,
-                "next_timestamp": format_utc_timestamp(win_end_utc, win_end_nanos),
-                "observed_interval_seconds": trailing_delta,
+        missed_ticks = []
+        win_start_fmt = format_utc_timestamp(win_start_utc, win_start_nanos)
+        win_end_fmt = format_utc_timestamp(win_end_utc, win_end_nanos)
+        for tick_dt in expected_ticks:
+            if tick_dt in attempts_by_tick:
+                continue
+            next_tick_dt = tick_dt + dt.timedelta(seconds=interval)
+            prev_a = next((a for a in reversed(job_attempts) if a["ts_utc"] < tick_dt), None)
+            next_a = next((a for a in job_attempts if a["ts_utc"] >= next_tick_dt), None)
+            if prev_a is None:
+                kind = "window_start_missed"
+                prev_ts_utc = win_start_utc
+                prev_ts_fmt = win_start_fmt
+                next_ts_utc = next_a["ts_utc"] if next_a is not None else win_end_utc
+                next_ts_fmt = next_a["timestamp"] if next_a is not None else win_end_fmt
+            elif next_a is None:
+                kind = "window_end_missed"
+                prev_ts_utc = prev_a["ts_utc"]
+                prev_ts_fmt = prev_a["timestamp"]
+                next_ts_utc = win_end_utc
+                next_ts_fmt = win_end_fmt
+            else:
+                kind = "between_attempts_missed"
+                prev_ts_utc = prev_a["ts_utc"]
+                prev_ts_fmt = prev_a["timestamp"]
+                next_ts_utc = next_a["ts_utc"]
+                next_ts_fmt = next_a["timestamp"]
+            missed_ticks.append({
+                "scheduled_tick": iso(tick_dt),
+                "kind": kind,
+                "previous_insert_id": prev_a["insert_id"] if prev_a is not None else None,
+                "previous_timestamp": prev_ts_fmt,
+                "next_insert_id": next_a["insert_id"] if next_a is not None else None,
+                "next_timestamp": next_ts_fmt,
+                "observed_interval_seconds": (next_ts_utc - prev_ts_utc).total_seconds(),
                 "expected_interval_seconds": interval,
-                "max_allowed_interval_seconds": max_allowed,
-                "estimated_missed_attempts": max(1, round(trailing_delta / interval) - 1),
             })
 
         failed_attempts = [_public_attempt(a) for a in job_attempts if a["outcome"] == "failed"]
@@ -588,8 +692,8 @@ def assess(
                     restart_reasons.append("failed_attempts_present")
                 if unconfirmed_attempts:
                     restart_reasons.append("unconfirmed_attempts_present")
-                if gaps:
-                    restart_reasons.append("schedule_gaps_present")
+                if missed_ticks:
+                    restart_reasons.append("missed_scheduled_ticks_present")
                 restart_status = "restart_degraded" if restart_reasons else "restart_continuity_observed"
             target_job_statuses.append(restart_status)
 
@@ -602,10 +706,13 @@ def assess(
             "succeeded_count": succeeded_count,
             "failed_count": len(failed_attempts),
             "unconfirmed_count": len(unconfirmed_attempts),
+            "expected_tick_count": len(expected_ticks),
+            "covered_tick_count": covered_tick_count,
+            "pending_window_end_ticks": pending_window_end_ticks,
             "min_interval_seconds": min_interval,
             "max_interval_seconds": max_interval,
-            "gap_count": len(gaps),
-            "gaps": gaps,
+            "missed_tick_count": len(missed_ticks),
+            "missed_ticks": missed_ticks,
             "failed_attempts": failed_attempts,
             "unconfirmed_attempts": unconfirmed_attempts,
             "before_restart": before_info,
@@ -620,14 +727,18 @@ def assess(
         verdict_reasons.append("missing_restart_receipt")
         if revision_changed:
             verdict_reasons.append("revision_change_only_not_controlled_restart")
-    elif target_job_statuses and all(s == "restart_continuity_observed" for s in target_job_statuses):
-        verdict = "restart_continuity_observed"
+    elif receipt_revision_reasons or not target_job_statuses or any(s == "restart_not_established" for s in target_job_statuses):
+        verdict = "restart_not_established"
+        verdict_reasons.extend(receipt_revision_reasons)
+        if not target_job_statuses or any(s == "restart_not_established" for s in target_job_statuses):
+            verdict_reasons.append("insufficient_before_or_after_success")
+        if any(s == "restart_degraded" for s in target_job_statuses):
+            verdict_reasons.append("one_or_more_jobs_degraded")
     elif any(s == "restart_degraded" for s in target_job_statuses):
         verdict = "restart_degraded"
         verdict_reasons.append("one_or_more_jobs_degraded")
     else:
-        verdict = "restart_not_established"
-        verdict_reasons.append("insufficient_before_or_after_success")
+        verdict = "restart_continuity_observed"
 
     receipt_out = None
     if parsed_receipt is not None:
@@ -655,6 +766,7 @@ def assess(
             "observed_revisions": observed_revisions,
             "revision_changed": revision_changed,
             "by_revision": by_rev_out,
+            "revision_corroboration": revision_corroboration,
             "role": "corroboration_only_not_attempt_outcome",
         },
         "candidate_binding": candidate_binding,
@@ -743,6 +855,13 @@ def main(argv=None):
         print(json.dumps(result, indent=2, sort_keys=False))
         return 0
     except (DrillError, OSError, ValueError, KeyError, TypeError) as err:
+        if args.output:
+            out_path = Path(args.output)
+            try:
+                if out_path.is_file() or out_path.is_symlink():
+                    out_path.unlink()
+            except OSError:
+                pass
         code = str(err) if isinstance(err, DrillError) else "invalid_input_or_io"
         print(f"Scheduler restart assessment failed ({code}); no live acceptance.", file=sys.stderr)
         return 1

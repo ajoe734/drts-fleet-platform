@@ -626,10 +626,13 @@ Optional flags: `--restart-receipt`, `--run-limit` (defaults to
 - `--scheduler-export` and `--run-export`: JSON arrays exported directly by the
   read-only `gcloud logging read` commands in
   `Read-only Scheduler / revision observations` above.
-- `--schedules`: JSON object mapping `job_id` to a uniform 5-field cron string
-  matching `infra/gcp/dev/scheduler/provision-dev-scheduler.sh` (for example
-  `"* * * * *"`, `"*/5 * * * *"`, `"*/15 * * * *"`) or
-  `{"schedule": "...", "grace_seconds": 30}`.
+- `--schedules`: JSON object mapping `job_id` to a uniform 5-field UTC cron
+  string matching `infra/gcp/dev/scheduler/provision-dev-scheduler.sh` (for
+  example `"* * * * *"`, `"*/5 * * * *"`, `"*/15 * * * *"`, `"15 * * * *"`,
+  `"0 */2 * * *"`) or `{"schedule": "...", "grace_seconds": 30}`. Explicit
+  `grace_seconds` must be finite and satisfy `0 <= grace_seconds <= interval // 2`
+  (default: `min(60, interval // 2)` — 30s for 1-minute jobs, 60s for 5-minute+
+  jobs).
 - `--revision-map`: JSON object mapping Cloud Run `revision_name` to
   `{"image_digest": "...@sha256:...", "candidate_sha": "<40-hex>"}` (also
   accepts the `gcloud run revisions describe` `status.imageDigest` shape).
@@ -639,6 +642,12 @@ Optional flags: `--restart-receipt`, `--run-limit` (defaults to
   (strictly inside `(window_start, window_end)`), plus optional
   `before_revision`, `after_revision`, and `jobs`.
 
+Identifier fields are validated with strict character allowlists:
+`project`, `region`, `service`, and `revision_name` (including receipt
+`before_revision`/`after_revision` and `revision-map` keys) must match
+`^[a-z0-9][a-z0-9-]{0,62}$`; `job_id`, `insertId`, and `receipt_id` must match
+`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`.
+
 ### Assessment boundaries and verdict rules
 
 - **Offline only:** reads local JSON files; never invokes `gcloud`, `git`, the
@@ -647,40 +656,87 @@ Optional flags: `--restart-receipt`, `--run-limit` (defaults to
   Scheduler `AttemptFinished` records, matching `confirm-job-attempt.sh` (known
   non-OK `google.rpc.Code` fails even when `httpRequest.status` is 2xx; `"OK"`
   succeeds; empty/absent/unrecognized status falls back to same-record HTTP 2xx;
-  otherwise `unconfirmed`). Cloud Run `POST` logs corroborate revision traffic
-  only (`corroboration_only_not_attempt_outcome`) and never decide attempt
-  success.
+  otherwise `unconfirmed`). Raw `rpc_status` is preserved in conflict
+  fingerprints and classification, while unrecognized status strings are masked
+  to `"UNRECOGNIZED_STATUS"` in output. Cloud Run `POST` logs corroborate
+  revision traffic only (`corroboration_only_not_attempt_outcome`) and never
+  decide attempt success.
 - **Deterministic deduplication:** deduplicates by `insertId` and sorts by UTC
   timestamp (including fractional digits beyond microseconds) so reordered or
   duplicated exports produce identical output. Conflicting content for the same
   `insertId` fails closed.
-- **Per-job interval and item listing:** computes leading, adjacent, and
-  trailing intervals against each job schedule and lists every gap, failed
-  attempt, and unconfirmed attempt individually rather than collapsing to a
-  success rate.
+- **Per-job cron-tick alignment and item listing:** computes every scheduled UTC
+  tick within `[window_start, window_end]` from the cron expression (interval
+  and minute phase), maps each attempt to its originating scheduled tick so
+  normal completion lag (for example 52.1s on a 5-minute reminder job) does not
+  create false gaps, excludes window-tail ticks whose completion grace exceeds
+  `window_end` (`pending_window_end_ticks`), and lists every missed expected
+  tick (`missed_ticks`), failed attempt, and unconfirmed attempt individually
+  rather than collapsing to a success rate. Observed adjacent attempt intervals
+  (`min_interval_seconds` / `max_interval_seconds`) remain reported for context.
+- **Receipt revision corroboration:** when a restart receipt specifies
+  `before_revision` and/or `after_revision`, checks Cloud Run `POST` traffic
+  around `restarted_at`: `before_revision` must be observed strictly before
+  `restarted_at`, and `after_revision` must be observed strictly after
+  `restarted_at`. Brief overlap (draining `before_revision` after `restarted_at`
+  or warming `after_revision` before `restarted_at`) is allowed. Results are
+  reported in `cloud_run.revision_corroboration`; any contradiction prevents
+  `restart_continuity_observed` and yields `restart_not_established`.
 - **Verdicts:**
   - `restart_not_established`: no explicit restart receipt is provided
-    (including revision-change-only rollouts) or a targeted job lacks
-    pre-restart or post-restart success.
-  - `restart_degraded`: an explicit receipt is present and targeted jobs have
-    pre/post-restart successes, but the first post-restart attempt did not
-    succeed (for example HTTP 500) or any failed attempt, unconfirmed attempt,
-    or schedule gap exists in the window.
-  - `restart_continuity_observed`: an explicit receipt is present and every
-    targeted job has clean pre-restart and post-restart successes with no
-    failures, unconfirmed attempts, or schedule gaps.
+    (including revision-change-only rollouts), receipt `before_revision` /
+    `after_revision` contradicts observed Cloud Run traffic, or a targeted job
+    lacks pre-restart or post-restart success.
+  - `restart_degraded`: an explicit corroborated receipt is present and targeted
+    jobs have pre/post-restart successes, but the first post-restart attempt did
+    not succeed (for example HTTP 500) or any failed attempt, unconfirmed
+    attempt, or missed scheduled tick exists in the window.
+  - `restart_continuity_observed`: an explicit corroborated receipt is present
+    and every targeted job has clean pre-restart and post-restart successes with
+    no failures, unconfirmed attempts, or missed scheduled ticks.
 - **Candidate binding:** marks `candidate_binding` as `candidate_unbound` when
   any observed or receipt revision lacks `image_digest` or `candidate_sha`;
   never substitutes local `git HEAD`.
-- **Fail-closed exit:** exits `1` when raw export count reaches the query limit
-  (checked before deduplication), the time window is invalid/incomplete or a
-  record/restart falls outside it, project/region/service/job mismatches, a
-  sample is empty, or JSON/schema is malformed.
+- **Fail-closed exit and stale output cleanup:** exits `1` when raw export
+  count reaches the query limit (checked before deduplication), the time window
+  is invalid/incomplete or a record/restart falls outside it,
+  project/region/service/job mismatches, an identifier violates its allowlist,
+  `grace_seconds` exceeds `interval // 2`, a sample is empty, or JSON/schema is
+  malformed. When `--output` is set and the run fails, any pre-existing file or
+  symlink at that path is removed so stale results are not reused.
 - **Sanitized output:** allowlisted fields only (job names, revision names,
-  `insertId`s, timestamps, statuses, counts, intervals/gaps, canonical
-  `sha256:` digests, and `candidate_sha`). Omits URLs, registry hostnames,
-  headers, credentials, and raw `debugInfo`, and emits
+  `insertId`s, timestamps, canonical statuses or `UNRECOGNIZED_STATUS`, counts,
+  intervals, expected/covered/pending/missed ticks, canonical `sha256:` digests,
+  and `candidate_sha`). Omits URLs, registry hostnames, headers, credentials,
+  raw unrecognized `rpc_status`, and raw `debugInfo`, and emits
   `live_acceptance_status: "not_live_acceptance"`.
+
+### Rework verification ledger (Claude2 review of `f2c1c174f`)
+
+Parent candidate `f2c1c174fbb4a689ba52311142ebfef88f91266e` (PR #4362) was
+reopened by Claude2 with findings `R1`–`R4` and three non-blocking
+improvements. Machine evidence (compact deltas only; large exports are not
+copied): `.local/sr-live-ops-001-dev-2/old-f2c1c174f-repro.txt` and
+`.local/sr-live-ops-001-dev-2/new-repro-check.txt`. Referenced read-only real
+exports (not copied or committed):
+
+- `/home/lupin/workspace/drts-fleet-platform/.local/full-system-completion-20261008/ops-preflight/scheduler-attempts.json`
+  (`293357` bytes, sha256
+  `7dc4e80c65d32148bb3b5dac92614e882f21838a22b9f8d7eb8463018cdc4b14`, `300`
+  records)
+- `/home/lupin/workspace/drts-fleet-platform/.local/full-system-completion-20261008/ops-preflight/api-scheduler-requests.json`
+  (`691285` bytes, sha256
+  `4aafe598af118c5584154f7ec663aa5af58c9446f54137dd581f13db7b089e99`, `500`
+  records; `300` in window `2026-10-07T22:28:30Z`–`2026-10-08T02:39:00Z`)
+
+| Finding / acceptance item                                         | Source / change                                                                                                                                                                                  | Old `f2c1c174f` → new candidate result                                                                                                                                                                                                                                                                       | Command / evidence                                                                                                                 | Remaining / external gate                            |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| R1(a): false gap from completion lag on cron ticks (Acceptance 4) | `assess_scheduler_restart.py`: `parse_cron_schedule`, `generate_window_ticks`, `_utc_epoch_seconds`, per-job `missed_ticks` / `pending_window_end_ticks`; default grace `min(60, interval // 2)` | Real export + synthetic receipt (`00:30:30Z`): old reported `rem_gap_count=1` (`00:55:11`→`01:00:52`, `340.93s`) and `restart_degraded` → new reports `rem=50/50`, `mail=250/250`, `missed=0`, `pending=['2026-10-08T02:39:00Z']`, `restart_continuity_observed`                                             | `old-f2c1c174f-repro.txt` vs `new-repro-check.txt`; `test_r1a_synthetic_completion_lag_and_pending_window_end_tick` (exit `0`)     | Live export collection stays on `SR-LIVE-OPS-001`    |
+| R1(b): missed boundary ticks undetected (Acceptance 4)            | Same cron-tick matching loop (`expected_ticks` vs `attempts_by_tick`)                                                                                                                            | Baseline with `mail-30` and `rem-30` removed (`window_start=18:30:00Z`): old `gaps=[]`, `restart_continuity_observed` → new lists `2026-10-02T18:30:00Z` (`window_start_missed`) for both jobs, `restart_degraded`                                                                                           | `old-f2c1c174f-repro.txt` vs `new-repro-check.txt`; `test_r1b_missing_boundary_and_consecutive_middle_ticks_listed` (exit `0`)     | Live export collection stays on `SR-LIVE-OPS-001`    |
+| R2: raw identifier / status echo leaks (Acceptance 8)             | `GCP_NAME_RE`, `IDENTIFIER_RE`, `sanitize_rpc_status` (`UNRECOGNIZED_STATUS`); raw status retained in conflict fingerprint & classification                                                      | Old echoed `https://user:TOPSECRET@h.invalid/x` across `receipt_id`, `before_revision`, `after_revision`, failed `sched insertId`, `run revision_name`, `rpc_status`, and `Bearer TOPSECRET` → new rejects all identifier fields (`DrillError`) and masks unrecognized `rpc_status` to `UNRECOGNIZED_STATUS` | `old-f2c1c174f-repro.txt` vs `new-repro-check.txt`; `test_r2_identifier_allowlists_and_unrecognized_rpc_status_masking` (exit `0`) | Live export sanitization verified against live shape |
+| R3: receipt vs Cloud Run revision contradiction (purpose)         | `cloud_run.revision_corroboration` and verdict precedence in `assess()`                                                                                                                          | Receipt `A->B` with only `A`, reversed `B->A`, or unobserved `drts-dev-api-99999-zzz`: old returned `restart_continuity_observed`, `reasons=[]` → new returns `restart_not_established` with explicit mismatch reasons; brief overlap still corroborated                                                     | `old-f2c1c174f-repro.txt` vs `new-repro-check.txt`; `test_r3_receipt_revision_corroboration_and_overlap` (exit `0`)                | Real controlled-restart receipt stays external       |
+| R4: missing pre/post-restart success negative coverage (Acc. 9)   | `test_r4_missing_pre_or_post_restart_success_is_not_established` (all-failed and zero-attempt pre/post cases)                                                                                    | Old mutation (`if not before_succeeded:` or `if not after_succeeded:` → `if False:`): `10/10` passed (`wasSuccessful=True`) → new suite fails both mutations (`run=16`, `failures=1`, `errors=0`, `wasSuccessful=False`)                                                                                     | `old-f2c1c174f-repro.txt` vs `new-repro-check.txt`; temp mutation copy deleted after check                                         | Full `test_drill.py` + hosted CI on new SHA          |
+| Non-blocking: stale `--output`, grace cap, region mismatch        | `main()` unlinks existing `--output` file/symlink on error; `parse_schedules` caps finite `grace_seconds <= interval // 2`; region tests                                                         | Verified stale file deleted on exit `1`; `grace_seconds` in `{59, 31, -1, nan, inf}` for 1m and `151` for 5m rejected; `scheduler_region_mismatch`, `run_region_mismatch`, and `restart_receipt_scope_mismatch` rejected                                                                                     | `test_stale_output_removed_on_cli_failure_and_grace_and_region_guards` (exit `0`)                                                  | None                                                 |
 
 ### Handoff back to SR-LIVE-OPS-001
 
@@ -697,12 +753,13 @@ not satisfy any of them.
 
 No `gcloud`, deployment, workflow dispatch, database, or browser was run.
 
-| Command                                                                                                                | Exit code | Result                                                                                                                                                                             |
-| ---------------------------------------------------------------------------------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `python3 -m py_compile infra/gcp/dev/ops-drill/assess_scheduler_restart.py`                                            | `0`       | Syntax compilation passed                                                                                                                                                          |
-| `python3 -m unittest tests/unit/system-remediation/sr-live-ops-001/test_drill.py -k SchedulerRestartAssessmentTest -v` | `0`       | `10/10` passed in `0.454s` (minimal repros, classification parity, dedup/conflict, gaps, candidate_unbound, fail-closed CLI, sanitized offline execution)                          |
-| `python3 -m unittest tests/unit/system-remediation/sr-live-ops-001/test_drill.py -v`                                   | `0`       | `66/66` passed in `88.431s` (56 existing + 10 new; baseline 56 ran in `64.8s` earlier under lighter VM load; pre-existing 90s timeout in `restore-drill.test.ts` is outside scope) |
-| `python3 tools/ci/check_test_coverage.py`                                                                              | `0`       | `all 130 test files yield tests CI runs.`                                                                                                                                          |
-| `pnpm exec prettier --check docs/04-uat/system-remediation-20260906/SR-LIVE-OPS-001.md`                                | `0`       | Formatting verified after append                                                                                                                                                   |
-| `git diff --check`                                                                                                     | `0`       | No whitespace errors                                                                                                                                                               |
-| `python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD`                                          | `0`       | Verified after task commit before push                                                                                                                                             |
+| Command                                                                                                                | Exit code | Result                                                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `python3 -m py_compile infra/gcp/dev/ops-drill/assess_scheduler_restart.py`                                            | `0`       | Syntax compilation passed                                                                                                                                          |
+| `python3 -m unittest tests/unit/system-remediation/sr-live-ops-001/test_drill.py -k SchedulerRestartAssessmentTest -v` | `0`       | `16/16` passed in `0.497s` (prior 10 updated + 6 rework regressions covering R1(a)/(b), R2, R3, R4, stale `--output`, grace cap, and region mismatches)            |
+| `python3 -m unittest tests/unit/system-remediation/sr-live-ops-001/test_drill.py -v`                                   | `0`       | `72/72` passed in `73.006s` (56 existing `RestoreDrillTest` + 16 `SchedulerRestartAssessmentTest`)                                                                 |
+| `python3 tools/ci/check_test_coverage.py`                                                                              | `0`       | `all 130 test files yield tests CI runs.`                                                                                                                          |
+| R1–R4 old vs new probe + temp mutation check                                                                           | `0`       | `.local/sr-live-ops-001-dev-2/old-f2c1c174f-repro.txt` vs `new-repro-check.txt`; both `before_succeeded`/`after_succeeded` mutations fail (`run=16`, `failures=1`) |
+| `pnpm exec prettier --check docs/04-uat/system-remediation-20260906/SR-LIVE-OPS-001.md`                                | `0`       | Formatting verified before commit                                                                                                                                  |
+| `git diff --check`                                                                                                     | `0`       | No whitespace errors                                                                                                                                               |
+| `python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD`                                          | `0`       | Verified after task commit before push                                                                                                                             |
