@@ -447,13 +447,15 @@ async function runCall(
     };
   };
 
+  // What agents still see waiting for this call, as the API's listOpen reads it.
   const openHandoffs = async () => {
     const { rows } = await database.query(
       `SELECT count(*)::int AS open
          FROM voice.handoff h JOIN voice.session s USING (voice_session_id)
-        WHERE s.provider_account_id = $1
-          AND h.state IN ('queued', 'claimed', 'active')`,
-      [ENDPOINT],
+        WHERE s.provider_account_id = $1 AND s.provider_call_id = ANY($2)
+          AND h.state IN ('queued', 'claimed', 'active')
+          AND s.dialog_state <> 'closed' AND s.media_state <> 'ended'`,
+      [ENDPOINT, resources().callers],
     );
     return rows[0].open;
   };
@@ -714,8 +716,11 @@ async function runCall(
     });
     if (ua.handoffId) {
       const { rows } = await database.query(
-        `SELECT state, queue_status AS "queueStatus"
-           FROM voice.handoff WHERE handoff_id = $1`,
+        `SELECT h.state, h.queue_status AS "queueStatus",
+                s.dialog_state AS "dialogState", s.media_state AS "mediaState",
+                s.control_owner AS "controlOwner"
+           FROM voice.handoff h JOIN voice.session s USING (voice_session_id)
+          WHERE h.handoff_id = $1`,
         [ua.handoffId],
       );
       facts.receipt.afterHangup = rows[0];
@@ -818,7 +823,13 @@ function judgeCall(mode, { result, facts }) {
     receipt?.sameSipCall && receipt.afterHangup,
     "no handoff belongs to this SIP call",
   );
-  check(result.zeroOrphans, "resources were left behind");
+  const left = Object.entries(result.orphanCheck?.counts ?? {})
+    .filter(([, count]) => count)
+    .map(([name, count]) => `${name}=${count}`);
+  check(
+    result.zeroOrphans,
+    `resources were left behind: ${left.join() || "not counted"}`,
+  );
   if (mode === "no-return") {
     check(
       result.reason === "rtp_correlation_failed" &&
