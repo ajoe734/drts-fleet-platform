@@ -11,12 +11,18 @@ type SearchParams = Promise<Record<string, string | string[] | undefined>>;
 
 const LOGIN_ERROR_KEYS: Record<string, TranslationKey> = {
   AUTH_STATE_MISMATCH: "login.error.stateMismatch",
+  AUTH_STATE_EXPIRED: "login.error.stateExpired",
+  AUTH_LOGIN_CANCELLED: "login.error.cancelled",
+  AUTH_CALLBACK_UNAVAILABLE: "login.error.unavailable",
   AUTH_SESSION_EXCHANGE_DENIED: "login.error.exchangeDenied",
 };
 
 function loginErrorMessage(error: string, locale: Locale): string {
-  const key = LOGIN_ERROR_KEYS[error] ?? "login.error.default";
-  return t(key, undefined, locale);
+  // `error` comes from the URL, so only the codes listed above may match.
+  const key = Object.hasOwn(LOGIN_ERROR_KEYS, error)
+    ? LOGIN_ERROR_KEYS[error]
+    : undefined;
+  return t(key ?? "login.error.default", undefined, locale);
 }
 
 export default async function LoginPage({
@@ -68,8 +74,21 @@ export default async function LoginPage({
             {t("login.cta", undefined, locale)}
           </a>
 
-          <div style={{ marginTop: 24, paddingTop: 20, borderTop: "1px solid #E4E7EC" }}>
-            <p style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: "0.05em", opacity: 0.7 }}>
+          <div
+            style={{
+              marginTop: 24,
+              paddingTop: 20,
+              borderTop: "1px solid #E4E7EC",
+            }}
+          >
+            <p
+              style={{
+                fontSize: 12,
+                textTransform: "uppercase",
+                letterSpacing: "0.05em",
+                opacity: 0.7,
+              }}
+            >
               {t("login.password.divider", undefined, locale)}
             </p>
             <PortalPasswordLoginForm

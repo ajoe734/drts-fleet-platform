@@ -75,13 +75,16 @@ const en = {
   "shell.footer.product": "Enterprise dispatch portal",
   "shell.footer.operatedBy": "Dispatch service operated by {operator}",
   "embed.caption": "For use inside the enterprise app",
-  "embed.consentHelp": "Confirm access to passenger, trip and cost center information in your enterprise app, then reopen Dispatch.",
+  "embed.consentHelp":
+    "Confirm access to passenger, trip and cost center information in your enterprise app, then reopen Dispatch.",
   "embed.readOnly": "This account cannot create bookings.",
   "embed.manual": "Enter manually",
   "embed.stale": "Unavailable. Choose another entry.",
-  "embed.invalidDraft": "Check the required fields, directory choices, time and cost center, then try again.",
+  "embed.invalidDraft":
+    "Check the required fields, directory choices, time and cost center, then try again.",
   "embed.missingDraft": "Start a new booking to review its details.",
-  "embed.changed": "The cost or approval decision has changed. Review the new details before submitting.",
+  "embed.changed":
+    "The cost or approval decision has changed. Review the new details before submitting.",
   "embed.date": "Pickup date (Taipei)",
   "embed.cancellationNote":
     "This preview does not show the cancellation deadline. It may have passed by the time you book. Check your booking details after submission. The system determines whether you can cancel and how your quota changes.",
@@ -91,7 +94,8 @@ const en = {
     "Return to your enterprise app to contact support. Give them the booking ID shown above.",
   "embed.readback": "Booking status",
   "embed.retryAction": "Retry the same booking",
-  "embed.retry": "Unable to confirm submission. Retry here to avoid creating a duplicate.",
+  "embed.retry":
+    "Unable to confirm submission. Retry here to avoid creating a duplicate.",
   "shell.embed.title": "Enterprise Dispatch",
   "shell.embed.subtitle": "{tenant} · Enterprise App",
   "shell.embed.status": "embedded in {tenant} app",
@@ -117,7 +121,8 @@ const en = {
   "shell.quota.unavailable": "Unavailable",
   "shell.quota.error": "Quota error",
   "home.greeting.tenantOnly": "{tenant}",
-  "home.policy.quotaLimit": "Monthly quota: {used} of {limit} rides used ({period}).",
+  "home.policy.quotaLimit":
+    "Monthly quota: {used} of {limit} rides used ({period}).",
   "home.policy.quotaUnlimited":
     "Monthly usage: {used} rides recorded ({period}); no monthly ride cap is set.",
   "home.policy.quotaUnavailable":
@@ -303,9 +308,11 @@ const en = {
   "submitted.summary.source": "Service type",
   "submitted.summary.backendProof": "Backend write confirmed",
   "submitted.service.business_dispatch": "Business dispatch",
-  "submitted.service.credit_card_airport_transfer": "Cardholder airport transfer",
+  "submitted.service.credit_card_airport_transfer":
+    "Cardholder airport transfer",
   "submitted.service.enterprise_dispatch": "Enterprise Dispatch",
-  "submitted.service.insurance_replacement_vehicle": "Insurance replacement vehicle",
+  "submitted.service.insurance_replacement_vehicle":
+    "Insurance replacement vehicle",
   "submitted.service.travel_agency_transfer": "Travel agency transfer",
   "submitted.status.active": "Active booking",
   "submitted.status.unconfirmed": "Booking unconfirmed",
@@ -414,8 +421,10 @@ const en = {
   "receipt.passenger": "Passenger",
   "receipt.costCenter": "Cost center",
   "receipt.fare": "Fare",
-  "receipt.expenseNote": "Trip receipt for expense records. For tax documentation, follow your enterprise expense process.",
-  "receipt.readUnavailable": "The receipt service is temporarily unavailable. Try again later.",
+  "receipt.expenseNote":
+    "Trip receipt for expense records. For tax documentation, follow your enterprise expense process.",
+  "receipt.readUnavailable":
+    "The receipt service is temporarily unavailable. Try again later.",
   "receipt.route": "Trip",
   "receipt.banner.title": "This trip does not have a downloadable receipt yet",
   "receipt.banner.body":
@@ -756,9 +765,11 @@ const en = {
   "review.preview.quotaUnavailable": "Quota impact unavailable",
   "review.preview.approvalUnavailable": "Approval preview unavailable",
   "review.preview.loading": "Checking quote and policy…",
-  "review.submit.invalidTime": "The pickup time is no longer valid. Go back to change it.",
+  "review.submit.invalidTime":
+    "The pickup time is no longer valid. Go back to change it.",
   "review.preview.edit": "Rechecked when you save changes",
-  "review.preview.quotaImpact": "{period} after this trip · {amount} · Rides left: {rides}",
+  "review.preview.quotaImpact":
+    "{period} after this trip · {amount} · Rides left: {rides}",
   "review.preview.noRideLimit": "No limit",
   "review.preview.decision.allow": "No approval required",
   "review.preview.decision.warn": "Allowed with a policy warning",
@@ -842,7 +853,8 @@ const en = {
 
   // ── password login (PWD-LOGIN-009) ──
   "login.title": "Enterprise Dispatch Sign-In",
-  "login.subtitle": "Sign in with your organization's managed identity, or with an email and password if your account has one.",
+  "login.subtitle":
+    "Sign in with your organization's managed identity, or with an email and password if your account has one.",
   "login.password.divider": "Or sign in with email and password",
   "login.password.emailLabel": "Email",
   "login.password.passwordLabel": "Password",
@@ -854,12 +866,32 @@ const en = {
   "login.password.useAuthenticatorCode": "Authenticator app code",
   "login.password.useRecoveryCode": "Use a recovery code",
   "login.password.totpCodeLabel": "Authenticator code",
-  "login.password.totpCodeHint": "Enter the 6-digit code from your authenticator app.",
+  "login.password.totpCodeHint":
+    "Enter the 6-digit code from your authenticator app.",
   "login.password.recoveryCodeLabel": "Recovery code",
-  "login.password.recoveryCodeHint": "Enter one of the one-time recovery codes you saved during setup.",
+  "login.password.recoveryCodeHint":
+    "Enter one of the one-time recovery codes you saved during setup.",
   "login.password.busy": "Signing in...",
   "login.password.genericError":
     "The email or password is incorrect, or the account is not available. If your account uses two-factor authentication, enter your code above and try again.",
+
+  // ── account form errors, by server error code ──
+  "accountError.operationFailed":
+    "The request could not be completed. Please try again later.",
+  "accountError.passwordPolicyViolation":
+    "This password does not meet the requirements. Use the minimum length shown below the field (128 characters at most) and avoid common or previously leaked passwords.",
+  "accountError.resetLinkInvalid":
+    "This reset link is invalid or has expired. Request a new one from the forgot-password page.",
+  "accountError.invitationDenied":
+    "This invitation cannot be accepted. It may have been used, expired or withdrawn. Ask the administrator who invited you to send a new one.",
+  "accountError.passwordLoginUnavailable":
+    "Password sign-in and setup are currently unavailable. Please try again later.",
+  "accountError.totpConfirmationFailed":
+    "The verification code was not accepted. Enter the code your authenticator app shows now. If it still fails, start the setup again.",
+  "accountError.totpNotConfirmed":
+    "Two-factor authentication is not set up on this account yet. Finish the setup first.",
+  "accountError.mfaRequired":
+    "This action needs a recent sign-in with two-factor authentication. Sign out, sign in again with your verification code, then retry.",
 
   "passwordSetup.newPasswordLabel": "New password",
   "passwordSetup.confirmPasswordLabel": "Confirm new password",
@@ -867,7 +899,8 @@ const en = {
     "Use at least 15 characters, or at least 8 if two-factor authentication is enabled on this account.",
   "passwordSetup.save": "Save password",
   "passwordSetup.mismatch": "The two passwords you entered do not match.",
-  "passwordSetup.saved": "Your password has been saved. All existing sessions on this account have been signed out.",
+  "passwordSetup.saved":
+    "Your password has been saved. All existing sessions on this account have been signed out.",
   "passwordSetup.backToLogin": "Back to sign-in",
 
   "forgotPassword.title": "Forgot your password",
@@ -880,7 +913,8 @@ const en = {
   "resetPassword.title": "Reset your password",
   "resetPassword.description":
     "Choose a new password. Signing in again will require it; all other sessions on this account will be signed out.",
-  "resetPassword.invalidLink": "This reset link is missing a token. Request a new one from the forgot-password page.",
+  "resetPassword.invalidLink":
+    "This reset link is missing a token. Request a new one from the forgot-password page.",
 
   // ── TOTP two-factor setup (PWD-LOGIN-009) ──
   "totp.enrollTitle": "Set up two-factor authentication",
@@ -891,7 +925,8 @@ const en = {
   "totp.manualSecretHint":
     "If you cannot scan a code, enter this key manually as a text/time-based (TOTP) account in your authenticator app.",
   "totp.otpauthUriLabel": "Setup link",
-  "totp.otpauthUriHint": "Some authenticator apps can add this account directly if you open or paste this link on the same device.",
+  "totp.otpauthUriHint":
+    "Some authenticator apps can add this account directly if you open or paste this link on the same device.",
   "totp.confirmCodeLabel": "Enter the 6-digit code from your app",
   "totp.confirm": "Confirm and enable",
   "totp.recoveryCodesTitle": "Save your recovery codes",
@@ -899,7 +934,8 @@ const en = {
     "These one-time recovery codes are shown only once. Save them somewhere safe; each can be used once if you lose access to your authenticator app.",
   "totp.copy": "Copy codes",
   "totp.copied": "Codes copied to clipboard.",
-  "totp.copyFailed": "Could not copy automatically. Please select and copy the codes manually.",
+  "totp.copyFailed":
+    "Could not copy automatically. Please select and copy the codes manually.",
   "totp.download": "Download codes",
   "totp.dismiss": "I have saved these codes",
 
@@ -986,11 +1022,13 @@ const zh: Record<TranslationKey, string> = {
   "shell.footer.product": "企業派車前台",
   "shell.footer.operatedBy": "接送服務由 {operator} 營運",
   "embed.caption": "可內嵌於企業 App",
-  "embed.consentHelp": "請回到企業 App 確認乘客、行程與成本中心的授權範圍，再重新開啟派車。",
+  "embed.consentHelp":
+    "請回到企業 App 確認乘客、行程與成本中心的授權範圍，再重新開啟派車。",
   "embed.readOnly": "此帳戶沒有建立預約的權限。",
   "embed.manual": "手動輸入",
   "embed.stale": "此項目已失效，請重新選擇",
-  "embed.invalidDraft": "請確認必填欄位、名冊與地址、預約時間及成本中心，再試一次。",
+  "embed.invalidDraft":
+    "請確認必填欄位、名冊與地址、預約時間及成本中心，再試一次。",
   "embed.missingDraft": "請先建立預約，再確認內容。",
   "embed.changed": "費用或審批條件有變動，請重新確認後再送出。",
   "embed.date": "用車日期（台北時間）",
@@ -1027,11 +1065,11 @@ const zh: Record<TranslationKey, string> = {
   "shell.quota.unavailable": "未提供",
   "shell.quota.error": "額度讀取失敗",
   "home.greeting.tenantOnly": "{tenant}",
-  "home.policy.quotaLimit": "本月額度：已使用 {used} / {limit} 趟（{period}）。",
+  "home.policy.quotaLimit":
+    "本月額度：已使用 {used} / {limit} 趟（{period}）。",
   "home.policy.quotaUnlimited":
     "本月用量：已記錄 {used} 趟（{period}），未設定月趟次上限。",
-  "home.policy.quotaUnavailable":
-    "目前無法從企業額度 API 取得本月額度設定。",
+  "home.policy.quotaUnavailable": "目前無法從企業額度 API 取得本月額度設定。",
   "home.policy.costCenterRequired": "所有用車須指定有效的啟用中成本中心。",
   "home.policy.costCenterWarnings": "目前有 {count} 個成本中心達額度警示。",
   "home.policy.enforcement.warn_only": "超額規則：僅顯示警示。",
@@ -1304,7 +1342,8 @@ const zh: Record<TranslationKey, string> = {
   "receipt.passenger": "乘客",
   "receipt.costCenter": "成本中心",
   "receipt.fare": "車資",
-  "receipt.expenseNote": "乘車收據可供報支使用。如需稅務憑證，請依企業報支流程辦理。",
+  "receipt.expenseNote":
+    "乘車收據可供報支使用。如需稅務憑證，請依企業報支流程辦理。",
   "receipt.readUnavailable": "收據服務暫時無法使用，請稍後再試。",
   "receipt.route": "行程",
   "receipt.banner.title": "這筆行程目前沒有可下載收據",
@@ -1607,7 +1646,8 @@ const zh: Record<TranslationKey, string> = {
   "review.preview.loading": "正在查詢報價與政策…",
   "review.submit.invalidTime": "預約用車時間已無效，請返回修改。",
   "review.preview.edit": "儲存變更時重新檢查",
-  "review.preview.quotaImpact": "{period} 本趟後剩餘 · {amount} · 可用趟次：{rides}",
+  "review.preview.quotaImpact":
+    "{period} 本趟後剩餘 · {amount} · 可用趟次：{rides}",
   "review.preview.noRideLimit": "不限",
   "review.preview.decision.allow": "無須審批",
   "review.preview.decision.warn": "可送出，有政策提醒",
@@ -1685,7 +1725,8 @@ const zh: Record<TranslationKey, string> = {
 
   // ── password login (PWD-LOGIN-009) ──
   "login.title": "企業派車登入",
-  "login.subtitle": "使用貴組織的受控身分登入；若此帳號已設定密碼，也可以用電子郵件與密碼登入。",
+  "login.subtitle":
+    "使用貴組織的受控身分登入；若此帳號已設定密碼，也可以用電子郵件與密碼登入。",
   "login.password.divider": "或使用電子郵件與密碼登入",
   "login.password.emailLabel": "電子郵件",
   "login.password.passwordLabel": "密碼",
@@ -1699,36 +1740,62 @@ const zh: Record<TranslationKey, string> = {
   "login.password.totpCodeLabel": "驗證器驗證碼",
   "login.password.totpCodeHint": "請輸入驗證器 App 顯示的 6 位數驗證碼。",
   "login.password.recoveryCodeLabel": "復原碼",
-  "login.password.recoveryCodeHint": "請輸入您設定時保存的其中一組一次性復原碼。",
+  "login.password.recoveryCodeHint":
+    "請輸入您設定時保存的其中一組一次性復原碼。",
   "login.password.busy": "登入中…",
   "login.password.genericError":
     "電子郵件或密碼不正確，或此帳號目前無法使用。若此帳號已啟用兩步驟驗證，請在上方輸入驗證碼後再試一次。",
 
+  // ── account form errors, by server error code ──
+  "accountError.operationFailed": "操作失敗，請稍後再試。",
+  "accountError.passwordPolicyViolation":
+    "密碼不符合規則。請使用欄位下方說明的最短長度（最多 128 個字元），並避免常見或曾外洩的密碼。",
+  "accountError.resetLinkInvalid":
+    "此重設連結無效或已過期，請從忘記密碼頁重新申請。",
+  "accountError.invitationDenied":
+    "無法接受此邀請，邀請可能已使用、已過期或已撤回。請聯絡邀請您的管理者重新寄送。",
+  "accountError.passwordLoginUnavailable":
+    "密碼登入與設定目前無法使用，請稍後再試。",
+  "accountError.totpConfirmationFailed":
+    "驗證碼未通過。請輸入驗證器 App 目前顯示的驗證碼；若仍失敗，請重新開始設定。",
+  "accountError.totpNotConfirmed":
+    "此帳號尚未完成兩步驟驗證設定，請先完成設定。",
+  "accountError.mfaRequired":
+    "此操作需要近期以兩步驟驗證登入。請先登出，再以驗證碼重新登入後重試。",
+
   "passwordSetup.newPasswordLabel": "新密碼",
   "passwordSetup.confirmPasswordLabel": "確認新密碼",
-  "passwordSetup.passwordHint": "至少 15 個字元；若此帳號已啟用兩步驟驗證，則至少 8 個字元即可。",
+  "passwordSetup.passwordHint":
+    "至少 15 個字元；若此帳號已啟用兩步驟驗證，則至少 8 個字元即可。",
   "passwordSetup.save": "儲存密碼",
   "passwordSetup.mismatch": "您輸入的兩次密碼不一致。",
   "passwordSetup.saved": "密碼已儲存。此帳號所有既有登入 session 均已登出。",
   "passwordSetup.backToLogin": "回到登入頁",
 
   "forgotPassword.title": "忘記密碼",
-  "forgotPassword.description": "請輸入您帳號的電子郵件。若該帳號已設定密碼，我們會寄送重設連結。",
+  "forgotPassword.description":
+    "請輸入您帳號的電子郵件。若該帳號已設定密碼，我們會寄送重設連結。",
   "forgotPassword.requestReset": "寄送重設連結",
-  "forgotPassword.accepted": "若該電子郵件對應的帳號已設定密碼，重設連結已寄出，請查看您的收件匣。",
+  "forgotPassword.accepted":
+    "若該電子郵件對應的帳號已設定密碼，重設連結已寄出，請查看您的收件匣。",
 
   "resetPassword.title": "重設密碼",
-  "resetPassword.description": "請設定新密碼。重設後需以新密碼重新登入；此帳號其他所有 session 將被登出。",
-  "resetPassword.invalidLink": "此重設連結缺少驗證用的 token，請從忘記密碼頁重新申請。",
+  "resetPassword.description":
+    "請設定新密碼。重設後需以新密碼重新登入；此帳號其他所有 session 將被登出。",
+  "resetPassword.invalidLink":
+    "此重設連結缺少驗證用的 token，請從忘記密碼頁重新申請。",
 
   // ── TOTP two-factor setup (PWD-LOGIN-009) ──
   "totp.enrollTitle": "設定兩步驟驗證",
-  "totp.enrollDescription": "加入驗證器 App（例如 Google Authenticator 或 Authy），為登入加上一道額外驗證。",
+  "totp.enrollDescription":
+    "加入驗證器 App（例如 Google Authenticator 或 Authy），為登入加上一道額外驗證。",
   "totp.start": "開始設定",
   "totp.manualSecretLabel": "手動設定金鑰",
-  "totp.manualSecretHint": "若無法掃描，可在驗證器 App 中以文字／時間制（TOTP）帳號手動輸入此金鑰。",
+  "totp.manualSecretHint":
+    "若無法掃描，可在驗證器 App 中以文字／時間制（TOTP）帳號手動輸入此金鑰。",
   "totp.otpauthUriLabel": "設定連結",
-  "totp.otpauthUriHint": "部分驗證器 App 若在同一裝置開啟或貼上此連結，可直接新增此帳號。",
+  "totp.otpauthUriHint":
+    "部分驗證器 App 若在同一裝置開啟或貼上此連結，可直接新增此帳號。",
   "totp.confirmCodeLabel": "請輸入 App 顯示的 6 位數驗證碼",
   "totp.confirm": "確認並啟用",
   "totp.recoveryCodesTitle": "請保存您的復原碼",
@@ -1745,7 +1812,8 @@ const zh: Record<TranslationKey, string> = {
   "accountSecurity.totpSectionTitle": "兩步驟驗證",
   "accountSecurity.totpCta": "設定兩步驟驗證",
   "accountSecurity.passwordSectionTitle": "密碼",
-  "accountSecurity.passwordSectionBody": "若要變更密碼，請至忘記密碼頁申請以電子郵件寄送重設連結。",
+  "accountSecurity.passwordSectionBody":
+    "若要變更密碼，請至忘記密碼頁申請以電子郵件寄送重設連結。",
   "accountSecurity.passwordCta": "申請密碼重設信",
   "accountSecurity.sessionsTitle": "已登入裝置",
   "accountSecurity.sessionsEmpty": "目前沒有找到任何有效 session。",

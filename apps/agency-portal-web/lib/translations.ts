@@ -115,6 +115,12 @@ const en = {
   "login.cta": "Sign in with Google",
   "login.error.stateMismatch":
     "Authentication state mismatch. Please sign in again.",
+  "login.error.stateExpired":
+    "The sign-in expired or its state was lost. Please sign in again.",
+  "login.error.cancelled":
+    "Google sign-in was cancelled. Sign in again to continue.",
+  "login.error.unavailable":
+    "The sign-in service is temporarily unavailable. Please try again later.",
   "login.error.exchangeDenied":
     "This Google account is not bound to an active agency membership, access has expired, or the invitation is no longer valid.",
   "login.error.default": "Sign-in failed. Please try again.",
@@ -320,6 +326,24 @@ const en = {
   "login.password.genericError":
     "The email or password is incorrect, or the account is not available. If your account uses two-factor authentication, enter your code above and try again.",
 
+  // ── account form errors, by server error code ──
+  "accountError.operationFailed":
+    "The request could not be completed. Please try again later.",
+  "accountError.passwordPolicyViolation":
+    "This password does not meet the requirements. Use the minimum length shown below the field (128 characters at most) and avoid common or previously leaked passwords.",
+  "accountError.resetLinkInvalid":
+    "This reset link is invalid or has expired. Request a new one from the forgot-password page.",
+  "accountError.invitationDenied":
+    "This invitation cannot be accepted. It may have been used, expired or withdrawn. Ask the administrator who invited you to send a new one.",
+  "accountError.passwordLoginUnavailable":
+    "Password sign-in and setup are currently unavailable. Please try again later.",
+  "accountError.totpConfirmationFailed":
+    "The verification code was not accepted. Enter the code your authenticator app shows now. If it still fails, start the setup again.",
+  "accountError.totpNotConfirmed":
+    "Two-factor authentication is not set up on this account yet. Finish the setup first.",
+  "accountError.mfaRequired":
+    "This action needs a recent sign-in with two-factor authentication. Sign out, sign in again with your verification code, then retry.",
+
   "passwordSetup.newPasswordLabel": "New password",
   "passwordSetup.confirmPasswordLabel": "Confirm new password",
   "passwordSetup.passwordHint":
@@ -492,6 +516,9 @@ const zh: Record<TranslationKey, string> = {
     "僅限平台邀請並啟用之機關帳號以 Google 帳號登入；未綁定的帳號一律拒絕。",
   "login.cta": "使用 Google 帳號登入",
   "login.error.stateMismatch": "登入狀態不符，請重新登入。",
+  "login.error.stateExpired": "登入已逾時或登入狀態已遺失，請重新登入。",
+  "login.error.cancelled": "您已取消 Google 登入。如要繼續，請重新登入。",
+  "login.error.unavailable": "登入服務暫時無法使用，請稍後再試。",
   "login.error.exchangeDenied":
     "此 Google 帳號未綁定有效的機關帳號、存取期限已到期，或邀請已失效。",
   "login.error.default": "登入失敗，請重新嘗試。",
@@ -693,6 +720,23 @@ const zh: Record<TranslationKey, string> = {
   "login.password.busy": "登入中…",
   "login.password.genericError":
     "電子郵件或密碼不正確，或此帳號目前無法使用。若此帳號已啟用兩步驟驗證，請在上方輸入驗證碼後再試一次。",
+
+  // ── account form errors, by server error code ──
+  "accountError.operationFailed": "操作失敗，請稍後再試。",
+  "accountError.passwordPolicyViolation":
+    "密碼不符合規則。請使用欄位下方說明的最短長度（最多 128 個字元），並避免常見或曾外洩的密碼。",
+  "accountError.resetLinkInvalid":
+    "此重設連結無效或已過期，請從忘記密碼頁重新申請。",
+  "accountError.invitationDenied":
+    "無法接受此邀請，邀請可能已使用、已過期或已撤回。請聯絡邀請您的管理者重新寄送。",
+  "accountError.passwordLoginUnavailable":
+    "密碼登入與設定目前無法使用，請稍後再試。",
+  "accountError.totpConfirmationFailed":
+    "驗證碼未通過。請輸入驗證器 App 目前顯示的驗證碼；若仍失敗，請重新開始設定。",
+  "accountError.totpNotConfirmed":
+    "此帳號尚未完成兩步驟驗證設定，請先完成設定。",
+  "accountError.mfaRequired":
+    "此操作需要近期以兩步驟驗證登入。請先登出，再以驗證碼重新登入後重試。",
 
   "passwordSetup.newPasswordLabel": "新密碼",
   "passwordSetup.confirmPasswordLabel": "確認新密碼",
