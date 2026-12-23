@@ -231,7 +231,7 @@ JS
 
 ## 驗收與重跑
 
-[執行測試](./execution.test.mjs)及程式的錨點為 `74323f71b788153e735498d3c8cb5666ff96937c`。最終候選 SHA 與 PR 記在本卡 handoff。單測以可推進的時鐘、來源和接收端取代外圍設備。C03、C04、C10、H08 等流程測試只供應識別用的測試素材（C04 已有合成語音，仍沿用識別素材），不產生音訊或業務證據。R05 使用真實 manifest 的語音雜湊，測試來源只提供外部觀測樣本，未補最終收據。
+[執行測試](./execution.test.mjs)及程式的錨點為 `74323f71b788153e735498d3c8cb5666ff96937c`。最終候選 SHA 與 PR 記在本卡 handoff。單測以可推進的時鐘、來源和接收端取代外圍設備。C03、C04、C10、H08 等流程測試只供應識別用的測試素材（C03、C04、H08 已有合成語音，仍沿用識別素材），不產生音訊或業務證據。R05 使用真實 manifest 的語音雜湊，測試來源只提供外部觀測樣本，未補最終收據。
 
 | 驗收或發現               | 原始依據及舊版結果                                                  | 本版檢查與限制                                                                                                                                             |
 | ------------------------ | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -413,30 +413,32 @@ JS
 
 原卡是 `VOICE-E2E-SCENARIO-001`。SIP UA 契約凍結後，由原卡以 L01、C02、C03、C04、C05、H05、H08 依[上方介面](#原卡接回位置)接真實事件，三項最終驗收仍由原卡完成。本卡只補離線素材，沒有執行 UA、PBX、RTP 或 provider。
 
-開工時 `origin/dev` 為 `10e80bbd5e88208a4d6b222cf78971662962a552`，已含 DEV-11 的合併 `bc170a1471af90278e127ab177b41f68952c4ab1`。當時 53 案缺 93 段，7 個目標案的狀況如下。
+開工時 `origin/dev` 為 `10e80bbd5e88208a4d6b222cf78971662962a552`，已含 DEV-11 的合併 `bc170a1471af90278e127ab177b41f68952c4ab1`。以正式編譯器分別計算該版與本卡的缺口，總數由 53 案缺 93 段改為 47 案缺 84 段，`ready` 由 33 案增為 39 案。
 
-| 案號   | 開工時已有   | 開工時缺少                 | 本卡新增檔名                         |
-| ------ | ------------ | -------------------------- | ------------------------------------ |
-| VA-L01 | `utt_l01_01` | `utt_l01_02`、`utt_l01_03` | `l01-pickup`、`l01-booking-confirm`  |
-| VA-C02 | —            | `utt_c02_01`、`utt_c02_02` | `c02-booking-request`、`c02-confirm` |
-| VA-C03 | —            | `utt_c03_01`、`utt_c03_02` | `c03-correction`、`c03-confirm`      |
-| VA-C04 | `utt_c04_01` | —                          | 無。沿用 DEV-11 的 `c04-correction`  |
-| VA-C05 | —            | `utt_c05_01`               | `c05-confirm`                        |
-| VA-H05 | —            | `utt_h05_01`               | `h05-withdraw-handoff`               |
-| VA-H08 | —            | `utt_h08_01`               | `h08-request-handoff`                |
+驗收列 7 案，`ready` 只增加 6 案，因為 VA-C04 在開工時已由 DEV-11 補齊。
+
+| 案號   | 開工時已有   | 開工時缺少                 | 開工時    | 本卡新增檔名                         | 本卡後缺少 | 本卡後  |
+| ------ | ------------ | -------------------------- | --------- | ------------------------------------ | ---------- | ------- |
+| VA-L01 | `utt_l01_01` | `utt_l01_02`、`utt_l01_03` | `blocked` | `l01-pickup`、`l01-booking-confirm`  | —          | `ready` |
+| VA-C02 | —            | `utt_c02_01`、`utt_c02_02` | `blocked` | `c02-booking-request`、`c02-confirm` | —          | `ready` |
+| VA-C03 | —            | `utt_c03_01`、`utt_c03_02` | `blocked` | `c03-correction`、`c03-confirm`      | —          | `ready` |
+| VA-C04 | `utt_c04_01` | —                          | `ready`   | 無。沿用 DEV-11 的 `c04-correction`  | —          | `ready` |
+| VA-C05 | —            | `utt_c05_01`               | `blocked` | `c05-confirm`                        | —          | `ready` |
+| VA-H05 | —            | `utt_h05_01`               | `blocked` | `h05-withdraw-handoff`               | —          | `ready` |
+| VA-H08 | —            | `utt_h08_01`               | `blocked` | `h08-request-handoff`                | —          | `ready` |
 
 使用 Node.js 22.23.2 與 eSpeak NG `1.51+dfsg-12build1`。套件解到私有暫存目錄，SHA-256 與 Ubuntu noble 套件索引一致。
 
-| 驗收項                    | 依據與檢查                                                                                                                                 | 結果                                                                                      |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| 工具與語音資料相符        | 新增種子前，以 `seed.mjs --check` 重建既有 17 筆                                                                                           | 35 個檔案逐位元組相符，退出 0                                                             |
-| 9 筆三個雜湊的來源        | 不經 `sources.mjs`，直接從 `cases-86.json` 取原句，呼叫 eSpeak 與 `wav.mjs` 算出雜湊後才登錄。同一路徑算出的 L01、C04 與既有審定值相同     | `seed.mjs --write` 產出的 18 檔與獨立產物逐位元組相符，`--check` 核對 26 筆 53 檔，退出 0 |
-| 7 案沒有素材缺口          | [`timeline.test.mjs`](./timeline.test.mjs) 逐案比對 `media_plan` 與 manifest 的 WAV、PCMU 雜湊。`execution.test.mjs` 逐案以空觀測執行      | 7 案 `ready`，停在 `missing_event`，播放指令 0 筆                                         |
-| 缺件總數                  | `execution.test.mjs` 由編譯器重算並比對上表                                                                                                | 53 案缺 93 段改為 47 案缺 84 段。表格未更新時此測試失敗                                   |
-| 替換 WAV 或 PCMU          | [`corpus.test.mjs`](../../../fixtures/voice-audio-e2e/corpus.test.mjs) 對 9 段逐一只換其中一檔，分別保留原雜湊與改用替換檔的雜湊，共 36 種 | 整份 manifest 皆拒絕                                                                      |
-| 來源與分區                | 9 筆皆為 `synthetic_tts`、`dev_tuning`                                                                                                     | manifest 只有新增，既有 17 筆未變                                                         |
-| 真人 holdout              | `validate.mjs --require-human-holdout`                                                                                                     | 退出 1，`human_holdout_minima_unmet`，真人 0／130                                         |
-| 時鐘失敗測試的 ready 案數 | [`execution-clock-failure.test.mjs`](./execution-clock-failure.test.mjs) 將案數寫死為 33，實際為 39。該檔不在本卡原定寫入範圍，已申請加入  | 待改。未改時 scenario 326 項為 324 過、2 敗。私有副本只把 33 改為 39，326 項全過          |
+| 驗收項                    | 依據與檢查                                                                                                                                        | 結果                                                                                      |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 工具與語音資料相符        | 新增種子前，以 `seed.mjs --check` 重建既有 17 筆                                                                                                  | 35 個檔案逐位元組相符，退出 0                                                             |
+| 9 筆三個雜湊的來源        | 不經 `sources.mjs`，直接從 `cases-86.json` 取原句，呼叫 eSpeak 與 `wav.mjs` 算出雜湊後才登錄。同一路徑算出的 L01、C04 與既有審定值相同            | `seed.mjs --write` 產出的 18 檔與獨立產物逐位元組相符，`--check` 核對 26 筆 53 檔，退出 0 |
+| 7 案沒有素材缺口          | [`timeline.test.mjs`](./timeline.test.mjs) 逐案比對 `media_plan` 與 manifest 的 WAV、PCMU 雜湊。`execution.test.mjs` 逐案以空觀測執行             | 7 案 `ready`，停在 `missing_event`，播放指令 0 筆                                         |
+| 缺件總數                  | `execution.test.mjs` 由編譯器重算並比對上表                                                                                                       | 53 案缺 93 段改為 47 案缺 84 段。表格未更新時此測試失敗                                   |
+| 替換 WAV 或 PCMU          | [`corpus.test.mjs`](../../../fixtures/voice-audio-e2e/corpus.test.mjs) 對 9 段逐一只換其中一檔，分別保留原雜湊與改用替換檔的雜湊，共 36 種        | 整份 manifest 皆拒絕                                                                      |
+| 來源與分區                | 9 筆皆為 `synthetic_tts`、`dev_tuning`                                                                                                            | manifest 只有新增，既有 17 筆未變                                                         |
+| 真人 holdout              | `validate.mjs --require-human-holdout`                                                                                                            | 退出 1，`human_holdout_minima_unmet`，真人 0／130                                         |
+| 時鐘失敗測試的 ready 案數 | [`execution-clock-failure.test.mjs`](./execution-clock-failure.test.mjs) 將寫死的 33 改為 39，仍為嚴格相等。86 案總數、逐案時鐘失敗與清理斷言不變 | `636741150` 為 324 過、2 敗（預期 33，實際 39），修正後 326 項全過                        |
 
 新增 18 檔共 2,679,202 bytes。H08 的轉接要求沒有對應的 `semanticTags` 列舉值，因此留空。H05 是修改既有訂單，依 B03 的做法不標 `correction`。
 
