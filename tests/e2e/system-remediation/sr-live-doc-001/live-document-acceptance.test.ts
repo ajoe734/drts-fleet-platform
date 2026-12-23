@@ -675,14 +675,21 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
       "checks for missing evidence sessions and requires non-zero exit if any are missing without injecting identity",
       () => {
         const missing: string[] = [];
-        const checkCookie = (val: string | undefined) => val && val.trim().length > 0 && val.includes(".");
+        const checkCookie = (val: string | undefined) =>
+          val && val.trim().length > 0 && val.includes(".");
         if (!checkCookie(process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE))
           missing.push("SR_LIVE_DOC_LIVE_SESSION_COOKIE");
-        if (!checkCookie(process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER))
+        if (
+          !checkCookie(
+            process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER,
+          )
+        )
           missing.push("SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER");
         if (!checkCookie(process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT))
           missing.push("SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT");
-        if (!checkCookie(process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT))
+        if (
+          !checkCookie(process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT)
+        )
           missing.push("SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT");
 
         if (!process.env.SR_LIVE_DOC_LIVE_API_ORIGIN)
@@ -799,7 +806,9 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
 
         expect(outcome.status).toBe(403);
         expect(outcome.errorCode).toBe("FORBIDDEN");
-        expect(outcome.errorMessage).toContain("is not authorized to export statements");
+        expect(outcome.errorMessage).toContain(
+          "is not authorized to export statements",
+        );
         expect(outcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
 
         // Positive evidence of genuine authenticated session:
@@ -811,8 +820,12 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         expect(positiveEvidenceOutcome.status).toBe(403);
         expect(positiveEvidenceOutcome.errorCode).toBe("FORBIDDEN");
-        expect(positiveEvidenceOutcome.errorMessage).toContain("Role parameter tampering detected");
-        expect(positiveEvidenceOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
+        expect(positiveEvidenceOutcome.errorMessage).toContain(
+          "Role parameter tampering detected",
+        );
+        expect(positiveEvidenceOutcome.candidateSha).toBe(
+          process.env.CANDIDATE_SHA,
+        );
 
         // R6 verification: verify that a forged session is distinguished
         const forgedHeaders: Record<string, string> = {
@@ -826,7 +839,9 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         expect(forgedOutcome.status).toBe(403);
         expect(forgedOutcome.errorCode).toBe("FORBIDDEN");
-        expect(forgedOutcome.errorMessage).toContain("Invalid or forged session signature");
+        expect(forgedOutcome.errorMessage).toContain(
+          "Invalid or forged session signature",
+        );
         expect(forgedOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
 
         // Blank/whitespace session rejection
@@ -840,7 +855,9 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         expect(blankOutcome.status).toBe(403);
         expect(blankOutcome.errorCode).toBe("FORBIDDEN");
-        expect(blankOutcome.errorMessage).toContain("is not authorized to export statements");
+        expect(blankOutcome.errorMessage).toContain(
+          "is not authorized to export statements",
+        );
         expect(blankOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
       },
     );
@@ -878,7 +895,10 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
 
         // R4 fix: extract the invoice id from the expired path to bind reissue
         const match = expiredPath!.match(new RegExp("tenant-invoice/([^/?]+)"));
-        expect(match, "Could not extract invoiceId from expiredPath").toBeTruthy();
+        expect(
+          match,
+          "Could not extract invoiceId from expiredPath",
+        ).toBeTruthy();
         const targetInvoiceId = match![1];
 
         // Validate expiry error retained manifest info
@@ -893,21 +913,31 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
 
         // 2. Fetch fresh metadata from BFF using authorized tenant cookie + WIF token
         const tenantIdToken = await getGoogleIdToken(tenantConsoleOrigin!);
-        const tenantHeaders: Record<string, string> = { cookie: `drts_tenant_session=${tenantCookie}` };
-        if (tenantIdToken) tenantHeaders["authorization"] = `Bearer ${tenantIdToken}`;
+        const tenantHeaders: Record<string, string> = {
+          cookie: `drts_tenant_session=${tenantCookie}`,
+        };
+        if (tenantIdToken)
+          tenantHeaders["authorization"] = `Bearer ${tenantIdToken}`;
 
         const bffRes = await fetch(
           `${tenantConsoleOrigin}/control-plane-proxy/tenant/invoices`,
           { headers: tenantHeaders },
         );
         expect(bffRes.status).toBe(200);
-        expect(bffRes.headers.get("x-drts-candidate-sha")).toBe(process.env.CANDIDATE_SHA);
+        expect(bffRes.headers.get("x-drts-candidate-sha")).toBe(
+          process.env.CANDIDATE_SHA,
+        );
         const bffJson = await bffRes.json();
         const invoices = bffJson.data.items;
         expect(invoices.length).toBeGreaterThan(0);
 
-        const targetInvoice = invoices.find((inv: any) => inv.invoiceId === targetInvoiceId);
-        expect(targetInvoice, `Invoice ${targetInvoiceId} not found in list`).toBeTruthy();
+        const targetInvoice = invoices.find(
+          (inv: any) => inv.invoiceId === targetInvoiceId,
+        );
+        expect(
+          targetInvoice,
+          `Invoice ${targetInvoiceId} not found in list`,
+        ).toBeTruthy();
         const invoiceId = targetInvoice.invoiceId;
 
         const detailRes = await fetch(
@@ -915,7 +945,9 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           { headers: tenantHeaders },
         );
         expect(detailRes.status).toBe(200);
-        expect(detailRes.headers.get("x-drts-candidate-sha")).toBe(process.env.CANDIDATE_SHA);
+        expect(detailRes.headers.get("x-drts-candidate-sha")).toBe(
+          process.env.CANDIDATE_SHA,
+        );
         const { data: detail } = await detailRes.json();
 
         expect(detail.invoiceId).toBe(targetInvoiceId);
@@ -925,21 +957,26 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         const manifestHash = detail.artifactDownloadMetadata.manifestHash;
         expect(freshUrl).toBeTruthy();
         expect(manifestHash).toBeTruthy();
-        expect(manifestHash, "Original manifest hash must be preserved upon renewal").toBe(originalHash);
+        expect(
+          manifestHash,
+          "Original manifest hash must be preserved upon renewal",
+        ).toBe(originalHash);
 
         // 3. Successful download of expected bytes
         let downloadUrl = freshUrl;
         let downloadHeaders = apiHeaders;
         if (!freshUrl.startsWith("http")) {
-            // Append /api to relative routes if missing, and resolve against apiOrigin
-            downloadUrl = freshUrl.startsWith("/api") ? `${apiOrigin}${freshUrl}` : `${apiOrigin}/api${freshUrl.startsWith("/") ? "" : "/"}${freshUrl}`;
+          // Append /api to relative routes if missing, and resolve against apiOrigin
+          downloadUrl = freshUrl.startsWith("/api")
+            ? `${apiOrigin}${freshUrl}`
+            : `${apiOrigin}/api${freshUrl.startsWith("/") ? "" : "/"}${freshUrl}`;
         } else {
-            const urlObj = new URL(freshUrl);
-            if (urlObj.origin === tenantConsoleOrigin) {
-                downloadHeaders = tenantHeaders;
-            } else if (urlObj.origin === apiOrigin) {
-                downloadHeaders = apiHeaders;
-            }
+          const urlObj = new URL(freshUrl);
+          if (urlObj.origin === tenantConsoleOrigin) {
+            downloadHeaders = tenantHeaders;
+          } else if (urlObj.origin === apiOrigin) {
+            downloadHeaders = apiHeaders;
+          }
         }
 
         const freshOutcome = await downloadArtifact(downloadUrl, {
@@ -966,7 +1003,8 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         const crossTenantHeaders: Record<string, string> = {
           cookie: `drts_tenant_session=${crossTenantCookie}`,
         };
-        if (tenantIdToken) crossTenantHeaders["authorization"] = `Bearer ${tenantIdToken}`;
+        if (tenantIdToken)
+          crossTenantHeaders["authorization"] = `Bearer ${tenantIdToken}`;
 
         // Cross-tenant list must verify SHA
         const crossListRes = await fetch(
@@ -974,7 +1012,9 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           { headers: crossTenantHeaders },
         );
         expect(crossListRes.status).toBe(200);
-        expect(crossListRes.headers.get("x-drts-candidate-sha")).toBe(process.env.CANDIDATE_SHA);
+        expect(crossListRes.headers.get("x-drts-candidate-sha")).toBe(
+          process.env.CANDIDATE_SHA,
+        );
 
         const crossRes = await fetch(
           `${tenantConsoleOrigin}/control-plane-proxy/tenant/invoices/${invoiceId}`,
@@ -991,83 +1031,137 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
       },
     );
 
-        it.runIf(Boolean(apiOrigin) && Boolean(platformAdminOrigin))(
+    it.runIf(Boolean(apiOrigin) && Boolean(platformAdminOrigin))(
       "placard and report download via authorized metadata",
       async () => {
         const placardPath = process.env.SR_LIVE_DOC_LIVE_PLACARD_PATH;
         const reportPath = process.env.SR_LIVE_DOC_LIVE_REPORT_PATH;
 
-        expect(placardPath, "SR_LIVE_DOC_LIVE_PLACARD_PATH required").toBeTruthy();
-        expect(reportPath, "SR_LIVE_DOC_LIVE_REPORT_PATH required").toBeTruthy();
+        expect(
+          placardPath,
+          "SR_LIVE_DOC_LIVE_PLACARD_PATH required",
+        ).toBeTruthy();
+        expect(
+          reportPath,
+          "SR_LIVE_DOC_LIVE_REPORT_PATH required",
+        ).toBeTruthy();
 
-        const { getGoogleIdToken, sha256Hex } = await import("./live-document-runner");
+        const { getGoogleIdToken, sha256Hex } =
+          await import("./live-document-runner");
 
         const apiIdToken = await getGoogleIdToken(apiOrigin!);
         const apiHeaders: Record<string, string> = {};
         if (apiIdToken) apiHeaders["authorization"] = `Bearer ${apiIdToken}`;
 
         const platformAdminOriginStrict = platformAdminOrigin!;
-        const platformIdToken = await getGoogleIdToken(platformAdminOriginStrict);
+        const platformIdToken = await getGoogleIdToken(
+          platformAdminOriginStrict,
+        );
         const platformHeaders: Record<string, string> = {};
-        if (platformIdToken) platformHeaders["authorization"] = `Bearer ${platformIdToken}`;
+        if (platformIdToken)
+          platformHeaders["authorization"] = `Bearer ${platformIdToken}`;
 
         // R7: Real control plane IAP strict mode validation requires positive evidence.
         // We use the supported ingress which enforces IAP authority.
-        const metadataRes = await fetch(`${platformAdminOriginStrict}/control-plane-proxy/platform-admin/placards`, { headers: platformHeaders });
+        const metadataRes = await fetch(
+          `${platformAdminOriginStrict}/control-plane-proxy/platform-admin/placards`,
+          { headers: platformHeaders },
+        );
 
         if (metadataRes.status === 401 || metadataRes.status === 403) {
-          throw new Error(`IAP authority missing for runner on platform admin ingress (status ${metadataRes.status})`);
+          throw new Error(
+            `IAP authority missing for runner on platform admin ingress (status ${metadataRes.status})`,
+          );
         }
 
         expect(metadataRes.status).toBe(200);
-        expect(metadataRes.headers.get("x-drts-candidate-sha")).toBe(process.env.CANDIDATE_SHA);
+        expect(metadataRes.headers.get("x-drts-candidate-sha")).toBe(
+          process.env.CANDIDATE_SHA,
+        );
         const { data: placards } = await metadataRes.json();
 
         // Report
-        await fetchAndValidateReport(reportPath!, platformAdminOriginStrict, platformHeaders, process.env.CANDIDATE_SHA, fetch);
+        await fetchAndValidateReport(
+          reportPath!,
+          platformAdminOriginStrict,
+          platformHeaders,
+          process.env.CANDIDATE_SHA,
+          fetch,
+        );
 
         // R5: Prove actual expiry of the given placard path
         const resolveUrlAndHeaders = (url: string) => {
-            let downloadUrl = url;
-            let downloadHeaders = apiHeaders;
-            if (!url.startsWith("http")) {
-                downloadUrl = url.startsWith("/api") ? `${apiOrigin}${url}` : `${apiOrigin}/api${url.startsWith("/") ? "" : "/"}${url}`;
-            } else {
-                const urlObj = new URL(url);
-                if (urlObj.origin === platformAdminOriginStrict) {
-                    downloadHeaders = platformHeaders;
-                }
+          let downloadUrl = url;
+          let downloadHeaders = apiHeaders;
+          if (!url.startsWith("http")) {
+            downloadUrl = url.startsWith("/api")
+              ? `${apiOrigin}${url}`
+              : `${apiOrigin}/api${url.startsWith("/") ? "" : "/"}${url}`;
+          } else {
+            const urlObj = new URL(url);
+            if (urlObj.origin === platformAdminOriginStrict) {
+              downloadHeaders = platformHeaders;
             }
-            return { downloadUrl, downloadHeaders };
+          }
+          return { downloadUrl, downloadHeaders };
         };
 
-        const { downloadUrl: expiredDownloadUrl, downloadHeaders: expiredHeaders } = resolveUrlAndHeaders(placardPath!);
-        const expiredPlacardOutcome = await downloadArtifact(expiredDownloadUrl, { headers: expiredHeaders });
+        const {
+          downloadUrl: expiredDownloadUrl,
+          downloadHeaders: expiredHeaders,
+        } = resolveUrlAndHeaders(placardPath!);
+        const expiredPlacardOutcome = await downloadArtifact(
+          expiredDownloadUrl,
+          { headers: expiredHeaders },
+        );
         expect(expiredPlacardOutcome.status).toBe(410);
-        expect(expiredPlacardOutcome.errorCode).toBe("CONTROLLED_DOWNLOAD_EXPIRED");
-        expect(expiredPlacardOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
+        expect(expiredPlacardOutcome.errorCode).toBe(
+          "CONTROLLED_DOWNLOAD_EXPIRED",
+        );
+        expect(expiredPlacardOutcome.candidateSha).toBe(
+          process.env.CANDIDATE_SHA,
+        );
 
         const match = placardPath!.match(new RegExp("placard/([^/?]+)"));
-        expect(match, "Could not extract placardVersionId from placardPath").toBeTruthy();
+        expect(
+          match,
+          "Could not extract placardVersionId from placardPath",
+        ).toBeTruthy();
         const targetPlacardId = match![1];
 
         // Parse manifest_hash from the expired URL to verify materialized hash remains unchanged
-        const oldHashMatch = placardPath!.match(new RegExp("manifest_hash=([^&]+)"));
-        const oldManifestHash = oldHashMatch ? decodeURIComponent(oldHashMatch[1]!) : null;
+        const oldHashMatch = placardPath!.match(
+          new RegExp("manifest_hash=([^&]+)"),
+        );
+        const oldManifestHash = oldHashMatch
+          ? decodeURIComponent(oldHashMatch[1]!)
+          : null;
 
         // Find explicit authoritative placard version from metadata
-        const placard = placards.items.find((p: any) => p.placardVersionId === targetPlacardId && p.downloadMetadata);
-        expect(placard, `No placard found matching requested id ${targetPlacardId}`).toBeTruthy();
+        const placard = placards.items.find(
+          (p: any) =>
+            p.placardVersionId === targetPlacardId && p.downloadMetadata,
+        );
+        expect(
+          placard,
+          `No placard found matching requested id ${targetPlacardId}`,
+        ).toBeTruthy();
 
         const freshUrl = placard.downloadMetadata.downloadUrl;
         const manifestHash = placard.downloadMetadata.manifestHash;
 
         if (oldManifestHash) {
-          expect(manifestHash, "Materialized hash should be unchanged after refresh").toBe(oldManifestHash);
+          expect(
+            manifestHash,
+            "Materialized hash should be unchanged after refresh",
+          ).toBe(oldManifestHash);
         }
 
-        const { downloadUrl: finalDownloadUrl, downloadHeaders: finalHeaders } = resolveUrlAndHeaders(freshUrl);
-        const placardOutcome = await downloadArtifact(finalDownloadUrl, { headers: finalHeaders });
+        const { downloadUrl: finalDownloadUrl, downloadHeaders: finalHeaders } =
+          resolveUrlAndHeaders(freshUrl);
+        const placardOutcome = await downloadArtifact(finalDownloadUrl, {
+          headers: finalHeaders,
+        });
         expect(placardOutcome.status).toBe(200);
         expect(placardOutcome.bytes).not.toBeNull();
         expect(placardOutcome.bytes!.length).toBeGreaterThan(0);
@@ -1086,18 +1180,27 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           { headers: platformHeaders },
         );
         expect(refreshRes.status).toBe(200);
-        expect(refreshRes.headers.get("x-drts-candidate-sha")).toBe(process.env.CANDIDATE_SHA);
+        expect(refreshRes.headers.get("x-drts-candidate-sha")).toBe(
+          process.env.CANDIDATE_SHA,
+        );
         const { data: refreshedPlacards } = await refreshRes.json();
 
-        const refreshedPlacard = refreshedPlacards.items.find((p: any) => p.placardVersionId === placard.placardVersionId);
+        const refreshedPlacard = refreshedPlacards.items.find(
+          (p: any) => p.placardVersionId === placard.placardVersionId,
+        );
         expect(refreshedPlacard).toBeTruthy();
 
         const refreshedUrl = refreshedPlacard.downloadMetadata.downloadUrl;
         const refreshedHash = refreshedPlacard.downloadMetadata.manifestHash;
         expect(refreshedHash).toBe(manifestHash);
 
-        const { downloadUrl: refreshDownloadUrl, downloadHeaders: refreshHeaders } = resolveUrlAndHeaders(refreshedUrl);
-        const refreshOutcome = await downloadArtifact(refreshDownloadUrl, { headers: refreshHeaders });
+        const {
+          downloadUrl: refreshDownloadUrl,
+          downloadHeaders: refreshHeaders,
+        } = resolveUrlAndHeaders(refreshedUrl);
+        const refreshOutcome = await downloadArtifact(refreshDownloadUrl, {
+          headers: refreshHeaders,
+        });
         expect(refreshOutcome.status).toBe(200);
         expect(refreshOutcome.bytes).not.toBeNull();
         expect(sha256Hex(refreshOutcome.bytes!)).toBe(refreshedHash);
