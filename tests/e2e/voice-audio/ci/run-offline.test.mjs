@@ -82,6 +82,22 @@ const valid = {
 };
 const cases = 10;
 
+// One more Vitest file, and a configuration that can leave it out.
+const leftOut = `${suite}/left-out.test.ts`;
+const leavingOut = (condition) => ({
+  [leftOut]: `
+import { mkdirSync, writeFileSync } from "node:fs";
+import { it } from "vitest";
+mkdirSync("trace", { recursive: true });
+writeFileSync("trace/loaded", "");
+it("left out", () => {});
+`,
+  "vitest.config.mjs": `
+import { existsSync } from "node:fs";
+export default { test: { exclude: ${condition} ? ["**/left-out.test.ts"] : [] } };
+`,
+});
+
 let scratch;
 before(() => {
   scratch = mkdtempSync(join(tmpdir(), "voice-run-offline-"));
@@ -307,6 +323,13 @@ describe("collection fails closed", () => {
     assert.equal(existsSync(join(result.out, "plan.json")), false);
   });
 
+  test("a selected file that its runner leaves out", async () => {
+    const result = await command(sample(leavingOut("true")));
+    refused(result, "collection", "collection: no_cases");
+    assert.deepEqual(result.summary.failure.details.files, [leftOut]);
+    assert.equal(existsSync(join(result.out, "plan.json")), false);
+  });
+
   test("files that cannot be loaded are all named with their logs", async () => {
     const broken = `${suite}/broken.test.mjs`;
     const exits = `${suite}/exits.test.mjs`;
@@ -378,6 +401,22 @@ test(again ? "renamed" : "original", () => {});
       result.summary.result.unexpected.map(({ namePath }) => namePath),
       [["renamed"]],
     );
+  });
+
+  test("a whole file dropped after collection stays missing", async () => {
+    const result = await command(
+      sample(leavingOut('existsSync("trace/loaded")')),
+    );
+    scored(result, {
+      expected: cases + 1,
+      executed: cases,
+      passed: cases,
+      notFound: 1,
+      issues: ["missing_file", "missing_test"],
+    });
+    assert.deepEqual(result.summary.result.missing.files, [leftOut]);
+    // Every runner was content, so only the plan can tell.
+    assert.ok(result.summary.runners.every(({ exitCode }) => exitCode === 0));
   });
 
   test("skips in all three runners", async () => {

@@ -257,8 +257,11 @@ export async function collectOfflineTests({
     const stopped = failures.find((run) => run.stopped)?.stopped;
     reject("collection", stopped ?? "collection_failed", { failures });
   }
+  // Vitest says nothing about a file that its own configuration leaves out.
+  const vitestCollected = new Set(vitest.tests.map(({ file }) => file));
   const empty = [
     ...nodeFiles.filter((_, index) => !node[index].children.length),
+    ...vitestFiles.filter((file) => !vitestCollected.has(file)),
     ...pythonFiles.filter((_, index) => !python[index].testIds.length),
   ];
   if (empty.length) reject("collection", "no_cases", { files: empty });
