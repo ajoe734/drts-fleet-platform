@@ -88,8 +88,9 @@ docker run --rm --init --name drts-voice-asterisk --network none --read-only \
     cd /repo
     export PATH=/usr/lib/postgresql/16/bin:$PATH
     initdb --pgdata=/work/pg --username=postgres --auth=trust --encoding=UTF8 >/evidence/postgres.log
-    pg_ctl --pgdata=/work/pg --log=/evidence/postgres.log --wait --options="
-      -c listen_addresses=127.0.0.1 -c unix_socket_directories=/work
+    # pg_ctl hands the options to a shell, so they must stay on one line.
+    pg_ctl --pgdata=/work/pg --log=/evidence/postgres.log --wait --options="\
+      -c listen_addresses=127.0.0.1 -c unix_socket_directories=/work \
       -c fsync=off -c full_page_writes=off -c synchronous_commit=off" start >/dev/null
     createdb --host=127.0.0.1 --username=postgres voice_audio_control
     status=0

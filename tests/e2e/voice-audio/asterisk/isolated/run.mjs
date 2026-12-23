@@ -814,8 +814,18 @@ try {
       providerAccountId: ENDPOINT,
       lineBindingId: line.lineBindingId,
     };
+    // One failed case must not hide what the others would show.
+    const attempt = async (name, body) => {
+      try {
+        await body();
+      } catch (error) {
+        failures.push(`${name}: ${error.message}`);
+      }
+    };
     if (selected.includes("refusal")) {
-      summary.refusal = await runRefusal(fixture);
+      await attempt("refusal", async () => {
+        summary.refusal = await runRefusal(fixture);
+      });
     }
     const modes = selected.filter((name) => name !== "refusal");
     if (!modes.length) return;
@@ -830,22 +840,24 @@ try {
         runKey: randomBytes(32),
       };
       for (const mode of modes) {
-        const call = await runCall(mode, context);
-        const { result, facts } = call;
-        save(`${evidence}/${mode}/lifecycle.json`, result);
-        summary.calls[mode] = {
-          status: result.status,
-          reason: result.reason,
-          errors: result.errors,
-          callOutcome: result.callOutcome,
-          zeroOrphans: result.zeroOrphans,
-          counts: result.orphanCheck?.counts,
-          correlation: result.correlation,
-          capture: facts.capture,
-          provider: facts.provider,
-          receipt: facts.receipt,
-        };
-        judgeCall(mode, call);
+        await attempt(mode, async () => {
+          const call = await runCall(mode, context);
+          const { result, facts } = call;
+          save(`${evidence}/${mode}/lifecycle.json`, result);
+          summary.calls[mode] = {
+            status: result.status,
+            reason: result.reason,
+            errors: result.errors,
+            callOutcome: result.callOutcome,
+            zeroOrphans: result.zeroOrphans,
+            counts: result.orphanCheck?.counts,
+            correlation: result.correlation,
+            capture: facts.capture,
+            provider: facts.provider,
+            receipt: facts.receipt,
+          };
+          judgeCall(mode, call);
+        });
       }
     } finally {
       await stop(server, "SIGTERM", 20_000);
