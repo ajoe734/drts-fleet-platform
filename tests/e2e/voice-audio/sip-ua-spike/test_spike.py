@@ -909,17 +909,17 @@ class TraceTests(unittest.TestCase):
                 next(row for row in rows if row["rtp.seq"] == "65531")[field] = value
                 validate_trace(rows, CALL_ID)
 
-    def _baresip_trace(self, rows):
-        return validate_trace(rows, CALL_ID, require_return_triggered=False, allow_switch_pause=True)
+    def _scheduled_trace(self, rows):
+        return validate_trace(rows, CALL_ID, require_return_triggered=False)
 
     def test_send_pause_at_the_clip_switch_is_reported_and_decoded_as_silence(self):
-        clean, _returned, report = self._baresip_trace(trace())
+        clean, _returned, report = self._scheduled_trace(trace())
         self.assertEqual(report["caller_to_pbx"]["switch_pause_ms"], 0)
         self.assertNotIn("switch_pause_ms", report["pbx_to_caller"])
         at = 35 * len(SILENCE)
         for frames in (1, 3):
             with self.subTest(frames=frames):
-                sent, _returned, report = self._baresip_trace(with_send_pause(trace(), frames))
+                sent, _returned, report = self._scheduled_trace(with_send_pause(trace(), frames))
                 self.assertEqual(report["caller_to_pbx"]["switch_pause_ms"], 20 * frames)
                 self.assertEqual(report["caller_to_pbx"]["packets"], 55)
                 self.assertEqual(sent, clean[:at] + SILENCE * frames + clean[at:])
@@ -937,10 +937,9 @@ class TraceTests(unittest.TestCase):
             ("packet lost", lost, "RTP loss, reorder or duplicate"),
         ):
             with self.subTest(case=case), self.assertRaisesRegex(EvidenceError, message):
-                self._baresip_trace(rows)
-        for options in ({}, {"require_return_triggered": False}):
-            with self.subTest(options=options), self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
-                validate_trace(with_send_pause(trace(), 1), CALL_ID, **options)
+                self._scheduled_trace(rows)
+        with self.subTest(case="PJSUA2"), self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
+            validate_trace(with_send_pause(trace(), 1), CALL_ID)
 
     def test_missing_or_silent_return_is_rejected(self):
         rows = [row for row in trace() if row["udp.srcport"] != "16012"]
@@ -3416,18 +3415,15 @@ class ComparisonResultsTests(ComparisonFixtures, unittest.TestCase):
             self.assertEqual(result["evidence_class"], "sip_ua_comparison_result")
 
 
-    def test_only_baresip_may_pause_at_the_clip_switch(self):
+    def test_receipt_reports_each_scheduled_pause_at_the_clip_switch(self):
         with self._short_tmpdir() as directory:
             out, manifest = self._bundle_and_manifest(directory)
             result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=self._captures(
-                directory, manifest, baresip_rows=with_send_pause(trace(BARESIP_DIALOG_ID), 1),
+                directory, manifest, sipp_rows=with_send_pause(trace(), 1),
+                baresip_rows=with_send_pause(trace(BARESIP_DIALOG_ID), 2),
             ))
-            self.assertEqual(result["baresip"]["trace"]["caller_to_pbx"]["switch_pause_ms"], 20)
-            self.assertNotIn("switch_pause_ms", result["sipp"]["trace"]["caller_to_pbx"])
-            with self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
-                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=self._captures(
-                    directory, manifest, sipp_rows=with_send_pause(trace(), 1),
-                ))
+            for ua_key, pause in (("sipp", 20), ("baresip", 40)):
+                self.assertEqual(result[ua_key]["trace"]["caller_to_pbx"]["switch_pause_ms"], pause)
 
 
 class LossReportTests(unittest.TestCase):
@@ -3654,22 +3650,20 @@ class ReconcileUAEvidenceTests(ComparisonFixtures, unittest.TestCase):
             with self.subTest(missing=path), self.assertRaises(EvidenceError):
                 reconcile_ua_evidence(pair.get("summary"), pair.get("comparison"), candidate_sha=self.candidate)
 
-    def test_switch_pause_is_a_baresip_caller_field_in_whole_frames(self):
-        stream = self.comparison["baresip"]["trace"]["caller_to_pbx"]
-        stream["switch_pause_ms"] = 40
-        reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
-        for bad in (-20, 30, 20.0, True, None, "20"):
-            with self.subTest(bad=bad):
-                stream["switch_pause_ms"] = bad
-                with self.assertRaisesRegex(EvidenceError, "baresip invalid switch_pause_ms"):
-                    reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
-        stream["switch_pause_ms"] = 0
-        for name, record in (("pjsua2", self.summary), ("sipp", self.comparison["sipp"])):
-            with self.subTest(ua=name):
-                record["trace"]["caller_to_pbx"]["switch_pause_ms"] = 0
-                with self.assertRaisesRegex(EvidenceError, f"{name}.caller_to_pbx fields mismatch"):
-                    reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
-                del record["trace"]["caller_to_pbx"]["switch_pause_ms"]
+    def test_switch_pause_is_a_scheduled_caller_field_in_whole_frames(self):
+        for name in comparison_results.UA_KEYS:
+            stream = self.comparison[name]["trace"]["caller_to_pbx"]
+            stream["switch_pause_ms"] = 40
+            reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
+            for bad in (-20, 30, 20.0, True, None, "20"):
+                with self.subTest(ua=name, bad=bad):
+                    stream["switch_pause_ms"] = bad
+                    with self.assertRaisesRegex(EvidenceError, f"{name} invalid switch_pause_ms"):
+                        reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
+            stream["switch_pause_ms"] = 0
+        self.summary["trace"]["caller_to_pbx"]["switch_pause_ms"] = 0
+        with self.assertRaisesRegex(EvidenceError, "pjsua2.caller_to_pbx fields mismatch"):
+            reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
 
     def test_invalid_media_and_cleanup_cannot_stand_in_for_completed_evidence(self):
         for path, field, value in (
@@ -4218,10 +4212,14 @@ class RunReportTests(unittest.TestCase):
             with self.subTest(ua=ua, message=message):
                 self._assert_rejected(message, ua=ua, version=output)
 
-    def test_only_a_baresip_report_accepts_a_pause_at_the_clip_switch(self):
-        self._assert_rejected("RTP timestamp step", ua="sipp", rows=with_send_pause(trace(), 1))
-        code, output = self._report("baresip", rows=with_send_pause(trace(), 1))
-        self.assertEqual(code, 0, output)
+    def test_a_scheduled_pause_is_accepted_only_at_the_clip_switch(self):
+        for ua in run_report.UA_KEYS:
+            with self.subTest(ua=ua):
+                self._assert_rejected("RTP timestamp step", ua=ua, rows=with_send_pause(trace(), 1, before=20))
+                code, output = self._report(ua, rows=with_send_pause(trace(), 1))
+                self.assertEqual(code, 0, output)
+                for name in ("call-id", "run-report.json"):
+                    (self.run_dir / name).unlink()
 
     def test_capture_must_hold_exactly_one_completed_dialog(self):
         media_only = [record for record in trace() if not record["sip.Call-ID"]]

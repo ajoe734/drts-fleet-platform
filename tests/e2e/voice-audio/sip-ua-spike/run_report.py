@@ -47,7 +47,7 @@ def build_report(directory, ua, candidate_sha):
     require(len(call_ids) == 1, f"expected one SIP dialog in the capture, found {len(call_ids)}")
     call_id = call_ids.pop()
     call_id_sha256 = sha256(call_id.encode())
-    validate_trace(rows, call_id_sha256, require_return_triggered=False, allow_switch_pause=ua == "baresip")
+    validate_trace(rows, call_id_sha256, require_return_triggered=False)
     return call_id, {
         "candidate_sha": candidate_sha,
         "call_id_sha256": call_id_sha256,

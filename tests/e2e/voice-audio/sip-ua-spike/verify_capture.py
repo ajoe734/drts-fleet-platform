@@ -375,7 +375,7 @@ def _tone_segments(packets, hz):
     return segments
 
 
-def validate_trace(rows, call_id, *, require_return_triggered=True, allow_switch_pause=False):
+def validate_trace(rows, call_id, *, require_return_triggered=True):
     """Validate one UA's SIP dialog and duplex RTP.
 
     ``require_return_triggered`` gates the PJSUA2-only check that the return leg must start
@@ -386,9 +386,9 @@ def validate_trace(rows, call_id, *, require_return_triggered=True, allow_switch
     two-segment caller ordering, the return leg starting no earlier than the caller's first
     segment, and the sustained duplex-overlap requirement always apply regardless of this flag.
 
-    ``allow_switch_pause`` is for baresip only. Its ``/ausrc`` switch loads the second file after
-    the first one ends. Until then its sender skips timestamps and sends nothing, so the first
-    interruption packet may follow a pause. The pause length is reported.
+    A scheduled second file may also start a little late. Both UAs then skip the timestamps of the
+    frames that they did not send, so the first interruption packet may follow a pause. The pause
+    length is reported. PJSUA2 sends silence instead, so its stream must have no pause.
     """
     require(all(row["ip.src"] == row["ip.dst"] == "127.0.0.1" for row in rows),
             "trace escaped the loopback profile")
@@ -403,7 +403,7 @@ def validate_trace(rows, call_id, *, require_return_triggered=True, allow_switch
             else:
                 raise EvidenceError("unexpected RTP flow in call window")
     switch = None
-    if allow_switch_pause:
+    if not require_return_triggered:
         switch = next((index for index, is_tone in enumerate(_tone_mask(outgoing, INTERRUPT_HZ)) if is_tone), 0)
     sent, sent_summary = rtp_stream(outgoing, pause_at=switch)
     received, received_summary = rtp_stream(incoming)

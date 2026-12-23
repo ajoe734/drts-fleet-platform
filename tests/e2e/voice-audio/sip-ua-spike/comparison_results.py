@@ -558,9 +558,7 @@ def _validate_ua_capture(
         ua_key, manifest_section, report,
         candidate_sha=candidate_sha, call_id_sha256=call_id_sha256, pcap_sha256=pcap_sha256,
     )
-    sent, received, trace = validate_trace(
-        rows, call_id_sha256, require_return_triggered=False, allow_switch_pause=ua_key == "baresip",
-    )
+    sent, received, trace = validate_trace(rows, call_id_sha256, require_return_triggered=False)
     return validated_report, sent, received, trace
 
 
