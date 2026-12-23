@@ -240,7 +240,7 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-10 reauth push", () => {
   let logged: string[];
   let fcmPosts: Array<{ url: string; body: any }>;
   let fcmResponse: () => Response | Promise<Response>;
-  /** Awaited after the first authority read and before the late recheck. */
+  /** Awaited once, after the first authority read and before the late recheck. */
   let beforeCredential: () => unknown;
 
   /** Production services; only `pg`, `fetch` and forwarder health are replaced. */
@@ -316,7 +316,9 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-10 reauth push", () => {
       "fetch",
       vi.fn(async (input: string, init?: RequestInit) => {
         if (String(input).startsWith("http://metadata.google.internal/")) {
-          await beforeCredential();
+          const hook = beforeCredential;
+          beforeCredential = () => undefined;
+          await hook();
           return Response.json(
             {
               access_token: "synthetic-access-token",
@@ -519,6 +521,27 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-10 reauth push", () => {
       reason: "ineligible_before_send",
     });
     expect(fcmPosts).toEqual([]);
+  });
+
+  it("replaces a reminder that was resolved and required again before the send", async () => {
+    const { presence, send } = await bootExpiring();
+    beforeCredential = async () => {
+      await presence.setOnline(DRIVER_ID, PLATFORM, hoursFromNow(200));
+      vi.setSystemTime(Date.now() + 1_000);
+      await presence.setOnline(DRIVER_ID, PLATFORM, hoursFromNow(1));
+    };
+    const firstEffectiveAt = new Date().toISOString();
+    await presence.recordHeartbeat(DRIVER_ID, PLATFORM);
+    const deliveries = await settle(send);
+    await settle(send);
+    expect(deliveries.map(({ status }) => status).sort()).toEqual([
+      "accepted",
+      "rejected",
+    ]);
+    expect(fcmPosts).toHaveLength(1);
+    expect(fcmPosts[0]!.body.message.data.effective_at).not.toBe(
+      firstEffectiveAt,
+    );
   });
 
   it("announces the next requirement separately after a re-authentication", async () => {
