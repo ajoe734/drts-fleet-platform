@@ -21,6 +21,7 @@ import provision_drill_sa as provision  # noqa: E402
 import sweep_drill as sweep  # noqa: E402
 import check_readiness as readiness  # noqa: E402
 import validate_live_evidence as live_evidence  # noqa: E402
+import assess_scheduler_restart as scheduler_restart  # noqa: E402
 
 
 class Clock:
@@ -880,6 +881,660 @@ class RestoreDrillTest(unittest.TestCase):
         self.output.unlink()
         with self.assertRaises(OSError):
             live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")
+
+
+class SchedulerRestartAssessmentTest(unittest.TestCase):
+    """Offline synthetic tests for assess_scheduler_restart.py (no live calls)."""
+
+    MAIL_JOB = "drts-dev-mail-outbox-drain"
+    REMINDER_JOB = "drts-dev-approval-timeout-reminders-run"
+    REV_A = "drts-dev-api-00042-trm"
+    REV_B = "drts-dev-api-00043-cq8"
+    DIGEST_A = "sha256:" + "1" * 64
+    DIGEST_B = "sha256:" + "2" * 64
+    SHA_A = "a" * 40
+    SHA_B = "b" * 40
+    WINDOW_START = "2026-10-02T18:30:00Z"
+    WINDOW_END = "2026-10-02T18:41:00Z"
+    RESTARTED_AT = "2026-10-02T18:35:30Z"
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(prefix="scheduler-restart-unit-")
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name)
+
+    def _schedules(self):
+        # Match infra/gcp/dev/scheduler/provision-dev-scheduler.sh (1m and 5m).
+        return {
+            self.MAIL_JOB: "* * * * *",
+            self.REMINDER_JOB: "*/5 * * * *",
+        }
+
+    def _sched_entry(
+        self,
+        insert_id,
+        ts,
+        job_id,
+        *,
+        rpc_status="OK",
+        http_status=201,
+        project=drill.PROJECT,
+        region=drill.REGION,
+        omit_status=False,
+        omit_http=False,
+        extra_payload=None,
+    ):
+        payload = {"@type": scheduler_restart.ATTEMPT_FINISHED_TYPE}
+        if not omit_status:
+            payload["status"] = rpc_status
+        if extra_payload:
+            payload.update(extra_payload)
+        entry = {
+            "insertId": insert_id,
+            "timestamp": ts,
+            "resource": {
+                "type": "cloud_scheduler_job",
+                "labels": {
+                    "project_id": project,
+                    "location": region,
+                    "job_id": job_id,
+                },
+            },
+            "jsonPayload": payload,
+        }
+        if not omit_http:
+            entry["httpRequest"] = {"status": http_status}
+        return entry
+
+    def _run_entry(
+        self,
+        insert_id,
+        ts,
+        revision,
+        *,
+        http_status=201,
+        method="POST",
+        url="https://drts-dev-api.example.invalid/api/internal/scheduled-tasks/mail-outbox/drain",
+        project=drill.PROJECT,
+        region=drill.REGION,
+        service=scheduler_restart.SERVICE,
+        extra_http=None,
+    ):
+        http_req = {"status": http_status, "requestMethod": method, "requestUrl": url}
+        if extra_http:
+            http_req.update(extra_http)
+        return {
+            "insertId": insert_id,
+            "timestamp": ts,
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": project,
+                    "location": region,
+                    "service_name": service,
+                    "revision_name": revision,
+                },
+            },
+            "httpRequest": http_req,
+        }
+
+    def _baseline_scheduler(self):
+        entries = []
+        # 1-minute mail job at minutes 30..40 (11 attempts).
+        for minute in range(30, 41):
+            entries.append(
+                self._sched_entry(
+                    f"mail-{minute}",
+                    f"2026-10-02T18:{minute:02d}:00.100000Z",
+                    self.MAIL_JOB,
+                )
+            )
+        # 5-minute reminder job at minutes 30, 35, 40 (3 attempts).
+        for minute in (30, 35, 40):
+            entries.append(
+                self._sched_entry(
+                    f"rem-{minute}",
+                    f"2026-10-02T18:{minute:02d}:02.200000Z",
+                    self.REMINDER_JOB,
+                )
+            )
+        return entries
+
+    def _baseline_runs(self, *, revisions=None):
+        revs = revisions or [self.REV_A]
+        entries = []
+        for minute in range(30, 41):
+            if len(revs) == 1:
+                rev = revs[0]
+            else:
+                rev = revs[0] if minute <= 35 else revs[1]
+            entries.append(
+                self._run_entry(
+                    f"run-{minute}",
+                    f"2026-10-02T18:{minute:02d}:00.200000Z",
+                    rev,
+                )
+            )
+        return entries
+
+    def _revision_map(self):
+        return {
+            self.REV_A: {
+                "image_digest": f"us-central1-docker.pkg.dev/{drill.PROJECT}/drts/api@{self.DIGEST_A}",
+                "candidate_sha": self.SHA_A,
+            },
+            self.REV_B: {
+                "status": {
+                    "imageDigest": f"us-central1-docker.pkg.dev/{drill.PROJECT}/drts/api@{self.DIGEST_B}"
+                },
+                "candidate_sha": self.SHA_B,
+            },
+        }
+
+    def _restart_receipt(self, **overrides):
+        receipt = {
+            "receipt_id": "restart-receipt-001",
+            "restart_type": "controlled_revision_restart",
+            "project": drill.PROJECT,
+            "region": drill.REGION,
+            "service": scheduler_restart.SERVICE,
+            "restarted_at": self.RESTARTED_AT,
+            "before_revision": self.REV_A,
+            "after_revision": self.REV_B,
+            "jobs": [self.MAIL_JOB, self.REMINDER_JOB],
+        }
+        receipt.update(overrides)
+        return receipt
+
+    def _write_json(self, name, data):
+        path = self.root / name
+        path.write_text(json.dumps(data))
+        return path
+
+    def _run_cli(self, args, *, env=None):
+        return subprocess.run(
+            [sys.executable, str(INFRA / "assess_scheduler_restart.py"), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+
+    def test_minimal_repro_revision_change_without_receipt_is_not_established(self):
+        result = scheduler_restart.assess(
+            scheduler_records=self._baseline_scheduler(),
+            run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=None,
+        )
+        self.assertEqual(result["verdict"], "restart_not_established")
+        self.assertNotEqual(result["verdict"], "restart_continuity_observed")
+        self.assertTrue(result["cloud_run"]["revision_changed"])
+        self.assertEqual(result["cloud_run"]["observed_revisions"], [self.REV_A, self.REV_B])
+        self.assertIn("missing_restart_receipt", result["verdict_reasons"])
+        self.assertIn("revision_change_only_not_controlled_restart", result["verdict_reasons"])
+        for job_id in (self.MAIL_JOB, self.REMINDER_JOB):
+            self.assertEqual(result["jobs"][job_id]["restart_status"], "restart_not_established")
+
+    def test_minimal_repro_first_post_restart_http_500_is_not_continuity_observed(self):
+        sched = [
+            entry if entry["insertId"] != "mail-36"
+            else self._sched_entry(
+                "1un2xt6e5p9vr",
+                "2026-10-02T18:36:03.446154129Z",
+                self.MAIL_JOB,
+                rpc_status="INTERNAL",
+                http_status=500,
+                extra_payload={"debugInfo": "URL_UNREACHABLE-UNREACHABLE_5xx"},
+            )
+            for entry in self._baseline_scheduler()
+        ]
+        result = scheduler_restart.assess(
+            scheduler_records=sched,
+            run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(result["verdict"], "restart_degraded")
+        self.assertNotEqual(result["verdict"], "restart_continuity_observed")
+        mail = result["jobs"][self.MAIL_JOB]
+        self.assertEqual(mail["after_restart"]["first_attempt_outcome"], "failed")
+        self.assertEqual(mail["after_restart"]["first_attempt_insert_id"], "1un2xt6e5p9vr")
+        self.assertEqual(mail["after_restart"]["first_attempt_timestamp"], "2026-10-02T18:36:03.446154129Z")
+        self.assertGreater(mail["after_restart"]["succeeded_count"], 0)
+        self.assertEqual([f["insert_id"] for f in mail["failed_attempts"]], ["1un2xt6e5p9vr"])
+        self.assertEqual(mail["failed_attempts"][0]["http_status"], 500)
+        self.assertIn("first_post_restart_attempt_not_succeeded", mail["restart_reasons"])
+        self.assertNotIn("URL_UNREACHABLE", json.dumps(result))
+
+    def test_minimal_repro_export_count_at_query_limit_fails_nonzero(self):
+        sched = self._baseline_scheduler()
+        runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
+        with self.assertRaisesRegex(drill.DrillError, "scheduler_export_limit_reached"):
+            scheduler_restart.assess(
+                scheduler_records=sched,
+                run_records=runs,
+                schedules=self._schedules(),
+                revision_map=self._revision_map(),
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=len(sched),
+                run_limit=100,
+                restart_receipt=self._restart_receipt(),
+            )
+        with self.assertRaisesRegex(drill.DrillError, "run_export_limit_reached"):
+            scheduler_restart.assess(
+                scheduler_records=sched,
+                run_records=runs,
+                schedules=self._schedules(),
+                revision_map=self._revision_map(),
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=len(runs),
+                restart_receipt=self._restart_receipt(),
+            )
+        # Raw count at limit fails even when duplicates reduce deduplicated count below limit.
+        duplicated = sched + [sched[0]]
+        sched_path = self._write_json("sched-dup.json", duplicated)
+        run_path = self._write_json("run.json", runs)
+        schedules_path = self._write_json("schedules.json", self._schedules())
+        rev_path = self._write_json("revisions.json", self._revision_map())
+        receipt_path = self._write_json("receipt.json", self._restart_receipt())
+        proc = self._run_cli([
+            "--scheduler-export", str(sched_path),
+            "--run-export", str(run_path),
+            "--schedules", str(schedules_path),
+            "--revision-map", str(rev_path),
+            "--window-start", self.WINDOW_START,
+            "--window-end", self.WINDOW_END,
+            "--scheduler-limit", str(len(duplicated)),
+            "--run-limit", "100",
+            "--restart-receipt", str(receipt_path),
+        ])
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("scheduler_export_limit_reached", proc.stderr)
+        self.assertNotIn("restart_continuity_observed", proc.stdout)
+
+    def test_controlled_restart_with_before_and_after_successes_and_bound_candidates(self):
+        result = scheduler_restart.assess(
+            scheduler_records=self._baseline_scheduler(),
+            run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(result["verdict"], "restart_continuity_observed")
+        self.assertEqual(result["candidate_binding"], "candidate_bound")
+        self.assertEqual(result["unbound_revisions"], [])
+        self.assertEqual(result["revisions"][self.REV_A]["image_digest_sha256"], self.DIGEST_A)
+        self.assertEqual(result["revisions"][self.REV_A]["candidate_sha"], self.SHA_A)
+        self.assertEqual(result["revisions"][self.REV_B]["image_digest_sha256"], self.DIGEST_B)
+        self.assertEqual(result["revisions"][self.REV_B]["candidate_sha"], self.SHA_B)
+        self.assertEqual(result["live_acceptance_status"], "not_live_acceptance")
+        self.assertIn("does not establish live acceptance", result["live_acceptance_notice"])
+        self.assertEqual(result["cloud_run"]["role"], "corroboration_only_not_attempt_outcome")
+        for job_id in (self.MAIL_JOB, self.REMINDER_JOB):
+            job = result["jobs"][job_id]
+            self.assertEqual(job["restart_status"], "restart_continuity_observed")
+            self.assertEqual(job["failed_attempts"], [])
+            self.assertEqual(job["unconfirmed_attempts"], [])
+            self.assertEqual(job["gaps"], [])
+            self.assertGreater(job["before_restart"]["succeeded_count"], 0)
+            self.assertGreater(job["after_restart"]["succeeded_count"], 0)
+
+    def test_attempt_classification_matches_confirm_job_attempt_and_ignores_cloud_run_2xx(self):
+        # Verify exact 16 non-OK google.rpc.Code names match confirm-job-attempt.sh.
+        cases = [
+            ("OK", 500, False, False, "succeeded", "rpc_status_ok"),
+            ("INTERNAL", 200, False, False, "failed", "rpc_status_failed"),
+            ("PERMISSION_DENIED", 201, False, False, "failed", "rpc_status_failed"),
+            ("UNAUTHENTICATED", 204, False, False, "failed", "rpc_status_failed"),
+            ("", 200, False, False, "succeeded", "http_2xx_fallback"),
+            ("", 201, False, False, "succeeded", "http_2xx_fallback"),
+            ("", 204, False, False, "succeeded", "http_2xx_fallback"),
+            (None, 200, True, False, "succeeded", "http_2xx_fallback"),
+            ("MYSTERY_CODE", 202, False, False, "succeeded", "http_2xx_fallback"),
+            ("", 500, False, False, "unconfirmed", "status_and_http_indecisive"),
+            ("", 401, False, False, "unconfirmed", "status_and_http_indecisive"),
+            (None, None, True, True, "unconfirmed", "status_and_http_indecisive"),
+            ("MYSTERY_CODE", 403, False, False, "unconfirmed", "status_and_http_indecisive"),
+        ]
+        for idx, (rpc, http, omit_rpc, omit_http, expected_outcome, expected_reason) in enumerate(cases):
+            with self.subTest(case=idx, rpc=rpc, http=http):
+                sched = list(self._baseline_scheduler())
+                sched[5] = self._sched_entry(
+                    f"probe-{idx}",
+                    "2026-10-02T18:35:00.100000Z",
+                    self.MAIL_JOB,
+                    rpc_status=rpc,
+                    http_status=http,
+                    omit_status=omit_rpc,
+                    omit_http=omit_http,
+                )
+                # Cloud Run logs HTTP 201 at the exact same timestamp; must never flip attempt outcome.
+                runs = list(self._baseline_runs()) + [
+                    self._run_entry("run-same-ts", "2026-10-02T18:35:00.100000Z", self.REV_A, http_status=201)
+                ]
+                result = scheduler_restart.assess(
+                    scheduler_records=sched,
+                    run_records=runs,
+                    schedules=self._schedules(),
+                    revision_map=self._revision_map(),
+                    window_start=self.WINDOW_START,
+                    window_end=self.WINDOW_END,
+                    scheduler_limit=100,
+                    run_limit=100,
+                    restart_receipt=self._restart_receipt(),
+                )
+                mail = result["jobs"][self.MAIL_JOB]
+                if expected_outcome == "succeeded":
+                    self.assertEqual(mail["failed_attempts"], [])
+                    self.assertEqual(mail["unconfirmed_attempts"], [])
+                    self.assertEqual(result["verdict"], "restart_continuity_observed")
+                elif expected_outcome == "failed":
+                    self.assertEqual(mail["failed_attempts"][0]["insert_id"], f"probe-{idx}")
+                    self.assertEqual(mail["failed_attempts"][0]["classification_reason"], expected_reason)
+                    self.assertEqual(result["verdict"], "restart_degraded")
+                else:
+                    self.assertEqual(mail["unconfirmed_attempts"][0]["insert_id"], f"probe-{idx}")
+                    self.assertEqual(mail["unconfirmed_attempts"][0]["classification_reason"], expected_reason)
+                    self.assertEqual(result["verdict"], "restart_degraded")
+        for code in scheduler_restart.FAILED_RPC_STATUSES:
+            self.assertEqual(scheduler_restart.classify_attempt(code, 200), ("failed", "rpc_status_failed"))
+        self.assertEqual(len(scheduler_restart.FAILED_RPC_STATUSES), 16)
+
+    def test_deduplication_order_independence_and_insert_id_conflict_rejection(self):
+        sched = self._baseline_scheduler()
+        runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
+        base = scheduler_restart.assess(
+            scheduler_records=sched,
+            run_records=runs,
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=200,
+            run_limit=200,
+            restart_receipt=self._restart_receipt(),
+        )
+        reordered = scheduler_restart.assess(
+            scheduler_records=list(reversed(sched)) + sched[:4],
+            run_records=list(reversed(runs)) + runs[:3],
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=200,
+            run_limit=200,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(base, reordered)
+
+        # +00:00 vs Z equivalent timestamp is accepted as identical duplicate.
+        z_dup = dict(sched[0], timestamp=sched[0]["timestamp"].replace("Z", "+00:00"))
+        equiv = scheduler_restart.assess(
+            scheduler_records=sched + [z_dup],
+            run_records=runs,
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start=self.WINDOW_START,
+            window_end=self.WINDOW_END,
+            scheduler_limit=200,
+            run_limit=200,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(base, equiv)
+
+        # Scheduler conflicts by insertId must fail closed.
+        for label, mutated in (
+            ("rpc_status", self._sched_entry("mail-30", "2026-10-02T18:30:00.100000Z", self.MAIL_JOB, rpc_status="INTERNAL")),
+            ("http_status", self._sched_entry("mail-30", "2026-10-02T18:30:00.100000Z", self.MAIL_JOB, http_status=200)),
+            ("timestamp", self._sched_entry("mail-30", "2026-10-02T18:30:00.100001Z", self.MAIL_JOB)),
+            ("nanoseconds", self._sched_entry("mail-30", "2026-10-02T18:30:00.100000999Z", self.MAIL_JOB)),
+            ("job_id", self._sched_entry("mail-30", "2026-10-02T18:30:00.100000Z", self.REMINDER_JOB)),
+        ):
+            with self.subTest(scheduler_conflict=label), self.assertRaisesRegex(drill.DrillError, "conflicting_duplicate_insert_id"):
+                scheduler_restart.assess(
+                    scheduler_records=sched + [mutated],
+                    run_records=runs,
+                    schedules=self._schedules(),
+                    revision_map=self._revision_map(),
+                    window_start=self.WINDOW_START,
+                    window_end=self.WINDOW_END,
+                    scheduler_limit=200,
+                    run_limit=200,
+                )
+
+        # Cloud Run conflicts by insertId (including requestUrl) must fail closed.
+        for label, mutated in (
+            ("revision_name", self._run_entry("run-30", "2026-10-02T18:30:00.200000Z", self.REV_B)),
+            ("http_status", self._run_entry("run-30", "2026-10-02T18:30:00.200000Z", self.REV_A, http_status=500)),
+            ("requestUrl", self._run_entry("run-30", "2026-10-02T18:30:00.200000Z", self.REV_A, url="https://other.example.invalid/different")),
+        ):
+            with self.subTest(run_conflict=label), self.assertRaisesRegex(drill.DrillError, "conflicting_duplicate_insert_id"):
+                scheduler_restart.assess(
+                    scheduler_records=sched,
+                    run_records=runs + [mutated],
+                    schedules=self._schedules(),
+                    revision_map=self._revision_map(),
+                    window_start=self.WINDOW_START,
+                    window_end=self.WINDOW_END,
+                    scheduler_limit=200,
+                    run_limit=200,
+                )
+
+    def test_schedule_interval_gap_detection_lists_every_gap_failure_and_unconfirmed(self):
+        # Drop mail-32 (120s gap) and mail-40 (trailing gap), drop rem-35 (600s gap),
+        # and make mail-33 failed + mail-34 unconfirmed.
+        sched = [
+            e for e in self._baseline_scheduler()
+            if e["insertId"] not in {"mail-30", "mail-32", "mail-40", "rem-35"}
+        ]
+        sched = [
+            self._sched_entry("mail-33", "2026-10-02T18:33:00.100000Z", self.MAIL_JOB, rpc_status="DEADLINE_EXCEEDED", http_status=504)
+            if e["insertId"] == "mail-33"
+            else self._sched_entry("mail-34", "2026-10-02T18:34:00.100000Z", self.MAIL_JOB, rpc_status="", http_status=401)
+            if e["insertId"] == "mail-34"
+            else e
+            for e in sched
+        ]
+        # Shift window start 2 minutes earlier to trigger leading window_start_gap on mail (first at 18:31).
+        result = scheduler_restart.assess(
+            scheduler_records=sched,
+            run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+            schedules=self._schedules(),
+            revision_map=self._revision_map(),
+            window_start="2026-10-02T18:28:00Z",
+            window_end="2026-10-02T18:42:00Z",
+            scheduler_limit=100,
+            run_limit=100,
+            restart_receipt=self._restart_receipt(),
+        )
+        self.assertEqual(result["verdict"], "restart_degraded")
+        mail = result["jobs"][self.MAIL_JOB]
+        mail_gap_kinds = [g["kind"] for g in mail["gaps"]]
+        self.assertEqual(mail_gap_kinds, ["window_start_gap", "between_attempts", "window_end_gap"])
+        between = mail["gaps"][1]
+        self.assertEqual(between["previous_insert_id"], "mail-31")
+        self.assertEqual(between["next_insert_id"], "mail-33")
+        self.assertEqual(between["observed_interval_seconds"], 120.0)
+        self.assertEqual(between["estimated_missed_attempts"], 1)
+        self.assertEqual([f["insert_id"] for f in mail["failed_attempts"]], ["mail-33"])
+        self.assertEqual([u["insert_id"] for u in mail["unconfirmed_attempts"]], ["mail-34"])
+        self.assertIn("schedule_gaps_present", mail["restart_reasons"])
+        self.assertIn("failed_attempts_present", mail["restart_reasons"])
+        self.assertIn("unconfirmed_attempts_present", mail["restart_reasons"])
+
+        rem = result["jobs"][self.REMINDER_JOB]
+        self.assertEqual(rem["max_interval_seconds"], 600.0)
+        self.assertEqual([g["kind"] for g in rem["gaps"]], ["between_attempts"])
+        self.assertEqual(rem["gaps"][0]["previous_insert_id"], "rem-30")
+        self.assertEqual(rem["gaps"][0]["next_insert_id"], "rem-40")
+        self.assertEqual(rem["gaps"][0]["estimated_missed_attempts"], 1)
+
+    def test_missing_revision_mapping_marks_candidate_unbound_without_head_substitution(self):
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+        cases = (
+            ("missing_entry", {self.REV_A: self._revision_map()[self.REV_A]}, [self.REV_B], ["missing_revision_entry"]),
+            ("digest_only", {
+                self.REV_A: self._revision_map()[self.REV_A],
+                self.REV_B: {"status": {"imageDigest": f"us-central1-docker.pkg.dev/{drill.PROJECT}/drts/api@{self.DIGEST_B}"}},
+            }, [self.REV_B], ["candidate_sha"]),
+            ("sha_only", {
+                self.REV_A: {"candidate_sha": self.SHA_A},
+                self.REV_B: self._revision_map()[self.REV_B],
+            }, [self.REV_A], ["image_digest_sha256"]),
+        )
+        for name, rev_map, expected_unbound, expected_missing in cases:
+            with self.subTest(case=name):
+                result = scheduler_restart.assess(
+                    scheduler_records=self._baseline_scheduler(),
+                    run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+                    schedules=self._schedules(),
+                    revision_map=rev_map,
+                    window_start=self.WINDOW_START,
+                    window_end=self.WINDOW_END,
+                    scheduler_limit=100,
+                    run_limit=100,
+                    restart_receipt=self._restart_receipt(),
+                )
+                self.assertEqual(result["candidate_binding"], "candidate_unbound")
+                self.assertEqual(result["unbound_revisions"], expected_unbound)
+                self.assertEqual(result["revisions"][expected_unbound[0]]["missing_fields"], expected_missing)
+                self.assertNotIn(head_sha, json.dumps(result))
+
+    def test_fail_closed_validation_errors_and_cli_nonzero_exit(self):
+        sched = self._baseline_scheduler()
+        runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
+        schedules = self._schedules()
+        rev_map = self._revision_map()
+
+        def call(**kwargs):
+            params = dict(
+                scheduler_records=sched,
+                run_records=runs,
+                schedules=schedules,
+                revision_map=rev_map,
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+                restart_receipt=self._restart_receipt(),
+            )
+            params.update(kwargs)
+            return scheduler_restart.assess(**params)
+
+        bad_cases = [
+            ("inverted_window", {"window_start": self.WINDOW_END, "window_end": self.WINDOW_START}, "invalid_time_window"),
+            ("short_window", {"window_start": "2026-10-02T18:30:00Z", "window_end": "2026-10-02T18:32:00Z"}, "incomplete_time_window"),
+            ("missing_tz", {"window_start": "2026-10-02T18:30:00"}, "timestamp_timezone_missing"),
+            ("empty_scheduler", {"scheduler_records": []}, "empty_scheduler_export"),
+            ("empty_runs", {"run_records": []}, "empty_run_export"),
+            ("empty_schedules", {"schedules": {}}, "empty_schedules"),
+            ("missing_job_attempts", {"scheduler_records": [e for e in sched if e["resource"]["labels"]["job_id"] == self.MAIL_JOB]}, "missing_job_attempts"),
+            ("scheduler_wrong_project", {"scheduler_records": [self._sched_entry("x", "2026-10-02T18:30:00Z", self.MAIL_JOB, project="other-proj")]}, "scheduler_project_mismatch"),
+            ("run_wrong_project", {"run_records": [self._run_entry("x", "2026-10-02T18:30:00Z", self.REV_A, project="other-proj")]}, "run_project_mismatch"),
+            ("wrong_service", {"run_records": [self._run_entry("x", "2026-10-02T18:30:00Z", self.REV_A, service="other-svc")]}, "run_service_mismatch"),
+            ("unexpected_job", {"scheduler_records": [self._sched_entry("x", "2026-10-02T18:30:00Z", "unknown-job")]}, "unexpected_scheduler_job"),
+            ("wrong_payload_type", {"scheduler_records": [dict(sched[0], jsonPayload={"@type": "other", "status": "OK"})]}, "invalid_scheduler_payload"),
+            ("non_post_run", {"run_records": [self._run_entry("x", "2026-10-02T18:30:00Z", self.REV_A, method="OPTIONS")]}, "invalid_run_http_method"),
+            ("non_list_sched", {"scheduler_records": {}}, "export_not_list"),
+            ("bad_cron", {"schedules": {self.MAIL_JOB: "0 0 1 * *"}}, "unsupported_or_invalid_schedule"),
+            ("bad_grace_bool", {"schedules": {self.MAIL_JOB: {"schedule": "* * * * *", "grace_seconds": True}}}, "invalid_schedule_grace"),
+            ("bad_sha", {"revision_map": {self.REV_A: {"image_digest": self.DIGEST_A, "candidate_sha": "not-a-sha"}}}, "invalid_candidate_sha"),
+            ("restart_outside_window", {"restart_receipt": self._restart_receipt(restarted_at="2026-10-02T18:50:00Z")}, "restart_outside_time_window"),
+            ("restart_wrong_scope", {"restart_receipt": self._restart_receipt(project="other-proj")}, "restart_receipt_scope_mismatch"),
+            ("restart_bad_type", {"restart_receipt": self._restart_receipt(restart_type="deploy")}, "invalid_restart_type"),
+            ("restart_bad_job", {"restart_receipt": self._restart_receipt(jobs=["unknown-job"])}, "restart_receipt_job_mismatch"),
+            ("record_outside_window", {"scheduler_records": sched + [self._sched_entry("late", "2026-10-02T18:59:00Z", self.MAIL_JOB)]}, "record_outside_time_window"),
+        ]
+        for label, overrides, error_code in bad_cases:
+            with self.subTest(case=label), self.assertRaisesRegex(drill.DrillError, error_code):
+                call(**overrides)
+
+        # Malformed JSON file produces non-zero CLI exit without echoing raw contents.
+        bad_file = self._write_json("sched.json", [])
+        bad_file.write_text("{not-json TOP-SECRET")
+        proc = self._run_cli([
+            "--scheduler-export", str(bad_file),
+            "--run-export", str(self._write_json("run.json", runs)),
+            "--schedules", str(self._write_json("schedules.json", schedules)),
+            "--revision-map", str(self._write_json("revisions.json", rev_map)),
+            "--window-start", self.WINDOW_START,
+            "--window-end", self.WINDOW_END,
+            "--scheduler-limit", "100",
+        ])
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("TOP-SECRET", proc.stdout + proc.stderr)
+
+    def test_sanitized_output_omits_urls_headers_credentials_and_makes_no_external_calls(self):
+        # Confirm offline-only imports via AST (no subprocess/socket/urllib/http/gcloud).
+        import ast
+
+        tree = ast.parse((INFRA / "assess_scheduler_restart.py").read_text())
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+                if node.module == "restore_drill":
+                    imported.update(alias.name for alias in node.names)
+        for forbidden in ("subprocess", "socket", "urllib", "http", "gc", "command"):
+            self.assertNotIn(forbidden, imported)
+
+        sched = self._baseline_scheduler()
+        sched[0]["jsonPayload"]["debugInfo"] = "TOP-SECRET-DEBUG"
+        sched[0]["httpRequest"]["headers"] = {"Authorization": "Bearer TOP-SECRET-TOKEN"}
+        runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
+        runs[0]["httpRequest"]["headers"] = {"Authorization": "Bearer TOP-SECRET-RUN-TOKEN"}
+
+        sched_path = self._write_json("sched.json", sched)
+        run_path = self._write_json("run.json", runs)
+        schedules_path = self._write_json("schedules.json", self._schedules())
+        rev_path = self._write_json("revisions.json", self._revision_map())
+        receipt_path = self._write_json("receipt.json", self._restart_receipt())
+        out_path = self.root / "out.json"
+
+        # Empty PATH guarantees no gcloud/git binary can be executed.
+        proc = self._run_cli(
+            [
+                "--scheduler-export", str(sched_path),
+                "--run-export", str(run_path),
+                "--schedules", str(schedules_path),
+                "--revision-map", str(rev_path),
+                "--window-start", self.WINDOW_START,
+                "--window-end", self.WINDOW_END,
+                "--scheduler-limit", "100",
+                "--run-limit", "100",
+                "--restart-receipt", str(receipt_path),
+                "--output", str(out_path),
+            ],
+            env={"PATH": ""},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        combined = proc.stdout + proc.stderr + out_path.read_text()
+        for forbidden in ("http://", "https://", "Authorization", "TOP-SECRET", "requestUrl", "docker.pkg.dev"):
+            self.assertNotIn(forbidden, combined)
+        parsed = json.loads(out_path.read_text())
+        self.assertEqual(parsed, json.loads(proc.stdout))
+        self.assertEqual(parsed["verdict"], "restart_continuity_observed")
+        self.assertEqual(parsed["live_acceptance_status"], "not_live_acceptance")
 
 
 if __name__ == "__main__":

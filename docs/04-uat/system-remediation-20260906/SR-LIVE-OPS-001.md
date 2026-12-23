@@ -581,3 +581,128 @@ gcloud logging read 'insertId="1un2xt6e5p9vr" resource.type="cloud_scheduler_job
 gcloud logging read 'resource.type="cloud_run_revision" resource.labels.service_name="drts-dev-api" timestamp>="2026-10-02T18:35:50Z" timestamp<="2026-10-02T18:36:15Z" httpRequest.status=500' --project=drts-dev-devcc-20260825 --limit=20 --format='json(timestamp,insertId,trace,resource.labels,httpRequest.status,httpRequest.requestUrl)'
 gcloud run revisions describe drts-dev-api-00043-cq8 --project=drts-dev-devcc-20260825 --region=us-central1 --format='json(metadata.name,metadata.labels,status.imageDigest)'
 ```
+
+## Offline Scheduler restart assessment tool (SR-LIVE-OPS-001-DEV-2)
+
+Owner **Gemini2**, reviewer **Claude2**, parent task **SR-LIVE-OPS-001**.
+Branch `gemini2/sr-live-ops-001-dev-2`, `origin/dev` base SHA
+`badc2f48f8487a73940225b2aa4cb8be4edbbe89`. Prior delivery `SR-LIVE-OPS-001-DEV`
+(merge `f12a8eeb5145f63aaeb405e3b38edc14b44957c8`, PR #4159) only updated
+`sweep_drill.py`, `validate_live_evidence.py`, and `test_drill.py` to reject
+cross-base and empty restore/sweep receipts; no scheduler restart assessment tool
+existed on `origin/dev`.
+
+Scoped files: `infra/gcp/dev/ops-drill/assess_scheduler_restart.py`,
+`tests/unit/system-remediation/sr-live-ops-001/test_drill.py`, and this appended
+section. Historical lines above are unchanged. Untouched files:
+`validate_live_evidence.py` (stays `scheduled_restart=not_evaluated`),
+`.github/workflows/ci-integ.yml`,
+`infra/gcp/dev/scheduler/confirm-job-attempt.sh`, and
+`infra/gcp/dev/scheduler/provision-dev-scheduler.sh`.
+
+### CLI usage
+
+```bash
+python3 infra/gcp/dev/ops-drill/assess_scheduler_restart.py \
+  --scheduler-export scheduler-attempts.json \
+  --run-export run-requests.json \
+  --schedules schedules.json \
+  --revision-map revision-map.json \
+  --window-start 2026-10-02T18:30:00Z \
+  --window-end 2026-10-02T18:41:00Z \
+  --scheduler-limit 2500 \
+  --run-limit 2500 \
+  --restart-receipt restart-receipt.json \
+  --output scheduler-restart-assessment.json
+```
+
+Optional flags: `--restart-receipt`, `--run-limit` (defaults to
+`--scheduler-limit`), `--project` (default `drts-dev-devcc-20260825`),
+`--region` (default `us-central1`), `--service` (default `drts-dev-api`), and
+`--output`.
+
+### Input formats
+
+- `--scheduler-export` and `--run-export`: JSON arrays exported directly by the
+  read-only `gcloud logging read` commands in
+  `Read-only Scheduler / revision observations` above.
+- `--schedules`: JSON object mapping `job_id` to a uniform 5-field cron string
+  matching `infra/gcp/dev/scheduler/provision-dev-scheduler.sh` (for example
+  `"* * * * *"`, `"*/5 * * * *"`, `"*/15 * * * *"`) or
+  `{"schedule": "...", "grace_seconds": 30}`.
+- `--revision-map`: JSON object mapping Cloud Run `revision_name` to
+  `{"image_digest": "...@sha256:...", "candidate_sha": "<40-hex>"}` (also
+  accepts the `gcloud run revisions describe` `status.imageDigest` shape).
+- `--restart-receipt` (optional): JSON object with `receipt_id`, `restart_type`
+  (`controlled_restart`, `controlled_revision_restart`, or
+  `controlled_instance_restart`), `project`, `region`, `service`, `restarted_at`
+  (strictly inside `(window_start, window_end)`), plus optional
+  `before_revision`, `after_revision`, and `jobs`.
+
+### Assessment boundaries and verdict rules
+
+- **Offline only:** reads local JSON files; never invokes `gcloud`, `git`, the
+  network, or any job trigger or restart.
+- **AttemptFinished authority:** attempt outcome is decided solely from
+  Scheduler `AttemptFinished` records, matching `confirm-job-attempt.sh` (known
+  non-OK `google.rpc.Code` fails even when `httpRequest.status` is 2xx; `"OK"`
+  succeeds; empty/absent/unrecognized status falls back to same-record HTTP 2xx;
+  otherwise `unconfirmed`). Cloud Run `POST` logs corroborate revision traffic
+  only (`corroboration_only_not_attempt_outcome`) and never decide attempt
+  success.
+- **Deterministic deduplication:** deduplicates by `insertId` and sorts by UTC
+  timestamp (including fractional digits beyond microseconds) so reordered or
+  duplicated exports produce identical output. Conflicting content for the same
+  `insertId` fails closed.
+- **Per-job interval and item listing:** computes leading, adjacent, and
+  trailing intervals against each job schedule and lists every gap, failed
+  attempt, and unconfirmed attempt individually rather than collapsing to a
+  success rate.
+- **Verdicts:**
+  - `restart_not_established`: no explicit restart receipt is provided
+    (including revision-change-only rollouts) or a targeted job lacks
+    pre-restart or post-restart success.
+  - `restart_degraded`: an explicit receipt is present and targeted jobs have
+    pre/post-restart successes, but the first post-restart attempt did not
+    succeed (for example HTTP 500) or any failed attempt, unconfirmed attempt,
+    or schedule gap exists in the window.
+  - `restart_continuity_observed`: an explicit receipt is present and every
+    targeted job has clean pre-restart and post-restart successes with no
+    failures, unconfirmed attempts, or schedule gaps.
+- **Candidate binding:** marks `candidate_binding` as `candidate_unbound` when
+  any observed or receipt revision lacks `image_digest` or `candidate_sha`;
+  never substitutes local `git HEAD`.
+- **Fail-closed exit:** exits `1` when raw export count reaches the query limit
+  (checked before deduplication), the time window is invalid/incomplete or a
+  record/restart falls outside it, project/region/service/job mismatches, a
+  sample is empty, or JSON/schema is malformed.
+- **Sanitized output:** allowlisted fields only (job names, revision names,
+  `insertId`s, timestamps, statuses, counts, intervals/gaps, canonical
+  `sha256:` digests, and `candidate_sha`). Omits URLs, registry hostnames,
+  headers, credentials, and raw `debugInfo`, and emits
+  `live_acceptance_status: "not_live_acceptance"`.
+
+### Handoff back to SR-LIVE-OPS-001
+
+Once an authorized live environment and candidate exist, the `SR-LIVE-OPS-001`
+evidence collector runs `assess_scheduler_restart.py` against the actual
+exported Scheduler logs, Cloud Run `POST` logs, schedule definitions, revision
+map, and controlled-restart receipt. All five external acceptance gates
+(`authorized_isolated_ops_target`, `backup_restore_readback`,
+`rpo_rto_capacity_baseline`, `scheduled_job_restart_proof`,
+`live_candidate_sha`) remain on `SR-LIVE-OPS-001`; merging this tool card does
+not satisfy any of them.
+
+### Local verification (synthetic data only)
+
+No `gcloud`, deployment, workflow dispatch, database, or browser was run.
+
+| Command                                                                                                                | Exit code | Result                                                                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `python3 -m py_compile infra/gcp/dev/ops-drill/assess_scheduler_restart.py`                                            | `0`       | Syntax compilation passed                                                                                                                                                          |
+| `python3 -m unittest tests/unit/system-remediation/sr-live-ops-001/test_drill.py -k SchedulerRestartAssessmentTest -v` | `0`       | `10/10` passed in `0.454s` (minimal repros, classification parity, dedup/conflict, gaps, candidate_unbound, fail-closed CLI, sanitized offline execution)                          |
+| `python3 -m unittest tests/unit/system-remediation/sr-live-ops-001/test_drill.py -v`                                   | `0`       | `66/66` passed in `88.431s` (56 existing + 10 new; baseline 56 ran in `64.8s` earlier under lighter VM load; pre-existing 90s timeout in `restore-drill.test.ts` is outside scope) |
+| `python3 tools/ci/check_test_coverage.py`                                                                              | `0`       | `all 130 test files yield tests CI runs.`                                                                                                                                          |
+| `pnpm exec prettier --check docs/04-uat/system-remediation-20260906/SR-LIVE-OPS-001.md`                                | `0`       | Formatting verified after append                                                                                                                                                   |
+| `git diff --check`                                                                                                     | `0`       | No whitespace errors                                                                                                                                                               |
+| `python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD`                                          | `0`       | Verified after task commit before push                                                                                                                                             |
