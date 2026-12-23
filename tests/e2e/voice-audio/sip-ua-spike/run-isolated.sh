@@ -27,7 +27,7 @@ if [[ ${1-} != --inside ]]; then
   docker build --quiet --tag "$image" - <"$script_dir/Dockerfile.isolated-tools" >"$evidence/image-id.txt"
   # The timeout runs inside: when it ends, the container's init exits and takes every process along.
   exec docker run --rm --init --network none --read-only \
-    --cap-drop ALL --cap-add NET_RAW --user "$(id -u):$(id -g)" \
+    --cap-drop ALL --cap-add NET_RAW --cap-add NET_ADMIN --user "$(id -u):$(id -g)" \
     --cpus 4 --memory 2g --pids-limit 512 \
     --tmpfs "/work:exec,mode=0700,uid=$(id -u),gid=$(id -g),size=1g" --tmpfs /tmp \
     --env HOME=/work --env "VOICE_SPIKE_CANDIDATE_SHA=$head" \
@@ -64,6 +64,7 @@ fi
   node --version
   python3 -c 'import pjsua2, importlib.metadata as m; e = pjsua2.Endpoint(); print("PJSUA2", e.libVersion().full); print("websockets", m.version("websockets"))'
   tcpdump --version
+  nft --version
   tshark --version | head -n 1
   sha256sum /wheels/*.whl /usr/local/bin/{sipp,baresip}
 } >"$evidence/tool-versions.txt" 2>&1
@@ -134,6 +135,32 @@ compare=$evidence/compare
 python3 -B "$spike/comparison_inputs.py" generate "$compare" --baresip-module-path /usr/local/lib/baresip/modules
 run sipp "$compare"
 run baresip "$compare"
+
+# Drop a known sixteenth of the RTP packets in both directions, before the capture and without a
+# send error. The calls must survive, and the strict checks must reject every one of the captures.
+nft -f - <<'NFT'
+table netdev spike {
+  chain rtp_loss {
+    type filter hook egress device "lo" priority 0; policy accept;
+    ip daddr 127.0.0.1 udp dport { 16000, 16010-16019 } @th,80,16 & 0x000f == 5 counter drop
+  }
+}
+NFT
+run_lossy() {
+  if timeout -k 5s 60s "$spike/run-hosted.sh" "$1" "$evidence/loss-$1" "$package" "${@:2}" \
+      >"$evidence/loss-$1.log" 2>&1; then
+    echo "The strict check accepted a capture with lost RTP." >&2
+    exit 1
+  fi
+  grep -q 'RTP loss, reorder or duplicate$' "$evidence/loss-$1.log"
+}
+run_lossy baseline
+run_lossy sipp "$compare"
+run_lossy baresip "$compare"
+nft list table netdev spike >"$evidence/loss-rule.txt"
+nft delete table netdev spike
+timeout 60s python3 -B "$spike/loss_report.py" "$evidence" --candidate-sha "$candidate" >"$evidence/loss-report.json"
+
 timeout 60s python3 -B "$spike/comparison_results.py" "$compare" --candidate-sha "$candidate" \
   --sipp-directory "$evidence/sipp" --sipp-pcap "$evidence/sipp/sip-rtp.pcap" \
   --sipp-call-id "$(<"$evidence/sipp/call-id")" --sipp-report "$evidence/sipp/run-report.json" \

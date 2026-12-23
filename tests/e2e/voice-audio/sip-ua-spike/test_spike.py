@@ -3431,7 +3431,7 @@ class ReconcileUAEvidenceTests(ComparisonFixtures, unittest.TestCase):
 STAND_INS = {
     "tcpdump": """
 printf '%s\\n' "$@" >"$STUB_DIR/tcpdump.args"
-cp "$STUB_DIR/capture.tsv" "$9"
+cp "$STUB_DIR/capture.tsv" "${11}"
 trap 'echo "${STUB_DROPS:-0} packets dropped by kernel" >&2; exit 0' TERM
 echo 'listening on lo' >&2
 touch "$STUB_DIR/listening"
@@ -3777,7 +3777,7 @@ class HostedUaRunTests(ComparisonFixtures, unittest.TestCase):
                 self.assertEqual((stubs / "caller.args").read_text().splitlines(), [str(run_dir)])
                 self.assertEqual((stubs / "peer.args").read_text().splitlines(), [str(run_dir), *peer_options])
                 self.assertEqual((stubs / "tcpdump.args").read_text().splitlines(), [
-                    "-n", "-U", "--immediate-mode", "-s", "0", "-i", "lo", "-w",
+                    "-n", "-U", "--immediate-mode", "-B", "32768", "-s", "0", "-i", "lo", "-w",
                     str(run_dir / "sip-rtp.pcap"), CAPTURE_FILTER,
                 ])
                 self.assertEqual((run_dir / "summary.json").exists(), mode == "baseline")

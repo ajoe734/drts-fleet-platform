@@ -42,9 +42,9 @@ FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e79042
 ENV DEBIAN_FRONTEND=noninteractive
 # The second package line is the PBX package's external library list from its drts-build.json.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git iproute2 libcap2-bin libncurses6 libpcap0.8t64 libsndfile1 python3 python3-pip tcpdump tshark \
+    git iproute2 libcap2-bin libncurses6 libpcap0.8t64 libsndfile1 nftables python3 python3-pip tcpdump tshark \
     libbsd0 libcrypt1 libedit2 libicu74 libjansson4 libmd0 libsqlite3-0 libssl3t64 libtinfo6 libuuid1 libxml2 zlib1g \
-  && setcap cap_net_raw+ep /usr/bin/tcpdump
+  && setcap cap_net_raw+ep /usr/bin/tcpdump && setcap cap_net_admin+ep /usr/sbin/nft
 COPY --from=pjsua2 /out/ /wheels/
 COPY --from=sipp /src/sipp-3.8.0/sipp /usr/local/bin/
 COPY --from=baresip /out/usr/local/ /usr/local/
