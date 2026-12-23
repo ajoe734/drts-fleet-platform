@@ -562,6 +562,108 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-10 reauth push", () => {
     expect(eventIds).toHaveLength(2);
   });
 
+  it("announces once more when a rebound account enters the window again", async () => {
+    const { presence, send } = await bootExpiring();
+    await presence.setBusy(DRIVER_ID, PLATFORM);
+    await presence.recordHeartbeat(DRIVER_ID, PLATFORM);
+    await settle(send);
+    expect(fcmPosts).toHaveLength(1);
+
+    await presence.unbindAccount(DRIVER_ID, PLATFORM);
+    await presence.bindAccount(DRIVER_ID, PLATFORM, ACCOUNT_ID);
+    await presence.setOnline(DRIVER_ID, PLATFORM, hoursFromNow(73));
+    await presence.recordHeartbeat(DRIVER_ID, PLATFORM);
+    await settle(send);
+    expect(fcmPosts).toHaveLength(1);
+
+    enterReauthWindow();
+    await presence.setBusy(DRIVER_ID, PLATFORM);
+    await presence.recordHeartbeat(DRIVER_ID, PLATFORM);
+    await presence.setOnline(DRIVER_ID, PLATFORM);
+    await settle(send);
+    const eventIds = fcmPosts.map(({ body }) => body.message.data.event_id);
+    expect(new Set(eventIds).size).toBe(2);
+    expect(eventIds).toHaveLength(2);
+  });
+
+  it.each([
+    ["setBusy", "PLATFORM_ACCOUNT_NOT_BOUND"],
+    ["setOnline", "PLATFORM_BINDING_CHANGED"],
+    ["setOffline", "PLATFORM_BINDING_CHANGED"],
+  ] as const)(
+    "does not send when the binding changed before %s",
+    async (write, code) => {
+      const { presence, send } = await bootExpiring();
+      db().beforeUpdate = () => {
+        db().row().record._bindingEpoch = randomUUID();
+      };
+      await expect(presence[write](DRIVER_ID, PLATFORM)).rejects.toMatchObject({
+        code,
+      });
+      await settle(send);
+      expect(db().log).toEqual([]);
+      expect(db().row().reauth_required).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["setBusy", "setOffline"] as const)(
+    "keeps the first notice for the retry when %s fails to write",
+    async (write) => {
+      const { presence, send } = await bootExpiring();
+      db().failWrite = true;
+      await expect(presence[write](DRIVER_ID, PLATFORM)).rejects.toThrow(
+        "write rejected",
+      );
+      await settle(send);
+      expect(send).not.toHaveBeenCalled();
+
+      db().failWrite = false;
+      await presence[write](DRIVER_ID, PLATFORM);
+      await presence.recordHeartbeat(DRIVER_ID, PLATFORM);
+      await presence.setOnline(DRIVER_ID, PLATFORM);
+      await settle(send);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(fcmPosts).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ["setBusy", "busy"],
+    ["setOnline", "online"],
+  ] as const)(
+    "stores and returns the %s result when its own push fails",
+    async (write, status) => {
+      const { presence, send } = await bootExpiring();
+      fcmResponse = () => Promise.reject(new Error("socket closed"));
+      expect(await presence[write](DRIVER_ID, PLATFORM)).toMatchObject({
+        status,
+        reauthRequired: true,
+      });
+      await settle(send);
+      expect(fcmPosts).toHaveLength(1);
+      expect(db().row()).toMatchObject({
+        online_status: status,
+        reauth_required: true,
+      });
+      expect(unhandled).toEqual([]);
+    },
+  );
+
+  it("stays silent for status writes with the flag off", async () => {
+    vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, "false");
+    const { presence, send } = await bootExpiring();
+    await presence.setOffline(DRIVER_ID, PLATFORM);
+    await presence.recordHeartbeat(DRIVER_ID, PLATFORM);
+    expect(await presence.setBusy(DRIVER_ID, PLATFORM)).toMatchObject({
+      status: "busy",
+      reauthRequired: true,
+    });
+    await settle(send);
+    expect(send).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["flag off", "false", "drts-driver-test"],
     ["provider unconfigured", "true", ""],
@@ -816,6 +918,30 @@ describe.skipIf(!REAL_DATABASE_URL)(
       await expectPushes(0);
       await presence.setBusy(driverId, PLATFORM);
       await expectPushes(1);
+    });
+
+    it("announces once per binding after the same account is bound again", async () => {
+      const presence = await replica();
+      const driverId = await bindOnline(presence);
+      enterReauthWindow();
+      await presence.setBusy(driverId, PLATFORM);
+      await presence.recordHeartbeat(driverId, PLATFORM);
+      await expectPushes(1);
+
+      await presence.unbindAccount(driverId, PLATFORM);
+      await presence.bindAccount(driverId, PLATFORM, `acct-${driverId}`);
+      await presence.setOnline(driverId, PLATFORM, hoursFromNow(73));
+      await presence.recordHeartbeat(driverId, PLATFORM);
+      await expectPushes(1);
+
+      enterReauthWindow();
+      await presence.setOffline(driverId, PLATFORM);
+      await presence.recordHeartbeat(driverId, PLATFORM);
+      await expectPushes(1);
+      await presence.setBusy(driverId, PLATFORM);
+      await presence.recordHeartbeat(driverId, PLATFORM);
+      await expectPushes(2);
+      expect(pushes[1]!.latest.instruction).toEqual(pushes[1]!.sent);
     });
 
     it("does not announce a requirement stored before this feature", async () => {

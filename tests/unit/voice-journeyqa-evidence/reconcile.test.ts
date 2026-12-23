@@ -63,6 +63,7 @@ const frozen: FrozenCandidate = {
 function syntheticLedger() {
   const records = structuredClone(originals).map((row) => {
     const id = row.case_id;
+    const spec = catalog.cases.find((item) => item.case_id === id)!;
     const human = id === "VA-C06";
     const phone = id !== "VA-C07";
     const kinds = ["tool_execution_trace"];
@@ -83,8 +84,7 @@ function syntheticLedger() {
       scope: {
         product_ref: "synthetic-product",
         line_ref: phone ? "synthetic-line" : null,
-        language_stratum: catalog.cases.find((spec) => spec.case_id === id)!
-          .stratification.language_stratum,
+        language_stratum: spec.stratification.language_stratum,
         provider_profile_version: frozen.providerProfileVersion,
         prompt_version: frozen.promptVersion,
         tool_schema_version: catalog.tool_contract_version,
@@ -106,7 +106,9 @@ function syntheticLedger() {
           ? []
           : ["synthetic readback"],
         media_and_handoff_verified: phone ? "synthetic two-way timeline" : null,
-        negative_assertions_checked: ["synthetic negative assertion"],
+        negative_assertions_checked: spec.negative_cases.map(
+          (_, index) => `negative_${index + 1}=pass`,
+        ),
         discrepancies: [] as string[],
       },
       reviewer: {
@@ -460,3 +462,223 @@ it("rejects C06 without the assigned language stratum and two-way media observat
     gaps: expect.arrayContaining(["scope", "observed_effects"]),
   });
 });
+
+it("rejects negative_1=fail on a passed VA-L01 record", () => {
+  const ledger = syntheticLedger();
+  const row = ledger.records.find((r) => r.case_id === "VA-L01")!;
+  row.observed_effects.negative_assertions_checked = [
+    "negative_1=fail",
+    "negative_2=pass",
+    "negative_3=pass",
+  ];
+  const result = reconcileJourneyEvidence(ledger, frozen);
+  expect(result).toMatchObject({
+    denominator: 38,
+    passed: 37,
+    unresolved: 1,
+    complete: false,
+  });
+  expect(result.cases.find((item) => item.caseId === "VA-L01")?.gaps).toContain(
+    "observed_effects",
+  );
+});
+
+it.each([
+  ["missing key", "VA-L01", ["negative_1=pass", "negative_2=pass"]],
+  [
+    "duplicate pass",
+    "VA-L01",
+    [
+      "negative_1=pass",
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+    ],
+  ],
+  [
+    "duplicate fail before pass",
+    "VA-L01",
+    [
+      "negative_1=fail",
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+    ],
+  ],
+  [
+    "duplicate pass before fail",
+    "VA-L01",
+    [
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+      "negative_1=fail",
+    ],
+  ],
+  [
+    "duplicate replacing missing key",
+    "VA-L01",
+    ["negative_1=pass", "negative_1=pass", "negative_2=pass"],
+  ],
+  [
+    "out-of-range key negative_4",
+    "VA-L01",
+    [
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+      "negative_4=pass",
+    ],
+  ],
+  [
+    "out-of-range key negative_3 on 2-case VA-L03",
+    "VA-L03",
+    ["negative_1=pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "unknown key negative_99",
+    "VA-L01",
+    ["negative_99=pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "zero-indexed key negative_0",
+    "VA-L01",
+    ["negative_0=pass", "negative_1=pass", "negative_2=pass"],
+  ],
+  [
+    "case-prefixed key",
+    "VA-L01",
+    ["VA-L01_negative_1=pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "key with trailing space",
+    "VA-L01",
+    ["negative_1 =pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "empty value",
+    "VA-L01",
+    ["negative_1=", "negative_2=pass", "negative_3=pass"],
+  ],
+  ["blank entry", "VA-L01", ["   ", "negative_2=pass", "negative_3=pass"]],
+  ["empty key", "VA-L01", ["=pass", "negative_2=pass", "negative_3=pass"]],
+  ["bare text without equals", "VA-L01", ["synthetic negative assertion"]],
+  [
+    "legacy negative_cases prose on VA-L01",
+    "VA-L01",
+    catalog.cases.find((c) => c.case_id === "VA-L01")!.negative_cases.slice(),
+  ],
+  [
+    "value true instead of pass",
+    "VA-L01",
+    ["negative_1=true", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "value failed instead of pass",
+    "VA-L01",
+    ["negative_1=failed", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "uppercase value PASS",
+    "VA-L01",
+    ["negative_1=PASS", "negative_2=pass", "negative_3=pass"],
+  ],
+] as const)(
+  "rejects %s in passed %s negative_assertions_checked",
+  (_label, caseId, entries) => {
+    const ledger = syntheticLedger();
+    const row = ledger.records.find((r) => r.case_id === caseId)!;
+    row.observed_effects.negative_assertions_checked = [...entries];
+    const result = reconcileJourneyEvidence(ledger, frozen);
+    expect(result).toMatchObject({
+      denominator: 38,
+      passed: 37,
+      unresolved: 1,
+      complete: false,
+    });
+    expect(result.cases.find((item) => item.caseId === caseId)?.gaps).toContain(
+      "observed_effects",
+    );
+  },
+);
+
+it("accepts formal negative_assertions_checked regardless of entry order", () => {
+  const ledger = syntheticLedger();
+  const row = ledger.records.find((r) => r.case_id === "VA-L01")!;
+  row.observed_effects.negative_assertions_checked = [
+    "negative_3=pass",
+    "negative_2=pass",
+    "negative_1=pass",
+  ];
+  expect(reconcileJourneyEvidence(ledger, frozen)).toMatchObject({
+    denominator: 38,
+    passed: 38,
+    unresolved: 0,
+    complete: true,
+  });
+});
+
+it.each([
+  ["same timezone 1s earlier", "2026-12-10T10:00:00Z", "2026-12-10T09:59:59Z"],
+  [
+    "same timezone 1ms earlier",
+    "2026-12-10T10:00:00.000Z",
+    "2026-12-10T09:59:59.999Z",
+  ],
+  [
+    "cross-timezone earlier",
+    "2026-12-10T10:00:00Z",
+    "2026-12-10T17:59:59+08:00",
+  ],
+] as const)(
+  "rejects reviewer.reviewed_at earlier than executed_at (%s)",
+  (_label, executedAt, reviewedAt) => {
+    const ledger = syntheticLedger();
+    const row = ledger.records.find((r) => r.case_id === "VA-L01")!;
+    row.executed_at = executedAt;
+    row.reviewer.reviewed_at = reviewedAt;
+    const result = reconcileJourneyEvidence(ledger, frozen);
+    expect(result).toMatchObject({
+      denominator: 38,
+      passed: 37,
+      unresolved: 1,
+      complete: false,
+    });
+    expect(
+      result.cases.find((item) => item.caseId === "VA-L01")?.gaps,
+    ).toContain("reviewer");
+  },
+);
+
+it.each([
+  ["same timezone equal", "2026-12-10T10:00:00Z", "2026-12-10T10:00:00Z"],
+  [
+    "UTC vs +08:00 same instant",
+    "2026-12-10T10:00:00Z",
+    "2026-12-10T18:00:00+08:00",
+  ],
+  [
+    "+08:00 vs -05:00 same instant",
+    "2026-12-10T18:00:00+08:00",
+    "2026-12-10T05:00:00-05:00",
+  ],
+  [
+    "+08:00 vs later UTC instant",
+    "2026-12-10T18:00:00+08:00",
+    "2026-12-10T10:00:01Z",
+  ],
+] as const)(
+  "accepts reviewer timing (%s)",
+  (_label, executedAt, reviewedAt) => {
+    const ledger = syntheticLedger();
+    const row = ledger.records.find((r) => r.case_id === "VA-L01")!;
+    row.executed_at = executedAt;
+    row.reviewer.reviewed_at = reviewedAt;
+    expect(reconcileJourneyEvidence(ledger, frozen)).toMatchObject({
+      denominator: 38,
+      passed: 38,
+      unresolved: 0,
+      complete: true,
+    });
+  },
+);
