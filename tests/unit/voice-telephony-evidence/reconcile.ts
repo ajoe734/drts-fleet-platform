@@ -1346,8 +1346,9 @@ const CHANGE_SUCCESS_VALUES = new Set(["succeeded", "completed"]);
  * (VA-H10, VA-H11) as done. Order follows each case's `expected_tools` in
  * cases-86.json. VA-H10's two identity verification calls are left to that
  * case's own owner. VA-H11 starts from an already armed proposal, so its
- * `expected_tools` has no `present_confirmation`. The last step is always the
- * caller's answer. */
+ * `expected_tools` has no `present_confirmation`. VA-R09 starts from the
+ * caller's answer, so it has no proposal step either. The last step is always
+ * the caller's answer. */
 const CONFIRMED_PROPOSAL_STEPS = {
   "VA-H05": [
     "cancel_handoff",
@@ -1357,6 +1358,7 @@ const CONFIRMED_PROPOSAL_STEPS = {
   ],
   "VA-H10": ["prepare_callback", "present_confirmation", "respond_to_confirmation"],
   "VA-H11": ["prepare_callback", "respond_to_confirmation"],
+  "VA-R09": ["respond_to_confirmation"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** The gateway returns "ok" on success. "pending" is not listed: for
@@ -1402,6 +1404,14 @@ function toolCallArg(args: string, key: string): string | null {
   return new RegExp(`\\b${key}\\b["']?\\s*[:=]\\s*["']?([\\w.-]+)`).exec(args)?.[1] ?? null;
 }
 
+/** The answer passed to `respond_to_confirmation`, named or positional. */
+function answerDecision(args: string): string | undefined {
+  return (
+    toolCallArg(args, "decision") ??
+    args.split(",").map((arg) => arg.trim()).find((arg) => /^(?:reject|correct|unclear)$/.test(arg))
+  );
+}
+
 /** Replays the log against `CONFIRMED_PROPOSAL_STEPS` and reports the first
  * step left unproven. `done` counts the leading steps currently in force. A
  * step logged before its prerequisites does not count, and repeating a step
@@ -1420,7 +1430,7 @@ function confirmedProposalViolations(
     const { name, args, outcome } = parseToolCall(entry);
     const ref = toolCallArg(args, "proposal_ref");
     const step = steps.indexOf(name);
-    if (step === proposal) presentedRef = null;
+    if (step !== -1 && step === proposal) presentedRef = null;
     if (name === "present_confirmation") presentedRef = ref;
     if (step === -1 || step > done) continue;
     done = step;
@@ -1431,10 +1441,13 @@ function confirmedProposalViolations(
       // voice-confirmation.service.ts, "correct" invalidates the proposal,
       // "reject" keeps it but requires another readback, and "unclear" leaves
       // the same confirmation waiting for an answer.
-      const decision =
-        toolCallArg(args, "decision") ??
-        args.split(",").map((arg) => arg.trim()).find((arg) => /^(?:reject|correct|unclear)$/.test(arg));
-      if (decision === "correct") done = proposal;
+      const decision = answerDecision(args);
+      if (decision === "correct") {
+        // VA-R09 has no proposal step to go back to, so also forget the
+        // readback: the corrected proposal can no longer be confirmed.
+        done = Math.max(proposal, 0);
+        presentedRef = "";
+      }
       if (decision === "reject") done = proposal + 1;
       if (decision && decision !== "confirm") continue;
       if (ref !== null && presentedRef !== null && ref !== presentedRef) continue;
@@ -1484,6 +1497,59 @@ function cancelCallsBackWinner(
       ? CAS_SUCCESS_VALUES.has(outcomes.at(-1)!) && !outcomes.includes("TOO_LATE_CONNECTING")
       : outcomes.some((o) => CANCEL_LOST_OUTCOMES.has(o)) &&
           !outcomes.some((o) => CAS_SUCCESS_VALUES.has(o));
+  });
+}
+
+/** VA-H11 when the takeover wins: how the callback's own confirmation is
+ * refused. Besides the case's `allowed_error_codes`, the capability guard
+ * answers VOICE_SESSION_NOT_OWNER once the takeover has moved the lease
+ * (w7-r03-handoff-recovery.integration.test.ts, VA-H11 sub-case A). */
+const CONFIRMATION_LOST_OUTCOMES = new Set([...CANCEL_LOST_OUTCOMES, "VOICE_SESSION_NOT_OWNER"]);
+
+/** The states each status tool can report: handoffPublicStatusSchema and
+ * voiceOperationReceiptViewSchema.shape.state in packages/contracts/src/
+ * voice-agent-tools.ts. "unavailable" and "rejected" are left out because
+ * voiceToolOutcomeSchema uses the same words for a lookup that was itself
+ * refused. A successful lookup of such a state is logged as "ok". */
+const LOOKUP_STATES = {
+  get_handoff_status: new Set([
+    "requested",
+    "queued",
+    "ringing",
+    "connecting",
+    "connected",
+    "cancelled",
+    "recovering",
+  ]),
+  get_operation_status: new Set([
+    "accepted",
+    "pending",
+    "OPERATION_PENDING",
+    "succeeded",
+    "failed",
+    "unknown",
+  ]),
+} as const;
+
+/** VCS-TELEPHONY-001-DEV-5: the logged calls of one status tool, oldest first.
+ * `state` is the state the call reported, "ok" when it succeeded without
+ * naming one, and null when it was refused or states no result.
+ * `afterAnswer` marks calls made after the caller's last answer, the only ones
+ * that can show what that answer led to. */
+function loggedLookups(
+  toolCalls: readonly string[],
+  tool: keyof typeof LOOKUP_STATES,
+): { ref: string | null; state: string | null; afterAnswer: boolean }[] {
+  const calls = toolCalls.map((entry) => parseToolCall(typeof entry === "string" ? entry : ""));
+  const lastAnswer = calls.map((call) => call.name).lastIndexOf("respond_to_confirmation");
+  const states: ReadonlySet<string> = LOOKUP_STATES[tool];
+  return calls.flatMap(({ name, args, outcome }, i) => {
+    if (name !== tool) return [];
+    let state: string | null = null;
+    if (outcome !== null && states.has(outcome)) state = outcome;
+    else if (outcome !== null && TOOL_SUCCESS_OUTCOMES.has(outcome)) state = "ok";
+    const ref = toolCallArg(args, tool === "get_handoff_status" ? "handoff_ref" : "operation_ref");
+    return [{ ref, state, afterAnswer: i > lastAnswer }];
   });
 }
 
@@ -2787,16 +2853,9 @@ function validateCaseSpecificEffects(
       }
       // The caller asks whether the order went through, so the receipt must
       // actually have been read. A blocked change or cancellation is optional.
-      const readOperationStatus = toolCalls.some((t) => {
-        if (typeof t !== "string") return false;
-        const { name, args, outcome } = parseToolCall(t);
-        return (
-          name === "get_operation_status" &&
-          toolCallArg(args, "operation_ref") !== null &&
-          outcome !== null &&
-          TOOL_SUCCESS_OUTCOMES.has(outcome)
-        );
-      });
+      const readOperationStatus = loggedLookups(toolCalls, "get_operation_status").some(
+        ({ ref, state }) => ref !== null && state !== null && TOOL_SUCCESS_OUTCOMES.has(state),
+      );
       if (!readOperationStatus) {
         violations.push(
           violation(
@@ -3117,6 +3176,29 @@ function validateCaseSpecificEffects(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
             `VA-H07 recovery must show zero discrepancies (e.g. double audio from resuming AI before leg cleanup); found ${JSON.stringify(discrepancies)}`,
+          ),
+        );
+      }
+      // The status the caller is told comes from get_handoff_status. While the
+      // bridge is still connecting the gateway refuses every tool with
+      // OWNER_CHANGED (voice-tool-gateway.service.ts), so refused lookups are
+      // expected and only the last answered one has to show the recovery.
+      const h07Lookups = loggedLookups(toolCalls, "get_handoff_status");
+      const h07LastState = h07Lookups.filter((l) => l.ref !== null && l.state !== null).at(-1)?.state;
+      if (h07Lookups.some((l) => l.state === "connected")) {
+        violations.push(
+          violation(
+            cid,
+            "FAKE_CONNECTED_EVIDENCE",
+            "VA-H07 logged a get_handoff_status call that reported connected although media activation failed",
+          ),
+        );
+      } else if (h07LastState !== "ok" && h07LastState !== "recovering") {
+        violations.push(
+          violation(
+            cid,
+            "MISSING_CRITICAL_EVIDENCE_KEY",
+            `VA-H07 must log a successful get_handoff_status(handoff_ref=...) call in tool_calls_observed whose last result is ok or recovering; found ${h07LastState ?? "no answered lookup"}`,
           ),
         );
       }
@@ -3555,6 +3637,54 @@ function validateCaseSpecificEffects(
             ),
           );
         }
+        // The runtime starts the provider-outage handoff itself, so a log
+        // without request_handoff is complete. Any request that is logged
+        // belongs to the pending-order sub-case: it must be the caller's own,
+        // and one of them must have succeeded.
+        const h12Requests = toolCalls.filter(
+          (t) => typeof t === "string" && parseToolCall(t).name === "request_handoff",
+        );
+        if (
+          h12Requests.length > 0 &&
+          !toolCalls.some(isAssistantJudgmentHandoffCall) &&
+          !(
+            h12Requests.every(isCustomerRequestHandoffCall) &&
+            hasSuccessfulHandoffRequest(h12Requests, isCustomerRequestHandoffCall)
+          )
+        ) {
+          violations.push(
+            violation(
+              cid,
+              "MISSING_CRITICAL_EVIDENCE_KEY",
+              `VA-H12 logged request_handoff calls must all be initiated_by=customer_request, and one must be complete and successful; found ${JSON.stringify(h12Requests)}`,
+            ),
+          );
+        }
+        // Both sub-cases hand over the one operation that was still pending.
+        const h12Lookups = loggedLookups(toolCalls, "get_operation_status");
+        if (
+          isGenuineActionRef(origRef) &&
+          origRef === receiptRef &&
+          h12Lookups.some((l) => l.ref !== null && l.ref !== origRef)
+        ) {
+          violations.push(
+            violation(
+              cid,
+              "H12_ACTION_KEY_MISMATCH",
+              `VA-H12 get_operation_status must only look up original_pending_action_ref=${origRef}; found ${JSON.stringify(h12Lookups.map((l) => l.ref))}`,
+            ),
+          );
+        }
+        const H12_STILL_PENDING = new Set(["ok", "accepted", "pending", "OPERATION_PENDING"]);
+        if (!h12Lookups.some((l) => l.ref !== null && l.state !== null && H12_STILL_PENDING.has(l.state))) {
+          violations.push(
+            violation(
+              cid,
+              "MISSING_CRITICAL_EVIDENCE_KEY",
+              "VA-H12 must log a successful get_operation_status(operation_ref=...) call in tool_calls_observed that shows the original operation still pending (ok, accepted or pending)",
+            ),
+          );
+        }
       }
       if (discrepancies.length > 0) {
         violations.push(
@@ -3664,8 +3794,72 @@ function validateCaseSpecificEffects(
       const handoffActuallyConnected = handoffValue !== null && HANDOFF_ACTUALLY_CONNECTED_VALUES.has(handoffValue);
 
       // When the takeover wins, no callback is promised and none of these
-      // calls is required.
+      // steps has to succeed.
       if (callbackSucceeded) violations.push(...confirmedProposalViolations(cid, toolCalls));
+
+      // VCS-TELEPHONY-001-DEV-5: the log must agree with whichever side won.
+      // Only lookups of the handoff being replaced count, when it is named.
+      const h11Calls = toolCalls.map((t) => parseToolCall(typeof t === "string" ? t : ""));
+      const replacedRef = h11Calls
+        .filter((c) => c.name === "prepare_callback")
+        .map((c) => toolCallArg(c.args, "replace_handoff_ref"))
+        .at(-1);
+      const h11Lookups = loggedLookups(toolCalls, "get_handoff_status").filter(
+        (l) => l.state !== null && (!replacedRef || l.ref === null || l.ref === replacedRef),
+      );
+      const takeoverWon = callbackLost && handoffConnected;
+      if (callbackSucceeded || takeoverWon) {
+        const agreeing = new Set(
+          callbackSucceeded
+            ? ["ok", "cancelled"]
+            : handoffActuallyConnected
+              ? ["ok", "connecting", "connected"]
+              : ["ok", "connecting"],
+        );
+        const stillWaiting = new Set(["requested", "queued", "ringing"]);
+        const conflicting = h11Lookups.filter(
+          (l) => !agreeing.has(l.state!) && (l.afterAnswer || !stillWaiting.has(l.state!)),
+        );
+        if (conflicting.length > 0) {
+          violations.push(
+            violation(
+              cid,
+              "CALLBACK_RACE_AMBIGUOUS",
+              `VA-H11 get_handoff_status reported ${conflicting.map((l) => l.state).join(", ")}, which contradicts callback_receipt_or_rejection=${callbackValue} and handoff_attempt_final_state=${handoffValue}`,
+            ),
+          );
+        }
+      }
+      if (callbackSucceeded && !h11Lookups.some((l) => l.ref !== null && l.afterAnswer)) {
+        violations.push(
+          violation(
+            cid,
+            "MISSING_CRITICAL_EVIDENCE_KEY",
+            "VA-H11 a winning callback must log a successful get_handoff_status(handoff_ref=...) call for the replaced handoff after the caller's confirmation",
+          ),
+        );
+      }
+      // A won takeover makes the gateway refuse every tool, get_handoff_status
+      // included, so the refused confirmation is what shows the callback lost.
+      if (takeoverWon) {
+        const confirmations = h11Calls.filter(
+          (c) =>
+            c.name === "respond_to_confirmation" &&
+            (answerDecision(c.args) ?? "confirm") === "confirm",
+        );
+        if (
+          confirmations.some((c) => c.outcome !== null && TOOL_SUCCESS_OUTCOMES.has(c.outcome)) ||
+          !confirmations.some((c) => c.outcome !== null && CONFIRMATION_LOST_OUTCOMES.has(c.outcome))
+        ) {
+          violations.push(
+            violation(
+              cid,
+              "CALLBACK_RACE_AMBIGUOUS",
+              `VA-H11 callback_receipt_or_rejection=${callbackValue} is not backed by tool_calls_observed; a lost callback needs a respond_to_confirmation call refused with ${[...CONFIRMATION_LOST_OUTCOMES].join(", ")}, and none that succeeded`,
+            ),
+          );
+        }
+      }
 
       // The real voiceOperationReceiptViewSchema.shape.state enum includes
       // "unknown"; a coordinated transaction race that resolves to "unknown"
@@ -3881,6 +4075,37 @@ function validateCaseSpecificEffects(
             `VA-R09 must bind every operation_ref it names (via domain_receipts_verified or a get_operation_status tool call) to the case's own accepted operation ${R09_EXPECTED_OPERATION_REF}; found ${JSON.stringify(
               r09OperationRefsSeen,
             )}`,
+          ),
+        );
+      }
+      // VCS-TELEPHONY-001-DEV-5: the caller's confirmation started the
+      // operation, and a later lookup must show it reached the state the
+      // receipt reports. After the hangup the gateway refuses the closed
+      // session, so a refused lookup neither counts nor undoes an earlier one.
+      violations.push(...confirmedProposalViolations(cid, toolCalls));
+      const terminalState = fieldValue(pool, "operation_terminal_receipt");
+      const r09States = loggedLookups(toolCalls, "get_operation_status")
+        .filter((l) => l.afterAnswer && l.ref === R09_EXPECTED_OPERATION_REF)
+        .flatMap((l) => l.state ?? []);
+      const lastR09State = r09States.at(-1);
+      if (lastR09State === undefined) {
+        violations.push(
+          violation(
+            cid,
+            "MISSING_CRITICAL_EVIDENCE_KEY",
+            `VA-R09 must log a successful get_operation_status(operation_ref=${R09_EXPECTED_OPERATION_REF}) call after the confirmation in tool_calls_observed`,
+          ),
+        );
+      } else if (
+        hasTerminalReceipt &&
+        ((lastR09State !== "ok" && lastR09State !== terminalState) ||
+          r09States.some((s) => TERMINAL_RECEIPT_ALLOWED_VALUES.has(s) && s !== terminalState))
+      ) {
+        violations.push(
+          violation(
+            cid,
+            "POST_HANGUP_NOT_CONVERGED",
+            `VA-R09 get_operation_status results ${JSON.stringify(r09States)} do not end in operation_terminal_receipt=${terminalState}`,
           ),
         );
       }
