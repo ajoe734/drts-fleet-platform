@@ -3,6 +3,21 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+function isLoopbackHttpOrigin(audience: string): boolean {
+  try {
+    const parsed = new URL(audience);
+    return (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "[::1]")
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function getGoogleIdToken(
   audience: string,
 ): Promise<string | null> {
@@ -40,6 +55,14 @@ export async function getGoogleIdToken(
     throw new Error(
       `Missing injected WIF ID token for audience ${audience}. The workflow must mint it via auth@v2 and pass it via environment variables.`,
     );
+  }
+
+  // Explicit opt-in for local VM loopback acceptance only (never set in CI/live).
+  if (
+    process.env.SR_LIVE_DOC_ALLOW_LOCAL_LOOPBACK_NO_WIF === "true" &&
+    isLoopbackHttpOrigin(audience)
+  ) {
+    return null;
   }
 
   throw new Error(`Missing injected WIF ID token for audience ${audience}.`);
