@@ -75,6 +75,7 @@ const MIGRATIONS = [
 ] as const;
 
 const REASK = "CONFIRMATION_ANSWER_DISCARDED";
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 type Context = TrustedExecutionContext;
 type Evidence = NonNullable<Context["confirmationUtterance"]>;
 
@@ -302,6 +303,8 @@ describe.skipIf(!connectionString)(
         }),
       };
       const current = (call = startCall(api, {
+        // 600 ms of summary. The clock is real here.
+        prompt: promptFrames(30),
         ...options,
         sessionId: sid,
         proposalRef,
@@ -312,6 +315,12 @@ describe.skipIf(!connectionString)(
 
       return {
         call: current,
+        proposalRef,
+        /** The main model asks again and the caller hears all of it. */
+        async repeatQuestion() {
+          current.speak(200);
+          await wait(1_000);
+        },
         contexts,
         results,
         hook,
@@ -428,7 +437,7 @@ describe.skipIf(!connectionString)(
           start({
             prompt,
             line: echoLine(prompt, gain),
-            beforeArm: () => new Promise((done) => setTimeout(done, 2_000)),
+            beforeArm: () => wait(2_000).then(() => undefined),
           });
         it.each([
           ["right after it", 0],
@@ -439,7 +448,7 @@ describe.skipIf(!connectionString)(
             const f = await echoing();
             f.call.inbound(echoTail(prompt, gain));
             f.call.silence(delay / 20);
-            await new Promise((done) => setTimeout(done, delay));
+            await wait(delay);
             // The transcription double hears 不 only if it was sent.
             const result = await f.answer(
               "confirm",
@@ -459,7 +468,7 @@ describe.skipIf(!connectionString)(
           const f = await echoing();
           f.call.inbound(echoTail(prompt, gain));
           f.call.silence(50);
-          await new Promise((done) => setTimeout(done, 1_000));
+          await wait(1_000);
           expect((await f.answer("confirm", "好")).outcome).toBe("ok");
           expect(await f.stored()).toEqual(confirmed);
         });
@@ -470,8 +479,65 @@ describe.skipIf(!connectionString)(
       const f = await start();
       await f.answer("confirm", "要");
       expect(await f.stored()).toEqual(untouched);
+      await f.repeatQuestion();
       expect((await f.answer("confirm", "好")).outcome).toBe("ok");
       expect(await f.stored()).toEqual(confirmed);
+    });
+
+    // Review of a0129f5b5: each of these stored a callback.
+    describe("a refusal without a result, then 「好，謝謝」", () => {
+      type Started = Awaited<ReturnType<typeof start>>;
+      const refuse = ({ call }: Started, rms = 2_000, packets = 20) => {
+        call.inbound(callerFrames(Array(packets).fill(rms)));
+        call.silence();
+      };
+      it.each<[string, number, (f: Started) => Promise<void> | void]>([
+        ["is still being judged", 400, (f) => refuse(f)],
+        ["is still being judged", 1_500, (f) => refuse(f)],
+        [
+          "was lowered to unclear",
+          400,
+          async (f) => {
+            refuse(f);
+            const wire = await f.call.judge();
+            wire.message(judged("confirm", f.proposalRef));
+            wire.message(heard("不要，先不用", true));
+            wire.message(turnComplete);
+            await expect.poll(() => f.call.spoken()).toEqual([REASK]);
+          },
+        ],
+        ["stayed at 250 RMS", 400, (f) => refuse(f, 250, 12)],
+        ["stayed at 250 RMS", 1_500, (f) => refuse(f, 250, 12)],
+        ["took longer than 8 s", 400, (f) => refuse(f, 2_000, 450)],
+        [
+          "lost its judgment",
+          400,
+          async (f) => {
+            refuse(f);
+            const wire = await f.call.judge();
+            wire.message(heard("不要", true));
+            wire.close();
+          },
+        ],
+      ])(
+        "stores nothing if it %s, %i ms later, until the question was repeated",
+        async (_state, gap, act) => {
+          const f = await start();
+          await act(f);
+          await wait(gap);
+          expect(await f.answer("confirm", "好，謝謝")).toMatchObject({
+            outcome: "ok",
+            data: { decision_status: "unclear" },
+          });
+          expect(f.contexts.some((c) => c.confirmationUtterance)).toBe(false);
+          expect(f.call.spoken().at(-1)).toBe(REASK);
+          expect(await f.stored()).toEqual(untouched);
+
+          await f.repeatQuestion();
+          expect((await f.answer("confirm", "好，謝謝")).outcome).toBe("ok");
+          expect(await f.stored()).toEqual(confirmed);
+        },
+      );
     });
 
     const AMBIGUOUS = "CONFIRMATION_SOURCE_AMBIGUOUS";
@@ -563,6 +629,7 @@ describe.skipIf(!connectionString)(
         expect(f.call.spoken()).toEqual([REASK]);
         expect(await f.stored()).toEqual(untouched);
         delete f.hook.tamper;
+        await f.repeatQuestion();
         expect((await f.answer("confirm", "好")).outcome).toBe("ok");
         expect(await f.stored()).toEqual(confirmed);
       },
@@ -588,7 +655,10 @@ describe.skipIf(!connectionString)(
     it("stops asking after a bounded number of refused answers", async () => {
       const f = await start();
       f.hook.tamper = evidence((e) => (e.echoFiltered = false));
-      for (let i = 0; i < 3; i++) await f.answer("confirm", "好");
+      for (let i = 0; i < 3; i++) {
+        if (i) await f.repeatQuestion();
+        await f.answer("confirm", "好");
+      }
       expect(f.call.spoken()).toEqual([
         REASK,
         REASK,

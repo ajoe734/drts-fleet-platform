@@ -317,6 +317,30 @@ describe("audio of the answer that reaches the isolated judgment", () => {
         });
       });
 
+      // The echo of the last words can still be returning at this level.
+      it.each(
+        [120, 180, 250, 380].flatMap((quiet) =>
+          [320, 600, 1_000].map((gap) => [quiet, gap] as const),
+        ),
+      )(
+        "never confirms after a whole quiet 不要 of %i RMS and %i ms",
+        async (quiet, gap) => {
+          const calls = await played();
+          for (const frame of callerFrames(Array(12).fill(quiet))) {
+            call.inbound([frame]);
+            vi.advanceTimersByTime(20);
+          }
+          wait(gap);
+          call.inbound(callerFrames(Array(14).fill(2_000)));
+          call.silence();
+          await judge();
+          expect(decisions(calls)).toEqual(["unclear"]);
+          expect(calls.some((c) => c.context.confirmationUtterance)).toBe(
+            false,
+          );
+        },
+      );
+
       it("confirms a natural consent 1 s later, without any echo or loss", async () => {
         const calls = await played();
         wait(1_000);
