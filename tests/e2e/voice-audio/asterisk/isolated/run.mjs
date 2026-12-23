@@ -319,7 +319,8 @@ function startWorker(directory, password, identityOrigin, reply) {
         NODE_ENV: "test",
         VOICE_MEDIA_PORT: String(PORTS.worker),
         VOICE_MEDIA_INTERNAL_KEY: secret(),
-        VOICE_API_BASE_URL: api,
+        // The API serves its routes under /api, and the Worker does not add it.
+        VOICE_API_BASE_URL: `${api}/api`,
         VOICE_API_WORKLOAD_AUDIENCE: api,
         VOICE_NATIVE_ROUTE_ENABLED: "true",
         VOICE_NATIVE_PROVIDER: "openai_realtime",
