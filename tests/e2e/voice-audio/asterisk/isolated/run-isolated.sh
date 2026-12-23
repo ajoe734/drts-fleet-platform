@@ -7,6 +7,8 @@ set -Eeuo pipefail
 export LC_ALL=C
 umask 077
 
+PBX_PACKAGE_SHA256=77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7
+
 if (( $# < 3 )); then
   echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [refusal|completed|interrupted|no-return ...]" >&2
   exit 2
@@ -20,6 +22,10 @@ shift 3
 root=$(git -C "$here" rev-parse --show-toplevel)
 if [[ -n $(git -C "$root" status --porcelain) ]]; then
   echo "Commit the candidate before running it." >&2
+  exit 2
+fi
+if ! sha256sum --check --status <<<"$PBX_PACKAGE_SHA256  $package"; then
+  echo "The PBX package must be the pinned one." >&2
   exit 2
 fi
 sha=$(git -C "$root" rev-parse HEAD)
@@ -66,7 +72,7 @@ DOCKERFILE
 
 # The timeout runs inside: when it ends, the container's init exits and takes every process along.
 # shellcheck disable=SC2016
-docker run --rm --init --network none --read-only \
+docker run --rm --init --name drts-voice-asterisk --network none --read-only \
   --cap-drop ALL --cap-add NET_RAW --user "$(id -u):$(id -g)" \
   --cpus 4 --memory 4g --pids-limit 1024 \
   --tmpfs "/work:exec,mode=0700,uid=$(id -u),gid=$(id -g),size=2g" --tmpfs /tmp \

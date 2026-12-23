@@ -1683,8 +1683,8 @@ test("a built-in module that is missing, stopped or renamed is still rejected", 
     recorded
       .replace(/^udptl .*\n/mu, "")
       .replace("57 modules loaded", "56 modules loaded"),
-    recorded.replace(/^(udptl .*)Running    /mu, "$1Not Running"),
-    recorded.replace(/^udptl   /mu, "udptl.so"),
+    recorded.replace(/^(udptl .*)Running {4}/mu, "$1Not Running"),
+    recorded.replace(/^udptl {3}/mu, "udptl.so"),
   ]) {
     assert.notEqual(stdout, recorded);
     const started = await startWith(

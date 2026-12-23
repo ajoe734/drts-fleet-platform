@@ -269,7 +269,7 @@ function startWorker(directory, password, identityOrigin, reply) {
   const output = log(`${directory}/worker.log`);
   return spawn(
     process.execPath,
-    ["--import", `${here}/google-identity.mjs`, `${here}/worker-entry.cjs`],
+    ["--import", `${here}/google-identity.mjs`, `${here}/worker-entry.mjs`],
     {
       cwd: `${repo}/apps/voice-media-worker`,
       stdio: ["ignore", output, output, "ipc"],
