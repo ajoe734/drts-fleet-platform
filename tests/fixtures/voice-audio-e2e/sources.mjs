@@ -246,6 +246,123 @@ export const ttsSeeds = Object.freeze(
         "e23dc0e1e0c5b73f1267a08ff7a667f377b1d4aa6fe7ed826c5ed3f73646aaa4",
       semanticTags: ["pickup_clue"],
     },
+    {
+      name: "l01-pickup",
+      caseId: "VA-L01",
+      turnId: "utt_l01_02",
+      source: "cases_86",
+      inputSha256:
+        "d830f1fd46846b90060a5467e40c30b6e05be7425ed4713b96052c1e314cc779",
+      wavSha256:
+        "b7b0c9c5d064535ba0499f4a6381b980dba138c69c113c914047fff389c5b4e0",
+      pcmuSha256:
+        "476ddba530266becd40509718f194983da704fcfc35566faac188456360e712b",
+      semanticTags: ["pickup_clue"],
+    },
+    {
+      name: "l01-booking-confirm",
+      caseId: "VA-L01",
+      turnId: "utt_l01_03",
+      source: "cases_86",
+      inputSha256:
+        "475c596fc8b9a75e780b0eee0779bf92ef4555906b98caac5efb6f618d451e3f",
+      wavSha256:
+        "6394d7a34aa75c55c5a973121dd9d6e30ccb88410cf2b8bd84b8fb69782f5f5b",
+      pcmuSha256:
+        "bd6d9748c935771ee84713d374ab3e4d28aff27a9ec64616d1582d091b286bd1",
+      semanticTags: ["time", "confirmation"],
+    },
+    {
+      name: "c02-booking-request",
+      caseId: "VA-C02",
+      turnId: "utt_c02_01",
+      source: "cases_86",
+      inputSha256:
+        "75ec7e0f8f15ae1ab28d6868cb458db3cc57c5477399b66619890ff7967fc8ce",
+      wavSha256:
+        "90c2e849c5dcb937bd45b6a6be4d0488699fd25848fb3e9c36aff8f8e46b2963",
+      pcmuSha256:
+        "66144a61253d30c41e414f4833c9d5fa411e6a05f15a39d1575127b7ede9cc1e",
+      semanticTags: ["time", "pickup_clue", "dropoff_clue"],
+    },
+    {
+      name: "c02-confirm",
+      caseId: "VA-C02",
+      turnId: "utt_c02_02",
+      source: "cases_86",
+      inputSha256:
+        "2f566d84b1973588e4c8f5851e141aea33689d02449517a14f278a940b467706",
+      wavSha256:
+        "26df2b0522b12ccbdf53f5c17a82b8d5fdf664508245478352721eeb27932112",
+      pcmuSha256:
+        "f8518925b928d7495a6d3866cdf7c44d2eb1b726f272607343efc78c5095ab00",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "c03-correction",
+      caseId: "VA-C03",
+      turnId: "utt_c03_01",
+      source: "cases_86",
+      inputSha256:
+        "eecd8112d82c9fc8a4291ef6ee57ac21f2c480eea6867b29426751eb7b9bea55",
+      wavSha256:
+        "3d4deab02dfc0ad9fa751dca013d22a9d723dd5a11c96a0521cd136639f02048",
+      pcmuSha256:
+        "8dc094dd83600cd56ab67b95902c7f29ec70b7c02af6fa54db93f1e7f4814392",
+      semanticTags: ["date", "time", "dropoff_clue", "correction"],
+    },
+    {
+      name: "c03-confirm",
+      caseId: "VA-C03",
+      turnId: "utt_c03_02",
+      source: "cases_86",
+      inputSha256:
+        "b3f3f70db71940ca676ea1ad5c9b2153bc0cc587a136774e0d9dc0ec7778df3f",
+      wavSha256:
+        "42208f9d9f3c97c2892975244f173ed2bba5bfaf6b7df4baa616a2fc6ac01c81",
+      pcmuSha256:
+        "3dcc9dbd6381d4c4781d312154e363d1b36aa5e600f60471ab6c07c441d6e712",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "c05-confirm",
+      caseId: "VA-C05",
+      turnId: "utt_c05_01",
+      source: "cases_86",
+      inputSha256:
+        "2992527cd39ac38d60670b0355461e0634cc595444b6af7572ff057754a07233",
+      wavSha256:
+        "6ab69acda6fac77f5e502078377e8bec54538ea0296f54d8220cff0dbda56ed0",
+      pcmuSha256:
+        "d8780f74d5050f6e5bf4996c5c118b60d06b2ff6f4b1125389e72965d2188634",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "h05-withdraw-handoff",
+      caseId: "VA-H05",
+      turnId: "utt_h05_01",
+      source: "cases_86",
+      inputSha256:
+        "4f52719d15f34bbe262f89337e6dac587d5a5ca81c7f99c235d47b44df0e83c9",
+      wavSha256:
+        "6bda1bddff522e0e8bc9e5ade0464fc772658494a1f8184481cf97174a7ddc15",
+      pcmuSha256:
+        "100ff8afb4a296e7244da3d36364c504edfe6dba969f230acad9567fe9122257",
+      semanticTags: ["date", "time", "negation"],
+    },
+    {
+      name: "h08-request-handoff",
+      caseId: "VA-H08",
+      turnId: "utt_h08_01",
+      source: "cases_86",
+      inputSha256:
+        "a8818224f143fce481a75b8ddffcbf82325777c501affcddd92ab1818fb97403",
+      wavSha256:
+        "bded4f1f99b364f59eb29a49230f6ce8ba247c7b6c2fbe6725c29cfb1946a5c3",
+      pcmuSha256:
+        "a5e2920ab7d2ea4bdfda7bccba5d2d0c4d06703ff4f91accd70033b020ffff5a",
+      semanticTags: [],
+    },
   ].map(Object.freeze),
 );
 

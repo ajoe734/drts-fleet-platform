@@ -529,6 +529,7 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
   assert.equal(ids.length, 86);
   let missing = 0;
   let blocked = 0;
+  const table = [];
   for (const id of ids) {
     const row = fixtureFor(id);
     const before = structuredClone(row);
@@ -550,10 +551,62 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
       assert.equal(result.gaps[0].target.type, "session_ready", id);
       d.closed();
     }
+    const turns = (rows) => rows.map((r) => r.turn_id).join(", ") || "—";
+    table.push([
+      id,
+      String(plan.steps.length),
+      turns(plan.media_plan),
+      turns(plan.gaps),
+      result.reason,
+      String(result.commands.length),
+    ]);
   }
-  assert.equal(blocked, 53);
-  assert.equal(missing, 93);
+  assert.equal(blocked, 47);
+  assert.equal(missing, 84);
+  // The published per-case table is the gap list the original card consumes.
+  const [, section] = readFileSync(
+    new URL("execution.md", import.meta.url),
+    "utf8",
+  ).split("## 86 案實際素材及空觀測執行結果\n");
+  const documented = section
+    .split("\n#")[0]
+    .split("\n")
+    .filter((line) => line.startsWith("| VA-"))
+    .map((line) =>
+      line
+        .split("|")
+        .slice(1, -1)
+        .map((cell) => cell.trim()),
+    );
+  assert.deepEqual(documented, table);
 });
+
+for (const [id, ...turns] of [
+  ["VA-L01", "utt_l01_01", "utt_l01_02", "utt_l01_03"],
+  ["VA-C02", "utt_c02_01", "utt_c02_02"],
+  ["VA-C03", "utt_c03_01", "utt_c03_02"],
+  ["VA-C04", "utt_c04_01"],
+  ["VA-C05", "utt_c05_01"],
+  ["VA-H05", "utt_h05_01"],
+  ["VA-H08", "utt_h08_01"],
+]) {
+  test(`${id} has every caller turn in the real manifest and still waits for observations`, async () => {
+    const plan = compileCase(id, realIndex);
+    assert.deepEqual(plan.gaps, []);
+    assert.deepEqual(
+      plan.media_plan.map((media) => media.turn_id),
+      turns,
+    );
+    const d = driver(id, { index: realIndex });
+    d.observer.end();
+    const result = await d.done;
+    assert.equal(result.reason, "missing_event");
+    assert.equal(result.gaps[0].target.type, "session_ready");
+    assert.deepEqual(result.commands, []);
+    assert.deepEqual(d.sent, []);
+    d.closed();
+  });
+}
 
 test("C10 follow-up speech after a clarification still respects the original proposal expiry", async () => {
   for (const atMs of [99, 100]) {
