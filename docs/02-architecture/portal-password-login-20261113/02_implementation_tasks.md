@@ -2,7 +2,7 @@
 
 Owner: Claude · Reviewer: Claude2 · 依據：[決策紀錄](../../01-decisions/SD-DP-20261113-001-portal-password-login.md)、[SA/SD](01_system_sa_sd.md)
 
-依相依順序列出，Supervisor 可直接登記為個別任務。每個任務的 `required_acceptance` key 採 `<task-id 小寫>_ready` 格式；`test_commands` 為本機可執行的檢查（本 VM 不得啟動服務/瀏覽器/Docker/資料庫，涉及 PG/hosted 的項目已標註為 hosted-only）。
+依相依順序列出，Supervisor 可直接登記為個別任務。每個任務的 `required_acceptance` key 採 `<task-id 小寫>_ready` 格式；`test_commands` 為本機可執行的檢查（worker 可在本 VM 啟動服務/瀏覽器/Docker/資料庫；標註 hosted-only 的項目，其證據須來自共享 dev 或等效 hosted 環境）。
 
 ## PWD-LOGIN-001：依賴與 schema 基線
 
@@ -14,7 +14,7 @@ Owner: Claude · Reviewer: Claude2 · 依據：[決策紀錄](../../01-decisions
 - test_commands：
   - `pnpm install --frozen-lockfile`
   - `pnpm --filter @drts/api exec vitest run tests/unit/**/*migration*.test.ts`（若既有 migration smoke test 套件涵蓋新檔案）
-  - hosted-only：真 PG 上執行 migration up/down 並檢查 constraint（本 VM 不可執行）
+  - hosted-only：真 PG 上執行 migration up/down 並檢查 constraint（可用本 VM 的 PG 先行驗證）
 
 ## PWD-LOGIN-002：密碼雜湊服務（Argon2id + pepper）
 
@@ -116,15 +116,15 @@ Owner: Claude · Reviewer: Claude2 · 依據：[決策紀錄](../../01-decisions
   - `pnpm exec vitest run tests/security/`
   - hosted-only：`pnpm --filter @drts/api test`（含 `.pg.test.ts`，需正式 migrations 與真 PG）
 
-## PWD-LOGIN-012：Hosted dev 實機驗收證據（外部閘門）
+## PWD-LOGIN-012：Hosted dev 驗收證據（自動驗收）
 
 - 目的：在共享 dev 環境對四個入口各走一次「邀請→設定密碼→TOTP→登入→登出→重設密碼」，產出證據包（SA/SD §11）。
 - write_scopes：僅文件/證據檔案（例如 `docs/04-uat/` 或任務自己的 `.local/` 證據目錄），不改產品碼。
 - depends_on：PWD-LOGIN-009、PWD-LOGIN-010、PWD-LOGIN-011
-- 驗收條件：四入口各一組完整走訪證據（截圖/trace + 對應 SHA/CI/部署 revision）；本 VM 不得執行，必須在共享 dev 或等效 hosted 環境完成。
+- 驗收條件：四入口各一組完整走訪證據（截圖/trace + 對應 SHA/CI/部署 revision）；驗收對象須為共享 dev 或等效 hosted 環境，瀏覽器可在本 VM 或 GitHub workflow 執行。
 - required_acceptance：`pwd-login-012_ready`
-- external_gate：`true`（需要可用的 hosted dev 環境與真實 SMTP/TOTP app，不是本機可自證的任務）
+- external_gate：`false`（以 Playwright 與 TOTP fixture 自動走訪；真實寄信使用測試信箱。若缺測試信箱，只就該項記錄 blocker，其餘先完成並送審）
 - test_commands：
-  - 本 VM 禁止執行：不得在本機啟動瀏覽器、Docker、playwright 或任何 preview/dev server 來模擬或替代此驗收；本機沒有可產出有效證據的指令。
-  - hosted-only（僅可在共享 dev 或等效 hosted 環境執行）：對 tenant-console-web、enterprise-dispatch-web、agency-portal-web、fleet-partner-portal-web 四個入口各走一次「邀請→設定密碼→TOTP 註冊→登入→登出→重設密碼」，並收集：(1) 每步驟畫面截圖或 browser trace（如 Playwright trace.zip）；(2) 對應的 deploy-dev 或正式環境部署 revision 與 commit SHA；(3) PWD-LOGIN-009、PWD-LOGIN-010、PWD-LOGIN-011 的 CI 綠燈 run 連結。
+  - 先沿用 `.github/workflows/ci-integ.yml` 的 `ui-bureau-acceptance-e2e` 四入口邀請、MFA 與重設密碼走訪；它在一次性 CI 環境執行，不能取代共享 dev 的部署 revision 證據。
+  - 以無頭瀏覽器對共享 dev 或等效 hosted 環境執行：對 tenant-console-web、enterprise-dispatch-web、agency-portal-web、fleet-partner-portal-web 四個入口各走一次「邀請→設定密碼→TOTP 註冊→登入→登出→重設密碼」，並收集：(1) 每步驟畫面截圖或 browser trace（如 Playwright trace.zip）；(2) 對應的 deploy-dev 或正式環境部署 revision 與 commit SHA；(3) PWD-LOGIN-009、PWD-LOGIN-010、PWD-LOGIN-011 的 CI 綠燈 run 連結。
   - 證據存放：`docs/04-uat/portal-password-login-20261113/` 或本任務的 `.local/` 證據目錄，依入口與步驟命名；證據完成後才可記錄 `pwd-login-012_ready`。
