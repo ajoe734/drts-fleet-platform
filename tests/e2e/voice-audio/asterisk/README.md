@@ -273,6 +273,7 @@ Importing the module opens no connection and reads no environment variable. Ever
 - **Missing or contradictory.** `probeInCall` waits for the start events and then fails with the name of the missing one. `probeHangup` and `probeChannelEnd` return `undefined` when an end event never arrived. `probeChannelEnd` needs the end of both channels and the bridge, so its timeline is closed. Two callers, two bridges, or two different ends for one channel fail.
 - **Interrupted stream.** After a gap, an unreadable frame or `ApplicationReplaced`, no event counts as evidence. Teardown and the resource counts still run, because they use HTTP.
 - **Teardown.** The adapter first waits for a hangup under way to finish. It then sends `DELETE` for the caller, ExternalMedia and the bridge in turn, reading each back until it answers 404. A failure does not skip the rest. After a failed teardown, `probePostHangup` returns residual counts or fails with `teardown_unverified`, never seven zeroes. It deletes only resources tied to this call and counts any other as a residual.
+- **Bounded waits.** One clock reading decides whether the wait held and gives `waitedMs`, rounded up. A settled wait therefore never exceeds `waitTimeoutMs`. Zero counts read after the limit are a timeout.
 - **`releasedResourceIds`** names the three resources that were checked. The counters and `wait` say whether they are gone.
 - **Cancellation.** The coordinator runs `probePostCancel` once the PBX has exited, when ARI is gone too. If [`inspectRuntime`](./runtime.mjs) shows a confirmed exit, or the run never started, no channel, bridge or ExternalMedia can exist. In any other state the adapter asks ARI and fails if it does not answer. The other four counters are always read.
 - **Privacy.** Caller numbers, channel variables and Stasis arguments are dropped on arrival. Errors carry only fixed codes, since an injected function's message may quote a URL or credential.
@@ -385,11 +386,23 @@ timeout 120s node_modules/.bin/vitest run "$d/ari-probes.node.test.ts" --maxWork
 | In-call record and channel end                        | Missing start events, foreign channels, `StasisEnd` alone, conflicting ends, spike order                                                                   | pass   | Real event order                   |
 | Call-ID read from the PBX                             | Different UA Call-ID fails with `sip_ari_call_id_mismatch`. Absent or changed readback fails                                                               | pass   | Byte equality with a real INVITE   |
 | Delete and read back                                  | Seven faults on each of the three resources, late release, foreign residual                                                                                | pass   | Real release times                 |
+| Post-hangup wait                                      | A clock that moves 0.6 ms per reading, with the last read at 999 and 1000 of 1000 ms                                                                       | pass   | Real release times                 |
 | Injected counters                                     | Missing, failing, hanging, invalid and residual reader for each of the four                                                                                | pass   | Real readers                       |
 | Stream gaps, run mixing, privacy                      | Four kinds of gap before and during the call, cross-run cases. Every lifecycle case scans the result, the records and the stored bytes for raw identifiers | pass   | Real relay                         |
-| Full suites                                           | New 271/271. Asterisk 694/694, of which 423 existed before. COMPOSE, evidence and RTP 1602/1602. All exit 0, 0 skipped                                     | pass   | Gemini2 review, CI and `dev` merge |
+| Full suites                                           | New 275/275. Asterisk 698/698, of which 423 existed before. COMPOSE, evidence and RTP 1602/1602. All exit 0, 0 skipped                                     | pass   | Gemini2 review, CI and `dev` merge |
 
 To check that the tests detect faults, 32 small faults were loaded in place of the adapter one at a time, among them arrival time as a fallback, an ignored `DELETE` status and zero for a failed reader. The first run missed three: event order, a release after the wait had ended, and timeline order. After those cases were strengthened, every fault failed at least one test.
+
+#### Rework of `172b49543`
+
+Gemini2 found one blocking defect (F1) and one minor point.
+
+| Finding                                                                                                                                                                                       | Change in [`ari-probes.mjs`](./ari-probes.mjs)                                                                 | `172b49543`                                                                  | Fixed      |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
+| F1. `probePostHangup` read the clock again after `until` had judged the limit, so a settled wait could report 1001 of 1000 ms and `checkPostHangup` rejected it with `waited_exceeds_timeout` | `until` returns `{ settled, waitedMs }` from a single reading, and `probePostHangup` no longer reads the clock | The new suite fails 2 of 275, the 999 ms case of each outcome                | 275/275    |
+| The timeline comparator returned 1 for equal events                                                                                                                                           | It returns 0                                                                                                   | Same bytes, since equal events are identical. No test can tell the two apart | Same bytes |
+
+Five faults in the new wait logic, including a second clock reading after the limit was judged, each failed at least two tests.
 
 These results do not show that `pinned_runtime_and_ari` or `hosted_pbx_lifecycle` has passed.
 

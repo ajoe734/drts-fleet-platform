@@ -246,7 +246,7 @@ function createCall(outcome, options = {}) {
     callerEndpoint: ENDPOINT,
     request: pbx.request,
     subscribe: pbx.subscribe,
-    clock,
+    clock: options.adapterClock?.(clock) ?? clock,
     hashId,
     storeArtifact: async (bytes) => {
       artifacts.set(digestBytes(bytes), bytes.toString());
@@ -969,6 +969,46 @@ for (const outcome of OUTCOMES) {
       lastObserved: "openChannels=0 openBridges=0 openExternalMedia=0",
     });
   });
+
+  // A real clock moves between any two readings. Judging the limit on one and
+  // reporting another gave a settled wait of 1001 ms out of 1000. At this step
+  // a single extra reading is enough to show it.
+  for (const [readBackMs, settled] of [
+    [999, true],
+    [1000, false],
+  ]) {
+    t(
+      `a clock that moves 0.6 ms per reading ${settled ? "settles" : "times out"} at ${readBackMs} of 1000 ms`,
+      async () => {
+        let readings = 0;
+        const call = await run(outcome, {
+          config: { waitTimeoutMs: 1000 },
+          adapterClock: (clock) => ({
+            ...clock,
+            now: () => clock.now() + 0.6 * readings++,
+          }),
+          // The counts take five requests of 1 ms each. Only they list channels.
+          async onRequest({ path }, answer, clock) {
+            if (path === "/channels") await clock.sleep(readBackMs - 5);
+            return answer();
+          },
+        });
+        assert.deepEqual(call.outputs.probePostHangup.wait, {
+          timeoutMs: 1000,
+          waitedMs: 1000,
+          timedOut: !settled,
+          ...(settled
+            ? { settledAtMs: 1000 }
+            : {
+                lastObserved:
+                  "openChannels=0 openBridges=0 openExternalMedia=0",
+              }),
+        });
+        if (settled) assertPass(call);
+        else assertFail(call, "orphan_resources_remaining");
+      },
+    );
+  }
 
   // --- Injected counters ---
 

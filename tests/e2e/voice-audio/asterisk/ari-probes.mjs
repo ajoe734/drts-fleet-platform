@@ -183,15 +183,22 @@ export function createAriProbes(config) {
     return result;
   }
 
-  // True only if `test` held within the wait. A late success is a timeout.
+  // Settles only if `test` held within the wait. A late success is a timeout.
+  // One reading decides that and gives `waitedMs`, so a settled wait never
+  // exceeds its limit. A wait that timed out ends at the limit, even if the
+  // last read returned later.
   async function until(test) {
-    const deadline = clock.now() + waitTimeoutMs;
+    const began = clock.now();
     for (;;) {
       const held = await test();
-      const left = deadline - clock.now();
-      if (held) return left >= 0;
-      if (left <= 0) return false;
-      await clock.sleep(Math.min(pollIntervalMs, left));
+      const elapsed = clock.now() - began;
+      if (held && elapsed <= waitTimeoutMs) {
+        return { settled: true, waitedMs: Math.ceil(elapsed) };
+      }
+      if (held || elapsed >= waitTimeoutMs) {
+        return { settled: false, waitedMs: waitTimeoutMs };
+      }
+      await clock.sleep(Math.min(pollIntervalMs, waitTimeoutMs - elapsed));
     }
   }
 
@@ -425,8 +432,9 @@ export function createAriProbes(config) {
           failures.push(error);
         }
       };
-      const gone = (kind, value) =>
-        until(async () => (await get(kind, value)) === undefined);
+      const gone = async (kind, value) =>
+        (await until(async () => (await get(kind, value)) === undefined))
+          .settled;
       // Let a hangup under way finish first. DELETE on a live channel replaces
       // its cause with 16 and adds a hangup request of its own.
       for (const channelId of callers) {
@@ -475,9 +483,8 @@ export function createAriProbes(config) {
 
     probePostHangup: probe(async () => {
       const { callerId, mediaId, bridgeId } = identify();
-      const began = clock.now();
       let open;
-      const settled = await until(async () => {
+      const { settled, waitedMs } = await until(async () => {
         open = await residue();
         return Object.values(open).every((count) => count === 0);
       });
@@ -486,8 +493,6 @@ export function createAriProbes(config) {
         "ariProbes.postHangup",
         "teardown_unverified",
       );
-      // The wait ends at its limit, even if the last read returned later.
-      const waitedMs = settled ? Math.ceil(clock.now() - began) : waitTimeoutMs;
       return {
         runNamespaceHash,
         wait: {
@@ -514,7 +519,7 @@ export function createAriProbes(config) {
     probeChannelEnd: probe(async () => {
       const { callerId, mediaId, bridgeId } = identify();
       let end;
-      const closed = await until(() => {
+      const { settled } = await until(() => {
         uninterrupted();
         end = channelEnd(callerId);
         return (
@@ -525,7 +530,7 @@ export function createAriProbes(config) {
       });
       // Without all three ends the record is incomplete. An exception here would
       // also hide a measured residual behind this probe's own failure.
-      if (!closed) return undefined;
+      if (!settled) return undefined;
       const events = log.map((entry) => ({
         type: entry.type,
         atMs: entry.atMs ?? null,
@@ -539,7 +544,10 @@ export function createAriProbes(config) {
       // Event order, not arrival order, so late delivery gives the same bytes.
       const order = (event) =>
         `${String(event.atMs ?? "").padStart(16, "0")} ${JSON.stringify(event)}`;
-      events.sort((a, b) => (order(a) < order(b) ? -1 : 1));
+      events.sort((a, b) => {
+        const [left, right] = [order(a), order(b)];
+        return left < right ? -1 : Number(left > right);
+      });
       return {
         ...callHashes(callerId),
         channelEndedMs: end.atMs,
