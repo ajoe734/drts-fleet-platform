@@ -14,6 +14,7 @@ This directory implements the offline-verifiable Asterisk control and verificati
 - **`VOICE-E2E-ASTERISK-001-DEV-9`** binds the [UA session](#ua-session-identity) to the evidence for both hangup and interruption. See the [session tests](#dev-9-ua-session-correlation).
 - **`VOICE-E2E-ASTERISK-001-DEV-10`** checks the [hangup event time](#call-timeline) against the ARI channel lifetime. See the [boundary tests](#dev-10-hangup-timeline).
 - **`VOICE-E2E-ASTERISK-001-DEV-11`** stops `runAsteriskLifecycle`'s `completed`/`interrupted` return path from reporting zero orphans off an unconfirmed `stopRuntime`. See the [stop-timeout tests](#dev-11-runtime-stop-evidence).
+- **`VOICE-E2E-ASTERISK-001-DEV-12`** reads the channel end [after teardown](#in-call-observation-and-channel-end) instead of asking for it during the call. See the [time-ordered tests](#dev-12-channel-end-after-teardown) and the [hosted probe sources](#hosted-probe-sources).
 
 > **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
 > Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. All `*.test.mjs` files in this directory run offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
@@ -24,7 +25,7 @@ This directory implements the offline-verifiable Asterisk control and verificati
 
 ### 1. `readiness.mjs` (`VOICE-E2E-ASTERISK-001-DEV`)
 
-- Exports: `PINS`, `PHASES`, `checkBuild(build, path, runNamespaceHash)`, `checkPreStart(preStart, path, runNamespaceHash)`, `checkInCall(inCall, path, runNamespaceHash)`, `checkPostHangup(postHangup, path, runNamespaceHash, inCallResourceIds)`, `judgeReadiness(execution)`, and CLI (`node tests/e2e/voice-audio/asterisk/readiness.mjs <execution-record.json> --candidate-sha <40-hex-sha>`).
+- Exports: `PINS`, `PHASES`, `checkBuild(build, path, runNamespaceHash)`, `checkPreStart(preStart, path, runNamespaceHash)`, `checkInCall(inCall, path, runNamespaceHash)`, `checkInCallObservation(observation, path, runNamespaceHash)`, `checkPostHangup(postHangup, path, runNamespaceHash, inCallResourceIds)`, `judgeReadiness(execution)`, `judgePhases(execution, inCallCheck)`, and CLI (`node tests/e2e/voice-audio/asterisk/readiness.mjs <execution-record.json> --candidate-sha <40-hex-sha>`).
 - `judgeReadiness(execution)` turns one already-captured **execution record** into a `pass` / `fail` / `blocked` / `not_run` verdict (the same vocabulary as [`tests/e2e/voice-audio/evidence/format.mjs`](../evidence/format.mjs)'s `STATUSES`).
 
 ```js
@@ -61,6 +62,20 @@ This directory implements the offline-verifiable Asterisk control and verificati
 
 For both `completed` and `interrupted` calls, `checkInCall` requires `inCall.ari.externalMediaIdHash !== inCall.ari.channelIdHash`. This matches `validateTransport` in [`evidence/validate.mjs`](../evidence/validate.mjs) and `buildTrackEvidence` in [`rtp/track-evidence.mjs`](../rtp/track-evidence.mjs). Equal hashes produce `fail` without `resourceIds`. Even if cleanup and RTP repeat those hashes and all seven counters are zero, `checkPostHangup` cannot bind the release to a valid channel pair. Both `judgeReadiness` and `verifyLifecycleEvidence` fail, and the latter reports `orphanCheck.zeroOrphans: false`.
 
+`checkInCall` judges the complete record, captured after the channel was released. `checkInCallObservation` applies the same checks to what a probe can know during the call. It rejects `channelEndedMs` and `timeline` as unknown fields and orders only the three start times. `judgePhases` combines an in-call verdict the coordinator already holds with the build, pre-start and post-hangup checks.
+
+##### Bridge and ExternalMedia order
+
+Both in-call checks require `bridgeJoinedMs <= externalMediaStartedMs`, where `bridgeJoinedMs` is the time the caller joined the bridge. Real call sources and the two validators differ on this order.
+
+| Source or validator                                                                                                     | Order                                                                          | Under `checkInCall`           |
+| ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------- |
+| Production Worker, [`stasis-call-controller.ts`](../../../../apps/voice-media-worker/src/pbx/stasis-call-controller.ts) | `addChannelToBridge` for the caller, then `createExternalMediaChannel`         | Accepted                      |
+| SIP UA spike, `bridge_call` in [`pbx_peer.py`](../sip-ua-spike/pbx_peer.py)                                             | ExternalMedia is created and enters Stasis, then both channels join the bridge | Rejected unless the times tie |
+| Bundle validator, `validateTransport` in [`evidence/validate.mjs`](../evidence/validate.mjs)                            | Either order after channel start and before SIP end                            | Broader than this module      |
+
+This directory judges calls handled by the production Worker, so the stricter rule stays. A capture from the spike peer is outside its scope. Judge that capture with [`verify_capture.py`](../sip-ua-spike/verify_capture.py), and do not adjust its timestamps to fit here.
+
 Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `waitedMs <= timeoutMs` and `timedOut`. On a timeout the observed-instant field (`completedAtMs` / `settledAtMs`) is **forbidden** and `lastObserved` is **required** instead. `build`, `preStart`, `inCall` and `postHangup` each carry their own `runNamespaceHash`; any mismatch fails as cross-run mixing. `overallStatus`: `fail` outranks `missing_evidence`; all `missing_evidence` yields `not_run`; partial `missing_evidence` yields `blocked`; `postHangup` fails if `releasedResourceIds` cannot bind to an observed `inCall.ari` resource set.
 
 ### 2. `runtime.mjs` (`VOICE-E2E-ASTERISK-001-DEV-2`)
@@ -68,7 +83,7 @@ Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `wait
 - Exports: `RUNTIME_STATUSES` (`["starting", "ready", "failed", "cancelled", "stopped"]`), `startRuntime(request)`, `cancelRuntime(runNamespaceHash)`, `stopRuntime(runNamespaceHash)`, `inspectRuntime(runNamespaceHash)`.
 - Enforces `isolation.environment === "isolated_hosted"`, single-use `runNamespaceHash`, fail-closed `foreignAtSpawn` process handle self-reporting, PID/object reuse prevention, bounded readiness wait via `checkBuild`/`checkPreStart`, and bounded idempotent `SIGTERM` -> `SIGKILL` release. See [`runtime.md`](./runtime.md) for the full state machine and race-hardening specification.
 
-### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5` / `DEV-7` / `DEV-8` / `DEV-9` / `DEV-10`)
+### 3. `lifecycle.mjs` (`VOICE-E2E-ASTERISK-001-DEV-3` / `DEV-4` / `DEV-5` / `DEV-7` / `DEV-8` / `DEV-9` / `DEV-10` / `DEV-11` / `DEV-12`)
 
 - Exports:
   - `LIFECYCLE_STATUSES`: `Object.freeze(["pass", "fail", "blocked", "cancelled"])`
@@ -79,7 +94,7 @@ Every bounded wait (`timingTest`, post-hangup `wait`) carries `timeoutMs`, `wait
 
 #### `verifyLifecycleEvidence(record)`
 
-This pure entry point checks the supplied artifacts alone. Its input and result omit the live UA session. A pass here establishes consistency within the record. Use [`runAsteriskLifecycle`](#runasterisklifecyclerequest) to establish which call the UA started. Both entry points share the same internal `verifyEvidence` checks.
+This pure entry point checks the supplied artifacts alone. Its input and result omit the live UA session. `record.inCall` is the complete record, with the channel end and final timeline. A pass here establishes consistency within the record. Use [`runAsteriskLifecycle`](#runasterisklifecyclerequest) to establish which call the UA started. Both entry points share the same internal `verifyEvidence` checks.
 
 Validates the envelope (`candidateSha`, `runNamespaceHash`, `callOutcome: "completed" | "interrupted"`), delegates phase & readiness checks to `checkPreStart`, `checkInCall`, `checkPostHangup`, and `judgeReadiness`, and performs cross-artifact correlation:
 
@@ -121,10 +136,11 @@ await runAsteriskLifecycle({
     abortCall(ctx),   // -> Promise<{ sip }>
   },
   probes: {
-    probeInCall(ctx),       // -> Promise<inCall>
+    probeInCall(ctx),       // -> Promise<observation>, identities and start times only
     probeRtpCounters(ctx),  // -> Promise<rtp>
     probeHangup(ctx),       // -> Promise<hangup>
     probePostHangup(ctx),   // -> Promise<postHangup>
+    probeChannelEnd(ctx),   // -> Promise<channelEnd | undefined>, read last, after teardown
     teardownCall?(ctx),     // optional ARI DELETE/cleanup step before probing postHangup
     probePostCancel?(ctx),  // -> cleanup or Promise<cleanup>, required to attest zero orphans on cancellation
   },
@@ -147,11 +163,47 @@ For both outcomes, `checkUaCorrelation` compares the captured ID with the valida
 
 An unverified UA session, including missing or invalid SIP evidence, cannot support either `zeroOrphans` flag. An otherwise clean `orphanCheck` becomes `blocked` with `ua_session_unverified` and retains the measured counts. Actual residuals still fail cleanup. The coordinator still calls the appropriate UA end method, configured teardown and post-call probes, then stops the runtime.
 
+#### In-call observation and channel end
+
+A probe that runs before hangup cannot know when the channel will end. The coordinator therefore reads the ARI record in two halves, and both callbacks are required.
+
+```js
+// probeInCall, while the caller channel is up
+{
+  runNamespaceHash,
+  ari: { callIdHash, channelIdHash, bridgeIdHash, externalMediaIdHash, source,
+         channelStartedMs, bridgeJoinedMs, externalMediaStartedMs },
+}
+
+// probeChannelEnd, after hangup or abort, teardownCall, probeRtpCounters,
+// probeHangup and probePostHangup, and before stopRuntime
+{ runNamespaceHash, callIdHash, channelIdHash, channelEndedMs, timeline }
+```
+
+`probeInCall` must not send `channelEndedMs` or `timeline`. Either field fails the call with `lifecycle.inCall.ari: unknown_field`. `probeChannelEnd` reads the end of the caller channel from ARI and returns it with the controlled reference of the complete event log. It returns `undefined` when no end was recorded, never an estimate or its own read time. The coordinator snapshots each half when it arrives.
+
+`joinChannelEnd` compares `runNamespaceHash`, `callIdHash` and `channelIdHash` across the two halves. Only when all three match does it build the `{ runNamespaceHash, ari }` record in the [`observedShape({ ari })`](../evidence/format.mjs) format and pass it to `checkInCall` and the [call timeline](#call-timeline) checks. The coordinator returns that record as `inCall`, ready for `verifyLifecycleEvidence` or an evidence bundle, and `null` when none was built. A record there means only that the identities match. Read the verdict from `status`.
+
+| Channel end                                               | `phases.inCall.status`                                            | `reason` if nothing else fails | `orphanCheck` with seven zero counters |
+| --------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------ | -------------------------------------- |
+| At or after SIP end and the hangup event                  | `pass`                                                            | `null`                         | `pass`                                 |
+| `undefined`                                               | `missing_evidence`, `missing_channel_end_evidence`                | `missing_evidence`             | `blocked`, `channel_end_unverified`    |
+| Probe throws or rejects                                   | `missing_evidence`, `missing_channel_end_evidence`                | `probe_channel_end_failed`     | `blocked`, `channel_end_unverified`    |
+| From another run, call or channel                         | `fail`, `channel_end_{run_namespace,call_id,channel_id}_mismatch` | `in_call_rejected`             | `blocked`, `channel_end_unverified`    |
+| Malformed, including a present record without an end time | `fail`, `lifecycle.channelEnd.<field>: <code>`                    | `in_call_rejected`             | `blocked`, `channel_end_unverified`    |
+| Before SIP end                                            | `pass`                                                            | `sip_correlation_failed`       | `blocked`, `channel_end_unverified`    |
+| Before the hangup event                                   | `pass`                                                            | `hangup_correlation_failed`    | `blocked`, `channel_end_unverified`    |
+| Before ExternalMedia start                                | `fail`, milestones out of order                                   | `in_call_rejected`             | `fail`                                 |
+
+Every row except the first leaves both `zeroOrphans` flags false and keeps the measured counts. A real residual still reports `orphan_resources_remaining` ahead of a missing end, and an unconfirmed stop still reports `runtime_stop_failed` first. A valid in-call observation still binds SIP, RTP, hangup and cleanup evidence when the end is missing, so a contradiction there also outranks it. The failure order is otherwise unchanged.
+
+`verifyLifecycleEvidence` has no second half to join and keeps its verdicts. For a complete record whose channel ends early, it reports the same correlation failure while its `orphanCheck` describes the cleanup counters alone.
+
 #### Active call observer
 
-After `probeInCall` resolves, the coordinator captures the record for verification, then awaits `onCallActive({ runNamespaceHash, candidateSha, callIdHash, handle, inCall, inspectRuntime })` if supplied. The hook receives a writable copy, including separate `ari` and `ari.timeline` objects. Neither edits to this copy nor later edits to the probe's original object affect verification. An absent observation stays `undefined`. The hook's return value has no effect on evidence.
+After `probeInCall` resolves, the coordinator captures the record for verification, then awaits `onCallActive({ runNamespaceHash, candidateSha, callIdHash, handle, inCall, inspectRuntime })` if supplied. The hook receives a writable copy of the in-call observation, including a separate `ari` object. It carries no channel end or timeline. Neither edits to this copy nor later edits to the probe's original object affect verification. An absent observation stays `undefined`. The hook's return value has no effect on evidence.
 
-Supply plain data records, arrays and scalars for evidence. [`captureEvidence`](./lifecycle.mjs) reads each own string field once per snapshot, including non-enumerable fields. Functions and non-record objects such as class instances become invalid `null` values. The coordinator also keeps private copies of build and pre-start evidence before calling the UA, gives `ua.startCall` its own pre-start copy, and captures SIP, RTP, hangup and cleanup results as each arrives.
+Supply plain data records, arrays and scalars for evidence. [`captureEvidence`](./lifecycle.mjs) reads each own string field once per snapshot, including non-enumerable fields. Functions and non-record objects such as class instances become invalid `null` values. The coordinator also keeps private copies of build and pre-start evidence before calling the UA, gives `ua.startCall` its own pre-start copy, and captures SIP, RTP, hangup, cleanup and channel end results as each arrives.
 
 Each adapter receives its own context with the same live UA `handle`. `inspectRuntime()` returns current status and candidate SHA. The caller can still abort the original signal during the hook. Cancellation passes its reason to `ua.abortCall`, and a thrown or rejected hook records `on_call_active_failed` with the original detail. Both paths use `interrupted`, run the configured teardown once and stop the runtime in `finally`. Correlation still runs, and a stop failure retains priority.
 
@@ -172,7 +224,7 @@ An explicit `probePostCancel({ runNamespaceHash, candidateSha, phase })` can sup
 - A thrown or rejected probe produces `post_cancel_probe_error`. An invalid result, including `undefined`, an incomplete count set or an invalid trace, produces `post_cancel_probe_invalid`. Both fail the lifecycle and the orphan check with null counts.
 - A startup `cancel_timeout` remains a failed start with `orphanCheck: null`, `zeroOrphans: false` and no probe. For unconfirmed cancellation or stop, `cancel_state_unconfirmed` or `runtime_stop_failed` takes precedence and even measured zeroes cannot confirm cleanup. Inspect `runtime.cancel`, `runtime.stop` and `runtime.finalStatus` for the process outcome.
 
-Once the UA has started, normal and interrupted calls use `probePostHangup` and [UA session correlation](#ua-session-identity).
+Once the UA has started, normal and interrupted calls use `probePostHangup`, [`probeChannelEnd`](#in-call-observation-and-channel-end) and [UA session correlation](#ua-session-identity).
 
 ---
 
@@ -181,7 +233,7 @@ Once the UA has started, normal and interrupted calls use `probePostHangup` and 
 - **Module and version pins** come from [`infra/gcp/voice-pbx/lib/constants.ts`](../../../../infra/gcp/voice-pbx/lib/constants.ts) and [`operations/verification/voice-pbx-release-build/inputs.lock.json`](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json) via `readiness.mjs`'s `PINS`.
 - **Archive, manifest, and ELF digests** remain exclusively [`sip-ua-spike/verify_capture.py`](../sip-ua-spike/verify_capture.py)'s responsibility (`build.preflightExitCode === 0` attestation).
 - **Process ownership & bounded wait/kill** remain exclusively [`runtime.mjs`](./runtime.mjs)'s responsibility (`startRuntime`, `cancelRuntime`, `stopRuntime`, `inspectRuntime`). `lifecycle.mjs` wraps `driver.probePreStart` solely to observe the passing `preStart` payload without altering `driver`'s descriptor behavior or re-checking `PINS`.
-- **Evidence v2 shapes** (`observedShape({ sip, ari, cleanup })`, `controlledArtifact`, `hash`, `commitSha`) are reused directly from [`evidence/format.mjs`](../evidence/format.mjs).
+- **Evidence v2 shapes** (`observedShape({ sip, ari, cleanup })`, `controlledArtifact`, `hash`, `commitSha`) are reused directly from [`evidence/format.mjs`](../evidence/format.mjs). The in-call observation is a partial shape defined in `readiness.mjs` from the same field validators. The joined record goes through `observedShape({ ari })` unchanged.
 - [`pbx_peer.py`](../sip-ua-spike/pbx_peer.py) remains the reference for real ARI `StasisStart`/bridge/`ExternalMedia`/`DELETE`+`GET` cleanup behavior on hosted runs.
 
 ---
@@ -201,6 +253,7 @@ Once the UA has started, normal and interrupted calls use `probePostHangup` and 
 | Hangup cause & SIP correlation anomalies                         | Missing `hangup` or `sip`, SIP/ARI `hangupCause` mismatch, abnormal cause (`41`) or `initiatedBy: "abort"` on `completed` call, `callIdHash` / `channelIdHash` mismatch, non-monotonic SIP timestamps    | `status: "fail"` (`hangup_correlation_failed` / `sip_correlation_failed` / `missing_evidence`)                                                                                            | `lifecycle.test.mjs` §7    |
 | Stop failure & exception safety                                  | `stop_timeout` (`exitOn: []`), `ua.startCall` throws, `ua.hangupCall` throws, `probeInCall` throws                                                                                                       | `runtime_stop_failed` (`fail`) or error code with `teardownCall` + `stopRuntime` still executed                                                                                           | `lifecycle.test.mjs` §8    |
 | Stop timeout cannot report zero orphans (`completed`/`interrupted`, `DEV-11`) | `exitOn: []`, `stopTimeoutMs: 20`, `stopGraceMs: 5`, all seven measured counters zero | `status: "fail"`, `reason: "runtime_stop_failed"` ahead of any earlier probe error, `zeroOrphans: false` and `orphanCheck.zeroOrphans: false` (never `pass`), counts preserved, `teardownCall`/`stopRuntime` each run once; confirmed stops and genuine residual orphans unaffected | `runtime-stop-evidence.test.mjs` |
+| Channel end after teardown (`completed`/`interrupted`, `DEV-12`) | ARI events on a virtual clock. End or timeline sent during the call. Absent, throwing, foreign, malformed, early or tied channel end. Seven residual counters, contradictory SIP/RTP/hangup and stop timeout with the end missing | Time-ordered probes pass and yield the final `ari`. The other cases follow the [channel end table](#in-call-observation-and-channel-end), with zero orphans confirmed only for the tied end | `in-call-observation.test.mjs` |
 | Security & concurrent namespace isolation                        | `environment: "production"` (even pre-aborted), malformed `ua`, concurrent `nsA` pass + `nsB` fail                                                                                                       | `EvidenceError` thrown without spawn; concurrent runs isolated with independent `stopRuntime`                                                                                             | `lifecycle.test.mjs` §9    |
 | Pure `verifyLifecycleEvidence` aggregation                       | Full `completed` & `interrupted`, missing `rtp` (`blocked`), missing `build` + residual bridge (`fail` beats `blocked`), malformed envelope                                                              | Exact `pass` / `blocked` / `fail` verdicts and `EvidenceError` throws                                                                                                                     | `lifecycle.test.mjs` §10   |
 
@@ -215,9 +268,72 @@ Once the UA has started, normal and interrupted calls use `probePostHangup` and 
    - [`compose/lifecycle.mjs`](../compose/lifecycle.mjs) owns cross-module resource composition. The parent card's hosted Asterisk stage should pass its `driver`, `ua`, `probes` and `AbortSignal` to `runAsteriskLifecycle`. For cancellation, supply `probes.probePostCancel` with the current run's cleanup evidence and check `orphanCheck` before claiming zero orphans. COMPOSE remains the sole writer of the unified run evidence bundle.
    - `tests/e2e/voice-audio/asterisk/` never defines a second COMPOSE runner, case registry, or workflow.
 
+### Hosted probe sources
+
+This directory has no real `driver` or `probes`, only test doubles. The parent card supplies them. The ARI names below match the [Asterisk 22.6.0 API definitions](https://github.com/asterisk/asterisk/tree/22.6.0/rest-api/api-docs), the pinned version. This card has not read any of them from a running PBX, so confirm each one on the first hosted run.
+
+Open one `/ari/events` WebSocket before `ua.startCall`, keep it until `probeChannelEnd` returns, and store every message. Subscribe the application to the caller channel, the bridge and the ExternalMedia channel with `POST /ari/applications/{app}/subscription`, so their final events do not depend on Stasis membership. Convert each event's own `timestamp` to milliseconds from `execution.startedAt`. Hash identifiers with the run's [`createCorrelationHasher`](../evidence/README.md#collector-interface), using the same domain for the SIP and ARI copies of the Call-ID.
+
+- **`driver.probePreStart`** reads the CLI: `core show version`, `module show`, `timing test`, `pjsip show transports`, `pjsip show endpoint <name>` and `dialplan show <context>`.
+- **`probes.probeInCall`** reads the stored events.
+  - Caller `StasisStart` gives `channel.id`, the SIP Call-ID in `channel.protocol_id`, and `channelStartedMs`.
+  - Caller `ChannelEnteredBridge` gives `bridge.id` and `bridgeJoinedMs`.
+  - ExternalMedia `StasisStart` gives its `channel.id` and `externalMediaStartedMs`.
+  - `GET /ari/channels/{id}` and `GET /ari/bridges/{id}` confirm that all three are still up.
+- **`probes.teardownCall`** sends `DELETE /ari/channels/{id}` for the caller and ExternalMedia channels and `DELETE /ari/bridges/{id}`. A 404 means already released.
+- **`probes.probeRtpCounters`** reads the packet capture of both directions, as [`rtp/track-evidence.mjs`](../rtp/track-evidence.mjs) does. `GET /ari/channels/{id}/rtp_statistics` needs a live channel, so store any cross-check from it before hangup.
+- **`probes.probeHangup`** takes `endedMs` from the caller's `ChannelHangupRequest` time, and `cause` and `causeText` from `cause` and `cause_txt` in its `ChannelDestroyed`.
+- **`probes.probePostHangup`** polls `GET /ari/channels` and `GET /ari/bridges` within its bounded wait. A 404 on each in-call ID supports `releasedResourceIds`. The remaining counters come from the Worker, the isolated database and `GET /ari/recordings/stored`.
+- **`probes.probeChannelEnd`** takes `channelEndedMs` from the caller's `ChannelDestroyed` time. `StasisEnd` only shows that the channel left the application and is no substitute. `timeline` references the stored event log, closed after `ChannelDestroyed` for both channels and `BridgeDestroyed`. Return `undefined` if the caller's `ChannelDestroyed` never arrived.
+- **`ua.*`** reads the SIP UA's own signalling trace. Record the BYE time as `sip.endedMs`. The channel end may not precede it, so a later value such as the time of the BYE response could fail a sound call.
+
+The parent card retains the hosted call, both WAV tracks, the no-return control and the measured zero-orphan cleanup. Offline results from this directory must not be filed as `hosted_pbx_lifecycle` or `pinned_runtime_and_ari`.
+
 ---
 
 ## Offline Verification & Results
+
+### DEV-12 channel end after teardown
+
+The coordinator captured `probeInCall` before hangup, yet `checkInCall` required `channelEndedMs` in that record. A probe that reported only what had happened could not pass. The older doubles hid this because they returned a prepared end time during the call.
+
+[`in-call-observation.test.mjs`](./in-call-observation.test.mjs) puts the ARI events on a virtual clock that moves only when the coordinator calls an adapter, and its probes read only events at or before that time. The caller's `ChannelDestroyed` falls 10 ms after SIP end. Test-only commit `fe05de475bace4f742e56955cb992a7b20f6d33e` runs this double against the coordinator from base `9c78184af5a29bef21a9d1f9b4a9a2d8e7529958`. Both calls fail with exit 1:
+
+```text
+not ok 1 - time-ordered probes: completed call
+# lifecycle fail, reason in_call_rejected, in-call fail [lifecycle.inCall.ari.channelEndedMs: invalid_integer], zeroOrphans false
+not ok 2 - time-ordered probes: interrupted call
+# lifecycle fail, reason in_call_rejected, in-call fail [lifecycle.inCall.ari.channelEndedMs: invalid_integer], zeroOrphans false
+```
+
+Commit `d942600418e5427a75d551905de2cf0bd03617e2` splits the record into the [in-call observation and channel end](#in-call-observation-and-channel-end). Every double in this directory now returns the two halves, and no in-call end time is accepted.
+
+One coordinator verdict changed on purpose. A channel that ends before SIP end or the hangup event used to keep `zeroOrphans: true`, and now reports `false` with `channel_end_unverified`. The [hangup](./hangup-timeline.test.mjs) and [contract](./lifecycle-contract.test.mjs) suites assert this for the coordinator and the unchanged verdict for `verifyLifecycleEvidence`.
+
+```sh
+v=tests/e2e/voice-audio
+d="$v/asterisk"
+timeout 30s node --test "$d/in-call-observation.test.mjs"
+timeout 100s node --expose-gc --test "$d"/*.test.mjs
+timeout 110s node --test "$v"/{compose,evidence,rtp}/*.test.mjs
+timeout 60s node_modules/.bin/vitest run "$d/in-call-observation.node.test.ts" --maxWorkers=1
+npx eslint --max-warnings=0 "$d"/*.mjs "$d"/*.ts
+```
+
+CI's root Vitest run collects only `*.test.ts` files under `tests/e2e`. [`in-call-observation.node.test.ts`](./in-call-observation.node.test.ts) therefore runs the suite in one child process with a 15 s limit and requires 54 passing results with none skipped, todo or cancelled. Update its count when a case is added or removed. The other `.test.mjs` suites here have no CI entry and run only through the commands above.
+
+| Finding or check                         | Source and coverage                                                                                                                                            | Node 22.23.2 offline evidence at `d94260041`                                                        |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| In-call probe asked for a future event   | `runAsteriskLifecycle`, `joinChannelEnd` and `checkInCallObservation`, both outcomes                                                                           | Time-ordered tests 0 passed / 2 failed (exit 1) → new suite 54/54 (exit 0)                          |
+| Missing, foreign, malformed or early end | [`in-call-observation.test.mjs`](./in-call-observation.test.mjs), plus a retained channel end in the [observer suite](./lifecycle-observer-isolation.test.mjs) | Nine single-line regressions in the join, snapshot and cleanup checks each failed at least one test |
+| Complete records judged as before        | `verifyLifecycleEvidence` and `judgeReadiness` against the base versions                                                                                       | Identical verdicts for 60,000 generated valid, edited and malformed records                         |
+| Full Asterisk suite                      | Failure order, seven cleanup counters, stop timeouts, UA identity, RTP and cancellation                                                                        | 423/423 passed, 0 skipped (exit 0). Base 368/368                                                    |
+| Adjacent contracts                       | COMPOSE, evidence and RTP suites, not modified                                                                                                                 | 1602/1602 passed, 0 skipped (exit 0)                                                                |
+| CI entry                                 | [`in-call-observation.node.test.ts`](./in-call-observation.node.test.ts), added after `d94260041` with the other code unchanged                                | `vitest list` 1394 → 1395 files, the new entry being the only difference. 1/1 passed (exit 0)       |
+| CI entry rejects a bad suite             | Isolated copy with one failing, skipped, todo or uncounted case, or a hang                                                                                     | Each exits 1 for the injected reason. The unmodified and restored copies exit 0                     |
+| Lint                                     | All `.mjs` and `.ts` files in this directory                                                                                                                   | Exit 0, no findings                                                                                 |
+
+These results are offline evidence only. After merge, `VOICE-E2E-ASTERISK-001` wires its real adapters to `probeInCall` and `probeChannelEnd` from the [hosted probe sources](#hosted-probe-sources).
 
 ### DEV-11 runtime stop evidence
 

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -27,6 +28,7 @@ from comparison_inputs import (
     parse_and_validate_baresip_config, parse_and_validate_sipp_xml, validate_comparison_bundle,
 )
 import comparison_results
+import run_report
 import verify_capture
 from reconcile_ua_evidence import reconcile_ua_evidence
 from verify_capture import (
@@ -631,9 +633,9 @@ class PackageTests(unittest.TestCase):
             make_package_fixture(pkg)
             run_dir = root / "run-output"
 
-            def invoke(candidate_sha, package_sha):
+            def invoke(candidate_sha, package_sha, mode="baseline", *extra):
                 return subprocess.run(
-                    ["bash", str(spike / "run-hosted.sh"), "baseline", str(run_dir), str(pkg)],
+                    ["bash", str(spike / "run-hosted.sh"), mode, str(run_dir), str(pkg), *extra],
                     cwd=repo,
                     capture_output=True,
                     text=True,
@@ -648,26 +650,28 @@ class PackageTests(unittest.TestCase):
                     check=False,
                 )
 
-            wrong_sha = invoke("0" * 40, PINNED_PBX_PACKAGE.archive_sha256)
-            self.assertEqual(wrong_sha.returncode, 2)
-            self.assertIn("clean spike checkout", wrong_sha.stderr)
+            for mode in (("baseline",), ("no-return",), ("sipp", "unread"), ("baresip", "unread")):
+                with self.subTest(mode=mode[0]):
+                    wrong_sha = invoke("0" * 40, PINNED_PBX_PACKAGE.archive_sha256, *mode)
+                    self.assertEqual(wrong_sha.returncode, 2)
+                    self.assertIn("clean spike checkout", wrong_sha.stderr)
 
-            dirty_file = spike / "dirty.tmp"
-            dirty_file.write_text("dirty\n", encoding="utf-8")
-            dirty = invoke(head, PINNED_PBX_PACKAGE.archive_sha256)
-            dirty_file.unlink()
-            self.assertEqual(dirty.returncode, 2)
-            self.assertIn("clean spike checkout", dirty.stderr)
+                    dirty_file = spike / "dirty.tmp"
+                    dirty_file.write_text("dirty\n", encoding="utf-8")
+                    dirty = invoke(head, PINNED_PBX_PACKAGE.archive_sha256, *mode)
+                    dirty_file.unlink()
+                    self.assertEqual(dirty.returncode, 2)
+                    self.assertIn("clean spike checkout", dirty.stderr)
 
-            old_3821_sha = "662c63b8675dad27c4eb462ab34a42bfe07247d30e83673aa9afc5d734472b22"
-            old_pin = invoke(head, old_3821_sha)
-            self.assertEqual(old_pin.returncode, 2)
-            self.assertIn("pinned #3866", old_pin.stderr)
+                    old_3821_sha = "662c63b8675dad27c4eb462ab34a42bfe07247d30e83673aa9afc5d734472b22"
+                    old_pin = invoke(head, old_3821_sha, *mode)
+                    self.assertEqual(old_pin.returncode, 2)
+                    self.assertIn("pinned #3866", old_pin.stderr)
 
-            bad_archive = invoke(head, PINNED_PBX_PACKAGE.archive_sha256)
-            self.assertEqual(bad_archive.returncode, 2)
-            self.assertIn("pinned #3866 archive size and approved SHA-256", bad_archive.stderr)
-            self.assertFalse(run_dir.exists())
+                    bad_archive = invoke(head, PINNED_PBX_PACKAGE.archive_sha256, *mode)
+                    self.assertEqual(bad_archive.returncode, 2)
+                    self.assertIn("pinned #3866 archive size and approved SHA-256", bad_archive.stderr)
+                    self.assertFalse(run_dir.exists())
 
 
 def make_baseline_fixture(path, *, dialog_id, pcap_bytes, ingress):
@@ -3419,3 +3423,449 @@ class ReconcileUAEvidenceTests(ComparisonFixtures, unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertNotIn("private.example", result.stderr)
+
+
+# Stand-in executables for the hosted runner, installed only on a test's own PATH. None opens a
+# socket. The "PCAP" holds tshark's own tab-separated output, so its hash still covers the rows
+# that the real trace_rows reads back.
+STAND_INS = {
+    "tcpdump": """
+printf '%s\\n' "$@" >"$STUB_DIR/tcpdump.args"
+cp "$STUB_DIR/capture.tsv" "$8"
+trap 'echo "${STUB_DROPS:-0} packets dropped by kernel" >&2; exit 0' TERM
+echo 'listening on lo' >&2
+touch "$STUB_DIR/listening"
+while :; do sleep 0.02; done
+""",
+    "tshark": 'cat "$4"',
+    "ss": 'printf "%s" "${STUB_SOCKETS-}"',
+    # Shorten only the UA limit. The real timeout still enforces it.
+    "timeout": """
+if [ "$3" = 23s ] && [ -n "${STUB_UA_LIMIT-}" ]; then
+  shift 3
+  exec @TIMEOUT@ -k 1s "$STUB_UA_LIMIT" "$@"
+fi
+exec @TIMEOUT@ "$@"
+""",
+    # Real Python for everything except the two programs that would open sockets.
+    "python3": """
+case "${2-}" in
+  */pbx_peer.py)
+    shift 2
+    printf '%s\\n' "$@" >"$STUB_DIR/peer.args"
+    cp "$STUB_DIR/peer/"* "$1"
+    touch "$1/peer.ready"
+    while [ ! -e "$STUB_DIR/listening" ]; do sleep 0.02; done
+    sleep 0.3
+    exit "${STUB_PEER_STATUS:-0}"
+    ;;
+  */caller.py)
+    shift 2
+    printf '%s\\n' "$@" >"$STUB_DIR/caller.args"
+    cp "$STUB_DIR/caller/"* "$1"
+    echo "${STUB_CALLER_OUTPUT-}"
+    exit "${STUB_CALLER_STATUS:-0}"
+    ;;
+esac
+exec @PYTHON@ "$@"
+""",
+    "sipp": """
+if [ "$1" = -v ]; then
+  touch "$STUB_DIR/ua.probed"
+  printf '\\n SIPp v3.8.0-TLS-PCAP.\\n\\n This program is free software\\n'
+  exit 99
+fi
+printf '%s\\n' "$@" >"$STUB_DIR/ua.args"
+while [ "$1" != -message_file ]; do shift; done
+echo 'Call-ID: test-dialog' >"$2"
+. "$STUB_DIR/../ua-end"
+""",
+    "baresip": """
+echo 'baresip v4.14.0 Copyright (C) 2010 - 2025 Alfred E. Heggestad et al.'
+if [ "$1" = -h ]; then
+  touch "$STUB_DIR/ua.probed"
+  echo 'Usage: baresip [options]' >&2
+  exit 254
+fi
+printf '%s\\n' "$@" >"$STUB_DIR/ua.args"
+while IFS= read -r line; do
+  printf '%s\\n' "$line" >>"$STUB_DIR/ua.controls"
+  case $line in
+    /dial*)
+      sleep 0.3
+      [ "${STUB_UA-}" = hang ] ||
+        echo '<sip:synthetic-caller@127.0.0.1:15061>: Call established: sip:media-spike@127.0.0.1:15060'
+      ;;
+    /ausrc*) echo wav >"$2/capture/ua-return.wav" ;;
+    /quit) . "$STUB_DIR/../ua-end" ;;
+  esac
+done
+""",
+}
+UA_END = """
+case "${STUB_UA-}" in
+  hang) echo $$ >"$STUB_DIR/left.pid"; exec sleep 30 ;;
+  residue) sleep 30 & echo $! >"$STUB_DIR/left.pid" ;;
+  fail) exit 1 ;;
+esac
+exit 0
+"""
+
+
+def capture_tsv(rows):
+    return "".join("\t".join(record[field] for field in FIELDS) + "\n" for record in rows)
+
+
+class HostedUaRunTests(ComparisonFixtures, unittest.TestCase):
+    """Run the committed run-hosted.sh with stand-ins for the UAs, the peer and the capture tools.
+
+    The checkout, package, comparison-input and report checks are the real ones. Only the package
+    pins are replaced, in a private copy, because the approved archive is not in the repository.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory(prefix="drts-sip-run-")
+        cls.addClassCleanup(directory.cleanup)
+        cls.root = Path(directory.name).resolve()
+        cls.package = cls.root / "pbx.tar.gz"
+        pin = pin_for(cls.package, *make_package_fixture(cls.package))
+        cls.package_sha256 = pin.archive_sha256
+
+        cls.spike = cls.root / "repo/tests/e2e/voice-audio/sip-ua-spike"
+        cls.spike.mkdir(parents=True)
+        for source in (*SPIKE_DIR.glob("*.py"), SPIKE_DIR / "run-hosted.sh"):
+            if source.name != "test_spike.py":
+                shutil.copy2(source, cls.spike / source.name)
+        cls._replace(cls.spike / "run-hosted.sh", {
+            str(PINNED_PBX_PACKAGE.archive_bytes): str(pin.archive_bytes),
+            PINNED_PBX_PACKAGE.archive_sha256: pin.archive_sha256,
+        })
+        cls._replace(cls.spike / "verify_capture.py", {
+            f"{getattr(PINNED_PBX_PACKAGE, name):_}": str(getattr(pin, name))
+            for name in ("archive_bytes", "manifest_bytes", "timing_bytes")
+        } | {
+            getattr(PINNED_PBX_PACKAGE, name): getattr(pin, name)
+            for name in ("archive_sha256", "manifest_sha256", "timing_sha256")
+        })
+        git = ["git", "-C", str(cls.spike), "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+               "-c", "commit.gpgsign=false"]
+        for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "Spike runner fixture"]):
+            subprocess.run([*git, *command], check=True, capture_output=True, timeout=10)
+        cls.head = subprocess.run(
+            [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+
+        cls.stand_ins = cls.root / "bin"
+        cls.stand_ins.mkdir()
+        for name, body in STAND_INS.items():
+            path = cls.stand_ins / name
+            path.write_text("#!/bin/sh\n" + body.replace("@TIMEOUT@", shutil.which("timeout"))
+                            .replace("@PYTHON@", sys.executable))
+            path.chmod(0o700)
+        (cls.root / "ua-end").write_text(UA_END)
+
+    @staticmethod
+    def _replace(path, replacements):
+        text = path.read_text()
+        for old, new in replacements.items():
+            if text.count(old) != 1:
+                raise AssertionError(f"expected one {old} in {path.name}")
+            text = text.replace(old, new)
+        path.write_text(text)
+
+    def setUp(self):
+        # Beside the shared ua-end file, and short enough for baresip's 127-byte device paths.
+        directory = tempfile.TemporaryDirectory(dir=self.root, prefix="t")
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.bundle, self.manifest = self._bundle_and_manifest(self.work)
+
+    def _prepare(self, mode, *arguments, dialog_id="test-dialog", name=None, **stub):
+        """Return Popen arguments for one run, its run directory and the stand-ins' own records."""
+        stub_dir = Path(tempfile.mkdtemp(dir=self.root, prefix="s"))
+        self.addCleanup(shutil.rmtree, stub_dir)
+        fixture = stub_dir / "caller"
+        fixture.mkdir()
+        pcap, package, _pin = make_baseline_fixture(
+            fixture, dialog_id=dialog_id, pcap_bytes=b"unused",
+            ingress=tone(FIRST_HZ) * CALLER_FRAMES + tone(INTERRUPT_HZ) * CALLER_FRAMES,
+        )
+        pcap.unlink()
+        package.unlink()
+        (stub_dir / "peer").mkdir()
+        for file_name in ("peer.json", "pbx-ingress.wav"):
+            (fixture / file_name).rename(stub_dir / "peer" / file_name)
+        (stub_dir / "capture.tsv").write_text(capture_tsv(trace(dialog_id)))
+        run_dir = self.work / (name or f"run-{mode}")
+        return {
+            "args": ["bash", str(self.spike / "run-hosted.sh"), mode, str(run_dir), str(self.package),
+                     *map(str, arguments)],
+            "env": self._env() | {
+                "STUB_DIR": str(stub_dir),
+                "VOICE_SPIKE_ARI_PASSWORD": "offline-test-password",
+                "VOICE_SPIKE_CANDIDATE_SHA": self.head,
+                "VOICE_SPIKE_PBX_PACKAGE_SHA256": self.package_sha256,
+            } | {f"STUB_{key}": value for key, value in stub.items()},
+        }, run_dir, stub_dir
+
+    def _run(self, *arguments, **options):
+        process, run_dir, stub_dir = self._prepare(*arguments, **options)
+        result = subprocess.run(**process, capture_output=True, text=True, timeout=30, check=False)
+        return result, run_dir, stub_dir
+
+    def _assert_stopped(self, pid_file):
+        # An unreaped entry may remain briefly as a zombie after the runner killed it.
+        entry = Path("/proc", pid_file.read_text().strip(), "stat")
+        try:
+            state = entry.read_text().split()[2]
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        self.assertIn(state, ("Z", "X"))
+
+    def _env(self):
+        return os.environ | {"PATH": f"{self.stand_ins}{os.pathsep}{os.environ['PATH']}"}
+
+    def _assert_no_report(self, result, run_dir, message):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(message, result.stderr)
+        for file_name in ("run-report.json", "call-id"):
+            self.assertFalse((run_dir / file_name).exists(), file_name)
+
+    def test_both_ua_runs_and_their_reports_produce_a_comparison_receipt(self):
+        control_lines = [
+            line for line in (self.bundle / "baresip/control-sequence.txt").read_text().splitlines()
+            if not line.startswith("#")
+        ]
+        arguments = []
+        for ua, dialog_id, output in (
+            ("sipp", "test-dialog", "sipp-messages.log"), ("baresip", BARESIP_DIALOG_ID, "ua-return.wav"),
+        ):
+            with self.subTest(ua=ua):
+                result, run_dir, stubs = self._run(ua, self.bundle, dialog_id=dialog_id)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((stubs / "ua.args").read_text().splitlines(), self.manifest[ua]["command"][1:])
+                self.assertEqual((stubs / "peer.args").read_text().splitlines(), [str(run_dir)])
+                self.assertEqual((stubs / "tcpdump.args").read_text().splitlines()[-1], CAPTURE_FILTER)
+
+                report = json.loads((run_dir / "run-report.json").read_text())
+                self.assertEqual(report, {
+                    "candidate_sha": self.head,
+                    "call_id_sha256": sha256(dialog_id.encode()),
+                    "pcap_sha256": file_sha256(run_dir / "sip-rtp.pcap"),
+                    "version": {"sipp": "3.8.0", "baresip": "4.14.0"}[ua],
+                    "return_triggered_interruption": False,
+                    "scheduled_playback_only": True,
+                    "dynamic_barge_in_status": "not_run",
+                    "fault_injection_status": "not_run",
+                })
+                self.assertEqual(set(report), set(comparison_results.RUN_REPORT_FIELDS))
+                self.assertEqual((run_dir / "call-id").read_text(), dialog_id)
+                for file_name in ("call-id", "run-report.json"):
+                    self.assertEqual(stat.S_IMODE((run_dir / file_name).stat().st_mode), 0o600)
+                self.assertNotIn(dialog_id, result.stdout + result.stderr)
+                # The UA's own output moved to its run, so the other UA accepts the same inputs.
+                self.assertEqual([path.name for path in (run_dir / "ua-output").iterdir()], [output])
+                validate_comparison_bundle(self.bundle)
+                if ua == "baresip":
+                    self.assertEqual((stubs / "ua.controls").read_text().splitlines(), control_lines)
+                    sent = [line.split(" ", 1) for line in (run_dir / "ua-control.log").read_text().splitlines()]
+                    self.assertEqual([command for _, command in sent], control_lines)
+                    gaps = [float(later[0]) - float(earlier[0]) for earlier, later in zip(sent, sent[1:])]
+                    # The stand-in answers 0.3 s after /dial. The first pause starts there.
+                    for gap, minimum in zip(gaps, (0.9, 0.8, 0.2), strict=True):
+                        self.assertGreaterEqual(gap, minimum)
+                arguments += [
+                    f"--{ua}-directory", run_dir, f"--{ua}-pcap", run_dir / "sip-rtp.pcap",
+                    f"--{ua}-call-id", (run_dir / "call-id").read_text(), f"--{ua}-report", run_dir / "run-report.json",
+                ]
+        compared = subprocess.run(
+            [sys.executable, "-B", self.spike / "comparison_results.py", self.bundle,
+             "--candidate-sha", self.head, *arguments],
+            env=self._env(), capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(compared.returncode, 0, compared.stderr)
+        receipt = json.loads((self.bundle / "comparison-results.json").read_text())
+        self.assertEqual(receipt["evidence_class"], "sip_ua_comparison_result")
+        for ua in comparison_results.UA_KEYS:
+            self.assertIs(receipt[ua]["scheduled_playback_only"], True)
+            self.assertIs(receipt[ua]["return_triggered_interruption"], False)
+            self.assertEqual(receipt[ua]["dynamic_barge_in_status"], "not_run")
+            self.assertEqual(receipt[ua]["fault_injection_status"], "not_run")
+
+    def test_failed_runs_leave_no_report_and_reusable_inputs(self):
+        failed = "SIP caller or PBX peer failed"
+        for case, ua, stub, message in (
+            ("ua timeout", "sipp", {"UA": "hang", "UA_LIMIT": "1s"}, failed),
+            ("call never established", "baresip", {"UA": "hang", "UA_LIMIT": "1s"}, failed),
+            ("ua failure", "sipp", {"UA": "fail"}, failed),
+            ("peer failure", "sipp", {"PEER_STATUS": "1"}, failed),
+            ("capture drops", "sipp", {"DROPS": "3"}, ""),
+            ("process left behind", "sipp", {"UA": "residue"}, "The UA left a process running."),
+            ("process left behind", "baresip", {"UA": "residue"}, "The UA left a process running."),
+            ("port left open", "sipp", {"SOCKETS": "UNCONN 0 0 0.0.0.0:16000 0.0.0.0:*"}, "UDP ports are not confirmed free"),
+        ):
+            with self.subTest(case=case, ua=ua):
+                result, run_dir, stubs = self._run(ua, self.bundle, name=f"{ua}-{case.replace(' ', '-')}", **stub)
+                self._assert_no_report(result, run_dir, message)
+                validate_comparison_bundle(self.bundle)
+                if stub.get("UA") == "residue":
+                    self._assert_stopped(stubs / "left.pid")
+
+    def test_interrupted_run_stops_the_ua_and_its_used_inputs_are_refused(self):
+        process, run_dir, stubs = self._prepare("sipp", self.bundle, UA="hang")
+        with subprocess.Popen(**process, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as runner:
+            deadline = time.monotonic() + 15
+            while not (stubs / "left.pid").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            runner.terminate()
+            runner.communicate(timeout=10)
+        self.assertEqual(runner.returncode, 1)
+        self._assert_stopped(stubs / "left.pid")
+        self.assertFalse((run_dir / "run-report.json").exists())
+        result, _run_dir, _stubs = self._run("baresip", self.bundle)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SIPp log output target already exists", result.stderr)
+
+    def test_unusable_comparison_inputs_are_rejected_before_any_process_starts(self):
+        def missing(bundle):
+            (bundle / "sipp/uac-media-spike.xml").unlink()
+
+        def tampered(bundle):
+            path = bundle / "comparison-manifest.json"
+            path.write_text(path.read_text().replace('"-nostdin"', '"-bg"'))
+
+        def sipp_output(bundle):
+            (bundle / "sipp/sipp-messages.log").touch()
+
+        def baresip_output(bundle):
+            (bundle / "baresip/capture/ua-return.wav").touch()
+
+        for spoil in (missing, tampered, sipp_output, baresip_output):
+            bundle = self.work / spoil.__name__
+            generate_comparison_inputs(bundle)
+            spoil(bundle)
+            for ua in comparison_results.UA_KEYS:
+                with self.subTest(case=spoil.__name__, ua=ua):
+                    result, run_dir, stubs = self._run(ua, bundle)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("Comparison inputs failed", result.stderr)
+                    self.assertFalse(run_dir.exists())
+                    self.assertEqual({path.name for path in stubs.iterdir()}, {"caller", "peer", "capture.tsv"})
+
+    def test_modes_accept_only_their_own_arguments(self):
+        for mode, arguments in (
+            ("sipp", ()), ("baresip", ()), ("baseline", (self.bundle,)), ("no-return", (self.bundle,)),
+            ("pjsua2", ()), ("sipp", (self.bundle, "extra")),
+        ):
+            with self.subTest(mode=mode, arguments=len(arguments)):
+                result, run_dir, _stubs = self._run(mode, *arguments)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("{sipp|baresip} NEW_PRIVATE_RUN_DIRECTORY PBX_PACKAGE COMPARISON_DIRECTORY", result.stderr)
+                self.assertFalse(run_dir.exists())
+
+    def test_baseline_and_no_return_still_run_the_pjsua2_caller(self):
+        for mode, stub, peer_options, message in (
+            ("baseline", {}, [], "SIP dialog, duplex RTP and WAV evidence verified"),
+            ("no-return", {"CALLER_STATUS": "1", "CALLER_OUTPUT": "duplex media: timeout"}, ["--no-return"],
+             "No-return control verified first caller WAV ingress and the expected duplex-media timeout."),
+        ):
+            with self.subTest(mode=mode):
+                result, run_dir, stubs = self._run(mode, **stub)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(message, result.stdout)
+                self.assertEqual((stubs / "caller.args").read_text().splitlines(), [str(run_dir)])
+                self.assertEqual((stubs / "peer.args").read_text().splitlines(), [str(run_dir), *peer_options])
+                self.assertEqual((stubs / "tcpdump.args").read_text().splitlines(), [
+                    "-n", "-U", "-s", "0", "-i", "lo", "-w", str(run_dir / "sip-rtp.pcap"), CAPTURE_FILTER,
+                ])
+                self.assertEqual((run_dir / "summary.json").exists(), mode == "baseline")
+                for file_name in ("ua.args", "ua.probed"):
+                    self.assertFalse((stubs / file_name).exists())
+                for file_name in ("run-report.json", "ua-version.txt", "ua-output"):
+                    self.assertFalse((run_dir / file_name).exists())
+
+
+class RunReportTests(unittest.TestCase):
+    OUTPUT = {
+        "sipp": "\n SIPp v3.8.0-TLS-PCAP.\n\n This program is free software\n",
+        "baresip": "baresip v4.14.0 Copyright (C) 2010 - 2025 Alfred E. Heggestad et al.\nUsage: baresip [options]\n",
+    }
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="drts-sip-report-")
+        self.addCleanup(directory.cleanup)
+        self.run_dir = Path(directory.name)
+        (self.run_dir / "sip-rtp.pcap").write_bytes(b"pcap")
+        (self.run_dir / "peer.json").write_text('{"cleanup": "verified"}')
+
+    def _report(self, ua="sipp", *, rows=None, version=None, candidate="a" * 40):
+        """Run the real CLI with only tshark replaced and return its exit code and output."""
+        (self.run_dir / "ua-version.txt").write_text(self.OUTPUT[ua] if version is None else version)
+        argv = ["run_report.py", str(self.run_dir), "--ua", ua, "--candidate-sha", candidate]
+        code = 0
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(run_report, "trace_rows", return_value=trace() if rows is None else rows),
+        ):
+            try:
+                run_report.main()
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, stdout.getvalue() + stderr.getvalue()
+
+    def _assert_rejected(self, message, **case):
+        code, output = self._report(**case)
+        self.assertEqual(code, 1, output)
+        self.assertIn(message, output)
+        self.assertNotIn("test-dialog", output)
+        self.assertEqual({path.name for path in self.run_dir.iterdir()},
+                         {"sip-rtp.pcap", "peer.json", "ua-version.txt"})
+
+    def test_version_comes_from_the_ua_output_and_must_match_the_pin(self):
+        for ua, output, message in (
+            ("sipp", self.OUTPUT["sipp"].replace("3.8.0", "3.7.7"), "reported version 3.7.7"),
+            ("sipp", self.OUTPUT["sipp"].replace("3.8.0", "3.8.0-5-gabc1234"), "reported version 3.8.0-5-gabc1234"),
+            ("baresip", self.OUTPUT["baresip"].replace("4.14.0", "4.14.0-dev"), "reported version 4.14.0-dev"),
+            ("sipp", self.OUTPUT["baresip"], "expected one sipp version line, found 0"),
+            ("baresip", "", "expected one baresip version line, found 0"),
+            ("baresip", self.OUTPUT["baresip"] * 2, "expected one baresip version line, found 2"),
+        ):
+            with self.subTest(ua=ua, message=message):
+                self._assert_rejected(message, ua=ua, version=output)
+
+    def test_capture_must_hold_exactly_one_completed_dialog(self):
+        media_only = [record for record in trace() if not record["sip.Call-ID"]]
+        unanswered = [sip(0, "INVITE", "12", sdp="16000")]
+        for case, rows, message in (
+            ("no packets", [], "found 0"),
+            ("media without signaling", media_only, "found 0"),
+            ("two dialogs", trace() + trace(BARESIP_DIALOG_ID), "found 2"),
+            ("unanswered call", unanswered, "missing SIP transaction step"),
+        ):
+            with self.subTest(case=case):
+                self._assert_rejected(message, rows=rows)
+
+    def test_incomplete_run_or_wrong_candidate_is_rejected(self):
+        self._assert_rejected("expected the full candidate SHA", candidate="a" * 39)
+        for raw, message in (
+            ('{"cleanup": "failed"}', "missing PBX cleanup evidence"),
+            ('{"cleanup": "failed", "cleanup": "verified"}', "duplicate JSON field"),
+            ("{}", "KeyError"),
+        ):
+            with self.subTest(peer=raw):
+                (self.run_dir / "peer.json").write_text(raw)
+                self._assert_rejected(message)
+        (self.run_dir / "peer.json").write_text('{"cleanup": "verified"}')
+        (self.run_dir / "sip-rtp.pcap").write_bytes(b"")
+        self._assert_rejected("PCAP missing or exceeds 50 MiB")
+
+    def test_existing_report_is_not_replaced(self):
+        self.assertEqual(self._report()[0], 0)
+        first = (self.run_dir / "run-report.json").read_bytes()
+        code, output = self._report(candidate="b" * 40)
+        self.assertEqual(code, 1)
+        self.assertNotIn("test-dialog", output)
+        self.assertEqual((self.run_dir / "run-report.json").read_bytes(), first)

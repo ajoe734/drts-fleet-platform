@@ -36,6 +36,14 @@ function createHarness(outcome) {
     jitterUs: 450,
     ssrcHash: hash(direction),
   });
+  const observed = {
+    callIdHash,
+    ...resources,
+    source: "asterisk_ari",
+    channelStartedMs: 100,
+    bridgeJoinedMs: 140,
+    externalMediaStartedMs: 180,
+  };
   const record = {
     candidateSha,
     runNamespaceHash,
@@ -75,16 +83,7 @@ function createHarness(outcome) {
     },
     inCall: {
       runNamespaceHash,
-      ari: {
-        callIdHash,
-        ...resources,
-        source: "asterisk_ari",
-        channelStartedMs: 100,
-        bridgeJoinedMs: 140,
-        externalMediaStartedMs: 180,
-        channelEndedMs: 2520,
-        timeline: trace("ari"),
-      },
+      ari: { ...observed, channelEndedMs: 2520, timeline: trace("ari") },
     },
     sip: {
       callIdHash,
@@ -178,7 +177,7 @@ function createHarness(outcome) {
     probes: {
       probeInCall(ctx) {
         observe("inCall", ctx);
-        return record.inCall;
+        return { runNamespaceHash, ari: observed };
       },
       teardownCall(ctx) {
         observe(`teardown:${ctx.callOutcome}`, ctx);
@@ -194,6 +193,17 @@ function createHarness(outcome) {
       probePostHangup(ctx) {
         observe("postHangup", ctx);
         return record.postHangup;
+      },
+      probeChannelEnd(ctx) {
+        observe("channelEnd", ctx);
+        const { channelIdHash, channelEndedMs, timeline } = record.inCall.ari;
+        return {
+          runNamespaceHash,
+          callIdHash,
+          channelIdHash,
+          channelEndedMs,
+          timeline,
+        };
       },
     },
   };
@@ -215,6 +225,7 @@ function assertCleanup(
     "rtp",
     "hangupEvidence",
     "postHangup",
+    "channelEnd",
     "SIGTERM",
   ]);
   for (const ctx of harness.contexts) assert.equal(ctx.handle, harness.handle);

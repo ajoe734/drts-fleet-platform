@@ -34,6 +34,14 @@ function createHarness(outcome, endedMs) {
     jitterUs: 450,
     ssrcHash: hash(direction),
   });
+  const observed = {
+    callIdHash,
+    ...resources,
+    source: "asterisk_ari",
+    channelStartedMs: 100,
+    bridgeJoinedMs: 140,
+    externalMediaStartedMs: 180,
+  };
   const record = {
     candidateSha,
     runNamespaceHash,
@@ -73,16 +81,7 @@ function createHarness(outcome, endedMs) {
     },
     inCall: {
       runNamespaceHash,
-      ari: {
-        callIdHash,
-        ...resources,
-        source: "asterisk_ari",
-        channelStartedMs: 100,
-        bridgeJoinedMs: 140,
-        externalMediaStartedMs: 180,
-        channelEndedMs: 2520,
-        timeline: trace("ari"),
-      },
+      ari: { ...observed, channelEndedMs: 2520, timeline: trace("ari") },
     },
     sip: {
       callIdHash,
@@ -166,7 +165,7 @@ function createHarness(outcome, endedMs) {
       if (interrupted) controller.abort("operator_interrupt");
     },
     probes: {
-      probeInCall: () => record.inCall,
+      probeInCall: () => ({ runNamespaceHash, ari: observed }),
       teardownCall({ callOutcome }) {
         events.push(`teardown:${callOutcome}`);
       },
@@ -181,6 +180,17 @@ function createHarness(outcome, endedMs) {
       probePostHangup() {
         events.push("postHangup");
         return record.postHangup;
+      },
+      probeChannelEnd() {
+        events.push("channelEnd");
+        const { channelIdHash, channelEndedMs, timeline } = record.inCall.ari;
+        return {
+          runNamespaceHash,
+          callIdHash,
+          channelIdHash,
+          channelEndedMs,
+          timeline,
+        };
       },
     },
   };
@@ -201,11 +211,13 @@ async function checkBoth({ record, request, events }) {
     "rtp",
     "hangupEvidence",
     "postHangup",
+    "channelEnd",
     "SIGTERM",
   ]);
   assert.equal(run.runtime.stop.status, "stopped");
   assert.equal(run.runtime.finalStatus, "stopped");
   assert.deepEqual(run.errors, []);
+  assert.deepEqual(run.inCall, record.inCall);
   assert.deepEqual(run.correlation.hangup, pure.correlation.hangup);
   for (const result of [pure, run]) {
     assert.deepEqual(result.orphanCheck.counts, counts);
@@ -215,6 +227,18 @@ async function checkBoth({ record, request, events }) {
 }
 
 const late = "hangup_after_channel_end";
+
+// A captured record keeps its own cleanup verdict. The coordinator also
+// refuses to attest cleanup of a channel that ended before the call did.
+function assertCleanupProof({ pure, run }, endVerified) {
+  assert.equal(pure.orphanCheck.zeroOrphans, true);
+  assert.equal(run.orphanCheck.zeroOrphans, endVerified);
+  assert.equal(run.orphanCheck.status, endVerified ? "pass" : "blocked");
+  assert.deepEqual(
+    run.orphanCheck.reasons,
+    endVerified ? [] : ["channel_end_unverified"],
+  );
+}
 
 function assertTimeline({ pure, run }, reasons) {
   const ok = reasons.length === 0;
@@ -227,8 +251,8 @@ function assertTimeline({ pure, run }, reasons) {
     assert.equal(result.correlation.sip.status, "pass");
     assert.equal(result.correlation.rtp.status, "pass");
     assert.deepEqual(result.correlation.hangup, { status, reasons });
-    assert.equal(result.orphanCheck.zeroOrphans, true);
   }
+  assertCleanupProof({ pure, run }, !reasons.includes(late));
   assert.equal(run.correlation.ua.status, "pass");
   assert.equal(run.reason, ok ? null : "hangup_correlation_failed");
 }
@@ -270,8 +294,8 @@ for (const outcome of ["completed", "interrupted"]) {
           "sip_ari_timeline_disjoint",
         ]);
         assert.deepEqual(result.correlation.hangup, expected);
-        assert.equal(result.orphanCheck.zeroOrphans, true);
       }
+      assertCleanupProof({ pure, run }, false);
       assert.equal(run.reason, "sip_correlation_failed");
     }
   });
@@ -341,7 +365,10 @@ test("a missing SIP record cannot hide a late hangup or attest UA cleanup", asyn
   assert.equal(run.correlation.sip.status, "missing_evidence");
   assert.equal(run.reason, "hangup_correlation_failed");
   assert.equal(run.zeroOrphans, false);
-  assert.deepEqual(run.orphanCheck.reasons, ["ua_session_unverified"]);
+  assert.deepEqual(run.orphanCheck.reasons, [
+    "ua_session_unverified",
+    "channel_end_unverified",
+  ]);
 });
 
 test("cleanup failure retains its measured residual and priority over a late hangup", async () => {
