@@ -554,7 +554,13 @@ test("additional real orders cover booking prerequisites, contact fallback, acce
     throw error;
   } finally {
     if (interrupted)
-      await finalizeInterruptedOrders().catch(() =>
+      await finalizeInterruptedOrders({
+        ops,
+        drivers: [
+          { driverId: "pax-review-driver-a", page: driver, base: driverBase },
+        ],
+        step,
+      }).catch(() =>
         info
           .attach("interrupted-rehearsal-finalization-unavailable", {
             body: "Original journey remains failed; the original owner finalization could not finish.",
