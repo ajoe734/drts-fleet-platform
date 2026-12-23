@@ -50,15 +50,25 @@ interface Account {
   owner: JourneyPortal;
   password: string;
   totpSecret: string;
+  recoveryCodes: string[];
   lastStep: number;
+}
+
+interface Member {
+  owner: JourneyPortal;
+  id: string;
+  email: string;
+  displayName: string;
+  status: "invited" | "active" | "suspended" | "disabled";
 }
 
 type LoginResult = { status: number; otp: boolean };
 
 /**
  * Stand-in for the shared-dev API, mailbox and portals. It keeps passwords,
- * TOTP replay state and sessions, so a runner that skips or reorders a step
- * gets the refusal the product would give.
+ * TOTP replay state, sessions and members, so a runner that skips or reorders
+ * a step gets the refusal the product would give. Members and passwords outlive
+ * one run, as they do on shared dev.
  */
 function createOfflineWorld() {
   let nowMs = 1_795_000_005_000;
@@ -70,6 +80,14 @@ function createOfflineWorld() {
   const logins: { portal: JourneyPortal; status: number }[] = [];
   const mails: (JourneyMail & { subject: string })[] = [];
   const accounts = new Map<string, Account>();
+  const members = new Map<string, Member>();
+  const requests: {
+    method: string;
+    path: string;
+    headers: Record<string, string>;
+    body: unknown;
+    anonymous: boolean;
+  }[] = [];
   const resetTokens = new Map<string, string>();
   const secretLetters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
   let browserCalls = 0;
@@ -115,6 +133,8 @@ function createOfflineWorld() {
     mailSentinels,
     logins,
     mails,
+    members,
+    requests,
     deliver,
     get browserCalls() {
       return browserCalls;
@@ -159,6 +179,8 @@ function createOfflineWorld() {
     sendResetMail(email: string, body: string) {
       deliver(email, "Reset your DRTS password", body);
     },
+    /** Null lets the request through; tests refuse one here. */
+    refuseApi: (_path: string): number | null => null,
     async waitForMail(request: {
       recipient: string;
       subject: string;
@@ -205,12 +227,16 @@ function createOfflineWorld() {
         const link = new URL(url);
         expect(link.origin).toBe(originOf(portal));
         secret(password);
+        // One identity per address: an enrolled second factor stays.
+        const known = accounts.get(email);
         accounts.set(email, {
           owner: portal,
           password,
-          totpSecret: "",
-          lastStep: 0,
+          totpSecret: known?.totpSecret ?? "",
+          recoveryCodes: known?.recoveryCodes ?? [],
+          lastStep: known?.lastStep ?? 0,
         });
+        members.get(email)!.status = "active";
         return {
           acceptStatus: 201,
           loginStatus: await submitLogin(email, password),
@@ -244,12 +270,10 @@ function createOfflineWorld() {
         const account = accounts.get(current!.email)!;
         if (!(await verifyCode(account, code)))
           return { status: 400, recoveryCodes: [] };
-        return {
-          status: 201,
-          recoveryCodes: Array.from({ length: 10 }, (_, index) =>
-            secret(`ABCD-EF2${index + 2 > 9 ? "Z" : index + 2}`),
-          ),
-        };
+        account.recoveryCodes = Array.from({ length: 10 }, (_, index) =>
+          secret(`ABCD-EF2${index + 2 > 9 ? "Z" : index + 2}-KLMN-PQRS`),
+        );
+        return { status: 201, recoveryCodes: account.recoveryCodes };
       },
       async currentAuthMethods() {
         return current ? ["pwd", ...(current.otp ? ["otp"] : [])] : [];
@@ -293,42 +317,153 @@ function createOfflineWorld() {
     input: validInput(),
     api: {
       provenance: "test_double",
-      async send({ path, body, headers }) {
+      async send({ method, path, body, headers, anonymous }) {
         apiCalls += 1;
         calls.push(`api:${path}`);
-        if (path === "/api/identity/step-up-proofs")
-          return {
-            status: 201,
-            candidateSha: world.apiSha,
-            body: { data: { step_up_reference: token("stepup") } },
-          };
-        const [owner, subject] = invitationRoutes[path]!;
-        const { email } = body as { email: string };
-        expect(headers["x-drts-step-up-reference"]).toMatch(/^stepup_/);
-        const expiresAt = new Date(nowMs + 3_600_000 + ++tokens).toISOString();
-        world.sendInvitationMail(
-          email,
-          subject,
-          [
-            "Hello,",
-            sentinel(),
-            "",
-            `Accept your invitation: ${originOf(owner)}/invite?token=${token("ti")}`,
-            `This invitation expires at ${expiresAt}.`,
-          ].join("\r\n"),
-        );
-        return {
-          status: 201,
+        requests.push({
+          method,
+          path,
+          headers,
+          body,
+          anonymous: anonymous === true,
+        });
+        const answer = (status: number, data: unknown) => ({
+          status,
           candidateSha: world.apiSha,
-          body: {
-            data: {
-              invitation: {
-                delivery_status: "delivered",
-                expires_at: expiresAt,
-              },
-            },
-          },
+          body: status < 400 ? { data } : { error: data },
+        });
+        const refused = world.refuseApi(path);
+        if (refused !== null) return answer(refused, { code: "REFUSED" });
+        if (path === "/api/identity/step-up-proofs")
+          return answer(201, { step_up_reference: token("stepup") });
+
+        const login = /^\/api\/auth\/(\w+)\/password-login$/.exec(path);
+        if (login) {
+          expect(anonymous).toBe(true);
+          const { email, password, recoveryCode } = body as Record<
+            string,
+            string
+          >;
+          const account = accounts.get(email!);
+          if (
+            account?.password !== password ||
+            members.get(email!)?.status !== "active" ||
+            !account!.recoveryCodes.includes(recoveryCode!)
+          )
+            return answer(401, { code: "PASSWORD_LOGIN_DENIED" });
+          // The credential is gone, and its replay record with it.
+          account!.totpSecret = "";
+          account!.lastStep = 0;
+          account!.recoveryCodes = [];
+          return answer(201, {
+            access_token: secret("recovery-login-session"),
+          });
+        }
+
+        const invitation = (
+          owner: JourneyPortal,
+          subject: string,
+          email: string,
+        ) => {
+          const expiresAt = new Date(
+            nowMs + 3_600_000 + ++tokens,
+          ).toISOString();
+          world.sendInvitationMail(
+            email,
+            subject,
+            [
+              "Hello,",
+              sentinel(),
+              "",
+              `Accept your invitation: ${originOf(owner)}/invite?token=${token("ti")}`,
+              `This invitation expires at ${expiresAt}.`,
+            ].join("\r\n"),
+          );
+          return { delivery_status: "delivered", expires_at: expiresAt };
         };
+        const byId = (id: string) =>
+          [...members.values()].find((member) => member.id === id)!;
+
+        if (method === "GET" && path === "/api/tenant/users")
+          return answer(200, {
+            items: [...members.values()]
+              .filter((member) => member.owner === "tenant")
+              .map((member) => ({
+                user_id: member.id,
+                email: member.email,
+                display_name: member.displayName,
+                role_code: "tenant_admin",
+                status: member.status,
+              })),
+          });
+        const resend = /^\/api\/tenant\/users\/(\w+)\/invitation\/resend$/.exec(
+          path,
+        );
+        if (resend) {
+          const member = byId(resend[1]!);
+          if (member.status !== "invited")
+            return answer(409, { code: "TENANT_INVITATION_NOT_PENDING" });
+          return answer(
+            201,
+            invitation(
+              "tenant",
+              "You're invited to join your DRTS tenant workspace",
+              member.email,
+            ),
+          );
+        }
+
+        expect(headers["x-drts-step-up-reference"]).toMatch(/^stepup_/);
+        const role = /^\/api\/tenant\/users\/(\w+)\/role$/.exec(path);
+        if (role) {
+          const member = byId(role[1]!);
+          member.status = (body as { status: Member["status"] }).status;
+          return answer(201, { user_id: member.id, status: member.status });
+        }
+        const deactivate =
+          /^\/api\/.+\/members\/(\w+)\/deactivate(\?entrySlug=fleet-dev-entry)?$/.exec(
+            path,
+          );
+        if (deactivate) {
+          const member = byId(deactivate[1]!);
+          expect(Boolean(deactivate[2])).toBe(member.owner === "fleet");
+          member.status = "disabled";
+          return answer(201, {
+            membership_id: member.id,
+            status: member.status,
+          });
+        }
+
+        const [owner, subject] = invitationRoutes[path]!;
+        const { email, displayName = "" } = body as Record<string, string>;
+        const known = members.get(email!);
+        if (owner === "tenant" && known)
+          return answer(409, {
+            code: "TENANT_USER_EXISTS",
+            details: { email },
+          });
+        if (known?.status === "active")
+          return answer(409, { code: "MEMBER_ALREADY_ACTIVE" });
+        const member: Member = {
+          owner,
+          id: known?.id ?? `${owner}_member_${++tokens}`,
+          email: email!,
+          displayName,
+          status: "invited",
+        };
+        members.set(email!, member);
+        return answer(
+          201,
+          owner === "tenant"
+            ? {
+                user_id: member.id,
+                invitation: invitation(owner, subject, email!),
+              }
+            : {
+                member: { membership_id: member.id },
+                invitation: invitation(owner, subject, email!),
+              },
+        );
       },
     },
     deployment: {
@@ -568,6 +703,9 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
         "close",
       ].map((action) => `${portal}:${action}`),
     ];
+    const idOf = (owner: JourneyPortal) =>
+      [...world.members.values()].find((member) => member.owner === owner)!.id;
+    const stepUp = "api:/api/identity/step-up-proofs";
     expect(world.calls).toEqual([
       ...invitedPortal("tenant", "/api/tenant/users"),
       ...[
@@ -589,7 +727,18 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
         "fleet",
         "/api/admin/fleet-partners/fleet-dev-001/invitations",
       ),
+      // Then each account drops its TOTP and is disabled.
+      "api:/api/auth/tenant/password-login",
+      stepUp,
+      `api:/api/tenant/users/${idOf("tenant")}/role`,
+      "api:/api/auth/agency/password-login",
+      stepUp,
+      `api:/api/platform-admin/agencies/agency-dev-001/members/${idOf("agency")}/deactivate`,
+      "api:/api/auth/partner/password-login",
+      stepUp,
+      `api:/api/admin/fleet-partners/fleet-dev-001/members/${idOf("fleet")}/deactivate?entrySlug=fleet-dev-entry`,
     ]);
+    expect(receipt.runtimeUnchanged).toBe(true);
     // Never two failed logins in a row on one account.
     expect(world.logins.map((login) => login.status).join(",")).not.toContain(
       "401,401",
@@ -629,11 +778,7 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
 
     // Exactly 3 invitations issued (tenant, agency, fleet); enterprise shares tenant.
     expect(
-      world.calls.filter(
-        (call) =>
-          call.startsWith("api:") &&
-          call !== "api:/api/identity/step-up-proofs",
-      ),
+      world.calls.filter((call) => /^api:.*\/(users|invitations)$/.test(call)),
     ).toEqual([
       "api:/api/tenant/users",
       "api:/api/platform-admin/agencies/agency-dev-001/invitations",
@@ -1084,5 +1229,190 @@ describe("PWD-LOGIN-012-DEV: failures", () => {
       "replaced_password_accepted",
     );
     expect(seen.size).toBe(1);
+  });
+});
+
+describe("PWD-LOGIN-012-DEV-2: test accounts", () => {
+  const owners = ["tenant", "agency", "fleet"] as const;
+  const emailOf = (owner: string) => `journey.box+${owner}@mail.drts.test`;
+  const invitationBody = (
+    world: ReturnType<typeof createOfflineWorld>["world"],
+    pathEnd: string,
+  ) => world.requests.find((request) => request.path.endsWith(pathEnd))!.body;
+
+  it("gives the agency test member an end date of 2099-12-31T15:59:59Z", async () => {
+    const { world, options } = createOfflineWorld();
+    await runSharedDevPasswordJourney(options);
+    expect(
+      invitationBody(world, "/agencies/agency-dev-001/invitations"),
+    ).toEqual({
+      email: emailOf("agency"),
+      roleCode: "agency_exporter",
+      accessValidTo: "2099-12-31T15:59:59Z",
+    });
+  });
+
+  it("leaves every member disabled without TOTP, and a second run passes with the same aliases", async () => {
+    const { world, options } = createOfflineWorld();
+    const first = await runSharedDevPasswordJourney(options);
+    const clean = owners.map((account) => ({
+      account,
+      member: "disabled",
+      totp: "removed",
+      reusable: true,
+    }));
+    expect(first.cleanup).toEqual(clean);
+    expect(
+      owners.map((owner) => world.members.get(emailOf(owner))!.status),
+    ).toEqual(["suspended", "disabled", "disabled"]);
+
+    const callsBefore = world.calls.length;
+    const second = await runSharedDevPasswordJourney(options);
+    expect(second.portals.map((row) => row.failure)).toEqual([
+      null,
+      null,
+      null,
+      null,
+    ]);
+    expect(second.outcome).toBe("passed");
+    expect(second.cleanup).toEqual(clean);
+    // The tenant record cannot be created twice: it is reopened and re-invited.
+    const tenantId = world.members.get(emailOf("tenant"))!.id;
+    expect(world.calls.slice(callsBefore, callsBefore + 9)).toEqual([
+      "tenant:open",
+      "api:/api/identity/step-up-proofs",
+      "api:/api/tenant/users",
+      "api:/api/tenant/users",
+      "api:/api/identity/step-up-proofs",
+      `api:/api/tenant/users/${tenantId}/role`,
+      `api:/api/tenant/users/${tenantId}/invitation/resend`,
+      "tenant:accept",
+      "tenant:totp-enroll",
+    ]);
+  });
+
+  it.each([
+    ["another person's record", { displayName: "Someone Else" }],
+    ["a member that is still active", { status: "active" as const }],
+  ])("does not touch %s on the tenant alias", async (_name, change) => {
+    const { world, options } = createOfflineWorld();
+    world.members.set(emailOf("tenant"), {
+      owner: "tenant",
+      id: "tenant_member_old",
+      email: emailOf("tenant"),
+      displayName: "Password journey tenant member",
+      status: "suspended",
+      ...change,
+    });
+    const receipt = await runSharedDevPasswordJourney(options);
+    expect(rowOf(receipt, "tenant").failure).toEqual({
+      after: null,
+      code: "invitation_request_failed",
+      status: 409,
+    });
+    expect(world.calls.join()).not.toContain("tenant_member_old");
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "unknown",
+      totp: "not_enrolled",
+      reusable: false,
+    });
+  });
+
+  it("does not sign in again for cleanup after a failed login, but disables the member", async () => {
+    const { world, options } = createOfflineWorld();
+    const original = world.login;
+    world.login = async (portal, email, password, code) =>
+      portal === "agency" && code
+        ? { status: 401, otp: false }
+        : original(portal, email, password, code);
+    const receipt = await runSharedDevPasswordJourney(options);
+    expect(world.calls).not.toContain("api:/api/auth/agency/password-login");
+    expect(receipt.cleanup[1]).toEqual({
+      account: "agency",
+      member: "disabled",
+      totp: "not_attempted",
+      reusable: false,
+    });
+    expect(receipt.cleanup[0]!.reusable).toBe(true);
+    expect(receipt.cleanup[2]!.reusable).toBe(true);
+  });
+
+  it("reports a refused cleanup without trying again", async () => {
+    const { world, options } = createOfflineWorld();
+    world.refuseApi = (path) =>
+      path.includes("/auth/partner/") || path.endsWith("/role") ? 409 : null;
+    const receipt = await runSharedDevPasswordJourney(options);
+    expect(receipt.outcome).toBe("passed");
+    expect(receipt.cleanup).toEqual([
+      {
+        account: "tenant",
+        member: "still_active",
+        totp: "removed",
+        reusable: false,
+      },
+      {
+        account: "agency",
+        member: "disabled",
+        totp: "removed",
+        reusable: true,
+      },
+      {
+        account: "fleet",
+        member: "disabled",
+        totp: "still_enrolled",
+        reusable: false,
+      },
+    ]);
+    expect(
+      world.calls.filter(
+        (call) => call === "api:/api/auth/partner/password-login",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("disables a member whose mail never arrived, and one left by a changed deployment", async () => {
+    const lost = createOfflineWorld();
+    lost.world.sendInvitationMail = () => undefined;
+    const noMail = await runSharedDevPasswordJourney(lost.options);
+    expect(noMail.cleanup).toEqual(
+      owners.map((account) => ({
+        account,
+        member: "disabled",
+        totp: "not_enrolled",
+        reusable: true,
+      })),
+    );
+
+    const drifted = createOfflineWorld();
+    const original = drifted.world.sendInvitationMail;
+    drifted.world.sendInvitationMail = (email, subject, body) => {
+      drifted.world.apiSha = "e".repeat(40);
+      original(email, subject, body);
+    };
+    const changed = await runSharedDevPasswordJourney(drifted.options);
+    expect(rowOf(changed, "tenant").failure?.code).toBe("deployment_mismatch");
+    expect(changed.cleanup.map((row) => row.member)).toEqual([
+      "disabled",
+      "not_created",
+      "not_created",
+    ]);
+  });
+
+  it("fails when an already finished portal changes before the end", async () => {
+    const { world, options } = createOfflineWorld();
+    const original = world.sendResetMail;
+    world.sendResetMail = (email, body) => {
+      if (email.includes("+fleet"))
+        world.deployed.tenant = {
+          sha: shaOf("tenant"),
+          revision: `${SHARED_DEV_SERVICES.tenant.serviceName}-00099-new`,
+        };
+      original(email, body);
+    };
+    const receipt = await runSharedDevPasswordJourney(options);
+    expect(receipt.portals.every((row) => row.status === "passed")).toBe(true);
+    expect(receipt.runtimeUnchanged).toBe(false);
+    expect(receipt.outcome).toBe("failed");
   });
 });
