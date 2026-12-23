@@ -7,6 +7,7 @@ hangup: there is no command that carries text, a tool or a result.
 
 import json
 import math
+import os
 import queue
 import struct
 import sys
@@ -129,7 +130,7 @@ class CallerPort(pj.AudioMediaPort):
         self.detector.frame(bytes(pcm), now_us())
 
 
-def run(directory, call_id):
+def run(directory, call_id, output):
     reports = queue.SimpleQueue()
     commands = queue.SimpleQueue()
 
@@ -146,7 +147,7 @@ def run(directory, call_id):
                 item["audio"] = {
                     "path": str(path), "sha256": sha256(path.read_bytes()), "duration_ms": len(pcm) // 16,
                 }
-            print(json.dumps(item), flush=True)
+            print(json.dumps(item), file=output, flush=True)
 
     endpoint = pj.Endpoint()
     account = call = port = media = None
@@ -237,8 +238,11 @@ def run(directory, call_id):
 
 
 if __name__ == "__main__":
+    # PJSIP can still write to stdout while it shuts down. Keep observations on their own stream.
+    observations = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
     try:
-        run(Path(sys.argv[1]), sys.argv[2])
+        run(Path(sys.argv[1]), sys.argv[2], observations)
     except ValueError as error:
         sys.exit(str(error))
     except pj.Error:

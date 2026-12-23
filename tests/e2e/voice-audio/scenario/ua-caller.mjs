@@ -25,6 +25,15 @@ export function createUaCaller({
   const exited = Promise.withResolvers();
   let child;
   let stderr = "";
+  let unplayed = 0;
+  const waiting = [];
+
+  function deliver(frame) {
+    if (frame.type === "played") unplayed--;
+    if (frame.type === "closed") unplayed = 0;
+    if (unplayed === 0) for (const resolve of waiting.splice(0)) resolve();
+    onFrame(frame);
+  }
 
   function clip(sha256) {
     const { location } = clips.get(sha256) ?? {};
@@ -48,27 +57,49 @@ export function createUaCaller({
         try {
           observed = JSON.parse(line);
         } catch {
-          return onFrame({ type: "malformed" });
+          return deliver({ type: "malformed" });
         }
-        const { at_us: atUs, call_id: callId, ...frame } = observed;
-        onFrame({ ...frame, callId, atMs: clock.fromMonotonicUs(atUs) });
+        const {
+          at_us: atUs,
+          started_us: startedUs,
+          call_id: callId,
+          ...frame
+        } = observed;
+        deliver({
+          ...frame,
+          callId,
+          atMs: clock.fromMonotonicUs(atUs),
+          ...(startedUs !== undefined && {
+            startedAtMs: clock.fromMonotonicUs(startedUs),
+          }),
+        });
       });
       child.on("error", (error) => {
-        onFrame({ type: "closed" });
+        deliver({ type: "closed" });
         exited.resolve({ code: null, stderr: error.message });
       });
       child.on("close", (code) => {
-        onFrame({ type: "closed" });
+        deliver({ type: "closed" });
         exited.resolve({ code, stderr });
       });
     },
-    play: ({ transcoded_sha256, overlays }) =>
+    play({ transcoded_sha256, overlays }) {
       command({
         type: "play",
         ...clip(transcoded_sha256),
         overlays: overlays.map((item) => clip(item.transcoded_sha256)),
-      }),
+      });
+      unplayed++;
+    },
     hangup: () => command({ type: "hangup" }),
+    /**
+     * Settles once every clip was spoken or the call is over. executeCase is
+     * done when it has sent the last clip, so wait here before hanging up.
+     */
+    spoken: () =>
+      unplayed === 0
+        ? Promise.resolve()
+        : new Promise((resolve) => waiting.push(resolve)),
     exited: exited.promise,
   };
 }

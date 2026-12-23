@@ -299,6 +299,7 @@ async function call(name, caseId, script) {
     });
     await script.ready(peer, api);
     const result = await done;
+    await ua.spoken();
     ua.hangup();
     const exit = await ua.exited;
     assert(exit.code === 0, `${name}: the UA failed: ${exit.stderr}`);
@@ -405,6 +406,13 @@ const [turns, bargeIn, dropped] = calls;
 expectCall(turns, "steps_complete", 2);
 expectCall(bargeIn, "steps_complete", 1);
 expectCall(dropped, "call_ended", 1);
+for (const { name, commands, diagnostics } of calls)
+  assert(
+    !diagnostics.failure &&
+      diagnostics.played.map(({ sha256 }) => sha256).join() ===
+        commands.map(({ clip_sha256 }) => clip_sha256).join(),
+    `${name}: ${JSON.stringify(diagnostics)}`,
+  );
 // The jitter buffers sit between the wire and what the caller hears, so the
 // wire shows the case's 1150 ms plus their delay, never less.
 const wireMs = bargeIn.caller_after_assistant_ms;

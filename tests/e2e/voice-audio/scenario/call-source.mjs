@@ -127,6 +127,7 @@ export function createCallSource({
   const missing = new Set();
   const dialFailures = [];
   const lateBargeIns = [];
+  const played = [];
   const foreign = { ari: 0, voiceApi: 0 };
   const rtp = {};
 
@@ -332,6 +333,11 @@ export function createCallSource({
       case "speech_ended":
         return speechEnded(frame);
       case "played":
+        played.push({
+          sha256: frame.sha256,
+          startedAtMs: frame.startedAtMs,
+          endedAtMs: frame.atMs,
+        });
         return;
       case "ended":
         return emit("sip_bye", { status: frame.status }, frame.atMs);
@@ -364,7 +370,8 @@ export function createCallSource({
       channel.id === attempt.agentChannelId
     )
       return during("handoff_connected", attemptFields());
-    if (type === "StasisStart") foreign.ari++;
+    // ExternalMedia has no SIP dialog. Another one here is another call.
+    if (type === "StasisStart" && present(channel?.protocol_id)) foreign.ari++;
   }
 
   /** One NativeProviderObservation. It names no call, so run one per Worker. */
@@ -746,6 +753,7 @@ export function createCallSource({
         held: [...heldStages.keys(), ...heldEvents.map(([type]) => type)],
         rtp,
         turnChoices,
+        played,
         lateBargeIns,
         dialFailures,
         foreign,
