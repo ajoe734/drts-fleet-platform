@@ -24,6 +24,10 @@ COMPLIANT = (
 )
 
 
+def _with_subject(subject: str) -> str:
+    return COMPLIANT.replace("TASK-001: do the thing", subject, 1)
+
+
 class ValidateMessageTests(unittest.TestCase):
     def test_a_compliant_message_passes(self) -> None:
         self.assertEqual(checker.validate_message(COMPLIANT), [])
@@ -35,6 +39,37 @@ class ValidateMessageTests(unittest.TestCase):
     def test_a_conventional_prefix_is_accepted(self) -> None:
         message = COMPLIANT.replace("TASK-001: do", "fix(TASK-001): do", 1)
         self.assertEqual(checker.validate_message(message), [])
+
+    def test_a_test_prefix_is_accepted(self) -> None:
+        self.assertEqual(checker.validate_message(_with_subject("test(TASK-001): do the thing")), [])
+
+    def test_a_test_prefix_still_needs_every_trailer(self) -> None:
+        message = _with_subject("test(TASK-001): do the thing")
+        for key in ("Task-ID", "LLM-Agent", "Reviewer"):
+            with self.subTest(missing=key):
+                without = "".join(
+                    line for line in message.splitlines(keepends=True) if not line.startswith(f"{key}:")
+                )
+                self.assertEqual(
+                    checker.validate_message(without), [f"missing required trailer: {key}: <value>"]
+                )
+
+    def test_a_malformed_subject_is_rejected(self) -> None:
+        for subject in (
+            "test: do the thing",  # no task id
+            "test(): do the thing",
+            "test(task-001): do the thing",  # not a task id
+            "test(TASK-001):",  # no summary
+            "test(TASK-001): ",
+            "test(TASK-001) do the thing",  # no colon
+            "tests(TASK-001): do the thing",  # unknown types
+            "perf(TASK-001): do the thing",
+            "ci(TASK-001): do the thing",
+        ):
+            with self.subTest(subject=subject):
+                errors = checker.validate_message(_with_subject(subject))
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("subject must be", errors[0])
 
 
 class MergeCommitTests(unittest.TestCase):
