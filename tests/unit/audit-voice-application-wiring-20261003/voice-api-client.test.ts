@@ -16,6 +16,12 @@ import {
 import type { VoiceSessionBinding } from "../../../apps/voice-media-worker/src/dialogue/voice-session-binding";
 import { VoiceDialogueState } from "../../../apps/voice-media-worker/src/dialogue/dialogue-state";
 import type { VoiceDialogueRequest } from "../../../apps/voice-media-worker/src/dialogue/voice-dialogue-provider";
+import { AriHttpClient } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
+import { StasisCallController } from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+// @ts-expect-error -- untyped harness module
+import { createApiObserverCore } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+// @ts-expect-error -- untyped harness module
+import { AriLoopbackProtocolCore } from "../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
 
 /**
  * AUDIT-VOICE-APPLICATION-WIRING-20261003 R4 (Codex reopen round 5/6):
@@ -3180,5 +3186,173 @@ describe("createVoiceApiClient (opt-in composition factory)", () => {
       VOICE_API_BASE_URL: "https://api.example.test",
     });
     expect(client).toBeInstanceOf(VoiceApiClient);
+  });
+});
+
+describe("VoiceApiClient base URL path segment", () => {
+  const admission = {
+    providerAccountId: "fixture-trunk",
+    dnis: "1001",
+    providerCallId: "fixture-leg",
+  };
+  const admitted = {
+    data: {
+      session_id: "fixture-session",
+      call_authority_token: "fixture-token",
+      line_capability: { token: "fixture-capability" },
+    },
+  };
+
+  async function requestedUrl(
+    baseUrl: string,
+    call: (client: VoiceApiClient) => Promise<unknown>,
+  ): Promise<string> {
+    const urls: string[] = [];
+    const client = new VoiceApiClient(
+      {
+        baseUrl,
+        fetchImpl: async (url) => {
+          urls.push(String(url));
+          return jsonResponse(200, admitted);
+        },
+      },
+      { getToken: async () => "workload-token" },
+    );
+    await call(client);
+    expect(urls).toHaveLength(1);
+    return urls[0]!;
+  }
+
+  // apps/api/src/main.ts serves every callcenter route under the global
+  // prefix `api`, so a base URL that names it must keep it.
+  it.each([
+    ["https://x.example.test", "/callcenter/voice/pbx/admissions"],
+    ["https://x.example.test/", "/callcenter/voice/pbx/admissions"],
+    ["https://x.example.test/api", "/api/callcenter/voice/pbx/admissions"],
+    ["https://x.example.test/api/", "/api/callcenter/voice/pbx/admissions"],
+  ])("sends admission for base URL %s to %s", async (baseUrl, pathname) => {
+    expect(
+      await requestedUrl(baseUrl, (client) => client.admitPbxCall(admission)),
+    ).toBe(`https://x.example.test${pathname}`);
+  });
+
+  it("keeps an encoded path parameter encoded under the prefix", async () => {
+    expect(
+      await requestedUrl("https://x.example.test/api", (client) =>
+        client.getSession("a/b ?c"),
+      ),
+    ).toBe("https://x.example.test/api/callcenter/voice/sessions/a%2Fb%20%3Fc");
+  });
+
+  /** The worker's own controller, ARI client and API client against the D2
+   * loopback cores. Only the sockets and the upstream API are doubled; the
+   * upstream answers 404 outside `/api`, as apps/api does. */
+  async function placeD2Call(workerBasePath: string) {
+    const sha = "a".repeat(40);
+    const upstreamPaths: string[] = [];
+    const observed: Array<{ kind: string; status_code?: number }> = [];
+    const proxy = createApiObserverCore({
+      upstreamBaseUrl: "https://upstream.example.test",
+      expectedCandidateSha: sha,
+      onObservation: (row: { kind: string; status_code?: number }) =>
+        observed.push(row),
+      fetchImpl: async (url: URL) => {
+        upstreamPaths.push(url.pathname);
+        const routed = url.pathname.startsWith("/api/");
+        return new Response(JSON.stringify(routed ? admitted : {}), {
+          status: routed ? 201 : 404,
+          headers: { "x-drts-candidate-sha": sha },
+        });
+      },
+    });
+    const ari = new AriLoopbackProtocolCore({
+      ariUsername: "fixture",
+      ariPassword: "fixture",
+      stasisAppName: "drts-voice-d2",
+      carrierEndpointName: "drts-d2-trunk",
+    });
+    const client = new VoiceApiClient(
+      {
+        baseUrl: `http://proxy.example.test${workerBasePath}`,
+        fetchImpl: async (url, init) => {
+          const target = new URL(String(url));
+          const result = await proxy.handleRequest({
+            method: init?.method,
+            url: `${target.pathname}${target.search}`,
+            headers: init?.headers,
+            body: init?.body,
+          });
+          return new Response(result.body, {
+            status: result.statusCode,
+            headers: result.headers,
+          });
+        },
+      },
+      { getToken: async () => "workload-token" },
+    );
+    const controller = new StasisCallController(
+      new AriHttpClient({
+        baseUrl: "http://ari.example.test",
+        ariUsername: "fixture",
+        ariPassword: "fixture",
+        fetchImpl: async (url, init) => {
+          const target = new URL(String(url));
+          const result = ari.handleAriHttpRequest({
+            method: init?.method,
+            path: target.pathname,
+            query: Object.fromEntries(target.searchParams),
+            authHeader: new Headers(init?.headers).get("authorization"),
+          });
+          return new Response(
+            result.body === undefined ? null : JSON.stringify(result.body),
+            { status: result.status },
+          );
+        },
+      }),
+      { admitCall: (request) => client.admitPbxCall(request) },
+      {
+        stasisAppName: "drts-voice-d2",
+        carrierEndpointName: "drts-d2-trunk",
+        negotiatedFormat: "ulaw",
+      },
+    );
+    const handled: Array<Promise<void>> = [];
+    ari.eventListeners.add((payload: string) =>
+      handled.push(controller.handleEvent(JSON.parse(payload))),
+    );
+    ari.triggerSyntheticInboundCall({ dnis: "1001" });
+    for (let i = 0; i < handled.length; i += 1) await handled[i];
+    return {
+      upstreamPaths,
+      admissions: observed.filter((row) => row.kind === "pbx_admission"),
+      ariStages: ari.observations.map((row: { kind: string }) => row.kind),
+    };
+  }
+
+  it("reaches external media through the D2 proxy when the base URL names /api", async () => {
+    const result = await placeD2Call("/api");
+    expect(result.upstreamPaths).toEqual([
+      "/api/callcenter/voice/pbx/admissions",
+    ]);
+    expect(result.admissions).toMatchObject([{ status_code: 201 }]);
+    // The controller's real order, which the D2 stage names follow.
+    expect(result.ariStages).toEqual([
+      "carrier_stasis_start",
+      "ari_channel_answered",
+      "ari_bridge_created",
+      "ari_bridge_add_channel",
+      "ari_external_media_created",
+      "ari_bridge_add_channel",
+    ]);
+  });
+
+  it("stops at an observed 404 when the base URL omits /api", async () => {
+    const result = await placeD2Call("");
+    expect(result.upstreamPaths).toEqual(["/callcenter/voice/pbx/admissions"]);
+    expect(result.admissions).toMatchObject([{ status_code: 404 }]);
+    expect(result.ariStages).toEqual([
+      "carrier_stasis_start",
+      "ari_channel_hungup",
+    ]);
   });
 });

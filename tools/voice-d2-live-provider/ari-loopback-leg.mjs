@@ -49,6 +49,9 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     this.eventListeners = new Set();
     this.mediaSockets = new Map();
     this.observations = [];
+    // Every channel/bridge id this core has held, keyed as it appears in a
+    // request path. Outlives the resource, so a late request still resolves.
+    this.knownIdByPathSegment = new Map();
   }
 
   checkBasicAuth(authHeader) {
@@ -71,6 +74,30 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     const entry = { kind, at_ms: Date.now(), ...fields };
     this.observations.push(entry);
     this.emit("observation", entry);
+  }
+
+  /**
+   * Records a refused request by fixed category only. The path is never kept;
+   * it is used to look up an id this core already holds, so the refusal can be
+   * tied to its call.
+   */
+  recordRefusedRequest(category, path) {
+    const segment = /^\/ari\/(?:channels|bridges)\/([^/]+)/.exec(path)?.[1];
+    const resourceId = this.knownIdByPathSegment.get(segment);
+    this.#record("ari_request_refused", {
+      category,
+      ...(resourceId ? { resource_id: resourceId } : {}),
+    });
+  }
+
+  /** Registers the worker's media WebSocket for one ExternalMedia leg. */
+  connectMediaSocket(connectionId, ws) {
+    const { sessionId } = this.externalMediaByConnId.get(connectionId);
+    this.mediaSockets.set(connectionId, ws);
+    this.#record("external_media_ws_connected", {
+      connection_id: connectionId,
+    });
+    this.emit("media_ws_connected", { connectionId, sessionId });
   }
 
   emitAriEvent(event) {
@@ -109,7 +136,11 @@ export class AriLoopbackProtocolCore extends EventEmitter {
       vars: {},
     };
     this.channels.set(channelId, channel);
-    this.#record("carrier_stasis_start", { channel_id: channelId });
+    this.knownIdByPathSegment.set(encodeURIComponent(channelId), channelId);
+    this.#record("carrier_stasis_start", {
+      channel_id: channelId,
+      delivered: this.eventListeners.size > 0,
+    });
     this.emitAriEvent({
       type: "StasisStart",
       application: this.stasisAppName,
@@ -152,6 +183,7 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    */
   handleAriHttpRequest({ method, path, query = {}, authHeader }) {
     if (!this.checkBasicAuth(authHeader)) {
+      this.recordRefusedRequest("unauthorized", path);
       return { status: 401, body: { message: "ari_unauthorized" } };
     }
 
@@ -177,6 +209,7 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         channels: [],
       };
       this.bridges.set(bridgeId, bridge);
+      this.knownIdByPathSegment.set(encodeURIComponent(bridgeId), bridgeId);
       this.#record("ari_bridge_created", { bridge_id: bridgeId });
       return { status: 200, body: bridge };
     }
@@ -204,7 +237,10 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         return { status: 404, body: { message: "bridge_not_found" } };
       const ch = query.channel;
       if (ch && !bridge.channels.includes(ch)) bridge.channels.push(ch);
-      this.#record("ari_bridge_add_channel", { bridge_id: bridgeId });
+      this.#record("ari_bridge_add_channel", {
+        bridge_id: bridgeId,
+        channel_id: ch,
+      });
       return { status: 204, body: undefined };
     }
 
@@ -254,9 +290,15 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         closed: false,
       };
       this.channels.set(emChannelId, emRecord);
+      this.knownIdByPathSegment.set(
+        encodeURIComponent(emChannelId),
+        emChannelId,
+      );
       this.externalMediaByConnId.set(connectionId, emRecord);
       this.#record("ari_external_media_created", {
         connection_id: connectionId,
+        channel_id: emChannelId,
+        session_id: sessionId,
         format,
       });
 
@@ -339,6 +381,7 @@ export class AriLoopbackProtocolCore extends EventEmitter {
       }
     }
 
+    this.recordRefusedRequest("unsupported_route", path);
     return { status: 404, body: { message: "ari_route_not_found" } };
   }
 
@@ -820,6 +863,7 @@ export async function startAriLoopbackServer(config) {
     const urlObj = new URL(req.url ?? "/", "http://127.0.0.1");
     if (urlObj.pathname === "/ari/events") {
       if (!core.checkWsApiKey(urlObj)) {
+        core.recordRefusedRequest("unauthorized", urlObj.pathname);
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
         return;
@@ -844,12 +888,8 @@ export async function startAriLoopbackServer(config) {
       }
       const ws = upgradeLoopbackWebSocket(req, socket, head);
       if (!ws) return;
-      core.mediaSockets.set(connectionId, ws);
       ws.sendText(greeting);
-      core.emit("media_ws_connected", {
-        connectionId,
-        sessionId: core.externalMediaByConnId.get(connectionId).sessionId,
-      });
+      core.connectMediaSocket(connectionId, ws);
       ws.on("message", (frame) => {
         const reply = core.handleWorkerMediaFrame(connectionId, frame);
         if (reply) ws.sendText(reply);
@@ -861,6 +901,7 @@ export async function startAriLoopbackServer(config) {
       return;
     }
 
+    core.recordRefusedRequest("unsupported_route", urlObj.pathname);
     socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
     socket.destroy();
   });

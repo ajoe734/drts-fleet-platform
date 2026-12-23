@@ -1493,6 +1493,15 @@ export class VoiceApiClient {
     );
   }
 
+  /** `new URL("/callcenter/…", "https://host/api")` resolves against the
+   * origin and drops `/api`, the prefix apps/api serves these routes under. */
+  private endpointUrl(path: string): URL {
+    const url = new URL(path, this.config.baseUrl);
+    const basePath = new URL(this.config.baseUrl).pathname.replace(/\/+$/, "");
+    url.pathname = `${basePath}${url.pathname}`;
+    return url;
+  }
+
   private async request<T>(
     method: string,
     path: string,
@@ -1509,7 +1518,7 @@ export class VoiceApiClient {
       signal?.throwIfAborted();
       response = await this.raceAgainstAbort(
         signal,
-        fetchImpl(new URL(path, this.config.baseUrl), {
+        fetchImpl(this.endpointUrl(path), {
           method,
           headers: {
             "content-type": "application/json",

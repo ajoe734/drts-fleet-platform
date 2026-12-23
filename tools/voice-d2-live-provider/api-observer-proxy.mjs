@@ -39,12 +39,24 @@ const ALLOWED_OUTCOMES = new Set([
 ]);
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{2,64}$/;
 
+/** Hash of one id inside a JSON body; undefined when it is absent. */
+function hashIdFromBody(bodyText, readId) {
+  try {
+    return hashOpaqueId(readId(JSON.parse(bodyText)));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Classifies a first-party Voice API path into a fixed allowlisted category.
  * Never returns raw session/handoff/confirmation IDs in plain text.
  */
-export function classifyVoiceApiEndpoint(method, pathname) {
+export function classifyVoiceApiEndpoint(method, requestPathname) {
   const normalizedMethod = String(method || "GET").toUpperCase();
+  // apps/api serves these routes under its global `api` prefix. Only the
+  // classification ignores the prefix; the forwarded path keeps it.
+  const pathname = String(requestPathname).replace(/^\/api(?=\/)/, "");
   if (
     normalizedMethod === "POST" &&
     pathname === "/callcenter/voice/pbx/admissions"
@@ -443,6 +455,13 @@ export function createApiObserverCore({
       const reqBody = Buffer.isBuffer(body) ? body : Buffer.from(body ?? "");
       const reqBodyText = reqBody.toString("utf8");
 
+      // Ties an admission to the call it is for, whichever case is active when
+      // it arrives.
+      const providerCallHash =
+        classification.kind === "pbx_admission"
+          ? hashIdFromBody(reqBodyText, (body) => body.providerCallId)
+          : undefined;
+
       const reqMeta =
         classification.kind === "tool_execution"
           ? projectToolExecutionRequest({
@@ -458,8 +477,27 @@ export function createApiObserverCore({
               ...(classification.session_id
                 ? { session_sha256: hashOpaqueId(classification.session_id) }
                 : {}),
+              ...(providerCallHash
+                ? { provider_call_sha256: providerCallHash }
+                : {}),
             };
       onRequest(reqMeta);
+
+      // An admission that never got a usable upstream answer. Other endpoints
+      // stay unreported: tool rows feed the duplicate-dispatch verdicts.
+      const reportAdmissionFailure = (failure, upstreamStatusCode) => {
+        if (classification.kind !== "pbx_admission") return;
+        const obs = {
+          ...reqMeta,
+          admission_failure: failure,
+          ...(upstreamStatusCode === undefined
+            ? {}
+            : { upstream_status_code: upstreamStatusCode }),
+          elapsed_ms: Date.now() - startedAt,
+        };
+        observations.push(obs);
+        onObservation(obs);
+      };
 
       // Forward headers untouched (including real OIDC Authorization), dropping hop-by-hop headers.
       const forwardHeaders = {};
@@ -476,6 +514,7 @@ export function createApiObserverCore({
       }
 
       let upstreamRes;
+      let resBytes;
       try {
         upstreamRes = await fetchImpl(targetUrl, {
           method,
@@ -483,7 +522,10 @@ export function createApiObserverCore({
           body: method === "GET" || method === "HEAD" ? undefined : reqBody,
           redirect: "manual",
         });
+        // A connection lost mid-body is as unusable as one never made.
+        resBytes = Buffer.from(await upstreamRes.arrayBuffer());
       } catch {
+        reportAdmissionFailure("upstream_unreachable");
         return {
           statusCode: 502,
           headers: { "content-type": "application/json" },
@@ -493,7 +535,6 @@ export function createApiObserverCore({
         };
       }
 
-      const resBytes = Buffer.from(await upstreamRes.arrayBuffer());
       const elapsedMs = Date.now() - startedAt;
 
       const headerSha = upstreamRes.headers.get("x-drts-candidate-sha");
@@ -507,6 +548,12 @@ export function createApiObserverCore({
       }
       if (!shaCheck.ok) {
         shaMismatchDetected = true;
+        reportAdmissionFailure(
+          shaCheck.observed_sha === "absent_or_invalid"
+            ? "candidate_version_absent"
+            : "candidate_version_mismatch",
+          upstreamRes.status,
+        );
         return {
           statusCode: 503,
           headers: { "content-type": "application/json" },
@@ -515,6 +562,16 @@ export function createApiObserverCore({
           ),
         };
       }
+
+      const admittedSessionHash =
+        classification.kind === "pbx_admission" &&
+        upstreamRes.status >= 200 &&
+        upstreamRes.status < 300
+          ? hashIdFromBody(
+              resBytes.toString("utf8"),
+              (body) => body.data.sessionId ?? body.data.session_id,
+            )
+          : undefined;
 
       const obs =
         classification.kind === "tool_execution"
@@ -539,6 +596,12 @@ export function createApiObserverCore({
                 : {}),
               ...(classification.http_method
                 ? { http_method: classification.http_method }
+                : {}),
+              ...(providerCallHash
+                ? { provider_call_sha256: providerCallHash }
+                : {}),
+              ...(admittedSessionHash
+                ? { admitted_session_sha256: admittedSessionHash }
                 : {}),
             };
 
