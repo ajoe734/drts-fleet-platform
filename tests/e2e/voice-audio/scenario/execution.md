@@ -394,3 +394,22 @@ JS
 | VA-S03 |    2 | —                      | utt_s03_01                                     | missing_material |      0 |
 | VA-S04 |    1 | —                      | utt_s04_01                                     | missing_material |      0 |
 | VA-S05 |    3 | —                      | —                                              | missing_event    |      0 |
+
+### VOICE-E2E-SCENARIO-001-DEV-11 素材補齊與接回位置
+
+原卡是 `VOICE-E2E-SCENARIO-001`，仍等 `SIP-UA-SPIKE-001` 的 UA 契約與實測，三項外部驗收及 Claude2 獨審不變。合併後把合併 SHA、上表語音齊備的 8 案與剩餘 93 段缺件接回原卡，由 COMPOSE 依[上方介面](#原卡接回位置)使用。本卡只補離線素材，沒有執行 UA、PBX、RTP 或 provider。
+
+基準 `origin/dev` 為 `23d654b26d6874b702334b652067f4fc8e6525a5`，實作提交 `a5e6278cbe662be8cabe77be3295993b63e1d57a`。使用 Node.js 22.23.2 與 eSpeak NG `1.51+dfsg-12build1`，套件解到私有暫存目錄，SHA-256 與 Ubuntu noble 套件索引一致。
+
+| 驗收項                       | 依據與檢查                                                                                                                                                                       | 結果                                                                                                    |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| 工具與語音資料相符           | 新增種子前，以 `seed.mjs --check` 重建既有 3 筆                                                                                                                                  | 7 個檔案逐位元組相符，退出 0                                                                            |
+| 14 筆三個雜湊的來源          | 不經 `sources.mjs`，直接從 `cases-86.json` 取原句，呼叫 eSpeak 與 `wav.mjs` 算出雜湊後才登錄。同一路徑算出的 L01 與既有審定值相同                                                | `seed.mjs --write` 產出的 28 檔與獨立產物逐位元組相符，`--check` 核對 17 筆 35 檔，退出 0               |
+| 7 案 ready，B03 只缺負例分支 | [`timeline.test.mjs`](./timeline.test.mjs) 逐案比對 `media_plan` 與 manifest 的 WAV、PCMU 雜湊。負例改用 VA-B05，逐輪比對缺件                                                    | 7 案 `ready`，B03 只列 `utt_b03_03`                                                                     |
+| 缺件總數                     | [`execution.test.mjs`](./execution.test.mjs) 由編譯器重算，逐案比對不變                                                                                                          | 60 案缺 107 段改為 53 案缺 93 段                                                                        |
+| 錯誤輪次與互換音檔           | [`corpus.test.mjs`](../../../fixtures/voice-audio-e2e/corpus.test.mjs) 將 16 段 TTS 逐一改掛另一個已登錄輪次，並成對互換音檔。程序噪音的負例改為依類型取索引，避免誤取新增的語音 | 皆為 `tts_recipe_audio_mismatch`。在私有副本移除 `validate.mjs` 的 WAV、PCMU 配方比對後，此測試轉為失敗 |
+| 真人 holdout                 | `validate.mjs --require-human-holdout`                                                                                                                                           | 退出 1，真人 0／130                                                                                     |
+
+新增 28 檔共 4,925,416 bytes。`corpus.test.mjs` 由 31 項增為 61 項，本機耗時由 0.9 秒增為 3.5–6.6 秒，真人冒用測試隨素材展開為 34 項，沒有刪減。
+
+`semanticTags` 只標 schema 已有的類別。B02 的行李件數沒有對應列舉值，因此未標。B03 是修改既有訂單，不標 `correction`。
