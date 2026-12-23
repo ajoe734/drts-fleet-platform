@@ -156,6 +156,46 @@ describe("a model that hears a refusal as consent", () => {
     expect(decisions(calls)).toEqual(["unclear"]);
   });
 
+  // Review of e78083b0a: a pause of 800 ms counted as the end of the text.
+  it.each([500, 900, 1_500, 2_400])(
+    "waits %i ms for the rest of a transcript without an end marker",
+    async (gap) => {
+      const calls = await start();
+      say();
+      const wire = await call.judge();
+      wire.message(judged("confirm"));
+      wire.message(turnComplete);
+      wire.message(heard("好"));
+      await pass(gap);
+      expect(decisions(calls)).toEqual([]);
+      wire.message(heard("，不要"));
+      await pass(3_000);
+      expect(decisions(calls)).toEqual(["unclear"]);
+      expect(attested(calls)).toEqual([]);
+      expect(call.spoken()).toEqual([REASK]);
+    },
+  );
+
+  it.each([
+    [1_600, "confirm"],
+    [1_800, "unclear"],
+  ] as const)(
+    "without an end marker, text that arrives after %i ms counts as %s",
+    async (delay, decision) => {
+      const calls = await start();
+      say();
+      const wire = await call.judge();
+      wire.message(judged("confirm"));
+      wire.message(turnComplete);
+      await pass(delay);
+      wire.message(heard("好"));
+      await pass(2_400 - delay);
+      expect(decisions(calls)).toEqual([]);
+      await pass(200);
+      expect(decisions(calls)).toEqual([decision]);
+    },
+  );
+
   it.each(["reject", "correct", "unclear"] as const)(
     "never raises %s because consent was transcribed",
     async (decision) => {

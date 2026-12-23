@@ -8,6 +8,8 @@ import {
   callerFrame,
   callerFrames,
   decisions,
+  echoLine,
+  echoTail,
   fakeApi,
   frameLevels,
   heard,
@@ -15,6 +17,7 @@ import {
   judgedAudio,
   pass,
   promptFrames,
+  scaled,
   settle,
   SILENT_FRAME,
   startCall,
@@ -54,15 +57,16 @@ async function start(options?: CallOptions) {
 }
 
 /** The packets the judgment received, and the decision the API received if
- * both the model and the transcription agree. */
-async function judge() {
+ * the model takes them for consent. By default the transcription agrees. */
+async function judge(transcribe: (levels: number[]) => string = () => "好") {
   const wire = await call.judge();
   const audio = judgedAudio(wire);
+  const levels = frameLevels(audio);
   wire.message(judged("confirm"));
-  wire.message(heard("好", true));
+  wire.message(heard(transcribe(levels), true));
   wire.message(turnComplete);
   await pass(3_000);
-  return { audio, levels: frameLevels(audio) };
+  return { audio, levels };
 }
 
 const near = (level: number) => [level * 0.9 - 8, level * 1.1 + 8] as const;
@@ -116,31 +120,22 @@ describe("audio of the answer that reaches the isolated judgment", () => {
     expect(decisions(calls)).toEqual(["confirm"]);
   });
 
-  it("excludes the echo of the summary's end from an immediate answer", async () => {
-    const echo = (frame: Uint8Array) =>
-      pcm16ToMuLaw(muLawToPcm16(frame).map((s) => Math.round(s * 0.05)));
+  it("excludes the echo of the summary's end from an immediate answer, and asks again", async () => {
     const prompt = promptFrames(100);
-    // The line returns 5 % of the prompt, two packets late.
-    const calls = await start({
-      prompt,
-      line: (i) => (i < 2 ? SILENT_FRAME() : echo(prompt[i - 2]!)),
-    });
-    call.inbound(prompt.slice(-2).map(echo));
+    const calls = await start({ prompt, line: echoLine(prompt, 0.05) });
+    call.inbound(echoTail(prompt, 0.05));
     call.inbound(callerFrames(Array(14).fill(2_000)));
     call.silence();
     const { levels: sent } = await judge();
     expectLevels(sent, Array(14).fill(2_000));
-    expect(decisions(calls)).toEqual(["confirm"]);
+    // A quiet 不 may hide under that echo.
+    expect(decisions(calls)).toEqual(["unclear"]);
   });
 
   it("drops a faint replay of the summary and cannot trust the consent after it", async () => {
     const prompt = promptFrames(100);
     const calls = await start({ prompt });
-    const replay = prompt
-      .slice(40, 52)
-      .map((frame) =>
-        pcm16ToMuLaw(muLawToPcm16(frame).map((s) => Math.round(s * 0.05))),
-      );
+    const replay = prompt.slice(40, 52).map((frame) => scaled(frame, 0.05));
     call.inbound(replay);
     call.inbound(callerFrames(Array(14).fill(2_000)));
     call.silence();
@@ -223,13 +218,7 @@ describe("audio of the answer that reaches the isolated judgment", () => {
 
   it("still discards an answer which starts with a loud replay of the summary", async () => {
     const calls = await start();
-    call.inbound(
-      call.prompt
-        .slice(40, 52)
-        .map((frame) =>
-          pcm16ToMuLaw(muLawToPcm16(frame).map((s) => Math.round(s * 0.5))),
-        ),
-    );
+    call.inbound(call.prompt.slice(40, 52).map((frame) => scaled(frame, 0.5)));
     call.inbound(callerFrames(Array(14).fill(2_000)));
     call.silence();
     await settle();
@@ -247,6 +236,157 @@ describe("audio of the answer that reaches the isolated judgment", () => {
     expect(call.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
     expect(decisions(calls)).toEqual([]);
   });
+
+  // Review of e78083b0a: the quiet 不 of 不對 was taken for silence whenever
+  // the line had returned a little of the summary, and 對 then confirmed.
+  describe.each([0.03, 0.05, 0.1])(
+    "on a line that returns %f of it",
+    (gain) => {
+      const prompt = promptFrames(100);
+      /** The summary has really been played, and its echo has come back. */
+      async function played(line = echoLine(prompt, gain)) {
+        const calls = await start({
+          prompt,
+          line,
+          beforeArm: () => pass(2_000),
+        });
+        call.inbound(echoTail(prompt, gain));
+        return calls;
+      }
+      /** Silence as it arrives on a call, one packet every 20 ms. */
+      function wait(ms: number, frame = SILENT_FRAME) {
+        for (let i = 0; i < ms / 20; i++) {
+          call.inbound([frame()]);
+          vi.advanceTimersByTime(20);
+        }
+      }
+      const spoken = {
+        "at the onset": (quiet: number) => [
+          ...Array(9).fill(quiet),
+          ...Array(14).fill(2_000),
+        ],
+        "in the middle": (quiet: number) => [
+          ...Array(8).fill(1_500),
+          ...Array(8).fill(quiet),
+          ...Array(10).fill(1_500),
+        ],
+      };
+
+      describe.each([
+        ["right after it", 0],
+        ["1 s later", 1_000],
+      ] as const)("%s", (_when, delay) => {
+        it.each(
+          [120, 180, 250, 320, 380].flatMap((quiet) => [
+            ["at the onset", quiet] as const,
+            ["in the middle", quiet] as const,
+          ]),
+        )("never confirms with a quiet 不 %s, %i RMS", async (place, quiet) => {
+          const calls = await played();
+          wait(delay);
+          const levels = spoken[place](quiet);
+          call.inbound(callerFrames(levels));
+          call.silence();
+          await settle();
+          if (gain === 0.1 && !delay && place === "in the middle") {
+            // This echo reaches the VAD threshold itself. An answer without
+            // a pause after it opens no judgment, so nothing can confirm.
+            expect(call.wires).toHaveLength(1);
+            expect(decisions(calls)).toEqual([]);
+            return;
+          }
+          // The transcription double hears 不 only if it was sent.
+          const { levels: sent } = await judge((heardLevels) =>
+            heardLevels.filter((l) => l > 64 && l < 400).length >= 8
+              ? "不對"
+              : "對",
+          );
+          expect(decisions(calls)).toEqual(["unclear"]);
+          expect(calls.some((c) => c.context.confirmationUtterance)).toBe(
+            false,
+          );
+          expect(call.spoken()).toEqual(["CONFIRMATION_ANSWER_DISCARDED"]);
+          // No echo can return after a second, so nothing may be missing.
+          if (delay) expectLevels(sent, levels);
+        });
+      });
+
+      it("confirms a natural consent 1 s later, without any echo or loss", async () => {
+        const calls = await played();
+        wait(1_000);
+        call.inbound(callerFrames(CONFIRM));
+        call.silence(20);
+        const { levels: sent } = await judge();
+        expectLevels(sent, audible(CONFIRM.slice(4, 52)));
+        expect(decisions(calls)).toEqual(["confirm"]);
+      });
+
+      it("confirms over steady noise 1 s later, without adding the noise", async () => {
+        const noise = () => callerFrame(90, 611);
+        const mixed = (frame: Uint8Array) => {
+          const other = muLawToPcm16(noise());
+          return pcm16ToMuLaw(muLawToPcm16(frame).map((s, i) => s + other[i]!));
+        };
+        const echo = echoLine(prompt, gain);
+        const calls = await played((i) => mixed(echo(i)));
+        wait(1_000, noise);
+        call.inbound(callerFrames(Array(14).fill(2_000)));
+        call.inbound(Array.from({ length: 16 }, noise));
+        const { levels: sent } = await judge();
+        expectLevels(sent, Array(14).fill(2_000));
+        expect(decisions(calls)).toEqual(["confirm"]);
+      });
+
+      it.each([
+        [980, "unclear"],
+        [1_000, "confirm"],
+      ] as const)(
+        "allows %i ms for the echo to return",
+        async (delay, decision) => {
+          const calls = await played();
+          wait(delay);
+          call.inbound(callerFrames([100, ...Array(14).fill(2_000)]));
+          call.silence();
+          await judge();
+          expect(decisions(calls)).toEqual([decision]);
+        },
+      );
+
+      it.each([
+        ["right after", 0, "unclear"],
+        ["1 s after", 1_000, "confirm"],
+      ] as const)(
+        "applies the same to an answer %s the repeated question",
+        async (_name, delay, decision) => {
+          const calls = await played();
+          wait(1_000);
+          call.inbound(callerFrames(Array(14).fill(2_000)));
+          call.silence();
+          await judge(() => "要");
+          const first = decisions(calls).length;
+          call.speak(1_000);
+          await pass(1_000);
+          const own = call.played.slice(-2).map((frame) => scaled(frame, gain));
+          call.inbound(own);
+          wait(delay);
+          call.inbound(callerFrames([100, ...Array(14).fill(2_000)]));
+          call.silence();
+          if (gain === 0.1 && !delay) {
+            // Loud echo again: no judgment, but the caller is asked again.
+            await settle();
+            expect(decisions(calls)).toHaveLength(first);
+            expect(call.spoken()).toEqual([
+              "CONFIRMATION_ANSWER_DISCARDED",
+              "CONFIRMATION_ANSWER_DISCARDED",
+            ]);
+            return;
+          }
+          await judge();
+          expect(decisions(calls).slice(first)).toEqual([decision]);
+        },
+      );
+    },
+  );
 
   // VOICE_CONFIRM_CORPUS names a directory of G.711 files. Writes exactly
   // what the judgment received to VOICE_CONFIRM_CAPTURE for a local ASR.

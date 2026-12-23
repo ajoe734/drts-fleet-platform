@@ -256,15 +256,25 @@ const MAX_PENDING_INBOUND_AUDIO_FRAMES = 200;
 const MAX_CONFIRMATION_INPUT_BYTES = 8 * INBOUND_G711_SAMPLE_RATE_HZ;
 
 // VOICE-CONFIRM-REJECT-MISHEARD-20261223: a syllable such as 不 can stay
-// below the VAD threshold. Recover it from the packets around the VAD run,
-// but only where the line itself shows that it is not our own readback.
+// below the VAD threshold. Recover it from the packets around the VAD run.
+// What cannot be told apart from our own readback is never taken for silence:
+// it makes the answer uncertain, and an uncertain answer never confirms.
 /** Same floor as the echo reference. Quieter packets are silence. */
 const MIN_AUDIBLE_LEVEL = 64;
-/** The caller must exceed twice the 95th percentile of what the leg returned
- * during playback. One click must not hide the caller, and the loudest packet
- * of a prompt stays within twice its own 95th percentile. */
-const CALLER_OVER_LINE = 2;
-const LINE_PERCENTILE = 0.95;
+/** How long after our last audio its echo may still arrive. ITU-T G.114 plans
+ * for at most 400 ms one way. The rest covers jitter buffers and clock error. */
+const ECHO_RETURN_MS = 1_000;
+/** During that time the caller must exceed twice the 95th percentile of what
+ * the leg returned during playback. One click must not hide the caller, and
+ * the loudest packet of a prompt stays within twice its own 95th percentile. */
+const CALLER_OVER_ECHO = 2;
+const LOUD_PERCENTILE = 0.95;
+/** Steady noise fills the pauses of the prompt as well, an echo does not. It
+ * stays within both of these margins. The second one bounds it on a line that
+ * also returns an echo. */
+const NOISE_OVER_LOUD = 1.25;
+const NOISE_OVER_QUIET = 2;
+const QUIET_PERCENTILE = 0.05;
 /** Half a second of carrier packets during playback makes a measurement. */
 const MIN_LINE_PACKETS = 25;
 /** At most one second before the VAD onset. */
@@ -472,8 +482,13 @@ export class NativeVoiceCallRoute {
   private answerLead: AnswerLead | undefined;
   // Packet levels this carrier leg returned while only our readback was
   // playing: line noise and any echo of the prompt.
-  private idleLine: { levels: number[]; playoutEnd: number; sorted: boolean } =
-    { levels: [], playoutEnd: 0, sorted: false };
+  private idleLine: { levels: number[]; sorted: boolean } = {
+    levels: [],
+    sorted: false,
+  };
+  /** Estimated end of everything this leg was given to play, on the clock of
+   * `arrivedAt`. */
+  private outputEnd = 0;
   private confirmationWatch: ConfirmationWatch | undefined;
   private confirmationFailures:
     | { proposalRef: string; count: number }
@@ -546,6 +561,7 @@ export class NativeVoiceCallRoute {
         // one both the call-wide history and this readback's own reference
         // stamp this exact chunk with (VOICE-ECHO-PLAYOUT-CLOCK-20261221).
         const sentAt = history.estimatePlayoutStart(chunk.length);
+        this.outputEnd = sentAt + chunk.length / 8;
         history.recordSent(responseId, chunk, sentAt);
         if (
           this.echoReference &&
@@ -600,7 +616,10 @@ export class NativeVoiceCallRoute {
           // flush could make a still-draining leg look emptied, which
           // would underestimate (shrink) the next turn's playout instead
           // of only ever widening it (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1).
-          if (flushed) this.recentOutput?.resetPlayoutClock();
+          if (flushed) {
+            this.recentOutput?.resetPlayoutClock();
+            this.outputEnd = Math.min(this.outputEnd, performance.now());
+          }
           if (
             this.confirmationDecision &&
             this.completedReadback &&
@@ -952,16 +971,16 @@ export class NativeVoiceCallRoute {
     return this.options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD;
   }
 
-  /** True for sound clearly above what this leg returned while only our own
-   * readback was playing, false for silence and line noise, undefined when
-   * there is no such measurement to exclude our own voice. */
+  /** True for sound the caller made, false for silence and steady line noise.
+   * Undefined for anything else that is audible: our own echo may still be
+   * returning at this level, or the line was never measured. */
   private assessCallerLevel(
     pcm: Int16Array,
     arrivedAt: number,
   ): boolean | undefined {
     const line = this.idleLine;
     const level = audibleLevel(pcm);
-    if (this.activeReadbackCancel && arrivedAt < line.playoutEnd) {
+    if (this.activeReadbackCancel && arrivedAt < this.outputEnd) {
       // Also assessed below: a quiet answer may start over the last words.
       line.levels.push(level);
       line.sorted = false;
@@ -972,14 +991,29 @@ export class NativeVoiceCallRoute {
       line.levels.sort((a, b) => a - b);
       line.sorted = true;
     }
-    const ceiling =
-      line.levels[Math.floor(LINE_PERCENTILE * (line.levels.length - 1))]!;
-    return level >= CALLER_OVER_LINE * ceiling;
+    const percentile = (share: number) =>
+      line.levels[Math.floor(share * (line.levels.length - 1))]!;
+    const loud = percentile(LOUD_PERCENTILE);
+    if (
+      level <
+      Math.min(
+        NOISE_OVER_LOUD * loud,
+        NOISE_OVER_QUIET * percentile(QUIET_PERCENTILE),
+      )
+    )
+      return false;
+    // Once no echo can arrive any more, how loud it was must not exclude the
+    // caller. Until then the two cannot be told apart by level.
+    return arrivedAt >= this.outputEnd + ECHO_RETURN_MS ||
+      level >= CALLER_OVER_ECHO * loud
+      ? true
+      : undefined;
   }
 
   /** Keep the audible packets that lead into a VAD onset. A run which began
-   * before arming, exceeds the bound or repeats our own waveform is dropped,
-   * and a consent that follows it without a pause cannot be trusted. */
+   * before arming, may be our echo, exceeds the bound or repeats our own
+   * waveform is dropped, and a consent that follows it without a pause cannot
+   * be trusted. */
   private collectAnswerLead(
     chunk: Uint8Array,
     pcm: Int16Array,
@@ -1005,8 +1039,8 @@ export class NativeVoiceCallRoute {
       return;
     }
     this.answerLead = lead;
-    // The level already excludes echo as loud as this line has shown. Also
-    // drop a definite copy of our own speech. Never spend a strict scan.
+    // Level and time already exclude the echo this line has shown. Also drop
+    // a definite copy of our own speech. Never spend a strict scan.
     if (
       !lead.lost &&
       echo.checkAnswerPacket(
@@ -2505,7 +2539,7 @@ export class NativeVoiceCallRoute {
         const readbackSequence = ++this.readbackPlaybackSeq;
         const readbackGeneration = this.fence.getGeneration();
         const readbackCancel = new AbortController();
-        this.idleLine = { levels: [], playoutEnd: 0, sorted: false };
+        this.idleLine = { levels: [], sorted: false };
         this.activeReadbackCancel = readbackCancel;
         this.armedConfirmationProposalRef = event.proposal.args.proposal_ref;
         const readbackSignal = AbortSignal.any([
@@ -2537,7 +2571,7 @@ export class NativeVoiceCallRoute {
               // echo window sees this readback's trailing frames as
               // recently played, not as sent a whole readback ago.
               const sentAt = history.estimatePlayoutStart(frame.length);
-              this.idleLine.playoutEnd = sentAt + frame.length / 8;
+              this.outputEnd = sentAt + frame.length / 8;
               reference.recordSent(frame, sentAt);
               history.recordSent(readbackSequence, frame, sentAt);
             }
@@ -2567,6 +2601,7 @@ export class NativeVoiceCallRoute {
             );
             if (delta > 0)
               reference.shiftSentAtFrom(readbackPlayoutBaseline, delta);
+            this.outputEnd = Math.max(this.outputEnd, performance.now());
           }
           if (
             readbackSignal.aborted ||

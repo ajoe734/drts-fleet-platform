@@ -68,8 +68,10 @@ export const settle = async (rounds = 12) => {
 
 export async function until(ready: () => boolean, what: string) {
   // The clock may be faked. Real I/O still completes between these turns.
+  const started = process.hrtime.bigint();
   for (let i = 0; !ready(); i++) {
-    if (i > 20_000) throw new Error(`Timed out: ${what}`);
+    if (i > 20_000 && process.hrtime.bigint() - started > 5_000_000_000n)
+      throw new Error(`Timed out: ${what}`);
     await settle(1);
   }
 }
@@ -102,6 +104,19 @@ export function callerFrame(rms: number, frequency = 329): Uint8Array {
 
 export const callerFrames = (levels: readonly number[], frequency?: number) =>
   levels.map((rms) => callerFrame(rms, frequency));
+
+/** The same packet at a fraction of its level. */
+export const scaled = (frame: Uint8Array, gain: number) =>
+  pcm16ToMuLaw(muLawToPcm16(frame).map((s) => Math.round(s * gain)));
+
+/** A line that returns part of what it plays, two packets late. The last two
+ * packets of the echo arrive after the summary: see `echoTail`. */
+export const echoLine =
+  (prompt: readonly Uint8Array[], gain: number) =>
+  (index: number): Uint8Array =>
+    index < 2 || !gain ? SILENT_FRAME() : scaled(prompt[index - 2]!, gain);
+export const echoTail = (prompt: readonly Uint8Array[], gain: number) =>
+  gain ? prompt.slice(-2).map((frame) => scaled(frame, gain)) : [];
 
 export type Api = Pick<
   VoiceApiClient,

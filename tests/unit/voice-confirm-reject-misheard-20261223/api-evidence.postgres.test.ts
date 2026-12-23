@@ -29,12 +29,18 @@ import {
 } from "../voice-r03-callback-recipient-20261210/verified-callback";
 import {
   callerFrames,
+  echoLine,
+  echoTail,
+  frameLevels,
   heard,
   judged,
+  judgedAudio,
+  promptFrames,
   startCall,
   turnComplete,
   type Api,
   type Call,
+  type CallOptions,
 } from "./harness";
 
 const require = createRequire(
@@ -172,7 +178,7 @@ describe.skipIf(!connectionString)(
     }, 30_000);
 
     /** A call whose only pending request is a verified callback. */
-    async function start() {
+    async function start(options: CallOptions = {}) {
       const sid = randomUUID();
       const resourceScopeId = randomUUID();
       const callId = randomUUID();
@@ -295,7 +301,11 @@ describe.skipIf(!connectionString)(
           }),
         }),
       };
-      const current = (call = startCall(api, { sessionId: sid, proposalRef }));
+      const current = (call = startCall(api, {
+        ...options,
+        sessionId: sid,
+        proposalRef,
+      }));
       await current.present();
       const row = (await repository.findActiveSessionConfirmation(sid))!;
       expect(row.state).toBe("awaiting_answer");
@@ -308,16 +318,21 @@ describe.skipIf(!connectionString)(
         confirmationId: row.confirmationId,
         async answer(
           decision: "confirm" | "reject" | "correct" | "unclear",
-          text: string,
+          text: string | ((sent: number[]) => string),
+          levels = [150, 300, ...Array(14).fill(2_000)],
         ) {
           const count = results.length;
           const prompts = current.spoken().length;
-          current.inbound(callerFrames([150, 300, ...Array(14).fill(2_000)]));
+          current.inbound(callerFrames(levels));
           current.silence();
           const wire = await current.judge();
+          const said =
+            typeof text === "string"
+              ? text
+              : text(frameLevels(judgedAudio(wire)));
           wire.message(judged(decision, proposalRef));
           wire.message(turnComplete);
-          wire.message(heard(text, true));
+          wire.message(heard(said, true));
           await expect
             .poll(() => results.length, { timeout: 5_000 })
             .toBe(count + 1);
@@ -396,6 +411,58 @@ describe.skipIf(!connectionString)(
         const stored = await f.stored();
         expect(stored).toMatchObject({ effects: 0, consumed: 0 });
         expect(stored.proposal).not.toBe("awaiting_confirmation");
+      },
+    );
+
+    // Review of e78083b0a: 3 % and 5 % stored a callback here. The clock is
+    // real, so the later answer really comes 1 s after the summary.
+    describe.each([0.03, 0.05, 0.1])(
+      "on a line that returns %f of the summary",
+      (gain) => {
+        const prompt = promptFrames(100);
+        const quietOnset = [
+          ...[110, 180, 260, 310, 240, 120, 20, 10, 15, 900, 1_500, 1_200],
+          ...Array(8).fill(1_000),
+        ];
+        const echoing = () =>
+          start({
+            prompt,
+            line: echoLine(prompt, gain),
+            beforeArm: () => new Promise((done) => setTimeout(done, 2_000)),
+          });
+        it.each([
+          ["right after it", 0],
+          ["1 s later", 1_000],
+        ])(
+          "stores nothing when a quiet 不 opens 不對 %s",
+          async (_when, delay) => {
+            const f = await echoing();
+            f.call.inbound(echoTail(prompt, gain));
+            f.call.silence(delay / 20);
+            await new Promise((done) => setTimeout(done, delay));
+            // The transcription double hears 不 only if it was sent.
+            const result = await f.answer(
+              "confirm",
+              (sent) => (sent.length === quietOnset.length ? "不對" : "對"),
+              quietOnset,
+            );
+            expect(result).toMatchObject({
+              outcome: "ok",
+              data: { decision_status: "unclear" },
+            });
+            expect(f.contexts[0]!.confirmationUtterance).toBeUndefined();
+            expect(f.call.spoken()).toEqual([REASK]);
+            expect(await f.stored()).toEqual(untouched);
+          },
+        );
+        it("still accepts a quiet but clear consent 1 s later", async () => {
+          const f = await echoing();
+          f.call.inbound(echoTail(prompt, gain));
+          f.call.silence(50);
+          await new Promise((done) => setTimeout(done, 1_000));
+          expect((await f.answer("confirm", "好")).outcome).toBe("ok");
+          expect(await f.stored()).toEqual(confirmed);
+        });
       },
     );
 

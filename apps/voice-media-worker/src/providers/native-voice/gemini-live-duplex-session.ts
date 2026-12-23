@@ -40,7 +40,9 @@ const SPOKEN_EVENT_PROMPTS: Readonly<Record<string, string>> = {
 };
 
 // The transcription is sent independently of the tool call and the end of
-// the turn. Wait for its end, or for a pause if the provider omits it.
+// the turn, and the provider may omit the mark at its end. Without that mark
+// a pause proves nothing: 好 may still be followed by 不要. Then use the whole
+// limit, and only a text which has not changed for the last part of it.
 const TRANSCRIPT_LIMIT_MS = 2_500;
 const TRANSCRIPT_PAUSE_MS = 800;
 const TRANSCRIPT_FINISHED_PAUSE_MS = 200;
@@ -476,13 +478,18 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         resolve(text);
       };
       const abandon = () => finish();
-      const limit = setTimeout(abandon, TRANSCRIPT_LIMIT_MS);
+      let settled: string | undefined;
+      const limit = setTimeout(() => finish(settled), TRANSCRIPT_LIMIT_MS);
       const check = () => {
         const { text, finished } = this.isolatedTranscript;
         clearTimeout(pause);
+        settled = undefined;
         if (text.trim())
           pause = setTimeout(
-            () => finish(text),
+            () => {
+              settled = text;
+              if (finished) finish(text);
+            },
             finished ? TRANSCRIPT_FINISHED_PAUSE_MS : TRANSCRIPT_PAUSE_MS,
           );
       };
