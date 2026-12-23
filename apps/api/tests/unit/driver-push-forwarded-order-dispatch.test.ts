@@ -976,74 +976,94 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
 describe.skipIf(!REAL_DATABASE_URL)(
   "forwarded order push against real PostgreSQL",
   () => {
+    const databases: DatabaseService[] = [];
+    let pushes: Array<{ driverId: string; sent: any; latest: any }>;
+
+    async function replica() {
+      const { Pool } = await vi.importActual<typeof import("pg")>("pg");
+      const { ForwarderUrgentPushDispatcher } =
+        await import("../../src/modules/forwarder/forwarder-urgent-push.dispatcher");
+      const database = new DatabaseService(
+        new Pool({ connectionString: REAL_DATABASE_URL }),
+      );
+      databases.push(database);
+      const repository = new ForwarderRepository(database);
+      const adapter = new SandboxAdapter();
+      const forwarder = new ForwarderService(
+        {} as never,
+        new AuditNotificationService(),
+        [adapter],
+        repository,
+        undefined,
+        undefined,
+        undefined,
+        new ForwarderUrgentPushDispatcher(
+          {
+            isEnabled: () => true,
+            sendUrgentInstruction: async ({
+              driverId,
+              instruction,
+              resolveLatestInstruction,
+            }: any) => {
+              const latest = await resolveLatestInstruction({ driverId });
+              pushes.push({
+                driverId,
+                sent: instruction,
+                latest: latest.instruction,
+              });
+            },
+          } as never,
+          repository,
+        ),
+      );
+      return { forwarder, repository, database, adapter };
+    }
+
+    beforeEach(() => {
+      pushes = [];
+    });
+
     it.each(TERMINALS)(
       "requests one %s push per accepting driver across concurrent replicas",
       async (terminal) => {
-        const { Pool } = await vi.importActual<typeof import("pg")>("pg");
-        const { ForwarderUrgentPushDispatcher } =
-          await import("../../src/modules/forwarder/forwarder-urgent-push.dispatcher");
         const mirrorOrderId = randomUUID();
-        const drivers = [randomUUID(), randomUUID(), randomUUID()].sort();
-        const [first, second] = drivers as [string, string, string];
-        const pushes: any[] = [];
-        const databases: DatabaseService[] = [];
-        const replica = () => {
-          const database = new DatabaseService(
-            new Pool({ connectionString: REAL_DATABASE_URL }),
-          );
-          databases.push(database);
-          const repository = new ForwarderRepository(database);
-          const dispatcher = new ForwarderUrgentPushDispatcher(
-            {
-              isEnabled: () => true,
-              sendUrgentInstruction: async (input: any) => {
-                const latest = await input.resolveLatestInstruction({
-                  driverId: input.driverId,
-                });
-                pushes.push({
-                  driverId: input.driverId,
-                  sent: input.instruction,
-                  latest: latest.instruction,
-                });
-              },
-            } as never,
-            repository,
-          );
-          const forwarder = new ForwarderService(
-            {} as never,
-            new AuditNotificationService(),
-            [new SandboxAdapter()],
-            repository,
-            undefined,
-            undefined,
-            undefined,
-            dispatcher,
-          );
-          return { forwarder, repository, database };
-        };
-        const [one, two] = [replica(), replica()];
+        const drivers = [randomUUID(), randomUUID()].sort() as [string, string];
+        const replicas = [await replica(), await replica()] as const;
+        const [{ repository, database }] = replicas;
         try {
-          await one.repository.persistChanges({
+          await repository.persistChanges({
             forwardedOrders: [
               seedOrder({
                 mirrorOrderId,
                 externalOrderId: mirrorOrderId,
-                candidateDriverIds: drivers,
+                candidateDriverIds: [...drivers, VIEWER],
               }),
             ],
           });
-          for (const { forwarder } of [one, two])
-            await forwarder.onModuleInit();
-          await Promise.all([
-            one.forwarder.relayDriverAccept(mirrorOrderId, { driverId: first }),
-            two.forwarder.relayDriverAccept(mirrorOrderId, {
-              driverId: second,
-            }),
-          ]);
-          await new Promise((resolve) => setTimeout(resolve, 5));
+          for (const { forwarder } of replicas) await forwarder.onModuleInit();
+
+          // Hold both provider calls until each accept is durably dispatched.
+          let sent = 0;
+          let release!: () => void;
+          const bothSent = new Promise<void>((resolve) => (release = resolve));
+          for (const { adapter } of replicas) {
+            const accept = adapter.accept.bind(adapter);
+            vi.spyOn(adapter, "accept").mockImplementation(async (input) => {
+              if (++sent === drivers.length) release();
+              await bothSent;
+              return accept(input);
+            });
+          }
+          await Promise.all(
+            replicas.map(({ forwarder }, index) =>
+              forwarder.relayDriverAccept(mirrorOrderId, {
+                driverId: drivers[index]!,
+              }),
+            ),
+          );
 
           const replies = await Promise.all(
-            [one, two].map(({ forwarder }) =>
+            replicas.map(({ forwarder }) =>
               forwarder.syncNativeStatus(mirrorOrderId, {
                 nativeStatus: terminal,
               }),
@@ -1053,91 +1073,52 @@ describe.skipIf(!REAL_DATABASE_URL)(
             terminal,
             terminal,
           ]);
-          const accepted = Object.keys(
-            (await one.repository.findOrderByMirrorId(mirrorOrderId))!
-              .acceptRelayClaims!,
-          ).sort();
-          expect(accepted.length).toBeGreaterThan(0);
-          await vi.waitFor(() => expect(pushes).toHaveLength(accepted.length));
-
-          await two.forwarder.syncNativeStatus(mirrorOrderId, {
+          await vi.waitFor(() => expect(pushes).toHaveLength(drivers.length));
+          await replicas[1].forwarder.syncNativeStatus(mirrorOrderId, {
             nativeStatus: terminal,
           });
           await new Promise((resolve) => setTimeout(resolve, 100));
           expect(pushes.map(({ driverId }) => driverId).sort()).toEqual(
-            accepted,
+            drivers,
           );
-          for (const { sent } of pushes)
-            expect(sent).toMatchObject({
-              kind: terminal,
-              instructionId: `inst:task:${mirrorOrderId}:${terminal}`,
-            });
         } finally {
-          await one.database.query(
+          await database.query(
             "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1",
             [mirrorOrderId],
           );
-          for (const database of databases) await database.onModuleDestroy();
+          for (const item of databases.splice(0)) await item.onModuleDestroy();
         }
       },
       20_000,
     );
 
     it("reads the committed order back as the same instruction", async () => {
-      const { Pool } = await vi.importActual<typeof import("pg")>("pg");
-      const { ForwarderUrgentPushDispatcher } =
-        await import("../../src/modules/forwarder/forwarder-urgent-push.dispatcher");
       const mirrorOrderId = randomUUID();
-      const database = new DatabaseService(
-        new Pool({ connectionString: REAL_DATABASE_URL }),
-      );
-      const repository = new ForwarderRepository(database);
-      const pushes: any[] = [];
-      const forwarder = new ForwarderService(
-        {} as never,
-        new AuditNotificationService(),
-        [new SandboxAdapter()],
-        repository,
-        undefined,
-        undefined,
-        undefined,
-        new ForwarderUrgentPushDispatcher(
-          {
-            isEnabled: () => true,
-            sendUrgentInstruction: async (input: any) => {
-              const latest = await input.resolveLatestInstruction({
-                driverId: input.driverId,
-              });
-              pushes.push([input.instruction, latest.instruction]);
-            },
-          } as never,
-          repository,
-        ),
-      );
+      const { forwarder, repository, database } = await replica();
       try {
         await repository.persistChanges({
           forwardedOrders: [
-            seedOrder({
-              mirrorOrderId,
-              externalOrderId: mirrorOrderId,
-              candidateDriverIds: [A],
-            }),
+            seedOrder({ mirrorOrderId, externalOrderId: mirrorOrderId }),
           ],
         });
         await forwarder.onModuleInit();
         await forwarder.relayDriverAccept(mirrorOrderId, { driverId: A });
-        await new Promise((resolve) => setTimeout(resolve, 5));
         await forwarder.syncNativeStatus(mirrorOrderId, {
           nativeStatus: "cancelled_by_platform",
         });
         await vi.waitFor(() => expect(pushes).toHaveLength(1));
-        expect(pushes[0][1]).toEqual(pushes[0][0]);
+        expect(pushes[0]!.sent).toMatchObject({
+          driverId: A,
+          kind: "cancelled_by_platform",
+          instructionId: `inst:task:${mirrorOrderId}:cancelled_by_platform`,
+        });
+        expect(pushes[0]!.latest).toEqual(pushes[0]!.sent);
       } finally {
         await database.query(
           "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1",
           [mirrorOrderId],
         );
-        await database.onModuleDestroy();
+        for (const item of databases.splice(0)) await item.onModuleDestroy();
       }
     });
   },
