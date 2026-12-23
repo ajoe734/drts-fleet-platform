@@ -229,6 +229,8 @@ class PhoneBrowser {
           (target.__toApp as (data: string) => void)(data),
       };
     });
+    // Init scripts run on navigation only, and setContent() does not navigate.
+    await page.goto("about:blank");
     interface WebViewProps {
       ref?: React.Ref<unknown>;
       source: { html: string };
