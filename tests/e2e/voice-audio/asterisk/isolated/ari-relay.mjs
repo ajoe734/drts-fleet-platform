@@ -23,18 +23,38 @@ export function frameReader(onFrame) {
       if (pending.length < start) return;
       if (length === 126) length = pending.readUInt16BE(2);
       if (length === 127) length = Number(pending.readBigUInt64BE(2));
-      if (pending[1] & 0x80) start += 4;
+      const masked = Boolean(pending[1] & 0x80);
+      if (masked) start += 4;
       const end = start + length;
       if (pending.length < end) return;
+      const payload = Buffer.from(pending.subarray(start, end));
+      if (masked) {
+        const key = pending.subarray(start - 4, start);
+        for (let at = 0; at < length; at++) payload[at] ^= key[at % 4];
+      }
       onFrame({
         final: Boolean(pending[0] & 0x80),
         opcode: pending[0] & 0x0f,
-        payload: pending.subarray(start, end),
+        payload,
         bytes: pending.subarray(0, end),
       });
       pending = pending.subarray(end);
     }
   };
+}
+
+/** Joins fragments and passes on text messages. Audio is binary and is skipped. */
+function textReader(onText) {
+  let parts = [];
+  let isText = false;
+  return frameReader(({ final, opcode, payload }) => {
+    if (opcode > 0x2) return;
+    if (opcode) isText = opcode === 0x1;
+    if (isText) parts.push(payload);
+    if (!final) return;
+    if (isText) onText(Buffer.concat(parts).toString("utf8"));
+    parts = [];
+  });
 }
 
 /** Holds bytes until the blank line that ends an HTTP header. */
@@ -59,8 +79,15 @@ function headerThen(onHeader, onBody) {
 /**
  * Listens on `port` and forwards to `target`, both on 127.0.0.1. `onEvent` gets
  * each ARI event's text. `onGap` is called when events may have been missed.
+ * `onMediaText` gets who sent each text message on a call's media socket.
  */
-export async function startAriRelay({ port, target, onEvent, onGap }) {
+export async function startAriRelay({
+  port,
+  target,
+  onEvent,
+  onGap,
+  onMediaText,
+}) {
   const sockets = new Set();
   let closing = false;
   let markConnected;
@@ -71,17 +98,9 @@ export async function startAriRelay({ port, target, onEvent, onGap }) {
     if (!/^GET \S*[?&]subscribeAll=true[& ]/u.test(request)) {
       onGap("no_subscribe_all");
     }
-    let text = [];
-    const fromPbx = frameReader(({ final, opcode, payload }) => {
-      if (opcode > 0x2) return;
-      text.push(Buffer.from(payload));
-      if (!final) return;
-      onEvent(Buffer.concat(text).toString("utf8"));
-      text = [];
-    });
     const answered = headerThen((header) => {
       if (/^HTTP\/1\.1 101 /u.test(header.toString("latin1"))) markConnected();
-    }, fromPbx);
+    }, textReader(onEvent));
     upstream.on("data", (chunk) => {
       if (client.writable) client.write(chunk);
       answered(chunk);
@@ -119,6 +138,19 @@ export async function startAriRelay({ port, target, onEvent, onGap }) {
           upstream.on("close", () => client.destroy());
           client.on("close", () => upstream.destroy());
           fromWorker = (chunk) => upstream.write(chunk);
+          if (/^GET \/media\//u.test(request)) {
+            const read = (from) =>
+              textReader((text) => onMediaText({ from, text }));
+            upstream.on(
+              "data",
+              headerThen(() => {}, read("pbx")),
+            );
+            const copy = read("worker");
+            fromWorker = (chunk) => {
+              upstream.write(chunk);
+              copy(chunk);
+            };
+          }
         },
         (chunk) => fromWorker(chunk),
       ),

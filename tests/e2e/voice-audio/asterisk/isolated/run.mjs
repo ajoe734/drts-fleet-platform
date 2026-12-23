@@ -376,6 +376,7 @@ async function runCall(
   const gaps = [];
   let toProbes = () => {};
   let interruptProbes = () => {};
+  const facts = { mediaText: [] };
   const relay = await startAriRelay({
     port: PORTS.relay,
     target: PORTS.ari,
@@ -387,11 +388,11 @@ async function runCall(
       gaps.push(reason);
       interruptProbes();
     },
+    onMediaText: (message) => facts.mediaText.push(message),
   });
   const abort = new AbortController();
   const ua = { frames: 0 };
   const children = {};
-  const facts = {};
 
   function resources() {
     const starts = events

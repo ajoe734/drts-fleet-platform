@@ -95,11 +95,13 @@ describe("startAriRelay", () => {
     });
     const events: string[] = [];
     const gaps: string[] = [];
+    const media: object[] = [];
     const relay = await startAriRelay({
       port: 0,
       target: (server.address() as AddressInfo).port,
       onEvent: (event: string) => events.push(event),
       onGap: (reason: string) => gaps.push(reason),
+      onMediaText: (message: object) => media.push(message),
     });
     cleanups.push(() => relay.close());
     const worker = connect(relay.port, "127.0.0.1");
@@ -107,7 +109,7 @@ describe("startAriRelay", () => {
     const received: Buffer[] = [];
     worker.on("data", (chunk) => received.push(chunk));
     worker.on("error", () => {});
-    return { pbx, events, gaps, relay, worker, received };
+    return { pbx, events, gaps, media, relay, worker, received };
   }
 
   test("copies events, and keeps reading after the Worker closes", async () => {
@@ -151,14 +153,49 @@ describe("startAriRelay", () => {
     expect(gaps).toEqual(["no_subscribe_all"]);
   });
 
+  test("copies a media socket's text from both sides, and no audio", async () => {
+    const seen: Buffer[] = [];
+    const answer = Buffer.concat([
+      Buffer.from(UPGRADE),
+      frame("MEDIA_START x"),
+      frame("audio", { opcode: 2 }),
+    ]);
+    const { events, gaps, media, worker, received } = await relayTo(
+      (socket) => {
+        socket.on("data", (chunk) => seen.push(chunk));
+        socket.write(answer);
+      },
+    );
+    worker.write("GET /media/abc HTTP/1.1\r\n\r\n");
+    await vi.waitFor(() => expect(Buffer.concat(received)).toEqual(answer));
+
+    // "HANGUP" as a client sends it, masked with 1, 2, 3, 4.
+    const masked = Buffer.from("HANGUP").map(
+      (byte, at) => byte ^ ((at % 4) + 1),
+    );
+    const hangup = Buffer.concat([
+      Buffer.from([0x81, 0x86, 1, 2, 3, 4]),
+      masked,
+    ]);
+    worker.write(hangup);
+    await vi.waitFor(() => expect(Buffer.concat(seen)).toEqual(hangup));
+    expect(media).toEqual([
+      { from: "pbx", text: "MEDIA_START x" },
+      { from: "worker", text: "HANGUP" },
+    ]);
+    expect([events, gaps]).toEqual([[], []]);
+  });
+
   test("passes other requests through unchanged and unread", async () => {
     const request = "GET /ari/channels HTTP/1.1\r\nHost: pbx\r\n\r\nbody";
     const seen: string[] = [];
-    const { events, gaps, worker, received } = await relayTo((socket, text) => {
-      seen.push(text);
-      socket.on("data", (chunk) => seen.push(chunk.toString("latin1")));
-      socket.end("HTTP/1.1 200 OK\r\n\r\n[]");
-    });
+    const { events, gaps, media, worker, received } = await relayTo(
+      (socket, text) => {
+        seen.push(text);
+        socket.on("data", (chunk) => seen.push(chunk.toString("latin1")));
+        socket.end("HTTP/1.1 200 OK\r\n\r\n[]");
+      },
+    );
     const closed = once(worker, "close");
     worker.write(request);
     await closed;
@@ -166,7 +203,7 @@ describe("startAriRelay", () => {
     expect(Buffer.concat(received).toString()).toBe(
       "HTTP/1.1 200 OK\r\n\r\n[]",
     );
-    expect([events, gaps]).toEqual([[], []]);
+    expect([events, gaps, media]).toEqual([[], [], []]);
   });
 });
 
