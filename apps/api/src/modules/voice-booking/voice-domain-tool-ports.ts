@@ -227,6 +227,43 @@ function validSelection(
   );
 }
 
+type StopField = "pickup" | "dropoff";
+
+function unexpired(row: VoiceLocationTaskRecord) {
+  return !!row.expiresAt && Date.parse(row.expiresAt) > Date.now();
+}
+
+/** Candidates the caller has not turned down. refine() drops a rejected place
+ * from the list. This also covers a row written before that rule. */
+function openCandidates(row: VoiceLocationTaskRecord) {
+  return row.candidates.filter((c) => {
+    const place = c.placeId ?? c.providerCandidateId ?? c.candidateId;
+    return (
+      typeof c.candidate_ref === "string" &&
+      !row.rejectedCandidateRefs.includes(c.candidate_ref) &&
+      !row.rejectedCandidateRefs.includes(`place:${String(place)}`)
+    );
+  });
+}
+
+/** The candidate a search result stands for when it was sent in place of a
+ * location_ref. Only a list with a single entry, still untouched by select,
+ * leaves nothing for the caller to choose. */
+function missedSelection(row: VoiceLocationTaskRecord, ref: string) {
+  const [candidate, ...others] = openCandidates(row);
+  return candidate &&
+    others.length === 0 &&
+    row.candidates.length === 1 &&
+    row.resolutionState === "candidates" &&
+    row.operationalStatus === "not_checked" &&
+    !row.selectedCandidateRef &&
+    !row.locationRef &&
+    unexpired(row) &&
+    [row.locationTaskRef, row.taskRef, candidate.candidate_ref].includes(ref)
+    ? String(candidate.candidate_ref)
+    : undefined;
+}
+
 type SelectedStops = Pick<
   Extract<
     VoiceAgentToolCall,
@@ -1175,6 +1212,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         pickupHints: hintAddresses,
       }),
     );
+    if (
+      input.mode === "select" &&
+      outcome.errorCode === "ORDER_VERSION_CHANGED"
+    ) {
+      const selected = await this.repeatedSelection(input, context);
+      if (selected) return this.ok("resolve_location", selected, corr);
+    }
     return {
       tool: "resolve_location",
       outcome: outcome.outcome,
@@ -1184,6 +1228,304 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ? { suggested_next_actions: [...outcome.suggestedNextActions] }
         : {}),
       correlation_ref: corr,
+    };
+  }
+
+  // A select advances resolution_version, so repeating the same call fails its
+  // own version check. Return the selection it already made, and write nothing.
+  // A candidate_ref is minted per candidate list: while it is still the
+  // selected one, no refine, re-search or other choice has happened since.
+  private async repeatedSelection(
+    input: Extract<ResolveLocationToolInput, { mode: "select" }>,
+    { claims }: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+  ): Promise<Record<string, unknown> | undefined> {
+    const row = await this.booking!.repository.findLocationTaskByRef(
+      input.location_task_ref,
+    );
+    if (
+      !row ||
+      row.voiceSessionId !== claims.voiceSessionId ||
+      row.field !== input.field ||
+      row.selectedCandidateRef !== input.candidate_ref ||
+      input.expected_resolution_version >= row.resolutionVersion ||
+      !validSelection(row)
+    )
+      return;
+    const points = row.candidates.find(
+      (c) => c.candidate_ref === input.candidate_ref,
+    )?.pickup_point_options;
+    const options = Array.isArray(points) ? points : [];
+    // Without a pickup point the original call would have asked for one.
+    if (
+      input.pickup_point_ref
+        ? row.pickupPlan?.pickupPointRef !== input.pickup_point_ref
+        : options.length > 1
+    )
+      return;
+    return {
+      task_ref: row.taskRef,
+      location_task_ref: row.locationTaskRef,
+      field: row.field,
+      resolution_version: row.resolutionVersion,
+      current_clues: row.currentClues,
+      resolution_state: row.resolutionState,
+      location_ref: row.locationRef,
+      location_kind: row.locationKind,
+      pickup_point_options: options,
+      operational_status: row.operationalStatus,
+      unresolved_constraints: [],
+      expires_at: row.expiresAt,
+      idempotent_replay: true,
+    };
+  }
+
+  /** The search this call last worked on for a stop. An older search for the
+   * same stop has been superseded by whatever the caller said next. */
+  private async currentLocationTask(sid: string, field: StopField) {
+    const repo = this.booking!.repository;
+    if (!repo.isEnabled?.()) return null;
+    return repo.withTransaction(async (tx) => {
+      const { rows } = await tx.query<{ location_task_ref: string }>(
+        `SELECT location_task_ref FROM voice.location_task
+         WHERE voice_session_id = $1 AND field = $2
+         ORDER BY updated_at DESC, created_at DESC LIMIT 1`,
+        [sid, field],
+      );
+      const ref = rows[0]?.location_task_ref;
+      const row = ref ? await repo.findLocationTaskByRef(ref, tx) : null;
+      return row?.voiceSessionId === sid && row.field === field ? row : null;
+    });
+  }
+
+  /** What the model has to do for a stop without a usable location_ref.
+   * next_call is a complete resolve_location call except for the arguments
+   * listed in fill, which only the conversation can supply. */
+  private nextLocationStep(
+    field: StopField,
+    row: VoiceLocationTaskRecord | null,
+    ref: string,
+    failedSelect?: VoiceToolExecutionResult,
+  ): Record<string, unknown> {
+    const nextCall = (
+      args: Record<string, unknown>,
+      fill: readonly string[] = [],
+    ) => ({
+      next_call: { name: "resolve_location", args: { field, ...args } },
+      ...(fill.length ? { fill } : {}),
+    });
+    const search = {
+      status: "search_required",
+      ...nextCall({ mode: "search" }, ["description"]),
+    };
+    if (!row) return search;
+    if (validSelection(row))
+      return {
+        status: "already_selected",
+        location_task_ref: row.locationTaskRef,
+        resolution_version: row.resolutionVersion,
+        location_ref: row.locationRef,
+        expires_at: row.expiresAt,
+      };
+    const edit = {
+      location_task_ref: row.locationTaskRef,
+      expected_resolution_version: row.resolutionVersion,
+    };
+    // select can renew an expired list only through a stable place identity.
+    const open = openCandidates(row).filter(
+      (c) => unexpired(row) || c.placeId || c.providerCandidateId,
+    );
+    const named =
+      open.length === 1 ? open[0] : open.find((c) => c.candidate_ref === ref);
+    const points = named?.pickup_point_options;
+    const choosePoint = Array.isArray(points) && points.length > 1;
+    if (
+      ["needs_input", "ineligible"].includes(row.operationalStatus) ||
+      // The provider no longer vouches for this candidate. Repeating the
+      // same select cannot succeed.
+      (!choosePoint &&
+        (failedSelect?.outcome === "needs_input" ||
+          failedSelect?.error_code === "LOCATION_AMBIGUOUS"))
+    )
+      return {
+        status: "details_required",
+        operational_status:
+          failedSelect?.data.operational_status ?? row.operationalStatus,
+        unresolved_constraints:
+          failedSelect?.data.unresolved_constraints ??
+          row.pickupPlan?.unresolvedConstraints ??
+          [],
+        ...nextCall({ mode: "refine", ...edit }, [
+          "description",
+          "clue_updates",
+        ]),
+      };
+    if (open.length === 0) return search;
+    if (!named)
+      return {
+        status: "candidate_choice_required",
+        candidates: open.map(({ candidate_ref, label, region }) => ({
+          candidate_ref,
+          label,
+          region,
+        })),
+        ...nextCall({ mode: "select", ...edit }, ["candidate_ref"]),
+      };
+    return {
+      status: choosePoint ? "candidate_choice_required" : "select_required",
+      label: named.label,
+      ...(choosePoint ? { pickup_point_options: points } : {}),
+      ...nextCall(
+        { mode: "select", ...edit, candidate_ref: named.candidate_ref },
+        choosePoint ? ["pickup_point_ref"] : [],
+      ),
+    };
+  }
+
+  private unusableLocation(
+    tool: "prepare_booking" | "prepare_booking_change",
+    message: string,
+    locations: Partial<Record<StopField, Record<string, unknown>>>,
+    corr: string,
+    errorCode: VoiceToolErrorCode = "LOCATION_AMBIGUOUS",
+  ) {
+    const steps = Object.values(locations);
+    return this.rejected(
+      tool,
+      errorCode,
+      steps.length
+        ? `${message} Follow data.locations for each stop: send next_call.args as given, adding only what fill lists, or reuse its location_ref. Do not ask the caller to repeat a location they already gave. Ask only when status is candidate_choice_required or details_required.`
+        : message,
+      corr,
+      steps.length ? { locations } : {},
+      steps.length && steps.every((step) => step.location_ref)
+        ? [tool]
+        : ["resolve_location"],
+    );
+  }
+
+  /**
+   * VOICE-LOCATION-SELECT-MISSED-20261223: a model that searched both stops
+   * but skipped mode=select used to be rejected until the call ran out of
+   * turns. Make the missed select here when nothing is left to choose, through
+   * the same handler as an explicit one: provider re-resolution, product and
+   * stopping rules, version check and session lock all apply. The caller still
+   * hears both full addresses and has to confirm before an order exists.
+   *
+   * Never throws for a failed select. The media worker ends the call when
+   * prepare_booking has no definite outcome, and nothing was proposed yet.
+   */
+  private async usableBookingStops(
+    args: Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    completeSelection: boolean,
+  ) {
+    const sid = context.claims.voiceSessionId;
+    const corr = context.trustedContext.executionRef;
+    const refs = {
+      pickup: args.pickup_location_ref,
+      dropoff: args.dropoff_location_ref,
+    };
+    const resolved = {
+      pickup: await this.findLocationByLocationRef(sid, refs.pickup),
+      dropoff: await this.findLocationByLocationRef(sid, refs.dropoff),
+    };
+    const missing = (["pickup", "dropoff"] as const).filter(
+      (field) => !resolved[field],
+    );
+    const selected: Record<string, unknown>[] = [];
+    const reject = async (failedSelect?: VoiceToolExecutionResult) => {
+      const locations: Partial<Record<StopField, Record<string, unknown>>> = {};
+      if (this.booking!.repository.isEnabled?.())
+        for (const field of missing)
+          locations[field] = this.nextLocationStep(
+            field,
+            await this.currentLocationTask(sid, field),
+            refs[field],
+            failedSelect?.data.field === field ? failedSelect : undefined,
+          );
+      return this.unusableLocation(
+        "prepare_booking",
+        "Pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
+        locations,
+        corr,
+        failedSelect?.error_code === "PICKUP_NOT_SERVICEABLE"
+          ? failedSelect.error_code
+          : undefined,
+      );
+    };
+
+    // Settle both stops before writing either one.
+    const pending: {
+      field: StopField;
+      row: VoiceLocationTaskRecord;
+      candidateRef: string;
+    }[] = [];
+    for (const field of missing) {
+      const row = completeSelection
+        ? await this.currentLocationTask(sid, field)
+        : null;
+      if (!row) return reject();
+      // The model did select, then sent the search result it came from.
+      if (
+        validSelection(row) &&
+        [row.locationTaskRef, row.taskRef, row.selectedCandidateRef].includes(
+          refs[field],
+        )
+      ) {
+        refs[field] = row.locationRef!;
+        continue;
+      }
+      const candidateRef = missedSelection(row, refs[field]);
+      if (!candidateRef) return reject();
+      pending.push({ field, row, candidateRef });
+    }
+    for (const { field, row, candidateRef } of pending) {
+      let outcome: VoiceToolExecutionResult;
+      try {
+        outcome = await this.handleResolveLocation(
+          {
+            mode: "select",
+            field,
+            location_task_ref: row.locationTaskRef,
+            expected_resolution_version: row.resolutionVersion,
+            candidate_ref: candidateRef,
+            ...(field === "pickup" && args.pickup_point_ref
+              ? { pickup_point_ref: args.pickup_point_ref }
+              : {}),
+          },
+          context,
+        );
+      } catch {
+        context.signal.throwIfAborted();
+        return reject();
+      }
+      if (outcome.outcome !== "ok")
+        return reject({ ...outcome, data: { ...outcome.data, field } });
+      refs[field] = String(outcome.data.location_ref);
+      selected.push({
+        field,
+        location_task_ref: row.locationTaskRef,
+        resolution_version: outcome.data.resolution_version,
+        location_ref: refs[field],
+        expires_at: outcome.data.expires_at,
+      });
+    }
+    const [pickupLoc, dropoffLoc] = [
+      resolved.pickup ??
+        (await this.findLocationByLocationRef(sid, refs.pickup)),
+      resolved.dropoff ??
+        (await this.findLocationByLocationRef(sid, refs.dropoff)),
+    ];
+    if (!pickupLoc || !dropoffLoc) return reject();
+    return {
+      args: {
+        ...args,
+        pickup_location_ref: refs.pickup,
+        dropoff_location_ref: refs.dropoff,
+      },
+      pickupLoc,
+      dropoffLoc,
+      selected,
     };
   }
 
@@ -3412,7 +3754,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   private async handlePrepareBooking(
-    args: Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
+    requested: Extract<VoiceAgentToolCall, { name: "prepare_booking" }>["args"],
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
   ): Promise<VoiceToolExecutionResult> {
     const corr = context.trustedContext.executionRef;
@@ -3436,12 +3778,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
 
     let request: RebookRequest | null = null;
-    if (args.task_ref && isReplacementTask(args.task_ref)) {
+    if (requested.task_ref && isReplacementTask(requested.task_ref)) {
       const sid = context.claims.voiceSessionId;
       request = await beginPreflight(
         repo,
         sid,
-        args.task_ref,
+        requested.task_ref,
         this.deterministicRef("rebook", sid, "prepare_booking", corr),
         context.authorizedOrderIds,
         context.claims.leaseEpoch,
@@ -3455,24 +3797,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         );
     }
 
-    const pickupLoc = await this.findLocationByLocationRef(
-      context.claims.voiceSessionId,
-      args.pickup_location_ref,
-    );
-    const dropoffLoc = await this.findLocationByLocationRef(
-      context.claims.voiceSessionId,
-      args.dropoff_location_ref,
-    );
-    if (!pickupLoc || !dropoffLoc) {
-      return this.rejected(
-        "prepare_booking",
-        "LOCATION_AMBIGUOUS",
-        "Pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
-        corr,
-        {},
-        ["resolve_location"],
-      );
-    }
+    // Replacing an existing order is bound to a request recorded above. Its
+    // stops still have to be selected explicitly.
+    const stops = await this.usableBookingStops(requested, context, !request);
+    if ("outcome" in stops) return stops;
+    const { args, pickupLoc, dropoffLoc, selected } = stops;
     const scope = await repo.findResourceScopeById(
       context.claims.resourceScopeId,
     );
@@ -3583,6 +3912,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         timing_mode: args.timing.mode,
         authoritative_readback: authoritativeReadback,
         expires_at: proposal.expiresAt,
+        // A later correction needs the version these selections produced.
+        ...(selected.length ? { selected_locations: selected } : {}),
       },
       corr,
       ["present_confirmation"],
@@ -4184,13 +4515,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         (args.changes.pickup_location_ref && !updatedPickup) ||
         (args.changes.dropoff_location_ref && !updatedDropoff)
       ) {
-        return this.rejected(
+        // The readback of a change does not repeat the full address, so a
+        // missed select is never completed here. Return the exact call.
+        const locations: Partial<Record<StopField, Record<string, unknown>>> =
+          {};
+        if (repo.isEnabled?.())
+          for (const [field, ref, found] of [
+            ["pickup", args.changes.pickup_location_ref, updatedPickup],
+            ["dropoff", args.changes.dropoff_location_ref, updatedDropoff],
+          ] as const)
+            if (ref && !found)
+              locations[field] = this.nextLocationStep(
+                field,
+                await this.currentLocationTask(
+                  context.claims.voiceSessionId,
+                  field,
+                ),
+                ref,
+              );
+        return this.unusableLocation(
           "prepare_booking_change",
-          "LOCATION_AMBIGUOUS",
           "Updated pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
+          locations,
           corr,
-          {},
-          ["resolve_location"],
         );
       }
     }
@@ -5153,6 +5500,27 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    // The media worker retires a proposal once a stop it saw selected changes
+    // or expires. It cannot see a selection prepare_booking made, so never read
+    // back a stop that is no longer the current one. Commit checks it again.
+    const { repository: repo } = this.booking;
+    const sid = context.claims.voiceSessionId;
+    const booking = await repo.findProposalByRef?.(proposalRef);
+    if (
+      booking?.voiceSessionId === sid &&
+      booking.effect === "create_booking" &&
+      !isRebook(booking)
+    )
+      for (const ref of booking.locationEvidenceRefs)
+        if (!(await this.findLocationByLocationRef(sid, ref)))
+          return this.rejected(
+            "present_confirmation",
+            "PROPOSAL_EXPIRED",
+            "The pickup or dropoff of this proposal changed or expired. Call prepare_booking again with this task_ref and the current locations.",
+            corr,
+            { revalidation_required: true, task_ref: booking.taskRef },
+            ["prepare_booking"],
+          );
     const res = await this.booking.confirmation.presentProposalConfirmation({
       voiceSessionId: context.claims.voiceSessionId,
       proposalRef,
@@ -7882,14 +8250,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
    * `BOOKING_REQUIREMENTS_UNSUPPORTED`, ...) is not in that contract and is
    * returned as `null` so the caller rethrows it as a genuine failure
    * instead of inventing a tool error code for it. */
-  private mapQualificationError(err: unknown):
-    | {
-        ok: false;
-        errorCode: VoiceToolErrorCode;
-        message: string;
-        suggestedNextActions?: VoiceAgentToolCall["name"][];
-      }
-    | null {
+  private mapQualificationError(err: unknown): {
+    ok: false;
+    errorCode: VoiceToolErrorCode;
+    message: string;
+    suggestedNextActions?: VoiceAgentToolCall["name"][];
+  } | null {
     if (!(err instanceof ApiRequestError)) return null;
     if (err.code === "VOICE_SERVICE_AREA_REVIEW_REQUIRED") {
       return {
