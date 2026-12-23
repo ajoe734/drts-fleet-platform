@@ -244,8 +244,16 @@ test("a call the worker was not listening for is not reported as presented", () 
 
 test("each way admission can fail is reported as itself", async (t) => {
   const failures = [
-    ["HTTP 404", () => answer(404), { outcome: "http_error", status_code: 404 }],
-    ["HTTP 403", () => answer(403), { outcome: "http_error", status_code: 403 }],
+    [
+      "HTTP 404",
+      () => answer(404),
+      { outcome: "http_error", status_code: 404 },
+    ],
+    [
+      "HTTP 403",
+      () => answer(403),
+      { outcome: "http_error", status_code: 403 },
+    ],
     [
       "no connection",
       () => Promise.reject(new Error("connect ECONNREFUSED 10.0.0.1:443")),
@@ -524,7 +532,12 @@ test("stage rows change no verdict and appear only for a call whose media never 
     },
   );
   for (const report of [withStages, allObserved, untracked]) {
-    assert.deepEqual(report.summary, { total: 8, pass: 0, fail: 0, not_run: 8 });
+    assert.deepEqual(report.summary, {
+      total: 8,
+      pass: 0,
+      fail: 0,
+      not_run: 8,
+    });
     for (const row of report.case_results) {
       assert.equal(
         stageRows(report, row.case_id).length,
@@ -532,10 +545,7 @@ test("stage rows change no verdict and appear only for a call whose media never 
       );
     }
   }
-  assert.deepEqual(
-    observations(untracked, "VA-R03"),
-    Array(5).fill("unknown"),
-  );
+  assert.deepEqual(observations(untracked, "VA-R03"), Array(5).fill("unknown"));
 });
 
 test("the report carries no id, number, path, body or credential", async () => {
@@ -591,10 +601,7 @@ test("the report carries no id, number, path, body or credential", async () => {
   });
   assert.equal(JSON.stringify(corrupted).includes("/ari/"), false);
   assert.equal(JSON.stringify(corrupted).includes(ANI), false);
-  assert.deepEqual(
-    observations(corrupted, "VA-A02"),
-    Array(5).fill("unknown"),
-  );
+  assert.deepEqual(observations(corrupted, "VA-A02"), Array(5).fill("unknown"));
 });
 
 test("only admission failures are reported upward, and /api reaches the upstream", async () => {
