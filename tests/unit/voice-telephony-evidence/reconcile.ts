@@ -1324,6 +1324,116 @@ const CAS_SUCCESS_VALUES = new Set(["succeeded", "cancelled", "ok"]);
  * `change_booking_receipt`. */
 const CHANGE_SUCCESS_VALUES = new Set(["succeeded", "completed"]);
 
+/** VCS-TELEPHONY-001-DEV-3: the calls that must all have succeeded before a
+ * passed record may report the booking change (VA-H05) or the callback
+ * (VA-H10, VA-H11) as done. Order follows each case's `expected_tools` in
+ * cases-86.json. VA-H10's two identity verification calls are left to that
+ * case's own owner. VA-H11 starts from an already armed proposal, so its
+ * `expected_tools` has no `present_confirmation`. The last step is always the
+ * caller's answer. */
+const CONFIRMED_PROPOSAL_STEPS = {
+  "VA-H05": [
+    "cancel_handoff",
+    "prepare_booking_change",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ],
+  "VA-H10": ["prepare_callback", "present_confirmation", "respond_to_confirmation"],
+  "VA-H11": ["prepare_callback", "respond_to_confirmation"],
+} as const satisfies Record<string, readonly string[]>;
+
+/** The gateway returns "ok" on success. "pending" is not listed: for
+ * `respond_to_confirmation` it carries OPERATION_PENDING, an unknown result. */
+const TOOL_SUCCESS_OUTCOMES = new Set(["ok", "succeeded"]);
+
+/** Splits a tool log entry. The name is read as voice-release-evidence/
+ * coverage.ts reads it: the text before the first "(", ":" or "=", after
+ * unwrapping a whole markdown literal. `outcome` is null when the entry states
+ * none (a bare name, or a name with arguments only), which proves the call but
+ * says nothing about its result. */
+function parseToolCall(entry: string): { name: string; args: string; outcome: string | null } {
+  const unwrap = (text: string) =>
+    text.trim().replace(/^(`{1,3}|\*{1,3}|_{1,3})(.+)\1$/, "$2");
+  const text = unwrap(entry);
+  const name = text.split(/[(:=]/, 1)[0]!;
+  let rest = text.slice(name.length);
+  let args = "";
+  if (rest.startsWith("(")) {
+    // Match parentheses, so neither one inside an argument nor text after the
+    // real outcome can be mistaken for the end of the argument list.
+    let depth = 0;
+    let end = 0;
+    do {
+      if (rest[end] === "(") depth++;
+      if (rest[end] === ")") depth--;
+      end++;
+    } while (depth > 0 && end < rest.length);
+    if (depth > 0) return { name: name.trim(), args: rest.slice(1), outcome: "" };
+    args = rest.slice(1, end - 1);
+    rest = rest.slice(end);
+  }
+  rest = rest.trim();
+  return {
+    name: name.trim(),
+    args,
+    outcome: rest === "" ? null : unwrap(rest.replace(/^[:=]/, "")),
+  };
+}
+
+/** Reads one named argument, written as `key=value` or as JSON. */
+function toolCallArg(args: string, key: string): string | null {
+  return new RegExp(`\\b${key}\\b["']?\\s*[:=]\\s*["']?([\\w.-]+)`).exec(args)?.[1] ?? null;
+}
+
+/** Replays the log against `CONFIRMED_PROPOSAL_STEPS` and reports the first
+ * step left unproven. `done` counts the leading steps currently in force. A
+ * step logged before its prerequisites does not count, and repeating a step
+ * discards everything after it: a new proposal therefore needs a new readback
+ * and a new answer, whether or not the new attempt succeeded. */
+function confirmedProposalViolations(
+  cid: keyof typeof CONFIRMED_PROPOSAL_STEPS,
+  toolCalls: readonly string[],
+): Violation[] {
+  const steps: readonly string[] = CONFIRMED_PROPOSAL_STEPS[cid];
+  const proposal = steps.findIndex((step) => step.startsWith("prepare_"));
+  let done = 0;
+  let presentedRef: string | null = null;
+  for (const entry of toolCalls) {
+    if (typeof entry !== "string") continue;
+    const { name, args, outcome } = parseToolCall(entry);
+    const ref = toolCallArg(args, "proposal_ref");
+    const step = steps.indexOf(name);
+    if (step === proposal) presentedRef = null;
+    if (name === "present_confirmation") presentedRef = ref;
+    if (step === -1 || step > done) continue;
+    done = step;
+    const allowed = name === "cancel_handoff" ? CAS_SUCCESS_VALUES : TOOL_SUCCESS_OUTCOMES;
+    if (outcome !== null && !allowed.has(outcome)) continue;
+    if (name === "respond_to_confirmation") {
+      // The call also returns ok for the other three answers. As in
+      // voice-confirmation.service.ts, "correct" invalidates the proposal,
+      // "reject" keeps it but requires another readback, and "unclear" leaves
+      // the same confirmation waiting for an answer.
+      const decision =
+        toolCallArg(args, "decision") ??
+        args.split(",").map((arg) => arg.trim()).find((arg) => /^(?:reject|correct|unclear)$/.test(arg));
+      if (decision === "correct") done = proposal;
+      if (decision === "reject") done = proposal + 1;
+      if (decision && decision !== "confirm") continue;
+      if (ref !== null && presentedRef !== null && ref !== presentedRef) continue;
+    }
+    done = step + 1;
+  }
+  if (done === steps.length) return [];
+  return [
+    violation(
+      cid,
+      "CONFIRMATION_SEQUENCE_NOT_PROVEN",
+      `${cid} cannot report success without successful calls in the order ${steps.join(" -> ")}, all for the same latest proposal and answered with confirm; tool_calls_observed does not establish ${steps[done]}`,
+    ),
+  ];
+}
+
 /** Per-case, per-key genuine-value allowlists for the generic
  * `critical_evidence_keys` loop in `validateEvidenceRecord` below. The
  * generic `isAffirmed(pool, key)` call (no `isValidValue`) only rejects the
@@ -2730,6 +2840,7 @@ function validateCaseSpecificEffects(
           );
         }
       }
+      violations.push(...confirmedProposalViolations(cid, toolCalls));
       break;
     }
     case "VA-H06": {
@@ -3404,6 +3515,7 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      violations.push(...confirmedProposalViolations(cid, toolCalls));
       break;
     }
     case "VA-H11": {
@@ -3459,6 +3571,10 @@ function validateCaseSpecificEffects(
       const handoffWithdrawn = handoffValue !== null && HANDOFF_WITHDRAWN_VALUES.has(handoffValue);
       const handoffConnected = handoffValue !== null && HANDOFF_CONNECTED_VALUES.has(handoffValue);
       const handoffActuallyConnected = handoffValue !== null && HANDOFF_ACTUALLY_CONNECTED_VALUES.has(handoffValue);
+
+      // When the takeover wins, no callback is promised and none of these
+      // calls is required.
+      if (callbackSucceeded) violations.push(...confirmedProposalViolations(cid, toolCalls));
 
       // The real voiceOperationReceiptViewSchema.shape.state enum includes
       // "unknown"; a coordinated transaction race that resolves to "unknown"
