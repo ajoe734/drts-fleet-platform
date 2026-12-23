@@ -171,6 +171,10 @@ export const ALLOWED_DTMF_MODES: ReadonlySet<string> = new Set([
  * Asterisk modules plus the ARI event stream, PJSIP audio SDP handler,
  * SRTP, carrier authentication, dialplan loading, and media bridges used by the pilot.
  *
+ * func_callerid.so provides the CALLERID() function the inbound dialplan
+ * passes to Stasis as the caller number. res_ari_asterisk.so serves
+ * GET /ari/asterisk/info, which the Worker reads to identify the PBX instance.
+ *
  * chan_websocket.so (the WebSocket *channel* driver the runbook's
  * chan_websocket configuration depends on) is only available starting
  * Asterisk 20.16.0 / 22.6.0 — res_http_websocket.so is merely the
@@ -190,6 +194,7 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "app_stasis.so",
   "res_ari.so",
   "res_ari_applications.so",
+  "res_ari_asterisk.so",
   "res_ari_channels.so",
   "res_ari_bridges.so",
   "res_ari_recordings.so",
@@ -202,6 +207,7 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "codec_alaw.so",
   "codec_ulaw.so",
   "format_sln.so",
+  "func_callerid.so",
   "pbx_config.so",
   "res_ari_events.so",
   "res_ari_model.so",

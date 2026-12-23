@@ -610,7 +610,9 @@ test("PINS reflects the real infra constants and #3866 lock, not a second hardco
   assert.ok(PINS.requiredModules.includes("res_pjsip.so"));
   assert.ok(PINS.requiredModules.includes("res_timing_timerfd.so"));
   assert.ok(PINS.requiredModules.includes("func_drts_paired_recording.so"));
-  assert.equal(PINS.sourceCommit, "6336b2b94982e5adbe4b02c24221d53a7b130d8c");
+  assert.ok(PINS.requiredModules.includes("func_callerid.so"));
+  assert.ok(PINS.requiredModules.includes("res_ari_asterisk.so"));
+  assert.equal(PINS.sourceCommit, "f860737221b9fc3f267f709192d1ff8f60d201b8");
 });
 
 // --- CLI -----------------------------------------------------------------
