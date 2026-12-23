@@ -25,7 +25,13 @@ import { promisify } from "node:util";
 
 import type { Browser } from "@playwright/test";
 
-import { mintAdminSession } from "../fleet-human-role-hosted/fleet-human-roles";
+import {
+  isAcceptedPostMutationStatus,
+  normalizeApiResponse,
+  parseAdminTokenAck,
+  parseSessionResponse,
+  requireCandidateShaHeader,
+} from "../fleet-human-role-hosted/protocol";
 import {
   JourneyInputError,
   SHARED_DEV_SERVICES,
@@ -273,46 +279,77 @@ export function createLiveApi(options: {
   adminIdToken: string;
   replace?: {
     fetch: typeof fetch;
-    mintSession: () => Promise<string>;
     nowMs: () => number;
   };
 }): LiveApi {
   const { replace } = options;
   const fetcher = replace?.fetch ?? fetch;
   const nowMs = replace?.nowMs ?? Date.now;
-  const mint =
-    replace?.mintSession ??
-    (() =>
-      mintAdminSession({
-        candidateSha: options.expectedSha,
-        apiOrigin: liveOrigin("api"),
-        apiIdToken: options.apiIdToken,
-        adminOrigin: liveOrigin("admin"),
-        adminIdToken: options.adminIdToken,
-      }));
-  const sessions: { token: string; mintedAt: number }[] = [];
+  /** Every session made here, also one that failed its check below. */
+  const opened: string[] = [];
+  let current: { token: string; signedInAt: number } | null = null;
+
+  /**
+   * The same exchange and readback as `mintAdminSession` in
+   * fleet-human-roles.ts. That file is a command of its own; this uses the
+   * parsers it shares.
+   */
+  async function signInAdmin(): Promise<string> {
+    const exchange = await request(
+      "admin",
+      "POST",
+      "/control-plane-proxy/auth/token",
+      {},
+      {},
+      null,
+    );
+    const body = normalizeApiResponse(exchange.body);
+    if (!isAcceptedPostMutationStatus(exchange.status))
+      throw new LiveJourneyError(`Admin sign-in: HTTP ${exchange.status}.`);
+    const { token, sessionId } = parseAdminTokenAck(body);
+    opened.push(token);
+    requireCandidateShaHeader(exchange.candidateSha, options.expectedSha);
+
+    const readback = await request(
+      "api",
+      "GET",
+      "/api/auth/session",
+      {},
+      undefined,
+      token,
+    );
+    requireCandidateShaHeader(readback.candidateSha, options.expectedSha);
+    if (readback.status !== 200)
+      throw new LiveJourneyError(`Admin session: HTTP ${readback.status}.`);
+    const identity = parseSessionResponse(normalizeApiResponse(readback.body));
+    if (
+      identity.realm !== "platform" ||
+      identity.actorType !== "platform_admin" ||
+      (sessionId !== undefined && identity.sessionId !== sessionId)
+    )
+      throw new LiveJourneyError("Admin sign-in gave another identity.");
+    return token;
+  }
 
   /** The proof and the action that uses it must share one session. */
   async function adminToken(startsAction: boolean) {
-    const current = sessions.at(-1);
     if (
-      current &&
-      !(startsAction && nowMs() - current.mintedAt > ADMIN_SESSION_MAX_AGE_MS)
+      !current ||
+      (startsAction && nowMs() - current.signedInAt > ADMIN_SESSION_MAX_AGE_MS)
     )
-      return current.token;
-    const session = { token: await mint(), mintedAt: nowMs() };
-    sessions.push(session);
-    return session.token;
+      current = { token: await signInAdmin(), signedInAt: nowMs() };
+    return current.token;
   }
 
   async function request(
+    service: "api" | "admin",
     method: string,
     pathname: string,
     headers: Record<string, string>,
     body: unknown,
     token: string | null,
   ) {
-    const response = await fetcher(new URL(pathname, liveOrigin("api")), {
+    const response = await fetcher(new URL(pathname, liveOrigin(service)), {
       method,
       redirect: "error",
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
@@ -321,7 +358,7 @@ export function createLiveApi(options: {
         "content-type": "application/json",
         // Cloud Run reads its own header, which leaves `authorization` empty
         // on an anonymous request (see `call` in fleet-human-roles.ts).
-        "x-serverless-authorization": `Bearer ${options.apiIdToken}`,
+        "x-serverless-authorization": `Bearer ${service === "admin" ? options.adminIdToken : options.apiIdToken}`,
         ...(token === null
           ? {}
           : { "x-drts-authorization": `Bearer ${token}` }),
@@ -341,12 +378,14 @@ export function createLiveApi(options: {
       const token = anonymous
         ? null
         : await adminToken(pathname === "/api/identity/step-up-proofs");
-      return request(method, pathname, headers, body, token);
+      return request("api", method, pathname, headers, body, token);
     },
     async close() {
       let allClosed = true;
-      for (const { token } of sessions.splice(0)) {
+      current = null;
+      for (const token of opened.splice(0)) {
         const answer = await request(
+          "api",
           "POST",
           "/api/auth/logout",
           {},

@@ -648,25 +648,60 @@ describe("API part", () => {
     answer: (url: URL, init: RequestInit) => Response = () =>
       Response.json({ data: {} }),
   ) {
-    const sent: { url: URL; init: RequestInit; headers: Headers }[] = [];
+    type Sent = { url: URL; init: RequestInit; headers: Headers };
+    const sent: Sent[] = [];
+    const signIn: Sent[] = [];
     let minted = 0;
     let now = 0;
+    const shaHeader = { "x-drts-candidate-sha": SHA };
+    /** Tests replace one of these to make the admin sign-in go wrong. */
+    const admin = {
+      exchange: () =>
+        Response.json(
+          {
+            token: `admin-session-${++minted}`,
+            session_id: `session-${minted}`,
+          },
+          { status: 201, headers: shaHeader },
+        ),
+      identity: () => ({
+        principal_id: "synthetic-admin",
+        realm: "platform",
+        actor_type: "platform_admin",
+        session_id: `session-${minted}`,
+      }),
+      readback: () =>
+        Response.json(
+          { data: { active: true, identity: admin.identity() } },
+          { headers: shaHeader },
+        ),
+    };
     const api = createLiveApi({
       expectedSha: SHA,
       apiIdToken: "invoker-token",
       adminIdToken: "admin-invoker-token",
       replace: {
         fetch: (async (input: URL, init: RequestInit) => {
-          sent.push({ url: input, init, headers: new Headers(init.headers) });
+          const row = { url: input, init, headers: new Headers(init.headers) };
+          if (input.pathname === "/control-plane-proxy/auth/token") {
+            signIn.push(row);
+            return admin.exchange();
+          }
+          if (input.pathname === "/api/auth/session") {
+            signIn.push(row);
+            return admin.readback();
+          }
+          sent.push(row);
           return answer(input, init);
         }) as typeof fetch,
-        mintSession: async () => `admin-session-${++minted}`,
         nowMs: () => now,
       },
     });
     return {
       api,
       sent,
+      signIn,
+      admin,
       minted: () => minted,
       advance: (ms: number) => {
         now += ms;
@@ -727,6 +762,122 @@ describe("API part", () => {
       undefined,
     ]);
   });
+
+  it("signs in at the admin site and reads the session back from the API", async () => {
+    const { api, signIn } = harness();
+    await api.send(post("/api/tenant/users"));
+    await api.send(post("/api/tenant/users"));
+    expect(
+      signIn.map(({ url, init, headers }) => [
+        url.href,
+        init.method,
+        init.body,
+        init.redirect,
+        headers.get("x-serverless-authorization"),
+        headers.get("x-drts-authorization"),
+        headers.has("authorization"),
+      ]),
+    ).toEqual([
+      [
+        `${liveOrigin("admin")}/control-plane-proxy/auth/token`,
+        "POST",
+        "{}",
+        "error",
+        "Bearer admin-invoker-token",
+        null,
+        false,
+      ],
+      [
+        `${liveOrigin("api")}/api/auth/session`,
+        "GET",
+        undefined,
+        "error",
+        "Bearer invoker-token",
+        "Bearer admin-session-1",
+        false,
+      ],
+    ]);
+  });
+
+  type Admin = ReturnType<typeof harness>["admin"];
+  const otherSha = { "x-drts-candidate-sha": OTHER_SHA };
+  it.each<[string, (admin: Admin) => void, number]>([
+    [
+      "a refused exchange",
+      (admin) => {
+        admin.exchange = () => new Response("<html>", { status: 403 });
+      },
+      0,
+    ],
+    [
+      "an exchange without a token",
+      (admin) => {
+        admin.exchange = () => Response.json({}, { status: 201 });
+      },
+      0,
+    ],
+    [
+      "an exchange by another version",
+      (admin) => {
+        admin.exchange = () =>
+          Response.json({ token: "t" }, { status: 201, headers: otherSha });
+      },
+      1,
+    ],
+    [
+      "a refused readback",
+      (admin) => {
+        admin.readback = () =>
+          Response.json(
+            {},
+            { status: 401, headers: { "x-drts-candidate-sha": SHA } },
+          );
+      },
+      1,
+    ],
+    [
+      "a readback by another version",
+      (admin) => {
+        admin.readback = () =>
+          Response.json(
+            { data: { active: true, identity: admin.identity() } },
+            { headers: otherSha },
+          );
+      },
+      1,
+    ],
+    ...(
+      [
+        ["another realm", { realm: "tenant" }],
+        ["another kind of actor", { actor_type: "ops_user" }],
+        ["another session", { session_id: "session-x" }],
+      ] as const
+    ).map(
+      ([name, change]) =>
+        [
+          name,
+          (admin: Admin) => {
+            const identity = admin.identity;
+            admin.identity = () => ({ ...identity(), ...change });
+          },
+          1,
+        ] as [string, (admin: Admin) => void, number],
+    ),
+  ])(
+    "sends nothing after %s and signs out what it opened",
+    async (_name, change, opened) => {
+      const { api, sent, admin } = harness(() =>
+        Response.json({ data: { revoked: true } }),
+      );
+      change(admin);
+      await expect(api.send(post("/api/tenant/users"))).rejects.toThrow();
+      expect(sent).toEqual([]);
+      expect(await api.close()).toBe(true);
+      expect(sent.map(({ url }) => url.pathname)).toEqual(
+        Array(opened).fill("/api/auth/logout"),
+      );
+    },
+  );
 
   it("renews an old admin session only at the start of an action", async () => {
     const { api, sent, minted, advance } = harness();
@@ -863,6 +1014,24 @@ describe("commands", () => {
       );
     const apiFetch = (async (input: URL) => {
       const { pathname } = input;
+      if (pathname === "/control-plane-proxy/auth/token")
+        return Response.json(
+          { token: secret("synthetic-admin-session"), session_id: "session-1" },
+          { status: 201, headers: { "x-drts-candidate-sha": SHA } },
+        );
+      if (pathname === "/api/auth/session")
+        return answer(
+          {
+            active: true,
+            identity: {
+              principal_id: "synthetic-admin",
+              realm: "platform",
+              actor_type: "platform_admin",
+              session_id: "session-1",
+            },
+          },
+          200,
+        );
       events.push(`api:${pathname}`);
       if (pathname.endsWith("/step-up-proofs"))
         return answer({
@@ -973,7 +1142,6 @@ describe("commands", () => {
       }) as unknown as typeof fetch,
       api: {
         fetch: apiFetch,
-        mintSession: async () => secret("synthetic-admin-session"),
         nowMs: () => nowMs,
       },
       askMailbox: async (request) => {
@@ -1321,11 +1489,13 @@ describe("workflow", () => {
   });
 
   it("refuses an overlapping deployment before sign-in and again before the journey", () => {
+    // A pattern, not a path: this checks the workflow's text and never opens
+    // the guard, and tools/ci/test_classify_change_scope.py counts each path
+    // written here as a file the bureau E2E job reads.
+    const guard =
+      /^python3 tests\/e2e\/system-remediation\/sr-live-mail-001\/deployment-guard\.py$/;
     const guards = steps.flatMap((step, index) =>
-      step.run ===
-      "python3 tests/e2e/system-remediation/sr-live-mail-001/deployment-guard.py"
-        ? [index]
-        : [],
+      guard.test(step.run ?? "") ? [index] : [],
     );
     expect(guards).toHaveLength(2);
     expect(guards[0]).toBeLessThan(indexOf("google-github-actions/auth@v2"));
