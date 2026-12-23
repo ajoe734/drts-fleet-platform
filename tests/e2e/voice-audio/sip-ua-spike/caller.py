@@ -34,9 +34,11 @@ class Call(pj.Call):
             self.ended = True
 
     def onCallMediaState(self, _event):
+        # info owns the media vector. SWIG does not keep a temporary CallInfo alive for it.
+        info = self.getInfo()
         self.audio_ready = any(
             media.type == pj.PJMEDIA_TYPE_AUDIO and media.status == pj.PJSUA_CALL_MEDIA_ACTIVE
-            for media in self.getInfo().media
+            for media in info.media
         )
 
 
@@ -174,6 +176,9 @@ def run(directory):
                 "bye_ms": bye_ms,
                 "interrupt_after_rx_frames": port.interrupt_after_rx_frames,
             }, result)
+    except Exception as error:
+        # The traceback's frames hold the call and port. A Call that outlives libDestroy aborts.
+        raise error.with_traceback(None)
     finally:
         try:
             if call is not None and call.isActive():
