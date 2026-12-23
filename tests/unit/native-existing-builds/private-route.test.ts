@@ -373,13 +373,14 @@ describe("private route for the hosted Driver lookup", () => {
 });
 
 /** Run the README's decryption command exactly as the operator would. */
-function open(sealed: string, key: string) {
+function open(sealed: string, key: string, existing?: string) {
   const readme = fs.readFileSync(path.join(dir, "README.md"), "utf8");
   const command = [...readme.matchAll(/```sh\n([\s\S]*?)```/g)]
     .map((match) => match[1]!)
     .find((block) => block.includes("openssl cms -decrypt"));
   expect(command, "README decryption command").toBeDefined();
   const file = path.join(fs.mkdtempSync(path.join(cwd, "open-")), "r.json");
+  if (existing !== undefined) fs.writeFileSync(file, existing);
   const { status } = spawnSync("/bin/sh", ["-c", command!], {
     cwd,
     timeout: 20_000,
@@ -391,7 +392,7 @@ function open(sealed: string, key: string) {
     },
   });
   const left = fs.readdirSync(path.dirname(file));
-  expect(left).toEqual(status === 0 ? ["r.json"] : []);
+  expect(left).toEqual(status === 0 || existing ? ["r.json"] : []);
   return { status, file, bytes: status === 0 ? fs.readFileSync(file) : null };
 }
 
@@ -495,6 +496,12 @@ describe("sealed PD-01 receipt", () => {
       createHash("sha256").update(original).digest("hex"),
     );
     expect(holdsId(published)).toBe(false);
+  });
+
+  it("does not replace an existing original", () => {
+    const { status, file } = open(sealed, "recipient", "retained");
+    expect(status).not.toBe(0);
+    expect(fs.readFileSync(file, "utf8")).toBe("retained");
   });
 
   it("rejects the wrong key and any altered ciphertext", () => {

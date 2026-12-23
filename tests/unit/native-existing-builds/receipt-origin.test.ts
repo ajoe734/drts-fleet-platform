@@ -1,11 +1,19 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from "vitest";
 
 const load = createRequire(import.meta.url);
 const cli = load.resolve(
@@ -24,13 +32,42 @@ const rejected = {
 describe("original lookup receipt", () => {
   let cwd: string;
   let file: string;
+  let keys: string;
+  let openssl: string;
+
+  beforeAll(() => {
+    keys = fs.mkdtempSync(path.join(os.tmpdir(), "private-origin-keys-"));
+    openssl = execFileSync("sh", ["-c", "command -v openssl"], {
+      encoding: "utf8",
+    }).trim();
+    execFileSync(
+      openssl,
+      [
+        ...["req", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "30"],
+        ...["-subj", "/CN=recipient", "-keyout", "key.pem", "-out", "cert.pem"],
+      ],
+      { cwd: keys, stdio: "ignore" },
+    );
+  }, 30_000);
+  afterAll(() => fs.rmSync(keys, { recursive: true, force: true }));
+
+  const opened = () =>
+    execFileSync(
+      openssl,
+      [
+        ...["cms", "-decrypt", "-binary", "-inform", "DER", "-in", file],
+        ...["-inkey", path.join(keys, "key.pem")],
+      ],
+      { encoding: "utf8" },
+    );
 
   beforeEach(() => {
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), "private-origin-"));
     file = path.join(
       cwd,
-      ".artifacts/native-existing-builds/driver-existing-builds-receipt.json",
+      ".artifacts/native-existing-builds/driver-existing-builds-receipt.cms",
     );
+    fs.symlinkSync(openssl, path.join(cwd, "openssl"));
   });
   afterEach(() => fs.rmSync(cwd, { recursive: true, force: true }));
 
@@ -48,6 +85,10 @@ describe("original lookup receipt", () => {
         LOOKUP_ANDROID_BUILD_ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         LOOKUP_IOS_BUILD_ID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
         LOOKUP_EXPECTED_SOURCE_SHA: "d".repeat(40),
+        LOOKUP_RECIPIENT_CERTIFICATE: fs.readFileSync(
+          path.join(keys, "cert.pem"),
+          "utf8",
+        ),
         GITHUB_SHA: "e".repeat(40),
         GITHUB_OUTPUT: output,
         ...overrides,
@@ -77,7 +118,7 @@ describe("original lookup receipt", () => {
   it("preserves the first CLI lookup and withholds the next step output", async () => {
     const first = await run("lookup");
     const bytes = fs.readFileSync(file);
-    expect(JSON.parse(bytes.toString()).status).toBe("incomplete_or_failed");
+    expect(JSON.parse(opened()).status).toBe("incomplete_or_failed");
     const second = await run("lookup", { GITHUB_SHA: "f".repeat(40) });
     expect.soft(fs.readFileSync(file).equals(bytes)).toBe(true);
     expect.soft(second).toEqual(rejected);
@@ -85,7 +126,7 @@ describe("original lookup receipt", () => {
       status: 1,
       stdout: "",
       stderr:
-        "Existing Driver EAS build lookup finished with status=incomplete_or_failed; controlled receipt written.\n",
+        "Existing Driver EAS build lookup finished with status=incomplete_or_failed; sealed receipt written.\n",
       output: "receipt_written=true\n",
     });
   });
@@ -131,7 +172,7 @@ describe("original lookup receipt", () => {
 const fs = require("node:fs");
 const write = fs.writeFileSync;
 fs.writeFileSync = (file, data, options) => {
-  if (Buffer.isBuffer(data) && data.includes('"schemaVersion"')) {
+  if (Buffer.isBuffer(data) && String(file).includes("/.receipt-")) {
     write(file, data.subarray(0, 8), options);
     write("fault-observed", "partial");
     if (process.env.FAULT === "throw") throw Error(process.env.EXPO_TOKEN);
@@ -167,12 +208,12 @@ process.exitCode = 1;
       status: 1,
       stdout: "",
       stderr:
-        "Existing Driver EAS build lookup finished with status=blocked_unauthorized_awaiting_operator; controlled receipt written.\n",
+        "Existing Driver EAS build lookup finished with status=blocked_unauthorized_awaiting_operator; sealed receipt written.\n",
       output: "receipt_written=true\n",
     });
-    const bytes = fs.readFileSync(file, "utf8");
-    expect(bytes).not.toContain("private-fixture-token");
-    expect(JSON.parse(bytes)).toMatchObject({
+    const original = opened();
+    expect(original).not.toContain("private-fixture-token");
+    expect(JSON.parse(original)).toMatchObject({
       status: "blocked_unauthorized_awaiting_operator",
       builds: [
         { readbackStatus: "blocked_cli_view_failed" },
@@ -198,7 +239,7 @@ process.stdout.write(JSON.stringify({
     const results = await Promise.all(
       shas.map((sha) => run("lookup", { GITHUB_SHA: sha })),
     );
-    const receipt = JSON.parse(fs.readFileSync(file, "utf8"));
+    const receipt = JSON.parse(opened());
     expect(receipt.status).toBe("verified_terminal_with_build_error");
     expect(receipt.builds).toHaveLength(2);
     expect(shas).toContain(receipt.checkedOutHeadSha);
