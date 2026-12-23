@@ -29,6 +29,7 @@ import { ControlledDownloadController } from "../../../../apps/api/src/modules/c
 import { createControlledDownloadMetadata } from "../../../../apps/api/src/common/controlled-download";
 
 import {
+  createDecodedReportFetch,
   downloadArtifact,
   liveSigningGatePassed,
   resolveRuntimeShaBinding,
@@ -902,10 +903,12 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         ).toBeTruthy();
         const targetInvoiceId = match![1];
 
-        // Validate expiry error retained manifest info
+        // Validate expiry error retained manifest info (API wire format is snake_case).
         const expiredErrorData = expiredOutcome.errorData;
         expect(expiredErrorData).toBeTruthy();
-        expect(expiredErrorData.subjectId).toBe(targetInvoiceId);
+        expect(expiredErrorData.subject_id ?? expiredErrorData.subjectId).toBe(
+          targetInvoiceId,
+        );
 
         // Ensure manifest_hash in the expired path matches the fresh hash (original hash preservation)
         const expiredUrlObj = new URL(expiredPath!, "http://localhost");
@@ -933,13 +936,13 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         expect(invoices.length).toBeGreaterThan(0);
 
         const targetInvoice = invoices.find(
-          (inv: any) => inv.invoiceId === targetInvoiceId,
+          (inv: any) => (inv.invoice_id ?? inv.invoiceId) === targetInvoiceId,
         );
         expect(
           targetInvoice,
           `Invoice ${targetInvoiceId} not found in list`,
         ).toBeTruthy();
-        const invoiceId = targetInvoice.invoiceId;
+        const invoiceId = targetInvoice.invoice_id ?? targetInvoice.invoiceId;
 
         const detailRes = await fetch(
           `${tenantConsoleOrigin}/control-plane-proxy/tenant/invoices/${invoiceId}`,
@@ -951,11 +954,17 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         const { data: detail } = await detailRes.json();
 
-        expect(detail.invoiceId).toBe(targetInvoiceId);
-        expect(detail.artifactDownloadMetadata.subjectId).toBe(targetInvoiceId);
+        const detailInvoiceId = detail.invoice_id ?? detail.invoiceId;
+        const detailArtifactMeta =
+          detail.artifact_download_metadata ?? detail.artifactDownloadMetadata;
+        expect(detailInvoiceId).toBe(targetInvoiceId);
+        expect(
+          detailArtifactMeta.subject_id ?? detailArtifactMeta.subjectId,
+        ).toBe(targetInvoiceId);
 
-        const freshUrl = detail.artifactUrl;
-        const manifestHash = detail.artifactDownloadMetadata.manifestHash;
+        const freshUrl = detail.artifact_url ?? detail.artifactUrl;
+        const manifestHash =
+          detailArtifactMeta.manifest_hash ?? detailArtifactMeta.manifestHash;
         expect(freshUrl).toBeTruthy();
         expect(manifestHash).toBeTruthy();
         expect(
@@ -991,12 +1000,13 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         // R4 real PDF/amount verification using extractPdfText helper
         const pdfText = await extractPdfText(freshOutcome.bytes!);
         // Verify amount exists in the uncompressed PDF text based on authoritative amount
-        const amountMinor = detail.amount.amountMinor;
+        const amountMinor =
+          detail.amount.amount_minor ?? detail.amount.amountMinor;
         const currency = detail.amount.currency;
         const amountFormatted = `${currency} ${(amountMinor / 100).toFixed(2)}`;
         expect(pdfText).toContain(amountFormatted);
         expect(pdfText).toContain(targetInvoiceId);
-        expect(pdfText).toContain(detail.tenantId);
+        expect(pdfText).toContain(detail.tenant_id ?? detail.tenantId);
 
         expect(freshOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
 
@@ -1081,13 +1091,14 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         const { data: placards } = await metadataRes.json();
 
-        // Report
+        // Report: decode API snake_case wire format via the shared deepToCamelCase
+        // helper (mirroring packages/api-client/src/index.ts) and reject empty rows / 0 bytes.
         await fetchAndValidateReport(
           reportPath!,
           platformAdminOriginStrict,
           platformHeaders,
           process.env.CANDIDATE_SHA,
-          fetch,
+          createDecodedReportFetch(fetch, { requireNonEmpty: true }),
         );
 
         // R5: Prove actual expiry of the given placard path
@@ -1138,11 +1149,33 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           ? decodeURIComponent(oldHashMatch[1]!)
           : null;
 
+        // Normalize API snake_case placard metadata fields into camelCase record shape.
+        const normalizePlacard = (p: any) => {
+          const meta = p?.downloadMetadata ?? p?.download_metadata;
+          return {
+            ...p,
+            placardVersionId: p?.placardVersionId ?? p?.placard_version_id,
+            versionCode: p?.versionCode ?? p?.version_code,
+            publicInfoVersionId:
+              p?.publicInfoVersionId ?? p?.public_info_version_id,
+            downloadMetadata: meta
+              ? {
+                  ...meta,
+                  subjectId: meta.subjectId ?? meta.subject_id,
+                  downloadUrl: meta.downloadUrl ?? meta.download_url,
+                  manifestHash: meta.manifestHash ?? meta.manifest_hash,
+                }
+              : null,
+          };
+        };
+
         // Find explicit authoritative placard version from metadata
-        const placard = placards.items.find(
-          (p: any) =>
-            p.placardVersionId === targetPlacardId && p.downloadMetadata,
-        );
+        const placard = placards.items
+          .map(normalizePlacard)
+          .find(
+            (p: any) =>
+              p.placardVersionId === targetPlacardId && p.downloadMetadata,
+          );
         expect(
           placard,
           `No placard found matching requested id ${targetPlacardId}`,
@@ -1183,9 +1216,9 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         const { data: refreshedPlacards } = await refreshRes.json();
 
-        const refreshedPlacard = refreshedPlacards.items.find(
-          (p: any) => p.placardVersionId === placard.placardVersionId,
-        );
+        const refreshedPlacard = refreshedPlacards.items
+          .map(normalizePlacard)
+          .find((p: any) => p.placardVersionId === placard.placardVersionId);
         expect(refreshedPlacard).toBeTruthy();
 
         const refreshedUrl = refreshedPlacard.downloadMetadata.downloadUrl;
