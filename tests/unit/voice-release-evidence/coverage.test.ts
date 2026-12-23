@@ -971,11 +971,19 @@ function phoneCase(
 }
 
 function connectedCall() {
-  const fixture = phoneCase("VA-H08", "connected", [
-    "same_attempt_lease_rebind=same_attempt",
-    "db_human_owner=human",
-    "agent_ui_receipt_view=visible",
-  ]);
+  const fixture = phoneCase(
+    "VA-H08",
+    "connected",
+    [
+      "same_attempt_lease_rebind=same_attempt",
+      "db_human_owner=human",
+      "agent_ui_receipt_view=visible",
+    ],
+    [
+      "request_handoff(initiated_by=customer_request,reason_summary=x,customer_goal=y)=ok",
+      "get_handoff_status(handoff_ref=ho_h08)=ok",
+    ],
+  );
   fixture.row.artifacts.unshift(fixture.b);
   return fixture;
 }
@@ -2610,7 +2618,17 @@ it.each([
 ] as const)(
   "preserves the telephony owner's cancelled handoff for %s",
   (id, domain) => {
-    const { input, row, call } = phoneCase(id, "cancelled", [...domain]);
+    const { input, row, call } = phoneCase(
+      id,
+      "cancelled",
+      [...domain],
+      id === "VA-H06"
+        ? [
+            "cancel_handoff(handoff_ref=ho_h06)=ok",
+            "get_handoff_status(handoff_ref=ho_h06)=ok",
+          ]
+        : undefined,
+    );
     const effects = row.observed_effects!;
     effects.dialogue_summary = "handoff cancelled after CAS";
     Object.assign(call, {
