@@ -70,8 +70,8 @@ function errorCodeFromBody(bodyText) {
  */
 export function classifyVoiceApiEndpoint(method, requestPathname) {
   const normalizedMethod = String(method || "GET").toUpperCase();
-  // apps/api serves these routes under its global `api` prefix. Only the
-  // classification ignores the prefix; the forwarded path keeps it.
+  // apps/api serves these routes under its global `api` prefix. A worker may
+  // send it or leave it to the proxy; both are classified alike.
   const pathname = String(requestPathname).replace(/^\/api(?=\/)/, "");
   if (
     normalizedMethod === "POST" &&
@@ -424,7 +424,8 @@ export function createApiObserverCore({
   onBeforeDelayedResponse = null,
   fetchImpl = fetch,
 }) {
-  const upstreamOrigin = new URL(upstreamBaseUrl);
+  const upstreamBase = new URL(upstreamBaseUrl);
+  const upstreamBasePath = upstreamBase.pathname.replace(/\/+$/, "");
   const observations = [];
   let shaMismatchDetected = false;
   let lastObservedApiSha = "absent_or_invalid";
@@ -460,10 +461,12 @@ export function createApiObserverCore({
 
     try {
       const urlObj = new URL(url ?? "/", "http://127.0.0.1");
-      const targetUrl = new URL(
-        `${urlObj.pathname}${urlObj.search}`,
-        upstreamOrigin,
-      );
+      // Keep the upstream's own path (apps/api's `/api`). A worker whose base
+      // URL already names it sends it itself, so it is never added twice.
+      const targetPath = urlObj.pathname.startsWith(`${upstreamBasePath}/`)
+        ? urlObj.pathname
+        : `${upstreamBasePath}${urlObj.pathname}`;
+      const targetUrl = new URL(`${targetPath}${urlObj.search}`, upstreamBase);
       const classification = classifyVoiceApiEndpoint(method, urlObj.pathname);
       const reqBody = Buffer.isBuffer(body) ? body : Buffer.from(body ?? "");
       const reqBodyText = reqBody.toString("utf8");

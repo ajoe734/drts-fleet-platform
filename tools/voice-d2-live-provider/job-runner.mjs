@@ -192,9 +192,13 @@ export function resolveProfileModelVersion(provider, env = process.env) {
  * arbitrary Google OIDC Bearer tokens with HTTP 401 (JWT_INVALID). Falls back
  * to a metadata OIDC Bearer token only when an IAM frontend rejects the
  * unauthenticated request (401/403 without x-drts-candidate-sha).
+ *
+ * `audience` is the service root the token is minted for. Without one, the
+ * IAM rejection stands: `apiBaseUrl` may carry a path and is never an audience.
  */
 export async function probeUpstreamApiHealth({
   apiBaseUrl,
+  audience,
   expectedCandidateSha,
   requireExactMatch,
   fetchImpl = fetch,
@@ -217,13 +221,14 @@ export async function probeUpstreamApiHealth({
       signal: AbortSignal.timeout(5000),
     });
     if (
+      audience &&
       (res.status === 401 || res.status === 403) &&
       !res.headers.get("x-drts-candidate-sha")
     ) {
       // Cloud Run IAM frontend rejected unauthenticated access before reaching apps/api.
       try {
         const idRes = await fetchImpl(
-          `${METADATA_ROOT}/instance/service-accounts/default/identity?audience=${encodeURIComponent(apiBaseUrl)}`,
+          `${METADATA_ROOT}/instance/service-accounts/default/identity?audience=${encodeURIComponent(audience)}`,
           {
             headers: { "Metadata-Flavor": "Google" },
             signal: AbortSignal.timeout(3000),
@@ -269,13 +274,13 @@ export async function probeUpstreamApiHealth({
 
 /**
  * The worker's own API settings. Its calls go through the observer proxy under
- * apps/api's global `api` prefix, which the proxy forwards unchanged; its
- * token audience stays the real API origin.
+ * apps/api's global `api` prefix, which the proxy does not add again; its
+ * token audience is the one this job was given.
  */
-export function workerVoiceApiEnv(proxyBaseUrl, apiBaseUrl) {
+export function workerVoiceApiEnv(proxyBaseUrl, audience) {
   return {
     VOICE_API_BASE_URL: `${proxyBaseUrl}/api`,
-    VOICE_API_WORKLOAD_AUDIENCE: apiBaseUrl,
+    VOICE_API_WORKLOAD_AUDIENCE: audience,
   };
 }
 
@@ -357,8 +362,10 @@ async function runJob() {
         },
       };
 
+  const apiAudience = process.env.VOICE_API_WORKLOAD_AUDIENCE?.trim() || "";
   const apiProbe = await probeUpstreamApiHealth({
     apiBaseUrl: process.env.VOICE_API_BASE_URL?.trim() || "",
+    audience: apiAudience,
     expectedCandidateSha: inputs.candidate_sha,
     requireExactMatch: !inputs.dry_run,
   });
@@ -487,10 +494,7 @@ async function runJob() {
             NODE_ENV: "production",
             DRTS_ENV: "development",
             VOICE_MEDIA_PORT: String(workerPort),
-            ...workerVoiceApiEnv(
-              apiProxy.baseUrl,
-              process.env.VOICE_API_BASE_URL.trim(),
-            ),
+            ...workerVoiceApiEnv(apiProxy.baseUrl, apiAudience),
             VOICE_PBX_ARI_HTTP_BASE_URL: ariServer.httpBaseUrl,
             VOICE_PBX_ARI_WS_BASE_URL: ariServer.wsBaseUrl,
             VOICE_PBX_ARI_USERNAME: ariUser,
