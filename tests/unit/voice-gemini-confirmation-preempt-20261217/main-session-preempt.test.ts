@@ -684,7 +684,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
   }
 
   const reask =
-    "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請立即用語音請來電者再明確回答一次。不要呼叫 respond_to_confirmation。";
+    "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請立即用語音只問一個問題：是否同意剛才覆誦的內容。不得改問是否取消、更改或其他事項，也不要重述摘要。不要呼叫 respond_to_confirmation。";
 
   function prompts(primary: Wire) {
     return primary.sent.flatMap(({ clientContent }) => {
