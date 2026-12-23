@@ -233,7 +233,7 @@ from audio import FIRST_HZ, FRAME_BYTES, RETURN_HZ, SILENCE, has_tone, tone
 PJSIP_INV_STATE_CONFIRMED, PJSIP_INV_STATE_DISCONNECTED = 5, 6
 PJMEDIA_TYPE_AUDIO = PJSUA_CALL_MEDIA_ACTIVE = PJMEDIA_FRAME_TYPE_AUDIO = 1
 PJSIP_TRANSPORT_UDP = PJMEDIA_SRTP_DISABLED = PJMEDIA_FORMAT_L16 = 0
-lib = SimpleNamespace(alive=False, clock=0.0, call=None, port=None, first=0)
+lib = SimpleNamespace(alive=False, sending=False, clock=0.0, call=None, port=None, first=0)
 time.monotonic = lambda: lib.clock
 
 
@@ -298,6 +298,8 @@ class Call:
         return self.state in (0, PJSIP_INV_STATE_CONFIRMED)
 
     def hangup(self, _options):
+        if lib.sending:
+            os.write(2, b"RTP sent after RTCP BYE\\n")
         self.ending = True
 
     def getAudioMedia(self, _index):
@@ -320,9 +322,20 @@ class Buffer:
         target[:] = self.pcm
 
 
+class AudDevManager:
+    def setNullDev(self):
+        lib.sending = True
+
+    def setNoDev(self):
+        lib.sending = False
+
+
 class Endpoint(Anything):
     def libCreate(self):
         lib.alive = True
+
+    def audDevManager(self):
+        return AudDevManager()
 
     def libVersion(self):
         return SimpleNamespace(full="2.17")

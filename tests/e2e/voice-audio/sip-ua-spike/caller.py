@@ -137,6 +137,13 @@ def configure(endpoint):
     return transport_id
 
 
+def hang_up(endpoint, call):
+    # PJSUA2 sends the stream's RTCP BYE before it detaches the stream, so the null device's clock
+    # thread could still send one RTP packet after it. setNoDev waits until that thread has ended.
+    endpoint.audDevManager().setNoDev()
+    call.hangup(pj.CallOpParam())
+
+
 def run(directory):
     make_inputs(directory)
     endpoint = pj.Endpoint()
@@ -165,7 +172,7 @@ def run(directory):
         port.startTransmit(media)
         media.startTransmit(port)
         media_ms = wait(endpoint, port.complete, "duplex media", 7, call, port)
-        call.hangup(pj.CallOpParam())
+        hang_up(endpoint, call)
         bye_ms = wait(endpoint, lambda: call.ended, "disconnect", 4)
         write_wav(directory / "ua-return.wav", b"".join(port.received))
         with (directory / "ua.json").open("x") as result:
@@ -183,7 +190,7 @@ def run(directory):
     finally:
         try:
             if call is not None and call.isActive():
-                call.hangup(pj.CallOpParam())
+                hang_up(endpoint, call)
                 wait(endpoint, lambda: call.ended, "cleanup", 2)
         finally:
             media = port = call = account = None
