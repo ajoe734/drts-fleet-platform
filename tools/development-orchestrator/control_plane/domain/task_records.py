@@ -125,10 +125,31 @@ def implementation_owners(task: dict[str, Any]) -> set[str]:
     return owners
 
 
+def acceptance_review_signer(task: dict[str, Any]) -> str | None:
+    """The assigned reviewer, if on record as approving the candidate now under acceptance review.
+
+    With a handoff on record, ``approve`` accepts only the reviewer it names,
+    and a reviewer change after the approval leaves it alone. Together with the
+    reviewed_sha that pending_acceptance_review matches, it identifies the
+    signer even when the approval left no worker receipt or the bounded
+    receipts were pruned.
+    """
+    handoff = task.get("candidate_review_handoff")
+    if pending_acceptance_review(task) is None or not isinstance(handoff, dict):
+        return None
+    if any(not isinstance(task.get(key), str) or not task[key].strip() or handoff.get(key) != task[key]
+           for key in ("reviewer", "candidate_sha", "candidate_branch", "candidate_generation")):
+        return None
+    return task["reviewer"]
+
+
 def task_is_dispatch_eligible_for_agent(
     task: dict[str, Any], agent_name: str, role: str | None = None, *, independent: bool = False,
 ) -> bool:
-    """Nonempty review lists yield only to verified, independent candidate reviewers."""
+    """Nonempty review lists yield only to verified, independent candidate reviewers.
+
+    After the merge that means the recorded signer alone, for a pending request.
+    """
     role = role or ("reviewer" if task.get("status") == "review" or pending_acceptance_review(task) else "owner")
     if (role == "reviewer" and agent_name != task.get("reviewer")
             and not independent and agent_name in implementation_owners(task)):
@@ -150,7 +171,9 @@ def task_is_dispatch_eligible_for_agent(
         return False
     if not raw:
         return not strict
-    if role == "reviewer" and task.get("status") == "review" and independent:
+    if role == "reviewer" and independent and (
+        task.get("status") == "review" or acceptance_review_signer(task) == agent_name
+    ):
         return True
     return agent_name in raw if strict else agent_name in {item.strip() for item in raw}
 
