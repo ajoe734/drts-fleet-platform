@@ -28,6 +28,7 @@ from comparison_inputs import (
     parse_and_validate_baresip_config, parse_and_validate_sipp_xml, validate_comparison_bundle,
 )
 import comparison_results
+import loss_report
 import run_report
 import verify_capture
 from reconcile_ua_evidence import reconcile_ua_evidence
@@ -89,6 +90,28 @@ def trace(dialog_id="test-dialog"):
     rows += stream(0.10, 16000, 16012, [FIRST_HZ] * 25 + [0] * 10 + [INTERRUPT_HZ] * 20)
     rows += stream(0.22, 16012, 16000, [RETURN_HZ] * 55)
     return sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+
+
+def by_time(rows):
+    return sorted(rows, key=lambda record: float(record["frame.time_relative"]))
+
+
+def with_send_pause(rows, frames, *, before=35, seconds=None, src="16000"):
+    """Make one sender skip ``frames`` timestamps before its packet at index ``before``.
+
+    The first interruption packet of ``trace()`` is at index 35.
+    """
+    rows = copy.deepcopy(rows)
+    for record in [record for record in rows if record["udp.srcport"] == src][before:]:
+        record["rtp.timestamp"] = str((int(record["rtp.timestamp"]) + frames * SAMPLES) % 2**32)
+        record["frame.time_relative"] = str(
+            float(record["frame.time_relative"]) + (frames * 0.02 if seconds is None else seconds)
+        )
+    return by_time(rows)
+
+
+def without_rtp(rows, dropped):
+    return [record for record in rows if not record["rtp.seq"] or not dropped(int(record["rtp.seq"]))]
 
 
 def repeat_field(raw, field):
@@ -194,6 +217,166 @@ class AudioTests(unittest.TestCase):
             verify_ingress(SILENCE * 7, suppress_return=True)
         with self.assertRaisesRegex(ValueError, "unexpected second caller WAV"):
             verify_ingress(first + tone(INTERRUPT_HZ), suppress_return=True)
+
+
+# The PJSUA2 2.17 object lifetimes that caller.py depends on, without sockets or a codec.
+# A real CallInfo owns its media vector, and a real Call destroyed after libDestroy aborts.
+FAKE_PJSUA2 = '''
+import os, time, weakref
+from types import SimpleNamespace
+from audio import FIRST_HZ, FRAME_BYTES, RETURN_HZ, SILENCE, has_tone, tone
+
+PJSIP_INV_STATE_CONFIRMED, PJSIP_INV_STATE_DISCONNECTED = 5, 6
+PJMEDIA_TYPE_AUDIO = PJSUA_CALL_MEDIA_ACTIVE = PJMEDIA_FRAME_TYPE_AUDIO = 1
+PJSIP_TRANSPORT_UDP = PJMEDIA_SRTP_DISABLED = PJMEDIA_FORMAT_L16 = 0
+lib = SimpleNamespace(alive=False, clock=0.0, call=None, port=None, first=0)
+time.monotonic = lambda: lib.clock
+
+
+class Error(Exception):
+    pass
+
+
+class Anything:
+    def __init__(self, *_):
+        pass
+
+    def __getattr__(self, name):
+        setattr(self, name, Anything())
+        return getattr(self, name)
+
+    def __call__(self, *_):
+        return self
+
+
+EpConfig = TransportConfig = AccountConfig = MediaFormatAudio = CallOpParam = Account = Anything
+
+
+class MediaVector:
+    def __init__(self, info):
+        self.info = weakref.ref(info)
+
+    def __iter__(self):
+        return iter([SimpleNamespace(type=1, status=1)] if self.info() else [])
+
+
+class CallInfo:
+    lastStatusCode, callIdString = 200, "fake-call"
+
+    def __init__(self, state):
+        self.state = state
+
+    @property
+    def media(self):
+        return MediaVector(self)
+
+
+class Call:
+    def __init__(self, _account):
+        self.state = None
+        self.ending = False
+
+    def __del__(self):
+        if self.state is not None and not lib.alive:
+            os.write(2, b"Assertion `call_id' failed.\\n")
+            os._exit(134)
+
+    def makeCall(self, _target, options):
+        if (options.opt.audioCount, options.opt.videoCount, options.opt.textCount) != (1, 0, 0):
+            raise Error("the offer is not audio only")
+        self.state = 0
+        lib.call = weakref.ref(self)
+
+    def getInfo(self):
+        return CallInfo(self.state)
+
+    def isActive(self):
+        return self.state in (0, PJSIP_INV_STATE_CONFIRMED)
+
+    def hangup(self, _options):
+        self.ending = True
+
+    def getAudioMedia(self, _index):
+        return Anything()
+
+
+class AudioMediaPort:
+    def createPort(self, _name, _profile):
+        pass
+
+    def startTransmit(self, _media):
+        lib.port = weakref.ref(self)
+
+
+class Buffer:
+    def assign_from_bytes(self, pcm):
+        self.pcm = pcm
+
+    def copy_to_bytearray(self, target):
+        target[:] = self.pcm
+
+
+class Endpoint(Anything):
+    def libCreate(self):
+        lib.alive = True
+
+    def libVersion(self):
+        return SimpleNamespace(full="2.17")
+
+    def codecEnum2(self):
+        return [SimpleNamespace(codecId="PCMU/8000/1"), SimpleNamespace(codecId="PCMA/8000/1")]
+
+    def libHandleEvents(self, milliseconds):
+        lib.clock += milliseconds / 1000
+        call = lib.call()
+        if call.state == 0:
+            call.state = PJSIP_INV_STATE_CONFIRMED
+            call.onCallState(None)
+            call.onCallMediaState(None)
+        elif call.ending:
+            call.state = PJSIP_INV_STATE_DISCONNECTED
+            call.onCallState(None)
+        elif lib.port:
+            port, frame = lib.port(), SimpleNamespace(size=FRAME_BYTES, type=0, buf=Buffer())
+            port.onFrameRequested(frame)
+            lib.first += has_tone(frame.buf.pcm, FIRST_HZ)
+            returning = os.environ["FAKE_RETURN"] == "1" and lib.first >= 3
+            frame.buf.assign_from_bytes(tone(RETURN_HZ) if returning else SILENCE)
+            port.onFrameReceived(frame)
+
+    def libDestroy(self):
+        lib.alive = False
+'''
+
+
+class CallerTests(unittest.TestCase):
+    def _run(self, *, returned):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="drts-sip-caller-")))
+        (directory / "fake").mkdir()
+        (directory / "fake/pjsua2.py").write_text(FAKE_PJSUA2)
+        run_dir = directory / "run"
+        run_dir.mkdir()
+        result = subprocess.run(
+            [sys.executable, "-B", str(SPIKE_DIR / "caller.py"), str(run_dir)],
+            env=os.environ | {"PYTHONPATH": str(directory / "fake"), "FAKE_RETURN": str(int(returned))},
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        return result, run_dir
+
+    def test_return_audio_releases_the_second_clip(self):
+        result, run_dir = self._run(returned=True)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        report = json.loads((run_dir / "ua.json").read_text())
+        self.assertEqual(report["ua_version"], "2.17")
+        self.assertEqual(report["call_id_sha256"], sha256(b"fake-call"))
+        self.assertGreaterEqual(report["interrupt_after_rx_frames"], CALLER_FRAMES)
+        self.assertGreaterEqual(count_tone(read_wav(run_dir / "ua-return.wav"), RETURN_HZ), CALLER_FRAMES)
+
+    def test_missing_return_audio_reports_its_timeout_and_exits_one(self):
+        # run-hosted.sh and no-return-evidence.mjs require exactly this line and exit code 1.
+        result, run_dir = self._run(returned=False)
+        self.assertEqual((result.returncode, result.stderr), (1, "duplex media: timeout\n"))
+        self.assertEqual({path.name for path in run_dir.iterdir()}, {"caller-first.wav", "caller-interrupt.wav"})
 
 
 class PackageTests(unittest.TestCase):
@@ -725,6 +908,39 @@ class TraceTests(unittest.TestCase):
                 rows = trace()
                 next(row for row in rows if row["rtp.seq"] == "65531")[field] = value
                 validate_trace(rows, CALL_ID)
+
+    def _baresip_trace(self, rows):
+        return validate_trace(rows, CALL_ID, require_return_triggered=False, allow_switch_pause=True)
+
+    def test_send_pause_at_the_clip_switch_is_reported_and_decoded_as_silence(self):
+        clean, _returned, report = self._baresip_trace(trace())
+        self.assertEqual(report["caller_to_pbx"]["switch_pause_ms"], 0)
+        self.assertNotIn("switch_pause_ms", report["pbx_to_caller"])
+        at = 35 * len(SILENCE)
+        for frames in (1, 3):
+            with self.subTest(frames=frames):
+                sent, _returned, report = self._baresip_trace(with_send_pause(trace(), frames))
+                self.assertEqual(report["caller_to_pbx"]["switch_pause_ms"], 20 * frames)
+                self.assertEqual(report["caller_to_pbx"]["packets"], 55)
+                self.assertEqual(sent, clean[:at] + SILENCE * frames + clean[at:])
+
+    def test_any_other_timestamp_gap_is_rejected(self):
+        lost = [record for record in with_send_pause(trace(), 1)
+                if (record["udp.srcport"], record["rtp.seq"]) != ("16000", str((65530 + 35) % 65536))]
+        for case, rows, message in (
+            ("one packet early", with_send_pause(trace(), 1, before=34), "RTP timestamp step"),
+            ("one packet late", with_send_pause(trace(), 1, before=36), "RTP timestamp step"),
+            ("return direction", with_send_pause(trace(), 1, src="16012"), "RTP timestamp step"),
+            ("no time passed", with_send_pause(trace(), 1, seconds=0), "send pause does not match"),
+            ("too much time passed", with_send_pause(trace(), 1, seconds=0.06), "send pause does not match"),
+            ("timestamp repeated", with_send_pause(trace(), -1), "send pause does not match"),
+            ("packet lost", lost, "RTP loss, reorder or duplicate"),
+        ):
+            with self.subTest(case=case), self.assertRaisesRegex(EvidenceError, message):
+                self._baresip_trace(rows)
+        for options in ({}, {"require_return_triggered": False}):
+            with self.subTest(options=options), self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
+                validate_trace(with_send_pause(trace(), 1), CALL_ID, **options)
 
     def test_missing_or_silent_return_is_rejected(self):
         rows = [row for row in trace() if row["udp.srcport"] != "16012"]
@@ -3200,6 +3416,117 @@ class ComparisonResultsTests(ComparisonFixtures, unittest.TestCase):
             self.assertEqual(result["evidence_class"], "sip_ua_comparison_result")
 
 
+    def test_only_baresip_may_pause_at_the_clip_switch(self):
+        with self._short_tmpdir() as directory:
+            out, manifest = self._bundle_and_manifest(directory)
+            result = comparison_results.compare_results(out, candidate_sha="a" * 40, captures=self._captures(
+                directory, manifest, baresip_rows=with_send_pause(trace(BARESIP_DIALOG_ID), 1),
+            ))
+            self.assertEqual(result["baresip"]["trace"]["caller_to_pbx"]["switch_pause_ms"], 20)
+            self.assertNotIn("switch_pause_ms", result["sipp"]["trace"]["caller_to_pbx"])
+            with self.assertRaisesRegex(EvidenceError, "RTP timestamp step"):
+                comparison_results.compare_results(out, candidate_sha="a" * 40, captures=self._captures(
+                    directory, manifest, sipp_rows=with_send_pause(trace(), 1),
+                ))
+
+
+class LossReportTests(unittest.TestCase):
+    CANDIDATE = "a" * 40
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="drts-sip-loss-")))
+        self.rows = {}
+        for ua, mode in loss_report.UAS.items():
+            directory = self.root / f"loss-{mode}"
+            directory.mkdir()
+            (directory / "exit-status.txt").write_text(loss_report.EXIT_STATUS)
+            (directory / "peer.json").write_text('{"cleanup": "verified"}')
+            (directory / "sip-rtp.pcap").write_bytes(ua.encode())
+            self.rows[ua] = without_rtp(trace(f"loss-{ua}"), loss_report.dropped)
+
+    def _report(self, **rows):
+        """Run the real CLI with only tshark replaced and return its exit code and output."""
+        captures = {self.root / f"loss-{mode}/sip-rtp.pcap": (self.rows | rows)[ua]
+                    for ua, mode in loss_report.UAS.items()}
+        code = 0
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+            mock.patch.object(sys, "argv", ["loss_report.py", str(self.root), "--candidate-sha", self.CANDIDATE]),
+            mock.patch.object(loss_report, "trace_rows", side_effect=captures.__getitem__),
+        ):
+            try:
+                loss_report.main()
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _assert_rejected(self, message, **rows):
+        code, stdout, stderr = self._report(**rows)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn(message, stderr)
+        self.assertNotIn("loss-pjsua2", stderr)
+
+    def test_exactly_the_dropped_packets_are_counted(self):
+        code, stdout, stderr = self._report()
+        self.assertEqual((code, stderr), (0, ""))
+        report = json.loads(stdout)
+        self.assertEqual(report["candidate_sha"], self.CANDIDATE)
+        self.assertEqual((report["delay_jitter_reorder"], report["live_d2_passes"]), ("not_run", 0))
+        for ua, result in report["uas"].items():
+            with self.subTest(ua=ua):
+                # Sequence numbers 65530 to 65584 wrap, and 65541, 65557 and 65573 match the rule.
+                for direction in ("caller_to_pbx", "pbx_to_caller"):
+                    self.assertEqual(result[direction], {"packets": 52, "lost": 3})
+                self.assertIs(result["return_triggered_interruption"], ua == "pjsua2")
+                self.assertEqual(result["pcap_sha256"], sha256(ua.encode()))
+
+    def test_any_other_loss_pattern_is_rejected(self):
+        clean = trace("loss-sipp")
+        lossy = self.rows["sipp"]
+        for case, rows, message in (
+            ("rule not active", clean, "a packet passed the loss rule"),
+            ("one direction only", [record for record in clean if record in lossy or record["udp.srcport"] == "16012"],
+             "pbx_to_caller: a packet passed the loss rule"),
+            ("one more packet lost", without_rtp(lossy, lambda sequence: sequence == 12), "outside the rule"),
+            ("neighbour also lost", without_rtp(lossy, lambda sequence: sequence == 6), "outside the rule"),
+            ("duplicate", by_time(lossy + [record for record in lossy if record["rtp.seq"] == "7"]),
+             "outside the rule"),
+            ("nothing lost", [record for record in lossy if not record["rtp.seq"] or int(record["rtp.seq"]) < 5],
+             "dropped nothing"),
+            ("no return", [record for record in lossy if record["udp.srcport"] != "16012"], "missing RTP stream"),
+            ("no BYE", lossy[:-2], "missing SIP transaction step"),
+        ):
+            with self.subTest(case=case):
+                self._assert_rejected(message, sipp=rows)
+
+    def test_only_pjsua2_must_wait_for_the_return_audio(self):
+        def late(ua):
+            rows = TraceTests()._late_return_trace(0.74)
+            for record in rows:
+                record["sip.Call-ID"] = record["sip.Call-ID"] and f"loss-{ua}"
+            return without_rtp(rows, loss_report.dropped)
+
+        code, _stdout, stderr = self._report(sipp=late("sipp"), baresip=late("baresip"))
+        self.assertEqual((code, stderr), (0, ""))
+        self._assert_rejected("pjsua2: return-driven interruption out of order", pjsua2=late("pjsua2"))
+
+    def test_failed_or_reused_runs_are_rejected(self):
+        self._assert_rejected("reused call_id_sha256", sipp=self.rows["baresip"])
+        for name, content, message in (
+            ("exit-status.txt", loss_report.EXIT_STATUS.replace("caller_status=0", "caller_status=1"),
+             "sipp: UA, peer or capture failed"),
+            ("peer.json", '{"cleanup": "failed"}', "sipp: missing PBX cleanup evidence"),
+            ("sip-rtp.pcap", "baresip", "reused pcap_sha256"),
+        ):
+            with self.subTest(file=name):
+                path = self.root / "loss-sipp" / name
+                before = path.read_text()
+                path.write_text(content)
+                self._assert_rejected(message)
+                path.write_text(before)
+
+
 class ReconcileUAEvidenceTests(ComparisonFixtures, unittest.TestCase):
     candidate = "a" * 40
 
@@ -3327,6 +3654,23 @@ class ReconcileUAEvidenceTests(ComparisonFixtures, unittest.TestCase):
             with self.subTest(missing=path), self.assertRaises(EvidenceError):
                 reconcile_ua_evidence(pair.get("summary"), pair.get("comparison"), candidate_sha=self.candidate)
 
+    def test_switch_pause_is_a_baresip_caller_field_in_whole_frames(self):
+        stream = self.comparison["baresip"]["trace"]["caller_to_pbx"]
+        stream["switch_pause_ms"] = 40
+        reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
+        for bad in (-20, 30, 20.0, True, None, "20"):
+            with self.subTest(bad=bad):
+                stream["switch_pause_ms"] = bad
+                with self.assertRaisesRegex(EvidenceError, "baresip invalid switch_pause_ms"):
+                    reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
+        stream["switch_pause_ms"] = 0
+        for name, record in (("pjsua2", self.summary), ("sipp", self.comparison["sipp"])):
+            with self.subTest(ua=name):
+                record["trace"]["caller_to_pbx"]["switch_pause_ms"] = 0
+                with self.assertRaisesRegex(EvidenceError, f"{name}.caller_to_pbx fields mismatch"):
+                    reconcile_ua_evidence(self.summary, self.comparison, candidate_sha=self.candidate)
+                del record["trace"]["caller_to_pbx"]["switch_pause_ms"]
+
     def test_invalid_media_and_cleanup_cannot_stand_in_for_completed_evidence(self):
         for path, field, value in (
             ("summary.trace", "overlapping_return_packets", 5),
@@ -3439,6 +3783,10 @@ while :; do sleep 0.02; done
 """,
     "tshark": 'cat "$4"',
     "ss": 'printf "%s" "${STUB_SOCKETS-}"',
+    "docker": """
+[ "$1" = run ] || cat >/dev/null
+echo $* >>"$STUB_DIR/docker.args"
+""",
     # Shorten only the UA limit. The real timeout still enforces it.
     "timeout": """
 if [ "$3" = 23s ] && [ -n "${STUB_UA_LIMIT-}" ]; then
@@ -3534,7 +3882,7 @@ class HostedUaRunTests(ComparisonFixtures, unittest.TestCase):
 
         cls.spike = cls.root / "repo/tests/e2e/voice-audio/sip-ua-spike"
         cls.spike.mkdir(parents=True)
-        for source in (*SPIKE_DIR.glob("*.py"), SPIKE_DIR / "run-hosted.sh"):
+        for source in (*SPIKE_DIR.glob("*.py"), *SPIKE_DIR.glob("*.sh"), SPIKE_DIR / "Dockerfile.isolated-tools"):
             if source.name != "test_spike.py":
                 shutil.copy2(source, cls.spike / source.name)
         cls._replace(cls.spike / "run-hosted.sh", {
@@ -3753,6 +4101,39 @@ class HostedUaRunTests(ComparisonFixtures, unittest.TestCase):
                     self.assertFalse(run_dir.exists())
                     self.assertEqual({path.name for path in stubs.iterdir()}, {"caller", "peer", "capture.tsv"})
 
+    def test_isolated_runner_starts_one_loopback_only_container_for_a_clean_candidate(self):
+        def run(*arguments):
+            return subprocess.run(
+                ["bash", str(self.spike / "run-isolated.sh"), *map(str, arguments)],
+                env=self._env() | {"STUB_DIR": str(self.work)}, capture_output=True, text=True, timeout=20, check=False,
+            )
+
+        evidence = self.work / "evidence"
+        self.assertEqual(run(evidence).returncode, 2)
+        untracked = self.spike / "untracked"
+        untracked.touch()
+        try:
+            result = run(evidence, self.package)
+        finally:
+            untracked.unlink()
+        self.assertEqual((result.returncode, result.stderr), (2, "Commit the candidate before running it.\n"))
+        self.assertFalse(evidence.exists())
+        self.assertFalse((self.work / "docker.args").exists())
+
+        result = run(evidence, self.package)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        build, start = (line.split() for line in (self.work / "docker.args").read_text().splitlines())
+        self.assertEqual(build[0], "build")
+        self.assertEqual(start[start.index("--network") + 1], "none")
+        self.assertEqual(start[start.index("--cap-drop") + 1], "ALL")
+        self.assertEqual([start[index + 1] for index, word in enumerate(start) if word == "--cap-add"],
+                         ["NET_RAW", "NET_ADMIN"])
+        self.assertIn("--read-only", start)
+        self.assertIn(f"VOICE_SPIKE_CANDIDATE_SHA={self.head}", start)
+        self.assertEqual([word for word in start if word.startswith(("--privileged", "--publish", "-p"))], [])
+        self.assertEqual([word.rsplit(":", 1)[1] for word in start if word.count(":") == 2 and word[0] == "/"],
+                         ["ro", "ro", "ro"])
+
     def test_modes_accept_only_their_own_arguments(self):
         for mode, arguments in (
             ("sipp", ()), ("baresip", ()), ("baseline", (self.bundle,)), ("no-return", (self.bundle,)),
@@ -3836,6 +4217,11 @@ class RunReportTests(unittest.TestCase):
         ):
             with self.subTest(ua=ua, message=message):
                 self._assert_rejected(message, ua=ua, version=output)
+
+    def test_only_a_baresip_report_accepts_a_pause_at_the_clip_switch(self):
+        self._assert_rejected("RTP timestamp step", ua="sipp", rows=with_send_pause(trace(), 1))
+        code, output = self._report("baresip", rows=with_send_pause(trace(), 1))
+        self.assertEqual(code, 0, output)
 
     def test_capture_must_hold_exactly_one_completed_dialog(self):
         media_only = [record for record in trace() if not record["sip.Call-ID"]]

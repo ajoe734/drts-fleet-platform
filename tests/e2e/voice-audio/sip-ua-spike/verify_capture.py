@@ -318,7 +318,7 @@ def rtp_stream(packets, *, pause_at=None):
             step = (timestamp - last_ts) % 2**32
             elapsed = (arrival - last_arrival) * RATE
             if index == pause_at and step != SAMPLES:
-                require(step > SAMPLES and step % SAMPLES == 0 and abs(elapsed - step) < SAMPLES,
+                require(step > SAMPLES and step % SAMPLES == 0 and abs(elapsed - step) < SAMPLES / 2,
                         "RTP send pause does not match its packet times")
                 paused_frames = step // SAMPLES - 1
                 pcm += SILENCE * paused_frames
