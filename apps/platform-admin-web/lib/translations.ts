@@ -2876,6 +2876,22 @@ const en = {
   "users.form.emailPlaceholder": "staff@platform.drts",
   "users.empty": "No users found.",
 
+  // ── Users: Ops job roles (Q-X14) ──
+  "users.opsJobRole.title": "Ops job roles",
+  "users.opsJobRole.hint":
+    "Added on top of the operator role. The account signs in again after a change.",
+  "users.opsJobRole.validTo": "End date (optional)",
+  "users.opsJobRole.validToHint":
+    "Applies to newly selected roles only. Leave empty for no end date.",
+  "users.opsJobRole.until": "until {date}",
+  "users.opsJobRole.removedWithRole":
+    "This account will lose its Ops job roles when it leaves the operator role.",
+  "users.opsJobRole.ops_dispatcher": "Dispatcher",
+  "users.opsJobRole.ops_manager": "Operations manager",
+  "users.opsJobRole.ops_approval_triage": "Approval triage",
+  "users.opsJobRole.ops_compliance": "Complaints and compliance",
+  "users.opsJobRole.ops_finance_reviewer": "Operations finance",
+
   // ── Users: Account & Session Governance (IAM-UI-PLAT-001) ──
   "users.governance.detail.accountTitle": "Account & Membership Authority",
   "users.governance.detail.roleBindingLabel": "Role Binding:",
@@ -6825,6 +6841,21 @@ const zh: typeof en = {
   "users.form.role": "角色",
   "users.form.emailPlaceholder": "staff@platform.drts",
   "users.empty": "沒有使用者。",
+
+  // ── Users: Ops job roles (Q-X14) ──
+  "users.opsJobRole.title": "Ops 職務角色",
+  "users.opsJobRole.hint": "加在營運操作角色之上；變更後該帳號需重新登入。",
+  "users.opsJobRole.validTo": "到期時間（選填）",
+  "users.opsJobRole.validToHint":
+    "只套用到本次新勾選的角色；留空表示不設到期。",
+  "users.opsJobRole.until": "至 {date}",
+  "users.opsJobRole.removedWithRole":
+    "帳號改為其他角色後，現有的 Ops 職務角色會一併移除。",
+  "users.opsJobRole.ops_dispatcher": "派車員",
+  "users.opsJobRole.ops_manager": "營運主管",
+  "users.opsJobRole.ops_approval_triage": "核准分流",
+  "users.opsJobRole.ops_compliance": "客訴專員",
+  "users.opsJobRole.ops_finance_reviewer": "營運財務",
 
   // ── Users: Account & Session Governance (IAM-UI-PLAT-001) ──
   "users.governance.detail.accountTitle": "帳號與成員資格權限",

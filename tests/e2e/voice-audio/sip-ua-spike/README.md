@@ -72,7 +72,7 @@ python3 -B tests/e2e/voice-audio/sip-ua-spike/comparison_inputs.py validate "$CO
 - **共用回程觸發排序拆分為兩段獨立判定（R5）**：`verify_capture.validate_trace` 先前把 `first[0] < returned[0] < interrupt[0]` 整段判定放在 `require_return_triggered` 之後，使 `require_return_triggered=False`（SIPp／baresip 定時播放）連帶跳過了左半段 `first[0] < returned[0]`——這一半並非 PJSUA2 專屬：`pbx_peer.py:51–64` 的共用 `collect_media` 只在收到 caller 的第一段音訊後才回送回程音，任何 UA 的回程音都不可能早於 caller 自己送出的第一段音訊。現在不論 `require_return_triggered` 為何都先核對 `first[0] < returned[0]`，只有右半段 `returned[0] < interrupt[0]`（回程觸發插話的排序本身，才是 PJSUA2 專屬）維持只在 `require_return_triggered=True` 核對。
 - **重疊 marker 改依實際有聲區段核算、不再把靜音算進重疊（R5）**：先前 `overlap = sum(interrupt[0] < timestamp < interrupt[-1] for timestamp in returned)` 只取插話音調第一個與最後一個 marker 之間的時間跨度；若插話段中途靜音一段後才恢復（例如先送 6 幀 700 Hz、靜音 18 幀、再送 6 幀 700 Hz），落在中段靜音窗內的回程封包仍會被算進 `overlapping_return_packets`，即使當下 caller 完全沒有送插話音調。新增 `_tone_segments` 將 marker 依連續 20 ms 幀分組為多個實際有聲區段（中間出現超過一個 frame step 的間隔即視為新區段），重疊改以「回程 marker 落在任一插話有聲區段內」核算；既有單一連續插話段（無中途靜音）的正例重疊數不受影響，既有排序、連續性與 `MIN_MARKERS` 門檻皆未放寬。
 - **離線負例覆蓋**：`test_spike.py` 的 `ComparisonResultsTests`（31 項）以 `TraceTests` 既有的合成封包序列（`trace()`／`stream()`）模擬 SIPp／baresip 各自的擷取，覆蓋正常雙向（兩軌 WAV 雜湊相異、重疊 marker 數核對）、缺回程（RTP 封包存在但回程音軌靜音）、缺軌（整個回程方向無任何 RTP 封包）、錯誤通話（Call-ID 不符）、版本不符（`run report.version` 與 pinned manifest 不符）、兩種錯誤能力宣告（`return_triggered_interruption=true`、`dynamic_barge_in_status="passed"`，含 manifest 本身遭竄改仍被拒絕的補充案例）、R1/R2 既有的 manifest／音訊互換與跨候選重用負例、R3 的來源佈線竄改（5 個子案例：`<pause>` 排程、SIPp 插話段改指向 first ulaw、baresip `/ausrc` 改指向 first wav、baresip 回程路徑改名、baresip `audio_source` 改指向 interrupt wav）、PCAP 識別值大小寫重用與 `None` 值拒絕、同 WAV 異 PCAP 正例、第二個 UA 報告失敗時不得殘留已寫入 WAV 的重跑安全性驗證、R4 新增的命令／模組路徑竄改（5 個子案例：`sipp.command` 的 `-sf` 改指向另一包 XML、`baresip.command` 整段改指向另一設定目錄、`baresip.module_path` 欄位單獨竄改、retamper 實際設定檔的 `module_path` 後自洽重算雜湊、`baresip.modules` 刪除 `g711.so`）、`limitations` 契約竄改（2 個子案例：禁止文案改為肯定回程觸發、`untested_capabilities` 清空）、CR-only 控制序列繞過文字模式比對、相對 `bundle_dir` 正例、合法自訂 `module_path` 正例，以及 R5 新增的早於 caller 音訊的回程（兩個 UA 分別重現）、靜音間隔誤算重疊（timed 與 strict 各一變體），以及 manifest `evidence_class`／`runtime_status`（頂層與兩個 UA）／`cleanup`／`network_isolation_premise`／未定義欄位（頂層與 UA）共 9 個子案例的竄改負例。此計數為 DEV-6 R6 覆核的現行值（R5 文字誤記為 28 項，discovery 實測一直是 31 項）；早期接回紀錄描述的較小數字已過時。
-- **能力邊界**：本模組僅驗證已存在的封包紀錄與 JSON 回報是否符合既有 manifest 與正式解析路徑；實際啟動 SIPp／baresip、擷取 hosted PCAP 與產生 post-run `run report` 仍由母卡 `VOICE-E2E-SIP-UA-SPIKE-001` 的授權隔離 runner 完成（`not_run`）。`comparison_results.py` 的 CLI 入口（`tshark` 經 `verify_capture.trace_rows` 解析真實 PCAP）未在本輪離線測試中以子行程方式呼叫，與既有 `verify_capture.py` CLI 的 `trace_rows`/`main()` 相同，只以直接函式呼叫覆蓋核心驗證邏輯；PJSUA2 官方試驗入口、`caller.py`、`pbx_peer.py`、`run-hosted.sh` 與 `comparison_inputs.py` 均未變更。
+- **能力邊界**：本模組僅驗證已存在的封包紀錄與 JSON 回報是否符合既有 manifest 與正式解析路徑；啟動 SIPp／baresip、擷取 PCAP 與產生 `run report` 的入口見受控重跑步驟 6，hosted 實跑仍由母卡 `VOICE-E2E-SIP-UA-SPIKE-001` 的授權隔離 runner 完成（`not_run`）。`comparison_results.py` 的 CLI 入口（`tshark` 經 `verify_capture.trace_rows` 解析真實 PCAP）未在本輪離線測試中以子行程方式呼叫，與既有 `verify_capture.py` CLI 的 `trace_rows`/`main()` 相同，只以直接函式呼叫覆蓋核心驗證邏輯；PJSUA2 官方試驗入口、`caller.py`、`pbx_peer.py`、`run-hosted.sh` 與 `comparison_inputs.py` 在 DEV-6 均未變更。
 
 暫以 **PJSUA2** 實作媒體 driver 草案。其原生收送 callback 可在收到真正的回程
 PCM 後排入第二段 WAV。SIPp 可用於 signaling/load，baresip 保留作替代媒體 UA。
@@ -103,9 +103,9 @@ PCM 後排入第二段 WAV。SIPp 可用於 signaling/load，baresip 保留作�
 在已核准的隔離 runner 內使用獨立 network namespace、loopback、空的 run 目錄
 和合成 URI。唯一路徑是該次 PBX。先核對無外網／產品網段路由、沒有 trunk、
 沒有其他 SIP 傳輸、capture 受控、raw 檔案以 runner 存取規則保留。
-工作 VM 禁止啟動 UA、PBX、服務或 E2E，僅可執行下一節的離線檢查。
+工作 VM 禁止啟動 UA、PBX、服務或 E2E，僅可執行下方的離線檢查。
 
-1. 解包前僅先以唯讀純預檢命令 `python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py /tmp --candidate-sha "$(git rev-parse HEAD)" --pbx-package "$PBX_PACKAGE" --preflight-package-only`（同下方「離線回歸與驗收」命令；`verify_capture.py:413–416` 驗證成功即返回 0，不建立執行目錄、不要求 ARI 環境也不啟動任何擷取或程序）核對受控原包：確認 archive（18,636,049 bytes，SHA-256 `77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7`）、`opt/drts-pbx/share/drts-build.json`（51,399 bytes）、來源鎖定（`sourceCommit: 6336b2b94982e5adbe4b02c24221d53a7b130d8c`）、`requiredTimingModule` 為 `res_timing_timerfd.so` 且實際 `res_timing_timerfd.so` ELF（257,224 bytes）與全體內含 ELF 皆符合 `#3866` manifest。純預檢通過後才以 read-only 原件解包到 runner 的私有 staging，確認相容 library closure，用同一份 package 內的 binary 與 module 路徑配置 Asterisk 的 `asterisk.conf`，config／run／log／spool／DB 目錄指向該次私有目錄；只在該 staging 的 module 目錄 autoload。載入後保存 `core show version`、`module show`、成功的 `timing test` 及 package、manifest digest 供比對。待步驟 2–3 的 PBX 與工具皆就緒後，才於步驟 4 由 `run-hosted.sh` 重驗受控原包（`run-hosted.sh:33–43`）並建立執行目錄執行 `baseline`／`no-return`（毋須新增腳本模式）。
+1. 解包前僅先以唯讀純預檢命令 `python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py /tmp --candidate-sha "$(git rev-parse HEAD)" --pbx-package "$PBX_PACKAGE" --preflight-package-only`（同下方「離線回歸與驗收」命令；`verify_capture.py:413–416` 驗證成功即返回 0，不建立執行目錄、不要求 ARI 環境也不啟動任何擷取或程序）核對受控原包：確認 archive（18,636,049 bytes，SHA-256 `77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7`）、`opt/drts-pbx/share/drts-build.json`（51,399 bytes）、來源鎖定（`sourceCommit: 6336b2b94982e5adbe4b02c24221d53a7b130d8c`）、`requiredTimingModule` 為 `res_timing_timerfd.so` 且實際 `res_timing_timerfd.so` ELF（257,224 bytes）與全體內含 ELF 皆符合 `#3866` manifest。純預檢通過後才以 read-only 原件解包到 runner 的私有 staging，確認相容 library closure，用同一份 package 內的 binary 與 module 路徑配置 Asterisk 的 `asterisk.conf`，config／run／log／spool／DB 目錄指向該次私有目錄；只在該 staging 的 module 目錄 autoload。載入後保存 `core show version`、`module show`、成功的 `timing test` 及 package、manifest digest 供比對。待步驟 2–3 的 PBX 與工具皆就緒後，才於步驟 4 由 `run-hosted.sh` 重驗受控原包（`run-hosted.sh:40–50`）並建立執行目錄執行 `baseline`／`no-return`（毋須新增腳本模式）。
 2. 設定以下測試內容，並以該 runner 的既定操作啟動／停止固定版 PBX。以
    專用短期 ARI credential 置入 mode 0600 的 `ari.conf`，並交給測試程序環境
    `VOICE_SPIKE_ARI_PASSWORD`。以下區塊按檔名分別配置。
@@ -166,7 +166,7 @@ read_only=no
    工具版本。runner capture 權限僅限私有 namespace 的 loopback。
 4. 步驟 2–3 的 PBX 與工具皆就緒後，從乾淨的候選 checkout 執行。runner 提供完整
    `VOICE_SPIKE_CANDIDATE_SHA`、核准的 `VOICE_SPIKE_PBX_PACKAGE_SHA256`（必須等於 `77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7`）、
-   `VOICE_SPIKE_ARI_PASSWORD`、`PBX_PACKAGE` 與既有受控目錄 `SPIKE_EVIDENCE`。`run-hosted.sh` 會先重驗乾淨 checkout、archive 大小／SHA-256 與 `verify_capture.py --preflight-package-only`（`run-hosted.sh:20–43`），再建立新執行目錄並啟動擷取、peer 與 UA（`:44–108`）。
+   `VOICE_SPIKE_ARI_PASSWORD`、`PBX_PACKAGE` 與既有受控目錄 `SPIKE_EVIDENCE`。`run-hosted.sh` 會先重驗乾淨 checkout、archive 大小／SHA-256 與 `verify_capture.py --preflight-package-only`（`run-hosted.sh:27–50`），再建立新執行目錄並啟動擷取、peer 與 UA（`:75–209`）。
 
 ```bash
 spike=tests/e2e/voice-audio/sip-ua-spike
@@ -174,11 +174,77 @@ timeout -k 5s 60s "$spike/run-hosted.sh" baseline "$SPIKE_EVIDENCE/baseline" "$P
 timeout -k 5s 60s "$spike/run-hosted.sh" no-return "$SPIKE_EVIDENCE/no-return" "$PBX_PACKAGE"
 ```
 
-5. baseline 要退出 0 並寫 `summary.json`。no-return 控制組要求 caller 在
+5. baseline 要退出 0 並寫 `$SPIKE_EVIDENCE/baseline/summary.json`。no-return 控制組要求 caller 在
    duplex wait 逾時，且 peer 成功擷取第一段 caller WAV、第二段音訊未出現、
-   channel 與 bridge 清理完成。核對兩次跑完的 PBX 清理，保存 runner job、
+   channel 與 bridge 清理完成。另依[負控制的離線核對程序](../sip-ua-preflight/README.md#no-return-控制組的離線核對)
+   核對同版 runner 紀錄與擷取。核對兩次跑完的 PBX 清理，保存 runner job、
    套件識別、實際工具版本和 capture drops 結果。保留 raw PCAP、WAV 和 runner
    logs 在私有 evidence 位置，只提交 SHA-256、受控 URI 與去識別摘要。
+6. 以同一候選與隔離條件，用下列命令依序取得 SIPp、baresip 的擷取與 run report，再產生比較收據。
+   runner 的 `PATH` 另需 `sipp` 3.8.0、`baresip` 4.14.0 與 `ss`。baresip 的 RTP 監聽所有介面，
+   network namespace 只能啟用 `lo`。`COMPARE_DIR` 須是尚未存在的短路徑，兩個模式共用同一份。
+
+```bash
+spike=tests/e2e/voice-audio/sip-ua-spike
+python3 -B "$spike/comparison_inputs.py" generate "$COMPARE_DIR" \
+  --baresip-module-path /usr/local/lib/baresip/modules
+timeout -k 5s 60s "$spike/run-hosted.sh" sipp "$SPIKE_EVIDENCE/sipp" "$PBX_PACKAGE" "$COMPARE_DIR"
+timeout -k 5s 60s "$spike/run-hosted.sh" baresip "$SPIKE_EVIDENCE/baresip" "$PBX_PACKAGE" "$COMPARE_DIR"
+timeout 60s python3 -B "$spike/comparison_results.py" "$COMPARE_DIR" \
+  --candidate-sha "$VOICE_SPIKE_CANDIDATE_SHA" \
+  --sipp-directory "$SPIKE_EVIDENCE/sipp" --sipp-pcap "$SPIKE_EVIDENCE/sipp/sip-rtp.pcap" \
+  --sipp-call-id "$(<"$SPIKE_EVIDENCE/sipp/call-id")" --sipp-report "$SPIKE_EVIDENCE/sipp/run-report.json" \
+  --baresip-directory "$SPIKE_EVIDENCE/baresip" --baresip-pcap "$SPIKE_EVIDENCE/baresip/sip-rtp.pcap" \
+  --baresip-call-id "$(<"$SPIKE_EVIDENCE/baresip/call-id")" --baresip-report "$SPIKE_EVIDENCE/baresip/run-report.json"
+```
+
+   - 兩個模式沿用步驟 4 的環境變數、候選與套件核對、擷取、peer 和清理。建立執行目錄前先跑
+     `comparison_inputs.py validate`，缺檔、遭竄改或已有輸出的比較目錄在此被拒絕。UA 命令直接取自 `comparison-manifest.json`。
+   - baresip 依 `control-sequence.txt` 的順序收指令。該檔沒有時間欄位，間隔取自同一 manifest 的 `sipp.media_schedule`：
+     通話建立後 600 ms 送 `/ausrc`，再過 800 ms 送 `/hangup`，再過 200 ms 送 `/quit`，送出時間記在 `ua-control.log`。
+     兩個 UA 的硬性時限同為 23 秒。
+   - UA 結束後核對沒有殘留程序，且 UDP 15061、15062、16000、16001 已釋放。UA 的輸出移到執行目錄的 `ua-output/`，
+     比較目錄因此可供另一個 UA 或重跑使用。執行若被中斷，輸出會留在比較目錄，須重新產生一份。
+   - 以上全部成功且擷取零掉包時，`run-hosted.sh` 才以下列命令寫報告（baresip 同理），不必另外執行：
+
+```bash
+python3 -B "$spike/run_report.py" "$SPIKE_EVIDENCE/sipp" --ua sipp --candidate-sha "$VOICE_SPIKE_CANDIDATE_SHA"
+```
+
+   - `run_report.py` 從 `ua-version.txt`（`sipp -v` 或 `baresip -h` 的輸出）讀版本，從該次 PCAP 取 Call-ID 與雜湊，
+     並以 `validate_trace` 核對通話與雙向媒體。版本不符、零通、多通或通話不完整都退出 1，不寫報告。
+     成功時寫入 `run-report.json` 與 `call-id`，權限皆為 `0600`。
+   - `call-id` 是原始識別值，只留在私有目錄。執行上述命令時不可開啟 `set -x`。
+
+   收據寫在 `$COMPARE_DIR/comparison-results.json`。合併比較前，必須用下節入口交叉核對這份收據與 baseline。
+   任一缺件或核對失敗即停止。報告固定為定時播放（`scheduled_playback_only=true`），動態插話與故障注入為 `not_run`，不計 live D2 通過。
+
+## 三種 UA 收據的離線交叉核對（DEV-7）
+
+從儲存庫根目錄執行。由核准的候選紀錄提供 `VOICE_SPIKE_CANDIDATE_SHA`，不可從任一收據回填。
+`SPIKE_EVIDENCE` 指向該輪受控證據目錄，`COMPARE_DIR` 指向 DEV-6 寫入結果的比較目錄。
+
+```bash
+timeout 15s python3 -B tests/e2e/voice-audio/sip-ua-spike/reconcile_ua_evidence.py \
+  --candidate-sha "$VOICE_SPIKE_CANDIDATE_SHA" \
+  --summary "$SPIKE_EVIDENCE/baseline/summary.json" \
+  --comparison-results "$COMPARE_DIR/comparison-results.json"
+```
+
+- 只讀取 `summarize_run` 的 `sip_pbx_media_spike` 與 `compare_results` 的 `sip_ua_comparison_result`。
+  兩個頂層及 `sipp`、`baresip` 各自的 `candidate_sha` 都要等於指定的 40 位小寫十六進位 SHA。
+  核對 `official_spike_driver`、UA 身分及固定版本。缺欄、多欄、重複 JSON 鍵、錯誤類別或版本不符均拒絕。
+- 三組 `trace.call_id_sha256` 各自不同，三組 `pcap_sha256` 也各自不同，皆須為 64 位小寫十六進位。
+  SIPp、baresip 的 `call_id_sha256` 還須與各自 trace 一致。不同通話可重建出相同 WAV。
+- PJSUA2 2.17 保留回程觸發的 callback 證據，`interrupt_after_rx_frames` 須為至少 3 的整數。
+  SIPp 3.8.0 與 baresip 4.14.0 只允許定時播放，`return_triggered_interruption=false`、
+  `scheduled_playback_only=true`，動態插話與故障注入均為 `not_run`。
+
+退出 0 時，標準輸出為 `media_only_deterministic` JSON，含 `verification=offline_ua_reconciliation`、
+指定 SHA 和三組 `captures` 的版本、識別摘要與上述能力欄位。收據讀取或核對失敗退出 1，無成功摘要。
+此步只核對收據的一致性，不重解 PCAP、驗證原始套件或啟動服務。原始資料仍由兩個既有解析器驗證。
+此入口不讀負控制，固定回報 `hosted=not_run`、`no_return=not_checked`、`live_d2_passes=0`。
+缺少獨立 no-return 證據時，母卡的 hosted 正負控制驗收仍未滿足。
 
 ## 離線回歸與驗收
 
@@ -190,6 +256,74 @@ timeout 30s python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py /tmp
   --candidate-sha "$(git rev-parse HEAD)" --pbx-package "$PBX_PACKAGE" --preflight-package-only
 git diff --check origin/dev...HEAD
 ```
+
+### DEV-10 SIPp／baresip 執行入口與 run report 離線驗收
+
+`VOICE-E2E-SIP-UA-SPIKE-001-DEV-10` 的基準為 `9c78184af5a29bef21a9d1f9b4a9a2d8e7529958`，該版沒有 SIPp／baresip 執行入口或
+run report 產生器。下表的程式與測試為 `7dec1751e09c3a32efcb47cd578a8af08a1d943d`，交審 SHA 與複驗結果見本卡 handoff。
+證據目錄 `E` 為主工作樹的 `.local/voice-e2e-sip-ua-spike-001-dev-10/9c78184af5a2/`，環境為開發 VM、Python 3.12.3、Bash 5.2.21。
+
+測試在暫存 checkout 執行 `run-hosted.sh`。`sipp`、`baresip`、`tcpdump`、`tshark`、`ss`、`caller.py` 與 `pbx_peer.py` 是替身，不開 socket。
+「PCAP」內容是合成封包列。套件 pin 換成合成套件的值，其餘守門、`validate`、`trace_rows` 與報告程式都是正式碼。
+
+| 驗收項 | 修改位置 | 舊版 → 修正版 | 命令與證據 | 未驗項 |
+| --- | --- | --- | --- | --- |
+| 同一守門，baseline／no-return 不變 | `run-hosted.sh`，`test_run_hosted_preflight_guards_*`、`test_baseline_and_no_return_*`、`test_modes_accept_only_*` | 舊版對 `sipp`、`baresip` 退出 2。修正版四個模式都拒絕錯誤 SHA、髒 checkout 與非核准套件。baseline／no-return 測試在兩版 `run-hosted.sh` 都通過 | `E/modes-before.log`、`E/mutations.log` 的 `old run-hosted.sh` 列 | 真實套件與 PBX |
+| 命令取自已驗證的 manifest | `run-hosted.sh` 的 `validate` 與 `ua_command`，`test_unusable_comparison_inputs_*` | 缺檔、遭竄改及兩種已有輸出，在兩個模式都於建立執行目錄前退出 1，沒有替身被啟動 | 略過 `validate` 的突變使 8 個子案例與中斷測試失敗，見 `E/mutations.log` | 真實 UA 是否接受這些命令 |
+| 八欄報告 | `run_report.py`，`RunReportTests` | 版本不符、`-dev` 或 tag 後的建置、零通、多通與未接通都退出 1，不留報告或 `call-id`，輸出不含 Call-ID | 移除版本、單一通話、清理或權限核對的突變均失敗，見同檔 | 真實 PCAP 與 UA 版本輸出 |
+| 離線串接 | `HostedUaRunTests` | 兩個模式接 `comparison_results.py` 產出收據。UA 逾時、未接通、UA 或 peer 失敗、掉包、殘留程序與未釋放的埠都不留報告。中斷時 UA 會停止。步驟 6 的命令區塊以同組替身照原文跑通 | `E/unit-7dec1751e.log`、`E/readme-step6.log` | hosted 執行與實際時序 |
+| 能力界線 | `run_report.py` 的固定欄位 | 收據維持 `scheduled_playback_only=true`、兩項能力 `not_run` | 同上 | 動態插話、故障注入、live D2 均為 0 通過 |
+| 回歸 | `test_spike.py` | 87 項增為 97 項，失敗 0、略過 0。`bash -n` 通過，收集檢查 130/130 | `E/unit-before.log`、`E/unit-7dec1751e.log`、`E/checks-7dec1751e.log` | Claude2 同版獨審、CI 與合併 dev |
+
+版本輸出、退出碼與 stdin 行為依上游固定版原始碼：SIPp v3.8.0 的 `src/sipp.cpp`、`include/defines.h`，
+baresip v4.14.0 的 `src/main.c`、`src/ua.c`、`modules/stdio/stdio.c`。
+
+### DEV-8 原始 JSON 證據與離線驗收
+
+`VOICE-E2E-SIP-UA-SPIKE-001-DEV-8` 從 `733c82b3b9b827ad02c648c2206febab1b295d1a` 接續
+DEV-7 的 `65c7f71423349c0529b14c843e54ba6ed1b90e9c`。請直接把原始檔交給 CLI。
+先轉成字典再序列化會丟失重複鍵，後續比對無法還原。
+`evidence_json.py` 的 `load_evidence` 和 `parse_evidence` 對每個物件分別檢查解碼後的鍵名，
+包括陣列中的物件。同一物件即使兩值相同也拒絕，不同物件可使用相同鍵名。
+
+證據目錄 `E` 在主工作樹的 `.local/voice-e2e-sip-ua-spike-001-dev-8/733c82b3b9b8/`。
+下列命令從儲存庫根目錄執行，使用 Python 3.12.3。基準對照只取舊版的五個 Python 模組配合本版測試。
+CLI 以合成封包列替代 tshark，套件案例以合成封存檔及對應 pin 取代外部套件。
+
+```bash
+spike=tests/e2e/voice-audio/sip-ua-spike
+PYTHONPATH="$spike" timeout 30s python3 -B "$E/repro.py"
+timeout 60s python3 -B "$E/baseline.py"
+PYTHONPATH="$spike" timeout 45s python3 -B -m unittest -v test_spike -k duplicate -k test_cli_
+timeout 120s python3 -m unittest discover -s tests/e2e/voice-audio/sip-ua-spike -p 'test_spike.py' -v
+```
+
+| 驗收項 | 讀取入口 | 基準與修正結果 | 命令結果與證據 | 未驗項 |
+| --- | --- | --- | --- | --- |
+| 原始 run report | `comparison_results._load_run_report`、`main` | 上述兩個完整 SHA 互換，外部指定末值時舊版兩次都產生收據。修正後兩次均為 `ComparisonResultError`。固定外部 SHA 測兩個 UA，正反序及同值均退出 1，無成功輸出、收據或重建 WAV | 探針兩版均退出 0，見 `E/repro-{before,after}.log`。CLI 正負例見下列窄測 | 未讀真實 PCAP |
+| 比較 manifest、UA、peer、套件 | `validate_comparison_bundle`、`_load_manifest`、`summarize_run`、`_verify_package` | 舊版放行重複欄位。新版拒絕頂層、巢狀及轉義同名鍵，保留各入口錯誤類型。封存檔內 `drts-build.json` 先核對原始長度和 SHA-256，合法 CRLF 樣本仍通過 | 含上列案例，窄測 8 項，舊版 17 個子案例失敗（退出 1），新版全過（退出 0），見 `E/targeted-{before,after}.log` | 未執行 PBX |
+| 對帳與合法控制 | `reconcile_ua_evidence.main` 讀取 `summary.json` 和 `comparison-results.json` | 保留 DEV-7 頂層與巢狀拒絕行為、同版成功輸出及錯版、缺欄、擷取識別不符或重用的拒絕行為 | 上述窄測及完整 discovery。入口清單見 `E/readers.log`，目錄內其餘 `pbx_peer.py` 的 JSON 解碼只讀即時 ARI 和媒體訊息 | `hosted=not_run`、`no_return=not_checked`、`live_d2_passes=0` |
+| 同版交審 | `test_spike.py`、CI 的 `Verify SIP audio spike offline` | 實作 `85ea45838de21c4c860366f1977fea522c8e6c8f`，回歸版 `d955a5024f411ead8f0a23b4d06dd6f44844aee0` 通過原 81 項及新增 6 項。交審版另隔離每個 manifest 案例的輸出目錄 | discovery 退出 0，見 `E/unit-d955a5024.log`。最終 SHA 與複驗見本卡 handoff 和 `E/unit-candidate.log` | 待 Gemini 同版獨審、完整 CI 及合併 dev |
+
+合併後將合併 SHA 與讀取規則接回母卡 `VOICE-E2E-SIP-UA-SPIKE-001` 的受控重跑步驟 6，
+在 DEV-7 對帳前保留各份原始輸入。母卡候選不變，hosted 正負控制、三種 UA 實測、選型及契約凍結仍由母卡負責。
+
+### DEV-7 離線驗收紀錄
+
+`VOICE-E2E-SIP-UA-SPIKE-001-DEV-7` 的基準為 `39f53f0db3378717d999779f1ff15c1378b03be9`，
+含 DEV-6 合併版 `7807b45653aba76f7442eed9ffb43c64543b9800`。下表修正版程式與測試為
+`035a165370e40d279792f8025cdd3526d6339241`，交審的完整候選 SHA 與複驗結果見本卡 handoff。
+證據目錄 `E` 為主工作樹的 `.local/voice-e2e-sip-ua-spike-001-dev-7/39f53f0db337/`。
+以 `PYTHONPATH=tests/e2e/voice-audio/sip-ua-spike timeout 30s python3 -B "$E/repro.py"` 在兩版重現。
+測試以合成封包列、PCAP 替身、WAV 與合成套件的 pin 呼叫兩個產生器，修正版再呼叫新核對函式。
+單獨重跑新增案例可用 `PYTHONPATH=tests/e2e/voice-audio/sip-ua-spike timeout 45s python3 -B -m unittest -v test_spike.ReconcileUAEvidenceTests`。
+
+| 驗收項 | 原始碼依據與修改位置 | 基準與修正結果 | 命令與證據（Python 3.12.3） | 未驗項 |
+| --- | --- | --- | --- | --- |
+| 同版與證據類別 | `summarize_run`、`compare_results` → `reconcile_ua_evidence.py` 的 `reconcile_ua_evidence` | 只換 baseline 候選仍可各自產出收據。新入口拒絕錯版、錯類別及任一層 SHA 偏離指定值 | 重現命令退出 0，見 `E/repro-before.log`、`E/repro-035a16537.log` | 收據來源仍由授權 runner 負責 |
+| 三組擷取與必要欄位 | `_capture`、`_check_scheduled`、`ReconcileUAEvidenceTests` | PJSUA2 分別與兩個 UA 共用 Call-ID 或 PCAP 的四種輸入原可各自通過，現均拒絕。相同 WAV 的三通正例通過。逐欄刪除、格式錯誤、同組 trace 矛盾或比較組互用也拒絕 | 同上。新增 10 項單測退出 0，見 `E/targeted-10.log` | 未讀真實封包 |
+| 觸發方式與驗收界線 | `_check_baseline`、`_check_scheduled`、`main` | 既有兩種觸發方式分開保留。拒絕數字冒充布林、能力混用及自行附加 hosted 通過宣告。CLI 正例仍明列負控制未核對 | 上方 discovery 命令退出 0，見 `E/unit-035a16537.log` | 未做 hosted 正負控制、實際 UA 比較或選型 |
+| 回歸與同版交審 | `test_spike.py`、CI 的 `Verify SIP audio spike offline` | 原 71 項與新增 10 項共 81 項通過，失敗 0、略過 0。CI 收集檢查涵蓋 129/129 份 Python 測試檔 | discovery 與 `check_test_coverage.py` 退出 0，見 `E/before.log`、`E/unit-035a16537.log`、`E/coverage-035a16537.log` | 待 Gemini 同版獨審、完整 CI 及合併 dev |
 
 ### 歷史 CI 與本輪離線實測摘要
 
@@ -268,8 +402,8 @@ git diff --check origin/dev...HEAD
 | `same_sha_review_ci_dev_merge` | 本卡 `VOICE-E2E-SIP-UA-SPIKE-001-DEV-4` 候選與 `tools/ci/check_test_coverage.py` | 本機靜態／CI 守門皆通過 | `check_test_coverage.py` 退出 0；交 Codex2 同 SHA 獨審與 GitHub CI | 本卡合併 `dev` 後，需將合併 SHA 與差異接回母卡 `VOICE-E2E-SIP-UA-SPIKE-001` 續行外部驗收 |
 | `DEV-6` 新增比較收據入口並集中共用解析路徑 | `comparison_results.py`（新檔：`_load_manifest`、`validate_run_report`、`summarize_ua_capture`、`compare_results`）、`verify_capture.py`（新增 `RECONSTRUCTED_TRACK_NAMES`、`write_reconstructed_tracks`，`summarize_run` 改呼叫共用函式） | DEV-5 僅驗證 hosted 重跑前的離線輸入（`comparison_inputs.py`，`runtime_status: not_run`），無任何模組解析 post-run SIP/RTP 擷取或 UA 回報 → 新增 `comparison_results.py` 重用 `verify_capture.validate_trace`／新抽出的 `write_reconstructed_tracks` 驗證 SIPp／baresip 各自的同通訊號、雙向 RTP 與兩軌 WAV 重建，不複製第二套解析器；`summarize_run`（PJSUA2）改呼叫同一 `write_reconstructed_tracks`，行為對既有欄位、雜湊與測試斷言不變 | `ComparisonResultsTests.test_normal_duplex_comparison_passes_for_both_uas` 與既有 `TraceTests.test_wire_evidence_also_requires_pbx_ingress_wav`（驗 `summarize_run` 重構後 6 個 `wav_sha256` 鍵不變）皆 OK；`test_spike.py` 37/37 OK（退出 0） | 僅離線合成封包與 JSON 回報；實際 hosted PCAP／`tshark`／真人 SIPp／baresip 擷取仍為 `not_run` |
 | `DEV-6` 移除 PJSUA2 專屬回呼欄位假設、保留其嚴格判定 | `comparison_results.py`（`RUN_REPORT_FIELDS`、`validate_run_report`） | 若比照 PJSUA2 `summarize_run` 要求 `ua.json`/`peer.json`（`ua_version`、`interrupt_after_rx_frames`、`answer_ms`/`media_ms`/`bye_ms`、PBX correlation hash）會對 SIPp／baresip 永遠失敗（兩者無對應 callback）→ `comparison_results.py` 只讀 5 個 UA-agnostic 欄位，不觸碰 PJSUA2 專屬欄位；`verify_capture.summarize_run` 的既有 `ua_version == "2.17"`、`interrupt_after_rx_frames >= 3` 等嚴格判定逐行保留未動 | `git diff origin/dev...HEAD -- verify_capture.py` 僅見 `write_reconstructed_tracks` 抽出，無 `summarize_run` 判定邏輯刪改；`ComparisonResultsTests` 8/8 OK 且未匯入／讀取 `ua.json`／`peer.json` | 僅靜態核對與離線合成測試；PJSUA2 hosted 回程觸發的真實插話仍待母卡驗收 |
-| `DEV-6` 定時播放不得認列動態插話／故障，雙重防竄改 | `comparison_results.py`（`_load_manifest`、`validate_run_report`） | 若只核對 `run report` 與 manifest 逐欄位相等，manifest 本身被竄改為 `True`／已測時仍會通過 → `_load_manifest` 先核對 manifest 的 `return_triggered_interruption=false`／`scheduled_playback_only=true`／`dynamic_barge_in_status`／`fault_injection_status=not_run` 未被竄改，`validate_run_report` 再對 `run report` 做相同硬性核對（不只是與 manifest 相等） | `ComparisonResultsTests.test_false_capability_claim_is_rejected`（report 竄改）與 `test_manifest_tampering_toward_false_capability_is_also_rejected`（manifest 竄改）皆拒絕（退出對應 `EvidenceError`/`ComparisonResultError`），37/37 OK | 僅離線 JSON 竄改測試；hosted runner 實際回報格式與產生流程仍待母卡以授權隔離環境制定 |
-| `DEV-6` 離線正反例與零略過 discovery | `test_spike.py`（`ComparisonResultsTests`，8 項：正常雙向、缺回程、缺軌、錯誤通話、版本不符、兩種錯誤能力宣告、缺鍵回報） | DEV-5 的 29 項未覆蓋 post-run 比較收據 → 新增 8 項覆蓋 `comparison_results.py` 全部驗收情境，複用 `TraceTests` 既有合成封包序列不另造解析器 | `python3 -B -m unittest discover -s tests/e2e/voice-audio/sip-ua-spike -p 'test_spike.py' -v`：`Ran 37 tests`、`OK`、零跳過、退出 0；`check_test_coverage.py`（126/126）、`test_voice_audio_pr_checks.py`（4/4）、`bash -n run-hosted.sh`、`git diff --check origin/dev...HEAD` 皆退出 0 | 合成 fixture 僅驗離線邏輯；真實 SIPp／baresip hosted 擷取、PCAP 與 post-run 回報產生流程仍為 `not_run` |
+| `DEV-6` 定時播放不得認列動態插話／故障，雙重防竄改 | `comparison_results.py`（`_load_manifest`、`validate_run_report`） | 若只核對 `run report` 與 manifest 逐欄位相等，manifest 本身被竄改為 `True`／已測時仍會通過 → `_load_manifest` 先核對 manifest 的 `return_triggered_interruption=false`／`scheduled_playback_only=true`／`dynamic_barge_in_status`／`fault_injection_status=not_run` 未被竄改，`validate_run_report` 再對 `run report` 做相同硬性核對（不只是與 manifest 相等） | `ComparisonResultsTests.test_false_capability_claim_is_rejected`（report 竄改）與 `test_manifest_tampering_toward_false_capability_is_also_rejected`（manifest 竄改）皆拒絕（退出對應 `EvidenceError`/`ComparisonResultError`），37/37 OK | 僅離線 JSON 竄改測試；回報由 DEV-10 的 `run_report.py` 產生（受控重跑步驟 6），hosted 實跑仍為 `not_run` |
+| `DEV-6` 離線正反例與零略過 discovery | `test_spike.py`（`ComparisonResultsTests`，8 項：正常雙向、缺回程、缺軌、錯誤通話、版本不符、兩種錯誤能力宣告、缺鍵回報） | DEV-5 的 29 項未覆蓋 post-run 比較收據 → 新增 8 項覆蓋 `comparison_results.py` 全部驗收情境，複用 `TraceTests` 既有合成封包序列不另造解析器 | `python3 -B -m unittest discover -s tests/e2e/voice-audio/sip-ua-spike -p 'test_spike.py' -v`：`Ran 37 tests`、`OK`、零跳過、退出 0；`check_test_coverage.py`（126/126）、`test_voice_audio_pr_checks.py`（4/4）、`bash -n run-hosted.sh`、`git diff --check origin/dev...HEAD` 皆退出 0 | 合成 fixture 僅驗離線邏輯；真實 SIPp／baresip hosted 擷取與 PCAP 仍為 `not_run`，回報產生流程見受控重跑步驟 6 |
 | `DEV-6 R1-F1`（`_load_manifest` 只核對五欄，未依來源契約核對，且未驗證寫入 `official_spike_driver`） | `comparison_results.py`（新增 `EXPECTED_OFFICIAL_SPIKE_DRIVER`、`EXPECTED_MANIFEST_FILE_PATHS`、`RETURN_CAPTURE_KEYS`、`_expected_fixture_profile`、`_load_manifest`） | 舊版 `18202bb76`（Codex2 retry）：`_load_manifest` 只核對 5 個能力欄位 → `ComparisonResultsTests._bundle_and_manifest`／`_captures` 構造的暫存 manifest 分別刪除 `sipp.return_capture.reconstructed_wavs` 最後一項、移除 `baresip.return_capture`、`official_spike_driver.version` 改 `0.0.0`、`fixture_profile.ptime_ms` 改 `40`、`files.first_wav.sha256` 改 64 個 `0`，`compare_results` 全部通過並可輸出 `0.0.0` → 修正版逐一核對 `official_spike_driver`、重建 `fixture_profile`、對 `files.*` 的實際 bytes/SHA-256 及每個 UA 的 `return_capture` 結構，五案全拒且 `validate_comparison_bundle` 獨立確認為真違規，容許 post-run 已存在的 SIPp log／baresip capture | `test_tampered_manifest_contract_is_rejected`（5 個 `subTest`，各先以 `validate_comparison_bundle` 確認違規再核對 `compare_results` 拒絕）；`test_spike.py` 46/46 OK（Python 3.12.3，退出 0） | 僅離線合成 manifest 竄改測試；hosted 實際 manifest 產生與傳遞流程仍為 `not_run` |
 | `DEV-6 R1-F2`（兩份報告未綁定各自通話／擷取，同一 `trace()`／Call-ID 可算兩個 UA，且接受無效 `candidate_sha`） | `comparison_results.py`（`compare_results` 新增 `CANDIDATE_SHA_RE` 全 40-hex 檢查與 `call_id_sha256` 重用拒絕）、`test_spike.py`（`BARESIP_DIALOG_ID`／`BARESIP_CALL_ID`、`_captures` 預設改用兩個獨立 dialog） | 舊版 `18202bb76`：`ComparisonResultsTests._captures` 預設讓 sipp／baresip 共用同一 `trace()` 與 `CALL_ID`，`main()` 指向同一合成輸入、相同 test-dialog、不同輸出目錄仍各自產出 55/55 包與 WAV 摘要；`compare_results(candidate_sha="not-a-sha", ...)` 亦不拒絕 → 修正版要求 `captures["sipp"]["call_id_sha256"] != captures["baresip"]["call_id_sha256"]`，且 `compare_results` 本身（非僅 CLI）核對 `candidate_sha` 全 40-hex；正例改用兩個獨立 dialog，合成音軌雜湊相同不觸發拒絕 | `test_reused_capture_across_uas_is_rejected`、`test_invalid_candidate_sha_is_rejected`、`test_normal_duplex_comparison_passes_for_both_uas`（兩個獨立 Call-ID 正例）；`test_spike.py` 46/46 OK（退出 0） | 僅離線合成擷取重用測試；hosted 實際兩次獨立通話擷取流程仍為 `not_run` |
 | `DEV-6 R1-F3`（共用解析路徑無條件套用 PJSUA2 回程觸發排序，誤拒定時播放晚到回程） | `verify_capture.py`（`validate_trace` 新增 `require_return_triggered` 關鍵字參數）、`comparison_results.py`（`summarize_ua_capture` 改以 `require_return_triggered=False` 呼叫）、`test_spike.py`（`TraceTests._late_return_trace`、新 4 項正反例） | 舊版 `18202bb76`：ACK `.05`／BYE `1.50`，`stream(.10,16000,16012,[FIRST_HZ]*30+[INTERRUPT_HZ]*30)` 加 `stream(.74,16012,16000,[RETURN_HZ]*32)`（第二段 `.70` 開始、雙向連續重疊 27 包）仍被 `compare_results` 拒絕為 `return-driven interruption out of order` → 修正版將排序判定拆分：`first[-1] < interrupt[0]`（兩段順序）與重疊 marker 數兩項判定維持共用，`first[0] < returned[0] < interrupt[0]`（回程觸發排序）只在 `require_return_triggered=True`（PJSUA2 `summarize_run`）核對；`comparison_results.py` 改用 `require_return_triggered=False`，上述晚到回程改為通過且 `dynamic_barge_in_status`／`fault_injection_status` 仍為 `not_run` | `test_return_triggered_ordering_violation_is_rejected`（PJSUA2 嚴格路徑仍拒絕同一晚到案例）、`test_scheduled_mode_allows_late_return_with_sustained_overlap`、`test_scheduled_mode_still_rejects_missing_duplex_overlap`（定時模式仍要求實際重疊）、`test_caller_segment_order_violation_is_rejected_regardless_of_mode`、`test_late_scheduled_return_is_accepted_only_for_timed_comparison`；`test_spike.py` 46/46 OK（退出 0） | 僅離線合成封包序列排序測試；PJSUA2 hosted 回程觸發插話與 SIPp／baresip hosted 定時播放實測仍為 `not_run` |
@@ -293,6 +427,8 @@ git diff --check origin/dev...HEAD
 
 ### 接回母卡（`VOICE-E2E-SIP-UA-SPIKE-001`）交接紀錄
 
+- `DEV-10` 合併 dev 後，將合併 SHA 與步驟 6 的命令回報母卡，接在受控重跑步驟 6、DEV-7 對帳之前。母卡候選、`caller.py`、`pbx_peer.py`、`comparison_inputs.py`、`comparison_results.py`、共用 workflow 與 COMPOSE 未變更。
+- `DEV-7` 合併 dev 後，將合併 SHA 與上方「三種 UA 收據的離線交叉核對」回報母卡，接在受控重跑步驟 6、選型與契約凍結之前。專用工作區的 README 草稿（11,913 bytes，SHA-256 見本頁開頭）所列套件、隔離與負控制要求已納入現版，該模組目錄未見 `preflight.test.mjs`。本次沿用兩份原始輸出與既有負控制流程，未修改原卡候選、driver、解析器或 COMPOSE。
 - **原分支／PR 保留**：`#3850`（`origin/codex/voice-e2e-sip-ua-spike-001` @ `087da476a1594412a99c144c5063897f8ea428ee`）與母卡原候選保留不變；`DEV-4`、`DEV-5` 與 `DEV-6` 皆為可獨立驗證之開發單，不代行外部操作或修改共用 CI／PBX／`COMPOSE` 接線；`DEV-6` 不改動 `comparison_inputs.py` 或其候選。
 - **與 `087da476a`／`9a6cd0688`／`f4d59f777d8d` 差異範圍**：
   - 未變更（與 `9a6cd0688` 位元一致）：`tests/e2e/voice-audio/sip-ua-spike/audio.py`、`tests/e2e/voice-audio/sip-ua-spike/caller.py`、`tests/e2e/voice-audio/sip-ua-spike/pbx_peer.py`、`tests/e2e/voice-audio/sip-ua-spike/run-hosted.sh`。

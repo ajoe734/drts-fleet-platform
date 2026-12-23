@@ -26,6 +26,7 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     negotiatedFormat = "ulaw",
     ptimeMs = 20,
     optimalFrameSize = 160,
+    externalPlaybackPacing = false,
   }) {
     super();
     this.ariUsername = ariUsername;
@@ -35,6 +36,10 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     this.negotiatedFormat = negotiatedFormat;
     this.ptimeMs = ptimeMs;
     this.optimalFrameSize = optimalFrameSize;
+    // When true, this core never auto-schedules its own playback-queue
+    // drain timer; a harness that owns its own real outbound pacing (see
+    // `drainExternalPlaybackFrame()` below) must advance the queue itself.
+    this.externalPlaybackPacing = externalPlaybackPacing;
     this.startedAt = new Date().toISOString();
 
     this.channelSeq = 0;
@@ -237,6 +242,16 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         outboundHash: createHash("sha256"),
         flushCount: 0,
         bufferingCompletedMarkers: [],
+        // FIFO of pending playback-completion bookkeeping, mirroring
+        // Asterisk 22.6.0 chan_websocket's single `frame_queue`: audio
+        // entries (`{ kind: "audio", durationMs }`, one per worker binary
+        // message) and control-ack entries (`{ kind: "ack", markerId,
+        // text }`, one per STOP_MEDIA_BUFFERING) share one ordered list, so
+        // a completion ack can never be delivered ahead of audio that was
+        // enqueued before it. See `#advanceQueueOnce()` below.
+        playbackQueue: [],
+        drainTimer: null,
+        closed: false,
       };
       this.channels.set(emChannelId, emRecord);
       this.externalMediaByConnId.set(connectionId, emRecord);
@@ -339,7 +354,52 @@ export class AriLoopbackProtocolCore extends EventEmitter {
 
   /**
    * Processes one text or binary frame sent by the worker over ExternalMedia WS.
-   * Returns any text reply frame to send back (e.g., MEDIA_BUFFERING_COMPLETED).
+   *
+   * Playback-completion timing is pinned to Asterisk 22.6.0 `chan_websocket`
+   * (`channels/chan_websocket.c` at tag `22.6.0`) and
+   * https://docs.asterisk.org/Configuration/Channel-Drivers/WebSocket/ :
+   *
+   * - `STOP_MEDIA_BUFFERING <id>` does NOT reply immediately. Asterisk's
+   *   `process_text_message()` only appends a `MEDIA_BUFFERING_COMPLETED`
+   *   control frame to the TAIL of the single `frame_queue` FIFO that also
+   *   holds every previously-queued audio frame (`queue_option_frame()`);
+   *   the reply is written only once that control frame reaches the HEAD of
+   *   the queue in `dequeue_frame()`, i.e. after all audio enqueued ahead of
+   *   it has already been handed to the core. The docs describe the same
+   *   trigger: "sent when bulk media has finished being framed, timed and
+   *   sent to the Asterisk core" -- hand-off to the core, not confirmed
+   *   caller-audible playback (not confirmed in docs/pinned source for the
+   *   stronger claim).
+   * - `dequeue_frame()` drains every leading control frame "for free" (a
+   *   control frame "MUST not use up a media timeslot") and then returns at
+   *   MOST one audio frame per call; that call is itself only driven by the
+   *   channel's periodic timer (`set_channel_timer()`, rate derived from
+   *   ptime), so even a marker with nothing queued ahead of it still waits
+   *   for the next tick, never for a synchronous reply.
+   * - `FLUSH_MEDIA` clears the ENTIRE `frame_queue` under lock, discarding
+   *   every still-queued audio frame AND any control/ack frame queued
+   *   before it (a pending `MEDIA_BUFFERING_COMPLETED` ack is dropped, never
+   *   sent -- docs: "No MEDIA_BUFFERING_COMPLETED notification will be sent
+   *   in this case").
+   * - On channel/socket teardown, no further writes are attempted and
+   *   nothing queued is flushed out; the queue is simply freed.
+   *
+   * This simulation reproduces that FIFO/gating contract at message
+   * granularity (one `playbackQueue` entry per worker WS message, not per
+   * 20ms sub-frame): cumulative queued-audio duration is additive either
+   * way, so marker delay is unaffected by that granularity choice. Two
+   * simplifications are intentionally NOT claimed as pinned-source fact:
+   * the real channel timer free-runs continuously with a phase independent
+   * of any given enqueue instant (we instead lazily arm a timer only while
+   * work is pending, waiting one `ptimeMs` tick before the first drain
+   * attempt); and `PAUSE_MEDIA`/`CONTINUE_MEDIA` are out of this module's
+   * scope and are not modeled.
+   *
+   * Returns any text reply frame to send back SYNCHRONOUSLY (reserved for
+   * frame kinds that have no queued-playback dependency); `null` otherwise
+   * -- `MEDIA_BUFFERING_COMPLETED` is instead delivered asynchronously via
+   * `this.mediaSockets` / the `"media_buffering_completed"` event once it
+   * reaches the head of `playbackQueue` (see `#advanceQueueOnce()`).
    */
   handleWorkerMediaFrame(connectionId, frame) {
     const rec = this.externalMediaByConnId.get(connectionId);
@@ -349,6 +409,13 @@ export class AriLoopbackProtocolCore extends EventEmitter {
       const trimmed = frame.trim();
       if (trimmed === "FLUSH_MEDIA") {
         rec.flushCount += 1;
+        if (rec.drainTimer) {
+          clearTimeout(rec.drainTimer);
+          rec.drainTimer = null;
+        }
+        // Discards queued audio AND any not-yet-delivered ack, matching
+        // chan_websocket's full frame_queue wipe (see doc comment above).
+        rec.playbackQueue = [];
         this.#record("external_media_flush", {
           connection_id: connectionId,
           flush_count: rec.flushCount,
@@ -358,11 +425,45 @@ export class AriLoopbackProtocolCore extends EventEmitter {
       const stopMatch = STOP_MEDIA_BUFFERING_RE.exec(trimmed);
       if (stopMatch) {
         const markerId = stopMatch[1];
-        rec.bufferingCompletedMarkers.push(markerId);
-        this.#record("external_media_buffering_completed", {
+        rec.playbackQueue.push({
+          kind: "ack",
+          markerId,
+          text: `MEDIA_BUFFERING_COMPLETED ${markerId}`,
+        });
+        this.#record("external_media_buffering_requested", {
           connection_id: connectionId,
         });
-        return `MEDIA_BUFFERING_COMPLETED ${markerId}`;
+        if (this.externalPlaybackPacing) {
+          // Control frames are drained "for free" (no timeslot), but
+          // delivery is still gated on a FUTURE call reaching the queue
+          // head (`dequeue_frame()` is only ever invoked off the
+          // channel's periodic timer -- see the pinned-semantics doc
+          // comment above, lines 373-378). Firing inline here, within the
+          // very same WS-message turn that queued the ack, would make it
+          // impossible for a FLUSH_MEDIA or close arriving immediately
+          // after (still inside that turn, before any tick) to ever
+          // cancel it -- exactly the gap this guards against. An
+          // external-pacing harness supplies real timing only for AUDIO
+          // hand-off (`drainExternalPlaybackFrame()`), never for a
+          // control-only tick, so when nothing is queued ahead of this
+          // ack arm a minimal one-shot timer in its place; FLUSH_MEDIA
+          // and closeMediaConnection() already clear `rec.drainTimer` and
+          // wipe the queue (see those branches), which cancels this the
+          // same way they cancel the built-in ptime timer below.
+          if (
+            !rec.closed &&
+            !rec.drainTimer &&
+            rec.playbackQueue[0]?.kind === "ack"
+          ) {
+            rec.drainTimer = setTimeout(() => {
+              rec.drainTimer = null;
+              if (!rec.closed) this.#drainLeadingAcks(rec, connectionId);
+            }, 0);
+          }
+        } else {
+          this.#maybeStartDrain(rec, connectionId);
+        }
+        return null;
       }
       if (trimmed === "HANGUP") {
         this.#record("external_media_hangup", { connection_id: connectionId });
@@ -372,6 +473,10 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     }
 
     // Binary outbound audio frame from worker/provider -> synthetic caller leg.
+    // Byte-level accounting stays synchronous (other harnesses, e.g.
+    // tests/d2/voice-customer-service/live-observation-wiring.test.mjs,
+    // read getMediaAudioSummary()/"outbound_audio" immediately after this
+    // call); only the playback-completion marker's reply timing is gated.
     const bytes = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
     rec.outboundBytes += bytes.byteLength;
     rec.outboundFrames += 1;
@@ -386,7 +491,287 @@ export class AriLoopbackProtocolCore extends EventEmitter {
       bytes: bytes.byteLength,
       rms,
     });
+
+    // bytesPerMs follows the same optimal_frame_size/ptime contract this
+    // core already advertises in buildMediaStartGreeting() (160 bytes /
+    // 20ms ulaw => 8 bytes/ms == 8000 bytes/sec @ 8kHz 8-bit).
+    const bytesPerMs = this.optimalFrameSize / this.ptimeMs;
+    rec.playbackQueue.push({
+      kind: "audio",
+      durationMs: bytes.byteLength / bytesPerMs,
+    });
+    this.#maybeStartDrain(rec, connectionId);
     return null;
+  }
+
+  /**
+   * Drains every leading `"ack"` entry (free, no timeslot) and then pops at
+   * most one `"audio"` entry, mirroring dequeue_frame()'s per-tick contract.
+   * Returns the popped audio entry (for the caller to time the next tick),
+   * or `null` if the queue is now empty.
+   */
+  #advanceQueueOnce(rec, connectionId) {
+    this.#drainLeadingAcks(rec, connectionId);
+    if (rec.playbackQueue.length === 0) return null;
+    return rec.playbackQueue.shift();
+  }
+
+  /**
+   * Shifts off every contiguous `"ack"` entry currently at the HEAD of the
+   * queue, delivering each one. Control frames never consume a timeslot
+   * (see the pinned-semantics doc comment on `handleWorkerMediaFrame()`),
+   * so this is safe to call eagerly from multiple call sites -- it is a
+   * no-op whenever the head is an `"audio"` entry or the queue is empty.
+   *
+   * Also clears `rec.drainTimer` whenever it actually drains something:
+   * under external pacing, `handleWorkerMediaFrame()`'s STOP branch may
+   * have armed that timer to deliver this exact ack asynchronously, but
+   * `drainExternalPlaybackFrame()` can reach the same ack first (its own
+   * real audio hand-off already exposed it). Clearing here prevents that
+   * now-redundant timer from firing later on an already-drained queue.
+   */
+  #drainLeadingAcks(rec, connectionId) {
+    while (rec.playbackQueue.length > 0 && rec.playbackQueue[0].kind === "ack") {
+      if (rec.drainTimer) {
+        clearTimeout(rec.drainTimer);
+        rec.drainTimer = null;
+      }
+      const entry = rec.playbackQueue.shift();
+      this.#deliverBufferingCompleted(connectionId, rec, entry);
+    }
+  }
+
+  #deliverBufferingCompleted(connectionId, rec, entry) {
+    rec.bufferingCompletedMarkers.push(entry.markerId);
+    this.#record("external_media_buffering_completed", {
+      connection_id: connectionId,
+    });
+    const ws = this.mediaSockets.get(connectionId);
+    if (ws && !ws.closed) ws.sendText(entry.text);
+    this.emit("media_buffering_completed", {
+      connectionId,
+      markerId: entry.markerId,
+    });
+  }
+
+  /**
+   * Arms the next internal drain tick if nothing is scheduled yet. No-op
+   * when `externalPlaybackPacing` is set -- a harness that owns its own
+   * real outbound pacing must drive the queue itself via
+   * `drainExternalPlaybackFrame()`.
+   */
+  #maybeStartDrain(rec, connectionId) {
+    if (this.externalPlaybackPacing) return;
+    if (rec.drainTimer || rec.closed) return;
+    rec.drainTimer = setTimeout(
+      () => this.#drainNextInternal(rec, connectionId),
+      this.ptimeMs,
+    );
+  }
+
+  #drainNextInternal(rec, connectionId) {
+    rec.drainTimer = null;
+    if (rec.closed) return;
+    const audioEntry = this.#advanceQueueOnce(rec, connectionId);
+    if (!audioEntry) return;
+    rec.drainTimer = setTimeout(
+      () => this.#drainNextInternal(rec, connectionId),
+      audioEntry.durationMs,
+    );
+  }
+
+  /**
+   * Pluggable hook for a harness that holds its OWN real outbound playback
+   * pacing instead of this core's ptime-based estimate. Only active when
+   * the core was constructed with `externalPlaybackPacing: true`;
+   * otherwise a no-op (the internal timer already owns the queue).
+   *
+   * Call once per worker media message you have actually finished sending
+   * onward (not once per RTP sub-packet) to advance the same FIFO this
+   * core uses internally, so STOP_MEDIA_BUFFERING's ack stays gated on the
+   * harness's own real pacing rather than drifting against it.
+   *
+   * Harness inventory for this task (VOICE-LOOPBACK-PLAYBACK-MARKER-20261221):
+   * every in-tree importer of this file was checked for its own playback
+   * queue/pacing (`grep -rl "ari-loopback-leg" --include=*.mjs`):
+   * tools/voice-d2-live-provider/job-runner.mjs (production entry, only
+   * calls startAriLoopbackServer -- unaffected); this file's own test
+   * (tests/d2/voice-customer-service/loopback-and-scenarios.test.mjs);
+   * tests/d2/voice-customer-service/live-observation-wiring.test.mjs (reads
+   * audio-accounting synchronously, never sends STOP_MEDIA_BUFFERING --
+   * unaffected, see handleWorkerMediaFrame()'s doc comment); and
+   * tests/e2e/voice-audio/sip-to-llm-sim/pbx-sip-ari-bridge.mjs, which
+   * forwards RTP packets synchronously with NO pacing of its own today
+   * (see its `handleWorkerMediaFrame` override around the
+   * `encodeRtpPacket`/`rtpSock.send` loop) -- it does not currently hold a
+   * playback queue either.
+   *
+   * `tests/e2e/voice-audio/provider/full-booking` -- named by this task's
+   * acceptance criteria as the harness that might hold its own playback
+   * queue -- does not exist in this worktree/dev (`git ls-tree -r
+   * origin/dev` confirms no such path). Per
+   * docs/03-runbooks/project-supervisor-continuation-20261220.md's C04
+   * entry it is introduced by PR #4054, pinned at commit
+   * `4fc871a1e3c40bbefd21b188d0788f83d5dda277` on the separate
+   * `codex/voice-e2e-live-provider-001-dev-4` branch, still awaiting
+   * absorption into dev; PR #4070 and PR #4080 are two already-merged-to-
+   * dev follow-up fixes for that same not-yet-absorbed branch (confirmed
+   * via `git merge-base --is-ancestor <sha> origin/dev`), neither of which
+   * adds the full-booking harness itself.
+   *
+   * That pinned commit WAS read directly (`git show
+   * 4fc871a1e3c40bbefd21b188d0788f83d5dda277:<path>`, read-only, no
+   * checkout/fetch into this worktree and no write outside this task's
+   * `write_scopes`): `git grep -n "pbx-sip-ari-bridge|ariLoopback" <sha> --
+   * tests/e2e/voice-audio/provider/full-booking/*` only matches
+   * `full-booking/README.md`'s prose and `full-booking/runtime.mjs:8`'s
+   * `import { startSipAriBridge } from
+   * "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs"`; `full-booking/media.mjs`,
+   * `caller.mjs`, `conversation.mjs`, `provider-observation.mjs` and
+   * `provider-trace.mjs` have zero references to `ari-loopback`,
+   * `playbackQueue`, `drainExternalPlaybackFrame`, `externalPlaybackPacing`
+   * or `handleWorkerMediaFrame`. `full-booking/runtime.mjs` calls
+   * `startSipAriBridge(config)` with no pacing option and does no RTP work
+   * itself (confirmed by grepping that whole file for
+   * `sendBinary|pacing|setInterval|setTimeout`, which only turns up two
+   * unrelated test/process-timeout `setTimeout` calls). `pbx-sip-ari-
+   * bridge.mjs` at that SAME pinned commit is byte-identical
+   * (`diff -u <(git show <sha>:tests/e2e/voice-audio/sip-to-llm-sim/pbx-sip-ari-bridge.mjs) <(git show origin/dev:same-path)`
+   * produced no output) to the copy already inventoried two paragraphs
+   * above, and its `startSipAriBridge()` constructs this core via
+   * `startAriLoopbackServer({ ariUsername, ariPassword, stasisAppName,
+   * carrierEndpointName, dnis })` -- no `externalPlaybackPacing` key.
+   *
+   * That pinned commit's `full-booking/media.mjs` DOES hold an independent
+   * playback-*progress* clock on the receiving end -- it is just not named
+   * after, or aware of, this core's `playbackQueue`. `capture()`
+   * (media.mjs:105-141) accumulates `playedAt = Math.max(performance.now(),
+   * playedAt) + rtp.payload.length / 8` on every RTP packet appended to it
+   * and exposes `drained` as `performance.now() >= playedAt`; `dial()`
+   * (media.mjs:162-166,201-204) constructs `rx = capture()` and feeds it
+   * every RTP packet the simulated caller UA's own socket actually
+   * receives. (media.mjs:209-224's `queue` is a *different*, outbound-from-
+   * caller array drained by the caller's own real 20ms RTP clock -- the
+   * caller's synthetic speech toward the bridge -- the opposite direction
+   * from `rx`, and not relevant here.) `runtime.mjs:378,465-481` builds the
+   * bridge and passes `dial()`'s `rx` straight into `conversation.mjs`'s
+   * `converse()`, whose turn loop (`conversation.mjs:71-78`) blocks on
+   * `queue.length || !rx.drained || rx.count !== bridge.getOutboundStats()
+   * .callRtpForwarded` before considering any turn, and (`:91-109,117`)
+   * additionally requires this core's own `buffering_markers_count` (read
+   * via `core.getMediaAudioSummary(live.connection)`) before accepting an
+   * `awaiting_answer` turn. So full-booking gates the simulated caller's
+   * ability to respond on BOTH this core's marker count AND its own
+   * independent `rx` virtual-playback clock -- never on
+   * `drainExternalPlaybackFrame()`, which (per the grep above) it does not
+   * call.
+   *
+   * Revised conclusion: the earlier paragraph's "no playback queue of its
+   * own" still holds literally -- pbx-sip-ari-bridge.mjs's RTP-forwarding
+   * loop has no pacing or queue, and no full-booking file holds anything
+   * named `playbackQueue` -- but it is incomplete: `rx` above IS the thing
+   * that actually decides when the simulated caller may answer, and it is
+   * driven purely by whichever RTP bytes pbx-sip-ari-bridge.mjs happens to
+   * forward, with no notion of `FLUSH_MEDIA` at all.
+   *
+   * Why the two clocks only agree when there is no FLUSH: pbx-sip-ari-
+   * bridge.mjs's `handleWorkerMediaFrame` override (inventoried above,
+   * lines 156-181) forwards every RTP sub-packet of a worker binary frame
+   * synchronously, in one tight loop, the instant this core's own
+   * `handleWorkerMediaFrame` call returns -- it does not pace delivery to
+   * real wall-clock time. full-booking's `rx` nonetheless models virtual
+   * real-time playback by accumulating nominal duration (`payload.length /
+   * 8` ms) onto `playedAt` regardless of how fast those bytes actually
+   * arrived. In the common case this tracks the same total nominal
+   * duration this core's own ptime-based queue (`#maybeStartDrain`/
+   * `#drainNextInternal`) uses to time `MEDIA_BUFFERING_COMPLETED`, so the
+   * two stay roughly aligned.
+   *
+   * Under a mid-stream `FLUSH_MEDIA` (the scenario this task's R1/R3 fixed)
+   * they diverge: say t=0 a worker message delivers 25s of audio, t=1s
+   * `FLUSH_MEDIA` arrives, then a new 2s segment plus
+   * `STOP_MEDIA_BUFFERING`. This core correctly cancels the flushed
+   * segment's queued-but-not-yet-acked audio and starts fresh for the new
+   * segment (measured: a new marker at ~3020ms, both built-in and
+   * external-pacing modes). But pbx-sip-ari-bridge.mjs has ALREADY
+   * forwarded every RTP sub-packet of the flushed 25s segment onto the
+   * caller's UDP socket before `FLUSH_MEDIA`'s text control frame is even
+   * processed (the RTP forward only runs, synchronously, inside the binary-
+   * frame call that preceded it). full-booking's `rx` has therefore already
+   * accumulated `playedAt` out to that flushed segment's full nominal
+   * duration, with no FLUSH concept to unwind it -- so
+   * `conversation.mjs`'s `!rx.drained` gate stays blocked for at least
+   * ~27s even though this core's marker count already advanced for the new
+   * segment around t=3s. The bridge side having already finished
+   * forwarding everything does NOT mean the caller side's wait has
+   * cleared.
+   *
+   * DEV-4 touch point, revised: this divergence lives entirely in pbx-sip-
+   * ari-bridge.mjs's RTP-forwarding loop and full-booking/media.mjs's `rx`,
+   * both outside this task's `write_scopes`; nothing in this file can fix
+   * it. The hook below (construct via `externalPlaybackPacing: true`, call
+   * `drainExternalPlaybackFrame(connectionId)` once per worker message,
+   * after that message's own RTP sub-packets have actually finished being
+   * paced out) is still the right interface if DEV-4 wants the two clocks
+   * to agree under FLUSH -- but using it meaningfully first requires pbx-
+   * sip-ari-bridge.mjs to stop forwarding each worker message's RTP sub-
+   * packets synchronously/instantly and instead pace them out over real
+   * time (e.g. one sub-packet per ptime tick), AND to cancel a message's
+   * own not-yet-sent sub-packets when a `FLUSH_MEDIA` (or close) arrives
+   * before pacing finishes -- symmetric to this core's own
+   * `#drainLeadingAcks`/`closeMediaConnection` cancellation of its own not-
+   * yet-acked queue entries, but implemented on pbx-sip-ari-bridge.mjs's
+   * side, since it owns the RTP socket and has no queue or timer of its
+   * own today to cancel (confirmed above). Calling
+   * `drainExternalPlaybackFrame()` before that pacing exists would be
+   * premature: the bridge has already forwarded everything synchronously,
+   * so the call would just drain this core's whole queue instantly, same
+   * as not calling it at all.
+   *
+   * DEV-4 touch point, if/when pbx-sip-ari-bridge.mjs (or a future
+   * full-booking-owned replacement) adds real inter-packet RTP pacing:
+   * construct this core via `startAriLoopbackServer({
+   * externalPlaybackPacing: true, ... })` and call
+   * `ariServer.core.drainExternalPlaybackFrame(connectionId)` once per
+   * worker media message, right after that message's own RTP sub-packets
+   * have all actually been paced out -- never once per RTP sub-packet,
+   * and never synchronously inside the same call that still owns
+   * un-paced audio -- instead of relying on this file's internal
+   * ptimeMs/optimalFrameSize estimate; that call's granularity already
+   * matches this core's `playbackQueue` entries (one per worker WS
+   * message, see the pinned-semantics doc comment on
+   * `handleWorkerMediaFrame()`), so no further adapter is needed on this
+   * side.
+   */
+  drainExternalPlaybackFrame(connectionId) {
+    if (!this.externalPlaybackPacing) return false;
+    const rec = this.externalMediaByConnId.get(connectionId);
+    if (!rec || rec.closed) return false;
+    this.#advanceQueueOnce(rec, connectionId);
+    // The audio frame this call confirms as played is now gone from the
+    // head; any marker that was queued directly behind it (nothing left
+    // ahead of it) is free and must fire now, not on some later call this
+    // harness has no reason to make (it only calls back in per real
+    // audio-message hand-off, never once per queued marker).
+    this.#drainLeadingAcks(rec, connectionId);
+    return true;
+  }
+
+  /**
+   * Tears down one ExternalMedia connection's playback-queue state: no
+   * further MEDIA_BUFFERING_COMPLETED is ever delivered and no timer is
+   * left pending, matching chan_websocket's teardown (no writes attempted
+   * on a closed channel/socket; the queue is simply freed).
+   */
+  closeMediaConnection(connectionId) {
+    const rec = this.externalMediaByConnId.get(connectionId);
+    if (!rec) return;
+    rec.closed = true;
+    if (rec.drainTimer) {
+      clearTimeout(rec.drainTimer);
+      rec.drainTimer = null;
+    }
+    rec.playbackQueue = [];
   }
 
   getMediaAudioSummary(connectionId) {
@@ -469,7 +854,10 @@ export async function startAriLoopbackServer(config) {
         const reply = core.handleWorkerMediaFrame(connectionId, frame);
         if (reply) ws.sendText(reply);
       });
-      ws.on("close", () => core.mediaSockets.delete(connectionId));
+      ws.on("close", () => {
+        core.mediaSockets.delete(connectionId);
+        core.closeMediaConnection(connectionId);
+      });
       return;
     }
 

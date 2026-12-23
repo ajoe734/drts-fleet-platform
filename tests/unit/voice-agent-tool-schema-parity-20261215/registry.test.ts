@@ -253,7 +253,23 @@ type ZodJson = Schema & {
   anyOf?: ZodJson[];
   const?: string;
 };
-function checkInventory(publicField: Schema, actual: ZodJson[]) {
+// begin_identity_verification.method intentionally advertises fewer enum
+// members than the validator accepts: the validator stays permissive so an
+// unsupported/not-yet-connected method still parses and reaches
+// handleBeginIdentityVerification's CAPABILITY_UNAVAILABLE business
+// response (with available_methods guidance) instead of failing args
+// validation outright. See IMPLEMENTED_VERIFICATION_METHODS in
+// voice-agent-tools.ts. This is the only path exempted from the strict
+// equality below; every other tool/field still requires an exact match.
+const INTENTIONAL_PUBLIC_ENUM_NARROWING = new Set([
+  "begin_identity_verification.method",
+]);
+
+function checkInventory(
+  publicField: Schema,
+  actual: ZodJson[],
+  path: string[] = [],
+) {
   const branches = actual.flatMap((node) => node.oneOf ?? node.anyOf ?? [node]);
   const unique = (items: string[]) => [...new Set(items)].sort();
   const types = unique(branches.map((node) => node.type!));
@@ -267,13 +283,20 @@ function checkInventory(publicField: Schema, actual: ZodJson[]) {
   const members = branches.flatMap(
     (node) => node.enum ?? (node.const ? [node.const] : []),
   );
-  expect(unique(members), "enum members").toEqual(
-    [...(publicField.enum ?? [])].sort(),
-  );
+  if (INTENTIONAL_PUBLIC_ENUM_NARROWING.has(path.join("."))) {
+    expect(unique(members), "enum members (validator superset)").toEqual(
+      expect.arrayContaining([...(publicField.enum ?? [])].sort()),
+    );
+  } else {
+    expect(unique(members), "enum members").toEqual(
+      [...(publicField.enum ?? [])].sort(),
+    );
+  }
   if (publicField.type === "array")
     checkInventory(
       publicField.items!,
       branches.map((node) => node.items!),
+      [...path, "[]"],
     );
   if (publicField.type !== "object") return;
   const keys = unique(
@@ -290,6 +313,7 @@ function checkInventory(publicField: Schema, actual: ZodJson[]) {
     checkInventory(
       publicField.properties![key]!,
       branches.flatMap((node) => node.properties![key] ?? []),
+      [...path, key],
     );
 }
 
@@ -299,7 +323,7 @@ it.each(catalog)(
     const actual = VOICE_AGENT_TOOL_REGISTRY[
       name
     ].argSchema.toJSONSchema() as ZodJson;
-    checkInventory(parameters, [actual]);
+    checkInventory(parameters, [actual], [name]);
   },
 );
 

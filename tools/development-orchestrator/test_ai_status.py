@@ -599,6 +599,14 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
 
         state = self.state()
         task = state["tasks"][0]
+        # The historical fixture also exists in some full clones, with unrelated
+        # authors. Give the real independence check a stable single-author log.
+        from control_plane.infra import review_source
+        import subprocess
+        git = mock.patch.object(review_source, "subprocess", wraps=subprocess).start()
+        git.run.return_value = subprocess.CompletedProcess(
+            [], 0, stdout=f"{task['candidate_sha']} {'b' * 40}\x1fLLM-Agent: Claude\n\x00"
+        )
         with tempfile.TemporaryDirectory() as temp:
             executor = TaskBoardCommandExecutor(TaskBoardCommandRuntime(
                 status_file=Path(temp) / "ai-status.json", load_state=lambda: state,
@@ -2254,6 +2262,16 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
             **self.base_env, "AI_NAME": "Claude2",
             "ACCEPTANCE_EVIDENCE_JSON": json.dumps({key: f"audit.json#{index}" for index, key in enumerate(keys)})})
         self.assertEqual(json.loads(self.path.read_text())["tasks"][0]["status"], "done")
+
+    def test_superseded_helper_does_not_hold_a_merged_parent(self) -> None:
+        state = self.zero_open_state()
+        state["tasks"].append({**self.helpers[2], "id": "CLOSED-HELPER", "status": "superseded"})
+        self.path.write_text(json.dumps(state))
+        env = {**self.env, "TASK_RESUME_BLOCKER_FINGERPRINT": EMPTY_OPEN_BLOCKER_FINGERPRINT}
+        self.execute("resume-blocked", "acceptance", "The helper was closed as no longer needed", env=env)
+        task = json.loads(self.path.read_text())["tasks"][0]
+        self.assertEqual(task["status"], "acceptance")
+        self.assertNotIn("acceptance_evidence", task)
 
     def test_multi_open_merged_resume_needs_the_exact_declared_count_and_fingerprint(self) -> None:
         state = self.multi_open_state(2)

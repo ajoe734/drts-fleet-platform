@@ -1562,19 +1562,41 @@ class TearDownClassFails(unittest.TestCase):
 class CustomResult(unittest.TestResult):
     def __init__(self):
         super().__init__()
+        self.started = []
         self.successes = []
+        self.events = {"failures": [], "errors": [], "skipped": []}
+    def startTest(self, test):
+        super().startTest(test)
+        self.started.append(test.id())
+        self.offsets = {k: len(getattr(self, k)) for k in self.events}
     def addSuccess(self, test):
         super().addSuccess(test)
         self.successes.append(test.id())
+    def stopTest(self, test):
+        for key, start in self.offsets.items():
+            for item, _ in getattr(self, key)[start:]:
+                event = dict(id=item.id(), run=len(self.started)-1)
+                if isinstance(item, unittest.case._SubTest):
+                    if item.test_case is not test:
+                        raise ValueError("wrong parent")
+                    event["parentId"] = item.test_case.id()
+                elif item is not test:
+                    raise ValueError("unknown test")
+                self.events[key].append(event)
+        super().stopTest(test)
 
 def summarize(result):
+    # Class and module fixtures run outside startTest/stopTest.
+    for key in ("errors", "skipped"):
+        for item, _ in getattr(result, key):
+            if isinstance(item, unittest.suite._ErrorHolder):
+                result.events[key].append(dict(fixtureId=item.id()))
     return {
         "testsRun": result.testsRun,
         "wasSuccessful": result.wasSuccessful(),
+        "started": result.started,
         "successes": result.successes,
-        "failures": [t.id() for t, _ in result.failures],
-        "errors": [t.id() for t, _ in result.errors],
-        "skipped": [t.id() for t, _ in result.skipped],
+        **result.events,
         "expectedFailures": [t.id() for t, _ in result.expectedFailures],
         "unexpectedSuccesses": [t.id() for t in result.unexpectedSuccesses],
     }
@@ -1645,10 +1667,9 @@ test("Python's wasSuccessful/testsRun never substitute for a per-case recorded o
     probe.onlyA,
     "completed",
   );
-  assert.deepEqual(
-    onlyA.tests.map((row) => row.namePath.at(-1)),
-    [testA.split(".").pop()],
-  );
+  assert.deepEqual(onlyA.tests, [
+    { file, namePath: [testA], status: "passed" },
+  ]);
   const identities = collectPythonTestIdentities(file, probe.testIds);
   const plan = buildOfflinePlan({
     candidateSha,
@@ -1676,7 +1697,7 @@ test("Python's wasSuccessful/testsRun never substitute for a per-case recorded o
   const dupPlan = buildOfflinePlan({
     candidateSha,
     files: [file],
-    tests: [{ file, namePath: pythonNamePath(testA) }],
+    tests: collectPythonTestIdentities(file, [testA]),
     missingModules: [],
   });
   const dupVerdict = verifyOfflineReport(dupPlan, {
@@ -1689,25 +1710,21 @@ test("Python's wasSuccessful/testsRun never substitute for a per-case recorded o
   assert.equal(dupVerdict.offlinePassed, false);
   assert.ok(dupVerdict.issues.includes("duplicate_test"));
 
-  // A subTest skip reports its own id with a " (i=1)" suffix and never
-  // lets `addSuccess` fire for the parent; that must fold onto the parent
-  // case rather than letting it default to passed.
+  // Only the native subTest event identifies the skipped parent.
+  assert.deepEqual(probe.full.started, probe.testIds);
+  assert.deepEqual(probe.full.skipped, [
+    { id: `${testB} (i=1)`, parentId: testB, run: 1 },
+  ]);
   const full = mapPythonTestResults(
     file,
     probe.testIds,
     probe.full,
     "completed",
   );
-  const byLeaf = new Map(
-    full.tests.map((row) => [row.namePath.at(-1), row.status]),
-  );
-  assert.equal(byLeaf.get(testA.split(".").pop()), "passed");
-  assert.equal(byLeaf.get(testB.split(".").pop()), "skipped");
+  const byId = new Map(full.tests.map((row) => [row.namePath[0], row.status]));
+  assert.equal(byId.get(testA), "passed");
+  assert.equal(byId.get(testB), "skipped");
 });
-
-function pythonNamePath(testId) {
-  return testId.split(".");
-}
 
 test("a subtest whose own params repr nests parentheses, or combines a [msg] segment with nested parentheses, still folds onto its real parent id rather than failing to match at all", () => {
   const probe = runPythonProbe();
@@ -1722,7 +1739,7 @@ test("a subtest whose own params repr nests parentheses, or combines a [msg] seg
     "completed",
   );
   assert.equal(pair.tests.length, 1);
-  assert.deepEqual(pair.tests[0].namePath, pythonNamePath(pairId));
+  assert.deepEqual(pair.tests[0].namePath, [pairId]);
   assert.equal(pair.tests[0].status, "failed");
 
   const msgPair = mapPythonTestResults(
@@ -1732,7 +1749,7 @@ test("a subtest whose own params repr nests parentheses, or combines a [msg] seg
     "completed",
   );
   assert.equal(msgPair.tests.length, 1);
-  assert.deepEqual(msgPair.tests[0].namePath, pythonNamePath(msgPairId));
+  assert.deepEqual(msgPair.tests[0].namePath, [msgPairId]);
   assert.equal(msgPair.tests[0].status, "failed");
 });
 
@@ -1741,10 +1758,10 @@ test("an _ErrorHolder id for a raised tearDownClass is never mistaken for a real
   const file = `${fixtureRoot}/test_sample.py`;
   const testIds = ["__main__.TearDownClassFails.test_ok"];
 
-  assert.equal(
-    probe.tearDownClassFails.errors[0],
-    "tearDownClass (__main__.TearDownClassFails)",
-  );
+  assert.deepEqual(probe.tearDownClassFails.started, testIds);
+  assert.deepEqual(probe.tearDownClassFails.errors, [
+    { fixtureId: "tearDownClass (__main__.TearDownClassFails)" },
+  ]);
   const mapped = mapPythonTestResults(
     file,
     testIds,
@@ -1810,12 +1827,9 @@ test("Python's base TestResult never lists passes directly; status is derived fr
   };
 
   const identities = collectPythonTestIdentities(file, testIds);
-  // Only the module is an ancestor; `Class` and `method` are never
-  // truncated away, so two different modules sharing the same class/method
-  // name stay distinguishable by namePath, not merely by `file`.
   assert.deepEqual(
-    identities.find((row) => row.namePath.at(-1) === "test_passes").namePath,
-    [module, "SampleCase", "test_passes"],
+    identities,
+    testIds.map((id) => ({ file, namePath: [id] })),
   );
 
   const { tests, files } = mapPythonTestResults(
@@ -1824,13 +1838,11 @@ test("Python's base TestResult never lists passes directly; status is derived fr
     outcome,
     "completed",
   );
-  const byLeaf = new Map(tests.map((row) => [row.namePath.at(-1), row.status]));
-  assert.equal(byLeaf.get("test_passes"), "passed");
-  assert.equal(byLeaf.get("test_skips"), "skipped");
-  assert.equal(byLeaf.get("test_expected_failure"), "todo");
-  assert.equal(byLeaf.get("test_fails"), "failed");
-  assert.equal(byLeaf.get("test_errors"), "failed");
-  assert.equal(byLeaf.get("test_unexpected_success"), "failed");
+  const byId = new Map(tests.map((row) => [row.namePath[0], row.status]));
+  assert.deepEqual(
+    testIds.map((id) => byId.get(id)),
+    ["passed", "skipped", "todo", "failed", "failed", "failed"],
+  );
   assert.equal(files[0].status, "failed");
 
   const plan = buildOfflinePlan({
@@ -1866,8 +1878,8 @@ test("two modules sharing a class and method name keep distinct namePaths end to
 
   const identitiesA = collectPythonTestIdentities(fileA, testIdsA);
   const identitiesB = collectPythonTestIdentities(fileB, testIdsB);
-  assert.deepEqual(identitiesA[0].namePath, ["a", "Sample", "test_case"]);
-  assert.deepEqual(identitiesB[0].namePath, ["b", "Sample", "test_case"]);
+  assert.deepEqual(identitiesA[0].namePath, ["a.Sample.test_case"]);
+  assert.deepEqual(identitiesB[0].namePath, ["b.Sample.test_case"]);
 
   const mappedA = mapPythonTestResults(fileA, testIdsA, outcomeA, "completed");
   const mappedB = mapPythonTestResults(fileB, testIdsB, outcomeB, "completed");

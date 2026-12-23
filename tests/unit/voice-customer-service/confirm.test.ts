@@ -1,5 +1,6 @@
 import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
+  proposalEffectSchema,
   voiceToolExecutionResultSchema,
   type OwnedOrderRecord,
   type TrustedExecutionContext,
@@ -9,6 +10,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
@@ -132,7 +134,7 @@ function makeConfirmationSqlHarness(options: {
       effect: seed.effect,
       resource_refs: seed.resourceRefs ?? [],
       payload: seed.payload ?? {},
-      payload_hash: "a".repeat(64),
+      payload_hash: computePayloadHash(seed.payload ?? {}),
       resource_versions: {},
       policy_version: "v2026.12.07",
       identity_grant_ref: null,
@@ -836,6 +838,123 @@ describe("VCS-CONFIRM-001 VoiceConfirmationService, utterance evidence, and sing
     expect(retryOk.outcome).toBe("ok");
     expect(cancelOwnedOrder).toHaveBeenCalledTimes(2);
   });
+
+  describe.each(proposalEffectSchema.options)(
+    "V16 sealed payload re-check / %s",
+    (effect) => {
+      const sid = `vs-v16-${effect}`;
+      const proposalRef = `prop_v16_${effect}`;
+
+      async function confirmWithStoredPayload(
+        stored: Record<string, unknown>,
+        domain: Record<string, unknown>,
+      ) {
+        const h = makeConfirmationSqlHarness({
+          voiceSessionId: sid,
+          proposals: [
+            {
+              proposalRef,
+              effect,
+              payload: { bookingRef: "ORD-V16", detail: { a: 1, b: 2 } },
+            },
+          ],
+        });
+        const armed = await h.presentAndArm(proposalRef);
+        if (!armed.ok) throw new Error("expected armed");
+        h.getProposal(proposalRef)!.payload = stored;
+        const bind = vi
+          .spyOn(h.repository, "bindIntentResource")
+          .mockResolvedValue(undefined as never);
+        const link = vi
+          .spyOn(h.repository, "upsertCallResourceLink")
+          .mockResolvedValue(undefined as never);
+        const event = vi
+          .spyOn(h.repository, "appendApplicationEvent")
+          .mockResolvedValue(undefined as never);
+        const ports = new VoiceDomainToolPorts(
+          new VoiceHandoffToolPorts(h.repository, {} as never),
+          undefined,
+          undefined,
+          {
+            sessions: {} as never,
+            repository: h.repository,
+            contacts: {} as never,
+            drafts: {} as never,
+            confirmation: h.service,
+            credential: "cred",
+          },
+          undefined,
+          undefined,
+          domain,
+        );
+        const result = await ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: proposalRef, decision: "confirm" },
+          },
+          {
+            claims: makeClaims(sid),
+            trustedContext: armed.trustedWithEvidence,
+            authorizedOrderIds: ["ORD-V16"],
+            verifiedCallScope: {
+              lineBindingId: "line-1",
+              resourceScope: { brandId: "brand-1", runtimeMapping: {} },
+            },
+            signal: new AbortController().signal,
+          },
+        );
+        return { h, result, bind, link, event };
+      }
+
+      it("rejects a changed payload before any domain work", async () => {
+        // Any domain service the effect reaches for is recorded.
+        const touched: string[] = [];
+        const domain = new Proxy(
+          {},
+          {
+            get(_, key) {
+              touched.push(String(key));
+              return undefined;
+            },
+          },
+        );
+        const { h, result, bind, link, event } =
+          await confirmWithStoredPayload(
+            { bookingRef: "ORD-V16", detail: { a: 1, b: 3 } },
+            domain,
+          );
+        expect(voiceToolExecutionResultSchema.parse(result)).toMatchObject({
+          outcome: "rejected",
+          error_code: "CAPABILITY_UNAVAILABLE",
+          error_message: expect.stringContaining("雜湊不一致"),
+        });
+        expect(touched).toEqual([]);
+        expect(link).not.toHaveBeenCalled();
+        expect(bind.mock.calls.map(([input]) => input.status)).toEqual([
+          "failed",
+        ]);
+        expect(event.mock.calls.map(([input]) => input.eventType)).toEqual([
+          `${effect}_failed`,
+        ]);
+        expect(h.getProposal(proposalRef)?.status).toBe(
+          "awaiting_confirmation",
+        );
+        expect(h.getConfirmations().map((c) => c.state)).toEqual([
+          "awaiting_answer",
+        ]);
+      });
+
+      it("accepts the same payload when storage reorders its keys", async () => {
+        // With no domain services, the effect's own unavailable result shows
+        // that the hash gate let the proposal through.
+        const { result } = await confirmWithStoredPayload(
+          { detail: { b: 2, a: 1 }, bookingRef: "ORD-V16" },
+          {},
+        );
+        expect(result.error_message).toMatch(/unavailable/i);
+      });
+    },
+  );
 
   it("rolls back on commit failure and distinguishes OPERATION_PENDING vs durable receipt recovery on consumed proposals (VA-R07)", async () => {
     // 1. Crash on COMMIT rolls back consumed state so retry succeeds cleanly.

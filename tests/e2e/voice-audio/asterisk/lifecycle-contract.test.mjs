@@ -13,7 +13,7 @@ const h = (label) => digestBytes(Buffer.from(label));
 const artifact = (label) => artifactRef(h(label));
 
 // Same synthetic execution as resource-identity.test.mjs. Each negative
-// control changes just one observation in a fresh, otherwise valid call.
+// control isolates one fault in a fresh, otherwise valid call.
 function execution(callOutcome, runNamespaceHash = h("run-A")) {
   const callIdHash = h("call");
   const resourceIds = {
@@ -170,6 +170,8 @@ for (const outcome of ["completed", "interrupted"]) {
       const observation =
         field === "answeredMs" ? record.sip : record.inCall.ari;
       observation[field] = value;
+      // Only SIP should outlast the channel in this control.
+      if (field === "channelEndedMs") record.hangup.endedMs = value;
       const result = verifyLifecycleEvidence(record);
       assert.equal(result.readiness.status, "pass");
       assert.equal(result.status, "fail");
@@ -244,6 +246,7 @@ test("SIP requires a positive answered interval even without ARI or cleanup", ()
 // Drive the actual runtime gate and coordinator with an in-memory handle.
 async function runWithDoubles(record, pid) {
   const { runNamespaceHash, candidateSha, build } = record;
+  const { ari } = record.inCall;
   return runAsteriskLifecycle({
     isolation: {
       environment: "isolated_hosted",
@@ -266,10 +269,29 @@ async function runWithDoubles(record, pid) {
       abortCall: assert.fail,
     },
     probes: {
-      probeInCall: () => record.inCall,
+      probeInCall: () => ({
+        runNamespaceHash,
+        ari: {
+          callIdHash: ari.callIdHash,
+          channelIdHash: ari.channelIdHash,
+          bridgeIdHash: ari.bridgeIdHash,
+          externalMediaIdHash: ari.externalMediaIdHash,
+          source: ari.source,
+          channelStartedMs: ari.channelStartedMs,
+          bridgeJoinedMs: ari.bridgeJoinedMs,
+          externalMediaStartedMs: ari.externalMediaStartedMs,
+        },
+      }),
       probeRtpCounters: () => record.rtp,
       probeHangup: () => record.hangup,
       probePostHangup: () => record.postHangup,
+      probeChannelEnd: () => ({
+        runNamespaceHash,
+        callIdHash: ari.callIdHash,
+        channelIdHash: ari.channelIdHash,
+        channelEndedMs: ari.channelEndedMs,
+        timeline: ari.timeline,
+      }),
     },
   });
 }
@@ -283,11 +305,13 @@ test("a different measured timing module stops the runtime before the UA is call
   assert.equal(result.runtime.start.cleanupConfirmed, true);
 });
 
-test("the coordinator reports SIP correlation failure after clean teardown", async () => {
+test("the coordinator reports SIP correlation failure and unproven release for an early channel end", async () => {
   const record = execution("completed", h("early-release"));
   record.inCall.ari.channelEndedMs = record.sip.endedMs - 1;
   const result = await runWithDoubles(record, 1002);
   assert.equal(result.reason, "sip_correlation_failed");
-  assert.equal(result.zeroOrphans, true);
+  assert.equal(result.zeroOrphans, false);
+  assert.deepEqual(result.orphanCheck.reasons, ["channel_end_unverified"]);
+  assert.equal(result.orphanCheck.counts.openChannels, 0);
   assert.equal(result.runtime.finalStatus, "stopped");
 });

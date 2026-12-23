@@ -13,6 +13,7 @@ import {
   IdempotencyRepository,
   IdempotencyService,
 } from "../../../../apps/api/src/common/idempotency";
+import { computePayloadHash } from "../../../../apps/api/src/common/idempotency/canonical-json";
 import { OpsDispatchEventsService } from "../../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { CallcenterService } from "../../../../apps/api/src/modules/callcenter/callcenter.service";
@@ -434,7 +435,7 @@ export async function verifyBooking(
     effect: "create_booking",
     resourceRefs: [],
     payload,
-    payloadHash: digest(payload),
+    payloadHash: computePayloadHash(payload),
     resourceVersions: {},
     policyVersion: `scope-v${scope.version}`,
     locationEvidenceRefs: [pickup.locationRef, dropoff.locationRef],

@@ -3,6 +3,7 @@ import {
   voiceAgentToolCallSchema,
   type VoiceAgentToolCall,
   type VoiceDialogueOutput,
+  type VoiceVerificationMethod,
 } from "@drts/contracts";
 import type {
   RealtimeToolDefinition,
@@ -15,9 +16,16 @@ import type { VoiceConfirmationController } from "../../dialogue/confirmation/co
 /**
  * Single authoritative 19-tool realtime catalog projected from `@drts/contracts`
  * (`VOICE_AGENT_TOOL_REGISTRY`). Replaces the legacy 5-tool `DRTS_REALTIME_TOOLS`.
+ * `options.availableVerificationMethods`, when supplied, narrows
+ * `begin_identity_verification`'s advertised `method` enum (or removes the
+ * tool entirely when empty) to whatever a live apps/api capability check
+ * currently reports deliverable -- see `buildProviderToolCatalog`'s own doc.
+ * Omitted keeps today's static enum, unchanged.
  */
-export function getRealtimeVoiceTools(): RealtimeToolDefinition[] {
-  return buildProviderToolCatalog().map((entry) => ({
+export function getRealtimeVoiceTools(options?: {
+  readonly availableVerificationMethods?: readonly VoiceVerificationMethod[];
+}): RealtimeToolDefinition[] {
+  return buildProviderToolCatalog(options).map((entry) => ({
     type: "function",
     name: entry.name,
     description: entry.description,

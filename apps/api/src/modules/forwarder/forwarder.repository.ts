@@ -7,6 +7,12 @@ import type {
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
+import {
+  driverAcceptanceLockKey,
+  occupiedOwnedTaskSql,
+  occupiedTaskStatuses,
+  lockDriverAcceptance,
+} from "../driver-settings/driver-acceptance-lock";
 
 type JsonRecordRow = {
   record: unknown;
@@ -37,6 +43,50 @@ export function resolveEffectiveForwardedOfferEpoch(
     persistedEpoch,
     maxAuditEpoch,
     order.status !== "received" ? 1 : 0,
+  );
+}
+
+// Only a dispatched claim (not a broadcast or a provisional claim)
+// reserves a driver during the provider round trip. Native terminal
+// results release the claim even if the historical receipt is retained.
+export function blocksOwnedAcceptance(
+  order: ForwardedOrderRecord,
+  driverId: string,
+) {
+  if (
+    ![
+      "broadcasted",
+      "accept_pending",
+      "confirmed_by_platform",
+      "sync_failed",
+    ].includes(order.status)
+  )
+    return false;
+  if (order.acceptedDriverId === driverId) return true;
+  if (order.status === "confirmed_by_platform" && order.acceptedDriverId)
+    return false;
+  const claim = order.acceptRelayClaims?.[driverId] ?? order.acceptRelayClaim;
+  return (
+    claim?.driverId === driverId &&
+    claim.state === "dispatched" &&
+    claim.offerEpoch === resolveEffectiveForwardedOfferEpoch(order)
+  );
+}
+
+export async function lockAndCheckForwardedTrip(
+  tx: Pick<DatabaseService, "query">,
+  driverId: string,
+) {
+  await lockDriverAcceptance(tx, driverId);
+  const mirrors = await tx.query<{ record: ForwardedOrderRecord }>(
+    `SELECT record FROM ops.phase1_forwarded_orders
+       WHERE status IN ('broadcasted','accept_pending','confirmed_by_platform','sync_failed')
+         AND (record->>'acceptedDriverId' = $1 OR record->'acceptRelayClaims' ? $1
+              OR record->'acceptRelayClaim'->>'driverId' = $1)`,
+    [driverId],
+  );
+  return mirrors.rows.some(({ record }) =>
+    blocksOwnedAcceptance(record, driverId),
   );
 }
 
@@ -175,13 +225,17 @@ export class ForwarderRepository {
   async persistChanges(
     changes: PersistForwarderChanges,
     executor?: Pick<DatabaseService, "query">,
-  ) {
+  ): Promise<void> {
     if (!this.isEnabled() && !executor) {
       return;
     }
     const queryRunner = executor ?? this.databaseService!;
 
     const runOrderUpsert = async (order: ForwardedOrderRecord) => {
+      // The dispatched claim has already committed before the adapter
+      // call. Recheck the driver in the ACK statement, without keeping
+      // any transaction open during provider I/O. Native sync is authoritative.
+      const ack = order.status === "accept_pending" && order.acceptedDriverId;
       const result = await queryRunner.query(
         `
           INSERT INTO ops.phase1_forwarded_orders (
@@ -192,9 +246,10 @@ export class ForwarderRepository {
             created_at,
             updated_at,
             record
-          ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7::jsonb
           )
+          SELECT $1, $2, $3, $4, $5, $6, $7::jsonb
+          ${order.acceptedDriverId ? "FROM pg_advisory_xact_lock(hashtextextended($8, 0))" : ""}
+          ${ack ? `WHERE NOT EXISTS (${occupiedOwnedTaskSql("$9", "$10")})` : ""}
           ON CONFLICT (mirror_order_id) DO UPDATE SET
             platform_code = EXCLUDED.platform_code,
             external_order_id = EXCLUDED.external_order_id,
@@ -218,6 +273,18 @@ export class ForwarderRepository {
               ELSE EXCLUDED.record
             END
           WHERE EXCLUDED.updated_at >= ops.phase1_forwarded_orders.updated_at
+            -- A late ACK cannot undo a native result for its round. A new
+            -- offer must advance past the stored epoch, including audit history.
+            AND (
+              EXCLUDED.status <> 'accept_pending'
+              OR ops.phase1_forwarded_orders.status IN ('broadcasted', 'accept_pending')
+              OR CASE
+                WHEN jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
+                  AND (EXCLUDED.record->>'offerEpoch') ~ '^[0-9]+$'
+                THEN (EXCLUDED.record->>'offerEpoch')::bigint
+                ELSE 0
+              END > ${buildEffectiveOfferEpochSql("ops.phase1_forwarded_orders.record", "ops.phase1_forwarded_orders.status")}
+            )
             AND GREATEST(
               CASE
                 WHEN jsonb_typeof(EXCLUDED.record->'offerEpoch') = 'number'
@@ -434,6 +501,10 @@ export class ForwarderRepository {
           order.createdAt,
           order.updatedAt,
           JSON.stringify(order),
+          ...(order.acceptedDriverId
+            ? [driverAcceptanceLockKey(order.acceptedDriverId)]
+            : []),
+          ...(ack ? [ack, occupiedTaskStatuses] : []),
         ],
       );
       // rowCount === 0 happens when the row already existed and the

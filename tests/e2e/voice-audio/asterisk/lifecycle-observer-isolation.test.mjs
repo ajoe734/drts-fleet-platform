@@ -60,9 +60,14 @@ function createHarness(ariCallId = callIdHash) {
       channelStartedMs: 100,
       bridgeJoinedMs: 140,
       externalMediaStartedMs: 180,
-      channelEndedMs: 2520,
-      timeline: artifactRef(hash("ari")),
     },
+  };
+  const channelEnd = {
+    runNamespaceHash,
+    callIdHash: ariCallId,
+    channelIdHash,
+    channelEndedMs: 2520,
+    timeline: artifactRef(hash("ari")),
   };
   const sip = {
     callIdHash,
@@ -170,6 +175,7 @@ function createHarness(ariCallId = callIdHash) {
       probeRtpCounters: () => rtp,
       probeHangup: () => hangup,
       probePostHangup: () => postHangup,
+      probeChannelEnd: () => channelEnd,
     },
   };
   return {
@@ -182,6 +188,7 @@ function createHarness(ariCallId = callIdHash) {
     rtp,
     hangup,
     postHangup,
+    channelEnd,
   };
 }
 
@@ -261,7 +268,7 @@ for (const matches of [true, false]) {
         assert.equal(ctx.inspectRuntime().status, "ready");
         const edit = () => {
           observer.ari.callIdHash = reverse;
-          observer.ari.timeline.uri = "changed";
+          observer.ari.bridgeJoinedMs = 0;
           observer.ari.channelIdHash = observer.ari.externalMediaIdHash;
           observer.runNamespaceHash = hash("other-run");
         };
@@ -279,9 +286,8 @@ for (const matches of [true, false]) {
       assertCorrelation(result, matches);
       assert.notEqual(observer, inCall);
       assert.notEqual(observer.ari, inCall.ari);
-      assert.notEqual(observer.ari.timeline, inCall.ari.timeline);
       assert.equal(observer.ari.callIdHash, reverse);
-      assert.equal(observer.ari.timeline.uri, "changed");
+      assert.equal(observer.ari.bridgeJoinedMs, 0);
       assert.deepEqual(inCall, before);
     });
   }
@@ -410,8 +416,32 @@ test("retained SIP, RTP, hangup and cleanup results cannot be repaired during st
   ]);
 });
 
+test("a retained channel end cannot be repaired during stop", async () => {
+  const { request, events, channelEnd } = createHarness();
+  const { uri } = channelEnd.timeline;
+  channelEnd.timeline.uri = "changed";
+  const spawn = request.driver.spawn;
+  request.driver.spawn = (identity) => {
+    const child = spawn(identity);
+    child.once("exit", () => {
+      channelEnd.timeline.uri = uri;
+    });
+    return child;
+  };
+  const result = await runAsteriskLifecycle(request);
+  assert.deepEqual(events, ["hangup", "teardown:completed", "SIGTERM"]);
+  assert.equal(channelEnd.timeline.uri, uri);
+  assert.equal(result.reason, "in_call_rejected");
+  assert.deepEqual(result.phases.inCall.reasons, [
+    "lifecycle.channelEnd.timeline.uri: invalid_format",
+  ]);
+  assert.equal(result.inCall, null);
+  assert.equal(result.zeroOrphans, false);
+});
+
 test("the observer sees the same single read of an own, non-enumerable ARI identity", async () => {
-  const { request, events, inCall } = createHarness();
+  const { request, events, inCall, channelEnd } = createHarness();
+  channelEnd.callIdHash = otherCallIdHash;
   let reads = 0;
   Object.defineProperty(inCall.ari, "callIdHash", {
     enumerable: false,

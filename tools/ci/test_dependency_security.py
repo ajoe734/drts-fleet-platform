@@ -1,5 +1,7 @@
 import unittest
 from unittest.mock import patch, MagicMock, mock_open
+import contextlib
+import io
 import json
 import sys
 import copy
@@ -14,9 +16,14 @@ import dependency_security
 class TestVerifiedDeepmergeMitigation(unittest.TestCase):
     def setUp(self):
         self.root = Path(__file__).resolve().parents[2]
-        self.exception = next(exc for exc in json.loads(
-            (self.root / 'tools/ci/dependency-security-exceptions.json').read_text()
-        ) if exc['advisory_id'] == '1243505')
+        # GHSA-gcqx-w48m-w2h4 was withdrawn on 2026-11-16, so the manifest no longer
+        # lists it. The gate still demands the verified patch if it ever returns.
+        self.exception = {
+            'advisory_id': '1243505', 'module_name': 'deepmerge',
+            'expires_at': '2099-01-01T00:00:00Z', 'versions': ['4.3.1'],
+            'paths': ['apps__driver-app>expo>@expo/config>deepmerge'],
+            'verified_patch': dependency_security.DEEPMERGE_MITIGATION,
+        }
         self.audit = {'advisories': {'1243505': {
             'module_name': 'deepmerge', 'severity': 'low', 'title': 'prototype poisoning',
             'findings': [{'version': '4.3.1', 'paths': self.exception['paths']}],
@@ -103,6 +110,141 @@ class TestVerifiedDeepmergeMitigation(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     dependency_security.verify_deepmerge_patch(root)
                 node.assert_not_called()
+
+class TestReviewedExceptionManifest(unittest.TestCase):
+    """Run the real gate matching against every entry of the real manifest."""
+
+    def setUp(self):
+        manifest = Path(__file__).resolve().parent / 'dependency-security-exceptions.json'
+        # Pin expiry so these matching checks do not start failing with the calendar.
+        self.exceptions = [dict(exc, expires_at='2099-01-01T00:00:00Z')
+                           for exc in json.loads(manifest.read_text())]
+        self.audit = {'advisories': {exc['advisory_id']: {
+            'module_name': exc['module_name'], 'severity': 'high', 'title': 'fixture',
+            'findings': [{'version': version, 'paths': list(exc['paths'])}
+                         for version in exc['versions']],
+        } for exc in self.exceptions}}
+
+    def run_main(self, exceptions=None, audit=None):
+        # Only the audit transport and the manifest file read are mocked.
+        output = io.StringIO()
+        with patch.object(dependency_security, 'run_audit', return_value=audit or self.audit), \
+                patch('builtins.open', mock_open(read_data=json.dumps(
+                    self.exceptions if exceptions is None else exceptions))), \
+                contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as result:
+                dependency_security.main()
+        return result.exception.code, output.getvalue()
+
+    def test_exact_matches_accepted(self):
+        self.assertEqual(self.run_main()[0], 0)
+
+    def test_unlisted_advisory_rejected(self):
+        for exc in self.exceptions:
+            with self.subTest(advisory=exc['advisory_id']):
+                code, output = self.run_main([e for e in self.exceptions if e is not exc])
+                self.assertEqual(code, 1)
+                self.assertIn(f"ID: {exc['advisory_id']} ({exc['module_name']})", output)
+                self.assertIn('No exception found', output)
+
+    def test_expired_exception_rejected(self):
+        for exc in self.exceptions:
+            with self.subTest(advisory=exc['advisory_id']):
+                code, output = self.run_main([
+                    dict(e, expires_at='2020-01-01T00:00:00Z') if e is exc else e
+                    for e in self.exceptions])
+                self.assertEqual(code, 1)
+                self.assertIn(f"Exception for advisory {exc['advisory_id']} has expired!", output)
+
+    def test_changed_version_or_path_rejected(self):
+        for exc in self.exceptions:
+            for field, value, message in [
+                    ('version', '0.0.0-unreviewed', 'Version 0.0.0-unreviewed is not excepted'),
+                    ('paths', exc['paths'] + ['apps__api>unreviewed'],
+                     'Path apps__api>unreviewed is not excepted')]:
+                with self.subTest(advisory=exc['advisory_id'], field=field):
+                    audit = copy.deepcopy(self.audit)
+                    audit['advisories'][exc['advisory_id']]['findings'][0][field] = value
+                    code, output = self.run_main(audit=audit)
+                    self.assertEqual(code, 1)
+                    self.assertIn(message, output)
+
+
+class TestFailClosed(unittest.TestCase):
+    """Each rejection must come from its own check, not from a later one."""
+
+    EXCEPTION = {
+        'advisory_id': '123', 'module_name': 'expo', 'expires_at': '2099-01-01T00:00:00Z',
+        'versions': ['1.0.0'], 'paths': ['apps__driver-app>expo'],
+    }
+
+    def report(self, high=1, **changes):
+        """An otherwise acceptable audit report, so only the changed field can fail."""
+        advisories = {'123': {
+            'module_name': 'expo', 'severity': 'high', 'title': 'fixture',
+            'findings': [{'version': '1.0.0', 'paths': ['apps__driver-app>expo']}],
+        }} if high else {}
+        counts = {'info': 0, 'low': 0, 'moderate': 0, 'high': high, 'critical': 0}
+        return dict({'advisories': advisories, 'metadata': {'vulnerabilities': counts}}, **changes)
+
+    def run_main(self, stdout, returncode=1, exceptions=None):
+        # Only the pnpm subprocess and the manifest file read are mocked.
+        output = io.StringIO()
+        with patch.object(dependency_security.subprocess, 'run', return_value=MagicMock(
+                stdout=stdout if isinstance(stdout, str) else json.dumps(stdout),
+                stderr='', returncode=returncode)), \
+                patch('builtins.open', mock_open(read_data=json.dumps(
+                    [self.EXCEPTION] if exceptions is None else exceptions))), \
+                contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as result:
+                dependency_security.main()
+        return result.exception.code, output.getvalue()
+
+    def assert_rejected(self, message, *args, **kwargs):
+        with self.subTest(message=message):
+            code, output = self.run_main(*args, **kwargs)
+            self.assertEqual(code, 1)
+            # Last line: the gate stopped at this check instead of falling through.
+            self.assertIn(message, output.strip().splitlines()[-1])
+
+    def test_unmodified_fixture_accepted(self):
+        self.assertEqual(self.run_main(self.report())[0], 0)
+        self.assertEqual(self.run_main(self.report(high=0), 0)[0], 0)
+
+    def test_audit_service_failure_rejected(self):
+        error = {'code': 'ERR_PNPM_AUDIT_BAD_RESPONSE', 'message': 'registry unavailable'}
+        for returncode, high in [(0, 0), (1, 1)]:
+            self.assert_rejected('returned an operational error',
+                                 self.report(high=high, error=error), returncode)
+        self.assert_rejected('unexpected exit code: 2', self.report(), 2)
+        # Unparsable output is reported as "Failed to parse", then the exit code.
+        self.assert_rejected('Exit code: 1', '', 1)
+
+    def test_malformed_audit_report_rejected(self):
+        self.assert_rejected('report: not an object', [])
+        self.assert_rejected('missing advisories and metadata', {})
+        self.assert_rejected('metadata is not an object', self.report(metadata=[]))
+        self.assert_rejected('advisories is not an object', self.report(advisories=[]))
+        self.assert_rejected('no advisories found to evaluate', self.report(advisories={}))
+        self.assert_rejected('metadata indicates no vulnerabilities', self.report(high=0))
+        self.assert_rejected('advisories are present', self.report(
+            high=0, advisories=self.report()['advisories']), 0)
+
+    def test_malformed_exception_rejected(self):
+        self.assert_rejected('must be an object', self.report(), exceptions=['123'])
+        for key in self.EXCEPTION:
+            exc = {k: v for k, v in self.EXCEPTION.items() if k != key}
+            self.assert_rejected(f"missing required keys {{'{key}'}}", self.report(), exceptions=[exc])
+        for changes, message in [
+                ({'versions': []}, 'versions must be a non-empty list'),
+                ({'versions': '1.0.0'}, 'versions must be a non-empty list'),
+                ({'paths': []}, 'paths must be a non-empty list'),
+                ({'paths': 'apps__driver-app>expo'}, 'paths must be a non-empty list'),
+                ({'expires_at': 'next year'}, 'Invalid expires_at format'),
+                ({'verified_patch': 'unknown-patch'}, 'Unsupported verified_patch condition')]:
+            self.assert_rejected(message, self.report(), exceptions=[dict(self.EXCEPTION, **changes)])
+        self.assert_rejected('Duplicate exception', self.report(), exceptions=[self.EXCEPTION] * 2)
+
 
 class TestDependencySecurity(unittest.TestCase):
     @patch('dependency_security.subprocess.run')

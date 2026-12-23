@@ -141,6 +141,32 @@ class FailurePolicyTests(unittest.TestCase):
             datetime(2026, 7, 19, 16, 5, tzinfo=timezone.utc).timestamp(),
         )
 
+    def test_bare_group_quota_line_is_quota_terminal_only_when_authorized(self) -> None:
+        # ORCH-AGY-BARE-TERMINAL-QUOTA-PROVENANCE-20261026-DEV F2: the bare
+        # `Model quota exhausted for <group> group` line carries no other
+        # marker this module recognizes, so this classifier -- the one
+        # `worker_evidence.record_worker_evidence`/`summarize_worker_failure`
+        # call directly, bypassing the runtime's own gating -- must agree
+        # with `classify_worker_failure`'s decision for the exact same text
+        # and `authorized` value, instead of silently defaulting to True
+        # regardless of what the caller actually knows about the signal's
+        # provenance.
+        reason = "Model quota exhausted for gemini group"
+        worker = {"provider": "gemini"}
+
+        self.assertEqual(
+            classify_failure({}, worker, reason, authorized=True).kind,
+            FailureKind.QUOTA_TERMINAL,
+        )
+        self.assertEqual(
+            classify_failure({}, worker, reason, authorized=False).kind,
+            FailureKind.TERMINAL,
+        )
+        # The implicit default stays True: most callers only ever see this
+        # text after it already passed the detector's raw-line provenance
+        # check, so they never pass `authorized` explicitly at all.
+        self.assertEqual(classify_failure({}, worker, reason).kind, FailureKind.QUOTA_TERMINAL)
+
     def test_infers_compact_provider_duration_reset_hint(self) -> None:
         paused_at = datetime(2026, 7, 31, 7, 0, tzinfo=timezone.utc)
 

@@ -11,10 +11,14 @@ import type {
 export function callbackOtpProvider() {
   const issued = new Map<string, string>();
   return {
+    providers() {
+      return { providers: ["phone"] as const };
+    },
     async request({ target }: { target: string }) {
-      const challenge = randomUUID();
+      // Match the 43-char base64url shape deliverVoiceIdentityOtp validates.
+      const challenge = randomUUID().replace(/-/g, "").padEnd(43, "0");
       issued.set(challenge, target);
-      return { challenge };
+      return { success: true, challenge };
     },
     async verify({
       challenge,

@@ -7,6 +7,10 @@ import type {
   TrustedExecutionContext,
   VoiceCapabilityTokenClaims,
 } from "@drts/contracts";
+import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { VoiceBookingDraftService } from "../../../apps/api/src/modules/voice-booking/voice-booking-draft.service";
 import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
@@ -217,6 +221,10 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       async (input: Record<string, unknown>) => input,
     );
 
+    const caseProposalPayload = {
+      category: "general_inquiry",
+      description: "遺失物查詢",
+    };
     const proposal = {
       proposalId: "pid_case_1",
       proposalRef: "prop_case_1",
@@ -227,7 +235,8 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       effect: "create_customer_case",
       status: "consumed",
       policyVersion: "case-v1",
-      payload: { category: "general_inquiry", description: "遺失物查詢" },
+      payload: caseProposalPayload,
+      payloadHash: computePayloadHash(caseProposalPayload),
     };
 
     const repo = {
@@ -348,6 +357,13 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
     let confirmationState = "readback_playing";
     let playbackMeta = { playbackSequence: 0, playbackGeneration: 0 };
     let proposalStatus = "awaiting_confirmation";
+    const refundProposalPayload = {
+      bookingRef: ORDER_ID,
+      grantRef: "grant_1",
+      reason: "逾時",
+      policyAutoMaxMinor: 500,
+      refundableAmountMinor: 100,
+    };
     const txRepo = {
       withTransaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
         const snapState = confirmationState;
@@ -406,13 +422,8 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         confirmationPurpose: "execute_policy_refund",
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
         amountMinor: 100,
-        payload: {
-          bookingRef: ORDER_ID,
-          grantRef: "grant_1",
-          reason: "逾時",
-          policyAutoMaxMinor: 500,
-          refundableAmountMinor: 100,
-        },
+        payload: refundProposalPayload,
+        payloadHash: computePayloadHash(refundProposalPayload),
       })),
       findActiveSessionConfirmation: vi.fn(async () => ({
         confirmationId: "conf_tx",
@@ -557,12 +568,15 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       listApplicationEvents: vi.fn(async () => events),
     };
 
+    // deliverVoiceIdentityOtp validates a 43-char base64url-shaped challenge.
+    const otpChallengeToken = "otp-challenge-token-43chars0000000000000000";
     const request = vi.fn(async () => ({
       success: true,
-      challenge: "otp-challenge-token-43chars",
+      challenge: otpChallengeToken,
       message: "ok",
     }));
     const verify = vi.fn(async () => ({ result: "logged_in" }));
+    const providers = vi.fn(() => ({ providers: ["phone"] as const }));
 
     const prevKey = process.env.VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY;
     const prevVer = process.env.VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION;
@@ -574,6 +588,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       const makeInstance = (otp?: {
         request: typeof request;
         verify: typeof verify;
+        providers: typeof providers;
       }) =>
         new VoiceDomainToolPorts(
           new VoiceHandoffToolPorts(repo as never, {} as never),
@@ -608,7 +623,11 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       expect(noOtp.error_code).toBe("CAPABILITY_UNAVAILABLE");
 
       // Separate instance #1 begins verification -> calls otp.request + stores sealed event
-      const begin = await makeInstance({ request, verify }).executeToolCall(
+      const begin = await makeInstance({
+        request,
+        verify,
+        providers,
+      }).executeToolCall(
         {
           name: "begin_identity_verification",
           args: {
@@ -626,12 +645,14 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         "127.0.0.1",
       );
       expect(JSON.stringify(events[0])).not.toContain("+886912345678");
-      expect(JSON.stringify(events[0])).not.toContain(
-        "otp-challenge-token-43chars",
-      );
+      expect(JSON.stringify(events[0])).not.toContain(otpChallengeToken);
 
       // Separate instance #2 completes verification -> calls otp.verify + issues grant
-      const complete = await makeInstance({ request, verify }).executeToolCall(
+      const complete = await makeInstance({
+        request,
+        verify,
+        providers,
+      }).executeToolCall(
         {
           name: "complete_identity_verification",
           args: {
@@ -647,7 +668,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
           provider: "phone",
           target: "+886912345678",
           code: "123456",
-          challenge: "otp-challenge-token-43chars",
+          challenge: otpChallengeToken,
         },
         null,
       );
@@ -657,6 +678,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       const replayChallenge = await makeInstance({
         request,
         verify,
+        providers,
       }).executeToolCall(
         {
           name: "complete_identity_verification",
@@ -829,6 +851,39 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
         },
       })),
     };
+    // F09 sells both taxi products. Use the same catalog at preparation
+    // and confirmation, including the reservation policy and both licenses.
+    const products = new ServiceProductService(new AuditNotificationService());
+    for (const code of ["taxi_realtime", "taxi_reservation"] as const) {
+      products.createServiceProduct({
+        serviceProductType: code,
+        displayName: code,
+        timing: code === "taxi_realtime" ? "realtime" : "reservation",
+        defaultBillingMode: "meter",
+        active: true,
+      });
+      products.upsertRuntimeProfilePolicy({
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: code,
+        active: true,
+        effectiveFrom: "2026-01-01T00:00:00.000Z",
+      });
+    }
+    const vehicleEligibility = new VehicleEligibilityService(
+      {} as never,
+      undefined,
+      undefined,
+      products,
+    );
+    const items = vehicleEligibility.listMatrix();
+    for (const row of items) {
+      if (row.supportedProducts.includes("taxi_realtime"))
+        row.supportedProducts.push("taxi_reservation");
+    }
+    vehicleEligibility.updateMatrix(
+      { items },
+      { actorId: "operator", actorType: "platform_admin", tenantId: null },
+    );
     const ports = new VoiceDomainToolPorts(
       new VoiceHandoffToolPorts(repo as never, {} as never),
       undefined,
@@ -876,17 +931,7 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
               reasonMessages: [],
             })),
           } as never,
-          {
-            prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
-            getRuntimeServiceProductByType: vi.fn((type: string) => ({
-              active: true,
-              timing: type === "taxi_reservation" ? "reservation" : "realtime",
-              updatedAt: "2026-01-01T00:00:00.000Z",
-            })),
-            assertRuntimeProfileServiceProductActive: vi.fn(() => ({
-              updatedAt: "2026-01-01T00:00:00.000Z",
-            })),
-          } as never,
+          products,
         ),
         confirmation: confirmation as never,
         credential: "cred",
@@ -896,6 +941,8 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       {
         ownedMobility: ownedMobilityMock as never,
         paymentRefund: paymentRefundMock as never,
+        vehicleEligibility,
+        vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
       },
     );
 
@@ -967,6 +1014,8 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       },
       makeCtx("f09_chg_prep"),
     );
+    expect(chgPrep.data.effect).toBe("change_booking");
+    expect(chgPrep.data.proposal_ref).toBeTruthy();
     const chgCommit = await ports.executeToolCall(
       {
         name: "respond_to_confirmation",
@@ -978,6 +1027,11 @@ describe("VOICE-LLM-VERIFY-20261208-R02 domain ports & lock fixes (F04-F11)", ()
       makeCtx("f09_chg_commit"),
     );
     expect(chgCommit.outcome).toBe("ok");
+    expect(order.bookingQualification).toMatchObject({
+      serviceProductCode: "taxi_reservation",
+      timingMode: "scheduled",
+      requestedAt: futureIso,
+    });
     expect(order.reservationWindowStart).toBe(futureIso);
     expect(order.reservationWindowEnd).toBe(
       new Date(Date.parse(futureIso) + 30 * 60_000).toISOString(),

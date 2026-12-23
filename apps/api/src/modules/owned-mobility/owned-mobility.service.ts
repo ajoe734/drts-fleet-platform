@@ -76,6 +76,8 @@ import type {
   ComplianceGateState,
   CompletionProofBundle,
   ConsumerNotificationOutboxRecord,
+  AutonomousDispatchOfferResult,
+  AutonomousDispatchTimeoutCommand,
   AssignDispatchCommand,
   BookingRecord,
   CancelOwnedOrderCommand,
@@ -236,6 +238,19 @@ import { VehicleEligibilityService } from "../vehicle-eligibility/vehicle-eligib
 import { SandboxFallbackCostPolicyResolverService } from "../billing-settlement/sandbox-fallback-cost-policy-resolver.service";
 import { RuntimeEligibilityEvaluator } from "../vehicle-eligibility/runtime-eligibility-evaluator.service";
 import { ServiceAreaService } from "../service-area/service-area.service";
+import { ShiftAttendanceService } from "../shift-attendance/shift-attendance.service";
+import { occupiedTaskStatuses } from "../driver-settings/driver-acceptance-lock";
+import { lockAndCheckForwardedTrip } from "../forwarder/forwarder.repository";
+import { ForwarderService } from "../forwarder/forwarder.service";
+import {
+  OwnedAutoAcceptCommand,
+  lockOwnedAvailability,
+} from "../driver-settings/owned-auto-accept";
+import { DriverSettingsService } from "../driver-settings/driver-settings.service";
+import {
+  lockDispatchLocation,
+  withinOwnedDispatchRadius,
+} from "../driver-settings/owned-dispatch-radius";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
 import {
   OWNED_MOBILITY_MULTI_TAXI_TRIP_COMPLETED_EVENT,
@@ -251,6 +266,12 @@ import { PaymentMethodService } from "../passenger-app/payment/payment-method.se
 import type { CertificateE04Snapshot } from "../certificate-support/certificate-support.types";
 import type { MessageEvent } from "@nestjs/common";
 import { EMPTY, type Observable } from "rxjs";
+
+type DispatchOrderOptions = {
+  required?: boolean;
+  /** Only the server-side executor starts an offer round with the job. */
+  autonomous?: boolean;
+};
 
 type DeferredVoiceOrderProjection = {
   order: OwnedOrderRecord;
@@ -713,7 +734,25 @@ export class OwnedMobilityService
     private readonly referralFareRepository?: PassengerFareRepository,
     @Optional() private readonly referralComplaintService?: ComplaintService,
     @Optional() private readonly multiTaxiRepository?: MultiTaxiRepository,
-  ) {}
+    // Required in Nest. Preserve positional construction by existing callers.
+    @Inject(DriverSettingsService)
+    private readonly driverSettingsService?: DriverSettingsService,
+    @Inject(forwardRef(() => ShiftAttendanceService))
+    private readonly shifts?: ShiftAttendanceService,
+    @Inject(forwardRef(() => ForwarderService))
+    private readonly forwarder?: ForwarderService,
+  ) {
+    this.forwarder?.registerOwnedTripReader(this);
+  }
+
+  hasOccupiedOwnedTask(driverId: string) {
+    return this.driverTasks.some(
+      (task) =>
+        task.driverId === driverId &&
+        occupiedTaskStatuses.includes(task.status) &&
+        !this.isForwardedMirrorTask(task),
+    );
+  }
 
   private _fallbackIdempotencyService?: IdempotencyService;
   private _fallbackAutonomousDispatchExecutor?: OwnedAutonomousDispatchExecutorService;
@@ -813,7 +852,7 @@ export class OwnedMobilityService
     const order = this.requireOrder(orderId);
     await this.prepareDispatchEligibility(order);
     return this.excludePlatformPresenceBlockedCandidates(
-      this.listEligibleDispatchCandidates(order),
+      await this.automaticDispatchCandidates(order),
     );
   }
 
@@ -824,6 +863,16 @@ export class OwnedMobilityService
     return this.getAutonomousDispatchExecutor().requestDispatch(
       orderId,
       options,
+    );
+  }
+
+  async hasOwnedAutoAcceptConsent(driverId: string) {
+    const settings = (
+      await this.driverSettingsService?.readForDispatch([driverId])
+    )?.get(driverId);
+    return (
+      settings?.autoAcceptAllowed?.owned === true &&
+      settings.autoAcceptByPlatform?.owned === true
     );
   }
 
@@ -6050,7 +6099,7 @@ export class OwnedMobilityService
     command: DispatchOrderCommand,
     requestId?: string,
     idempotencyKeyHeader?: string,
-    options?: { required?: boolean },
+    options?: DispatchOrderOptions,
   ): MaybePromise<any> {
     const resolvedKey =
       idempotencyKeyHeader?.trim() ||
@@ -6067,7 +6116,7 @@ export class OwnedMobilityService
       );
     }
 
-    return this._executeDispatchOrder(orderId, command, requestId);
+    return this._executeDispatchOrder(orderId, command, requestId, options);
   }
 
   private async _executeDispatchOrderIdempotent(
@@ -6075,7 +6124,7 @@ export class OwnedMobilityService
     command: DispatchOrderCommand,
     resolvedKey?: string,
     requestId?: string,
-    options?: { required?: boolean },
+    options?: DispatchOrderOptions,
   ): Promise<any> {
     const order = this.requireOrder(orderId);
     const scope = `dispatch:order:${orderId}:assign`;
@@ -6097,7 +6146,7 @@ export class OwnedMobilityService
           orderId,
           command,
           requestId,
-          options?.required === true,
+          options,
         );
         return {
           data: res,
@@ -6109,36 +6158,145 @@ export class OwnedMobilityService
     return result.data;
   }
 
+  // Capture scalar values before any asynchronous shortlist or radius read.
+  // In memory, cancellation can replace objects and timeout mutates them.
+  // In PostgreSQL check the same snapshot under cancellation's lock order.
+  dispatchGuard(order: OwnedOrderRecord, job?: DispatchJobRecord) {
+    const { orderId, status, updatedAt, aggregateVersion } = order;
+    const jobId = job?.dispatchJobId;
+    const jobStatus = job?.status;
+    const jobUpdatedAt = job?.updatedAt;
+    return (locked?: {
+      order: OwnedOrderRecord;
+      dispatchJobs: DispatchJobRecord[];
+      assignment: DispatchAssignmentRecord | null;
+    }) => {
+      const current = locked?.order ?? this.requireOrder(orderId);
+      const jobs = locked?.dispatchJobs ?? this.dispatchJobs;
+      const target = jobId && jobs.find((j) => j.dispatchJobId === jobId);
+      if (
+        ["cancelled", "completed"].includes(current.status) ||
+        current.status !== status ||
+        current.updatedAt !== updatedAt ||
+        (current.aggregateVersion ?? 1) !== (aggregateVersion ?? 1) ||
+        (locked
+          ? locked.assignment
+          : this.getActiveDispatchAssignmentForOrder(orderId)) ||
+        (jobId &&
+          (!target ||
+            target.status === "closed" ||
+            target.status !== jobStatus ||
+            target.updatedAt !== jobUpdatedAt)) ||
+        jobs.some(
+          (j) =>
+            j.orderId === orderId &&
+            j.dispatchJobId !== jobId &&
+            ["matching", "reserved", "assigned"].includes(j.status),
+        )
+      ) {
+        throw new ApiRequestError(
+          409,
+          "DISPATCH_ROUND_SUPERSEDED",
+          "The order or dispatch round changed during matching.",
+          { orderId, dispatchJobId: jobId },
+        );
+      }
+    };
+  }
+
   private _executeDispatchOrder(
     orderId: string,
     command: DispatchOrderCommand,
     requestId?: string,
-    awaitPersistence = false,
+    options?: DispatchOrderOptions,
   ) {
-    const prepared = this.prepareDispatchOrder(
-      this.cloneOrder(this.requireOrder(orderId)),
-      command,
-      requestId,
-    );
-    const pending = this.persistChanges(
-      {
-        ...prepared.changes,
-        orders: prepared.shouldPersistOrder ? prepared.changes.orders : [],
+    const original = this.requireOrder(orderId);
+    const repository = this.ownedMobilityRepository;
+    // redispatchOrder and retry_dispatch can already have opened a job.
+    // Local callers may request its ID again before selecting the driver.
+    if (
+      !repository?.isEnabled?.() &&
+      (original.status === "redispatch_required" ||
+        original.status === "ready_for_dispatch")
+    ) {
+      const existing = this.getActiveDispatchJobForOrder(orderId);
+      if (
+        existing?.status === "matching" &&
+        existing.mode === command.mode &&
+        !this.getActiveDispatchAssignmentForOrder(orderId)
+      ) {
+        return {
+          dispatchJobId: existing.dispatchJobId,
+          status: existing.status,
+        };
+      }
+    }
+    const guard = this.dispatchGuard(original);
+    return this.afterMaybePromise(
+      this.prepareDispatchOrder(
+        this.cloneOrder(original),
+        command,
+        requestId,
+        options?.autonomous ? "automatic" : "open_job",
+      ),
+      (prepared) => {
+        guard();
+        // Legacy direct callers open jobs synchronously without a settings
+        // reader. They do not run automatic offer selection. Keep the original
+        // write tracking for cancellation and the HTTP job acknowledgement.
+        if (!this.driverSettingsService && !options?.autonomous) {
+          const pending = this.persistChanges(
+            {
+              ...prepared.changes,
+              orders: prepared.shouldPersistOrder
+                ? prepared.changes.orders
+                : [],
+            },
+            "dispatch_order",
+          );
+          if (options?.required && pending)
+            return pending.then(() => {
+              guard();
+              return prepared.apply();
+            });
+          return prepared.apply();
+        }
+        if (!repository?.isEnabled()) return prepared.apply();
+        return Promise.all([...this.pendingWorkflowWrites])
+          .then(() =>
+            repository.withTransaction(async (tx) => {
+              const locked = await repository.loadOrderCancellationForUpdate(
+                tx,
+                orderId,
+              );
+              guard(locked);
+              if (prepared.shouldPersistOrder) {
+                const next = prepared.changes.orders[0]!;
+                next.aggregateVersion = await repository.updateOrderWithCas(
+                  tx,
+                  next,
+                  locked.aggregateVersion,
+                );
+              }
+              await repository.persistOrderWorkflow(tx, {
+                ...prepared.changes,
+                orders: [],
+              });
+            }),
+          )
+          .then(() => {
+            guard();
+            return prepared.apply();
+          });
       },
-      "dispatch_order",
     );
-    // HTTP dispatch must acknowledge its own job/attempt writes before another
-    // instance can consume the returned ID. Internal synchronous callers retain
-    // their original contract; unrelated workflow writes are not awaited here.
-    if (awaitPersistence && pending)
-      return pending.then(() => prepared.apply());
-    return prepared.apply();
   }
 
   private prepareDispatchOrder(
     order: OwnedOrderRecord,
     command: DispatchOrderCommand,
     requestId?: string,
+    purpose: "automatic" | "open_job" = "automatic",
   ) {
     const orderId = order.orderId;
     if (
@@ -6172,7 +6330,30 @@ export class OwnedMobilityService
       );
     }
     this.assertDispatchComplianceGatesClear(order);
-    const candidates = this.listEligibleDispatchCandidates(order);
+    // Ops opens a job before picking the driver. In the confirmation window,
+    // treating an empty automatic shortlist as no manual supply would put the
+    // reservation on exception hold and disable the picker. A subsequent offer
+    // round still selects and rechecks candidates against the driver's radius.
+    const manualReservation =
+      purpose === "open_job" &&
+      order.dispatchSemantics === "reservation" &&
+      order.status !== "redispatch_required";
+    return this.afterMaybePromise(
+      manualReservation
+        ? this.listEligibleDispatchCandidates(order)
+        : this.automaticDispatchCandidates(order),
+      (candidates) =>
+        this.prepareMatchingJob(order, command, candidates, requestId),
+    );
+  }
+
+  private prepareMatchingJob(
+    order: OwnedOrderRecord,
+    command: DispatchOrderCommand,
+    candidates: DispatchCandidate[],
+    requestId?: string,
+  ) {
+    const orderId = order.orderId;
     const now = new Date().toISOString();
     const isReservation = order.dispatchSemantics === "reservation";
     const initialReservationHoldStatus = order.reservationHoldStatus;
@@ -6260,8 +6441,8 @@ export class OwnedMobilityService
     return {
       changes,
       shouldPersistOrder,
-      apply: () => {
-        this.applyAuthoritativeOrder(order);
+      apply: (projectOrder = shouldPersistOrder) => {
+        if (projectOrder) this.applyAuthoritativeOrder(order);
         this.dispatchJobs = [dispatchJob, ...this.dispatchJobs];
         this.dispatchAttempts = [dispatchAttempt, ...this.dispatchAttempts];
         this.dispatchTraceLogs = [...traceLogs, ...this.dispatchTraceLogs];
@@ -6309,6 +6490,10 @@ export class OwnedMobilityService
     reasonCode: "no_eligible_candidate" | "reservation_conflicts_exhausted",
     requestId?: string,
   ): Promise<void> {
+    const guard = this.dispatchGuard(
+      this.requireOrder(orderId),
+      this.requireDispatchJob(dispatchJobId),
+    );
     if (this.ownedMobilityRepository?.isEnabled()) {
       await Promise.all([...this.pendingWorkflowWrites]);
     }
@@ -6320,6 +6505,7 @@ export class OwnedMobilityService
             orderId,
           )
         : null;
+      guard(current ?? undefined);
       const order = this.cloneOrder(
         current?.order ?? this.requireOrder(orderId),
       );
@@ -6375,6 +6561,7 @@ export class OwnedMobilityService
         await this.ownedMobilityRepository!.persistOrderWorkflow(tx, changes);
       else await this.persistChangesRequired(changes, "autonomous_no_supply");
       afterCommit.push(() => {
+        guard();
         this.applyAuthoritativeOrder(order);
         this.dispatchJobs = [
           dispatchJob,
@@ -6679,6 +6866,16 @@ export class OwnedMobilityService
       latestTask.completedAt = now;
     }
 
+    // Match redispatchOrderDurably: retire this order's previous jobs
+    // before opening another. An outstanding shortlist for one of those
+    // jobs will observe the closure in dispatchGuard.
+    for (const job of this.dispatchJobs) {
+      if (job.orderId === orderId && job.status !== "closed") {
+        job.status = "closed";
+        job.updatedAt = now;
+      }
+    }
+
     const traceLog = this.appendTrace(orderId, "dispatch.redispatch_required", {
       reasonCode: command.reasonCode,
       reasonNote: command.reasonNote ?? null,
@@ -6789,7 +6986,7 @@ export class OwnedMobilityService
       order.dispatchAttemptCount += 1;
       order.lastDispatchFailureReason = command.reasonCode;
       order.updatedAt = now;
-      const prepared = this.prepareDispatchOrder(
+      const prepared = await this.prepareDispatchOrder(
         order,
         { mode: "auto" },
         requestId,
@@ -6841,7 +7038,7 @@ export class OwnedMobilityService
           ),
         ];
     }
-    const result = prepared.apply();
+    const result = prepared.apply(true);
     this.recordAudit(
       {
         actorId: command.operatorId ?? null,
@@ -7872,6 +8069,11 @@ export class OwnedMobilityService
     requestId?: string,
     options?: CreateDispatchAssignmentOptions,
   ): MaybePromise<DispatchAssignmentResult> {
+    const guard =
+      options?.dispatchAttemptSequence && !options.previousAssignmentId
+        ? this.dispatchGuard(order, dispatchJob)
+        : undefined;
+    guard?.();
     if (this.ownedMobilityRepository?.isEnabled()) {
       // Legacy creation/matching entry points return before their writes finish.
       // Drain those writes before taking locks so they cannot race this snapshot.
@@ -7884,6 +8086,7 @@ export class OwnedMobilityService
               tx,
               order.orderId,
             );
+          guard?.(current);
           if (
             (current.assignment?.assignmentId ?? null) !==
             (options?.previousAssignmentId ?? null)
@@ -7996,6 +8199,7 @@ export class OwnedMobilityService
             sandboxDispatchSnapshot,
             requestId,
           );
+          await this.recheckOfferRadius(bundle, tx);
           // SD §7.6: the new assignment row must exist before it can be
           // referenced by `dispatch_resource_reservations.assignment_id`,
           // which is an immediate (non-deferrable) FK against
@@ -8090,6 +8294,7 @@ export class OwnedMobilityService
           return bundle;
         }).then(async (bundle) => {
           await this.resolveSuccessfulFareQuoteAnomalies(bundle);
+          guard?.();
           return this.applyDispatchAssignmentBundle(bundle, requestId, false);
         }),
       );
@@ -8136,7 +8341,11 @@ export class OwnedMobilityService
           (bundle) =>
             this.afterMaybePromise(
               this.resolveSuccessfulFareQuoteAnomalies(bundle),
-              () => this.applyDispatchAssignmentBundle(bundle, requestId),
+              () =>
+                this.afterMaybePromise(this.recheckOfferRadius(bundle), () => {
+                  guard?.();
+                  return this.applyDispatchAssignmentBundle(bundle, requestId);
+                }),
             ),
         ),
       );
@@ -8394,24 +8603,11 @@ export class OwnedMobilityService
           const prepared = prepare(locked);
           // Write the order exactly once. The workflow upsert would otherwise
           // preserve the preview version and bypass the aggregate fence.
-          try {
-            prepared.order.aggregateVersion =
-              await repository.updateOrderWithCas(
-                tx,
-                prepared.order,
-                locked.aggregateVersion,
-              );
-          } catch (error) {
-            if (error instanceof OwnedOrderVersionConflictError) {
-              throw new ApiRequestError(
-                HttpStatus.CONFLICT,
-                "ORDER_VERSION_CHANGED",
-                "Order version changed before cancellation.",
-                { orderId },
-              );
-            }
-            throw error;
-          }
+          prepared.order.aggregateVersion = await repository.updateOrderWithCas(
+            tx,
+            prepared.order,
+            locked.aggregateVersion,
+          );
           await repository.persistOrderWorkflow(tx, {
             dispatchJobs: prepared.dispatchJobs,
             dispatchAssignments: prepared.assignment
@@ -8454,7 +8650,19 @@ export class OwnedMobilityService
             }
           }
           return { ...prepared, quotaRelease };
-        }, executor)
+        }, executor).catch((error) => {
+          // The locked load raises the same conflict when a dispatch or
+          // assignment is replaced while this call waits for the order row.
+          if (error instanceof OwnedOrderVersionConflictError) {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "ORDER_VERSION_CHANGED",
+              "Order version changed before cancellation.",
+              { orderId },
+            );
+          }
+          throw error;
+        })
       : {
           ...prepare({
             order: this.requireOrder(orderId),
@@ -9350,13 +9558,197 @@ export class OwnedMobilityService
     return this.applyAcceptDriverTask(taskId, command, requestId);
   }
 
+  private assertCurrentAutomaticOffer(
+    offer: AutonomousDispatchOfferResult,
+    { task, assignment, order, dispatchJob }: DriverTaskCompletionBundleRecord,
+  ) {
+    if (
+      !this.isOwnedMatching(order) ||
+      order.status !== "assigned" ||
+      order.dispatchSemantics !== "realtime" ||
+      order.timingMode === "scheduled" ||
+      order.reservationWindowStart != null ||
+      task.sourcePlatform != null ||
+      dispatchJob.status !== "assigned" ||
+      dispatchJob.orderId !== order.orderId ||
+      dispatchJob.dispatchJobId !== offer.dispatchJobId ||
+      task.dispatchJobId !== offer.dispatchJobId ||
+      order.orderId !== offer.orderId ||
+      task.orderId !== order.orderId ||
+      task.taskId !== offer.taskId ||
+      task.status !== "pending_acceptance" ||
+      task.acceptedAt != null ||
+      !this.isReconciledAssignmentTask(assignment, task) ||
+      assignment.driverId !== offer.driverId ||
+      assignment.vehicleId !== offer.vehicleId ||
+      assignment.assignmentId !== offer.assignmentId ||
+      assignment.status !== "assigned" ||
+      assignment.acceptedAt != null ||
+      assignment.rejectedAt != null ||
+      assignment.rejectReasonCode != null ||
+      !(offer.round > 0) ||
+      assignment.assignmentVersion !== offer.round ||
+      assignment.acceptanceDeadline !== offer.acceptanceDeadline ||
+      !(Date.parse(assignment.acceptanceDeadline ?? "") > Date.now())
+    )
+      throw new ApiRequestError(
+        409,
+        "AUTO_ACCEPT_INELIGIBLE",
+        "Automatic offer is no longer current.",
+      );
+  }
+
+  private assertLiveOwnedAvailability(
+    task: DriverTaskRecord,
+    order: OwnedOrderRecord,
+    tracking: DriverTrackingStatus,
+    shiftId: string,
+  ) {
+    const { driverId, vehicleId } = task;
+    const shift = this.shifts?.getActiveShiftInMemory(driverId);
+    const location = this.regulatoryRegistryService
+      .listLatestDriverLocations()
+      .find((row) => row.driverId === driverId);
+    const driver = this.regulatoryRegistryService
+      .listDrivers()
+      .find((row) => row.driverId === driverId);
+    const current = this.driverSettingsService?.getSettings(driverId);
+    if (
+      !location ||
+      !tracking.lastDeviceId ||
+      tracking.trackingState !== "available" ||
+      tracking.networkType === "offline" ||
+      tracking.currentTaskId ||
+      (tracking.currentVehicleId && tracking.currentVehicleId !== vehicleId) ||
+      tracking.lastHeartbeatRecordedAt !== location.recordedAt ||
+      tracking.lastHeartbeatReceivedAt !== location.updatedAt ||
+      tracking.currentLocation?.lat !== location.lat ||
+      tracking.currentLocation.lng !== location.lng ||
+      driver?.workState !== "available" ||
+      !driver.dispatchEligible ||
+      current?.autoAcceptAllowed?.owned !== true ||
+      current.autoAcceptByPlatform?.owned !== true ||
+      !withinOwnedDispatchRadius(
+        order.pickup,
+        { driverId, currentLocation: location },
+        current.maxAcceptRadius,
+      ) ||
+      !driver.deviceBindings.some(
+        (binding) =>
+          binding.deviceId === tracking.lastDeviceId &&
+          binding.status === "active" &&
+          !binding.revokedAt &&
+          Date.parse(binding.issuedAt) <= Date.parse(location.recordedAt),
+      ) ||
+      shift?.shiftId !== shiftId ||
+      shift.clockedOutAt ||
+      (shift.vehicleId && shift.vehicleId !== vehicleId) ||
+      !(Date.parse(shift.clockedInAt) <= Date.parse(location.recordedAt)) ||
+      !this.platformPresenceService?.isDispatchAvailableInMemory(driverId) ||
+      !this.forwarder
+    )
+      throw new ApiRequestError(
+        409,
+        "AUTO_ACCEPT_INELIGIBLE",
+        "Driver availability changed during acceptance.",
+      );
+  }
+
+  private async recheckAutomaticAcceptance(
+    offer: AutonomousDispatchOfferResult,
+    bundle: DriverTaskCompletionBundleRecord,
+    tx?: OwnedMobilityQueryExecutor,
+  ) {
+    this.assertCurrentAutomaticOffer(offer, bundle);
+    const { order, task } = bundle;
+    const { driverId, vehicleId } = task;
+    const deny = () =>
+      new ApiRequestError(
+        409,
+        "AUTO_ACCEPT_INELIGIBLE",
+        "Automatic acceptance prerequisites are no longer met.",
+      );
+    if (!this.driverSettingsService || !this.platformPresenceService)
+      throw deny();
+    const settings = (
+      await this.driverSettingsService.readForDispatch([driverId], tx)
+    ).get(driverId);
+    if (
+      settings?.autoAcceptAllowed?.owned !== true ||
+      settings.autoAcceptByPlatform?.owned !== true
+    )
+      throw deny();
+    await this.regulatoryRegistryService.prepareDispatchSupply(
+      order.serviceBucket,
+    );
+    const forms = await this.prepareDispatchEligibility(order, [vehicleId], tx);
+    this.assertDispatchComplianceGatesClear(order);
+    await this.assertAssignmentEligibilityRecheck(
+      order,
+      task.dispatchJobId,
+      vehicleId,
+      driverId,
+      forms,
+    );
+    const candidate = this.listEligibleDispatchCandidates(order).find(
+      (pair) => pair.driverId === driverId && pair.vehicleId === vehicleId,
+    );
+    if (!candidate) throw deny();
+    const location = tx
+      ? await lockOwnedAvailability(tx, driverId, vehicleId)
+      : candidate.currentLocation;
+    if (!location) throw deny();
+    if (this.runtimeEligibilityEvaluator && this.vehicleEligibilityService) {
+      const eligibility = await this.runtimeEligibilityEvaluator.evaluate({
+        orderId: order.orderId,
+        dispatchJobId: task.dispatchJobId,
+        driverId,
+        vehicleId,
+        serviceProductCode:
+          this.vehicleEligibilityService.resolveServiceProductForOwnedOrder(
+            order,
+          ),
+        currentLocation: location,
+        sourcePlatform: null,
+        ...(order.bookingRequirements && {
+          bookingRequirements: order.bookingRequirements,
+        }),
+      });
+      if (eligibility.decision !== "eligible") throw deny();
+    }
+    if (
+      await this.platformPresenceService.findDispatchBlockingPresence(driverId)
+    )
+      throw deny();
+    if (!tx) {
+      if (!this.shifts) throw deny();
+      // Presence and the eligibility evaluator may have yielded to a driver
+      // action. Read the heartbeat and shift after those asynchronous checks.
+      const tracking =
+        await this.regulatoryRegistryService.getDriverTrackingStatus(driverId);
+      const shifts = await this.shifts.listShifts(driverId);
+      const active = shifts.find((shift) => shift.status === "active");
+      if (!active) throw deny();
+      return { tracking, shiftId: active.shiftId };
+    }
+    if (
+      !withinOwnedDispatchRadius(
+        order.pickup,
+        { driverId, currentLocation: location },
+        settings.maxAcceptRadius,
+      )
+    )
+      throw deny();
+    this.assertCurrentAutomaticOffer(offer, bundle);
+  }
+
   private isForwardedMirrorTask(
     task: Pick<DriverTaskRecord, "sourcePlatform" | "orderId">,
   ): boolean {
     const platform = task.sourcePlatform?.trim();
     return Boolean(
       (platform && platform !== "drts") ||
-        this.forwarderSourceMap.has(task.orderId),
+      this.forwarderSourceMap.has(task.orderId),
     );
   }
 
@@ -9387,6 +9779,15 @@ export class OwnedMobilityService
     }
   }
 
+  private assertNoForwardedTrip(occupied: boolean) {
+    if (occupied)
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "DRIVER_ALREADY_ACCEPTED",
+        "Driver already accepted a forwarded trip.",
+      );
+  }
+
   private async applyAcceptDriverTask(
     taskId: string,
     command: DriverAcceptTaskCommand,
@@ -9397,6 +9798,17 @@ export class OwnedMobilityService
     const assignment = this.requireAssignment(task.assignmentId);
     const order = this.requireOrder(task.orderId);
     const now = new Date().toISOString();
+    const auto =
+      command instanceof OwnedAutoAcceptCommand ? command.offer : undefined;
+    const acceptanceDetails = auto
+      ? {
+          automatic: true,
+          platform: "owned",
+          assignmentId: auto.assignmentId,
+          assignmentVersion: auto.round,
+          operationKey: `assignment:${auto.assignmentId}:accept`,
+        }
+      : {};
 
     if (this.ownedMobilityRepository?.isEnabled()) {
       // SD §7.6: accept must not blind-upsert the in-memory snapshot -- a
@@ -9408,6 +9820,12 @@ export class OwnedMobilityService
       const useBundleCas =
         typeof repository.loadDriverTaskCompletionBundleForUpdate ===
           "function" && typeof repository.updateOrderWithCas === "function";
+      if (auto && !useBundleCas)
+        throw new ApiRequestError(
+          409,
+          "AUTO_ACCEPT_INELIGIBLE",
+          "A locked offer bundle is required.",
+        );
       const committed = await repository.withTransaction(async (tx) => {
         if (useBundleCas) {
           const missingTask = () =>
@@ -9466,6 +9884,11 @@ export class OwnedMobilityService
             tx,
             lockedTask.sourcePlatform,
           );
+          if (auto) await this.recheckAutomaticAcceptance(auto, bundle, tx);
+          else if (this.forwarder)
+            this.assertNoForwardedTrip(
+              await lockAndCheckForwardedTrip(tx, lockedTask.driverId),
+            );
           const updatedTask: DriverTaskRecord = {
             ...lockedTask,
             status: "accepted",
@@ -9486,6 +9909,7 @@ export class OwnedMobilityService
             {
               taskId,
               assignmentId: lockedAssignment.assignmentId,
+              ...acceptanceDetails,
             },
           );
           updatedOrder.aggregateVersion = await repository.updateOrderWithCas(
@@ -9498,10 +9922,16 @@ export class OwnedMobilityService
             driverTasks: [updatedTask],
             dispatchTraceLogs: [traceLog],
           });
-          await repository.occupyDispatchResourceReservations(
+          const occupied = await repository.occupyDispatchResourceReservations(
             lockedAssignment.assignmentId,
             tx,
           );
+          if (auto && occupied !== 2)
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "AUTO_ACCEPT_INELIGIBLE",
+              "Automatic acceptance requires both driver and vehicle reservations.",
+            );
           return {
             updatedTask,
             updatedAssignment,
@@ -9547,6 +9977,10 @@ export class OwnedMobilityService
           lockedTask.sourcePlatform,
         );
 
+        if (this.forwarder)
+          this.assertNoForwardedTrip(
+            await lockAndCheckForwardedTrip(tx, lockedTask.driverId),
+          );
         const updatedTask: DriverTaskRecord = {
           ...lockedTask,
           status: "accepted",
@@ -9608,13 +10042,57 @@ export class OwnedMobilityService
       }
       this.dispatchTraceLogs = [committed.traceLog, ...this.dispatchTraceLogs];
     } else {
-      this.assertDriverTaskTransition(task, "accepted");
+      const dispatchJob = auto
+        ? this.requireDispatchJob(task.dispatchJobId)
+        : null;
+      const availability =
+        auto && dispatchJob
+          ? await this.recheckAutomaticAcceptance(auto, {
+              task,
+              assignment,
+              order,
+              dispatchJob,
+            })
+          : null;
+      let acceptedHere = false;
       const finalizeInMemoryAccept = () => {
         const latestTask = this.requireTask(taskId);
         const latestAssignment = this.requireAssignment(
           latestTask.assignmentId,
         );
         const latestOrder = this.requireOrder(latestTask.orderId);
+        // Suppression and all other asynchronous eligibility reads have
+        // finished. Revalidate live authorities and commit without yielding.
+        this.assertOwnedDriverTaskActionAllowed(latestTask, "accept");
+        if (auto) {
+          if (
+            !availability ||
+            !dispatchJob ||
+            latestOrder !== order ||
+            latestTask !== task ||
+            latestAssignment !== assignment ||
+            this.getActiveDispatchJobForOrder(order.orderId) !== dispatchJob ||
+            this.getActiveDispatchAssignmentForOrder(order.orderId) !==
+              assignment
+          )
+            throw new ApiRequestError(
+              409,
+              "AUTO_ACCEPT_INELIGIBLE",
+              "The offer changed during acceptance.",
+            );
+          this.assertLiveOwnedAvailability(
+            task,
+            order,
+            availability.tracking,
+            availability.shiftId,
+          );
+          this.assertCurrentAutomaticOffer(auto, {
+            task,
+            assignment,
+            order,
+            dispatchJob,
+          });
+        }
         this.assertDriverTaskTransition(latestTask, "accepted");
         if (
           latestTask.status === "accepted" &&
@@ -9633,6 +10111,10 @@ export class OwnedMobilityService
             },
           );
         }
+        this.assertNoForwardedTrip(
+          this.forwarder?.hasForwardedAcceptance(latestTask.driverId) ?? false,
+        );
+        acceptedHere = true;
         latestTask.status = "accepted";
         latestTask.acceptedAt = command.acceptedAt;
         latestAssignment.status = "accepted";
@@ -9646,6 +10128,7 @@ export class OwnedMobilityService
           {
             taskId,
             assignmentId: latestAssignment.assignmentId,
+            ...acceptanceDetails,
           },
         );
         return this.persistChangesRequired(
@@ -9675,18 +10158,20 @@ export class OwnedMobilityService
       ) {
         await maybeSuppressionPromise;
       }
+      if (!acceptedHere) return this.cloneTask(this.requireTask(taskId));
     }
     await this.recordAudit(
       {
         actorId: task.driverId,
-        actorType: "ops_user",
+        actorType: auto ? "system" : "ops_user",
         tenantId: null,
         moduleName: "driver-task",
-        actionName: "accept_task",
+        actionName: auto ? "auto_accept_task" : "accept_task",
         resourceType: "driver_task",
         resourceId: taskId,
         newValuesSummary: {
           status: task.status,
+          ...acceptanceDetails,
         },
       },
       requestId,
@@ -9701,6 +10186,41 @@ export class OwnedMobilityService
   }
 
   async rejectDriverTask(
+    taskId: string,
+    command: DriverRejectTaskCommand,
+    requestId?: string,
+  ) {
+    const task = this.requireTask(taskId);
+    const assignment = this.requireAssignment(task.assignmentId);
+    if (this.isAutomaticOwnedOffer(assignment)) {
+      if (
+        task.status === "rejected" &&
+        assignment.status === "rejected" &&
+        assignment.rejectReasonCode === command.reasonCode
+      )
+        return this.getDriverTask(taskId);
+      await this.getAutonomousDispatchExecutor().handleDriverReject(
+        taskId,
+        command,
+        requestId ? { requestId } : {},
+      );
+      return this.getDriverTask(taskId);
+    }
+    return this.applyDriverRejection(taskId, command, requestId);
+  }
+
+  // Only the autonomous executor creates an assignment with a round.
+  // Ops manual assignment and reassignment can also use an auto-mode job.
+  private isAutomaticOwnedOffer(assignment: DispatchAssignmentRecord) {
+    return (
+      (assignment.assignmentVersion ?? 0) > 0 &&
+      this.isOwnedMatching(this.requireOrder(assignment.orderId))
+    );
+  }
+
+  // One transition shared by manual rejection and the executor. The executor
+  // owns the reject receipt, release and retry, so never re-enter it here.
+  async applyDriverRejection(
     taskId: string,
     command: DriverRejectTaskCommand,
     requestId?: string,
@@ -12614,6 +13134,20 @@ export class OwnedMobilityService
       );
       for (const assignment of overdueAssignments) {
         try {
+          if (this.isAutomaticOwnedOffer(assignment)) {
+            const result =
+              await this.getAutonomousDispatchExecutor().handleOfferTimeout({
+                orderId: assignment.orderId,
+                targetJobId: assignment.dispatchJobId,
+                targetAssignmentId: assignment.assignmentId,
+                round: assignment.assignmentVersion!,
+                assignmentVersion: assignment.assignmentVersion!,
+                acceptanceDeadline: assignment.acceptanceDeadline!,
+              });
+            if (result.outcome === "timed_out_and_retried")
+              summary.acceptanceTimeouts += 1;
+            continue;
+          }
           const result = await this.handleDispatchTimeout(
             assignment.orderId,
             "acceptance_timeout",
@@ -12694,7 +13228,7 @@ export class OwnedMobilityService
           )
         )
           return null;
-        const pending = prepare(current.order);
+        const pending = await prepare(current.order);
         if (pending) await repository.persistOrderWorkflow(tx, pending.changes);
         return pending;
       });
@@ -12702,12 +13236,15 @@ export class OwnedMobilityService
       prepared.apply();
       return true;
     }
-    const prepared = prepare(this.requireOrder(orderId));
+    const guard = this.dispatchGuard(this.requireOrder(orderId));
+    const prepared = await prepare(this.requireOrder(orderId));
     if (!prepared) return false;
+    guard();
     await this.persistChangesRequired(
       prepared.changes,
       "reservation_hold_escalation",
     );
+    guard();
     prepared.apply();
     return true;
   }
@@ -13960,7 +14497,10 @@ export class OwnedMobilityService
     orderId: string,
     timeoutReasonCode: "acceptance_timeout" | "matching_timeout",
     requestId?: string,
-    options?: { targetAssignmentId?: string },
+    options?: {
+      targetAssignmentId?: string;
+      retryOffer?: AutonomousDispatchTimeoutCommand;
+    },
   ) {
     if (this.ownedMobilityRepository?.isEnabled()) {
       await Promise.all([...this.pendingWorkflowWrites]);
@@ -13992,7 +14532,12 @@ export class OwnedMobilityService
     orderId: string,
     timeoutReasonCode: "acceptance_timeout" | "matching_timeout",
     requestId: string | undefined,
-    options: { targetAssignmentId?: string } | undefined,
+    options:
+      | {
+          targetAssignmentId?: string;
+          retryOffer?: AutonomousDispatchTimeoutCommand;
+        }
+      | undefined,
     afterCommit: (() => void)[],
     tx?: OwnedMobilityQueryExecutor,
   ) {
@@ -14054,6 +14599,25 @@ export class OwnedMobilityService
       options?.targetAssignmentId &&
       (latestAssignment?.assignmentId !== options.targetAssignmentId ||
         latestAssignment.status !== "assigned")
+    ) {
+      return {
+        orderId,
+        status: order.status,
+        timeoutReasonCode,
+        escalationAction: "superseded" as const,
+      };
+    }
+
+    const retry = options?.retryOffer;
+    if (
+      retry &&
+      (!latestAssignment ||
+        retry.targetJobId !== activeJob?.dispatchJobId ||
+        retry.targetJobId !== latestAssignment.dispatchJobId ||
+        (retry.assignmentVersion ?? retry.round) !==
+          latestAssignment.assignmentVersion ||
+        retry.round !== latestAssignment.assignmentVersion ||
+        retry.acceptanceDeadline !== latestAssignment.acceptanceDeadline)
     ) {
       return {
         orderId,
@@ -14192,11 +14756,11 @@ export class OwnedMobilityService
       latestTask.completedAt = now;
     }
     if (activeJob) {
-      activeJob.status = "timed_out";
+      activeJob.status = retry ? "matching" : "timed_out";
       activeJob.updatedAt = now;
     }
 
-    order.status = "dispatch_timeout";
+    order.status = retry ? "redispatch_required" : "dispatch_timeout";
     order.dispatchAttemptCount += 1;
     order.lastDispatchFailureReason = timeoutReasonCode;
     order.queueFamily = "redispatch_priority_queue";
@@ -15111,6 +15675,10 @@ export class OwnedMobilityService
       vehicleId,
       driverId,
       assignmentType: order.fixedPrice ? "fixed_price" : "metered",
+      ...(options?.dispatchAttemptSequence &&
+        !options.previousAssignmentId && {
+          assignmentVersion: options.dispatchAttemptSequence,
+        }),
       status: "assigned",
       acceptanceDeadline: new Date(
         Date.parse(now) + acceptanceTimeoutMs,
@@ -16880,6 +17448,85 @@ export class OwnedMobilityService
         { vehicleId },
       );
     }
+  }
+
+  private isOwnedMatching(order: OwnedOrderRecord) {
+    return (
+      order.orderDomain === "owned" &&
+      order.runtimeProfileCode !== "multi_taxi_direct" &&
+      (order.serviceBucket === "standard_taxi" ||
+        order.serviceBucket === "business_dispatch") &&
+      !this.forwarderSourceMap.has(order.orderId)
+    );
+  }
+
+  // Candidate selection may predate a change in the driver's position or
+  // preferences. Only autonomous offers carry a round on their assignment.
+  private recheckOfferRadius(
+    { assignment, order }: DispatchAssignmentBundle,
+    tx?: OwnedMobilityQueryExecutor,
+  ): MaybePromise<void> {
+    const settings = this.driverSettingsService;
+    if (
+      !assignment.assignmentVersion ||
+      !settings ||
+      !this.isOwnedMatching(order)
+    )
+      return;
+    const { driverId } = assignment;
+    return settings.readForDispatch([driverId], tx).then(async (rows) => {
+      const currentLocation = tx
+        ? await lockDispatchLocation(tx, driverId)
+        : (this.regulatoryRegistryService
+            .listLatestDriverLocations()
+            .find((location) => location.driverId === driverId) ?? null);
+      const preference = tx
+        ? rows.get(driverId)
+        : settings.getSettings(driverId);
+      if (
+        !withinOwnedDispatchRadius(
+          order.pickup,
+          { driverId, currentLocation },
+          preference?.maxAcceptRadius,
+        )
+      )
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "ELIGIBILITY_CHANGED_BEFORE_ASSIGNMENT",
+          "The driver is no longer within the matching radius.",
+          { driverId, reasonCodes: ["OUTSIDE_DISPATCH_RADIUS"] },
+        );
+    });
+  }
+
+  // Ops' manual picker and explicit assign/reassign retain their existing
+  // eligibility checks. Only automated matching consumes this preference.
+  private automaticDispatchCandidates(
+    order: OwnedOrderRecord,
+  ): MaybePromise<DispatchCandidate[]> {
+    if (!this.isOwnedMatching(order) || !this.driverSettingsService)
+      return this.listEligibleDispatchCandidates(order);
+    return this.matchWithinDriverRadius(order, this.driverSettingsService);
+  }
+
+  private async matchWithinDriverRadius(
+    order: OwnedOrderRecord,
+    settings: DriverSettingsService,
+  ) {
+    await this.regulatoryRegistryService.prepareDispatchSupply(
+      order.serviceBucket,
+    );
+    const candidates = this.listEligibleDispatchCandidates(order);
+    const preferences = await settings.readForDispatch(
+      candidates.map((candidate) => candidate.driverId),
+    );
+    return candidates.filter((candidate) =>
+      withinOwnedDispatchRadius(
+        order.pickup,
+        candidate,
+        preferences.get(candidate.driverId)?.maxAcceptRadius,
+      ),
+    );
   }
 
   private listEligibleDispatchCandidates(order: OwnedOrderRecord) {

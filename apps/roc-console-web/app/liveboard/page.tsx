@@ -42,6 +42,7 @@ export default async function LiveBoardPage() {
         }
       />
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}

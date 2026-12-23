@@ -8,12 +8,28 @@ import {
   act,
 } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
+import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { createServer, type AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { Script } from "node:vm";
+import {
+  chromium as playwrightChromium,
+  type Browser,
+  type Page,
+} from "@playwright/test";
 import * as ts from "typescript";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { NextRequest } from "next/server";
 import type { PassengerPaymentMethod } from "@drts/contracts";
 import * as passengerClient from "../../../packages/passenger-client/src/index";
@@ -789,3 +805,488 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123: verified ECPay Orde
     expect(screen.queryByTestId("payment-native-app-return")).toBeNull();
   });
 });
+
+/**
+ * Opt-in real-browser acceptance. Chromium, the built passenger web server
+ * (its BFF and return page), the payment/account controllers and PostgreSQL are
+ * real, and so are the native payment adapter and screen that wait on Chromium.
+ * SIM: ECPay's HTTP API and 3DS page (signed with ECPay's public Stage test
+ * keys), the hosted card fields, React Native primitives, and the OS handing
+ * the tapped drtspassenger:// link back to the App.
+ *
+ * Build apps/passenger-app-web first, then run with GITHUB_ACTIONS=true (the
+ * PostgreSQL harness guard), DATABASE_URL and PAX_NATIVE_RETURN_BROWSER=1.
+ */
+describe.skipIf(process.env.PAX_NATIVE_RETURN_BROWSER !== "1")(
+  "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123: Chromium return through the built passenger web app",
+  () => {
+    const MERCHANT_ID = "3002607";
+    const HASH_KEY = "pwFHCqoQZGmho4w6";
+    const HASH_IV = "EkRm7iFT261dpevs";
+    const WAIT = { timeout: 60_000 };
+    const EVIDENCE_DIR = process.env.PAX_NATIVE_RETURN_EVIDENCE_DIR;
+    type Harness = InstanceType<
+      typeof import("../pax-qa-20261009/payment-postgres-harness").PaymentPostgresHarness
+    >;
+    type Provider = InstanceType<
+      typeof import("../../../apps/api/src/modules/passenger-app/payment/ecpay-payment-provider").EcpayPaymentProvider
+    >;
+    type Passenger = Awaited<ReturnType<Harness["authenticatedAccount"]>>;
+    type Outcome = "completed" | "failed" | "unconfirmed" | "forged";
+
+    let pg: Harness;
+    let provider: Provider;
+    let signingFixture: () => void;
+    let encrypt: (data: Record<string, unknown>) => string;
+    let api: { close(): Promise<unknown> };
+    let apiOrigin: string;
+    let web: ChildProcess;
+    let webOrigin: string;
+    let chromium: Browser;
+    let trades = 0;
+    let tradeNo = "";
+
+    const envelope = (data: Record<string, unknown>) => ({
+      MerchantID: MERCHANT_ID,
+      RpHeader: { Timestamp: Math.floor(Date.now() / 1000) },
+      TransCode: 1,
+      TransMsg: "Success",
+      Data: encrypt(data),
+    });
+
+    async function freePort() {
+      const server = createServer();
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      const { port } = server.address() as AddressInfo;
+      await new Promise((done) => server.close(done));
+      return port;
+    }
+
+    /** What ECPay posts to OrderResultURL once the passenger finishes 3DS. */
+    function orderResult(passengerId: string, outcome: Outcome) {
+      const signed = envelope({
+        RtnCode: outcome === "failed" ? 10100058 : 1,
+        RtnMsg: outcome === "failed" ? "Declined" : "Success",
+        MerchantID: MERCHANT_ID,
+        // An unconfirmed result is genuine but matches no pending binding here.
+        MerchantMemberID: provider.deriveMerchantMemberId(
+          outcome === "unconfirmed" ? "another-passenger" : passengerId,
+        ),
+        ...(outcome === "failed"
+          ? {}
+          : {
+              BindCardID: `SIM_BIND_CARD_${trades}`,
+              CardInfo: {
+                Card4No: "2222",
+                Card6No: "431195",
+                CardValidYY: "31",
+                CardValidMM: "12",
+              },
+            }),
+        OrderInfo: {
+          MerchantTradeNo:
+            outcome === "unconfirmed" ? "DRTSSIMUNMATCHED" : tradeNo,
+          TradeNo: `26112300${String(trades).padStart(8, "0")}`,
+          TotalAmount: 5,
+        },
+      });
+      if (outcome === "forged")
+        signed.Data = `${signed.Data[0] === "A" ? "B" : "A"}${signed.Data.slice(1)}`;
+      return JSON.stringify(signed);
+    }
+
+    /** A browser whose 3DS page posts its result form to the real web server. */
+    async function openPaymentBrowser(resultData: string, session?: string) {
+      const context = await chromium.newContext({ locale: "zh-TW" });
+      if (session)
+        await context.addCookies([
+          { name: "pax_session", value: session, url: webOrigin },
+        ]);
+      const page = await context.newPage();
+      await page.route("https://cc-stage.ecpay.com.tw/**", (route) =>
+        route.fulfill({
+          contentType: "text/html; charset=utf-8",
+          body: `<!doctype html><form method="post" action="${webOrigin}/api/passenger-app/payment-methods/ecpay/order-result"><input type="hidden" name="ResultData" value="${resultData.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"><button>完成驗證</button></form>`,
+        }),
+      );
+      const cdp = await context.newCDPSession(page);
+      await cdp.send("Page.enable");
+      const appLinks: string[] = [];
+      cdp.on("Page.frameRequestedNavigation", ({ url }) => {
+        if (url.startsWith("drtspassenger:")) appLinks.push(url);
+      });
+      const posts: Array<{ origin: string | undefined; status: number }> = [];
+      page.on("response", async (response) => {
+        if (new URL(response.url()).pathname.endsWith("/ecpay/order-result"))
+          posts.push({
+            origin: response.request().headers().origin,
+            status: response.status(),
+          });
+      });
+      return { context, page, appLinks, posts };
+    }
+
+    async function verifyInBrowser(page: Page, url: string) {
+      await page.goto(url);
+      await page.getByRole("button", { name: "完成驗證" }).click();
+      await page.waitForURL(/\/account\/payment-methods\?ecpay_3ds=/);
+    }
+
+    async function nativeScreen(
+      passenger: Passenger,
+      openAuthSessionAsync: (
+        url: string,
+        returnUri?: string | null,
+      ) => Promise<unknown>,
+    ) {
+      const reads: number[] = [];
+      const browserErrors: unknown[] = [];
+      const client = new PassengerPaymentClient({
+        baseUrl: apiOrigin,
+        fetchFn: async (url, options = {}) => {
+          const response = await fetch(url, {
+            ...options,
+            headers: {
+              ...(options.headers as Record<string, string>),
+              authorization: `Bearer ${passenger.session.accessToken}`,
+            },
+          } as RequestInit);
+          if ((options.method ?? "GET") === "GET") reads.push(response.status);
+          return response;
+        },
+      });
+      await client.getBindingSession();
+      reads.length = 0;
+      const view = renderComponent(
+        <NativePaymentMethodsScreen
+          client={client}
+          fields={{
+            status: "ready",
+            port: {
+              kind: "hosted",
+              collectCredential: async () => ({
+                providerToken: `sim-ecpay-pay-token-${++trades}`,
+              }),
+              dispose: () => {},
+            },
+          }}
+          hostedFieldsView={<span>ECPay</span>}
+          browser={createNativePassengerPaymentBrowser({
+            // The screen hides browser errors, so keep them for the test.
+            openAuthSessionAsync: (url: string, returnUri?: string | null) =>
+              openAuthSessionAsync(url, returnUri).catch((error) => {
+                browserErrors.push(error);
+                throw error;
+              }),
+          } as never)}
+          onSupport={() => {}}
+        />,
+      );
+      await screen.findByTestId("payment-empty");
+      fireEvent.click(screen.getByTestId("payment-add"));
+      fireEvent.click(await screen.findByTestId("payment-bind"));
+      await screen.findByTestId("payment-verify");
+      return { client, reads, view, browserErrors };
+    }
+
+    beforeAll(async () => {
+      const [harness, ecpay, cipher, tokens, guard, filter, interceptor] =
+        await Promise.all([
+          import("../pax-qa-20261009/payment-postgres-harness"),
+          import("../../../apps/api/src/modules/passenger-app/payment/ecpay-payment-provider"),
+          import("../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher"),
+          import("../../../apps/api/src/modules/passenger-app/payment/payment-token-cipher"),
+          import("../../../apps/api/src/common/auth/bootstrap-auth.guard"),
+          import("../../../apps/api/src/common/snake-case.exception-filter"),
+          import("../../../apps/api/src/common/snake-case.interceptor"),
+        ]);
+      const [
+        { PaymentMethodController },
+        { PaymentMethodService },
+        { PassengerAccountController },
+        { PassengerAccountService },
+      ] = await Promise.all([
+        import("../../../apps/api/src/modules/passenger-app/payment/payment-method.controller"),
+        import("../../../apps/api/src/modules/passenger-app/payment/payment-method.service"),
+        import("../../../apps/api/src/modules/passenger-app/account/passenger-account.controller"),
+        import("../../../apps/api/src/modules/passenger-app/account/passenger-account.service"),
+      ]);
+      signingFixture = harness.accountSigningFixture;
+      signingFixture();
+      encrypt = (data) => cipher.encryptEcpayData(data, HASH_KEY, HASH_IV);
+      provider = new ecpay.EcpayPaymentProvider({
+        merchantId: MERCHANT_ID,
+        hashKey: HASH_KEY,
+        hashIv: HASH_IV,
+        sandbox: true,
+        fetchFn: async (url) => {
+          const { pathname } = new URL(String(url));
+          const answer = pathname.endsWith("/GetTokenbyBindingCard")
+            ? { Token: "SIM_TOKEN", TokenExpireDate: "2099/12/31 23:59:59" }
+            : pathname.endsWith("/CreateBindCard")
+              ? {
+                  ThreeDInfo: { ThreeDURL: STAGE_3DS_URL },
+                  OrderInfo: { MerchantTradeNo: tradeNo },
+                }
+              : pathname.endsWith("/Credit/DoAction")
+                ? {}
+                : null;
+          if (!answer) throw new Error(`Unexpected ECPay call: ${pathname}`);
+          return Response.json(
+            envelope({ RtnCode: 1, RtnMsg: "OK", ...answer }),
+          );
+        },
+      });
+      pg = new harness.PaymentPostgresHarness();
+      await pg.open();
+      await pg.reset({
+        runtime: {
+          provider,
+          cipher: new tokens.PaymentTokenCipher(
+            JSON.stringify({
+              activeKeyId: "k1",
+              keys: { k1: Buffer.alloc(32, 0x37).toString("base64") },
+            }),
+          ),
+        },
+      });
+
+      const apiRequire = createRequire(resolve("apps/api/package.json"));
+      const { NestFactory, Reflector } = apiRequire(
+        "@nestjs/core",
+      ) as typeof import("../../../apps/api/node_modules/@nestjs/core");
+      const { Module } = apiRequire(
+        "@nestjs/common",
+      ) as typeof import("../../../apps/api/node_modules/@nestjs/common");
+      Reflect.defineMetadata(
+        "design:paramtypes",
+        [PaymentMethodService, PassengerAccountService],
+        PaymentMethodController,
+      );
+      Reflect.defineMetadata(
+        "design:paramtypes",
+        [PassengerAccountService],
+        PassengerAccountController,
+      );
+      class PaymentReturnHttpModule {}
+      Module({
+        controllers: [PaymentMethodController, PassengerAccountController],
+        providers: [
+          { provide: PaymentMethodService, useValue: pg.methodService },
+          { provide: PassengerAccountService, useValue: pg.accounts },
+        ],
+      })(PaymentReturnHttpModule);
+      const app = await NestFactory.create(PaymentReturnHttpModule, {
+        logger: false,
+        abortOnError: false,
+      });
+      api = app;
+      app.setGlobalPrefix("api");
+      app.useGlobalGuards(
+        new guard.BootstrapAuthGuard(
+          new Reflector(),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          pg.accounts,
+        ),
+      );
+      app.useGlobalInterceptors(new interceptor.SnakeCaseInterceptor());
+      app.useGlobalFilters(new filter.SnakeCaseExceptionFilter());
+      await app.listen(0, "127.0.0.1");
+      apiOrigin = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}`;
+
+      const port = await freePort();
+      webOrigin = `http://localhost:${port}`;
+      web = spawn(
+        process.execPath,
+        [
+          resolve("apps/passenger-app-web/node_modules/next/dist/bin/next"),
+          "start",
+          "--port",
+          String(port),
+        ],
+        {
+          cwd: resolve("apps/passenger-app-web"),
+          env: {
+            ...process.env,
+            NODE_ENV: "production",
+            DRTS_API_URL: apiOrigin,
+            DRTS_API_AUTH_AUDIENCE: "",
+          },
+          stdio: "ignore",
+        },
+      );
+      await vi.waitFor(
+        async () => {
+          const ready = await fetch(`${webOrigin}/account/payment-methods`);
+          expect(ready.status).toBe(200);
+        },
+        { timeout: 60_000, interval: 500 },
+      );
+      chromium = await playwrightChromium.launch();
+    }, 300_000);
+
+    afterAll(async () => {
+      await chromium?.close();
+      web?.kill();
+      await api?.close();
+      await pg?.close();
+    }, 60_000);
+
+    beforeEach(() => {
+      signingFixture();
+      vi.stubEnv("DRTS_API_URL", apiOrigin);
+      tradeNo = `DRTSSIM${Date.now()}${trades}`;
+    });
+
+    it.each([
+      {
+        outcome: "completed" as const,
+        query: "completed",
+        notice: /此瀏覽器無網頁登入狀態.+重新查詢同帳號的綁卡結果/,
+      },
+      {
+        outcome: "failed" as const,
+        query: "failed",
+        notice: /綁定失敗或發卡行拒絕.+回到 App 確認或重試/,
+      },
+      {
+        outcome: "unconfirmed" as const,
+        query: "unknown",
+        notice: /卡片綁定尚待確認.+回到 App 重新查詢付款方式/,
+      },
+      {
+        outcome: "forged" as const,
+        query: "failed",
+        notice: /綁定失敗或發卡行拒絕.+回到 App 確認或重試/,
+      },
+    ])(
+      "$outcome OrderResultURL: the tapped return link reaches the App, which shows only the server's methods",
+      async ({ outcome, query, notice }) => {
+        const owner = await pg.authenticatedAccount();
+        const other = await pg.authenticatedAccount();
+        const native = await nativeScreen(owner, async (url, returnUri) => {
+          expect(returnUri).toBe(NATIVE_PASSENGER_PAYMENT_RETURN_URI);
+          const { context, page, appLinks, posts } = await openPaymentBrowser(
+            orderResult(owner.owner, outcome),
+          );
+          try {
+            await verifyInBrowser(page, url);
+            expect(new URL(page.url()).searchParams.get("ecpay_3ds")).toBe(
+              query,
+            );
+            expect(posts.map(({ status }) => status)).toEqual([303]);
+            // Cross-site. Chromium sends "null" here only because the local
+            // web server is plain HTTP behind an HTTPS 3DS page.
+            expect(posts[0]!.origin).not.toBe(webOrigin);
+            const link = page.getByRole("link", { name: "返回 App 付款方式" });
+            await link.waitFor();
+            await page.getByText(notice).waitFor();
+            await page.waitForLoadState("networkidle");
+            expect(new URL(page.url()).pathname).toBe(
+              "/account/payment-methods",
+            );
+            expect(await page.getByText(/2222/).count()).toBe(0);
+            if (EVIDENCE_DIR)
+              await page.screenshot({
+                path: resolve(EVIDENCE_DIR, `return-${outcome}.png`),
+              });
+            await link.click();
+            await vi.waitFor(() => expect(appLinks).toHaveLength(1));
+            return { type: "success", url: appLinks[0] };
+          } finally {
+            await context.close();
+          }
+        });
+
+        fireEvent.click(screen.getByTestId("payment-verify"));
+        await vi.waitFor(
+          () =>
+            expect(
+              native.browserErrors.length + native.reads.length,
+            ).toBeGreaterThan(1),
+          WAIT,
+        );
+        expect(native.browserErrors).toEqual([]);
+        if (outcome === "completed") {
+          await screen.findByTestId("payment-success", {}, WAIT);
+          expect(screen.getByText("VISA •••• 2222")).toBeTruthy();
+          expect(screen.queryByTestId("payment-pending")).toBeNull();
+        } else {
+          expect(
+            (await screen.findByTestId("payment-error", {}, WAIT)).textContent,
+          ).toContain("仍待確認");
+          expect(screen.queryByTestId("payment-success")).toBeNull();
+          expect(screen.queryByTestId("payment-pending")).not.toBeNull();
+        }
+        // One read when the screen opened, one after the return.
+        expect(native.reads).toEqual([200, 200]);
+        const cards = outcome === "completed" ? 1 : 0;
+        expect((await native.client.getMethods()).methods).toHaveLength(cards);
+        expect((await pg.methodService.list(other.owner)).methods).toEqual([]);
+      },
+      90_000,
+    );
+
+    it("closing the browser without tapping the link still reads the owner's card back", async () => {
+      const owner = await pg.authenticatedAccount();
+      const native = await nativeScreen(owner, async (url) => {
+        const { context, page, appLinks } = await openPaymentBrowser(
+          orderResult(owner.owner, "completed"),
+        );
+        await verifyInBrowser(page, url);
+        await context.close();
+        expect(appLinks).toEqual([]);
+        return { type: "cancel" };
+      });
+      fireEvent.click(screen.getByTestId("payment-verify"));
+      await screen.findByTestId("payment-success", {}, WAIT);
+      expect(native.reads).toEqual([200, 200]);
+    }, 90_000);
+
+    it("cancelling before 3DS finishes stays pending, and a later refresh finds the card", async () => {
+      const owner = await pg.authenticatedAccount();
+      await nativeScreen(owner, async () => ({ type: "cancel" }));
+      fireEvent.click(screen.getByTestId("payment-verify"));
+      expect(
+        (await screen.findByTestId("payment-error", {}, WAIT)).textContent,
+      ).toContain("已取消驗證");
+      expect(screen.queryByTestId("payment-success")).toBeNull();
+
+      const { context, page } = await openPaymentBrowser(
+        orderResult(owner.owner, "completed"),
+      );
+      await verifyInBrowser(page, STAGE_3DS_URL);
+      await context.close();
+      fireEvent.click(screen.getByTestId("payment-refresh"));
+      await screen.findByTestId("payment-success", {}, WAIT);
+    }, 90_000);
+
+    it("a signed-in Web passenger reads the result on the same page", async () => {
+      const owner = await pg.authenticatedAccount();
+      const native = await nativeScreen(owner, async () => ({
+        type: "cancel",
+      }));
+      const { context, page } = await openPaymentBrowser(
+        orderResult(owner.owner, "completed"),
+        owner.session.accessToken,
+      );
+      await verifyInBrowser(page, STAGE_3DS_URL);
+      await page.getByText("VISA •••• 2222").waitFor();
+      await page
+        .getByText(/由下方信用卡清單確認此帳號的實際綁卡結果/)
+        .waitFor();
+      if (EVIDENCE_DIR)
+        await page.screenshot({
+          path: resolve(EVIDENCE_DIR, "return-web-session.png"),
+        });
+      await context.close();
+      native.view.unmount();
+    }, 90_000);
+  },
+);

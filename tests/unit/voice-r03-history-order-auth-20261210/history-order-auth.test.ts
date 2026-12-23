@@ -13,6 +13,7 @@ import {
   buildPhoneMatchVariants,
   normalizePhoneForOwnershipMatch,
 } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import {
   CALL_RESOURCE_LINK_OWNERSHIP_GRANT_BOUND_OPERATION,
   VoiceBookingAuthorizationService,
@@ -174,7 +175,11 @@ function makeOrder(
         rawText: "台北市信義區市府路1號",
         selectedCandidateId: "cand_p",
         entranceId: null,
-        address: { address: "台北市信義區市府路1號", lat: 25.0375, lng: 121.5637 },
+        address: {
+          address: "台北市信義區市府路1號",
+          lat: 25.0375,
+          lng: 121.5637,
+        },
         resolutionVersion: "v1",
         validUntil: now,
       },
@@ -268,12 +273,7 @@ function createGatewayHarness(options: HarnessOptions) {
     ),
     listSessionIntents: vi.fn(async () => intents as never),
     findReceiptByActionKey: vi.fn(
-      async (
-        bId: string,
-        cId: string,
-        intentId: string,
-        action: string,
-      ) =>
+      async (bId: string, cId: string, intentId: string, action: string) =>
         (receipts.find(
           (r) =>
             r.brandId === bId &&
@@ -324,6 +324,7 @@ function createGatewayHarness(options: HarnessOptions) {
   };
 
   const authorization = new VoiceBookingAuthorizationService(repo as never);
+  const vehicleEligibility = new VehicleEligibilityService({} as never);
   const domainPorts = new VoiceDomainToolPorts(
     new VoiceHandoffToolPorts(repo as never, {} as never),
     undefined,
@@ -343,14 +344,19 @@ function createGatewayHarness(options: HarnessOptions) {
         getOrderForRead: vi.fn(async (id: string) => orderMap.get(id) ?? null),
         listOrdersForRead: vi.fn(async () => [...orderMap.values()]),
       } as never,
+      vehicleEligibility,
+      vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
       otp: {
+        providers: vi.fn(() => ({ providers: ["phone"] as const })),
         request: vi.fn(async () => ({
           success: true,
-          challenge: "chal-token",
+          challenge: "chal-token".padEnd(43, "0"),
         })),
         verify: vi.fn(async () => ({ result: "logged_in" })),
       } as never,
-      ...(options.complaints ? { complaints: options.complaints as never } : {}),
+      ...(options.complaints
+        ? { complaints: options.complaints as never }
+        : {}),
       ...(options.paymentRefund
         ? { paymentRefund: options.paymentRefund as never }
         : {}),
@@ -475,6 +481,7 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
         "exec_change_prep",
       );
       expect(changePrep.outcome).toBe("ok");
+      expect(changePrep.data.effect).toBe("change_booking");
       expect(changePrep.data.proposal_ref).toBeTruthy();
 
       const cancelPrep = await h.runTool(
@@ -592,8 +599,12 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
     expect(resolveOrderOwnershipRoleForPhone(ordProxy, phonePaxB)).toBe(
       "passenger",
     );
-    expect(resolveOrderOwnershipRoleForPhone(ordProxy, phoneOnsiteD)).toBeNull();
-    expect(resolveOrderOwnershipRoleForPhone(ordProxy, phoneStrangerC)).toBeNull();
+    expect(
+      resolveOrderOwnershipRoleForPhone(ordProxy, phoneOnsiteD),
+    ).toBeNull();
+    expect(
+      resolveOrderOwnershipRoleForPhone(ordProxy, phoneStrangerC),
+    ).toBeNull();
 
     await withEncryptionEnv(async () => {
       // Booker A verifies: sees A's own + proxy, NOT B's own
@@ -685,7 +696,9 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
       const refsB = (listB.data.bookings as Array<{ booking_ref: string }>).map(
         (b) => b.booking_ref,
       );
-      expect(refsB).toEqual(expect.arrayContaining(["ord_b_own", "ord_proxy_ab"]));
+      expect(refsB).toEqual(
+        expect.arrayContaining(["ord_b_own", "ord_proxy_ab"]),
+      );
       expect(refsB).not.toContain("ord_a_own");
 
       // Stranger C and onsiteContact D get zero orders and cannot access any
@@ -1000,7 +1013,9 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
     expect(sqlText).toContain("o.created_at >= $1::timestamptz");
     expect(sqlText).toContain("bookerContact");
     expect(sqlText).toContain("IS NOT DISTINCT FROM");
-    expect(sqlText.indexOf("rs.operating_unit_id IS NOT DISTINCT FROM $5::text")).toBeLessThan(limitIdx);
+    expect(
+      sqlText.indexOf("rs.operating_unit_id IS NOT DISTINCT FROM $5::text"),
+    ).toBeLessThan(limitIdx);
     expect(sqlText.indexOf("rs.status = 'active'")).toBeLessThan(limitIdx);
     expect(sqlText.indexOf("= $6::text")).toBeLessThan(limitIdx);
     expect(queries[0]?.values[1]).toEqual(
@@ -1093,7 +1108,11 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
         undefined,
         {
           otp: {
-            request: vi.fn(async () => ({ success: true, challenge: "ch" })),
+            providers: vi.fn(() => ({ providers: ["phone"] as const })),
+            request: vi.fn(async () => ({
+              success: true,
+              challenge: "ch".padEnd(43, "0"),
+            })),
             verify: vi.fn(async () => ({ result: "logged_in" })),
           } as never,
         },
@@ -1618,8 +1637,15 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
   it("10. preserves exact per-order passenger vs booker attribution when resolving mixed historical orders (Finding 3)", async () => {
     const phone = "0944000111";
     const otherPhone = "0944000999";
+    // Both orders must stay inside the lookback window. Fix their relative
+    // recency independently of how long constructing either fixture takes.
+    const now = Date.now();
+    const selfAt = new Date(now - 1_000).toISOString();
+    const proxyAt = new Date(now - 2_000).toISOString();
     const ordSelf = makeOrder({
       orderId: "ord_self_role",
+      createdAt: selfAt,
+      updatedAt: selfAt,
       brandId: BRAND_ID,
       passenger: { name: "P", phone },
       bookingRequirements: {
@@ -1630,6 +1656,8 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
     });
     const ordProxy = makeOrder({
       orderId: "ord_proxy_role",
+      createdAt: proxyAt,
+      updatedAt: proxyAt,
       brandId: BRAND_ID,
       passenger: { name: "Other", phone: otherPhone },
       bookingRequirements: {
@@ -1654,13 +1682,14 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
     };
     const auth = new VoiceBookingAuthorizationService(repo as never);
 
-    const selfOnly = await auth.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
-      voiceSessionId: SESSION_ID,
-      resourceScopeId: SCOPE_ID,
-      verifiedPhone: phone,
-      purpose: "booking_access",
-      fallbackOrders: [ordSelf],
-    });
+    const selfOnly =
+      await auth.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
+        voiceSessionId: SESSION_ID,
+        resourceScopeId: SCOPE_ID,
+        verifiedPhone: phone,
+        purpose: "booking_access",
+        fallbackOrders: [ordSelf],
+      });
     expect(selfOnly.actorRole).toBe("passenger");
     expect(selfOnly.entries).toEqual([
       { orderId: "ord_self_role", actorRole: "passenger" },
@@ -1670,13 +1699,14 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
       booker: [],
     });
 
-    const proxyOnly = await auth.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
-      voiceSessionId: SESSION_ID,
-      resourceScopeId: SCOPE_ID,
-      verifiedPhone: phone,
-      purpose: "booking_access",
-      fallbackOrders: [ordProxy],
-    });
+    const proxyOnly =
+      await auth.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
+        voiceSessionId: SESSION_ID,
+        resourceScopeId: SCOPE_ID,
+        verifiedPhone: phone,
+        purpose: "booking_access",
+        fallbackOrders: [ordProxy],
+      });
     expect(proxyOnly.actorRole).toBe("booker");
     expect(proxyOnly.entries).toEqual([
       { orderId: "ord_proxy_role", actorRole: "booker" },
@@ -1691,7 +1721,7 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
       resourceScopeId: SCOPE_ID,
       verifiedPhone: phone,
       purpose: "booking_access",
-      fallbackOrders: [ordSelf, ordProxy],
+      fallbackOrders: [ordProxy, ordSelf],
     });
     expect(mixed.actorRole).toBeNull();
     expect(mixed.entries).toEqual([
@@ -1788,7 +1818,10 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
     const orderMap = new Map(options.orders.map((o) => [o.orderId, o]));
     const grants: Array<Record<string, unknown>> = [];
     const intents = new Map<string, Record<string, unknown>>(
-      (options.initialIntents ?? []).map((i) => [String(i.operationRef ?? i.intentId), i]),
+      (options.initialIntents ?? []).map((i) => [
+        String(i.operationRef ?? i.intentId),
+        i,
+      ]),
     );
     const receipts = [...(options.initialReceipts ?? [])];
     const opReceipts = new Map<string, Record<string, unknown>>();
@@ -1972,7 +2005,10 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
             tx: unknown,
             p: Record<string, unknown>,
             cid: string,
-          ) => Promise<{ resourceVersion?: string; data?: Record<string, unknown> }>;
+          ) => Promise<{
+            resourceVersion?: string;
+            data?: Record<string, unknown>;
+          }>;
         }) => {
           const p = proposals.get(input.proposalRef);
           if (!p) {
@@ -2018,7 +2054,9 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
             taskRef: String(p.taskRef),
             effect: String(p.effect),
             state: "succeeded",
-            resourceRef: String((p.payload as Record<string, unknown>).bookingRef ?? ""),
+            resourceRef: String(
+              (p.payload as Record<string, unknown>).bookingRef ?? "",
+            ),
             resourceVersion: out?.resourceVersion ?? "2",
           });
           return {
@@ -2128,13 +2166,19 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
       undefined,
       {
         ownedMobility: {
-          getOrderForRead: vi.fn(async (id: string) => orderMap.get(id) ?? null),
+          getOrderForRead: vi.fn(
+            async (id: string) => orderMap.get(id) ?? null,
+          ),
           listOrdersForRead: vi.fn(async () => [...orderMap.values()]),
           commitVoiceOrderMutation,
           cancelOwnedOrder,
         } as never,
         otp: {
-          request: vi.fn(async () => ({ success: true, challenge: "chal-token" })),
+          providers: vi.fn(() => ({ providers: ["phone"] as const })),
+          request: vi.fn(async () => ({
+            success: true,
+            challenge: "chal-token".padEnd(43, "0"),
+          })),
           verify: vi.fn(async () => ({ result: "logged_in" })),
         } as never,
       },
@@ -2184,9 +2228,13 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
       const ordHist1 = makeQualifiedOrder("ord_reval_1", phone);
       const ordHist2 = makeQualifiedOrder("ord_reval_2", phone);
       const ordHist3 = makeQualifiedOrder("ord_reval_3", phone);
-      const ordSameCall = makeQualifiedOrder("ord_same_call_reval", "0988777666", {
-        callId: "call_confirm_lifecycle",
-      });
+      const ordSameCall = makeQualifiedOrder(
+        "ord_same_call_reval",
+        "0988777666",
+        {
+          callId: "call_confirm_lifecycle",
+        },
+      );
 
       const h = createConfirmLifecycleHarness({
         orders: [ordHist1, ordHist2, ordHist3, ordSameCall],
@@ -2328,7 +2376,9 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
         "r11_conf_sc",
       );
       expect(confSc.outcome).toBe("ok");
-      expect(h.orderMap.get(ordSameCall.orderId)?.notes).toBe("same call update");
+      expect(h.orderMap.get(ordSameCall.orderId)?.notes).toBe(
+        "same call update",
+      );
 
       // Valid grant succeeds on change_booking & preserves idempotent replay after subsequent revocation
       h.grants[0]!.expiresAt = new Date(Date.now() + 600_000).toISOString();
@@ -2354,7 +2404,9 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
         "r11_conf_valid",
       );
       expect(confValid.outcome).toBe("ok");
-      expect(h.orderMap.get(ordHist3.orderId)?.notes).toBe("valid grant change");
+      expect(h.orderMap.get(ordHist3.orderId)?.notes).toBe(
+        "valid grant change",
+      );
 
       h.grants[0]!.revokedAt = new Date().toISOString();
       const replayValid = await h.runTool(
@@ -2552,13 +2604,15 @@ describe("VOICE-R03-HISTORY-ORDER-AUTH-20261210: historical order authorization 
 
       // Authorization resolver also fails closed in handoff_wait
       const resolvedInHandoffWait =
-        await h.authorization.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
-          voiceSessionId: SESSION_ID,
-          resourceScopeId: SCOPE_ID,
-          verifiedPhone: phone,
-          purpose: "booking_access",
-          fallbackOrders: [ordHist],
-        });
+        await h.authorization.resolveAuthorizedHistoricalOrdersForVerifiedPhone(
+          {
+            voiceSessionId: SESSION_ID,
+            resourceScopeId: SCOPE_ID,
+            verifiedPhone: phone,
+            purpose: "booking_access",
+            fallbackOrders: [ordHist],
+          },
+        );
       expect(resolvedInHandoffWait.orderIds).toEqual([]);
 
       // callback_contact remains permitted in handoff_wait and never unlocks bookings

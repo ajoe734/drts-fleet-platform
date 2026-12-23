@@ -105,6 +105,7 @@ export default async function TripsPage() {
         }
       />
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}

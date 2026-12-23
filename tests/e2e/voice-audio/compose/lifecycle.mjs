@@ -252,7 +252,11 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
       }),
     )
     .then(
-      (resource) => ({ via: "acquired", resource }),
+      (resource) => ({
+        via: "acquired",
+        resource,
+        settledAtMs: scheduler.now(),
+      }),
       (error) => ({ via: "failed", error }),
     );
 
@@ -279,6 +283,11 @@ function raceStage(stage, cancellation, scheduler, deadlineMs) {
   ]).then((winner) => {
     scheduler.clearTimer(timerToken);
     unsubscribeCancel();
+    // A due timer can still be queued when acquire fulfills. Classify once
+    // for both consumers so only lateHandled owns an expired resource.
+    if (winner.via === "acquired" && winner.settledAtMs >= deadlineMs) {
+      return { via: "timeout" };
+    }
     return winner;
   });
 
@@ -460,26 +469,31 @@ export async function runLifecycle({
     }
   }
 
-  // The final observer has no next stage to check cancellation. Decide who
-  // owns the stack without yielding again. Only a lost race can arrive late.
-  if (!firstFailure && cancellation.cancelled) {
-    recordFailure(acquiredStack.at(-1).id, cancellation.reason ?? "cancelled");
-  }
+  // No next stage checks cancellation or the budget after the final observer.
+  // Use the same instant for the deadline check and the ready handoff.
   if (!firstFailure) {
-    return {
-      runId,
-      status: "ready",
-      startedAtMs,
-      settledAtMs: scheduler.now(),
-      stages: stageReports,
-      firstFailure: null,
-      cleanup: [],
-      lateArrivals: [],
-      resources: new Map(
-        acquiredStack.map((entry) => [entry.id, entry.resource]),
-      ),
-      dispose: createDisposer(acquiredStack),
-    };
+    const lastStageId = acquiredStack.at(-1).id;
+    const settledAtMs = scheduler.now();
+    if (cancellation.cancelled) {
+      recordFailure(lastStageId, cancellation.reason ?? "cancelled");
+    } else if (settledAtMs >= overallDeadlineMs) {
+      recordFailure(lastStageId, "overall_deadline_elapsed");
+    } else {
+      return {
+        runId,
+        status: "ready",
+        startedAtMs,
+        settledAtMs,
+        stages: stageReports,
+        firstFailure: null,
+        cleanup: [],
+        lateArrivals: [],
+        resources: new Map(
+          acquiredStack.map((entry) => [entry.id, entry.resource]),
+        ),
+        dispose: createDisposer(acquiredStack),
+      };
+    }
   }
 
   const [cleanupReports, lateSettled] = await Promise.all([

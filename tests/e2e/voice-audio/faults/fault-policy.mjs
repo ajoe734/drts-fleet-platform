@@ -9,6 +9,17 @@ import {
   sameAuthority,
   validAuthority,
 } from "./fault-authority.mjs";
+import {
+  assessConversationFaultMedia,
+  isConversationMediaFault,
+} from "./fault-conversation-media.mjs";
+import {
+  assessRtpFaultMedia,
+  isRtpDigest,
+  isRtpDirection,
+  isRtpFault,
+  isRtpSourceForDirection,
+} from "./fault-media-evidence.mjs";
 
 // These are observations from the caller, never actions or tool results.
 // The scheduling event is deliberately distinct from proof of the fault.
@@ -59,6 +70,8 @@ export const FAULT_KINDS = Object.freeze(Object.keys(rules));
 const id = (value) => typeof value === "string" && value.trim().length > 0;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => nat(value) && value > 0;
+const validVadThreshold = (value) =>
+  typeof value === "number" && Number.isFinite(value) && value > 0;
 const handoffPin = (value) =>
   value === null ||
   (id(value?.handoffId) &&
@@ -113,6 +126,9 @@ export function scheduleFaults(plan, events, nowMs) {
     faults,
     startedAtMs,
     handoff,
+    direction,
+    channelIdHash,
+    vadRmsThreshold,
     mediaWindow = 1,
   } = plan;
   if (
@@ -124,6 +140,9 @@ export function scheduleFaults(plan, events, nowMs) {
     !nat(nowMs) ||
     nowMs < startedAtMs ||
     !positive(mediaWindow) ||
+    (direction !== undefined && !isRtpDirection(direction)) ||
+    (channelIdHash !== undefined && !isRtpDigest(channelIdHash)) ||
+    (vadRmsThreshold !== undefined && !validVadThreshold(vadRmsThreshold)) ||
     !Array.isArray(events) ||
     !Array.isArray(faults) ||
     !faults.length ||
@@ -140,7 +159,6 @@ export function scheduleFaults(plan, events, nowMs) {
     plan.cleanupTimeoutMs,
   );
   const seen = new Map();
-  const candidates = new Map();
   let lastMs = 0;
   for (const event of events) {
     if (!nat(event?.atMs) || !id(event.type) || !id(event.eventId))
@@ -154,20 +172,51 @@ export function scheduleFaults(plan, events, nowMs) {
     if (event.atMs < lastMs) throw new RangeError("clock_regression");
     lastMs = event.atMs;
     seen.set(event.eventId, event);
+  }
+
+  // The generation-scoped, deduplicated events are trigger candidates only.
+  // Check the original prefix for conflicting evidence before selecting any.
+  const rejectedToolCallIds = faults.some(isToolFault)
+    ? toolHistory(plan, events, nowMs)
+    : [];
+  const candidates = new Map();
+  for (const event of seen.values()) {
     if (event.atMs < startedAtMs || event.atMs >= triggerDeadlineMs) continue;
-    if (isToolEvent(event.type) && event.operationRef !== operationRef)
+    if (
+      isToolEvent(event.type) &&
+      (rejectedToolCallIds === null || event.operationRef !== operationRef)
+    )
       continue;
+    if (event.type === "rtp_frame") {
+      if (!isRtpDirection(event.direction)) continue;
+      if (!isRtpDigest(event.channelIdHash)) continue;
+      if (
+        event.source !== undefined &&
+        !isRtpSourceForDirection(event.direction, event.source)
+      )
+        continue;
+      if (direction !== undefined && event.direction !== direction) continue;
+      if (channelIdHash !== undefined && event.channelIdHash !== channelIdHash)
+        continue;
+      if (
+        event.sequenceNumber !== undefined &&
+        (!Number.isInteger(event.sequenceNumber) ||
+          event.sequenceNumber < 0 ||
+          event.sequenceNumber > 0xffff)
+      )
+        continue;
+    }
+    if (event.type === "assistant_audio_started") {
+      if (!isRtpDigest(event.channelIdHash)) continue;
+      if (!isRtpDigest(event.playbackIdHash)) continue;
+      if (!positive(event.playbackGeneration)) continue;
+      if (channelIdHash !== undefined && event.channelIdHash !== channelIdHash)
+        continue;
+    }
     if (!candidates.has(event.type)) candidates.set(event.type, []);
     candidates.get(event.type).push(event);
   }
 
-  const rejectedToolCallIds = faults.some(isToolFault)
-    ? toolHistory(plan, events, nowMs)
-    : [];
-  if (rejectedToolCallIds === null) {
-    candidates.delete("operation_accepted");
-    candidates.delete("receipt_committed");
-  }
   return faults
     .map((kind) => {
       const [on] = rules[kind];
@@ -188,6 +237,19 @@ export function scheduleFaults(plan, events, nowMs) {
           ...authorityFields(plan),
           replyPending: event?.replyPending === true,
           rejectedToolCallIds,
+        }),
+        ...(isRtpFault(kind) && {
+          direction: event?.direction ?? direction ?? null,
+          channelIdHash: event?.channelIdHash ?? channelIdHash ?? null,
+          ...(event?.sequenceNumber !== undefined && {
+            sequenceNumber: event.sequenceNumber,
+          }),
+        }),
+        ...(isConversationMediaFault(kind) && {
+          channelIdHash: event?.channelIdHash ?? channelIdHash ?? null,
+          playbackIdHash: event?.playbackIdHash ?? null,
+          playbackGeneration: event?.playbackGeneration ?? null,
+          ...(vadRmsThreshold !== undefined && { vadRmsThreshold }),
         }),
         kind,
         on,
@@ -373,7 +435,9 @@ function verifiedReplay(trigger, observed, readback) {
   }
 }
 
-function acknowledged(expected, actual, byMs) {
+function acknowledged(trigger, fault, recovery) {
+  const expected = trigger.handoff;
+  const actual = recovery.handoff;
   if (expected === null) return actual === null;
   return (
     actual?.handoffId === expected.handoffId &&
@@ -390,7 +454,9 @@ function acknowledged(expected, actual, byMs) {
     nat(actual.answeredMs) &&
     positive(actual.mediaAcknowledgedMs) &&
     actual.answeredMs < actual.mediaAcknowledgedMs &&
-    actual.mediaAcknowledgedMs <= byMs &&
+    (trigger.kind === "hangup"
+      ? actual.mediaAcknowledgedMs < fault.atMs
+      : actual.mediaAcknowledgedMs <= recovery.atMs) &&
     positive(actual.sessionVersion) &&
     positive(actual.callerToAgentPackets) &&
     positive(actual.agentToCallerPackets)
@@ -399,14 +465,6 @@ function acknowledged(expected, actual, byMs) {
 
 function observedFault(kind, fault) {
   switch (kind) {
-    case "rtp_loss":
-      return positive(fault.lostPacketCount);
-    case "rtp_jitter":
-      return Number.isFinite(fault.jitterMs) && fault.jitterMs > 0;
-    case "rtp_reorder":
-      return positive(fault.reorderedPacketCount);
-    case "barge_in":
-      return fault.assistantPlaying === true && fault.outputCleared === true;
     case "worker_restart":
       return id(fault.workerIdHash);
     default:
@@ -415,11 +473,6 @@ function observedFault(kind, fault) {
 }
 
 function observedRecovery(trigger, fault, recovery, booking) {
-  if (recovery.type === "audio_resumed")
-    return (
-      positive(recovery.receivedFrameCount) &&
-      recovery.echoAssessment === "checked_non_echo"
-    );
   if (!authorizedRecovery(trigger, fault, recovery, booking)) return false;
   return (
     trigger.kind !== "worker_restart" ||
@@ -429,10 +482,21 @@ function observedRecovery(trigger, fault, recovery, booking) {
 
 // Pass the existing api-db/readback.ts module as the last argument. No I/O or
 // timer runs here. A scheduled trigger alone never proves injection or recovery.
-export function assessRecovery(trigger, observed, nowMs, readback) {
+export function assessRecovery(trigger, observed, nowMs, readback, options) {
   if (!nat(nowMs) || !FAULT_KINDS.includes(trigger?.kind))
     throw new TypeError("invalid_assessment");
-  const { confirmation, before, fault, recovery } = observed ?? {};
+  if (
+    options !== undefined &&
+    (options === null ||
+      typeof options !== "object" ||
+      Array.isArray(options) ||
+      (options.dispatchedAtMs !== undefined && !nat(options.dispatchedAtMs)) ||
+      (options.vadRmsThreshold !== undefined &&
+        !validVadThreshold(options.vadRmsThreshold)))
+  )
+    throw new TypeError("invalid_assessment");
+  const { confirmation, before, fault, recovery, mediaCapture } =
+    observed ?? {};
   const [, effect, target, category] = rules[trigger.kind];
   const cleanup = checkCleanup(trigger, observed ?? {}, nowMs);
   let lastSuccessfulStage = null;
@@ -490,12 +554,65 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
     fault.type !== effect ||
     fault.triggerId !== trigger.triggerId ||
     fault.atMs < trigger.triggeredAtMs ||
-    fault.atMs > nowMs ||
-    !observedFault(trigger.kind, fault)
+    fault.atMs > nowMs
   )
     return fail("fault", "invalid_fault");
   if (fault.atMs >= trigger.recoveryDeadlineMs)
     return fail("fault", "fault_timeout");
+  if (options?.dispatchedAtMs !== undefined) {
+    if (
+      options.dispatchedAtMs < trigger.triggeredAtMs ||
+      options.dispatchedAtMs >= trigger.recoveryDeadlineMs ||
+      options.dispatchedAtMs > nowMs
+    )
+      return fail("fault", "invalid_fault");
+    if (fault.atMs < options.dispatchedAtMs)
+      return fail("fault", "fault_before_dispatch");
+  }
+  let rtpMedia = null;
+  let conversationMedia = null;
+  if (isRtpFault(trigger.kind)) {
+    rtpMedia = assessRtpFaultMedia({
+      trigger,
+      fault,
+      recovery,
+      capture: mediaCapture,
+      nowMs,
+      ...(options?.dispatchedAtMs !== undefined && {
+        dispatchedAtMs: options.dispatchedAtMs,
+      }),
+    });
+    if (!rtpMedia.faultVerified)
+      return fail(
+        "fault",
+        rtpMedia.reason === "fault_before_dispatch"
+          ? "fault_before_dispatch"
+          : "invalid_fault",
+      );
+  } else if (isConversationMediaFault(trigger.kind)) {
+    conversationMedia = assessConversationFaultMedia({
+      trigger,
+      fault,
+      recovery,
+      capture: mediaCapture,
+      nowMs,
+      ...(options?.dispatchedAtMs !== undefined && {
+        dispatchedAtMs: options.dispatchedAtMs,
+      }),
+      ...(options?.vadRmsThreshold !== undefined && {
+        vadRmsThreshold: options.vadRmsThreshold,
+      }),
+    });
+    if (!conversationMedia.faultVerified)
+      return fail(
+        "fault",
+        conversationMedia.reason === "fault_before_dispatch"
+          ? "fault_before_dispatch"
+          : "invalid_fault",
+      );
+  } else if (!observedFault(trigger.kind, fault)) {
+    return fail("fault", "invalid_fault");
+  }
   lastSuccessfulStage = "fault";
 
   if (!recovery)
@@ -512,8 +629,15 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   recoveryMs = recovery.atMs - trigger.triggeredAtMs;
   if (recovery.atMs >= trigger.recoveryDeadlineMs)
     return fail("recovery", "recovery_timeout");
-  if (!observedRecovery(trigger, fault, recovery, before.booking))
+  if (isRtpFault(trigger.kind)) {
+    if (!rtpMedia?.recoveryVerified)
+      return fail("recovery", "missing_recovery_proof");
+  } else if (isConversationMediaFault(trigger.kind)) {
+    if (!conversationMedia?.recoveryVerified)
+      return fail("recovery", "missing_recovery_proof");
+  } else if (!observedRecovery(trigger, fault, recovery, before.booking)) {
     return fail("recovery", "missing_recovery_proof");
+  }
   lastSuccessfulStage = "recovery";
 
   if (!sameReceipt(trigger, before.booking, recovery))
@@ -521,13 +645,7 @@ export function assessRecovery(trigger, observed, nowMs, readback) {
   if (!verifiedReplay(trigger, observed, readback))
     return fail("receipt", "replay_mismatch", "TRANSACTION_RECEIPT");
   lastSuccessfulStage = "receipt";
-  if (
-    !acknowledged(
-      trigger.handoff,
-      recovery.handoff,
-      trigger.kind === "hangup" ? fault.atMs : recovery.atMs,
-    )
-  )
+  if (!acknowledged(trigger, fault, recovery))
     return fail("handoff", "unverified_connection", "HANDOFF");
   if (trigger.handoff) lastSuccessfulStage = "handoff";
   if (cleanup !== "clean")

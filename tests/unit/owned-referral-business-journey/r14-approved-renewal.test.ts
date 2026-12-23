@@ -5,7 +5,14 @@ import { resolve } from "node:path";
 import * as ts from "typescript";
 import type { Page } from "@playwright/test";
 import type { SupplyDispatchBlockReason } from "@drts/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { CreateDriverSupplySubmissionCommand } from "../../../apps/api/src/modules/fleet-partner/supply-submission.types";
+import {
+  assertSafeOperationalDriverContactFixture,
+  getOperationalDocumentFixture,
+} from "../../e2e/operational-document-upload";
+import { createFixture as createFleetFixture } from "../fleet-portal-verified-principal-canonical-caller-flow-20261015/services";
+import { byteStream } from "../helpers/fleet-document-fixture";
 import {
   Evidence,
   JourneyFailure,
@@ -269,6 +276,8 @@ export function createStageBPorts(): R14StageBPorts & {
     },
     driverDraft: {
       submissionId: driverSubmissionId,
+      email: "owned-first@reserved.invalid",
+      mobile: "+886900000091",
       professionalDriverLicenseExpiry: stageADate,
       taxiDriverRegistrationExpiry: stageADate,
     },
@@ -631,6 +640,7 @@ export function createStageBPorts(): R14StageBPorts & {
         },
         driverDraft: isDriver
           ? {
+              ...submissions.get(driverSubmissionId)!.driverDraft,
               submissionId,
               professionalDriverLicenseExpiry: renewedUntil,
               taxiDriverRegistrationExpiry: renewedUntil,
@@ -1618,6 +1628,183 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
       )
     : readFileSync(specPath, "utf8");
 
+  // Execute both shipped call sites and stop at the first Fleet request. The
+  // captured POST body goes through the real in-memory Fleet services below.
+  function driverProvisioning() {
+    const source = ts.createSourceFile(
+      specPath,
+      currentSource,
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    let provision: ts.Expression | undefined;
+    const calls: ts.CallExpression[] = [];
+    function visit(node: ts.Node) {
+      if (
+        ts.isVariableDeclaration(node) &&
+        node.name.getText(source) === "provisionSupply"
+      )
+        provision = node.initializer;
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.getText(source) === "provisionSupply"
+      )
+        calls.push(node);
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    expect(calls.map((c) => c.arguments[0]?.getText(source))).toEqual([
+      "firstSupply",
+      "extraSupply",
+    ]);
+    const { outputText } = ts.transpileModule(
+      `const provisionSupply = ${provision!.getText(source)};
+       return {
+         first: () => ${calls[0]!.getText(source)},
+         second: () => ${calls[1]!.getText(source)},
+         withContact: (contact) => provisionSupply(firstSupply, nonce, contact, currentUtcDate),
+       };`,
+      { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+    );
+    const stop = new Error("captured Fleet request");
+    const call = vi.fn().mockRejectedValue(stop);
+    const guard = vi.fn(assertSafeOperationalDriverContactFixture);
+    const run = new Function("bindings", `with (bindings) { ${outputText} }`)({
+      firstSupply: {},
+      extraSupply: {},
+      nonce,
+      phone: "0900000101",
+      currentUtcDate: stageADate,
+      start: () => "2026-11-21",
+      future: () => renewedUntil,
+      assertSafeOperationalDriverContactFixture: guard,
+      call,
+    }) as {
+      first: () => Promise<void>;
+      second: () => Promise<void>;
+      withContact: (contact: {
+        email?: string;
+        mobile?: string;
+      }) => Promise<void>;
+    };
+    return { run, call, guard, stop };
+  }
+
+  it.each([
+    { mobile: "0900000091" },
+    { email: "owned@example.org", mobile: "0900000091" },
+    { email: "owned@reserved.invalid" },
+    { email: "owned@reserved.invalid", mobile: "0900000101" },
+  ])(
+    "rejects unsafe driver contact %j before any Fleet request",
+    async (contact) => {
+      const { run, call } = driverProvisioning();
+      await expect(run.withContact(contact)).rejects.toThrow(
+        /driver onboarding fixture/,
+      );
+      expect(call).not.toHaveBeenCalled();
+    },
+  );
+
+  it("submits both FULL driver bodies with distinct guarded contacts when onboarding notifications are enabled", async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv("DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED", "true");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(`${stageADate}T10:00:00Z`));
+    onTestFinished(() => {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    });
+    const { run, call, guard, stop } = driverProvisioning();
+    const {
+      supplySubmissionService: service,
+      supplyDocumentService: documents,
+    } = createFleetFixture();
+    const actor = fleetRole.actorId;
+    const contacts = [];
+    const pdf = getOperationalDocumentFixture();
+    for (const [provision, until] of [
+      [run.first, stageADate],
+      [run.second, renewedUntil],
+    ] as const) {
+      call.mockClear();
+      guard.mockClear();
+      await expect(provision()).rejects.toBe(stop);
+      expect(call).toHaveBeenCalledExactlyOnceWith(
+        "fleet",
+        "/control-plane-proxy/fleet-partner/supply-submissions/drivers",
+        expect.objectContaining({ method: "POST" }),
+      );
+      const body: CreateDriverSupplySubmissionCommand =
+        call.mock.calls[0]![2].body;
+      const draft = await service.createDriverDraft(
+        fleetPartnerId,
+        actor,
+        body,
+      );
+      const id = draft.submission.submissionId;
+      for (const [index, documentType] of R14_DRIVER_DOC_TYPES.entries()) {
+        const intent = {
+          expectedRevisionNo: index + 1,
+          documentType,
+          originalFileName: pdf.originalFileName,
+          contentType: pdf.contentType,
+        };
+        const { objectKey } = await documents.createUploadUrl(
+          fleetPartnerId,
+          id,
+          actor,
+          intent,
+        );
+        await documents.uploadContent(
+          fleetPartnerId,
+          id,
+          objectKey,
+          byteStream(pdf.bytes),
+          "application/octet-stream",
+        );
+        await documents.confirmUpload(fleetPartnerId, id, actor, {
+          ...intent,
+          objectKey,
+          fileSize: pdf.fileSize,
+          checksumSha256: pdf.sha256,
+          effectiveFrom: stageADate,
+          effectiveUntil: until,
+        });
+      }
+      const result = await service.submitSupplySubmission(
+        fleetPartnerId,
+        id,
+        actor,
+        { expectedRevisionNo: 3 },
+      );
+      expect(result.submission).toMatchObject({
+        status: "submitted",
+        revisionNo: 4,
+      });
+      expect(guard).toHaveBeenCalledOnce();
+      expect(guard.mock.calls[0]![0]).toBe(body);
+      expect(guard).toHaveBeenCalledBefore(call);
+      expect(body.mobile).toMatch(/^09000000\d{2}$/);
+      expect(body.email).toMatch(/@[^@]+\.invalid$/);
+      const safe = guard.mock.results[0]!;
+      if (safe.type !== "return")
+        throw new Error("Driver contact check failed");
+      expect(result.driverDraft).toMatchObject({
+        ...safe.value,
+        professionalDriverLicenseExpiry: until,
+        taxiDriverRegistrationExpiry: until,
+      });
+      contacts.push(safe.value);
+    }
+    expect(contacts[0]!.email).not.toBe(contacts[1]!.email);
+    expect(contacts[0]!.mobile).not.toBe(contacts[1]!.mobile);
+    const prior =
+      createStageBPorts().state.submissions.get(driverSubmissionId)!;
+    expect(prior.driverDraft).toMatchObject(contacts[0]!);
+  });
+
   it("defers the Stage B first heartbeat until the renewal helper restores Driver authority", async () => {
     const flow = extractActualDriverFlow(currentSource)({
       r14Manifest: { decision: "stageB" },
@@ -1688,7 +1875,7 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
       provisionSupply: async (
         supply: Record<string, unknown>,
         _nonce: string,
-        _phone: string,
+        _contact: { email: string; mobile: string },
         effectiveUntilDate: string,
       ) => {
         stageATrace.push(`provision:${effectiveUntilDate}`);

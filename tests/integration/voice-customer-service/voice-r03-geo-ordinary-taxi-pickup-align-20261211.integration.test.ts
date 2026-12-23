@@ -530,7 +530,11 @@ describe.skipIf(!connectionString)(
             error_code: "CONFIRMATION_NOT_ARMED",
           });
           expect(ordersBeforePlayback).toBe(0);
-          expect(playedText).toBe(presented.data.authoritative_readback);
+          const proposal = await repository.findProposalByRef(proposalRef);
+          expect(proposal).not.toBeNull();
+          expect(playedText).toBe(proposal!.authoritativeReadback);
+          expect(presented.data).not.toHaveProperty("authoritative_readback");
+          expect(presented.data).not.toHaveProperty("readback_summary");
           bridge.speech();
           bridge.silence();
           const confirmed = await bridge.tool(response);
@@ -707,7 +711,7 @@ describe.skipIf(!connectionString)(
         expect(ticket.rows[0]).toMatchObject({
           state: "consumed",
           evidence: {
-            authoritativeReadback: presented.data!.authoritative_readback,
+            authoritativeReadback: proposal!.authoritativeReadback,
           },
         });
         expect(

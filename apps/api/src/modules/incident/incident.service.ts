@@ -30,6 +30,7 @@ import {
   parsePersistedSuppressionRow,
   type PersistedDriverMatchingSuppression,
 } from "./driver-ops-instruction";
+import { DriverUrgentPushDispatcher } from "./driver-urgent-push.dispatcher";
 import {
   IncidentRepository,
   assertSameFleetIncidentReply,
@@ -113,6 +114,8 @@ export class IncidentService implements OnModuleInit {
     @Optional() private readonly incidentRepository?: IncidentRepository,
     @Optional()
     private readonly opsDispatchEventsService?: OpsDispatchEventsService,
+    @Optional()
+    private readonly driverUrgentPushDispatcher?: DriverUrgentPushDispatcher,
   ) {}
 
   async onModuleInit() {
@@ -236,7 +239,22 @@ export class IncidentService implements OnModuleInit {
     return this.incidentRepository.commitLifecycle(
       null,
       prepared.incident.relatedDriverId,
-      () => this.planPreparedIncident(prepared, requestId, identity),
+      () => {
+        const plan = this.planPreparedIncident(prepared, requestId, identity);
+        return {
+          ...plan,
+          publish: (actual?: IncidentRecord, holdCreated?: boolean) => {
+            const created = plan.publish(actual);
+            // Only the commit that established the hold pushes; replays do not.
+            if (holdCreated)
+              this.driverUrgentPushDispatcher?.dispatchIncidentHold(
+                created,
+                requestId,
+              );
+            return created;
+          },
+        };
+      },
     );
   }
 
@@ -2184,7 +2202,11 @@ export class IncidentService implements OnModuleInit {
         ? {
             ...incident.matchingSuppression,
             ...(incident.matchingSuppression.releaseAction
-              ? { releaseAction: { ...incident.matchingSuppression.releaseAction } }
+              ? {
+                  releaseAction: {
+                    ...incident.matchingSuppression.releaseAction,
+                  },
+                }
               : {}),
           }
         : null,

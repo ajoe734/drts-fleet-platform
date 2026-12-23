@@ -121,11 +121,9 @@ function makeIds(tag) {
   };
 }
 
-function inCallRecord(runNamespaceHash, ids, overrides = {}) {
-  const { ari: ariOverrides, ...rest } = overrides;
+function observationRecord(runNamespaceHash, ids) {
   return {
     runNamespaceHash,
-    ...rest,
     ari: {
       callIdHash: ids.callIdHash,
       channelIdHash: ids.channelIdHash,
@@ -135,11 +133,24 @@ function inCallRecord(runNamespaceHash, ids, overrides = {}) {
       channelStartedMs: 100,
       bridgeJoinedMs: 140,
       externalMediaStartedMs: 180,
-      channelEndedMs: 2520,
-      timeline: artifact(`ari-${runNamespaceHash}`),
-      ...ariOverrides,
     },
   };
+}
+
+function channelEndRecord(runNamespaceHash, ids) {
+  return {
+    runNamespaceHash,
+    callIdHash: ids.callIdHash,
+    channelIdHash: ids.channelIdHash,
+    channelEndedMs: 2520,
+    timeline: artifact(`ari-${runNamespaceHash}`),
+  };
+}
+
+function inCallRecord(runNamespaceHash, ids) {
+  const { ari } = observationRecord(runNamespaceHash, ids);
+  const { channelEndedMs, timeline } = channelEndRecord(runNamespaceHash, ids);
+  return { runNamespaceHash, ari: { ...ari, channelEndedMs, timeline } };
 }
 
 function cleanCounters(overrides = {}) {
@@ -285,7 +296,7 @@ function createHarness(ns, overrides = {}) {
   const probes = {
     probeInCall: async () => {
       events.push("probes.probeInCall");
-      return inCallRecord(ns, ids);
+      return observationRecord(ns, ids);
     },
     probeRtpCounters: async () => {
       events.push("probes.probeRtpCounters");
@@ -304,6 +315,10 @@ function createHarness(ns, overrides = {}) {
     probePostHangup: async () => {
       events.push("probes.probePostHangup");
       return postHangupRecord(ns, ids);
+    },
+    probeChannelEnd: async () => {
+      events.push("probes.probeChannelEnd");
+      return channelEndRecord(ns, ids);
     },
     teardownCall: async ({ callOutcome }) => {
       events.push(`probes.teardownCall:${callOutcome}`);
@@ -367,6 +382,7 @@ test("runAsteriskLifecycle completes a normal call, correlates all evidence, con
     "probes.probeRtpCounters",
     "probes.probeHangup",
     "probes.probePostHangup",
+    "probes.probeChannelEnd",
   ]);
   assert.ok(LIFECYCLE_STATUSES.includes(result.status));
 });
@@ -1088,6 +1104,12 @@ test("runAsteriskLifecycle fails with runtime_stop_failed when stopRuntime times
   assert.equal(result.runtime.stop.reason, "stop_timeout");
   assert.equal(result.runtime.finalStatus, "failed");
   assert.deepEqual(harness.proc.calls, ["SIGTERM", "SIGKILL"]);
+  // Counts probed before a confirmed exit cannot attest the process left no
+  // orphaned resources, even though all seven measured counters were zero.
+  // See runtime-stop-evidence.test.mjs for the completed/interrupted matrix.
+  assert.equal(result.zeroOrphans, false);
+  assert.equal(result.orphanCheck.zeroOrphans, false);
+  assert.notEqual(result.orphanCheck.status, "pass");
 });
 
 test("runAsteriskLifecycle still runs teardown and stopRuntime when ua.startCall or ua.hangupCall throws", async () => {

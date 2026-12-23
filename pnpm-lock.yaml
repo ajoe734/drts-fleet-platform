@@ -7,7 +7,8 @@ settings:
 overrides:
   "@modelcontextprotocol/sdk@<1.32.1": 1.32.1
   "@hono/node-server@>=1.19.10 <2.1.6": 2.1.6
-  hono@<4.13.16: 4.13.16
+  hono@<4.13.26: 4.13.28
+  domutils@<4.1.0: 4.1.2
   glob@>=13.0.0 <14.0.6: 14.0.6
   "@react-native/codegen@0.81.5>glob": file:packages/glob-v7-compat
   archiver-utils@2.1.0>glob: file:packages/glob-v7-compat
@@ -47,6 +48,10 @@ overrides:
   query-string@7.1.3>decode-uri-component: 0.5.1
   "@firebase/firestore@4.12.0>@grpc/grpc-js": 1.13.6
   unzipper@<0.12.4: 0.12.5
+  plist@<5.0.1: 5.0.1
+  "@expo/metro-config>postcss@<8.5.23": 8.5.28
+  shell-quote@<1.9.0: 1.12.0
+  uuid@<11.1.1: 11.1.1
 
 patchedDependencies:
   deepmerge@4.3.1:
@@ -360,30 +365,6 @@ importers:
       tailwindcss:
         specifier: ^4.3.3
         version: 4.3.3
-
-  apps/concierge-portal-web:
-    dependencies:
-      "@drts/api-client":
-        specifier: workspace:*
-        version: link:../../packages/api-client
-      "@drts/contracts":
-        specifier: workspace:*
-        version: link:../../packages/contracts
-      "@drts/ui-tokens":
-        specifier: workspace:*
-        version: link:../../packages/ui-tokens
-      "@drts/ui-web":
-        specifier: workspace:*
-        version: link:../../packages/ui-web
-      next:
-        specifier: ^16.4.6
-        version: 16.4.6(@playwright/test@1.59.1)(@types/node@24.12.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      react:
-        specifier: ^19.3.0
-        version: 19.3.0
-      react-dom:
-        specifier: ^19.3.0
-        version: 19.3.0(react@19.3.0)
 
   apps/driver-app:
     dependencies:
@@ -792,30 +773,6 @@ importers:
         specifier: 4.1.4
         version: 4.1.4(@types/node@26.6.4)(jsdom@30.1.1(@noble/hashes@2.4.0))(vite@8.0.11(@types/node@26.6.4)(esbuild@0.27.7)(jiti@2.7.0)(terser@5.51.3)(tsx@4.21.0)(yaml@2.9.1))
 
-  apps/passenger-web:
-    dependencies:
-      "@drts/contracts":
-        specifier: workspace:*
-        version: link:../../packages/contracts
-      "@drts/ui-tokens":
-        specifier: workspace:*
-        version: link:../../packages/ui-tokens
-      "@drts/ui-web":
-        specifier: workspace:*
-        version: link:../../packages/ui-web
-      next:
-        specifier: ^16.4.6
-        version: 16.4.6(@playwright/test@1.59.1)(@types/node@24.12.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      react:
-        specifier: ^19.3.0
-        version: 19.3.0
-      react-dom:
-        specifier: ^19.3.0
-        version: 19.3.0(react@19.3.0)
-      tailwindcss:
-        specifier: ^4.3.3
-        version: 4.3.3
-
   apps/platform-admin-web:
     dependencies:
       "@drts/api-client":
@@ -920,30 +877,6 @@ importers:
       "@drts/tenant-auth":
         specifier: workspace:*
         version: link:../../packages/tenant-auth
-      "@drts/ui-web":
-        specifier: workspace:*
-        version: link:../../packages/ui-web
-      next:
-        specifier: ^16.4.6
-        version: 16.4.6(@playwright/test@1.59.1)(@types/node@24.12.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      react:
-        specifier: ^19.3.0
-        version: 19.3.0
-      react-dom:
-        specifier: ^19.3.0
-        version: 19.3.0(react@19.3.0)
-
-  apps/tenant-portal-web:
-    dependencies:
-      "@drts/api-client":
-        specifier: workspace:*
-        version: link:../../packages/api-client
-      "@drts/contracts":
-        specifier: workspace:*
-        version: link:../../packages/contracts
-      "@drts/shared-types":
-        specifier: workspace:*
-        version: link:../../packages/shared-types
       "@drts/ui-web":
         specifier: workspace:*
         version: link:../../packages/ui-web
@@ -1309,13 +1242,6 @@ packages:
       }
     engines: { node: ">=6.9.0" }
 
-  "@babel/core@7.29.0":
-    resolution:
-      {
-        integrity: sha512-CGOfOJqWjg2qW/Mb6zNsDm+u5vFQ8DxXfbM09z69p5Z6+mE1ikP2jUXw+j42Pf1XTYED2Rni5f95npYeuwMDQA==,
-      }
-    engines: { node: ">=6.9.0" }
-
   "@babel/core@7.29.7":
     resolution:
       {
@@ -1584,13 +1510,6 @@ packages:
     resolution:
       {
         integrity: sha512-iES0Skag9ERIF68aXadpO6dbXa03mNWK3sEqJaMnLNs/eC3l0lkImdfoy6Y09/SfkpawdAB4RjQ7PVA7TcVGdw==,
-      }
-    engines: { node: ">=6.9.0" }
-
-  "@babel/helpers@7.29.2":
-    resolution:
-      {
-        integrity: sha512-HoGuUs4sCZNezVEKdVcwqmZN8GoHirLUcLaYVNBK2J0DadGtdcqgr3BCbvH8+XUo4NGjNl3VOtSjEKNzqfFgKw==,
       }
     engines: { node: ">=6.9.0" }
 
@@ -3459,7 +3378,7 @@ packages:
       }
     engines: { node: ">=20" }
     peerDependencies:
-      hono: 4.13.16
+      hono: 4.13.28
 
   "@humanfs/core@0.19.1":
     resolution:
@@ -6874,6 +6793,13 @@ packages:
       }
     engines: { node: ">=10.0.0" }
 
+  "@xmldom/xmldom@0.9.12":
+    resolution:
+      {
+        integrity: sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==,
+      }
+    engines: { node: ">=14.6" }
+
   abort-controller@3.0.0:
     resolution:
       {
@@ -8197,16 +8123,10 @@ packages:
         integrity: sha512-7ZgogeTnjuHbo+ct10G9Ffp0mif17idi0IyWNVA/wcwcm7NPOD/WEHVP3n7n3MhXqxoIYm8d6MuZohYWIZ4T3w==,
       }
 
-  dom-serializer@2.0.0:
+  dom-serializer@3.2.0:
     resolution:
       {
-        integrity: sha512-wIkAryiqt/nV5EQKqQpo3SToSOV9J0DnbJqwK7Wv/Trc92zIAYZ4FlMu+JPFW1DfGFt81ZTCGgDEabffXeLyJg==,
-      }
-
-  dom-serializer@3.1.1:
-    resolution:
-      {
-        integrity: sha512-4MEa38/QexBob6gFNwu+EGdWvhJ1OKuNwdYY3Y3NyeWDQfnGeDYQUDfIRzWu5B5gsv03so2Uxd28YC6zrsx3Lw==,
+        integrity: sha512-qSwy2wBIDAEcElArdIvo2TIarfWJuyKrtmNFPQ43l3ADeEdvXxTcmjFKb+Xw+1ryolATMQLCsecVnypTnFeHKg==,
       }
     engines: { node: ">=20.19.0" }
 
@@ -8237,16 +8157,10 @@ packages:
       }
     engines: { node: ">=20.19.0" }
 
-  domutils@3.2.2:
+  domutils@4.1.2:
     resolution:
       {
-        integrity: sha512-6kZKyUajlDuqlHKVX1w7gyslj9MPIXzIFiz/rGu35uC1wMi+kMhQwGhl4lt9unC9Vb9INnY9Z3/ZA3+FhASLaw==,
-      }
-
-  domutils@4.0.2:
-    resolution:
-      {
-        integrity: sha512-qI4JLRKnSzqFqr7hAlS5xQDusBCjKSEG4t4+7aNrIQMHBcsC2TGEhuyABJdYkgSewL57PNLYEiibY2iPKhKpaA==,
+        integrity: sha512-oSgrKh9KaGyxAsJSThQksmgAExC1H+pns6jiR63KYshmOIO96L5mt77RwcjsVT9SyRH/AyjLOVqORK49HQ+XAg==,
       }
     engines: { node: ">=20.19.0" }
 
@@ -8348,13 +8262,6 @@ packages:
       }
     engines: { node: ">=10.13.0" }
 
-  entities@4.5.0:
-    resolution:
-      {
-        integrity: sha512-V0hjH4dGPh9Ao5p0MoRY6BVqtwCjhz6vI5LT8AJ55H+4g9/4vbHx1I54fS0XuclLhDHArPQCiMjDxjaL8fPxhw==,
-      }
-    engines: { node: ">=0.12" }
-
   entities@7.0.1:
     resolution:
       {
@@ -8373,6 +8280,13 @@ packages:
     resolution:
       {
         integrity: sha512-kxL7msIffSuh9aaFAMD7rxAIuTRMAHMeBtgHW2yUdWw732ZNh4MehkF2gdjvtdmikkaIP9bFDDJOPlsvm7avrA==,
+      }
+    engines: { node: ">=20.19.0" }
+
+  entities@9.0.0:
+    resolution:
+      {
+        integrity: sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg==,
       }
     engines: { node: ">=20.19.0" }
 
@@ -9459,10 +9373,10 @@ packages:
       }
     engines: { node: ">=12.0.0" }
 
-  hono@4.13.16:
+  hono@4.13.28:
     resolution:
       {
-        integrity: sha512-AOLOEhvrV+iH92xXCnFr/5+3KjPKcI3xP63XJtX5spAnkznPdHijlIsUTpi7/9EhWqrTCekw5c5zh1K+YsVw7A==,
+        integrity: sha512-LasKPaq2ZPkVTAOZj374th7lD1UXJx3Pl6dBmGzMi1KAoLd9JIiRABP8mlA3oKKF5JQmVD3EtBMUjVY6CtCwtw==,
       }
     engines: { node: ">=16.9.0" }
 
@@ -11703,12 +11617,12 @@ packages:
     engines: { node: ">=18" }
     hasBin: true
 
-  plist@3.1.0:
+  plist@5.0.1:
     resolution:
       {
-        integrity: sha512-uysumyrvkUX0rX/dEVqt8gC3sTBzd4zoWfLeS29nb53imdaXVvLINYXTI2GNqzaMuvacNx4uJQ8+b3zXR0pkgQ==,
+        integrity: sha512-glEmKqNrWpLJAf7VSUxAUTCQ1eh3R4lm6uOYyiSx/eLSlzh+X/Zw59cJCB5IXVTb7AAr3QKNHo1RF+ZK58MdtA==,
       }
-    engines: { node: ">=10.4.0" }
+    engines: { node: ">=18" }
 
   png-js@2.0.0:
     resolution:
@@ -11756,13 +11670,6 @@ packages:
       {
         integrity: sha512-1NNCs6uurfkVbeXG4S8JFT9t19m45ICnif8zWLd5oPSZ50QnwMfK+H3jv408d4jw/7Bttv5axS5IiHoLaVNHeQ==,
       }
-
-  postcss@8.4.49:
-    resolution:
-      {
-        integrity: sha512-OCVPnIObs4N29kxTjzLfUryOkvZEq+pf8jTF0lg8E7uETuWHA+v7j3c/xJmiqpX450191LlmZfUKkXxkTry7nA==,
-      }
-    engines: { node: ^10 || ^12 || >=14 }
 
   postcss@8.5.23:
     resolution:
@@ -12651,10 +12558,10 @@ packages:
       }
     engines: { node: ">=8" }
 
-  shell-quote@1.8.3:
+  shell-quote@1.12.0:
     resolution:
       {
-        integrity: sha512-ObmnIF4hXNg1BqhnHmgbDETF8dLPCggZWBjkQfhZpbszZnYur5DUljTcCHii5LC3J5E0yeO/1LIMyH+UvHQgyw==,
+        integrity: sha512-PcByqNyT/38F2kDNi006HAMRJaULuBzq/FOsw3qdZvX/GA9W/jamDaRskgHjubHiftXK5sIFxLNkvrXUwcof6Q==,
       }
     engines: { node: ">= 0.4" }
 
@@ -13760,20 +13667,11 @@ packages:
       }
     engines: { node: ">= 0.4.0" }
 
-  uuid@7.0.3:
+  uuid@11.1.1:
     resolution:
       {
-        integrity: sha512-DPSke0pXhTZgoF/d+WSt2QaKMCFSfx7QegxEWT+JOuHF5aWrKEn0G+ztjuJg/gG8/ItK+rbPCD/yNv8yyih6Cg==,
+        integrity: sha512-vIYxrBCC/N/K+Js3qSN88go7kIfNPssr/hHCesKCQNAjmgvYS2oqr69kIufEG+O4+PfezOH4EbIeHCfFov8ZgQ==,
       }
-    deprecated: uuid@10 and below is no longer supported.  For ESM codebases, update to uuid@latest.  For CommonJS codebases, use uuid@11 (but be aware this version will likely be deprecated in 2028).
-    hasBin: true
-
-  uuid@8.3.2:
-    resolution:
-      {
-        integrity: sha512-+NYs2QeMWy+GWFOEm9xnn6HCDp0l7QBD7ml8zLUmJ+93Q5NF0NocErnwkTkXVFNiX3/fpC6afS8Dhb/gz7R7eg==,
-      }
-    deprecated: uuid@10 and below is no longer supported.  For ESM codebases, update to uuid@latest.  For CommonJS codebases, use uuid@11 (but be aware this version will likely be deprecated in 2028).
     hasBin: true
 
   v8-compile-cache-lib@3.0.1:
@@ -14570,26 +14468,6 @@ snapshots:
 
   "@babel/compat-data@7.29.7": {}
 
-  "@babel/core@7.29.0":
-    dependencies:
-      "@babel/code-frame": 7.29.7
-      "@babel/generator": 7.29.8
-      "@babel/helper-compilation-targets": 7.28.6
-      "@babel/helper-module-transforms": 7.28.6(@babel/core@7.29.0)
-      "@babel/helpers": 7.29.2
-      "@babel/parser": 7.29.9
-      "@babel/template": 7.29.7
-      "@babel/traverse": 7.29.0
-      "@babel/types": 7.29.8
-      "@jridgewell/remapping": 2.3.5
-      convert-source-map: 2.0.0
-      debug: 4.4.3
-      gensync: 1.0.0-beta.2
-      json5: 2.2.3
-      semver: 6.3.2
-    transitivePeerDependencies:
-      - supports-color
-
   "@babel/core@7.29.7":
     dependencies:
       "@babel/code-frame": 7.29.7
@@ -14733,15 +14611,6 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  "@babel/helper-module-transforms@7.28.6(@babel/core@7.29.0)":
-    dependencies:
-      "@babel/core": 7.29.0
-      "@babel/helper-module-imports": 7.28.6
-      "@babel/helper-validator-identifier": 7.28.5
-      "@babel/traverse": 7.29.0
-    transitivePeerDependencies:
-      - supports-color
-
   "@babel/helper-module-transforms@7.28.6(@babel/core@7.29.7)":
     dependencies:
       "@babel/core": 7.29.7
@@ -14832,11 +14701,6 @@ snapshots:
       "@babel/types": 7.29.8
     transitivePeerDependencies:
       - supports-color
-
-  "@babel/helpers@7.29.2":
-    dependencies:
-      "@babel/template": 7.29.7
-      "@babel/types": 7.29.8
 
   "@babel/helpers@7.29.7":
     dependencies:
@@ -15114,14 +14978,6 @@ snapshots:
     dependencies:
       "@babel/core": 7.29.7
       "@babel/helper-plugin-utils": 7.29.7
-
-  "@babel/plugin-transform-modules-commonjs@7.28.6(@babel/core@7.29.0)":
-    dependencies:
-      "@babel/core": 7.29.0
-      "@babel/helper-module-transforms": 7.28.6(@babel/core@7.29.0)
-      "@babel/helper-plugin-utils": 7.28.6
-    transitivePeerDependencies:
-      - supports-color
 
   "@babel/plugin-transform-modules-commonjs@7.28.6(@babel/core@7.29.7)":
     dependencies:
@@ -15860,7 +15716,7 @@ snapshots:
       jsc-safe-url: 0.2.4
       lightningcss: 1.33.0
       picomatch: 4.0.7
-      postcss: 8.4.49
+      postcss: 8.5.28
       resolve-from: 5.0.0
     optionalDependencies:
       expo: 54.0.37(@babel/core@7.29.7)(@expo/dom-webview@57.0.1)(@expo/metro-runtime@6.1.2)(expo-router@6.0.24)(react-native-webview@13.15.0(react-native@0.81.5(@babel/core@7.29.7)(@types/react@19.1.17)(react@19.1.0))(react@19.1.0))(react-native@0.81.5(@babel/core@7.29.7)(@types/react@19.1.17)(react@19.1.0))(react@19.1.0)(typescript@5.9.3)
@@ -15953,8 +15809,8 @@ snapshots:
   "@expo/require-utils@55.0.4(typescript@5.9.3)":
     dependencies:
       "@babel/code-frame": 7.29.7
-      "@babel/core": 7.29.0
-      "@babel/plugin-transform-modules-commonjs": 7.28.6(@babel/core@7.29.0)
+      "@babel/core": 7.29.7
+      "@babel/plugin-transform-modules-commonjs": 7.28.6(@babel/core@7.29.7)
     optionalDependencies:
       typescript: 5.9.3
     transitivePeerDependencies:
@@ -16375,9 +16231,9 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  "@hono/node-server@2.1.6(hono@4.13.16)":
+  "@hono/node-server@2.1.6(hono@4.13.28)":
     dependencies:
-      hono: 4.13.16
+      hono: 4.13.28
 
   "@humanfs/core@0.19.1": {}
 
@@ -16537,7 +16393,7 @@ snapshots:
 
   "@jest/transform@29.7.0":
     dependencies:
-      "@babel/core": 7.29.0
+      "@babel/core": 7.29.7
       "@jest/types": 29.6.3
       "@jridgewell/trace-mapping": 0.3.31
       babel-plugin-istanbul: 6.1.1
@@ -16689,7 +16545,7 @@ snapshots:
 
   "@modelcontextprotocol/sdk@1.32.1(zod@4.6.7)":
     dependencies:
-      "@hono/node-server": 2.1.6(hono@4.13.16)
+      "@hono/node-server": 2.1.6(hono@4.13.28)
       ajv: 8.20.0
       ajv-formats: 3.0.1(ajv@8.20.0)
       content-type: 1.0.5
@@ -16699,7 +16555,7 @@ snapshots:
       eventsource-parser: 3.1.0
       express: 5.2.1
       express-rate-limit: 8.5.2(express@5.2.1)
-      hono: 4.13.16
+      hono: 4.13.28
       jose: 6.2.3
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
@@ -18464,6 +18320,8 @@ snapshots:
 
   "@xmldom/xmldom@0.8.15": {}
 
+  "@xmldom/xmldom@0.9.12": {}
+
   abort-controller@3.0.0:
     dependencies:
       event-target-shim: 5.0.1
@@ -19128,7 +18986,7 @@ snapshots:
       boolbase: 2.0.0
       css-what: 8.1.0
       domhandler: 6.0.1
-      domutils: 4.0.2
+      domutils: 4.1.2
       nth-check: 3.0.1
 
   css-tree@3.2.1:
@@ -19223,17 +19081,11 @@ snapshots:
 
   dom-accessibility-api@0.6.3: {}
 
-  dom-serializer@2.0.0:
-    dependencies:
-      domelementtype: 2.3.0
-      domhandler: 5.0.3
-      entities: 4.5.0
-
-  dom-serializer@3.1.1:
+  dom-serializer@3.2.0:
     dependencies:
       domelementtype: 3.0.0
       domhandler: 6.0.1
-      entities: 8.1.0
+      entities: 9.0.0
 
   domelementtype@2.3.0: {}
 
@@ -19247,15 +19099,9 @@ snapshots:
     dependencies:
       domelementtype: 3.0.0
 
-  domutils@3.2.2:
+  domutils@4.1.2:
     dependencies:
-      dom-serializer: 2.0.0
-      domelementtype: 2.3.0
-      domhandler: 5.0.3
-
-  domutils@4.0.2:
-    dependencies:
-      dom-serializer: 3.1.1
+      dom-serializer: 3.2.0
       domelementtype: 3.0.0
       domhandler: 6.0.1
 
@@ -19304,13 +19150,13 @@ snapshots:
       graceful-fs: 4.2.11
       tapable: 2.3.3
 
-  entities@4.5.0: {}
-
   entities@7.0.1: {}
 
   entities@8.0.0: {}
 
   entities@8.1.0: {}
+
+  entities@9.0.0: {}
 
   env-editor@0.4.2: {}
 
@@ -19475,7 +19321,7 @@ snapshots:
       saxes: 5.0.1
       tmp: 0.2.7
       unzipper: 0.12.5
-      uuid: 8.3.2
+      uuid: 11.1.1
 
   execa@10.0.1:
     dependencies:
@@ -20166,7 +20012,7 @@ snapshots:
 
   highlight.js@11.12.0: {}
 
-  hono@4.13.16: {}
+  hono@4.13.28: {}
 
   hosted-git-info@10.1.1:
     dependencies:
@@ -20188,7 +20034,7 @@ snapshots:
     dependencies:
       domelementtype: 2.3.0
       domhandler: 5.0.3
-      domutils: 3.2.2
+      domutils: 4.1.2
       entities: 7.0.1
 
   http-errors@2.0.1:
@@ -20323,7 +20169,7 @@ snapshots:
 
   istanbul-lib-instrument@5.2.1:
     dependencies:
-      "@babel/core": 7.29.0
+      "@babel/core": 7.29.7
       "@babel/parser": 7.29.9
       "@istanbuljs/schema": 0.1.3
       istanbul-lib-coverage: 3.2.2
@@ -20835,7 +20681,7 @@ snapshots:
 
   metro-babel-transformer@0.83.5:
     dependencies:
-      "@babel/core": 7.29.0
+      "@babel/core": 7.29.7
       flow-enums-runtime: 0.0.6
       hermes-parser: 0.33.3
       nullthrows: 1.1.1
@@ -21030,7 +20876,7 @@ snapshots:
 
   metro-transform-plugins@0.83.5:
     dependencies:
-      "@babel/core": 7.29.0
+      "@babel/core": 7.29.7
       "@babel/generator": 7.29.8
       "@babel/template": 7.29.7
       "@babel/traverse": 7.29.0
@@ -21061,7 +20907,7 @@ snapshots:
 
   metro-transform-worker@0.83.5:
     dependencies:
-      "@babel/core": 7.29.0
+      "@babel/core": 7.29.7
       "@babel/generator": 7.29.8
       "@babel/parser": 7.29.9
       "@babel/types": 7.29.8
@@ -21129,7 +20975,7 @@ snapshots:
   metro@0.83.5:
     dependencies:
       "@babel/code-frame": 7.29.0
-      "@babel/core": 7.29.0
+      "@babel/core": 7.29.7
       "@babel/generator": 7.29.1
       "@babel/parser": 7.29.2
       "@babel/template": 7.28.6
@@ -21765,10 +21611,9 @@ snapshots:
     optionalDependencies:
       fsevents: 2.3.2
 
-  plist@3.1.0:
+  plist@5.0.1:
     dependencies:
-      "@xmldom/xmldom": 0.8.15
-      base64-js: 1.5.1
+      "@xmldom/xmldom": 0.9.12
       xmlbuilder: 15.1.1
 
   png-js@2.0.0:
@@ -21789,12 +21634,6 @@ snapshots:
       yaml: 2.9.1
 
   postcss-value-parser@4.2.0: {}
-
-  postcss@8.4.49:
-    dependencies:
-      nanoid: 3.3.19
-      picocolors: 1.1.1
-      source-map-js: 1.2.2
 
   postcss@8.5.23:
     dependencies:
@@ -21936,7 +21775,7 @@ snapshots:
 
   react-devtools-core@6.1.5:
     dependencies:
-      shell-quote: 1.8.3
+      shell-quote: 1.12.0
       ws: 7.5.14
     transitivePeerDependencies:
       - bufferutil
@@ -21948,7 +21787,7 @@ snapshots:
 
   react-docgen@8.0.3:
     dependencies:
-      "@babel/core": 7.29.0
+      "@babel/core": 7.29.7
       "@babel/traverse": 7.29.0
       "@babel/types": 7.29.0
       "@types/babel__core": 7.20.5
@@ -22577,7 +22416,7 @@ snapshots:
 
   shebang-regex@3.0.0: {}
 
-  shell-quote@1.8.3: {}
+  shell-quote@1.12.0: {}
 
   side-channel-list@1.0.1:
     dependencies:
@@ -22617,7 +22456,7 @@ snapshots:
     dependencies:
       bplist-creator: 0.1.0
       bplist-parser: 0.3.1
-      plist: 3.1.0
+      plist: 5.0.1
 
   simple-swizzle@0.2.4:
     dependencies:
@@ -23180,9 +23019,7 @@ snapshots:
 
   utils-merge@1.0.1: {}
 
-  uuid@7.0.3: {}
-
-  uuid@8.3.2: {}
+  uuid@11.1.1: {}
 
   v8-compile-cache-lib@3.0.1: {}
 
@@ -23460,7 +23297,7 @@ snapshots:
   xcode@3.0.1:
     dependencies:
       simple-plist: 1.3.1
-      uuid: 7.0.3
+      uuid: 11.1.1
 
   xml-name-validator@5.0.0: {}
 

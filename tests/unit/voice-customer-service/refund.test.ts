@@ -4,6 +4,7 @@ import type {
 } from "@drts/contracts";
 import { describe, expect, it, vi } from "vitest";
 import type { DatabaseService } from "../../../apps/api/src/common/db/database.service";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { PaymentRefundRepository } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.repository";
 import { PaymentRefundService } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
 import { FakePaymentProvider } from "../../../apps/api/src/modules/passenger-app/payment/fake-payment-provider";
@@ -835,7 +836,7 @@ describe("VCS-REFUND-001 VoiceDomainToolPorts.executeToolCall execute_policy_ref
       effect: "execute_policy_refund",
       resourceRefs: [ORDER],
       payload,
-      payloadHash: "hash-matches",
+      payloadHash: computePayloadHash(payload),
       resourceVersions: {},
       policyVersion: "refund-policy-v1:auto-3000",
       identityGrantRef: grant.grantRef,

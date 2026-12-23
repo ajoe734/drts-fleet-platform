@@ -13,6 +13,7 @@ import type {
   AccessReviewCampaignRecord,
   AccessReviewEvidenceRecord,
   AccessReviewItemRecord,
+  CanonicalIdentityRoleBindingRecord,
   CreateAccessReviewCampaignCommand,
   IamAccessReviewDecisionCommand,
   IdentityContext,
@@ -92,6 +93,24 @@ type PersistedEvidenceRow = {
   record: unknown;
 };
 
+/**
+ * Same window as IdentityRepository's privileged-grant check: validFrom is
+ * inclusive, validTo is exclusive, and an unparseable bound is not effective.
+ */
+function isRoleBindingEffective(
+  binding: CanonicalIdentityRoleBindingRecord,
+  nowMs: number,
+): boolean {
+  const validFromMs = new Date(binding.validFrom).getTime();
+  if (isNaN(validFromMs) || validFromMs > nowMs) return false;
+
+  if (binding.validTo) {
+    const validToMs = new Date(binding.validTo).getTime();
+    if (isNaN(validToMs) || validToMs <= nowMs) return false;
+  }
+  return true;
+}
+
 @Injectable()
 export class AccessReviewService {
   private readonly logger = new Logger(AccessReviewService.name);
@@ -154,6 +173,7 @@ export class AccessReviewService {
     }
 
     const now = new Date().toISOString();
+    const nowMs = Date.parse(now);
     const campaignId = `arc_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
 
     const campaign: AccessReviewCampaignRecord = {
@@ -193,24 +213,35 @@ export class AccessReviewService {
 
     if (scopedMemberships.length > 0) {
       for (const m of scopedMemberships) {
-        const binding = roleBindings.find(
-          (b) => b.membershipId === m.membershipId,
+        const effectiveBindings = roleBindings.filter(
+          (b) =>
+            b.membershipId === m.membershipId &&
+            isRoleBindingEffective(b, nowMs),
         );
-        const reviewId = `ar_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-        items.push({
-          reviewId,
-          campaignId,
-          targetPrincipalId: m.principalId,
-          membershipId: m.membershipId,
-          roleBindingId: binding?.roleBindingId || null,
-          tenantId: m.tenantId || tenantId || null,
-          roleCode: binding?.roleCode || "member",
-          status: "pending",
-          sessionRevoked: false,
-          version: 1,
-          createdAt: now,
-          updatedAt: now,
-        });
+        const reviewedRoles =
+          effectiveBindings.length > 0
+            ? effectiveBindings.map(({ roleBindingId, roleCode }) => ({
+                roleBindingId,
+                roleCode,
+              }))
+            : [{ roleBindingId: null, roleCode: "member" }];
+        for (const { roleBindingId, roleCode } of reviewedRoles) {
+          const reviewId = `ar_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+          items.push({
+            reviewId,
+            campaignId,
+            targetPrincipalId: m.principalId,
+            membershipId: m.membershipId,
+            roleBindingId,
+            tenantId: m.tenantId || tenantId || null,
+            roleCode,
+            status: "pending",
+            sessionRevoked: false,
+            version: 1,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
       }
     } else if (principals.length > 0) {
       // Fallback to principals if no specific memberships match
