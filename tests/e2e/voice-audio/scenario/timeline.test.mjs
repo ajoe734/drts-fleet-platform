@@ -76,7 +76,7 @@ test("compiles all 86 canonical cases without throwing and without inventing med
   }
 });
 
-test("reports the two corpus-covered turns as ready with real playback hashes", () => {
+test("binds the L01 correction with its noise overlay and the R05 barge-in to real playback", () => {
   const l01 = compileCase("VA-L01", realPlaybackIndex);
   const correctionStep = l01.steps.find(
     (step) => step.turn_id === "utt_l01_01",
@@ -95,11 +95,70 @@ test("reports the two corpus-covered turns as ready with real playback hashes", 
   assert.equal(bargeInStep.missing_material, null);
 });
 
-test("most other cases with caller-audio turns report the real corpus gap", () => {
-  const b01 = compileCase("VA-B01", realPlaybackIndex);
-  assert.equal(b01.readiness, "blocked");
-  assert.ok(
-    b01.gaps.some((gap) => gap.reason === "no_playback_asset_for_case_turn"),
+const manifestAudio = (caseId, turnId) => {
+  const rows = manifest.utterances.filter(
+    (row) =>
+      row.case_id === caseId &&
+      row.turn_id === turnId &&
+      row.source_type === "synthetic_tts",
+  );
+  assert.equal(rows.length, 1, turnId);
+  return [turnId, rows[0].original.sha256, rows[0].transcoded.sha256];
+};
+const plannedAudio = (plan) =>
+  plan.media_plan.map((media) => [
+    media.turn_id,
+    media.original_sha256,
+    media.transcoded_sha256,
+  ]);
+
+for (const [caseId, ...turns] of [
+  ["VA-B01", "utt_b01_01", "utt_b01_02"],
+  ["VA-B02", "utt_b02_01", "utt_b02_02"],
+  ["VA-B04", "utt_b04_01", "utt_b04_02"],
+  ["VA-C04", "utt_c04_01"],
+  ["VA-G01", "utt_g01_01", "utt_g01_02"],
+  ["VA-G04", "utt_g04_01"],
+  ["VA-G05", "utt_g05_01", "utt_g05_02"],
+]) {
+  test(`${caseId} is ready with every caller turn bound to its manifest audio`, () => {
+    const plan = compileCase(caseId, realPlaybackIndex);
+    assert.equal(plan.readiness, "ready");
+    assert.deepEqual(plan.gaps, []);
+    assert.deepEqual(
+      plannedAudio(plan),
+      turns.map((turnId) => manifestAudio(caseId, turnId)),
+    );
+  });
+}
+
+test("VA-B03 keeps its covered turns but stays blocked on the unscripted negative branch", () => {
+  const plan = compileCase("VA-B03", realPlaybackIndex);
+  assert.equal(plan.readiness, "blocked");
+  assert.deepEqual(plan.gaps, [
+    {
+      step: 4,
+      turn_id: "utt_b03_03",
+      reason: "no_playback_asset_for_case_turn",
+    },
+  ]);
+  assert.deepEqual(plannedAudio(plan), [
+    manifestAudio("VA-B03", "utt_b03_01"),
+    manifestAudio("VA-B03", "utt_b03_02"),
+  ]);
+});
+
+test("a case without corpus speech reports every caller turn as a real gap", () => {
+  const plan = compileCase("VA-B05", realPlaybackIndex);
+  assert.equal(plan.readiness, "blocked");
+  assert.deepEqual(plan.media_plan, []);
+  assert.deepEqual(
+    plan.gaps,
+    ["utt_b05_01", "utt_b05_02", "utt_b05_03"].map((turn_id, i) => ({
+      step: i + 1,
+      turn_id,
+      reason: "no_playback_asset_for_case_turn",
+    })),
   );
 });
 
