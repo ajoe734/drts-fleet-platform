@@ -14,7 +14,9 @@ import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+// @ts-expect-error -- untyped harness module
 import { generateConfig } from "../../sip-ua-preflight/config.mjs";
+// @ts-expect-error -- untyped harness module
 import { buildSip200Ok } from "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs";
 import {
   buildSipAck,
@@ -22,19 +24,25 @@ import {
   buildSipInvite,
   encodeRtpPacket,
   parseSipMessage,
+  // @ts-expect-error -- untyped harness module
 } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
+// @ts-expect-error -- untyped harness module
 import { frameReader, startAriRelay } from "./ari-relay.mjs";
+// @ts-expect-error -- untyped harness module
 import { CALLER_HZ, hangupCause, readCapture } from "./capture.mjs";
 import {
   redirectGoogleIdentity,
   startIdentityServer,
+  // @ts-expect-error -- untyped harness module
 } from "./google-identity.mjs";
 import {
   createProviderDouble,
   REPLY_FRAMES,
   REPLY_HZ,
   tone,
+  // @ts-expect-error -- untyped harness module
 } from "./provider-double.mjs";
+// @ts-expect-error -- untyped harness module
 import { amendTemplate, ENTITY_ID, prepareStaging } from "./staging.mjs";
 
 const cleanups: (() => unknown)[] = [];
