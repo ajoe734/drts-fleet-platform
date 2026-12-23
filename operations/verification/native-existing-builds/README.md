@@ -530,3 +530,46 @@ Continue with that same `PD01_RECEIPT_FILE`:
 Encryption proves nothing about who produced a file, because the certificate is
 public. Take the artifact from the reviewed run itself and let `verify` check
 the checkout SHA.
+
+### Offline verification and handoff (§0.7)
+
+`NATIVE-SIGNED-BUILD-READBACK-20261123-DEV-6` started at `23d654b26` for the
+original task `NATIVE-SIGNED-BUILD-READBACK-20261123`. The
+[route tests](../../../tests/unit/native-existing-builds/private-route.test.ts)
+read the real workflow, resolve its expressions with synthetic values and run its
+guard and lookup commands. EAS, the download and the inspector are fixtures.
+OpenSSL is real, with keys created for each run. No secret, variable, EAS data or
+permission was read or changed, and the workflow was not run.
+
+| Check                          | Base `23d654b26` → code at `c67f0f62b`                                                                                                                                                        | Evidence and limits                                                                                                                                                                      |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Build IDs reach two steps only | The inputs and job environment carried both IDs, with built-in fallbacks. Now only the guard and lookup steps name the secrets, and the workflow contains no UUID.                            | A structural YAML comparison shows changes only in three inputs, three job variables and the three lookup steps. Permissions, build, submission and `apple-signing-check` are identical. |
+| Missing or malformed value     | A missing ID, SHA or certificate still made two EAS calls. Each of the four values, when unset, blank or malformed, now stops both commands with 0 EAS calls.                                 | Short RSA, EC, expired, future, damaged, repeated and private-key input is also rejected.                                                                                                |
+| Artifact                       | The uploaded file was plaintext with both IDs. Signed, build-error, incomplete and denied lookups now upload only ciphertext, and no plaintext stays in the workspace or temporary directory. | The public index is not uploaded. Release control creates it after decryption.                                                                                                           |
+| Original bytes                 | There was no encrypted form. The decryption command above, run from this README by the test, returns the exact bytes, and `export` and `verify` accept them with the same SHA-256.            | A wrong key, changes across the file including the tag, truncation and an existing destination all fail without leaving a file.                                                          |
+| Streams and names              | Stdout, stderr, the step output and the artifact name hold no synthetic ID, also when EAS answers with an ID in an error.                                                                     | GitHub's own secret masking can be confirmed only in a hosted run.                                                                                                                       |
+
+Of the 13 route tests written first (`d14c71896`), 12 failed at the base. At
+`c67f0f62b` all 123 tests in this directory passed, as did 36 driver-native-build
+tests, 4 production order API tests and 2 downstream receipt cases (934 unrelated
+cases filtered out). Strict scoped typechecking, lint, formatting, `actionlint`
+and the workflow timeout tests exited 0. The canonical workspace keeps the logs
+under `.local/native-signed-build-readback-20261123-dev-6/`.
+
+```bash
+dir=operations/verification/native-existing-builds
+tests=tests/unit/native-existing-builds
+timeout 110s pnpm exec vitest run "$tests/private-route.test.ts" "$tests/receipt-origin.test.ts"
+timeout 180s pnpm exec vitest run "$tests/" tests/unit/driver-native-build/ tests/unit/driver-native-production-order-api/ --maxWorkers=3
+timeout 90s pnpm exec tsc --noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --target ES2022 --module preserve --moduleResolution bundler --types node --allowJs --checkJs "$dir/receipt-seal.cjs" "$tests"/*.test.ts
+timeout 60s pnpm exec eslint "$dir/receipt-seal.cjs" "$dir/lookup.cjs" "$tests"/*.test.ts --max-warnings=0
+```
+
+After Claude review, CI and merge, resume the original task at PD-01 step 5.
+Release control checks access, sets the values above and runs the readback of
+the 12/01 pair, then continues at step 6 with the decrypted original. Its
+blocker, dependencies, report and acceptance keys are unchanged, and this work
+claims no official readback or signature acceptance. The
+[driver runbook](../../../docs/03-runbooks/driver-app-native-dev-runbook.md) still
+says the build ID is a workflow input. Correct that sentence once access is
+confirmed. Its advice to keep unauthenticated access to internal builds off stands.
