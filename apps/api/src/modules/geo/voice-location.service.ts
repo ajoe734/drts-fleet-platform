@@ -66,6 +66,15 @@ export interface ConversationalLocationStore {
     operationalStatus: string;
     expiresAt: string | null;
   }): Promise<ConversationalLocationTaskState | null>;
+  /** Saves what the caller turned down before the provider is asked, so that
+   * an outage or a cancelled turn cannot lose it. The same version check and
+   * advance as upsertLocationTask. An upsertLocationTask that expects the
+   * returned version finishes this edit and does not advance it again: callers
+   * follow an edit by one version step. A store without this method keeps a
+   * rejection only together with a search result. */
+  recordRejection?(
+    input: Parameters<ConversationalLocationStore["upsertLocationTask"]>[0],
+  ): Promise<ConversationalLocationTaskState | null>;
   invalidateProposalsForTask?(
     voiceSessionId: string,
     taskRef: string,
@@ -111,6 +120,18 @@ export interface ResolveLocationToolOutput {
    * mode=select. Omitted (never implying select) when there are zero
    * candidates to select from. */
   suggestedNextActions?: readonly VoiceAgentToolName[];
+}
+
+/** How a rejected place is recorded. refine leaves these out of its results. */
+export const REJECTED_PLACE = "place:";
+
+export function locationPlaceKey(candidate: Record<string, unknown>): string {
+  return String(
+    candidate.placeId ??
+      candidate.providerCandidateId ??
+      candidate.candidateId ??
+      "",
+  );
 }
 
 function cluesToRecords(
@@ -403,13 +424,23 @@ export class VoiceLocationService {
     productKind?: "ordinary_taxi" | "autonomous";
     approvedAutonomousZoneIds?: readonly string[];
     pickupHints?: readonly string[];
+    /** The server makes this select, not the caller. It never lifts a
+     * rejection. */
+    completesMissedSelect?: boolean;
   }): Promise<ResolveLocationToolOutput> {
+    const productKind = params.productKind ?? "ordinary_taxi";
+    const { input, store, voiceSessionId } = params;
     const health = this.geo.health();
-    if (
+    const providerDown =
       health.status !== "healthy" ||
       health.failClosed ||
-      health.mode !== "external"
-    ) {
+      health.mode !== "external";
+    // What the caller turned down is recorded even while geo is down.
+    const rejects =
+      input.mode === "refine" &&
+      !!input.reject_candidate_refs?.length &&
+      !!store.recordRejection;
+    if (providerDown && !rejects) {
       return {
         outcome: "unavailable",
         data: {
@@ -418,9 +449,6 @@ export class VoiceLocationService {
         },
       };
     }
-
-    const productKind = params.productKind ?? "ordinary_taxi";
-    const { input, store, voiceSessionId } = params;
 
     if (input.mode === "search") {
       const taskRef = input.task_ref ?? `task_${randomUUID().slice(0, 12)}`;
@@ -560,7 +588,7 @@ export class VoiceLocationService {
       const knownCandidateRefs = new Set([
         ...existing.candidates.map((c) => String(c.candidate_ref)),
         ...existing.rejectedCandidateRefs.filter(
-          (entry) => !entry.startsWith("place:"),
+          (entry) => !entry.startsWith(REJECTED_PLACE),
         ),
       ]);
       for (const ref of input.reject_candidate_refs ?? []) {
@@ -581,35 +609,91 @@ export class VoiceLocationService {
       ]);
       const rejectedPlaceKeys = new Set(
         existing.rejectedCandidateRefs
-          .filter((entry) => entry.startsWith("place:"))
-          .map((entry) => entry.slice("place:".length)),
+          .filter((entry) => entry.startsWith(REJECTED_PLACE))
+          .map((entry) => entry.slice(REJECTED_PLACE.length)),
       );
       for (const candidate of existing.candidates) {
         if (rejected.has(String(candidate.candidate_ref))) {
-          const placeKey = String(
-            candidate.placeId ??
-              candidate.providerCandidateId ??
-              candidate.candidateId ??
-              "",
-          );
+          const placeKey = locationPlaceKey(candidate);
           if (placeKey) {
             rejectedPlaceKeys.add(placeKey);
-            rejected.add(`place:${placeKey}`);
+            rejected.add(REJECTED_PLACE + placeKey);
           }
         }
       }
+      const changedConcurrently: ResolveLocationToolOutput = {
+        outcome: "rejected",
+        errorCode: "ORDER_VERSION_CHANGED",
+        data: {
+          location_task_ref: existing.locationTaskRef,
+          reason: "Location task changed concurrently.",
+        },
+      };
+      // Before the provider is asked: a turn cancelled while it waits can no
+      // longer write. The old list stays, so that the caller may still choose
+      // from it. New clues only count together with a new result.
+      let recorded: ConversationalLocationTaskState | null = null;
+      const open = existing.candidates.filter(
+        (c) =>
+          !rejected.has(String(c.candidate_ref)) &&
+          !rejectedPlaceKeys.has(locationPlaceKey(c)),
+      );
+      if (rejects) {
+        recorded = await store.recordRejection!({
+          locationTaskRef: existing.locationTaskRef,
+          voiceSessionId,
+          taskRef: existing.taskRef,
+          field: existing.field,
+          expectedVersion: existing.resolutionVersion,
+          resolutionState: open.length
+            ? "selection_required"
+            : "collecting_clues",
+          currentClues: existing.currentClues,
+          rejectedCandidateRefs: [...rejected],
+          candidates: existing.candidates,
+          selectedCandidateRef: null,
+          locationRef: null,
+          locationKind: null,
+          resolvedLocation: null,
+          pickupPlan: null,
+          operationalStatus: "not_checked",
+          expiresAt: existing.expiresAt,
+        });
+        if (!recorded) return changedConcurrently;
+      }
       const queryText = buildSearchQueryFromClues(input.description, nextClues);
-      const searchResult = await this.geo.search({
-        q: queryText,
-        limit: 5,
-        surface: "callcenter",
-      });
-      if (searchResult.degraded) {
+      const searchResult = providerDown
+        ? null
+        : await this.geo
+            .search({ q: queryText, limit: 5, surface: "callcenter" })
+            .catch((error: unknown) => {
+              // The caller needs the new version to go on.
+              if (!recorded) throw error;
+              return null;
+            });
+      if (!searchResult || searchResult.degraded) {
+        const reason = searchResult
+          ? "Geo search returned degraded results."
+          : "Live geo provider is unavailable.";
         return {
           outcome: "unavailable",
           data: {
-            reason: "Geo search returned degraded results.",
+            reason: recorded
+              ? `${reason} The rejection is recorded. Continue with this location_task_ref and resolution_version.`
+              : reason,
             operational_status: "unknown",
+            ...(recorded
+              ? {
+                  task_ref: recorded.taskRef,
+                  location_task_ref: recorded.locationTaskRef,
+                  field: recorded.field,
+                  resolution_version: recorded.resolutionVersion,
+                  current_clues: recorded.currentClues,
+                  resolution_state: recorded.resolutionState,
+                  candidates: open.map(toPublicCandidate),
+                  expires_at: recorded.expiresAt,
+                }
+              : {}),
           },
         };
       }
@@ -636,7 +720,7 @@ export class VoiceLocationService {
         voiceSessionId,
         taskRef: existing.taskRef,
         field: existing.field,
-        expectedVersion: existing.resolutionVersion,
+        expectedVersion: (recorded ?? existing).resolutionVersion,
         resolutionState,
         currentClues: nextClues,
         rejectedCandidateRefs: [...rejected],
@@ -649,16 +733,7 @@ export class VoiceLocationService {
         operationalStatus: "not_checked",
         expiresAt,
       });
-      if (!updated) {
-        return {
-          outcome: "rejected",
-          errorCode: "ORDER_VERSION_CHANGED",
-          data: {
-            location_task_ref: existing.locationTaskRef,
-            reason: "Location task changed concurrently.",
-          },
-        };
-      }
+      if (!updated) return changedConcurrently;
       if (store.invalidateProposalsForTask) {
         await store.invalidateProposalsForTask(
           voiceSessionId,
@@ -1078,6 +1153,10 @@ export class VoiceLocationService {
       verifiedAt: new Date().toISOString(),
     };
 
+    // Only the caller's own choice brings a rejected place back.
+    const lifted = params.completesMissedSelect
+      ? []
+      : [input.candidate_ref, REJECTED_PLACE + locationPlaceKey(candidate)];
     const updated = await store.upsertLocationTask({
       locationTaskRef: existing.locationTaskRef,
       voiceSessionId,
@@ -1086,7 +1165,9 @@ export class VoiceLocationService {
       expectedVersion: existing.resolutionVersion,
       resolutionState,
       currentClues: existing.currentClues,
-      rejectedCandidateRefs: existing.rejectedCandidateRefs,
+      rejectedCandidateRefs: existing.rejectedCandidateRefs.filter(
+        (entry) => !lifted.includes(entry),
+      ),
       candidates: existing.candidates,
       selectedCandidateRef: input.candidate_ref,
       locationRef,

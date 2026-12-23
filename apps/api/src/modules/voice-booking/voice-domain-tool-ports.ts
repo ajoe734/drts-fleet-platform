@@ -69,6 +69,8 @@ import { computePayloadHash } from "../../common/idempotency/canonical-json";
 import { GeoCallScope, withGeoCallScope } from "../geo/geo.provider";
 import { GeoService } from "../geo/geo.service";
 import {
+  locationPlaceKey as placeKey,
+  REJECTED_PLACE,
   VoiceLocationService,
   type ConversationalLocationStore,
   type ConversationalLocationTaskState,
@@ -233,8 +235,6 @@ function unexpired(row: VoiceLocationTaskRecord) {
   return !!row.expiresAt && Date.parse(row.expiresAt) > Date.now();
 }
 
-/** How refine() records a rejected place. It leaves these out of its results. */
-const REJECTED_PLACE = "place:";
 /** A place the caller turned down before the row's current candidate list was
  * made. The place may be listed and selected again if the caller changes their
  * mind, but the server never chooses it for them. */
@@ -245,12 +245,6 @@ const TURNED_DOWN_EARLIER = "turned_down:";
  * The rest is for saving the proposal or answering with the next step. */
 const MISSED_SELECT_BUDGET_MS = 6_000;
 
-function placeKey(candidate: Record<string, unknown>) {
-  return String(
-    candidate.placeId ?? candidate.providerCandidateId ?? candidate.candidateId,
-  );
-}
-
 /** Candidates this list has not had rejected. refine() drops a rejected place
  * from the list. This also covers a row written before that rule. */
 function openCandidates(row: VoiceLocationTaskRecord) {
@@ -259,6 +253,26 @@ function openCandidates(row: VoiceLocationTaskRecord) {
       typeof c.candidate_ref === "string" &&
       !row.rejectedCandidateRefs.includes(c.candidate_ref) &&
       !row.rejectedCandidateRefs.includes(REJECTED_PLACE + placeKey(c)),
+  );
+}
+
+/** Whether the caller turned the selected place down for this stop. */
+function selectsRejectedPlace(
+  row: Pick<
+    VoiceLocationTaskRecord,
+    "candidates" | "rejectedCandidateRefs" | "selectedCandidateRef"
+  >,
+) {
+  const selected = row.candidates.find(
+    (c) => c.candidate_ref === row.selectedCandidateRef,
+  );
+  return (
+    !!selected &&
+    [
+      row.selectedCandidateRef,
+      REJECTED_PLACE + placeKey(selected),
+      TURNED_DOWN_EARLIER + placeKey(selected),
+    ].some((entry) => row.rejectedCandidateRefs.includes(String(entry)))
   );
 }
 
@@ -1120,6 +1134,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   private async handleResolveLocation(
     input: ResolveLocationToolInput,
     context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+    completesMissedSelect = false,
   ): Promise<VoiceToolExecutionResult> {
     const corr = context.trustedContext.executionRef;
     const locService =
@@ -1133,13 +1148,19 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
     }
+    let rejectionVersion: number | undefined;
     const store: ConversationalLocationStore = {
       findLocationTaskByRef: (ref) =>
         repo.findLocationTaskByRef(
           ref,
         ) as Promise<ConversationalLocationTaskState | null>,
+      recordRejection: async (row) => {
+        const saved = await store.upsertLocationTask(row);
+        rejectionVersion = saved?.resolutionVersion;
+        return saved;
+      },
       upsertLocationTask: async (row) => {
-        // Geo IO has finished. Serialize the CAS and retirement of the old
+        // No geo IO is pending. Serialize the CAS and retirement of the old
         // proposal/slot with prepare, present and respond under the call lock.
         const save = async (tx?: VoiceQueryExecutor) => {
           const sid = row.voiceSessionId;
@@ -1168,13 +1189,29 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               throw new Error("Location session changed");
           }
           context.signal.throwIfAborted();
-          const saved = await repo.upsertLocationTask(
-            // search and refine make a new candidate list.
-            tx && row.selectedCandidateRef === null
-              ? await this.withEarlierRejections(row, tx)
-              : row,
-            tx,
-          );
+          const next = tx ? await this.withEarlierRejections(row, tx) : row;
+          // The caller may have turned the place down through another search
+          // while geo was asked. That does not change this row's version.
+          if (completesMissedSelect && selectsRejectedPlace(next)) return null;
+          if (
+            tx &&
+            repo instanceof VoiceBookingRepository &&
+            next.expectedVersion !== undefined &&
+            next.expectedVersion === rejectionVersion
+          ) {
+            // recordRejection already advanced the version for this edit. The
+            // media worker only follows an edit that takes a single step.
+            const { rowCount } = await tx.query(
+              `UPDATE voice.location_task
+               SET resolution_version = resolution_version - 1
+               WHERE location_task_ref = $1 AND voice_session_id = $2
+                 AND resolution_version = $3`,
+              [next.locationTaskRef, sid, next.expectedVersion],
+            );
+            if (rowCount !== 1) return null;
+            next.expectedVersion -= 1;
+          }
+          const saved = await repo.upsertLocationTask(next, tx);
           if (saved && tx) {
             const intent = (await repo.listSessionIntents(sid, tx)).find(
               (i) => i.taskRef === saved.taskRef,
@@ -1247,6 +1284,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         productKind,
         ...(approvedAutonomousZoneIds ? { approvedAutonomousZoneIds } : {}),
         pickupHints: hintAddresses,
+        completesMissedSelect,
       }),
     );
     if (
@@ -1349,8 +1387,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   }
 
   /** Keeps what the caller turned down for this stop in this call. A new search
-   * starts another row, or empties the record of the row it reuses. Runs under
-   * the session lock, before that row is overwritten. */
+   * starts another row, or empties the record of the row it reuses. A select
+   * that brings a rejected place back keeps the mark as well: after another
+   * search, the server still asks before choosing it. Runs under the session
+   * lock, before the row is overwritten. */
   private async withEarlierRejections<
     T extends {
       voiceSessionId: string;
@@ -1638,6 +1678,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                   : {}),
               },
               attempt,
+              true,
             ).catch(() => undefined),
           ]),
         ),
