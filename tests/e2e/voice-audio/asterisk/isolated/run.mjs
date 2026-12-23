@@ -665,6 +665,7 @@ async function runCall(
           // An ended UA is reported by its exit code, not by a broken pipe.
           children.ua.stdin.on("error", () => {});
           createInterface({ input: children.ua.stdout }).on("line", (line) => {
+            if (!line.startsWith("{")) return; // PJSIP's own start message.
             const event = JSON.parse(line);
             if (event.event === "answered") {
               ua.callId = event.call_id;
