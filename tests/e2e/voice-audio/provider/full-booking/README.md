@@ -515,7 +515,7 @@ artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下�
 
 - 預算關卡通過。該關卡只在歷史合計等於 3,383,529 時放行。
 - `Containerfile` 第 3 層下載 MeloTTS 封裝後 SHA-256 不符，建置中止。建立 Job、執行、收據三個步驟都是 `skipped`。
-- 上游在 2026-12-22T08:35Z 以同一檔名換掉這個 release 檔案。GitHub 的 asset 紀錄、runner 下載的位元組和本機重新下載一致，不是傳輸損壞。
+- 上游在 2026-12-22T08:35Z 以同一檔名換掉這個 release 檔案。GitHub 的 asset 紀錄與本機重新下載的 SHA-256 都是 `826530766943389dad1512371db97997f51676922039268178105d79b5db8217`，原固定值是 `e58351ed7149f290a54534538badd4077cdbe6fddc964b24d0bee870415d1514`。runner 日誌只印出不符，沒有印出實際雜湊。
 - 序號 21 在換檔前建置。序號 23 在換檔後，但這一層直接用了建置快取。序號 25 的快取未命中，才真正重新下載。
 
 新舊封裝逐檔比對：
@@ -532,4 +532,8 @@ artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下�
 
 以正式的 `caller.py` 載入函式，分別用舊封裝全部檔案和新封裝的四個檔案合成 `phrases` 全部 12 句，原始取樣的 SHA-256 全部相同。
 
-`prior-spend.mjs` 把序號 25 列為沒有建立 Job 的執行，授權序號改為 26。證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/bc3561dbf/`。推送需先由 Supervisor 確認。
+2026-12-23 在本 VM 以 `2eacd5947` 的 `Containerfile` 從頭建完整映像，成功，容器內 79 項離線測試通過。在該映像以 `--network none` 執行正式的 `corpus()`，12 句的合成與辨識預檢全部通過。這不含資料庫、API、worker 或通話，測完已移除映像。
+
+`prior-spend.mjs` 把序號 25 列為沒有建立 Job 的執行，授權序號改為 26。以唯讀 `gh` 對真實歷史模擬序號 26，線上與全部過期兩種模式都得到 `prior_micros=3383529`，兩通都允許。證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/bc3561dbf/`。推送需先由 Supervisor 確認。
+
+另一個待處理項：必要檢查 `Commit trailers` 對 `bc3561dbf` 失敗。原因是已推送的 `6bc6805f4` 標題用了 `test(...)`，而 `tools/ci/git/check_commit_trailers.py` 只接受 `wip`、`fix`、`feat`、`refactor`、`docs`、`chore`、`style`。已發布的 commit 不能改寫，檢查器也不在本卡範圍。該檢查執行候選自己帶的檢查器，所以要先由另一張工單在 dev 放行 `test`，本候選再於下一次推送前合併 dev。
