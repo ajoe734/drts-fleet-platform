@@ -62,6 +62,7 @@ export default defineConfig({
       "tests/security/**/*.test.ts",
       "tests/load/**/*.test.ts",
       "tests/e2e/**/*.test.ts",
+      "tests/d2/**/*.test.ts",
     ],
   },
 });

@@ -642,7 +642,15 @@ export function createApiObserverCore({
       const responseHeaders = {};
       upstreamRes.headers.forEach((value, key) => {
         const lower = key.toLowerCase();
-        if (lower === "transfer-encoding" || lower === "content-length") return;
+        // fetch() already decoded resBytes; a caller told otherwise would try
+        // to decode them again.
+        if (
+          lower === "transfer-encoding" ||
+          lower === "content-encoding" ||
+          lower === "content-length"
+        ) {
+          return;
+        }
         responseHeaders[key] = value;
       });
       responseHeaders["content-length"] = String(resBytes.byteLength);
