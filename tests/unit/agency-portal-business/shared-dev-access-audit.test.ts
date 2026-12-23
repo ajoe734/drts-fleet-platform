@@ -2276,8 +2276,14 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
       detailRowOverride?: Record<string, unknown>;
       statusPayloadOverride?: Record<string, unknown>;
       downloadInnerOverride?: Record<string, unknown>;
+      foreignExportJob?: { agencyId: string; jobId: string };
+      foreignExportResponse?: (path: string) => {
+        status: number;
+        payload: Record<string, unknown>;
+      };
     },
   ) {
+    const sandboxEvents: string[] = [];
     const originalCwd = process.cwd();
     const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
       encoding: "utf8",
@@ -2296,6 +2302,9 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
       orderId: SCOPE.orderId,
       tripId: SCOPE.tripId,
       serviceDate: "2026-11-20",
+      ...(options?.foreignExportJob
+        ? { foreignExportJob: options.foreignExportJob }
+        : {}),
     };
 
     let evidencePath: string | undefined;
@@ -2505,6 +2514,18 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
                   data: { page: 1, page_size: 1, total: 1, items: [dailyRow] },
                 }),
               };
+            }
+            if (
+              u.pathname.startsWith("/api/agency/trip-records/export-jobs/")
+            ) {
+              sandboxEvents.push(`${activeRole}:GET ${u.pathname}`);
+              const response = options?.foreignExportResponse?.(u.pathname);
+              if (response) {
+                return {
+                  status: () => response.status,
+                  json: async () => response.payload,
+                };
+              }
             }
             return { status: () => 404, json: async () => ({}) };
           },
@@ -2780,7 +2801,9 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
             };
           },
         },
-        close: async () => {},
+        close: async () => {
+          sandboxEvents.push(`${activeRole}:context-closed`);
+        },
       };
     };
 
@@ -2806,8 +2829,10 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
           return {
             caughtError,
             raw,
+            sandboxEvents,
             parsed: JSON.parse(raw) as {
               status: string;
+              pendingChecks?: string[];
               checks: Array<Record<string, unknown>>;
             },
           };
@@ -2845,6 +2870,105 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
     expect(raw).not.toContain("synth-viewer-password");
     expect(raw).not.toContain("X-Goog-Signature");
     expect(findSensitiveReceiptLeaks(parsed)).toEqual([]);
+  });
+
+  const FOREIGN_JOB = {
+    agencyId: "agency_synth_other",
+    jobId: "JOB-synth-foreign",
+  };
+  const FOREIGN_STATUS_PATH = `/api/agency/trip-records/export-jobs/${FOREIGN_JOB.jobId}`;
+  const FOREIGN_CHECKS = [
+    "exporter:R11-non-owned-export-status-refusal",
+    "exporter:R11-non-owned-export-download-refusal",
+  ];
+  const nonOwnedRefusal = () => ({
+    status: 404,
+    payload: { error: { code: "MULTI_TAXI_EXPORT_JOB_NOT_FOUND" } },
+  });
+
+  it("sends the exporter's non-owned status and download GETs once each before closing the context and hands both refusals to the audit check", async () => {
+    const { caughtError, parsed, sandboxEvents } =
+      await runWithTripRecordSandbox(null, {
+        foreignExportJob: FOREIGN_JOB,
+        foreignExportResponse: nonOwnedRefusal,
+      }).run();
+    expect(caughtError).toBeNull();
+    expect(sandboxEvents).toEqual([
+      "viewer:context-closed",
+      `exporter:GET ${FOREIGN_STATUS_PATH}`,
+      `exporter:GET ${FOREIGN_STATUS_PATH}/download`,
+      "exporter:context-closed",
+    ]);
+    const byCheck = new Map(parsed.checks.map((c) => [c.check as string, c]));
+    for (const label of FOREIGN_CHECKS) {
+      expect(byCheck.get(label)).toMatchObject({
+        status: "pass",
+        claim: "non-owned-export-job-refused",
+        foreignAgencyOwnership: {
+          status: "not-verified",
+          reason: "platform-side-readback-required",
+        },
+      });
+    }
+    const audit = byCheck.get("R11-access-audit-and-persistence")!;
+    expect(audit.status).toBe("pending");
+    expect(audit.operationResults).toEqual(
+      expect.arrayContaining(
+        ["export_status", "export_download"].map((action) => ({
+          operationKey: `exporter:${action}_denied`,
+          role: "exporter",
+          action,
+          status: "pending",
+          reason: "platform-admin-audit-evidence-not-provided",
+        })),
+      ),
+    );
+    expect(parsed.status).toBe("pending");
+    expect(findSensitiveReceiptLeaks(parsed)).toEqual([]);
+  });
+
+  it("keeps the non-owned checks pending without requests when no foreign job is given, and still probes download after a failed status refusal", async () => {
+    const absent = await runWithTripRecordSandbox(null).run();
+    expect(absent.caughtError).toBeNull();
+    expect(absent.parsed.status).toBe("pending");
+    expect(absent.parsed.pendingChecks).toEqual(
+      expect.arrayContaining(FOREIGN_CHECKS),
+    );
+    expect(absent.sandboxEvents).toEqual([
+      "viewer:context-closed",
+      "exporter:context-closed",
+    ]);
+
+    const missingJob = await runWithTripRecordSandbox(null, {
+      foreignExportJob: FOREIGN_JOB,
+      foreignExportResponse: (path) =>
+        path === FOREIGN_STATUS_PATH
+          ? {
+              status: 404,
+              payload: { error: { code: "REPORT_JOB_NOT_FOUND" } },
+            }
+          : nonOwnedRefusal(),
+    }).run();
+    expect(missingJob.caughtError?.message).toBe("probe-has-failed-checks");
+    expect(missingJob.parsed.status).toBe("fail");
+    const results = new Map(
+      missingJob.parsed.checks.map((c) => [c.check as string, c]),
+    );
+    expect(results.get(FOREIGN_CHECKS[0]!)).toEqual({
+      check: FOREIGN_CHECKS[0],
+      status: "fail",
+      reason: "non-owned-export-job-does-not-exist",
+    });
+    expect(results.get(FOREIGN_CHECKS[1]!)?.status).toBe("pass");
+    // Only the observed refusal is reported to the audit evaluator.
+    expect(
+      (
+        results.get("R11-access-audit-and-persistence")!
+          .operationResults as Array<{ operationKey: string }>
+      )
+        .map((entry) => entry.operationKey)
+        .filter((key) => key.endsWith("_denied")),
+    ).toEqual(["exporter:export_download_denied"]);
   });
 
   it("fails main() when AGENCY_ACCESS_AUDIT_EVIDENCE_PATH reports a cross-SHA bundle or a viewer-created persistent job", async () => {
