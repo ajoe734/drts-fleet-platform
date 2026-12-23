@@ -7,6 +7,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
+  appendFileSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -746,6 +747,12 @@ async function runRefusal(fixture) {
 }
 
 const failures = [];
+function fail(prefix, error) {
+  failures.push(`${prefix}${error.message}`);
+  appendFileSync(`${evidence}/errors.log`, `${prefix}${error.stack}\n`, {
+    mode: 0o600,
+  });
+}
 function expect(condition, problem) {
   if (!condition) failures.push(problem);
 }
@@ -826,7 +833,7 @@ try {
       try {
         await body();
       } catch (error) {
-        failures.push(`${name}: ${error.message}`);
+        fail(`${name}: `, error);
       }
     };
     if (selected.includes("refusal")) {
@@ -872,7 +879,7 @@ try {
     }
   });
 } catch (error) {
-  failures.push(error.message);
+  fail("", error);
 } finally {
   await identity.close();
   summary.leftovers = (await inventory()).filter((entry) => !before.has(entry));
