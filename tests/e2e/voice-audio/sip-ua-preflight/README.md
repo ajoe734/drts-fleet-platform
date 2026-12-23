@@ -106,7 +106,10 @@ timeout 25s pnpm exec prettier --check "$d"
 | 清單與 manifest     | [`uv-pbx-001.test.ts`](../../../unit/voice-native-sip-gcp/uv-pbx-001.test.ts) 渲染 dialplan 與 manifest，並以正式 `AriHttpClient` 確認請求路徑為 `/ari/asterisk/info`。清單未改時兩個新案例失敗（104 通過、2 失敗，退出 1），改後全部通過。                              | 模組實際載入。                                     |
 | 建置來源鎖定        | [`inputs.lock.json`](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json) 的來源提交為 `f860737221b9fc3f267f709192d1ff8f60d201b8`，共 156,324 bytes。`export_source` 核對通過並取出 40 個上游模組。換回舊提交、舊雜湊或舊位元組數，三者都拒絕。 | 以新清單編譯。                                     |
 | 模組集合            | `config.test.mjs` 逐一移除 43 個模組或加入多餘模組都拒絕。扣除新增的兩個模組後，其餘 49 個路徑仍與 #3866 原包的清單雜湊相同。                                                                                                                                            | 新套件的檔案、大小與雜湊。                         |
+| 歷史套件與現行鎖檔  | [`test_spike.py`](../sip-ua-spike/test_spike.py) 把 #3866 套件的來源提交與 `constants.ts` 雜湊固定為原值，其餘欄位仍須與現行鎖檔相同。竄改歷史雜湊，或讓歷史套件冒用新清單的雜湊，都會失敗。`verify_capture.py` 未改。                                                   | 換用新套件後更新固定值。                           |
 | 主叫號碼與 ARI 端點 | 本機只跑離線測試，沒有編譯或啟動 PBX。                                                                                                                                                                                                                                   | 主叫號碼傳到 Worker、`/ari/asterisk/info` 回 200。 |
+
+來源提交在本卡分支上，dev 只接受 squash 合併，合併後 dev 的歷史不含該提交。需要時執行 `git fetch origin refs/pull/4419/head` 取回，GitHub 在分支刪除後仍保留這個 ref。本機沒有該提交時，`export_source` 改讀 `HEAD`，並以同一份雜湊與位元組數核對，不符即拒絕。
 
 接回位置是原卡 `VOICE-E2E-ASTERISK-001`。`readiness.mjs` 引用同一份清單與鎖檔，會拒絕舊的 41 模組建置，原卡須先以新清單重建 PBX，再於已授權的隔離環境驗證上表的待驗範圍。
 
