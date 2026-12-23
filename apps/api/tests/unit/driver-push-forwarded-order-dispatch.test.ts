@@ -397,6 +397,7 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
     await Promise.all(apps.splice(0).map((app) => app.close()));
     process.off("unhandledRejection", onUnhandled);
     ownedMobility.cancelForwarderTasks.mockReset().mockResolvedValue([]);
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -650,6 +651,128 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
     expect(delivered()).toEqual([A]);
   });
 
+  // A retry in the same millisecond as the failed write stores the order with
+  // an `updatedAt` just ahead of the clock. The clock stays frozen so the push
+  // cannot succeed by merely arriving later.
+  describe("with the order stored ahead of a frozen clock", () => {
+    const freezeClock = () => {
+      const now = Date.now();
+      vi.useFakeTimers({ toFake: ["Date"], now });
+      return now;
+    };
+    const failOnce = async (replica: Replica, terminal: Terminal) => {
+      db().failCommits = 1;
+      await expect(sync(replica, terminal)).rejects.toMatchObject({
+        code: "FORWARDER_PERSISTENCE_ACK_UNCERTAIN",
+      });
+      expect(replica.send).not.toHaveBeenCalled();
+    };
+    const lead = (now: number) => Date.parse(db().order.updatedAt) - now;
+
+    it.each(TERMINALS)(
+      "pushes %s once when the retry commits in the same millisecond",
+      async (terminal) => {
+        const replica = await boot(acceptPending());
+        const now = freezeClock();
+        await failOnce(replica, terminal);
+
+        await sync(replica, terminal);
+        const deliveries = await settle(replica);
+        expect(lead(now)).toBeGreaterThan(0);
+        expect(deliveries).toMatchObject([{ status: "accepted" }]);
+        expect(delivered()).toEqual([A]);
+        expect(fcmPosts[0]!.body.message.data).toMatchObject({
+          instruction_id: `inst:task:${ORDER_ID}:${terminal}`,
+          effective_at: new Date(now).toISOString(),
+        });
+
+        const cold = await boot();
+        await sync(replica, terminal);
+        await sync(cold, terminal);
+        await settle(replica, cold);
+        expect(requested(replica)).toEqual([A]);
+        expect(cold.send).not.toHaveBeenCalled();
+        expect(delivered()).toEqual([A]);
+      },
+    );
+
+    it("keeps one effective time while the clock moves on during the send", async () => {
+      const replica = await boot(acceptPending());
+      const now = freezeClock();
+      await failOnce(replica, "cancelled_by_platform");
+      db().onCommitted = () => {
+        const run = db().run.bind(db());
+        vi.spyOn(db(), "run").mockImplementation((...args) => {
+          vi.setSystemTime(Date.now() + 1);
+          return run(...args);
+        });
+      };
+
+      await sync(replica, "cancelled_by_platform");
+      await settle(replica);
+      expect(Date.now()).toBeGreaterThan(Date.parse(db().order.updatedAt));
+      expect(delivered()).toEqual([A]);
+      expect(fcmPosts[0]!.body.message.data.effective_at).toBe(
+        new Date(now).toISOString(),
+      );
+    });
+
+    it("requests one push when two replicas retry concurrently", async () => {
+      const replicas = [await boot(acceptPending()), await boot()] as const;
+      const now = freezeClock();
+      await failOnce(replicas[0], "cancelled_by_platform");
+
+      await Promise.all(
+        replicas.map((replica) => sync(replica, "cancelled_by_platform")),
+      );
+      await settle(...replicas);
+      expect(lead(now)).toBeGreaterThan(0);
+      expect(replicas.flatMap(requested)).toEqual([A]);
+    });
+
+    it.each<[string, (now: number) => Partial<Order>]>([
+      [
+        "updated later with the same status",
+        (now) => ({ updatedAt: new Date(now + lead(now) + 1).toISOString() }),
+      ],
+      ["changed to another end state", () => ({ status: "lost_race" })],
+    ])("does not post when the stored order was %s", async (_name, change) => {
+      const replica = await boot(acceptPending());
+      const now = freezeClock();
+      await failOnce(replica, "cancelled_by_platform");
+      db().onCommitted = () => db().patch(change(now));
+
+      await sync(replica, "cancelled_by_platform");
+      const deliveries = await settle(replica);
+      expect(lead(now)).toBeGreaterThan(0);
+      expect(deliveries).toMatchObject([
+        { status: "rejected", reason: "instruction_not_eligible" },
+      ]);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [1_000, "accepted", undefined, [A]],
+      [1_001, "rejected", "instruction_not_yet_effective", []],
+      [60_000, "rejected", "instruction_not_yet_effective", []],
+    ])(
+      "leaves only a genuinely future order to be refused: %i ms ahead is %s",
+      async (ahead, status, reason, expected) => {
+        const now = freezeClock();
+        const replica = await boot(
+          acceptPending({ updatedAt: new Date(now + ahead - 1).toISOString() }),
+        );
+        await sync(replica, "cancelled_by_platform");
+        const deliveries = await settle(replica);
+        expect(lead(now)).toBe(ahead);
+        expect(deliveries).toMatchObject([
+          { status, ...(reason ? { reason } : {}) },
+        ]);
+        expect(delivered()).toEqual(expected);
+      },
+    );
+  });
+
   it("does not push again when a replay rolls back and is retried", async () => {
     const first = await boot(acceptPending());
     await sync(first, "cancelled_by_platform");
@@ -722,8 +845,6 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
         updatedAt: new Date().toISOString(),
       }),
     );
-    // Keep the next monotonic timestamp from landing ahead of the clock.
-    await new Promise((resolve) => setTimeout(resolve, 5));
     await sync(replica, "cancelled_by_platform");
     await settle(replica);
     expect(delivered()).toEqual([A, B]);
