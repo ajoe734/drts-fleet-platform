@@ -33,8 +33,12 @@
 助理（callee）方向的 RTP 輸出在整通電話中通常只有**同一個 SSRC**；插話造成的播放世代切換是應用層事件，序號與 timestamp 在同一 SSRC 下連續遞增，**RTP 封包本身不帶任何世代欄位**。因此 callee 方向每筆輸入記錄需額外帶一個**顯式、非由封包推定**的 `attribution` 欄位：
 
 ```js
-attribution: null | { callIdHash, playbackIdHash, playbackGeneration };
+attribution: null |
+  { callIdHash, playbackIdHash, playbackGeneration } |
+  { callIdHash, bridgeSilence: true };
 ```
+
+`bridgeSilence` 用於混音橋在沒有播放時自己補上的靜音，計入 `counts.bridgeSilenceFrameCount`，不算歸屬不明。它不屬於任何播放，因此不得同時帶播放欄位（`malformed_attribution`），也不得屬於別通（`cross_call_attribution_packet`）。解碼後可聽見的幀若標成 `bridgeSilence`，會拋出 `bridge_silence_contradicts_audible_payload`。只有確知該橋會補靜音時才能使用，一般橋不送靜音。
 
 `null` 表示「此幀確實被觀測到，但擷取管線未能附上播放身分」——這與遺失（從未觀測到）不同，兩者在輸出中分開計數（`unattributedFrameCount` vs. `counts.lostPacketCount`）。本模組不解析、不猜測、不以 `ssrc`、`sequenceNumber` 或 payload 內容反推 `attribution`；呼叫端必須在擷取當下就把身分如實標記在每筆記錄上。
 
